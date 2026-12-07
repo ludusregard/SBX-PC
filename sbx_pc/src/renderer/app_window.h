@@ -1,9 +1,5 @@
-// The SDK app's window and ours (see "One window" in
-// docs/native-renderer.md). In exclusive mode our renderer's window is the
-// only one shown: the SDK's window is hidden, and the SDK's event loop
-// routes our window's events (focus, close) to it, so the app's close path
-// works unchanged. Input is gamepads only (no --mnk_mode since
-// docs/rexglue-removal.md's A0), which don't depend on a window.
+// The SDK app's window and ours. In exclusive mode the SDK's window is hidden
+// and gets our window's events, so the app's close path works unchanged.
 
 #pragma once
 
@@ -15,7 +11,7 @@ class Window;
 
 namespace renderer {
 
-// Main thread, once the SDK's window is open (ItcApp::SetupPresentation).
+// Main thread, once the SDK's window is open (SbxApp::SetupPresentation).
 void AppWindow_SetSdkWindow(rex::ui::Window* window);
 
 // Main thread, when our renderer has created its window.

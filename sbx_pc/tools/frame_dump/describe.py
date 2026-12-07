@@ -1,13 +1,12 @@
 """Lists a frame dump's draws with the game's names for what they use.
 
-A frame dump (the overlay's "Dump this frame" button, see "Frame dumps" in
-docs/native-renderer-port.md) is a folder with frame.json, textures/*.dds
-and *.pfm images. This reads frame.json and names, from the repository's
-shader notes:
+A frame dump (the overlay's "Dump this frame" button, see
+docs/renderer.md) is a folder with frame.json, textures/*.dds
+and *.pfm images. This reads frame.json and names:
 
-- each shader: the hand-written file and defines it's made from
-  (src/renderer/vulkan/glsl/*/variants.txt) and where it was found
-  (glsl/game/shaders.json);
+- each shader: the file and defines it's made from
+  (src/renderer/shaders/*/variants.txt) and where it was found
+  (src/renderer/shaders/game/shaders.json);
 - each float and bool constant by the game's name for it (matView,
   DLightColor, ...), with its values;
 - each texture by the sampler name the shader gives it (tx0, spheretx0,
@@ -27,7 +26,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GLSL = os.path.join(HERE, "..", "..", "src", "renderer", "vulkan", "glsl")
+GLSL = os.path.join(HERE, "..", "..", "src", "renderer", "shaders")
 VARIANT_FOLDERS = ["materials", "post", "boot", "vertex"]
 
 # Xenos texture formats by number (the ones this game uses, and neighbors).
@@ -62,9 +61,8 @@ def load_variants():
 
 def load_shaders():
     """Stage and hash ("ps", "0E7B...") -> shaders.json's entry, by its name's
-    hash and by the hash the renderer finds its port by (lookup_hash: for
-    vertex shaders, the microcode's with the vertex fetch layouts zeroed, as
-    frame.json's "port" writes it)."""
+    hash and by lookup_hash (for vertex shaders, the microcode's with the
+    vertex fetch layouts zeroed, as frame.json's "port" writes it)."""
     path = os.path.join(GLSL, "game", "shaders.json")
     if not os.path.exists(path):
         return {}
@@ -111,7 +109,7 @@ def shader_lines(stage, shader, shaders, variants):
     if source:
         head += ": %s %s" % source
     elif shader.get("port"):
-        head += ": glsl/game/%s" % name
+        head += ": shaders/game/%s" % name
     else:
         head += ": translated"
     if where:

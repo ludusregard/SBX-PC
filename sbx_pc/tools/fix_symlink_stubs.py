@@ -3,11 +3,10 @@
 
 Without symlink support (core.symlinks=false, the Windows default without
 Developer Mode), git checks a symlink out as a small text file holding the
-link's target path. rexglue-sdk builds libmspack (the SDK's XEX LZX
-decompressor) from thirdparty/libmspack/cabextract/mspack/, where every
-file is such a link to ../../libmspack/mspack/<name>, so the SDK build
-fails. This walks the repo and all submodules, finds index entries with
-mode 120000, and replaces each stub with a copy of what it points to.
+link's target path. rexglue-sdk builds libmspack from
+thirdparty/libmspack/cabextract/mspack/, where every file is such a link,
+so the SDK build fails. This replaces each mode-120000 index entry in the
+repo and all submodules with a copy of what it points to.
 Copied paths are marked assume-unchanged so `git status` stays clean.
 
 Usage (from the repo root):

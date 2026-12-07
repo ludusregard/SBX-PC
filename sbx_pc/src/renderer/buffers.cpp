@@ -1,29 +1,10 @@
-// The vertex and index buffers draws use, and where their data comes from
-// (milestone 6 step 5; see "Buffers" in docs/native-renderer.md).
+// Vertex and index buffers. The game fills them with the library's memcpy
+// (sub_8258CB90), wrapped here so the mirror only copies a range again when
+// memcpy wrote it since (Buffers_NewestWrite).
 //
-// The game fills its vertex and index buffers with the library's memcpy
-// (sub_8258CB90), wrapped here: with the native renderer on, each copy into
-// the physical views is recorded once it's done, so the mirror only copies
-// a range again when memcpy has written it since (Buffers_NewestWrite).
-//
-// With --native_renderer_log_buffers:
-// - each buffer object the first time SetStreamSource (command 11) or
-//   SetIndices (command 12) binds it: its header (+0 type and flags, +24
-//   data address, +28 size), and later changes to that header;
-// - the library's memcpy (sub_8258CB90) into the physical views is recorded
-//   (range, caller, a sequence number), and copies into a known header are
-//   logged;
-// - each vertex and index range copied into the mirror is checked against
-//   those copies: the first time it's seen, whether memcpy wrote all of it
-//   (and from where); afterwards, whether memcpy wrote it again.
-// Every 5 s, a summary.
-//
-// With --native_renderer_log_physical_writes, for the hypothesis that what
-// the GPU reads only changes on logic passes ("Hypothesis to test: the
-// mirrors updated once a tick" in docs/native-renderer.md): each memcpy into
-// the physical views, with its thread, pass and caller, checked against the
-// vertex and index ranges drawn around it and the textures the cache holds.
-// Every 5 s, a summary by caller.
+// Buffer header: +0 type and flags, +24 data address, +28 size.
+// --native_renderer_log_physical_writes checks whether drawn data only
+// changes on logic passes.
 
 #include "renderer/buffers.h"
 
@@ -50,14 +31,11 @@
 
 #include <fmt/format.h>
 
-SBX_SETTING_BOOL(native_renderer_log_buffers, false, "Logging", "Native Renderer",
-                 "Log the vertex and index buffer objects draws bind, and where their data "
-                 "comes from (a debugging aid for the native renderer)");
+SBX_SETTING_BOOL(native_renderer_log_buffers, false, "Logging", "Renderer",
+                 "Vertex and index buffers draws bind.");
 SBX_SETTING_DECLARE(bool, native_renderer_log_texture_writes);
-SBX_SETTING_BOOL(native_renderer_log_physical_writes, false, "Logging", "Native Renderer",
-                 "Log memcpy's writes into the physical views by thread, pass and caller, and "
-                 "whether they land in vertex or index data drawn around them (a debugging aid "
-                 "for the native renderer)");
+SBX_SETTING_BOOL(native_renderer_log_physical_writes, false, "Logging", "Renderer",
+                 "memcpy writes into physical views.");
 
 namespace renderer {
 namespace {
@@ -86,8 +64,7 @@ struct RangeStats {
 } g_range_stats;
 uint32_t g_range_lines = 200;
 
-// Any thread (under g_pending_mutex): memcpy's writes into the physical
-// views not yet taken by the render thread.
+// Any thread, under g_pending_mutex.
 struct PendingWrite {
   uint32_t start, end, caller;
 };
@@ -95,8 +72,7 @@ std::mutex g_pending_mutex;
 std::vector<PendingWrite> g_pending;
 std::atomic<bool> g_has_pending{false};
 
-// Render thread: what memcpy wrote into the physical views, as
-// non-overlapping segments (start: end, sequence, caller).
+// Render thread: non-overlapping segments, keyed by start.
 struct Write {
   uint32_t end;
   uint64_t sequence;
@@ -105,26 +81,19 @@ struct Write {
 std::map<uint32_t, Write> g_writes;
 uint64_t g_sequence = 0;
 std::vector<PendingWrite> g_taken;
-// Writes taken since Buffers_TakeNewWrites last ran.
 std::vector<std::pair<uint32_t, uint32_t>> g_new_writes;
-// With Buffers_CollectMirrorWrites: writes taken since
-// Buffers_TakeMirrorWrites last ran.
 bool g_collect_mirror_writes = false;
-// Whether g_writes is kept (Buffers_KeepSegments).
 bool g_keep_segments = true;
 std::vector<std::pair<uint32_t, uint32_t>> g_mirror_writes;
 
-// Any thread (under g_mutex), for the logging: the headers of known buffer
-// objects (object: end).
+// Any thread, under g_mutex. Logging only: object: header end.
 std::mutex g_mutex;
 std::map<uint32_t, uint32_t> g_headers;
 uint64_t g_header_copies = 0, g_physical_copies = 0, g_physical_copy_bytes = 0;
 uint32_t g_header_lines = 100;
 
-// Records [start, end) as written now by caller (render thread).
 void RecordWrite(uint32_t start, uint32_t end, uint32_t caller) {
   uint64_t sequence = ++g_sequence;
-  // Trim or split segments overlapping the new one.
   auto it = g_writes.lower_bound(start);
   if (it != g_writes.begin()) {
     auto before = std::prev(it);
@@ -149,7 +118,6 @@ void RecordWrite(uint32_t start, uint32_t end, uint32_t caller) {
   g_writes[start] = Write{end, sequence, caller};
 }
 
-// Takes the pending writes into g_writes (render thread).
 void TakePending() {
   if (!g_has_pending.load(std::memory_order_acquire)) {
     return;
@@ -173,8 +141,6 @@ void TakePending() {
   g_taken.clear();
 }
 
-// The bytes of [start, end) memcpy has written, the newest write's sequence
-// and caller, and the first segment's caller (render thread).
 struct Coverage {
   uint64_t bytes = 0, newest = 0;
   uint32_t newest_caller = 0, first_caller = 0;
@@ -220,7 +186,7 @@ void Seen(uint8_t* base, uint32_t object, bool index, uint32_t stream, uint32_t 
     }
     if (g_lines) {
       g_lines--;
-      ITC_LOG_INFO("native renderer: buffers: {:.2f} s new {} buffer {:08X}: +0 {:08X} data "
+      SBX_LOG_INFO("renderer: buffers: {:.2f} s new {} buffer {:08X}: +0 {:08X} data "
                    "{:08X} size {}{}",
                    seconds, index ? "index" : "vertex", object, now.type, now.address, now.size,
                    index ? std::string()
@@ -235,7 +201,7 @@ void Seen(uint8_t* base, uint32_t object, bool index, uint32_t stream, uint32_t 
     g_changed++;
     if (g_lines) {
       g_lines--;
-      ITC_LOG_INFO("native renderer: buffers: {:.2f} s {} buffer {:08X} changed: +0 {:08X} -> "
+      SBX_LOG_INFO("renderer: buffers: {:.2f} s {} buffer {:08X} changed: +0 {:08X} -> "
                    "{:08X}, data {:08X} -> {:08X}, size {} -> {} (after {} binds)",
                    seconds, index ? "index" : "vertex", object, was.type, now.type, was.address,
                    now.address, was.size, now.size, was.binds);
@@ -265,17 +231,17 @@ void LogSummary() {
   for (auto& [object, buffer] : g_objects) {
     index += buffer.index;
   }
-  ITC_LOG_INFO("native renderer: buffers: {} objects known ({} index), {} new and {} headers "
+  SBX_LOG_INFO("renderer: buffers: {} objects known ({} index), {} new and {} headers "
                "changed in 5 s, {} binds; memcpy into headers {} times, into the physical views "
                "{} times ({:.1f} MB)",
                g_objects.size(), index, g_new, g_changed, g_binds, header_copies, physical_copies,
                physical_copy_bytes / 1048576.0);
   RangeStats& r = g_range_stats;
-  ITC_LOG_INFO("native renderer: buffers: mirrored ranges first seen: {} ({:.1f} MB): {} written "
+  SBX_LOG_INFO("renderer: buffers: mirrored ranges first seen: {} ({:.1f} MB): {} written "
                "wholly by memcpy, {} partly, {} not at all ({:.1f} MB); by first writer:{}",
                r.first, r.first_bytes / 1048576.0, r.covered, r.partly, r.uncovered,
                r.uncovered_bytes / 1048576.0, Callers(r.first_callers));
-  ITC_LOG_INFO("native renderer: buffers: mirrored ranges written again by memcpy after first "
+  SBX_LOG_INFO("renderer: buffers: mirrored ranges written again by memcpy after first "
                "use: {} ({:.1f} MB); by writer:{}",
                r.rewritten, r.rewritten_bytes / 1048576.0, Callers(r.rewrite_callers));
   g_new = g_changed = g_binds = 0;
@@ -283,9 +249,7 @@ void LogSummary() {
 }
 
 
-// --native_renderer_log_physical_writes.
-//
-// Any thread (under g_logged_mutex): each write as made.
+// --native_renderer_log_physical_writes. Any thread, under g_logged_mutex.
 struct LoggedWrite {
   uint32_t start, end, caller;
   uint32_t frame;  // the render frame (g_frame_state) when written
@@ -296,12 +260,10 @@ struct LoggedWrite {
 std::mutex g_logged_mutex;
 std::vector<LoggedWrite> g_logged;
 std::atomic<uint16_t> g_next_thread{1};
-// The render frame being recorded << 1 | whether it's being recorded now
-// (between Passes::BeginFrame and EndFrame).
+// frame << 1 | recording (between Passes::BeginFrame and EndFrame).
 std::atomic<uint64_t> g_frame_state{0};
 
-// Render thread: the vertex and index ranges drawn in each of the last few
-// frames (by frame number % kRangeFrames).
+// Render thread, indexed by frame % kRangeFrames.
 struct DrawnRange {
   uint32_t start, end;
   bool index;
@@ -363,7 +325,7 @@ void LogWriteSummary() {
     total.replaying_changed += w.replaying_changed;
     total.textures += w.textures;
   }
-  ITC_LOG_INFO("native renderer: physical writes: 5 s: logic passes {} ({:.2f} MB, {} same "
+  SBX_LOG_INFO("renderer: physical writes: 5 s: logic passes {} ({:.2f} MB, {} same "
                "contents, {} into drawn ranges, {} changing them); render-only passes {} ({:.2f} "
                "MB, {} same, {} into drawn ranges, {} changing them); while the list reading them "
                "was replayed {} ({} changing them); into textures {}; too old to check {}",
@@ -372,7 +334,7 @@ void LogWriteSummary() {
                total.drawn[1], total.drawn_changed[1], total.replaying, total.replaying_changed,
                total.textures, g_unchecked);
   for (auto& [key, w] : g_write_stats) {
-    ITC_LOG_INFO("native renderer: physical writes: from {:08X} on {}: logic {} ({} bytes, {} "
+    SBX_LOG_INFO("renderer: physical writes: from {:08X} on {}: logic {} ({} bytes, {} "
                  "same, {} drawn, {} changing drawn), render-only {} ({} bytes, {} same, {} "
                  "drawn, {} changing drawn); vertex {} index {} (drawn in the next frame {}); "
                  "while replayed {} ({} "
@@ -386,9 +348,7 @@ void LogWriteSummary() {
   g_unchecked = 0;
 }
 
-// Checks the writes made up to two frames ago against the ranges drawn from
-// two frames before each to one after, and the replayed frame's ranges for
-// writes made while it was recorded.
+// Checks each write against ranges drawn from two frames before it to one after.
 void CheckLoggedWrites(const std::function<bool(uint32_t, uint32_t)>& is_texture) {
   {
     std::lock_guard lock(g_logged_mutex);
@@ -406,8 +366,7 @@ void CheckLoggedWrites(const std::function<bool(uint32_t, uint32_t)>& is_texture
       g_unchecked++;
       continue;
     }
-    // Which frames drew it (bit 0: two frames before the write's, bit 3:
-    // the one after), and as what.
+    // frames bit 0: two frames before the write's, bit 3: the one after.
     int kinds = 0, frames = 0;
     for (uint32_t f = w.frame - 2; f != w.frame + 2; f++) {
       const FrameRanges& ranges = g_frame_ranges[f % kRangeFrames];
@@ -444,11 +403,10 @@ void CheckLoggedWrites(const std::function<bool(uint32_t, uint32_t)>& is_texture
       s.replaying_changed += !w.same;
     }
     s.textures += texture;
-    // What would break the hypothesis: drawn data changed on a render-only
-    // pass, or under the replay reading it.
+    // Drawn data changed on a render-only pass, or under the replay reading it.
     if (!w.same && ((kinds && w.render_only) || into_replayed) && g_write_lines) {
       g_write_lines--;
-      ITC_LOG_INFO("native renderer: physical writes: {:08X}-{:08X} ({} bytes) from {:08X} on {}, "
+      SBX_LOG_INFO("renderer: physical writes: {:08X}-{:08X} ({} bytes) from {:08X} on {}, "
                    "pass {} ({}), frame {}{}: changes drawn {}{}{}; drawn in frames{}{}{}{}",
                    w.start, w.end, w.end - w.start, w.caller, ThreadName(w.thread), w.pass,
                    w.render_only ? "render-only" : "logic", w.frame,
@@ -467,9 +425,7 @@ bool Buffers_Logging() {
   return SBX_GET(native_renderer_log_buffers);
 }
 
-// Kept out of line: inlined, its stack frame (Seen's and the summary's) was
-// set up on every replayed command before the flag was checked, ~75 thousand
-// cycles a frame with the log off.
+// Out of line: inlined, its stack frame cost ~75k cycles a frame with the log off.
 [[gnu::noinline]] static void OnCommandLogged(uint8_t* base, uint32_t id, uint32_t payload,
                                              uint32_t count) {
   if (id == 11 || id == 12) {
@@ -500,7 +456,6 @@ bool Buffers_LogPhysicalWrites() {
 }
 
 void Buffers_OnFrameStart(const std::function<bool(uint32_t, uint32_t)>& is_texture) {
-  // The frame just recorded is done: its ranges are sorted for lookups.
   FrameRanges& done = g_frame_ranges[g_frame % kRangeFrames];
   if (done.frame == g_frame) {
     std::sort(done.ranges.begin(), done.ranges.end(),
@@ -531,8 +486,7 @@ void Buffers_OnDrawnRange(uint32_t physical, uint32_t size, bool index) {
 
 uint64_t Buffers_NewestWrite(uint32_t physical, uint32_t size) {
   TakePending();
-  // Most ranges lie within one segment (a loader's copy): look that up
-  // first.
+  // Fast path: most ranges lie within one segment (a loader's copy).
   auto it = g_writes.upper_bound(physical);
   if (it != g_writes.begin()) {
     auto segment = std::prev(it);
@@ -565,7 +519,6 @@ void Buffers_CollectMirrorWrites() {
     return;
   }
   g_collect_mirror_writes = true;
-  // What was taken before (none if called before the first frame).
   for (const auto& [start, write] : g_writes) {
     g_mirror_writes.emplace_back(start, write.end);
   }
@@ -603,7 +556,7 @@ void Buffers_OnMirror(uint32_t physical, uint32_t size, bool index) {
     }
     if (coverage.bytes < size && g_range_lines) {
       g_range_lines--;
-      ITC_LOG_INFO("native renderer: buffers: {} range {:08X} ({} bytes) first used with {} "
+      SBX_LOG_INFO("renderer: buffers: {} range {:08X} ({} bytes) first used with {} "
                    "bytes written by memcpy",
                    index ? "index" : "vertex", physical, size, coverage.bytes);
     }
@@ -616,19 +569,27 @@ void Buffers_OnMirror(uint32_t physical, uint32_t size, bool index) {
     r.rewrite_callers[coverage.newest_caller]++;
     if (g_range_lines) {
       g_range_lines--;
-      ITC_LOG_INFO("native renderer: buffers: {} range {:08X} ({} bytes) written again by "
+      SBX_LOG_INFO("renderer: buffers: {} range {:08X} ({} bytes) written again by "
                    "memcpy from {:08X}",
                    index ? "index" : "vertex", physical, size, coverage.newest_caller);
     }
   }
 }
 
+void Buffers_RecordWrite(uint32_t address, uint32_t size, uint32_t caller) {
+  if (size == 0 || address < 0xA0000000u) {
+    return;
+  }
+  uint32_t physical = GpuPhysicalAddress(address);
+  std::lock_guard lock(g_pending_mutex);
+  g_pending.push_back({physical, physical + size, caller});
+  g_has_pending.store(true, std::memory_order_release);
+}
+
 }  // namespace renderer
 
-// The library's memcpy (r3 destination, r4 source, r5 size): copies into
-// the physical views are recorded once done (see Buffers_NewestWrite); with
-// --native_renderer_log_buffers, copies into a known buffer header logged.
-// The copy itself is the library's (ITC's native memcpy isn't ported).
+// memcpy (sub_8258CB90): r3 destination, r4 source, r5 size. The copy itself
+// is still recompiled.
 extern "C" REX_FUNC(sub_8258CB90) {
   REX_FUNC_PROLOGUE();
   using namespace renderer;
@@ -653,7 +614,7 @@ extern "C" REX_FUNC(sub_8258CB90) {
       }
     }
     if (header_object) {
-      ITC_LOG_INFO("native renderer: buffers: memcpy {:08X} <- {:08X}, {} bytes, from {:08X}: "
+      SBX_LOG_INFO("renderer: buffers: memcpy {:08X} <- {:08X}, {} bytes, from {:08X}: "
                    "into the header of buffer {:08X}",
                    destination, source, size, caller, header_object);
     }
@@ -681,10 +642,6 @@ extern "C" REX_FUNC(sub_8258CB90) {
     g_logged.push_back(write);
   }
   // Recorded after the copy, so a range read meanwhile is read again.
-  if (size && destination >= 0xA0000000u) {
-    uint32_t physical = GpuPhysicalAddress(destination);
-    std::lock_guard lock(g_pending_mutex);
-    g_pending.push_back({physical, physical + size, caller});
-    g_has_pending.store(true, std::memory_order_release);
-  }
+  Buffers_RecordWrite(destination, size, caller);
 }
+

@@ -1,11 +1,7 @@
-// The game's mixed frames converted for SDL (ported from ITC-Recomp, src/audio/output_mix.h):
-// XAudio mixes 5.1 (front left, front right, center, LFE, back left, back
-// right) as six runs of big-endian floats, one channel after another. SDL
-// takes interleaved native floats: all six channels on a 5.1 device, or a
-// stereo fold. The numbers are the ones the SDK's driver used (it never
-// changed its defaults): the fold puts center and back channels at -3 dB
-// into both sides, drops the LFE and scales by 1 / (1 + 0.707); 5.1 passes
-// through. Clamped to [-1, 1]. Plain C++.
+// The game's mixed frames converted for SDL. XAudio mixes 5.1 (FL, FR, C, LFE,
+// BL, BR) as six runs of big-endian floats; SDL takes interleaved native floats.
+// The stereo fold uses the SDK driver's numbers: center and back at -3 dB into
+// both sides, LFE dropped, scaled by 1 / (1 + 0.707). Clamped to [-1, 1].
 
 #pragma once
 
@@ -14,10 +10,8 @@
 namespace audio {
 
 // `input` has `samples` samples a channel, six channels one after another.
-// `front`, if given, is stereo (interleaved native floats, left then right)
-// added to the front channels before the fold and the clamp, as XAudio's
-// default matrix routes a stereo voice: the movies' sound
-// (ITC's docs/native-movies.md).
+// `front`, if given, is interleaved stereo (the movies' sound) added to the
+// front channels before the fold and the clamp, as XAudio routes a stereo voice.
 void ToInterleaved51(const float* input, size_t samples, float* output,
                      const float* front = nullptr);
 void ToInterleavedStereo(const float* input, size_t samples, float* output,

@@ -1,27 +1,20 @@
 #!/bin/bash
-# Needs the native renderer and --log_fps, which this project doesn't have
-# yet; kept for when they're ported.
+# Needs --log_fps, which SBX PC doesn't have yet.
 #
 # Profiles the render thread in an uncapped attract race and reports cycles
-# per frame: the way to judge changes of a few percent, which fps runs can't
-# show (see "Measuring small changes" in docs/native-renderer.md).
+# per frame, to judge changes of a few percent that fps runs can't show.
 #
 #   sbx_pc/tools/profile_render_thread.sh <dir holding sbx.exe> <name> [symbol pattern]
 #
-# Run from the repo root. Launches <dir>/sbx (to compare builds, copy each
-# into its own directory with the build's cache/; logs go to <dir>/logs),
-# records the render thread 14-26 s after launch with
-# `perf record -e cycles:u`, and counts the frames drawn meanwhile from the
-# --log_fps lines. Prints the thread's million cycles a frame and, for each
-# symbol matching the pattern (an extended regex, default
-# BlendState_ReplayConstants), its share and thousand cycles a frame. The
-# profile is kept as sbx_pc/out/profiles/<name>.data for perf report.
-# SBX_ARGS adds flags to the game's command line (e.g. to compare one build
-# with an option on and off); a default flag it names again is left out (the
-# game rejects a flag given twice), e.g.
-# SBX_ARGS=--native_renderer_mirror_by_tick=false for the old mirror.
-# SBX_THREAD=main records the main thread (Main XThread, which records the
-# game's command lists) instead; the figures are then that thread's.
+# Run from the repo root. Launches <dir>/sbx (copy each build to compare into
+# its own directory with its cache/), records the render thread 14-26 s after
+# launch with `perf record -e cycles:u`, and counts frames from the --log_fps
+# lines. Prints million cycles a frame and, for each symbol matching the
+# pattern (an extended regex), its share and thousand cycles a frame. The
+# profile is kept as sbx_pc/out/profiles/<name>.data.
+# SBX_ARGS adds flags; a default flag it names again is dropped because the
+# game rejects a flag given twice.
+# SBX_THREAD=main records the main thread (Main XThread) instead.
 set -e
 D=$1; NAME=$2; PATTERN=${3:-BlendState_ReplayConstants}
 B=sbx_pc/out/build/linux-amd64-release; G="$PWD/assets"
@@ -44,9 +37,8 @@ XDG_DATA_DIRS=/usr/local/share:/usr/share LD_LIBRARY_PATH=$B:rexglue-sdk/out/lin
   timeout 30 "$D/sbx" "${flags[@]}" "${extra[@]}" > /dev/null 2>&1 &
 sleep 14
 P=$(pgrep -n -x sbx)
-# The render thread: the busiest but the main thread (its name changes from
-# run to run; the main thread can be as busy since the render thread got
-# lighter).
+# The render thread: the busiest thread but the main one (its name changes
+# from run to run).
 if [ "${SBX_THREAD:-}" = main ]; then
   T=$(ps -L -o tid=,comm= -p "$P" | grep "Main XThread" | awk '{print $1}'); WHAT="main thread"
 else

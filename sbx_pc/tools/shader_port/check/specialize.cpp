@@ -1,5 +1,5 @@
 // specialize <in.spv> <out.spv> <vs|ps> <interpolator mask> [SpecId=value ...]
-// SpecializePort (src/renderer/vulkan/port_spirv.cpp) from the command line.
+// SpecializePort (src/renderer/port_spirv.cpp) from the command line.
 #include "port_spirv.h"
 #include <cstdio>
 #include <cstdlib>

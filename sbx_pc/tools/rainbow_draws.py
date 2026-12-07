@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Needs the native renderer (not in this project yet). Which draws put the rainbow effect's pixels on screen: reads a native
-renderer dump (shown.pfm, draw_ids.pfm, draws.txt), takes the strongly
+"""Which draws put the rainbow effect's pixels on screen: reads a renderer
+dump (shown.pfm, draw_ids.pfm, draws.txt), takes the strongly
 colored pixels of the main view, and prints the draws covering most of
 them, with their lines from draws.txt. Usage: rainbow_draws.py <dump dir>"""
 

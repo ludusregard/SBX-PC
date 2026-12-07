@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The ADDON_DATA master TOC (docs/modding-plan.md, "Languages"): the languages
+     and font scripts there are, their folders, and the TOCs of their texture
+     redraws. Paths are from ADDON_DATA. A <Language> without a Path has no
+     files of its own (the disc's are used); Font="..." names its font script
+     (else DEFAULT). A font script's folder holds <SDF|SD>/TYPEFACE. -->
+<TOC>
+  <Language Code="EN" Name="English" Path="LANGUAGE/EN">
+    <Toc Path="LANGUAGE/EN/EN.xml"/>
+  </Language>
+  <Language Code="JP" Name="Japanese"/>
+  <Font Script="DEFAULT" Path="LANGUAGE/FONTS/DEFAULT"/>
+</TOC>

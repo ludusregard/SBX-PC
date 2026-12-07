@@ -1,6 +1,4 @@
-// The race screens' small parts: a screen's pages, its menu lists, and the
-// menus and dialog the race's screens keep (each a global, made with
-// VirtualAlloc).
+// Race screen pages, menu lists, menus and dialog.
 
 #pragma once
 
@@ -11,8 +9,7 @@ namespace game {
 using guest::i32_be;
 using guest::u32_be;
 
-// A screen's pages: the page shown, the next one, and a pending pair (a
-// page and the one after it; -1 none).
+// `pending` and `pending_after` are -1 for none.
 struct ScreenPages {
   i32_be page;
   i32_be next;
@@ -27,7 +24,7 @@ GUEST_SIZE(ScreenPages, 28);
 struct MenuList {
   u32_be count;
   u32_be unknown_4[2];
-  u32_be shown;  // The most shown at once.
+  u32_be shown;  // Most entries shown at once.
   u32_be selection;
   u32_be previous_selection;
   u32_be unknown_24[2];
@@ -35,7 +32,7 @@ struct MenuList {
   u32_be unknown_36[6];  // MenuList::Init's r7 to r10 and two stack words.
   uint8_t unknown_60[4];
   u32_be unknown_64;  // MenuList::Init's r6.
-  u32_be enabled;     // The address of its entries' flags (a word each).
+  u32_be enabled;     // Address of the entries' flag words.
 };
 GUEST_OFFSET(MenuList, shown, 12);
 GUEST_OFFSET(MenuList, unknown_36, 36);

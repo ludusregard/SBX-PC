@@ -1,17 +1,10 @@
-// The C runtime's small functions as our own C++ (--native_c_runtime, on by
-// default): the array constructor and destructor loops, wcslen, wcscmp, the
-// ASCII case-blind compare and rand.
-//
-// The heap, the formatters (printf's family), the parsers, the math kernels
-// and the copies (memcpy, memset and theirs) stay recompiled.
+// Native C runtime helpers (--native_c_runtime). The heap, printf family,
+// parsers, math kernels and memcpy/memset stay recompiled.
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_c_runtime, true, "Overrides", "Runtime",
-                 "Our own C++ for the C runtime's small functions (the array constructor "
-                 "and destructor loops, wcslen, wcscmp, the ASCII case-blind compare, rand) "
-                 "instead of the recompiled functions");
+SBX_SETTING_BOOL(native_c_runtime, true, "Overrides", "Runtime", "C runtime helpers.");
 
 namespace {
 
@@ -32,8 +25,7 @@ uint32_t ToLowerAscii(uint32_t c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
 }  // namespace
 
-// The vector constructor iterator: r3 the first object, r4 an object's
-// size, r5 how many, r6 the constructor, called on each in order.
+// The vector constructor iterator
 extern "C" REX_FUNC(sub_82091278) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -48,8 +40,7 @@ extern "C" REX_FUNC(sub_82091278) {
   }
 }
 
-// The vector destructor iterator: r3 the first object, r4 an object's
-// size, r5 how many, r6 the destructor, called on each from the last back.
+// The vector destructor iterator: last to first.
 extern "C" REX_FUNC(sub_820900C0) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -63,7 +54,7 @@ extern "C" REX_FUNC(sub_820900C0) {
   }
 }
 
-// wcslen: r3 the text.
+// wcslen
 extern "C" REX_FUNC(sub_8258F2F8) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -79,7 +70,7 @@ extern "C" REX_FUNC(sub_8258F2F8) {
   ctx.r3.s64 = length;
 }
 
-// wcscmp: r3 and r4 the texts; -1, 0 or 1.
+// wcscmp
 extern "C" REX_FUNC(sub_8258D630) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -96,8 +87,7 @@ extern "C" REX_FUNC(sub_8258D630) {
   ctx.r3.s64 = *a < *b ? -1 : *a > *b ? 1 : 0;
 }
 
-// The ASCII case-blind compare of at most r5 bytes of r3 and r4: the
-// difference of the first bytes that differ, 0 for none.
+// ASCII case-blind strncmp.
 extern "C" REX_FUNC(sub_82592128) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -118,7 +108,7 @@ extern "C" REX_FUNC(sub_82592128) {
   ctx.r3.s64 = difference;
 }
 
-// rand: the thread's seed stepped; returns its bits 16 to 30.
+// rand
 extern "C" REX_FUNC(sub_8258F558) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -132,20 +122,17 @@ extern "C" REX_FUNC(sub_8258F558) {
   ctx.r3.u64 = (seed >> 16) & 0x7FFF;
 }
 
-// --- The C runtime's start-up and handlers ---
+// Start-up and handlers
 
 namespace {
 
-// The floating-point conversion helpers printf and scanf call (_cfltcvt's
-// table), set at start-up.
+// _cfltcvt's table.
 constexpr uint32_t kFloatConversionTable = 0x8265B73C;
 constexpr uint32_t kFloatConversionHelpers[10] = {
     0x825945E8, 0x82593998, 0x82593988, 0x82593990, 0x82593908,
     0x825945E8, 0x82594598, 0x82593928, 0x82593850, 0x825937B0,
 };
 
-// Handlers the runtime keeps (set by the functions below, cleared at
-// start-up), and their defaults.
 constexpr uint32_t kHandler829735D0 = 0x829735D0;
 constexpr uint32_t kHandler829735D8 = 0x829735D8;
 constexpr uint32_t kHandler8297378C = 0x8297378C;
@@ -168,7 +155,7 @@ extern "C" REX_FUNC(sub_821611F0) {
   }
 }
 
-// _cfltcvt_init: the floating-point conversion helpers' table filled.
+// _cfltcvt_init
 extern "C" REX_FUNC(sub_8258C530) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -181,7 +168,7 @@ extern "C" REX_FUNC(sub_8258C530) {
   }
 }
 
-// _init_pointers: the handlers set to their defaults. Returns 0 (done).
+// _init_pointers
 extern "C" REX_FUNC(sub_8258FD88) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -198,8 +185,7 @@ extern "C" REX_FUNC(sub_8258FD88) {
   ctx.r3.u64 = 0;
 }
 
-// _vsnprintf: r3 the buffer, r4 its size, r5 the format, r6 the
-// arguments; _vsnprintf_l with no locale.
+// _vsnprintf: _vsnprintf_l with no locale.
 extern "C" REX_FUNC(sub_82590A78) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -210,7 +196,7 @@ extern "C" REX_FUNC(sub_82590A78) {
   g.Call(sub_82590980, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, 0u, ctx.r6.u32);
 }
 
-// The handlers' setters: r3 the handler. Returns r3.
+// The handlers' setters. Return r3.
 #define SBX_HANDLER_SETTER(address, global)   \
   extern "C" REX_FUNC(sub_##address) {        \
     REX_FUNC_PROLOGUE();                      \
@@ -229,7 +215,7 @@ SBX_HANDLER_SETTER(82598FD0, kHandler8297378C)
 
 #undef SBX_HANDLER_SETTER
 
-// The handler at 0x82973788 put back to its default. Returns r3.
+// Returns r3.
 extern "C" REX_FUNC(sub_82598FB8) {
   REX_FUNC_PROLOGUE();
   if (!On()) {

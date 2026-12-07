@@ -1,10 +1,6 @@
-// Voice chat (Xbox-only), skipped at its thread. Ported from ITC-Recomp
-// (src/hooks/voice.cpp, B5 in its docs/rexglue-removal.md): the voice
-// library's worker (sub_825613F8; ITC sub_8257B5D8, the same code) calls
-// Voice::Poll (sub_82560D50) every 10 ms, which in play reads a notification
-// into a flag only never-called code reads, sets up an audio voice nothing
-// else uses, and finds no talkers. The engine itself is still made by
-// Voice::Init (the game calls it without null checks).
+// Voice chat (Xbox-only), skipped at its worker thread (sub_825613F8), whose
+// Voice::Poll (sub_82560D50) does nothing useful in play. The engine is still
+// made by Voice::Init: the game uses it without null checks.
 
 #include "guest.h"
 #include "hooks/guest_call.h"

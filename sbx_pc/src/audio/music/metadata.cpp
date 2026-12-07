@@ -202,7 +202,6 @@ class Reader {
           code == 0 || code > 0x10FFFF) {
         return Fail("a bad character reference &" + std::string(name) + ";", error);
       }
-      // UTF-8.
       if (code < 0x80) {
         out->push_back(char(code));
       } else if (code < 0x800) {

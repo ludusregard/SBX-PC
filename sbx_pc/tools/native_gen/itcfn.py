@@ -1,4 +1,5 @@
-# print the ITC ported C++ function(s) whose body names sub_X in ITC_NATIVE_RUNNING
+# Print the ported C++ function(s) whose ITC_NATIVE_RUNNING names sub_X.
+# itcfn.py SUBSYSTEM ADDR [ADDR...]  (reads paths.itc_ported())
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paths
@@ -8,7 +9,6 @@ for f in sorted(glob.glob(os.path.join(paths.itc_ported(), d, '*.cpp'))):
     t=open(f).read()
     for a in addrs:
         for m in re.finditer(r'ITC_NATIVE_RUNNING\("sub_'+a, t, re.I):
-            # walk back to function start: previous line at column 0 that ends with '{' 
+            # from the end of the previous function, so its comment is included
             s=t.rfind('\n}\n',0,m.start()); s=0 if s<0 else s+3
-            # include preceding comment
             e=t.find('\n}\n',m.start()); print(f'--- {f.split("/")[-1]} {a}'); print(t[s:e+2])

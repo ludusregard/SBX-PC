@@ -9,8 +9,8 @@ namespace game {
 using guest::u32_be;
 using guest::ptr;
 
-// std::string. Short text is kept inside the string; longer text in a block
-// of capacity + 1 bytes from operator new. The text always ends with a 0.
+// std::string. Text under 16 bytes is in place, longer in a block of
+// capacity + 1 bytes. Always 0-terminated.
 struct String {
   static constexpr uint32_t kInPlaceBytes = 16;
   static constexpr uint32_t kMaxLength = 0xFFFFFFFE;
@@ -26,7 +26,6 @@ struct String {
   bool HasBlock() const { return capacity >= kInPlaceBytes; }
   char* Text() { return HasBlock() ? block.get() : in_place; }
 
-  // Whether `text` points into this string's own text.
   bool Contains(const char* text) {
     return text >= Text() && text < Text() + length;
   }
@@ -39,7 +38,6 @@ struct String {
 GUEST_SIZE(String, 28);
 GUEST_OFFSET(String, length, 20);
 
-// A node of std::list<void*>.
 struct PtrListNode {
   ptr<PtrListNode> next;
   ptr<PtrListNode> previous;
@@ -47,8 +45,8 @@ struct PtrListNode {
 };
 GUEST_SIZE(PtrListNode, 12);
 
-// std::list<void*>: a ring of nodes through a head node that holds no
-// value. The head links to itself while the list is empty.
+// std::list<void*>: a ring through a valueless head node, which links to
+// itself while empty.
 struct PtrList {
   u32_be allocator;  // Never read.
   ptr<PtrListNode> head;
@@ -56,12 +54,17 @@ struct PtrList {
 };
 GUEST_SIZE(PtrList, 12);
 
-// A list iterator as the game passes it in one register: the list in the
-// high word, the node in the low one.
+// Passed in one register: list in the high word, node in the low.
 struct PtrListIterator {
   ptr<PtrList> list;
   ptr<PtrListNode> node;
 };
 GUEST_SIZE(PtrListIterator, 8);
+
+// PtrList::Insert (sub_82099AE0): before `where`.
+void PtrListInsert(guest::Guest& g, PtrList* list, PtrListNode* where, uint32_t value);
+// PtrList::Remove (sub_82099548): erases every match; *value is reread at
+// each node.
+void PtrListRemove(guest::Guest& g, PtrList* list, const guest::u32_be* value);
 
 }  // namespace game

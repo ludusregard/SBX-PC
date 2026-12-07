@@ -1,5 +1,4 @@
-// The options screen's load and save pages (pages 9 and 10): the screen's
-// own words they use and the dialogs they show.
+// The options screen's load and save pages (pages 9 and 10).
 
 #pragma once
 
@@ -10,10 +9,8 @@ namespace game {
 using guest::i32_be;
 using guest::u32_be;
 
-// The options screen ([0x826C7F20]), as far as its load and save pages use
-// it: each page's dialog (0 the question, 1 a note, 2 the wait), its kind
-// (which question or note) and the ticks it has been shown; and the flag
-// set when a page closes.
+// The options screen ([0x826C7F20]), as far as the load and save pages use
+// it. Dialog: 0 question, 1 note, 2 wait; kind picks which question or note.
 struct OptionsScreen {
   uint8_t unknown_0[672];
   i32_be load_dialog;

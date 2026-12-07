@@ -1,18 +1,15 @@
-// The scene parts' point tables as our own C++ (--native_second_set, on by
-// default): the point records' constructors and destructors for the car
-// body's parts, the cockpit, the interior, the lights, the traffic cars and
-// the wheels, their resets and finds (each record found by node or shape
-// name in a model), a point record's node and shape names, the models'
-// stream getters and the morph's run. The groups' defaults (which name the
-// shapes), the finds' searches, the models' draws and the morph's blend
-// stay recompiled.
+// The scene parts' point tables (--native_second_set): point record
+// constructors, destructors, resets and finds for the car body, cockpit,
+// interior, lights, traffic cars and wheels, plus the models' stream
+// getters and Morph::Run. The groups' defaults (which name the shapes), the
+// finds' searches, the models' draws and Morph::Blend are still recompiled.
 
 #include "base/settings.h"
 #include "game/model.h"
 #include "game/scene_points.h"
 
 SBX_SETTING_BOOL(native_second_set, true, "Overrides", "Scene",
-                 "Our own C++ for the scene parts' point tables (their defaults and constructors), the models' streams and the morph's run instead of the recompiled functions; the models' draws stay recompiled");
+                 "Scene part point tables and model streams.");
 
 namespace {
 
@@ -56,7 +53,6 @@ constexpr double kTrafficLinkDistance = 3.0;
 
 void SetW(Vector& v) { v.w = 1.0f; }
 
-// PointRecord::PointRecord (ours below) on each, in order.
 template <size_t N>
 void ConstructRecords(Guest& g, PointRecord (&records)[N]) {
   for (PointRecord& record : records) {
@@ -64,7 +60,7 @@ void ConstructRecords(Guest& g, PointRecord (&records)[N]) {
   }
 }
 
-// The records' destructor (an empty one) on each, the last first.
+// The records' destructor is empty.
 void DestroyRecord(Guest& g, PointRecord& record) { g.Call(sub_821611F0, &record); }
 
 template <size_t N>
@@ -74,8 +70,7 @@ void DestroyRecords(Guest& g, PointRecord (&records)[N]) {
   }
 }
 
-// A group's records made, then its defaults (a recompiled function that
-// names their shapes) on the group.
+// `defaults` is a recompiled function that names the records' shapes.
 template <size_t N>
 void ConstructGroup(Guest& g, PointRecord (&records)[N], Guest::Function* defaults) {
   ConstructRecords(g, records);
@@ -88,8 +83,6 @@ void ConstructGroup(Guest& g, PointGroup<N>& group, Guest::Function* defaults) {
   g.Call(defaults, &group);
 }
 
-// A record found in a model (r4 of the finds): by its node name or its
-// shape name.
 void FindByNode(Guest& g, PointRecord& record, uint32_t model) { g.Call(sub_820D0090, &record, model); }
 void FindByShape(Guest& g, PointRecord& record, uint32_t model) { g.Call(sub_820CE8F0, &record, model); }
 
@@ -135,8 +128,7 @@ extern "C" REX_FUNC(sub_820D0030) {
   ctx.r3.u64 = guest::AddressOf(record);
 }
 
-// PointRecord::SetNode and SetShape: r3 the record, r4 the name copied in
-// (with its terminator).
+// PointRecord::SetNode and SetShape: r3 the record, r4 the name.
 extern "C" REX_FUNC(sub_820CE698) {
   SBX_SECOND_SET_FALLBACK(sub_820CE698)
   char* to = At<PointRecord>(ctx.r3.u32)->node;
@@ -200,8 +192,7 @@ extern "C" REX_FUNC(sub_820DFBB8) {
   ctx.r3.u64 = guest::AddressOf(mufflers);
 }
 
-// PartsPoints::PartsPoints: r3 the points. Each group made and given its
-// defaults. Returns them.
+// PartsPoints::PartsPoints: r3 the points. Returns them.
 extern "C" REX_FUNC(sub_820E25D8) {
   SBX_SECOND_SET_FALLBACK(sub_820E25D8)
   PartsPoints* parts = At<PartsPoints>(ctx.r3.u32);
@@ -227,8 +218,7 @@ extern "C" REX_FUNC(sub_820E25D8) {
   ctx.r3.u64 = guest::AddressOf(parts);
 }
 
-// PartsPoints::~PartsPoints: r3 the points; every record destroyed, the
-// last first.
+// PartsPoints::~PartsPoints: r3 the points.
 extern "C" REX_FUNC(sub_820E27D8) {
   SBX_SECOND_SET_FALLBACK(sub_820E27D8)
   PartsPoints* parts = At<PartsPoints>(ctx.r3.u32);
@@ -460,7 +450,7 @@ extern "C" REX_FUNC(sub_820DDA08) {
   }
 }
 
-// LightPoints::Reset: r3 the points; each group's defaults again.
+// LightPoints::Reset: r3 the points.
 extern "C" REX_FUNC(sub_820DC518) {
   SBX_SECOND_SET_FALLBACK(sub_820DC518)
   LightPoints* lights = At<LightPoints>(ctx.r3.u32);
@@ -472,8 +462,7 @@ extern "C" REX_FUNC(sub_820DC518) {
   }
 }
 
-// LightPoints::FindGroup: r3 a group, r4 the model. Each record found by
-// shape and linked.
+// LightPoints::FindGroup: r3 a group, r4 the model.
 extern "C" REX_FUNC(sub_820DC468) {
   SBX_SECOND_SET_FALLBACK(sub_820DC468)
   const uint32_t model = ctx.r4.u32;
@@ -483,7 +472,7 @@ extern "C" REX_FUNC(sub_820DC468) {
   }
 }
 
-// LightPoints::Find: r3 the points, r4 the model; each group's find.
+// LightPoints::Find: r3 the points, r4 the model.
 extern "C" REX_FUNC(sub_820DC570) {
   SBX_SECOND_SET_FALLBACK(sub_820DC570)
   LightPoints* lights = At<LightPoints>(ctx.r3.u32);
@@ -532,7 +521,7 @@ extern "C" REX_FUNC(sub_820E6570) {
   DestroyRecords(g, traffic->body);
 }
 
-// TrafficPoints::Reset: r3 the points; each group's defaults again.
+// TrafficPoints::Reset: r3 the points.
 extern "C" REX_FUNC(sub_820E5470) {
   SBX_SECOND_SET_FALLBACK(sub_820E5470)
   TrafficPoints* traffic = At<TrafficPoints>(ctx.r3.u32);
@@ -542,8 +531,7 @@ extern "C" REX_FUNC(sub_820E5470) {
   g.Call(sub_820E5390, traffic->tail_lights);
 }
 
-// TrafficPoints::FindBody: r3 the body's 6 records, r4 to r7 four models,
-// each record found by shape in one of them.
+// TrafficPoints::FindBody: r3 the body's 6 records, r4 to r7 four models.
 extern "C" REX_FUNC(sub_820E5128) {
   SBX_SECOND_SET_FALLBACK(sub_820E5128)
   PointRecord* body = At<PointRecord>(ctx.r3.u32);
@@ -629,7 +617,7 @@ extern "C" REX_FUNC(sub_820EAF18) {
   ctx.r3.u64 = guest::AddressOf(brakes);
 }
 
-// WheelPoints::WheelPoints: r3 the points; two of each part. Returns them.
+// WheelPoints::WheelPoints: r3 the points. Returns them.
 extern "C" REX_FUNC(sub_820EC880) {
   SBX_SECOND_SET_FALLBACK(sub_820EC880)
   WheelPoints* wheels = At<WheelPoints>(ctx.r3.u32);
@@ -666,7 +654,7 @@ extern "C" REX_FUNC(sub_820EC8F0) {
   }
 }
 
-// WheelPoints::Reset: r3 the points; each part's defaults again.
+// WheelPoints::Reset: r3 the points.
 extern "C" REX_FUNC(sub_820E81B0) {
   SBX_SECOND_SET_FALLBACK(sub_820E81B0)
   WheelPoints* wheels = At<WheelPoints>(ctx.r3.u32);
@@ -709,7 +697,7 @@ extern "C" REX_FUNC(sub_820E8490) {
 
 // --- Models ---
 
-// SceneModelBlock::SceneModelBlock: r3 the block; w = 1 on its points.
+// SceneModelBlock::SceneModelBlock: r3 the block.
 extern "C" REX_FUNC(sub_820D9DD0) {
   SBX_SECOND_SET_FALLBACK(sub_820D9DD0)
   SceneModelBlock* block = At<SceneModelBlock>(ctx.r3.u32);
@@ -727,7 +715,7 @@ extern "C" REX_FUNC(sub_820D9DD0) {
   }
 }
 
-// Morph::Run: r4 the morph, r5 and r6 its inputs; then Morph::Blend on it.
+// Morph::Run: r4 the morph, r5 and r6 its inputs.
 extern "C" REX_FUNC(sub_8257A610) {
   SBX_SECOND_SET_FALLBACK(sub_8257A610)
   Morph* morph = At<Morph>(ctx.r4.u32);

@@ -1,0 +1,51 @@
+#version 460
+// --ao_method=cortao: CORTAO's prepass (CORTAOPrepass.h, MIT): view depth and normal
+// packed into the packed data's MIPs. See sbx_cortao_common.glsl.
+//   binding 0: XeGTAO's view depth (r32f, MIP 0 read)
+//   binding 1: XeGTAO's normals (r32ui)
+//   bindings 2-7: the packed data's MIPs 0-5 (r32ui)
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_samplerless_texture_functions : require
+
+#include "sbx_cortao_common.glsl"
+#include "CORTAOPrepass.h"
+
+layout(push_constant) uniform Constants {
+  CORTAOPrepassParameters parameters;
+};
+
+layout(set = 0, binding = 0) uniform texture2D view_depth;
+layout(set = 0, binding = 1) uniform utexture2D view_normals;
+layout(set = 0, binding = 2, r32ui) uniform restrict writeonly uimage2D packed0;
+layout(set = 0, binding = 3, r32ui) uniform restrict writeonly uimage2D packed1;
+layout(set = 0, binding = 4, r32ui) uniform restrict writeonly uimage2D packed2;
+layout(set = 0, binding = 5, r32ui) uniform restrict writeonly uimage2D packed3;
+layout(set = 0, binding = 6, r32ui) uniform restrict writeonly uimage2D packed4;
+layout(set = 0, binding = 7, r32ui) uniform restrict writeonly uimage2D packed5;
+
+cortao_float cortao_loadDepth(cortao_int2 pixelCoords) {
+  float z = texelFetch(view_depth, pixelCoords, 0).r;
+  return z > 0.0 && z < kSbxCortaoFar ? 1.0 / z : 0.0;
+}
+
+cortao_float3 cortao_loadNormal(cortao_int2 pixelCoords) {
+  return sbx_cortao_unpack_normal(texelFetch(view_normals, pixelCoords, 0).r);
+}
+
+void cortao_writePackedData(cortao_int2 pixelCoords, cortao_int mipLevel, cortao_uint data) {
+  uvec4 value = uvec4(data, 0u, 0u, 0u);
+  switch (mipLevel) {
+    case 0: imageStore(packed0, pixelCoords, value); break;
+    case 1: imageStore(packed1, pixelCoords, value); break;
+    case 2: imageStore(packed2, pixelCoords, value); break;
+    case 3: imageStore(packed3, pixelCoords, value); break;
+    case 4: imageStore(packed4, pixelCoords, value); break;
+    case 5: imageStore(packed5, pixelCoords, value); break;
+    default: break;
+  }
+}
+
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+  cortao_prepass(gl_GlobalInvocationID.xy, parameters);
+}

@@ -1,23 +1,19 @@
-// The race scene as our own C++ (--native_race_scene, on by default): the
-// race's scene object (made and freed once a race), its light set, the post
-// effects' glow and color parameters it sets, and the race scene machine's
-// pause toggle. The post effects' setters are called through their vtables
-// as the original does, so --bloom's hooks on them still apply.
-// RaceSceneMachine::Init (sub_8215B768) stays recompiled: it builds its 11
-// transitions in its stack frame and copies words from there the original
-// never writes, which only the original reproduces.
-//
-// Calls are made from frames the size of the original's, with its return
-// addresses, as the original makes them (guest_call::InFrame).
+// Race scene (--native_race_scene): the scene object, its lights, post effect
+// parameters, teardown and the scene machine's handlers. Post effect setters
+// go through their vtables so --bloom's hooks still apply. Calls use frames
+// and return addresses matching the original (guest_call::InFrame).
 
 #include "game/race_scene.h"
 #include "base/settings.h"
+#include "game/course_scenery.h"
+#include "game/race_setup.h"
+#include "game/scene.h"
+#include "game/screen_objects.h"
+#include "game/vehicle.h"
 #include "hooks/guest_call.h"
 
 SBX_SETTING_BOOL(native_race_scene, true, "Overrides", "Race",
-                 "Our own C++ for the race scene (its object, light set, the post effects' "
-                 "glow and color parameters, the pause toggle) instead of the recompiled "
-                 "functions; the scene machine's set-up stays recompiled");
+                 "Race scene and post effect parameters.");
 
 namespace {
 
@@ -25,7 +21,6 @@ using game::Matrix;
 using game::PostEffectObject;
 using game::RaceScene;
 using game::RaceSceneMachine;
-using game::SceneCar;
 using game::SceneCars;
 using game::RaceLight;
 using game::RaceLights;
@@ -37,16 +32,14 @@ using guest::ReturnAddress;
 using guest::u32_be;
 using guest_call::InFrame;
 
-constexpr uint32_t kScene = 0x826C7D7C;        // [it] the race scene (writable)
-constexpr uint32_t kPostEffects = 0x826B29C8;  // [it] the post effects' state (writable)
+constexpr uint32_t kScene = 0x826C7D7C;        // [it] the race scene
+constexpr uint32_t kPostEffects = 0x826B29C8;  // [it] the post effects' state
 
-// The effect parameters (writable): 44-byte entries (11 floats) at
-// 0x82627C18 + 44 x (3 x kind + index), and the one for other kinds.
+// Writable: 11 floats per entry, indexed by 3 x kind + index.
 constexpr uint32_t kEffectParams = 0x82627C18;
 constexpr uint32_t kOtherEffectParams = 0x82627BEC;
 constexpr uint32_t kEffectParamBytes = 44;
 
-// The lights' constants (the image's read-only data).
 constexpr float kPointLevel = 0.8f;
 constexpr float kSpotLevel = 0.5f;
 constexpr float kSpotFalloff = 0.0001f;  // 0x82002530
@@ -57,7 +50,7 @@ constexpr float kColorLow = 500.0f;
 constexpr float kColorHigh = -500.0f;
 constexpr float kFilterValue = 0.05f;  // 0x820021C4
 
-// The cars' records' destructor (an empty one).
+// An empty destructor.
 constexpr uint32_t kRecordDestructor = 0x821611F0;
 
 RaceScene* Scene() { return At<RaceScene>(*At<u32_be>(kScene)); }
@@ -69,7 +62,7 @@ void Set(Vector& v, float x, float y, float z, float w) {
   v.w = w;
 }
 
-// cos (sub_8258E218), rounded to a float, called from `return_address`.
+// cos (sub_8258E218)
 float Cos(Guest& g, double angle, uint32_t return_address) {
   g.ctx.f1.f64 = angle;
   ReturnAddress from(g, return_address);
@@ -77,17 +70,14 @@ float Cos(Guest& g, double angle, uint32_t return_address) {
   return float(g.ctx.f1.f64);
 }
 
-// RaceLights::InitEntry: a light for its index; nothing for 11 and up
-// (signed). The first three are point lights, the rest spots; each gets a
-// color by its index. A spot's cosines are taken from the original's frame
-// (176 bytes).
+// RaceLights::InitEntry: 0 to 2 are point lights, the rest spots.
 void InitLight(Guest& g, RaceLight* light, int32_t index) {
   if (index >= RaceLights::kLights) {
     return;
   }
   light->kind = 0;
   if (index < 3) {
-    light->kind = RaceLight::kPoint;
+    light->kind = RaceLight::kDirectional;
     Set(light->level, kPointLevel, kPointLevel, kPointLevel, 1.0f);
     Set(light->white, 1.0f, 1.0f, 1.0f, 1.0f);
   } else {
@@ -104,23 +94,22 @@ void InitLight(Guest& g, RaceLight* light, int32_t index) {
   }
   const float low = kColorLow, high = kColorHigh;
   switch (index) {
-    case 1: Set(light->color, low, low, high, 1.0f); break;
-    case 2: Set(light->color, high, low, low, 1.0f); break;
-    case 3: Set(light->color, low, low, low, 1.0f); break;
-    case 4: Set(light->color, 0.0f, low, high, 1.0f); break;
-    case 5: Set(light->color, high, low, 0.0f, 1.0f); break;
-    case 6: Set(light->color, low, low, 0.0f, 1.0f); break;
-    default: Set(light->color, high, low, high, 1.0f); break;
+    case 1: Set(light->direction, low, low, high, 1.0f); break;
+    case 2: Set(light->direction, high, low, low, 1.0f); break;
+    case 3: Set(light->direction, low, low, low, 1.0f); break;
+    case 4: Set(light->direction, 0.0f, low, high, 1.0f); break;
+    case 5: Set(light->direction, high, low, 0.0f, 1.0f); break;
+    case 6: Set(light->direction, low, low, 0.0f, 1.0f); break;
+    default: Set(light->direction, high, low, high, 1.0f); break;
   }
 }
 
-// A post effect, by its number (sub_821325C0).
+// sub_821325C0
 PostEffectObject* Effect(Guest& g, uint32_t number) {
   return At<PostEffectObject>(g.Call(sub_821325C0, number));
 }
 
-// An effect's vtable slot with f1 = `value`, from a frame of
-// `frame_bytes` with the original's return address.
+// A vtable slot with f1 = `value`.
 void SetFloat(Guest& g, PostEffectObject* effect, uint32_t slot, float value, uint32_t frame_bytes,
               uint32_t return_address) {
   InFrame(g.ctx, g.base, frame_bytes, return_address, [&](uint32_t) {
@@ -131,9 +120,7 @@ void SetFloat(Guest& g, PostEffectObject* effect, uint32_t slot, float value, ui
 
 bool SplitScreen() { return At<game::PostEffectsState>(*At<u32_be>(kPostEffects))->split_screen != 0; }
 
-// Glows::SetParams: the 11 floats at `params` given to each glow's slots 2
-// to 12 in order: glows 5 and 9 in split screen, else glow 1. r3 = the last
-// glow, as the slots leave it.
+// Glows::SetParams: slots 2 to 12 of glows 5 and 9 in split screen, else glow 1.
 void SetGlowParams(Guest& g, uint32_t params) {
   constexpr uint32_t kFrame = 112;
   const guest::f32_be* values = At<guest::f32_be>(params);
@@ -152,38 +139,232 @@ void SetGlowParams(Guest& g, uint32_t params) {
   }
 }
 
-// RaceScene::DestroyCars: each car's arrays destroyed (sub_820900C0, the
-// array destructor iterator, with the empty destructor), the last car and
-// array first, each from the original's frame and return address.
+// RaceScene::DestroyCars: sub_820900C0 per array as they were made, last car
+// and array first.
 void DestroyCars(Guest& g, SceneCars* cars) {
-  for (int i = 6; i >= 0; i--) {
-    SceneCar& car = cars->cars[i];
+  struct Array {
+    int first;
+    int count;
+  };
+  static constexpr Array kLayerArrays[] = {{48, 6}, {42, 6}, {36, 6}, {30, 6}, {24, 6},
+                                           {18, 6}, {12, 6}, {6, 6},  {3, 3},  {0, 3}};
+  static constexpr Array kVectorArrays[] = {{6, 3}, {3, 3}, {0, 3}};
+  for (int i = SceneCars::kCars - 1; i >= 0; i--) {
+    game::SceneCarRecord& record = cars->cars[i].record.car;
     uint32_t return_address = 0x8215B4E4;
-    auto destroy = [&](auto& array) {
-      using Element = std::remove_reference_t<decltype(array[0])>;
+    auto destroy = [&](auto* elements, uint32_t element_size, const Array& array) {
       InFrame(g.ctx, g.base, 112, return_address, [&](uint32_t) {
-        g.Call(sub_820900C0, array, uint32_t(sizeof(Element)),
-               uint32_t(sizeof(array) / sizeof(Element)), kRecordDestructor);
+        g.Call(sub_820900C0, &elements[array.first], element_size, uint32_t(array.count),
+               kRecordDestructor);
       });
       return_address += 24;
     };
-    destroy(car.matrices_3264);
-    destroy(car.matrices_2880);
-    destroy(car.matrices_2496);
-    destroy(car.matrices_2112);
-    destroy(car.matrices_1728);
-    destroy(car.matrices_1344);
-    destroy(car.matrices_960);
-    destroy(car.matrices_576);
-    destroy(car.matrices_384);
-    destroy(car.matrices_192);
-    destroy(car.points_128);
-    destroy(car.points_80);
-    destroy(car.points_32);
+    for (const Array& array : kLayerArrays) {
+      destroy(record.layers, uint32_t(sizeof(game::RecordLayer)), array);
+    }
+    for (const Array& array : kVectorArrays) {
+      destroy(record.unknown_16, uint32_t(sizeof(game::Vector)), array);
+    }
+  }
+}
+
+// RaceScene::Destroy: leaves the pointer.
+void DestroyScene(Guest& g) {
+  RaceScene* scene = Scene();
+  if (scene == nullptr) {
+    return;
+  }
+  InFrame(g.ctx, g.base, 96, 0x8215B718, [&](uint32_t) {
+    DestroyCars(g, &scene->cars);
+    ReturnAddress from(g, 0x8215B720);
+    g.Call(sub_8258C868, scene);  // operator delete
+  });
+}
+
+constexpr uint32_t kSceneryManager = 0x826B51FC;
+constexpr uint32_t kClearFlags = 49;
+constexpr int kCarSceneUpdates = 50;  // Enough for the car scene's teardown to finish.
+
+// RaceScene::UnloadScenery
+void UnloadScenery(Guest& g) {
+  g.Call(sub_820F2A20, *At<u32_be>(kSceneryManager));  // Scenery::Unload
+  g.Call(sub_820F29E0);                                // Scenery::Destroy
+  g.Call(sub_8209FB30, 0u, 0u, kClearFlags, 0u, 0u);    // RecordClear
+}
+
+// RaceScene::Teardown
+void Teardown(Guest& g, RaceScene* scene) {
+  UnloadScenery(g);
+  game::CarSceneStartTeardown(g);
+  for (int i = 0; i < kCarSceneUpdates; i++) {
+    g.Call(sub_820C93A8);  // CarScene::Update
+  }
+  g.Call(sub_82132548);  // PostEffects::DestroyRace
+  for (u32_be& screen : scene->screens) {
+    const uint32_t object = screen;
+    if (object != 0) {
+      g.Call(sub_82131B98, object);  // ScreenObject::~ScreenObject
+      g.Call(sub_8258C868, object);  // operator delete
+    }
+    screen = 0;
+  }
+}
+
+constexpr uint32_t kSceneryTable = 0x825F2E40;  // Asset and record per course index.
+constexpr uint32_t kScreenObjectBytes = sizeof(game::ScreenObject);
+// Render target numbers.
+constexpr uint32_t kMainTarget = 598, kSecondTarget = 599;
+constexpr float kSpeedPerKmh = 0.0033333334f;  // 0x82008684
+constexpr uint32_t kOnlinePlay = 0x826B72E4;    // Probably 0 when not linked to Xbox Live.
+
+game::RaceData* Race() { return At<game::RaceData>(*At<u32_be>(game::kRaceDataPointer)); }
+
+uint32_t CourseIndex(Guest& g) {
+  const game::RaceData* race = Race();
+  const int32_t course = race->course;
+  if (course == 8 || course == 9 || course == 10) {
+    return g.Call(sub_8228C478, 1, 0);  // Race::CourseIndex
+  }
+  return g.Call(sub_8228C478, 0, int32_t(race->course_variant));
+}
+
+// RaceScene::LoadScenery
+void LoadScenery(Guest& g, RaceScene* scene) {
+  g.Call(sub_820F2E58);  // Scenery::Create
+  scene->scenery = *At<u32_be>(kSceneryManager);
+  const uint32_t index = CourseIndex(g);
+  guest::StackFrame frame(g.ctx, 160);
+  game::SceneryConfiguration* config = At<game::SceneryConfiguration>(frame.Local(80));
+  config->mode = 1;
+  config->last_view = Race()->play_mode == game::RaceData::kPlaySplitScreen ? 1 : 0;
+  std::memset(config->unknown_8, 0, sizeof(config->unknown_8));
+  const u32_be* entry = guest::Element<u32_be>(kSceneryTable, 2 * index);
+  config->pool0_asset.address = entry[0];
+  config->course.address = entry[1];
+  config->mode_2_with_one_view.address = 0;  // Not set by the game; mode 1 doesn't read it.
+  config->has_pool0 = 0;
+  config->has_pool1 = 0;
+  const uint32_t manager = *At<u32_be>(kSceneryManager);
+  g.Call(sub_820F2EF0, manager, config);                // Scenery::Setup
+  g.Call(sub_820F1C90, *At<u32_be>(kSceneryManager));  // Scenery::StartLoad
+}
+
+uint32_t MakeScreenObject(Guest& g, uint32_t width, uint32_t height, uint32_t x, uint32_t y,
+                          uint32_t pass, uint32_t target) {
+  const uint32_t memory = g.Call(sub_8258C000, kScreenObjectBytes);  // operator new
+  if (memory == 0) {
+    return 0;
+  }
+  return g.Call(sub_82131BD0, memory, width, height, x, y, pass, target);  // ScreenObject::ScreenObject
+}
+
+// RaceScene::SetUp
+void SetUp(Guest& g, RaceScene* scene) {
+  g.Call(sub_8215A250, &scene->cars);    // Race::SetUpCarScene (wrapped)
+  g.Call(sub_8215AF70, &scene->lights);  // RaceLights::SetUp
+  for (u32_be& screen : scene->screens) {
+    screen = 0;
+  }
+  if (Race()->play_mode == game::RaceData::kPlaySplitScreen) {
+    for (uint32_t pass : {5u, 9u, 6u, 7u, 11u, 10u}) {
+      g.Call(sub_821374F0, 0u, pass);  // PostEffects::EnablePass (probably)
+    }
+    scene->screens[1] = MakeScreenObject(g, 1024, 288, 0, 0, 1, kMainTarget);
+    scene->screens[2] = MakeScreenObject(g, 1024, 288, 0, 288, 2, kSecondTarget);
+  } else {
+    for (uint32_t pass : {1u, 2u, 3u}) {
+      g.Call(sub_821374F0, 0u, pass);  // PostEffects::EnablePass (probably)
+    }
+    scene->screens[0] = MakeScreenObject(g, 1024, 576, 0, 0, 0, kMainTarget);
+  }
+  const game::RaceData* race = Race();
+  const int32_t course = race->course;
+  if (course == 8 || course == 9 || course == 10) {
+    g.Call(sub_8228C9A8, 1, 0);  // RaceScene::SetEffectParams
+  } else {
+    g.Call(sub_8228C9A8, 0, int32_t(race->course_variant));
+  }
+}
+
+// The speed effect runs while nitrous is on.
+void UpdateSpeedEffect(Guest& g, game::Vehicle* vehicle, uint32_t object) {
+  if (vehicle == nullptr || object == 0) {
+    return;
+  }
+  game::ScreenObject* screen = At<game::ScreenObject>(object);
+  const bool nitrous = vehicle->dynamics.nitrous_on != 0;
+  if (nitrous && screen->running == 0) {
+    game::ScreenObjectStart(g, screen);
+  } else if (!nitrous && screen->running != 0) {
+    game::ScreenObjectStop(screen);
+  }
+  g.Call(sub_820BFF60, vehicle);  // Vehicle::GetSpeedKmh
+  g.ctx.fpscr.disableFlushMode();
+  const float speed = float(g.ctx.f1.f64 * double(kSpeedPerKmh));  // fmuls
+  game::ScreenObjectSetSpeed(g, screen, double(speed));
+}
+
+// RaceScene::Update: in a two-console play mode 6 race, the first player is
+// racer 1.
+void Update(Guest& g, RaceScene* scene) {
+  g.Call(sub_8215B000, &scene->lights);           // RaceLights::Update
+  g.Call(sub_820F4428, scene->scenery);  // Scenery::Update
+  g.Call(sub_8215A788, &scene->cars);             // Car::TickUpdate
+  g.Call(sub_821324E0);
+  game::RaceData* race = Race();
+  uint32_t first = 0;
+  if (race->play_mode == 6 && race->racers.unknown_444768[1] == 2) {
+    first = *At<u32_be>(kOnlinePlay) == 0 ? 1 : 0;
+  }
+  game::Vehicle* first_vehicle = At<game::Vehicle>(g.Call(sub_820C94B8, first));  // Racers::Vehicle
+  game::Vehicle* second_vehicle = At<game::Vehicle>(g.Call(sub_820C94B8, 1u));
+  if (Race()->play_mode == game::RaceData::kPlaySplitScreen) {
+    UpdateSpeedEffect(g, first_vehicle, scene->screens[1]);
+    UpdateSpeedEffect(g, second_vehicle, scene->screens[2]);
+  } else {
+    UpdateSpeedEffect(g, first_vehicle, scene->screens[0]);
   }
 }
 
 }  // namespace
+
+namespace game::race_scene {
+
+namespace {
+
+constexpr uint32_t kTogglePause = 0x8215A758;  // RaceSceneMachine::TogglePause
+constexpr uint32_t kOnDraw = 0x8215A778;       // RaceSceneMachine::OnDraw
+constexpr uint32_t kOnStart = 0x8215B090;      // RaceSceneMachine::OnStart
+constexpr uint32_t kResume = 0x8215B0D0;       // RaceSceneMachine::Resume
+constexpr uint32_t kOnSetUp = 0x8215B488;      // RaceSceneMachine::OnSetUp
+constexpr uint32_t kOnUpdate = 0x8215B498;     // RaceSceneMachine::OnUpdate
+constexpr uint32_t kOnEnd = 0x8215B738;        // RaceSceneMachine::OnEnd
+
+// In the order the game adds them.
+constexpr Transition kTransitions[] = {
+    {RaceState::kStart, RaceMessage::kTick, kOnStart, RaceState::kState2},
+    {RaceState::kState2, RaceMessage::kCourseReady, kOnSetUp, RaceState::kRunning},
+    {RaceState::kRunning, RaceMessage::kTick, kOnUpdate, RaceState::kStay},
+    {RaceState::kRunning, RaceMessage::kDraw, kOnDraw, RaceState::kStay},
+    {RaceState::kRunning, RaceMessage::kLeftPause, kTogglePause, RaceState::kStay},
+    {RaceState::kRunning, RaceMessage::kMessage58, kTogglePause, RaceState::kStay},
+    {RaceState::kRunning, RaceMessage::kAbort, Transition::kNoHandler, RaceState::kAborting},
+    {RaceState::kAborting, RaceMessage::kCourseReady, kResume, RaceState::kRunning},
+    {RaceState::kRunning, RaceMessage::kLeaveRace, Transition::kNoHandler, RaceState::kLeaving},
+    {RaceState::kLeaving, RaceMessage::kTick, Transition::kDoNothing, RaceState::kStay},
+    {RaceState::kLeaving, RaceMessage::kDone, kOnEnd, RaceState::kUnloaded},
+};
+
+}  // namespace
+
+// RaceSceneMachine::Init
+void InitMachine(Guest& g, RaceSceneMachine* machine) {
+  g.Call(sub_8215B698);  // RaceScene::Create
+  machine->machine.state = RaceState::kStart;
+  AddTransitions(&machine->machine, AddressOf(machine), kTransitions);
+}
+
+}  // namespace game::race_scene
 
 #define SBX_RACE_SCENE_FALLBACK(name)     \
   REX_FUNC_PROLOGUE();                    \
@@ -193,31 +374,26 @@ void DestroyCars(Guest& g, SceneCars* cars) {
   }                                       \
   Guest g(ctx, base);
 
-// --- The scene object ---
-
-// RaceScene::RaceScene: r3 the scene. The seven cars' records
-// (sub_820DAF08 on each), then w = 1 on the lights' five vectors. Returns
-// the scene.
+// RaceScene::RaceScene
 extern "C" REX_FUNC(sub_8215B628) {
   SBX_RACE_SCENE_FALLBACK(sub_8215B628)
   RaceScene* scene = At<RaceScene>(ctx.r3.u32);
   InFrame(ctx, base, 112, 0x8215B64C, [&](uint32_t) {
-    for (SceneCar& car : scene->cars.cars) {
+    for (game::RaceSceneCar& car : scene->cars.cars) {
       ReturnAddress from(g, 0x8215B64C);
-      g.Call(sub_820DAF08, &car);
+      g.Call(sub_820DAF08, &car.record);  // SceneModelRecord::SceneModelRecord
     }
   });
   ctx.fpscr.disableFlushMode();
   for (RaceLight& light : scene->lights.lights) {
-    for (Vector* v : {&light.color, &light.level, &light.white, &light.spot, &light.cone}) {
+    for (Vector* v : {&light.direction, &light.level, &light.white, &light.spot, &light.cone}) {
       v->w = 1.0f;
     }
   }
   ctx.r3.u64 = AddressOf(scene);
 }
 
-// RaceScene::Create: [0x826C7D7C] = 0, then the scene made (operator new
-// and RaceScene::RaceScene) into it, or 0 when the allocation fails.
+// RaceScene::Create
 extern "C" REX_FUNC(sub_8215B698) {
   SBX_RACE_SCENE_FALLBACK(sub_8215B698)
   u32_be& slot = *At<u32_be>(kScene);
@@ -239,34 +415,20 @@ extern "C" REX_FUNC(sub_8215B4A8) {
   DestroyCars(g, At<SceneCars>(ctx.r3.u32));
 }
 
-// RaceScene::Destroy: when there's a scene, its cars' records freed and the
-// scene deleted (the pointer is left).
+// RaceScene::Destroy
 extern "C" REX_FUNC(sub_8215B6F0) {
   SBX_RACE_SCENE_FALLBACK(sub_8215B6F0)
-  RaceScene* scene = Scene();
-  if (scene == nullptr) {
-    return;
-  }
-  InFrame(ctx, base, 96, 0x8215B718, [&](uint32_t) {
-    DestroyCars(g, &scene->cars);
-    ReturnAddress from(g, 0x8215B720);
-    g.Call(sub_8258C868, scene);  // operator delete
-  });
+  DestroyScene(g);
 }
 
-// --- The light set ---
-
-// RaceLights::InitEntry: r3 the light, r4 its index. r3 left (as cos
-// leaves it for a spot).
+// RaceLights::InitEntry
 extern "C" REX_FUNC(sub_8215A370) {
   SBX_RACE_SCENE_FALLBACK(sub_8215A370)
   ctx.fpscr.disableFlushMode();
   InitLight(g, At<RaceLight>(ctx.r3.u32), ctx.r4.s32);
 }
 
-// RaceLights::SetUp: r3 the set. Its counts cleared, then the 11 lights set
-// up and counted (point lights, spots, both). r3 as the last light's
-// set-up leaves it.
+// RaceLights::SetUp
 extern "C" REX_FUNC(sub_8215AF70) {
   SBX_RACE_SCENE_FALLBACK(sub_8215AF70)
   ctx.fpscr.disableFlushMode();
@@ -279,7 +441,7 @@ extern "C" REX_FUNC(sub_8215AF70) {
     for (int32_t i = 0; i < RaceLights::kLights; i++) {
       RaceLight& light = set->lights[i];
       InitLight(g, &light, i);
-      if (light.kind == RaceLight::kPoint) {
+      if (light.kind == RaceLight::kDirectional) {
         set->points += 1;
       } else if (light.kind == RaceLight::kSpot) {
         set->spots += 1;
@@ -291,27 +453,23 @@ extern "C" REX_FUNC(sub_8215AF70) {
   });
 }
 
-// --- The post effects' parameters ---
-
-// Glows::SetParams: r3 the 11 floats.
+// Glows::SetParams
 extern "C" REX_FUNC(sub_8228C498) {
   SBX_RACE_SCENE_FALLBACK(sub_8228C498)
   ctx.fpscr.disableFlushMode();
   SetGlowParams(g, ctx.r3.u32);
 }
 
-// RaceScene::SetEffectParams: r3 the kind, r4 the index. The glows'
-// parameters (entry 3 x kind + index, or the other kinds' for kinds 8 and
-// up), then the color filters' slot 8 with 0.05: filters 6 and 10 in split
-// screen, else filter 2.
+// RaceScene::SetEffectParams: then color filter slot 8, filters 6 and 10 in
+// split screen, else filter 2.
 extern "C" REX_FUNC(sub_8228C9A8) {
   SBX_RACE_SCENE_FALLBACK(sub_8228C9A8)
   ctx.fpscr.disableFlushMode();
   constexpr uint32_t kFrame = 112;
   const int32_t kind = ctx.r3.s32;
   const int32_t index = ctx.r4.s32;
-  // As the original: the bound tested on kind + 2 below 2 (always in), the
-  // entry from kind itself.
+  // As the original: the bound is tested on kind + 2 below 2, the entry
+  // indexed by kind.
   const int32_t tested = kind < 2 ? kind + 2 : kind;
   const uint32_t params = tested < 8 ? kEffectParams + uint32_t(kind * 3 + index) * kEffectParamBytes
                                      : kOtherEffectParams;
@@ -326,10 +484,7 @@ extern "C" REX_FUNC(sub_8228C9A8) {
   }
 }
 
-// --- The scene machine (r3 the machine) ---
-
-// RaceSceneMachine::TogglePause: the pause flipped, then sub_82159698 on the
-// scene (the post effects' pause toggle). r3 as it leaves it.
+// RaceSceneMachine::TogglePause: sub_82159698 is the post effects' pause toggle.
 extern "C" REX_FUNC(sub_8215A758) {
   SBX_RACE_SCENE_FALLBACK(sub_8215A758)
   RaceSceneMachine* machine = At<RaceSceneMachine>(ctx.r3.u32);
@@ -337,8 +492,7 @@ extern "C" REX_FUNC(sub_8215A758) {
   g.Call(sub_82159698, *At<u32_be>(kScene));
 }
 
-// RaceSceneMachine::Resume: when paused, the pause cleared and
-// sub_82159698 run on the scene; else nothing (r3 left).
+// RaceSceneMachine::Resume
 extern "C" REX_FUNC(sub_8215B0D0) {
   SBX_RACE_SCENE_FALLBACK(sub_8215B0D0)
   RaceSceneMachine* machine = At<RaceSceneMachine>(ctx.r3.u32);
@@ -347,4 +501,68 @@ extern "C" REX_FUNC(sub_8215B0D0) {
   }
   machine->paused = 0;
   g.Call(sub_82159698, *At<u32_be>(kScene));
+}
+
+// RaceScene::LoadScenery, SetUp and Update
+extern "C" REX_FUNC(sub_82159798) {
+  SBX_RACE_SCENE_FALLBACK(sub_82159798)
+  LoadScenery(g, At<RaceScene>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_8215B0F8) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215B0F8)
+  SetUp(g, At<RaceScene>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_8215B2A8) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215B2A8)
+  Update(g, At<RaceScene>(ctx.r3.u32));
+}
+
+// RaceSceneMachine::Init
+extern "C" REX_FUNC(sub_8215B768) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215B768)
+  game::race_scene::InitMachine(g, At<RaceSceneMachine>(ctx.r3.u32));
+}
+
+// RaceSceneMachine::OnStart
+extern "C" REX_FUNC(sub_8215B090) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215B090)
+  RaceSceneMachine* machine = At<RaceSceneMachine>(ctx.r3.u32);
+  LoadScenery(g, Scene());
+  machine->paused = 0;
+}
+
+// RaceSceneMachine::OnSetUp, OnUpdate and OnDraw: the dispatch drops their answer.
+extern "C" REX_FUNC(sub_8215B488) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215B488)
+  SetUp(g, Scene());
+}
+
+extern "C" REX_FUNC(sub_8215B498) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215B498)
+  Update(g, Scene());
+}
+
+extern "C" REX_FUNC(sub_8215A778) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215A778)
+  g.Call(sub_82159540, *At<u32_be>(kScene));  // Race::DrawStep
+}
+
+// RaceSceneMachine::OnEnd
+extern "C" REX_FUNC(sub_8215B738) {
+  SBX_RACE_SCENE_FALLBACK(sub_8215B738)
+  Teardown(g, Scene());
+  DestroyScene(g);
+}
+
+// RaceScene::UnloadScenery and Teardown
+extern "C" REX_FUNC(sub_82158A88) {
+  SBX_RACE_SCENE_FALLBACK(sub_82158A88)
+  UnloadScenery(g);
+}
+
+extern "C" REX_FUNC(sub_82159728) {
+  SBX_RACE_SCENE_FALLBACK(sub_82159728)
+  Teardown(g, At<RaceScene>(ctx.r3.u32));
 }

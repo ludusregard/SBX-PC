@@ -1,5 +1,5 @@
 // Calling recompiled code from a hook, from inside a frame made as the
-// recompiled function's own was. From ITC-Recomp (src/hooks/guest_call.h).
+// recompiled function's own was.
 
 #pragma once
 
@@ -7,9 +7,8 @@
 
 namespace guest_call {
 
-// Makes a frame of `frame_bytes` below the stack pointer (with its back
-// chain), sets the link register to `return_address` (the recompiled call's),
-// runs `call(frame)` and pops the frame.
+// Pushes a `frame_bytes` frame with its back chain, sets LR to `return_address`
+// (the recompiled call's), runs `call(frame)` and pops the frame.
 template <typename Call>
 void InFrame(PPCContext& ctx, uint8_t* base, uint32_t frame_bytes, uint32_t return_address,
              Call call) {

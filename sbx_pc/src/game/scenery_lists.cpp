@@ -1,17 +1,6 @@
-// The scenery's lists as our own C++ (--native_scenery_lists, on by
-// default): a course set's model lists (their load, point buffers and
-// release), which of the set lists' entries are drawn for the race (and
-// the course layout that decides it), a scenery model's draw state reset,
-// a texture animation's current frame, the texture list's store, a pass's
-// billboard set-up, the depth pass's vertex declaration and the scene
-// lights' constants and directions; the draws: a model shape's visibility
-// test, its draw (SceneryModel::DrawShape, Model::DrawShape) and record
-// (SceneryModel::RecordShape), its depth draw and depth record, and the
-// point list's draw.
-//
-// The functions course_scenery.cpp calls are declared in course_scenery.h.
-// Recorder::RecordObject's C++ is here for subtick's wrapper to call; the
-// draws call it through its address, so the wrapper runs.
+// The scenery's model lists, scene lights and shape draws/records
+// (--native_scenery_lists). Recorder::RecordObject is here for subtick's
+// wrapper; the draws call it through its address so the wrapper runs.
 
 #include "base/settings.h"
 #include "game/course_scenery.h"
@@ -24,11 +13,7 @@
 #include "hooks/native_calls.h"
 
 SBX_SETTING_BOOL(native_scenery_lists, true, "Overrides", "Scene",
-                 "Our own C++ for the scenery lists (the model lists' loads and releases, "
-                 "which set list entries are drawn, the course layout, resets and small "
-                 "setters, the shapes' draws, depth draws and depth records, the point "
-                 "list's draw, the scenery shape recorder, the lights' constants) instead "
-                 "of the recompiled functions");
+                 "Scenery model lists and draws.");
 
 namespace {
 
@@ -54,42 +39,29 @@ using guest::f32_be;
 using guest::u16_be;
 using guest::u32_be;
 
-// The point lists' 20 point buffers, 256 bytes each in one static block.
+// 20 point buffers in one static block.
 constexpr uint32_t kPointBuffers = 0x826076B0;
 struct PointBuffer {
   uint8_t unknown_0[256];  // Four groups of four 16-byte points.
 };
 GUEST_SIZE(PointBuffer, 256);
 
-// A texture animation's frame: two words, handed to the texture provider.
+// A texture animation's frame, handed to the texture provider.
 struct AnimationFrame {
   u32_be unknown_0;
   u32_be texture;
 };
 GUEST_SIZE(AnimationFrame, 8);
 
-// The race data's first words, which RaceData (race_setup.h) keeps
-// unnamed.
-struct RaceDataHead {
-  uint8_t unknown_0[4];
-  i32_be course;
-  uint8_t unknown_8[12];
-  u32_be course_flags;    // Read by Race::CourseLayout in mode 2.
-  u32_be set_list_flags;  // Which of the course set's +2124 list entries are on.
-};
-GUEST_OFFSET(RaceDataHead, course, 4);
-GUEST_OFFSET(RaceDataHead, set_list_flags, 24);
-
 constexpr uint32_t kRaceData = 0x826B580C;  // Holds the race data's address.
 
 RaceData* TheRace() { return At<RaceData>(*At<u32_be>(kRaceData)); }
-const RaceDataHead* HeadOf(const RaceData* race) { return reinterpret_cast<const RaceDataHead*>(race); }
 
 // RaceData::camera_flags bits read here.
 constexpr uint32_t kTvCameras = 0x80;           // No set list entries drawn.
 constexpr uint32_t kSetListExtras = 0x20 | 0x40;  // The +2652 list's entries 16 to 23 allowed.
 
-// The depth pass's vertex declarations (written at run time).
+// The depth pass's vertex declarations.
 constexpr uint32_t kDepthDeclarations = 0x8296DD18;
 struct DepthDeclarations {
   uint8_t unknown_0[20];
@@ -99,16 +71,14 @@ struct DepthDeclarations {
 GUEST_OFFSET(DepthDeclarations, stream_11, 24);
 constexpr uint32_t kDepthStreamType = 11;
 
-// VertexDeclarations::ForDepth: the depth pass's declaration for a
-// mesh's second stream type.
+// VertexDeclarations::ForDepth
 uint32_t DepthDeclaration(uint32_t stream_type) {
   const DepthDeclarations* declarations = At<DepthDeclarations>(kDepthDeclarations);
   return stream_type == kDepthStreamType ? declarations->stream_11 : declarations->other;
 }
 
-// The render state the scene lights' projector record copies: the eye
-// (the one the reflections are worked out against), then the projectors'
-// rows and matrices. All in the game's writable data, set every frame.
+// What the projector record copies, set every frame. The eye is the one
+// the reflections are worked out against.
 constexpr uint32_t kEyePosition = 0x8264EA60;     // x, y, z.
 constexpr uint32_t kProjectorRows = 0x8296DDE0;   // 6 vectors.
 constexpr uint32_t kProjectorMatrices = 0x8296DF40;  // 16 vectors.
@@ -120,9 +90,8 @@ struct ProjectorRecord {
 };
 GUEST_SIZE(ProjectorRecord, 368);
 
-// The command list the scene's draws are recorded on (written at run
-// time), and a command's first slot: its id, its payload's slots and an
-// argument.
+// The command list the scene's draws are recorded on, and a command's
+// first slot.
 constexpr uint32_t kCommandList = 0x8296DD78;  // Holds the list's address.
 struct CommandHeader {
   u32_be command;
@@ -132,8 +101,6 @@ struct CommandHeader {
 };
 GUEST_SIZE(CommandHeader, 16);
 
-// A render state's slot (an id and its value) and a draw's (two words
-// with two halfwords between).
 struct StateWords {
   u32_be state;
   u32_be value;
@@ -150,16 +117,15 @@ struct DrawWords {
 GUEST_SIZE(DrawWords, 16);
 constexpr uint32_t kSetRenderState = 1;
 
-// Commands recorded here.
 constexpr uint32_t kSetPixelConstants = 7;  // Its argument: the first register and the count.
 constexpr uint32_t kEndCommands = 36;
 constexpr uint32_t kSceneLightRegisters = 0x0101003F;  // Pixel constants 0 to 62.
 
-// The scene's view and eye, written each frame.
+// Written each frame.
 constexpr uint32_t kSceneView = 0x8264EA00;  // A Matrix.
 constexpr uint32_t kSceneEye = 0x8264EA40;   // A Vector.
 
-// The scene lights' directions and colors (written every frame).
+// Written every frame.
 constexpr uint32_t kSunDirections = 0x8296DDB0;        // 3 vectors, normalized.
 constexpr uint32_t kLightColors = 0x8296DE40;          // 8 vectors.
 constexpr uint32_t kLightColors2 = 0x8296DEC0;         // 8 vectors.
@@ -177,8 +143,7 @@ GUEST_SIZE(DirectionConstants, 35 * 16);
 
 void RecordDirections(Guest& g, DirectionConstants* out);
 
-// The scene lights' pixel constants (c0 to c62), as recorded for each
-// object.
+// The scene lights' pixel constants, recorded for each object.
 struct SceneLightConstants {
   game::Matrix view;            // c0-c3.
   Vector eye;                   // c4.
@@ -189,23 +154,18 @@ GUEST_SIZE(SceneLightConstants, 63 * 16);
 
 bool On() { return SBX_GET(native_scenery_lists); }
 
-// --- The model lists ---
-
 // --- Which set list entries are drawn ---
 
-// Race::CourseLayout: which of the course set's layouts the race's course
-// uses (-1 for none): by the course in modes 8, 3, 4 and 7 (or with the
-// current stage's type 1), by the course flags in mode 2.
+// Race::CourseLayout: -1 for none.
 int32_t CourseLayout(Guest& g) {
   RaceData* race = TheRace();
   if (race == nullptr) {
     return -1;
   }
-  const RaceDataHead* head = HeadOf(race);
-  const int32_t course = head->course;
-  const uint32_t flags = head->course_flags;
-  const int32_t mode = race->unknown_827892;
-  const int32_t stage_type = int32_t(g.Call(sub_820FFD38, race->unknown_444832, -1));  // Stages::Type
+  const int32_t course = race->course;
+  const uint32_t flags = race->course_flags;
+  const int32_t mode = race->race_mode;
+  const int32_t stage_type = int32_t(g.Call(sub_820FFD38, &race->stages, -1));  // Stages::Type
 
   if (mode == 8) {
     static constexpr int32_t kLayouts[8] = {16, 17, 18, 19, 23, 23, 22, 23};
@@ -230,7 +190,7 @@ int32_t CourseLayout(Guest& g) {
 
 // --- The scene lights ---
 
-// SceneLights::RecordProjectors: the eye and the projectors copied in.
+// SceneLights::RecordProjectors
 void RecordProjectors(ProjectorRecord* record) {
   const Vector* eye = At<Vector>(kEyePosition);
   record->eye = Vector{eye->x, eye->y, eye->z, 1.0f};
@@ -244,9 +204,7 @@ void RecordProjectors(ProjectorRecord* record) {
   }
 }
 
-// Recorder::RecordSceneLights: the scene lights' pixel constants recorded
-// for an object, in a chunk of their own on the command list. Returns the
-// command's first slot.
+// Recorder::RecordSceneLights: returns the command's first slot.
 uint32_t RecordSceneLights(Guest& g) {
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
   g.Call(sub_82572568, list());  // CommandList::OpenChunk
@@ -271,29 +229,24 @@ uint32_t RecordSceneLights(Guest& g) {
 
 // --- Model::IsShapeVisible ---
 
-// A corner is past the side of the view when its x or y (divided by w) is
-// beyond this.
+// Past the side of the view, in x/w or y/w.
 constexpr float kViewEdge = 1.01f;  // 0x82002B70, and -1.01 at 0x82069BA4.
 
-// The frame Model::IsShapeVisible works in: the product of the world and
-// view-projection matrices at +96.
+// The world x view-projection product sits at +96 in the frame.
 constexpr uint32_t kVisibilityFrame = 192;
 constexpr uint32_t kVisibilityProduct = 96;
 
-// A four-float dot product as the recompiled vector unit's vmsum4fp128
-// makes it (the same dp_ps, so the sum's order is the same).
+// vmsum4fp128 as the recompiled code makes it (the same dp_ps, so the
+// sum's order matches).
 float Dot4(const float a[4], const float b[4]) {
   float out[4];
   simde_mm_storeu_ps(out, simde_mm_dp_ps(simde_mm_loadu_ps(a), simde_mm_loadu_ps(b), 0xFF));
   return out[0];
 }
 
-// Model::IsShapeVisible: whether any of shape `shape`'s bounding box is in
-// view: the corners through world x view-projection (Matrix::Multiply into
-// the frame), divided by w (a corner behind the eye flipped); false when
-// all eight are past the same side, or all behind the eye or all in front
-// of the near plane's other side. The product is made in a guest frame
-// (Matrix::Multiply is recompiled).
+// Model::IsShapeVisible: false when all eight bounding-box corners are
+// past the same side. The product is made in a guest frame because
+// Matrix::Multiply is still recompiled.
 bool IsShapeVisible(Guest& g, Model* model, game::Matrix* view_projection, game::Matrix* world,
                     uint32_t shape) {
   g.ctx.fpscr.disableFlushMode();
@@ -353,22 +306,19 @@ bool IsShapeVisible(Guest& g, Model* model, game::Matrix* view_projection, game:
 
 // --- Model::DrawShapeDepth ---
 
-// The render queue the draws are handed to (its vtable's slot 4 adds an
-// entry) and the sort keys it's given (all written at run time).
+// The render queue (vtable slot 4 adds an entry) and its sort keys.
 constexpr uint32_t kRenderQueue = 0x8296DD7C;   // Holds the queue's address.
 constexpr uint32_t kDepthShapeKey = 0x8296DD5C;  // Model::DrawShapeDepth's.
 
-// Recorder::RecordObject's command: its header, then the object's vertex
-// constants (c0-c3 the world x view-projection). The draws sort by the
-// object's depth, its position's z there.
+// Recorder::RecordObject's command. The draws sort by
+// world_view_projection.position.z.
 struct ObjectCommand {
   CommandHeader header;
   game::Matrix world_view_projection;
 };
 GUEST_OFFSET(ObjectCommand, world_view_projection, 16);
 
-// The object's vertex constants (c0-c8), the payload of Recorder::RecordObject's
-// command (its slots follow the header's).
+// Recorder::RecordObject's payload: vertex constants c0-c8.
 struct ObjectConstants {
   game::Matrix world_view_projection;  // c0-c3.
   game::Matrix world;                  // c4-c7.
@@ -378,10 +328,7 @@ GUEST_SIZE(ObjectConstants, 9 * 16);
 
 constexpr uint32_t kVertexConstantsC0 = 0x00010009;  // Nine vertex constants from c0.
 
-// Recorder::RecordObject: an object's vertex constants recorded in a chunk
-// of their own: c0-c3 the world matrix times the view-projection
-// (Matrix::Multiply), c4-c7 the world matrix (Matrix::Copy), c8 the
-// scene's eye. Returns the command's first slot.
+// Recorder::RecordObject: returns the command's first slot.
 uint32_t RecordObject(Guest& g, uint32_t view_projection, uint32_t world) {
   g.ctx.fpscr.disableFlushMode();
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
@@ -403,8 +350,7 @@ uint32_t RecordObject(Guest& g, uint32_t view_projection, uint32_t world) {
   return AddressOf(header);
 }
 
-// A render queue entry: two slots (16 bytes each), each a kind and the
-// chunk it draws (3 the object's constants, 4 a shape's draw).
+// A render queue entry slot: a kind and the chunk it draws.
 struct QueueSlot {
   uint8_t unknown_0[2];
   u16_be kind;
@@ -421,11 +367,9 @@ constexpr uint16_t kQueueDraw = 4;
 
 // --- PointList::Draw ---
 
-// PointList::Draw's frame (512 bytes), at the original's offsets: the
-// callees get the world matrix (+80), the range (+144 or +160), the
-// translation (+192), the rotation (+224) and the view-projection (+288).
-// The two vectors at +144 are the point's position and the range, for
-// groups 0-2 in that order, for group 3 the other way round.
+// PointList::Draw's frame, at the original's offsets. The two vectors at
+// +144 are the point's position then the range for groups 0-2, the other
+// way round for group 3.
 union PointOrRange {
   Vector position;
   game::DrawRange range;
@@ -459,8 +403,7 @@ const game::Matrix kIdentityMatrix{{1.0f, 0.0f, 0.0f, 0.0f},
                                    {0.0f, 0.0f, 1.0f, 0.0f},
                                    {0.0f, 0.0f, 0.0f, 1.0f}};
 
-// A point list model's draw state: as SceneryModel::ResetDrawState, then
-// the list's texture provider and animation set.
+
 SceneryModel* PointModel(PointList* list, uint32_t position) {
   SceneryModel* model = At<SceneryModel>(*list->list.models.ItemAtPosition(position));
   game::SceneryModelResetDrawState(model);
@@ -469,10 +412,7 @@ SceneryModel* PointModel(PointList* list, uint32_t position) {
   return model;
 }
 
-// One point's draw: its position (w 1), and when it's not hidden the world
-// matrix turned about y by the point's w (degrees) and a quarter turn back,
-// moved to it, and the model's shape 0 drawn (SceneryModel::DrawShape, no
-// depth pass, the range 10,000 to 50,000).
+// The point's w is its y rotation in degrees.
 void DrawAtPoint(Guest& g, PointDrawFrame* frame, SceneryModel* model, const Vector* point,
                  Vector* position, game::DrawRange* range) {
   position->x = point->x;
@@ -490,8 +430,7 @@ void DrawAtPoint(Guest& g, PointDrawFrame* frame, SceneryModel* model, const Vec
   g.ctx.f1.f64 = kQuarterTurnBack;
   g.Call(sub_820A68E8, &frame->rotation);                          // Matrix::RotateY
   g.Call(sub_8209BE70, &frame->world, &frame->world, &frame->rotation);  // Matrix::Multiply
-  g.Call(sub_820B0C50, &frame->world, &frame->world,
-         &frame->translation);  // Matrix::MultiplyTranslation
+  game::MatrixMultiplyTranslation(g, &frame->world, &frame->world, &frame->translation);
   range->near = kPointNear;
   range->far = kPointFar;
   range->unknown_8 = 0.0f;
@@ -502,11 +441,9 @@ void DrawAtPoint(Guest& g, PointDrawFrame* frame, SceneryModel* model, const Vec
 
 // --- Model::RecordShapeDepth ---
 
-// The depth pass's pixel constant c43 (written at run time).
 constexpr uint32_t kDepthPixelConstant = 0x8264EA70;
 constexpr uint32_t kPixelConstantC43 = 0x01012B01;  // One pixel constant, c43.
 
-// The depth record's commands and render states.
 constexpr uint32_t kSetVertexDeclaration = 10;
 constexpr uint32_t kSetStreamSource = 11;
 constexpr uint32_t kSetIndices = 22;
@@ -515,8 +452,7 @@ constexpr uint32_t kDrawIndexed = 18;
 constexpr uint32_t kRenderState100 = 100;
 constexpr uint32_t kRenderStateCull = 56;
 
-// Records on the scene's command list a slot at a time
-// (CommandList::AllocateSlots), the list read from [kCommandList] for each.
+// The list is read from [kCommandList] for each slot.
 template <typename T>
 T* SceneSlot(Guest& g) {
   return At<T>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), 1u));  // CommandList::AllocateSlots
@@ -529,7 +465,6 @@ CommandHeader* SceneCommand(Guest& g, uint32_t id, uint32_t count) {
   return command;
 }
 
-// A stream's slot (its index, buffer, offset and stride) and the indices'.
 struct StreamWords {
   u32_be stream;
   u32_be buffer;
@@ -545,13 +480,9 @@ struct IndicesWords {
 };
 GUEST_SIZE(IndicesWords, 16);
 
-// Model::RecordShapeDepth: shape `shape`'s group `group` recorded without
-// shaders or textures (probably the shadows' depth): its depth vertex
-// declaration, its stream (the skinned stream for a skinned mesh), pixel
-// c43, a skinned mesh's indices, then each material that passes the mask
-// (`mask` 0 for all; materials with alpha only with `with_alpha`): render
-// states 100 and cull, its indices and its draw. Returns the chunk's first
-// slot, or 0 when the group has no materials.
+// Model::RecordShapeDepth: no shaders or textures, probably the shadows'
+// depth. `mask` 0 passes all materials. Returns the chunk's first slot, or
+// 0 when the group has no materials.
 uint32_t RecordShapeDepth(Guest& g, Model* model, uint32_t shape, uint32_t group, uint32_t mask,
                           uint32_t with_alpha) {
   Mesh* mesh = model->MeshAt(shape);
@@ -591,7 +522,7 @@ uint32_t RecordShapeDepth(Guest& g, Model* model, uint32_t shape, uint32_t group
     }
   }
 
-  // The group's materials: group 1's after group 0's.
+  // Group 1's materials follow group 0's.
   materials = model->MeshAt(shape)->materials;
   const uint32_t first_material =
       AddressOf(materials->materials) +
@@ -633,13 +564,10 @@ uint32_t RecordShapeDepth(Guest& g, Model* model, uint32_t shape, uint32_t group
 
 // --- SceneryModel::DrawShape and Model::DrawShape ---
 
-// The sort keys of the draws (written at run time).
 constexpr uint32_t kGroup0Key = 0x8296DD6C;     // Opaque materials, nearest first.
 constexpr uint32_t kGroup1Key = 0x8296DD60;     // The rest, farthest first.
 constexpr uint32_t kShapeDepthKey = 0x8296DD68;  // The shapes' depth pass.
 
-// A render queue entry of three slots: the object's constants, the scene
-// lights' and the shape's draw.
 struct LitQueueEntry {
   QueueSlot constants;
   QueueSlot lights;
@@ -647,9 +575,8 @@ struct LitQueueEntry {
 };
 GUEST_SIZE(LitQueueEntry, 48);
 
-// Which of the two draws: a scenery model's (SceneryModel::RecordShape,
-// its groups counted by Model::MaterialCount) or a plain model's
-// (Model::RecordShape, its groups read from the mesh).
+// kScenery counts groups with Model::MaterialCount; kModel reads them from
+// the mesh.
 enum class ShapeRecorder { kScenery, kModel };
 
 struct ShapeDraw {
@@ -687,13 +614,8 @@ void QueueAdd(Guest& g, uint32_t entry, uint32_t key, float depth) {
                 uint32_t(*At<u32_be>(key)));  // RenderQueue::Add
 }
 
-// SceneryModel::DrawShape and Model::DrawShape: shape `shape` of `model`
-// drawn: nothing for a model without meshes (+28) or a shape out of view;
-// else its object constants (Recorder::RecordObject) and the scene lights'
-// (Recorder::RecordSceneLights), and for each group with materials an
-// entry of them and the shape's record handed to the render queue (group 0
-// at minus the object's depth, group 1 at it); with `depth_pass`, also
-// group 0's depth record (Model::RecordShapeDepth).
+// SceneryModel::DrawShape and Model::DrawShape: group 0 sorts nearest
+// first, group 1 farthest first.
 void DrawShape(Guest& g, const ShapeDraw& draw, Model* model, game::Matrix* view_projection,
                game::Matrix* world, uint32_t shape, uint32_t depth_pass) {
   g.ctx.fpscr.disableFlushMode();
@@ -752,18 +674,16 @@ void DrawShape(Guest& g, const ShapeDraw& draw, Model* model, game::Matrix* view
   QueueAdd(g, AddressOf(entry), kShapeDepthKey, -depth());
 }
 
-// Where each draw's call of Recorder::RecordObject returns to in the
-// original (its wrapper tells the callers apart).
+// Return addresses of the original's Recorder::RecordObject calls; the
+// wrapper tells the callers apart by them.
 constexpr uint32_t kSceneryDrawShapeReturn = 0x821466A0;
 constexpr uint32_t kModelDrawShapeReturn = 0x8257C4B8;
 
 // --- SceneLights::RecordDirections ---
 
-// A vector scaled by 1 / the length of its x, y, z (all four lanes), with
-// one Newton step on the reciprocal square root; a zero length gives zeros.
-// Written with the vector unit's own steps as the recompiled code makes
-// them (the lanes in its order, w first), so the result is bit for bit the
-// same.
+// Scales all four lanes by 1 / length(xyz); zero length gives zeros.
+// Follows the recompiled vector steps lane for lane so the result is bit
+// exact.
 Vector Normalized(const Vector& v) {
   const simde__m128 value = simde_mm_set_ps(v.x, v.y, v.z, v.w);
   const simde__m128 half = simde_mm_mul_ps(simde_mm_cvtepi32_ps(simde_mm_set1_epi32(1)),
@@ -786,9 +706,7 @@ Vector Normalized(const Vector& v) {
   return Vector{lanes[3], lanes[2], lanes[1], lanes[0]};
 }
 
-// SceneLights::RecordDirections: the scene lights' pixel constants c5-c39:
-// the sun directions normalized, the light colors copied, the projector
-// directions normalized, their colors copied.
+// SceneLights::RecordDirections
 void RecordDirections(Guest& g, DirectionConstants* out) {
   g.ctx.fpscr.enableFlushMode();  // The vector unit's mode, left on as the original leaves it.
   const Vector* suns = At<Vector>(kSunDirections);
@@ -817,8 +735,8 @@ void RecordDirections(Guest& g, DirectionConstants* out) {
 
 AnimationFrame* CurrentFrame(AnimationSet* set, uint32_t index);
 
-// The recorder's frame (304 bytes) at the original's offsets: the model's
-// draw hook gets the blend index's address (+80) and may change it.
+// The recorder's frame at the original's offsets. The model's draw hook
+// gets &blend and may change it.
 struct ShapeRecordFrame {
   uint8_t linkage[80];
   i32_be blend;
@@ -833,7 +751,6 @@ GUEST_OFFSET(ShapeRecordFrame, blend, 80);
 GUEST_OFFSET(ShapeRecordFrame, texture_z, 96);
 GUEST_OFFSET(ShapeRecordFrame, c64, 112);
 
-// A texture's slot (its stage and the texture) and a sampler state's.
 struct TextureWords {
   u32_be stage;
   u32_be texture;
@@ -841,7 +758,6 @@ struct TextureWords {
 };
 GUEST_SIZE(TextureWords, 16);
 
-// A sampler state's slot.
 struct SamplerStateWords {
   u32_be sampler;
   u32_be state;
@@ -850,7 +766,6 @@ struct SamplerStateWords {
 };
 GUEST_SIZE(SamplerStateWords, 16);
 
-// Commands, constants and states the recorder uses.
 constexpr uint32_t kSetSamplerState = 2;
 constexpr uint32_t kSetVertexShader = 8;
 constexpr uint32_t kSetPixelShader = 9;
@@ -878,19 +793,8 @@ void SetTexture(Guest& g, uint32_t stage, uint32_t texture) {
   slot->stage = stage;
 }
 
-// SceneryModel::RecordShape: shape `shape`'s group `group` recorded as a
-// chunk: the vertex declaration, its streams (two or three), a skinned
-// mesh's indices, sampler states 28 (the mesh's), 16, 20 (4) and 36 (3) of
-// samplers 0-3; then for each material: its shaders (with `set_shaders`:
-// the model's own pair, or the shared pair moved on by `pair_offset`),
-// vertex c9-c13 (the textures' colors and the material's), the model's draw
-// hook (its slot 1), pixel c63-c67, the blend, group 0's render states 96
-// and 100, the cull mode, its textures (from the texture provider, through
-// the animation set for animated ones) and their sampler states 0, 4 and
-// 24, the environment textures, the optional vertex c86 (`vertex_range`)
-// and pixel c76 (`pixel_constant`), the draw, and the optional constants
-// put back; then sampler states 16 and 20 back to 1. Returns the chunk's
-// first slot, or 0 when the group has no materials.
+// SceneryModel::RecordShape: `pair_offset` moves the shared shader pair.
+// Returns the chunk's first slot, or 0 when the group has no materials.
 uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uint32_t group,
                             uint32_t set_shaders, uint32_t pixel_constant, uint32_t vertex_range,
                             uint32_t pair_offset) {
@@ -986,9 +890,7 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
         }
       }
 
-      // Vertex c9-c13: each texture's color (x, y from the model's float4
-      // track value, its z kept for pixel c67) or (0, 0, 0, 1), then the
-      // material's own color.
+      // Vertex c9-c13. A texture color's track z goes to pixel c67.
       CommandHeader* constants_command = SceneCommand(g, kSetPixelConstants, 5);
       constants_command->argument = kVertexConstantsC9;
       Vector* constants = At<Vector>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), 5u));  // CommandList::AllocateSlots
@@ -1045,7 +947,6 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
       cull->state = kRenderStateCull;
       cull->value = material->cull_mode;
 
-      // Its textures, and their sampler states.
       if (model->texture_provider != nullptr && material->texture_count != 0) {
         SceneCommand(g, kSetTextures, uint32_t(int32_t(material->texture_count)));
         for (int32_t t = 0; t < material->texture_count; t++) {
@@ -1077,8 +978,7 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
           SetTexture(g, t, 0);
         }
       }
-      // The environment textures: flag 0x2 from the provider's slot 6,
-      // flag 0x4 from its slot 5, both on stage 6.
+      // The environment textures.
       if (material->flags & 0x2) {
         const uint32_t texture = g.CallVirtual(model->texture_provider.get(), 6,
                                                uint32_t(material->environment_xpr),
@@ -1094,8 +994,7 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
         SetTexture(g, kEnvironmentStage, texture);
       }
 
-      // The optional constants: c86 (the range's two ends and 1 / its
-      // span) and c76.
+      // The optional constants: c86 and c76.
       if (vertex_range != 0) {
         SceneCommand(g, kSetPixelConstants, 1)->argument = kVertexConstantC86;
         Vector* slot = SceneSlot<Vector>(g);
@@ -1112,7 +1011,6 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
         *SceneSlot<Vector>(g) = *At<Vector>(pixel_constant);
       }
 
-      // The draw.
       SceneCommand(g, kSetMaterialIndices, 1);
       *SceneSlot<u32_be>(g) = AddressOf(&material->index_buffer);
       SceneCommand(g, kDrawIndexed, 1);
@@ -1151,10 +1049,9 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
 
 // --- Small getters and setters ---
 
-// AnimationSet::CurrentFrame: animation `index`'s current frame, or nullptr
-// past its last. Read this way, an animation's first word is its frame
-// count and its second the current frame; the frames (8 bytes each) follow
-// its table of `key_count` words.
+// AnimationSet::CurrentFrame: nullptr past the last frame. Read this way,
+// key_count is the frame count, key the current frame, and the frames
+// follow the key table.
 AnimationFrame* CurrentFrame(AnimationSet* set, uint32_t index) {
   Animation* animation = set->Entry(index);
   const int32_t frames = animation->key_count;
@@ -1166,8 +1063,8 @@ AnimationFrame* CurrentFrame(AnimationSet* set, uint32_t index) {
   return guest::Element<AnimationFrame>(first, uint32_t(frame));
 }
 
-// TextureProvider::Set: slot `slot` of the XPR list set. False where the
-// slot is past the list's size or room (the original grows the list).
+// TextureProvider::Set: false past the list's size or room, where the
+// original grows the list.
 bool TextureListSet(XPRList* list, uint32_t slot, uint32_t texture) {
   const game::PointerVector& items = list->items;
   if (items.first == 0 || slot >= items.Capacity() || slot >= items.Size()) {
@@ -1183,8 +1080,7 @@ bool TextureListSet(XPRList* list, uint32_t slot, uint32_t texture) {
 
 namespace game {
 
-// ModelList::Load: the container's models (its count is its first word),
-// each a scenery model loaded from its entry and put at the list's end.
+// ModelList::Load
 void ModelListLoad(Guest& g, ModelList* list, DataFile* container) {
   const int32_t count = int32_t(container->count);
   list->models.Reset();
@@ -1202,8 +1098,7 @@ void ModelListLoad(Guest& g, ModelList* list, DataFile* container) {
   list->count = count;
 }
 
-// ModelList::LoadPoints: the point list's models loaded, then its point
-// buffers set and its draw state cleared.
+// ModelList::LoadPoints
 void PointListLoad(Guest& g, PointList* list, DataFile* container) {
   ModelListLoad(g, &list->list, container);
   for (int i = 0; i < PointList::kPointBufferCount; i++) {
@@ -1215,9 +1110,7 @@ void PointListLoad(Guest& g, PointList* list, DataFile* container) {
   list->point_buffer_count = PointList::kPointBufferCount;
 }
 
-// ModelList::Release: each model released (Model::Release) and deleted
-// (its vtable's slot 0, the deleting destructor). The list keeps its
-// entries.
+// ModelList::Release: the list keeps its entries.
 void ModelListRelease(Guest& g, ModelList* list) {
   for (int32_t i = 0; i < list->count; i++) {
     SceneryModel* model = At<SceneryModel>(*list->models.ItemAtPosition(uint32_t(i)));
@@ -1228,19 +1121,16 @@ void ModelListRelease(Guest& g, ModelList* list) {
   }
 }
 
-// ModelList::IsBEntryOn: whether entry `entry` of the course set's +2124
-// list is drawn: its bit in the race data's set list flags.
+// ModelList::IsBEntryOn: the course set's +2124 list.
 bool ModelListIsBEntryOn(uint32_t entry) {
   static constexpr uint32_t kBits[12] = {0x20, 0x40, 0x80, 0x1,   0x2,   0x4,
                                          0x8,  0x10, 0x100, 0x200, 0x400, 0x800};
-  const uint32_t flags = HeadOf(TheRace())->set_list_flags;
+  const uint32_t flags = TheRace()->route_bits;
   return entry < 12 && (flags & kBits[entry]) != 0;
 }
 
-// ModelList::IsCEntryOn: whether entry `entry` of the course set's +2652
-// list is drawn. Entry 24 in play mode 3 (and mode 4 at a stage of type
-// 0); else entries 0 to 23 are each a course layout's, and 16 to 23 only
-// with the camera flags 0x20 or 0x40.
+// ModelList::IsCEntryOn: the course set's +2652 list. Entries 0 to 23 are
+// each a course layout's; 24 is the stage entry.
 bool ModelListIsCEntryOn(Guest& g, uint32_t entry) {
   constexpr uint32_t kStageEntry = 24;
   RaceData* race = TheRace();
@@ -1251,7 +1141,7 @@ bool ModelListIsCEntryOn(Guest& g, uint32_t entry) {
   if (play_mode == 3) {
     return entry == kStageEntry;
   }
-  if (play_mode == 4 && g.Call(sub_820FFD38, race->unknown_444832, -1) == 0) {  // Stages::Type
+  if (play_mode == 4 && g.Call(sub_820FFD38, &race->stages, -1) == 0) {  // Stages::Type
     return entry == kStageEntry;
   }
   const int32_t layout = CourseLayout(g);
@@ -1271,16 +1161,14 @@ bool ModelListIsCEntryOn(Guest& g, uint32_t entry) {
   return on;
 }
 
-// PointList::IsEntryOn: whether entry `entry` of the course set's point
-// list is drawn: in race modes 4 and 7 entry n for course n (0 to 7), in
-// mode 3 entries 8 to 19 each for one course.
+// PointList::IsEntryOn
 bool PointListIsEntryOn(int32_t entry) {
   const RaceData* race = TheRace();
   if (race == nullptr || (race->camera_flags & kTvCameras) || race->play_mode == 5) {
     return false;
   }
-  const int32_t course = HeadOf(race)->course;
-  const int32_t mode = race->unknown_827892;
+  const int32_t course = race->course;
+  const int32_t mode = race->race_mode;
   if (mode == 4 || mode == 7) {
     return entry >= 0 && entry <= 7 && course == entry;
   }
@@ -1299,11 +1187,7 @@ bool PointListIsEntryOn(int32_t entry) {
   return false;
 }
 
-// Model::DrawShapeDepth: shape `shape` of `model` drawn in a depth pass
-// (probably the shadows'): nothing for a model without meshes (+28) or a
-// shape out of view; else its object constants (Recorder::RecordObject)
-// and, when the group has materials, an entry of them and the shape's
-// depth record (Model::RecordShapeDepth) handed to the render queue.
+// Model::DrawShapeDepth: probably the shadows' depth pass.
 void ModelDrawShapeDepth(Guest& g, Model* model, Matrix* view_projection, Matrix* world,
                                uint32_t shape, uint8_t group, uint32_t mask, uint32_t with_alpha) {
   g.ctx.fpscr.disableFlushMode();
@@ -1336,9 +1220,9 @@ void ModelDrawShapeDepth(Guest& g, Model* model, Matrix* view_projection, Matrix
                 uint32_t(*At<u32_be>(kDepthShapeKey)));  // RenderQueue::Add
 }
 
-// PointList::Draw: entry `entry`'s points drawn for the camera pass: model
-// 0 at the points of groups `first_group` to 2, model 1 at group 3's. The
-// frame stays in guest memory: the matrix functions are recompiled.
+// PointList::Draw: model 0 at groups `first_group` to 2, model 1 at
+// group 3. The frame stays in guest memory: the matrix functions are
+// still recompiled.
 void PointListDraw(Guest& g, PointList* list, uint32_t entry, uint32_t camera_pass) {
   g.ctx.fpscr.disableFlushMode();
   guest::StackFrame stack(g.ctx, uint32_t(sizeof(PointDrawFrame)));
@@ -1388,14 +1272,14 @@ void ModelDrawShape(Guest& g, Model* model, Matrix* view_projection, Matrix* wor
   DrawShape(g, draw, model, view_projection, world, shape, depth_pass);
 }
 
-// SceneryModel::ResetDrawState.
+// SceneryModel::ResetDrawState
 void SceneryModelResetDrawState(SceneryModel* model) {
   model->animations = 0;
   model->sampler_24_value = 1;
   model->unknown_440 = 0;
 }
 
-// PassDescription::SetBillboardPass.
+// PassDescription::SetBillboardPass
 void SetBillboardPass(SceneryDrawPass* pass, uint32_t word_0, uint32_t word_4) {
   pass->billboard[0] = word_0;
   pass->billboard[1] = word_4;
@@ -1460,16 +1344,14 @@ extern "C" REX_FUNC(sub_821463A8) {
   ctx.r3.u64 = game::PointListIsEntryOn(ctx.r4.s32);
 }
 
-// AnimationSet::CurrentFrame: r3 the set, r4 the animation. The frame (0
-// for none).
+// AnimationSet::CurrentFrame: r3 the set, r4 the animation. 0 for none.
 extern "C" REX_FUNC(sub_82145410) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82145410)
   ctx.r3.u64 = AddressOf(CurrentFrame(At<AnimationSet>(ctx.r3.u32), ctx.r4.u32));
 }
 
-// TextureProvider::Set (the texture list's vtable slot 4): r3 the list, r4
-// the slot, r5 the texture. A slot past the list's size runs the original,
-// which grows it.
+// TextureProvider::Set (vtable slot 4): r3 the list, r4 the slot, r5 the
+// texture. A slot past the list's size runs the original, which grows it.
 extern "C" REX_FUNC(sub_8257A018) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257A018)
   if (!TextureListSet(At<XPRList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32)) {
@@ -1477,8 +1359,7 @@ extern "C" REX_FUNC(sub_8257A018) {
   }
 }
 
-// VertexDeclarations::ForDepth: r3 the stream type. The depth pass's
-// declaration for it.
+// VertexDeclarations::ForDepth: r3 the stream type.
 extern "C" REX_FUNC(sub_8256F4F0) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8256F4F0)
   ctx.r3.u64 = DepthDeclaration(ctx.r3.u32);
@@ -1498,8 +1379,7 @@ extern "C" REX_FUNC(sub_82146EF8) {
   game::SetBillboardPass(At<SceneryDrawPass>(ctx.r3.u32), ctx.r4.u32, ctx.r6.u32);
 }
 
-// SceneLights::RecordProjectors: r3 the record; the eye and the projectors
-// copied in. Returns it.
+// SceneLights::RecordProjectors: r3 the record. Returns it.
 extern "C" REX_FUNC(sub_8256F6D8) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8256F6D8)
   RecordProjectors(At<ProjectorRecord>(ctx.r3.u32));
@@ -1584,8 +1464,8 @@ extern "C" REX_FUNC(sub_8257AD90) {
 
 // Recorder::RecordObject (sub_8257ACD0): r3 the model (not read), r4 the
 // view-projection, r5 the world matrix. Returns the command's first slot.
-// Called from subtick's wrapper (subtick/car_transforms.cpp) in place of
-// the recompiled function; the wrapper reads the caller (lr) before.
+// Called from subtick's wrapper (subtick/car_transforms.cpp), which reads
+// the caller (lr) first.
 void hooks::NativeSceneryLists_RecordObject(PPCContext& ctx, uint8_t* base) {
   if (!On()) {
     __imp__sub_8257ACD0(ctx, base);

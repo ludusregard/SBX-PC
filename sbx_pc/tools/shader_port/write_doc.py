@@ -1,5 +1,4 @@
-"""Writes the shader tables in the docs from shaders.json (port_all.py's
-catalog).
+"""Writes the docs' shader tables from port_all.py's shaders.json.
 
     python write_doc.py catalog <folder with shaders.json>   > (docs/shaders.md's catalog)
     python write_doc.py parts <folder with shaders.json>     > (docs/part_shaders.md's table)"""

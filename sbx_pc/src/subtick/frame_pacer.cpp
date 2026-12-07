@@ -11,17 +11,15 @@
 #include <windows.h>
 #endif
 
-SBX_SETTING_INT(max_fps, 0, "Graphics", "Frame Rate",
-                "With --subtick: frame rate cap (races and menus); 0 means unlimited");
+SBX_SETTING_INT(max_fps, 0, "Graphics", "Game/Frame Rate", "0: unlimited. Needs subtick.");
 
 namespace subtick {
 
 namespace {
 
 #ifdef _WIN32
-// Windows rounds sleeps up to the system timer (often 15.6 ms), far too
-// coarse for a 144 fps cap. Sleep on a high-resolution waitable timer until
-// a millisecond before, then spin the rest.
+// Windows sleeps round up to the system timer (often 15.6 ms): use a
+// high-resolution waitable timer until 1 ms before, then spin.
 void SleepUntil(FramePacer::Clock::time_point until) {
   constexpr auto kSpin = std::chrono::milliseconds(1);
   thread_local HANDLE timer = CreateWaitableTimerExW(
@@ -29,7 +27,7 @@ void SleepUntil(FramePacer::Clock::time_point until) {
   auto sleep = until - FramePacer::Clock::now() - kSpin;
   if (timer && sleep > FramePacer::Clock::duration::zero()) {
     LARGE_INTEGER due;
-    // Relative, in 100 ns units.
+    // Relative, 100 ns units.
     due.QuadPart = -std::chrono::duration_cast<std::chrono::nanoseconds>(sleep).count() / 100;
     if (SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
       WaitForSingleObject(timer, INFINITE);
@@ -49,14 +47,31 @@ void SleepUntil(FramePacer::Clock::time_point until) {
 
 void FramePacer::OnFrameStarted() {
   last_frame_ = Clock::now();
-  frame_progress_ = TickProgress();
+  frame_progress_ = paused_ ? paused_progress_ : TickProgress();
+}
+
+void FramePacer::SetPaused(bool paused) {
+  if (paused == paused_) {
+    return;
+  }
+  const Clock::time_point now = Clock::now();
+  if (paused) {
+    paused_progress_ = TickProgress();
+  } else {
+    // The tick in progress goes on from where it was held.
+    last_tick_ = now - std::chrono::duration_cast<Clock::duration>(period_ * paused_progress_);
+    next_tick_ = last_tick_ + period_;
+  }
+  paused_ = paused;
+}
+
+void FramePacer::WaitForPausedFrame() {
+  SleepUntil(last_frame_ + FramePeriod());
 }
 
 bool FramePacer::WaitForNextFrame() {
-  // A tick that's already due goes first. The frame slot counts from the
-  // last frame's start, so after a frame longer than the cap's period it
-  // lies in the past and could otherwise win over an overdue tick, holding
-  // ticks back a frame at a time on slow machines.
+  // A due tick goes first: after a long frame the frame slot lies in the past
+  // and would otherwise hold ticks back on slow machines.
   if (Clock::now() >= next_tick_) {
     return false;
   }
@@ -75,21 +90,22 @@ void FramePacer::WaitForNextTick() {
 
 void FramePacer::OnTickReleased() {
   Clock::time_point now = Clock::now();
-  // Stay on the 30 Hz grid, unless we've fallen a whole tick behind (a
-  // loading screen, say): then restart the grid from now rather than rush
-  // ticks to catch up.
-  Clock::time_point next = next_tick_ + kTickPeriod;
+  // 30 Hz, or a little off it while an online race steers the rate.
+  const float rate = std::clamp(tick_rate_.load(std::memory_order_relaxed), 0.5f, 2.0f);
+  period_ = std::chrono::duration_cast<Clock::duration>(kTickPeriod / rate);
+  // Stay on the grid, but restart it rather than rush ticks after falling a
+  // whole tick behind (a loading screen).
+  Clock::time_point next = next_tick_ + period_;
   if (next < now) {
-    next = now + kTickPeriod;
+    next = now + period_;
   }
-  // Nor run ahead of it: ticks released without waiting (--skip_cutscenes's
-  // fast boot released ~1,100 at once) would otherwise put the next one
-  // that many periods away, and the game sat 36 s on the menu.
-  if (next > now + kTickPeriod) {
-    next = now + kTickPeriod;
+  // Nor run ahead: ticks released without waiting would push the next one
+  // that many periods away.
+  if (next > now + period_) {
+    next = now + period_;
   }
-  // Progress counts from when the tick was due, not when it was released, so
-  // a late release doesn't stretch the interval.
+  // Progress counts from when the tick was due, so a late release doesn't
+  // stretch the interval.
   last_tick_ = std::min(now, next_tick_);
   ticks_released_++;
   next_tick_ = next;
@@ -97,7 +113,7 @@ void FramePacer::OnTickReleased() {
 
 float FramePacer::TickProgress() const {
   auto elapsed = Clock::now() - last_tick_;
-  return std::clamp(float(elapsed.count()) / float(kTickPeriod.count()), 0.0f, 1.0f);
+  return std::clamp(float(elapsed.count()) / float(period_.count()), 0.0f, 1.0f);
 }
 
 FramePacer::Clock::duration FramePacer::FramePeriod() const {

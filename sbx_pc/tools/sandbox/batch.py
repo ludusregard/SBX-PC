@@ -1,7 +1,7 @@
-"""Stages every file that differs between the working copy (wp) and the PC
-mirror (pc) into a fresh output folder, with the repo's line endings, and
-writes the commit list. Lists hooks files the PC still has that wp doesn't
-(John deletes those). Usage: batch.py NAME"""
+"""Usage: batch.py NAME
+Stages files that differ between wp and the PC mirror (pc) into an output
+folder with the repo's line endings, prints the commit list and lists
+src/ files the PC has that wp doesn't."""
 import os, sys, json, hashlib, filecmp
 W, P = '/home/claude/wp', '/home/claude/pc'
 name = sys.argv[1]; S = f'/mnt/user-data/outputs/{name}'

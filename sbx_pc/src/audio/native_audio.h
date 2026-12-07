@@ -1,5 +1,4 @@
-// Our own audio output, replacing the SDK's render driver and Audio Worker
-// (ported from ITC-Recomp, src/audio/native_audio.h; its docs/native-audio.md).
+// Our own audio output, replacing the SDK's render driver and Audio Worker.
 
 #pragma once
 
@@ -7,8 +6,7 @@
 
 namespace native_audio {
 
-// Puts our audio system in the runtime's config. Called from
-// SbxApp::OnPreSetup.
+// Installs our audio system in the runtime's config.
 void Configure(rex::RuntimeConfig& config);
 
 }  // namespace native_audio

@@ -1,19 +1,8 @@
-// Where the graphics library meets the GPU (see "Plan for milestone 6" in
-// docs/native-renderer.md): the kick and the progress block its fences go
-// into. The library's interrupt callback (sub_8229B878) is no longer
-// called: nothing registers it, and the kick's interrupts call the callback
-// block's functions themselves (see B3 in docs/rexglue-removal.md).
-//
-// --native_renderer_log_gpu logs, every 5 s, the packets in the kicked
-// buffers that have effects outside the GPU (memory writes, interrupts,
-// waits, swaps; and register writes outside the context registers), the
-// progress block's values. Milestone 6
-// step 1: what exclusive mode has to do in the GPU's place.
-//
-// No GPU gets the kick: its buffers are walked here and only their effects
-// outside the GPU are made (see "Exclusive mode" in
-// docs/native-renderer.md), so the library sees everything done at once.
-// Our renderer draws from the command list replay instead.
+// The graphics library's kick and progress block. No GPU gets the kick: its
+// buffers are walked here and only their effects outside the GPU are made,
+// so the library sees everything done at once. The renderer draws from the
+// command list replay instead. The library's interrupt callback (sub_8229B878)
+// is never registered; Interrupt() calls the callback block itself.
 
 #include "guest.h"
 #include "renderer/renderer.h"
@@ -22,6 +11,7 @@
 #include "base/log.h"
 #include "base/settings.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -31,29 +21,26 @@
 
 #include <fmt/format.h>
 
-SBX_SETTING_BOOL(native_renderer_log_gpu, false, "Logging", "Native Renderer",
-                 "Log what the graphics library hands the GPU that has effects outside it "
-                 "(memory writes, interrupts, waits, swaps), and the GPU's progress (a "
-                 "debugging aid for the native renderer's exclusive mode)");
+SBX_SETTING_DECLARE(bool, native_renderer_log_stats);    // renderer/renderer.cpp
+SBX_SETTING_BOOL(native_renderer_log_gpu, false, "Logging", "Renderer",
+                 "Library-to-GPU effects and GPU progress.");
 
 namespace renderer {
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Device fields (see "Plan for milestone 6" in ITC's native-renderer.md):
-// SBX's, from its kick (sub_8229BDA8) and the library functions matched to
-// ITC's; ITC's in comments (docs/native-renderer-port.md).
-constexpr uint32_t kDeviceProgressBlock = 10896;  // ITC 10768; pointer; the GPU writes into it
-constexpr uint32_t kDeviceCallbackBlock = 10900;  // ITC 10772; the interrupt callback's
-constexpr uint32_t kDeviceCommandPosition = 10908;  // ITC 10780
-constexpr uint32_t kDeviceFlags = 10929;  // ITC 10809
-constexpr uint8_t kDeviceFlagsOtherPath = 0x4;  // ITC 0x2: the kick takes another path
-constexpr uint32_t kDevicePrimaryWrite = 10940;  // ITC 10820
-constexpr uint32_t kDevicePendingKicks = 10988;  // ITC 10868
-constexpr uint32_t kDeviceVblankCount = 15336;  // ITC 15148
-// sub_822B1748: inserted by sub_822B1888 (at EndTiling's end); wakes the
-// library's worker thread on CPU 2, which submits the deferred kicks.
+// Device fields (see the kick, sub_8229BDA8).
+constexpr uint32_t kDeviceProgressBlock = 10896;  // pointer; the GPU writes into it
+constexpr uint32_t kDeviceCallbackBlock = 10900;  // the interrupt callback's
+constexpr uint32_t kDeviceCommandPosition = 10908;
+constexpr uint32_t kDeviceFlags = 10929;
+constexpr uint8_t kDeviceFlagsOtherPath = 0x4;  // the kick takes another path
+constexpr uint32_t kDevicePrimaryWrite = 10940;
+constexpr uint32_t kDevicePendingKicks = 10988;
+constexpr uint32_t kDeviceVblankCount = 15336;
+// Inserted by sub_822B1888 at EndTiling's end; wakes the CPU 2 worker that
+// submits deferred kicks.
 constexpr uint32_t kDeferredKickWorkerCallback = 0x822B1748;
 
 const char* OpcodeName(uint32_t opcode) {
@@ -114,8 +101,7 @@ struct Stats {
 } g_stats;
 std::mutex g_mutex;
 Clock::time_point g_last_log = Clock::now();
-// A detailed trace of the kicks: the first ones, a while every 10 s, and
-// those with rare packets (up to a limit).
+// Kick traces: the first ones, a burst every 10 s, and rare packets.
 uint32_t g_trace_kicks = 60;
 Clock::time_point g_last_trace = Clock::now();
 uint32_t g_rare_traces = 300;
@@ -135,8 +121,7 @@ std::string Words(uint8_t* base, uint32_t address, uint32_t count) {
   return out;
 }
 
-// Walks one buffer's packets (address and size in words as INDIRECT_BUFFER
-// takes them), into indirect buffers too.
+// Size in words, as INDIRECT_BUFFER takes it. Recurses into indirect buffers.
 void WalkBuffer(uint8_t* base, uint32_t address, uint32_t size, int depth, std::string* trace) {
   Stats& s = g_stats;
   s.buffers++;
@@ -221,31 +206,37 @@ void LogStats(uint8_t* base, uint32_t device) {
   for (auto& [opcode, count] : s.opcodes) {
     opcodes += fmt::format(" {}({:02X})={}", OpcodeName(opcode), opcode, count);
   }
-  ITC_LOG_INFO("native renderer: gpu: {} kicks ({} by the other path), {} buffers, {} words "
+  SBX_LOG_INFO("renderer: gpu: {} kicks ({} by the other path), {} buffers, {} words "
                "({} unreadable); type-3 packets:{}",
                s.kicks, s.kicks_other_path, s.buffers, s.words, s.unreadable, opcodes);
   for (auto& [opcode, sample] : s.opcode_samples) {
-    ITC_LOG_INFO("native renderer: gpu: e.g. {} {}", OpcodeName(opcode), sample);
+    SBX_LOG_INFO("renderer: gpu: e.g. {} {}", OpcodeName(opcode), sample);
   }
   std::string registers;
   for (auto& [reg, count] : s.registers) {
     registers += fmt::format(" {:04X}={} (last {:08X})", reg, count, s.register_values[reg]);
   }
-  ITC_LOG_INFO("native renderer: gpu: register writes below 0x2000:{}", registers);
-  ITC_LOG_INFO("native renderer: gpu: {}", ProgressBlock(base, device));
+  SBX_LOG_INFO("renderer: gpu: register writes below 0x2000:{}", registers);
+  SBX_LOG_INFO("renderer: gpu: {}", ProgressBlock(base, device));
   s = Stats{};
 }
 
 
-// Exclusive mode: the GPU's effects outside itself, made as the SDK's
-// command processor makes them (command_processor.cpp).
+// Exclusive mode: the GPU's effects outside itself, as the SDK's
+// command_processor.cpp makes them.
 struct Effects {
-  // Registers below the context registers, as last written (for the scratch
-  // registers' write-back, COND_WRITE, REG_TO_MEM and REG_RMW).
+  // Non-context registers, as last written.
   std::array<uint32_t, 0x2000> registers{};
   uint64_t fences = 0, scratch_writes = 0, memory_writes = 0, interrupts = 0, callbacks = 0,
            kicks = 0, words = 0, worker_wakes_skipped = 0;
   std::map<uint32_t, uint64_t> unhandled;  // opcode: count
+  // Latest changes of progress block +4 (the GPU's ring position) and the
+  // packet that made each, for the ring wait's log.
+  struct ProgressWrite {
+    uint32_t packet = 0, header = 0, value = 0;
+  };
+  std::array<ProgressWrite, 8> progress_writes{};
+  uint32_t next_progress_write = 0;
 } g_effects;
 
 void StorePhysical(uint8_t* base, uint32_t address, uint32_t value) {
@@ -308,15 +299,11 @@ bool Compare(uint32_t function, uint32_t value, uint32_t reference) {
   }
 }
 
-// The command stream's INTERRUPT on the CPUs in `mask`: what the library's
-// interrupt callback (sub_8229B878, source 1) does, for the CPU named by the
-// packet rather than the calling thread's: call the function in the
-// callback block (+16, written by scratch register 4) with +20 (scratch 5),
-// unless it's 0BADF00D, then clear the CPU's bit in +0. The thread's CPU
-// number (PCR +268) is set to the packet's for the call, as the SDK's
-// interrupt dispatch does: callbacks read it (sub_822B1748 sets the event of
-// that CPU's worker thread, sub_822B1678; the render thread's own CPU left
-// it unwoken, hanging loading screens).
+// INTERRUPT on the CPUs in `mask`, as sub_8229B878 (source 1) does: call
+// callback block +16 (scratch 4) with +20 (scratch 5) unless 0BADF00D, then
+// clear the CPU's bit in +0. PCR +268 is set to the packet's CPU for the call:
+// sub_822B1748 wakes that CPU's worker, and using the caller's CPU hung
+// loading screens.
 void Interrupt(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t mask) {
   Effects& e = g_effects;
   uint32_t block = guest::LoadU32(base, device + kDeviceCallbackBlock);
@@ -327,15 +314,14 @@ void Interrupt(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t mask) {
     e.interrupts++;
     uint32_t function = guest::LoadU32(base, block + 16);
     if (function == kDeferredKickWorkerCallback) {
-      // Wakes the worker that submits deferred kicks; there are none (see
-      // sub_8229C1F8).
+      // No deferred kicks exist (see sub_8229C1F8).
       e.worker_wakes_skipped++;
     } else if (function == 0x0BADF00D) {
-      ITC_LOG_ERROR("native renderer: gpu: interrupt with no callback (0BADF00D)");
+      SBX_LOG_ERROR("renderer: gpu: interrupt with no callback (0BADF00D)");
     } else if (function) {
       e.callbacks++;
       uint32_t own_cpu = guest::LoadU8(base, ctx.r13.u32 + 268);
-      ITC_LOG_INFO("native renderer: gpu: interrupt on cpu {} (the kicking thread's is {}): "
+      SBX_LOG_INFO("renderer: gpu: interrupt on cpu {} (the kicking thread's is {}): "
                    "calling {:08X}({:08X})",
                    cpu, own_cpu, function, guest::LoadU32(base, block + 20));
       PPCContext saved = ctx;
@@ -355,13 +341,31 @@ void ApplyBuffer(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t addre
   e.words += size;
   address &= 0x1FFFFFFFu;
   if (size > 0x100000 || address + 4 * size > kPhysicalMemorySize) {
-    ITC_LOG_ERROR("native renderer: gpu: buffer {:08X} of {} words out of memory", address, size);
+    SBX_LOG_ERROR("renderer: gpu: buffer {:08X} of {} words out of memory", address, size);
     return;
   }
   auto word = [&](uint32_t i) { return ReadPhysical(base, address + 4 * i); };
+  // Which packet moves the progress block's +4: checked before each packet.
+  const uint32_t block = guest::LoadU32(base, device + kDeviceProgressBlock);
+  uint32_t progress = block ? guest::LoadU32(base, block + 4) : 0;
+  uint32_t last_packet = 0, last_header = 0;
+  auto note_progress = [&]() {
+    if (!block) {
+      return;
+    }
+    const uint32_t now = guest::LoadU32(base, block + 4);
+    if (now != progress) {
+      e.progress_writes[e.next_progress_write++ % e.progress_writes.size()] = {
+          last_packet, last_header, now};
+      progress = now;
+    }
+  };
   uint32_t i = 0;
   while (i < size) {
+    note_progress();
     uint32_t header = word(i);
+    last_packet = address + 4 * i;
+    last_header = header;
     uint32_t type = header >> 30;
     if (type == 0) {
       uint32_t count = ((header >> 16) & 0x3FFF) + 1;
@@ -445,9 +449,7 @@ void ApplyBuffer(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t addre
       case 0x54:  // INTERRUPT
         Interrupt(ctx, base, device, word(p));
         break;
-      // No effect outside the GPU: waits (on our own effects or the GPU's
-      // caches), cache events, the swap (our window presents itself), and
-      // the GPU's own work.
+      // No effect outside the GPU.
       case 0x3C:  // WAIT_REG_MEM
       case 0x64:  // XE_SWAP
         break;
@@ -464,6 +466,7 @@ void ApplyBuffer(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t addre
     }
     i += 1 + count;
   }
+  note_progress();
 }
 
 void LogEffects() {
@@ -472,11 +475,12 @@ void LogEffects() {
   for (auto& [opcode, count] : e.unhandled) {
     unhandled += fmt::format(" {}({:02X})={}", OpcodeName(opcode & 0xFF), opcode, count);
   }
-  ITC_LOG_INFO("native renderer: exclusive: {} kicks ({} words) made by us: {} fences, {} scratch "
-               "write-backs, {} memory writes, {} interrupts ({} callbacks, {} deferred kick "
-               "worker wakes skipped); unhandled:{}",
-               e.kicks, e.words, e.fences, e.scratch_writes, e.memory_writes, e.interrupts,
-               e.callbacks, e.worker_wakes_skipped, unhandled.empty() ? " none" : unhandled);
+  SBX_LOG_INFO_IF(native_renderer_log_stats,
+                  "renderer: exclusive: {} kicks ({} words) made by us: {} fences, {} scratch "
+                  "write-backs, {} memory writes, {} interrupts ({} callbacks, {} deferred kick "
+                  "worker wakes skipped); unhandled:{}",
+                  e.kicks, e.words, e.fences, e.scratch_writes, e.memory_writes, e.interrupts,
+                  e.callbacks, e.worker_wakes_skipped, unhandled.empty() ? " none" : unhandled);
   e.kicks = e.words = e.fences = e.scratch_writes = e.memory_writes = e.interrupts = e.callbacks =
       e.worker_wakes_skipped = 0;
   e.unhandled.clear();
@@ -484,9 +488,130 @@ void LogEffects() {
 }  // namespace
 }  // namespace renderer
 
-// The kick (see "Plan for milestone 6"): r3 device, r4 pairs of (size in
-// words, address), r5 pair count. Writes an INDIRECT_BUFFER per pair into
-// the primary ring and CP_RB_WPTR.
+// RingWait (sub_8229B600: r3 device, r4 ring address, r5 segment), called by
+// the ring allocator (sub_8229BAD8), polls (sub_8229B2A0) until progress
+// block +4 passes the room it wants. A wait over 2 s is logged once.
+//
+// The allocator's own wait (from 8229BBD0) is skipped: everything kicked is
+// already done, so the room is free. Waiting could hang: after the ring
+// wraps, the room can be just past the latest fence, which only a later kick
+// from this same thread would report.
+namespace renderer {
+namespace {
+
+struct KickRecord {
+  uint32_t address = 0, size = 0, lr = 0, cpu = 0, progress = 0;  // progress: block +4 after
+};
+std::mutex g_kicks_mutex;
+std::array<KickRecord, 16> g_recent_kicks;
+uint32_t g_next_kick = 0;
+
+void RecordKick(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t address,
+                uint32_t size) {
+  uint32_t block = guest::LoadU32(base, device + kDeviceProgressBlock);
+  std::lock_guard lock(g_kicks_mutex);
+  g_recent_kicks[g_next_kick++ % g_recent_kicks.size()] = {
+      address, size, uint32_t(ctx.lr), guest::LoadU8(base, ctx.r13.u32 + 268),
+      block ? guest::LoadU32(base, block + 4) : 0};
+}
+
+std::string RecentKicks() {
+  std::lock_guard lock(g_kicks_mutex);
+  std::string out;
+  const uint32_t count = std::min<uint32_t>(g_next_kick, g_recent_kicks.size());
+  for (uint32_t i = 0; i < count; i++) {
+    const KickRecord& k = g_recent_kicks[(g_next_kick - count + i) % g_recent_kicks.size()];
+    out += fmt::format(" [{:08X} {} words, lr {:08X}, cpu {}, +4 after {:08X}]", k.address,
+                       k.size, k.lr, k.cpu, k.progress);
+  }
+  return out;
+}
+
+struct RingWait {
+  bool active = false, logged = false;
+  uint32_t device = 0, address = 0, segment = 0, caller = 0;
+  Clock::time_point start;
+};
+thread_local RingWait g_ring_wait;
+
+std::string TailWords(uint8_t* base, uint32_t address, uint32_t size, uint32_t count) {
+  std::string out;
+  address &= 0x1FFFFFFFu;
+  if (size > 0x100000 || address + 4 * size > kPhysicalMemorySize) {
+    return "unreadable";
+  }
+  for (uint32_t i = size > count ? size - count : 0; i < size; i++) {
+    out += fmt::format("{}{:08X}", out.empty() ? "" : " ", ReadPhysical(base, address + 4 * i));
+  }
+  return out;
+}
+
+void LogRingWait(uint8_t* base, const RingWait& w, double seconds) {
+  auto field = [&](uint32_t offset) { return guest::LoadU32(base, w.device + offset); };
+  SBX_LOG_ERROR("renderer: gpu: ring wait for {:.1f} s (from {:08X}): address {:08X}, "
+                "segment {}; {}; ring 13724 {:08X} 13728 {:08X} 13736 {:08X} 13740 {:08X} "
+                "13744 {:08X} 13748 {:08X} 13752 {:08X} 13756 {:08X}; 13184 {:08X} 13188 "
+                "{:08X}; flags {:02X}; {} kicks, {} fences, {} scratch writes; latest kicks:{}",
+                seconds, w.caller, w.address, w.segment, ProgressBlock(base, w.device),
+                field(13724), field(13728), field(13736), field(13740), field(13744),
+                field(13748), field(13752), field(13756), field(13184), field(13188),
+                guest::LoadU8(base, w.device + kDeviceFlags), g_effects.kicks, g_effects.fences,
+                g_effects.scratch_writes, RecentKicks());
+  std::string writes;
+  const Effects& e = g_effects;
+  const uint32_t count = std::min<uint32_t>(e.next_progress_write, e.progress_writes.size());
+  for (uint32_t i = 0; i < count; i++) {
+    const auto& write =
+        e.progress_writes[(e.next_progress_write - count + i) % e.progress_writes.size()];
+    writes += fmt::format(" [{:08X} by packet {:08X} at {:08X}]", write.value, write.header,
+                          write.packet);
+  }
+  SBX_LOG_ERROR("renderer: gpu: ring wait: the latest progress (+4) writes:{}", writes);
+  std::lock_guard lock(g_kicks_mutex);
+  for (uint32_t back = 1; back <= 4 && back <= g_next_kick; back++) {
+    const KickRecord& k = g_recent_kicks[(g_next_kick - back) % g_recent_kicks.size()];
+    SBX_LOG_ERROR("renderer: gpu: ring wait: kick {:08X} ({} words) ends: {}", k.address,
+                  k.size, TailWords(base, k.address, k.size, 24));
+  }
+}
+
+}  // namespace
+}  // namespace renderer
+
+extern "C" REX_FUNC(sub_8229B600) {
+  REX_FUNC_PROLOGUE();
+  using namespace renderer;
+  constexpr uint32_t kRingAllocatorWait = 0x8229BBD0;  // sub_8229BAD8's call
+  if (uint32_t(ctx.lr) == kRingAllocatorWait) {
+    return;
+  }
+  g_ring_wait = {true, false, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr), Clock::now()};
+  __imp__sub_8229B600(ctx, base);
+  if (g_ring_wait.logged) {
+    const double seconds =
+        std::chrono::duration<double>(Clock::now() - g_ring_wait.start).count();
+    SBX_LOG_ERROR("renderer: gpu: ring wait ended after {:.1f} s; {}", seconds,
+                  ProgressBlock(base, g_ring_wait.device));
+  }
+  g_ring_wait.active = false;
+}
+
+// r3 the wait's state. Returns 1 to keep waiting.
+extern "C" REX_FUNC(sub_8229B2A0) {
+  REX_FUNC_PROLOGUE();
+  using namespace renderer;
+  __imp__sub_8229B2A0(ctx, base);
+  RingWait& w = g_ring_wait;
+  if (w.active && !w.logged) {
+    const double seconds = std::chrono::duration<double>(Clock::now() - w.start).count();
+    if (seconds >= 2.0) {
+      w.logged = true;
+      LogRingWait(base, w, seconds);
+    }
+  }
+}
+
+// The kick: r3 device, r4 pairs of (size in words, address), r5 pair count.
 extern "C" REX_FUNC(sub_8229BDA8) {
   REX_FUNC_PROLOGUE();
   using namespace renderer;
@@ -510,7 +635,7 @@ extern "C" REX_FUNC(sub_8229BDA8) {
     bool rare = g_rare && g_rare_traces;
     if (g_trace_kicks || rare) {
       g_rare_traces -= rare;
-      // Again, describing it (the stats count it twice; it's rare).
+      // Walked again for the trace (stats count it twice; it's rare).
       std::string trace;
       for (uint32_t i = 0; i < count; i++) {
         uint32_t size = guest::LoadU32(base, pairs + 8 * i);
@@ -519,7 +644,7 @@ extern "C" REX_FUNC(sub_8229BDA8) {
         WalkBuffer(base, address, size, 0, &trace);
       }
       g_trace_kicks -= g_trace_kicks != 0;
-      ITC_LOG_INFO("native renderer: gpu: kick (lr {:08X}{}): {};{}", uint32_t(ctx.lr),
+      SBX_LOG_INFO("renderer: gpu: kick (lr {:08X}{}): {};{}", uint32_t(ctx.lr),
                    other_path ? ", other path" : "", ProgressBlock(base, device), trace);
     }
     if (now - g_last_log >= std::chrono::seconds(5)) {
@@ -538,12 +663,14 @@ extern "C" REX_FUNC(sub_8229BDA8) {
         buffers += fmt::format(" {:08X} ({} words)", guest::LoadU32(base, pairs + 8 * i + 4),
                                guest::LoadU32(base, pairs + 8 * i));
       }
-      ITC_LOG_INFO("native renderer: tiling: kick on cpu {} (lr {:08X}):{}", cpu,
+      SBX_LOG_INFO("renderer: tiling: kick on cpu {} (lr {:08X}):{}", cpu,
                    uint32_t(ctx.lr), buffers);
     }
     for (uint32_t i = 0; i < count; i++) {
-      ApplyBuffer(ctx, base, device, guest::LoadU32(base, pairs + 8 * i + 4),
-                  guest::LoadU32(base, pairs + 8 * i), 0);
+      const uint32_t address = guest::LoadU32(base, pairs + 8 * i + 4);
+      const uint32_t size = guest::LoadU32(base, pairs + 8 * i);
+      ApplyBuffer(ctx, base, device, address, size, 0);
+      RecordKick(ctx, base, device, address, size);
     }
     static Clock::time_point last_log = Clock::now();
     if (auto now = Clock::now(); now - last_log >= std::chrono::seconds(5)) {
@@ -553,12 +680,9 @@ extern "C" REX_FUNC(sub_8229BDA8) {
   }
 }
 
-// Tiling's worker (milestone 6, finding why loading screens hang in
-// exclusive mode): EndTiling (sub_825A47F0) calls sub_822B1888, which
-// inserts the callback sub_822B1748 into the command stream; the GPU's
-// interrupt on CPU 2 runs it, and it wakes CPU 2's worker thread
-// (sub_822B1678), which runs sub_822B1450. Logged with
-// --native_renderer_log_gpu, the first few hundred calls.
+// Tiling's worker, logging only: EndTiling (sub_825A47F0) -> sub_822B1888
+// inserts sub_822B1748, which wakes CPU 2's worker (sub_822B1678), which runs
+// sub_822B1450.
 namespace renderer {
 namespace {
 bool TilingLog() {
@@ -573,7 +697,7 @@ uint32_t Cpu(PPCContext& ctx, uint8_t* base) {
 extern "C" REX_FUNC(sub_822B1888) {
   REX_FUNC_PROLOGUE();
   if (renderer::TilingLog()) {
-    ITC_LOG_INFO("native renderer: tiling: insert worker callback (822B1888) on cpu {}: r4 {:08X} "
+    SBX_LOG_INFO("renderer: tiling: insert worker callback (822B1888) on cpu {}: r4 {:08X} "
                  "r5 {:08X}, lr {:08X}",
                  renderer::Cpu(ctx, base), ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
   }
@@ -583,7 +707,7 @@ extern "C" REX_FUNC(sub_822B1888) {
 extern "C" REX_FUNC(sub_822B1748) {
   REX_FUNC_PROLOGUE();
   if (renderer::TilingLog()) {
-    ITC_LOG_INFO("native renderer: tiling: callback 822B1748({:08X}) on cpu {}", ctx.r3.u32,
+    SBX_LOG_INFO("renderer: tiling: callback 822B1748({:08X}) on cpu {}", ctx.r3.u32,
                  renderer::Cpu(ctx, base));
   }
   __imp__sub_822B1748(ctx, base);
@@ -595,7 +719,7 @@ extern "C" REX_FUNC(sub_822B1450) {
   bool log = renderer::TilingLog();
   uint32_t state = log ? guest::LoadU32(base, block) : 0;
   if (log) {
-    ITC_LOG_INFO("native renderer: tiling: worker job 822B1450({:08X}) on cpu {}: +0 {:08X} +4 "
+    SBX_LOG_INFO("renderer: tiling: worker job 822B1450({:08X}) on cpu {}: +0 {:08X} +4 "
                  "{:08X}; state +4 {:08X} +396 {:08X}",
                  block, renderer::Cpu(ctx, base), state, guest::LoadU32(base, block + 4),
                  state ? guest::LoadU32(base, state + 4) : 0,
@@ -603,22 +727,17 @@ extern "C" REX_FUNC(sub_822B1450) {
   }
   __imp__sub_822B1450(ctx, base);
   if (log) {
-    ITC_LOG_INFO("native renderer: tiling: worker job done on cpu {}: state +4 {:08X} +396 {:08X}",
+    SBX_LOG_INFO("renderer: tiling: worker job done on cpu {}: state +4 {:08X} +396 {:08X}",
                  renderer::Cpu(ctx, base), state ? guest::LoadU32(base, state + 4) : 0,
                  state ? guest::LoadU32(base, state + 396) : 0);
   }
 }
 
-// The library's deferred kick: r3 device, r4 returned as is, r5 address,
-// r6 size in words, r7 interrupts the buffer will raise, r8 the list of
-// deferred kicks (device +13036). While interrupts are outstanding (device
-// +10868) it queues the buffer for the worker thread (sub_822B1678, woken
-// by sub_822B1748) to kick once the GPU reaches them; otherwise it adds r7
-// and kicks. The GPU's lag behind the CPU is why it exists. In exclusive
-// mode every kick completes at once, so nothing is ever deferred: kick
-// straight away and leave the count at 0. (Delivering the interrupts at
-// the kick instead raced the worker against the render thread and drove
-// the count below 0, hanging loading screens.)
+// Deferred kick (sub_8229C1F8): r3 device, r4 returned as is, r5 address,
+// r6 size in words, r7 interrupts it will raise, r8 the deferred list
+// (device +13036). Every kick completes at once here, so kick straight away
+// and leave kDevicePendingKicks at 0. Delivering the interrupts instead races
+// the worker against the render thread and hangs loading screens.
 extern "C" REX_FUNC(sub_8229C1F8) {
   REX_FUNC_PROLOGUE();
   uint32_t device = ctx.r3.u32, result = ctx.r4.u32;

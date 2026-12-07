@@ -1,5 +1,3 @@
-// UCL decompression: see ucl.h.
-
 #include "game/ucl.h"
 
 #include <cstring>
@@ -14,8 +12,7 @@ uint32_t ReadBigEndian(const uint8_t* at) {
 
 constexpr size_t kHeaderSize = 18;  // The first block's unpacked size follows.
 
-// NRV2B's input: literal bytes, and control bits taken one at a time from
-// 32-bit little-endian words, highest bit first.
+// Control bits come from 32-bit little-endian words, highest bit first.
 class BitReader {
  public:
   explicit BitReader(std::span<const uint8_t> in) : in_(in) {}
@@ -66,7 +63,7 @@ BlockResult UnpackBlock(std::span<const uint8_t> in, std::span<uint8_t> out) {
   auto result = [&](BlockStatus status) { return BlockResult{status, written, reader.position()}; };
 
   for (;;) {
-    // A 1 bit: one literal byte.
+    // 1 bit: a literal byte.
     while (reader.Bit()) {
       if (written >= out.size()) {
         return result(BlockStatus::kOutputOverrun);
@@ -77,8 +74,7 @@ BlockResult UnpackBlock(std::span<const uint8_t> in, std::span<uint8_t> out) {
       return result(BlockStatus::kInputOverrun);
     }
 
-    // A match. Its offset's high part, as an Elias-gamma-like code; 2 means
-    // "the same offset as the last match".
+    // Match offset's high part, Elias-gamma-like; 2 reuses the last offset.
     uint32_t offset_code = 1;
     do {
       offset_code = offset_code * 2 + reader.Bit();
@@ -91,7 +87,6 @@ BlockResult UnpackBlock(std::span<const uint8_t> in, std::span<uint8_t> out) {
       last_offset = offset + 1;
     }
 
-    // Its length: two bits, or a longer code when both are 0.
     uint32_t length = reader.Bit();
     length = length * 2 + reader.Bit();
     if (length == 0) {
@@ -110,7 +105,7 @@ BlockResult UnpackBlock(std::span<const uint8_t> in, std::span<uint8_t> out) {
     if (last_offset > written || written + length > out.size()) {
       return result(BlockStatus::kOutputOverrun);
     }
-    // Byte by byte: a match may overlap what it's copying.
+    // Byte by byte: a match may overlap its source.
     for (uint32_t i = 0; i < length; i++, written++) {
       out[written] = out[written - last_offset];
     }
@@ -166,15 +161,13 @@ bool Unpack(std::span<const uint8_t> stream, std::span<uint8_t> out, const CopyF
     at += stored;
 
     if (stored < unpacked) {
-      // Compressed. The game counts the block's stated size, not what the
-      // decoder wrote.
+      // The game counts the block's stated size, not what the decoder wrote.
       if (written + unpacked > out.size()) {
         return false;
       }
       UnpackBlock(data, out.subspan(written, unpacked));
       written += unpacked;
     } else {
-      // Stored as is.
       if (written + stored > out.size()) {
         return false;
       }

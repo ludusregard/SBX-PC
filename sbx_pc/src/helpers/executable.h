@@ -1,5 +1,4 @@
-// The folder the executable is in, as plain C++: where cache/ and saves/
-// go.
+// The executable's folder, where cache/ and saves/ go.
 
 #pragma once
 

@@ -1,8 +1,5 @@
-// The scene parts' point records: for each of a car's parts (bumpers,
-// doors, lights, mufflers, the cockpit's and interior's parts, the lights,
-// the traffic cars, the wheels' tires, rims and brakes) a record of the
-// model node and shape it's found under, in groups whose defaults name the
-// shapes.
+// Scene part point records: for each car part, the model node or shape it's found under.
+// The group defaults name the shapes.
 
 #pragma once
 
@@ -15,14 +12,13 @@ namespace game {
 using guest::i32_be;
 using guest::u32_be;
 
-// One part's point: where it's found in the model (by node or by shape
-// name), and its matrix and points.
+// One part's lookup (node or shape name), its matrix and points.
 struct PointRecord {
   u32_be unknown_0;
   u32_be unknown_4;
   u32_be unknown_8;
   uint8_t unknown_12[4];
-  Vector points[9];  // A matrix (identity after a clear), then five points.
+  Vector points[9];  // Matrix (identity after a clear), then five points.
   char node[32];
   char shape[32];
   i32_be unknown_224;
@@ -35,8 +31,7 @@ GUEST_OFFSET(PointRecord, node, 160);
 GUEST_OFFSET(PointRecord, shape, 192);
 GUEST_OFFSET(PointRecord, unknown_228, 228);
 
-// A group with a header before its records; the header's first word points
-// at the scene object's record once the object is reset.
+// Header, then records. The first word points at the scene object's record once it's reset.
 template <int N>
 struct PointGroup {
   u32_be record;
@@ -47,7 +42,6 @@ struct PointGroup {
 };
 static_assert(sizeof(PointGroup<1>) == 256);
 
-// A door: 25 records, then four points.
 struct DoorPoints {
   PointRecord records[25];
   uint8_t unknown_6000[16];
@@ -202,12 +196,11 @@ GUEST_OFFSET(WheelPoints, rims_b, 7200);
 GUEST_OFFSET(WheelPoints, brakes, 10688);
 GUEST_SIZE(WheelPoints, 16576);
 
-// The scene objects the point tables belong to. Each is reset with a copy
-// of [0x826B2B24] (writable) at its end.
+// Scene objects that own the point tables. Each is reset from a copy of [0x826B2B24].
 struct SceneParts {
   uint8_t unknown_0[24];
-  u32_be unknown_24;  // SceneParts::Link's car model,
-  u32_be unknown_28;  // and its skeleton.
+  u32_be unknown_24;  // Car model (SceneParts::Link).
+  u32_be unknown_28;  // Skeleton.
   uint8_t unknown_32[68];
   u32_be unknown_100;
   u32_be unknown_104;
@@ -218,7 +211,7 @@ struct SceneParts {
   u32_be unknown_37248;  // SceneParts::SetRecord.
   uint8_t unknown_37252[28];
   u32_be unknown_37280;
-  u32_be unknown_37284;  // Its model record: +4 its kind.
+  u32_be unknown_37284;  // Model record; +4 is its kind.
 };
 GUEST_OFFSET(SceneParts, record, 108);
 GUEST_OFFSET(SceneParts, points, 176);
@@ -245,8 +238,8 @@ GUEST_OFFSET(SceneCockpit, unknown_4316, 4316);
 
 struct SceneInterior {
   uint8_t unknown_0[24];
-  // SceneInterior::Link's car model and its skeleton and node block, then
-  // the object its record is also copied to (at its +28).
+  // Car model, skeleton, node block (SceneInterior::Link), then the object its record
+  // is also copied to (at its +28).
   u32_be unknown_24[4];
   InteriorRecord record;
   InteriorPoints points;
@@ -263,7 +256,7 @@ GUEST_OFFSET(SceneInterior, unknown_11668, 11668);
 struct SceneLights {
   uint8_t unknown_0[24];
   u32_be unknown_24;
-  u32_be pool4_object;  // The lights' pool 4 object.
+  u32_be pool4_object;
   Pool4Record record;
   uint8_t unknown_84[12];
   LightPoints points;
@@ -302,7 +295,6 @@ struct SceneWheels {
 GUEST_OFFSET(SceneWheels, points, 192);
 GUEST_OFFSET(SceneWheels, unknown_16784, 16784);
 
-// Three blocks of points a scene model keeps.
 struct SceneModelBlock {
   uint8_t unknown_0[16];
   Vector points_16[4];
@@ -315,7 +307,7 @@ GUEST_OFFSET(SceneModelBlock, points_80, 80);
 GUEST_OFFSET(SceneModelBlock, points_336, 336);
 GUEST_OFFSET(SceneModelBlock, points_656, 656);
 
-// A morph: its two inputs at +8 and +12 (Morph::Run).
+// Morph (Morph::Run).
 struct Morph {
   uint8_t unknown_0[8];
   u32_be input_a;

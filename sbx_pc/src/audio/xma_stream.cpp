@@ -30,9 +30,7 @@ void Le32(uint8_t*& p, uint32_t v) {
   Le16(p, uint16_t(v >> 16));
 }
 
-// Whether a packet's data has arrived: an XMA packet's header is never zero
-// (XMA1's always has bit 27 set), so 16 zero bytes are memory not yet read
-// into.
+// An XMA1 header always has bit 27 set, so 16 zero bytes are data not yet loaded.
 bool Loaded(const uint8_t* packet) {
   for (int i = 0; i < 16; i++) {
     if (packet[i]) {
@@ -79,8 +77,8 @@ bool Stream::Begin(const uint8_t* data, uint32_t size, uint32_t channels,
   decoder->context = avcodec_alloc_context3(codec);
   decoder->context->sample_rate = int(sample_rate);
   av_channel_layout_default(&decoder->context->ch_layout, int(channels));
-  // XMA2WAVEFORMATEX after WAVEFORMATEX (34 bytes, little-endian): the
-  // decoder reads the stream count and the channel mask.
+  // XMA2WAVEFORMATEX after WAVEFORMATEX (34 bytes, little-endian); the
+  // decoder reads the stream count and channel mask.
   constexpr int kExtraSize = 34;
   decoder->context->extradata =
       static_cast<uint8_t*>(av_mallocz(kExtraSize + AV_INPUT_BUFFER_PADDING_SIZE));
@@ -144,8 +142,8 @@ void Stream::SetLoop(uint32_t start_bit, uint32_t end_bit, uint32_t skip_subfram
   ResolvePoints();
 }
 
-// The start and the loop, once the data up to their frames is fed (loaded):
-// frames are found by walking them (xma_packets.h), which reads the data.
+// Resolves the start and loop once the data up to their frames is fed, since
+// finding frames walks the data.
 void Stream::ResolvePoints() {
   const uint32_t fed_bits = fed_ * 8;
   if (start_pending_ && (start_bit_ < fed_bits || flushed_)) {
@@ -230,9 +228,8 @@ uint32_t Stream::Contiguous(uint32_t cap) const {
 }
 
 uint32_t Stream::LoopEnd() const {
-  // The decoder's output can end a little before the loop end (the last
-  // frame's subframes): the loop jumps where the samples end (bgm_tmp_04's
-  // loop end is 290 samples past them).
+  // The decoded samples can end before the loop end (bgm_tmp_04's is 290
+  // samples past them); the loop jumps where they end.
   return std::min(loop_end_, total_);
 }
 

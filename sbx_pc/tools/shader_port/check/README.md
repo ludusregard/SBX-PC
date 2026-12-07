@@ -9,10 +9,10 @@ so any device works; Mesa's software device (lavapipe) is enough.
 | File | What |
 |---|---|
 | `check_ports.py` | The driver: for each shader, a few random cases; prints `ok` or the first mismatch. |
-| `translate.cpp`, `translate_stubs.cpp` | The SDK's translator, set up as the renderer sets it up (`src/renderer/vulkan/shaders.cpp`). |
+| `translate.cpp`, `translate_stubs.cpp` | The SDK's translator, set up as the renderer sets it up (`src/renderer/shaders.cpp`). |
 | `vkdiff.cpp` | Runs the two shaders: a pixel shader over a 32x32 target, fed by `pixel_test.vert`; a vertex shader on points, its outputs recorded by `vertex_test.geom`. |
-| `port_hookup.cpp` | The renderer's own lookup and fitting (`src/renderer/vulkan/shader_ports.cpp`) from the command line: finds the port by the patched microcode and makes its SPIR-V. |
-| `specialize.cpp` | `SpecializePort` (`src/renderer/vulkan/port_spirv.cpp`) alone, for checking ports before they're in the table. |
+| `port_hookup.cpp` | The renderer's own lookup and fitting (`src/renderer/shader_ports.cpp`) from the command line: finds the port by the patched microcode and makes its SPIR-V. |
+| `specialize.cpp` | `SpecializePort` (`src/renderer/port_spirv.cpp`) alone, for checking ports before they're in the table. |
 | `build.sh` | Builds the tools. |
 
 On Linux or WSL with g++ 13 or later, the Vulkan headers and loader
@@ -22,7 +22,7 @@ On Linux or WSL with g++ 13 or later, the Vulkan headers and loader
 ./build.sh <rexglue-sdk folder>
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json python3 check_ports.py \
     --translate build/translate --vkdiff build/vkdiff --specialize build/specialize \
-    --hookup build/port_hookup --ports ../../../src/renderer/vulkan/glsl/game \
+    --hookup build/port_hookup --ports ../../../src/renderer/shaders/game \
     <BUILD_OUT folder> <BUILD_CRS_OUT folder>
 ```
 
@@ -40,12 +40,12 @@ exponent bias settings; texture contents and signs. `--cases` sets how
 many cases a shader gets (default 4), `--seed` the random seed, and
 `--keep <folder>` keeps a mismatch's files.
 
-**Hand-written shaders** (`src/renderer/vulkan/glsl/materials/`, see
+**Hand-written shaders** (`src/renderer/shaders/materials/`, see
 `docs/shaders.md`) don't match bit for bit, so they're checked with a
 tolerance. Write their full sources first, then point `--ports` there:
 
 ```
-cd ../../../src/renderer/vulkan/glsl && python3 compile_game.py --emit /tmp/shaders && cd -
+cd ../../../src/renderer/shaders && python3 compile_game.py --emit /tmp/shaders && cd -
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json python3 check_ports.py \
     --translate build/translate --vkdiff build/vkdiff --specialize build/specialize \
     --ports /tmp/shaders --tolerance 1e-4 <shader files or folders>

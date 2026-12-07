@@ -1,14 +1,10 @@
-// The XAudio library's small pieces as our own C++ (--native_xaudio, on by
-// default): the voices', codecs' and allocator's vtables set and torn
-// down, the reverb's defaults, the codecs' packet lists, and the library's
-// allocation calls. The mixer and the codecs' decoding stay recompiled.
+// XAudio's small helpers in C++ (--native_xaudio): vtable setup and teardown,
+// reverb defaults, codec packet lists, allocation. The mixer and decoding stay recompiled.
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_xaudio, true, "Overrides", "Audio",
-                 "Our own C++ for the XAudio library's constructors, destructors and small "
-                 "set-ups instead of the recompiled functions");
+SBX_SETTING_BOOL(native_xaudio, true, "Overrides", "Audio", "XAudio helpers.");
 
 namespace {
 
@@ -19,7 +15,6 @@ using guest::Guest;
 using guest::u16_be;
 using guest::u32_be;
 
-// The classes' vtables.
 constexpr uint32_t kVoiceRootVtable = 0x82047590;  // The base every voice part ends as.
 constexpr uint32_t kVoiceOutputsVtable = 0x82047A08;
 constexpr uint32_t kAllocatorVtable = 0x82047838;
@@ -34,8 +29,7 @@ constexpr uint32_t kPcmCodecVtables[3] = {0x820489E8, 0x820489C0, 0x82048968};
 // The mixer's engine, for its callback.
 constexpr uint32_t kMixerEngine = 0x82957364;
 
-// Two rings of packets, each a list head linked to itself while empty,
-// and the block their packets are in.
+// Two packet rings, each head linked to itself while empty.
 struct PacketLists {
   struct Ring {
     u32_be next;
@@ -52,7 +46,7 @@ GUEST_SIZE(PacketLists, 28);
 struct CodecBase {
   u32_be vtable;
   PacketLists packets;
-  uint8_t format[56];  // The wave format it decodes.
+  uint8_t format[56];  // Wave format.
   u16_be unknown_88[2];
   f32_be unknown_92[2];
   uint8_t unknown_100[48];
@@ -86,7 +80,6 @@ struct Allocator {
   u32_be unknown_24;
 };
 
-// The reverb's settings.
 struct ReverbCore {
   u32_be unknown_0[4];
   uint8_t unknown_16[8];
@@ -139,8 +132,7 @@ void DestroyXAudioCodec(Guest& g, XAudioCodec* codec) {
   }                                 \
   Guest g(ctx, base);
 
-// XAudioSourceVoice and XAudioSubmixVoice::DeletingDestructor: r3 the
-// voice, destroyed (recompiled). Return it.
+// XAudioSourceVoice and XAudioSubmixVoice::DeletingDestructor
 extern "C" REX_FUNC(sub_82447AF0) {
   SBX_XAUDIO_FALLBACK(sub_82447AF0)
   const uint32_t voice = ctx.r3.u32;
@@ -155,7 +147,7 @@ extern "C" REX_FUNC(sub_824483B0) {
   ctx.r3.u64 = voice;
 }
 
-// XAudio::Alloc and XAudio::Free: r4 and r5 on to XMemAlloc and XMemFree.
+// XAudio::Alloc and XAudio::Free: forwarded to XMemAlloc and XMemFree.
 extern "C" REX_FUNC(sub_82447F90) {
   SBX_XAUDIO_FALLBACK(sub_82447F90)
   g.Call(sub_82295118, ctx.r4.u32, ctx.r5.u32);
@@ -166,20 +158,19 @@ extern "C" REX_FUNC(sub_82447FA0) {
   g.Call(sub_822951B0, ctx.r4.u32, ctx.r5.u32);
 }
 
-// XAudioVoice::SetRootVtable: r3 the voice part. Returns it.
+// XAudioVoice::SetRootVtable
 extern "C" REX_FUNC(sub_82448AB0) {
   SBX_XAUDIO_FALLBACK(sub_82448AB0)
   At<VtablePair>(ctx.r3.u32)->first = kVoiceRootVtable;
 }
 
-// XAudio::MixerCallback: the mixer's engine run (recompiled).
+// XAudio::MixerCallback
 extern "C" REX_FUNC(sub_82448B90) {
   SBX_XAUDIO_FALLBACK(sub_82448B90)
   g.Call(sub_82444FB8, *At<u32_be>(kMixerEngine));
 }
 
-// XAudioDefaultAllocator::~XAudioDefaultAllocator: r3 the allocator.
-// Returns it.
+// XAudioDefaultAllocator::~XAudioDefaultAllocator
 extern "C" REX_FUNC(sub_82449498) {
   SBX_XAUDIO_FALLBACK(sub_82449498)
   Allocator* allocator = At<Allocator>(ctx.r3.u32);
@@ -190,7 +181,7 @@ extern "C" REX_FUNC(sub_82449498) {
   ctx.r3.u64 = AddressOf(allocator);
 }
 
-// XAudioMatrix::Destruct: r3 the matrix. Returns it.
+// XAudioMatrix::Destruct
 extern "C" REX_FUNC(sub_8244DCE0) {
   SBX_XAUDIO_FALLBACK(sub_8244DCE0)
   VtablePair* matrix = At<VtablePair>(ctx.r3.u32);
@@ -199,13 +190,13 @@ extern "C" REX_FUNC(sub_8244DCE0) {
   matrix->second = kVoiceRootVtable;
 }
 
-// XAudioCodec::Destruct: r3 the codec.
+// XAudioCodec::Destruct
 extern "C" REX_FUNC(sub_8244E760) {
   SBX_XAUDIO_FALLBACK(sub_8244E760)
   DestroyXAudioCodec(g, At<XAudioCodec>(ctx.r3.u32));
 }
 
-// XAudioVoice::ConstructOutputs: r3 the voice part. Returns it.
+// XAudioVoice::ConstructOutputs
 extern "C" REX_FUNC(sub_8244EDC0) {
   SBX_XAUDIO_FALLBACK(sub_8244EDC0)
   VtablePair* voice = At<VtablePair>(ctx.r3.u32);
@@ -214,7 +205,7 @@ extern "C" REX_FUNC(sub_8244EDC0) {
   ctx.r3.u64 = AddressOf(voice);
 }
 
-// ReverbCore::Defaults: r3 the reverb. Returns it.
+// ReverbCore::Defaults
 extern "C" REX_FUNC(sub_82450598) {
   SBX_XAUDIO_FALLBACK(sub_82450598)
   ReverbCore* reverb = At<ReverbCore>(ctx.r3.u32);
@@ -232,13 +223,13 @@ extern "C" REX_FUNC(sub_82450598) {
   }
 }
 
-// ReverbCore::SetStereo: r3 the reverb, r4 the setting. Returns r3.
+// ReverbCore::SetStereo
 extern "C" REX_FUNC(sub_82450A58) {
   SBX_XAUDIO_FALLBACK(sub_82450A58)
   At<ReverbCore>(ctx.r3.u32)->stereo = ctx.r4.u32;
 }
 
-// CodecBase::CodecBase: r3 the codec; its packet rings empty. Returns it.
+// CodecBase::CodecBase
 extern "C" REX_FUNC(sub_82452980) {
   SBX_XAUDIO_FALLBACK(sub_82452980)
   CodecBase* codec = At<CodecBase>(ctx.r3.u32);
@@ -246,14 +237,13 @@ extern "C" REX_FUNC(sub_82452980) {
   InitPacketLists(&codec->packets);
 }
 
-// CodecBase::~CodecBase: r3 the codec.
+// CodecBase::~CodecBase
 extern "C" REX_FUNC(sub_824529C0) {
   SBX_XAUDIO_FALLBACK(sub_824529C0)
   DestroyCodecBase(g, At<CodecBase>(ctx.r3.u32));
 }
 
-// CodecBase::Init: r3 the codec, r4 its wave format, r5 how many packets,
-// r7 the allocator they come from.
+// CodecBase::Init: r4 wave format, r5 packet count, r7 allocator.
 extern "C" REX_FUNC(sub_824529D8) {
   SBX_XAUDIO_FALLBACK(sub_824529D8)
   CodecBase* codec = At<CodecBase>(ctx.r3.u32);
@@ -271,7 +261,7 @@ extern "C" REX_FUNC(sub_824529D8) {
   g.Call(sub_82456620, &codec->packets, packets, allocator);  // PacketLists::Allocate
 }
 
-// PcmCodec::~PcmCodec: r3 the codec. Returns it.
+// PcmCodec::~PcmCodec
 extern "C" REX_FUNC(sub_824554E8) {
   SBX_XAUDIO_FALLBACK(sub_824554E8)
   PcmCodec* codec = At<PcmCodec>(ctx.r3.u32);
@@ -282,7 +272,7 @@ extern "C" REX_FUNC(sub_824554E8) {
   ctx.r3.u64 = AddressOf(codec);
 }
 
-// PacketLists::Clear: r3 the lists; both rings emptied (recompiled).
+// PacketLists::Clear
 extern "C" REX_FUNC(sub_824565E8) {
   SBX_XAUDIO_FALLBACK(sub_824565E8)
   PacketLists* lists = At<PacketLists>(ctx.r3.u32);
@@ -290,13 +280,13 @@ extern "C" REX_FUNC(sub_824565E8) {
   g.Call(sub_824448F0, &lists->free);
 }
 
-// PacketLists::Init: r3 the lists. Returns them.
+// PacketLists::Init
 extern "C" REX_FUNC(sub_824566E0) {
   SBX_XAUDIO_FALLBACK(sub_824566E0)
   InitPacketLists(At<PacketLists>(ctx.r3.u32));
 }
 
-// XAudioVoice::SetFormatWords: r3 the voice, r4 the two words. Returns r3.
+// XAudioVoice::SetFormatWords
 extern "C" REX_FUNC(sub_8244F7C8) {
   SBX_XAUDIO_FALLBACK(sub_8244F7C8)
   Voice* voice = At<Voice>(ctx.r3.u32);

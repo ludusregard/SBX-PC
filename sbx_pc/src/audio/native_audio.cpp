@@ -1,28 +1,22 @@
-// Our own audio output, ported from ITC-Recomp (src/audio/native_audio.cpp,
-// its docs/native-audio.md, step 1).
+// Our own audio output. The game's XAudio mixes 6-channel frames in guest code
+// and hands them to a render driver. The SDK's Audio Worker polls a 9-handle
+// wait (most of a core); here one guest thread runs each client's mixer
+// whenever SDL has played a frame, and sleeps on a condition variable otherwise.
+// The SDK's XMA decoder is still set up and shut down here, as its audio system does.
 //
-// The game's XAudio mixes on the CPU (guest code) and hands 6-channel frames
-// to a render driver. The SDK's driver runs the mixer on its Audio Worker
-// thread, whose wait on 9 handles polls (WaitMultiple's trylock loop; ~80% of
-// a core in ITC's profile). Here the game's driver object calls ours
-// instead: one guest thread runs each client's mixer whenever SDL has played
-// a frame, waiting on a condition variable in between. The frames are
-// converted for SDL with the SDK driver's numbers (audio/output_mix.h).
-//
-// Unlike ITC (which decodes XMA itself since its B2), the SDK's XMA decoder
-// is kept: it's set up and shut down here as the SDK's own audio system does.
-//
-// The game's driver object (AudioRenderDriver, docs/functions.md): Register
-// sub_8244D0A0, Submit sub_8244D128, Destroy sub_8244D188 (ITC 824657E0,
-// 82465870, 824658C8).
+// AudioRenderDriver: Register sub_8244D0A0, Submit sub_8244D128, Destroy
+// sub_8244D188. See docs/audio.md.
 
 #include "audio/native_audio.h"
 
 #include "audio/output_mix.h"
+#include "base/log.h"
+#include "base/settings.h"
 
 #include "guest.h"
 
-#ifdef SBX_VULKAN_RENDERER
+#include "hooks/intro_movie.h"
+#ifdef SBX_RENDERER
 #include "movies/player.h"
 #endif
 
@@ -52,6 +46,9 @@
 
 REXCVAR_DECLARE(int32_t, audio_maxqframes);
 
+SBX_SETTING_BOOL(log_audio_stats, false, "Logging", "Audio",
+                 "Every 10 s, each audio client's frames played and gaps.");
+
 namespace native_audio {
 namespace {
 
@@ -76,17 +73,14 @@ SbxAudioSystem* g_system = nullptr;
 struct Client {
   bool in_use = false;
   uint32_t callback = 0;
-  // Guest word holding the callback's argument; the callback gets its
-  // address, as from the SDK's driver.
+  // Guest word holding the callback's argument; the callback gets its address.
   uint32_t wrapped_arg = 0;
-  // Mixer calls allowed before SDL plays another frame (the SDK's
-  // semaphore count).
+  // Mixer calls allowed before SDL plays another frame.
   uint32_t credits = 0;
   std::deque<std::unique_ptr<Frame>> queued;
   std::vector<std::unique_ptr<Frame>> unused;
   SDL_AudioStream* stream = nullptr;
   int device_channels = 2;
-  // Diagnostics, logged every 10 s.
   uint64_t frames_played = 0;
   uint64_t silence_fills = 0;
   uint64_t logged_frames_played = 0;
@@ -112,8 +106,8 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
     return std::make_unique<SbxAudioSystem>(function_dispatcher);
   }
 
-  // The SDK's XMA decoder (its thread and the XMA registers), as the base
-  // class sets it up, and our thread in place of its Audio Worker.
+  // The SDK's XMA decoder as the base class sets it up, and our thread in
+  // place of its Audio Worker.
   X_STATUS Setup(rex::system::KernelState* kernel_state) override {
     X_STATUS result = xma_decoder_->Setup(kernel_state);
     if (result) {
@@ -146,8 +140,7 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
     }
     wake_.notify_all();
     if (thread_) {
-      // The thread may be inside the game's mixer; give it time to return
-      // before terminating, as the SDK's worker does.
+      // The thread may be inside the game's mixer; give it time to return.
       rex::thread::Thread* host_thread = thread_->thread();
       bool exited = host_thread && rex::thread::Wait(host_thread, false,
                                                      std::chrono::milliseconds(500)) ==
@@ -165,7 +158,6 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
     }
   }
 
-  // Returns the driver handle, or 0.
   uint32_t Register(uint32_t callback, uint32_t callback_arg) {
     size_t index = kMaxClients;
     {
@@ -201,7 +193,6 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
     }
     REXLOG_INFO("native audio: client {} registered: callback {:08X}, argument {:08X}", index,
                  callback, callback_arg);
-    // SDL starts asking for frames once the device is resumed.
     SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(stream));
     wake_.notify_all();
     return kHandleBase | uint32_t(index);
@@ -213,8 +204,7 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
       REXLOG_ERROR("native audio: unregistering unknown driver handle {:08X}", handle);
       return;
     }
-    // Destroying the stream stops its SDL callback; do it outside our lock,
-    // which that callback takes.
+    // Destroy the stream outside our lock: its SDL callback takes it.
     SDL_AudioStream* stream;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -273,8 +263,8 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
   void DestroyDriver(rex::audio::AudioDriver*) override {}
 
  private:
-  // Runs each client's mixer while it has credits. The mixer submits its
-  // frame (Submit) before returning.
+  // Runs each client's mixer while it has credits. The mixer calls Submit
+  // before returning.
   void ThreadMain() {
     auto* thread_state = thread_->thread_state();
     std::unique_lock<std::mutex> lock(mutex_);
@@ -347,7 +337,6 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
     }
     size_t index = reinterpret_cast<size_t>(userdata);
     std::array<float, kFrameSamples> data;
-    // A frame of silence, for a movie's sound where the mixer has none.
     static const Frame kSilence{};
     bool played = false;
     {
@@ -355,10 +344,9 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
       Client& client = self->clients_[index];
       const int len = int(sizeof(float)) * int(kChannelSamples) * client.device_channels;
       while (additional_amount > 0) {
-        // The playing movie's sound, if any, for this frame's time (ITC's
-        // docs/native-movies.md: its stereo added to the front channels).
+        // The playing movie's stereo, added to the front channels.
         std::array<float, 2 * kChannelSamples> movie{};
-#ifdef SBX_VULKAN_RENDERER
+#ifdef SBX_RENDERER
         movies::MixSoundingAudio(movie.data(), kChannelSamples);
 #endif
         auto convert = [&](const Frame& frame) {
@@ -370,7 +358,11 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
             audio::ToInterleavedStereo(frame.data(), kChannelSamples, data.data(), movie.data());
           }
         };
-        if (client.queued.empty()) {
+        if (hooks::IntroMovie_HoldsGameAudio()) {
+          // During the intro the game's audio is paused, not muted: frames
+          // stay queued and give no credit, so the mixer and music stand still.
+          convert(kSilence);
+        } else if (client.queued.empty()) {
           convert(kSilence);
           client.silence_fills++;
         } else {
@@ -388,18 +380,18 @@ class SbxAudioSystem : public rex::audio::AudioSystem {
         }
         additional_amount -= len;
       }
-      // Silence fills are frames the mixer didn't have ready in time: heard
-      // as gaps or crackle.
+      // Silence fills are frames the mixer didn't have ready: heard as gaps.
       auto now = std::chrono::steady_clock::now();
       if (client.logged_at == std::chrono::steady_clock::time_point{}) {
         client.logged_at = now;
       } else if (now - client.logged_at >= std::chrono::seconds(10)) {
-        REXLOG_INFO("native audio: client {}: {} frames played, {} silence fills in {:.1f} s; {} "
-                     "queued",
-                     index, client.frames_played - client.logged_frames_played,
-                     client.silence_fills - client.logged_silence_fills,
-                     std::chrono::duration<double>(now - client.logged_at).count(),
-                     client.queued.size());
+        SBX_REXLOG_INFO_IF(log_audio_stats,
+                           "native audio: client {}: {} frames played, {} silence fills in {:.1f} s; {} "
+                            "queued",
+                            index, client.frames_played - client.logged_frames_played,
+                            client.silence_fills - client.logged_silence_fills,
+                            std::chrono::duration<double>(now - client.logged_at).count(),
+                            client.queued.size());
         client.logged_frames_played = client.frames_played;
         client.logged_silence_fills = client.silence_fills;
         client.logged_at = now;
@@ -432,11 +424,11 @@ void Configure(rex::RuntimeConfig& config) {
 
 using native_audio::g_system;
 
-// The game's render driver object (XAudio's): r3 = object; the callback's
-// argument at +12, the driver handle at +16 (checked in SBX's generated code).
+// The game's render driver object: r3 = object; the callback's argument at
+// +12, the driver handle at +16.
 
-// AudioRenderDriver::Register (ITC sub_824657E0): r4 = the mixer callback (0
-// only unregisters). Unregisters any earlier handle first. Returns 0 (S_OK).
+// AudioRenderDriver::Register (sub_8244D0A0): r4 = the mixer callback, 0 only
+// unregisters. Returns 0 (S_OK).
 extern "C" REX_FUNC(sub_8244D0A0) {
   REX_FUNC_PROLOGUE();
   if (!g_system) {
@@ -460,9 +452,8 @@ extern "C" REX_FUNC(sub_8244D0A0) {
   }
 }
 
-// AudioRenderDriver::Submit (ITC sub_82465870): r4 = the mixed buffer;
-// sub_82448738 (ITC sub_8245F718) gives its descriptor, whose third word (+8)
-// is the samples' address. Returns 0, or the descriptor's failure.
+// AudioRenderDriver::Submit (sub_8244D128): r4 = the mixed buffer;
+// sub_82448738 gives its descriptor, whose +8 is the samples' address.
 extern "C" REX_FUNC(sub_8244D128) {
   REX_FUNC_PROLOGUE();
   if (!g_system) {
@@ -481,9 +472,8 @@ extern "C" REX_FUNC(sub_8244D128) {
   ctx.r3.u64 = 0;
 }
 
-// AudioRenderDriver::Destroy (ITC sub_824658C8): unregisters the handle at
-// +16 if it's ours, so the original (which would call the kernel's
-// XAudioUnregisterRenderDriverClient) sees none.
+// AudioRenderDriver::Destroy (sub_8244D188): clears our handle first so the
+// original doesn't pass it to XAudioUnregisterRenderDriverClient.
 extern "C" REX_FUNC(sub_8244D188) {
   REX_FUNC_PROLOGUE();
   uint32_t object = ctx.r3.u32;

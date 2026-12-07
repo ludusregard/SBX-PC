@@ -1,4 +1,4 @@
-// The part models' meshes and materials, as far as they're worked out.
+// Part model meshes and materials.
 
 #pragma once
 
@@ -13,8 +13,7 @@ using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
 
-// A graphics buffer's header (a vertex or index buffer): +24 its data's
-// address.
+// A vertex or index buffer header.
 struct GpuBuffer {
   u32_be common;
   uint8_t unknown_4[20];
@@ -23,9 +22,6 @@ struct GpuBuffer {
 };
 GUEST_SIZE(GpuBuffer, 32);
 
-// A mesh's material (512 bytes): its colors (vertex c13, pixel c63 to c66),
-// shaders, blend and render states, textures and their sampler states, its
-// index buffer and draw words.
 struct Material {
   static constexpr uint32_t kKind1002 = 1002;  // Old name (material_passes.cpp): kPairTextureAndVinyl.
 
@@ -90,15 +86,14 @@ GUEST_OFFSET(Material, animation, 396);
 GUEST_OFFSET(Material, pass_mask, 404);
 GUEST_OFFSET(Material, category, 408);
 
-// A mesh's materials: the count, how many each of the two groups has
-// (Model::MaterialCount; group 1's follow group 0's), then the materials.
+// Group 1's materials follow group 0's.
 struct MaterialList {
   u32_be count;
   u32_be unknown_4;
   u32_be group_counts[2];
   Material materials[1];
 
-  // Material `index` of a group (Model::Material).
+  // Model::Material
   Material* InGroup(uint32_t index, uint32_t group) {
     return &materials[group == 0 ? index : group_counts[0] + index];
   }
@@ -106,9 +101,8 @@ struct MaterialList {
 GUEST_OFFSET(MaterialList, group_counts, 8);
 GUEST_OFFSET(MaterialList, materials, 16);
 
-// A skinned mesh's vertex weights: for each vertex its weight count, and
-// the weights (a Vector each, x, y, z used), one vertex's after another's;
-// then the skinned mesh's index buffer.
+// A skinned mesh's vertex weights: per-vertex counts, then the weights
+// back to back (a Vector each, x, y, z used).
 struct VertexWeights {
   u32_be vertex_count;
   u32_be unknown_4;
@@ -119,9 +113,7 @@ struct VertexWeights {
 };
 GUEST_SIZE(VertexWeights, 24);
 
-// A model's mesh (a shape, 544 bytes): its bounding box, its three vertex
-// streams (each a type, a stride and a size, a buffer and the buffer's
-// data), its materials and its skinning.
+// A model's mesh (a shape).
 struct Mesh {
   uint8_t unknown_0[96];
   Vector corners[8];  // The bounding box (Model::IsShapeVisible).
@@ -133,15 +125,15 @@ struct Mesh {
   uint8_t unknown_252[8];
   u32_be stream_type_1;  // With 9 or 10 (or stream 2's type 6) the mesh has two streams.
   u32_be stream_stride_1;
-  u32_be stream_size;  // Stream 1's.
+  u32_be stream_size;  // Stream 1.
   uint8_t unknown_272[4];
   u32_be stream_type_2;
   u32_be stream_stride_2;
-  u32_be stream2_size;      // Stream 2's.
-  GpuBuffer streams[3];     // The vertex buffers.
-  u32_be vertex_data;       // Stream 0's data.
-  u32_be stream_data;       // Stream 1's.
-  u32_be stream2_data;      // Stream 2's.
+  u32_be stream2_size;
+  GpuBuffer streams[3];
+  u32_be vertex_data;       // Stream 0.
+  u32_be stream_data;       // Stream 1.
+  u32_be stream2_data;
   ptr<MaterialList> materials;
   u32_be unknown_400;  // Made an address in the header copy.
   u32_be unknown_404;  // Made an address in the header copy.
@@ -150,11 +142,13 @@ struct Mesh {
   uint8_t unknown_416[4];
   u32_be skin_stream_2;
   uint8_t unknown_424[4];
-  u32_be skinned;           // 1 for a skinned mesh (it has only stream 0's buffer).
+  u32_be skinned;           // A skinned mesh has only stream 0's buffer.
   u32_be sampler_28_value;  // Sampler state 28 of samplers 0-3.
-  uint8_t unknown_436[108];
+  u32_be sort_offset;  // Added to the draw order its draws are sorted by (Accessory::DrawShape).
+  uint8_t unknown_440[104];
 };
 GUEST_SIZE(Mesh, 544);
+GUEST_OFFSET(Mesh, sort_offset, 436);
 GUEST_OFFSET(Mesh, corners, 96);
 GUEST_OFFSET(Mesh, unknown_236, 236);
 GUEST_OFFSET(Mesh, stream_type_0, 244);
@@ -171,9 +165,7 @@ GUEST_OFFSET(Mesh, skin_stream_2, 420);
 GUEST_OFFSET(Mesh, skinned, 428);
 GUEST_OFFSET(Mesh, sampler_28_value, 432);
 
-// An XPR (the game's packed resources) a model or holder keeps: its header
-// (copied to normal memory) and data (physical memory), and the header's
-// records.
+// An XPR: header copied to normal memory, data in physical memory.
 struct XPR {
   union {
     struct {
@@ -189,8 +181,7 @@ struct XPR {
 };
 GUEST_SIZE(XPR, 24);
 
-// A record of an XPR's header: a named resource, its header at an offset
-// from the XPR's header.
+// A named resource in an XPR header; offset from the XPR header.
 struct XPRRecord {
   u32_be type;
   u32_be offset;
@@ -199,29 +190,27 @@ struct XPRRecord {
 };
 GUEST_SIZE(XPRRecord, 16);
 
-// A std::vector of guest pointers: its storage from first to end, the
-// elements up to last.
+// A guest std::vector of pointers.
 struct PointerVector {
   u32_be allocator;  // Never read.
   u32_be first;
   u32_be last;
   u32_be end;
 
-  // The element count and capacity as the game works them out (a signed
-  // shift of the byte distance).
+  // A signed shift of the byte distance, as the game does it.
   uint32_t Size() const { return first == 0 ? 0 : uint32_t(int32_t(last - first) >> 2); }
   uint32_t Capacity() const { return first == 0 ? 0 : uint32_t(int32_t(end - first) >> 2); }
 };
 GUEST_SIZE(PointerVector, 16);
 
-// A list of XPR objects by slot (XPRList::XPRList, sub_8257A150; vtable
-// 0x82069A94): a model's, and the texture provider the draws look their
-// textures up in (its vtable's slots 2 Reset, 4 Set, 5 and 6 the textures).
+// XPR objects by slot (XPRList::XPRList, sub_8257A150). Also the texture
+// provider draws look textures up in: vtable slots 2 Reset, 4 Set, 5 and 6
+// the textures.
 struct XPRList {
   static constexpr uint32_t kVtable = 0x82069A94;
 
   u32_be vtable;
-  PointerVector items;  // XPR objects by slot.
+  PointerVector items;
 };
 GUEST_SIZE(XPRList, 20);
 GUEST_OFFSET(XPRList, items, 4);
@@ -229,27 +218,27 @@ GUEST_OFFSET(XPRList, items, 4);
 struct Model {
   u32_be vtable;
   uint8_t unknown_4[12];
-  u32_be header_copy;   // Its mesh file's header, copied to normal memory.
-  u32_be vertex_data;   // Its vertex data, in physical memory.
-  u32_be shader_pairs;  // The address of its ShaderPairEntry array.
-  u32_be header;        // The header copy, as a MeshFileHeader; 0 before a load.
-  u32_be header_sections[2];  // The header's sections at its +20 and +24.
-  u32_be meshes;              // The address of its Mesh array.
-  u32_be header_section_44;   // The header's section at its +32.
+  u32_be header_copy;   // In normal memory.
+  u32_be vertex_data;   // In physical memory.
+  u32_be shader_pairs;  // ShaderPairEntry array.
+  u32_be header;        // MeshFileHeader; 0 before a load.
+  u32_be header_sections[2];  // The header's +20 and +24.
+  u32_be meshes;              // Mesh array.
+  u32_be header_section_44;   // The header's +32.
   union {
-    ptr<XPRList> texture_provider;  // Where its draws look textures up (its own XPR list once loaded).
+    ptr<XPRList> texture_provider;  // Its own XPR list once loaded.
     u32_be unknown_48;              // Old name (load_poll.cpp, scene_loaders.cpp).
   };
   uint8_t unknown_52[4];
   XPR xpr;
-  XPRList xpr_list;  // Its XPRs by slot: slot 0 the model's own.
+  XPRList xpr_list;  // Slot 0 the model's own.
   uint8_t unknown_100[12];
-  uint8_t skeleton[192];  // A Skeleton (SkeletonObject()).
+  uint8_t skeleton[192];  // SkeletonObject()
   TrackSet tracks[5];
   union {
-    struct {  // The header's counts (MeshFileHeader::counts).
+    struct {  // MeshFileHeader::counts
       u32_be header_count_0;
-      u32_be header_count_1;  // 0: no skeleton (as scene_loaders.cpp reads it).
+      u32_be header_count_1;  // 0: no skeleton.
       u32_be shape_count;
       u32_be header_count_3;
     };
@@ -275,8 +264,7 @@ GUEST_OFFSET(Model, shape_count, 412);
 GUEST_OFFSET(Model, shader_pair_count, 420);
 static_assert(sizeof(Skeleton) <= sizeof(Model::skeleton));
 
-// A mesh file's header (the part of the file copied to normal memory):
-// its counts and its sections' offsets from itself.
+// The part of a mesh file copied to normal memory. Offsets are from itself.
 struct MeshFileHeader {
   u32_be unknown_0;
   u32_be counts[4];          // To the model's +404 to +416 (+412 the shape count).
@@ -288,29 +276,27 @@ GUEST_OFFSET(MeshFileHeader, counts, 4);
 GUEST_OFFSET(MeshFileHeader, section_offsets, 20);
 GUEST_OFFSET(MeshFileHeader, has_skeleton, 76);
 
-// A mesh (part) file: its version, its sections' offsets from the header
-// copy, the header's and the vertex data's sizes (the data follows the
-// header), and the shaders' section's offset.
+// A mesh (part) file. Offsets are from the header copy; the vertex data
+// follows the header.
 struct MeshFile {
   static constexpr uint32_t kVersion = 0x00150000;
 
   u32_be version;
   uint8_t unknown_4[32];
-  u32_be skeleton;       // +36: the node file.
-  u32_be node_values;    // +40.
-  u32_be float4_tracks;  // +44: the +304 track set's.
-  u32_be float_tracks[2];  // +48, +52: the +324 and +344 sets'.
-  u32_be tracks_32;        // +56: the +364 set's.
-  u32_be tracks_208;       // +60: the +384 set's.
-  u32_be header_bytes;     // +64.
-  u32_be vertex_data_bytes;  // +68.
-  u32_be shaders;            // +72: from the file.
+  u32_be skeleton;       // The node file.
+  u32_be node_values;
+  u32_be float4_tracks;  // The model's +304 track set.
+  u32_be float_tracks[2];  // +324 and +344.
+  u32_be tracks_32;        // +364.
+  u32_be tracks_208;       // +384.
+  u32_be header_bytes;
+  u32_be vertex_data_bytes;
+  u32_be shaders;            // From the file.
 };
 GUEST_OFFSET(MeshFile, skeleton, 36);
 GUEST_OFFSET(MeshFile, header_bytes, 64);
 GUEST_OFFSET(MeshFile, shaders, 72);
 
-// A car part's model.
 struct PartModel {
   Model model;
   uint8_t unknown_424[8];
@@ -323,17 +309,14 @@ struct PartModel {
 GUEST_OFFSET(PartModel, unknown_432, 432);
 GUEST_OFFSET(PartModel, vinyl_textures, 444);
 
-// A row of the paint table (0x82003660).
+// A paint table row (0x82003660).
 struct PaintRecord {
   uint8_t unknown_0[48];
 };
 GUEST_SIZE(PaintRecord, 48);
 
-// --- The functions other files of the group call (models.cpp) ---
+// --- models.cpp ---
 
-// The models: construction and destruction, Model::Load (its mesh file
-// parsed, the XPR file when given made its own, its weights rounded), the
-// release of what it loaded, and a shape's materials.
 Model* ModelConstruct(guest::Guest& g, Model* model);  // sub_8257A1C0
 void ModelDestruct(guest::Guest& g, Model* model);     // sub_8257A858
 void ModelLoad(guest::Guest& g, Model* model, uint32_t file, uint32_t xpr_file);  // sub_8257C238
@@ -341,24 +324,21 @@ void ModelRelease(guest::Guest& g, Model* model);                               
 uint32_t MaterialCount(Model* model, uint32_t shape, int32_t group);              // sub_8257A3D8
 Material* ModelMaterial(Model* model, uint32_t shape, uint32_t index, int32_t group);  // sub_8257A420
 
-// Model::RecordShape: a shape's draws for one material group recorded as a
-// chunk; the chunk's header slot, or 0.
+// Model::RecordShape: returns the chunk's header slot, or 0.
 uint32_t ModelRecordShape(guest::Guest& g, Model* model, uint32_t shape, int32_t group,
                           uint32_t set_shaders, uint32_t pixel_color,
                           uint32_t vertex_scale);  // sub_8257AE50
 
-// XPRs and XPR lists.
 void XprConstruct(XPR* xpr);                                     // sub_8257C780
 void XprFree(guest::Guest& g, XPR* xpr);                         // sub_8257C9C0, sub_8257CA60
 void XprListConstruct(guest::Guest& g, XPRList* list, int32_t count);  // sub_8257A150
 
-// The shared shaders (0 before they're set) and the vertex declarations.
+// 0 before they're set.
 uint32_t SharedVertexShader(uint32_t pair);  // sub_8256F258
 uint32_t SharedPixelShader(uint32_t pair);   // sub_8256F280
 uint32_t VertexDeclaration(guest::Guest& g, int32_t first, int32_t second,
                            int32_t third);  // sub_8256F2A8
 
-// Skeleton::UpdateNodeMatrices: each node's matrix made from its parent's.
 void SkeletonUpdateNodeMatrices(guest::Guest& g, Skeleton* skeleton);  // sub_82581AA8
 
 }  // namespace game

@@ -14,6 +14,7 @@ These requirements apply to all code in `src/game/`.
 - Never reproduce PowerPC-style code, register manipulation, raw memory offsets, or instruction-by-instruction translations.
 - Use `unknown_<offset>` members for fields whose purpose has not yet been identified. Never access those fields through raw offsets.
 - Every struct must include appropriate `GUEST_SIZE` and `GUEST_OFFSET` checks for known layouts.
+- Type names are shared across `src/game/` (one `game::Wheel`, one `game::SceneLights`): a new struct gets a name no other header uses.
 
 ## Guest memory and functions
 
@@ -21,7 +22,8 @@ These requirements apply to all code in `src/game/`.
 - Recompiled functions must be called through `Guest::Call` and related helpers, with comments identifying the called function. Native functions are called directly (see "Leaving the Xbox code style").
 - Only read-only image data below `0x82074000` may be represented as literals.
 - Addresses at or above `0x82074000` are writable guest memory and must be read from guest memory when needed, even if the original image contains constants or zeros.
-- After converting a file, run `difftest` with `SBX_IMAGE` set. Writable data incorrectly converted into literals will appear as memory differences.
+- After converting a file, run `difftest` with `SBX_IMAGE` set. It loads only the read-only data, so writable data incorrectly converted into literals will appear as memory differences.
+- Calls into recompiled code set the argument registers the callee reads (`tools/native_gen/live.py` lists them) and nothing else; `Guest::Call` does this. The game was built with whole-program optimization, and a few callers read a register after a call when they know the callee doesn't touch it (String::Find's callers read r5 after the wildcard search): keep those.
 
 ## Leaving the Xbox code style
 
@@ -44,6 +46,8 @@ Where a recompiled function still calls ours, or ours calls it, its register use
 
 - Preserve behavior that the game actually depends on.
 - Do not reproduce incidental PowerPC execution quirks such as stack garbage, null-pointer reads, leftover registers, or NaN branch ordering unless a caller is demonstrated to depend on them.
+- Stack words: a function that copies stack words it never writes (uninitialized locals) is ported anyway. The native code writes 0 for those words, or, if the game always overwrites the field before reading it, leaves the write out and says so. The difftest masks exactly those words (listed per function, by object and offset). For every masked word, search the generated code and the native code for readers of that field: if anything reads it before overwriting it, stop and report it instead of guessing. Nothing is left recompiled for stack words alone.
+- Float math is written plainly, in float: a single add, subtract, multiply or divide in float gives the generated code's result. Fused steps (fmadds, fnmsubs) are `float(std::fma(...))` where the exact result matters (the physics). Arguments in f1 are the callers' doubles.
 - When behavior is uncertain, investigate the original implementation and its callers before deciding how to reproduce it.
 
 ## Project organization
@@ -52,6 +56,7 @@ Where a recompiled function still calls ours, or ours calls it, its register use
 - `src/hooks/` is reserved for SBX-specific functionality, such as the patch loader, custom music, autosave, and game fixes.
 - Every native game implementation must use the `src/game/` structure.
 - The previous register-oriented implementation style using tables and register manipulation in `src/hooks/` is deprecated and must not be reintroduced.
+- The game's std::map instances (the screen object's UvMap and UvColumn trees) stay recompiled. std::list and std::string are native (`native_std_list`, `native_std_string`) over the recompiled operator new and delete.
 
 ## Generators
 

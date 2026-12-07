@@ -1,15 +1,11 @@
-"""Writes a shader's microcode as GLSL for the native renderer.
+"""Writes a shader's microcode as GLSL for the renderer.
 
-One instruction becomes one statement (or a short block), with the constant
-table's names for the constants and the file's literal constants written in
-place. The result includes xe_interface.glsl, which holds what isn't the
-shader's own logic: the buffers, the fetches, the instructions that need
-more than an operator, and what happens before and after the shader.
+One instruction becomes one statement, with constant table names and literal
+constants written in place. The output includes xe_interface.glsl (buffers,
+fetches, multi-step instructions, shader prologue/epilogue).
 
-The port computes what the SDK's SPIR-V translator does, step for step, so
-the two give the same values (tools/shader_port/check compares them).
-Anything the translator does that the game's shaders don't use raises
-Unsupported, and the renderer keeps translating that shader."""
+Matches the SDK's SPIR-V translator step for step (check/ compares them).
+Translator features the game's shaders don't use raise Unsupported."""
 import re
 import struct
 from xenos_ucode import decode
@@ -293,8 +289,8 @@ class Port:
         """The scalar operation's result (a float expression); side effects go
         to `pre`. None for retain_prev."""
         op, o = i.scalar_op, i.scalar_operands
-        # The decoder gives the operand's components (or, for the constant
-        # times register operations, the constant and the register) as two.
+        # Two components: the operand's, or for constant-times-register ops
+        # the constant and the register.
         a = self.operand(o[0], [0]) if o else ""
         b = self.operand(o[1], [0]) if len(o) > 1 else ""
         if op in ("mulsc0", "mulsc1", "addsc0", "addsc1", "subsc0", "subsc1"):

@@ -7,10 +7,9 @@ namespace renderer {
 
 namespace {
 
-// The blocks of the shadow read: the register blocks the draw path writes
-// (sub_822AABF0's callers in DrawIndexedVertices, sub_825A3ED0), and the
-// fetch, bool and loop constants. Float constants aren't copied: each
-// shader's are packed straight from the device (kDeviceFloatConstants).
+// The register blocks the draw path writes (sub_822AABF0's callers in
+// DrawIndexedVertices, sub_825A3ED0), and the fetch, bool and loop
+// constants. Float constants are packed straight from the device.
 //
 // Each unit (a register, or a 6-word fetch constant) has a dirty bit in one
 // of the device's masks (+16 shader state, +24 render state, +32 other
@@ -24,9 +23,7 @@ struct ShadowBlock {
   uint32_t words_per_unit = 1;
 };
 enum { kShaderState, kRenderState, kOtherState };
-// SBX's layout, from its DrawIndexedVertices (sub_825A3ED0): register
-// blocks 32 bytes later than ITC's, constants 128, and different masks and
-// bits for almost every block (docs/native-renderer-port.md).
+// From DrawIndexedVertices (sub_825A3ED0).
 constexpr ShadowBlock kBlocks[kRegisterReadBlocks] = {
     {0x2000, 16, 10272, kShaderState, 14, 16},
     {0x2100, 21, 10348, kRenderState, 43, 21},
@@ -47,8 +44,7 @@ constexpr uint64_t LowBits(uint32_t n) {
   return n >= 64 ? ~0ull : (1ull << n) - 1;
 }
 
-// What each bit of the device's masks has copied: shadow offset, first
-// register, words (0: none of ours).
+// What each mask bit copies (words 0: none of ours).
 struct BitCopy {
   uint16_t shadow_offset = 0, first_register = 0;
   uint8_t words = 0;
@@ -84,16 +80,14 @@ constexpr BitCopies kBitCopies = MakeBitCopies();
 static_assert(kBitCopies.bits[kShaderState][31].words == 40);
 static_assert(kBitCopies.bits[kShaderState][31].shadow_offset == 10112);
 
-// The device's masks taken from draws (MarkDeviceDirty, ORed). Units marked
-// dirty otherwise (by hand, or by the library's flush helpers), by block:
-// bit k is unit k, and which blocks have any. All at first (regs starts
-// zeroed). Render thread.
+// Render thread. g_device_dirty: draws' masks, ORed. g_pending: units marked
+// otherwise, by block, bit k unit k; all at first, since regs starts zeroed.
 uint64_t g_device_dirty[3] = {};
 uint64_t g_pending[kRegisterReadBlocks] = {~0ull, ~0ull, ~0ull, ~0ull, ~0ull,
                                            ~0ull, ~0ull, ~0ull, ~0ull, ~0ull};
 uint32_t g_pending_blocks = (1u << kRegisterReadBlocks) - 1;
 
-// The units of block b dirty (for the counts of --native_renderer_log_register_reads).
+// For --native_renderer_log_register_reads.
 uint64_t PendingUnits(size_t b) {
   const ShadowBlock& block = kBlocks[b];
   uint64_t field = (g_device_dirty[block.mask] >> block.lo) & LowBits(block.width);

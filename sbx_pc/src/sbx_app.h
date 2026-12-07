@@ -1,10 +1,9 @@
-// sbx - ReXGlue Recompiled Project
-//
-// Customize your app by overriding virtual hooks from rex::ReXApp.
+// SBX PC's rex::ReXApp: paths, settings, audio and renderer setup.
 
 #pragma once
 
 #include <rex/rex_app.h>
+#include <rex/runtime.h>
 
 #include "audio/native_audio.h"
 #include "base/log.h"
@@ -12,8 +11,9 @@
 #include "base/settings_file.h"
 #include "game/archive.h"
 #include "hooks/custom_music.h"
+#include "hooks/intro_movie.h"
 #include "hooks/patch_loader.h"
-#ifdef SBX_VULKAN_RENDERER
+#ifdef SBX_RENDERER
 #include "base/log_sdk.h"
 #include "movies/movie.h"
 #include "renderer/app_window.h"
@@ -29,11 +29,9 @@ class SbxApp : public rex::ReXApp {
         PPCImageConfig));
   }
 
-  // The settings file is sbx.toml next to sbx.exe (the SDK would name it
-  // after the window title). Our settings (src/base/settings.h) are read
-  // from it here; the SDK reads its own cvars from the same file right
-  // after this. The F4 menu's Save button writes it
-  // (src/base/settings_file.h).
+  // Settings live in sbx.toml next to sbx.exe (the SDK would name it after the
+  // window title). Ours are read here; the SDK reads its cvars from the same
+  // file right after.
   void OnConfigurePaths(rex::PathConfig& paths) override {
     if (paths.game_data_root.empty()) {
         paths.game_data_root =
@@ -42,33 +40,29 @@ class SbxApp : public rex::ReXApp {
     paths.config_path = rex::filesystem::GetExecutableFolder() / "sbx.toml";
     settings_file::SetPath(paths.config_path);
     if (!sbx::settings::LaunchOptionsApplied()) {
-      // main.cpp's filter didn't run (a build without -Wl,--wrap=main):
-      // our launch options weren't applied, and reached the SDK's parser.
-      ITC_LOG_ERROR("settings: launch options weren't read (the command line wasn't filtered)");
+      // main.cpp's filter didn't run (no -Wl,--wrap=main).
+      SBX_LOG_ERROR("settings: launch options weren't read (the command line wasn't filtered)");
     }
     settings_file::Load();
   }
 
-  // Our own audio output instead of the SDK's render driver and Audio Worker
-  // (src/audio/native_audio.cpp, from ITC-Recomp).
+  // Our own audio output replaces the SDK's render driver and Audio Worker.
   void OnPreSetup(rex::RuntimeConfig& config) override { native_audio::Configure(config); }
 
-  // PATCH_DATA is looked for in the game data root (src/hooks/patch_loader.cpp),
-  // and ADDON_DATA/CUSTOM_MUSIC (src/hooks/custom_music.cpp). With the native
-  // renderer, the movies are read from there too (src/movies/movie.cpp). The
-  // native archive loader reads the .DAT files from it (src/game/archive.cpp).
+  // The .DAT archives, PATCH_DATA, ADDON_DATA and movies are all read from the
+  // game data root. The intro movie reads A and Start from the input system.
   void OnPostSetup() override {
     game::SetArchiveDataRoot(game_data_root());
     patch_loader::SetGameDataRoot(game_data_root());
     custom_music::SetGameDataRoot(game_data_root());
-#ifdef SBX_VULKAN_RENDERER
+#ifdef SBX_RENDERER
     movies::movie::SetDataRoot(game_data_root());
+    hooks::IntroMovie_Setup(game_data_root(), runtime()->input_system());
 #endif
   }
 
-#ifdef SBX_VULKAN_RENDERER
-  // The native renderer (src/renderer/) draws in its own window: the SDK's is
-  // hidden and gets its events (src/renderer/app_window.cpp).
+#ifdef SBX_RENDERER
+  // The renderer draws in its own window; the SDK's is hidden and gets its events.
   bool SetupPresentation() override {
     if (!rex::ReXApp::SetupPresentation()) {
       return false;
@@ -77,17 +71,7 @@ class SbxApp : public rex::ReXApp {
     return true;
   }
 
-  // The native renderer's log (src/base/log.cpp) takes over the file the
-  // SDK just opened, as in ITC-Recomp.
+  // Our log takes over the file the SDK just opened.
   void OnPostInitLogging() override { base::TakeOverSdkLogFile(); }
 #endif
-
-  // Override virtual hooks for customization:
-  // void OnLoadXexImage(std::string& xex_image) override {}
-  // void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {}
-  // std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override;
-  // std::unique_ptr<rex::ui::AchievementNotificationDialog>
-  // CreateAchievementNotificationDialog() override;
-  // void OnShutdown() override {}
-  // void OnConfigurePaths(rex::PathConfig& paths) override {}
 };

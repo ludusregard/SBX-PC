@@ -1,16 +1,12 @@
-// The front end's car draw as our own C++ (--native_front_end_car_draw, on
-// by default): the license plates shown and hidden.
+// Front-end car license plates (--native_front_end_car_draw).
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_front_end_car_draw, true, "Overrides", "Cars",
-                 "Our own C++ for the front end car's plates shown and hidden instead of "
-                 "the recompiled functions");
+SBX_SETTING_BOOL(native_front_end_car_draw, true, "Overrides", "Cars", "Front-end car plates.");
 
 namespace {
 
-// The front end car's two plates' shown flags.
 struct FrontEndCar {
   uint8_t unknown_0[2640];
   guest::u32_be front_plate_shown;

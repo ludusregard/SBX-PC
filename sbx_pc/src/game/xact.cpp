@@ -1,14 +1,9 @@
-// The XACT library's objects as our own C++ (--native_xact, on by
-// default): the variables', settings', sound banks', wave banks', faders',
-// waves' and tracks' constructors (most hold a node pool and event nodes),
-// a cue's sound detached, the listeners added, and a few getters.
+// XACT object constructors, destructors and small getters in C++ (--native_xact).
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_xact, true, "Overrides", "Audio",
-                 "Our own C++ for the XACT library's constructors, destructors and small "
-                 "setters and getters instead of the recompiled functions");
+SBX_SETTING_BOOL(native_xact, true, "Overrides", "Audio", "XACT helpers.");
 
 namespace {
 
@@ -20,8 +15,7 @@ using guest::i16_be;
 using guest::u16_be;
 using guest::u32_be;
 
-// An event node: a vtable and a ring it's linked into (itself while
-// alone).
+// A vtable and a ring link (to itself while alone).
 struct EventNode {
   u32_be vtable;
   u32_be next;
@@ -35,8 +29,7 @@ struct EventNode {
 };
 GUEST_SIZE(EventNode, 12);
 
-// 16 nodes on a free list, and an empty list of the used ones (its tail
-// points at its head).
+// 16 nodes on a free list; the used list starts empty (tail points at head).
 struct NodePool {
   struct Node {
     u32_be value;
@@ -88,7 +81,6 @@ struct XACTGlobalSettings {
 };
 GUEST_OFFSET(XACTGlobalSettings, unknown_104, 104);
 
-// A node pool on its own, with three words after it.
 struct XACTNodePool {
   NodePool pool;
   u32_be unknown_204[3];
@@ -207,9 +199,6 @@ void ConstructWaveBankRoot(XACTWaveBank* bank, uint32_t engine) {
   }                               \
   Guest g(ctx, base);
 
-// The constructors: r3 the object (r4 its owner where it has one). Each
-// returns r3.
-
 extern "C" REX_FUNC(sub_82587918) {  // XACTWaveEntry::XACTWaveEntry
   SBX_XACT_FALLBACK(sub_82587918)
   At<XACTWaveEntry>(ctx.r3.u32)->unknown_0 = 0;
@@ -323,7 +312,7 @@ extern "C" REX_FUNC(sub_825B8E70) {  // XACTInMemoryWave::XACTInMemoryWave
   ctx.r3.u64 = AddressOf(wave);
 }
 
-// XACTTrackInstance::XACTTrackInstance: r4 the track, r5 its owner.
+// XACTTrackInstance::XACTTrackInstance
 extern "C" REX_FUNC(sub_825BAC80) {
   SBX_XACT_FALLBACK(sub_825BAC80)
   XACTTrackInstance* instance = At<XACTTrackInstance>(ctx.r3.u32);
@@ -342,7 +331,6 @@ extern "C" REX_FUNC(sub_825BAC80) {
   instance->unknown_60 = 0;
 }
 
-// The destructors: r3 the object, its vtable stepped down. Return r3.
 extern "C" REX_FUNC(sub_825B1708) {  // XACTFader::~XACTFader
   SBX_XACT_FALLBACK(sub_825B1708)
   At<XACTFader>(ctx.r3.u32)->vtable = 0x82072E44;
@@ -353,7 +341,7 @@ extern "C" REX_FUNC(sub_825B5E98) {  // XACTEvent::~XACTEvent
   At<EventNode>(ctx.r3.u32)->vtable = kEventVtable;
 }
 
-// XACTCue::DetachSound: r3 the cue. Returns it.
+// XACTCue::DetachSound
 extern "C" REX_FUNC(sub_825AA498) {
   SBX_XACT_FALLBACK(sub_825AA498)
   XACTCue* cue = At<XACTCue>(ctx.r3.u32);
@@ -361,16 +349,14 @@ extern "C" REX_FUNC(sub_825AA498) {
   cue->unknown_40 = 0;
 }
 
-// XACTCue::MakeInstanceVariable: r3 the cue; its variables made
-// (recompiled). Returns 0 (S_OK).
+// XACTCue::MakeInstanceVariable: returns S_OK.
 extern "C" REX_FUNC(sub_825AB208) {
   SBX_XACT_FALLBACK(sub_825AB208)
   g.Call(sub_825AB0F8, ctx.r3.u32, 0u, 0u, 1u);
   ctx.r3.u64 = 0;
 }
 
-// XACTSoundBank::AddListener and XACTWaveBank::AddListener: r3 the bank,
-// r4 the listener, onto the bank's listener node (recompiled).
+// XACTSoundBank::AddListener and XACTWaveBank::AddListener
 extern "C" REX_FUNC(sub_825ACBA0) {
   SBX_XACT_FALLBACK(sub_825ACBA0)
   g.Call(sub_825AEA28, &At<XACTSoundBank>(ctx.r3.u32)->engine);
@@ -381,7 +367,6 @@ extern "C" REX_FUNC(sub_825AD9B8) {
   g.Call(sub_825AEA28, &At<XACTWaveBank>(ctx.r3.u32)->engine);
 }
 
-// Getters: r3 the object.
 extern "C" REX_FUNC(sub_8209A2C8) {  // XACTWaveEntry::GetPlayLength
   SBX_XACT_FALLBACK(sub_8209A2C8)
   ctx.r3.u64 = At<XACTWaveEntry>(ctx.r3.u32)->play_length;

@@ -1,5 +1,4 @@
-// The game's string table (the menus' and HUD's text, in UTF-16) and the
-// font's pages.
+// The game's UTF-16 string table and the font.
 
 #pragma once
 
@@ -13,8 +12,7 @@ using guest::ptr;
 using guest::u16_be;
 using guest::u32_be;
 
-// The strings' container files (DataFile), 17 of them, loaded and freed
-// by a mask of files with a use count each.
+// The strings' 17 DataFiles, loaded and freed by mask with a use count each.
 struct StringTable {
   static constexpr int kFiles = 17;
 
@@ -28,16 +26,14 @@ GUEST_SIZE(StringTable, 2256);
 GUEST_OFFSET(StringTable, file_mask, 136);
 GUEST_OFFSET(StringTable, use_counts, 2188);
 
-// The head of a font page's glyph table: the size of a glyph's cell in the
-// sheet, in texels.
+// A glyph cell's size in texels.
 struct GlyphTableHeader {
   u16_be cell_width;
   u16_be cell_height;
 };
 GUEST_SIZE(GlyphTableHeader, 4);
 
-// A character's glyph: its cell in the sheet, and its advance (in texels)
-// with the sheet's color channel it's drawn from in the low 2 bits.
+// The advance in texels, with the sheet's color channel in the low 2 bits.
 struct Glyph {
   u16_be cell;
   u16_be advance_and_channel;
@@ -47,8 +43,7 @@ struct Glyph {
 };
 GUEST_SIZE(Glyph, 4);
 
-// The font: up to four pages of glyphs. A page's glyph table is indexed by
-// the character (UTF-16).
+// One of up to four font pages. The glyph table is indexed by UTF-16 character.
 struct FontPage {
   ptr<GlyphTableHeader> header;
   ptr<Glyph> glyphs;
@@ -58,14 +53,12 @@ struct FontPage {
   u32_be texture_height;
   u32_be loaded;
 
-  // The glyph table's entry for a character.
   const Glyph* GlyphFor(uint32_t c) const { return guest::Element<Glyph>(glyphs.address, c); }
 };
 GUEST_SIZE(FontPage, 28);
 GUEST_OFFSET(FontPage, loaded, 24);
 
-// How a text is drawn (each text's style, given to Font::Draw and
-// Font::TextWidth). Positions and sizes are in pixels.
+// Given to Font::Draw and Font::TextWidth. Positions and sizes are in pixels.
 struct TextStyle {
   enum Align : uint32_t {
     kAlignStart = 0,  // Left or top.
@@ -118,14 +111,14 @@ GUEST_OFFSET(TextStyle, second_offset_x, 96);
 GUEST_OFFSET(TextStyle, second_page, 108);
 GUEST_OFFSET(TextStyle, layer, 116);
 
-// A point of a text's second pass: where a glyph's copy goes.
+// Where a glyph's second-pass copy goes.
 struct FontPoint {
   f32_be x;
   f32_be y;
 };
 GUEST_SIZE(FontPoint, 8);
 
-// The font itself (Font::Init makes it, 8,400 bytes, at [kFont]).
+// Made by Font::Init, at [kFont].
 struct Font {
   static constexpr int kPages = 4;
 
@@ -161,7 +154,7 @@ GUEST_OFFSET(Font, colors, 8336);
 GUEST_OFFSET(Font, vertex_declaration, 8368);
 GUEST_OFFSET(Font, pixel_shaders, 8376);
 
-// A glyph's vertex (two triangles, six vertices, a glyph).
+// Six vertices per glyph.
 struct GlyphVertex {
   f32_be x;
   f32_be y;
@@ -172,8 +165,7 @@ struct GlyphVertex {
 };
 GUEST_SIZE(GlyphVertex, 24);
 
-// The glyphs of a draw by the sheet's channel they're drawn from: how many
-// (Font::CountGlyphs), and where the next one's vertices go.
+// A draw's glyphs per sheet channel: counts (Font::CountGlyphs) and write pointers.
 struct FontChannels {
   u32_be glyph_counts[4];
   u32_be write_pointers[4];  // Each a GlyphVertex array.
@@ -182,8 +174,8 @@ struct FontChannels {
 };
 GUEST_SIZE(FontChannels, 52);
 
-// One of the font's four pixel shaders' sources (HLSL), one per channel of
-// the sheet; set by a static initializer.
+// HLSL source of one of the four per-channel pixel shaders; set by a static
+// initializer.
 struct FontShaderSource {
   u32_be text;    // A C string.
   u32_be length;  // Its strlen.
@@ -198,7 +190,6 @@ constexpr uint32_t kStringTable = 0x826B5914;  // Holds the table's address.
 // Each file's first string id, and the end of the last (18 words).
 constexpr uint32_t kStringFileFirstIds = 0x82007DB0;
 
-// The character that starts a new page of a text.
 constexpr uint16_t kPageBreak = 0xFFD1;
 
 // Characters the font doesn't draw: 0xFFD6 and 0xFFF6 to 0xFFFF set the
@@ -208,22 +199,19 @@ constexpr uint16_t kFirstColorCode = 0xFFF6;
 
 inline bool IsColorCode(uint16_t c) { return c == kColorCode || c >= kFirstColorCode; }
 
-// ---- strings_and_font.cpp's functions the UI movies call.
+// Called by the UI movies.
 
-// Strings::PageCount (sub_8210A6F0): how many page breaks a text has.
+// Strings::PageCount (sub_8210A6F0): counts page breaks.
 uint32_t PageCount(const u16_be* text);
-// Strings::CopyPage (sub_8210A718): page `page` of a text appended to
-// `out`, from the line after the first `skip`.
+// Strings::CopyPage (sub_8210A718): appends to `out`, skipping `skip` lines.
 void CopyPage(u16_be* out, const u16_be* text, int32_t page, int32_t skip);
-// Strings::FormatV and Strings::Format (sub_8210AAC0, sub_8210ACF0): string
-// `id` with its arguments from the va_list `args` (a guest address)
-// appended to `out`; Format leaves 0xFFD2 as it is. Return `out`.
+// Strings::FormatV and Strings::Format (sub_8210AAC0, sub_8210ACF0): `args`
+// is a guest va_list. Format leaves 0xFFD2 as it is. Return `out`.
 uint32_t StringsFormatV(guest::Guest& g, uint32_t table, uint32_t out, uint32_t id, uint32_t args);
 uint32_t StringsFormat(guest::Guest& g, uint32_t table, uint32_t out, uint32_t id, uint32_t args);
-// Text::Draw (sub_8210A888): a text drawn on the game's font.
+// Text::Draw (sub_8210A888)
 void TextDraw(guest::Guest& g, TextStyle* style, uint32_t text);
-// XPR::Release (sub_82108980): the texture set in `slot` destroyed and
-// freed, the slot cleared.
+// XPR::Release (sub_82108980): also clears the slot.
 void ReleaseXpr(guest::Guest& g, u32_be* slot);
 
 }  // namespace game

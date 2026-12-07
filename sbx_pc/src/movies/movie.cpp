@@ -9,19 +9,25 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "base/log.h"
+#include "base/settings.h"
+#include "hooks/patch_loader.h"
 #include "movies/player.h"
 #include "renderer/renderer.h"
 #include "renderer/state.h"
+
+SBX_SETTING_DECLARE(bool, skip_cutscenes);  // hooks/title_screen.cpp
+SBX_SETTING_STRING(movie_language, "", "Game", "Language", "");
 
 namespace movies::movie {
 
 namespace {
 
-// The players by movie object. Play and Release run on the main thread,
-// RenderFrame on the render thread, which keeps its own reference while it
-// draws (the original's Release waited for the frame on the device lock).
+// Play and Release run on the main thread, RenderFrame on the render thread,
+// which keeps its own reference while it draws (the original's Release waited
+// for the frame on the device lock).
 std::mutex g_mutex;
 std::filesystem::path g_data_root;
 std::map<uint32_t, std::shared_ptr<Player>> g_players;
@@ -52,8 +58,7 @@ std::string GuestString(uint8_t* base, uint32_t address, uint32_t max) {
   return s;
 }
 
-// The host file a game path names ("DATA\TXR\MOVIE\X.wmv", with or without
-// a "game:\" prefix), under the data root; nothing for another device.
+// A "game:\"-relative or bare game path under the data root; nothing for another device.
 std::optional<std::filesystem::path> HostPath(const std::string& game_path) {
   std::string relative = game_path;
   const std::string kGame = "game:\\";
@@ -74,27 +79,113 @@ std::optional<std::filesystem::path> HostPath(const std::string& game_path) {
   return file;
 }
 
+std::string Upper(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return char(std::toupper(c)); });
+  return s;
+}
+
 }  // namespace
+
+std::string Language() {
+  std::string language = SBX_GET(movie_language);
+  if (language.empty()) {
+    language = patch_loader::ActiveLanguage();
+  }
+  return Upper(language) == "DISC" ? std::string() : language;
+}
+
+namespace {
+
+// ADDON_DATA/LANGUAGE/<language>/MOVIE/<stem>.* (any case), or empty.
+std::filesystem::path FindIn(const std::filesystem::path& data_root, const std::string& language,
+                             const std::string& stem) {
+  std::error_code error;
+  std::filesystem::path folder = data_root;
+  for (const std::string& part : {std::string("ADDON_DATA"), std::string("LANGUAGE"), language,
+                                  std::string("MOVIE")}) {
+    std::filesystem::path next;
+    for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
+      if (entry.is_directory(error) && Upper(entry.path().filename().string()) == Upper(part)) {
+        next = entry.path();
+        break;
+      }
+    }
+    if (next.empty()) {
+      return {};
+    }
+    folder = next;
+  }
+  std::vector<std::filesystem::path> found;
+  for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
+    if (entry.is_regular_file(error) &&
+        Upper(entry.path().stem().string()) == Upper(stem)) {
+      found.push_back(entry.path());
+    }
+  }
+  if (found.empty()) {
+    return {};
+  }
+  std::sort(found.begin(), found.end());
+  return found.front();
+}
+
+}  // namespace
+
+// The language's movie, else the JP folder's (the disc's movies re-encoded:
+// a language without its own stage or credits movies uses those), else
+// empty for the disc's.
+std::filesystem::path FindLocalized(const std::filesystem::path& data_root,
+                                    const std::string& stem) {
+  std::string language = Language();
+  if (language.empty() || data_root.empty()) {
+    return {};
+  }
+  std::filesystem::path found = FindIn(data_root, language, stem);
+  if (found.empty() && Upper(language) != "JP") {
+    found = FindIn(data_root, "JP", stem);
+  }
+  return found;
+}
 
 void SetDataRoot(const std::filesystem::path& root) {
   g_data_root = root;
 }
 
 void Play(uint8_t* base, uint32_t movie, uint32_t path) {
-  // strncpy(+48, path, 260): the path, then zeros to 260 bytes.
+  // As strncpy: the path, then zeros to kPathBytes.
   std::string name = GuestString(base, path, kPathBytes);
   for (uint32_t i = 0; i < kPathBytes; i++) {
     guest::StoreU8(base, movie + kPath + i, i < name.size() ? uint8_t(name[i]) : 0);
   }
   std::shared_ptr<Player> player;
-  std::string error = "isn't in the game's data";
-  if (auto file = HostPath(name)) {
-    player = Player::Open(*file, &error);
-  }
-  if (player) {
-    ITC_LOG_INFO("movies: {} opened{}", name, player->HasSound() ? "" : " (no sound)");
+  if (SBX_GET(skip_cutscenes)) {
+    // No player, as for a missing file: it ends at once.
+    SBX_LOG_INFO("movies: {} skipped (--skip_cutscenes)", name);
   } else {
-    ITC_LOG_ERROR("movies: {} {}; it ends at once", name, error);
+    std::string stem = name.substr(name.find_last_of("\\/") + 1);
+    stem = stem.substr(0, stem.find('.'));
+    if (std::filesystem::path localized = FindLocalized(g_data_root, stem); !localized.empty()) {
+      std::string error;
+      player = Player::Open(localized, &error);
+      if (player) {
+        SBX_LOG_INFO("movies: {} played from {} ({})", name, localized.string(),
+                     player->Codecs());
+      } else {
+        SBX_LOG_ERROR("movies: {} {}; the disc's plays", localized.string(), error);
+      }
+    }
+    if (!player) {
+      std::string error = "isn't in the game's data";
+      if (auto file = HostPath(name)) {
+        player = Player::Open(*file, &error);
+      }
+      if (player) {
+        SBX_LOG_INFO("movies: {} opened{}", name, player->HasSound() ? "" : " (no sound)");
+      } else {
+        SBX_LOG_ERROR("movies: {} {}; it ends at once", name, error);
+      }
+    }
   }
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -171,7 +262,7 @@ void Release(uint8_t* base, uint32_t movie) {
 void RenderFrame(uint8_t* base, uint32_t movie) {
   std::shared_ptr<Player> player = PlayerOf(movie);
   if (!player) {
-    // Not opened (the file's missing): it ends at once.
+    // Not opened: it ends at once.
     SetState(base, movie, kLoaded);
     return;
   }

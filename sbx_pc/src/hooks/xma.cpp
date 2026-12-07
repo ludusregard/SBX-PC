@@ -1,33 +1,13 @@
-// The audio library's XMA layer over our own decoding (audio/xma_stream.h):
-// no XMA contexts, registers or hardware, so the SDK's XMA decoder has
-// nothing to do. Ported from ITC-Recomp (its src/hooks/xma.cpp, B2 in its
-// docs/rexglue-removal.md, the functions in its docs/functions/audio.md),
-// 2026-10-25. SBX's addresses: ITC's 8245C650-8245D4D0 matched by code
-// (docs/itc_to_sbx_functions.tsv, and the rest by comparing the asm: the
-// same library, a few instructions apart); SBX's source voice is ITC's with
-// its fields 4 bytes earlier, so its XMA object is at voice +180 (ITC +184),
-// reached only through these helpers (checked: every load of +180 goes to
-// r3 for a call here). SBX's library has no frame walk (ITC sub_8246A5F8)
-// and no ITC 8245CE10 / 8245D010, and its flush (sub_824539F0) does call the
-// input position query (sub_82446018, never called in ITC's play).
+// The audio library's XMA layer over our own decoding (audio/xma_stream.h),
+// so the SDK's XMA decoder has nothing to do. A source voice's XMA object
+// (voice +180, reached only through these helpers) is an opaque system heap
+// handle for an Object here. Each stream copies the samples at its position
+// into a guest staging buffer the voice's recompiled mixer reads; "ready" is
+// capped at the output ring size the 360 would have had.
 //
-// A source voice's XMA object is an opaque handle (a small system heap
-// block) for an Object here. Each stream decodes its sound with
-// audio::xma::Stream (all its samples kept host-side, decoded only a little
-// ahead of the reading, as the 360's output ring was; see
-// audio/xma_stream.h) and answers "how
-// many ready, where, how many taken" from a position; "where" is a staging
-// buffer in guest memory (the ring's size) the samples at the position are
-// copied into, which the voice's recompiled mixer reads. "Ready" is capped at
-// the size of the output ring the object would have had, so the voice never
-// sees more than it could on the 360. Lock, wait and unlock have nothing to
-// wait for; unlock decodes ahead.
-//
-// Custom music (src/hooks/custom_music.cpp): when a stereo sound starts (only
-// the music is stereo XMA) and a custom track was chosen for it, the stream
-// reads that track (audio::music::Track, same interface) instead of decoding
-// the XMA data. The game's loop count still applies (once, n times or
-// forever); its loop points don't (the track has its own).
+// Custom music: a stereo sound (only the music is stereo XMA) with a chosen
+// track reads that track instead. The game's loop count still applies; its
+// loop points don't. See docs/custom_music.md.
 
 #include "guest.h"
 
@@ -50,8 +30,7 @@
 
 namespace {
 
-// How far decoding keeps ahead of the reading: about what the 360's output
-// ring held (twice the voice's ring size; at least this many).
+// Decoding keeps twice the voice's ring size ahead, at least this many.
 constexpr uint32_t kMinimumAhead = 4096;
 constexpr uint32_t kBothInUse = 0x80070005;
 
@@ -60,13 +39,12 @@ struct StreamState {
   uint32_t ring_samples = 0;  // the output ring's size the voice asked for: the "ready" cap
   uint32_t channels = 0;
   uint32_t input = 0;    // the sound's data (guest), 0 when none
-  uint32_t pending = 0;  // a second sound given while one plays (not seen in play)
+  uint32_t pending = 0;  // a second sound given while one plays, not seen in play
   uint32_t pending_size = 0;
   uint32_t staging = 0;  // where the voice reads samples (guest, system heap)
   uint32_t staging_samples = 0;
   uint32_t consumed = 0;
   audio::xma::Stream stream;
-  // A custom music track playing in the place of the sound, or none.
   std::unique_ptr<audio::music::Track> custom;
 };
 
@@ -93,8 +71,6 @@ uint32_t Ahead(const StreamState& s) {
   return std::max(s.ring_samples * 2, kMinimumAhead);
 }
 
-// The sound's samples: the custom track's if one plays in its place, else
-// the XMA stream's.
 bool Playing(const StreamState& s) {
   return s.custom ? s.custom->playing() : s.stream.playing();
 }
@@ -103,8 +79,7 @@ void DecodeAhead(StreamState& s) {
   if (s.custom) {
     s.custom->DecodeAhead(Ahead(s));
     if (s.custom->WantsNext()) {
-      // Shuffle: the next track, ready before this one ends. Without one the
-      // track loops.
+      // Shuffle: queue the next track before this one ends; without one it loops.
       auto next = custom_music::NextTrack(s.sample_rate, s.channels, Ahead(s));
       if (next) {
         s.custom->Chain(std::move(next));
@@ -144,8 +119,7 @@ void FreeBuffer(StreamState& s) {
   s.input = 0;
 }
 
-// Copies the samples readable in one go from the position (at most the
-// ring's size) into the staging buffer; returns how many.
+// Copies the contiguous samples at the position, at most a ring's worth, to staging.
 uint32_t Stage(uint8_t* base, StreamState& s) {
   const uint32_t count = std::min(Contiguous(s, s.ring_samples), s.staging_samples);
   if (count) {
@@ -164,12 +138,8 @@ bool Start(uint8_t* base, StreamState& s, uint32_t data, uint32_t size) {
   FreeBuffer(s);
   // REX_RAW_ADDR, not base + data: the 0xE0000000-0xFFFFFFFF range sits
   // 4 KB further on in host memory (REX_PHYS_HOST_OFFSET), and SBX's banks
-  // load there (FD8C6800...). Read without it, every sound was the 4 KB
-  // before its own: the wrong sound, silence or garbage (the user's first
-  // three runs, 2026-10-25).
+  // load there (FD8C6800...).
   const uint8_t* host = REX_RAW_ADDR(data);
-  // The voice reads at most a ring's worth at a time, from here (a copy of
-  // the decoded samples at the position; audio/xma_stream.h keeps them all).
   s.staging_samples = std::max(s.ring_samples, 1u);
   const uint32_t bytes = s.staging_samples * s.channels * 2;
   s.staging = Memory()->SystemHeapAlloc(bytes);
@@ -196,7 +166,6 @@ bool Start(uint8_t* base, StreamState& s, uint32_t data, uint32_t size) {
   return true;
 }
 
-// The stream's sound is still playing (its input "valid" to the voice).
 bool Valid(const StreamState& s) {
   return s.input && Playing(s);
 }
@@ -235,9 +204,9 @@ void OnStream(PPCContext& ctx, uint32_t none, F f) {
 
 }  // namespace
 
-// XmaObject::Create (r3 the stream count, r4 their descriptions, 12 bytes
-// each: sample rate +0, output ring samples +4, channels +8; r5 flags, bit 0
-// = contexts made later; r6 out): the object and its handle.
+// XmaObject::Create (sub_82445690): r3 stream count, r4 descriptions of 12
+// bytes each (sample rate +0, output ring samples +4, channels +8), r5 flags
+// with bit 0 = contexts made later, r6 out handle.
 extern "C" REX_FUNC(sub_82445690) {
   REX_FUNC_PROLOGUE();
   const uint32_t count = ctx.r3.u32, descriptions = ctx.r4.u32, flags = ctx.r5.u32,
@@ -265,7 +234,7 @@ extern "C" REX_FUNC(sub_82445690) {
   ctx.r3.u64 = 0;
 }
 
-// XmaObject::Destroy (r3 the object).
+// XmaObject::Destroy (sub_824458C0)
 extern "C" REX_FUNC(sub_824458C0) {
   REX_FUNC_PROLOGUE();
   const uint32_t handle = ctx.r3.u32;
@@ -288,8 +257,8 @@ extern "C" REX_FUNC(sub_824458C0) {
   ctx.r3.u64 = 0;
 }
 
-// XmaObject::ReleaseContexts and MakeContexts: only the "made" state is
-// kept (sub_82445988 reads it).
+// XmaObject::ReleaseContexts (sub_82445910) and MakeContexts (sub_824460E0):
+// only the "made" state is kept; sub_82445988 reads it.
 extern "C" REX_FUNC(sub_82445910) {
   REX_FUNC_PROLOGUE();
   if (auto object = Find(ctx.r3.u32)) {
@@ -314,7 +283,7 @@ extern "C" REX_FUNC(sub_82445988) {
   ctx.r3.u64 = object && object->contexts_made ? 1 : 0;
 }
 
-// XmaObject::SetInputBuffer (object, stream, data, size in bytes).
+// XmaObject::SetInputBuffer (sub_82445998): r5 data, r6 size in bytes.
 extern "C" REX_FUNC(sub_82445998) {
   REX_FUNC_PROLOGUE();
   const uint32_t data = ctx.r5.u32, size = ctx.r6.u32;
@@ -361,8 +330,7 @@ extern "C" REX_FUNC(sub_82445B90) {
   });
 }
 
-// (object, stream, out address): where to read (to r5) and the samples
-// readable there in one go.
+// (object, stream, r5 out address): where to read, and the contiguous samples there.
 extern "C" REX_FUNC(sub_82445DC0) {
   REX_FUNC_PROLOGUE();
   const uint32_t out = ctx.r5.u32;
@@ -372,8 +340,7 @@ extern "C" REX_FUNC(sub_82445DC0) {
   });
 }
 
-// (object, stream, samples, out address): takes up to that many samples;
-// where they were read from to r6; returns how many.
+// (object, stream, r5 samples, r6 out address): takes up to that many samples.
 extern "C" REX_FUNC(sub_82445C08) {
   REX_FUNC_PROLOGUE();
   const uint32_t count = ctx.r5.u32, out = ctx.r6.u32;
@@ -382,7 +349,7 @@ extern "C" REX_FUNC(sub_82445C08) {
     if (!s.input) {
       return 0;
     }
-    Stage(base, s);  // what's taken, where the caller may read it
+    Stage(base, s);
     const uint32_t taken = Consume(s, std::min(count, s.staging_samples));
     s.consumed += taken;
     DecodeAhead(s);
@@ -396,7 +363,7 @@ extern "C" REX_FUNC(sub_82445FF8) {
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t { return s.consumed; });
 }
 
-// XmaObject::ResetStream (object, stream): the sound stopped.
+// XmaObject::ResetStream (sub_82445E68)
 extern "C" REX_FUNC(sub_82445E68) {
   REX_FUNC_PROLOGUE();
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
@@ -405,15 +372,14 @@ extern "C" REX_FUNC(sub_82445E68) {
   });
 }
 
-// (object, stream): the error status; none.
+// (object, stream): the error status, always 0.
 extern "C" REX_FUNC(sub_82445F30) {
   REX_FUNC_PROLOGUE();
   OnStream(ctx, 0, [&](StreamState&) -> uint32_t { return 0; });
 }
 
-// XmaObject::SetLoopData (object, stream, r5 the loop data: start bit +0,
-// end bit +4 (26 bits each), subframes played in the last frame - 1 +8,
-// subframes skipped at the start +9, count +10).
+// XmaObject::SetLoopData (sub_82445F80): r5 loop data with start bit +0 and
+// end bit +4 (26 bits each), last-frame subframes - 1 +8, start skip +9, count +10.
 extern "C" REX_FUNC(sub_82445F80) {
   REX_FUNC_PROLOGUE();
   const uint32_t loop = ctx.r5.u32;
@@ -424,7 +390,6 @@ extern "C" REX_FUNC(sub_82445F80) {
   const uint32_t count = guest::LoadU8(base, loop + 10);
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
     if (s.custom) {
-      // Loop as often as the game's sound would, over the track's own region.
       s.custom->SetLoopCount(count);
       if (custom_music::Logging()) {
         REXLOG_INFO("custom_music: loop count {} from the game", count);
@@ -441,15 +406,15 @@ extern "C" REX_FUNC(sub_82446088) {
   REX_FUNC_PROLOGUE();
   const uint32_t bit = ctx.r5.u32 & 0x3FFFFFF, skip = ctx.r6.u32 & 7;
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
-    if (!s.custom) {  // a custom track starts at its start
+    if (!s.custom) {
       s.stream.SetStart(bit, skip);
     }
     return 0;
   });
 }
 
-// XmaObject::Lock, IsLocked, Unlock: nothing to wait for. Unlock decodes
-// ahead and moves finished streams on.
+// XmaObject::Lock (sub_824461B0), IsLocked (sub_82446310), Unlock
+// (sub_82446490): nothing to wait for. Unlock decodes ahead.
 extern "C" REX_FUNC(sub_824461B0) {
   REX_FUNC_PROLOGUE();
   ctx.r3.u64 = 0;
@@ -460,9 +425,8 @@ extern "C" REX_FUNC(sub_82446310) {
   ctx.r3.u64 = 1;
 }
 
-// The hardware wait (r3 the object; polled sub_82446310, and after an eighth
-// of a second reset the XMA hardware through its registers): nothing to wait
-// for, 0 (answered at once).
+// The hardware wait: polled sub_82446310 and reset the XMA hardware after
+// 1/8 s. Nothing to wait for.
 extern "C" REX_FUNC(sub_82446248) {
   REX_FUNC_PROLOGUE();
   ctx.r3.u64 = 0;
@@ -480,16 +444,16 @@ extern "C" REX_FUNC(sub_82446490) {
   ctx.r3.u64 = 0;
 }
 
-// Reads the XMA registers' context array address at boot: no hardware.
+// Reads the XMA registers' context array address at boot; no hardware.
 extern "C" REX_FUNC(sub_82445678) {
   REX_FUNC_PROLOGUE();
 }
 
 extern "C" REX_FUNC(sub_82446018) {
   REX_FUNC_PROLOGUE();
-  // (object, stream, r5 out): the current input buffer's address, the input
-  // read offset and word 1's low 3 bits. From SBX's flush (sub_824539F0);
-  // never called in ITC's play. Zeros (no input position kept); logged once.
+  // (object, stream, r5 out): the input buffer's address, read offset and
+  // word 1's low 3 bits. Called by the flush (sub_824539F0); no input
+  // position is kept, so zeros.
   static bool logged = false;
   if (!logged) {
     logged = true;

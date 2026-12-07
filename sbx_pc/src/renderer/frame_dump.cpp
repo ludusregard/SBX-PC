@@ -146,9 +146,7 @@ uint32_t Write(const std::filesystem::path& directory, const Frame& frame,
                const ReadTexture& read_texture) {
   std::error_code error;
   std::filesystem::create_directories(directory / "textures", error);
-  // Each texture once, by its file name (address, format and size: the
-  // sampler fields of the words don't change what's read): its file, and
-  // whether a resolve destination answers for it.
+  // Keyed by file name: sampler fields don't change what's read.
   struct Written {
     std::string file;
     bool resolved = false;
@@ -177,7 +175,7 @@ uint32_t Write(const std::filesystem::path& directory, const Frame& frame,
             w.file = "textures/" + name;
             written++;
           } else {
-            ITC_LOG_WARN("native renderer: frame dump: couldn't write texture {}", name);
+            SBX_LOG_WARN("renderer: frame dump: couldn't write texture {}", name);
           }
         }
         w.resolved = w.resolved || image.resolved;
@@ -258,9 +256,9 @@ uint32_t Write(const std::filesystem::path& directory, const Frame& frame,
     ok = std::fclose(out) == 0 && ok;
   }
   if (!ok) {
-    ITC_LOG_ERROR("native renderer: frame dump: couldn't write {}", path.string());
+    SBX_LOG_ERROR("renderer: frame dump: couldn't write {}", path.string());
   }
-  ITC_LOG_INFO("native renderer: frame dump: {} draws, {} resolves and {} textures in {}",
+  SBX_LOG_INFO("renderer: frame dump: {} draws, {} resolves and {} textures in {}",
                frame.draws.size(), frame.resolves.size(), written, directory.string());
   return written;
 }

@@ -19,9 +19,8 @@ static std::vector<uint32_t> g_pages; static sigjmp_buf g_jmp; static volatile i
 static const uint64_t kSize = 0x100000000ull + 0x10000;
 
 static inline uint32_t Mix(uint64_t x) { x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33; return uint32_t(x); }
-// The game image's constants (.rdata), when SBX_IMAGE names a flat dump of
-// the image at 0x82000000 (tools/xex_image.py): floats and vtables as the
-// game has them, so natives may use their values.
+// .rdata from SBX_IMAGE (a flat image dump at 0x82000000, see tools/xex_image.py),
+// so natives see the game's floats and vtables.
 static std::vector<uint8_t> g_image; static const uint32_t kImageBase = 0x82000000u, kRdataEnd = 0x82074000u;
 static void FillPage(uint32_t page) {
   uint32_t* p = (uint32_t*)(g_base + (uint64_t(page) << 12));

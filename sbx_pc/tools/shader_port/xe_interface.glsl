@@ -1,13 +1,9 @@
-// What every ported game shader shares: the buffers it reads, the
-// instructions that need more than a GLSL operator, texture and vertex
-// fetches, and what happens before and after the shader's own code.
+// Shared code for every ported game shader: buffers, multi-step
+// instructions, texture and vertex fetches, prologue and epilogue.
 //
 // A port defines XE_VERTEX or XE_PIXEL and XE_FLOAT_CONSTANTS, then includes
-// this file. The bindings and the results are the translated shaders' (the
-// SDK's SPIR-V translator), so a port can take a translation's place: the
-// same descriptors, and the same value for every pixel and vertex
-// (tools/shader_port/check compares them). docs/shaders.md explains the
-// choices.
+// this file. Bindings and results match the SDK's SPIR-V translator, so a port
+// can replace a translation (check/ compares them). See docs/shaders.md.
 //
 // Every arithmetic result is `precise`: the translator marks its operations
 // NoContraction, so a multiply and an add stay two roundings, never a fused
@@ -16,9 +12,8 @@
 #extension GL_EXT_scalar_block_layout : require
 
 // --- buffers -------------------------------------------------------------------
-// The system constants: the renderer's SystemConstants struct (the SDK's
-// SpirvShaderTranslator::SystemConstants). Only the fields ports read, at
-// their offsets; shaders.cpp static_asserts the offsets.
+// The renderer's SystemConstants (SDK SpirvShaderTranslator::SystemConstants),
+// only the fields ports read; shaders.cpp static_asserts the offsets.
 layout(set = 1, binding = 0, scalar) uniform XeSystemConstants {
   layout(offset = 0) uint flags;
   layout(offset = 4) uint vertex_index_load_address;
@@ -281,10 +276,9 @@ vec4 xe_tfetchcube(textureCube unsigned_view, textureCube signed_view, sampler s
 #ifdef XE_VERTEX
 // --- vertex fetches ------------------------------------------------------------
 // The game patches each vertex fetch instruction for the vertex declaration
-// in use, so the same shader file runs with different layouts. A port
-// takes each fetch's fields as specialization constants, which the renderer
-// reads from the patched instruction: the fetch constant, the offset and
-// stride in words, the format, the flags below and the exponent.
+// in use. A port takes each fetch's fields as specialization constants that
+// the renderer reads from the patched instruction: fetch constant, offset and
+// stride in words, format, the flags below and the exponent.
 const uint kXeVfSigned = 1u, kXeVfInteger = 2u, kXeVfNoZero = 4u, kXeVfIndexRounded = 8u;
 
 // 1 / (2^n - 1) and 1 / (2^(n-1) - 1) (or - 0.5 for no zero), as floats.

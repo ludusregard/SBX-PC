@@ -1,18 +1,12 @@
-// The race HUD's movie as our own C++ (--native_race_hud, on by default):
-// RaceHud::RunMovie, which picks the HUD's UI movie by its state and runs
-// or draws it, and the rival logo's draw.
-//
-// The movies' own calls stay recompiled. RivalLogo::Draw keeps subtick's
-// override (subtick/per_frame_logic.cpp), which calls ours below in place
-// of the recompiled function.
+// Race HUD movie (--native_race_hud): RaceHud::RunMovie and RivalLogo::Draw.
+// UiMovie calls stay recompiled. RivalLogo::Draw is hooked by subtick
+// (subtick/per_frame_logic.cpp), which calls ours below.
 
 #include "game/race_hud.h"
 #include "base/settings.h"
 #include "hooks/native_calls.h"
 
-SBX_SETTING_BOOL(native_race_hud, true, "Overrides", "Race",
-                 "Our own C++ for RaceHud::RunMovie (which UI movie the race HUD runs) "
-                 "instead of the recompiled function; the movies stay recompiled");
+SBX_SETTING_BOOL(native_race_hud, true, "Overrides", "Race", "Race HUD movie.");
 
 namespace {
 
@@ -51,8 +45,8 @@ constexpr uint32_t kMovieTable = 0x826B59AC;
 
 }  // namespace
 
-// RaceHud::RunMovie: r3 = the HUD, r4 passed on to UiMovie::Run (0 to
-// advance, else draw only). Returns what the movie's call returns.
+// RaceHud::RunMovie: r3 the HUD, r4 passed to UiMovie::Run (0 advance, else
+// draw only).
 extern "C" REX_FUNC(sub_82211F50) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(native_race_hud)) {
@@ -86,8 +80,7 @@ extern "C" REX_FUNC(sub_82211F50) {
   }
 }
 
-// RivalLogo::Draw: r3 the logo. Runs a shown logo's movie; when the movie
-// is over it's finished and the logo marked so.
+// RivalLogo::Draw: r3 the logo.
 void hooks::NativeRaceHud_RivalLogoDraw(PPCContext& ctx, uint8_t* base) {
   if (!SBX_GET(native_race_hud)) {
     __imp__sub_8220F7B0(ctx, base);
@@ -98,7 +91,7 @@ void hooks::NativeRaceHud_RivalLogoDraw(PPCContext& ctx, uint8_t* base) {
   if ((logo->flags & RivalLogo::kShown) == 0) {
     return;
   }
-  // The movie table is searched by a key passed by address.
+  // The table look-up takes the key by address.
   guest::StackFrame frame(ctx, 112);
   u32_be* key = At<u32_be>(frame.Local(80));
   *key = logo->movie_key;

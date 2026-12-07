@@ -1,11 +1,6 @@
-// The settings file (settings_file.h).
-//
-// Lines are matched by their key, not parsed as a whole TOML document: the
-// file is flat, so a key line is `name = value` before the first [table],
-// and its value is one TOML scalar (true/false, a number, or a string).
-// Load reads ours from those lines; ReXGlue's reader (toml++) reads the
-// file for its own cvars. Save finds a setting's line and swaps its value;
-// tables (the SDK's [log.levels]) are kept untouched after the settings.
+// Lines are matched by key, not parsed as a whole TOML document: a key line
+// is `name = value` before the first [table], with one TOML scalar. Tables
+// (the SDK's [log.levels]) are kept untouched after the settings.
 
 #include "base/settings_file.h"
 
@@ -39,7 +34,6 @@ bool IsKeyChar(char c) {
   return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
 }
 
-// A line's parts, if it's `name = value` (with an optional `# comment`).
 struct KeyLine {
   std::string indent;
   std::string name;
@@ -47,8 +41,7 @@ struct KeyLine {
   std::string comment;  // from the '#' on, or empty
 };
 
-// Where a value's trailing comment starts in `value` (the text after '='),
-// skipping a quoted string's contents. npos if there's none.
+// Where a value's trailing comment starts, skipping quoted strings; npos if none.
 size_t CommentStart(std::string_view value) {
   size_t i = 0;
   while (i < value.size() && std::isspace(static_cast<unsigned char>(value[i]))) {
@@ -188,7 +181,6 @@ bool ReadTOMLValue(std::string_view text, std::string& out) {
           code = code * 16 + uint32_t(c <= '9' ? c - '0' : c - 'a' + 10);
         }
         i += digits;
-        // As UTF-8.
         if (code < 0x80) {
           out += char(code);
         } else if (code < 0x800) {
@@ -243,14 +235,14 @@ int Load() {
     std::string value;
     if (!ReadTOMLValue(key->value, value) ||
         !setting->SetText(value, sbx::SettingSource::kConfig)) {
-      ITC_LOG_WARN("settings: {} line {}: {} = {} isn't a valid value; kept {}",
+      SBX_LOG_WARN("settings: {} line {}: {} = {} isn't a valid value; kept {}",
                    g_path.filename().string(), number, key->name, key->value,
                    setting->ValueText());
       continue;
     }
     loaded++;
   }
-  ITC_LOG_INFO("settings: read {} setting(s) from {}", loaded, g_path.filename().string());
+  SBX_LOG_INFO("settings: read {} setting(s) from {}", loaded, g_path.filename().string());
   return loaded;
 }
 
@@ -274,15 +266,13 @@ std::string TOMLValue(rex::cvar::FlagType type, std::string_view value) {
       if (number.empty()) {
         return "0.0";
       }
-      // TOML floats need a fraction or an exponent ("2" would read as an
-      // integer, which the SDK's reader accepts too, but be exact).
+      // TOML floats need a fraction or an exponent.
       if (number.find_first_of(".eEni") == std::string::npos) {
         number += ".0";
       }
       return number;
     }
     default: {
-      // A basic string, escaped.
       std::string text = "\"";
       for (char c : value) {
         switch (c) {
@@ -341,7 +331,7 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
     return false;
   }
 
-  // The current file, line by line (CR stripped).
+  // CR stripped.
   std::vector<std::string> lines;
   bool existed = false;
   {
@@ -363,7 +353,6 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
     pending[entry.name] = &entry;
   }
 
-  // Settings already in the file: their values replaced in place.
   size_t first_table = lines.size();
   for (size_t i = 0; i < lines.size(); i++) {
     if (IsTableHeader(lines[i])) {
@@ -382,17 +371,15 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
     pending.erase(it);
   }
 
-  // New settings, by section, before the first table. Ones at their default
-  // add nothing.
+  // New settings, by section, before the first table; defaults add nothing.
   std::map<std::string, std::vector<const Entry*>> sections;
   for (const auto& [name, entry] : pending) {
     if (!entry->is_default) {
       sections[entry->section].push_back(entry);
     }
   }
-  // A section whose comment is already in the file gets its new settings
-  // under that comment, after the settings that follow it. The last ones
-  // first, so earlier positions stay put.
+  // A section whose comment already exists gets its new settings after the
+  // ones under it. Last first, so earlier positions stay put.
   std::vector<std::pair<size_t, std::string>> in_place;
   for (const auto& [section, section_entries] : sections) {
     std::string header = "# " + (section.empty() ? std::string("Other") : section);
@@ -424,7 +411,6 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
     added.assign(std::begin(kNewFileHeader), std::end(kNewFileHeader));
   }
   for (const auto& [section, section_entries] : sections) {
-    // A blank line between sections, and after what comes before.
     const std::string* previous = !added.empty()   ? &added.back()
                                   : first_table > 0 ? &lines[first_table - 1]
                                                     : nullptr;
@@ -441,7 +427,6 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
   }
   lines.insert(lines.begin() + std::ptrdiff_t(first_table), added.begin(), added.end());
 
-  // Written beside the file, then moved over it.
   std::filesystem::path temporary = g_path;
   temporary += ".tmp";
   {
@@ -472,7 +457,7 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
       return false;
     }
   }
-  ITC_LOG_INFO("settings: saved {} setting(s) to {}", entries.size(),
+  SBX_LOG_INFO("settings: saved {} setting(s) to {}", entries.size(),
                g_path.filename().string());
   return true;
 }

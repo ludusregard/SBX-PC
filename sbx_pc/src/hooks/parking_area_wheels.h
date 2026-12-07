@@ -1,14 +1,11 @@
-// Garage wheels in the parking area (--parking_area_garage_wheels;
-// src/hooks/parking_area_wheels.cpp).
+// Garage wheels in the parking area (--parking_area_garage_wheels).
 
 #pragma once
 
 namespace hooks {
 
-// Main thread. Whether the car scene set up last is the parking area's and
-// its wheels are to be the garage's (set a's) instead of the race's (set
-// b's). Taken when the scene is set up, so a change to the flag applies from
-// the next scene.
+// Main thread. Whether the last car scene set up is the parking area's with
+// garage (set a) wheels.
 bool ParkingArea_GarageWheels();
 
 }  // namespace hooks

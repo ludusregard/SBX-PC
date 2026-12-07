@@ -102,6 +102,11 @@ plays right after, without a gap (never the same track twice in a row,
 unless it's the folder's only one). To loop the same track instead, start
 the game with `--custom_music_shuffle=false`.
 
+Every track in a folder plays once before any of them plays again, across
+the whole session (a playlist). Weights then only change the order, not how
+often a track plays. To pick freely by weight instead, start the game with
+`--custom_music_playlist=false`.
+
 Music the game plays only once (after a race) plays once.
 
 ## Track levels
@@ -185,6 +190,7 @@ XML while the game runs changes nothing until the next start).
 | `--custom_music` | `true` | `false` turns custom music off entirely. |
 | `--new_music_roll` | `0` | The chance (0 to 1) your music plays, for folders without a `ReplaceChance`. |
 | `--custom_music_shuffle` | `true` | When a track ends, play another from the folder. `false` loops the same track. |
+| `--custom_music_playlist` | `true` | Every track in a folder plays once before any repeats. `false` picks by weight each time. |
 | `--custom_music_adaptive_volume` | `true` | Bring each track's loudness to the game's music's average (see Track levels). Restart to change. |
 | `--custom_music_log` | `false` | Log more detail: when each track starts, shuffles and the game's loop settings. |
 

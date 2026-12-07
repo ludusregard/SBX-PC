@@ -1,43 +1,17 @@
-// Stock wheels for the cut cars (ECLI, L86, S30, T86).
-//
-// A car's front and rear wheel numbers are -1 for the stock wheel or n for
-// the aftermarket wheel 36 + n (wheel i's files: XPR2 586 + 3i, rim 587 + 3i,
-// brake 588 + 3i; docs/game_data.md, "Wheels"). When a car is set up
-// (sub_820E6CA8) with both at -1 and its model block is 18 or more,
-// sub_820D3620 replaces them with a wheel per block. For the four cut cars
-// (blocks 19-22) that is AD00 (n = 0), so the ECLI's own stock wheel
-// (wheel 19) is never used, and the others have no stock wheel at all.
-//
-// --cut_car_wheels (on by default): the ECLI keeps -1 and gets its own wheel
-// (the stock path in sub_820D8860 / sub_820D8900 covers blocks 0-19), and the
-// L86, S30 and T86 get the BOSS00's wheel (TA03, n = 18).
-//
-// --cut_car_steelies (on by default, needs --cut_car_wheels): the L86, S30
-// and T86 get the LORRY's steel wheels (wheel 20) instead. Their numbers stay
-// -1, the stock path gives them AD00 (blocks over 19), and the wheel models
-// are then changed to the LORRY's (00000646.xpr lorry_w, 00000647.part,
-// 00000648.part).
-//
-// The wheel numbers are only filled in while they're -1, so a car bought
-// before this change may keep AD00.
-//
-// Inch-up: the wheel shop offers up to sub_821ED5D8's count of inch-ups, a
-// fixed number per car id that is 20 inches minus the stock rim (at most 4)
-// for the road cars, and 0 for the cut cars. With --cut_car_wheels the cut
-// cars get the same rule: the ECLI 3 (17-inch), the L86, S30 and T86 4
-// (14-inch).
+// Stock wheels and inch-ups for the cut cars (ECLI, L86, S30, T86). The game
+// gives blocks 19-22 AD00 in sub_820D3620; here the ECLI keeps its own stock
+// wheel, and the L86, S30 and T86 get the BOSS00's or the LORRY's steelies.
+// Wheel numbers are only filled while -1. See docs/game_data.md.
 
 #include "base/settings.h"
 #include "guest.h"
 
 #include <rex/logging.h>
 
-SBX_SETTING_BOOL(cut_car_wheels, true, "Hooks", "Cars",
-                 "Give the cut cars stock wheels (the ECLI its own, the L86, S30 and "
-                 "T86 the BOSS00's) and inch-ups in the wheel shop");
-SBX_SETTING_BOOL(cut_car_steelies, true, "Hooks", "Cars",
-                 "Give the L86, S30 and T86 the LORRY's steel wheels instead "
-                 "(needs cut_car_wheels)");
+SBX_SETTING_BOOL(cut_car_wheels, true, "Game", "Cars",
+                 "Stock wheels and inch-ups for the cut cars.");
+SBX_SETTING_BOOL(cut_car_steelies, true, "Game", "Cars",
+                 "Steel wheels on the L86, S30 and T86. Needs cut_car_wheels.");
 
 namespace {
 
@@ -46,7 +20,7 @@ constexpr int32_t kBoss00Block = 23;
 constexpr int32_t kTraffic = 3;  // car model + 28 for traffic.
 constexpr uint32_t kLorryXpr = 586 + 3 * 20;  // Wheel 20: 646.
 
-// Car ids (docs/game_data.md, "72: car specs").
+// Car ids.
 constexpr uint32_t kEcliId = 3;
 constexpr uint32_t kS30Id = 9;
 constexpr uint32_t kL86Id = 18;
@@ -57,8 +31,7 @@ bool IsSteelieBlock(int32_t block) { return block >= 20 && block <= 22; }  // L8
 bool UseSteelies() { return SBX_GET(cut_car_wheels) && SBX_GET(cut_car_steelies); }
 
 // After sub_820D8860 / sub_820D8900: a stock wheel on the L86, S30 or T86
-// becomes the LORRY's. second_offset: the model after the XPR2, 1 for the rim
-// (587 + 3i), 2 for the brake (588 + 3i).
+// becomes the LORRY's. second_offset: 1 the rim (587 + 3i), 2 the brake (588 + 3i).
 void UseLorryWheels(uint8_t* base, uint32_t car, uint32_t second_offset) {
   if (!UseSteelies() || int32_t(guest::LoadU32(base, car + 28)) == kTraffic) {
     return;
@@ -78,10 +51,9 @@ void UseLorryWheels(uint8_t* base, uint32_t car, uint32_t second_offset) {
   }
 }
 
-// The car id of the garage car the wheel shop is showing, found the way
-// sub_821ED5D8 finds it: r3 the menu; [menu+18904] the save, its garage slots
-// at +6120 (1,964 bytes each, the car id at +224), a linked list of slot
-// numbers from +6120+204 walked [save+0x19858] steps.
+// Found the way sub_821ED5D8 does: [menu+18904] the save, garage slots at
+// +6120 (1,964 bytes each, car id at +224), a linked list of slot numbers from
+// +6120+204 walked [save+0x19858] steps.
 uint32_t ShopCarId(uint8_t* base, uint32_t menu) {
   auto load_s16 = [&](uint32_t address) { return int16_t(REX_LOAD_U16(address)); };
   uint32_t save = guest::LoadU32(base, menu + 18904);
@@ -97,7 +69,8 @@ uint32_t ShopCarId(uint8_t* base, uint32_t menu) {
 
 }  // namespace
 
-// r3 the tuning menu: returns how many inch-ups the wheel shop offers.
+// sub_821ED5D8: r3 the tuning menu; returns the wheel shop's inch-up count
+// (20 inches minus the stock rim, at most 4; 0 for the cut cars).
 extern "C" REX_FUNC(sub_821ED5D8) {
   uint32_t menu = ctx.r3.u32;
   __imp__sub_821ED5D8(ctx, base);
@@ -112,8 +85,8 @@ extern "C" REX_FUNC(sub_821ED5D8) {
   }
 }
 
-// r3 a model block (18 or more), r4 and r5 the front and rear wheel numbers
-// to fill in.
+// Wheels::BlockDefault (sub_820D3620): r3 a model block (18 or more), r4 and
+// r5 the front and rear wheel numbers to fill in.
 extern "C" REX_FUNC(sub_820D3620) {
   int32_t block = ctx.r3.s32;
   uint32_t front = ctx.r4.u32;

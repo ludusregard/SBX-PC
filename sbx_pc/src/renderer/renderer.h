@@ -1,8 +1,4 @@
-// The native renderer (--native_renderer): draws the game's render commands
-// with Vulkan in its own window. See docs/native-renderer.md.
-//
-// Milestone 1: the renderer owns a window, device and swapchain and is fed
-// every replayed command; each frame it clears and presents.
+// The renderer: draws the game's replayed render commands in its own window.
 
 #pragma once
 
@@ -10,25 +6,20 @@
 
 namespace renderer {
 
-// The camera a command list was recorded with, for our own passes that need
-// it (--xegtao): in a race camera pass 0's, in the menus the camera pass
-// their 3D scene (the garage stage, the parking area) updated. Its view,
-// projection and view-projection: the game's row-vector matrices, row by
-// row. Not valid without either.
+// The camera a command list was recorded with, for our own passes: camera
+// pass 0 in a race, the 3D scene's camera pass in the menus. Row-vector
+// matrices, row by row.
 struct ListCamera {
   bool valid = false;
   bool in_race = false;
-  // The main camera's cut count when the list was recorded
-  // (subtick::CarTransforms_CameraCutSerial; 0 without
-  // --reset_effects_on_camera_cut): a change from the last list's is a camera
-  // cut, where our passes that keep earlier frames start again.
+  // subtick::CarTransforms_CameraCutSerial (0 without
+  // --reset_effects_on_camera_cut). A change resets our passes' history.
   uint64_t cut_serial = 0;
   float view[16] = {};
   float projection[16] = {};
   float view_projection[16] = {};
-  // In a race, the rear-view mirror's camera pass (--xegtao_mirror): the
-  // pass whose perspective projection has the mirror's 4:1 aspect, the
-  // same three matrices. Not valid outside races or without one.
+  // The rear-view mirror's camera pass: the one with a 4:1 perspective
+  // projection. Races only.
   bool mirror_valid = false;
   float mirror_view[16] = {};
   float mirror_projection[16] = {};
@@ -36,64 +27,63 @@ struct ListCamera {
 };
 
 // Main thread, as a pass's command list is handed to the render thread
-// (before Renderer::WaitForFrame): whether a logic pass recorded it, and its
-// camera. Render thread, as a frame's replay starts: takes the next list's.
-// Then whether the list being replayed came from a logic pass
-// (--native_renderer_mirror_by_tick), and its camera.
+// (before Renderer::WaitForFrame). OnReplayStart (render thread) takes the
+// next list's values for Renderer_ReplayingLogicList and ReplayingCamera.
 void Renderer_OnListHandedOver(bool logic_pass, const ListCamera& camera = {});
 
-// The font sheet drawn as a distance field (src/hooks/font.cpp, from a font
-// file's SBXF; docs/game_data.md, "Font"): the sheet's base address as its
-// texture's fetch constant holds it (0: none) and its spread, in sheet
-// pixels from the edge to 0 or 255. The font shaders' draws of that sheet
-// threshold the distance (glsl/boot/font_sdf.glsl). Any thread.
-void Renderer_SetDistanceFieldFont(uint32_t base_address, float spread);
+// The frame's aspect over 16:9 (--aspect_ratio; 1 at 16:9 and before the
+// renderer starts), for the main camera's projection. Any thread.
+float Renderer_FrameAspect();
+
+// Registers an SDF font sheet (src/hooks/font.cpp; docs/game_data.md).
+// base_address as the fetch constant holds it; spread in sheet pixels from
+// the edge to 0 or 255; the glow falls to 1/e every glow_radius pixels.
+// Up to four sheets, by address. Any thread.
+void Renderer_SetDistanceFieldFont(uint32_t base_address, float spread, float glow_strength = 0.0f,
+                                   float glow_radius = 0.0f);
 void Renderer_OnReplayStart();
 bool Renderer_ReplayingLogicList();
 ListCamera Renderer_ReplayingCamera();
-// Since the last call: frames replayed with no list handed over, and the
-// most lists waiting at a frame's start.
+// Whether the list replaying was recorded in a race (ListCamera::in_race).
+bool Renderer_ReplayingInRace();
+// Since the last call: frames replayed with no list, and the most lists
+// waiting at a frame's start.
 void Renderer_TakeListStats(uint64_t& missing, uint64_t& most);
 
-// Render thread, before a command handler runs (see the table in
-// docs/gpu-functions.md): r3 = payload, r4 = arg1, r5 = arg2.
+// Render thread, before a command handler runs: r3 = payload, r4 = arg1,
+// r5 = arg2.
 void Renderer_OnCommand(uint8_t* base, uint32_t id, uint32_t payload, uint32_t arg1,
                         uint32_t arg2);
 
 // Render thread, after a command handler has run. For draws, the device's
-// register shadow then holds everything the draw used (some of it is filled
-// in by the draw call itself; see docs/gpu-functions.md).
+// register shadow is then complete (the draw call fills in part of it).
 void Renderer_AfterCommand(uint8_t* base, uint32_t id, uint32_t payload, uint32_t arg1,
                            uint32_t arg2);
 
-// Render thread, at the library's End (sub_825A3AE0) of an inline vertex
-// draw a command made (BeginVertices, sub_825A31A0): type, vertex count,
-// stride in bytes and where the vertices were copied (a guest address).
+// Render thread, at End (sub_825A3AE0) of an inline vertex draw begun by
+// BeginVertices (sub_825A31A0). data: guest address of the vertices.
 void Renderer_InlineDraw(uint8_t* base, uint32_t type, uint32_t count, uint32_t stride,
                          uint32_t data);
 
 // Render thread, at the frame's end (sub_82573538, outside the command
-// list): the game resolves render target 0 of `device` into the front buffer
-// texture `front_buffer`.
+// list): render target 0 resolved into `front_buffer`.
 void Renderer_FrontBufferResolve(uint8_t* base, uint32_t device, uint32_t front_buffer);
 
-// Render thread, in command 33 (EndTiling): each Resolve (sub_822AC858)
-// call, with its arguments (guest addresses), tile of tiles.
+// Render thread, in command 33 (EndTiling): each Resolve (sub_822AC858),
+// arguments as guest addresses.
 void Renderer_TiledResolve(uint8_t* base, uint32_t device, uint32_t flags, uint32_t rect,
                            uint32_t destination, uint32_t point, uint32_t clear_color,
                            float clear_z, uint32_t tile, uint32_t tiles);
 
-// Render thread, in command 28 (Movie::RenderFrame, src/hooks/movies.cpp): a
-// movie's frame drawn over render target 0 of `device` (docs/native-movies.md):
-// the Y plane (width x height) and the half-size U and V, rows with no padding.
+// Render thread, in command 28 (Movie::RenderFrame, src/hooks/movies.cpp):
+// Y plane plus half-size U and V, unpadded rows, over render target 0.
 void Renderer_DrawMovie(uint8_t* base, uint32_t device, uint32_t width, uint32_t height,
                         const uint8_t* y, const uint8_t* u, const uint8_t* v);
 
 // Render thread, after each frame's replay and present.
 void Renderer_EndFrame();
 
-// Main thread, as the game's window closes: writes what the renderer keeps
-// on disk (the pipeline cache) and stops its background work.
+// Main thread, at exit: writes the pipeline cache, stops background work.
 void Renderer_OnExit();
 
 }  // namespace renderer

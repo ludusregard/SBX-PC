@@ -33,32 +33,23 @@
 #endif
 
 SBX_SETTING_BOOL(find_per_frame_state, false, "Logging", "Debugging",
-                 "Debug: find game state that advances on render-only passes (--subtick), "
-                 "and the code that advances it");
+                 "Finds game state advanced by render-only passes, and the code doing it.");
 SBX_SETTING_INT(find_per_frame_state_interval_ms, 2000, "Logging", "Debugging",
-                "How often --find_per_frame_state samples a render-only pass (0 = every "
-                "one; slow)");
+                "Sampling interval for find_per_frame_state; 0 samples every pass.");
 SBX_SETTING_STRING(watch_addresses, "", "Logging", "Debugging",
-                   "With --find_per_frame_state, guest addresses (hex, comma-separated) to "
-                   "watch from the start, logging every change with the code making it");
+                   "Guest addresses (hex, comma-separated) to watch from the start.");
 SBX_SETTING_BOOL(find_any_steps, false, "Logging", "Debugging",
-                 "With --find_per_frame_state, look for any steady step (a float changing "
-                 "by less than 1, or an integer by up to 4, by the same amount in two "
-                 "samples) instead of timer steps only");
-SBX_SETTING_BOOL(find_countdowns, false, "Logging", "Debugging",
-                 "With --find_per_frame_state, look for values counting down (a float in "
-                 "0..10 going down, or a small integer going down by one) instead of any "
-                 "timer step");
+                 "Look for any steady step, not only timer steps.");
+SBX_SETTING_BOOL(find_countdowns, false, "Logging", "Debugging", "Look for values counting down.");
 
 namespace debug {
 
 namespace {
 
-// Guest addresses that can hold game state: below 0x90000000 (0x9xxxxxxx
-// mirrors the image at 0x8xxxxxxx, so its words would show twice).
+// 0x9xxxxxxx mirrors the image at 0x8xxxxxxx, so only addresses below
+// 0x90000000 are scanned.
 constexpr uint64_t kGuestScanEnd = 0x90000000;
-// Words watched around each handler. Small values (under kSmallValue, likely
-// timers and countdowns) are picked first, then by address.
+// Small values, likely timers, are watched first, then by address.
 constexpr size_t kMaxWatched = 2000;
 constexpr uint32_t kSmallValue = 1000;
 
@@ -78,7 +69,6 @@ std::vector<Range> ReadableGuestRanges(uint8_t* base) {
     if (end <= start) {
       return;
     }
-    // Merge with the last range when they touch.
     uint32_t s = uint32_t(start - guest_start);
     uint32_t n = uint32_t(end - start);
     if (!ranges.empty() && uint64_t(ranges.back().start) + ranges.back().size == s) {
@@ -131,8 +121,7 @@ float AsFloat(uint32_t bits) {
   return f;
 }
 
-// Whether a word went down like a countdown: a float in 0..10 going down by
-// a small step, or a small integer going down by one.
+// A float in 0..10 going down by a small step, or a small integer down by one.
 const char* CountdownStep(uint32_t before, uint32_t after) {
   float a = AsFloat(before), b = AsFloat(after);
   if (std::isfinite(a) && std::isfinite(b) && a > 0 && a <= 10 && b < a && a - b < 0.5f &&
@@ -145,8 +134,7 @@ const char* CountdownStep(uint32_t before, uint32_t after) {
   return nullptr;
 }
 
-// Whether a word changed by a small amount: a normal float by less than 1,
-// or a small integer by up to 4. Sets `step` to the change.
+// A float by less than 1, or a small integer by up to 4. Sets `step`.
 const char* AnyStep(uint32_t before, uint32_t after, double& step) {
   float a = AsFloat(before), b = AsFloat(after);
   auto plain = [](float f) { return f == 0 || (std::abs(f) >= 1e-6f && std::abs(f) < 1e5f); };
@@ -162,8 +150,7 @@ const char* AnyStep(uint32_t before, uint32_t after, double& step) {
   return nullptr;
 }
 
-// Whether a word stepped like a frame timer: a float by +-1/30 or +-1/60 s,
-// or a small integer by +-1.
+// A frame timer: a float by +-1/30 or +-1/60 s, or a small integer by +-1.
 const char* TimerStep(uint32_t before, uint32_t after) {
   if (SBX_GET(find_countdowns)) {
     return CountdownStep(before, after);
@@ -247,8 +234,7 @@ class FrameStateDiff {
 
  private:
   void Compare(uint8_t* base) {
-    // Words are compared as stored (big endian), converted to values for the
-    // timer test.
+    // Compared as stored (big-endian), converted only for the timer test.
     size_t offset = 0;
     int found = 0;
     std::string sample;
@@ -267,8 +253,8 @@ class FrameStateDiff {
         uint32_t after = guest::LoadU32(base, address);
         const char* step;
         if (SBX_GET(find_any_steps)) {
-          // Only steps equal to the word's step in an earlier sample: a
-          // steady rate, not a buffer being rewritten.
+          // Only a step equal to an earlier sample's: a steady rate, not a
+          // buffer being rewritten.
           double change = 0;
           step = AnyStep(before, after, change);
           if (!step) {
@@ -300,8 +286,7 @@ class FrameStateDiff {
     REXLOG_INFO("per-frame state: pass {}: {} words stepped like timers over a render-only "
                 "pass:{}",
                 subtick::GameMessages_PassNumber(), found, sample);
-    // Watch words that stepped in more than one sampled pass: steady
-    // per-frame counters, not one-off changes (a load finishing).
+    // Watch words that stepped in more than one sample, not one-off changes.
     for (uint32_t address : stepped_now) {
       hits_[address]++;
     }
@@ -323,9 +308,8 @@ class FrameStateDiff {
     }
   }
 
-  // --watch_addresses words, once a pass: each change since the last pass
-  // start, with the type of the pass that made it (so a word stepped outside
-  // every wrapped handler still shows, and its rate: per pass or per tick).
+  // Logs --watch_addresses changes once a pass with the pass type, so a word
+  // stepped outside every wrapped handler still shows.
   void LogForcedValues(uint8_t* base) {
     AddForcedWatches();
     for (uint32_t address : forced_) {
@@ -340,8 +324,7 @@ class FrameStateDiff {
     }
   }
 
-  // Every 2 s (or now), the code that changed watched words on render-only
-  // passes since the last time.
+  // Every 2 s (or now): the code that changed watched words since the last log.
   void LogChanges(bool now_please) {
     auto now = std::chrono::steady_clock::now();
     if ((!now_please && now - last_log_ < std::chrono::seconds(2)) || changes_.empty()) {
@@ -385,8 +368,7 @@ class FrameStateDiff {
     }
   }
 
-  // Every change to a --watch_addresses word is logged with its values, up
-  // to this many per 2 s.
+  // Logged --watch_addresses changes per 2 s, at most.
   static constexpr int kMaxLoggedValues = 200;
   int logged_values_ = 0;
   std::set<uint32_t> forced_;
@@ -426,25 +408,22 @@ void FrameStateDiff_After(uint8_t* base, const char* kind, uint32_t id) {
 
 }  // namespace debug
 
-// TickHandler::Invoke: r3 = the app, r4 = the handler object (its vtable slot
-// 1 is its tick; the target is at +8, as delegates keep it). Wrapped to name
-// the tick handlers that advance watched state on render-only passes.
+// TickHandler::Invoke (sub_8209A1C0): r3 = the app, r4 = the handler (vtable
+// slot 1 is its tick; the target at +8).
 extern "C" REX_FUNC(sub_8209A1C0) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(find_per_frame_state)) {
-    __imp__sub_8209A1C0(ctx, base);
+    hooks::NativeFramework_TickHandlerInvoke(ctx, base);
     return;
   }
   uint32_t target = guest::LoadU32(base, ctx.r4.u32 + 8);
   debug::FrameStateDiff_Before(base);
-  __imp__sub_8209A1C0(ctx, base);
+  hooks::NativeFramework_TickHandlerInvoke(ctx, base);
   debug::FrameStateDiff_After(base, "tick handler", target);
 }
 
-// Race::DrawStep's parts (sub_82159540 calls these), wrapped only to name
-// which one advances watched state (logged as "draw step part"), as ITC's
-// scan wraps its draw step's. With --find_per_frame_state off they just run
-// the original.
+// Race::DrawStep's parts (called by sub_82159540), wrapped to name which one
+// advances watched state.
 #define SBX_FRAME_STATE_WRAP(address)                                  \
   extern "C" REX_FUNC(sub_##address) {                                 \
     REX_FUNC_PROLOGUE();                                               \
@@ -456,19 +435,32 @@ extern "C" REX_FUNC(sub_8209A1C0) {
     __imp__sub_##address(ctx, base);                                   \
     debug::FrameStateDiff_After(base, "draw step part", 0x##address);  \
   }
-SBX_FRAME_STATE_WRAP(820A0B40)  // per camera pass, in a loop over the passes
-SBX_FRAME_STATE_WRAP(820AA160)
-SBX_FRAME_STATE_WRAP(8209F998)
-SBX_FRAME_STATE_WRAP(8209F9F8)
-SBX_FRAME_STATE_WRAP(820C93A8)
 SBX_FRAME_STATE_WRAP(820C5BA0)  // draws the cars
 SBX_FRAME_STATE_WRAP(82132438)
 SBX_FRAME_STATE_WRAP(821325C0)
 SBX_FRAME_STATE_WRAP(8212F5D8)
 #undef SBX_FRAME_STATE_WRAP
 
-// Scenery::Draw (the draw step's scenery): the same wrap, around our C++
-// for it (hooks::NativeCourseScenery_Draw, --native_course_scenery).
+// The same for the draw step's native parts: camera passes and CarScene::Update.
+#define SBX_FRAME_STATE_WRAP_NATIVE(address, native)                   \
+  extern "C" REX_FUNC(sub_##address) {                                 \
+    REX_FUNC_PROLOGUE();                                               \
+    if (!SBX_GET(find_per_frame_state)) {                              \
+      hooks::native(ctx, base);                                        \
+      return;                                                          \
+    }                                                                  \
+    debug::FrameStateDiff_Before(base);                                \
+    hooks::native(ctx, base);                                          \
+    debug::FrameStateDiff_After(base, "draw step part", 0x##address);  \
+  }
+SBX_FRAME_STATE_WRAP_NATIVE(820A0B40, NativeCameras_Disable)  // per camera pass
+SBX_FRAME_STATE_WRAP_NATIVE(820AA160, NativeCameras_EnableForView)
+SBX_FRAME_STATE_WRAP_NATIVE(8209F998, NativeCameras_RecordBegins)
+SBX_FRAME_STATE_WRAP_NATIVE(8209F9F8, NativeCameras_RecordEnds)
+SBX_FRAME_STATE_WRAP_NATIVE(820C93A8, NativeScene_CarSceneUpdate)
+#undef SBX_FRAME_STATE_WRAP_NATIVE
+
+// Scenery::Draw (sub_820F5F48), native.
 extern "C" REX_FUNC(sub_820F5F48) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(find_per_frame_state)) {

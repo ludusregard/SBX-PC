@@ -1,15 +1,8 @@
-// The scene loaders as our own C++ (--native_scene_loaders, on by
-// default): the scene pools' nodes and objects (the car model, car parts,
-// cockpit, interior, pool 4 object, wheels and traffic car: their
-// constructors, destructors, resets and releases), their loads'
-// constructors and destructors, the load checks, the walks over their
-// arrived parts (palettes, paints, materials), a part by its kind, and an
-// XPR's records by name; the first pool set's creation.
+// Scene loaders: the first pool set's objects and their loads (construct, destroy, reset,
+// release), load checks, walks over arrived parts, and XPR records by name.
 //
-// The car model's reset, ModelPoint::Find (a part's point by node) and the
-// cockpit's and traffic car's file callbacks build matrices in frames of
-// the originals' sizes and layouts for their callees, as do the cockpit's
-// and traffic car's texture binds (the names they print).
+// Several functions build stack frames with the originals' sizes and layouts for their
+// guest callees.
 
 #include "base/settings.h"
 #include "game/scene_loads.h"
@@ -31,13 +24,9 @@
 #include <unordered_set>
 
 SBX_SETTING_BOOL(native_scene_loaders, true, "Overrides", "Scene",
-                 "Our own C++ for the scene pools' objects (constructors, destructors, "
-                 "resets, releases, file callbacks), their loads' set-ups, the load checks, "
-                 "the parts' walks and a part's point by node instead of the recompiled "
-                 "functions; the loads themselves stay recompiled");
-SBX_SETTING_BOOL(log_scene_loaders, false, "Hooks", "Other",
-                 "Log each call of the scene loaders' functions (natively or not), once "
-                 "per distinct call: to compare runs with --native_scene_loaders on and off");
+                 "Scene pool objects and load checks.");
+SBX_SETTING_BOOL(log_scene_loaders, false, "Logging", "Debugging",
+                 "Each distinct scene loader call.");
 
 namespace {
 
@@ -75,11 +64,8 @@ using guest::Guest;
 
 bool On() { return SBX_GET(native_scene_loaders); }
 
-// --log_scene_loaders: each call of this file's functions (natively or
-// not), once per distinct line: its depth, name, r3 to r6, the r3 it returns
-// and a hash of the 4 KB at r3 after it. Two logs, one with
-// --native_scene_loaders and one without, from the same steps differ where
-// a native function does something the original doesn't.
+// --log_scene_loaders: each distinct call, native or not, with r3-r6, the returned r3 and a
+// hash of the 4 KB at r3. Diff a native and a recompiled log to find mismatches.
 class CallLog {
  public:
   CallLog(PPCContext& ctx, uint8_t* base, const char* name)
@@ -117,13 +103,12 @@ class CallLog {
   bool on_;
 };
 
-// Writable: copied into the wheels and pool 4 objects when they're reset.
+// Copied into the wheels and pool 4 objects when they're reset.
 constexpr uint32_t kResetValue = 0x826B2B20;
-// The same word: the scene's first pool set, made by ScenePools::MakeA.
+// Same word: the first pool set, made by ScenePools::MakeA.
 constexpr uint32_t kFirstSet = 0x826B2B20;
 
-// The vtables (read-only image data): the pool nodes', the pool objects'
-// base (set before a node is destroyed) and each class's.
+// kPoolObjectVtable is set before a node is destroyed.
 constexpr uint32_t kPoolNodeVtable = 0x82069A90;
 constexpr uint32_t kPoolObjectVtable = 0x82004F70;
 constexpr uint32_t kCarModelVtable = 0x82004F74;
@@ -137,10 +122,8 @@ constexpr uint32_t kWheelsVtable = 0x820050E0;
 constexpr uint32_t kMemCommit = 0x1000;
 constexpr uint32_t kPageReadWrite = 4;
 
-// A load slot's state once its file has arrived.
 constexpr uint32_t kArrived = LoadSlot::kArrived;
 
-// The recompiled (or other files' native) functions these call.
 void ConstructSkeleton(Guest& g, uint8_t* skeleton) { g.Call(sub_8257EEF0, skeleton); }
 void DestroySkeleton(Guest& g, uint8_t* skeleton) { g.Call(sub_8257F180, skeleton); }
 void ConstructXPR(Guest& g, XPR* xpr) { g.Call(sub_8257C780, xpr); }
@@ -156,7 +139,7 @@ void FreeSlot(Guest& g, LoadSlot* slot) { game::LoadSlotReleaseBuffer(g, slot); 
 
 void XprRelease(Guest& g, XPR* xpr) { g.Call(sub_8257C9C0, xpr); }
 void FreeNodeValues(Guest& g, uint8_t* skeleton) { g.Call(sub_8257EF38, skeleton); }
-// The texture provider's reset (its vtable's slot 2).
+// Texture provider reset (vtable slot 2).
 void ResetProvider(Guest& g, XPRList* list) { g.CallVirtual(list, 2); }
 void OperatorDelete(Guest& g, uint32_t object) { g.Call(sub_8258C868, object); }
 uint32_t AllocPages(Guest& g, uint32_t size) {
@@ -164,7 +147,6 @@ uint32_t AllocPages(Guest& g, uint32_t size) {
 }
 uint32_t FirstSetWord() { return *At<guest::u32_be>(kFirstSet); }
 
-// A part slot's model released and cleared.
 void ReleasePart(Guest& g, LoadSlot* slot, PartModel* part) {
   ResetSlot(slot);
   ReleaseModel(g, part);
@@ -185,7 +167,6 @@ void DestroyParts(Guest& g, PartModel (&parts)[N]) {
   }
 }
 
-// The skeleton, two XPRs and two XPR lists every model's loads start with.
 void ConstructModelParts(Guest& g, uint8_t* skeleton, XPR (&xprs)[2], XPRList (&lists)[2]) {
   ConstructSkeleton(g, skeleton);
   ConstructXPR(g, &xprs[0]);
@@ -213,16 +194,16 @@ void DestroyModelParts(Guest& g, uint8_t* skeleton, XPR (&xprs)[2], XPRList (&li
   }                                      \
   Guest g(ctx, base);
 
-// --- The loads' constructors and destructors ---
+// --- Load constructors and destructors ---
 
 namespace {
 
-// CarModelLoads::CarModelLoads.
+// CarModelLoads::CarModelLoads
 void ConstructCarModelLoads(Guest& g, CarModelLoads* loads) {
   ConstructModelParts(g, loads->skeleton, loads->xprs, loads->texture_providers);
 }
 
-// CarModelLoads::~CarModelLoads.
+// CarModelLoads::~CarModelLoads
 void DestroyCarModelLoads(Guest& g, CarModelLoads* loads) {
   DestroyModelParts(g, loads->skeleton, loads->xprs, loads->texture_providers);
 }
@@ -276,10 +257,9 @@ void ConstructCarPartsLoads(Guest& g, CarPartsLoads* loads) {
 
 void DestroyCarPartsLoads(Guest& g, CarPartsLoads* loads) { DestroyParts(g, loads->parts); }
 
-// --- The loads' resets and releases ---
+// --- Load resets and releases ---
 
-// CarParts::Release: each part's slot freed and its model released and
-// cleared.
+// CarParts::Release
 void ReleaseCarParts(Guest& g, CarParts* parts) {
   CarPartsLoads& loads = parts->loads;
   for (int i = 0; i < CarPartsLoads::kParts; i++) {
@@ -291,8 +271,7 @@ void ReleaseCarParts(Guest& g, CarParts* parts) {
 
 void ResetWheelsLoads(Guest& g, WheelsLoads* loads);
 
-// Wheels::Reset: no car model, the first set's word, the record's defaults
-// and the loads' slots and models reset.
+// Wheels::Reset
 void ResetWheels(Guest& g, Wheels* wheels) {
   wheels->head.car_model = nullptr;
   wheels->first_set.address = *At<guest::u32_be>(kResetValue);
@@ -300,7 +279,7 @@ void ResetWheels(Guest& g, Wheels* wheels) {
   ResetWheelsLoads(g, &wheels->loads);
 }
 
-// Wheels::Release: their slots freed, then Wheels::Reset.
+// Wheels::Release
 void ReleaseWheels(Guest& g, Wheels* wheels) {
   WheelsLoads& loads = wheels->loads;
   for (int i = 0; i < 2; i++) {
@@ -312,7 +291,7 @@ void ReleaseWheels(Guest& g, Wheels* wheels) {
   ResetWheels(g, wheels);
 }
 
-// Pool4Object::Reset.
+// Pool4Object::Reset
 void ResetPool4Object(Guest& g, Pool4Object* object) {
   object->head.car_model = nullptr;
   game::Pool4RecordReset(object->record);
@@ -322,28 +301,26 @@ void ResetPool4Object(Guest& g, Pool4Object* object) {
   object->first_set.address = *At<guest::u32_be>(kResetValue);
 }
 
-// Pool4Object::Release: its slot freed and model released, then
-// Pool4Object::Reset.
+// Pool4Object::Release
 void ReleasePool4Object(Guest& g, Pool4Object* object) {
   FreeSlot(g, &object->slot);
   ReleaseModel(g, &object->model);
   ResetPool4Object(g, object);
 }
 
-// XPR::Count: its count (word 5), or 0 without a header (word 4).
+// XPR::Count: word 5, or 0 without a header (word 4).
 uint32_t XprCount(const XPR* xpr) { return xpr->words[4] == 0 ? 0 : uint32_t(xpr->words[5]); }
 
 }  // namespace
 
 namespace game {
 
-// Pool4Object::SetRecord: the record (52 bytes) copied in.
+// Pool4Object::SetRecord
 void Pool4ObjectSetRecord(Guest& g, Pool4Object* object, uint32_t record) {
   g.Call(sub_8258CB90, &object->record, record, uint32_t(sizeof(Pool4Record)));  // memcpy
 }
 
-// CarModel::IsLoaded: false while either of its two bodies is loading;
-// otherwise whether its node file isn't.
+// CarModel::IsLoaded
 bool CarModelIsLoaded(const CarModel* model) {
   for (const LoadSlot& slot : model->loads.model.body_slots) {
     if (slot.state == LoadSlot::kLoading) {
@@ -353,7 +330,7 @@ bool CarModelIsLoaded(const CarModel* model) {
   return model->loads.model.node_slot.state != LoadSlot::kLoading;
 }
 
-// Pool4Object::IsLoaded: whether its load isn't loading.
+// Pool4Object::IsLoaded
 bool Pool4ObjectIsLoaded(const Pool4Object* object) {
   return object->slot.state != LoadSlot::kLoading;
 }
@@ -481,11 +458,11 @@ extern "C" REX_FUNC(sub_8257C838) {
   SBX_SCENE_LOADERS_FALLBACK(sub_8257C838)
   ctx.r3.u64 = XprCount(At<XPR>(ctx.r3.u32));
 }
-// --- The scene pools' nodes and objects ---
+// --- Scene pool nodes and objects ---
 
 namespace {
 
-// PoolNode::PoolNode: the node appended to its list.
+// PoolNode::PoolNode
 void ConstructNode(PoolNode* node, PoolNodeList* list) {
   node->list = list;
   node->next = nullptr;
@@ -502,7 +479,7 @@ void ConstructNode(PoolNode* node, PoolNodeList* list) {
   list->count += 1;
 }
 
-// PoolNode::~PoolNode: the node taken off its list, if it's on one.
+// PoolNode::~PoolNode
 void DestroyNode(PoolNode* node) {
   node->vtable = kPoolNodeVtable;
   PoolNodeList* list = node->list;
@@ -529,8 +506,6 @@ void DestroyNode(PoolNode* node) {
   list->count -= 1;
 }
 
-// A pool object's start: on the pool's list, its class's vtable, not
-// taken, no index yet.
 void ConstructHeader(ScenePoolObjectHeader* header, PoolNodeList* list, uint32_t vtable) {
   ConstructNode(&header->node, list);
   header->state = 0;
@@ -538,13 +513,12 @@ void ConstructHeader(ScenePoolObjectHeader* header, PoolNodeList* list, uint32_t
   header->index = -1;
 }
 
-// A pool object's end: the base class's vtable, then off its list.
 void DestroyHeader(ScenePoolObjectHeader* header) {
   header->node.vtable = kPoolObjectVtable;
   DestroyNode(&header->node);
 }
 
-// A matrix's rows' w and a point's w (the rest is set by the resets).
+// Only the w; the resets set the rest.
 void SetRowsW(Matrix& m, float w) {
   m.right.w = w;
   m.up.w = w;
@@ -552,7 +526,6 @@ void SetRowsW(Matrix& m, float w) {
   m.position.w = w;
 }
 
-// The accessory anchor's reset: (0, 0, 0, 1).
 void ResetAnchor(Vector& v) {
   v.x = 0.0f;
   v.y = 0.0f;
@@ -585,11 +558,8 @@ void ConstructCarModel(Guest& g, CarModel* model, PoolNodeList* list) {
   ResetCarModel(g, model);
 }
 
-// CarModel::Reset: the first set's word, the car record and the loads
-// reset; the tires' and seats' matrices the identity (copied with memcpy
-// from one built in the original's 304-byte frame, at +96) and their
-// positions (0, 0, 0, 1); no name lookups; no accessory matrix, its anchor
-// (0, 0, 0, 1).
+// CarModel::Reset: the identity is built at +96 of the original's 304-byte frame and
+// copied with memcpy.
 void ResetCarModel(Guest& g, CarModel* model) {
   guest::StackFrame frame(g.ctx, 304);
   Matrix* identity = At<Matrix>(frame.Local(96));
@@ -627,8 +597,7 @@ void DestroyCarModel(Guest& g, CarModel* model) {
   DestroyHeader(&model->header);
 }
 
-// CarModel::SelectedTexture: the body XPR's interior texture the car
-// record's choice picks, or 0 for none.
+// CarModel::SelectedTexture: 0 for none.
 uint32_t SelectedTexture(Guest& g, CarModel* model) {
   const int32_t choice = int32_t(uint32_t(model->record.unknown_3676[0]));
   const int32_t name = *guest::Element<guest::i32_be>(guest::AddressOf(model->interior_textures),
@@ -661,8 +630,7 @@ void DestroyCarParts(Guest& g, CarParts* parts) {
 
 bool Arrived(const LoadSlot& slot) { return slot.state == kArrived; }
 
-// CarParts::IsLoaded: none of its parts loading (set a all 216, set b the
-// first 17; other sets never).
+// CarParts::IsLoaded: other sets than a and b never load.
 bool CarPartsLoaded(CarParts* parts) {
   const uint32_t set = parts->first_set->model_set;
   if (set > 1) {
@@ -677,8 +645,7 @@ bool CarPartsLoaded(CarParts* parts) {
   return true;
 }
 
-// CarParts::SlotOf: which part slot a kind (and for kinds 1, 8 and 9 a
-// choice) of set a's parts is, counted from `base`.
+// CarParts::SlotOf: set a's slot for a kind (and choice, for kinds 1, 8 and 9).
 uint32_t PartSlot(uint32_t kind, uint32_t base, uint32_t choice) {
   switch (kind) {
     case 0: return base;
@@ -700,8 +667,7 @@ uint32_t PartSlot(uint32_t kind, uint32_t base, uint32_t choice) {
   }
 }
 
-// CarParts::Part: the part model of a kind once it has arrived, else 0. Set
-// a has no kind 16 (and none past it here); set b's slots are the kinds,
+// CarParts::Part: 0 until arrived. Set a has no kind 16; set b's slots are the kinds,
 // without 7, 9 and 14.
 uint32_t CarPart(CarParts* parts, int32_t kind, uint32_t base, uint32_t choice) {
   uint32_t slot;
@@ -727,8 +693,7 @@ uint32_t CarPart(CarParts* parts, int32_t kind, uint32_t base, uint32_t choice) 
   return guest::AddressOf(guest::Element<PartModel>(guest::AddressOf(parts->loads.parts), slot));
 }
 
-// The materials of each of a part model's shapes looked up (the answers
-// aren't used).
+// Looks up each shape's materials; the results aren't used.
 void PartWalkMaterials(Guest& g, PartModel* part) {
   if (part == nullptr) {
     return;
@@ -755,14 +720,11 @@ void ApplyPalettes(Guest& g, LoadSlot* slots, PartModel* parts, int count) {
   }
 }
 
-// The paint (PartPaint: six 64-bit words, kept whole) as a SetPaint walk
-// gets it, in r4 to r9.
 PartPaint PaintArguments(PPCContext& ctx) {
   return {{ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64}};
 }
 
-// PartModel::SetPaint on each arrived part, the paint's six words handed
-// on whole.
+// PartModel::SetPaint on each arrived part.
 void SetPaints(Guest& g, LoadSlot* slots, PartModel* parts, int count, const PartPaint& p) {
   for (int i = 0; i < count; i++) {
     if (Arrived(slots[i])) {
@@ -774,7 +736,6 @@ void SetPaints(Guest& g, LoadSlot* slots, PartModel* parts, int count, const Par
 
 // --- Cockpits (pool 2) ---
 
-// The cockpit's state from its record down, as made and as released.
 void ResetCockpitState(CockpitObject* cockpit) {
   game::CockpitRecordReset(cockpit->record);
   cockpit->accessory_matrix = 0;
@@ -802,9 +763,7 @@ void ConstructCockpit(Guest& g, CockpitObject* cockpit, PoolNodeList* list) {
   }
 }
 
-// Cockpit::Release: its buffers freed and slots reset, its XPRs and
-// providers released, its record back to its defaults. Its part models
-// aren't released here.
+// Cockpit::Release: its part models aren't released here.
 void ReleaseCockpit(Guest& g, CockpitObject* cockpit) {
   CarModelLoads& model = cockpit->loads.model;
   FreeSlot(g, &model.node_slot);
@@ -848,8 +807,7 @@ void ConstructInterior(Guest& g, InteriorObject* interior, PoolNodeList* list) {
 
 uint32_t AccessoriesSet() { return game::AccessoriesGet(); }
 
-// Interior::Release: its parts' buffers freed and models released; set a
-// gives back all three accessories, set b the one its record picked.
+// Interior::Release: set a gives back all three accessories, set b the one its record picked.
 void ReleaseInterior(Guest& g, InteriorObject* interior) {
   for (int i = 0; i < 6; i++) {
     FreeSlot(g, &interior->part_slots[i]);
@@ -875,8 +833,7 @@ void DestroyInterior(Guest& g, InteriorObject* interior) {
   DestroyHeader(&interior->head.header);
 }
 
-// Accessories::AllLoaded: each of the set's entries there has its
-// accessory loaded (its +1048).
+// Accessories::AllLoaded: checks each entry's +1048.
 bool AccessoriesLoaded(Accessories* set) {
   for (const auto& entry : set->entries) {
     const AccessoryEntry* e = entry;
@@ -887,8 +844,7 @@ bool AccessoriesLoaded(Accessories* set) {
   return true;
 }
 
-// Interior::IsLoaded: sets a and b, none of its parts loading; and the
-// accessories all loaded.
+// Interior::IsLoaded
 bool InteriorLoaded(Guest& g, InteriorObject* interior) {
   bool loaded = interior->first_set->model_set <= 1;
   if (loaded) {
@@ -939,8 +895,7 @@ void DestroyWheels(Guest& g, Wheels* wheels) {
   DestroyHeader(&wheels->head.header);
 }
 
-// WheelsLoads::Reset: for each of the two sides, its slots reset, its
-// models released and cleared, its XPR released and its provider reset.
+// WheelsLoads::Reset
 void ResetWheelsLoads(Guest& g, WheelsLoads* loads) {
   for (int k = 0; k < 2; k++) {
     ResetSlot(&loads->slots_0[k]);
@@ -958,7 +913,7 @@ void ResetWheelsLoads(Guest& g, WheelsLoads* loads) {
 
 // --- Traffic cars (pool 6) ---
 
-// TrafficCar::Reset.
+// TrafficCar::Reset
 void ResetTrafficCar(Guest& g, TrafficCarObject* car) {
   TrafficLoads& loads = car->loads;
   car->first_set.address = FirstSetWord();
@@ -991,9 +946,7 @@ void ConstructTrafficCar(Guest& g, TrafficCarObject* car, PoolNodeList* list) {
   ResetTrafficCar(g, car);
 }
 
-// TrafficCar::Release: its sheet's and plate's textures put off for
-// release (DeferRelease), its node file's buffer freed, then
-// TrafficCar::Reset.
+// TrafficCar::Release
 void ReleaseTrafficCar(Guest& g, TrafficCarObject* car) {
   game::DeferRelease(car->first_set, car->loads.head.sheet);
   game::DeferRelease(car->first_set, car->plate);
@@ -1008,12 +961,10 @@ void DestroyTrafficCar(Guest& g, TrafficCarObject* car) {
   DestroyHeader(&car->head.header);
 }
 
-// --- The car model's loads and the interior's parts ---
+// --- Car model loads and interior parts ---
 
-// CarModelLoads::Reset: the slots reset, the skeleton's node values freed,
-// the XPRs released and providers reset, the decals' state cleared and the
-// first three layers' and six stickers' slots reset, the sheet's first
-// texture and both plate textures forgotten. Buffers aren't freed here.
+// CarModelLoads::Reset: only the first three layers and six stickers are reset. Buffers
+// aren't freed here.
 void ResetCarBodyLoads(Guest& g, game::CarBodyLoads* loads) {
   CarModelLoads& model = loads->model;
   ResetSlot(&model.node_slot);
@@ -1037,8 +988,7 @@ void ResetCarBodyLoads(Guest& g, game::CarBodyLoads* loads) {
   loads->plate = {};
 }
 
-// Interior::OnPartLoaded: the part whose slot asked for this request built
-// from its buffer (Model::Load), the buffer freed, the slot arrived.
+// Interior::OnPartLoaded
 void InteriorPartLoaded(Guest& g, InteriorObject* interior, uint32_t request) {
   for (int i = 0; i < 6; i++) {
     LoadSlot& slot = interior->part_slots[i];
@@ -1052,12 +1002,9 @@ void InteriorPartLoaded(Guest& g, InteriorObject* interior, uint32_t request) {
   }
 }
 
-// --- The first pool set ---
+// --- First pool set ---
 
-// ScenePools::CreateA: the set's counts from the sizes, the deferred
-// releases' records (four for each car model and traffic car), then each
-// pool's objects in pages of their own, each made on its pool's list with
-// its index.
+// ScenePools::CreateA: each pool object gets its own pages.
 void CreatePools(Guest& g, ScenePoolSet* set, const CarSceneRecord* sizes) {
   set->unknown_4 = 3;
   set->model_set = sizes->model_set;
@@ -1079,7 +1026,6 @@ void CreatePools(Guest& g, ScenePoolSet* set, const CarSceneRecord* sizes) {
     int32_t count;
     uint32_t size;
   };
-  // Each pool's count and object size.
   const Pool pools[7] = {
       {set->car_models, 7264},     {set->car_parts, 106016}, {set->cockpits, 3520},
       {set->interiors, 3104},      {set->pool4_objects, 592}, {set->wheels, 3280},
@@ -1106,10 +1052,9 @@ void CreatePools(Guest& g, ScenePoolSet* set, const CarSceneRecord* sizes) {
   }
 }
 
-// --- A model's point by node ---
+// --- Model point by node ---
 
-// ModelPoint::Find's 368-byte frame: a scratch matrix, the identity turned
-// a quarter turn about y, and the turn.
+// ModelPoint::Find's frame.
 struct FindPointFrame {
   uint8_t unknown_0[80];
   Matrix scratch;
@@ -1132,12 +1077,8 @@ void SetIdentity(Matrix& m) {
 bool NameMatches(const char* a, const char* b);
 int32_t FindByName(XPR* xpr, const char* name);
 
-// ModelPoint::Find: the record cleared (its matrix the identity); then, for
-// a model with a skeleton, the skeleton posed and the node named by the
-// record looked for. Found: the record keeps the model, the skeleton and
-// the node; its matrix is the node's with its position scaled by 0.1,
-// turned a quarter turn about y; its +144 the position, its +80 the
-// inverse. Whether found.
+// ModelPoint::Find: the node's matrix, position scaled by 0.1, turned a quarter about y.
+// +144 gets the position, +80 the inverse.
 bool FindPointByNode(Guest& g, game::PointRecord* record, game::PartModel* model) {
   guest::StackFrame frame(g.ctx, 368);
   FindPointFrame* f = At<FindPointFrame>(frame.Local(0));
@@ -1193,10 +1134,9 @@ bool FindPointByNode(Guest& g, game::PointRecord* record, game::PartModel* model
   return true;
 }
 
-// --- The cockpit's and traffic car's file callbacks ---
+// --- Cockpit and traffic car file callbacks ---
 
-// The frame the anchors are turned in (Cockpit::OnFileLoaded's 256 bytes;
-// TrafficCar::OnFileLoaded's is larger, the same at its +80 and +144).
+// Cockpit::OnFileLoaded's frame.
 struct AnchorFrame {
   uint8_t unknown_0[80];
   Matrix turn;
@@ -1205,26 +1145,21 @@ struct AnchorFrame {
 GUEST_OFFSET(AnchorFrame, turn, 80);
 GUEST_OFFSET(AnchorFrame, turned, 144);
 
-constexpr char kAccessoryNode[] = "acce_null";  // The string at 0x82004FBC.
+constexpr char kAccessoryNode[] = "acce_null";  // 0x82004FBC
 
-// A part's file arrived: the part model built from the slot's buffer
-// (Model::Load), the buffer freed, the slot arrived.
 void PartArrived(Guest& g, LoadSlot* slot, PartModel* part) {
   g.Call(sub_8257C238, part, slot->block, 0u);  // Model::Load
   FreeSlot(g, slot);
   slot->state = kArrived;
 }
 
-// An XPR's file arrived (in `buffer`): the XPR made from it and set in its
-// provider's slot 0 (its vtable's slot 4).
+// Sets the XPR in its provider's slot 0 (vtable slot 4).
 void XprArrived(Guest& g, LoadSlot* slot, XPR* xpr, XPRList* provider, uint32_t buffer) {
   g.Call(sub_8257C880, xpr, buffer);  // XPR::Create
   g.CallVirtual(provider, 4, 0u, xpr);
   slot->state = kArrived;
 }
 
-// The node file arrived: the skeleton bound to it and posed; the matrix of
-// its last node named "acce_null", or 0. Returns that matrix.
 uint32_t NodesArrived(Guest& g, LoadSlot* slot, uint8_t* skeleton_bytes) {
   game::Skeleton* skeleton = At<game::Skeleton>(guest::AddressOf(skeleton_bytes));
   g.Call(sub_8257F1D8, skeleton, slot->block, 0u);  // Skeleton::Bind
@@ -1235,6 +1170,7 @@ uint32_t NodesArrived(Guest& g, LoadSlot* slot, uint8_t* skeleton_bytes) {
   return guest::AddressOf(skeleton);
 }
 
+// The last node named kAccessoryNode wins.
 uint32_t AccessoryMatrix(Guest& g, game::Skeleton* skeleton, uint32_t found) {
   const int32_t count = int32_t(g.Call(sub_8257F038, skeleton));  // Skeleton::NodeCount
   for (int32_t i = 0; i < count; i++) {
@@ -1246,8 +1182,7 @@ uint32_t AccessoryMatrix(Guest& g, game::Skeleton* skeleton, uint32_t found) {
   return found;
 }
 
-// The accessory's anchor: the node matrix's position scaled by 0.1 (w 1),
-// turned a quarter turn about y (the frame's identity times RotateY).
+// The node's position scaled by 0.1, turned a quarter about y.
 void PlaceAnchor(Guest& g, AnchorFrame* f, uint32_t node_matrix, Vector* anchor) {
   SetIdentity(f->turn);
   f->turned = f->turn;
@@ -1264,9 +1199,7 @@ void PlaceAnchor(Guest& g, AnchorFrame* f, uint32_t node_matrix, Vector* anchor)
   g.Call(sub_820AB518, anchor, &f->turned, anchor);  // Vector::Transform
 }
 
-// Cockpit::OnFileLoaded: the archive's callback for the cockpit's files
-// (r3 the request, r4 its buffer): a part, a body XPR, or the node file
-// (then the accessory's node and anchor).
+// Cockpit::OnFileLoaded: a part, a body XPR, or the node file.
 void CockpitFileLoaded(Guest& g, CockpitObject* cockpit, uint32_t request, uint32_t buffer) {
   guest::StackFrame frame(g.ctx, 256);
   CockpitLoads& loads = cockpit->loads;
@@ -1295,8 +1228,7 @@ void CockpitFileLoaded(Guest& g, CockpitObject* cockpit, uint32_t request, uint3
   }
 }
 
-// TrafficCar::OnFileLoaded's frame (1,344 bytes): the turn at +80 and
-// +144 as AnchorFrame's but 16 bytes on, and the body texture's name.
+// TrafficCar::OnFileLoaded's frame.
 struct TrafficFileFrame {
   uint8_t unknown_0[96];
   Matrix turn;
@@ -1311,19 +1243,13 @@ GUEST_SIZE(TrafficFileFrame, 1344);
 constexpr const char* kTireNodes[4] = {"tire_fl", "tire_fr", "tire_rl", "tire_rr"};  // 0x82004F8C on
 constexpr uint32_t kTextureSuffix = 0x82005098;  // "_ex"
 constexpr uint32_t kTextureFormat = 0x82004FC8;  // "%s%s"
-constexpr uint32_t kCarNames = 0x825F1930;       // A name a car (writable).
+constexpr uint32_t kCarNames = 0x825F1930;       // A name per car.
 
 uint32_t EntryOf(uint32_t file, uint32_t index) {
   return guest::AddressOf(At<game::DataFile>(file)->Entry(index, true));
 }
 
-// TrafficCar::OnFileLoaded: the archive's callback for the traffic car's
-// one file (r3 the request): entry 0 its body XPR, set in the provider;
-// its plate made from its part order (CarModel::MakePlate); the
-// body texture "<name>_ex" looked up; entry 1 its nodes (the skeleton bound
-// and posed, the four tires' matrices copied); the tires' positions from
-// their matrices, scaled by 0.1 and turned a quarter turn about y (w 0);
-// entries 2 to 7 its six parts; the buffer freed, the slot arrived.
+// TrafficCar::OnFileLoaded: one file. Entry 0 is the body XPR, 1 the nodes, 2-7 the six parts.
 void TrafficFileLoaded(Guest& g, TrafficCarObject* car, uint32_t request) {
   guest::StackFrame frame(g.ctx, 1344);
   TrafficFileFrame* f = At<TrafficFileFrame>(frame.Local(0));
@@ -1336,7 +1262,6 @@ void TrafficFileLoaded(Guest& g, TrafficCarObject* car, uint32_t request) {
   const uint32_t file = loads.head.node_slot.block;
   g.Call(sub_8257C880, &loads.xprs[0], EntryOf(file, 0));  // XPR::Create
   g.CallVirtual(&loads.lists[0], 4, 0u, &loads.xprs[0]);
-  // The plate's two textures, by the part order.
   game::CarModelMakePlate(g, &car->plate.header, &car->plate.data, &car->plate.header_b,
                           &car->plate.data_b, game::PlateWords::Of(car->record.part_order));
   car->body_texture = FindByName(&loads.xprs[0], f->texture_name);
@@ -1384,16 +1309,16 @@ void TrafficFileLoaded(Guest& g, TrafficCarObject* car, uint32_t request) {
   loads.head.node_slot.state = kArrived;
 }
 
-// --- The cockpit's and traffic car's texture binds ---
+// --- Cockpit and traffic car texture binds ---
 
-// The binds' frames (1,168 and 1,184 bytes): the texture's name at +80.
+// The binds' frames (1,168 and 1,184 bytes).
 struct NameFrame {
   uint8_t unknown_0[80];
   char name[1088];
 };
 GUEST_OFFSET(NameFrame, name, 80);
 
-constexpr uint32_t kCockpitNames = 0x825F1878;   // A name a car block (writable).
+constexpr uint32_t kCockpitNames = 0x825F1878;   // A name per car block.
 constexpr uint32_t kNumberedFormat = 0x82004F84;  // "%s%s%d"
 constexpr uint32_t kInteriorOn = 0x82004FE8;      // "_inte_on"
 constexpr uint32_t kInteriorOnNumbered = 0x82004FDC;  // "_inte_on_0"
@@ -1404,10 +1329,8 @@ uint32_t GetTexture(Guest& g, XPR* xpr, int32_t record) {
   return g.Call(sub_8257CA30, xpr, record);  // XPR::GetTexture
 }
 
-// Cockpit::BindTextures: 0 while any of its files is loading. Else its
-// interior texture ("<name>_inte_on", or "<name>_inte_on_0<variant>") for
-// car blocks below 18 (+3504 and each part's +452), and each part's texture
-// provider the cockpit's. Returns 1.
+// Cockpit::BindTextures: false while loading. Only car blocks below 18 get an interior
+// texture (+3504 and each part's +452).
 bool BindCockpitTextures(Guest& g, CockpitObject* cockpit) {
   guest::StackFrame frame(g.ctx, 1168);
   NameFrame* f = At<NameFrame>(frame.Local(0));
@@ -1447,11 +1370,7 @@ bool BindCockpitTextures(Guest& g, CockpitObject* cockpit) {
   return true;
 }
 
-// TrafficCar::BindTextures: 0 while its file is loading. Else each part's
-// provider the car's and its vinyl sheet set (Model::SetVinylTextures, the
-// blank sheet); with a variant
-// (record +160 above 0) and a body texture, each part's +460 the
-// "<name>_ex_0<variant>" texture and +436 the body texture. Returns 1.
+// TrafficCar::BindTextures: false while loading. A variant is record +160 above 0.
 bool BindTrafficTextures(Guest& g, TrafficCarObject* car) {
   guest::StackFrame frame(g.ctx, 1184);
   NameFrame* f = At<NameFrame>(frame.Local(0));
@@ -1482,11 +1401,9 @@ bool BindTrafficTextures(Guest& g, TrafficCarObject* car) {
 
 // --- XPR records by name ---
 
-// An ASCII letter in upper case.
 char Upper(char c) { return c >= 'a' && c <= 'z' ? char(c - 32) : c; }
 
-// NameMatches: the same length and the same letters, case ignored; a '*'
-// on either side matches any character.
+// NameMatches: case-insensitive, same length; '*' on either side matches any character.
 bool NameMatches(const char* a, const char* b) {
   const int32_t length = int32_t(std::strlen(a));
   if (length != int32_t(std::strlen(b))) {
@@ -1501,7 +1418,7 @@ bool NameMatches(const char* a, const char* b) {
   return true;
 }
 
-// XPR::RecordName: resource `index`'s name, or 0 past the count.
+// XPR::RecordName: 0 past the count.
 uint32_t RecordName(XPR* xpr, uint32_t index) {
   if (index >= xpr->words[5]) {
     return 0;
@@ -1511,7 +1428,7 @@ uint32_t RecordName(XPR* xpr, uint32_t index) {
 
 uint32_t RecordCount(XPR* xpr) { return xpr->words[4] == 0 ? 0 : uint32_t(xpr->words[5]); }
 
-// XPR::FindByName: the first record whose name matches, or -1.
+// XPR::FindByName: -1 for none.
 int32_t FindByName(XPR* xpr, const char* name) {
   const uint32_t count = RecordCount(xpr);
   for (uint32_t i = 0; i < count; i++) {
@@ -1524,8 +1441,6 @@ int32_t FindByName(XPR* xpr, const char* name) {
 
 }  // namespace
 
-// --- What the group's other files call ---
-
 namespace game {
 
 uint32_t CarModelSelectedTexture(Guest& g, CarModel* model) { return SelectedTexture(g, model); }
@@ -1536,7 +1451,7 @@ uint32_t CarPartsPart(CarParts* parts, int32_t kind, uint32_t base, uint32_t cho
   return CarPart(parts, kind, base, choice);
 }
 
-// CarParts::WalkMaterials: each arrived part's materials looked up.
+// CarParts::WalkMaterials
 void CarPartsWalkMaterials(Guest& g, CarParts* parts) {
   for (int i = 0; i < parts->PartCount(); i++) {
     if (Arrived(parts->loads.slots[i])) {
@@ -1547,7 +1462,6 @@ void CarPartsWalkMaterials(Guest& g, CarParts* parts) {
 
 bool CarPartsIsLoaded(CarParts* parts) { return CarPartsLoaded(parts); }
 
-// The palettes (PartModel::ApplyPalette) on the arrived parts.
 void CarPartsApplyPalette(Guest& g, CarParts* parts) {
   ApplyPalettes(g, parts->loads.slots, parts->loads.parts, parts->PartCount());
 }
@@ -1564,7 +1478,6 @@ void TrafficCarApplyPalette(Guest& g, TrafficCarObject* car) {
   ApplyPalettes(g, car->loads.part_slots, car->loads.parts, 6);
 }
 
-// The paints (PartModel::SetPaint) on the arrived parts.
 void CarPartsSetPaint(Guest& g, CarParts* parts, const PartPaint& paint) {
   SetPaints(g, parts->loads.slots, parts->loads.parts, parts->PartCount(), paint);
 }
@@ -1614,7 +1527,7 @@ extern "C" REX_FUNC(sub_820D0710) {
   *At<guest::u32_be>(where) = AllocPages(g, size);
 }
 
-// ScenePools::MakeA: the first pool set's 140 bytes, kept at [0x826B2B20].
+// ScenePools::MakeA: the set is kept at [0x826B2B20].
 extern "C" REX_FUNC(sub_820C3A50) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820C3A50)
   const uint32_t set = AllocPages(g, uint32_t(sizeof(ScenePoolSet)));
@@ -1628,8 +1541,7 @@ extern "C" REX_FUNC(sub_820C3DE8) {
   game::ScenePoolsCreateA(g, At<ScenePoolSet>(ctx.r3.u32), At<CarSceneRecord>(ctx.r4.u32));
 }
 
-// ScenePools::ReleaseA: r3 the first set, r4 a pool, r5 an index: the
-// object released as its class does, then free again.
+// ScenePools::ReleaseA: r3 the first set, r4 a pool, r5 an index.
 extern "C" REX_FUNC(sub_820C4298) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820C4298)
   ScenePoolSet* set = At<ScenePoolSet>(ctx.r3.u32);
@@ -1648,8 +1560,7 @@ extern "C" REX_FUNC(sub_820C4298) {
   At<ScenePoolObjectHeader>(object)->state = 0;
 }
 
-// The objects' constructors: r3 the object, r4 its pool's list; each
-// returns the object.
+// Object constructors: r3 the object (returned), r4 its pool's list.
 #define SBX_SCENE_OBJECT_CONSTRUCTOR(name, Type, construct)                     \
   extern "C" REX_FUNC(name) {                                                  \
     SBX_SCENE_LOADERS_FALLBACK(name)                                           \
@@ -1658,7 +1569,7 @@ extern "C" REX_FUNC(sub_820C4298) {
     ctx.r3.u64 = object;                                                       \
   }
 
-// Their destructors: r3 the object, returned.
+// Destructors: r3 the object, returned.
 #define SBX_SCENE_OBJECT_DESTRUCTOR(name, Type, destroy) \
   extern "C" REX_FUNC(name) {                            \
     SBX_SCENE_LOADERS_FALLBACK(name)                     \
@@ -1667,8 +1578,7 @@ extern "C" REX_FUNC(sub_820C4298) {
     ctx.r3.u64 = object;                                 \
   }
 
-// Their deleting destructors (the vtables' slot): r4 the flags, bit 0 to
-// free it too; r3 the object, returned.
+// Deleting destructors: r3 the object (returned), r4 flags; bit 0 frees it.
 #define SBX_SCENE_OBJECT_DELETING_DESTRUCTOR(name, Type, destroy) \
   extern "C" REX_FUNC(name) {                                     \
     SBX_SCENE_LOADERS_FALLBACK(name)                              \
@@ -1691,7 +1601,6 @@ SBX_SCENE_OBJECT_CONSTRUCTOR(sub_820D6720, Pool4Object, ConstructPool4Object)
 SBX_SCENE_OBJECT_CONSTRUCTOR(sub_820D9238, Wheels, ConstructWheels)
 SBX_SCENE_OBJECT_CONSTRUCTOR(sub_820D85C0, TrafficCarObject, ConstructTrafficCar)
 
-// Their destructors and deleting destructors.
 SBX_SCENE_OBJECT_DESTRUCTOR(sub_820D43F0, CarModel, DestroyCarModel)
 SBX_SCENE_OBJECT_DELETING_DESTRUCTOR(sub_820D5630, CarModel, DestroyCarModel)
 SBX_SCENE_OBJECT_DESTRUCTOR(sub_820D6CE8, CarParts, DestroyCarParts)
@@ -1747,20 +1656,19 @@ extern "C" REX_FUNC(sub_820D37F8) {
   ResetCarBodyLoads(g, At<game::CarBodyLoads>(ctx.r3.u32));
 }
 
-// Interior::OnPartLoaded: the archive's callback, r3 the request, r6 the
-// interior.
+// Interior::OnPartLoaded: r3 the request, r6 the interior.
 extern "C" REX_FUNC(sub_820D7228) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D7228)
   InteriorPartLoaded(g, At<InteriorObject>(ctx.r6.u32), ctx.r3.u32);
 }
 
-// CarModel::SelectedTexture: r3 the car model; the texture or 0.
+// CarModel::SelectedTexture: r3 the car model.
 extern "C" REX_FUNC(sub_820D4228) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D4228)
   ctx.r3.u64 = game::CarModelSelectedTexture(g, At<CarModel>(ctx.r3.u32));
 }
 
-// CarParts::IsLoaded: r3 the parts; 1 or 0.
+// CarParts::IsLoaded: r3 the parts.
 extern "C" REX_FUNC(sub_820D6F08) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D6F08)
   ctx.r3.u64 = game::CarPartsIsLoaded(At<CarParts>(ctx.r3.u32)) ? 1 : 0;
@@ -1777,8 +1685,7 @@ extern "C" REX_FUNC(sub_820D69F8) {
   ctx.r3.u64 = PartSlot(kind, ctx.r5.u32, ctx.r6.u32);
 }
 
-// CarParts::Part: r3 the parts, r4 the kind, r5 and r6 as SlotOf's; the
-// part model or 0.
+// CarParts::Part: r3 the parts, r4 the kind, r5 and r6 as SlotOf's.
 extern "C" REX_FUNC(sub_820D6AC0) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D6AC0)
   CarParts* parts = At<CarParts>(ctx.r3.u32);
@@ -1796,8 +1703,7 @@ extern "C" REX_FUNC(sub_820D1EB8) {
   PartWalkMaterials(g, At<PartModel>(ctx.r3.u32));
 }
 
-// The palettes (PartModel::ApplyPalette) on the arrived parts: r3 the car
-// parts, cockpit, interior or traffic car.
+// ApplyPalette walks: r3 the car parts, cockpit, interior or traffic car.
 extern "C" REX_FUNC(sub_820D6BD0) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D6BD0)
   game::CarPartsApplyPalette(g, At<CarParts>(ctx.r3.u32));
@@ -1818,8 +1724,7 @@ extern "C" REX_FUNC(sub_820D78A8) {
   game::TrafficCarApplyPalette(g, At<TrafficCarObject>(ctx.r3.u32));
 }
 
-// The paints (PartModel::SetPaint, r4 to r9 handed on whole) on the
-// arrived parts: r3 the car parts, cockpit or interior.
+// SetPaint walks: r3 the car parts, cockpit or interior; r4-r9 the paint.
 extern "C" REX_FUNC(sub_820D7038) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D7038)
   game::CarPartsSetPaint(g, At<CarParts>(ctx.r3.u32), PaintArguments(ctx));
@@ -1835,32 +1740,32 @@ extern "C" REX_FUNC(sub_820D74F0) {
   game::InteriorSetPaint(g, At<InteriorObject>(ctx.r3.u32), PaintArguments(ctx));
 }
 
-// Interior::IsLoaded: r3 the interior; 1 or 0.
+// Interior::IsLoaded: r3 the interior.
 extern "C" REX_FUNC(sub_820D7440) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D7440)
   ctx.r3.u64 = game::InteriorIsLoaded(g, At<InteriorObject>(ctx.r3.u32)) ? 1 : 0;
 }
 
-// Accessories::AllLoaded: r3 the accessories' set; 1 or 0.
+// Accessories::AllLoaded: r3 the accessories' set.
 extern "C" REX_FUNC(sub_820F0668) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820F0668)
   ctx.r3.u64 = AccessoriesLoaded(At<Accessories>(ctx.r3.u32)) ? 1 : 0;
 }
 
-// XPR::RecordName: r3 the XPR, r4 the record; its name or 0.
+// XPR::RecordName: r3 the XPR, r4 the record.
 extern "C" REX_FUNC(sub_8257C858) {
   SBX_SCENE_LOADERS_FALLBACK(sub_8257C858)
   ctx.r3.u64 = RecordName(At<XPR>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// XPR::FindByName: r3 the XPR, r4 the name; the record or -1.
+// XPR::FindByName: r3 the XPR, r4 the name.
 extern "C" REX_FUNC(sub_820D0768) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D0768)
   const char* name = At<char>(ctx.r4.u32);
   ctx.r3.s64 = game::XprFindByName(At<XPR>(ctx.r3.u32), name);
 }
 
-// ModelPoint::Find: r3 the point record, r4 the part model; 1 when found.
+// ModelPoint::Find: r3 the point record, r4 the part model.
 extern "C" REX_FUNC(sub_820D0090) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D0090)
   game::PointRecord* record = At<game::PointRecord>(ctx.r3.u32);
@@ -1882,8 +1787,7 @@ extern "C" REX_FUNC(sub_820D80E0) {
   TrafficFileLoaded(g, At<TrafficCarObject>(ctx.r6.u32), request);
 }
 
-// Cockpit::BindTextures and TrafficCar::BindTextures: r3 the object; 0
-// while it's loading, else 1.
+// Cockpit::BindTextures and TrafficCar::BindTextures: r3 the object.
 extern "C" REX_FUNC(sub_820D5DB0) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D5DB0)
   ctx.r3.u64 = game::CockpitBindTextures(g, At<CockpitObject>(ctx.r3.u32)) ? 1 : 0;
@@ -1894,7 +1798,7 @@ extern "C" REX_FUNC(sub_820D79E8) {
   ctx.r3.u64 = game::TrafficCarBindTextures(g, At<TrafficCarObject>(ctx.r3.u32)) ? 1 : 0;
 }
 
-// NameMatches: r3 and r4 the names; 1 or 0.
+// NameMatches: r3 and r4 the names.
 extern "C" REX_FUNC(sub_820CE5C0) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820CE5C0)
   ctx.r3.u64 = NameMatches(At<char>(ctx.r3.u32), At<char>(ctx.r4.u32)) ? 1 : 0;

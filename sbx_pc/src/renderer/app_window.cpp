@@ -14,8 +14,7 @@ namespace {
 rex::ui::WindowSDL* g_sdk_window = nullptr;
 SDL_WindowID g_our_window_id = 0;
 
-// Our window's events are routed to the SDK's window object only while it
-// exists.
+// Routing to the SDK's window stops once it closes.
 class SdkWindowListener : public rex::ui::WindowListener {
  public:
   void OnClosing(rex::ui::UIEvent&) override {
@@ -43,9 +42,9 @@ void AppWindow_SetSdkWindow(rex::ui::Window* window) {
   SDL_Window** windows = SDL_GetWindows(&count);
   if (count == 1) {
     SDL_HideWindow(windows[0]);
-    ITC_LOG_INFO("native renderer: the SDK's window is hidden (exclusive mode)");
+    SBX_LOG_INFO("renderer: the SDK's window is hidden (exclusive mode)");
   } else {
-    ITC_LOG_WARN("native renderer: {} SDL windows at startup, expected 1; the SDK's window stays",
+    SBX_LOG_WARN("renderer: {} SDL windows at startup, expected 1; the SDK's window stays",
                  count);
   }
   SDL_free(windows);
@@ -56,10 +55,14 @@ void AppWindow_AdoptOurWindow(SDL_Window* window) {
     return;
   }
   SDL_SetWindowTitle(window, g_sdk_window->GetTitle().c_str());
+  auto& context = static_cast<rex::ui::SDLWindowedAppContext&>(g_sdk_window->app_context());
+  if (g_our_window_id) {
+    context.UnregisterWindow(g_our_window_id);  // a renderer reload's earlier window
+  }
   g_our_window_id = SDL_GetWindowID(window);
   static_cast<rex::ui::SDLWindowedAppContext&>(g_sdk_window->app_context())
       .RegisterWindow(g_our_window_id, g_sdk_window);
-  ITC_LOG_INFO("native renderer: our window's events go to the SDK's window (focus, close)");
+  SBX_LOG_INFO("renderer: our window's events go to the SDK's window (focus, close)");
 }
 
 }  // namespace renderer

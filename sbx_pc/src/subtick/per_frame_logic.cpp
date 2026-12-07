@@ -1,12 +1,7 @@
-// Game logic that the game runs from its Draw message (or during Update
-// along with drawing), counting frames.
-//
-// On the 360 every Draw was a 30 Hz tick, so this logic counts ticks; with
-// --subtick's render-only passes it would run several times a tick. Each
-// case here keeps it to once a tick without changing what's drawn. The
-// list follows what ITC-Recomp found in the same game (Import Tuner
-// Challenge); more may turn up (anything that runs too fast or flickers
-// only above 30 fps).
+// Game logic the game runs from Draw (or during Update along with drawing).
+// On the 360 every Draw was a 30 Hz tick; each case here keeps it to once a
+// tick on render-only passes without changing what's drawn. Anything that
+// runs too fast or flickers only above 30 fps likely belongs here.
 
 #include "base/settings.h"
 #include "game/ui_movies.h"
@@ -37,13 +32,14 @@
 SBX_SETTING_DECLARE(bool, subtick);
 
 SBX_SETTING_BOOL(log_race_overlays, false, "Logging", "Game",
-                 "Diagnostic: log the race overlays' updates and recordings whenever what "
-                 "happens to them changes (a few passes either side; 2,000 lines at most): "
-                 "which handler ran on each logic pass and whether each pass recorded them");
+                 "Race overlay updates and recordings.");
 
-SBX_SETTING_BOOL(redraw_rival_logo, true, "Hooks", "Fixes: Interpolation",
-                 "Draw the rival's logo in the rival intro cutscene on render-only passes "
-                 "too (the cutscene still steps once a tick)");
+// Hidden on purpose, fixed at its default. To bring it back, restore these
+// lines and SBX_GET it where its constant is used.
+// SBX_SETTING_BOOL(redraw_rival_logo, true, "Game", "Fixes: Interpolation",
+//                  "Draw the rival's logo in the rival intro cutscene on render-only passes "
+//                  "too (the cutscene still steps once a tick)");
+// Its constant, kRedrawRivalLogo, is in game_messages.cpp.
 
 namespace {
 
@@ -52,21 +48,19 @@ bool RenderOnly() {
 }
 
 // Calls whose animation state and drawing are one: on a render-only pass,
-// replay the call from the state its object had before the logic pass's same
-// call, then put back the state after it. It draws what the logic pass drew,
-// and the state advances once a tick. Calls are matched by object and by
-// order within the pass (an object can be drawn once per view). If the
-// object changed since the logic pass, or the logic pass had no such call,
-// the call runs from the object's current state, which is then put back
-// (or, with `always_from_logic_pass`, from the logic pass's state before its
-// call all the same, if there was such a call).
+// replay the call from the object's state before the logic pass's same call,
+// then put back the state after it. Calls are matched by object and order
+// within the pass (an object can be drawn once per view). If the object
+// changed since, or there was no such call, it runs from the current state,
+// which is put back (`always_from_logic_pass` still uses the logic pass's
+// before-state when there was a call).
 class ReplayFromLogicPass {
  public:
   explicit ReplayFromLogicPass(uint32_t bytes, bool always_from_logic_pass = false)
       : bytes_(bytes), always_from_logic_pass_(always_from_logic_pass) {}
 
-  // For the next Run on a render-only pass: a call the latest logic pass
-  // didn't make (by object and order) is skipped instead of run.
+  // For the next Run on a render-only pass: skip a call the latest logic pass
+  // didn't make.
   void SkipUnmatched(bool skip) { skip_unmatched_ = skip; }
 
   template <typename Call>
@@ -74,8 +68,7 @@ class ReplayFromLogicPass {
     Run(base, object, call, [] {});
   }
 
-  // `prepare` runs on a render-only pass once the logic pass's state before
-  // its call is back in place, just before the call.
+  // `prepare` runs on a render-only pass after the before-state is restored.
   template <typename Call, typename Prepare>
   void Run(uint8_t* base, uint32_t object, Call&& call, Prepare&& prepare) {
     uint64_t pass = subtick::GameMessages_PassNumber();
@@ -153,10 +146,10 @@ class ReplayFromLogicPass {
   std::vector<uint8_t> current_;
 };
 
-// UI movies' state: the furthest field ITC-Recomp found used, ~+0x96C8.
+// UI movies' state: the furthest field used is ~+0x96C8.
 ReplayFromLogicPass g_ui_movies(0xA000);
-// Draw-only UI movie updates: nothing to put back, matched only to skip
-// those the logic pass didn't make.
+// Draw-only UI movie updates: matched only to skip those the logic pass
+// didn't make.
 ReplayFromLogicPass g_ui_movie_draws(0);
 // The car's boost value (car+704), which the draw update lowers.
 ReplayFromLogicPass g_boost(4);
@@ -164,25 +157,22 @@ ReplayFromLogicPass g_boost(4);
 constexpr uint32_t kPlayTimeFrames = 0x826B5870;
 constexpr uint32_t kMinimapBlinkFrames = 0x826B5784;
 constexpr uint32_t kMinimapBlinkPhase = 0x826B5788;
-// The camera passes: 21 of 592 bytes.
 constexpr uint32_t kCameraPasses = 0x826AA8E0;
 constexpr uint32_t kCameraPassesBytes = 21 * 592;
-// Car::DrawUpdate's r3 is the car - 4288; the boost is at car+704.
-constexpr uint32_t kDrawUpdateBoostOffset = 4288 + 704;
 // Car::DrawUpdate's r3 is the car - 4288.
+constexpr uint32_t kDrawUpdateBoostOffset = 4288 + 704;
 constexpr uint32_t kDrawUpdateCarOffset = 4288;
 
 std::vector<uint8_t> g_overlay_cameras;  // as of the logic pass's overlays update
 constexpr uint32_t kCameraPassBytes = 592;  // pass 0, built for each frame
 
-// The race overlays (sub_8215BE00): the list updated on the latest logic
-// pass, and that pass's tick.
+// The race overlays (sub_8215BE00).
 constexpr uint32_t kOverlayCount = 25;
 constexpr uint32_t kOverlayUpdateSlot = 16;  // vtable offset of slot 4
 constexpr uint32_t kOverlayRecordSlot = 20;  // vtable offset of slot 5
 uint32_t g_overlay_list = 0;
 uint64_t g_overlay_tick = ~0ull;
-bool g_overlay_paused = false;  // last saved by the paused recording, not by an update
+bool g_overlay_paused = false;  // last saved by the paused recording
 
 void ForEachOverlay(PPCContext& ctx, uint8_t* base, uint32_t list, uint32_t slot) {
   for (uint32_t i = 0; i < kOverlayCount; i++) {
@@ -198,8 +188,8 @@ void ForEachOverlay(PPCContext& ctx, uint8_t* base, uint32_t list, uint32_t slot
 
 }  // namespace
 
-// Blink timers (r3 = a timer set, from the car's draw): four frame counters
-// that drive the flashing sprites above cars. Skipped on render-only passes.
+// BlinkTimers::Advance (sub_820DC5C8, from the car's draw): four frame counters
+// for the flashing sprites above cars.
 extern "C" REX_FUNC(sub_820DC5C8) {
   REX_FUNC_PROLOGUE();
   if (RenderOnly()) {
@@ -208,9 +198,8 @@ extern "C" REX_FUNC(sub_820DC5C8) {
   __imp__sub_820DC5C8(ctx, base);
 }
 
-// TextureAnimations::Advance (from the draw step part sub_820F5F48): steps
-// every flipbook animation (the flashing building lights, road signs).
-// Skipped on render-only passes.
+// TextureAnimations::Advance (sub_820F1038, from sub_820F5F48): the flipbook
+// animations.
 extern "C" REX_FUNC(sub_820F1038) {
   REX_FUNC_PROLOGUE();
   if (RenderOnly()) {
@@ -219,9 +208,8 @@ extern "C" REX_FUNC(sub_820F1038) {
   hooks::NativeCourseScenery_AdvanceTextureAnimations(ctx, base);
 }
 
-// Minimap::Draw: after drawing, steps the blink clock at 0x826B5784 (wraps
-// after 4, then steps the phase at 0x826B5788). On a render-only pass both
-// are put back after the call, so it draws with the logic pass's phase.
+// Minimap::Draw (sub_820F5610): after drawing, steps the blink clock (wraps
+// after 4, then steps the phase). Both are put back on render-only passes.
 extern "C" REX_FUNC(sub_820F5610) {
   REX_FUNC_PROLOGUE();
   if (!RenderOnly()) {
@@ -235,22 +223,16 @@ extern "C" REX_FUNC(sub_820F5610) {
   guest::StoreU32(base, kMinimapBlinkPhase, phase);
 }
 
-// sub_82107A38, the game's per-frame logic, from Draw, every pass (on the
-// 360, once a 30 Hz tick). Besides drawing it steps game state by one each
-// call, which with --subtick's render-only passes ran once a frame:
-// - the play time frame counter at 0x826B5870 (sub_82110928 turns it into
-//   hours, minutes and seconds at 30 a second);
-// - the screen fades (Fade::Update, sub_8209D250): two layers, each with a
-//   fade-out count at 0x82694DBC + 4i and a fade-in count at 0x82694DC4 +
-//   4i, down by one a call, the fade quad's alpha from them. The race's
-//   forced exit waits for the fades (sub_82166940 posts message 49, leaving
-//   the race, once all four are 0): at 60 fps it came twice as soon, so the
-//   race-end music's step (bgm_tmp_08) was cut short;
-// - a countdown at 0x825F180C, down by one a call;
-// - the action mappers' update (sub_8210B140, subtick/input.cpp).
-// On render-only passes each of these is put back after the call (only a
-// step of one: a fade the call starts is kept), so they count ticks; the
-// fade is still drawn every frame, at the tick's alpha.
+// Modes::Tick (sub_82107A38), from Draw every pass. It steps per call:
+// - the play time frame counter (sub_82110928 reads it at 30 a second);
+// - the screen fades (Fade::Update, sub_8209D250), two layers of fade-out and
+//   fade-in counts. The race's forced exit waits for them (sub_82166940 posts
+//   message 49 once all four are 0), and faster fades cut the race-end music
+//   (bgm_tmp_08) short;
+// - a countdown at 0x825F180C;
+// - the action mappers' update (sub_8210B140, input.cpp).
+// On render-only passes a step of one is put back (a fade the call starts is
+// kept); the fade is still drawn every frame.
 namespace {
 constexpr uint32_t kFadeOutCounts = 0x82694DBC;  // 2 layers
 constexpr uint32_t kFadeInCounts = 0x82694DC4;   // 2 layers
@@ -272,7 +254,7 @@ extern "C" REX_FUNC(sub_82107A38) {
       before[i] = guest::LoadU32(base, kPerTickCounts[i]);
     }
   }
-  __imp__sub_82107A38(ctx, base);
+  hooks::NativeGameModes_Tick(ctx, base);
   if (render_only) {
     for (size_t i = 0; i < kPerTickCounts.size(); i++) {
       if (guest::LoadU32(base, kPerTickCounts[i]) == before[i] - 1) {
@@ -282,54 +264,41 @@ extern "C" REX_FUNC(sub_82107A38) {
   }
 }
 
-// UI movies' adding animation tracks, with --subtick (ported from ITC-Recomp,
-// its --per_tick_ui_movie_tracks; its docs/pause-menu-fix.md, "The sub-menus'
-// arrow"). A track writes one value into its node, outside the bytes the UI
-// movie replay restores; a track whose property descriptor's byte +8 is 0
-// adds its value instead of setting it. Most nodes are put back to the
-// movie's rest pose at the end of the update (UiMovie::RestorePose,
-// sub_82119D50), so their adds start again from it every update; skipping
-// those on render-only passes would draw the rest pose there. Adds on values
-// the update doesn't put back were applied again on every render-only update
-// (ITC: at 144 fps the pause sub-menus' arrow slid ~5x as far). So on a logic
-// pass each adding track's target is noted as put back or not (its value at
-// the end of the update is the one before the track), and on render-only
-// passes only adds on targets not seen put back are skipped.
+// UI movies' adding animation tracks. A track writes one value into its node,
+// outside the bytes the UI movie replay restores; descriptor byte +8 == 0
+// adds instead of setting. Most nodes go back to the rest pose at the end of
+// the update (UiMovie::RestorePose, sub_82119D50), so their adds must still
+// run on render-only passes. Adds on values not put back would pile up (the
+// pause sub-menus' arrow slid too far), so a logic pass notes which targets
+// are put back, and render-only passes skip adds on the others.
 //
-// sub_82585C40 (ITC sub_825A0548, the same code but for float constants): r3
-// = the node, r4 = the track, whose word +0 is a property id. The property's
-// descriptor (from sub_82585560) is entry id of a 12-byte table at
-// 0x82973088 (ITC 0x82970C28), filled on first use (byte 0x82973080 set;
-// ITC 0x82970C20): +0 the node offset, +4 the type (0 float, 1 and 2
-// integer, 3 and up write nothing), byte +8 set (non-zero) or add (0), byte
-// +9 indirect. The one word written is node + offset, plus, when indirect,
+// UiMovie::ApplyTrack (sub_82585C40): r3 = the node, r4 = the track (word +0
+// a property id). Descriptor (from sub_82585560): entry id of a 12-byte table
+// at 0x82973088, filled on first use (byte 0x82973080 set): +0 node offset,
+// +4 type (0 float, 1 and 2 integer, 3+ write nothing), byte +8 set/add,
+// byte +9 indirect. The word written is node + offset, plus, when indirect,
 // 16 * ([node + 112] + 2 * ([track + 12] + 4)).
 namespace {
 
-constexpr uint32_t kTrackPropertiesReady = 0x82973080;  // ITC 0x82970C20
-constexpr uint32_t kTrackProperties = 0x82973088;       // ITC 0x82970C28
+constexpr uint32_t kTrackPropertiesReady = 0x82973080;
+constexpr uint32_t kTrackProperties = 0x82973088;
 constexpr uint32_t kTrackPropertyCount = 64;
 
 struct AddedTarget {
   uint32_t target, before;
 };
-// The adding tracks' targets of each UI movie update in progress (updates
-// can nest), with their values before the track; null outside an update.
+// Adding tracks' targets and before-values per nested UI movie update;
+// null outside an update.
 std::deque<std::vector<AddedTarget>> g_added_by_depth;
 size_t g_update_depth = 0;
 std::vector<AddedTarget>* g_added = nullptr;
 // Targets of adding tracks the last logic pass's update put back.
 std::unordered_set<uint32_t> g_put_back_targets;
 
-// On a render-only pass, the words the UI movie updates' tracks write, with
-// their values before, put back in reverse order once the outermost update
-// has drawn. The nodes live outside the bytes the replay restores, and
-// UiMovie::RestorePose puts back only some of their fields, so a track
-// written between ticks could stay: an animation's value from before its
-// end left on a node once it had ended (the interior accessories' TYPE row
-// stuck where its slide had been), or a handler's change to a node (a
-// locked tuning setting greyed out) written over until the page was
-// opened again (John's test, 2026-11-20).
+// On a render-only pass, the words tracks write and their before-values, put
+// back in reverse order once the outermost update has drawn. RestorePose
+// restores only some fields, so a write between ticks could stick (a slid
+// row left mid-slide, a greyed-out tuning setting overwritten).
 std::vector<AddedTarget> g_render_only_writes;
 
 uint32_t TrackTarget(uint8_t* base, uint32_t node, uint32_t track, uint32_t descriptor) {
@@ -340,9 +309,8 @@ uint32_t TrackTarget(uint8_t* base, uint32_t node, uint32_t track, uint32_t desc
   return target;
 }
 
-// At the end of a logic pass's update: a target is put back when it holds
-// its value from before its first track in the update (walked from the end,
-// so that track decides).
+// End of a logic pass's update: a target is put back when it holds its value
+// from before its first track (walked from the end, so that track decides).
 void NotePutBackTargets(uint8_t* base, const std::vector<AddedTarget>& added) {
   for (auto it = added.rbegin(); it != added.rend(); ++it) {
     if (guest::LoadU32(base, it->target) == it->before) {
@@ -385,12 +353,10 @@ extern "C" REX_FUNC(sub_82585C40) {
   hooks::NativeUiMovies_ApplyTrack(ctx, base);
 }
 
-// A UI movie drawn on a render-only pass from its state
-// before the logic pass's update, with its running animations moved on by
-// the part of a step the frame is through the tick (the update steps their
-// time by kUiMovieStep a tick, in the 60ths of a second its keys use).
-// Clamped to the animation, as the update clamps a queued one; a looping
-// one isn't wrapped early.
+// A UI movie on a render-only pass, from its state before the logic pass's
+// update, with running animations moved on by the frame's part of a step
+// (kUiMovieStep, in 60ths of a second). Clamped as the update clamps a queued
+// one; a looping one isn't wrapped early.
 namespace {
 constexpr float kUiMovieStep = 2.0f;  // UiMovie::Update's step (0x820021A8)
 
@@ -419,11 +385,8 @@ void BlendUiMovie(uint8_t* base, uint32_t movie_address) {
   }
 }
 
-// In the menus: the drawing the last logic pass did while delivering its
-// messages (the menus draw there), in order, to draw again on render-only
-// passes (PerFrameLogic_RedrawMenuUiMovies): the top-level UI movie updates,
-// the garage stage's steps (the car on its turntable and the camera around
-// it), the parking area's scene and the power graphs.
+// In the menus: the drawing the last logic pass's messages did, in order, to
+// draw again on render-only passes.
 struct MenuDrawCall {
   enum Kind { kUiMovie, kGarageStage, kParkingArea, kPowerGraph };
   Kind kind;
@@ -435,7 +398,6 @@ std::vector<MenuDrawCall> g_menu_draw_calls;
 uint64_t g_menu_draw_pass = ~0ull;
 bool g_menu_redrawing = false;  // during PerFrameLogic_RedrawMenuUiMovies
 
-// Notes a drawing call made by the logic pass's messages in the menus.
 void NoteMenuDrawCall(MenuDrawCall call) {
   const uint64_t pass = subtick::GameMessages_PassNumber();
   if (pass != g_menu_draw_pass) {
@@ -464,8 +426,14 @@ void subtick::PerFrameLogic_RedrawMenuUiMovies(PPCContext& ctx, uint8_t* base) {
     ctx.r3.u64 = call.r3;
     ctx.r4.u64 = call.r4;
     ctx.r5.u64 = call.r5;
-    // The wrappers below: replayed from the logic pass.
+    // Through the wrappers below.
     if (call.kind == MenuDrawCall::kUiMovie) {
+      // Skip a movie the logic pass let go of (UiMovie +16 live and +20 saved
+      // scenes gone): leaving network mode hit RestorePose on a null scene.
+      if (call.r3 == 0 || guest::LoadU32(base, call.r3 + 16) == 0 ||
+          guest::LoadU32(base, call.r3 + 20) == 0) {
+        continue;
+      }
       sub_8211D4B8(ctx, base);
     } else if (call.kind == MenuDrawCall::kGarageStage) {
       sub_8217DD48(ctx, base);
@@ -481,12 +449,9 @@ void subtick::PerFrameLogic_RedrawMenuUiMovies(PPCContext& ctx, uint8_t* base) {
   ctx.r5.u64 = r5;
 }
 
-// AudioManager::PlayCue (sub_821196D0; from its vtable's 2D and 3D cue
-// slots, sub_82119808 and sub_821197D8: the vtable is 0x82008318, the
-// AudioManager's first, so MenuSound::Play's slot 10 is sub_82119808). The
-// drawing the menus redraw between ticks can start sounds the logic pass's
-// call already started (the garage car's door and hood opening): none is
-// started while redrawing.
+// AudioManager::PlayCue (sub_821196D0; from vtable 0x82008318's 2D and 3D
+// cue slots, sub_82119808 and sub_821197D8). No sounds while redrawing the
+// menus: the logic pass already started them (the garage car's doors).
 extern "C" REX_FUNC(sub_821196D0) {
   REX_FUNC_PROLOGUE();
   if (g_menu_redrawing) {
@@ -496,10 +461,9 @@ extern "C" REX_FUNC(sub_821196D0) {
   __imp__sub_821196D0(ctx, base);
 }
 
-// UI movie update: r3 = the movie, r4 = 0 advances a frame and draws, 1
-// only draws. Advancing is replayed from the logic pass on render-only
-// passes (the HUD; the race start countdown is a 240-frame movie). Each
-// update's adding tracks are noted (above).
+// UiMovie::Update (sub_8211D4B8): r3 = the movie, r4 = 0 advances a frame
+// and draws, 1 only draws. Advancing is replayed on render-only passes (the
+// race start countdown is a 240-frame movie).
 extern "C" REX_FUNC(sub_8211D4B8) {
   REX_FUNC_PROLOGUE();
   bool tracks = SBX_GET(subtick);
@@ -514,9 +478,8 @@ extern "C" REX_FUNC(sub_8211D4B8) {
   if (tracks && g_update_depth == 1 && NotingMenuDrawCalls()) {
     NoteMenuDrawCall({MenuDrawCall::kUiMovie, ctx.r3.u32, ctx.r4.u32, 0});
   }
-  // In a race, a render-only pass draws only the UI movies the tick's logic
-  // pass drew: the HUD drew again for a frame after the race's result had
-  // taken it down (John's tests, 2026-11-11).
+  // In a race, a render-only pass draws only the UI movies the logic pass
+  // drew, or the HUD shows for a frame after the result takes it down.
   const bool race = subtick::GameMessages_InRace();
   if (!SBX_GET(subtick)) {
     hooks::NativeUiMovies_Update(ctx, base);
@@ -536,7 +499,6 @@ extern "C" REX_FUNC(sub_8211D4B8) {
     }
     g_update_depth--;
     if (g_update_depth == 0) {
-      // A render-only pass's writes put back (none on a logic pass).
       for (auto it = g_render_only_writes.rbegin(); it != g_render_only_writes.rend(); ++it) {
         guest::StoreU32(base, it->target, it->before);
       }
@@ -546,15 +508,11 @@ extern "C" REX_FUNC(sub_8211D4B8) {
   g_added = added_before;
 }
 
-// RaceHud::RunCountdown (sub_82210730): r3 the HUD. Runs the countdown's
-// UI movie (+612) and stores what it returns, whether it's still going, in
-// +436; the race's countdown state (Update sub_8216AA40) moves on once +436
-// is 0. It's called from that state's Draw (sub_8216A1C8), so on every pass,
-// and the Update reads what the last pass left. A render-only pass's result
-// isn't the logic pass's (its movie is replayed or skipped), and a replay
-// started after a race could stay in the countdown state for good: the race
-// HUD stayed up and the pause menu was the race's (John's test, 2026-11-13).
-// On render-only passes +436 keeps the logic pass's value.
+// RaceHud::RunCountdown (sub_82210730): r3 the HUD. Runs the countdown movie
+// (+612) and stores whether it's still going in +436, which the countdown
+// state's Update (sub_8216AA40) waits on. Called from that state's Draw
+// (sub_8216A1C8), so +436 keeps the logic pass's value on render-only passes:
+// otherwise a replay after a race could stay in the countdown state.
 extern "C" REX_FUNC(sub_82210730) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(subtick) || !RenderOnly()) {
@@ -568,14 +526,10 @@ extern "C" REX_FUNC(sub_82210730) {
   guest::StoreU32(base, hud + kCountingDown, counting_down);
 }
 
-// The garage stage's step (sub_8217DD48): r3 the stage's holder (+0 the
-// stage, 6208 bytes), r5 whether to keep the camera's pitch in range. Moves
-// the camera around the car and turns the car, then poses and draws the car
-// on its stage. The garage and its shops call it from their messages, once a
-// tick. It's called again on render-only passes in the menus
-// (PerFrameLogic_RedrawMenuUiMovies), from the stage as it was before the
-// logic pass's call, and the stage is put back after: the camera passes it
-// updates and the car are blended between ticks (car_transforms.cpp).
+// GarageStage::Step (sub_8217DD48): r3 the stage's holder (+0 the stage),
+// r5 whether to clamp the camera's pitch. Called from the menus' messages
+// once a tick; redrawn on render-only passes from the logic pass's
+// before-state, with its camera and car blended.
 namespace {
 constexpr uint32_t kGarageStageBytes = 6208;
 ReplayFromLogicPass g_garage_stage(kGarageStageBytes, true);
@@ -606,21 +560,17 @@ extern "C" REX_FUNC(sub_8217DD48) {
 }
 
 // The parking area's scene (sub_82225DE0, r3 the area, [0x8280DE60]): sets
-// its camera (from the area's +592 eye and +608 target, set once a tick) and
-// draws its scenery. Its handler (sub_8222C840, message 0) then draws the
-// cars on it: the draw object's +5004 set, sub_82225918, sub_820C93A8 and
-// sub_820C5BA0 (the draw object, 0). In the menus the scene and
-// the cars are drawn again on render-only passes
-// (PerFrameLogic_RedrawMenuUiMovies), the camera blended between ticks as
-// the garage stage's is. Nothing in it steps once a tick (the scenery's
-// animations are kept to once a tick by ModelAnimations::Apply below).
+// its camera (+592 eye, +608 target, set once a tick) and draws its scenery.
+// Its handler (sub_8222C840, message 0) then draws the cars: draw object
+// +5004 set, sub_82225918, sub_820C93A8, sub_820C5BA0 (draw object, 0).
+// Redrawn on render-only passes with the camera blended; nothing in it steps.
 namespace {
 constexpr uint32_t kDrawObject = 0x826B2B24;  // holds the draw object
 constexpr uint32_t kDrawObjectCarsShown = 5004;
 
 void RedrawParkingArea(PPCContext& ctx, uint8_t* base, uint32_t area) {
   ctx.r3.u64 = area;
-  sub_82225DE0(ctx, base);  // the wrapper below
+  sub_82225DE0(ctx, base);  // through the wrapper below
   const uint32_t draw = guest::LoadU32(base, kDrawObject);
   if (draw == 0) {
     return;
@@ -638,7 +588,7 @@ extern "C" REX_FUNC(sub_82225DE0) {
   REX_FUNC_PROLOGUE();
   if (!GarageStageBlended()) {
     subtick::CarTransforms_MenuSceneBegin();
-    __imp__sub_82225DE0(ctx, base);
+    hooks::NativeCameraModes_CourseViewDraw(ctx, base);
     subtick::CarTransforms_MenuSceneEnd();
     return;
   }
@@ -647,26 +597,20 @@ extern "C" REX_FUNC(sub_82225DE0) {
   }
   subtick::CarTransforms_MenuStageBegin();
   subtick::CarTransforms_MenuSceneBegin();
-  __imp__sub_82225DE0(ctx, base);
+  hooks::NativeCameraModes_CourseViewDraw(ctx, base);
   subtick::CarTransforms_MenuSceneEnd();
   subtick::CarTransforms_MenuStageEnd();
 }
 
-// PowerGraph::Draw (sub_8217A620): f1 the graph's left x, f2 its base y,
-// r6 a car data (CarData, built by the caller, often on its own stack): the
-// torque and power curves as 2 x 31 line segments (Line::RecordFlat,
-// sub_82179558) from the car data's curve: +1280 the rev limit (how many
-// segments), +1292 32 torque points 400 rpm apart, +1420 their scale. r3 is
-// passed on and not read. Its callers are the tuning screen
-// (TuningScreen::DrawPowerGraph, sub_821DD790, from its update
-// sub_821E5010) and the garage's car lists (sub_8224E050, sub_8224E0E0),
-// which draw it from their messages, once a tick: with --subtick it flickered
-// (drawn on logic passes only). In the menus it's drawn again on render-only
-// passes (PerFrameLogic_RedrawMenuUiMovies) with a copy of the curve the
-// logic pass drew, as the car data may be gone by then.
+// PowerGraph::Draw (sub_8217A620): f1 left x, f2 base y, r6 a CarData (often
+// on the caller's stack). Draws 2 x 31 segments (Line::RecordFlat,
+// sub_82179558) from +1280 rev limit, +1292 32 torque points 400 rpm apart,
+// +1420 scale. r3 is passed on. Callers (sub_821DD790, sub_8224E050,
+// sub_8224E0E0) draw it once a tick, so it's redrawn on render-only passes
+// from a copy of the curve: the car data may be gone by then.
 namespace {
-constexpr uint32_t kCurveStart = 1280;  // the first car data byte read
-constexpr uint32_t kCurveEnd = 1424;    // past the last (+1420)
+constexpr uint32_t kCurveStart = 1280;
+constexpr uint32_t kCurveEnd = 1424;    // past +1420
 std::vector<std::array<uint8_t, kCurveEnd - kCurveStart>> g_power_curves;
 uint64_t g_power_curves_pass = ~0ull;
 
@@ -712,18 +656,14 @@ extern "C" REX_FUNC(sub_8217A620) {
   __imp__sub_8217A620(ctx, base);
 }
 
-// Scrolling text (the garage's ticker): a UI movie keeps a record per
-// scrolling text, found by the text's id in its node map (movie+39884,
-// sub_8211B4E0): +4 set, +8 a frame count, +12 the frames to wait before
-// scrolling, +16 the speed. TickerText::Offset (sub_8211B9D0, r3 the movie,
-// r4 the text's draw: +0 its x, +8 its width, +120 its id) returns the x it
-// is drawn at, from the frame count; TickerText::Step (sub_8211BB10, r3 the
-// movie, r4 the id) counts a frame. The movie's queued text draw
-// (sub_8211CF58) steps it after every draw that isn't draw-only, so with
-// the menus' UI movies drawn again between ticks it scrolled once a frame.
-// On render-only passes the step is skipped, and the x is taken between the
-// last frame count's and the one before by the frame's progress through the
-// tick (not across the text starting over: a jump of more than 64).
+// Scrolling text (the garage's ticker): a record per text, found by id in the
+// movie's node map (movie+39884, sub_8211B4E0): +4 set, +8 frame count,
+// +12 frames to wait, +16 speed. TickerText::Offset (sub_8211B9D0, r3 the
+// movie, r4 the text's draw: +0 x, +8 width, +120 id) returns the x from the
+// frame count; TickerText::Step (sub_8211BB10, r3 movie, r4 id) counts a
+// frame, from the queued text draw (sub_8211CF58). On render-only passes the
+// step is skipped and the x blended from the last two counts, not across a
+// wrap (a jump over kTickerJump).
 namespace {
 constexpr uint32_t kMovieNodeMap = 39884;
 constexpr uint32_t kTickerTextId = 120;
@@ -752,7 +692,7 @@ uint32_t TickerRecord(PPCContext& ctx, uint8_t* base, uint32_t movie, uint32_t i
 extern "C" REX_FUNC(sub_8211BB10) {
   REX_FUNC_PROLOGUE();
   if (SBX_GET(subtick) && RenderOnly()) {
-    return;  // counted once a tick, on logic passes
+    return;
   }
   __imp__sub_8211BB10(ctx, base);
 }
@@ -787,17 +727,13 @@ extern "C" REX_FUNC(sub_8211B9D0) {
   ctx.f1.f64 = std::fabs(now - before) > kTickerJump ? now : before + (now - before) * t;
 }
 
-// A scene model's animations (sub_8257A460, r3 the model; from
-// Scenery::Draw, every pass): two lists, at +304 (16-byte entries, the time
-// at +12) and +364 (32-byte entries, the time at +16); each list: +0 set,
-// +4 its count's address, +8 the clips (80 bytes each: start +72, end +76),
-// +16 the entries. Each animation is applied at its time, then the time
-// steps one frame (wrapping at the clip's end): the course's moving
-// textures (scrolling signs and the like). On a render-only pass each is
-// applied at the logic pass's time plus the frame's progress through the
-// tick (held at the clip's end), and the times are put back after: they
-// step once a tick, and move smoothly between. A model the logic pass
-// didn't step, or that changed since, is applied at its time as it is.
+// ModelAnimations::Apply (sub_8257A460, r3 the model; from Scenery::Draw, every
+// pass): two lists, +304 (16-byte entries, time +12) and +364 (32-byte
+// entries, time +16); each: +0 set, +4 count's address, +8 clips (80 bytes:
+// start +72, end +76), +16 entries. Each time steps one frame a call. On a
+// render-only pass each is applied at the logic pass's time plus the frame's
+// progress (held at the clip's end), then the times are put back. A model the
+// logic pass didn't step, or that changed since, is applied as it is.
 namespace {
 struct AnimationListLayout {
   uint32_t offset, entry_bytes, time;
@@ -810,7 +746,6 @@ constexpr uint32_t kAnimationListEntries = 16;
 constexpr uint32_t kAnimationClipBytes = 80;
 constexpr uint32_t kAnimationClipEnd = 76;
 
-// The addresses of a model's animation times, and their clips' ends.
 void ModelAnimationTimes(uint8_t* base, uint32_t model, std::vector<uint32_t>& times,
                          std::vector<float>& ends) {
   times.clear();
@@ -884,20 +819,17 @@ extern "C" REX_FUNC(sub_8257A460) {
   WriteTimes(base, g_animation_times, now);
 }
 
-// The car's draw flag (Car::DrawUpdate's r3 + 4296; 0 and the call draws
-// nothing). Update sets it once a tick (Car::TickUpdate, sub_8215A788), and
-// the cars' draw (sub_820C5BA0) changes it between views: the player's car in
-// cockpit view is drawn twice a pass, and after the first call the flag is 0.
-// In a race the cars' draw sets it again for each view on every pass, but in
-// replays it doesn't, so only logic passes (after Update) drew the cockpit:
-// it flickered in replays, paused too (--log_cockpit_draw: on logic passes
-// the player's two calls saw 1 then 0, on render-only passes 0 and 0). On
-// render-only passes each call now gets the flag the logic pass's same call
-// (by car and order within the pass) had. In races that's what the draw sets
-// anyway, so nothing changes there.
-SBX_SETTING_BOOL(per_tick_car_draw_flag, true, "Hooks", "Fixes: Interpolation",
-                 "On render-only passes, give each car draw the draw flag the logic pass's "
-                 "same call had (the cockpit flickered in replays)");
+// The car's draw flag (Car::DrawUpdate's r3 + 4296; 0 draws nothing). Set
+// once a tick by Car::TickUpdate (sub_8215A788); the cockpit view's second
+// draw a pass sees 0. Replays don't set it again per view, so the cockpit
+// flickered: on render-only passes each call gets the flag the logic pass's
+// same call (by car and order) had.
+// Hidden on purpose, fixed at its default. To bring it back, restore these
+// lines and SBX_GET it where its constant is used.
+// SBX_SETTING_BOOL(per_tick_car_draw_flag, true, "Game", "Fixes: Interpolation",
+//                  "On render-only passes, give each car draw the draw flag the logic pass's "
+//                  "same call had (the cockpit flickered in replays)");
+constexpr bool kPerTickCarDrawFlag = true;
 
 namespace {
 constexpr uint32_t kDrawFlagOffset = 4296;  // from Car::DrawUpdate's r3
@@ -922,7 +854,7 @@ class HoldDrawFlag {
     }
     auto it = logic_.find(object);
     if (it == logic_.end() || occurrence >= it->second.size()) {
-      return;  // not drawn this way by the logic pass: left as it is
+      return;  // no such call on the logic pass
     }
     guest::StoreU32(base, address, it->second[occurrence]);
   }
@@ -935,16 +867,12 @@ class HoldDrawFlag {
 HoldDrawFlag g_draw_flag;
 }  // namespace
 
-// --log_cockpit_draw (diagnostic, read only): one line per
-// Car::DrawUpdate call with what decides how the car is drawn: its draw and
-// interior flags (+4296, +4300), the hide flag (+5028), the parts word
-// (+5084), the draw mode (+32), the viewport's view mode ([[0x826B29C8]] +
-// 1860), which of the 21 camera passes are active (+588) and the type (+584)
-// of passes 0 and 3. Turn it on from the overlay during the replay: it logs
-// the next 300 calls.
+// --log_cockpit_draw: one line per Car::DrawUpdate call: draw and interior
+// flags (+4296, +4300), hide flag (+5028), parts word (+5084), draw mode
+// (+32), view mode ([[0x826B29C8]] + 1860), active camera passes (+588) and
+// the type (+584) of passes 0 and 3.
 SBX_SETTING_BOOL(log_cockpit_draw, false, "Logging", "Debugging",
-                 "Diagnostic: log each car draw's flags and the active camera passes on "
-                 "logic and render-only passes (the next 300 calls; turn on during a replay)");
+                 "The next 300 car draws' flags and camera passes.");
 
 namespace {
 constexpr uint32_t kViewports = 0x826B29C8;  // [..] + 0: viewport 0
@@ -978,16 +906,13 @@ void LogCockpitDraw(uint8_t* base, uint32_t object) {
 }
 }  // namespace
 
-// Car::DrawUpdate (r3 = the car - 4288), every pass: first lowers the boost
-// value (car+704, set again each tick) by 1.0, then poses and draws the car.
-// On render-only passes the boost is replayed from the logic pass, so the
-// turbo gauge doesn't fall to rest between ticks.
+// Car::DrawUpdate (sub_820DA930, r3 = the car - 4288), every pass: lowers
+// the boost (car+704, set each tick) by 1.0, then poses and draws the car.
+// The boost is replayed on render-only passes so the turbo gauge doesn't fall.
 extern "C" REX_FUNC(sub_820DA930) {
   REX_FUNC_PROLOGUE();
-  // The car's world matrix is recorded as the tick's pose on logic passes
-  // (car_transforms.cpp), and blended before Race::DrawStep.
   uint32_t object = ctx.r3.u32;
-  if (SBX_GET(subtick) && SBX_GET(per_tick_car_draw_flag)) {
+  if (SBX_GET(subtick) && kPerTickCarDrawFlag) {
     g_draw_flag.Apply(base, object);
   }
   LogCockpitDraw(base, object);
@@ -1002,28 +927,18 @@ extern "C" REX_FUNC(sub_820DA930) {
   subtick::CarTransforms_DrawEnd(base, pose);
 }
 
-// Race overlays (r3 = a list of 25 objects; from the Update handler
-// sub_8215C0A0, during Update): updates each (vtable slot 4), then records
-// its drawing (slot 5): the marker above opponent cars, tire smoke and the
-// light trails behind head and tail lights, world-space sprites recorded
-// with a camera pass's view-projection (+144) as it is when they record.
-// While paused the overlays get the Update handler sub_8215C0A8 instead,
-// which only records them (sub_8215BE80, below).
-//
-// With --subtick, the update runs here (logic passes only) and the recording
-// is moved to just before Race::DrawStep, on every pass in a race
-// (PerFrameLogic_RecordRaceOverlays), once pass 0 holds the frame's blended
-// camera (game_messages.cpp). Recorded during Update, render-only passes
-// (which skip Update) had to reuse the logic pass's cameras, so the sprites
-// were drawn with an older camera than the world and shook against it.
+// RaceOverlays::Run (sub_8215BE00, r3 = a list of 25; from Update handler
+// sub_8215C0A0): updates each (vtable slot 4), then records it (slot 5): the
+// opponent marker, tire smoke, light trails, world-space sprites recorded
+// with a camera pass's +144. While paused, handler sub_8215C0A8 only records
+// (sub_8215BE80). With --subtick the recording moves to just before
+// Race::DrawStep on every pass, once pass 0 holds the blended camera, or the
+// sprites shake against the world.
 namespace {
-// --log_race_overlays: each line has a pattern (its message with the numbers
-// taken out), kept per kind of pass (logic, render-only) and kind of line
-// (an update, the paused recording, the draw step). A line is logged when
-// its pattern differs from the last of its kinds, with the 4 lines before
-// it and the 4 after; a race's steady run logs nothing.
+// --log_race_overlays: a line is logged, with 4 before and 4 after, when its
+// pattern (numbers taken out) differs from the last of its pass and line kind.
 int g_overlay_log_lines = 2000;
-std::deque<std::string> g_overlay_log_before;  // the latest lines not logged
+std::deque<std::string> g_overlay_log_before;  // latest lines not logged
 std::map<std::string, std::string> g_overlay_log_patterns;
 int g_overlay_log_after = 0;
 
@@ -1089,7 +1004,7 @@ extern "C" REX_FUNC(sub_8215BE00) {
     return;
   }
   if (RenderOnly()) {
-    return;  // not expected (Update isn't delivered); recorded before the draw
+    return;  // not expected: Update isn't delivered
   }
   uint32_t list = ctx.r3.u32;
   SaveOverlays(base, list, false);
@@ -1099,12 +1014,9 @@ extern "C" REX_FUNC(sub_8215BE00) {
   ForEachOverlay(ctx, base, list, kOverlayUpdateSlot);
 }
 
-// The race overlays' recording alone (r3 = the list; slot 5 of each), from
-// the paused Update handler sub_8215C0A8 (ITC's 8215E158). Delivered with
-// Update, so only on logic passes: the overlays were drawn on logic frames
-// and not between them (the marker and tire smoke flickering while paused).
-// With --subtick in a race the recording is moved to before Race::DrawStep,
-// on every pass, as for RaceOverlays::Run.
+// RaceOverlays::Record (sub_8215BE80, r3 = the list), from the paused Update
+// handler sub_8215C0A8. Moved to before Race::DrawStep as for Run, or the
+// overlays flicker while paused.
 extern "C" REX_FUNC(sub_8215BE80) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(subtick) || !subtick::GameMessages_InRace() || RenderOnly()) {
@@ -1118,15 +1030,10 @@ extern "C" REX_FUNC(sub_8215BE80) {
 namespace subtick {
 
 void PerFrameLogic_RecordRaceOverlays(PPCContext& ctx, uint8_t* base) {
-  // Updated (or, paused, recorded) on the latest tick. A logic pass's draw
-  // step can come before its update, so on a logic pass the tick before
-  // counts too: it draws what the frames before it drew, as the game does.
-  // Render-only passes after it draw only what that pass updated: once the
-  // overlays stop being updated (the race over, the rival's marker and its
-  // gauge gone), the frames between ticks stop drawing them at once.
-  // The tick before counts only after an update: after the paused
-  // recording (the results menu) the logic pass that resumes a free run drew
-  // the destroyed health gauge again for one tick.
+  // Updated (or recorded while paused) on the latest tick. A logic pass's
+  // draw step can come before its update, so the tick before counts too, but
+  // only after an update: after the paused recording, resuming a free run
+  // drew the destroyed health gauge again for a tick.
   uint64_t tick = GetFramePacer().TicksReleased();
   const bool latest = g_overlay_tick == tick;
   const bool before_update = !RenderOnly() && !g_overlay_paused && g_overlay_tick + 1 == tick;
@@ -1136,14 +1043,11 @@ void PerFrameLogic_RecordRaceOverlays(PPCContext& ctx, uint8_t* base) {
   }
   LogOverlays("draw step: recorded (updated on tick {})", g_overlay_tick);
   // The other camera passes as the overlays' update saw them (Draw reuses
-  // them for other views), except those holding this frame's blend: pass 0,
-  // and any other pass built from the blend this frame (the rear-view mirror,
-  // rebuilt by CarTransforms_RebuildCamera on a render-only pass). Swapping
-  // the mirror back to the logic pass's camera drew its rival markers, smoke
-  // and trails once a tick against the blended cars (the mirror's judder).
+  // them for other views), except those holding this frame's blend (pass 0,
+  // the mirror), which would judder against the blended cars.
   uint8_t* cameras = base + kCameraPasses;
-  std::vector<uint32_t> swapped;  // the passes given the update's camera
-  std::vector<uint8_t> current;   // what they held, to put back
+  std::vector<uint32_t> swapped;
+  std::vector<uint8_t> current;   // to put back
   if (g_overlay_cameras.size() == kCameraPassesBytes) {
     for (uint32_t offset = kCameraPassBytes; offset < kCameraPassesBytes; offset += kCameraPassBytes) {
       if (CarTransforms_HoldsFrameCamera(base, kCameraPasses + offset)) {
@@ -1169,15 +1073,11 @@ void PerFrameLogic_RecordRaceOverlays(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace subtick
 
-// World-space sprites (ported from ITC-Recomp, "World-space sprites" in its
-// docs/functions.md): a sprite's four corners (x, y, z, pad; 16 floats at
-// +80) are written by game logic once a tick, and its recorder writes them
-// as vertices drawn through the camera pass's view-projection (r4 + 144).
-// With the camera blended, corners left at the tick's values ran ahead of
-// their car early in each tick and caught up by its end (the light trails'
-// small shake). Each recorder blends the corners between their last two
-// ticks by the frame's progress while it records, then puts them back. A
-// corner that moved more than 10 units in a tick is a new sprite.
+// World-space sprites: four corners (x, y, z, pad; 16 floats at +80) written
+// once a tick, recorded through the camera pass's view-projection (r4 + 144).
+// With the camera blended, tick-value corners ran ahead of their car. Each
+// recorder blends them between their last two ticks, then puts them back. A
+// corner that moved more than kMaxSpriteStep in a tick is a new sprite.
 namespace {
 constexpr uint32_t kSpriteCountOffset = 0x109F0;
 constexpr uint32_t kSpriteCornersOffset = 80;
@@ -1193,8 +1093,8 @@ float SpriteProgress() {
   return std::clamp(subtick::GetFramePacer().FrameProgress(), 0.0f, 1.0f);
 }
 
-// Sprite lists, matched by list and by order in the pass (the list is
-// shared: each overlay fills it and records it in turn).
+// Sprite lists, matched by list and order in the pass (each overlay fills
+// and records the shared list in turn).
 struct SpriteList {
   std::vector<float> before, now;
 };
@@ -1211,8 +1111,8 @@ std::map<std::tuple<uint32_t, uint32_t, int>, SingleSprite> g_single_sprites;
 uint64_t g_single_sprite_pass = ~0ull;
 std::map<std::pair<uint32_t, uint32_t>, int> g_single_sprite_occurrences;
 
-// The marker above opponents: its centre, blended in its overlay's record
-// (sub_8212BDA0, below); its corners aren't blended again.
+// The opponent marker's centre, blended in sub_8212BDA0; its corners aren't
+// blended again.
 struct MarkerCentre {
   std::array<float, 3> before{}, now{};
   int ticks = 0;
@@ -1222,9 +1122,8 @@ std::unordered_map<uint32_t, MarkerCentre> g_marker_centres;
 bool g_in_marker_record = false;
 }  // namespace
 
-// Sprite list recorder (r3 = the list, up to 500 sprites, count at
-// +0x109F0, sprite i at +80 + 64 * i; r4 = the camera pass): the light
-// trails. ITC's sub_82128750.
+// Sprite list recorder (sub_821281B0, r3 = the list, r4 = the camera pass):
+// the light trails.
 extern "C" REX_FUNC(sub_821281B0) {
   REX_FUNC_PROLOGUE();
   if (!BlendSprites()) {
@@ -1260,7 +1159,7 @@ extern "C" REX_FUNC(sub_821281B0) {
     const float* b = &sprites.now[i * 16];
     bool same = true, near = true;
     for (uint32_t k = 0; k < 16; k++) {
-      same = same && guest::LoadFloat(base, corner(i, k)) == b[k];  // still this tick's
+      same = same && guest::LoadFloat(base, corner(i, k)) == b[k];
       near = near && std::isfinite(a[k]) && std::abs(b[k] - a[k]) <= kMaxSpriteStep;
     }
     if (!same || !near) {
@@ -1280,8 +1179,8 @@ extern "C" REX_FUNC(sub_821281B0) {
   }
 }
 
-// Single sprite recorder (r3 = the sprite, corners at +80; r4 = the camera
-// pass): the marker above opponent cars. ITC's sub_821281A8.
+// Single sprite recorder (sub_82127C08, r3 = the sprite, r4 = the camera
+// pass): the opponent marker.
 extern "C" REX_FUNC(sub_82127C08) {
   REX_FUNC_PROLOGUE();
   if (!BlendSprites() || g_in_marker_record) {
@@ -1327,16 +1226,11 @@ extern "C" REX_FUNC(sub_82127C08) {
   }
 }
 
-// The marker above an opponent: its overlay's record (vtable slot 5; r3 =
-// the overlay, r4 = the camera pass index; ITC's sub_8212CE40). It builds
-// the sprite on the stack each call: its centre (overlay +176, +180, +184,
-// set by the overlay's update once a tick from the opponent's position)
-// plus axes facing the camera pass's eye (+400). With the camera blended,
-// the axes change every frame, so the corners never matched the tick's and
-// the single sprite recorder drew them unblended: the centre stepped once a
-// tick against the blended car (the marker's jitter while racing). Here the
-// centre is blended between its last two ticks by the frame's progress for
-// the call, as the cars are, then put back.
+// The opponent marker's record (sub_8212BDA0, vtable slot 5; r3 = the overlay,
+// r4 = the camera pass index). Builds the sprite on the stack from its centre
+// (+176, set once a tick) and axes facing the camera's eye (+400). The axes
+// change every frame with the blended camera, so the corners never match the
+// tick's: the centre is blended here instead, then put back.
 extern "C" REX_FUNC(sub_8212BDA0) {
   REX_FUNC_PROLOGUE();
   if (!BlendSprites()) {
@@ -1353,7 +1247,7 @@ extern "C" REX_FUNC(sub_8212BDA0) {
   MarkerCentre& state = g_marker_centres[overlay];
   uint64_t pass = subtick::GameMessages_PassNumber();
   if (!RenderOnly() && state.pass != pass) {
-    // Once a logic pass: a tick's centre (the same as the last while paused).
+    // Once a logic pass (unchanged while paused).
     state.pass = pass;
     state.before = state.now;
     state.now = centre;
@@ -1381,24 +1275,17 @@ extern "C" REX_FUNC(sub_8212BDA0) {
   }
 }
 
-// RaceCamera::Update (sub_821573E0, from the race mode's Update handler
-// 0x82157948, a jump to it; game/race_camera.cpp). In the rival intro
-// cutscene it steps the scripted camera and, deep inside (sub_82153A10),
-// draws the rival's logo
-// with sub_8220F7B0 (r3 = the logo's movie entry), which advances and draws the
-// logo's UI movie. Update is skipped on render-only passes, so the logo showed on
-// logic passes only (flicker). With --redraw_rival_logo, render-only passes
-// deliver Update to this handler alone (game_messages.cpp): there the cutscene
-// isn't stepped, only the logo is drawn, with the entry the logic pass drew. The
-// UI movie replay keeps the logo advancing once a tick: the logo is a UI movie
-// (the boss and rival intro screen, BUILD 00022624: the emblems and their light
-// effects), and sub_8220F7B0 advances and draws it through sub_8211E378, a jump
-// to the UI movie update sub_8211D4B8 (above). As ITC-Recomp's fix
-// (docs/frame-interpolation.md, "The rival logo at the race start").
+// RaceCamera::Update (sub_821573E0, via Update handler 0x82157948). In the
+// rival intro cutscene it steps the scripted camera and, inside sub_82153A10,
+// draws the rival's logo with RivalLogo::Draw (sub_8220F7B0, r3 = the logo's
+// movie entry). With kRedrawRivalLogo, render-only passes deliver Update to
+// this handler alone: only the logo is drawn, with the logic pass's entry, or
+// it flickers. It goes through sub_8211E378 to UiMovie::Update, whose replay
+// keeps it advancing once a tick.
 namespace {
 bool g_in_rival_cutscene = false;
-uint32_t g_rival_logo = 0;  // the entry the last logic pass drew, or 0
-constexpr uint32_t kRivalLogoReturn = 0x82153BC8;  // the logo's call in sub_82153A10
+uint32_t g_rival_logo = 0;  // the last logic pass's entry, or 0
+constexpr uint32_t kRivalLogoReturn = 0x82153BC8;  // in sub_82153A10
 }  // namespace
 
 extern "C" REX_FUNC(sub_8220F7B0) {
@@ -1428,27 +1315,20 @@ extern "C" REX_FUNC(sub_821573E0) {
   sub_8220F7B0(ctx, base);
 }
 
-// The cockpit dials: sub_820E3EB0 (the speedometer and tachometer) and
-// sub_820E4178 (the dash's other needles, turbo and oil pressure among them),
-// r3 = the dash, r4 = the car. Both are stateless: on every pass they turn the
-// car's gauge values (car + 696 speed, + 700 revs, + 704 boost, + 712, + 716,
-// + 720) into needle angles and draw the needles. The angle map (sub_820D32D0,
-// and the tachometer's sub_820D3388) jumps at the ends of its range: below it
-// the start angle, above it the end angle, but inside it
-// ((value - from) / (to - from)) * (end - start), without the start added back.
-// So a gauge at the end of its range that differs even slightly between the
-// logic pass and a render-only pass (Car::DrawUpdate lowers the boost on every
-// call, replayed only when the calls line up) swings the needle from one end of
-// the dial to the other, while mid-range the same difference barely shows: the
-// needles flipped between min and max at any rate above 30 Hz. On render-only
-// passes the dials now read the gauge values the logic pass's same call read
-// (matched by dash, car and order within the pass), and the values are put
-// back after, so the needles move once a tick as on the 360 (as ITC-Recomp's
-// --native_cockpit_dials keeps its gauges); the car under them is still
-// blended.
-SBX_SETTING_BOOL(per_tick_cockpit_dials, true, "Hooks", "Fixes: Interpolation",
-                 "Pose the cockpit dials' needles from the logic pass's gauge values on "
-                 "render-only passes (above 30 fps they flipped between their ends)");
+// The cockpit dials: sub_820E3EB0 (speedometer, tachometer) and sub_820E4178
+// (the other needles), r3 = the dash, r4 = the car. Stateless: each pass maps
+// the gauges (car +696 speed, +700 revs, +704 boost, +712, +716, +720) to
+// needle angles. The angle map (sub_820D32D0, tachometer sub_820D3388) jumps
+// at its range's ends: inside it, ((value - from) / (to - from)) * (end -
+// start) without the start added back. A tiny difference at the end of the
+// range swung the needle end to end, so render-only passes read the logic
+// pass's same call's values (by dash, car and order), put back after.
+// Hidden on purpose, fixed at its default. To bring it back, restore these
+// lines and SBX_GET it where its constant is used.
+// SBX_SETTING_BOOL(per_tick_cockpit_dials, true, "Game", "Fixes: Interpolation",
+//                  "Pose the cockpit dials' needles from the logic pass's gauge values on "
+//                  "render-only passes (above 30 fps they flipped between their ends)");
+constexpr bool kPerTickCockpitDials = true;
 
 namespace {
 constexpr std::array<uint32_t, 6> kDialGaugeOffsets = {696, 700, 704, 712, 716, 720};
@@ -1491,7 +1371,7 @@ class HoldDialGauges {
     }
     auto it = held_.find(key);
     if (it == held_.end() || it->second.empty()) {
-      call();  // no logic pass drew these dials yet
+      call();
       return;
     }
     const std::vector<DialGauges>& calls = it->second;
@@ -1508,7 +1388,7 @@ class HoldDialGauges {
 HoldDialGauges g_dial_gauges;
 
 bool HoldDials() {
-  return SBX_GET(subtick) && SBX_GET(per_tick_cockpit_dials);
+  return SBX_GET(subtick) && kPerTickCockpitDials;
 }
 }  // namespace
 

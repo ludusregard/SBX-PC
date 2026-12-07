@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An SBX PC TOC (docs/game_data.md, "Texture library"). ByHash: a game
+     bitmap's content hash (sbxr ui-catalog) and its redraw, a DDS from this TOC's
+     folder (under an SDF folder, a distance field); with Id="...", only in that
+     archive id. ById: <Xpr Id="..." Pack="0"> holds <Bitmap Index="n" File="..."/>
+     lines, replacing texture n, or adding it past the pack's end (Size="WxH").
+     Lines whose file isn't there are skipped. sbxr ui-toc rebuilds the ByHash
+     lines from the files and keeps the rest. -->
+<TOC>
+  <ById>
+    <Xpr Id="22591" Pack="0"><!-- from 00022591.sbpr (its pack at 0x740) -->
+      <Bitmap Index="0" Size="1280x720" File="TEXTURES/22591/Logo_genki00.dds" Name="Logo_genki00"/>
+      <Bitmap Index="1" Size="1280x720" File="TEXTURES/22591/Logo_grp00.dds" Name="Logo_grp00"/>
+      <Bitmap Index="2" Size="1280x720" File="TEXTURES/22591/Logo_warning00.dds" Name="02_Logo_warning00"/>
+    </Xpr>
+    <Xpr Id="22604" Pack="0"><!-- from 00022604.sbpr (its pack at 0x45c0) -->
+      <Bitmap Index="0" Size="96x96" File="TEXTURES/22604/race_met_boost00.dds" Name="race_met_boost00"/>
+      <Bitmap Index="1" Size="176x176" File="TEXTURES/22604/race_met_tacho01.dds" Name="race_met_tacho01"/>
+      <Bitmap Index="2" Size="176x176" File="TEXTURES/22604/race_met_tacho02.dds" Name="race_met_tacho02"/>
+      <Bitmap Index="3" Size="176x176" File="TEXTURES/22604/race_met_tacho03.dds" Name="race_met_tacho03"/>
+      <Bitmap Index="4" Size="176x176" File="TEXTURES/22604/race_met_tacho04.dds" Name="race_met_tacho04"/>
+      <Bitmap Index="5" Size="176x176" File="TEXTURES/22604/race_met_tacho05.dds" Name="race_met_tacho05"/>
+      <Bitmap Index="6" Size="176x176" File="TEXTURES/22604/race_met_tacho06.dds" Name="race_met_tacho06"/>
+      <Bitmap Index="7" Size="176x176" File="TEXTURES/22604/race_met_tacho07.dds" Name="race_met_tacho07"/>
+      <Bitmap Index="8" Size="176x176" File="TEXTURES/22604/race_met_tacho08.dds" Name="race_met_tacho08"/>
+      <Bitmap Index="9" Size="176x176" File="TEXTURES/22604/race_met_tacho09.dds" Name="race_met_tacho09"/>
+      <Bitmap Index="10" Size="176x176" File="TEXTURES/22604/race_met_tacho10.dds" Name="race_met_tacho10"/>
+      <Bitmap Index="11" Size="176x176" File="TEXTURES/22604/race_met_tacho11.dds" Name="race_met_tacho11"/>
+      <Bitmap Index="12" Size="176x176" File="TEXTURES/22604/race_met_tacho12.dds" Name="race_met_tacho12"/>
+      <Bitmap Index="13" Size="176x176" File="TEXTURES/22604/race_met_tacho13.dds" Name="race_met_tacho13"/>
+      <Bitmap Index="14" Size="176x176" File="TEXTURES/22604/race_met_tacho14.dds" Name="race_met_tacho14"/>
+      <Bitmap Index="15" Size="176x176" File="TEXTURES/22604/race_met_tacho15.dds" Name="race_met_tacho15"/>
+      <Bitmap Index="16" Size="176x176" File="TEXTURES/22604/race_met_tacho16.dds" Name="race_met_tacho16"/>
+      <Bitmap Index="17" Size="176x176" File="TEXTURES/22604/race_met_tacho17.dds" Name="race_met_tacho17"/>
+      <Bitmap Index="18" Size="176x176" File="TEXTURES/22604/race_met_tacho18.dds" Name="race_met_tacho18"/>
+      <Bitmap Index="19" Size="176x176" File="TEXTURES/22604/race_met_tacho19.dds" Name="race_met_tacho19"/>
+      <Bitmap Index="20" Size="176x176" File="TEXTURES/22604/race_met_tacho20.dds" Name="race_met_tacho20"/>
+      <Bitmap Index="21" Size="176x176" File="TEXTURES/22604/race_met_tacho21.dds" Name="race_met_tacho21"/>
+      <Bitmap Index="22" Size="176x176" File="TEXTURES/22604/race_met_tacho22.dds" Name="race_met_tacho22"/>
+      <Bitmap Index="23" Size="176x176" File="TEXTURES/22604/race_met_tacho23.dds" Name="race_met_tacho23"/>
+      <Bitmap Index="24" Size="176x176" File="TEXTURES/22604/race_met_tacho24.dds" Name="race_met_tacho24"/>
+      <Bitmap Index="25" Size="176x176" File="TEXTURES/22604/race_met_tacho25.dds" Name="race_met_tacho25"/>
+      <Bitmap Index="26" Size="176x176" File="TEXTURES/22604/race_met_tacho26.dds" Name="race_met_tacho26"/>
+      <Bitmap Index="27" Size="176x176" File="TEXTURES/22604/race_met_tacho27.dds" Name="race_met_tacho27"/>
+      <Bitmap Index="28" Size="176x176" File="TEXTURES/22604/race_met_tacho28.dds" Name="race_met_tacho28"/>
+      <Bitmap Index="29" Size="176x176" File="TEXTURES/22604/race_met_tacho29.dds" Name="race_met_tacho29"/>
+    </Xpr>
+  </ById>
+</TOC>

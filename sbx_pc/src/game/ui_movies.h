@@ -1,8 +1,5 @@
-// A UI movie: its movie file and the file's tables, its animations, the
-// tracks and keys that move its nodes, its animation queue and looping
-// list, its named animations, and the table of loaded movies. The scene's
-// nodes and texts are in ui_movie_nodes.h, the draw context in
-// ui_movie_draw.h.
+// A UI movie, its file's tables and animations. Scene nodes and texts are
+// in ui_movie_nodes.h, the draw context in ui_movie_draw.h.
 
 #pragma once
 
@@ -20,24 +17,21 @@ using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
 
-// The file's 8-byte table entries: a pointer once the file is fixed up (an
-// offset before).
+// A pointer once the file is fixed up, an offset before.
 struct MovieEntry {
   u32_be value;
   uint8_t unknown_4[4];
 };
 GUEST_SIZE(MovieEntry, 8);
 
-// A movie file's chunk (the file's header is one too): a tag and the
-// offset to the next. The nodes (MovieNode) are its scene's chunks.
+// The file's header is a chunk too, and nodes are the scene's chunks.
 struct MovieChunk {
   u32_be tag;
   u32_be next;
 };
 GUEST_SIZE(MovieChunk, 8);
 
-// A movie file ("X2D", 0, "005", 0 at +8): its scene at +[+4], its table
-// of 8-byte entries at +32, the animations a run of the table's entries.
+// X2D. The animations are a run of the table's entries.
 struct MovieFile {
   uint8_t unknown_0[4];
   u32_be scene;  // Offset from the file's start.
@@ -51,7 +45,7 @@ struct MovieFile {
   MovieEntry* EntryAt(uint32_t index) {
     return guest::Element<MovieEntry>(guest::AddressOf(entries), index);
   }
-  // MovieFile::Animation (sub_825865D0): the file's animation `index`.
+  // MovieFile::Animation (sub_825865D0)
   uint32_t Animation(uint32_t index) { return EntryAt(first_animation + index)->value; }
 };
 GUEST_OFFSET(MovieFile, scene, 4);
@@ -60,8 +54,8 @@ GUEST_OFFSET(MovieFile, first_animation, 16);
 GUEST_OFFSET(MovieFile, entry_count, 24);
 GUEST_OFFSET(MovieFile, entries, 32);
 
-// An XMD file (the movie's archive: its X2D file, then its texture set):
-// "XMD", 0, "001", 0, then a count and that many offsets from its start.
+// The movie's archive: its X2D file, then its texture set. Offsets are from
+// its start.
 struct XmdFile {
   uint8_t magic[8];
   u32_be flags;
@@ -75,13 +69,11 @@ struct XmdFile {
 GUEST_OFFSET(XmdFile, count, 12);
 GUEST_OFFSET(XmdFile, offsets, 16);
 
-// A track's key (32 bytes in its key list; the curves read the first 20):
-// how it blends to the next (0 a step, 1 a line, 2 and 3 curves), its time,
-// its value (a float's or an integer's bits) and a curve's two values.
+// 32 bytes in its key list; the curves read the first 20.
 struct MovieTrackKey {
-  u32_be blend;
+  u32_be blend;  // To the next: 0 a step, 1 a line, 2 and 3 curves.
   f32_be time;
-  u32_be value;
+  u32_be value;  // A float's or an integer's bits.
   f32_be curve_12;
   f32_be curve_16;
 
@@ -91,47 +83,41 @@ struct MovieTrackKey {
 GUEST_SIZE(MovieTrackKey, 20);
 GUEST_OFFSET(MovieTrackKey, time, 4);
 
-// A key list: its count, then 32-byte keys from +16.
+// 32-byte keys from +16.
 struct MovieKeyList {
   uint8_t unknown_0[12];
   u32_be count;
 
-  // Track::Key (sub_8258BCD8).
+  // Track::Key (sub_8258BCD8)
   MovieTrackKey* Key(uint32_t index) {
     return guest::At<MovieTrackKey>(guest::AddressOf(this) + 32 * index + 16);
   }
 };
 GUEST_OFFSET(MovieKeyList, count, 12);
 
-// A track: the node property it moves (UiMovie::TrackProperty's id), its
-// key list's index, the time its keys count from, and the index in the
-// node's vertices for a vertex's property.
 struct MovieTrack {
-  u32_be property;
+  u32_be property;  // UiMovie::TrackProperty's id.
   u32_be key_list;
-  f32_be start;
-  u32_be index;
+  f32_be start;  // The time its keys count from.
+  u32_be index;  // The vertex, for a vertex property.
 };
 GUEST_SIZE(MovieTrack, 16);
 
-// A node track list: the tracks of the nodes with its id, 16 bytes each
-// after its header.
+// The tracks of the nodes with its id, 16 bytes each after the header.
 struct MovieNodeTrackList {
   uint8_t unknown_0[8];
   u32_be id;
   u32_be track_count;
 
-  // Animation::NodeTrack (sub_8258BCC8).
+  // Animation::NodeTrack (sub_8258BCC8)
   MovieTrack* Track(uint32_t index) {
     return guest::At<MovieTrack>(guest::AddressOf(this) + 16 * (index + 1));
   }
 };
 GUEST_OFFSET(MovieNodeTrackList, track_count, 12);
 
-// A sub-animation: its animation (an index into the file's animations until
-// fixed up) from `start` to `end` of the parent's time, mapped onto its own
-// `from` to `to`, on the node (node id 0) or on the node's children with
-// its node id.
+// Maps the parent's start..end onto its own from..to. Node id 0 is the node
+// itself, else its children with that id. `animation` is an index until fixed up.
 struct MovieSubAnimation {
   uint8_t unknown_0[8];
   u32_be node_id;
@@ -148,13 +134,12 @@ GUEST_OFFSET(MovieSubAnimation, animation, 16);
 GUEST_OFFSET(MovieSubAnimation, start, 24);
 GUEST_OFFSET(MovieSubAnimation, to, 36);
 
-// An animation: its length, and its node track lists, key lists and
-// sub-animations as runs of its 8-byte entries (after +64, offsets from the
-// animation until fixed up).
+// Tables are runs of its entries after +64, offsets from the animation until
+// fixed up.
 struct MovieAnimation {
   uint8_t unknown_0[12];
   f32_be length;
-  uint8_t unknown_16[16];
+  char name[16];
   u32_be first_node_track_list;
   u32_be node_track_list_count;
   u32_be first_key_list;
@@ -187,8 +172,7 @@ GUEST_OFFSET(MovieAnimation, first_sub_animation, 48);
 GUEST_OFFSET(MovieAnimation, entry_count, 56);
 GUEST_OFFSET(MovieAnimation, entries, 64);
 
-// A node property's descriptor (UiMovie::TrackProperty's table, 64 of
-// them): where the value is and how a track writes it.
+// UiMovie::TrackProperty's table, 64 of them.
 struct MovieTrackProperty {
   enum Type : uint32_t { kFloat = 0, kSigned = 1, kUnsigned = 2 };  // 3 and up: none.
 
@@ -201,9 +185,7 @@ struct MovieTrackProperty {
 GUEST_SIZE(MovieTrackProperty, 12);
 GUEST_OFFSET(MovieTrackProperty, set, 8);
 
-// A running animation: which one (by its index in a scene and the scene's
-// index, -1 for the live scene, or by its named animation's index, -1 when
-// started by scene and index), the node it moves, its time and how it runs.
+// A running animation, started by scene and index or by name.
 struct AnimationSlot {
   i32_be index;        // Its animation's index in its scene.
   i32_be scene_index;  // A sub-scene's index, or -1.
@@ -222,17 +204,15 @@ GUEST_OFFSET(AnimationSlot, time, 20);
 
 static_assert(sizeof(AnimationList) == 1420);
 
-// One of the movie's 1,024 named animations (36 bytes; made by
-// sub_8211D3D0, destroyed by sub_820913F0): its name, "scene.animation"
-// (a std::string), the scene it moves and the animation.
+// Made by sub_8211D3D0, destroyed by sub_820913F0.
 struct NamedAnimation {
-  uint8_t name[28];
+  uint8_t name[28];  // std::string, "scene/animation".
   u32_be scene;
   ptr<MovieAnimation> animation;
 };
 GUEST_SIZE(NamedAnimation, 36);
 
-// A UI movie (40,976 bytes, made by UiMovie::UiMovie).
+// Made by UiMovie::UiMovie.
 struct UiMovie {
   static constexpr int kNamedAnimations = 1024;
 
@@ -274,21 +254,19 @@ inline UiMovie* MovieAt(uint32_t address) {
   return reinterpret_cast<UiMovie*>(guest::Host(address));
 }
 
-// The table of loaded movies (writable data): a MoviePairs of {id, movie}.
+// MoviePairs of {id, movie}.
 constexpr uint32_t kUiMovieTable = 0x826B59AC;
 
-// ---- ui_movies.cpp's functions the other movie files call.
+// ---- Used by the other movie files.
 
-// IsXmd and IsMovieFile (sub_82586358, sub_82586538): the XMD archive's
-// magic at its start, the movie file's at +8.
+// IsXmd and IsMovieFile (sub_82586358, sub_82586538).
 bool IsXmd(const uint8_t* file);
 bool IsMovieFile(const uint8_t* file);
 // UiMovie::UiMovie and DestroyNamedAnimations (sub_8211E380,
 // sub_8211D378).
 void ConstructMovie(guest::Guest& g, UiMovie* movie);
 void DestroyNamedAnimations(guest::Guest& g, NamedAnimation* named);
-// A text's first line and whether it scrolls, by its id (sub_8211B988,
-// sub_8211BB88); 0 when the movie hasn't the text.
+// sub_8211B988, sub_8211BB88: 0 for a missing text.
 uint32_t TextFirstLine(UiMovie* movie, uint32_t id);
 uint32_t TextScrolls(UiMovie* movie, uint32_t id);
 

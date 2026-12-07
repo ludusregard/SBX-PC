@@ -1,15 +1,9 @@
-// The UI movies' drawing as our own C++ (--native_ui_movies, defined in
-// ui_movies.cpp): the movie's draw (UiMovie::Draw and DrawNode walking its
-// node tree), each node's transform, pictures and primitives built into
-// quads and recorded on the command list, texts queued for the movie to draw
-// after; the curves of the tracks' keys; and the movie file's fix-ups at
-// load (its scene and animation tables, the XMD check, the chunk lookups).
+// UI movie drawing, key curves and the movie file's load fix-ups
+// (--native_ui_movies, defined in ui_movies.cpp).
 //
-// A quad and its vertices are built on the drawing function's guest stack
-// (as the game's), since the recompiled matrix math works on them there.
-// The recorders hand each chunk to the renderer through its vtable; the
-// track step (UiMovie::ApplyTrack) is called through Guest::Call, so
-// subtick's wrapper runs. Nothing is kept between calls.
+// Quads and their vertices are built on the guest stack, as the game does,
+// because the recompiled matrix math works on them there. UiMovie::ApplyTrack
+// goes through Guest::Call so subtick's wrapper runs.
 
 #include "game/ui_movie_draw.h"
 #include "base/settings.h"
@@ -40,19 +34,18 @@ using guest::u32_be;
 
 bool On() { return SBX_GET(native_ui_movies); }
 
-// The renderer and command list the movies draw with (UiMovie::SetRenderer
-// sets them; writable data, read each time).
+// Set by UiMovie::SetRenderer; read each time.
 constexpr uint32_t kRenderer = 0x82973078;
 constexpr uint32_t kCommandList = 0x8297307C;
 constexpr uint32_t kRendererSubmitSlot = 4;  // r4 the chunk, r5 its key, f1 its depth.
 
-// The read-only floats the originals load.
-constexpr float kNearZero = 1.0e-5f;             // 0x82002A20: scales and turns this small count as none.
-constexpr float kColorScale = 1.0f / 255.0f;     // 0x820021C0: 0 to 255 to 0 to 1.
-constexpr float kColorWords = 255.0f;            // 0x82000C54: 0 to 1 to the quads' 0 to 255.
+// Read-only floats the guest code loads.
+constexpr float kNearZero = 1.0e-5f;             // 0x82002A20: smaller scales and turns count as none.
+constexpr float kColorScale = 1.0f / 255.0f;     // 0x820021C0
+constexpr float kColorWords = 255.0f;            // 0x82000C54
 constexpr float kDegreesToRadians = 0.01745329238474369f;  // 0x82002920
-constexpr float kDepthScale = -0.001f;           // 0x8206E300: a layer to a depth.
-constexpr float kQuadDepth = 0.0f;               // 0x82000A24: the depth a quad's chunk goes at.
+constexpr float kDepthScale = -0.001f;           // 0x8206E300: layer to depth.
+constexpr float kQuadDepth = 0.0f;               // 0x82000A24
 constexpr float kClipResetDepth = -10000.0f;     // 0x82001BF8
 constexpr float kClipOffDepth = -9000.0f;        // 0x82001BF4
 constexpr float kThird = 0.3333333432674408f;    // 0x82002A14
@@ -64,19 +57,16 @@ static_assert(std::bit_cast<uint32_t>(kDegreesToRadians) == 0x3C8EFA35);
 static_assert(std::bit_cast<uint32_t>(kDepthScale) == 0xBA83126F);
 static_assert(std::bit_cast<uint32_t>(kThird) == 0x3EAAAAAB);
 
-// The screen the clip goes back to after a clipped quad.
+// The clip after a clipped quad.
 constexpr int16_t kScreenWidth = 1280;
 constexpr int16_t kScreenHeight = 720;
 
-// ---------------------------------------------------------------------------
-// Number conversions as the originals make them.
+// --- Number conversions as the guest code does them ---
 
-// A single-precision result of a double (the originals' fmuls, fadds,
-// fsubs and fmadds, on the callers' f1 as it came).
+// fmuls, fadds, fsubs and fmadds results.
 double Single(double value) { return double(float(value)); }
 
-// fctiwz: toward zero; NaN and anything below the range give INT_MIN,
-// anything at INT_MAX or above INT_MAX.
+// fctiwz: saturating; NaN gives INT_MIN.
 int32_t TruncateToInt(double value) {
   if (std::isnan(value) || value < -2147483648.0) {
     return INT32_MIN;
@@ -87,9 +77,8 @@ int32_t TruncateToInt(double value) {
   return int32_t(value);
 }
 
-// fctidz, its low word kept (the quads' color words): toward zero; NaN and
-// anything out of range give the smallest 64-bit value (low word 0),
-// anything above 2^63 the largest.
+// fctidz's low word (the quads' color words). NaN and out of range give the
+// smallest 64-bit value (low word 0), above 2^63 the largest.
 uint32_t TruncateToLowWord(double value) {
   constexpr double kTwoTo63 = 9223372036854775808.0;
   if (std::isnan(value) || value >= kTwoTo63 || value < -kTwoTo63) {
@@ -98,8 +87,7 @@ uint32_t TruncateToLowWord(double value) {
   return uint32_t(int64_t(value));
 }
 
-// Whether a scale or a turn is too small to count: its size not above
-// kNearZero (so a NaN counts as none, as the original's ble has it).
+// A NaN counts as near zero, as the guest's ble has it.
 bool NearZero(float value) { return !((value > 0.0f ? value : -value) > kNearZero); }
 
 void SetIdentity(Matrix& m) {
@@ -113,13 +101,11 @@ bool ClipIsSet(const MovieClip& clip) {
   return clip.x0 != 0 || clip.y0 != 0 || clip.x1 != 0 || clip.y1 != 0;
 }
 
-// ---------------------------------------------------------------------------
-// The movie file's chunks and tables.
+// --- The movie file's chunks and tables ---
 
 }  // namespace
 
-// The chunk after `chunk` tagged `tag`; at the list's end (TRM) none,
-// unless TRM is the tag looked for.
+// Stops at TRM, which can itself be searched for.
 MovieChunk* FindChunk(MovieChunk* chunk, uint32_t tag) {
   for (;;) {
     chunk = At<MovieChunk>(AddressOf(chunk) + chunk->next);
@@ -138,9 +124,8 @@ MovieNode* Child(MovieGroup* group, uint32_t index) {
 
 namespace {
 
-// UiMovie::FixUpScene: the file's scene's entries' offsets made pointers
-// (its animations through the file's table, the rest from the scene), and
-// each child that is a scene too fixed up the same way.
+// UiMovie::FixUpScene: animation entries resolve through the file's table,
+// the rest relative to the scene. Recurses into child scenes.
 void FixUpScene(MovieGroup* scene, MovieFile* file) {
   for (uint32_t i = 0; i < scene->entry_count; i++) {
     MovieGroup::Entry* entry = scene->EntryAt(i);
@@ -157,8 +142,7 @@ void FixUpScene(MovieGroup* scene, MovieFile* file) {
   }
 }
 
-// UiMovie::FixUpAnimation: an animation's entries' offsets made pointers,
-// and its sub-animations' animations looked up in the file's table.
+// UiMovie::FixUpAnimation
 void FixUpAnimation(MovieAnimation* animation, MovieFile* file) {
   for (uint32_t i = 0; i < animation->entry_count; i++) {
     MovieEntry* entry = animation->EntryAt(i);
@@ -172,15 +156,12 @@ void FixUpAnimation(MovieAnimation* animation, MovieFile* file) {
 
 }  // namespace
 
-// The file's scene, when the chunk there is one; else none.
 MovieGroup* FileScene(MovieFile* file) {
   MovieGroup* scene = At<MovieGroup>(AddressOf(file) + file->scene);
   return scene->node.tag == kTagScene ? scene : nullptr;
 }
 
-// UiMovie::FixUpFile: a loaded movie file (16-byte aligned, IsMovieFile)
-// made ready: its table's offsets made pointers, its scene and animations
-// fixed up. Whether it was one.
+// UiMovie::FixUpFile
 bool FixUpFile(MovieFile* file) {
   const uint32_t address = AddressOf(file);
   if ((address & 15) != 0 || !IsMovieFile(reinterpret_cast<const uint8_t*>(file))) {
@@ -190,8 +171,7 @@ bool FixUpFile(MovieFile* file) {
     MovieEntry* entry = file->EntryAt(i);
     entry->value = entry->value + address;
   }
-  // A file whose scene isn't one has the original fix up a scene at
-  // address 0 (reading nothing there); none is fixed up here.
+  // The original fixes up a scene at address 0 here when there isn't one.
   if (MovieGroup* scene = FileScene(file)) {
     FixUpScene(scene, file);
   }
@@ -201,25 +181,21 @@ bool FixUpFile(MovieFile* file) {
   return true;
 }
 
-// The XMD check: 16-byte aligned and IsXmd. The original then byte-swaps
-// the header and offsets when the first word doesn't read "XMD", which
-// IsXmd has just made sure it does, so that never runs.
+// XmdFile::Check: the original's byte-swap path when the magic isn't "XMD" is
+// unreachable after IsXmd, so it's left out.
 bool CheckXmd(XmdFile* file) {
   return (AddressOf(file) & 15) == 0 && IsXmd(reinterpret_cast<const uint8_t*>(file));
 }
 
-// The XMD file's entry `index`, or none past its count.
 uint32_t XmdEntry(XmdFile* file, uint32_t index) {
   return index < file->count ? AddressOf(file) + file->OffsetAt(index) : 0;
 }
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Recording quads on the command list.
+// --- Recording quads on the command list ---
 
-// A command slot of the list (16 bytes; the recorders write the first two
-// or three words).
+// The recorders write the first two or three words.
 struct Command {
   u32_be command;
   u32_be a;
@@ -228,14 +204,13 @@ struct Command {
 };
 GUEST_SIZE(Command, 16);
 
-// A chunk's first slot.
 struct ChunkHeader {
   uint8_t unknown_0[2];
   u16_be kind;  // 5
   u32_be unknown_4;
 };
 
-// A recorded vertex (CommandList::AllocateVertices, 24 bytes).
+// CommandList::AllocateVertices
 struct RecordedVertex {
   f32_be x, y, z;
   u32_be color;  // a, r, g, b bytes
@@ -257,7 +232,7 @@ Command* NextSlot(Guest& g) {
   return At<Command>(g.Call(sub_82572638, CommandList(), 1u));  // CommandList::AllocateSlots
 }
 
-// A command with one word, its slot's third left as it is.
+// Leaves the slot's third word as it is.
 void Put(Guest& g, uint32_t command, uint32_t a) {
   Command* slot = NextSlot(g);
   slot->command = command;
@@ -271,7 +246,6 @@ void Put(Guest& g, uint32_t command, uint32_t a, uint32_t b) {
   slot->b = b;
 }
 
-// The chunk closed and handed to the renderer at `depth`.
 void CloseAndSubmit(Guest& g, ChunkHeader* header, uint64_t key, float depth) {
   g.Call(sub_825725E8, CommandList());  // CommandList::CloseChunk
   void* renderer = At<u32_be>(*At<u32_be>(kRenderer));
@@ -281,9 +255,8 @@ void CloseAndSubmit(Guest& g, ChunkHeader* header, uint64_t key, float depth) {
 
 }  // namespace
 
-// UiMovie::ResetClip (sub_82582EA8, and sub_825831B8 after the movie's
-// draws): the clip turned back to the whole screen, then turned off: two
-// chunks, keyed `key`.
+// UiMovie::ResetClip (sub_82582EA8, and sub_825831B8 after the movie's draws):
+// the clip reset to the whole screen, then turned off.
 void ResetClip(Guest& g, uint64_t key) {
   ChunkHeader* header = OpenChunk(g);
   Put(g, 31, 1, 0);
@@ -304,7 +277,7 @@ void ResetClip(Guest& g, uint64_t key) {
 
 namespace {
 
-// The blend states by the quad's blend mode (0 to 4; others set none).
+// Blend modes 0 to 4; others set none.
 void PutBlend(Guest& g, uint32_t blend) {
   switch (blend) {
     case 0:
@@ -347,9 +320,7 @@ void PutBlend(Guest& g, uint32_t blend) {
   }
 }
 
-// A quad recorded as one chunk keyed `key` (sub_825831C8 with a texture,
-// sub_82583790 without): its clip (or the clip off), its texture, blend
-// and sampler states, its vertices, then handed to the renderer.
+// sub_825831C8 with a texture, sub_82583790 without.
 void RecordQuad(Guest& g, MovieQuad* quad, uint64_t key, bool textured) {
   ChunkHeader* header = OpenChunk(g);
   if (quad->clipped != 0) {
@@ -391,15 +362,14 @@ void RecordQuad(Guest& g, MovieQuad* quad, uint64_t key, bool textured) {
   }
 
   Put(g, 15, 1, 0);
-  NextSlot(g);  // Taken and left as it is.
+  NextSlot(g);  // Allocated, left as it is.
   Put(g, 36, 0, 0);
   CloseAndSubmit(g, header, key, kQuadDepth);
 }
 
 }  // namespace
 
-// UiMovie::DrawQuad: a quad or primitive recorded, and the clip reset after
-// it when it was clipped (keyed one on).
+// UiMovie::DrawQuad
 void DrawQuad(Guest& g, MovieQuad* quad, uint64_t key) {
   RecordQuad(g, quad, key, quad->texture != 0);
   if (quad->clipped != 0) {
@@ -407,7 +377,7 @@ void DrawQuad(Guest& g, MovieQuad* quad, uint64_t key) {
   }
 }
 
-// DrawContext::DrawContext: no transform, clip or tint.
+// DrawContext::DrawContext
 void InitContext(MovieDrawContext* context) {
   SetIdentity(context->matrix);
   context->red = 1.0f;
@@ -423,10 +393,8 @@ void InitContext(MovieDrawContext* context) {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// The draw context and a node's transform.
+// --- The draw context and a node's transform ---
 
-// A child's context, a copy of its parent's (the matrix by Matrix::Copy).
 void CopyContext(Guest& g, MovieDrawContext* to, const MovieDrawContext* from) {
   to->matrix.right.w = 1.0f;
   to->matrix.up.w = 1.0f;
@@ -444,8 +412,7 @@ void CopyContext(Guest& g, MovieDrawContext* to, const MovieDrawContext* from) {
   to->scaled = from->scaled;
 }
 
-// The clip narrowed by another, as the game has it: x0 and y1 the larger,
-// y0 and x1 the smaller.
+// Game quirk kept: x0 and y1 take the larger, y0 and x1 the smaller.
 void IntersectClip(MovieClip* clip, const MovieClip& other) {
   clip->x0 = std::max(int32_t(clip->x0), int32_t(other.x0));
   clip->y0 = std::min(int32_t(clip->y0), int32_t(other.y0));
@@ -453,14 +420,13 @@ void IntersectClip(MovieClip* clip, const MovieClip& other) {
   clip->y1 = std::max(int32_t(clip->y1), int32_t(other.y1));
 }
 
-// Matrix::Multiply (sub_8209BE70): `to` = `a` x `b`.
+// Matrix::Multiply (sub_8209BE70)
 void Multiply(Guest& g, Matrix* to, const Matrix* a, const Matrix* b) {
   g.Call(sub_8209BE70, to, a, b);
   g.ctx.fpscr.disableFlushMode();
 }
 
-// UiMovie::ApplyTransform's frame (352 bytes): the local matrices, which
-// the recompiled matrix math is handed.
+// UiMovie::ApplyTransform's frame: the recompiled matrix math works on these.
 struct TransformFrame {
   uint8_t linkage[176];
   Matrix local;
@@ -471,13 +437,8 @@ GUEST_SIZE(TransformFrame, 352);
 GUEST_OFFSET(TransformFrame, local, 176);
 GUEST_OFFSET(TransformFrame, turn, 240);
 
-// UiMovie::ApplyTransform: the node's clip, color and transform applied to
-// the context. Its clip, when set, is offset by the context's (as the game
-// reads it: the matrix's third row's x and y, not its position) and kept
-// or intersected with the context's. Its color tints the context's. Its
-// transform goes on in front of the context's matrix (Matrix::Multiply,
-// local first): moved to its position plus its pivot, turned, scaled, moved
-// back by the pivot; each step skipped when it does nothing.
+// UiMovie::ApplyTransform: the clip offset is the matrix's third row's x and y,
+// not its position, as the game reads it.
 void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) {
   guest::StackFrame stack(g.ctx, sizeof(TransformFrame));
   TransformFrame* frame = At<TransformFrame>(stack.Local(0));
@@ -544,16 +505,13 @@ void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) 
   }
 }
 
-// ---------------------------------------------------------------------------
-// Pictures and primitives.
+// --- Pictures and primitives ---
 
-// The movie's texture `index`, or none.
 const MovieTexture* TextureAt(const MovieDrawContext* context, uint32_t index) {
   return At<MovieTexture>(*guest::Element<u32_be>(context->textures->data, index));
 }
 
-// The context's clip on a quad, each pair sorted; none when its x0, y0 and
-// y1 are 0 (the game doesn't look at x1 here).
+// The game doesn't check x1 here.
 void SetQuadClip(MovieQuad* quad, const MovieDrawContext* context) {
   const MovieClip& clip = context->clip;
   if (clip.x0 == 0 && clip.y0 == 0 && clip.y1 == 0) {
@@ -567,15 +525,11 @@ void SetQuadClip(MovieQuad* quad, const MovieDrawContext* context) {
   quad->clip = {std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1)};
 }
 
-// A color in the quads' 0 to 255 words.
 uint32_t ColorWord(float value) { return TruncateToLowWord(double(value * kColorWords)); }
 
-// A layer's depth: farther for higher layers.
 double LayerDepth(uint32_t layer) { return double(float(layer) * kDepthScale); }
 
-// UiMovie::DrawPicture's frame (1,088 bytes): the quad and its four
-// vertices (with room for 16), which the recompiled Vector::Transform is
-// handed.
+// UiMovie::DrawPicture's frame: the recompiled Vector::Transform works on these.
 struct PictureFrame {
   uint8_t linkage[112];
   MovieQuad quad;
@@ -591,11 +545,7 @@ GUEST_OFFSET(PictureFrame, positions, 240);
 GUEST_OFFSET(PictureFrame, colors, 496);
 GUEST_OFFSET(PictureFrame, texcoords, 752);
 
-// UiMovie::DrawPicture: the picture's transform applied, then a quad from
-// (0, 0) to its size transformed by the context, in the context's color,
-// showing its pixels of its texture (or all of a texture without a size),
-// flipped as set, clipped by the context's clip, recorded keyed by its own
-// layer.
+// UiMovie::DrawPicture: keyed by the picture's own layer.
 void DrawPicture(Guest& g, MovieDrawContext* context, MoviePicture* picture) {
   guest::StackFrame stack(g.ctx, sizeof(PictureFrame));
   PictureFrame* frame = At<PictureFrame>(stack.Local(0));
@@ -639,8 +589,8 @@ void DrawPicture(Guest& g, MovieDrawContext* context, MoviePicture* picture) {
   }
   g.ctx.fpscr.disableFlushMode();
 
-  // A missing texture reads as one without a size (the original reads
-  // guest address 4 and 8 for it).
+  // A missing texture counts as one without a size (the original reads guest
+  // addresses 4 and 8).
   Vector* uv = frame->texcoords;
   const uint32_t width = texture != nullptr ? uint32_t(texture->width) : 0;
   const uint32_t height = texture != nullptr ? uint32_t(texture->height) : 0;
@@ -684,8 +634,7 @@ void DrawPicture(Guest& g, MovieDrawContext* context, MoviePicture* picture) {
   DrawQuad(g, quad, uint32_t(picture->node.layer));
 }
 
-// UiMovie::DrawPrimitive's frame (1,152 bytes): the quad and room for 16
-// vertices, which the recompiled Vector::Transform is handed.
+// UiMovie::DrawPrimitive's frame: room for 16 vertices.
 struct PrimitiveFrame {
   uint8_t linkage[96];
   MovieQuad quad;
@@ -702,10 +651,7 @@ GUEST_OFFSET(PrimitiveFrame, colors, 528);
 GUEST_OFFSET(PrimitiveFrame, texcoords, 784);
 constexpr uint32_t kPrimitiveRoom = 16;
 
-// UiMovie::DrawPrimitive: as a picture, with the primitive's own vertices:
-// each position transformed by the context, its color tinted by the
-// context's (squared when set), its texture coordinates in its texture's
-// pixels.
+// UiMovie::DrawPrimitive
 void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitive) {
   guest::StackFrame stack(g.ctx, sizeof(PrimitiveFrame));
   PrimitiveFrame* frame = At<PrimitiveFrame>(stack.Local(0));
@@ -769,8 +715,8 @@ void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitiv
   DrawQuad(g, quad, uint32_t(primitive->node.layer));
 }
 
-// The recompiled UiMovie::DrawPrimitive, for a primitive with more
-// vertices than its frame has room for (the original runs past them).
+// Still recompiled for more than kPrimitiveRoom vertices: the original overruns
+// its frame and that behavior is kept.
 void DrawPrimitiveRecompiled(Guest& g, MovieDrawContext* context, MoviePrimitive* primitive,
                              uint32_t layer) {
   g.ctx.r3.u64 = AddressOf(context);
@@ -779,10 +725,8 @@ void DrawPrimitiveRecompiled(Guest& g, MovieDrawContext* context, MoviePrimitive
   __imp__sub_82584A40(g.ctx, g.base);
 }
 
-// ---------------------------------------------------------------------------
-// Texts.
+// --- Texts ---
 
-// A queued text copied into a list's slot (the matrix by Matrix::Copy).
 void CopyText(Guest& g, MovieTextItem* to, const MovieTextItem* from) {
   to->node = from->node;
   g.Call(sub_820A0E18, &to->matrix, &from->matrix);  // Matrix::Copy
@@ -794,8 +738,7 @@ void CopyText(Guest& g, MovieTextItem* to, const MovieTextItem* from) {
   to->clip = from->clip;
 }
 
-// TextList::Append: the text appended to the list, which grows to twice
-// its size when full (sub_82584350).
+// TextList::Append: doubles when full.
 void AppendText(Guest& g, MovieTextList* list, const MovieTextItem* text) {
   if (!(list->count < list->capacity)) {
     g.Call(sub_82584350, list, uint32_t(list->capacity) << 1);  // TextList::Grow
@@ -806,11 +749,8 @@ void AppendText(Guest& g, MovieTextList* list, const MovieTextItem* text) {
   CopyText(g, slot, text);
 }
 
-// UiMovie::QueueText: the text node's transform applied; with a text list,
-// a text item made with the node, the context's matrix, color and clip and
-// the layer's depth, appended, and the item destroyed. The item is on the
-// guest stack (the original's frame, +96): the recompiled Matrix::Copy
-// writes its matrix.
+// UiMovie::QueueText: the item sits at the original's frame + 96 because the
+// recompiled Matrix::Copy writes its matrix.
 void QueueText(Guest& g, MovieDrawContext* context, MovieNode* node, uint32_t layer) {
   guest::StackFrame stack(g.ctx, 272);
   MovieTextItem* item = At<MovieTextItem>(stack.Local(96));
@@ -832,17 +772,11 @@ void QueueText(Guest& g, MovieDrawContext* context, MovieNode* node, uint32_t la
   ClearTextItem(item);
 }
 
-// ---------------------------------------------------------------------------
-// The draw.
+// --- The draw ---
 
-// UiMovie::DrawNode: the node's transform applied to the context, then its
-// children (a range of the scene's child list), last first, each with its
-// own copy of the context: skipped when hidden or scaled to nothing, groups
-// and scenes walked the same way (a scene's children from its own list),
-// pictures and primitives recorded, texts queued, other tags drawing
-// nothing. A child's layer adds to the node's (on 64 bits; the draws take
-// its low word). The children's context is on the guest stack (the
-// original's frame, +80): the recompiled Matrix::Copy writes its matrix.
+// UiMovie::DrawNode: children last first. Layers add up on 64 bits; the draws
+// take the low word. The child context sits at the original's frame + 80
+// because the recompiled Matrix::Copy writes its matrix.
 void DrawNode(Guest& g, MovieDrawContext* context, MovieGroup* scene, MovieGroup* node,
               uint64_t layer) {
   guest::StackFrame stack(g.ctx, 272);
@@ -888,22 +822,21 @@ void DrawNode(Guest& g, MovieDrawContext* context, MovieGroup* scene, MovieGroup
 
 }  // namespace
 
-// UiMovie::Draw: the scene drawn at layer 0 with the movie's textures and
-// text list.
+// UiMovie::Draw
 void DrawMovie(Guest& g, MovieDrawContext* context, MovieGroup* scene, MovieWords* textures,
                MovieTextList* text_list, uint32_t unknown_104) {
   context->unknown_104 = unknown_104;
   context->textures = textures;
   context->text_list = text_list;
+  if (scene == nullptr) {
+    return;  // A movie without its scenes (see RestorePose).
+  }
   DrawNode(g, context, scene, scene, 0);
 }
 
-// ---------------------------------------------------------------------------
-// The tracks' key curves (from UiMovie::ApplyTrack, with t how far between
-// the keys, 0 to 1).
+// --- Key curves (from UiMovie::ApplyTrack, t from 0 to 1) ---
 
-// The eased blend of two integer keys: the ease from the second key's two
-// curve values.
+// The ease comes from the second key's two curve values.
 int32_t EaseInteger(Guest& g, const MovieTrackKey* from, const MovieTrackKey* to, double t) {
   g.ctx.fpscr.disableFlushMode();
   const double one = 1.0, three = double(kThree);
@@ -918,9 +851,8 @@ int32_t EaseInteger(Guest& g, const MovieTrackKey* from, const MovieTrackKey* to
 
 namespace {
 
-// The cubic (Bezier) between two keys' values: control points a third of
-// the keys' time apart along the tangents of the second key's two curve
-// angles (tan, sub_8258E2F0).
+// Bezier with control points a third of the keys' time span along the second
+// key's two curve angles.
 double Cubic(Guest& g, const MovieTrackKey* from, const MovieTrackKey* to, double t,
              double from_value, double to_value) {
   const double one = 1.0, third = double(kThird), three = double(kThree);
@@ -961,8 +893,7 @@ int32_t CubicInteger(Guest& g, const MovieTrackKey* from, const MovieTrackKey* t
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// The movie's rest pose.
+// --- The movie's rest pose ---
 
 void RestorePicture(MoviePicture* live, const MoviePicture* rest) {
   live->width = rest->width;
@@ -988,7 +919,7 @@ void RestoreText(MovieTextNode* live, const MovieTextNode* rest) {
   live->unknown_136 = rest->unknown_136;
 }
 
-// A primitive's words and its vertices (as many as the rest pose has).
+// As many vertices as the rest pose has.
 void RestorePrimitive(MoviePrimitive* live, MoviePrimitive* rest) {
   live->squared = rest->squared;
   live->texture_entry = rest->texture_entry;
@@ -1000,13 +931,15 @@ void RestorePrimitive(MoviePrimitive* live, MoviePrimitive* rest) {
 
 }  // namespace
 
-// UiMovie::RestorePose: the live scene's nodes put back to the rest
-// scene's, child by child, last first (the children of `live_group` when
-// both groups are given, else of the scene). Groups recurse within the same
-// scenes, scenes into themselves; pictures, primitives and texts also get
-// their own fields back, TFM nodes only the common ones.
+// UiMovie::RestorePose: TFM nodes get only the common fields back.
 void RestorePose(MovieGroup* live_scene, MovieGroup* rest_scene, MovieGroup* live_group,
                  MovieGroup* rest_group) {
+  // A movie without its scenes: the original reads guest address 0 + 100, which
+  // is zeros in ReXGlue's arena, so it does nothing. Here it's a host null
+  // pointer (crashed backing out of the network menu).
+  if (live_scene == nullptr || rest_scene == nullptr) {
+    return;
+  }
   MovieGroup* range = live_group != nullptr && rest_group != nullptr ? live_group : live_scene;
   const uint32_t last =
       uint32_t(int32_t(range->first_child)) + uint32_t(int32_t(range->child_count));
@@ -1046,22 +979,18 @@ void RestorePose(MovieGroup* live_scene, MovieGroup* rest_scene, MovieGroup* liv
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// The animations.
+// --- The animations ---
 
-// The property descriptors' table (64 entries), the byte set once it's
-// filled, and the first-use guard of its clear (writable data).
 constexpr uint32_t kTrackProperties = 0x82973088;
 constexpr uint32_t kTrackPropertiesReady = 0x82973080;
 constexpr uint32_t kTrackPropertiesGuard = 0x82973388;
 constexpr uint32_t kTrackPropertyCount = 64;
 constexpr uint32_t kTrackPropertiesCleanUp = 0x825C0778;  // Registered with atexit.
 
-// The 48 descriptors the game fills (the rest stay cleared): the node
-// offset, the type, set (not added to), in the node's vertex array.
+// The 48 descriptors the game fills; the rest stay cleared.
 struct TrackPropertyEntry {
   uint32_t offset, type;
-  bool set, in_array;
+  bool set, in_array;  // set: assigned, not added to.
 };
 constexpr TrackPropertyEntry kTrackPropertyEntries[] = {
     {12, 0, false, false},   {16, 0, false, false},   {20, 1, false, false},   // x, y, pivot x
@@ -1085,11 +1014,8 @@ static_assert(std::size(kTrackPropertyEntries) == 48);
 
 }  // namespace
 
-// UiMovie::TrackProperty: property `id`'s descriptor. On first use the
-// table is cleared (and its clean-up registered with atexit, sub_8258C7E8);
-// the first call with the table not yet filled fills it. The descriptors'
-// last two bytes are the original's stack leftovers; 0 here (nothing reads
-// them).
+// UiMovie::TrackProperty: the descriptors' last two bytes are the original's
+// stack leftovers; 0 here (nothing reads them).
 MovieTrackProperty* TrackProperty(Guest& g, uint32_t id) {
   MovieTrackProperty* table = At<MovieTrackProperty>(kTrackProperties);
   u32_be* guard = At<u32_be>(kTrackPropertiesGuard);
@@ -1121,21 +1047,14 @@ MovieTrackProperty* TrackProperty(Guest& g, uint32_t id) {
 
 namespace {
 
-// UiMovie::ApplyTrack (sub_82585C40) for one track with the keys around
-// the time and how far between them: through Guest::Call, so subtick's
-// wrapper runs.
+// UiMovie::ApplyTrack (sub_82585C40): through Guest::Call so subtick's wrapper runs.
 void ApplyTrack(Guest& g, MovieNode* node, MovieTrack* track, MovieTrackKey* from,
                 MovieTrackKey* to, float t) {
   g.ctx.f1.f64 = double(t);
   g.Call(sub_82585C40, node, track, from, to);
 }
 
-// One track of a node at the animation's `time`: the keys the time is
-// between found (by the track's own time from its start, as the game
-// compares) and the track applied at how far between them (clamped to 0 to
-// 1; 0 for keys at one time). Before the first key, the first; at or after
-// the last, the last; the animation's length stands in for a missing second
-// key's time.
+// The animation's length stands in for a missing second key's time.
 void ApplyNodeTrack(Guest& g, MovieAnimation* animation, MovieNode* node, MovieTrack* track,
                     double time) {
   MovieKeyList* keys = animation->KeyList(track->key_list);
@@ -1186,11 +1105,7 @@ void ApplyNodeTrack(Guest& g, MovieAnimation* animation, MovieNode* node, MovieT
 
 }  // namespace
 
-// UiMovie::ApplyAnimation: the animation at `time` on the node: each node
-// track list's tracks on the node's children with its id, then each
-// sub-animation (from its start on) at its own mapped time, on the node or
-// on the children with its node id. Whether it's still going: before its
-// end, or for one running backwards past 0.
+// UiMovie::ApplyAnimation
 bool ApplyAnimation(Guest& g, MovieGroup* node, MovieAnimation* animation, double time,
                     uint32_t backwards) {
   for (uint32_t i = 0; i < animation->node_track_list_count; i++) {
@@ -1243,7 +1158,7 @@ bool ApplyAnimation(Guest& g, MovieGroup* node, MovieAnimation* animation, doubl
   return time < double(float(animation->length));
 }
 
-// UiMovie::SetRenderer: the renderer and command list the movies draw with.
+// UiMovie::SetRenderer
 void SetMovieRenderer(uint32_t renderer, uint32_t command_list) {
   *At<u32_be>(kRenderer) = renderer;
   *At<u32_be>(kCommandList) = command_list;
@@ -1261,70 +1176,68 @@ using namespace game;
   }                                      \
   Guest g(ctx, base);
 
-// MovieChunks::Find: r3 a chunk list, r4 a tag; the chunk tagged so, or 0
-// at the list's end (its end chunk when r4 is "TRM").
+// MovieChunks::Find
 extern "C" REX_FUNC(sub_82582CC0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582CC0)
   ctx.r3.u64 = AddressOf(FindChunk(At<MovieChunk>(ctx.r3.u32), ctx.r4.u32));
 }
 
-// Primitive::TextureEntry: r3 a primitive, r4 the index.
+// Primitive::TextureEntry
 extern "C" REX_FUNC(sub_82582D10) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D10)
   ctx.r3.u64 = AddressOf(At<MoviePrimitive>(ctx.r3.u32)->TextureEntryAt(ctx.r4.u32));
 }
 
-// Primitive::Vertex: r3 a primitive, r4 the index.
+// Primitive::Vertex
 extern "C" REX_FUNC(sub_82582D20) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D20)
   ctx.r3.u64 = AddressOf(At<MoviePrimitive>(ctx.r3.u32)->VertexAt(ctx.r4.u32));
 }
 
-// Picture::TextureEntry: r3 a picture, r4 the index.
+// Picture::TextureEntry
 extern "C" REX_FUNC(sub_82582D40) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D40)
   ctx.r3.u64 = AddressOf(At<MoviePicture>(ctx.r3.u32)->TextureEntryAt(ctx.r4.u32));
 }
 
-// UiMovie::Child: r3 a group or scene, r4 the index.
+// UiMovie::Child
 extern "C" REX_FUNC(sub_82582D50) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D50)
   ctx.r3.u64 = AddressOf(Child(At<MovieGroup>(ctx.r3.u32), ctx.r4.u32));
 }
 
-// Scene::Animation: r3 a scene, r4 the index.
+// Scene::Animation
 extern "C" REX_FUNC(sub_82582D68) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D68)
   ctx.r3.u64 = At<MovieGroup>(ctx.r3.u32)->Animation(ctx.r4.u32);
 }
 
-// UiMovie::FixUpScene: r3 the scene, r4 the movie file. Returns 1.
+// UiMovie::FixUpScene
 extern "C" REX_FUNC(sub_82582D80) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D80)
   FixUpScene(At<MovieGroup>(ctx.r3.u32), At<MovieFile>(ctx.r4.u32));
   ctx.r3.u64 = 1;
 }
 
-// Clip::Intersect: r3 a clip narrowed by r4; returns r3.
+// Clip::Intersect
 extern "C" REX_FUNC(sub_82582E28) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582E28)
   IntersectClip(At<MovieClip>(ctx.r3.u32), *At<MovieClip>(ctx.r4.u32));
 }
 
-// UiMovie::ResetClip: r3 the key (the whole register, as the renderer is
-// handed it).
+// UiMovie::ResetClip: the key is the whole 64-bit register.
 extern "C" REX_FUNC(sub_82582EA8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582EA8)
   ResetClip(g, ctx.r3.u64);
 }
 
-// DrawContext::DrawContext: r3 the context, returned.
+// DrawContext::DrawContext
 extern "C" REX_FUNC(sub_82583028) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82583028)
   InitContext(At<MovieDrawContext>(ctx.r3.u32));
 }
 
-// DrawContext::Copy: r3 the new context, r4 the parent's; returns r3.
+// DrawContext::Copy
 extern "C" REX_FUNC(sub_825830F0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825830F0)
   const uint32_t to = ctx.r3.u32;
@@ -1332,14 +1245,13 @@ extern "C" REX_FUNC(sub_825830F0) {
   ctx.r3.u64 = to;
 }
 
-// UiMovie::ResetClipAfter: the clip reset keyed r4 (the movie update's
-// last draws, keys 676 and 148).
+// UiMovie::ResetClipAfter: the movie update's last draws use keys 676 and 148.
 extern "C" REX_FUNC(sub_825831B8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825831B8)
   ResetClip(g, ctx.r4.u64);
 }
 
-// UiMovie::RecordTexturedQuad and RecordQuad: r3 the quad, r4 its key.
+// UiMovie::RecordTexturedQuad and RecordQuad
 extern "C" REX_FUNC(sub_825831C8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825831C8)
   RecordQuad(g, At<MovieQuad>(ctx.r3.u32), ctx.r4.u64, true);
@@ -1350,7 +1262,7 @@ extern "C" REX_FUNC(sub_82583790) {
   RecordQuad(g, At<MovieQuad>(ctx.r3.u32), ctx.r4.u64, false);
 }
 
-// TextItem::Copy: r3 the slot, r4 the text; returns r3.
+// TextItem::Copy
 extern "C" REX_FUNC(sub_82583D18) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82583D18)
   const uint32_t to = ctx.r3.u32;
@@ -1358,26 +1270,25 @@ extern "C" REX_FUNC(sub_82583D18) {
   ctx.r3.u64 = to;
 }
 
-// UiMovie::ApplyTransform: r3 the context, r4 the node.
+// UiMovie::ApplyTransform
 extern "C" REX_FUNC(sub_82583DC0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82583DC0)
   ApplyTransform(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieNode>(ctx.r4.u32));
 }
 
-// UiMovie::DrawQuad: r3 the quad, r4 its key (f1, a depth, isn't read).
+// UiMovie::DrawQuad: f1 (a depth) isn't read.
 extern "C" REX_FUNC(sub_825842E0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825842E0)
   DrawQuad(g, At<MovieQuad>(ctx.r3.u32), ctx.r4.u64);
 }
 
-// UiMovie::DrawPicture: r3 the context, r5 the picture (r6, the layer, only
-// gives a depth nothing reads).
+// UiMovie::DrawPicture: r6 (the layer) only gives a depth nothing reads.
 extern "C" REX_FUNC(sub_82584438) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584438)
   DrawPicture(g, At<MovieDrawContext>(ctx.r3.u32), At<MoviePicture>(ctx.r5.u32));
 }
 
-// UiMovie::DrawPrimitive: as DrawPicture.
+// UiMovie::DrawPrimitive
 extern "C" REX_FUNC(sub_82584A40) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584A40)
   MoviePrimitive* primitive = At<MoviePrimitive>(ctx.r5.u32);
@@ -1388,37 +1299,33 @@ extern "C" REX_FUNC(sub_82584A40) {
   DrawPrimitive(g, At<MovieDrawContext>(ctx.r3.u32), primitive);
 }
 
-// TextList::Append: r3 the list, r4 the text.
+// TextList::Append
 extern "C" REX_FUNC(sub_82584DF8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584DF8)
   AppendText(g, At<MovieTextList>(ctx.r3.u32), At<MovieTextItem>(ctx.r4.u32));
 }
 
-// UiMovie::QueueText: r3 the context, r5 the text node, r6 the layer (its
-// low word).
+// UiMovie::QueueText
 extern "C" REX_FUNC(sub_82584E68) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584E68)
   QueueText(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieNode>(ctx.r5.u32), uint32_t(ctx.r6.u64));
 }
 
-// UiMovie::DrawNode: r3 the context, r4 the scene, r5 the node, r6 the
-// layer.
+// UiMovie::DrawNode
 extern "C" REX_FUNC(sub_82584F40) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584F40)
   DrawNode(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieGroup>(ctx.r4.u32),
            At<MovieGroup>(ctx.r5.u32), ctx.r6.u64);
 }
 
-// UiMovie::Draw: r3 the context (movie + 64), r4 the scene, r5 the
-// textures, r6 the text list, r7 the context's +104 word (-1).
+// UiMovie::Draw
 extern "C" REX_FUNC(sub_825850F8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825850F8)
   DrawMovie(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieGroup>(ctx.r4.u32),
             At<MovieWords>(ctx.r5.u32), At<MovieTextList>(ctx.r6.u32), ctx.r7.u32);
 }
 
-// The integer and float keys' curves: r3 and r4 the keys, f1 t. The
-// integers in r3, the float in f1.
+// Key curves: integers return in r3, the float in f1.
 extern "C" REX_FUNC(sub_82585118) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585118)
   ctx.r3.u64 = uint32_t(
@@ -1438,59 +1345,57 @@ extern "C" REX_FUNC(sub_82585310) {
       uint32_t(CubicInteger(g, At<MovieTrackKey>(ctx.r3.u32), At<MovieTrackKey>(ctx.r4.u32), t));
 }
 
-// XmdFile::Entry: r3 the file, r4 the index; 0 past its count.
+// XmdFile::Entry
 extern "C" REX_FUNC(sub_825863C8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825863C8)
   ctx.r3.u64 = XmdEntry(At<XmdFile>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// XmdFile::Check: r3 the file; whether it's one.
+// XmdFile::Check
 extern "C" REX_FUNC(sub_825863F0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825863F0)
   ctx.r3.u64 = CheckXmd(At<XmdFile>(ctx.r3.u32)) ? 1 : 0;
 }
 
-// MovieFile::Scene: r3 the file; its scene, or 0.
+// MovieFile::Scene
 extern "C" REX_FUNC(sub_825865A8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825865A8)
   ctx.r3.u64 = AddressOf(FileScene(At<MovieFile>(ctx.r3.u32)));
 }
 
-// UiMovie::FixUpFile: r3 the file; whether it was one.
+// UiMovie::FixUpFile
 extern "C" REX_FUNC(sub_825865E8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825865E8)
   ctx.r3.u64 = FixUpFile(At<MovieFile>(ctx.r3.u32)) ? 1 : 0;
 }
 
-// UiMovie::FixUpAnimation: r3 the animation, r4 the file. Returns 1.
+// UiMovie::FixUpAnimation
 extern "C" REX_FUNC(sub_8258BD30) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_8258BD30)
   FixUpAnimation(At<MovieAnimation>(ctx.r3.u32), At<MovieFile>(ctx.r4.u32));
   ctx.r3.u64 = 1;
 }
 
-// UiMovie::RestorePose: r3 the movie (not read), r4 the live scene, r5 the
-// rest scene, r6 and r7 a live and a rest group (or 0).
+// UiMovie::RestorePose: r3 (the movie) isn't read.
 extern "C" REX_FUNC(sub_82119D50) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82119D50)
   RestorePose(At<MovieGroup>(ctx.r4.u32), At<MovieGroup>(ctx.r5.u32), At<MovieGroup>(ctx.r6.u32),
               At<MovieGroup>(ctx.r7.u32));
 }
 
-// UiMovie::SetRenderer: r3 the renderer, r4 the command list.
+// UiMovie::SetRenderer
 extern "C" REX_FUNC(sub_82582E90) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582E90)
   SetMovieRenderer(ctx.r3.u32, ctx.r4.u32);
 }
 
-// UiMovie::TrackProperty: r3 a property id; its descriptor.
+// UiMovie::TrackProperty
 extern "C" REX_FUNC(sub_82585560) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585560)
   ctx.r3.u64 = AddressOf(TrackProperty(g, ctx.r3.u32));
 }
 
-// UiMovie::ApplyAnimation: r3 the node, r4 the animation, f1 the time, r6
-// whether it runs backwards. Whether it's still going.
+// UiMovie::ApplyAnimation
 extern "C" REX_FUNC(sub_82585FD8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585FD8)
   const double time = ctx.f1.f64;

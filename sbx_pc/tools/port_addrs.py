@@ -6,17 +6,15 @@ using the function matches from match_funcs.py.
   - a function start: its match.
   - a code address inside a function: the matched function, at the
     instruction aligned with it (difflib over the masked instructions).
-  - a data address: learned from matched functions. Wherever an aligned pair
-    of instructions builds a global's address (lis rX,hi then addi/ori/load/
-    store off(rX)), the two addresses are recorded; the most-voted partner
-    wins. An address never seen exactly takes the delta of the nearest seen
-    address within 0x200 below it (same object, assumed same layout).
+  - a data address: the most-voted partner among aligned lis-based global
+    references in matched functions. An address never seen exactly takes the
+    delta of the nearest seen address within 0x200 below it.
 
   port_addrs.py <src gen dir> <dst gen dir> <matches.tsv> <addr> [addr ...]
                 [--from-file doc.md] [--tsv out.tsv]
 
 --from-file takes every sub_XXXXXXXX and 0x8XXXXXXX in a document (e.g.
-the other build's docs/functions.md).
+another build's docs/functions.md).
 """
 import argparse
 import bisect
@@ -53,8 +51,7 @@ def globals_in(raw):
         m = MEM_RE.match(ops)
         if m and m.group(3) in hi:
             out.append((i, (hi[m.group(3)] + int(m.group(2))) & 0xFFFFFFFF))
-        # A write to a register ends what we know about it (stores write
-        # memory, not their first operand).
+        # A write to a register ends what we know about it.
         if parts and parts[0] in hi and not mn.startswith(STORE_PREFIX) and mn != 'lis':
             if not mn.startswith(('cmp', 'b', 'tw', 'dcb', 'mt')):
                 hi.pop(parts[0], None)
@@ -94,7 +91,6 @@ def main():
             match[int(s, 16)] = (int(d, 16), tag, float(sc))
     s_starts = sorted(src)
 
-    # Data map from matched functions.
     votes = collections.defaultdict(collections.Counter)
     for s, (d, how, sc) in match.items():
         if sc < 0.9 or s not in src or d not in dst:

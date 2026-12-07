@@ -1,15 +1,11 @@
-// The part models' materials as our own C++ (--native_material_passes, on
-// by default): counts and records, the alpha setters, the paint table's
-// lookups and the two block-set tests (game/model.h).
-//
-// The paints, palette, textures and culling stay recompiled.
+// Part model material counts, alpha setters, paint table lookups and
+// block-set tests (--native_material_passes). Paints, palette, textures and
+// culling are still recompiled.
 
 #include "base/settings.h"
 #include "game/model.h"
 
-SBX_SETTING_BOOL(native_material_passes, true, "Overrides", "Scene",
-                 "Our own C++ for the part models' materials (counts, records, the alpha "
-                 "setters, the paint table's lookups) instead of the recompiled functions");
+SBX_SETTING_BOOL(native_material_passes, true, "Overrides", "Scene", "Part model materials.");
 
 namespace {
 
@@ -26,7 +22,7 @@ constexpr uint32_t kPasses = 2;
 
 bool On() { return SBX_GET(native_material_passes); }
 
-// PartModel::MaterialCount and MaterialAt for a pass (recompiled).
+// PartModel::MaterialCount and MaterialAt for a pass (still recompiled).
 int32_t MaterialCount(Guest& g, void* model, uint32_t mesh, uint32_t pass) {
   return int32_t(g.Call(sub_8257A3D8, model, mesh, pass));
 }
@@ -34,8 +30,6 @@ Material* MaterialAt(Guest& g, void* model, uint32_t mesh, uint32_t index, uint3
   return At<Material>(g.Call(sub_8257A420, model, mesh, index, pass));
 }
 
-// Sets the alpha of a mesh's materials in both passes; with `only_1002`,
-// only of the materials of that kind.
 void SetAlpha(Guest& g, void* model, uint32_t mesh, float alpha, bool only_1002) {
   if (model == nullptr) {
     return;
@@ -54,8 +48,7 @@ void SetAlpha(Guest& g, void* model, uint32_t mesh, float alpha, bool only_1002)
 
 }  // namespace
 
-// TableVector: r3 the result, r4 the row, r5 the column of the paint
-// vectors.
+// TableVector
 extern "C" REX_FUNC(sub_820D3218) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -89,7 +82,7 @@ extern "C" REX_FUNC(sub_820D3280) {
   ctx.r3.u64 = v == 10 || v == 37;
 }
 
-// RecordAt: the paint record r3.
+// RecordAt
 extern "C" REX_FUNC(sub_820D3370) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -99,7 +92,7 @@ extern "C" REX_FUNC(sub_820D3370) {
   ctx.r3.u64 = kPaintRecords + ctx.r3.u32 * uint32_t(sizeof(game::PaintRecord));
 }
 
-// Model::MaterialTotal: r3 the model, r4 the mesh: how many materials.
+// Model::MaterialTotal
 extern "C" REX_FUNC(sub_8257A3C0) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -110,7 +103,7 @@ extern "C" REX_FUNC(sub_8257A3C0) {
   ctx.r3.u64 = At<Model>(ctx.r3.u32)->MeshAt(ctx.r4.u32)->materials->count;
 }
 
-// Model::MaterialAt: r3 the model, r4 the mesh, r5 the material.
+// Model::MaterialAt
 extern "C" REX_FUNC(sub_8257A400) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -123,7 +116,7 @@ extern "C" REX_FUNC(sub_8257A400) {
                ctx.r5.u32 * uint32_t(sizeof(Material));
 }
 
-// PartModel::SetAlpha: r3 the model, r4 the mesh, f1 the alpha.
+// PartModel::SetAlpha
 extern "C" REX_FUNC(sub_820D1848) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -134,7 +127,7 @@ extern "C" REX_FUNC(sub_820D1848) {
   SetAlpha(g, At<void>(ctx.r3.u32), ctx.r4.u32, float(ctx.f1.f64), false);
 }
 
-// PartModel::SetPair1002Alpha: the same for the materials of kind 1002.
+// PartModel::SetPair1002Alpha
 extern "C" REX_FUNC(sub_820D1780) {
   REX_FUNC_PROLOGUE();
   if (!On()) {

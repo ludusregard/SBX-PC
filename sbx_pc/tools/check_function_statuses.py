@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""Checks the Status column of docs/functions.md against the code in
-sbx_pc/src, so the statuses stay true on every branch (definitions at
-the top of docs/functions.md). Reports only; changes nothing.
+"""Checks the Status column of docs/functions.md against the overrides in
+sbx_pc/src. Reports only.
 
 usage: check_function_statuses.py [repo root]   (default: this repo)
 
 For each table row, every sub_XXXXXXXX in its first column is checked:
-  error    Native, but an override (extern "C" REX_FUNC(sub_X), or a macro
-           defining one) exists:
-           it should be Overridden or Wrapped
+  error    Native, but an override (extern "C" REX_FUNC(sub_X) or a macro
+           defining one) exists
   error    Overridden or Wrapped, but no override exists
   error    no status, but an override exists
   check    Wrapped, but the override never calls __imp__sub_X
-  note     Overridden, and its file calls __imp__sub_X (a fallback flag or
-           a check against the original is fine; calling it for the work
-           would make it Wrapped)
+  note     Overridden, and its file calls __imp__sub_X (fine for a
+           fallback; calling it for the work would make it Wrapped)
 Then lists overrides in src/ that no row's first column names.
 Exits 1 if there are errors.
 """
@@ -29,9 +26,6 @@ DOC = os.path.join(ROOT, "docs", "functions.md")
 SRC = os.path.join(ROOT, "sbx_pc", "src")
 
 OVERRIDE = re.compile(r'extern\s+"C"\s+REX_FUNC\((sub_[0-9A-F]{8})\)')
-# Overrides made by macros (NAME(address) macros that expand to REX_FUNC(sub_,
-# and NAME(sub_XXXXXXXX) macros that expand to REX_FUNC(name)) are found too:
-# see overrides().
 SUB = re.compile(r"sub_[0-9A-F]{8}")
 
 

@@ -1,9 +1,6 @@
-// The game's CreateFile (sub_82292F48; ITC sub_82295508, exact), the only
-// caller of NtCreateFile. Ported from ITC-Recomp (src/hooks/create_file.cpp).
-//
-// --log_file_opens logs every file the game opens through it. (ITC: failing
-// the boot logo movie's open to skip it doesn't work, the game shows the
-// dirty disc error; --skip_cutscenes does it instead.)
+// CreateFile (sub_82292F48), the only caller of NtCreateFile.
+// Failing the boot logo movie's open to skip it shows the dirty disc error;
+// --skip_cutscenes skips movies in src/movies/movie.cpp instead.
 
 #include "base/settings.h"
 #include "guest.h"
@@ -12,9 +9,9 @@
 
 #include <string>
 
-SBX_SETTING_BOOL(log_file_opens, false, "Logging", "Game", "Log every file the game opens");
+SBX_SETTING_BOOL(log_file_opens, false, "Logging", "Game", "");
 
-// CreateFile: r3 = path; returns the handle, or -1.
+// r3 = path; returns the handle, or -1.
 extern "C" REX_FUNC(sub_82292F48) {
   REX_FUNC_PROLOGUE();
   if (SBX_GET(log_file_opens)) {

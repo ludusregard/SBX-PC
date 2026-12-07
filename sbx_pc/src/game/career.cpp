@@ -1,12 +1,11 @@
-// The career's records as our own C++ (--native_career, on by default):
-// the play time's mark and the win streaks' getters.
+// Native career records (--native_career): the play time mark and the win
+// streak getters.
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
 SBX_SETTING_BOOL(native_career, true, "Overrides", "Menus and UI",
-                 "Our own C++ for the career's play time mark and win streak getters "
-                 "instead of the recompiled functions");
+                 "Career play time and win streak.");
 
 namespace {
 
@@ -15,15 +14,14 @@ using guest::Guest;
 using guest::u16_be;
 using guest::u32_be;
 
-// The game's play clock, in its writable data.
-constexpr uint32_t kPlayClock = 0x826B5870;
+constexpr uint32_t kPlayClock = 0x826B5870;  // Writable.
 
 struct PlayTime {
   uint8_t unknown_0[6088];
-  guest::f32_be mark;  // The play clock when last marked.
+  guest::f32_be mark;  // Play clock when last marked.
 };
 
-// A day's block of the career's records.
+// A day's block of career records.
 struct DayBlock {
   uint8_t unknown_0[4828];
   u16_be win_streak;
@@ -48,7 +46,7 @@ bool On() { return SBX_GET(native_career); }
   }                                 \
   Guest g(ctx, base);
 
-// PlayTime::Mark: r3 the play time; the play clock noted. Returns it.
+// PlayTime::Mark: returns r3.
 extern "C" REX_FUNC(sub_82111598) {
   SBX_CAREER_FALLBACK(sub_82111598)
   At<PlayTime>(ctx.r3.u32)->mark = *At<guest::f32_be>(kPlayClock);

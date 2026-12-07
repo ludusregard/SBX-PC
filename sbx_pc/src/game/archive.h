@@ -1,18 +1,17 @@
-// The archives: BUILD.DAT and BUILD_CRS.DAT, each with its table of contents
-// (`docs/game_data.md`, "The archives"). The game loads every asset by its
-// id through Archive::Load, which queues a request for the loader thread;
-// the loader reads it (from the .DAT, or a loose file on disc), unpacks it
-// (UCL) and calls the request's callback. The game's loader reads the next
-// request while it unpacks the current one; the native loader does the same,
-// with the .DAT reads on a host thread into host memory.
+// The archives: BUILD.DAT and BUILD_CRS.DAT with their TOCs. Archive::Load
+// queues a request; the loader thread reads it (DAT or loose file), unpacks
+// it (UCL) and runs its callback. See docs/game_data.md.
 //
-// Ids from 23009 are in BUILD_CRS, at id - 23009 in its TOC.
+// Ids from kFirstCrsId are in BUILD_CRS, at id - kFirstCrsId in its TOC.
 
 #pragma once
 
 #include "game/guest_types.h"
 
 #include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace game {
 
@@ -21,9 +20,8 @@ using guest::u32_be;
 
 constexpr uint32_t kFirstCrsId = 23009;
 
-// --- The tables of contents ---
+// The TOCs
 
-// A TOC entry: where an asset is in its .DAT and how big it is.
 struct TocEntry {
   u32_be start_sector;   // 2,048-byte sectors into the .DAT; 0 for a loose file.
   u32_be stored_size;
@@ -40,16 +38,15 @@ struct TocHeader {
 };
 GUEST_SIZE(TocHeader, 16);
 
-// An asset's size: its unpacked size, or the stored one when that's 0.
-// `toc` is the TOC's guest address, `index` the id within that archive.
+// `index` is the id within that archive.
 inline uint32_t AssetSize(uint32_t toc, uint32_t index) {
   const TocEntry* entry = guest::Element<TocEntry>(toc + sizeof(TocHeader), index);
   return entry->unpacked_size != 0 ? uint32_t(entry->unpacked_size) : uint32_t(entry->stored_size);
 }
 
-// --- The request queue ---
+// The request queue
 
-// The game's singly linked list: nodes linked through their +4.
+// The game's singly linked list.
 struct ListNode {
   u32_be vtable;
   u32_be next;
@@ -65,8 +62,7 @@ struct List {
 };
 GUEST_SIZE(List, 20);
 
-// What a load asks for (Archive::Load builds it; the queue copies it into a
-// slot). The flags say where the data comes from and what happens once it's in.
+// Built by Archive::Load and copied into a slot.
 struct LoadRequest {
   static constexpr uint32_t kUnknown1 = 0x1;  // Never set by Archive::Load.
   static constexpr uint32_t kIntoDestination = 0x4;  // Read into `destination`.
@@ -91,8 +87,7 @@ struct LoadRequest {
 };
 GUEST_SIZE(LoadRequest, 40);
 
-// One of the 960 request slots: a list node with a request and the loader's
-// working fields.
+// One of the request slots.
 struct RequestSlot {
   static constexpr int32_t kFree = -1;
   static constexpr int32_t kWaiting = 0;  // Queued, not started by the loader.
@@ -101,7 +96,7 @@ struct RequestSlot {
   i32_be serial;  // kFree when the slot is free.
   LoadRequest request;
   i32_be state;  // kWaiting, else the loader's step for it.
-  // The loader's working fields, from the request.
+  // The loader's working fields.
   u32_be dat_offset;    // Bytes into the .DAT.
   u32_be sectors;       // read_size in 2,048-byte sectors, rounded up.
   u32_be loose_offset;  // Bytes into the loose file.
@@ -118,10 +113,11 @@ GUEST_OFFSET(RequestSlot, state, 52);
 GUEST_OFFSET(RequestSlot, data, 76);
 GUEST_OFFSET(RequestSlot, destination, 88);
 
-// The game's counting semaphore (a lock and a count). Waited on and signaled
-// through the game's own functions; only the count is read here.
+// The game's counting semaphore. Waited on and signaled through the game's
+// functions; only the count is read here.
 struct GuestSemaphore {
-  uint8_t unknown_0[32];
+  u32_be handle;  // The kernel's (-1 none): closed by its destructor.
+  uint8_t unknown_4[28];
   i32_be count;
   uint8_t unknown_36[4];
 };
@@ -133,10 +129,8 @@ struct ArchiveState {
 
   i32_be next_serial;
   u32_be idle_wanted;  // The loader signals `idle` once the queue drains.
-  // The game's staging ring: two 5 MB halves that compressed entries are read
-  // into. Only the archive's own functions use it; the native loader stages
-  // on the host and uses the ring only to hand stored UCL blocks to the
-  // game's memcpy.
+  // The game's staging ring for compressed reads. The native loader uses it
+  // only to hand stored UCL blocks to the game's memcpy.
   u32_be staging_half_size;  // 5 MB: each half of the staging ring.
   u32_be staging_count;       // Picks the staging ring's half for the next read.
   u32_be staging_halves[2];
@@ -145,8 +139,8 @@ struct ArchiveState {
   u32_be build_toc_size;
   u32_be crs_toc;         // BUILD_CRS.TOC.
   u32_be crs_toc_size;
-  // The load buffer the car and scenery code share: 0xC80000 bytes in the
-  // game, --archive_shared_buffer_kb with the native Init.
+  // The car and scenery load buffer: kGameSharedBufferSize in the game,
+  // --archive_shared_buffer_kb with the native Init.
   u32_be shared_buffer_size;
   u32_be shared_buffer;
   uint8_t unknown_52[48];
@@ -174,19 +168,26 @@ struct LooseFile {
 };
 GUEST_SIZE(LooseFile, 8);
 
-// Whether --native_archive is on.
 bool NativeArchive();
 
 // The game's size for the shared load buffer (Archive::Init's r4, from
 // sub_821066D0).
 constexpr uint32_t kGameSharedBufferSize = 0xC80000;
 
-// Where the game's files are (assets/): the loader reads the .DAT files from
-// there. Set once at start-up.
+// The game's files (assets/). Set once at start-up.
 void SetArchiveDataRoot(const std::filesystem::path& root);
 
-// Archive::FindLooseFile's walk (sub_8209D9F8): the loose file's path for
-// `id`, or 0. The patch loader's wrapper looks at its own files first.
+// Archive::FindLooseFile's walk (sub_8209D9F8): 0 for none. The patch
+// loader's wrapper checks its own files first.
 uint32_t FindLooseFile(uint32_t id);
+
+// An id's original bytes from the DAT, unpacked. Call after Archive::Init
+// reads the TOCs and before the patch loader changes them, with a
+// guest::Guest live. False for a loose or empty entry or a failed read.
+bool ReadOriginal(uint32_t id, std::vector<uint8_t>& out, std::string& error);
+
+// Called at Archive::Init: the native loader serves `id` from these bytes
+// when its TOC entry is a loose file. Only with --native_archive.
+void ServeFromHost(uint32_t id, std::shared_ptr<const std::vector<uint8_t>> bytes);
 
 }  // namespace game

@@ -1,9 +1,6 @@
-// XMA2 data as the game's banks hold it (ported as is from ITC-Recomp, its
-// B2 in docs/rexglue-removal.md): 2 KB packets, each with a 32-bit header
-// (big-endian) followed by frames; a frame starts with its length in bits
-// (15 bits) and decodes to 512 samples a channel. ITC's game has its own
-// walk over this (its sub_8246A5F8); SBX's audio library has none. Plain
-// C++, no guest memory.
+// XMA packet parsing: 2 KB packets, each a 32-bit big-endian header followed by
+// frames; a frame starts with its 15-bit length in bits and decodes to 512
+// samples a channel. SBX's audio library has no frame walk of its own.
 
 #pragma once
 
@@ -26,20 +23,15 @@ struct PacketHeader {
 
 PacketHeader ReadPacketHeader(const uint8_t* packet);
 
-// Frames in a single-stream buffer of whole packets, found by walking the
-// frames (SBX's banks are XMA1-style: no frame count in the headers).
+// Frames in a single-stream buffer of whole packets, found by walking them
+// (SBX's banks are XMA1-style: no frame count in the headers).
 uint32_t CountFrames(const uint8_t* data, size_t size);
 
-// (ITC's; unused in SBX, which has no frame walk of its own, and it reads
-// XMA2 headers' frame counts.) The bit offset (from the data's start) of the
-// frame holding `sample`
-// (frame sample / 512) of `stream`, as sub_8246A5F8 works it out: the
-// stream's packets from packet `stream`, skipping other streams' packets,
-// then that packet's frames by their 15-bit lengths. 0 past the end.
+// Unused: relies on XMA2 header frame counts, which SBX's banks lack. The bit
+// offset of the frame holding `sample` in `stream`; 0 past the end.
 uint32_t BitOffsetOfSample(const uint8_t* data, uint32_t size, uint32_t stream, uint32_t sample);
 
-// The other way: the index of the frame starting at `bit` (an absolute bit
-// offset from the data's start), if one does. Stream 0 only.
+// The index of the frame starting at absolute `bit`, if one does. Stream 0 only.
 std::optional<uint32_t> FrameAtBitOffset(const uint8_t* data, uint32_t size, uint32_t stream,
                                          uint32_t bit);
 

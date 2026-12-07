@@ -1,25 +1,17 @@
-// The front end's screen constructors as our own C++
-// (--native_screen_constructors, on by default): the panels, panel groups
-// and sets, node tables, list screens and node screens the type 6 and 7
-// menus are made of, and the two screens' sets that make them.
+// The constructors of the type 6 and 7 menus' screen parts
+// (--native_screen_constructors). -1 means no node.
 //
-// Each constructor sets its vtable and defaults (mostly -1 for no node),
-// then the class's own node numbers, and makes its members. Six stay
-// recompiled: the two that allocate a member and test it
-// (Type6PanelScreen sub_8222E480, Type7PanelScreen sub_8223DF38), the two
-// that store through a member they load (Type6ListScreen sub_82230D80,
-// Type7ListScreen sub_82240758), PanelSet::PanelSet (sub_822490A8, stores
-// through its argument) and ColorListScreen::ColorListScreen (sub_82252A70,
-// copies a word it loads).
+// Still recompiled: Type6PanelScreen (sub_8222E480), Type7PanelScreen
+// (sub_8223DF38), Type6ListScreen (sub_82230D80), Type7ListScreen
+// (sub_82240758), PanelSet::PanelSet (sub_822490A8) and
+// ColorListScreen::ColorListScreen (sub_82252A70).
 
 #include "game/screen_constructors.h"
 
 #include "base/settings.h"
 
 SBX_SETTING_BOOL(native_screen_constructors, true, "Overrides", "Menus and UI",
-                 "Our own C++ for the front end's screen constructors (panels, groups, "
-                 "sets, node tables, list and node screens) instead of the recompiled "
-                 "functions");
+                 "Front-end screen constructors.");
 
 namespace {
 
@@ -41,7 +33,7 @@ using game::PanelE;
 using game::PanelF;
 using game::PanelGroup;
 using game::PanelSet;
-using game::StateMachine;
+using game::StateTable;
 using game::Type6Screens;
 using game::Type7Screens;
 using game::VtableMachine;
@@ -52,7 +44,6 @@ using guest::u32_be;
 
 bool On() { return SBX_GET(native_screen_constructors); }
 
-// The vtables (read-only).
 constexpr uint32_t kNodeBaseVtable = 0x82000A40;
 constexpr uint32_t kPanelGroupVtable = 0x82010630;
 constexpr uint32_t kPanelVtable = 0x82010644;  // PanelGroupBase's, and panels D and F.
@@ -79,13 +70,12 @@ constexpr uint32_t kType6Screen52692Vtable = 0x82010720;
 constexpr uint32_t kType7ScreensVtable = 0x82010C94;
 constexpr uint32_t kType7Screen42352Vtable = 0x82010C84;
 
-// A word the panel set's constructor clears (writable).
+// Cleared by the panel set's constructor.
 constexpr uint32_t kPanelSetGlobal = 0x8280EEB4;
 
-// A node list screen's node count.
 constexpr uint32_t kNodeListCount = 25;
 
-void ConstructMachine(Guest& g, StateMachine& machine) { g.Call(sub_82107480, &machine); }
+void ConstructMachine(Guest& g, StateTable& machine) { g.Call(sub_82107480, &machine); }
 
 template <size_t N>
 void Fill(i32_be (&words)[N], int32_t value, size_t from = 0, size_t to = N) {
@@ -107,7 +97,7 @@ void ConstructPanelGroupBase(PanelGroup* group) {
   Fill(group->words, -1);
 }
 
-// PanelGroup and the 6B and 7B groups: `count` at +4 and `words[1]`.
+// PanelGroup and the 6B and 7B groups.
 void ConstructPanelGroup(Guest& g, PanelGroup* group, uint32_t unknown_4, int32_t word_1) {
   g.Call(sub_8224C888, group);
   group->unknown_4 = unknown_4;
@@ -116,8 +106,7 @@ void ConstructPanelGroup(Guest& g, PanelGroup* group, uint32_t unknown_4, int32_
   group->words[6] = 0;
 }
 
-// PanelCBase: -1 for every node but words 1 (0), 3, 34 and 60 to 62 (left
-// as they were).
+// PanelCBase: words 3, 34 and 60 to 62 are left as they were.
 void ConstructPanelCBase(PanelC* panel) {
   panel->unknown_4 = 1;
   panel->vtable = kPanelCBaseVtable;
@@ -175,7 +164,6 @@ void ConstructPanelC(PanelC* panel, uint32_t r4, const PanelCNodes& nodes) {
   panel->unknown_276[1] = 0x70;
 }
 
-// PanelDBase: every node -1.
 void ConstructPanelDBase(PanelD* panel) {
   panel->unknown_4 = 0;
   panel->vtable = kNodeBaseVtable;
@@ -183,7 +171,6 @@ void ConstructPanelDBase(PanelD* panel) {
   panel->unknown_88 = 0;
 }
 
-// Panel6D and Panel7D: their own first nodes.
 struct PanelDNodes {
   int32_t word_1, word_4, word_5;
 };
@@ -222,7 +209,6 @@ void ConstructPanelFBase(PanelF* panel) {
   panel->unknown_140 = 0;
 }
 
-// The node table's defaults: no nodes.
 void ConstructNodeTable(NodeTable* table, uint32_t vtable) {
   table->vtable = vtable;
   Fill(table->words, -1);
@@ -306,7 +292,7 @@ extern "C" REX_FUNC(sub_8222E2A0) {
   panel->unknown_4 = 4;
   i32_be* w = panel->words;
   for (int i = 0; i < 5; i++) {
-    w[2 + i] = 4 + i;  // 4 to 8.
+    w[2 + i] = 4 + i;
   }
   w[13] = 9;
   w[14] = 5;
@@ -323,7 +309,7 @@ extern "C" REX_FUNC(sub_8222E2A0) {
   w[27] = 0x53;
   w[28] = 3;
   for (int i = 0; i < 4; i++) {
-    w[29 + i] = 5 + i;  // 5 to 8.
+    w[29 + i] = 5 + i;
   }
   w[34] = 1;
   w[35] = 3;
@@ -437,7 +423,6 @@ extern "C" REX_FUNC(sub_82248770) {
   set->unknown_4 = 0;
   Fill(set->unknown_12, 0);
   *At<u32_be>(kPanelSetGlobal) = 0;
-  // +1928 to +1968.
   constexpr int32_t kTail[] = {1, -1, 1, 1, 0, 1, -1, 0, -1, -1, -1};
   for (int i = 0; i < 11; i++) {
     set->unknown_1928[i] = kTail[i];
@@ -464,10 +449,10 @@ extern "C" REX_FUNC(sub_8224A9A8) {
   ctx.r3.u64 = self;
 }
 
-// Type6Screen0::Type6Screen0: its state machine.
+// Type6Screen0::Type6Screen0
 extern "C" REX_FUNC(sub_82233FE8) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82233FE8)
-  ConstructMachine(g, *At<StateMachine>(self));
+  ConstructMachine(g, *At<StateTable>(self));
   ctx.r3.u64 = self;
 }
 
@@ -550,7 +535,7 @@ extern "C" REX_FUNC(sub_82250018) {
   inner->unknown_116 = 0;
 }
 
-// ListPart::ListPart: its inner part made, and pointed to.
+// ListPart::ListPart
 extern "C" REX_FUNC(sub_82250280) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82250280)
   ListPart* part = At<ListPart>(self);
@@ -562,7 +547,7 @@ extern "C" REX_FUNC(sub_82250280) {
   ctx.r3.u64 = self;
 }
 
-// NodeListScreen::NodeListScreen: a list screen with its own node table.
+// NodeListScreen::NodeListScreen
 extern "C" REX_FUNC(sub_822549B0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822549B0)
   NodeListScreen* screen = At<NodeListScreen>(self);
@@ -611,8 +596,7 @@ extern "C" REX_FUNC(sub_82257D50) {
   ctx.r3.u64 = self;
 }
 
-// Type6NodeScreen::Type6NodeScreen: a node screen with the type 6 menus'
-// nodes.
+// Type6NodeScreen::Type6NodeScreen
 extern "C" REX_FUNC(sub_82235090) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82235090)
   NodeScreen* screen = At<NodeScreen>(self);
@@ -623,16 +607,16 @@ extern "C" REX_FUNC(sub_82235090) {
   t[0] = 0xB;
   t[1] = 0xA;
   for (int i = 2; i <= 28; i++) {
-    t[i] = 0x30 + (i - 2);  // 0x30 to 0x4A.
+    t[i] = 0x30 + (i - 2);
   }
   for (int i = 29; i <= 36; i++) {
-    t[i] = 0x4F + (i - 29);  // 0x4F to 0x56.
+    t[i] = 0x4F + (i - 29);
   }
   for (int i = 37; i <= 63; i++) {
-    t[i] = 1 + (i - 37);  // 1 to 0x1B.
+    t[i] = 1 + (i - 37);
   }
   for (int i = 72; i <= 75; i++) {
-    t[i] = 6 + (i - 72);  // 6 to 9.
+    t[i] = 6 + (i - 72);
   }
   table.unknown_420[0] = 6;
   table.unknown_420[1] = 0x37;
@@ -651,7 +635,7 @@ extern "C" REX_FUNC(sub_82235090) {
   w[17] = 0x1D;
   w[18] = 0x1C;
   for (int i = 19; i <= 24; i++) {
-    w[i] = 6 + (i - 19);  // 6 to 0xB.
+    w[i] = 6 + (i - 19);
   }
   w[29] = 0x67;
   w[30] = 8;
@@ -659,7 +643,6 @@ extern "C" REX_FUNC(sub_82235090) {
   w[32] = 0;
   w[33] = 0xA;
   w[34] = 0xB;
-  // Three rows of ten: 0x1E, 0x1F and 0x20, each going up by 5.
   for (int row = 0; row < 3; row++) {
     for (int k = 0; k < 10; k++) {
       w[35 + 10 * row + k] = 0x1E + row + 5 * k;
@@ -672,7 +655,7 @@ extern "C" REX_FUNC(sub_82235090) {
   ctx.r3.u64 = self;
 }
 
-// Type6Screens::Type6Screens: the type 6 menus' screens made.
+// Type6Screens::Type6Screens
 extern "C" REX_FUNC(sub_82234B50) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82234B50)
   Type6Screens* screens = At<Type6Screens>(self);
@@ -693,7 +676,7 @@ extern "C" REX_FUNC(sub_82234B50) {
   ctx.r3.u64 = self;
 }
 
-// Type7Screens::Type7Screens: the type 7 menus' screens made.
+// Type7Screens::Type7Screens
 extern "C" REX_FUNC(sub_822446C8) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822446C8)
   Type7Screens* screens = At<Type7Screens>(self);

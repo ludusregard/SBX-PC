@@ -1,6 +1,5 @@
-// The command lists handed from the game's thread to the render thread, as
-// the renderer sees them (renderer.h): whether a logic pass recorded each,
-// and its camera. Kept apart from the back end: nothing here is Vulkan's.
+// Command lists handed from the game's thread to the render thread: whether a
+// logic pass recorded each, and its camera.
 
 #include "renderer/renderer.h"
 
@@ -12,9 +11,7 @@
 namespace renderer {
 
 namespace {
-// Lists handed over and not yet replayed: whether a logic pass recorded
-// each (any thread, under g_lists_mutex); and the one being replayed
-// (render thread).
+// g_lists: any thread, under g_lists_mutex.
 struct HandedList {
   bool logic_pass;
   ListCamera camera;
@@ -52,6 +49,10 @@ bool Renderer_ReplayingLogicList() {
 
 ListCamera Renderer_ReplayingCamera() {
   return g_replaying_camera;
+}
+
+bool Renderer_ReplayingInRace() {
+  return g_replaying_camera.in_race;
 }
 
 void Renderer_TakeListStats(uint64_t& missing, uint64_t& most) {

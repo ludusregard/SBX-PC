@@ -1,5 +1,4 @@
-// SBX's own settings (settings.h): the registry, value parsing, and the
-// command line and environment.
+// The settings registry, value parsing, command line and environment.
 
 #include "base/settings.h"
 
@@ -44,8 +43,7 @@ std::vector<settings::ChangeListener>& Listeners() {
 
 std::atomic<bool> g_launch_options_applied{false};
 
-// String values replaced by a change: kept for good (a reader may still hold
-// one), and never destroyed, not even at exit, while game threads may run.
+// Replaced string values, never freed, not even at exit: a reader may still hold one.
 std::vector<const std::string*>& RetiredStrings() {
   static auto* retired = new std::vector<const std::string*>;
   return *retired;
@@ -192,7 +190,7 @@ const std::string& Setting<std::string>::FirstValue() const {
 SettingRegistrar::SettingRegistrar(SettingBase& setting) {
   Registry& registry = GetRegistry();
   if (!registry.by_name.emplace(setting.name(), &setting).second) {
-    ITC_LOG_ERROR("settings: {} is defined twice; the second one is ignored", setting.name());
+    SBX_LOG_ERROR("settings: {} is defined twice; the second one is ignored", setting.name());
     return;
   }
   registry.all.push_back(&setting);
@@ -261,12 +259,12 @@ std::vector<size_t> ApplyCommandLine(std::span<const std::string> args) {
         value = args[++i];
         used.push_back(i);
       } else {
-        ITC_LOG_WARN("settings: --{} needs a value ({})", name, TypeName(setting->type()));
+        SBX_LOG_WARN("settings: --{} needs a value ({})", name, TypeName(setting->type()));
         continue;
       }
     }
     if (!setting->SetText(*value, SettingSource::kCommandLine)) {
-      ITC_LOG_WARN("settings: --{}={} isn't {}; kept {}", name, *value,
+      SBX_LOG_WARN("settings: --{}={} isn't {}; kept {}", name, *value,
                    TypeName(setting->type()), setting->ValueText());
     }
   }
@@ -289,7 +287,7 @@ void ApplyEnvironment(const std::function<const char*(const char*)>& lookup) {
       continue;
     }
     if (!setting->SetText(value, SettingSource::kEnvironment)) {
-      ITC_LOG_WARN("settings: {}={} isn't {}; kept {}", variable, value,
+      SBX_LOG_WARN("settings: {}={} isn't {}; kept {}", variable, value,
                    TypeName(setting->type()), setting->ValueText());
     }
   }

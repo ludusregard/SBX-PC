@@ -1,12 +1,10 @@
-// The location screen as our own C++ (--native_location_screen, on by
-// default): its reset.
+// LocationScreen::Reset (--native_location_screen).
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
 SBX_SETTING_BOOL(native_location_screen, true, "Overrides", "Menus and UI",
-                 "Our own C++ for the location screen's reset instead of the recompiled "
-                 "function");
+                 "Location screen reset.");
 
 namespace {
 
@@ -20,12 +18,12 @@ struct LocationScreen {
   uint8_t unknown_140[264];
   u32_be unknown_404;
   uint8_t unknown_408[136];
-  u32_be unknown_544[3];  // 544, 548, 552.
+  u32_be unknown_544[3];
   uint8_t unknown_556[4];
   uint8_t member_560[240];  // Reset by sub_82225310.
-  u32_be unknown_800[6];    // 800 to 820.
+  u32_be unknown_800[6];
   uint8_t unknown_824[28];
-  u32_be unknown_852[7];  // 852 to 876.
+  u32_be unknown_852[7];
   i32_be unknown_880[2];
   u32_be unknown_888[2];
   uint8_t unknown_896[4];
@@ -37,7 +35,7 @@ GUEST_OFFSET(LocationScreen, unknown_900, 900);
 
 }  // namespace
 
-// LocationScreen::Reset: r3 the screen.
+// LocationScreen::Reset
 extern "C" REX_FUNC(sub_822254A0) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(native_location_screen)) {

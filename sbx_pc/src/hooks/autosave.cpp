@@ -1,45 +1,23 @@
-// Autosave (--autosave, off by default): saves the game when the player is
-// back at the garage's top menu after a day of racing, or after closing the
-// tuning shop, car setup, car shop, garage car or number plate menu. The
-// game itself only writes the save when the player saves from the System
-// menu or the save / load menu; shops, tuning and races change the save in
-// memory only (docs/menus.md, "Saving").
+// Autosave: saves when the player is back at the garage's top menu after a day
+// of racing or after a shop or car menu. The game itself only saves from the
+// System menu or the save / load menu.
 //
-// How it knows (docs/menus.md, "How the garage menus open and close"): every
-// garage menu is a handler object with a state at +9604, driven by game
-// messages through StateTable::Dispatch (sub_82106410), whose override in
-// src/hooks/title_screen.cpp hands each one here (Autosave_OnDispatch):
-// - A menu opens on its open message in state 9 (dormant). The last one that
-//   opened is kept: 12 tuning shop, 18 or 19 car setup, 10 car shop, 23 garage
-//   car, 28 number plate (the System menu, 14, saves on its own; the rival
-//   list, 21, changes nothing).
-// - The garage top is the object its load step (sub_8218C240, the repo's
-//   PostRace::Check, src/hooks/post_race.cpp) runs for; it runs on every entry
-//   to the garage. When the top becomes active again (state 5) or takes
-//   message 6 ("back to the garage top"), the menu that just closed decides
-//   whether to save.
-// - A race drawn (Race::DrawStep) after the garage was first entered marks a
-//   day of racing; the garage top's next activation saves. The title screen's
-//   attract race comes before any garage, so it doesn't count; a course-in
-//   cancelled before racing draws no race.
+// Garage menus are handler objects with a state at +9604, driven through
+// StateTable::Handle (sub_82106410; its override in title_screen.cpp calls
+// Autosave_OnDispatch):
+// - A menu opens on its open message in state 9 (dormant). The System menu
+//   (14) saves on its own; the rival list (21) changes nothing.
+// - The garage top is the object PostRace::Check (sub_8218C240) runs for.
+//   When it becomes active again (state 5) or takes message 6, the menu that
+//   just closed decides whether to save.
+// - A race drawn after the first garage entry marks a day of racing, so the
+//   title screen's attract race doesn't count.
 //
-// The save goes through the game's own SaveGame::Write (sub_8228CEE8), so
-// the file is the one a manual save writes, and is followed as the game's
-// save / load menu follows its own (see Step). It's skipped when the device
-// check (sub_8228CDD0) answers 1 (no storage device), and waits while the
-// device isn't idle (another save or load running). A short notice shows on
-// the overlay instead of the game's saving window.
+// The save goes through SaveGame::Write (sub_8228CEE8), so the file is a
+// manual save's. Skipped when sub_8228CDD0 answers 1 (no storage device).
 //
-// 2026-11-09: the first version followed SaveGame::Status, which stays 0 for
-// these saves (it's the System menu's), so it took every save as failed after
-// 20 s while calling the save pump (sub_8228CE40) all that time, and then
-// SaveGame::Finish; a manual save made then waited forever. The saves
-// themselves were written. --log_autosave traces every save call, the game's
-// and ours, with its caller and result.
-//
-// Still to confirm with --log_autosave (it logs every state change and every
-// message other than the tick and draw that a handler object takes): the open
-// ids, that the top's activation is seen, and SaveGame::Status's values.
+// TODO: confirm with --log_autosave the open ids, that the top's activation
+// is seen, and SaveGame::Status's values.
 
 #include "hooks/autosave.h"
 
@@ -47,8 +25,8 @@
 #include "guest.h"
 #include "hooks/native_calls.h"
 
-#ifdef SBX_VULKAN_RENDERER
-#include "renderer/vulkan/overlay.h"
+#ifdef SBX_RENDERER
+#include "renderer/overlay.h"
 #endif
 
 #include <rex/logging.h>
@@ -56,12 +34,9 @@
 #include <chrono>
 #include <cstdio>
 
-SBX_SETTING_BOOL(autosave, false, "Hooks", "Saves",
-                 "Save the game when back at the garage's top menu after racing, or after "
-                 "the tuning shop, car setup, car shop, garage car or number plate menu");
-SBX_SETTING_BOOL(log_autosave, false, "Logging", "Game",
-                 "Diagnostic: log the garage menus' state changes and messages, and the "
-                 "autosave's save calls (to confirm the ids autosave uses)");
+SBX_SETTING_BOOL(autosave, false, "Game", "Saves",
+                 "Saves on returning to the garage menu after a race or shop.");
+SBX_SETTING_BOOL(log_autosave, false, "Logging", "Game", "Garage menu changes and autosave calls.");
 
 namespace {
 
@@ -71,18 +46,17 @@ using Clock = std::chrono::steady_clock;
 constexpr uint32_t kStateOffset = 9604;
 constexpr uint32_t kActive = 5;
 constexpr uint32_t kDormant = 9;
-// StateTable's "no entry" (sub_82106380 returns it when the table has none).
+// StateTable's "no entry" (returned by sub_82106380).
 constexpr uint32_t kNoEntry = 0x82695848;
 // Message 6: back to the garage top.
 constexpr uint32_t kBackToTop = 6;
 
-// The save device's state (sub_8228CDD0) when nothing runs; a write leaves
-// it and comes back.
+// sub_8228CDD0's answer when nothing runs.
 constexpr uint32_t kDeviceIdle = 3;
 constexpr auto kSaveTimeout = std::chrono::seconds(20);
 // How long a pending autosave waits for a running save to finish.
 constexpr auto kBusyTimeout = std::chrono::seconds(10);
-// Status polls: about once a tick.
+// About once a tick.
 constexpr auto kPollInterval = std::chrono::milliseconds(30);
 
 const char* MenuName(uint32_t open_message) {
@@ -112,14 +86,14 @@ bool g_in_autosave = false;  // the save calls below are ours
 bool g_left_idle = false;    // the device has left idle since the write
 
 void Notify(const char* text) {
-#ifdef SBX_VULKAN_RENDERER
+#ifdef SBX_RENDERER
   renderer::overlay::Notify(text);
 #else
   (void)text;
 #endif
 }
 
-// A save call taking r3 = 0 (the save slot), returning r3.
+// r3 = 0: the save slot.
 #define SAVE_CALL(function) \
   (g_in_autosave = true, ctx.r3.u64 = 0, function(ctx, base), g_in_autosave = false, ctx.r3.u32)
 
@@ -137,17 +111,10 @@ void MarkPending(const char* reason) {
   REXLOG_INFO("autosave: back at the garage top {}; saving", reason);
 }
 
-// The garage top is active: starts the pending save, or follows the running
-// one. At most every kPollInterval.
-//
-// It follows the save the way the game's own save / load menu does
-// (--log_autosave's trace, 2026-11-09: that menu calls SaveGame::Write with
-// the device state at 3 and then only reads the device state): 3 is idle,
-// a write runs through 7, 5 and 6 and is done when it's back at 3. Nothing
-// else is called: no SaveGame::Status, no pump (sub_8228CE40) and no
-// SaveGame::Finish, which the menu doesn't make around a write either.
-// (Calling the pump for 20 s after a save that had already finished left a
-// manual save right after it waiting forever.)
+// Follows the save as the game's save / load menu does: Write with the device
+// at 3 (idle), then only reads the device state, which runs 7, 5, 6 and back to
+// 3. SaveGame::Status stays 0 for these saves, and calling the pump
+// (sub_8228CE40) or SaveGame::Finish around a write hangs a later manual save.
 void Step(PPCContext& ctx, uint8_t* base) {
   const auto now = Clock::now();
   if (now - g_last_poll < kPollInterval) {
@@ -214,8 +181,6 @@ void Step(PPCContext& ctx, uint8_t* base) {
   }
 }
 
-// The garage top is back: the menu that just closed, or a day of racing,
-// decides whether to save.
 void OnBackAtTop() {
   if (const char* menu = MenuName(g_last_menu)) {
     static thread_local char reason[48];
@@ -253,8 +218,7 @@ namespace hooks {
 
 bool Autosave_Watching() { return SBX_GET(autosave) || SBX_GET(log_autosave); }
 
-// After StateTable::Dispatch (sub_82106410) ran for `object` with message
-// `id` in state `before`; ctx.r3 is its result (the table entry), kept.
+// After StateTable::Handle (sub_82106410). ctx.r3, the table entry, is kept.
 void Autosave_OnDispatch(PPCContext& ctx, uint8_t* base, uint32_t object, uint32_t id,
                          uint32_t before) {
   const uint64_t entry = ctx.r3.u64;
@@ -281,12 +245,8 @@ void Autosave_OnDispatch(PPCContext& ctx, uint8_t* base, uint32_t object, uint32
 
 }  // namespace hooks
 
-// --- --log_autosave's trace of the save calls -------------------------------
-//
-// Each call to the save object's functions, the game's and ours, with its
-// caller (the return address) and its answer; repeats of the same caller and
-// answer aren't logged again. The game's own save from the System menu shows
-// the sequence (and the device states) a save takes.
+// --log_autosave's trace of the save functions, game's and ours, by caller.
+// Repeats of the same caller and answer aren't logged.
 
 namespace {
 
@@ -320,7 +280,7 @@ SBX_TRACE_SAVE_CALL(sub_8228CE40, "save pump (sub_8228CE40)")
 SBX_TRACE_SAVE_CALL(sub_8228CD98, "SaveGame::Finish (sub_8228CD98)")
 SBX_TRACE_SAVE_CALL(sub_8228CFA8, "SaveGame::Read (sub_8228CFA8)")
 
-// SaveGame::Write: the device state just before it, too.
+// SaveGame::Write (sub_8228CEE8): also logs the device state before it.
 extern "C" REX_FUNC(sub_8228CEE8) {
   REX_FUNC_PROLOGUE();
   if (SBX_GET(log_autosave)) {

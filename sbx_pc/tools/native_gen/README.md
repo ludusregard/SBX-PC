@@ -8,7 +8,7 @@ instruction) and print what a function does.
 The generators (`gen_fill.py`, `gen_copy.py`, `gen_file.py`,
 `gen_copyfile.py`) made the older table-style files. Their output is not
 committed any more: native code is written by hand as plain C++ over typed
-structs (`CLAUDE.md`, "Native game code: plain C++ only").
+structs (`docs/native-code-rules.md`).
 
 Run from this folder with `python <tool>`. Build the index first; it's
 large and stays out of git.

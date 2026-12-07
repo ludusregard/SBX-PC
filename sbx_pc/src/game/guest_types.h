@@ -1,17 +1,7 @@
-// Typed views of guest (Xbox 360) memory for the native game code.
-//
-// The game's objects stay in guest memory while any recompiled function
-// still reads them: big-endian fields, 32-bit guest pointers. The types here
-// let our C++ use them as ordinary structs:
-//
-//   be<T>    a big-endian field (reads and writes swap the bytes)
-//   ptr<T>   a 4-byte guest pointer field; -> and * give the host object
-//   At<T>    the host object at a guest address (a register, a global)
-//   AddressOf  a host object's guest address, to hand back to guest code
-//   Guest    the calling thread's registers, to call recompiled functions
-//
-// Game structs (src/game/*.h) are laid out byte for byte as the game's, each
-// with a static_assert on its size and on the offsets worked out so far.
+// Typed views of guest (Xbox 360) memory for the native game code. The
+// game's objects stay in guest memory while recompiled code still reads them,
+// so game structs (src/game/*.h) match the game's layout byte for byte:
+// big-endian fields (be<T>) and 32-bit guest pointers (ptr<T>).
 
 #pragma once
 
@@ -24,8 +14,7 @@
 
 namespace guest {
 
-// Where guest address 0 is in host memory. One block for the whole run; set
-// by the first Guest made (every override makes one).
+// Where guest address 0 is in host memory. Set by the first Guest made.
 inline uint8_t* memory_base = nullptr;
 
 inline uint8_t* Host(uint32_t address) {
@@ -33,8 +22,7 @@ inline uint8_t* Host(uint32_t address) {
   return REX_RAW_ADDR(address);
 }
 
-// A big-endian field of guest memory. Reads as a T; a copy from another
-// be<T> keeps the bits as they are.
+// A big-endian field. A copy from another be<T> keeps the bits as they are.
 template <typename T>
 struct be {
   using Raw = std::conditional_t<sizeof(T) == 8, uint64_t,
@@ -61,19 +49,18 @@ using u32_be = be<uint32_t>;
 using i32_be = be<int32_t>;
 using f32_be = be<float>;
 
-// The host object at a guest address; nullptr for address 0.
+// nullptr for address 0.
 template <typename T>
 T* At(uint32_t address) {
   return address != 0 ? reinterpret_cast<T*>(Host(address)) : nullptr;
 }
 
-// Element `index` of a table of T at a guest address.
 template <typename T>
 T* Element(uint32_t table, uint32_t index) {
   return At<T>(table + uint32_t(sizeof(T)) * index);
 }
 
-// The guest address of a host object in guest memory; 0 for nullptr.
+// 0 for nullptr.
 inline uint32_t AddressOf(const void* object) {
   if (object == nullptr) {
     return 0;
@@ -84,7 +71,7 @@ inline uint32_t AddressOf(const void* object) {
   return uint32_t(offset >= 0xE0000000u + step ? offset - step : offset);
 }
 
-// A guest pointer field: 4 bytes, big-endian, used like a T*.
+// A 4-byte big-endian guest pointer field.
 template <typename T>
 struct ptr {
   ptr() = default;
@@ -102,9 +89,9 @@ struct ptr {
 using u32_le = uint32_t;
 
 // The calling thread's guest registers, for calls into recompiled code.
-// Arguments go in r3 onward as the game passes them: pointers as guest
-// addresses, signed integers sign-extended. No other register is touched, so
-// a callee's extra inputs (a float in f1, say) can be set on `ctx` first.
+// Arguments go in r3 onward: pointers as guest addresses, signed integers
+// sign-extended. No other register is touched, so extra inputs (a float in
+// f1) can be set on `ctx` first.
 struct Guest {
   using Function = void(PPCContext&, uint8_t*);
 
@@ -114,7 +101,7 @@ struct Guest {
     }
   }
 
-  // Calls a recompiled function (or an override of one). Returns r3.
+  // Returns r3.
   template <typename... Args>
   uint32_t Call(Function* function, Args... args) {
     SetArguments(args...);
@@ -169,9 +156,8 @@ struct Guest {
   uint8_t* base;
 };
 
-// While one lives, callees see `address` as where they return to. A few
-// hooks tell their callers apart by it, so calls the original made from a
-// known place keep that place.
+// Sets lr for callees while it lives. A few hooks tell their callers apart
+// by the return address, so calls keep the original's.
 class ReturnAddress {
  public:
   ReturnAddress(Guest& g, uint32_t address) : ctx_(g.ctx), saved_(g.ctx.lr) {

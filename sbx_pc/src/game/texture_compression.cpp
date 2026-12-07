@@ -1,13 +1,11 @@
-// The texture compression's objects as our own C++
-// (--native_texture_compression, on by default): the blitter's constructor
-// and the image codec's destructor. The encoders stay recompiled.
+// Texture compression: the blitter's constructor and the image codec's
+// destructor. The encoders stay recompiled.
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
 SBX_SETTING_BOOL(native_texture_compression, true, "Overrides", "Scene",
-                 "Our own C++ for the blitter's constructor and the image codec's "
-                 "destructor instead of the recompiled functions");
+                 "Blitter and image codec.");
 
 namespace {
 
@@ -34,7 +32,7 @@ bool On() { return SBX_GET(native_texture_compression); }
 
 }  // namespace
 
-// Blitter::Blitter: r3 the blitter. Returns it.
+// Blitter::Blitter
 extern "C" REX_FUNC(sub_8235F798) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -47,7 +45,7 @@ extern "C" REX_FUNC(sub_8235F798) {
   blitter->unknown_0 = 0;
 }
 
-// ImageCodec::~ImageCodec: r3 the codec; its blocks deleted.
+// ImageCodec::~ImageCodec
 extern "C" REX_FUNC(sub_823D6F20) {
   REX_FUNC_PROLOGUE();
   if (!On()) {

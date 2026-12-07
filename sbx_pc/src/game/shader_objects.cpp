@@ -1,10 +1,7 @@
-// The graphics library's shader objects as our own C++
-// (--native_shader_objects, on by default): a shader file's record, the
-// vertex and pixel shader objects' set-up, their creates, and the two
-// loaders that make them (a model's shader pairs, the shared pair tables).
-// The objects are guest data the renderer reads. The allocations, XMemCpy
-// (sub_822932D0) and memcpy (sub_8258CB90, wrapped by the native renderer)
-// stay recompiled, called from here; memset to 0 is done here.
+// The graphics library's shader objects and their loaders
+// (--native_shader_objects). The objects are guest data the renderer reads.
+// The allocations, XMemCpy (sub_822932D0) and memcpy (sub_8258CB90, wrapped
+// by the renderer) are still recompiled.
 
 #include "base/settings.h"
 #include "game/model.h"
@@ -12,10 +9,7 @@
 
 #include <cstring>
 
-SBX_SETTING_BOOL(native_shader_objects, true, "Overrides", "Scene",
-                 "Our own C++ for the shader objects (a shader file's record, the vertex "
-                 "and pixel shaders' set-up and creates, the mesh and pair loaders) instead "
-                 "of the recompiled functions; the allocations and copies stay recompiled");
+SBX_SETTING_BOOL(native_shader_objects, true, "Overrides", "Scene", "Shader objects and loaders.");
 
 namespace {
 
@@ -48,17 +42,15 @@ constexpr uint32_t kObjectAttributes = 0x24800000;
 constexpr uint32_t kVertexCodeAttributes = 0xA5800000;
 constexpr uint32_t kPixelCodeAttributes = 0xB5800000;
 
-// The shared pair tables (writable; OnPairLoaded): an object a pair.
+// The shared pair tables, filled by OnPairLoaded.
 constexpr uint32_t kVertexTable = 0x826AF998;
 constexpr uint32_t kPixelTable = 0x826AD978;
 
-// Mesh::LoadShaders' debug messages for a microcode it couldn't allocate
-// (read-only strings).
+// Mesh::LoadShaders' allocation-failure debug messages.
 constexpr uint32_t kVertexAllocError = 0x82069B5C;
 constexpr uint32_t kPixelAllocError = 0x82069B80;
 
-// What a shader file makes: its object's size (the fields and the file's
-// header), the microcode and its size.
+// object_bytes covers the fields and the file's header.
 struct Shader {
   uint32_t object_bytes, code, code_bytes;
 };
@@ -72,9 +64,8 @@ Shader Read(const ShaderFile* file) {
           file->code_bytes};
 }
 
-// VertexShader::Init (sub_822A5CD0): the fields cleared and set from the
-// file's header (copied after them) and the microcode: each fetch word, and
-// its 12-byte constant from the microcode.
+// VertexShader::Init (sub_822A5CD0): expects the file's header already
+// copied after the fields.
 void VertexInit(VertexShader* shader, uint32_t code) {
   std::memset(shader, 0, sizeof(VertexShader));
   const uint32_t header = AddressOf(shader) + sizeof(VertexShader);
@@ -113,7 +104,6 @@ void Memcpy(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) {
   g.Call(sub_8258CB90, to, from, bytes);
 }
 
-// The object's fields cleared and the file's header copied after them.
 void CopyHeader(Guest& g, uint32_t object, const ShaderFile* file, uint32_t field_bytes) {
   const uint32_t bytes = file->header_bytes;
   std::memset(At<uint8_t>(object), 0, field_bytes);
@@ -130,13 +120,12 @@ void XMemFree(Guest& g, uint32_t block, uint32_t attributes) {
 
 uint32_t Alloc(Guest& g, uint32_t bytes) { return g.Call(sub_82573B80, bytes); }  // Memory::Alloc
 
-// Memory::AllocPhysicalEx (sub_82573C28): bytes, 0, -1, 32 and `flags`.
+// Memory::AllocPhysicalEx (sub_82573C28)
 uint32_t AllocPhysical(Guest& g, uint32_t bytes, uint32_t flags) {
   return g.Call(sub_82573C28, bytes, 0u, -1, 32u, flags);
 }
 
-// A microcode made by a create: `bytes` + 4 from XMemAlloc, the file's
-// copied in and the guard word after it. 0 when the allocation fails.
+// 0 when the allocation fails.
 uint32_t MakeCode(Guest& g, const Shader& shader, uint32_t attributes) {
   const uint32_t code = XMemAlloc(g, shader.code_bytes + 4, attributes);
   if (code == 0) {
@@ -160,7 +149,7 @@ uint32_t VertexCreate(Guest& g, const ShaderFile* file) {
     XMemFree(g, object, kObjectAttributes);
     return 0;
   }
-  // The cache flush of the microcode and its guard word.
+  // Cache flush.
   g.Call(sub_822A95C8, code, code + shader.code_bytes + 4);
   VertexShader* made = At<VertexShader>(object);
   VertexInit(made, code);
@@ -187,12 +176,8 @@ uint32_t PixelCreate(Guest& g, const ShaderFile* file) {
   return object;
 }
 
-// One shader of a loader: its object from Memory::Alloc into `slot` (read
-// back from there, as the original does), the file's header copied after
-// its fields, its microcode from AllocPhysicalEx (flags 4 for a vertex
-// shader, 0x404 for a pixel shader) into `code_slot` (none: nullptr) and
-// copied in (XMemCpy for a vertex shader, memcpy for a pixel shader), then
-// its Init.
+// `slot` is read back after the store, as the original does. `code_slot`
+// may be nullptr.
 void LoadShader(Guest& g, const ShaderFile* file, u32_be& slot, u32_be* code_slot, bool vertex) {
   const Shader shader = Read(file);
   slot = Alloc(g, shader.object_bytes);
@@ -221,8 +206,8 @@ void LoadShader(Guest& g, const ShaderFile* file, u32_be& slot, u32_be* code_slo
   }                                       \
   Guest g(ctx, base);
 
-// ShaderFile::Parse: r3 the file, r4 the record; cleared, then set in the
-// original's order.
+// ShaderFile::Parse: r3 the file, r4 the record. Set in the original's
+// order.
 extern "C" REX_FUNC(sub_822A5B08) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A5B08)
   const ShaderFile* file = At<ShaderFile>(ctx.r3.u32);
@@ -263,8 +248,8 @@ extern "C" REX_FUNC(sub_822A7210) {
   CopyHeader(g, ctx.r3.u32, At<ShaderFile>(record->file), sizeof(PixelShader));
 }
 
-// VertexShader::Create and PixelShader::Create: r3 the file; the object, or
-// 0.
+// VertexShader::Create and PixelShader::Create: r3 the file. Returns the
+// object, or 0.
 extern "C" REX_FUNC(sub_822A7388) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A7388)
   ctx.r3.u64 = VertexCreate(g, At<ShaderFile>(ctx.r3.u32));
@@ -275,9 +260,7 @@ extern "C" REX_FUNC(sub_822A7250) {
   ctx.r3.u64 = PixelCreate(g, At<ShaderFile>(ctx.r3.u32));
 }
 
-// Mesh::LoadShaders: r3 the model, r4 its shader section. The pair count to
-// the model, its pair entries from Memory::Alloc, then each pair's two
-// shaders loaded (with a debug print for a microcode it couldn't allocate).
+// Mesh::LoadShaders: r3 the model, r4 its shader section.
 extern "C" REX_FUNC(sub_8257A620) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_8257A620)
   Model* model = At<Model>(ctx.r3.u32);
@@ -307,8 +290,8 @@ extern "C" REX_FUNC(sub_8257A620) {
   }
 }
 
-// Shaders::OnPairLoaded: the archive's callback for a shared shader pair;
-// r6 its context, freed at the end (operator delete).
+// Shaders::OnPairLoaded: the archive's callback for a shared shader pair.
+// r6 the context, freed at the end.
 extern "C" REX_FUNC(sub_820A08B8) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_820A08B8)
   const ShaderPairLoad* load = At<ShaderPairLoad>(ctx.r6.u32);

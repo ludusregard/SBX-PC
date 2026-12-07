@@ -1,11 +1,6 @@
-// The front end's menu cursors as our own C++ (--native_menu_helpers, on
-// by default): MenuCursor::Update, which the screens step their cursors with
-// once a tick, and MenuCursor::Pressed, which they read their buttons with
-// (docs/menus.md; game/menu.h).
-//
-// The player's action mapper is asked through its vtable as the original
-// does, so the mapper itself stays recompiled (and subtick's once-a-tick
-// mapper update still applies).
+// MenuCursor::Update and Pressed (--native_menu_helpers; docs/menus.md).
+// The action mapper is called through its vtable, so it stays recompiled
+// and subtick's once-a-tick mapper update still applies.
 
 #include "base/settings.h"
 #include "game/menu.h"
@@ -13,9 +8,7 @@
 
 #include <algorithm>
 
-SBX_SETTING_BOOL(native_menu_helpers, true, "Overrides", "Menus and UI",
-                 "Our own C++ for the menu cursors (MenuCursor::Update and Pressed) instead "
-                 "of the recompiled functions; the action mapper stays recompiled");
+SBX_SETTING_BOOL(native_menu_helpers, true, "Overrides", "Menus and UI", "Menu cursors.");
 
 namespace {
 
@@ -26,12 +19,12 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-// The mapper's virtual functions the cursor reads.
-constexpr uint32_t kPressedSlot = 10;  // An action pressed this tick.
+// Mapper vtable slots.
+constexpr uint32_t kPressedSlot = 10;  // Pressed this tick.
 constexpr uint32_t kFiredSlot = 12;    // Pressed, or repeating while held.
 
-// The original's frames and return addresses, which each mapper call is
-// made from (guest_call.h).
+// The original's frame sizes; each mapper call is made from the original's
+// frame and return address (guest_call.h).
 constexpr uint32_t kUpdateFrame = 128, kPressedFrame = 96;
 
 MapperEntry* PlayerMapper(const MenuCursor* cursor) {
@@ -39,7 +32,7 @@ MapperEntry* PlayerMapper(const MenuCursor* cursor) {
   return guest::Element<MapperEntry>(game::kMapperEntries, index);
 }
 
-// Asks the player's mapper about an action; false while it's blocked.
+// False while the mapper is blocked.
 bool Ask(Guest& g, const MenuCursor* cursor, uint32_t slot, uint32_t action, uint32_t frame,
          uint32_t return_address) {
   MapperEntry* entry = PlayerMapper(cursor);
@@ -56,10 +49,9 @@ struct Question {
   uint32_t slot;
   uint32_t action;
   uint32_t return_address;
-  int step;  // What a yes does to the row.
+  int step;
 };
 
-// The first of the questions the mapper says yes to, or nullptr.
 template <size_t N>
 const Question* FirstYes(Guest& g, const MenuCursor* cursor, const Question (&questions)[N]) {
   for (const Question& q : questions) {
@@ -95,13 +87,11 @@ constexpr Question kShoulderRows[] = {
     {kFiredSlot, game::kMenuRightShoulder, 0x821847D0, 1},
 };
 
-// Steps the cursor by this tick's input. Returns which way the row moved.
 int32_t Update(Guest& g, MenuCursor* cursor) {
   cursor->previous_row = cursor->row;
   cursor->side = 0;
 
-  // Up or down moves the row; failing those, left or right is noted as the
-  // side asked.
+  // Left or right only counts as a side when up and down didn't fire.
   if (cursor->up_down_locked == 0) {
     if (const Question* q = FirstYes(g, cursor, kUpDown)) {
       cursor->row += q->step;
@@ -120,7 +110,6 @@ int32_t Update(Guest& g, MenuCursor* cursor) {
     }
   }
 
-  // Past an end: around to the other one, or held at it.
   const int32_t row = cursor->row, first = cursor->first_row, last = cursor->last_row;
   if (cursor->wraps != 0) {
     cursor->wrapped = row < first || row > last;
@@ -135,8 +124,7 @@ int32_t Update(Guest& g, MenuCursor* cursor) {
   return cursor->moved;
 }
 
-// Whether an action (accept, cancel, ...) was pressed on a cursor that
-// didn't move or ask a side this tick.
+// False on a tick the cursor moved or asked a side.
 bool Pressed(Guest& g, const MenuCursor* cursor, uint32_t action) {
   if (cursor->moved != 0 || cursor->side != 0) {
     return false;
@@ -146,7 +134,7 @@ bool Pressed(Guest& g, const MenuCursor* cursor, uint32_t action) {
 
 }  // namespace
 
-// MenuCursor::Update: r3 = the cursor. Returns which way it moved.
+// MenuCursor::Update
 extern "C" REX_FUNC(sub_82184468) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(native_menu_helpers)) {
@@ -157,7 +145,7 @@ extern "C" REX_FUNC(sub_82184468) {
   ctx.r3.u64 = uint32_t(Update(g, At<MenuCursor>(ctx.r3.u32)));
 }
 
-// MenuCursor::Pressed: r3 = the cursor, r4 = the action. Returns 1 or 0.
+// MenuCursor::Pressed
 extern "C" REX_FUNC(sub_821843C8) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(native_menu_helpers)) {

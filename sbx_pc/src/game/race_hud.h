@@ -1,4 +1,4 @@
-// The race HUD's pieces worked out so far.
+// Race HUD guest structs, partially mapped.
 
 #pragma once
 
@@ -10,32 +10,21 @@ namespace game {
 using guest::i32_be;
 using guest::u32_be;
 
-// A rival's logo on the HUD.
-struct RivalLogo {
-  enum Flags : uint32_t { kShown = 8, kFinished = 16 };
+// RivalLogo is in game/game_modes.h.
 
-  i32_be unknown_0;
-  u32_be flags;
-  u32_be movie_key;  // Its UI movie, in the movie table.
-  u32_be unknown_12;
-  u32_be unknown_16;
-  uint8_t unknown_20[4];  // A member built by sub_8220F490.
-};
-
-// A node of a UI movie (UiMovie::Node gives it), as far as the HUD sets it.
+// A UI movie node (UiMovie::Node), as far as the HUD sets it.
 struct UiNode {
   uint8_t unknown_0[36];
-  u32_be value_36;  // The boost meter's.
+  u32_be value_36;  // Boost meter.
   uint8_t unknown_40[40];
-  u32_be value_80;  // A gauge's.
+  u32_be value_80;  // Gauge.
   uint8_t unknown_84[24];
-  i32_be frame;  // The gear's.
+  i32_be frame;  // Gear.
 };
 GUEST_OFFSET(UiNode, value_36, 36);
 GUEST_OFFSET(UiNode, value_80, 80);
 GUEST_OFFSET(UiNode, frame, 108);
 
-// The race HUD object.
 struct RaceHud {
   uint8_t unknown_0[12];
   u32_be shown;
@@ -47,12 +36,12 @@ struct RaceHud {
   u32_be counting_down;
   u32_be vehicle;  // The player's.
   uint8_t unknown_444[16];
-  u32_be item;     // The item shown.
+  u32_be item;     // Item shown.
   uint8_t unknown_464[4];
-  u32_be warning;  // Whether the warning is drawn.
-  u32_be gauges;   // Whether the gauges are drawn.
+  u32_be warning;  // Draw the warning.
+  u32_be gauges;   // Draw the gauges.
   uint8_t unknown_476[112];
-  u32_be nodes;  // Its node list in the movie.
+  u32_be nodes;  // Node list in the movie.
   uint8_t unknown_592[16];
   u32_be movie;
   u32_be countdown_movie;
@@ -71,7 +60,7 @@ GUEST_OFFSET(RaceHud, movie, 608);
 GUEST_OFFSET(RaceHud, warning_movie, 616);
 GUEST_OFFSET(RaceHud, movie_628, 628);
 
-// The race's screens, as far as their menus' draws go.
+// Race screens, as far as the menu draws need.
 struct RaceScreens {
   uint8_t unknown_0[1012];
   u32_be pause_menu;

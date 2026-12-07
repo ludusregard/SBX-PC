@@ -1,20 +1,21 @@
 # Courses (`BUILD_CRS`)
 
-The course files in full: what each one holds, how the game reads it and
-what is code rather than data. The course table, the ids and the load
-order are in `game_data.md` ("Courses"); this file goes inside the files.
+The course files in full: what each one holds, how the game reads it,
+what is code rather than data and what that means for mods. The course
+table, the ids and the load order are in `game_data.md` ("Courses"); this
+file goes inside the files.
 
 How much is known, per item:
 
 - **Checked**: read in this game's code and checked against this copy's
   files (`DATA/BUILD/TXR/BUILD_CRS_OUT`, the GUT Archive Tools dump; file
   `NNNNNNNN` is id 23009 + N).
-- **From ITC**: from ITC-Recomp's notes (`docs/functions/track-route.md`,
-  `ai-drivers.md`, `collision-world.md`, `docs/known-data.md`) for the
-  same functions in Import Tuner Challenge, mapped with
-  `itc_to_sbx_functions.tsv` (exact or call-matched) and checked against
-  this game's files where a file shows it. Field names there are guesses
-  unless the row says read in full.
+- **Matched**: from notes on the same functions in the matched code
+  (ITC-Recomp's own `docs/functions/track-route.md`, `ai-drivers.md`,
+  `collision-world.md` and `docs/known-data.md`, in that repo), mapped
+  with `itc_to_sbx_functions.tsv` (exact or call-matched) and checked
+  against this game's files where a file shows it. Field names there are
+  guesses unless the row says read in full.
 - Anything else says "probably" or "not known".
 
 All examples are the race map's Night ids (variant 0, 23011-23383).
@@ -43,7 +44,7 @@ also choose:
 - The music: `Music::PlayRequested` (`sub_821741B8`) picks one of three
   track lists by race data +32.
 - A light kit level: `LightKit::BlinkLevel` (`sub_820DC120`) and
-  `LightKit::ChaseLevel` (`sub_820DC238`, from ITC; the cars' blinking
+  `LightKit::ChaseLevel` (`sub_820DC238`, matched; the cars' blinking
   and chasing LEDs) use a full level of 0.99 (`0x82002A08`) at Dawn.
 - The color filters: `RaceScene::SetEffectParams` (`sub_8228C9A8`) takes a
   44-byte record per course index (place × 3 + time) from
@@ -55,7 +56,7 @@ also choose:
 No per-time sun, ambient or fog table has been found; the race scene's
 11 lights (`RaceLights::SetUp`, `sub_8215AF70`) don't read the time.
 
-## The route (from ITC, checked against 23012)
+## The route (matched, checked against 23012)
 
 The road as a graph. Loaded once a race (`TrackRoute::Load`,
 `sub_820F9D08`) to `0x826B57F0` (+0 the file, +4 the slices' total, +8
@@ -138,11 +139,11 @@ Twelve lists, one per bit of race data +24. For each bit set,
 On the map the lists hold 19-39 slices each, with limits of about 0.44
 to 7.2 m across the road. The collision mesh pairs with them: wall kinds 50-61
 are kept only when bit (kind - 50) is set (`WallQuery::IgnoresWall`,
-`sub_820FD5A8`, from ITC), and the mesh has about 31 walls of each. So a
+`sub_820FD5A8`, matched), and the mesh has about 31 walls of each. So a
 route bit closes an entrance or a lane with walls, and the AI's road
 narrows to match. Who sets race data +24 isn't traced yet.
 
-## Corners: the AI's speed and line (checked fields, ITC's meanings)
+## Corners: the AI's speed and line (checked fields, matched meanings)
 
 The AI doesn't drive a fixed line. Each tick it plans up to 80 entries
 ahead (one a slice) with an offset across the road, shaped by the
@@ -170,7 +171,7 @@ Example, corner 0: 148 slices through sections 5 then 0, values 669.0,
 then (669.0, 7.6), (669.0, 7.6), (594.2, 7.6), turn-in and apex at 81,
 exit at 144.
 
-How the game uses it (all from ITC, read in SBX where noted):
+How the game uses it (all matched; read in this game's code where noted):
 
 1. **Taking a corner** (`AiPath::AddCornersAt`, `sub_8213D278`, read here):
    a slice's corner list adds a corner to the driver's next 8 only when
@@ -238,7 +239,7 @@ Which way a driver goes is code: `AiPath::PreferredSections`
 The branch mask lists (`AiPath::BranchMasks`, `sub_8213CE30`) are in
 `.rdata` too.
 
-## The collision mesh (from ITC, checked against 23011)
+## The collision mesh (matched, checked against 23011)
 
 Loaded to `0x826B57FC` by `TrackMesh::Load` (`sub_820F7680`):
 
@@ -270,12 +271,14 @@ A section:
   solid). The others are switched by `WallQuery::IgnoresWall`: 2 and 3
   by the car and the race mode; 8-10 by race data +20 bits; 16-22 and
   30-41 kept only when the race mode (race data +4) is the kind's
-  number (ITC's mapping: 16-22 modes 0-6, 30-37 11-18, 38-39 21-22,
+  number (the matched mapping: 16-22 modes 0-6, 30-37 11-18, 38-39 21-22,
   40-41 19-20); 23 kept for layouts 4, 5 and 7; 50-61 by the route bits.
 
 ## The set files and areas (checked)
 
-Containers (little-endian count, then offsets).
+Containers (little-endian count, then offsets; see `game_data.md`,
+"Containers"), like the `BUILD` model entries: this is why one TOC entry
+holds a whole group of files.
 
 Set file 1 (23383, 113 MB, stored):
 
@@ -302,8 +305,8 @@ sizes. `Lights::FindNearest` gives the 10 nearest to what's being lit
 (called from the car draws).
 
 An area model (23015...): entry 0 the model (node and part files, as in
-`BUILD`), entry 1 its XPR2: 288 have their own textures, 76 a 16-byte
-empty stand-in (they use the course XPR2's textures).
+`BUILD`), entry 1 its XPR2: 288 have their own textures, 76 an empty
+16-byte XPR2 (they use the course XPR2's textures).
 
 ## What's code, not data
 
@@ -313,15 +316,28 @@ files:
 - The course table (`0x825F2E40`, 24 entries: place × 3 + time) and the
   place choice (place 1 for race modes 8-10).
 - The 70 track zones (`TrackZones::TrackZones`, `sub_822889F0`; road
-  names and the expressway signs): route ranges per zone, hard-coded.
+  names and the expressway signs, checked by the HUD in
+  `TrackZones::Update`, `sub_82289118`): route ranges per zone, hard-coded.
 - The preferred sections (above) and the branch masks.
 - `TrackRoute::SpecialSection` (`sub_820F8C18`): sections 293, 230, 156,
   20, 39 and 77 by number.
 - The wall kinds' rules (`WallQuery::IgnoresWall`) by race mode.
 - The color filter records (`0x82627C18`) and the music lists by time.
 
-## For native code and the tools
+## For mods, native code and the tools
 
+- Any course file can be replaced with the patch loader
+  (`PATCH_DATA/BUILD/TXR/BUILD_CRS/`; `game_data.md`, "Patch data"). A
+  model must still fit the shared load buffer: 13,107,200 bytes, and the
+  largest stock model (23536) is 12,749,948 unpacked.
+- More models in an area need more ids: an area's models are one
+  continuous id range in the course table, and their records are in set
+  file 2. That means new archive ids (the addon loader,
+  `docs/modding-plan.md`) and a patched course table.
+- A new map needs its own course record, header and table entry (all 24
+  entries are used; an addon could take over a place or the table could
+  be moved), plus a mesh, a route with its corners for the AI, set files
+  and areas, and the code-side parts above.
 - One route and one mesh serve all three times. A new time of day needs
   only visual files: set files, light files and area models.
 - Speed and brake changes: the corner values (+12, +20, +28) and rooms
@@ -332,8 +348,8 @@ files:
   every player to have the same values.
 - sbxr_tools: the route's slices, edges, margins and corners (colored by
   speed) can be drawn over the BUILD_CRS 3D view from the files alone.
-  The area models' 16-byte entries are empty XPR2 stand-ins; their
-  textures are in set file 1's XPR2 (the "course XPR link" it's missing).
+  The area models' 16-byte entries are empty XPR2s; their textures are
+  in set file 1's XPR2 (the "course XPR link" it's missing).
 
 ## Not known yet
 
@@ -344,3 +360,5 @@ files:
 - Which bytes of the light files differ between times.
 - Surface kind 20, and the vertices' u16.
 - The 16-byte pairs in BUILD_CRS 24167-24250.
+- What the course headers' assets hold (pool 0's and pool 1's, e.g. 23009
+  and 23010; `game_data.md`, "The course table").

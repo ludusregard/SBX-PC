@@ -4,8 +4,7 @@ Accepts:
   - a XEX2 whose data is unencrypted and either uncompressed or "basic"
     compressed (zero runs), e.g. default.xex.decrypt from xextool -e u -c u;
   - a flat memory dump of the image (pass base=0x82000000 etc.).
-An encrypted or LZX-compressed XEX (the retail default.xex) is refused: use
-the decrypted copy.
+An encrypted or LZX-compressed XEX (the retail default.xex) is refused.
 
     img = load('assets/default.xex.decrypt')
     img.word(0x82090000); img.sections; img.code_ranges(); img.data_ranges()

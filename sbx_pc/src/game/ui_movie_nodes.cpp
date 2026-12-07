@@ -1,11 +1,5 @@
-// The UI movies' nodes, textures, texts and lists as our own C++ (under
-// --native_ui_movies, defined in ui_movies.cpp): finding a node and
-// showing, hiding, coloring or texturing it; resetting a node's pose; the
-// layers a load gives the nodes; the text items and quads; the movie's
-// texture and pair arrays and its text map; the animation lists' links;
-// unloading a movie; and the animations' times.
-//
-// Nothing is kept between calls.
+// UI movie nodes, textures, texts, animation lists and unloading
+// (--native_ui_movies, defined in ui_movies.cpp). Nothing is kept between calls.
 
 #include "game/ui_movie_nodes.h"
 
@@ -30,7 +24,7 @@ using guest::Guest;
 
 bool On() { return SBX_GET(native_ui_movies); }
 
-// Guest addresses (writable data, read and written in place).
+// Guest addresses (writable data).
 constexpr uint32_t kRenderApp = 0x826AA880;   // Holds the render manager.
 constexpr uint32_t kNoMovie = 0x826B59BC;     // UiMovies::Find's answer for a key not there.
 constexpr uint32_t kNoText = 0x826B59B8;      // TextMap::Find's answer for an id not there.
@@ -60,13 +54,11 @@ constexpr uint32_t kPageReadWrite = 4;
 constexpr int kLayerBuckets = 64;
 constexpr uint32_t kBucketNodes = 64;
 
-// The movie's texture `index` (its textures' array, by a 32-bit index).
 u32_be* Texture(UiMovie* movie, uint32_t index) {
   return Element<u32_be>(movie->textures.data, index);
 }
 
-// A node in `scene` by its index, or in its sub-scene `sub_scene` when
-// that isn't -1.
+// sub_scene -1 is the scene itself.
 MovieNode* FindIn(MovieGroup* scene, int32_t sub_scene, int32_t index) {
   if (sub_scene != -1) {
     scene = reinterpret_cast<MovieGroup*>(Child(scene, uint32_t(sub_scene)));
@@ -79,7 +71,6 @@ MovieNode* FindNode(UiMovie* movie, int32_t sub_scene, int32_t index) {
   return FindIn(movie->live, sub_scene, index);
 }
 
-// The movie's texture a picture's texture entry names.
 u32_be* PictureTexture(UiMovie* movie, MoviePicture* picture) {
   return Texture(movie, picture->TextureEntryAt(picture->texture_entry)->index);
 }
@@ -95,9 +86,7 @@ Matrix Identity() {
 
 // ---- Nodes
 
-// UiNode::CopyFields: the node `to` given `from`'s fields, by `to`'s tag:
-// the pose, then a picture's, a primitive's (with each of `from`'s
-// vertices) or a text's own.
+// UiNode::CopyFields: by `to`'s tag.
 void CopyNodeFields(MovieNode* to, MovieNode* from) {
   const uint32_t tag = to->tag;
   switch (tag) {
@@ -146,8 +135,7 @@ void CopyNodeFields(MovieNode* to, MovieNode* from) {
   }
 }
 
-// UiMovie::ResetNodeFields: a node's fields put back from the file's
-// scene in the live and saved ones (not its subtree).
+// UiMovie::ResetNodeFields: not the subtree.
 void ResetNodeFields(UiMovie* movie, int32_t sub_scene, int32_t index) {
   MovieNode* from = FindIn(movie->file, sub_scene, index);
   MovieNode* live = FindIn(movie->live, sub_scene, index);
@@ -156,8 +144,7 @@ void ResetNodeFields(UiMovie* movie, int32_t sub_scene, int32_t index) {
   CopyNodeFields(saved, from);
 }
 
-// UiMovie::ResetNode: a node's pose put back from the file's scene in the
-// live and saved ones, then its subtree (RestorePose).
+// UiMovie::ResetNode
 void ResetNode(UiMovie* movie, int32_t sub_scene, int32_t index) {
   MovieGroup* file_scene = movie->file;
   MovieGroup* live_scene = movie->live;
@@ -178,8 +165,7 @@ void ResetNode(UiMovie* movie, int32_t sub_scene, int32_t index) {
               reinterpret_cast<MovieGroup*>(from));
 }
 
-// UiMovie::SetColor: the node's color set to entry `color` of the colors'
-// table.
+// UiMovie::SetColor
 void SetColor(MovieNode* node, uint32_t color) {
   const u32_be* rgb = Element<u32_be>(kColors, 3 * color);
   node->red = int32_t(uint32_t(rgb[0]));
@@ -187,8 +173,7 @@ void SetColor(MovieNode* node, uint32_t color) {
   node->blue = int32_t(uint32_t(rgb[2]));
 }
 
-// UiMovie::SetLayer: the drawing layer for a node with layer number n:
-// 124 + 2n for the first 12, 580 + 2n up to 665 after.
+// UiMovie::SetLayer: 124 + 2n for the first 12, 580 + 2n up to 665 after.
 void SetLayer(MovieNode* node, uint32_t number) {
   uint32_t layer;
   if (number <= 11) {
@@ -201,8 +186,7 @@ void SetLayer(MovieNode* node, uint32_t number) {
   node->layer = int32_t(layer);
 }
 
-// UiMovie::SetNodeTexture: a primitive's or a picture's texture entry
-// (other nodes are left as they are).
+// UiMovie::SetNodeTexture: primitives and pictures only.
 void SetTextureEntry(MovieNode* node, uint32_t entry) {
   if (node->tag == kTagPrimitive) {
     reinterpret_cast<MoviePrimitive*>(node)->texture_entry = entry;
@@ -213,9 +197,7 @@ void SetTextureEntry(MovieNode* node, uint32_t entry) {
 
 // ---- The arrays
 
-// The array resized to `capacity` (when that's new): a new block
-// (operator new[]; -1 bytes when the size overflows), the words that fit
-// copied, the old block freed (operator delete[]).
+// Asks for 0xFFFFFFFF bytes when the size overflows.
 void ReserveWords(Guest& g, MovieWords* words, uint32_t capacity) {
   if (capacity == words->capacity) {
     return;
@@ -230,7 +212,6 @@ void ReserveWords(Guest& g, MovieWords* words, uint32_t capacity) {
   words->capacity = capacity;
 }
 
-// The movie table's pairs: 64 cleared (operator new[]; none when it fails).
 void MakePairs(Guest& g, MoviePairs* pairs) {
   pairs->capacity = 64;
   const uint32_t block = g.Call(sub_8258C0C0, 512u);  // operator new[]
@@ -244,8 +225,6 @@ void MakePairs(Guest& g, MoviePairs* pairs) {
   pairs->data.address = block;
 }
 
-// The pairs resized to `capacity` (when that's new), as ReserveWords, the
-// new block cleared first.
 void ReservePairs(Guest& g, MoviePairs* pairs, uint32_t capacity) {
   if (capacity == pairs->capacity) {
     return;
@@ -270,10 +249,8 @@ void ReservePairs(Guest& g, MoviePairs* pairs, uint32_t capacity) {
   pairs->capacity = capacity;
 }
 
-// UiMovies::Reset (a screen's start): the UI movies given the render
-// manager's renderer and command list (UiMovie::SetRenderer), every movie
-// table entry marked free (key -1, no movie; nothing is freed), the screen's
-// words cleared.
+// UiMovies::Reset: at a screen's start. Table entries are marked free
+// without freeing their movies.
 void ResetMovies(Guest& g) {
   *At<u32_be>(kScreenFlag) = 0;
   const uint32_t command_list = g.CallVirtual(
@@ -296,8 +273,7 @@ void ResetMovies(Guest& g) {
 
 // ---- Animation lists
 
-// The slot of the first animation in the looping list, then the queue,
-// that `matches`; nullptr when neither has one.
+// The looping list is searched before the queue.
 template <typename Match>
 AnimationSlot* FindSlot(UiMovie* movie, Match matches) {
   for (AnimationList* list : {&movie->looping, &movie->queue}) {
@@ -318,8 +294,7 @@ float AnimationTime(AnimationSlot* slot) { return slot != nullptr ? float(slot->
 
 // ---- Text items and quads
 
-// TextItem::TextItem: no text, an identity matrix, its depth, color and
-// clip zero (the float 0.0's word).
+// TextItem::TextItem
 void MakeTextItem(MovieTextItem* item) {
   item->matrix = Identity();
   item->depth = 0.0f;
@@ -330,7 +305,7 @@ void MakeTextItem(MovieTextItem* item) {
   item->alpha = 0.0f;
 }
 
-// TextItem::~TextItem: no text, an identity matrix, its depth zero.
+// TextItem::~TextItem
 void ClearTextItem(MovieTextItem* item) {
   item->depth = 0.0f;
   item->node = nullptr;
@@ -349,7 +324,7 @@ void CopyTextItem(MovieTextItem* to, const MovieTextItem* from) {
   to->clip = from->clip;
 }
 
-// Quad::Quad: an identity matrix, blend mode 0, +72 = 2.
+// Quad::Quad
 void MakeQuad(MovieQuad* quad) {
   quad->matrix = Identity();
   quad->unknown_64 = 0;
@@ -357,10 +332,8 @@ void MakeQuad(MovieQuad* quad) {
   quad->unknown_72 = 2;
 }
 
-// TextItem's deleting destructor: with kDeleteArray an array made by
-// operator new[] (its count in the block's first word, the items 16 bytes
-// on), each destroyed last first; else one item. Freed with kDeleteFree.
-// Returns the block (or the item).
+// TextItem's deleting destructor. An array block holds its count in the
+// first word and the items 16 bytes on.
 uint32_t DeleteTextItems(Guest& g, MovieTextItem* items, uint32_t flags) {
   if ((flags & kDeleteArray) != 0) {
     const uint32_t block = AddressOf(items) - 16;
@@ -380,8 +353,7 @@ uint32_t DeleteTextItems(Guest& g, MovieTextItem* items, uint32_t flags) {
   return AddressOf(items);
 }
 
-// TextList::TextList: 512 text items made in one block (operator new[];
-// none when it fails). The count is set by the movie's constructor.
+// TextList::TextList: the count is set by the movie's constructor.
 void MakeTextList(Guest& g, MovieTextList* list) {
   constexpr uint32_t kBlock = 16 + MovieTextList::kItems * sizeof(MovieTextItem);
   list->capacity = MovieTextList::kItems;
@@ -399,14 +371,12 @@ void MakeTextList(Guest& g, MovieTextList* list) {
 
 // ---- The arrays
 
-// The movie's textures array: 512 words (operator new[]), none used.
 void MakeWords(Guest& g, MovieWords* words) {
   words->capacity = 512;
   words->data = g.Call(sub_8258C0C0, 2048u);  // operator new[]
   words->count = 0;
 }
 
-// A word appended, the array doubled first when full.
 void AppendWord(Guest& g, MovieWords* words, uint32_t word) {
   if (words->count >= words->capacity) {
     ReserveWords(g, words, words->capacity * 2);
@@ -416,7 +386,6 @@ void AppendWord(Guest& g, MovieWords* words, uint32_t word) {
   *Element<u32_be>(words->data, index) = word;
 }
 
-// A pair appended, the array doubled first when full.
 void AppendPair(Guest& g, MoviePairs* pairs, MoviePairs::Pair pair) {
   if (pairs->count >= pairs->capacity) {
     ReservePairs(g, pairs, pairs->capacity * 2);
@@ -426,7 +395,7 @@ void AppendPair(Guest& g, MoviePairs* pairs, MoviePairs::Pair pair) {
   *Element<MoviePairs::Pair>(pairs->data.address, index) = pair;
 }
 
-// UiMovies::Find: the value's address for a key, or kNoMovie (a word of 0).
+// UiMovies::Find: kNoMovie (a word of 0) for a missing key.
 uint32_t FindPair(MoviePairs* pairs, int32_t key) {
   const uint32_t count = pairs->count;
   for (uint32_t i = 0; i < count; i++) {
@@ -438,8 +407,7 @@ uint32_t FindPair(MoviePairs* pairs, int32_t key) {
   return kNoMovie;
 }
 
-// TextMap::Find: the record slot for a text id, or kNoText (a word of 0)
-// when the map has none.
+// TextMap::Find: kNoText (a word of 0) for a missing id.
 uint32_t FindTextSlot(MovieTextMap* map, int32_t id) {
   const uint32_t count = map->count;
   for (uint32_t i = 0; i < count; i++) {
@@ -450,9 +418,8 @@ uint32_t FindTextSlot(MovieTextMap* map, int32_t id) {
   return kNoText;
 }
 
-// TextMap::Set: the record for a text id, replaced when the id is there,
-// else appended. There's no check against the map's 128 pairs: the count
-// is stored before the pair, so a 129th lands on it.
+// TextMap::Set: no check against the map's 128 pairs, as in the game; the
+// count is stored before the pair, so a 129th lands on it.
 void SetText(MovieTextMap* map, int32_t id, MovieTextRecord* record) {
   const uint32_t count = map->count;
   for (uint32_t i = 0; i < map->count; i++) {
@@ -467,16 +434,14 @@ void SetText(MovieTextMap* map, int32_t id, MovieTextRecord* record) {
   pair->record = record;
 }
 
-// A text's record by its id; nullptr when it has none (an id not in the
-// map reads kNoText's word as its record, as the game does).
+// A missing id reads kNoText's word as its record, as the game does.
 MovieTextRecord* FindText(UiMovie* movie, uint32_t id) {
   return At<MovieTextRecord>(*At<u32_be>(FindTextSlot(&movie->text_map, int32_t(id))));
 }
 
 // ---- The movie's texts and textures
 
-// UiMovie::FreeTexts: each text's buffer (VirtualFree) and record
-// (operator delete) freed; the map emptied (its ids stay).
+// UiMovie::FreeTexts: the map's ids stay.
 void FreeTexts(Guest& g, UiMovie* movie) {
   MovieTextMap& map = movie->text_map;
   for (uint32_t i = 0; i < map.count; i++) {
@@ -486,10 +451,7 @@ void FreeTexts(Guest& g, UiMovie* movie) {
   map.count = 0;
 }
 
-// UiMovie::GetText: the record of the text whose id is at `id`, the text
-// given the next id first when it has none. A text with no record gets a
-// new one (operator new) with a cleared 2 KB buffer (VirtualAlloc); the
-// caller stores it in the map.
+// UiMovie::GetText: the caller stores a new record in the map.
 MovieTextRecord* GetText(Guest& g, UiMovie* movie, u32_be* id) {
   if (*id == 0) {
     *id = movie->text_map.count + 1;
@@ -512,21 +474,19 @@ MovieTextRecord* GetText(Guest& g, UiMovie* movie, u32_be* id) {
   return record;
 }
 
-// UiMovie::TextString: a text's buffer, or an empty string when it has no
-// record.
+// UiMovie::TextString
 uint32_t TextString(UiMovie* movie, uint32_t id) {
   const MovieTextRecord* record = FindText(movie, id);
   return record != nullptr ? uint32_t(record->buffer) : kEmptyText;
 }
 
-// UiMovie::TextPage: the page a text shows, or 0 when it has no record.
+// UiMovie::TextPage
 uint32_t TextPage(UiMovie* movie, uint32_t id) {
   const MovieTextRecord* record = FindText(movie, id);
   return record != nullptr ? uint32_t(record->page) : 0;
 }
 
-// UiMovie::ClearTextIds: every text after the live scene's chunk (up to
-// the end chunk) loses its text's id.
+// UiMovie::ClearTextIds
 void ClearTextIds(UiMovie* movie) {
   MovieNode* chunk = &movie->live->node;
   while (chunk->tag != kTagEnd) {
@@ -537,8 +497,7 @@ void ClearTextIds(UiMovie* movie) {
   }
 }
 
-// UiMovie::InitAnimationLists: the movie's file copies, texture set,
-// scenes and loaded flag cleared, its queue and looping animations emptied.
+// UiMovie::InitAnimationLists
 void InitAnimationLists(UiMovie* movie) {
   for (u32_be& copy : movie->file_copies) {
     copy = 0;
@@ -552,10 +511,7 @@ void InitAnimationLists(UiMovie* movie) {
   movie->looping.Reset();
 }
 
-// UiMovie::Unload: the file's three copies freed (VirtualFree) and the
-// scenes cleared; the textures' entries cleared and freed (operator
-// delete), last first; the queued text items taken off; the texture set
-// released (XPR::Release); the movie marked not loaded and its texts freed.
+// UiMovie::Unload
 void Unload(Guest& g, UiMovie* movie) {
   for (u32_be& copy : movie->file_copies) {
     g.Call(sub_82292D70, copy, 0u, kMemRelease);  // VirtualFree
@@ -575,8 +531,8 @@ void Unload(Guest& g, UiMovie* movie) {
       g.Call(sub_8258C868, entry);  // operator delete
     }
   }
-  // The game copies each queued item out and destroys the copy, which
-  // changes only its stack.
+  // The game copies each queued item out and destroys the copy, which only
+  // touches its stack.
   movie->texts.count = 0;
   if (movie->texture_set != 0) {
     ReleaseXpr(g, &movie->texture_set);
@@ -586,15 +542,9 @@ void Unload(Guest& g, UiMovie* movie) {
   FreeTexts(g, movie);
 }
 
-// UiMovie::AssignLayers: the group's children sorted by their layer offset
-// (at most 63), last child first, then in bucket order: groups and
-// sub-scenes recursed into (a sub-scene as its own scene), pictures,
-// primitives and texts given their layer: the bucket's number when
-// `by_bucket` is set, else `layer`.
-//
-// A group with a negative offset or more than 64 children in a bucket has
-// the recompiled function sort it: its buckets on its stack are written
-// outside them there (as in the game).
+// UiMovie::AssignLayers: children bucketed by layer offset (at most 63),
+// last child first. A negative offset or a 65th child in a bucket falls back
+// to the recompiled function, which writes past its stack buckets as the game does.
 void AssignLayers(Guest& g, UiMovie* movie, MovieGroup* scene, MovieGroup* group, uint32_t layer,
                   bool by_bucket) {
   struct Bucket {
@@ -638,8 +588,7 @@ void AssignLayers(Guest& g, UiMovie* movie, MovieGroup* scene, MovieGroup* group
 
 // ---- Animation lists
 
-// AnimationList::RemoveAt: the link at `position` taken out and put first
-// on the free links.
+// AnimationList::RemoveAt
 void RemoveAt(AnimationList* list, uint32_t position) {
   i16_be* link = position == 0 ? &list->head : &list->Walk(position - 1)->next;
   const int16_t taken = *link;
@@ -650,13 +599,12 @@ void RemoveAt(AnimationList* list, uint32_t position) {
   list->count = int16_t(list->count - 1);
 }
 
-// AnimationList::Get: the slot at `position` copied to `to`.
+// AnimationList::Get
 void GetSlot(AnimationSlot* to, AnimationList* list, uint32_t position) {
   *to = *list->ItemAtPosition(position);
 }
 
-// AnimationList::Insert: a free link put in at `position` (its low 16
-// bits) and the slot copied to it.
+// AnimationList::Insert: position is its low 16 bits.
 AnimationSlot* InsertSlot(AnimationList* list, const AnimationSlot* slot, uint32_t position) {
   list->Link(int16_t(position));
   AnimationSlot* to = list->ItemAtPosition(position);
@@ -676,37 +624,34 @@ using namespace game;
   }                                       \
   Guest g(ctx, base);
 
-// The adapters: r3 the movie (or the object named), then the arguments as
-// the original takes them. A node is named by r4, a sub-scene's index in
-// the live scene or -1, and r5, its index there.
+// Adapters: r3 is the movie (or the object named). A node is r4, a
+// sub-scene's index in the live scene or -1, and r5, its index there.
 
-// UiNode::CopyFields: r4 the node given r5's fields (r3, the movie, isn't
-// read).
+// UiNode::CopyFields: r4 gets r5's fields.
 extern "C" REX_FUNC(sub_8211A078) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A078)
   CopyNodeFields(At<MovieNode>(ctx.r4.u32), At<MovieNode>(ctx.r5.u32));
 }
 
-// UiMovie::ResetNodeFields: r3 the movie, r4 and r5 the node.
+// UiMovie::ResetNodeFields
 extern "C" REX_FUNC(sub_8211A300) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A300)
   ResetNodeFields(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-// UiMovie::ResetNode: r3 the movie, r4 and r5 the node.
+// UiMovie::ResetNode
 extern "C" REX_FUNC(sub_8211A3B0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A3B0)
   ResetNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-// UiMovie::FindNode: r3 the movie, r4 and r5 the node. Returns it.
+// UiMovie::FindNode
 extern "C" REX_FUNC(sub_8211A748) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A748)
   ctx.r3.u64 = AddressOf(FindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32));
 }
 
-// UiMovie::SetNodeColor: r3 the movie, r4 and r5 the node, r6 the color.
-// Returns the node.
+// UiMovie::SetNodeColor
 extern "C" REX_FUNC(sub_8211A788) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A788)
   const uint32_t color = ctx.r6.u32;
@@ -715,27 +660,25 @@ extern "C" REX_FUNC(sub_8211A788) {
   ctx.r3.u64 = AddressOf(node);
 }
 
-// UiMovie::SetColor: r4 the node, r5 the color (r3 isn't read or set: a
-// caller reads it on).
+// UiMovie::SetColor: r3 is left as is; a caller reads it on.
 extern "C" REX_FUNC(sub_8211A800) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A800)
   SetColor(At<MovieNode>(ctx.r4.u32), ctx.r5.u32);
 }
 
-// UiMovie::SetLayer: r4 the node, r5 its layer number.
+// UiMovie::SetLayer
 extern "C" REX_FUNC(sub_8211A830) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A830)
   SetLayer(At<MovieNode>(ctx.r4.u32), ctx.r5.u32);
 }
 
-// UiMovie::ClearTextIds: r3 the movie.
+// UiMovie::ClearTextIds
 extern "C" REX_FUNC(sub_8211A890) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A890)
   ClearTextIds(At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovie::SetNodeTexture: r3 the movie, r4 and r5 the node, r6 the
-// texture entry. Returns the node.
+// UiMovie::SetNodeTexture
 extern "C" REX_FUNC(sub_8211A8D8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A8D8)
   const uint32_t entry = ctx.r6.u32;
@@ -744,40 +687,37 @@ extern "C" REX_FUNC(sub_8211A8D8) {
   ctx.r3.u64 = AddressOf(node);
 }
 
-// MovieWords::Reserve: r3 the array, r4 the capacity.
+// MovieWords::Reserve
 extern "C" REX_FUNC(sub_8211A958) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A958)
   ReserveWords(g, At<MovieWords>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// TextItem::TextItem: r3 the item, returned.
+// TextItem::TextItem
 extern "C" REX_FUNC(sub_8211A9E8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A9E8)
   MakeTextItem(At<MovieTextItem>(ctx.r3.u32));
 }
 
-// TextItem::~TextItem: r3 the item.
+// TextItem::~TextItem
 extern "C" REX_FUNC(sub_8211AA98) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AA98)
   ClearTextItem(At<MovieTextItem>(ctx.r3.u32));
 }
 
-// Quad::Quad: r3 the quad, returned.
+// Quad::Quad
 extern "C" REX_FUNC(sub_8211AB18) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AB18)
   MakeQuad(At<MovieQuad>(ctx.r3.u32));
 }
 
-// UiMovie::InitAnimationLists: r3 the movie (left in r3: a caller reads
-// it).
+// UiMovie::InitAnimationLists: r3 is left as is; a caller reads it.
 extern "C" REX_FUNC(sub_8211ABB8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211ABB8)
   InitAnimationLists(At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovie::SetPictureTexture: r3 the movie, r4 and r5 a picture, r6 a
-// texture: the movie's texture its entry names replaced. Returns the old
-// one.
+// UiMovie::SetPictureTexture: returns the old texture.
 extern "C" REX_FUNC(sub_8211AC78) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AC78)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
@@ -788,8 +728,7 @@ extern "C" REX_FUNC(sub_8211AC78) {
   ctx.r3.u64 = old;
 }
 
-// UiMovie::GetPictureTexture: r3 the movie, r4 and r5 a picture. Returns
-// its texture.
+// UiMovie::GetPictureTexture
 extern "C" REX_FUNC(sub_8211ACF8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211ACF8)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
@@ -797,8 +736,7 @@ extern "C" REX_FUNC(sub_8211ACF8) {
   ctx.r3.u64 = uint32_t(*PictureTexture(movie, picture));
 }
 
-// UiMovie::SwapTexture: r3 the movie, r4 a texture's index, r5 the new
-// texture. Returns the old one.
+// UiMovie::SwapTexture: returns the old texture.
 extern "C" REX_FUNC(sub_8211AD60) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AD60)
   u32_be* slot = Texture(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
@@ -807,8 +745,7 @@ extern "C" REX_FUNC(sub_8211AD60) {
   ctx.r3.u64 = old;
 }
 
-// UiMovie::ResetPose: r3 the movie: the live and the saved scenes put back
-// to the file's pose.
+// UiMovie::ResetPose
 extern "C" REX_FUNC(sub_8211AD78) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AD78)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
@@ -816,8 +753,7 @@ extern "C" REX_FUNC(sub_8211AD78) {
   RestorePose(movie->saved, movie->file, nullptr, nullptr);
 }
 
-// UiMovie::ShowNode and HideNode: r3 the movie, r4 and r5 the node.
-// Returns it.
+// UiMovie::ShowNode and HideNode
 extern "C" REX_FUNC(sub_8211ADD0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211ADD0)
   MovieNode* node = FindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
@@ -832,19 +768,19 @@ extern "C" REX_FUNC(sub_8211AE18) {
   ctx.r3.u64 = AddressOf(node);
 }
 
-// UiMovie::FreeTexts: r3 the movie.
+// UiMovie::FreeTexts
 extern "C" REX_FUNC(sub_8211AE60) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AE60)
   FreeTexts(g, At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovies::Reset: no arguments.
+// UiMovies::Reset
 extern "C" REX_FUNC(sub_8211AED0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AED0)
   ResetMovies(g);
 }
 
-// MovieWords::MovieWords: r3 the array, returned.
+// MovieWords::MovieWords
 extern "C" REX_FUNC(sub_8211AFE8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AFE8)
   const uint32_t words = ctx.r3.u32;
@@ -852,26 +788,25 @@ extern "C" REX_FUNC(sub_8211AFE8) {
   ctx.r3.u64 = words;
 }
 
-// MovieWords::Append: r3 the array, r4 the word's address.
+// MovieWords::Append
 extern "C" REX_FUNC(sub_8211B038) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B038)
   AppendWord(g, At<MovieWords>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
-// TextItem::operator=: r3 the item copied to, returned; r4 the item.
+// TextItem::operator=
 extern "C" REX_FUNC(sub_8211B0A0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B0A0)
   CopyTextItem(At<MovieTextItem>(ctx.r3.u32), At<MovieTextItem>(ctx.r4.u32));
 }
 
-// TextItem's deleting destructor: r3 the items, r4 the flags. Returns the
-// block.
+// TextItem's deleting destructor
 extern "C" REX_FUNC(sub_8211B160) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B160)
   ctx.r3.u64 = DeleteTextItems(g, At<MovieTextItem>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// TextList::TextList: r3 the list, returned.
+// TextList::TextList
 extern "C" REX_FUNC(sub_8211B1E8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B1E8)
   const uint32_t list = ctx.r3.u32;
@@ -879,13 +814,13 @@ extern "C" REX_FUNC(sub_8211B1E8) {
   ctx.r3.u64 = list;
 }
 
-// AnimationList::RemoveAt: r3 the list, r4 the position.
+// AnimationList::RemoveAt
 extern "C" REX_FUNC(sub_8211B250) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B250)
   RemoveAt(At<AnimationList>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// MoviePairs::MoviePairs: r3 the array, returned.
+// MoviePairs::MoviePairs
 extern "C" REX_FUNC(sub_8211B2B8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B2B8)
   const uint32_t pairs = ctx.r3.u32;
@@ -893,91 +828,81 @@ extern "C" REX_FUNC(sub_8211B2B8) {
   ctx.r3.u64 = pairs;
 }
 
-// MoviePairs::Reserve: r3 the array, r4 the capacity.
+// MoviePairs::Reserve
 extern "C" REX_FUNC(sub_8211B330) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B330)
   ReservePairs(g, At<MoviePairs>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// AnimationList::LinkFree: r3 the list, r4 the position (its low 16 bits).
+// AnimationList::LinkFree
 extern "C" REX_FUNC(sub_8211B400) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B400)
   At<AnimationList>(ctx.r3.u32)->Link(int16_t(ctx.r4.u32));
 }
 
-// AnimationList::Get: r3 the slot copied to, returned; r4 the list, r5 the
-// position.
+// AnimationList::Get: r3 is the slot copied to.
 extern "C" REX_FUNC(sub_8211B468) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B468)
   GetSlot(At<AnimationSlot>(ctx.r3.u32), At<AnimationList>(ctx.r4.u32), ctx.r5.u32);
 }
 
-// TextMap::Set: r3 the map, r4 the id's address, r5 the record's (r3 left
-// as it came: callers read it on).
+// TextMap::Set: r3 is left as is; callers read it on.
 extern "C" REX_FUNC(sub_8211B540) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B540)
   SetText(At<MovieTextMap>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32),
           At<MovieTextRecord>(*At<u32_be>(ctx.r5.u32)));
 }
 
-// TextMap::Find: r3 the text map, r4 the id's address. Returns the
-// record's slot.
+// TextMap::Find
 extern "C" REX_FUNC(sub_8211B4E0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B4E0)
   ctx.r3.u64 = FindTextSlot(At<MovieTextMap>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32));
 }
 
-// UiMovies::Find: r3 the pairs, r4 the key's address. Returns the value's
-// address.
+// UiMovies::Find
 extern "C" REX_FUNC(sub_8211B5C0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B5C0)
   ctx.r3.u64 = FindPair(At<MoviePairs>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32));
 }
 
-// MoviePairs::Append: r3 the array, r4 the pair's address.
+// MoviePairs::Append
 extern "C" REX_FUNC(sub_8211B628) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B628)
   AppendPair(g, At<MoviePairs>(ctx.r3.u32), *At<MoviePairs::Pair>(ctx.r4.u32));
 }
 
-// AnimationList::Insert: r3 the list, r4 a slot, r5 the position. Returns
-// the list's slot.
+// AnimationList::Insert
 extern "C" REX_FUNC(sub_8211B6A0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B6A0)
   ctx.r3.u64 = AddressOf(
       InsertSlot(At<AnimationList>(ctx.r3.u32), At<AnimationSlot>(ctx.r4.u32), ctx.r5.u32));
 }
 
-// UiMovie::Unload: r3 the movie.
+// UiMovie::Unload
 extern "C" REX_FUNC(sub_8211B710) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B710)
   Unload(g, At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovie::GetText: r3 the movie, r4 the address of a text's id. Returns
-// its record.
+// UiMovie::GetText
 extern "C" REX_FUNC(sub_8211B830) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B830)
   ctx.r3.u64 = AddressOf(GetText(g, At<UiMovie>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)));
 }
 
-// UiMovie::TextString: r3 the movie, r4 a text id. Returns its buffer, or
-// an empty string when it has no record.
+// UiMovie::TextString
 extern "C" REX_FUNC(sub_8211B8F0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B8F0)
   ctx.r3.u64 = TextString(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// UiMovie::TextPage: r3 the movie, r4 a text id. Returns the page shown,
-// or 0 when it has no record.
+// UiMovie::TextPage
 extern "C" REX_FUNC(sub_8211B940) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211B940)
   ctx.r3.u64 = TextPage(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// UiMovie::AnimationTime: r3 the movie, r4 a sub-scene's index or -1, r5
-// an animation's index in it. f1 the time of its slot, in the looping list
-// or the queue, or -1.0.
+// UiMovie::AnimationTime: -1.0 when not running.
 extern "C" REX_FUNC(sub_8211BBD0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211BBD0)
   const int32_t scene = ctx.r4.s32, animation = ctx.r5.s32;
@@ -987,8 +912,7 @@ extern "C" REX_FUNC(sub_8211BBD0) {
   ctx.f1.f64 = double(AnimationTime(slot));
 }
 
-// UiMovie::NamedAnimationTime: r3 the movie, r4 a named animation's index.
-// f1 its time, or -1.0.
+// UiMovie::NamedAnimationTime
 extern "C" REX_FUNC(sub_8211BCE8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211BCE8)
   const int32_t named = ctx.r4.s32;
@@ -997,8 +921,7 @@ extern "C" REX_FUNC(sub_8211BCE8) {
   ctx.f1.f64 = double(AnimationTime(slot));
 }
 
-// UiMovie::IsNamedActive: r3 the movie, r4 a named animation's index.
-// Returns 1 when it's looping or queued.
+// UiMovie::IsNamedActive
 extern "C" REX_FUNC(sub_8211BDE8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211BDE8)
   const int32_t named = ctx.r4.s32;
@@ -1007,8 +930,7 @@ extern "C" REX_FUNC(sub_8211BDE8) {
   ctx.r3.u64 = slot != nullptr ? 1 : 0;
 }
 
-// UiMovie::AssignLayers: r3 the movie, r4 the scene, r5 a group (or the
-// scene), r6 a layer, r7 nonzero to number by bucket.
+// UiMovie::AssignLayers
 extern "C" REX_FUNC(sub_8211BEE0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211BEE0)
   AssignLayers(g, At<UiMovie>(ctx.r3.u32), At<MovieGroup>(ctx.r4.u32), At<MovieGroup>(ctx.r5.u32),

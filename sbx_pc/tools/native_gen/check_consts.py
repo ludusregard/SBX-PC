@@ -41,19 +41,17 @@ def asm_consts(a, seen=None):
             if m and m.group(2) in hi: out.add((hi[m.group(2)]+int(m.group(1)))&0xFFFFFFFF)
         # addis on non-lis base: offset of a large struct
         if op=='addis' and len(ops)==3: out.add((int(ops[2],0)<<16)&0xFFFFFFFF)
-    # also allow sums of addis+addi chains on the same reg (struct offsets)
     return out
 files = sys.argv[1:]
 for f in files:
     s=open(H+f+'.cpp').read()
-    # split overrides; helpers above count for every override, so check per override body only
+    # per override body; helpers are checked per file below
     for m in re.finditer(r'extern "C" REX_FUNC\(sub_([0-9A-F]{8})\) \{\n(.*?)^\}', s, re.S|re.M):
         a,body=m.group(1),m.group(2)
         if 'guest_memory::Apply' in body and 'sub_' not in body.replace('__imp__sub_','') : pass
         body=re.sub(r'__imp__sub_\w+|sub_[0-9A-F]{8}|//[^\n]*','',body)
         lits=set(int(n,0) for n in re.findall(r'(?<![\w.])(0x[0-9A-Fa-f]+|\d+)(?:u|ull|ULL|U)?(?![\w.])',body))
         ac=asm_consts(a)
-        # include constants of called helpers' named constants? only literals here
         bad=sorted(n for n in lits if n>8 and n not in ac and (n|0xFFFF0000) not in ac and ((-n)&0xFFFFFFFF) not in ac)
         if bad: print(f,a,bad[:12])
 
@@ -61,7 +59,7 @@ print('==== named constants / helpers')
 for f in files:
     s=open(H+f+'.cpp').read()
     addrs=set(re.findall(r'REX_FUNC\(sub_([0-9A-F]{8})\)',s))
-    # include callees referenced (helpers call into them) for broader asm set
+    # helpers are checked against all of the file's originals
     ac=set()
     for a in addrs: ac|=asm_consts(a)
     # strip overrides and Fill tables

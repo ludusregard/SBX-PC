@@ -1,32 +1,33 @@
-// The race's snapshots: what the replay saves of a race's state and puts
-// back, as copies of the live objects' fields. The live objects' fields are
-// named by their offsets (field_<offset>), and each snapshot's fields after
-// the live field they hold, so a save and a restore are the same list of
-// copies run the two ways. What each field is isn't worked out.
+// Replay race snapshots: copies of live object fields. Fields are named by the
+// live offset (field_<offset>) so save and restore are one copy list run both
+// ways. Field meanings aren't worked out.
 
 #pragma once
 
 #include "game/guest_types.h"
+#include "game/input.h"
+#include "game/math.h"
+#include "game/race_setup.h"
+#include "game/save_data.h"
 #include "game/vehicle.h"
 
 namespace game {
 
 using guest::u32_be;
 
-// A vehicle's track state: its world flags and track block, and its body's
-// and wheels' route positions.
+// A vehicle's track state.
 struct TrackSnapshot {
   u32_be in_world;
-  u32_be unknown_6152;
+  u32_be contact_flags;
   uint8_t unknown_8[8];
-  uint8_t track_state[112];
-  RoutePosition routes[5];  // The body's, then the four wheels'.
+  VehicleTrackState track_state;
+  RoutePosition routes[5];  // Body, then the four wheels.
 };
 GUEST_OFFSET(TrackSnapshot, track_state, 16);
 GUEST_OFFSET(TrackSnapshot, routes, 128);
 GUEST_SIZE(TrackSnapshot, 608);
 
-// A body's state: the live state and its snapshot share the layout.
+// The live state and its snapshot share the layout.
 struct BodyState {
   uint8_t field_0;
   uint8_t unknown_1[3];
@@ -45,8 +46,7 @@ struct BodyState {
 GUEST_OFFSET(BodyState, field_176, 176);
 GUEST_OFFSET(BodyState, field_400, 400);
 
-// One of a member's four wheel blocks (the same in the live member and its
-// snapshot).
+// One of a member's four wheel blocks; same layout live and in the snapshot.
 struct MemberWheelState {
   uint8_t field_0[2];
   uint8_t unknown_2[2];
@@ -63,7 +63,7 @@ struct MemberWheelState {
 GUEST_SIZE(MemberWheelState, 368);
 GUEST_OFFSET(MemberWheelState, field_228, 228);
 
-// A car's member at +1136 (3,242 bytes copied) and its snapshot (2,938).
+// Car member at +1136 (3,242 bytes copied) and its snapshot (2,938).
 struct Member1136 {
   uint8_t field_0[56];
   uint8_t unknown_56[8];
@@ -282,7 +282,7 @@ GUEST_OFFSET(Member1136Snapshot, field_3132, 2828);
 GUEST_OFFSET(Member1136Snapshot, field_3168, 2864);
 GUEST_OFFSET(Member1136Snapshot, field_3240, 2936);
 
-// A part's points (in the live part, 32 bytes apart).
+// 32 bytes apart in the live part.
 struct PartPoint {
   uint8_t field_0[20];
   uint8_t unknown_20[12];
@@ -323,61 +323,202 @@ GUEST_OFFSET(PartSnapshot, field_16, 352);
 GUEST_OFFSET(PartSnapshot, field_48, 384);
 GUEST_SIZE(PartSnapshot, 464);
 
+// Box is CollisionShape::bounds_low/bounds_high.
+struct ShapeBoxSnapshot {
+  Vector bounds_low;
+  Vector bounds_high;
+  Matrix motion;
+  f32_be bottom_lowering;
+};
+GUEST_SIZE(ShapeBoxSnapshot, 100);
+
 struct PartShapes {
-  PartSnapshot parts[2];
-  uint8_t field_928[100];
+  PartSnapshot parts[2];  // Previous and current placed copies.
+  union {
+    uint8_t field_928[100];
+    ShapeBoxSnapshot box;
+  };
 };
 GUEST_OFFSET(PartShapes, field_928, 928);
 
+// CollisionObject::unknown_160 and push_count.
+struct PushesSnapshot {
+  Vector largest_push;
+  Vector torque_sum;
+  u32_be push_count;
+};
+GUEST_SIZE(PushesSnapshot, 36);
+
+// CollisionObject::size, torque_scale and moved.
+struct SizeSnapshot {
+  Vector size;
+  f32_be torque_scale;
+  u32_be moved;
+};
+GUEST_SIZE(SizeSnapshot, 24);
+
 struct Member4080 {
-  uint8_t field_0[4];
+  u32_be has_object;  // 0: none, nothing else kept.
   uint8_t unknown_4[12];
   PartShapes shapes;
   uint8_t unknown_1044[12];
-  uint8_t field_1056[36];
+  union {
+    uint8_t field_1056[36];
+    PushesSnapshot pushes;
+  };
   uint8_t unknown_1092[12];
-  uint8_t field_1104[24];
+  union {
+    uint8_t field_1104[24];
+    SizeSnapshot sizes;
+  };
   uint8_t unknown_1128[8];
-  uint8_t field_1136[16];
+  union {
+    uint8_t field_1136[16];
+    Vector push_out;  // CollisionObject::unknown_304
+  };
 };
 GUEST_OFFSET(Member4080, shapes, 16);
 GUEST_OFFSET(Member4080, field_1056, 1056);
+GUEST_OFFSET(Member4080, field_1104, 1104);
 GUEST_OFFSET(Member4080, field_1136, 1136);
+GUEST_SIZE(Member4080, 1152);
 
-// One of the replay's records (Record5232::Record5232): its own vectors,
-// a block made like a Member1136 at +1136, then a Member4080.
+// One vehicle in a race snapshot (Record5232::Record5232).
 struct Record5232 {
-  uint8_t unknown_0[1136];
-  uint8_t member_1136[2944];  // Its vectors made as Member1136's are.
+  TrackSnapshot track;  // in_world 0: vehicle not in use.
+  BodyState body;
+  uint8_t unknown_1124[12];
+  union {
+    uint8_t member_1136[2944];  // Vectors constructed as Member1136's.
+    Member1136Snapshot member;
+  };
   Member4080 member_4080;
 };
-GUEST_SIZE(Record5232, 5232);
+GUEST_OFFSET(Record5232, body, 608);
+GUEST_OFFSET(Record5232, member, 1136);
 GUEST_OFFSET(Record5232, member_4080, 4080);
+GUEST_SIZE(Record5232, 5232);
 
-// The input recordings at [0x826B582C]: two runs of seven records.
+// RaceSnapshot::Save: manager entries and counts, then each vehicle.
+struct RaceSnapshot {
+  static constexpr int kVehicles = 7;
+
+  RaceRacer entries[RaceRacers::kEntries];
+  u32_be vehicle_slots[kVehicles];  // Manager words after its first 7 racers.
+  i32_be racer_count;
+  i32_be entry_count;
+  i32_be opponents_with_vehicle;
+  i32_be traffic_with_vehicle;
+  i32_be traffic_allowed;
+  i32_be traffic_ticks;
+  u32_be unknown_2852;  // Cleared by each save.
+  uint8_t unknown_2856[8];
+  Record5232 records[kVehicles];
+};
+GUEST_OFFSET(RaceSnapshot, vehicle_slots, 2800);
+GUEST_OFFSET(RaceSnapshot, racer_count, 2828);
+GUEST_OFFSET(RaceSnapshot, traffic_ticks, 2848);
+GUEST_OFFSET(RaceSnapshot, records, 2864);
+GUEST_SIZE(RaceSnapshot, 39488);
+
+// At [0x826B582C]: two players' recordings (InputRecording, game/input.h),
+// then the race snapshots at its start (A) and end (B).
 struct InputRecordings {
-  uint8_t unknown_0[2162880];
-  Record5232 records_a[7];
-  uint8_t unknown_2199504[2864];
-  Record5232 records_b[7];
-  u32_be unknown_2238992;  // Cleared once made.
+  InputRecording players[2];
+  uint8_t unknown_2160008[8];
+  union {
+    RaceSnapshot start;
+    struct {
+      uint8_t unknown_start_head[2864];
+      Record5232 records_a[7];
+    };
+  };
+  union {
+    RaceSnapshot end;
+    struct {
+      uint8_t unknown_end_head[2864];
+      Record5232 records_b[7];
+    };
+  };
+  u32_be unknown_2238992;  // 0 once made, 1 after a snapshot is put back.
   uint8_t unknown_2238996[12];
 };
+GUEST_OFFSET(InputRecordings, start, 2160016);
+GUEST_OFFSET(InputRecordings, end, 2199504);
 GUEST_OFFSET(InputRecordings, records_a, 2162880);
 GUEST_OFFSET(InputRecordings, records_b, 2202368);
 GUEST_OFFSET(InputRecordings, unknown_2238992, 2238992);
 GUEST_SIZE(InputRecordings, 2239008);
+constexpr uint32_t kInputRecordings = kInputRecordingsHolder;  // 0x826B582C
 
-// The replay at [0x826B5830].
-struct Replay {
-  uint8_t unknown_0[215372];
-  u32_be unknown_215372;  // 1 once made.
-  uint8_t unknown_215376[2864];
-  Record5232 records[7];
-  uint8_t unknown_254864[1080016];
+// Racer record as Replay::Keep keeps it.
+struct ReplayRacer {
+  struct CarHead {
+    uint8_t unknown_0[12];
+    u32_be car_id;
+    uint8_t unknown_16[1864];
+  };
+
+  u32_be car_flags;     // car unknown_3888
+  u32_be unknown_4;     // car unknown_3892
+  CarHead car;
+  track_route::Place start;
+  f32_be start_speed;
+  i32_be unknown_1896;  // record unknown_3912
+  f32_be unknown_1900;  // record unknown_3920
 };
+GUEST_OFFSET(ReplayRacer, car, 8);
+GUEST_OFFSET(ReplayRacer, start, 1888);
+GUEST_SIZE(ReplayRacer, 1904);
+
+// The replay at [0x826B5830], filled by Replay::Keep when a race ends.
+struct Replay {
+  i32_be course;
+  u32_be unknown_4;  // race data unknown_28
+  i32_be course_variant;
+  u32_be car_ids[4];  // Racers of the stage's first four pairs.
+  u32_be stage_type;  // stage unknown_0
+  // Save unknown_8 and two entries, cleared without a save.
+  uint8_t save_unknown_8;
+  uint8_t unknown_33[3];
+  SaveEntry save_entries[2];
+  uint8_t race_head[32];  // race data bytes 4-35
+  u32_be racers_counts[4];  // racers unknown_444768
+  ReplayRacer racers[Racers::kRecords];
+  Stage stage;
+  u32_be entry_words[4];  // last race entry wall_mode..unknown_3928
+  u32_be unknown_215348;  // race data unknown_827864[2]
+  u32_be race_tail[5];    // race data unknown_827876, play_mode, race_mode
+  u32_be unknown_215372;  // 1 once made, 0 after a Keep
+  union {
+    RaceSnapshot snapshot;
+    struct {
+      uint8_t unknown_snapshot_head[2864];
+      Record5232 records[7];
+    };
+  };
+  InputRecording inputs;  // First player.
+  uint8_t unknown_1334868[12];
+};
+GUEST_OFFSET(Replay, car_ids, 12);
+GUEST_OFFSET(Replay, stage_type, 28);
+GUEST_OFFSET(Replay, save_entries, 36);
+GUEST_OFFSET(Replay, race_head, 52);
+GUEST_OFFSET(Replay, racers_counts, 84);
+GUEST_OFFSET(Replay, racers, 100);
+GUEST_OFFSET(Replay, stage, 215252);
+GUEST_OFFSET(Replay, entry_words, 215332);
+GUEST_OFFSET(Replay, race_tail, 215352);
 GUEST_OFFSET(Replay, unknown_215372, 215372);
+GUEST_OFFSET(Replay, inputs, 254864);
+GUEST_OFFSET(Replay, snapshot, 215376);
 GUEST_OFFSET(Replay, records, 218240);
 GUEST_SIZE(Replay, 1334880);
+constexpr uint32_t kReplay = 0x826B5830;  // -> Replay
+
+// Replay::Keep (sub_821050D8): save may be null; `previous_stage` keeps the
+// stage before the current one.
+void KeepReplay(guest::Guest& g, Replay& replay, RaceData& race, const InputRecordings& recordings,
+                const SaveData* save, bool previous_stage);
 
 }  // namespace game

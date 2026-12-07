@@ -15,17 +15,25 @@ Much of the research into the game was being done by myself and the community pr
 
 ## Features
 
-- **Fix for the black screen after quest races** (on by default;
-  `--post_race_check_cycles=60` puts back the game's wait).
+- **Fix for the black screen after quest races** (always on).
 - **Unlocked Frame Rate**: game logic is still 30 Hz but rendering is unlocked.
 - **Unlocked Resolution**: Play in 4K! (aspect ratio is still forced 16:9)
+- **Vulkan or D3D12**: Vulkan by default; D3D12 on Windows (F4, Graphics >
+  Renderer, `renderer_api`; applies at the next start).
+- **Online Play**: on a LAN, or over the internet through Epic Online
+  Services (`online_backend` in `sbx.toml`; see [docs/online.md](docs/online.md)).
 - **HD Menu Text** (more menu redraws in the works)
+- **Texture Library**: the game's textures can be replaced by loose DDS
+  files listed in a TOC, in `assets/PATCH_DATA/` or `assets/ADDON_DATA/`.
+- **Languages**: pick the game's language with `--language` (the languages
+  and their fonts are listed in `assets/ADDON_DATA/ADDON.xml`), and play
+  each language's own cutscenes from `ADDON_DATA/LANGUAGE/<code>/MOVIE/`.
 - **Additional Anti-Aliasing**: toggle options for CMAA2 and FXAA
 - **Patch Loader**: game archive files are replaced by loose files in
-  `assets/PATCH_DATA/` (on by default; `--patch_loader=false` turns it off).
+  `assets/PATCH_DATA/` (on by default; `--enable_mods_patches=false` turns it off).
 - **Custom Music Support**: add your own music to the game mix
-- **Shutokō Battle X Restored** archive files, loaded through the patch
-  loader from a submodule in `assets/PATCH_DATA/BUILD/TXR/BUILD/`.
+- **Shutokō Battle X Restored** archive files, shipped in
+  `assets/PATCH_DATA/BUILD/TXR/BUILD/`.
 - **Cut Cars**: the ECLI, S30, L86 and T86 are offered from the start of a
   new game (`--unlock_cut_cars=false` turns it off), and come on their own
   stock wheels instead of AD00 rims: the ECLI its own, the L86, S30 and T86
@@ -39,12 +47,13 @@ Much of the research into the game was being done by myself and the community pr
 
 ## Install
 
-Build it from source (below), then run `py sbx_pc\build_vulkan_release.py`
-to package it in `sbx_pc\release\`: a Windows `.zip`, a Linux `.tar.gz`
-(when the Linux build exists) and an assets `.zip`. The packages hold the
-program only, with no game files. The game's files go in
-`assets/` (`default.xex` and `DATA/`); `assets/PATCH_DATA/` (replacements)
-and `assets/ADDON_DATA/` (new content: custom music, languages) are part of this repo.
+Build it from source (below), then run `py build_release.py` in `sbx_pc`
+to package it in `sbx_pc\release\`: `sbx-v<version>-win-amd64.zip`,
+`sbx-v<version>-linux-amd64.tar.gz` (when the Linux build exists) and
+`sbx-v<version>-assets.zip`. The packages hold the program only, with no
+game files. The game's files go in `assets/` (`default.xex` and `DATA/`);
+`assets/PATCH_DATA/` (replacements) and `assets/ADDON_DATA/` (new content:
+custom music, languages) are part of this repo.
 
 ## Settings
 
@@ -56,41 +65,27 @@ command line win over it.
 
 ## Reporting problems
 
-Play with `run_vulkan.bat --log_level=debug`, then open an issue describing what you saw, and
+Play with `run.bat --log_level=debug`, then open an issue describing what you saw, and
 attach the newest file from the `logs` folder. My messages are always open so don't
 hesitate to shoot me a message on Discord or any socials if you have issues/feedback.
 
 ## Building from source
 
-You need git, clang 19 or newer (`clang`/`clang++` on `PATH`), CMake (3.25
-or newer), Ninja, Python 3 and the Vulkan SDK.
+You need git, clang 19 or newer, CMake 3.25 or newer, Ninja and Python 3.
+The D3D12 backend also needs the Windows SDK, DXC and the SPIRV-Cross
+submodule; the Vulkan SDK is only needed to recompile shaders. Clone with
+its submodules, then from `sbx_pc`:
 
 ```bat
-python sbx_pc\tools\fix_symlink_stubs.py
-cd sbx_pc
+python tools\fix_symlink_stubs.py
 codegen.bat
-build_vulkan.bat
-run_vulkan.bat
+build.bat
+run.bat
 ```
 
-Clone with its submodules. `fix_symlink_stubs.py` replaces the SDK's
-symlink stubs with real files (git on Windows checks symlinks out as text
-files). This builds `sbx_pc/out/build/win-amd64-relwithdebinfo-vulkan/sbx.exe`.
-
-`build_vulkan.bat` then builds the Linux version in WSL
-(`sbx_pc/out/build/linux-amd64-relwithdebinfo-vulkan/sbx`). That needs
-WSL with Ubuntu 24.04 and, once, `./setup_linux.sh` run from `sbx_pc`
-inside it. Set `SBX_NO_LINUX=1` to build Windows only. On Linux itself:
-
-```sh
-cd sbx_pc
-./setup_linux.sh      # once: clang 20, CMake, Ninja, X11/Wayland/audio headers
-./build_vulkan.sh
-./run_vulkan.sh
-```
-
-Both builds share `sbx_pc/generated/` and need the game's
-`assets/default.xex`, since codegen reruns whenever its inputs change.
+On Linux, `./setup_linux.sh` once, then `./build.sh` and `./run.sh`.
+`build.bat` also builds the Linux version in WSL. The full requirements,
+the WSL build, logs and releases are in [docs/build_run.md](docs/build_run.md).
 
 ## Credits and links
 
@@ -108,27 +103,20 @@ Both builds share `sbx_pc/generated/` and need the game's
 
 ## Documentation (This is written by LLMs primarily for LLMs)
 
-- [docs/functions.md](docs/functions.md): what's known about the game's
-  code.
-- [docs/native-code.md](docs/native-code.md): the game's code rewritten as
-  our own C++, subsystem by subsystem.
-- [docs/status.md](docs/status.md): what works now, fixes,
-  experiments, and what's next.
-- [docs/game_data.md](docs/game_data.md): what's known about the game's
-  data files.
-- [docs/shaders.md](docs/shaders.md): the game's shaders, rewritten as
-  GLSL.
-- [docs/codegen.md](docs/codegen.md): how the recompiled code is
-  generated, and the Windows build.
-- [docs/porting-from-itc.md](docs/porting-from-itc.md): how ITC-Recomp's
-  findings are matched to this game's code.
-- [docs/build_run.md](docs/build_run.md): info on building, running and testing.
-- [docs/audio.md](docs/audio.md): the sound banks and the code that loads
-  them.
-- [docs/modding-plan.md](docs/modding-plan.md): the plan for mod support
-  (the patch and addon loaders, adding cars).
+- [docs/status.md](docs/status.md): what works now, fixes, and what's not
+  done yet.
+- [docs/build_run.md](docs/build_run.md): building, running, settings and
+  releases.
+- [docs/online.md](docs/online.md): playing online on a LAN or through EOS.
+- [docs/custom_music.md](docs/custom_music.md): adding your own music.
+- [docs/modding-plan.md](docs/modding-plan.md): mod support, and the
+  language and font folders.
+- [docs/game_data.md](docs/game_data.md): the game's data files, the patch
+  data and the texture library.
 - [docs/cut_car_wheels.md](docs/cut_car_wheels.md): stock wheel and tire
   baselines for the cut cars.
 - [sbxr_tools](https://github.com/ludusregard/sbxr_tools): tools for
   editing the game's data files, and the Blender add-on for the game's car
-  models (moved out of this repo's `mod_tools/`).
+  models.
+
+The full index of the docs is in [CLAUDE.md](CLAUDE.md).

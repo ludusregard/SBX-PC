@@ -16,11 +16,9 @@ namespace {
 
 constexpr const char* kMetadataName = "metadata.xml";
 
-// Adaptive volume: a track's integrated loudness (LUFS) is brought to the
-// game's music's average, -11.2 LUFS: the mean of seven songs measured through
-// the game's XMA path (bgm_tmp_06, 07 and 14, and the four BGM_SYSTEM songs:
-// -9.6 to -12.6 each). A change is limited to 12 dB either way, so a
-// near-silent file doesn't turn into hiss and a very loud one isn't crushed.
+// Adaptive volume targets -11.2 LUFS, the mean of seven game songs measured
+// through the XMA path (bgm_tmp_06, 07, 14 and the four BGM_SYSTEM songs).
+// Limited to 12 dB either way so near-silent files don't become hiss.
 constexpr double kTargetLufs = -11.2;
 constexpr double kMaxChangeDb = 12.0;
 
@@ -100,7 +98,6 @@ void Library::Scan(const std::filesystem::path& root, const std::vector<std::str
     }
     const std::string where = "CUSTOM_MUSIC/" + dir_name;
 
-    // The audio files, by name.
     std::vector<std::filesystem::path> files;
     for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
          it.increment(ec)) {
@@ -120,7 +117,6 @@ void Library::Scan(const std::filesystem::path& root, const std::vector<std::str
     }
     std::sort(files.begin(), files.end());
 
-    // metadata.xml, if any.
     Metadata metadata;
     const auto xml = dir / kMetadataName;
     if (std::filesystem::is_regular_file(xml, ec)) {
@@ -286,19 +282,68 @@ double Library::GameWeight(const std::string& category, const std::string& name)
   return 1;
 }
 
+std::vector<double> Library::TrackWeights(const Folder& folder,
+                                          std::vector<std::filesystem::path>* played,
+                                          const std::filesystem::path* not_path) {
+  std::vector<double> weights;
+  for (const auto& e : folder.entries) {
+    weights.push_back(e.weight);
+  }
+  // Playlist: tracks played this round sit out until every track has played.
+  std::filesystem::path last;
+  if (played) {
+    std::vector<double> left = weights;
+    double total = 0;
+    for (size_t i = 0; i < left.size(); i++) {
+      if (std::find(played->begin(), played->end(), folder.entries[i].choice.path) !=
+          played->end()) {
+        left[i] = 0;
+      }
+      total += left[i];
+    }
+    if (total > 0) {
+      weights = std::move(left);
+    } else if (!played->empty()) {
+      // The round is over. The next one doesn't start with the track that
+      // ended this one.
+      last = played->back();
+      if (!not_path) {
+        not_path = &last;
+      }
+      played->clear();
+    }
+  }
+  // Not `not_path` again, unless it's the only one left.
+  if (not_path) {
+    double others = 0;
+    for (size_t i = 0; i < weights.size(); i++) {
+      if (folder.entries[i].choice.path != *not_path) {
+        others += weights[i];
+      }
+    }
+    if (others > 0) {
+      for (size_t i = 0; i < weights.size(); i++) {
+        if (folder.entries[i].choice.path == *not_path) {
+          weights[i] = 0;
+        }
+      }
+    }
+  }
+  return weights;
+}
+
 std::optional<Substitute> Library::PickSubstitute(const std::string& category,
-                                                  const std::string& blocked,
-                                                  std::mt19937& rng) const {
+                                                  const std::string& blocked, std::mt19937& rng,
+                                                  std::vector<std::filesystem::path>* played) const {
   const Folder* f = Find(category);
   if (!f) {
     return std::nullopt;
   }
   // The folder's tracks, then the game songs it lists (but the blocked one).
-  std::vector<double> weights;
+  std::vector<double> weights = TrackWeights(*f, played, nullptr);
   double total = 0;
-  for (const auto& e : f->entries) {
-    weights.push_back(e.weight);
-    total += e.weight;
+  for (const double w : weights) {
+    total += w;
   }
   for (const auto& g : f->game) {
     const double w = SameName(g.name, blocked) ? 0 : g.weight;
@@ -313,6 +358,9 @@ std::optional<Substitute> Library::PickSubstitute(const std::string& category,
   Substitute s;
   if (i < f->entries.size()) {
     s.custom = f->entries[i].choice;
+    if (played) {
+      played->push_back(s.custom->path);
+    }
   } else {
     s.game = f->game[i - f->entries.size()].name;
   }
@@ -329,28 +377,19 @@ size_t Library::Count(const std::string& category) const {
 }
 
 std::optional<Choice> Library::Pick(const std::string& category, std::mt19937& rng,
-                                    const std::filesystem::path* not_path) const {
+                                    const std::filesystem::path* not_path,
+                                    std::vector<std::filesystem::path>* played) const {
   const Folder* f = Find(category);
   if (!f || Count(category) == 0) {
     return std::nullopt;
   }
-  std::vector<double> weights;
-  double others = 0;
-  for (const auto& e : f->entries) {
-    weights.push_back(e.weight);
-    if (!not_path || e.choice.path != *not_path) {
-      others += e.weight;
-    }
-  }
-  if (not_path && others > 0) {
-    for (size_t i = 0; i < weights.size(); i++) {
-      if (f->entries[i].choice.path == *not_path) {
-        weights[i] = 0;
-      }
-    }
-  }
+  const std::vector<double> weights = TrackWeights(*f, played, not_path);
   std::discrete_distribution<size_t> pick(weights.begin(), weights.end());
-  return f->entries[pick(rng)].choice;
+  const Choice& choice = f->entries[pick(rng)].choice;
+  if (played) {
+    played->push_back(choice.path);
+  }
+  return choice;
 }
 
 }  // namespace audio::music

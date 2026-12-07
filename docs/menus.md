@@ -1,12 +1,13 @@
 # Menus and settings
 
 The game's own options: where they're stored, the menus that edit them, and
-how those menus are built. The groundwork for adding our settings to the
-game's menus (plan: "Adding our settings", below).
+how those menus are built; the garage menus and the autosave; the boot up to
+the title screen. The groundwork for adding our settings to the game's menus
+(plan: "Adding our settings", below).
 
-Traced statically from `generated/` on 2026-11-04 (no runs yet). Addresses are
-guest addresses; "work" is the System menu's work object (below). Offsets are
-in bytes. Items marked "to confirm" need a run with logging.
+Traced statically from the generated code. Addresses are guest addresses;
+"work" is the System menu's work object (below). Offsets are in bytes. Items
+marked "to confirm" need a run with logging.
 
 ## The settings record in the save
 
@@ -34,14 +35,12 @@ converter) overlaps this record; the record's real start is end - 284.
 
 ## Volumes
 
-| Function | Name | What |
-|---|---|---|
-| `sub_821B80C8` | `Sound::SetSEVolume` | r3 = level 0-15: 0 gives 0.0, 15 gives 1.0, else level / 15. Sets XACT category `Default` through the audio object `[0x826B5960]` (vtable +116 the category lookup, +120 the volume) and keeps the value at `0x82606BC0` and `0x82606BC4`. |
-| `sub_821B8198` | `Sound::SetBGMVolume` | The same for category `Music`; keeps the value at `0x82606B74`. |
-| `sub_82110318` | `Sound::PlaySystemSE` | r3 = a system sound (0 decide, 2 cancel, 4 cursor move) through the audio object's +40. |
-
-Called from the System menu's sound page (`sub_821BF9E8`), the pause sound
-pages (`sub_8220C6C0`, `sub_8220EBE0`) and the System menu's load
+The volume functions (`SoundOptions::SetEffectsVolume`, `sub_821B80C8`, and
+`SoundOptions::SetMusicVolume`, `sub_821B8198`), their globals and the menu
+sounds (`MenuSound::Play`, `sub_82110318`) are in `docs/audio.md`, "Volumes"
+and "Menu and HUD effects (slot 0)". The menus call the volume functions
+from the System menu's sound page (`sub_821BF9E8`), the pause sound pages
+(`sub_8220C6C0`, `sub_8220EBE0`) and the System menu's load
 (`sub_821BA450`).
 
 ## The System menu (garage, `TXR_MenuSystem`)
@@ -129,8 +128,8 @@ How a page works (sound page, `sub_821BF9E8` with `sub_821BCB00`):
 
 - Left and right change the edited copy's value for the row: row 0 BGM and
   row 1 SE (clamped 0-15), row 2 the OK / Default pair (+708), row 3 the
-  music select. Changed volumes are applied at once (`Sound::Set*Volume`) so
-  they can be heard.
+  music select. Changed volumes are applied at once
+  (`SoundOptions::Set*Volume`) so they can be heard.
 - Accept on row 2: OK (+708 = 0) copies edited to applied and closes;
   Default (+708 = 1) copies defaults to edited. Accept on any other row moves
   to OK.
@@ -144,8 +143,8 @@ The game config page (`sub_821BF7C0`, with `sub_821BC938`) works the same
 way with four on/off rows and the pair on row 4, where OK is +708 = 1.
 
 The applied copy reaches the save through `MenuSystem::Store`; the save is
-written to the storage device by the save slot steps
-(`docs/functions.md`, "Saves").
+written to the storage device by the save slot steps ("Saving" below, and
+the `SaveGame::` rows in `docs/functions.md`).
 
 ### Game config
 
@@ -219,6 +218,39 @@ Named by the debug text their update prints first (`sub_821611F0`):
 stack each call, `MenuCursor` or `MenuList` for the rows, a UI movie for the
 look.
 
+## The car shop's color select (two-tone swatches)
+
+- `sub_82182650` (`CarShop::OpenColorSelect`; called from two places): the
+  car shown (the dealer list `[0x826C7E9C]`: entries table at +1136, picked
+  by +48 + +52) and its paints (spec +8376 the count; more than 9 scroll).
+  Per paint a 32-byte record (`VirtualAlloc`): +16 hue, +20 saturation x
+  `[0x820021C0]`, +24 value plus a bump by type (`[0x82002FD4]` for type 1,
+  `[0x82002FD8]` the others; clamped to 255) x the same, then
+  `sub_8226F9D8` (HSV to RGB) x `[0x82000C54]` into +0, +4, +8 as ints. The
+  records go in the dealer list's array at +1140 (count +1192). Only the
+  main color is read.
+- `sub_82180570` (`ColorSelect::Refresh`): the visible rows (at most 9 from
+  the scroll offset), each UI movie node 26's child, and `sub_8217F160`.
+- `sub_8217F160` (`Swatch::SetColor`): the row's child 2 (`UiMovie::Child`)
+  gets the record's RGB (+56, +60, +64).
+- The rows in the XMD: scene `color_setNN` with the group `Null_color_sel`
+  (children 1-3), `color_cover`, `color` (child 2, the pill) and
+  `color_frame`. The same rows are in 22554, 22567, 22571, 22585 and 22588.
+
+SBX PC's two-tone swatches (`src/hooks/paint_swatches.cpp`,
+`--two_tone_swatches`): the five screens in
+`PATCH_DATA/BUILD/TXR/BUILD/UI/` have a `color_lower` picture in each row,
+a copy of the pill last in the scene (behind the pill, under the cover,
+outside `Null_color_sel`; the other children keep their numbers), and the
+pill cut to its top half (made 2026-12-03 by a one-off script). After `Swatch::SetColor` the hook gives `color_lower`
+the pill's color, or on a two-tone car the paint's second color made the
+same way. Two-tone by default: the L86, T86 and SUPRA70 (the cars with
+pair-1004 materials, `docs/game_data.md` "Paint"); changed per car in
+`PATCH_DATA/BUILD/TXR/BUILD/CARS/PAINT.xml` (`<Car Id="SUPRA70"
+TwoTone="0"/>`). A screen without `color_lower` is left as it is; one with
+it whose rows aren't colored by `Swatch::SetColor` would show the copy's
+own color (white), so only screens that use it get the patch.
+
 ## How the garage menus open and close
 
 ### State tables
@@ -234,7 +266,7 @@ it.
 | Function | Name | What |
 |---|---|---|
 | `sub_821062E8` | `StateTable::Add` | r3 = the handler object, r4 = the key `{state, message id, 0, 0}`, r5 = the entry (+0 the callback, +28 the next state; 0 keeps the state). Entries are 48 bytes at +16; the count is at +9600 (up to 200). |
-| `sub_82106410` | `StateTable::Dispatch` | r3 = the handler object, r4 = the message: finds the entry for (+9604, the message id), returns it, and sets +9604 to its next state. |
+| `sub_82106410` | `StateTable::Handle` | r3 = the handler object, r4 = the message: finds the entry for (+9604, the message id), returns it, and sets +9604 to its next state. |
 | `sub_82194E48` | `GarageMode::Init` | Makes the garage's menus and registers each one's table (below). |
 
 Messages are posted inline (no shared function): the poster bumps the
@@ -284,7 +316,9 @@ on every entry to the garage), before state 5.
 |---|---|---|
 | `sub_8228CEE8` | `SaveGame::Write` | Starts writing the whole save object (`GameData::Get(0)`, 129,200 bytes) as `TXR360:\TXR_DATA_1`, display name from the date (`sub_82294300`), through `sub_820A0678` (the save slots' request, `[0x826AD970]` vtable +60). Asynchronous. |
 | `sub_8228CFA8` | `SaveGame::Read` | The same for loading. |
+| `sub_8228CDD0` | `SaveGame::DeviceState` | r3 = 0: the save device's state: 1 no storage device, 3 idle; a write runs 7, 5, 6 and back to 3. |
 | `sub_8228CE08` | `SaveGame::Status` | r3 = 0: the request's state, 0-5 (`sub_820A02E0`). Which value is "done" is to confirm. |
+| `sub_8228CE40` | `SaveGame::Pump` | The save's pump. |
 | `sub_8228CD98` | `SaveGame::Finish` | r3 = 0: acknowledges the finished request (`sub_820A03F0`). |
 | `sub_8228D228`, `sub_8228D370` | | Replay save and load (`rep_%d_...`, 1,334,880 bytes). |
 
@@ -295,20 +329,131 @@ save / load menu (`sub_821A0E00`, `sub_821A1958`). Shops, tuning and races
 change the save object in memory; nothing reaches the storage device until
 one of those runs.
 
-`src/hooks/autosave.cpp` (`--autosave`, off by default; built 2026-11-06, not
-yet tested) saves through the same calls when the garage top is active
-again after the tuning shop, car setup, car shop, garage car or number plate
-menu, or after a day of racing. It waits for `SaveGame::Status` 4 (what the
-System menu's save step `sub_821C0B80` waits for), calling `sub_8228CE40` after
-each read as that step does, then `SaveGame::Finish`; it skips when
-`sub_8228CDD0` answers 1 (the System menu shows an error then) or a save is
-already running. `--log_autosave` logs every state change and every message
-other than 0 and 1 that a handler object takes, and the save's status values:
-the run that confirms the ids above.
+### The autosave
+
+`src/hooks/autosave.cpp` (`--autosave`, off by default) saves when the
+player is back at the garage top after a day of racing or after a shop or
+car menu. It follows the garage menus through `StateTable::Handle`
+(`sub_82106410`), whose override in `src/hooks/title_screen.cpp` hands each
+dispatch to it:
+
+- A menu opens on its open message in state 9 (dormant). The last one
+  opened is kept: 12 tuning shop, 18 or 19 car setup, 10 car shop, 23
+  garage car, 28 number plate. The System menu (14) saves on its own and
+  the rival list (21) changes nothing, so neither counts.
+- The garage top is the object `PostRace::Check` (`sub_8218C240`, its load
+  step) runs for, which happens on every entry to the garage. When the top
+  becomes active again (state 5) or takes message 6 ("back to the garage
+  top"), the menu that just closed decides whether to save.
+- A race drawn (`Race::DrawStep`, `sub_82159540`) after the garage was
+  first entered marks a day of racing, and the top's next activation
+  saves. The title screen's attract race comes before any garage, so it
+  doesn't count; a course-in cancelled before racing draws no race. Message
+  ids mean other things in races, so a drawn race also forgets the last
+  menu.
+
+The save goes through the game's own `SaveGame::Write`, so the file is the
+one a manual save writes. It's followed as the game's save / load menu
+follows its own: the write starts with the device state at 3 (idle), and
+after it only the device state is read, about once a tick while the top is
+active; the save is done once the state has left 3 and come back.
+
+- The state 1 (no storage device; the System menu shows an error then)
+  skips the save.
+- While the device isn't idle (another save or load running) it waits, up
+  to 10 s, then gives up.
+- A save that hasn't finished after 20 s, or a device state of 1 during
+  it, is logged as failed ("the game may not be saved").
+- No second save starts while one runs.
+- A short notice shows on the overlay ("Saved", "Autosave skipped: no save
+  device", "Autosave failed") instead of the game's saving window.
+
+`SaveGame::Status` stays 0 for these saves (it's the System menu's), and
+calling the pump (`sub_8228CE40`) or `SaveGame::Finish` around the write
+hangs a later manual save, so the autosave calls neither. The System
+menu's own save step (`sub_821C0B80`) reads `SaveGame::Status` and calls
+the pump after each read.
+
+`--log_autosave` logs every state change of a handler object and every
+message other than the tick (1) and the draw (0) that it has an entry for,
+which object is the garage top, the device states during an autosave, and
+every save call, the game's and the autosave's (device state, Status, pump,
+Finish, Read, Write), with its caller and result. Still to confirm with it:
+the open ids, that the top's activation is seen, and `SaveGame::Status`'s
+values.
+
+## Boot, title and the intro movie
+
+The boot plays the boot movie (`OPENING.wmv`, loose file 22812;
+`Boot::WaitForMovie`, `sub_82107D80`, runs each tick while it plays and
+ends on a button press if it's skippable, or once `Movie::IsFinished`
+returns 1 and its +9608 is 1). Then the front end: its state objects at
+`[0x8280DE3C]`, `[0x8280DE40]` and `[0x8280DE44]` are made when the boot
+movie ends.
+
+1. **The splash.** `Splash::Run` (`sub_8221EC18`, r3 its step) plays UI
+   movie file 22591, key 46: the Genki logo, then the warning. Once (step
+   flag +0 clear) it starts the movie's named animation 0
+   (`UiMovie::PlayNamed`) and sets +0 to 1; then it runs the movie each
+   tick (`UiMovie::Run`) and, when it's no longer going, hands over to the
+   title: the front end's state object (`[0x8280DE38]`) gets +8 = -1 and
+   +12 = 5, and +0 is cleared.
+2. **The title screen.** `TitleScreen::Update` (`sub_8221FC48`) counts idle
+   ticks in +36 of the object at `[0x8280DE44]`, during the splash too, and
+   at 600 (20 s at 30 Hz) sets the object's state (+4) to 5, which loads an
+   attract race. The title itself (the logo and "press start") is UI movie
+   file 22557.
+
+SBX's additions (`src/hooks/intro_movie.cpp`, `src/hooks/title_screen.cpp`):
+
+- **The intro movie** (`--intro_movie`, off by default). When the title's
+  UI movie first starts (`UiMovie::Play` or `UiMovie::PlayNamed` for the key
+  `UiMovies::Open` gave file 22557), a movie of SBX's own plays before the
+  title: `INTRO`, any extension, case ignored, in the cutscenes' language's
+  `MOVIE` folder (`ADDON_DATA/LANGUAGE/<code>/MOVIE/`, `src/movies/movie.h`),
+  else in `PATCH_DATA/TXR/MOVIE/`; any file the player reads
+  (`src/movies/player.h`). Without one it logs an error and the title
+  follows. `--skip_cutscenes` skips it.
+- **The freeze.** While the intro plays the front end is frozen: every
+  main-loop pass is render-only (`src/subtick/renderer_hooks.cpp`), so no
+  Update runs (no idle count, no UI movie steps, no start). The game's
+  audio is paused because `src/audio/native_audio.cpp` takes none of the
+  game's frames, so its mixer and the music stand still. The movie is
+  drawn over the frozen frame at the frame's end, before the front buffer's
+  resolve (`src/renderer/replay_hooks.cpp`).
+- **Skipping it.** A or Start skips the intro; the front end then stays
+  frozen until the button is let go, so the same press isn't the title's
+  start. A and Start are read from the SDK's input system (the pads, and the
+  keyboard with the SDK's `mnk_mode`), the state the game polls, for all
+  four users.
+- **`--skip_splash`** (off). `Splash::Run` makes its hand-over on its first
+  tick without playing the splash. Only skipping the animation would leave
+  `UiMovie::Run` going and the boot on black. The splash movie still loads
+  and is deleted by the game as usual.
+- **`--skip_cutscenes`** (off; read by `src/movies/movie.cpp`). Every game
+  movie opens as a missing file would, so it ends at once and the game
+  carries on. Failing the game's own open of the movie file instead shows
+  the dirty-disc error.
+- **`--attract_after_s`** (0, the game's 20 s). Once the idle count reaches
+  the wait, it jumps to one short of 600, so the attract race starts on
+  the next tick. For automated runs.
+- **`--log_boot_modes`** logs the boot's scene updates, dispatches and the
+  boot movie's wait, and the UI movies opened and started until the title,
+  to check the title's movie is the one the intro waits for.
+
+### The movie player
+
+The game's `Movie` class (vtable slots 0-7) runs on SBX's own player
+(`src/movies/`, `src/hooks/movies.cpp`): FFmpeg's asf demuxer with the wmv3
+and wmav2 decoders (mov with hevc/h264/ac3/aac for loose MP4s). Frames are
+drawn by the renderer (`Passes::DrawMovie`, a YUV shader, `movie.frag`) and
+the sound is mixed into SBX's audio output. The game's movie library (about
+580 functions) no longer runs. Which files it plays (the disc's, a
+language's, the intro): `docs/game_data.md`, "Loose files".
 
 ## Adding our settings (plan)
 
-See the project plan for the reasoning; in short:
+Not built yet. In short:
 
 1. A new page in the System menu: a new row in the mode table, and states
    from 15 up handled by our code before `MenuSystem::Input` and

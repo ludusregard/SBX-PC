@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Needs src/debug/state_capture.cpp (not in this project yet). Read a state capture written by --capture_dir (src/debug/state_capture.cpp).
+"""Read a state capture written by --capture_dir. Needs
+src/debug/state_capture.cpp, which SBX PC doesn't have yet.
 
 Usage: read_capture.py <capture_dir>   prints a summary of what was recorded.
 Import it and use read_records() for analysis.

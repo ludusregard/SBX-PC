@@ -1,71 +1,46 @@
-// The cars' world matrices and the main camera between ticks (--subtick).
+// The cars' world matrices and the camera passes between ticks (--subtick).
 //
-// Cars. A car's world matrix (car+16, 4x4 row-major: three rotation rows, then
-// the position row) is set once a tick; Car::DrawUpdate (sub_820DA930) draws
-// the car's parts with it. Car::DrawUpdate runs once per view in the race
-// draw, so each car is recorded once per game tick (by the pacer's tick
-// count). Every pass in a race, before Race::DrawStep, the matrix of every car
-// recorded this tick is blended between its last two poses by the frame's
-// progress through the tick, and put back after the step. On a logic pass,
-// cars whose matrix already holds the new pose are recorded before the blend;
-// the rest are recorded by Car::DrawUpdate, which on a logic pass is where the
-// new pose first shows up (the game sets it during the draw), so
-// Car::DrawUpdate also draws from the blend. A matrix is put back only if it
-// still holds the blend. A pose is blended only across consecutive ticks, and
-// not across a move of more than 8 m (a car recycled elsewhere). The blend
-// lerps the position and each rotation row, keeping each row's length, so a
-// car's scale is kept.
+// Cars: the world matrix (car+16, 4x4 row-major, position row last) is set
+// once a tick and drawn by Car::DrawUpdate (sub_820DA930), once per view.
+// Around Race::DrawStep each car is blended between its last two poses and
+// put back only if it still holds the blend. On a logic pass the game sets the
+// new pose during the draw, so Car::DrawUpdate records and blends too. No
+// blend across non-consecutive ticks or a move over kCut (a recycled car).
+// Rotation rows are lerped keeping their length, so scale is kept.
 //
-// Cameras. The game's views are camera passes (an array at 0x826AA8E0, 592
-// bytes a pass; pass 0 is the main camera, others the rear-view mirror and
-// the like). CameraPass::Update (sub_820A3B98) builds a pass's view (+16) and
-// view-projection (+144 = view times projection +80) from its eye (+400),
-// target (+416), up (+432) and roll (+448), several times a Draw. Every pass
-// is blended the same way, keyed by its address: each call on a pass in a
-// race is matched by its order within the main loop pass, the logic pass
-// records what each call is given, and on every pass a call given exactly the
-// tick's values builds the view from the blend instead. Calls given anything
-// else are left alone. A cut isn't blended: one of the game's own camera
-// switches (CarTransforms_GameCameraCut, from subtick/camera_cuts.cpp).
-// (A motion test, the camera breaking from its motion, was the fallback for
-// switches the game doesn't report until 2026-11-18: it cut where nothing
-// switched, such as unpausing at speed, which made the car jitter for a
-// tick, and didn't catch the garage's switches.)
-// (Only pass 0 was blended at first: the mirror then drew the blended cars
-// from the tick's camera, and they juddered in it as they used to on screen.)
+// Cameras: camera passes at 0x826AA8E0, 592 bytes each (pass 0 the main
+// camera). CameraPass::Update (sub_820A3B98) builds view (+16) and
+// view-projection (+144 = view * projection +80) from eye (+400), target
+// (+416), up (+432) and roll (+448), several times a Draw. Calls on a pass are
+// matched by their order within the main loop pass; a call given exactly the
+// tick's values builds from the blend instead. The game's camera switches
+// (camera_cuts.cpp) aren't blended.
 //
-// The blended eye, target, up and roll stay in the pass until the next pass
-// starts (CarTransforms_EndFrame puts the tick's values back before any game
-// logic runs): the draw reads them besides the view, for the camera position
-// the cars' reflections are worked out against (0x8264EA40, set per view by
-// sub_820C5BA0 from the eye) and for which way the light glows' billboards
-// face (sub_8209C800).
+// The blend stays in the pass until CarTransforms_EndFrame: the draw also
+// reads the eye for the cars' reflections (0x8264EA40, set per view by
+// sub_820C5BA0) and the light glows' billboards (sub_8209C800).
 //
-// The cars are drawn with whatever +144 holds when they draw: Race::DrawStep
-// draws the cars (sub_820C5BA0) before its own camera updates (sub_820F5F48).
-// On a logic pass the Update message has already rebuilt the passes it
-// updates for the frame, but on a render-only pass the Update is skipped, so
-// CarTransforms_RebuildCamera makes those calls before Race::DrawStep: one
-// for each pass the last logic pass updated before its draw step.
+// Race::DrawStep draws the cars (sub_820C5BA0) before its own camera updates
+// (sub_820F5F48), so they use whatever +144 holds. A render-only pass skips the
+// Update message, so CarTransforms_RebuildCamera redoes its camera calls first.
 //
-// The menus' garage stage (the turning car and the camera around it,
-// sub_8217DD48) is drawn again on render-only passes in the menus
-// (per_frame_logic.cpp). Its camera calls are blended the same way, counted
-// only within the stage's steps, so a camera update elsewhere in a menu's
-// pass doesn't shift the order. The car is blended by Car::DrawUpdate, as in
-// a race.
+// The menus' garage stage (sub_8217DD48) is blended the same way, its calls
+// counted only within the stage's steps.
 //
-// Wheel spin and steering still change once a tick.
+// Wheel spin and steering still change once a tick. See docs/functions.md.
 
 #include "subtick/car_transforms.h"
 
 #include "base/settings.h"
+#include "renderer/debug_camera.h"
+#include "renderer/renderer.h"
 #include "hooks/native_calls.h"
 #include "subtick/frame_pacer.h"
 #include "subtick/game_messages.h"
 
 #include <fmt/format.h>
 #include <rex/logging.h>
+#include "base/log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,15 +53,12 @@
 SBX_SETTING_DECLARE(bool, subtick);
 
 SBX_SETTING_BOOL(log_record_matrix, false, "Logging", "Debugging",
-                 "Log the first 40 view-projections the recorder draws with (which camera the race world uses)");
-SBX_SETTING_BOOL(subtick_camera_cuts, true, "Graphics", "Frame Rate",
-                 "Don't blend the camera across the game's own camera switches: a mode "
-                 "change (the view button, the race start), the chase camera's reset, a TV "
-                 "camera change, a scripted camera's shot change (subtick/camera_cuts.cpp)");
-SBX_SETTING_BOOL(log_camera_cuts, false, "Logging", "Game",
-                 "Log each camera cut and the game's switch that made it");
-SBX_SETTING_INT(camera_fov, 0, "Graphics", "Camera",
-                "Vertical field of view of the main camera, in degrees (10 to 170); 0 is the game's own");
+                 "First 40 view-projections the recorder uses.");
+SBX_SETTING_BOOL(subtick_camera_cuts, true, "Graphics", "Game/Frame Rate",
+                 "No camera blending across the game's camera switches.");
+SBX_SETTING_BOOL(log_camera_cuts, false, "Logging", "Game", "Camera cuts and camera passes.");
+SBX_SETTING_INT(camera_fov, 0, "Graphics", "Game/Camera",
+                "Vertical FOV in degrees (10-170). 0: game default.");
 
 namespace subtick {
 
@@ -98,12 +70,12 @@ constexpr float kCut = 8.0f;
 
 constexpr uint32_t kCameraState = 400;  // eye, target, up, roll
 constexpr int kCameraFloats = 13;       // eye xyzw, target xyzw, up xyzw, roll
-constexpr int kMaxCameraCalls = 16;     // CameraPass::Update calls on one camera a pass
+constexpr int kMaxCameraCalls = 16;     // per camera per pass
 
 struct Pose {
   float prev[16] = {};
   float cur[16] = {};
-  uint64_t tick = ~0ull;  // the game tick that last recorded it
+  uint64_t tick = ~0ull;  // last recording tick
 };
 
 std::map<uint32_t, Pose> g_poses;  // by car address
@@ -112,20 +84,15 @@ struct CameraPose {
   float prev[kCameraFloats] = {};
   float cur[kCameraFloats] = {};
   uint64_t tick = ~0ull;
-  // The last of the game's camera cuts (g_game_cuts) this pose has taken.
-  uint64_t game_cut = 0;
+  uint64_t game_cut = 0;  // last g_game_cuts taken
 };
 
-// The game's camera switches (CarTransforms_GameCameraCut), counted. Each
-// pose takes a new one as a cut at its next record, so a pose recorded
-// before the switch in its tick is cut on the tick its new values show.
+// The game's camera switches. Each pose takes a new one as a cut at its next
+// record, so a pose recorded before the switch is cut when its new values show.
 uint64_t g_game_cuts = 0;
 const char* g_game_cut_reason = "";
-// Cuts of the main camera (pass 0 in a race, the garage's in the menus):
-// counted, and the last tick with one, for the effects that
-// keep frames (CarTransforms_CameraCutSerial, _CameraCutThisTick). A pass
-// updated before the switch in its tick is cut a tick later (its values
-// change then), so a switch can make two ticks in a row with a cut.
+// Main camera cuts (pass 0 in a race, the garage's in the menus). A switch can
+// give two ticks in a row with a cut, for the reason above.
 uint64_t g_view_cuts = 0;
 uint64_t g_view_cut_tick = ~0ull;
 uint64_t g_game_cut_tick = ~0ull;  // the last tick the game reported a switch
@@ -135,26 +102,22 @@ constexpr int kMaxLoggedCuts = 400;
 // One camera pass.
 struct Camera {
   std::vector<CameraPose> poses;  // by the call's order within the main loop pass
-  uint64_t counted_pass = ~0ull;  // the main loop pass the calls are being counted in
+  uint64_t counted_pass = ~0ull;  // main loop pass the calls are counted in
   int call = 0;
-  // Updated by the last logic pass before its draw step (by the Update
-  // message): rebuilt before the draw step on render-only passes.
+  // Updated by the Update message: rebuilt on render-only passes.
   bool updated_before_draw = false;
-  // The blend written into the pass this frame, kept there until the next
-  // main loop pass starts, and the tick's values it replaced.
+  // The blend held in the pass until the next main loop pass, and the tick's
+  // values it replaced.
   bool held = false;
   float raw[kCameraFloats];
   float blend[kCameraFloats];
 };
 
 std::map<uint32_t, Camera> g_cameras;  // by the camera pass's address
-bool g_in_draw_step = false;           // between Race::DrawStep's start and end
-// In the menus, between CarTransforms_MenuStageBegin and End (a garage
-// stage step, per_frame_logic.cpp).
+bool g_in_draw_step = false;
 bool g_in_menu_stage = false;
-// Between CarTransforms_MenuSceneBegin and End (with or without --subtick):
-// the camera passes updated there on main loop pass g_menu_scene_pass, in
-// order. Each new set is logged once, to show which passes the menus use.
+// Camera passes a menu scene updated on g_menu_scene_pass, in order (with or
+// without --subtick). Each new set is logged once.
 constexpr uint32_t kCameraPasses = 0x826AA8E0;  // 592 bytes a pass
 constexpr uint32_t kCameraPassSize = 592;
 int g_menu_scene_depth = 0;
@@ -162,11 +125,9 @@ uint64_t g_menu_scene_pass = ~0ull;
 std::vector<uint32_t> g_menu_scene_cameras;
 std::set<std::string> g_logged_menu_scene_cameras;
 
-// The CameraPass::Update wrapper, in a menu scene: notes the pass.
 void NoteMenuSceneCamera(uint32_t address) {
   const uint64_t pass = GameMessages_PassNumber();
   if (pass != g_menu_scene_pass) {
-    // The last pass's set, logged once.
     if (!g_menu_scene_cameras.empty()) {
       std::string passes;
       for (uint32_t camera : g_menu_scene_cameras) {
@@ -178,7 +139,8 @@ void NoteMenuSceneCamera(uint32_t address) {
       }
       if (g_logged_menu_scene_cameras.size() < 16 &&
           g_logged_menu_scene_cameras.insert(passes).second) {
-        REXLOG_INFO("menu scene camera passes:{}", passes);
+        SBX_REXLOG_INFO_IF(log_camera_cuts,
+                           "menu scene camera passes:{}", passes);
       }
     }
     g_menu_scene_pass = pass;
@@ -244,7 +206,6 @@ float Progress() {
   return std::clamp(GetFramePacer().FrameProgress(), 0.0f, 1.0f);
 }
 
-// Takes `now` as the car's pose for `tick`.
 void TakePose(Pose& pose, bool fresh, uint64_t tick, const float* now) {
   bool consecutive = !fresh && pose.tick + 1 == tick;
   bool cut = consecutive && Distance3(now + 12, pose.cur + 12) > kCut;
@@ -257,10 +218,9 @@ void TakePose(Pose& pose, bool fresh, uint64_t tick, const float* now) {
   pose.tick = tick;
 }
 
-// Before a CameraPass::Update call on a camera pass: records the tick's
-// values on a logic pass, and writes the blend if the call is given the
-// tick's values (or the blend already written this frame, which stands for
-// them).
+// Before a CameraPass::Update call: records the tick's values on a logic
+// pass, and writes the blend if the call is given the tick's values (or this
+// frame's blend, which stands for them).
 void CameraBegin(uint8_t* base, uint32_t address) {
   Camera& camera = g_cameras[address];
   uint64_t pass = GameMessages_PassNumber();
@@ -325,16 +285,13 @@ void CameraBegin(uint8_t* base, uint32_t address) {
   camera.held = true;
 }
 
-// --camera_fov: scales the main camera's projection (pass 0; the projection is
-// at +80, row-major, so P00 is at +80 and P11 at +100). It runs after the
-// game's update, because the update can rebuild the projection (a virtual call
-// before the matrix multiply) and so would overwrite a change made before it.
-// After a change the view-projection (+144) is rebuilt as view (+16) times the
-// projection, the same product the game makes. P11 is cot(fov / 2) and P00 is
-// P11 / aspect, so both take the same factor and the aspect is kept. The
-// game's own values are kept while the flag is off, and when the game writes
-// the projection again (anything other than what this wrote is taken as the
-// game's).
+// --camera_fov: scales pass 0's projection (+80 row-major: P00 +80, P11 +100).
+// Runs after the game's update, which can rebuild the projection. P11 is
+// cot(fov / 2) and P00 is P11 / aspect, so one factor keeps the aspect. Any
+// projection other than what this wrote is taken as the game's.
+// --aspect_ratio: the renderer draws the 3D view wider by
+// Renderer_FrameAspect (or narrower below 16:9) at the game's 1024x576, so P00
+// is divided by it: the same vertical view, more of it across (hor+).
 constexpr uint32_t kMainCamera = 0x826AA8E0;
 constexpr uint32_t kProjectionP00 = 0x50;
 constexpr uint32_t kProjectionP11 = 0x64;
@@ -343,14 +300,49 @@ constexpr uint32_t kView = 0x10;
 constexpr uint32_t kViewProjection = 0x90;
 constexpr float kPi = 3.14159265358979f;
 
+// The debug camera's pass (renderer/debug_camera.h), and its values from
+// before, put back when it's off.
+uint32_t g_debug_pass = 0;
+float g_debug_saved[kCameraFloats] = {};
+constexpr float kDebugTargetDistance = 10.0f;
+// The signs of the game view's up and forward axes against the pose's, for
+// building the view when the update ignores our eye.
+float g_debug_up_sign = 1.0f, g_debug_forward_sign = 1.0f;
+bool g_debug_logged_rebuild = false;
+// The pass's depth rows (P22, P32) when the camera started, put back after:
+// the debug camera's near plane is closer (kDebugNear) to fly up to things.
+float g_debug_saved_p22 = 0.0f, g_debug_saved_p32 = 0.0f;
+constexpr float kDebugNear = 0.1f;  // meters
+
+// Writes the debug camera's pose into the pass before the game's update
+// builds from it: the eye, a target ahead, the up vector (roll included),
+// and the game's own roll set to 0.
+void WriteDebugPose(uint8_t* base, uint32_t address) {
+  const renderer::debug_camera::Pose& pose = renderer::debug_camera::Current();
+  float state[kCameraFloats];
+  ReadFloats(base, address + kCameraState, state, kCameraFloats);
+  for (int i = 0; i < 3; i++) {
+    state[i] = pose.eye[i];
+    state[4 + i] = pose.eye[i] + pose.forward[i] * kDebugTargetDistance;
+    state[8 + i] = pose.up[i];
+  }
+  state[12] = 0.0f;
+  WriteFloats(base, address + kCameraState, state, kCameraFloats);
+}
+
 struct MainFov {
   bool applied = false;
-  float game_p00 = 0, game_p11 = 0;
+  float game_p00 = 0, game_p11 = 0, game_p22 = 0, game_p32 = 0;
   float applied_p00 = 0, applied_p11 = 0;
 };
+// Row 2 (z) and 3 (w) of the projection: P22 +120, P23 +124, P32 +136, P33
+// +140. A perspective projection's depth is z / w = P22 + P32 / w, w the view
+// distance; the game's is reversed (1 at the near plane, 0 at the far).
+constexpr uint32_t kProjectionP22 = 0x78, kProjectionP23 = 0x7C;
+constexpr uint32_t kProjectionP32 = 0x88, kProjectionP33 = 0x8C;
 MainFov g_main_fov;
 
-// view-projection (+144) = view (+16) times projection (+80), as the game builds it.
+// +144 = view (+16) * projection (+80), as the game builds it.
 void RebuildViewProjection(uint8_t* base, uint32_t address) {
   float view[16];
   float projection[16];
@@ -372,6 +364,32 @@ void RebuildViewProjection(uint8_t* base, uint32_t address) {
   }
 }
 
+// The debug camera's near plane: kDebugNear where the projection's is
+// farther (a perspective one; the game's depth is reversed or not). True if
+// it changed the projection.
+bool DebugCameraNear(uint8_t* base, uint32_t address) {
+  const float a = guest::LoadFloat(base, address + kProjectionP22);
+  const float b = guest::LoadFloat(base, address + kProjectionP32);
+  const float at_0 = a != 0.0f ? -b / a : 0.0f, at_1 = a != 1.0f ? b / (1.0f - a) : 0.0f;
+  const bool perspective = guest::LoadFloat(base, address + kProjectionP23) == 1.0f &&
+                           guest::LoadFloat(base, address + kProjectionP33) == 0.0f &&
+                           std::isfinite(at_0) && std::isfinite(at_1) && at_0 > 0.0f &&
+                           at_1 > 0.0f && at_0 != at_1;
+  if (!perspective) {
+    return false;
+  }
+  const bool reversed = at_1 < at_0;
+  const float near_plane = reversed ? at_1 : at_0, far_plane = reversed ? at_0 : at_1;
+  if (near_plane <= kDebugNear * 1.001f || far_plane <= kDebugNear) {
+    return false;
+  }
+  const float near_depth = reversed ? 1.0f : 0.0f, far_depth = 1.0f - near_depth;
+  const float p32 = (near_depth - far_depth) / (1.0f / kDebugNear - 1.0f / far_plane);
+  guest::StoreFloat(base, address + kProjectionP32, p32);
+  guest::StoreFloat(base, address + kProjectionP22, far_depth - p32 / far_plane);
+  return true;
+}
+
 void MainCameraFov(uint8_t* base, uint32_t address) {
   if (address != kMainCamera) {
     return;
@@ -388,15 +406,31 @@ void MainCameraFov(uint8_t* base, uint32_t address) {
     }
     g_main_fov.game_p00 = p00;
     g_main_fov.game_p11 = p11;
+    g_main_fov.game_p22 = guest::LoadFloat(base, address + kProjectionP22);
+    g_main_fov.game_p32 = guest::LoadFloat(base, address + kProjectionP32);
   }
-  int degrees = SBX_GET(camera_fov);
+  // The debug camera's field of view while it holds this pass.
+  float degrees = float(SBX_GET(camera_fov));
+  if (renderer::debug_camera::Active() && address == g_debug_pass) {
+    degrees = renderer::debug_camera::Current().fov;
+  }
+  // Below 16:9 the menus and the parking area are drawn 16:9, letterboxed
+  // (renderer/passes.cpp, boxed): no change there.
+  float aspect = renderer::Renderer_FrameAspect();
+  if (aspect < 1.0f && !GameMessages_InRace()) {
+    aspect = 1.0f;
+  }
   float new_p00 = g_main_fov.game_p00;
   float new_p11 = g_main_fov.game_p11;
-  if (degrees >= 10 && degrees <= 170) {
-    float target_p11 = 1.0f / std::tan(float(degrees) * kPi / 360.0f);
-    float scale = target_p11 / g_main_fov.game_p11;
-    new_p00 = g_main_fov.game_p00 * scale;
-    new_p11 = g_main_fov.game_p11 * scale;
+  const bool fov = degrees >= 10.0f && degrees <= 170.0f;
+  if (fov || aspect != 1.0f) {
+    if (fov) {
+      float target_p11 = 1.0f / std::tan(degrees * kPi / 360.0f);
+      float scale = target_p11 / g_main_fov.game_p11;
+      new_p00 = g_main_fov.game_p00 * scale;
+      new_p11 = g_main_fov.game_p11 * scale;
+    }
+    new_p00 /= aspect;
     g_main_fov.applied = true;
     g_main_fov.applied_p00 = new_p00;
     g_main_fov.applied_p11 = new_p11;
@@ -406,6 +440,29 @@ void MainCameraFov(uint8_t* base, uint32_t address) {
   if (new_p00 != p00 || new_p11 != p11) {
     guest::StoreFloat(base, address + kProjectionP00, new_p00);
     guest::StoreFloat(base, address + kProjectionP11, new_p11);
+  }
+  // Above 16:9: the near plane closer by the aspect
+  // squared, as the wider view's sides reach nearer things it would cut.
+  float new_p22 = g_main_fov.game_p22, new_p32 = g_main_fov.game_p32;
+  const float a = g_main_fov.game_p22, b = g_main_fov.game_p32;
+  // The view distances where the depth is 0 and 1.
+  const float at_0 = a != 0.0f ? -b / a : 0.0f, at_1 = a != 1.0f ? b / (1.0f - a) : 0.0f;
+  const bool perspective = guest::LoadFloat(base, address + kProjectionP23) == 1.0f &&
+                           guest::LoadFloat(base, address + kProjectionP33) == 0.0f &&
+                           std::isfinite(at_0) && std::isfinite(at_1) && at_0 > 0.0f &&
+                           at_1 > 0.0f && at_0 != at_1;
+  if (g_main_fov.applied && aspect > 1.0f && perspective) {
+    const bool reversed = at_1 < at_0;
+    const float near_plane = reversed ? at_1 : at_0, far_plane = reversed ? at_0 : at_1;
+    const float near_depth = reversed ? 1.0f : 0.0f, far_depth = 1.0f - near_depth;
+    const float closer = near_plane / (aspect * aspect);
+    new_p32 = (near_depth - far_depth) / (1.0f / closer - 1.0f / far_plane);
+    new_p22 = far_depth - new_p32 / far_plane;
+  }
+  if (perspective && (new_p22 != guest::LoadFloat(base, address + kProjectionP22) ||
+                      new_p32 != guest::LoadFloat(base, address + kProjectionP32))) {
+    guest::StoreFloat(base, address + kProjectionP22, new_p22);
+    guest::StoreFloat(base, address + kProjectionP32, new_p32);
   }
   if (was_applied || g_main_fov.applied) {
     RebuildViewProjection(base, address);
@@ -436,8 +493,7 @@ std::vector<CarTransformRestore> CarTransforms_BlendAll(uint8_t* base) {
   }
   uint64_t tick = GetFramePacer().TicksReleased();
   if (!GameMessages_IsRenderOnlyPass()) {
-    // Cars seen last tick whose matrix has already moved on hold the new
-    // pose: record it now, so this frame is blended too.
+    // Cars whose matrix already moved on hold the new pose: record it now.
     for (auto& [car, pose] : g_poses) {
       if (pose.tick + 1 != tick) {
         continue;
@@ -624,27 +680,128 @@ void CarTransforms_CameraFov(uint8_t* base, uint32_t address) {
   MainCameraFov(base, address);
 }
 
+bool CarTransforms_DebugCameraStart(uint8_t* base, uint32_t address,
+                                    renderer::debug_camera::Pose& pose) {
+  if (address == 0) {
+    return false;
+  }
+  float state[kCameraFloats];
+  ReadFloats(base, address + kCameraState, state, kCameraFloats);
+  // The screen's right: the view's first column (row vectors).
+  const float right[3] = {guest::LoadFloat(base, address + kView),
+                          guest::LoadFloat(base, address + kView + 16),
+                          guest::LoadFloat(base, address + kView + 32)};
+  const float p11 = guest::LoadFloat(base, address + kProjectionP11);
+  if (!std::isfinite(p11) || p11 <= 0.0f) {
+    return false;
+  }
+  for (int i = 0; i < 3; i++) {
+    pose.eye[i] = state[i];
+    pose.forward[i] = state[4 + i] - state[i];
+    pose.up[i] = state[8 + i];
+    pose.right[i] = right[i];
+  }
+  pose.fov = 2.0f * std::atan(1.0f / p11) * 180.0f / kPi;
+  float up_column = 0.0f, forward_column = 0.0f;
+  for (int i = 0; i < 3; i++) {
+    up_column += guest::LoadFloat(base, address + kView + 16 * i + 4) * pose.up[i];
+    forward_column += guest::LoadFloat(base, address + kView + 16 * i + 8) * pose.forward[i];
+  }
+  g_debug_up_sign = up_column < 0.0f ? -1.0f : 1.0f;
+  g_debug_forward_sign = forward_column < 0.0f ? -1.0f : 1.0f;
+  g_debug_saved_p22 = guest::LoadFloat(base, address + kProjectionP22);
+  g_debug_saved_p32 = guest::LoadFloat(base, address + kProjectionP32);
+  std::copy(state, state + kCameraFloats, g_debug_saved);
+  g_debug_pass = address;
+  return true;
+}
+
+void CarTransforms_DebugCameraStop(uint8_t* base) {
+  if (g_debug_pass) {
+    WriteFloats(base, g_debug_pass + kCameraState, g_debug_saved, kCameraFloats);
+    guest::StoreFloat(base, g_debug_pass + kProjectionP22, g_debug_saved_p22);
+    guest::StoreFloat(base, g_debug_pass + kProjectionP32, g_debug_saved_p32);
+    if (g_debug_pass == kMainCamera) {
+      g_main_fov.game_p22 = g_debug_saved_p22;  // --camera_fov's kept values too
+      g_main_fov.game_p32 = g_debug_saved_p32;
+    }
+    RebuildViewProjection(base, g_debug_pass);
+  }
+  g_debug_pass = 0;
+}
+
+void CarTransforms_DebugCameraBeforeUpdate(uint8_t* base, uint32_t address) {
+  if (renderer::debug_camera::Active() && address == g_debug_pass) {
+    WriteDebugPose(base, address);
+  }
+}
+
+void CarTransforms_DebugCameraAfterUpdate(uint8_t* base, uint32_t address) {
+  if (!renderer::debug_camera::Active() || address != g_debug_pass) {
+    return;
+  }
+  const renderer::debug_camera::Pose& pose = renderer::debug_camera::Current();
+  const bool nearer = DebugCameraNear(base, address);
+  float eye[3];
+  ReadFloats(base, address + kCameraState, eye, 3);
+  if (std::memcmp(eye, pose.eye, sizeof(eye)) == 0) {
+    if (nearer) {
+      RebuildViewProjection(base, address);
+    }
+    return;  // built from ours
+  }
+  // The update wrote its own eye: the view built here from the pose, with the
+  // game's axis signs (row vectors: the axes are columns, the eye's
+  // projections negated in the last row), and the view-projection after it.
+  if (!g_debug_logged_rebuild) {
+    g_debug_logged_rebuild = true;
+    SBX_LOG_INFO("debug camera: pass {:08X} took its own eye; its view is set after the update",
+                 address);
+  }
+  float forward[3], up[3];
+  for (int i = 0; i < 3; i++) {
+    forward[i] = pose.forward[i] * g_debug_forward_sign;
+    up[i] = pose.up[i] * g_debug_up_sign;
+  }
+  const float* axes[3] = {pose.right, up, forward};
+  for (int column = 0; column < 3; column++) {
+    float along_eye = 0.0f;
+    for (int row = 0; row < 3; row++) {
+      guest::StoreFloat(base, address + kView + 16 * row + 4 * column, axes[column][row]);
+      along_eye += axes[column][row] * pose.eye[row];
+    }
+    guest::StoreFloat(base, address + kView + 48 + 4 * column, -along_eye);
+  }
+  for (int row = 0; row < 3; row++) {
+    guest::StoreFloat(base, address + kView + 16 * row + 12, 0.0f);
+  }
+  guest::StoreFloat(base, address + kView + 60, 1.0f);
+  RebuildViewProjection(base, address);
+}
+
+void CarTransforms_ViewCut() {
+  g_view_cuts++;
+}
+
 }  // namespace subtick
 
-// CameraPass::Update: r3 = the camera pass. Builds its view from its eye,
-// target, up and roll. In a race, built from the blend between ticks
-// (above); the blend stays in the pass for the rest of the frame.
+// CameraPass::Update (sub_820A3B98): r3 = the camera pass.
 extern "C" REX_FUNC(sub_820A3B98) {
   REX_FUNC_PROLOGUE();
   const uint32_t pass = ctx.r3.u32;
+  subtick::CarTransforms_DebugCameraBeforeUpdate(base, pass);  // the debug camera's pose
   if (subtick::CarTransforms_CameraEnabled()) {
     subtick::CarTransforms_CameraBegin(base, pass);
   }
-  __imp__sub_820A3B98(ctx, base);
-  subtick::CarTransforms_CameraFov(base, pass);  // --camera_fov, after the game's update (any mode)
+  hooks::NativeCameras_PassUpdate(ctx, base);  // Our C++ (--native_cameras)
+  subtick::CarTransforms_CameraFov(base, pass);  // after the game's update
+  subtick::CarTransforms_DebugCameraAfterUpdate(base, pass);
   if (subtick::g_menu_scene_depth > 0) {
     subtick::NoteMenuSceneCamera(pass);
   }
 }
 
-// Recorder::RecordObject (sub_8257ACD0): r4 = the view-projection the object is
-// drawn with. --log_record_matrix logs each new address once: whether it is a
-// camera pass's view-projection (and which), the caller, and the first row.
+// Recorder::RecordObject (sub_8257ACD0): r4 = the object's view-projection.
 extern "C" REX_FUNC(sub_8257ACD0) {
   REX_FUNC_PROLOGUE();
   if (SBX_GET(log_record_matrix)) {

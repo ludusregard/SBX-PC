@@ -11,7 +11,8 @@ namespace renderer {
 namespace {
 
 constexpr uint32_t kMagic = 0x4C504253;  // "SBPL"
-constexpr uint32_t kVersion = 1;
+// 2: the state words' color format is gpu::Format.
+constexpr uint32_t kVersion = 2;
 enum Kind : uint32_t { kMicrocode = 1, kPipeline = 2 };
 
 void PutU32(std::vector<uint8_t>& out, uint32_t value) {
@@ -91,8 +92,8 @@ void PipelineList::Open(const std::filesystem::path& file, uint32_t state_words)
   PutU32(header, kMagic);
   PutU32(header, kVersion);
   PutU32(header, state_words);
-  // The records up to the first that's cut short or unknown (a write
-  // interrupted by the game closing): the file is cut back to there.
+  // A record cut short or unknown (a write interrupted at exit) and all
+  // after it are cut off.
   size_t keep = 0;
   if (data.size() >= header.size() && std::equal(header.begin(), header.end(), data.begin())) {
     keep = header.size();
@@ -151,9 +152,9 @@ void PipelineList::Open(const std::filesystem::path& file, uint32_t state_words)
     file_ = error ? nullptr : OpenFile(file, "ab");
   }
   if (!file_) {
-    ITC_LOG_WARN("native renderer: pipeline list: can't write {}", file.string());
+    SBX_LOG_WARN("renderer: pipeline list: can't write {}", file.string());
   }
-  ITC_LOG_INFO("native renderer: pipeline list {}: {} pipelines, {} shaders{}", file.string(),
+  SBX_LOG_INFO("renderer: pipeline list {}: {} pipelines, {} shaders{}", file.string(),
                records_.size(), microcode_.size(),
                keep == 0 && !data.empty() ? " (old file started over)" : "");
 }
@@ -196,7 +197,7 @@ void PipelineList::Append(uint32_t kind, const std::vector<uint8_t>& payload) {
   uint32_t head[2] = {kind, uint32_t(payload.size())};
   if (std::fwrite(head, sizeof(head), 1, file_) != 1 ||
       std::fwrite(payload.data(), payload.size(), 1, file_) != 1 || std::fflush(file_) != 0) {
-    ITC_LOG_WARN("native renderer: pipeline list: write failed; not writing more");
+    SBX_LOG_WARN("renderer: pipeline list: write failed; not writing more");
     std::fclose(file_);
     file_ = nullptr;
   }

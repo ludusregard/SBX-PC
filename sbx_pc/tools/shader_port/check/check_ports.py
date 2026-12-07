@@ -5,11 +5,9 @@ microcode: both run with the same random inputs (vkdiff), and every pixel
     python3 check_ports.py --translate <translate> --vkdiff <vkdiff>
         --specialize <specialize> --ports <folder of .vert/.frag> <shader files...>
 
-With --tolerance, checks hand-written shaders (compile_game.py --emit's
-sources) within a tolerance instead of bit for bit.
-
-Needs glslangValidator and spirv-opt, and a Vulkan device (lavapipe is
-enough). See README.md."""
+--tolerance checks hand-written shaders (compile_game.py --emit) within a
+tolerance instead of bit for bit. Needs glslangValidator, spirv-opt and a
+Vulkan device (lavapipe works). See README.md."""
 import argparse, glob, math, os, random, struct, subprocess, sys, tempfile
 import xxhash
 
@@ -164,12 +162,10 @@ def make_job(port, translated_spv, port_spv, textures, sampler_count, floats, rn
 
 
 def compare(a, b, columns=None, tolerance=0.0):
-    """How many values differ, and by how much at most. With a tolerance, a
-    value within it of the other (relative to the larger of its pixel's or
-    vertex output's values, and at least 1) counts as the same, and so does
-    one where either is infinite or NaN: a hand-written shader doesn't keep
-    the console's 0 * infinity = 0, so where an infinity comes up the two
-    can differ."""
+    """(count of differing values, largest difference). With a tolerance,
+    values within it (relative to the pixel's or output's largest value, at
+    least 1) match, as do infinities and NaNs: hand-written shaders don't keep
+    the console's 0 * infinity = 0."""
     fa = struct.unpack("<%df" % (len(a) // 4), a)
     fb = struct.unpack("<%df" % (len(b) // 4), b)
     bad, worst = 0, 0.0
@@ -204,7 +200,7 @@ def check(path, args, rng, tmp):
     h = xxhash.xxh3_64(struct.pack(">%dI" % len(shader.words), *shader.words)).hexdigest().upper()
     source = os.path.join(args.ports, "%s_%s.%s" % (stage, h, "vert" if shader.is_vertex else "frag"))
     compiled = os.path.join(tmp, "port.spv")
-    # As src/renderer/vulkan/glsl/compile_game.py compiles them.
+    # As src/renderer/shaders/compile_game.py compiles them.
     run(["glslangValidator", "-V", "-g0", "--target-env", "vulkan1.3", source, "-o", compiled + ".raw"])
     run(["spirv-opt", "--eliminate-dead-functions", compiled + ".raw", "-o", compiled])
     results = []

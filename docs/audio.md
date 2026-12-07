@@ -26,7 +26,7 @@ at the end).
    v                              v
  XAudio 0x82440000-0x82468000 (voices, mixer, X3DAudio)
    v
- render driver -> ours (--native_audio); XMA -> ours (--native_xma)
+ render driver -> ours (native_audio.cpp); XMA -> ours (xma_stream.*)
 ```
 
 - There are two paths. Everything except the cars is an XACT cue played
@@ -55,12 +55,27 @@ at the end).
   | `AudioRenderDriver::Submit` (`sub_8244D128`) | `XAudioSubmitRenderDriverFrame` |
   | `AudioRenderDriver::Destroy` (`sub_8244D188`) | `XAudioUnregisterRenderDriverClient` |
 
-  These are ours (`--native_audio`, `src/audio/native_audio.cpp`): our SDL3
-  output thread takes the frames instead of the SDK's Audio Worker.
-- XMA, the console's compressed format, is decoded by our own code
-  (`--native_xma`, `src/audio/xma_stream.*`, `src/hooks/xma.cpp`, FFmpeg's
-  decoder). The game imports only `XMACreateContext` and
-  `XMAReleaseContext`.
+  These are ours, always on (`src/audio/native_audio.cpp`,
+  `output_mix.cpp`): one guest thread runs each client's mixer whenever
+  SDL3 has played a frame and sleeps otherwise, instead of the SDK's Audio
+  Worker (which polls a 9-handle wait, most of a core). The SDK's XMA
+  decoder is still set up and shut down there, as its audio system does,
+  but has nothing to do.
+- XMA, the console's compressed format, is decoded by our own code, always
+  on (`src/audio/xma_stream.*`, `xma_packets.*`, `src/hooks/xma.cpp`;
+  FFmpeg's `xma2` decoder). The game's XMA objects are ours: a source
+  voice's XMA object (voice +180, reached only through the library's 23
+  XMA helpers, `0x82445678`-`0x82446490`) is a handle for a stream that
+  decodes the sound host-side, a little ahead of the reading (as the 360's
+  output ring did), and copies the samples at its position into a guest
+  staging buffer the voice's mixer reads. The start and loop points are
+  resolved once the data up to them is fed, and a loop wraps where the
+  decoded samples end (`bgm_tmp_04`'s loop end is 290 samples past them).
+  The sounds' data is at 0xE0000000 and up, which sits 4 KB further on in
+  host memory, so it's read with `REX_RAW_ADDR`, not `base + address`. The
+  library's flush calls the input position query `sub_82446018` (answered
+  0, logged once); there is no frame walk. The game imports only
+  `XMACreateContext` and `XMAReleaseContext`.
 - Other audio imports: `XAudioGetVoiceCategoryVolume` and
   `XAudioGetVoiceCategoryVolumeChangeMask`.
 - X3DAudio (`X3DAudioInitialize` `0x82464B20`, `X3DAudioCalculate`
@@ -264,11 +279,21 @@ engine banks and `car_se` are 16-bit mono PCM at 44.1 kHz; the music is
 stereo XMA (one wave a bank, about a minute, with loop points); the menu
 effects are mono XMA.
 
+**XMA data** is in XMA1-style packets: each packet's 32-bit header has a
+sequence number in its top 4 bits and no frame count, and the payloads
+after the headers form one bitstream in which each frame starts with its
+15-bit length in bits (the field included) and may run across packets.
+Every stream is single (each packet's skip count is 0). Frames are found
+by walking them (`src/audio/xma_packets.cpp`); a decoder that trusts the
+headers' frame counts cuts the sounds short and loses the music's loop
+points. Checked on `SB_SYSTEM_SE` and `bgm_tmp_04`.
+
 ## The game's sounds
 
 ### Menu and HUD effects (slot 0)
 
-`MenuSound::Play(cue)` (`sub_82110318`) plays slot 0's cue at volume 1.0.
+`MenuSound::Play(cue)` (`sub_82110318`) plays slot 0's cue at volume 1.0
+(through the audio object's slot 10, +40).
 Every `SB_SYSTEM_SE` cue is category Default, volume byte 90, one mono XMA
 wave of the same index, no loop. The callers, by cue (constant arguments
 only; 6 calls pass a variable):
@@ -308,28 +333,28 @@ file; the uses are from play, the cue names don't obviously match them):
 
 ### Highway and race music (slot 2)
 
-Every change of music bank is a call to `Bgm::Load` (the menu songs are
-the exception, above). Its callers, by return address (custom music uses
-these as its categories, `docs/custom_music.md`; the labels are from the
-code):
+Every change of music bank is a call to `Bgm::Load` (`sub_82106540`; the
+menu songs are the exception, above). Its callers, by return address
+(custom music tells its categories apart by them: `docs/custom_music.md`,
+"Categories"):
 
-| Return address | Function | Music | Category |
-|---|---|---|---|
-| `0x82107B38` | `sub_82107A38` | `BGM_SYSTEM` (slot 1, once) | MENU_COURSE, MENU_MAIN, MENU_GENERAL, MENU_STORY (told apart by the sound's data) |
-| `0x82173D80` | `Music::PlayRoaming` (`sub_82173C70`) | `bgm_tmp_06`, or one of 07, 01, 15, 05, 10 at random | ROAMING |
-| `0x8217424C` | `Music::PlayRequested` (`sub_821741B8`), bit 0x40 | `bgm_tmp_07`, 01 or 15 by the course variant (`[[0x826B580C]+32]`: 0, 1, 2) | BATTLE |
-| `0x8217427C` | the same, bit 0x100 | `bgm_tmp_10` | BATTLE |
-| `0x821742AC` | the same, bit 0x80 | `bgm_tmp_05` | BATTLE |
-| `0x821742DC` | the same, bit 0x200 | `bgm_tmp_03` | BOSS |
-| `0x8217430C` | the same, bit 0x400 | `bgm_tmp_09` | BOSS |
-| `0x8217433C` | the same, bit 0x800 | `bgm_tmp_17` | BOSS |
-| `0x8217436C` | the same, bit 0x1000 | `bgm_tmp_11` | BOSS |
-| `0x8217439C` | the same, bit 0x2000 | `bgm_tmp_16` | BOSS |
-| `0x82174C84` | `sub_82174AD0` | `bgm_tmp_14` if the race was won, else `bgm_tmp_08` (entry 11 or 12 of the table at `0x82609334`) | RACE_WIN or RACE_LOSE, by the name |
-| `0x82262678` | `sub_822624F0` | `bgm_tmp_14` (the win music) | RACE_WIN |
-| `0x822626B0` | the same | `bgm_tmp_08` | RACE_LOSE |
-| `0x821B8788` | `sub_821B8580` | any of the 17, by a setting (`[[r31+32544]+740]`): the music select | never replaced |
-| `0x82110280` | `sub_82110180` | `SB_SYSTEM_SE` (slot 0, at boot) | never replaced |
+| Return address | Function | Music |
+|---|---|---|
+| `0x82107B38` | `sub_82107A38` | `BGM_SYSTEM` (slot 1, once) |
+| `0x82173D80` | `Music::PlayRoaming` (`sub_82173C70`) | `bgm_tmp_06`, or one of 07, 01, 15, 05, 10 at random |
+| `0x8217424C` | `Music::PlayRequested` (`sub_821741B8`), bit 0x40 | `bgm_tmp_07`, 01 or 15 by the course variant (`[[0x826B580C]+32]`: 0, 1, 2) |
+| `0x8217427C` | the same, bit 0x100 | `bgm_tmp_10` |
+| `0x821742AC` | the same, bit 0x80 | `bgm_tmp_05` |
+| `0x821742DC` | the same, bit 0x200 | `bgm_tmp_03` |
+| `0x8217430C` | the same, bit 0x400 | `bgm_tmp_09` |
+| `0x8217433C` | the same, bit 0x800 | `bgm_tmp_17` |
+| `0x8217436C` | the same, bit 0x1000 | `bgm_tmp_11` |
+| `0x8217439C` | the same, bit 0x2000 | `bgm_tmp_16` |
+| `0x82174C84` | `sub_82174AD0` | `bgm_tmp_14` if the race was won, else `bgm_tmp_08` (entry 11 or 12 of the table at `0x82609334`) |
+| `0x82262678` | `sub_822624F0` | `bgm_tmp_14` (the win music) |
+| `0x822626B0` | the same | `bgm_tmp_08` |
+| `0x821B8788` | `sub_821B8580` | any of the 17, by a setting (`[[r31+32544]+740]`): the music select |
+| `0x82110280` | `sub_82110180` | `SB_SYSTEM_SE` (slot 0, at boot) |
 
 - **The random roll** is in `Music::PlayRoaming`: by the play mode at
   scene+9652 (the race data's play mode, +827888, copied there by
@@ -570,6 +595,13 @@ reached.
 
 ## Volumes
 
+| Function | Name | What |
+|---|---|---|
+| `sub_821B80C8` | `SoundOptions::SetEffectsVolume` | r3 = the setting 0-15: 0 gives 0.0, 15 gives 1.0, else setting / 15. Sets XACT category `Default` through the audio object `[0x826B5960]` (slots 29 and 30, +116 the category lookup and +120 the volume) and keeps the value at `0x82606BC0` and `0x82606BC4`. |
+| `sub_821B8198` | `SoundOptions::SetMusicVolume` | The same for category `Music`; keeps the value at `0x82606B74`. |
+
+The menus that call them are in `docs/menus.md`, "Volumes".
+
 | Global | What | Written by |
 |---|---|---|
 | `0x82606BC4` | The effects option's gain | `SoundOptions::SetEffectsVolume` |
@@ -591,10 +623,10 @@ The seams, in the order that keeps the game running at each step:
    (bank slots that read the XSB and XWB above, one voice a playing cue in
    our mixer, XMA through `xma_stream`, the three categories with volume
    and pause, music looping on the wave's loop region). XACT and XLAudio
-   then go unused, and custom music moves from under XACT's voice to the
-   bank slot.
-2. **The cars**: our own car audio at the car tick and `CarSounds::Init`
-   (the vehicle audio plan), the submix and its effect our own bus.
+   then go unused, and custom music (`docs/custom_music.md`) moves from
+   under XACT's voice to the bank slot.
+2. **The cars**: our own car audio at the car tick and `CarSounds::Init`,
+   the submix and its effect our own bus.
 3. **XAudio off**: nothing else makes a voice, so XAudio, X3DAudio and the
    SDK's XMA path go unused and the render driver is our mixer's only
    output.

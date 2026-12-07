@@ -1,9 +1,5 @@
-// The SDK's side of our log, until our own app shell (A4 in
-// docs/rexglue-removal.md): the SDK picks the file's name (logs/itc_<n>.log,
-// one more than the highest there) and opens it in its logging set-up; we
-// take the file over from its sink and forward its own lines (the runtime's,
-// the kernel's) into ours. At A4 our main names the file and sets up the
-// SDK's logging with no file of its own.
+// The SDK names and opens the log file (logs/<app>_<n>.log); we take it over
+// from its sink and forward the SDK's own lines into ours.
 
 #include "base/log_sdk.h"
 
@@ -62,9 +58,8 @@ void TakeOverSdkLogFile() {
     StartLogFile("", "off");
     return;
   }
-  // Removed from every logger, and off: a category the SDK registers later
-  // (on its first use; "sys" for the guest memory's lines) still gets the
-  // SDK's file sink among its sinks. The SDK keeps the file open, unused.
+  // Removed and turned off: a category the SDK registers later (such as "sys")
+  // still gets the file sink. The SDK keeps the file open, unused.
   sdk_file->set_level(spdlog::level::off);
   rex::RemoveSink(sdk_file);
   rex::AddSink(std::make_shared<ForwardSink>());

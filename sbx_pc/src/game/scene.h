@@ -1,5 +1,5 @@
-// The scene's assets and the car scene that holds them, as far as their
-// constructors, destructor and release show them.
+// The car scene and its assets, as far as their constructors, destructor and
+// release show them.
 
 #pragma once
 
@@ -14,7 +14,6 @@ using guest::i16_be;
 using guest::u16_be;
 using guest::u32_be;
 
-// A load's slot, its XPR and the XPR's list.
 struct AssetLoad {
   LoadSlot slot;
   XPR xpr;
@@ -76,25 +75,79 @@ GUEST_OFFSET(SceneAssets, xprs_4656, 4656);
 GUEST_OFFSET(SceneAssets, lists_4752, 4752);
 GUEST_SIZE(SceneAssets, 4832);
 
-struct CarSceneEntry {
-  u32_be unknown_0;
-  uint8_t unknown_4[4];
-  u32_be unknown_8;
+struct LightCone {
+  f32_be cos_inner;  // Of the half angle.
+  f32_be cos_outer;
+  f32_be falloff;  // 1 / (cos_inner - cos_outer)
+  f32_be angle;  // Full angle, radians.
 };
-GUEST_SIZE(CarSceneEntry, 12);
+GUEST_SIZE(LightCone, 16);
 
-struct CarScene {
-  uint8_t unknown_0[40];
-  u32_be unknown_40[2];
-  uint8_t unknown_48[16];
-  SceneAssets assets;
-  CarSceneEntry entries[8];
-  uint8_t unknown_4992[128];
-  Vector unknown_5120[22];  // Made with w = 1.0.
+// CarScene + 5200, set by CarScene::InitLighting.
+struct CarSceneLighting {
+  union {
+    Vector vectors[17];  // CarScene's constructor sets each w to 1.0.
+    struct {
+      Vector unknown_0[11];
+      LightCone cone_176;
+      LightCone cone_192;
+      Vector unknown_208[2];
+      LightCone cone_240;
+      Vector unknown_256;
+    };
+  };
+  f32_be unknown_272;
 };
+GUEST_OFFSET(CarSceneLighting, cone_176, 176);
+GUEST_OFFSET(CarSceneLighting, cone_240, 240);
+GUEST_SIZE(CarSceneLighting, 276);
+
+// [0x826B2B24] (CarScene::Create). Car parts load into load_buffer one at a time.
+struct CarScene {
+  static constexpr int kPools = 8;
+  static constexpr int kModelPool = 7;
+
+  u32_be state;      // 3 once set up; 4 in the teardown.
+  u32_be model_set;  // 0 front end (set a), 1 race (set b).
+  // Pool object counts (CarScene::SetUp).
+  i32_be car_models;
+  i32_be parts;
+  i32_be interiors;
+  i32_be cockpits;
+  i32_be lights;
+  i32_be wheels;
+  i32_be scene_models;
+  i32_be traffic;
+  u32_be own_buffer;  // The record's load buffer (0: the archive's).
+  u32_be own_buffer_size;
+  u32_be teardown_ticks;
+  uint8_t unknown_52[12];
+  SceneAssets assets;
+  PoolNodeList pools[kPools];  // The second pool set.
+  ptr<ScenePoolSet> first_set;  // [0x826B2B20] when made.
+  u32_be unknown_4996;  // CarScene::SetUp's r5 (cleared by CarScene::Create).
+  u32_be unknown_5000;  // Set: SceneModel::Update leaves the accessories alone.
+  u32_be unknown_5004;
+  u32_be load_buffer;  // Cleared at the teardown when own_buffer is 0.
+  u32_be load_buffer_size;
+  uint8_t unknown_5016[104];
+  Vector unknown_5120[5];  // Made with w = 1.0.
+  CarSceneLighting lighting;
+  uint8_t unknown_5476[12];
+};
+GUEST_OFFSET(CarScene, own_buffer, 40);
+GUEST_OFFSET(CarScene, teardown_ticks, 48);
 GUEST_OFFSET(CarScene, assets, 64);
-GUEST_OFFSET(CarScene, entries, 4896);
+GUEST_OFFSET(CarScene, pools, 4896);
+GUEST_OFFSET(CarScene, first_set, 4992);
+GUEST_OFFSET(CarScene, unknown_5000, 5000);
+GUEST_OFFSET(CarScene, load_buffer, 5008);
 GUEST_OFFSET(CarScene, unknown_5120, 5120);
+GUEST_OFFSET(CarScene, lighting, 5200);
+GUEST_SIZE(CarScene, 5488);
+
+// CarScene::StartTeardown (sub_820C4B80)
+void CarSceneStartTeardown(guest::Guest& g);
 
 struct SceneSetUp {
   uint8_t unknown_0[36];

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The BUILD archive's master TOC (docs/game_data.md, "Patch data"): the TOCs
+     in its sub-folders (<Toc>), archive ids for files not named by their id
+     (<File Id="..." Path="..."/>), and texture library redraws. Paths are from
+     this file's folder. -->
+<TOC>
+  <Toc Path="UI/UI.xml"/>
+  <Toc Path="CARS/CARS.xml"/>
+</TOC>

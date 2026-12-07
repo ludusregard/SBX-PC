@@ -3,7 +3,7 @@
 Suggested stock tire sizes and wheel positions for the cut cars (ECLI,
 L86, S30, T86), measured against their own bodies and against cars that
 are set up well: the numbers to put in the car specs and the node
-files. `mod_tools/cut_car_wheels.py` applies them.
+files. `sbxr_tools/cut_car_wheels.py` applies them.
 
 ## How the cars were measured
 
@@ -53,7 +53,7 @@ on 17-inch rims.
 |---|---|---|---|---|---|
 | ECLI | 225/50R17 (unchanged) | 7.5J | 0.3284 | 1.05 | 44 / 44 |
 | L86, T86 | 185/60R14 (the AE86's own size) | 5.5J | 0.2888 | 0.9704 | 38 / 31 |
-| S30 | 195/70R14 (the later Z's size) | 6.0J | 0.3143 | 1.0020 | 33 / 27 |
+| S30 | 175/82R14 (the 1970 240Z's 175SR14) | 4.5J | 0.3213 | 0.9818 | 30.5 / 30.5 over the axle |
 
 Tire node positions (decimeters, as stored; left side shown, the right
 side is the same with x negated):
@@ -64,8 +64,8 @@ side is the same with x negated):
 | ECLI | `tire_rl` | 7.85, 1.834, 12.875 | 7.85, **2.084**, 12.875 |
 | L86, T86 | `tire_fl` | 6.775, 1.574, -12.0 | **6.825**, 1.574, -12.0 |
 | L86, T86 | `tire_rl` | 6.725, 1.574, 12.0 | **6.975**, 1.574, 12.0 |
-| S30 | `tire_fl` | 7.102, 1.668, -11.75 | **7.18**, 1.668, -11.75 |
-| S30 | `tire_rl` | 7.102, 1.668, 11.75 | **7.08**, 1.668, 11.75 |
+| S30 | `tire_fl` | 7.102, 1.668, -11.75 | **6.775**, **1.871**, -11.75 |
+| S30 | `tire_rl` | 7.102, 1.668, 11.75 | **6.725**, **1.541**, 11.75 |
 
 - **ECLI**: the size is right (the real car's), but the rear sits 25 mm
   higher in its arch than the front. Raising the rear tire nodes by
@@ -73,9 +73,17 @@ side is the same with x negated):
 - **L86, T86**: the real AE86 size; the smaller tire gives the rear more
   room. The rear moves out 25 mm (the rear arch lip is 15 mm wider than
   the front). The front node then matches the spec's front track (1.365).
-- **S30**: 175/82R14 is the real early car's size, but it nearly fills
-  the arch (20 mm at the rear). 195/70R14 is lower and wider. With the
-  LORRY wheel, the positions barely change.
+- **S30** (2026-12-03, replacing a 195/70R14 baseline): the stock 1970
+  240Z. Its 175SR14 on 4.5J-14, its tread (1,355 / 1,345 mm, which the
+  physics track already had) as the node x, and its ride height: a stock
+  '72 measures 26.5 in from fender lip to ground over a 25.3 in tire,
+  about 30 mm of gap, here measured from the body's outer arch lip
+  straight above each axle (`fnmg00` vertices with |z| > 0.5 m). The
+  front sits 20 mm higher in its arch than the game's own nodes, the
+  rear 13 mm lower (the body's front arch is taller). Tuck: the tire edge
+  30 / 36 mm inside the lip, the LORRY wheel's face 6 / 12 mm. The arch
+  gaps in the tables above were measured the older way (the nearest
+  body point, inner fender included), so they read lower.
 
 The positions are for `cut_car_steelies` on (the LORRY wheel's face 15 mm
 inside the lip). With the BOSS00's TA03 wheels (`--cut_car_steelies=false`;
@@ -85,11 +93,12 @@ L86/T86 x 7.015 front, 7.165 rear; S30 x 7.325 front, 7.225 rear.
 ## Applying them
 
 ```
-python mod_tools/cut_car_wheels.py BUILD_OUT OUT [--specs 00000072.bin]
+python sbxr_tools/cut_car_wheels.py BUILD_OUT OUT [--specs 00000072.bin]
 ```
 
 writes `00000072.bin` and the eight node files below to `OUT`; copy them
-into `assets/PATCH_DATA/BUILD/TXR/BUILD/`. With `--specs` it starts from
+into `assets/PATCH_DATA/BUILD/TXR/BUILD/` (the repo keeps its copies of
+these ids in `CARS/` there). With `--specs` it starts from
 another car specs file (e.g. one already in `PATCH_DATA`) instead of
 `BUILD_OUT`'s. The physics track isn't changed. By hand:
 
@@ -98,12 +107,12 @@ and all 21 rear tires (the size fields are the same in all 21):
 
 | Field | L86, T86 | S30 |
 |---|---|---|
-| +44 radius (m) | 0.2888 | 0.3143 |
-| +48 width (m) | 0.185 | 0.195 |
+| +44 radius (m) | 0.2888 | 0.3213 |
+| +48 width (m) | 0.185 | 0.175 |
 | +80 rim diameter (in) | 14 | 14 |
-| +84 aspect ratio | 0.60 | 0.70 |
-| +88 rim width (in) | 5.5 | 6.0 |
-| +64, +68 grip | x 0.9832 | x 1.0205 |
+| +84 aspect ratio | 0.60 | 0.82 |
+| +88 rim width (in) | 5.5 | 4.5 |
+| +64, +68 grip | x 0.9832 | x 1.0 (the game's own S30 tire size; only the rim width changes, 5.0J to 4.5J) |
 
 The grip factor keeps each tire's grade: the stock grip follows
 0.525 x (1 + 3.67 x sqrt(radius x width)) on these cars, and the upgrades
@@ -111,16 +120,17 @@ are fixed multiples of it. +52 and +76, which also grow with tire size,
 aren't worked out and are left as they are.
 
 Physics track (block 1 +540, +544): the visual and physics tracks already
-differ on the S30 (nodes 1.420, spec 1.355). Matching the spec to the
-baselines (L86/T86 1.365 / 1.395, S30 1.436 / 1.416) changes how the car
-handles, so it's a separate choice.
+differed on the S30 (nodes 1.420, spec 1.355 / 1.345); the S30's
+baseline now puts the nodes on the spec's track (the real car's). On the
+L86/T86, matching the spec to the baseline (1.365 / 1.395) changes how the
+car handles, so it's a separate choice.
 
 **Node files**: the set-a and set-b node files both have the tire nodes:
 ECLI 5186 and 14805, L86 5412 and 15002, S30 5638 and 15199, T86 5864
 and 15396. The tire nodes are children of `tire_pos`, which sits at the
 origin with no rotation, so moving one means writing its translation, the
 translation row of its world matrix and its inverse
-(`cut_car_wheels.py`, `move_node`).
+(`sbxr_tools/cut_car_wheels.py`, `move_node`).
 
 Not checked in game yet: whether the game places the wheels from the
 nodes or from the spec's track, and how far the LORRY wheel blends

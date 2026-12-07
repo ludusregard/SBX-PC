@@ -1,8 +1,5 @@
-// Running totals of what the native renderer holds on the GPU: device
-// memory by what it's for, and the counts of other Vulkan objects that
-// take driver memory. Counted always (these are made rarely), logged every
-// 5 s with --log_gpu_memory (Renderer::LogStats), to find what grows from
-// race to race.
+// Running totals of GPU memory by use and driver object counts. Always counted
+// (rarely made); logged every 5 s with --log_gpu_memory.
 
 #pragma once
 
@@ -16,7 +13,7 @@ namespace renderer::gpu_memory {
 enum class Kind {
   kTexture,    // textures loaded from guest memory
   kResolved,   // resolve destinations (textures drawn into)
-  kImage,      // Passes::State::CreateImage: targets, dummies, the shown frame
+  kImage,      // Passes::State::CreateImage: targets, placeholder textures, the shown frame
   kStaging,    // texture upload staging buffers
   kMirror,     // guest memory mirrors
   kConstants,  // constant blocks

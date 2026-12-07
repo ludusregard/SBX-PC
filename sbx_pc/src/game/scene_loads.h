@@ -1,7 +1,5 @@
-// The scene's loads: the slots a file is loaded into, the first pool set
-// ([0x826B2B20]) and its objects (the car model, car parts, cockpit,
-// interior, pool 4 object, wheels and traffic car) with their loads, and
-// the records the scene models are built from.
+// Scene loads: load slots, the first pool set ([0x826B2B20]) and its objects with their
+// loads, and the records scene models are built from.
 
 #pragma once
 
@@ -16,18 +14,16 @@ using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
 
-// A file being loaded: its asset id, the archive's request, its size, its
-// block (freed by LoadSlot::ReleaseBuffer unless the slot only borrows the
-// shared buffer) and its state.
+// A file being loaded. LoadSlot::ReleaseBuffer frees the block unless it's the shared buffer.
 struct LoadSlot {
   static constexpr uint32_t kEmpty = 1;    // Nothing to load (size 0, or too big).
   static constexpr uint32_t kLoading = 2;
-  static constexpr uint32_t kArrived = 3;  // Its file is in (or used).
+  static constexpr uint32_t kArrived = 3;
 
-  u32_be unknown_0;  // The asset id.
-  i32_be unknown_4;  // The archive's request, -1 for none.
-  u32_be unknown_8;  // The asset's size.
-  u32_be keeps_block;  // Set: the block is the shared load buffer (only let go).
+  u32_be unknown_0;  // Asset id.
+  i32_be unknown_4;  // Archive request, -1 for none.
+  u32_be unknown_8;  // Asset size.
+  u32_be keeps_block;  // Block is the shared load buffer; never freed.
   u32_be block;
   u32_be state;
 };
@@ -36,7 +32,6 @@ GUEST_OFFSET(LoadSlot, state, 20);
 
 struct PoolNode;
 
-// A list of pool nodes: the scene's pools keep their objects on them.
 struct PoolNodeList {
   ptr<PoolNode> first;
   ptr<PoolNode> last;
@@ -44,8 +39,7 @@ struct PoolNodeList {
 };
 GUEST_SIZE(PoolNodeList, 12);
 
-// The base of every scene pool object (PoolNode::PoolNode): on its pool's
-// list once made.
+// Base of every scene pool object (PoolNode::PoolNode).
 struct PoolNode {
   u32_be vtable;
   ptr<PoolNodeList> list;
@@ -54,9 +48,8 @@ struct PoolNode {
 };
 GUEST_SIZE(PoolNode, 16);
 
-// What each pool object (of both pool sets) starts with: its node, its
-// state (3 while it's in use; 0 once made, and after ScenePools::ReleaseA)
-// and its index in its pool.
+// Start of each pool object in both sets. state: 3 in use, 0 once made and after
+// ScenePools::ReleaseA.
 struct ScenePoolObjectHeader {
   static constexpr uint32_t kInUse = 3;
 
@@ -69,17 +62,15 @@ GUEST_OFFSET(ScenePoolObjectHeader, index, 20);
 
 struct CarModel;
 
-// The header and the car model a first-set object belongs to.
+// First-set object header and its car model.
 struct ScenePoolObjectHead {
   ScenePoolObjectHeader header;
   ptr<CarModel> car_model;
 };
 GUEST_SIZE(ScenePoolObjectHead, 28);
 
-// The car scene's set-up record (48 bytes; CarScene::SetUp's, then
-// ScenePools::CreateA's): the model set, how many of each object to make
-// (the interiors, wheels and scene models are sums of these) and the load
-// buffer to use (0 for the archive's).
+// Car scene set-up record (CarScene::SetUp, ScenePools::CreateA): object counts and the
+// load buffer (0 for the archive's).
 struct CarSceneRecord {
   u32_be model_set;
   i32_be car_models;
@@ -98,25 +89,20 @@ GUEST_SIZE(CarSceneRecord, 48);
 GUEST_OFFSET(CarSceneRecord, traffic_cars, 32);
 GUEST_OFFSET(CarSceneRecord, load_buffer, 36);
 
-// A texture put off for release (DeferRelease): its four words (the
-// texture's header and data, twice) and its state (2 once queued, 0
-// free).
+// A texture release put off (DeferRelease).
 struct DeferredRelease {
-  u32_be words[4];
-  u32_be state;
+  u32_be words[4];  // Texture header and data, twice.
+  u32_be state;     // 2 queued, 0 free.
 };
 GUEST_SIZE(DeferredRelease, 20);
 
-// The scene's first pool set (140 bytes at [0x826B2B20]): which model set
-// it's for, its pools' object counts, the deferred releases' records (four
-// of 20 bytes for each car model and traffic car) and the seven pools'
-// lists.
+// First pool set ([0x826B2B20]). releases: four per car model and traffic car.
 struct ScenePoolSet {
-  static constexpr uint32_t kSetA = 0;  // The front end's models.
-  static constexpr uint32_t kSetB = 1;  // The race's.
+  static constexpr uint32_t kSetA = 0;  // Front end.
+  static constexpr uint32_t kSetB = 1;  // Race.
 
-  uint8_t unknown_0[4];
-  u32_be unknown_4;  // 3 once created.
+  u32_be teardown_ticks;  // Counted down in the teardown (state 4).
+  u32_be unknown_4;  // 3 once created, 4 in the teardown (ScenePools::StartTeardownA).
   u32_be model_set;
   i32_be car_models;     // Pool 0.
   i32_be car_parts;      // Pool 1.
@@ -137,8 +123,8 @@ GUEST_OFFSET(ScenePoolSet, releases, 52);
 GUEST_OFFSET(ScenePoolSet, lists, 56);
 GUEST_SIZE(ScenePoolSet, 140);
 
-// Two textures' header and data addresses: the vinyl sheet (the drawn one,
-// then a second the parts are also given), or the two plate textures.
+// Two textures' header and data: the vinyl sheet (drawn, then a second the parts also get),
+// or the two plate textures.
 struct TexturePair {
   u32_be header;
   u32_be data;
@@ -147,20 +133,16 @@ struct TexturePair {
 };
 GUEST_SIZE(TexturePair, 16);
 
-// A vinyl layer's or sticker's load: the TGA's slot, and a second slot
-// whose state the decals' wait also checks.
+// Vinyl layer or sticker: the TGA's slot and a second slot the decals' wait also checks.
 struct DecalSlot {
   LoadSlot load;
   LoadSlot unknown_24;
 };
 GUEST_SIZE(DecalSlot, 48);
 
-// A part model takes 464 bytes in the loads' arrays.
 static_assert(sizeof(PartModel) == 464);
 
-// The loads every car model's and cockpit's start with: the node file,
-// the skeleton bound to it, the two body XPR2s and their texture
-// providers.
+// Start of every car model's and cockpit's loads.
 struct CarModelLoads {
   LoadSlot node_slot;
   uint8_t unknown_24[8];
@@ -175,17 +157,16 @@ GUEST_OFFSET(CarModelLoads, xprs, 272);
 GUEST_OFFSET(CarModelLoads, texture_providers, 320);
 GUEST_SIZE(CarModelLoads, 360);
 
-// A car model's loads in full (CarModelLoads::Reset): the common part,
-// then the decals' state and loads, the vinyl sheet and the plate.
+// A car model's loads (CarModelLoads::Reset).
 struct CarBodyLoads {
-  static constexpr int kLayers = 6;     // Vinyl layers: the record's layers 0-5.
+  static constexpr int kLayers = 6;     // Record's vinyl layers 0-5.
   static constexpr int kStickers = 48;  // Eight groups of six.
 
   CarModelLoads model;
   u32_be decals_state;  // 2 loading, 3 drawn and compressed.
   DecalSlot layers[kLayers];
   DecalSlot stickers[kStickers];
-  TexturePair sheet;  // The vinyl sheet.
+  TexturePair sheet;  // Vinyl sheet.
   TexturePair plate;
 };
 GUEST_OFFSET(CarBodyLoads, layers, 364);
@@ -194,8 +175,7 @@ GUEST_OFFSET(CarBodyLoads, sheet, 2956);
 GUEST_OFFSET(CarBodyLoads, plate, 2972);
 GUEST_SIZE(CarBodyLoads, 2988);
 
-// The cockpit's loads: set c's node file and body, and its six exterior
-// parts.
+// Cockpit loads: set c's node file and body, and six exterior parts.
 struct CockpitLoads {
   CarModelLoads model;
   LoadSlot part_slots[6];
@@ -205,8 +185,7 @@ struct CockpitLoads {
 GUEST_OFFSET(CockpitLoads, part_slots, 360);
 GUEST_OFFSET(CockpitLoads, parts, 512);
 
-// The traffic car loads' first words: its vinyl sheet (a blank 16 x 16
-// texture; TrafficCar::Release hands it back) and the file's slot.
+// Traffic car loads' head. sheet is a blank 16x16 texture; TrafficCar::Release frees it.
 struct TrafficLoadsHead {
   TexturePair sheet;
   LoadSlot node_slot;
@@ -253,8 +232,7 @@ GUEST_OFFSET(WheelsLoads, slots_2088, 2088);
 GUEST_OFFSET(WheelsLoads, parts_2144, 2144);
 GUEST_SIZE(WheelsLoads, 3072);
 
-// Three words a record keeps: an index (-1 for none) and two floats
-// (Record12::Reset: both -1.0).
+// An index (-1 for none) and two floats (Record12::Reset: both -1.0).
 struct Record12 {
   i32_be unknown_0;
   f32_be unknown_4;
@@ -262,13 +240,13 @@ struct Record12 {
 };
 GUEST_SIZE(Record12, 12);
 
-// The wheels' record (156 bytes; WheelsRecord::Reset).
+// Wheels record (WheelsRecord::Reset).
 struct WheelsRecord {
   u32_be unknown_0;
   u32_be unknown_4[3];
   Record12 unknown_16;  // -1, 20.0, 0.5 once reset.
   u32_be unknown_28;
-  Record12 unknown_32;  // The same.
+  Record12 unknown_32;  // Same.
   Record12 unknown_44;
   Record12 unknown_56;
   u32_be unknown_68[5];
@@ -285,14 +263,13 @@ GUEST_OFFSET(WheelsRecord, unknown_44, 44);
 GUEST_OFFSET(WheelsRecord, caliper_texture, 88);
 GUEST_OFFSET(WheelsRecord, unknown_128, 128);
 
-// The wheels (pool 5 of the first set; 3,280 bytes): their record and
-// models, and the car model (or a traffic car's record) they're for.
+// Wheels (pool 5 of the first set).
 struct Wheels {
   ScenePoolObjectHead head;
   WheelsRecord record;
   uint8_t unknown_184[8];
   WheelsLoads loads;
-  u32_be traffic_record;  // A traffic car's record, in place of the car model.
+  u32_be traffic_record;  // A traffic car's record, instead of the car model.
   ptr<ScenePoolSet> first_set;  // [0x826B2B20] when reset.
   uint8_t unknown_3272[8];
 };
@@ -302,7 +279,6 @@ GUEST_OFFSET(Wheels, traffic_record, 3264);
 GUEST_OFFSET(Wheels, first_set, 3268);
 GUEST_SIZE(Wheels, 3280);
 
-// The car parts' loads: a slot and a model for each of 216 parts.
 struct CarPartsLoads {
   static constexpr int kParts = 216;
 
@@ -314,8 +290,7 @@ struct CarPartsLoads {
 GUEST_OFFSET(CarPartsLoads, parts, 5184);
 GUEST_OFFSET(CarPartsLoads, points, 105424);
 
-// A car's choice of parts (60 bytes; PartsRecord::Reset): a word for each
-// kind of part.
+// A car's choice of parts, one word per kind (PartsRecord::Reset).
 struct PartsRecord {
   u32_be unknown_0[13];
   u32_be unknown_52;  // 3 once reset.
@@ -323,8 +298,7 @@ struct PartsRecord {
 };
 GUEST_SIZE(PartsRecord, 60);
 
-// The car parts (pool 1 of the first set; 106,016 bytes): 216 slots and
-// models (187 in set b).
+// Car parts (pool 1 of the first set).
 struct CarParts {
   ScenePoolObjectHead head;
   PartsRecord record;
@@ -333,7 +307,7 @@ struct CarParts {
   ptr<ScenePoolSet> first_set;  // [0x826B2B20] when made.
   uint8_t unknown_106004[12];
 
-  // Set a has all 216 parts; the others the first 187.
+  // Set a has all 216 parts; the others 187.
   int PartCount() const { return first_set->model_set == 0 ? CarPartsLoads::kParts : 187; }
 };
 GUEST_OFFSET(CarParts, record, 28);
@@ -341,8 +315,7 @@ GUEST_OFFSET(CarParts, loads, 96);
 GUEST_OFFSET(CarParts, first_set, 106000);
 GUEST_SIZE(CarParts, 106016);
 
-// The record a pool 4 object is loaded from (52 bytes; Pool4Record::Reset):
-// a texture and three colors (the light kit's).
+// Pool 4 object record (Pool4Record::Reset): the light kit's texture and three colors.
 struct Pool4Record {
   struct Color {
     u32_be unknown_0;
@@ -354,7 +327,7 @@ struct Pool4Record {
 };
 GUEST_SIZE(Pool4Record, 52);
 
-// Pool 4 of the first set (592 bytes): the lights' model.
+// Pool 4 of the first set: the lights' model.
 struct Pool4Object {
   ScenePoolObjectHead head;
   Pool4Record record;
@@ -370,7 +343,7 @@ GUEST_OFFSET(Pool4Object, model, 112);
 GUEST_OFFSET(Pool4Object, first_set, 576);
 GUEST_SIZE(Pool4Object, 592);
 
-// A car record's vinyl layer or sticker (64 bytes; Layer::Reset).
+// A car record's vinyl layer or sticker (Layer::Reset).
 struct RecordLayer {
   i32_be unknown_0;
   u32_be unknown_4;
@@ -384,8 +357,7 @@ struct RecordLayer {
 GUEST_SIZE(RecordLayer, 64);
 GUEST_OFFSET(RecordLayer, unknown_48, 48);
 
-// A car's record (3,696 bytes; CarRecord::Reset): nine vectors, 54
-// layers, the part order.
+// A car's record (CarRecord::Reset).
 struct SceneCarRecord {
   static constexpr int kLayers = 54;
 
@@ -395,7 +367,7 @@ struct SceneCarRecord {
   u32_be unknown_160[2];
   uint8_t unknown_168[8];
   RecordLayer layers[kLayers];
-  u32_be part_order[11];  // Copied with memcpy.
+  u32_be part_order[11];
   u32_be unknown_3676[4];
   uint8_t unknown_3692[4];
 };
@@ -404,13 +376,11 @@ GUEST_OFFSET(SceneCarRecord, layers, 176);
 GUEST_OFFSET(SceneCarRecord, part_order, 3632);
 GUEST_OFFSET(SceneCarRecord, unknown_3676, 3676);
 
-// One of the interior record's gauge choices (seven, from its +8): on or
-// off, which of the car scene's shared images the gauge shows, and its
-// texture. (The garage stand's tuning screens set them: GarageStage::
-// SetChoice and ClearChoice.)
+// An interior record gauge choice (seven, from +8). Set by GarageStage::SetChoice and
+// ClearChoice.
 struct GaugeChoice {
   u32_be enabled;
-  u32_be image;
+  u32_be image;  // Car scene's shared image.
   i32_be texture;
 };
 GUEST_SIZE(GaugeChoice, 12);
@@ -418,13 +388,13 @@ GUEST_SIZE(GaugeChoice, 12);
 struct InteriorRecord {
   static constexpr int kGauges = 7;
 
-  u32_be unknown_0[25];  // See InteriorRecord::Reset for the defaults.
+  u32_be unknown_0[25];  // Defaults: InteriorRecord::Reset.
   i32_be unknown_100;    // SceneInterior::Apply's index.
   u32_be unknown_104[2];
   i32_be accessory;  // 3 for none.
   u32_be unknown_116;
 
-  // Gauge choice `index` (its words +8 on). Not checked, as the game.
+  // Gauge choice `index`. Unchecked, as in the game.
   GaugeChoice& Gauge(uint32_t index) {
     return *guest::Element<GaugeChoice>(guest::AddressOf(&unknown_0[2]), index);
   }
@@ -443,7 +413,7 @@ struct CockpitRecord {
 GUEST_SIZE(CockpitRecord, 144);
 GUEST_OFFSET(CockpitRecord, interior, 24);
 
-// A scene model's record (4,244 bytes): its kind, then each part's.
+// A scene model's record: its kind, then each part's.
 struct SceneModelRecord {
   u32_be kind;
   uint8_t unknown_4[12];
@@ -462,26 +432,22 @@ GUEST_OFFSET(SceneModelRecord, wheels, 4036);
 GUEST_OFFSET(SceneModelRecord, pool4, 4192);
 GUEST_SIZE(SceneModelRecord, 4244);
 
-// The car model (pool 0 of the first set; 7,264 bytes): its record and
-// loads (body, node file, decals, vinyl sheet, plate), the matrices and
-// points of the nodes the car's parts are placed by, and the interior's
-// textures.
+// Car model (pool 0 of the first set): record, loads, and the nodes the parts are placed by.
 struct CarModel {
   ScenePoolObjectHeader header;
   uint8_t unknown_24[8];
-  SceneCarRecord record;  // Set by CarModel::SetRecord: +0 the car's block.
-  CarBodyLoads loads;     // From its node file's slot.
+  SceneCarRecord record;  // Set by CarModel::SetRecord; +0 is the car's block.
+  CarBodyLoads loads;
   uint8_t unknown_6716[4];
-  Matrix tire_matrices[4];   // The nodes "tire_fl", "tire_fr", "tire_rl", "tire_rr".
-  Vector tire_positions[4];  // Their positions turned a quarter about y, scaled 0.1.
+  Matrix tire_matrices[4];   // Nodes "tire_fl", "tire_fr", "tire_rl", "tire_rr".
+  Vector tire_positions[4];  // Turned a quarter about y, scaled 0.1.
   Matrix seat_matrices[2];   // "seat_l", "seat_r".
   Vector seat_positions[2];
-  u32_be accessory_matrix;  // The "acce_null" node's matrix; 0 for none.
+  u32_be accessory_matrix;  // "acce_null" node's matrix; 0 for none.
   uint8_t unknown_7204[12];
-  Vector accessory_node;  // The interior accessory's anchor (the node's point).
-  // The body XPR's records of the interior's textures: "<car>_inte_off"
-  // (set b "_inte_on"), then "..._0" 1 to 5; -1 for none. The car record's
-  // +3676 picks one.
+  Vector accessory_node;  // Interior accessory's anchor.
+  // Body XPR records: "<car>_inte_off" (set b "_inte_on"), then "..._0" 1 to 5; -1 for
+  // none. The car record's +3676 picks one.
   i32_be interior_textures[6];
   ptr<ScenePoolSet> first_set;
   uint8_t unknown_7260[4];
@@ -497,25 +463,24 @@ GUEST_OFFSET(CarModel, interior_textures, 7232);
 GUEST_OFFSET(CarModel, first_set, 7256);
 GUEST_SIZE(CarModel, 7264);
 
-// An entry of an XPR's resource table (its word 4; word 5 the count).
+// XPR resource table entry (table at word 4; word 5 is the count).
 struct XprResource {
   uint8_t unknown_0[12];
   ptr<char> name;
 };
 GUEST_SIZE(XprResource, 16);
 
-// The cockpit (pool 2 of the first set; 3,520 bytes): set c's node file
-// and body, six exterior parts picked by the record's tuning choices, the
-// accessory's node and the interior's texture.
+// Cockpit (pool 2 of the first set): set c's body and six exterior parts picked by the
+// record's tuning choices.
 struct CockpitObject {
   ScenePoolObjectHead head;
   CockpitRecord record;
   uint8_t unknown_172[4];
   CockpitLoads loads;
-  u32_be accessory_matrix;  // The "acce_null" node's matrix; 0 for none.
+  u32_be accessory_matrix;  // "acce_null" node's matrix; 0 for none.
   uint8_t unknown_3476[12];
   Vector accessory_node;
-  u32_be texture;  // The interior's texture, given to the interior's parts.
+  u32_be texture;  // Interior texture, given to the interior's parts.
   ptr<ScenePoolSet> first_set;
   uint8_t unknown_3512[8];
 };
@@ -527,15 +492,15 @@ GUEST_OFFSET(CockpitObject, texture, 3504);
 GUEST_OFFSET(CockpitObject, first_set, 3508);
 GUEST_SIZE(CockpitObject, 3520);
 
-// The interior (pool 3 of the first set; 3,104 bytes): its record and six
-// parts (meters, roll cage, interior, gauges, seats, steering wheel).
+// Interior (pool 3 of the first set). Parts: meters, roll cage, interior, gauges, seats,
+// steering wheel.
 struct InteriorObject {
   ScenePoolObjectHead head;
   InteriorRecord record;
   uint8_t unknown_148[12];
   LoadSlot part_slots[6];
   PartModel parts[6];
-  u32_be in_cockpit;  // A cockpit's interior: its parts come from set c.
+  u32_be in_cockpit;  // Parts come from set c.
   ptr<ScenePoolSet> first_set;
   uint8_t unknown_3096[8];
 };
@@ -546,19 +511,18 @@ GUEST_OFFSET(InteriorObject, in_cockpit, 3088);
 GUEST_OFFSET(InteriorObject, first_set, 3092);
 GUEST_SIZE(InteriorObject, 3104);
 
-// A traffic car (pool 6 of the first set; 7,408 bytes): its record, loads,
-// plate, textures and tires.
+// Traffic car (pool 6 of the first set).
 struct TrafficCarObject {
   ScenePoolObjectHead head;
   uint8_t unknown_28[4];
   SceneCarRecord record;
   TrafficLoads loads;
   TexturePair plate;  // CarModel::MakePlate's two textures.
-  i32_be body_texture;     // The body XPR's "<name>_ex" record, -1 for none.
-  i32_be variant_texture;  // The body XPR's "<name>_ex_0<variant>" record, -1 for none.
+  i32_be body_texture;     // Body XPR "<name>_ex" record, -1 for none.
+  i32_be variant_texture;  // Body XPR "<name>_ex_0<variant>" record, -1 for none.
   uint8_t unknown_7064[8];
-  Vector tire_positions[4];  // Front left, front right, rear left, rear right.
-  Matrix tire_matrices[4];   // The nodes "tire_fl", "tire_fr", "tire_rl", "tire_rr".
+  Vector tire_positions[4];  // FL, FR, RL, RR.
+  Matrix tire_matrices[4];   // Nodes "tire_fl", "tire_fr", "tire_rl", "tire_rr".
   ptr<ScenePoolSet> first_set;
   uint8_t unknown_7396[12];
 };
@@ -571,13 +535,8 @@ GUEST_OFFSET(TrafficCarObject, tire_matrices, 7136);
 GUEST_OFFSET(TrafficCarObject, first_set, 7392);
 GUEST_SIZE(TrafficCarObject, 7408);
 
-// --- The scene loaders' functions (scene_loaders.cpp) ---
-
-// The paint a SetPaint walk hands on to PartModel::SetPaint: three colors
-// (twelve floats) passed by value in r4 to r9, two floats to a register.
-// SetPaint stores the registers whole and reads both halves, so all 64
-// bits of each word are kept (with only the low words, half the paint's
-// values were 0 and the cars drew black: John's test, 2026-11-20).
+// Paint for PartModel::SetPaint: twelve floats by value in r4-r9, two per register.
+// SetPaint stores the registers whole and reads both halves, so keep all 64 bits.
 struct PartPaint {
   uint64_t words[6];
 };

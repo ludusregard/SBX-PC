@@ -17,7 +17,7 @@ PFN_vkGetInstanceProcAddr g_get_instance_proc_addr = nullptr;
 #define NATIVE_VK_LOAD(name, getter, handle)                                   \
   name = reinterpret_cast<PFN_##name>(getter(handle, #name));                  \
   if (!name) {                                                                 \
-    ITC_LOG_ERROR("native renderer: Vulkan function {} is missing", #name);    \
+    SBX_LOG_ERROR("renderer: Vulkan function {} is missing", #name);    \
     ok = false;                                                                \
   }
 

@@ -1,7 +1,5 @@
-// The car models' loads: what the first set's objects (scene_loads.h's
-// CarModel, InteriorObject, CockpitObject, Wheels and the others) are
-// loaded with besides their records, and the TGA reader the decals are
-// decoded with.
+// Car model loads for the first set's objects (scene_loads.h), and the TGA
+// reader for decals.
 
 #pragma once
 
@@ -18,17 +16,17 @@ using guest::ptr;
 using guest::u16_be;
 using guest::u32_be;
 
-// --- The first set's car objects' loads ---
+// --- First-set car object loads ---
 
-// What the accessories' set's load (its vtable slot 1) answers.
+// What the accessories' load (vtable slot 1) returns.
 struct InteriorAccessoryLoad {
   uint8_t unknown_0[808];
   u32_be unknown_808;  // Cleared by Interior::Load for set a.
 };
 GUEST_OFFSET(InteriorAccessoryLoad, unknown_808, 808);
 
-// A row of the wheels' defaults table (0x82004490, read-only): by the
-// car's block, or 45 + a traffic car's index.
+// Wheel defaults row (0x82004490): by the car's block, or 45 + a traffic
+// car's index.
 struct WheelDefaults {
   u32_be unknown_0;
   u32_be unknown_4[2];
@@ -40,10 +38,9 @@ struct WheelDefaults {
 };
 GUEST_SIZE(WheelDefaults, 44);
 
-// --- The decals' TGA reader ---
+// --- TGA reader ---
 
-// A TGA file's header, as the game keeps it (aligned; +3 and +9 never
-// written).
+// Aligned; +3 and +9 are never written.
 struct TGAHeader {
   uint8_t id_length;
   uint8_t color_map_type;
@@ -64,7 +61,7 @@ GUEST_SIZE(TGAHeader, 20);
 GUEST_OFFSET(TGAHeader, width, 14);
 GUEST_OFFSET(TGAHeader, bits_per_pixel, 18);
 
-// A decoded TGA: the file, its header and its pixels as the file has them.
+// Pixels are in the file's order.
 struct TGAImage {
   u32_be unknown_0;
   u32_be file;
@@ -80,7 +77,7 @@ GUEST_OFFSET(TGAImage, pixels, 12);
 struct TGAReader {
   String name;
   u32_be file_size;
-  u32_be file;  // The file's buffer while it's read; freed with the reader.
+  u32_be file;  // Freed with the reader.
   TGAHeader header;
   TGAImage image;
 };
@@ -89,14 +86,13 @@ GUEST_OFFSET(TGAReader, header, 36);
 GUEST_OFFSET(TGAReader, image, 56);
 GUEST_SIZE(TGAReader, 84);
 
-// --- The car models' functions (car_models.cpp) ---
+// --- car_models.cpp ---
 
 using guest::Guest;
 
 struct PolledWheels;
 
-// The plate's choices (the record's part order, 11 words passed by value):
-// the plate's set of images, then the characters picked for its slots.
+// The plate's choices: the record's part order, 11 words passed by value.
 struct PlateWords {
   int32_t image_set;    // W0: which of each kind's images.
   int32_t kana;         // W1: slot 1's character, through the kana cells.

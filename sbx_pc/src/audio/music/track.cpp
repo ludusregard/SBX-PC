@@ -23,9 +23,7 @@ namespace {
 constexpr uint32_t kLoopForever = 255;
 constexpr size_t kIoBufferSize = 64 * 1024;
 
-// The file read through our own AVIO (our FFmpeg has no file protocol), as
-// the movie player reads its files (src/movies/player.cpp). 64-bit
-// positions: POSIX's fseeko and ftello, the CRT's _fseeki64 and _ftelli64.
+// Our own AVIO, since our FFmpeg has no file protocol. 64-bit positions.
 int Seek64(FILE* file, int64_t offset, int whence) {
 #ifdef _WIN32
   return _fseeki64(file, offset, whence);
@@ -99,7 +97,7 @@ struct Track::Impl {
   AVPacket* packet = nullptr;
   AVFrame* frame = nullptr;
   SwrContext* resampler = nullptr;
-  bool input_ended = false;  // every packet read and sent
+  bool input_ended = false;
   std::vector<int16_t> converted;
 
   ~Impl() {
@@ -137,7 +135,7 @@ struct Track::Impl {
     }
     format->pb = io;
     format->flags |= AVFMT_FLAG_CUSTOM_IO;
-    // The name helps the probe (an mp3 by its extension).
+    // The name helps the probe find mp3s by extension.
     const std::u8string name = path.filename().u8string();
     int result = avformat_open_input(&format, reinterpret_cast<const char*>(name.c_str()),
                                      nullptr, nullptr);
@@ -217,8 +215,7 @@ bool Track::Begin(uint32_t sample_rate, uint32_t channels, uint32_t ahead) {
   }
   sample_rate_ = sample_rate;
   channels_ = channels;
-  // Room for the whole track from its length (no reallocating a big buffer
-  // on the audio thread), with a little to spare.
+  // Sized for the whole track so a big buffer isn't reallocated on the audio thread.
   const double seconds = impl_->Seconds();
   if (seconds > 0) {
     pcm_.reserve(size_t(seconds * 1.02 * sample_rate + 4096) * channels * 2);
@@ -230,9 +227,8 @@ bool Track::Begin(uint32_t sample_rate, uint32_t channels, uint32_t ahead) {
 
 namespace {
 
-// BS.1770's two filters for a sample rate, as libebur128 designs them: a
-// high shelf (the head's effect) and then a high-pass (the RLB curve). Each
-// is a biquad in direct form: y = b0 x + b1 x1 + b2 x2 - a1 y1 - a2 y2.
+// BS.1770's two biquads, as libebur128 designs them: a high shelf, then the
+// RLB high-pass.
 struct Biquad {
   double b0, b1, b2, a1, a2;
   double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
@@ -293,14 +289,13 @@ std::optional<Track::Loudness> Track::Measure(const std::filesystem::path& path,
     *error = "can't be decoded";
     return std::nullopt;
   }
-  track->DecodeAhead(UINT32_MAX);  // all of it: the decoder stops at the end
+  track->DecodeAhead(UINT32_MAX);
   if (track->failed_) {
     *error = "can't be decoded";
     return std::nullopt;
   }
 
-  // The filtered mean square of each 100 ms, all channels summed (weight 1
-  // each), for the gated blocks below. A block is four of them: 400 ms.
+  // Filtered mean square per 100 ms, channels summed; a gated block is four.
   const uint32_t hop = rate / 10;
   std::vector<KWeighting> filters(channels, MakeKWeighting(rate));
   std::vector<double> chunks;
@@ -395,8 +390,7 @@ void Track::Chain(std::unique_ptr<Track> next) {
   next_ = std::move(next);
 }
 
-// Takes `next`'s place: its file, decoder and samples, from its start. The
-// loop count and shuffle stay.
+// Takes over `next` from its start; the loop count and shuffle stay.
 void Track::Adopt(Track& next) {
   impl_ = std::move(next.impl_);
   path_ = std::move(next.path_);
@@ -428,7 +422,7 @@ void Track::Convert(const uint8_t* const* data, int samples) {
     }
     return;
   }
-  // The level, then big-endian, as the voice reads the XMA decoder's samples.
+  // Gain, then big-endian, as the voice reads XMA samples.
   const bool scale = gain_ != 1.0;
   const size_t at = pcm_.size();
   pcm_.resize(at + size_t(made) * channels_ * 2);
@@ -458,7 +452,7 @@ void Track::DecodeAhead(uint32_t ahead) {
     const int received = avcodec_receive_frame(d.codec, d.frame);
     if (received == 0) {
       if (!d.resampler) {
-        // From the first frame's format (a decoder may only know it then).
+        // A decoder may only know its format at the first frame.
         AVChannelLayout in_layout{}, out_layout{};
         if (d.frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
           av_channel_layout_default(&in_layout, d.frame->ch_layout.nb_channels);
@@ -486,7 +480,6 @@ void Track::DecodeAhead(uint32_t ahead) {
       continue;
     }
     if (received == AVERROR_EOF) {
-      // Drained: what the resampler still holds, then the end.
       if (d.resampler) {
         Convert(nullptr, 0);
       }
@@ -499,12 +492,10 @@ void Track::DecodeAhead(uint32_t ahead) {
       break;
     }
     if (d.input_ended) {
-      // Sent the flush already but nothing more came: done.
       finished_ = true;
       total_ = decoded_;
       break;
     }
-    // The decoder wants a packet: the next of our stream, or the flush.
     const int read = av_read_frame(d.format, d.packet);
     if (read < 0) {
       avcodec_send_packet(d.codec, nullptr);
@@ -512,7 +503,7 @@ void Track::DecodeAhead(uint32_t ahead) {
       continue;
     }
     if (d.packet->stream_index == d.stream) {
-      // A damaged packet is skipped, as players do.
+      // Skip damaged packets.
       avcodec_send_packet(d.codec, d.packet);
     }
     av_packet_unref(d.packet);
@@ -562,8 +553,7 @@ uint32_t Track::Consume(uint32_t count) {
       }
     }
   } else if (loops_left_ && end != UINT32_MAX && position_ >= end) {
-    // A region starting past the track's end (found only now) loops the
-    // whole track.
+    // A region starting past the end (known only now) loops the whole track.
     position_ = loop_start_ < end ? loop_start_ : 0;
     if (loops_left_ != kLoopForever) {
       loops_left_--;

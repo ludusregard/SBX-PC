@@ -1,6 +1,4 @@
-// The race overlays' objects: the sprites drawn over the race world (the
-// marker above opponents, the light sprites, the model sprites), the tire
-// smoke, the particles and the sparks, all built on one base.
+// Race overlay objects: sprites, tire smoke, particles and sparks.
 
 #pragma once
 
@@ -13,7 +11,6 @@ using guest::f32_be;
 using guest::i32_be;
 using guest::u32_be;
 
-// The base every overlay object starts with.
 struct Overlay {
   static constexpr uint32_t kVtable = 0x82008568;
 
@@ -25,9 +22,8 @@ struct Overlay {
 GUEST_SIZE(Overlay, 128);
 GUEST_OFFSET(Overlay, textures, 104);
 
-// A sprite's state, shared by the marker, the light sprites and the model
-// sprites (at a different offset in each). A reset sets every point to
-// (0, 0, 0, 1) and the flags to 0, 0, 0, 1.
+// Shared by Marker, LightSprite and ModelSprite at different offsets. Reset
+// sets every point to (0, 0, 0, 1) and the flags to 0, 0, 0, 1.
 struct SpriteState {
   Vector points[5];
   u32_be flags[4];
@@ -89,14 +85,13 @@ GUEST_OFFSET(ModelSprite, unknown_368, 368);
 GUEST_OFFSET(ModelSprite, unknown_404, 404);
 GUEST_OFFSET(ModelSprite, unknown_416, 416);
 
-// A smoke or spark particle: two points and 16 bytes.
 struct Particle {
   Vector points[2];
   uint8_t unknown_32[16];
 };
 GUEST_SIZE(Particle, 48);
 
-// One wheel's smoke: ten points, then its particles.
+// One wheel's smoke.
 struct SmokeEmitter {
   Vector points_0[5];
   uint8_t unknown_80[64];
@@ -108,7 +103,6 @@ GUEST_SIZE(SmokeEmitter, 720);
 GUEST_OFFSET(SmokeEmitter, points_144, 144);
 GUEST_OFFSET(SmokeEmitter, particles, 240);
 
-// The tire smoke.
 struct Smoke {
   static constexpr uint32_t kVtable = 0x8200868C;
 
@@ -164,14 +158,13 @@ GUEST_OFFSET(Sparks, sparks, 128);
 GUEST_OFFSET(Sparks, position, 28944);
 GUEST_OFFSET(Sparks, unknown_28976, 28976);
 
-// The light trail behind a head or tail light.
+// Light trail behind a head or tail light.
 struct Trail {
   uint8_t unknown_0[64144];
   Vector last_position;  // Set by Trail::SetLastPosition.
 };
 GUEST_OFFSET(Trail, last_position, 64144);
 
-// Two words a car's overlay views are set from.
 struct ViewDesc {
   u32_be slip;
   u32_be point;
@@ -179,8 +172,7 @@ struct ViewDesc {
 };
 GUEST_SIZE(ViewDesc, 12);
 
-// What a car's overlays read of it: the wheel slip and a point (from a
-// ViewDesc).
+// What a car's overlays read of it.
 struct OverlayView {
   static constexpr uint32_t kVtable = 0x82000A40;
 
@@ -189,7 +181,6 @@ struct OverlayView {
 };
 GUEST_OFFSET(OverlayView, desc, 4);
 
-// A car's overlay views.
 struct CarOverlays {
   uint8_t unknown_0[4];
   u32_be views[25];

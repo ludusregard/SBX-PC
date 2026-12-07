@@ -1,7 +1,5 @@
-// Diagnostics: what a frame spent on work that comes and goes (texture
-// loads, shader translations, pipeline creations), timed only when that
-// work happens, so a slow frame can say what made it slow. Render thread
-// only; the renderer logs and resets it each present.
+// Diagnostics: time a frame spent on occasional work (texture loads, shader
+// and pipeline creation). Render thread only; logged and reset each present.
 
 #pragma once
 
@@ -26,8 +24,7 @@ struct FrameCosts {
 
 inline FrameCosts g_frame_costs;
 
-// Adds the time from construction to destruction to `ns`, when info
-// logging is on (nothing else reads it).
+// Times only when info logging is on (nothing else reads it).
 class ScopedCost {
  public:
   explicit ScopedCost(int64_t& ns) : ns_(ns), timed_(base::InfoLogEnabled()) {

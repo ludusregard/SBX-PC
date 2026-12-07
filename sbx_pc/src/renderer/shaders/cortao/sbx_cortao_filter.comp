@@ -1,0 +1,40 @@
+#version 460
+// --ao_method=cortao: CORTAO's filter pass (CORTAOFilterPass.h, MIT): the sparse blur
+// that readies the AO for XeGTAO's history pass. See sbx_cortao_common.glsl.
+//   binding 0: the packed data (r32ui)
+//   binding 1: the main pass's AO term (r32ui; XeGTAO's ao[0])
+//   binding 2: a point sampler (unused: integer textures are fetched)
+//   binding 3: the filtered AO term (r32ui; XeGTAO's ao[1])
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_samplerless_texture_functions : require
+
+#include "sbx_cortao_common.glsl"
+#define CORTAO_LARGE_FILTER 1
+#define CORTAO_FILTER_SYMMETRY 1
+#include "CORTAOFilterPass.h"
+
+layout(push_constant) uniform Constants {
+  CORTAOFilterPassParameters parameters;
+};
+
+layout(set = 0, binding = 0) uniform utexture2D packed_data;
+layout(set = 0, binding = 1) uniform utexture2D ao_in;
+layout(set = 0, binding = 2) uniform sampler point_clamp;
+layout(set = 0, binding = 3, r32ui) uniform restrict writeonly uimage2D ao_out;
+
+cortao_uint4 cortao_gatherPackedData(cortao_float2 texCoords, cortao_int2 offset) {
+  return sbx_cortao_gather(packed_data, texCoords, offset);
+}
+
+cortao_half4 cortao_gatherSSAO(cortao_float2 texCoords, cortao_int2 offset) {
+  return cortao_half4(vec4(sbx_cortao_gather(ao_in, texCoords, offset)) / 255.0);
+}
+
+void cortao_writeFilterOutput(cortao_int2 pixelCoords, cortao_half ssao) {
+  imageStore(ao_out, pixelCoords, uvec4(sbx_cortao_pack_visibility(float(ssao)), 0u, 0u, 0u));
+}
+
+layout(local_size_x = 8, local_size_y = 8) in;  // each thread a 2x2 block
+void main() {
+  cortao_filterPass(gl_GlobalInvocationID.xy, parameters);
+}

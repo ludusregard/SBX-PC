@@ -1,9 +1,16 @@
-# Game files (copyrighted, supply your own copy).
-# assets/PATCH_DATA/ replaces archive files with your own (the patch loader);
-# assets/ADDON_DATA/ is for new content (the addon loader, not built yet).
+# Game files (copyrighted, supply your own copy): everything in assets/ except
+# what the release ships, which is in PATCH_DATA (always applied: car spec, cut
+# car parts, HD UI) and ADDON_DATA (languages, fonts, custom music).
 /assets/*
-!/assets/PATCH_DATA/*
+!/assets/PATCH_DATA/
 !/assets/ADDON_DATA/
+# Packs hosted on mod mirrors, not in git: the BC7 car textures and the
+# re-encoded movies (the language movies are in the essential pack).
+/assets/PATCH_DATA/BUILD/TXR/BUILD/CARS/*/TEXTURES/
+/assets/PATCH_DATA/TXR/MOVIE/
+/assets/ADDON_DATA/LANGUAGE/*/MOVIE/
+# Not ready to ship yet (the HD character portraits need more work).
+/assets/PATCH_DATA/BUILD/TXR/BUILD/UI/TEXTURES/
 
 # Build output
 /sbx_pc/out/
@@ -28,3 +35,12 @@ rexglue-sdk
 
 # Microsoft Excel temporary/lock files
 ~$*
+
+# Epic Online Services: the SDK (from the Epic developer portal) and our
+# credentials stay local. sbx_pc/eos/config.example.ini is the template.
+/sbx_pc/thirdparty/eos_sdk/
+/sbx_pc/eos/config.ini
+/sbx_pc/thirdparty/dxc/
+/sbx_pc/thirdparty/dlss/
+/sbx_pc/thirdparty/fsr/
+/sbx_pc/thirdparty/xess/

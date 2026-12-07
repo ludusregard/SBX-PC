@@ -1,17 +1,11 @@
-// The race screens' small parts as our own C++ (--native_race_screens, on
-// by default): the screens' page steps (go, finish), the menu lists'
-// selection and entries, the pause and after-race menus' answers, the race
-// dialog's answer and destroy, the results screens' creates and starts. The
-// screens themselves (their ticks, draws and transitions) stay recompiled.
+// Race screen helpers (--native_race_screens). The screens' ticks, draws and
+// transitions are still recompiled.
 
 #include "game/race_screens.h"
 
 #include "base/settings.h"
 
-SBX_SETTING_BOOL(native_race_screens, true, "Overrides", "Race",
-                 "Our own C++ for the race screens' small parts (page steps, menu lists, "
-                 "the menus' and dialog's answers, the results' creates) instead of the "
-                 "recompiled functions; the screens' ticks and draws stay recompiled");
+SBX_SETTING_BOOL(native_race_screens, true, "Overrides", "Race", "Race screen helpers.");
 
 namespace {
 
@@ -27,7 +21,7 @@ using guest::u32_be;
 
 bool On() { return SBX_GET(native_race_screens); }
 
-// The race screens' globals (writable): [each] the object.
+// [each] the object.
 constexpr uint32_t kPauseMenu = 0x826C7F7C;
 constexpr uint32_t kDialogList = 0x826C7F9C;
 constexpr uint32_t kDialogPages = 0x826C7FA0;
@@ -51,8 +45,7 @@ T* Object(uint32_t address) {
   return At<T>(Global(address));
 }
 
-// ScreenPages::Go (sub_82209810): to `page` now (no `next`, -1), or to
-// `next` then `after` once this page finishes.
+// ScreenPages::Go (sub_82209810): `next` -1 goes now.
 void Go(ScreenPages* pages, int32_t page, int32_t next, int32_t after) {
   if (next == -1) {
     pages->page = page;
@@ -66,7 +59,7 @@ void Go(ScreenPages* pages, int32_t page, int32_t next, int32_t after) {
   pages->page = -1;
 }
 
-// VirtualAlloc (sub_82292DD8) of `bytes` into the global at `at`.
+// VirtualAlloc (sub_82292DD8)
 void AllocTo(Guest& g, uint32_t bytes, uint32_t at) {
   Global(at) = g.Call(sub_82292DD8, 0u, bytes, kMemCommit, kPageReadWrite);
 }
@@ -84,7 +77,7 @@ void Free(Guest& g, uint32_t pages) { g.Call(sub_82292D70, pages, 0u, kMemReleas
   }                                     \
   Guest g(ctx, base);
 
-// ScreenPages::Init: r3 the pages, r4 the first page (and the next).
+// ScreenPages::Init
 extern "C" REX_FUNC(sub_82209840) {
   SBX_RACE_SCREENS_FALLBACK(sub_82209840)
   ScreenPages* pages = At<ScreenPages>(ctx.r3.u32);
@@ -97,15 +90,13 @@ extern "C" REX_FUNC(sub_82209840) {
   pages->unknown_24 = 0;
 }
 
-// ScreenPages::Go: r3 the pages, r4 the page, r5 the next (-1: none) and
-// r6 the one after.
+// ScreenPages::Go
 extern "C" REX_FUNC(sub_82209810) {
   SBX_RACE_SCREENS_FALLBACK(sub_82209810)
   Go(At<ScreenPages>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
-// ScreenPages::Finish: r3 the pages; with r4 set, the pending page taken
-// (or the next one when none is pending), then +24 = 0.
+// ScreenPages::Finish
 extern "C" REX_FUNC(sub_822097D0) {
   SBX_RACE_SCREENS_FALLBACK(sub_822097D0)
   ScreenPages* pages = At<ScreenPages>(ctx.r3.u32);
@@ -125,8 +116,7 @@ extern "C" REX_FUNC(sub_822097D0) {
   pages->unknown_24 = 0;
 }
 
-// RaceDialog::Destroy: its list destroyed (sub_82209958), its three blocks
-// freed, the globals cleared.
+// RaceDialog::Destroy
 extern "C" REX_FUNC(sub_822159C8) {
   SBX_RACE_SCREENS_FALLBACK(sub_822159C8)
   g.Call(sub_82209958, Global(kDialogList));
@@ -138,20 +128,19 @@ extern "C" REX_FUNC(sub_822159C8) {
   Global(kRaceDialog) = 0;
 }
 
-// AfterRaceMenu::Close: its list destroyed (sub_82209958).
+// AfterRaceMenu::Close
 extern "C" REX_FUNC(sub_82218140) {
   SBX_RACE_SCREENS_FALLBACK(sub_82218140)
   g.Call(sub_82209958, Global(kAfterRaceList));
 }
 
-// PauseMenu::Close: r3 the menu; sub_8220B3D8 on it.
+// PauseMenu::Close
 extern "C" REX_FUNC(sub_8220B5C8) {
   SBX_RACE_SCREENS_FALLBACK(sub_8220B5C8)
   g.Call(sub_8220B3D8, ctx.r3.u32);
 }
 
-// MenuList::Selection, SetSelection (the old one kept), SetEnabled and
-// IsEnabled (the entry r4's flag): r3 the list.
+// MenuList::Selection, SetSelection, SetEnabled and IsEnabled
 extern "C" REX_FUNC(sub_8242B828) {
   SBX_RACE_SCREENS_FALLBACK(sub_8242B828)
   ctx.r3.u64 = uint32_t(At<MenuList>(ctx.r3.u32)->selection);
@@ -186,15 +175,14 @@ extern "C" REX_FUNC(sub_822183C8) {
   ctx.r3.u64 = uint32_t(Object<AfterRaceMenu>(kAfterRaceMenu)->answer_page);
 }
 
-// RaceDialog::Answer: +32 cleared; 1 when the dialog's choice is 1, else 2.
+// RaceDialog::Answer
 extern "C" REX_FUNC(sub_82215A38) {
   SBX_RACE_SCREENS_FALLBACK(sub_82215A38)
   Object<RaceDialog>(kRaceDialog)->unknown_32 = 0;
   ctx.r3.u64 = Object<RaceDialog>(kRaceDialog)->choice == 1 ? 1 : 2;
 }
 
-// CareerResults::Create, RaceResults::Create, SplitResults::Create: their
-// pages (212, 52 and 40 bytes).
+// CareerResults::Create, RaceResults::Create, SplitResults::Create
 extern "C" REX_FUNC(sub_82216E08) {
   SBX_RACE_SCREENS_FALLBACK(sub_82216E08)
   AllocTo(g, sizeof(CareerResults), kCareerResults);
@@ -210,8 +198,7 @@ extern "C" REX_FUNC(sub_8221D5B8) {
   AllocTo(g, 40, kSplitResults);
 }
 
-// AfterRaceMenu::Start: the screen's set-up (sub_82219410), its pages to
-// page 1; returns 0.
+// AfterRaceMenu::Start
 extern "C" REX_FUNC(sub_82219508) {
   SBX_RACE_SCREENS_FALLBACK(sub_82219508)
   g.Call(sub_82219410, Global(kAfterRaceScreen));
@@ -219,7 +206,7 @@ extern "C" REX_FUNC(sub_82219508) {
   ctx.r3.u64 = 0;
 }
 
-// CareerResults::Start: its pages to page 1; returns 0.
+// CareerResults::Start
 extern "C" REX_FUNC(sub_82216EA0) {
   SBX_RACE_SCREENS_FALLBACK(sub_82216EA0)
   Go(&Object<CareerResults>(kCareerResults)->pages, 1, 1, -1);

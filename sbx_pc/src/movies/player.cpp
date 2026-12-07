@@ -6,6 +6,9 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/log.h>
 #include <libavutil/mem.h>
+#include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
+#include <libswresample/swresample.h>
 }
 
 #include <algorithm>
@@ -22,15 +25,14 @@ namespace movies {
 
 namespace {
 
-constexpr int kSampleRate = 48000;  // our audio output's, and every movie's
+constexpr int kSampleRate = 48000;  // our audio output's
 constexpr size_t kFramesAhead = 6;
 constexpr size_t kSamplesAhead = kSampleRate * 2;  // stereo samples kept decoded
 constexpr size_t kIoBufferSize = 64 * 1024;
 
 using Clock = std::chrono::steady_clock;
 
-// 64-bit positions: POSIX's fseeko and ftello, the CRT's _fseeki64 and
-// _ftelli64.
+// 64-bit file positions.
 int Seek64(FILE* file, int64_t offset, int whence) {
 #ifdef _WIN32
   return _fseeki64(file, offset, whence);
@@ -72,26 +74,30 @@ int64_t SeekFile(void* opaque, int64_t offset, int whence) {
   return Seek64(file, offset, whence & ~AVSEEK_FORCE) == 0 ? Tell64(file) : -1;
 }
 
+// The best stream of a type and a decoder for it.
 struct Decoder {
   int stream = -1;
   AVCodecContext* context = nullptr;
   ~Decoder() { avcodec_free_context(&context); }
-  bool Open(AVFormatContext* format, AVMediaType type, AVCodecID codec_id) {
+  bool Open(AVFormatContext* format, AVMediaType type) {
     stream = av_find_best_stream(format, type, -1, -1, nullptr, 0);
-    if (stream < 0 || format->streams[stream]->codecpar->codec_id != codec_id) {
-      stream = -1;
-      return false;
-    }
-    const AVCodec* codec = avcodec_find_decoder(codec_id);
+    const AVCodec* codec =
+        stream >= 0 ? avcodec_find_decoder(format->streams[stream]->codecpar->codec_id) : nullptr;
     context = codec ? avcodec_alloc_context3(codec) : nullptr;
+    if (context) {
+      // FFmpeg is built without assembly, so HEVC and H.264 need threads; 0 = one a core.
+      context->thread_count = 0;
+    }
     if (!context ||
         avcodec_parameters_to_context(context, format->streams[stream]->codecpar) < 0 ||
         avcodec_open2(context, codec, nullptr) < 0) {
+      avcodec_free_context(&context);
       stream = -1;
       return false;
     }
     return true;
   }
+  const char* CodecName() const { return context ? context->codec->name : "none"; }
 };
 
 std::mutex g_sounding_mutex;
@@ -105,6 +111,8 @@ struct Player::Impl {
   AVIOContext* io = nullptr;
   AVFormatContext* format = nullptr;
   Decoder video, audio;
+  SwrContext* resampler = nullptr;  // the sound to 48 kHz stereo floats
+  bool warned_format = false;
   double video_time_base = 0;
   int64_t first_video_pts = AV_NOPTS_VALUE;
   int64_t frame_duration_us = 33367;  // 29.97 fps, replaced by the stream's
@@ -120,7 +128,6 @@ struct Player::Impl {
   bool have_shown = false;
   std::deque<float> samples;   // interleaved stereo
 
-  // The clock.
   bool started = false, paused = false;
   Clock::time_point start_time;
   Clock::duration paused_for{};
@@ -135,6 +142,7 @@ struct Player::Impl {
     if (thread.joinable()) {
       thread.join();
     }
+    swr_free(&resampler);
     avformat_close_input(&format);
     if (io) {
       av_freep(&io->buffer);
@@ -177,12 +185,11 @@ struct Player::Impl {
       error = "isn't a movie FFmpeg reads";
       return false;
     }
-    if (!video.Open(format, AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_WMV3)) {
-      error = "has no WMV3 video";
+    if (!video.Open(format, AVMEDIA_TYPE_VIDEO)) {
+      error = "has no video our FFmpeg decodes (WMV3, HEVC or H.264)";
       return false;
     }
-    if (!audio.Open(format, AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_WMAV2) ||
-        audio.context->sample_rate != kSampleRate || audio.context->ch_layout.nb_channels != 2) {
+    if (audio.Open(format, AVMEDIA_TYPE_AUDIO) && !OpenResampler()) {
       avcodec_free_context(&audio.context);
       audio.stream = -1;
     }
@@ -195,7 +202,47 @@ struct Player::Impl {
     return true;
   }
 
+  // Any rate, layout and format to 48 kHz interleaved stereo floats, surround downmixed.
+  bool OpenResampler() {
+    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+    AVChannelLayout in{};
+    if (audio.context->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+      av_channel_layout_default(&in, audio.context->ch_layout.nb_channels);
+    } else if (av_channel_layout_copy(&in, &audio.context->ch_layout) < 0) {
+      return false;
+    }
+    int result = swr_alloc_set_opts2(&resampler, &stereo, AV_SAMPLE_FMT_FLT, kSampleRate, &in,
+                                     audio.context->sample_fmt, audio.context->sample_rate, 0,
+                                     nullptr);
+    av_channel_layout_uninit(&in);
+    return result >= 0 && swr_init(resampler) >= 0;
+  }
+
+  std::string Describe() const {
+    std::string text = std::string(video.CodecName());
+    if (audio.stream >= 0) {
+      text += " and " + std::string(audio.CodecName());
+    }
+    return text;
+  }
+
   void TakeVideo(AVFrame* decoded) {
+    // 4:2:0 only; 9-16 bit little-endian samples are cut to their top 8 bits.
+    const AVPixFmtDescriptor* desc =
+        av_pix_fmt_desc_get(static_cast<AVPixelFormat>(decoded->format));
+    const bool planar_420 = desc && desc->nb_components == 3 &&
+                            (desc->flags & AV_PIX_FMT_FLAG_PLANAR) &&
+                            !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE)) &&
+                            desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1;
+    const int depth = planar_420 ? desc->comp[0].depth : 0;
+    if (depth < 8 || depth > 16) {
+      if (!warned_format) {
+        warned_format = true;
+        std::fprintf(stderr, "movies: %s: frames aren't YUV 4:2:0 (%s), not shown\n",
+                     path.string().c_str(), desc ? desc->name : "unknown");
+      }
+      return;
+    }
     int64_t pts = decoded->best_effort_timestamp;
     if (pts == AV_NOPTS_VALUE) {
       pts = decoded->pts;
@@ -211,13 +258,27 @@ struct Player::Impl {
     }
     lock.unlock();
     frame.time_us = int64_t((pts - first_video_pts) * video_time_base * 1e6);
+    // Each frame's own length when the file has one, so a VFR movie's last
+    // frame ends on time; else the stream's average.
+    frame.duration_us = decoded->duration > 0
+                            ? int64_t(decoded->duration * video_time_base * 1e6)
+                            : frame_duration_us;
     frame.width = uint32_t(decoded->width);
     frame.height = uint32_t(decoded->height);
-    auto copy = [](std::vector<uint8_t>& out, const uint8_t* in, int pitch, uint32_t width,
-                   uint32_t height) {
+    auto copy = [depth](std::vector<uint8_t>& out, const uint8_t* in, int pitch,
+                        uint32_t width, uint32_t height) {
       out.resize(size_t(width) * height);
       for (uint32_t row = 0; row < height; row++) {
-        std::memcpy(out.data() + size_t(row) * width, in + ptrdiff_t(row) * pitch, width);
+        uint8_t* to = out.data() + size_t(row) * width;
+        const uint8_t* from = in + ptrdiff_t(row) * pitch;
+        if (depth == 8) {
+          std::memcpy(to, from, width);
+          continue;
+        }
+        for (uint32_t x = 0; x < width; x++) {
+          uint16_t value = uint16_t(from[2 * x] | (from[2 * x + 1] << 8));
+          to[x] = uint8_t(value >> (depth - 8));
+        }
       }
     };
     copy(frame.y, decoded->data[0], decoded->linesize[0], frame.width, frame.height);
@@ -228,20 +289,24 @@ struct Player::Impl {
   }
 
   void TakeAudio(AVFrame* decoded) {
-    // wmav2 decodes to planar floats.
-    if (decoded->format != AV_SAMPLE_FMT_FLTP) {
+    // The resampler may hold some back; a null input flushes it.
+    int room = swr_get_out_samples(resampler, decoded ? decoded->nb_samples : 0);
+    if (room <= 0) {
       return;
     }
-    const float* left = reinterpret_cast<const float*>(decoded->extended_data[0]);
-    const float* right = reinterpret_cast<const float*>(decoded->extended_data[1]);
-    std::lock_guard<std::mutex> lock(mutex);
-    for (int i = 0; i < decoded->nb_samples; i++) {
-      samples.push_back(left[i]);
-      samples.push_back(right[i]);
+    std::vector<float> converted(size_t(room) * 2);
+    uint8_t* out = reinterpret_cast<uint8_t*>(converted.data());
+    int count = swr_convert(resampler, &out, room,
+                            decoded ? const_cast<const uint8_t**>(decoded->extended_data) : nullptr,
+                            decoded ? decoded->nb_samples : 0);
+    if (count <= 0) {
+      return;
     }
+    std::lock_guard<std::mutex> lock(mutex);
+    samples.insert(samples.end(), converted.begin(), converted.begin() + 2 * count);
   }
 
-  // Sends a packet (null to flush) and takes what the decoder gives back.
+  // Sends a packet, null to flush, and takes what the decoder gives back.
   void Run(Decoder& decoder, const AVPacket* packet, AVFrame* decoded) {
     if (avcodec_send_packet(decoder.context, packet) < 0 && packet) {
       return;
@@ -256,8 +321,7 @@ struct Player::Impl {
     }
   }
 
-  // The decoding thread: packets in file order until the frames and the
-  // sound are both far enough ahead.
+  // Decodes until the frames and the sound are both far enough ahead.
   void Decode() {
     AVPacket* packet = av_packet_alloc();
     AVFrame* decoded = av_frame_alloc();
@@ -276,6 +340,7 @@ struct Player::Impl {
         Run(video, nullptr, decoded);
         if (audio.stream >= 0) {
           Run(audio, nullptr, decoded);
+          TakeAudio(nullptr);  // what the resampler held back
         }
         std::lock_guard<std::mutex> lock(mutex);
         decoded_all = true;
@@ -317,6 +382,8 @@ std::unique_ptr<Player> Player::Open(const std::filesystem::path& path, std::str
 }
 
 bool Player::HasSound() const { return impl_->audio.stream >= 0; }
+
+std::string Player::Codecs() const { return impl_->Describe(); }
 
 void Player::Start() {
   std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -368,7 +435,7 @@ bool Player::Ended() {
   if (!m.decoded_all || !m.frames.empty()) {
     return false;
   }
-  return !m.have_shown || m.NowUs() >= m.shown.time_us + m.frame_duration_us;
+  return !m.have_shown || m.NowUs() >= m.shown.time_us + m.shown.duration_us;
 }
 
 void Player::MixAudio(float* out, size_t count) {

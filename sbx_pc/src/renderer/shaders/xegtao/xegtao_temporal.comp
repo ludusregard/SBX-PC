@@ -1,0 +1,130 @@
+#version 450
+// --ao (passes.cpp, ApplyXeGTAO): blends the denoised AO into a history
+// so the per-frame noise (NoiseIndex cycles over 64 frames) averages out.
+// Reprojected with the motion vectors (the camera's, or a moving object's).
+// The history is dropped where its view distance doesn't match (a
+// disocclusion), and clipped to the 3x3 neighborhood's mean +- 1.5 standard
+// deviations against ghosting (a min/max clamp lets the noise straight in).
+// Each pixel counts its history's frames: a new one (just uncovered, or
+// after a cut) takes a depth-aware 5x5 average of the term instead of the
+// noisy term itself, and the term's share starts at 1 / frames, so it
+// settles in a few frames instead of trailing noise behind moving things.
+//   binding 0: the AO term (r32ui: the visibility times 255)
+//   binding 1: the motion (UV now minus UV last frame)
+//   binding 2: the view's depth (.g: the view distance)
+//   binding 3: last frame's history (rgba16f: visibility, view distance,
+//     frames), filtered here (linear filtering of every format isn't a given)
+//   binding 4: this frame's history, written
+//   binding 5: 1 where no AO is applied (r8; xegtao_depth.comp)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform usampler2D ao_term;
+layout(set = 0, binding = 1) uniform sampler2D velocity;
+layout(set = 0, binding = 2) uniform sampler2D depth;
+layout(set = 0, binding = 3) uniform sampler2D history;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D history_out;
+layout(set = 0, binding = 5) uniform sampler2D no_ao;
+
+layout(push_constant) uniform Constants {
+  float current_weight;   // this frame's share (1: no history)
+  float depth_tolerance;  // the relative view distance change still taken as the same point
+  int has_history;        // 0: last frame's history isn't there
+} constants;
+
+vec3 History(vec2 uv, ivec2 size) {
+  vec2 texel = uv * vec2(size) - 0.5;
+  ivec2 first = ivec2(floor(texel));
+  vec2 f = texel - vec2(first);
+  ivec2 last = size - 1;
+  vec3 a = texelFetch(history, clamp(first, ivec2(0), last), 0).xyz;
+  vec3 b = texelFetch(history, clamp(first + ivec2(1, 0), ivec2(0), last), 0).xyz;
+  vec3 c = texelFetch(history, clamp(first + ivec2(0, 1), ivec2(0), last), 0).xyz;
+  vec3 d = texelFetch(history, clamp(first + ivec2(1, 1), ivec2(0), last), 0).xyz;
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float Visibility(ivec2 position, ivec2 size) {
+  position = clamp(position, ivec2(0), size - 1);
+  return float(texelFetch(ao_term, position, 0).r) / 255.0;
+}
+
+// The term averaged over 5x5, weighted by how close each pixel's view
+// distance is to this one's (so it doesn't bleed across edges).
+// The sky's view distance can be huge or infinite: no averaging there, and
+// no neighbor whose distance gives no number.
+bool Finite(float v) {
+  return !isnan(v) && !isinf(v);
+}
+
+float Averaged(ivec2 position, ivec2 size, float view_distance) {
+  if (!Finite(view_distance) || view_distance <= 0.0) {
+    return Visibility(position, size);
+  }
+  float sum = 0.0, weights = 0.0;
+  const float spread = view_distance * 0.05;
+  for (int y = -2; y <= 2; y++) {
+    for (int x = -2; x <= 2; x++) {
+      ivec2 at = clamp(position + ivec2(x, y), ivec2(0), size - 1);
+      float d = (texelFetch(depth, at, 0).g - view_distance) / spread;
+      float w = Finite(d) ? exp(-min(d * d, 80.0)) : 0.0;
+      w *= x == 0 && y == 0 ? 2.0 : 1.0;
+      sum += w * Visibility(at, size);
+      weights += w;
+    }
+  }
+  return weights > 0.0 ? sum / weights : Visibility(position, size);
+}
+
+void main() {
+  ivec2 position = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 size = textureSize(ao_term, 0);
+  if (any(greaterThanEqual(position, size))) {
+    return;
+  }
+  float current = Visibility(position, size);
+  float view_distance = texelFetch(depth, position, 0).g;
+  // The history's frames, at most 1 / the term's share.
+  const float most = 1.0 / max(constants.current_weight, 1e-3);
+  float frames = 0.0;
+  float previous = current;
+  if (constants.has_history != 0 && constants.current_weight < 1.0) {
+    vec2 uv = (vec2(position) + 0.5) / vec2(size);
+    vec2 previous_uv = uv - texelFetch(velocity, position, 0).xy;
+    if (all(greaterThanEqual(previous_uv, vec2(0.0))) &&
+        all(lessThanEqual(previous_uv, vec2(1.0)))) {
+      vec3 h = History(previous_uv, size);
+      // (A history holding no number is dropped.)
+      if (Finite(h.x) && Finite(h.z) &&
+          abs(h.y - view_distance) <= max(view_distance, 1e-3) * constants.depth_tolerance) {
+        float mean = 0.0, square = 0.0;
+        for (int y = -1; y <= 1; y++) {
+          for (int x = -1; x <= 1; x++) {
+            float v = Visibility(position + ivec2(x, y), size);
+            mean += v;
+            square += v * v;
+          }
+        }
+        mean /= 9.0;
+        float deviation = sqrt(max(square / 9.0 - mean * mean, 0.0));
+        previous = clamp(h.x, mean - 1.5 * deviation, mean + 1.5 * deviation);
+        frames = h.z;
+      }
+    }
+  }
+  frames = min(frames + 1.0, most);
+  // A history only a few frames old: the averaged term, sharper as it grows.
+  float term = current;
+  if (frames < 5.0 && constants.current_weight < 1.0) {
+    term = mix(Averaged(position, size, view_distance), current, (frames - 1.0) / 4.0);
+  }
+  float result = frames <= 1.0 ? term : mix(previous, term, max(1.0 / frames, constants.current_weight));
+  if (!Finite(result)) {
+    result = current;
+    frames = 1.0;
+  }
+  if (texelFetch(no_ao, position, 0).r > 0.5) {
+    result = 1.0;
+  }
+  imageStore(history_out, position, vec4(clamp(result, 0.0, 1.0), view_distance, frames, 0.0));
+}

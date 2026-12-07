@@ -1,54 +1,48 @@
-// The race's scene object (at [0x826C7D7C], 31,168 bytes): the seven cars'
-// draw records and the scene's light set.
+// The race scene object at [0x826C7D7C].
 
 #pragma once
 
+#include "game/game_modes.h"
 #include "game/guest_types.h"
 #include "game/math.h"
+#include "game/scene_loads.h"
 
 namespace game {
 
+using guest::i32_be;
+using guest::ptr;
 using guest::u32_be;
 
-// What a car's draw keeps: arrays of matrices and points (their elements'
-// destructor is an empty one). Car::DrawUpdate's r3 points at one.
-struct SceneCar {
-  uint8_t unknown_0[32];
-  Vector points_32[3];
-  Vector points_80[3];
-  Vector points_128[3];
-  uint8_t unknown_176[16];
-  Matrix matrices_192[3];
-  Matrix matrices_384[3];
-  Matrix matrices_576[6];
-  Matrix matrices_960[6];
-  Matrix matrices_1344[6];
-  Matrix matrices_1728[6];
-  Matrix matrices_2112[6];
-  Matrix matrices_2496[6];
-  Matrix matrices_2880[6];
-  Matrix matrices_3264[6];
-  uint8_t unknown_3648[640];
-};
-GUEST_SIZE(SceneCar, 4288);
-GUEST_OFFSET(SceneCar, matrices_192, 192);
-GUEST_OFFSET(SceneCar, matrices_3264, 3264);
+struct SceneModel;  // scene_models.h
 
-// One of the scene's lights: a point light (kind 1) or a spot (kind 2).
+// `model` is in pool 7 of the car scene's second set; `pool_slot` its index
+// there (-1 for none).
+struct RaceSceneCar {
+  ptr<SceneModel> model;
+  uint8_t unknown_4[12];
+  SceneModelRecord record;
+  uint8_t unknown_4260[12];
+  i32_be pool_slot;
+  uint8_t unknown_4276[12];
+};
+GUEST_OFFSET(RaceSceneCar, record, 16);
+GUEST_OFFSET(RaceSceneCar, pool_slot, 4272);
+GUEST_SIZE(RaceSceneCar, 4288);
+
 struct RaceLight {
-  static constexpr uint32_t kPoint = 1;
+  static constexpr uint32_t kDirectional = 1;
   static constexpr uint32_t kSpot = 2;
 
   u32_be kind;
   uint8_t unknown_4[12];
-  Vector color;
+  Vector direction;  // kDirectional: uploaded normalized as a sun direction
   Vector level;
   Vector white;
-  Vector spot;   // A spot's.
-  Vector cone;   // A spot's: the cosines of its outer and inner angles.
+  Vector spot;
+  Vector cone;   // Cosines of the outer and inner angles.
 };
 GUEST_SIZE(RaceLight, 96);
-GUEST_OFFSET(RaceLight, color, 16);
+GUEST_OFFSET(RaceLight, direction, 16);
 GUEST_OFFSET(RaceLight, cone, 80);
 
 struct RaceLights {
@@ -64,30 +58,36 @@ struct RaceLights {
 GUEST_OFFSET(RaceLights, lights, 16);
 GUEST_OFFSET(RaceLights, unknown_1072, 1072);
 
-// The scene's cars (RaceScene::DestroyCars is given +16).
+// RaceScene +16, by vehicle.
 struct SceneCars {
-  uint8_t unknown_0[32];
-  SceneCar cars[7];
+  static constexpr int kCars = 7;
+
+  i32_be count;
+  uint8_t unknown_4[12];
+  RaceSceneCar cars[kCars];
+  uint8_t unknown_30032[16];
 };
+GUEST_OFFSET(SceneCars, cars, 16);
 GUEST_SIZE(SceneCars, 30048);
 
 struct RaceScene {
-  uint8_t unknown_0[16];
+  u32_be scenery;  // The course scenery's manager.
+  uint8_t unknown_4[12];
   SceneCars cars;
   RaceLights lights;
-  uint8_t unknown_31140[28];
+  uint8_t unknown_31140[12];
+  // The main view, then split screen's two; 0 when not made.
+  u32_be screens[3];
+  uint8_t unknown_31164[4];
 };
+GUEST_OFFSET(RaceScene, screens, 31152);
 GUEST_SIZE(RaceScene, 31168);
 GUEST_OFFSET(RaceScene, lights, 30064);
 
-// The race scene machine: a state machine, then its pause toggle.
-struct RaceSceneMachine {
-  uint8_t machine[9608];  // A StateMachine.
-  u32_be paused;
-};
-GUEST_OFFSET(RaceSceneMachine, paused, 9608);
+constexpr uint32_t kRaceScene = 0x826C7D7C;  // [it] the race scene
 
-// A post effect's object, as the race scene sets it through its vtable.
+inline RaceScene* TheRaceScene() { return guest::At<RaceScene>(*guest::At<u32_be>(kRaceScene)); }
+
 struct PostEffectObject {
   u32_be vtable;
 };
@@ -101,5 +101,12 @@ struct PostEffectsState {
   uint8_t unknown_0[8];
   guest::u32_be split_screen;
 };
+
+namespace race_scene {
+
+// RaceSceneMachine::Init (sub_8215B768)
+void InitMachine(guest::Guest& g, RaceSceneMachine* machine);
+
+}  // namespace race_scene
 
 }  // namespace game

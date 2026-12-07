@@ -1,0 +1,150 @@
+"""Compiles Intel's XeGTAO (xegtao/XeGTAO.h and XeGTAO.hlsli, unmodified, MIT)
+and the renderer's XeGTAO shaders into ../generated_xegtao.h for --ao.
+Checked in; run from this directory:
+
+  python3 compile_xegtao.py
+
+Needs glslangValidator (spirv-val optional).
+
+- xegtao/sbx_xegtao.hlsl: compute kernels (replaces the sample's
+  vaGTAO.hlsl; bindings listed at its top).
+- xegtao/xegtao_depth.comp: AO depth, from the normals target's view
+  distances (NORMALS) or the view's depth alone.
+- xegtao/xegtao_normals.comp: material normals over normals from depth.
+- xegtao/xegtao_temporal.comp: AO history.
+- xegtao/xegtao_apply.frag: AO into the 3D view, under the light target.
+- xegtao/xegtao_debug.frag: --ao_debug views.
+MULTISAMPLE variants are built for multisampled targets.
+
+XeGTAO.hlsli is patched as text: `2.xx`-style swizzled integer literals
+become `float2(2, 2)` (glslang fails on them), and patch() adds SBX's plane
+bias test and CORTAO's screen-space radius cap to the main pass.
+"""
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE_DIR = os.path.join(HERE, 'xegtao')
+OUT = os.path.join(HERE, '..', 'generated_xegtao.h')
+TARGET = 'vulkan1.3'
+
+# Name in the header, HLSL entry point.
+KERNELS = [
+    ('prefilter_depths', 'CSPrefilterDepths16x16'),
+    ('generate_normals', 'CSGenerateNormals'),
+    ('main_low', 'CSGTAOLow'),
+    ('main_medium', 'CSGTAOMedium'),
+    ('main_high', 'CSGTAOHigh'),
+    ('main_ultra', 'CSGTAOUltra'),
+    ('denoise', 'CSDenoisePass'),
+    ('denoise_last', 'CSDenoiseLastPass'),
+]
+
+# Name in the header, GLSL file, defines.
+GLSL_SHADERS = [
+    ('depth_comp', 'xegtao_depth.comp', []),
+    ('depth_normals_comp', 'xegtao_depth.comp', ['NORMALS']),
+    ('depth_normals_ms_comp', 'xegtao_depth.comp', ['NORMALS', 'MULTISAMPLE']),
+    ('normals_comp', 'xegtao_normals.comp', []),
+    ('normals_ms_comp', 'xegtao_normals.comp', ['MULTISAMPLE']),
+    ('temporal_comp', 'xegtao_temporal.comp', []),
+    ('apply_frag', 'xegtao_apply.frag', []),
+    ('apply_ms_frag', 'xegtao_apply.frag', ['MULTISAMPLE']),
+    ('debug_frag', 'xegtao_debug.frag', []),
+]
+
+
+def patch(text):
+    def vector(m):
+        n = len(m.group(2))
+        return 'float%d(%s)' % (n, ', '.join([m.group(1)] * n))
+
+    text, count = re.subn(r'(?<![\w.])(\d+)\.(x{2,4})\b', vector, text)
+    assert count == 4, count
+    # Plane bias (XeGtao::plane_bias, 0.1 m, in the unused
+    # GTAOConstants.Padding0): samples within the bias above the center's
+    # tangent plane don't occlude, fading in up to twice the bias, so decal
+    # steps like road markings make no AO.
+    anchor = '                // sample horizon cos\n'
+    assert text.count(anchor) == 1
+    text = text.replace(anchor, (
+        '                if( consts.Padding0 > 0 )\n'
+        '                {\n'
+        '                    weight0 *= (lpfloat)saturate( dot( sampleDelta0, (float3)viewspaceNormal ) / consts.Padding0 - 1.0 );\n'
+        '                    weight1 *= (lpfloat)saturate( dot( sampleDelta1, (float3)viewspaceNormal ) / consts.Padding0 - 1.0 );\n'
+        '                }\n\n') + anchor)
+    # Screen-space radius cap, as CORTAO's (maxScreenspaceRadiusHeightRatio
+    # 0.3, passes.cpp RunCortao): close up, the radius shrinks so it never
+    # covers more than 0.3 of the view's height on screen. Without it, in the
+    # cockpit view the radius spans most of the screen and the pillars, roof
+    # and steering wheel darken the whole dashboard.
+    pattern = (r'(const lpfloat effectRadius\s*= )'
+               r'(\(lpfloat\)consts\.EffectRadius \* \(lpfloat\)'
+               r'(?:XE_GTAO_DEFAULT_RADIUS_MULTIPLIER|consts\.RadiusMultiplier));')
+    text, count = re.subn(pattern, (
+        r'\1min( \2, (lpfloat)( viewspaceZ * 0.6 * consts.CameraTanHalfFOV.y'
+        r' * rsqrt( 1.0 + 0.36 * consts.CameraTanHalfFOV.y * consts.CameraTanHalfFOV.y ) ) );'),
+        text)
+    assert count == 2, count
+    return text
+
+
+def compile_spirv(cmd, spv, what):
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f'{what}: ' + result.stdout + result.stderr)
+    if shutil.which('spirv-val'):
+        result = subprocess.run(['spirv-val', '--target-env', TARGET, spv],
+                                capture_output=True, text=True)
+        if result.returncode:
+            sys.exit(f'{what}: ' + result.stdout + result.stderr)
+    data = open(spv, 'rb').read()
+    return list(struct.unpack(f'<{len(data) // 4}I', data))
+
+
+def append_array(out, name, words):
+    out.append(f'inline constexpr uint32_t k_xegtao_{name}[] = {{')
+    for i in range(0, len(words), 8):
+        out.append('    ' + ', '.join(f'0x{w:08x}' for w in words[i:i + 8]) + ',')
+    out.append('};')
+    out.append('')
+
+
+def main():
+    if not shutil.which('glslangValidator'):
+        sys.exit('glslangValidator not found')
+    out = ['// Generated by src/renderer/shaders/compile_xegtao.py from xegtao/ (Intel\'s',
+           '// XeGTAO, MIT: Copyright (C) 2016-2021, Intel Corporation, and the',
+           '// renderer\'s own shaders); don\'t edit.',
+           '#pragma once',
+           '#include <cstdint>',
+           '']
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in ('XeGTAO.h', 'sbx_xegtao.hlsl'):
+            shutil.copy(os.path.join(SOURCE_DIR, name), tmp)
+        with open(os.path.join(SOURCE_DIR, 'XeGTAO.hlsli'), encoding='utf-8') as f:
+            hlsli = patch(f.read())
+        with open(os.path.join(tmp, 'XeGTAO.hlsli'), 'w', encoding='utf-8') as f:
+            f.write(hlsli)
+        src = os.path.join(tmp, 'sbx_xegtao.hlsl')
+        for name, entry in KERNELS:
+            spv = os.path.join(tmp, name + '.spv')
+            cmd = ['glslangValidator', '-V', '-D', '-S', 'comp', '-e', 'main',
+                   '--source-entrypoint', entry, '--target-env', TARGET, src, '-o', spv]
+            append_array(out, name, compile_spirv(cmd, spv, entry))
+        for name, file, defines in GLSL_SHADERS:
+            spv = os.path.join(tmp, name + '.spv')
+            cmd = ['glslangValidator', '-V', '--target-env', TARGET]
+            cmd += ['-D' + d for d in defines] + [os.path.join(SOURCE_DIR, file), '-o', spv]
+            append_array(out, name, compile_spirv(cmd, spv, file))
+    with open(OUT, 'w', newline='\r\n') as f:
+        f.write('\n'.join(out))
+    print('written', os.path.normpath(OUT))
+
+
+main()

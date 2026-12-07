@@ -1,0 +1,83 @@
+#version 460
+// --ao_method=cortao: CORTAO's main pass (CORTAOMainPass.h, MIT), 16 rays with the
+// occluder lookup table, SAMPLES samples (the quality). See
+// sbx_cortao_common.glsl.
+//   binding 0: the packed data (r32ui, its MIPs)
+//   binding 1: XeGTAO's normals (r32ui)
+//   binding 2: the occluder lookup table (generated_cortao_tables.h), two
+//     16-bit texels a word
+//   binding 3: a point sampler (unused: integer textures are fetched)
+//   binding 4: the AO term out (r32ui; XeGTAO's ao[0])
+// SBX's own in the parameters' padding: _padding0 the plane bias (float bits,
+// meters; XeGtao::plane_bias): samples within it over the center's tangent
+// plane don't occlude, fading in up to twice it, as in XeGTAO's main pass
+// (compile_cortao.py patches the hook in); _padding1 the power the
+// visibility is raised to (XeGTAO's FinalValuePower), so both have the same
+// contrast.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_samplerless_texture_functions : require
+
+#include "sbx_cortao_common.glsl"
+#define CORTAO_SAMPLE_COUNT SAMPLES
+#define CORTAO_RAY_COUNT 16
+#define CORTAO_OCCLUDER_LOOKUP_TABLE 1
+#define SBX_CORTAO_OCCLUDER_WEIGHT(delta, center_normal, p)                              \
+  (uintBitsToFloat((p)._padding0) > 0.0                                                \
+       ? clamp(dot((delta), vec3(center_normal)) / uintBitsToFloat((p)._padding0) - 1.0, \
+               0.0, 1.0)                                                                \
+       : 1.0)
+#include "CORTAOMainPass.h"
+
+layout(push_constant) uniform Constants {
+  CORTAOMainPassParameters parameters;
+};
+
+layout(set = 0, binding = 0) uniform utexture2D packed_data;
+layout(set = 0, binding = 1) uniform utexture2D view_normals;
+layout(set = 0, binding = 2) readonly buffer OccluderTable { uint occluder_table[]; };
+layout(set = 0, binding = 3) uniform sampler point_clamp;
+layout(set = 0, binding = 4, r32ui) uniform restrict writeonly uimage2D ao_out;
+
+const ivec3 kTableSize = ivec3(24, 24, 16);
+const int kPackedMips = 6;  // XeGtao::kCortaoMips
+
+cortao_uint cortao_samplePackedData(cortao_float2 texCoords, cortao_float mipmap) {
+  return sbx_cortao_point_lod(packed_data, texCoords, mipmap, kPackedMips);
+}
+
+cortao_half3 cortao_loadNormal(cortao_int2 pixelCoords) {
+  return sbx_cortao_unpack_normal(texelFetch(view_normals, pixelCoords, 0).r);
+}
+
+// Point sampled, clamped, as the sample's 3D texture.
+cortao_uint cortao_sampleOccluderLookupTable(cortao_float3 texCoords) {
+  ivec3 texel = clamp(ivec3(floor(texCoords * vec3(kTableSize))), ivec3(0), kTableSize - 1);
+  uint index = uint(texel.x + kTableSize.x * (texel.y + kTableSize.y * texel.z));
+  return (occluder_table[index >> 1] >> ((index & 1u) * 16u)) & 0xFFFFu;
+}
+
+void cortao_writeResult(cortao_int2 pixelCoords, cortao_half occlusion, cortao_half3 bentNormal,
+                        cortao_half3x3 tangentSpaceTransform, cortao_uint rayBits) {
+  float visibility = float(occlusion);
+  float power = uintBitsToFloat(parameters._padding1);
+  if (power > 0.0) {
+    visibility = pow(clamp(visibility, 0.0, 1.0), power);
+  }
+  imageStore(ao_out, pixelCoords, uvec4(sbx_cortao_pack_visibility(visibility), 0u, 0u, 0u));
+}
+
+// Reorders the workgroup's threads to be more cache coherent (the sample's).
+uvec2 deinterleave(uint index) {
+  uvec2 p = uvec2(index, index) >> uvec2(0, 1);
+  p &= 0x5555u;
+  p = (p ^ (p >> 1u)) & 0x3333u;
+  p = (p ^ (p >> 2u)) & 0x0f0fu;
+  p = (p ^ (p >> 4u)) & 0x00ffu;
+  return p;
+}
+
+layout(local_size_x = 16, local_size_y = 16) in;
+void main() {
+  uvec2 pixel = gl_WorkGroupID.xy * gl_WorkGroupSize.xy + deinterleave(gl_LocalInvocationIndex);
+  cortao_mainPass(pixel, parameters);
+}

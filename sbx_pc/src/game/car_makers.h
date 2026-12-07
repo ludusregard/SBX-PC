@@ -1,6 +1,4 @@
-// The front end's garage stage (the stand that shows a car) and the
-// records it's built from: the garage cars in the save data, the stage's
-// car sizes, and the tuning screen's car.
+// The front end's garage stage that shows a car, and the records it's built from.
 
 #pragma once
 
@@ -17,8 +15,7 @@ using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
 
-// The tuning screen, as far as its car goes: the save data whose garage
-// car it shows and the car data built from that car (its power curve).
+// The tuning screen's save data and the car data built from its garage car.
 struct TuningScreen {
   uint8_t unknown_0[18904];
   ptr<SaveData> save;
@@ -28,17 +25,58 @@ struct TuningScreen {
 GUEST_OFFSET(TuningScreen, save, 18904);
 GUEST_OFFSET(TuningScreen, car_data, 18912);
 
-// The garage stage: its scene model (a handle in the car scene's pool 7)
-// and the shown car's sizes, which the stand's camera and floor use.
+// The garage stage's camera (stage +112): orbits `position` at `distance`, turned by
+// pitch and yaw in radians. GarageCamera::Update (camera_modes.cpp).
+struct GarageCamera {
+  u32_be shown;  // 0: the stage isn't stepped (GarageStage::Step).
+  uint8_t unknown_4[12];
+  Vector eye;     // The eye before it's turned and placed (its w kept).
+  Vector target;  // The target before it's placed.
+  uint8_t unknown_48[52];
+  f32_be pitch;
+  uint8_t unknown_104[4];
+  f32_be zoom;  // 640 / tan(field of view), worked out each update.
+  uint8_t unknown_112[64];
+  f32_be yaw;
+  f32_be distance;
+  uint8_t unknown_184[40];
+  f32_be field_of_view;  // Degrees.
+  uint8_t unknown_228[20];
+  f32_be roll;
+  uint8_t unknown_252[4];
+  Vector position;  // Where it orbits (x, y, z).
+};
+GUEST_OFFSET(GarageCamera, eye, 16);
+GUEST_OFFSET(GarageCamera, pitch, 100);
+GUEST_OFFSET(GarageCamera, zoom, 108);
+GUEST_OFFSET(GarageCamera, yaw, 176);
+GUEST_OFFSET(GarageCamera, field_of_view, 224);
+GUEST_OFFSET(GarageCamera, roll, 248);
+GUEST_OFFSET(GarageCamera, position, 256);
+GUEST_SIZE(GarageCamera, 272);
+
+// The garage stage: its scene model and the shown car's sizes for the camera and floor.
 struct GarageStage {
   uint8_t unknown_0[4];
   i32_be next_model_block;  // The model block to load (CarModels::BlockOf), or -1.
   u32_be scene_model;       // A handle in the car scene's pool 7.
   uint8_t unknown_12[4];
   u32_be has_model;  // Set once a model was set up; released before the next.
-  uint8_t unknown_20[6036];
+  uint8_t unknown_20[60];
+  Vector preset_point;  // A camera preset's last vector (GarageStage::SetCameraPreset).
+  uint8_t unknown_96[16];
+  GarageCamera camera;
+  uint8_t unknown_384[20];
+  // The camera presets: an index per car model block (290 each) into the
+  // loaded presets (GarageCamera::Init sets the table to 0x82609388).
+  u32_be camera_preset_table;
+  u32_be camera_presets[1024];
+  u32_be camera_preset_count;
+  uint8_t unknown_4508[1548];
   u32_be unknown_6056;  // Set to 1 when a model was set up.
-  uint8_t unknown_6060[36];
+  uint8_t unknown_6060[28];
+  i32_be pending_camera_preset;  // Taken once the camera shows; -1 for none.
+  uint8_t unknown_6092[4];
   // From the car data: its +1736 and +1756, then each axle record's +52,
   // the differences, and each axle record's +208 and +212 (front, rear).
   f32_be heights[2];
@@ -54,6 +92,12 @@ struct GarageStage {
 };
 GUEST_OFFSET(GarageStage, next_model_block, 4);
 GUEST_OFFSET(GarageStage, has_model, 16);
+GUEST_OFFSET(GarageStage, preset_point, 80);
+GUEST_OFFSET(GarageStage, camera, 112);
+GUEST_OFFSET(GarageStage, camera_preset_table, 404);
+GUEST_OFFSET(GarageStage, camera_presets, 408);
+GUEST_OFFSET(GarageStage, camera_preset_count, 4504);
+GUEST_OFFSET(GarageStage, pending_camera_preset, 6088);
 GUEST_OFFSET(GarageStage, unknown_6056, 6056);
 GUEST_OFFSET(GarageStage, heights, 6096);
 GUEST_OFFSET(GarageStage, axle_angles, 6112);
@@ -67,8 +111,7 @@ struct GarageStageHolder {
   ptr<GarageStage> stage;
 };
 
-// The car dealer's list, as far as the shown car goes: the entry at
-// first + offset in its table of entries.
+// The car dealer's list: the shown car is the entry at first + offset.
 struct CarDealerEntry {
   uint8_t unknown_0[8432];
   u32_be car_id;
@@ -85,8 +128,7 @@ struct CarDealerList {
 GUEST_OFFSET(CarDealerList, first, 48);
 GUEST_OFFSET(CarDealerList, entries, 1136);
 
-// An interior choice as the car keeps it (12 bytes; SetChoice turns it
-// into the record's form).
+// An interior choice as the car keeps it.
 struct CarInteriorChoice {
   i32_be a;
   u32_be b;
@@ -94,9 +136,8 @@ struct CarInteriorChoice {
 };
 GUEST_SIZE(CarInteriorChoice, 12);
 
-// The car object's settings that the scene model's record is made from
-// (Car + 1644: the same bytes as CarSetup's first 244, its settings before
-// the spec copies; a view until CarSetup names them).
+// Car + 1644: CarSetup's first 244 bytes, the settings the scene model's record is
+// made from. A view until CarSetup names them.
 struct CarSetupWords {
   uint8_t unknown_0[16];
   u32_be unknown_16;
@@ -123,9 +164,8 @@ GUEST_OFFSET(CarSetupWords, unknown_144, 144);
 GUEST_OFFSET(CarSetupWords, accessory, 168);
 GUEST_OFFSET(CarSetupWords, choices, 176);
 
-// A body kit's entry in the table at 0x82009318 (read-only; 24 bytes for
-// each model block and kit): the aero part levels the kit sets in the
-// record, -1 to keep the car's own.
+// A body kit's entry in the table at 0x82009318, one per model block and kit: the
+// aero part levels it sets, -1 keeps the car's own.
 struct BodyKitEntry {
   i32_be part_0;
   i32_be part_2;
@@ -136,8 +176,7 @@ struct BodyKitEntry {
 };
 GUEST_SIZE(BodyKitEntry, 24);
 
-// The rival list screen's transition machine ([0x826C7EE4]): which level
-// the screen is on, the transition running and the one queued after it.
+// The rival list screen's transition machine ([0x826C7EE4]).
 struct RivalListMachine {
   static constexpr int32_t kNone = -1;
 
@@ -152,16 +191,14 @@ struct RivalListMachine {
 GUEST_OFFSET(RivalListMachine, running, 12);
 GUEST_OFFSET(RivalListMachine, step, 24);
 
-// One of the rival list's entries (52 bytes): its build, which Car::FromBuild
-// makes a car from.
+// A rival list entry: its build, for Car::FromBuild.
 struct RivalListEntry {
   uint8_t unknown_0[48];
   u32_be build;
 };
 GUEST_SIZE(RivalListEntry, 52);
 
-// The rival list screen's data ([0x826C7EF0]; the game names the screen
-// TXR_MenuRivalList), as far as its update reads it.
+// TXR_MenuRivalList's data ([0x826C7EF0]).
 struct RivalListScreen {
   static constexpr int kEntries = 400;
 

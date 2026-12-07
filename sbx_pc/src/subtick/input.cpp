@@ -1,34 +1,21 @@
 // Input sampled between ticks (--subtick, --subtick_input).
 //
-// Each tick a race mode has the player's control record built by
-// sub_8215DBF8 (r3 = the record, r5 = the pad) from the action mappers, and
-// Vehicle::Tick applies it to the car. With --subtick the passes between
-// ticks are render-only: Update isn't delivered, Input::Update (sub_82099700)
-// is skipped and the action mappers' update (sub_8210B140) runs on logic
-// passes only, so presses, menu repeats and the input listeners still count
-// ticks.
+// The control record builder (sub_8215DBF8, r3 = record, r5 = pad) runs once
+// a tick. On render-only passes Input::Update (sub_82099700) is skipped, so
+// this rereads the physical (sub_82577498) and logical (sub_82577150) pads and
+// runs the mappers' update (sub_8210B140) with their digital state put back
+// afterwards, so presses, repeats and listeners still count ticks. The axes
+// are worked out as the builder does and kept as a sample.
 //
-// At the start of each render-only pass in a race, this reads the pads again
-// (the physical pads, sub_82577498, and the logical pads, sub_82577150; not
-// the processors and listeners) and runs the mappers' update with their
-// digital state (held, pressed and fired words, the per-action hysteresis
-// and the repeat objects) put back afterwards, so only the analog values
-// move. From those it works out the record's five axes as sub_8215DBF8
-// does (see Sample below) and keeps them as a sample for the player.
-//
-// When the builder makes the tick's record, the samples since the last tick
-// (the builder's own result last) are weighted into one input
-// (input_weights.cpp) and written into the record right there, before the
-// game copies it anywhere. So the replay recorder (sub_82102B30, right after
-// the builder) stores exactly what the physics uses, and a replay plays back
-// 1:1. Vehicle::Tick is the game's own. When a replay is playing, the
-// builder's record is replaced from the replay (sub_82102BB0) after this, so
-// live input never reaches it.
-
+// When the builder makes the tick's record, the samples are weighted into one
+// input and written into it before the game copies it, so the replay recorder
+// (sub_82102B30) stores exactly what the physics uses. During replay playback
+// the record is replaced afterwards (sub_82102BB0).
 
 #include "subtick/input.h"
 
 #include "base/settings.h"
+#include "hooks/native_calls.h"
 #include "subtick/game_messages.h"
 
 #include <rex/logging.h>
@@ -39,9 +26,8 @@
 
 SBX_SETTING_DECLARE(bool, subtick);
 
-SBX_SETTING_BOOL(subtick_input, true, "Graphics", "Frame Rate",
-                 "With --subtick: sample the player's steering, throttle and brake on every "
-                 "frame and feed them to the car's two physics steps a tick");
+SBX_SETTING_BOOL(subtick_input, true, "Graphics", "Game/Frame Rate",
+                 "Samples steering, throttle and brake every frame.");
 
 namespace subtick {
 
@@ -54,8 +40,8 @@ constexpr uint32_t kPhysicalPadCount = 4;
 constexpr uint32_t kLogicalPadsOffset = 8;  // 5 x 196
 constexpr uint32_t kLogicalPadBytes = 196;
 constexpr uint32_t kLogicalPadCount = 5;
-// Physical pad: flags (connected, connected or disconnected on this read)
-// and the two rumble motors (whose timers count reads).
+// Physical pad: flags (connected, changed on this read) and the two rumble
+// motors, whose timers count reads.
 constexpr uint32_t kPadFlagsOffset = 4;
 constexpr uint32_t kPadMotorsOffset = 168;
 constexpr uint32_t kPadMotorsWords = 6;
@@ -69,7 +55,7 @@ constexpr uint32_t kMapperRepeatsOffset = 472;  // 30 pointers to repeat objects
 constexpr uint32_t kActionCount = 30;
 constexpr uint32_t kRepeatWords = 4;  // vtable, count +4, delay +8, period +12 (sub_8210B6A0)
 
-// Return addresses of the game's own calls, set for consistency.
+// Return addresses of the game's own calls.
 constexpr uint32_t kPhysicalPadReturn = 0x82099728;
 constexpr uint32_t kLogicalPadReturn = 0x8209974C;
 constexpr uint32_t kMapperUpdateReturn = 0x82107B4C;
@@ -80,14 +66,13 @@ constexpr uint32_t kQueryReturn = 0x8215DD1C;
 constexpr uint32_t kInputTablesPointer = 0x826B5838;
 constexpr uint32_t kPadIdsStride = 120;
 constexpr uint32_t kPadIdsOffset = 0x1F7C0;
-// Offsets of the ids in it, and the fixed id tried first for steering.
+// Offsets of the ids in it; steering tries kSteeringFirstId first.
 constexpr uint32_t kThrottleId = 4, kBrakeId = 8, kSteeringId = 0, kAxis10Id = 12,
                    kAxis12Id = 48;
 constexpr uint32_t kSteeringFirstId = 1;
 constexpr uint32_t kQueryAnalog = 3;  // sub_821024D8 kind 3: the u16 analog value
 
-// Word 0 has one of these set when the builder took its normal path (the
-// throttle's source bits).
+// Word 0 throttle source bits, set when the builder took its normal path.
 constexpr uint32_t kBuilderNormalPath = 0x0C000000;
 
 constexpr uint32_t kMaxPads = 4;
@@ -160,10 +145,9 @@ int32_t Axis12(int32_t out) {
   return Clamp(int64_t(v) * 32767 / 25267);
 }
 
-// The record's five axes as sub_8215DBF8 works them out from the mappers'
-// current state, for pad `pad`. One word on the guest stack holds each
-// query's result, as the builder's +80 does: a query that writes nothing
-// leaves the last axis there.
+// The record's five axes as sub_8215DBF8 works them out. One guest stack word
+// holds each query's result, as the builder's +80 does: a query that writes
+// nothing leaves the last axis there.
 ControlSample Sample(PPCContext& ctx, uint8_t* base, uint32_t pad, uint8_t control_type) {
   uint32_t ids = guest::LoadU32(base, kInputTablesPointer) + pad * kPadIdsStride + kPadIdsOffset;
   guest::StackFrame frame(ctx, 112);
@@ -264,8 +248,7 @@ void Input_OnRenderOnlyPass(PPCContext& ctx, uint8_t* base, float progress) {
     ctx.lr = kLogicalPadReturn;
     sub_82577150(ctx, base);
   }
-  // The mappers' analog values (sub_8210C4A8 below puts their digital
-  // state back).
+  // sub_8210C4A8 below puts the mappers' digital state back.
   g_refreshing = true;
   ctx.r3.u64 = g_mapper_list;
   ctx.lr = kMapperUpdateReturn;
@@ -297,23 +280,20 @@ void Input_OnLogicPassFinished() {
 
 using subtick::g_players;
 
-// Input::Update: r3 = the input manager. Skipped on render-only passes, so
-// the pads' processors and listeners count ticks; the pads are read again
-// for samples by Input_OnRenderOnlyPass instead.
+// Input::Update (sub_82099700): r3 = the input manager. Skipped on
+// render-only passes, so processors and listeners count ticks.
 extern "C" REX_FUNC(sub_82099700) {
   REX_FUNC_PROLOGUE();
   subtick::g_manager = ctx.r3.u32;
   if (SBX_GET(subtick) && subtick::GameMessages_IsRenderOnlyPass()) {
     return;
   }
-  __imp__sub_82099700(ctx, base);
+  hooks::NativeInput_Update(ctx, base);
 }
 
-// The action mappers' update (from sub_82107A38, every pass): r3 = the
-// mapper list. Once a tick with --subtick: it rebuilds the
-// held, pressed and fired words and steps each action's repeat, so run on
-// render-only passes it lost presses made between ticks and repeated menu
-// moves at the frame rate.
+// ActionMappers::Update (sub_8210B140, from sub_82107A38): r3 = the mapper
+// list. Once a tick: on every frame it would lose presses between ticks and
+// repeat menu moves at the frame rate.
 extern "C" REX_FUNC(sub_8210B140) {
   REX_FUNC_PROLOGUE();
   if (!subtick::g_refreshing) {
@@ -322,15 +302,15 @@ extern "C" REX_FUNC(sub_8210B140) {
       return;
     }
   }
-  __imp__sub_8210B140(ctx, base);
+  hooks::NativeActionMappers_Update(ctx, base);
 }
 
-// One action mapper's update: r3 = the mapper. While refreshing between
-// ticks, its digital state is put back afterwards.
+// ActionMapper::Update (sub_8210C4A8): while refreshing between ticks, its
+// digital state is put back afterwards.
 extern "C" REX_FUNC(sub_8210C4A8) {
   REX_FUNC_PROLOGUE();
   if (!subtick::g_refreshing) {
-    __imp__sub_8210C4A8(ctx, base);
+    hooks::NativeActionMappers_MapperUpdate(ctx, base);
     return;
   }
   using namespace subtick;
@@ -347,7 +327,7 @@ extern "C" REX_FUNC(sub_8210C4A8) {
       guest::CopyU32s(base, repeat_objects[i], repeats[i], kRepeatWords);
     }
   }
-  __imp__sub_8210C4A8(ctx, base);
+  hooks::NativeActionMappers_MapperUpdate(ctx, base);
   guest::StoreU32s(base, mapper + kMapperWordsOffset, words, kMapperWordsCount);
   guest::StoreU32s(base, mapper + kMapperHysteresisOffset, hysteresis, kMapperHysteresisWords);
   for (uint32_t i = 0; i < kActionCount; i++) {
@@ -357,14 +337,14 @@ extern "C" REX_FUNC(sub_8210C4A8) {
   }
 }
 
-// The player's control record builder: r3 = the record, r4, r5 = the pad,
-// r6 = a message dispatcher, r7. Returns r3. Its record becomes the tick's
-// last sample, and the record gets the tick's weighted input.
+// PlayerControl::ReadPad (sub_8215DBF8): r3 = the record, r5 = the pad,
+// r6 = a message dispatcher. Returns r3. Its record becomes the tick's last
+// sample, then gets the tick's weighted input.
 extern "C" REX_FUNC(sub_8215DBF8) {
   REX_FUNC_PROLOGUE();
   uint32_t record = ctx.r3.u32;
   uint32_t pad = ctx.r5.u32;
-  __imp__sub_8215DBF8(ctx, base);
+  hooks::NativeRacerControllers_ReadPad(ctx, base);
   if (!subtick::Active() || pad >= subtick::kMaxPads) {
     return;
   }

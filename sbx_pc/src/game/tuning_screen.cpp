@@ -1,12 +1,9 @@
-// The tuning screen's debug steps as our own C++ (--native_tuning_screen,
-// on by default): each answers the state it goes to.
+// Tuning screen debug steps (--native_tuning_screen): each returns its next state.
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_tuning_screen, true, "Overrides", "Cars",
-                 "Our own C++ for the tuning screen's debug steps instead of the "
-                 "recompiled functions");
+SBX_SETTING_BOOL(native_tuning_screen, true, "Overrides", "Cars", "Tuning screen debug steps.");
 
 namespace {
 

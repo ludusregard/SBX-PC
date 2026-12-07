@@ -1,46 +1,32 @@
-// The race's post effects (ITC-Recomp's docs/functions/post-effects.md;
-// addresses through docs/itc_to_sbx_functions.tsv, and SBX's post effect
-// code sits 0x1528 below ITC's: Glow::Glow ITC 82138610 -> 821370E8,
-// MotionBlur::MotionBlur 82136130 -> 82134C08, both "calls 0.90").
+// The race's post effects (Glow::Glow 821370E8, MotionBlur::MotionBlur 82134C08).
 //
-// The glow (kind 0, the bloom and star streaks) records its draws each
-// frame in Glow::Record (sub_821364B0; ITC sub_821379D8, its vtable slot 0),
-// reading its strength from +8452 (Glow::SetStrength, sub_821359F0: +8452 =
-// f1, set by the speed each update) into the bloom combine's c33.y (pixel
-// shader 9750599DF5ED3B39). --bloom=false records it with the strength at 0,
-// so the combine adds nothing, as ITC's --glow does on the emulated GPU. It's
-// game state, so it works with either renderer.
+// --bloom=false records the glow with its strength (+8452, set from f1 by
+// Glow::SetStrength, sub_821359F0) at 0, so the bloom combine's c33.y (pixel
+// shader 9750599DF5ED3B39) adds nothing.
 //
-// Camera cuts (--reset_effects_on_camera_cut; the cuts are subtick's,
-// subtick/car_transforms.h): the two effects that carry earlier frames start
-// again on a tick the camera was cut, so the old view doesn't bleed into the
-// new one.
-// - The glow keeps a history: Glow::Record's cross-fade quad draws last
-//   frame's glow over this frame's at the history weight (+8460). Its one-shot
-//   flag at +40 (set by its constructor, cleared by Record) makes the weight 0
-//   for a frame: no history. It's set before each Record of the tick.
-// - The motion blur's velocity buffer compares each vertex against the
-//   previous view-projection, which View::UploadPreviousViewProjection
-//   (sub_82134EC8) records into vertex c100: on a logic pass +8080 (the last
-//   tick's), which it then moves to +8144 before taking the camera pass's new
-//   one into +8080; on render-only passes +8144. Across a cut that's the old
-//   camera, so the whole screen smears. On a cut tick both are the camera
-//   pass's view-projection for the call (on a logic pass left so, as they're
-//   the new camera; on a render-only pass put back after).
+// While the debug camera has the game paused (renderer/debug_camera.h), the
+// glow takes no history: render-only passes cross-fade with the last tick's,
+// which would hold the bloom of the view the game paused on.
+//
+// On a camera cut tick the effects that carry earlier frames start again, so
+// the old view doesn't bleed into the new one:
+// - The glow's one-shot flag at +40 (set by its constructor, cleared by
+//   Record) makes the cross-fade's history weight (+8460) 0 for a frame.
+// - View::UploadPreviousViewProjection (sub_82134EC8) records the previous
+//   view-projection into vertex c100: on a logic pass +8080, then moves it to
+//   +8144 before taking the new one; on render-only passes +8144. On a cut tick
+//   both are the camera pass's for the call (put back after on render-only).
 
 #include "base/settings.h"
 #include "guest.h"
+#include "renderer/debug_camera.h"
 #include "subtick/car_transforms.h"
 #include "subtick/game_messages.h"
 
-SBX_SETTING_BOOL(bloom, true, "Graphics", "Post-Process",
-                 "The game's bloom (the glow over bright lights in races); false records "
-                 "it with no strength");
+SBX_SETTING_BOOL(bloom, true, "Graphics", "Enhancements/Post-Process", "");
 
-SBX_SETTING_BOOL(reset_effects_on_camera_cut, true, "Graphics", "Post-Process",
-                 "On a camera cut, start the effects that keep earlier frames again: the "
-                 "bloom's history, the motion blur's previous camera, and the native "
-                 "renderer's own (XeGTAO's history, the camera motion, blur_frame_blend)");
+SBX_SETTING_BOOL(reset_effects_on_camera_cut, true, "Graphics", "Enhancements/Post-Process",
+                 "Resets effect history on camera cuts.");
 
 namespace {
 constexpr uint32_t kGlowStrength = 8452;  // float
@@ -67,10 +53,10 @@ void CopyMatrix(uint8_t* base, uint32_t to, uint32_t from) {
 }
 }  // namespace
 
-// Glow::Record: r3 = the glow.
+// Glow::Record (sub_821364B0, vtable slot 0): r3 = the glow.
 extern "C" REX_FUNC(sub_821364B0) {
   REX_FUNC_PROLOGUE();
-  if (CameraCutThisTick()) {
+  if (CameraCutThisTick() || renderer::debug_camera::Active()) {
     guest::StoreU32(base, ctx.r3.u32 + kGlowNoHistory, 1);
   }
   if (SBX_GET(bloom)) {
@@ -84,8 +70,7 @@ extern "C" REX_FUNC(sub_821364B0) {
   guest::StoreU32(base, glow + kGlowStrength, strength);
 }
 
-// View::UploadPreviousViewProjection: r3 = the view. On a camera cut tick,
-// the previous view-projection is the camera's own (no camera motion).
+// View::UploadPreviousViewProjection (sub_82134EC8): r3 = the view.
 extern "C" REX_FUNC(sub_82134EC8) {
   REX_FUNC_PROLOGUE();
   const uint32_t view = ctx.r3.u32;

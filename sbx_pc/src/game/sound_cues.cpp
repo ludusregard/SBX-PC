@@ -1,14 +1,10 @@
-// The sound layer's objects as our own C++ (--native_sound_cues, on by
-// default): the bank holders', emitter's and listener's constructors, a
-// sound's start and 3D flag, a bank pair's release, and the audio
-// manager's listener setters.
+// The sound layer's constructors and small setters (--native_sound_cues).
 
 #include "base/settings.h"
 #include "game/math.h"
 
 SBX_SETTING_BOOL(native_sound_cues, true, "Overrides", "Audio",
-                 "Our own C++ for the sound layer's constructors and small setters "
-                 "instead of the recompiled functions");
+                 "Sound layer constructors and setters.");
 
 namespace {
 
@@ -24,14 +20,12 @@ struct Vector3 {
   f32_be x, y, z;
 };
 
-// Where the sounds are heard from: which way it faces, where it is and
-// how fast it's moving, then the distances sounds fade over.
 struct Listener {
   Vector3 front;
   Vector3 top;
   Vector3 position;
   Vector3 velocity;
-  f32_be near_distance;
+  f32_be near_distance;  // The distances sounds fade over.
   f32_be far_distance;
 };
 GUEST_SIZE(Listener, 56);
@@ -67,15 +61,13 @@ struct BankPair {
 };
 GUEST_OFFSET(BankPair, sound_bank, 76);
 
-// A sound's emitter, with its cone and distance curves kept inside it.
+// The cone and distance curves are kept inside the emitter.
 struct Emitter {
-  // A curve's point: its index and its value.
   struct Point {
     uint8_t index;
     uint8_t pad_1[3];
     f32_be value;
   };
-  // A curve: how many points, and where they are.
   struct Curve {
     uint8_t count;
     uint8_t pad_1[3];
@@ -104,7 +96,7 @@ struct Emitter {
   Point point_b;
   uint8_t unknown_228[40];
   Curve curve_b;
-  // Three references, each a kind and a curve (or another reference).
+  // A target is a curve or another reference.
   struct Reference {
     uint8_t kind;
     uint8_t pad_1[3];
@@ -148,14 +140,12 @@ void ConstructEmitter(Emitter* emitter) {
   emitter->curve_values[5] = 1.0f;
   emitter->unknown_156 = 1.0f;
 
-  // Curve A: six points of 1.0.
   for (int i = 0; i < 6; i++) {
     emitter->points_a[i].index = uint8_t(i);
     emitter->points_a[i].value = 1.0f;
   }
   emitter->curve_a.count = 6;
   emitter->curve_a.points = AddressOf(emitter->points_a);
-  // Curve B: one point of 1.0.
   emitter->point_b.index = 0;
   emitter->point_b.value = 1.0f;
   emitter->curve_b.count = 1;
@@ -226,7 +216,7 @@ extern "C" REX_FUNC(sub_821176D0) {
   At<Sound>(ctx.r3.u32)->is_3d = *At<uint8_t>(ctx.r4.u32);
 }
 
-// BankPair::Release: r3 the pair, marked released. Returns it.
+// BankPair::Release: r3 the pair. Returns it.
 extern "C" REX_FUNC(sub_821178C8) {
   SBX_SOUND_FALLBACK(sub_821178C8)
   At<BankPair>(ctx.r3.u32)->released = 1;

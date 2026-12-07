@@ -1,19 +1,11 @@
-// The C++ library's list of pointers as our own C++ (--native_std_list, on
-// by default): the list the game's managers keep their listeners and
-// objects in (game/std_types.h, PtrList).
-//
-// Nodes come from operator new and go back with operator delete, both
-// recompiled. The error paths (an allocation count too big, a list too
-// long, an iterator that isn't the list's) are left to the recompiled
-// functions, run from the start.
+// The C++ library's std::list of pointers, PtrList (--native_std_list).
+// operator new and delete are still recompiled. The error paths run the
+// recompiled functions from the start.
 
 #include "base/settings.h"
 #include "game/std_types.h"
 
-SBX_SETTING_BOOL(native_std_list, true, "Overrides", "Runtime",
-                 "Our own C++ for the C++ library's list of pointers (a node allocated, a "
-                 "list made, insert, erase) instead of the recompiled functions; operator "
-                 "new and delete stay recompiled");
+SBX_SETTING_BOOL(native_std_list, true, "Overrides", "Runtime", "std::list of pointers.");
 
 namespace {
 
@@ -38,7 +30,6 @@ void IncreaseSize(Guest& g, PtrList* list, uint32_t count) {
   g.Call(sub_82099A40, list, count);  // PtrList::IncSize
 }
 
-// Makes the list empty: a head node linked to itself.
 void Construct(Guest& g, PtrList* list) {
   PtrListNode* head = NewNode(g);
   head->next = head;
@@ -47,7 +38,7 @@ void Construct(Guest& g, PtrList* list) {
   list->size = 0;
 }
 
-// Links a new node holding `value` in before `where`.
+// Inserts before `where`.
 void Insert(Guest& g, PtrList* list, PtrListNode* where, uint32_t value) {
   PtrListNode* previous = where->previous;
   PtrListNode* node = NewNode(g);
@@ -59,8 +50,7 @@ void Insert(Guest& g, PtrList* list, PtrListNode* where, uint32_t value) {
   previous->next = node;
 }
 
-// Unlinks and frees `node` (the head is left alone). Returns the node
-// after it.
+// The head is left alone. Returns the next node.
 PtrListNode* Erase(Guest& g, PtrList* list, PtrListNode* node) {
   PtrListNode* next = node->next;
   if (node != list->head) {
@@ -74,8 +64,20 @@ PtrListNode* Erase(Guest& g, PtrList* list, PtrListNode* node) {
 
 }  // namespace
 
-// PtrList::AllocateNodes: r3 the count. A count whose bytes don't fit a
-// word throws (the original's path).
+void game::PtrListInsert(Guest& g, PtrList* list, PtrListNode* where, uint32_t value) {
+  Insert(g, list, where, value);
+}
+
+void game::PtrListRemove(Guest& g, PtrList* list, const guest::u32_be* value) {
+  PtrListNode* head = list->head;
+  PtrListNode* node = head->next;
+  while (node != head) {
+    node = node->value == *value ? Erase(g, list, node) : node->next.get();
+  }
+}
+
+// PtrList::AllocateNodes: r3 the count. Overflow takes the original's
+// throwing path.
 extern "C" REX_FUNC(sub_820993A8) {
   REX_FUNC_PROLOGUE();
   const uint32_t count = ctx.r3.u32;
@@ -87,8 +89,8 @@ extern "C" REX_FUNC(sub_820993A8) {
   OperatorNew(g, count * sizeof(PtrListNode));
 }
 
-// PtrList::IncSize: r3 the list, r4 how many. A size that would pass the
-// most throws (the original's path).
+// PtrList::IncSize: r3 the list, r4 how many. Overflow takes the original's
+// throwing path.
 extern "C" REX_FUNC(sub_82099A40) {
   REX_FUNC_PROLOGUE();
   Guest g(ctx, base);
@@ -127,9 +129,21 @@ extern "C" REX_FUNC(sub_82099AE0) {
          *At<guest::u32_be>(ctx.r5.u32));
 }
 
-// PtrList::Erase: r3 where the result iterator goes, r4 the list, r5 the
-// iterator. The result is the iterator moved to the next node. An iterator
-// with no list, or at its own list's head, traps (the original's path).
+// PtrList::Remove: r3 the list, r4 the value's address. The original's
+// iterator checks, which trap only to log, are not kept.
+extern "C" REX_FUNC(sub_82099548) {
+  REX_FUNC_PROLOGUE();
+  if (!On()) {
+    __imp__sub_82099548(ctx, base);
+    return;
+  }
+  Guest g(ctx, base);
+  game::PtrListRemove(g, At<PtrList>(ctx.r3.u32), At<guest::u32_be>(ctx.r4.u32));
+}
+
+// PtrList::Erase: r3 the result iterator, r4 the list, r5 the iterator. An
+// iterator with no list, or at its list's head, takes the original's
+// trapping path.
 extern "C" REX_FUNC(sub_82118970) {
   REX_FUNC_PROLOGUE();
   Guest g(ctx, base);

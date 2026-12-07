@@ -1,7 +1,5 @@
-// The graphics library's shader objects: a shader file (its header, then
-// its microcode), the vertex and pixel shader objects made from one (the
-// file's header copied after their fields), and the tables of shader pairs
-// the models and the shared pairs keep.
+// The graphics library's shader files, the vertex and pixel shader objects
+// made from them, and the shader pair tables.
 
 #pragma once
 
@@ -12,9 +10,8 @@ namespace game {
 using guest::i32_be;
 using guest::u32_be;
 
-// A shader file: its header is its first `header_bytes` bytes, the
-// microcode right after. A vertex shader's magic has some of its low 7
-// bits set.
+// The microcode follows the header. A vertex shader's magic has some of
+// its low 7 bits set.
 struct ShaderFile {
   u32_be magic;
   u32_be header_bytes;
@@ -30,17 +27,15 @@ struct ShaderRecord {
 };
 GUEST_SIZE(ShaderRecord, 16);
 
-// A vertex shader's file header, as copied after its object: +20 the
-// offset of its info.
+// A vertex shader's file header, as copied after its object.
 struct VertexShaderHeader {
   uint8_t unknown_0[20];
   u32_be info_offset;
 };
 
-// Its info: where its fetch words are (in words, after 10) and how many.
 struct VertexShaderInfo {
   uint8_t unknown_0[24];
-  u32_be fetch_offset;
+  u32_be fetch_offset;  // In words, after 10.
   u32_be fetch_count;
 };
 
@@ -85,7 +80,6 @@ struct PixelShader {
 GUEST_SIZE(PixelShader, 56);
 GUEST_OFFSET(PixelShader, code, 24);
 
-// A model's shader pair: the two objects and their microcodes.
 struct ShaderPairEntry {
   u32_be vertex;
   u32_be pixel;

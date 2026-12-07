@@ -1,12 +1,7 @@
-// The C++ library's narrow string as our own C++ (--native_std_string, on
-// by default): its storage (tidy, a new block, grow), assign, append, the
-// constructors, and the game's find and replace-all over it
-// (game/std_types.h, String).
-//
-// Blocks come from operator new and go back with operator delete; text is
-// copied with memcpy_s. Those, erase, append from a string, replace, the
-// wildcard search and the length and range errors stay recompiled and are
-// called.
+// The C++ library's narrow string (game/std_types.h, String): storage,
+// assign, append, constructors, and the game's find and replace-all.
+// operator new/delete, memcpy_s, erase, append from a string, replace, the
+// wildcard search and the length/range errors stay recompiled.
 
 #include "base/settings.h"
 #include "game/std_types.h"
@@ -14,10 +9,7 @@
 #include <algorithm>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_std_string, true, "Overrides", "Runtime",
-                 "Our own C++ for the C++ library's string (its storage, assign, append, "
-                 "the constructors, find and replace-all) instead of the recompiled "
-                 "functions; operator new and delete and memcpy_s stay recompiled");
+SBX_SETTING_BOOL(native_std_string, true, "Overrides", "Runtime", "std::string.");
 
 namespace {
 
@@ -31,7 +23,6 @@ constexpr uint32_t kToEnd = 0xFFFFFFFF;  // npos
 
 bool On() { return SBX_GET(native_std_string); }
 
-// Recompiled functions this file calls.
 void OperatorDelete(Guest& g, void* block) { g.Call(sub_8258C868, block); }
 void MemcpyS(Guest& g, char* to, uint32_t room, const char* from, uint32_t count) {
   g.Call(sub_8258C9F0, to, room, from, count);
@@ -42,8 +33,7 @@ void EraseText(Guest& g, String* string, uint32_t at, int32_t count) {
   g.Call(sub_82091460, string, at, count);
 }
 
-// The string's own functions below, called through their overrides so the
-// flag and any hook on them still apply.
+// Called through their overrides so the flag and any hook still apply.
 char* Allocate(Guest& g, uint32_t bytes) { return At<char>(g.Call(sub_82091378, bytes, 0u)); }
 void Tidy(Guest& g, String* string, bool built, uint32_t keep) {
   g.Call(sub_820913F0, string, built, keep);
@@ -63,9 +53,7 @@ void Assign(Guest& g, String* string, const char* text, uint32_t count) {
 
 }  // namespace
 
-// string::_Tidy: r3 the string, r4 whether it's built, r5 the length to
-// keep. Back to in-place text: a built string's block has its first r5
-// bytes copied in and is freed.
+// string::_Tidy
 extern "C" REX_FUNC(sub_820913F0) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -87,8 +75,7 @@ extern "C" REX_FUNC(sub_820913F0) {
   string->SetLength(keep);
 }
 
-// allocator<char>::allocate: r3 the count; that many bytes from operator
-// new.
+// allocator<char>::allocate
 extern "C" REX_FUNC(sub_82091378) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -98,9 +85,7 @@ extern "C" REX_FUNC(sub_82091378) {
   sub_8258C000(ctx, base);
 }
 
-// string::_Copy: r3 the string, r4 the capacity wanted, r5 how much of the
-// text to keep. Moves the text to a new block: the capacity rounded up to
-// 16n - 1, or half as much again as the old one when that's more.
+// string::_Copy
 extern "C" REX_FUNC(sub_82091520) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -129,10 +114,7 @@ extern "C" REX_FUNC(sub_82091520) {
   string->SetLength(keep);
 }
 
-// string::_Grow: r3 the string, r4 the length wanted, r5 whether to trim.
-// Makes room for the length (a new block when it's over the capacity; back
-// in place when trimming to under 16). Returns whether the length wanted is
-// above 0.
+// string::_Grow
 extern "C" REX_FUNC(sub_82091608) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -156,8 +138,7 @@ extern "C" REX_FUNC(sub_82091608) {
   ctx.r3.u64 = wanted != 0;
 }
 
-// string::assign(const string&, pos, count): r3 the string, r4 the other,
-// r5 where in it, r6 how much. Returns the string.
+// string::assign(const string&, pos, count)
 extern "C" REX_FUNC(sub_820917E8) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -183,8 +164,7 @@ extern "C" REX_FUNC(sub_820917E8) {
   ctx.r3.u64 = AddressOf(string);
 }
 
-// string::assign(const char*, count): r3 the string, r4 the text, r5 how
-// much. Returns the string.
+// string::assign(const char*, count)
 extern "C" REX_FUNC(sub_820918D0) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -206,8 +186,7 @@ extern "C" REX_FUNC(sub_820918D0) {
   ctx.r3.u64 = AddressOf(string);
 }
 
-// string::append(const char*, count): r3 the string, r4 the text, r5 how
-// much. Returns the string.
+// string::append(const char*, count)
 extern "C" REX_FUNC(sub_820A6F18) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -219,7 +198,7 @@ extern "C" REX_FUNC(sub_820A6F18) {
   const char* text = At<char>(ctx.r4.u32);
   const uint32_t count = ctx.r5.u32;
   if (string->Contains(text)) {
-    // append(const string&, pos, count), recompiled.
+    // append(const string&, pos, count)
     g.Call(sub_820A6E18, string, string, uint32_t(text - string->Text()), count);
     return;
   }
@@ -234,7 +213,7 @@ extern "C" REX_FUNC(sub_820A6F18) {
   ctx.r3.u64 = AddressOf(string);
 }
 
-// string::string(): r3 the string, made empty. Returns it.
+// string::string()
 extern "C" REX_FUNC(sub_82578268) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -247,8 +226,7 @@ extern "C" REX_FUNC(sub_82578268) {
   ctx.r3.u64 = AddressOf(string);
 }
 
-// string::string(const char*): r3 the string, r4 the text. Returns the
-// string.
+// string::string(const char*)
 extern "C" REX_FUNC(sub_82091AD8) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -263,7 +241,7 @@ extern "C" REX_FUNC(sub_82091AD8) {
   ctx.r3.u64 = AddressOf(string);
 }
 
-// string::string(const char*, const allocator&): the one above.
+// string::string(const char*, const allocator&)
 extern "C" REX_FUNC(sub_82578A50) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -275,8 +253,7 @@ extern "C" REX_FUNC(sub_82578A50) {
   ctx.r3.u64 = string;
 }
 
-// string::string(const string&, pos, count): r3 the string, r4 the other,
-// r5 where in it, r6 how much. Returns the string.
+// string::string(const string&, pos, count)
 extern "C" REX_FUNC(sub_825788C0) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -292,11 +269,8 @@ extern "C" REX_FUNC(sub_825788C0) {
   ctx.r3.u64 = AddressOf(string);
 }
 
-// String::Find: r3 the string, r4 the pattern, r5 where the match's
-// position goes (may be 0), r6 where its length goes, r7 where to start.
-// The wildcard search over the text from there; a match's position is
-// counted from the start of the text. Returns the match's address, 0 for
-// none or an empty string.
+// String::Find: r5 (may be 0) and r6 get the match's position and length,
+// r7 is where to start. The position counts from the start of the text.
 extern "C" REX_FUNC(sub_825781F0) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -316,15 +290,13 @@ extern "C" REX_FUNC(sub_825781F0) {
   if (ctx.r3.u32 == 0) {
     return;
   }
-  // The search leaves the position's address in r5, and the caller relies
-  // on that.
+  // The search leaves the position's address in r5; callers rely on it.
   if (u32_be* position = At<u32_be>(ctx.r5.u32)) {
     *position += start;
   }
 }
 
-// String::ReplaceAll: r3 the string, r4 the pattern, r5 the text to put
-// in, r6 how many matches at most (0: all). Returns the string's text.
+// String::ReplaceAll: r6 is the most matches to replace, 0 for all.
 extern "C" REX_FUNC(sub_82578908) {
   REX_FUNC_PROLOGUE();
   if (!On()) {
@@ -339,7 +311,6 @@ extern "C" REX_FUNC(sub_82578908) {
   const bool all = matches_left == 0;
   const uint32_t replacement_length = uint32_t(std::strlen(replacement));
 
-  // The match's position and length are locals the search writes to.
   guest::StackFrame frame(ctx, 144);
   u32_be* position = At<u32_be>(frame.Local(80));
   u32_be* length = At<u32_be>(frame.Local(84));

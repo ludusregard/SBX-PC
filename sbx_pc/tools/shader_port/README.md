@@ -1,6 +1,6 @@
 # shader_port
 
-Writes the game's shaders (Xenos microcode) as GLSL for the native
+Writes the game's shaders (Xenos microcode) as GLSL for the
 renderer, and the renderer's table of them. `docs/shaders.md` explains the
 ports and how the renderer uses them; `docs/part_shaders.md` is the part
 files' shaders for the mod tool.
@@ -17,12 +17,15 @@ files' shaders for the mod tool.
 Needs Python 3 and `xxhash` (`pip install xxhash`). From this folder:
 
 ```
-python port_all.py --out ../../src/renderer/vulkan/glsl/game --table ../../src/renderer/vulkan/game_shader_ports.h \
+python port_all.py --out ../../src/renderer/shaders/game --table ../../src/renderer/game_shader_ports.h \
     <BUILD_OUT folder> <BUILD_CRS_OUT folder> ../../src/graphics/compiled_shaders.h
-cd ../../src/renderer/vulkan/glsl && python3 compile_game.py
-python write_doc.py catalog ../../src/renderer/vulkan/glsl/game
-python write_doc.py parts ../../src/renderer/vulkan/glsl/game
+cd ../../src/renderer/shaders && python3 compile_game.py
+python write_doc.py catalog ../../src/renderer/shaders/game
+python write_doc.py parts ../../src/renderer/shaders/game
 ```
+
+The 160 ports in `src/renderer/shaders/game/` are maintained by hand now;
+running `port_all.py` again writes over them.
 
 Inputs can be folders, `.xpu` shader files, `.part` files (their shader
 sections are read directly; the part shaders get the mod tool's ids) and C
@@ -31,5 +34,5 @@ compiles at boot). `--check <glslangValidator>` compiles each port as it's
 written. The run lists any of the mod tool's 39 part shaders it didn't
 find.
 
-`compile_game.py` (in `src/renderer/vulkan/glsl`) compiles the ports into
+`compile_game.py` (in `src/renderer/shaders`) compiles the ports into
 `generated_game_shaders.h`, with glslangValidator and spirv-opt.

@@ -1,6 +1,5 @@
-// The front end's screen parts the type 6 and 7 menus are made of, as far
-// as their constructors show them. Most are tables of node numbers (-1 for
-// none) whose meanings aren't worked out, kept as word arrays.
+// The type 6 and 7 menus' screen parts, as far as their constructors show
+// them. Most are node number tables (-1 for none) kept as word arrays.
 
 #pragma once
 
@@ -103,10 +102,9 @@ struct GroupPair {
 };
 GUEST_OFFSET(GroupPair, first, 8);
 
-// A screen with a state machine after its vtable.
 struct MachineScreen {
   u32_be vtable;
-  StateMachine machine;
+  StateTable machine;
   uint8_t unknown_9612[40];
   u32_be unknown_9652;
 };
@@ -145,7 +143,7 @@ GUEST_SIZE(ColorNodeTable, 584);
 
 struct ListScreen {
   u32_be vtable;
-  StateMachine machine;
+  StateTable machine;
   uint8_t unknown_9612[60];
   u32_be table;  // A node list screen's node table.
   u32_be unknown_9676;
@@ -214,7 +212,7 @@ GUEST_OFFSET(ListPart, inner, 20);
 
 struct NodeScreen {
   PairedNodeTable nodes;
-  StateMachine machine;
+  StateTable machine;
   uint8_t unknown_10068[32];
   u32_be unknown_10100;
   uint8_t unknown_10104[88];
@@ -233,33 +231,32 @@ GUEST_OFFSET(NodeScreen, unknown_10192, 10192);
 GUEST_OFFSET(NodeScreen, words, 10276);
 GUEST_SIZE(NodeScreen, 10552);
 
-// A screen in the menus' screen sets: a state machine and 32 bytes.
+// A screen in the menus' screen sets.
 struct MachineSlot {
-  StateMachine machine;
+  StateTable machine;
   uint8_t unknown_9608[32];
 };
 GUEST_SIZE(MachineSlot, 9640);
 
-// The same with a vtable before it.
 struct VtableMachineSlot {
   u32_be vtable;
   MachineSlot slot;
 };
 GUEST_SIZE(VtableMachineSlot, 9644);
 
-// A vtable, then a state machine (Type7Screen0).
+// Type7Screen0.
 struct VtableMachine {
   u32_be vtable;
-  StateMachine machine;
+  StateTable machine;
 };
 GUEST_SIZE(VtableMachine, 9612);
 
 // The type 6 menus' screens.
 struct Type6Screens {
   u32_be vtable;
-  StateMachine screen_0;  // Type6Screen0.
+  StateTable screen_0;  // Type6Screen0.
   uint8_t unknown_9612[60];
-  StateMachine machine_9672;
+  StateTable machine_9672;
   uint8_t unknown_19280[152];
   uint8_t list_screen[10964];   // Type6ListScreen (recompiled).
   NodeScreen node_screen;       // Type6NodeScreen.
@@ -284,7 +281,7 @@ struct Type7Screens {
   u32_be vtable;
   VtableMachine screen_0;  // Type7Screen0.
   uint8_t unknown_9616[48];
-  StateMachine machine_9664;
+  StateTable machine_9664;
   uint8_t unknown_19272[156];
   uint8_t list_screen[11180];   // Type7ListScreen (recompiled).
   uint8_t panel_screen[11744];  // Type7PanelScreen (recompiled).

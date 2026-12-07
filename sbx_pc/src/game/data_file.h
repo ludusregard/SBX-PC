@@ -1,6 +1,5 @@
 // The game's container files: a count, then each entry's offset from the
-// container's start, both little-endian. The light sets, the course and car
-// data and the font are containers.
+// container's start, both little-endian.
 
 #pragma once
 
@@ -12,8 +11,8 @@ struct DataFile {
   guest::u32_le count;
   guest::u32_le offsets[1];  // The first of `count`.
 
-  // The entry, or nullptr past the end. With `skip_empty`, an entry whose
-  // first word is 0 counts as none.
+  // nullptr past the end. With `skip_empty`, an entry whose first word is 0
+  // counts as none.
   uint8_t* Entry(uint32_t index, bool skip_empty) {
     if (index >= count) {
       return nullptr;

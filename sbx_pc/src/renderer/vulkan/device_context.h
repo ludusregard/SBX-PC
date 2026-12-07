@@ -1,5 +1,4 @@
-// The Vulkan device as the native renderer's parts see it (created by
-// renderer.cpp).
+// The Vulkan device as the renderer's parts see it (created by renderer.cpp).
 
 #pragma once
 
@@ -11,6 +10,8 @@
 namespace renderer {
 
 struct DeviceContext {
+  VkInstance instance;
+  PFN_vkGetInstanceProcAddr get_instance_proc_addr;  // the loader's, through SDL
   VkPhysicalDevice physical_device;
   VkDevice device;
   uint32_t queue_family;
@@ -20,10 +21,9 @@ struct DeviceContext {
   bool clip_distance, cull_distance, demote_to_helper_invocation;
   bool sampler_anisotropy, sampler_mirror_clamp_to_edge;
   float max_sampler_anisotropy;
-  // Lines wider than one pixel (wideLines), and the widest.
   bool wide_lines;
   float max_line_width;
-  // For checking a saved pipeline cache is this device's.
+  // For checking that a saved pipeline cache is this device's.
   uint32_t vendor_id, device_id;
   std::array<uint8_t, VK_UUID_SIZE> pipeline_cache_uuid;
 };

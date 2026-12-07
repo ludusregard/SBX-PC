@@ -1,4 +1,4 @@
-// sbx - ReXGlue Recompiled Project
+// SBX PC entry point.
 
 #include "generated/default/sbx_init.h"
 
@@ -25,10 +25,9 @@
 
 REX_DEFINE_APP(sbx, SbxApp::Create)
 
-// Our settings come off the command line before the SDK's entry point reads
-// it (base/settings.h): ReXGlue's parser only sees its own options, as it
-// may reject names it doesn't know. This runs after every static
-// initializer, so all our settings are registered by then.
+// Our settings are taken off the command line before the SDK's entry point
+// reads it, since ReXGlue's parser may reject names it doesn't know. This runs
+// after every static initializer, so all settings are registered by then.
 
 #if defined(_WIN32)
 
@@ -46,8 +45,7 @@ std::string Utf8(std::wstring_view text) {
   return result;
 }
 
-// Cuts the arguments at `positions` out of a process-wide command line
-// string, in place (the result is never longer).
+// Cuts the arguments at `positions` out of a command line string in place.
 template <typename Char>
 void RemoveInPlace(Char* line, const std::vector<size_t>& positions, size_t expected_count) {
   if (!line) {
@@ -63,8 +61,6 @@ void RemoveInPlace(Char* line, const std::vector<size_t>& positions, size_t expe
   line[filtered.size()] = Char(0);
 }
 
-// Takes the arguments at `positions` out of one of the C runtime's argv
-// arrays.
 template <typename Char>
 void RemoveFromArray(Char** argv, int argc, const std::vector<size_t>& positions) {
   if (!argv) {
@@ -82,9 +78,8 @@ void RemoveFromArray(Char** argv, int argc, const std::vector<size_t>& positions
   argv[kept] = nullptr;
 }
 
-// The SDK's entry point may split GetCommandLineW() itself or use the C
-// runtime's argv arrays, so every copy is filtered: the wide and ANSI
-// command line strings, and __argv and __wargv.
+// The SDK may read GetCommandLineW() or the CRT's argv arrays, so every copy
+// is filtered: wide and ANSI strings, __argv and __wargv.
 void __cdecl FilterLaunchOptions() {
   wchar_t* line = GetCommandLineW();
   auto tokens = sbx::command_line::Split(std::wstring_view(line));
@@ -109,8 +104,8 @@ void __cdecl FilterLaunchOptions() {
 
 }  // namespace
 
-// Called by the C runtime after the user initializers (.CRT$XCU, where our
-// settings register) and before WinMain.
+// Runs after the user initializers (.CRT$XCU, where settings register) and
+// before WinMain.
 #pragma section(".CRT$XCY", long, read)
 extern "C" __declspec(allocate(".CRT$XCY")) void(__cdecl* const sbx_filter_launch_options)() =
     FilterLaunchOptions;
@@ -118,9 +113,8 @@ extern "C" __declspec(allocate(".CRT$XCY")) void(__cdecl* const sbx_filter_launc
 
 #else
 
-// Linux: the link wraps main (-Wl,--wrap=main in CMakeLists.txt), so the C
-// runtime calls this after the static initializers, and this calls the
-// SDK's main with the arguments that are left.
+// Linux: main is wrapped (-Wl,--wrap=main in CMakeLists.txt); this runs after
+// the static initializers and passes the remaining arguments to the SDK's main.
 extern "C" int __real_main(int argc, char** argv, char** envp);
 
 extern "C" int __wrap_main(int argc, char** argv, char** envp) {

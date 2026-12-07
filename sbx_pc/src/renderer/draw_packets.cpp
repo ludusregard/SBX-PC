@@ -1,24 +1,13 @@
-// The GPU packets the graphics library writes for each indexed draw (see
-// "The library's packets" in docs/native-renderer.md). In exclusive mode
-// nothing reads them but our kick, which only looks for fences and
-// interrupts, so the draw (sub_825A3ED0) is replaced by one that keeps what
-// isn't a packet: the shader load (sub_822ABA90: SQ_PROGRAM_CNTL and other
-// shadow fields, vertex shader patching, shader fences) and the dirty masks
-// cleared; the bound shaders' fences are cleared first, so vertex shaders
-// are patched in place rather than copied into the command buffer.
-// Predicated draws (tiling) still take the library's path, since
-// EndTiling works from the packets they record.
+// In exclusive mode nothing reads the indexed draw's GPU packets but our kick
+// (fences and interrupts only), so the draw (sub_825A3ED0) can be replaced by
+// one that keeps only the shader load (sub_822ABA90) and clears the dirty
+// masks. Predicated draws keep the library's path: EndTiling reads their
+// packets.
 //
-// --native_renderer_check_draw_writes keeps the library's draw and logs,
-// every 5 s, the device fields each packet-writing helper and the draw
-// itself change besides the command buffer pointer: what skipping them
-// would lose.
-//
-// --native_renderer_library_packets (on by default in SBX) keeps the
-// library's draw. SBX: the replacement below still follows ITC's dirty-mask
-// layout (shader load bits, HiZ bit) and isn't ported yet; SBX's draw keeps
-// its shader load in other state (+32) bits 5-8 and the HiZ store under
-// shader state (+16) bit 31 (docs/native-renderer-port.md). Leave it on.
+// --native_renderer_library_packets (default on) keeps the library's draw.
+// Leave it on: the replacement assumes a dirty-mask layout that isn't SBX's.
+// SBX keeps its shader load in other state (+32) bits 5-8 and the HiZ store
+// under shader state (+16) bit 31.
 
 #include "renderer/draw_packets.h"
 #include "guest.h"
@@ -38,29 +27,25 @@
 
 #include <fmt/format.h>
 
-SBX_SETTING_BOOL(native_renderer_check_draw_writes, false, "Vulkan", "Validation",
-                 "Log the device fields the graphics library's draw and its packet-writing "
-                 "helpers change besides the command buffer (a debugging aid for the native "
-                 "renderer's exclusive mode; keeps the library's draw)");
-SBX_SETTING_BOOL(native_renderer_library_packets, true, "Vulkan", "Debugging",
-                 "In exclusive mode, let the graphics library write its GPU packets for "
-                 "indexed draws as before (nothing reads them)");
+SBX_SETTING_BOOL(native_renderer_check_draw_writes, false, "Renderer", "Validation",
+                 "Device fields the library's draw changes.");
+SBX_SETTING_BOOL(native_renderer_library_packets, true, "Renderer", "Debugging",
+                 "Lets the library write GPU packets for indexed draws.");
 
 namespace renderer {
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Device fields (see "The library's packets").
 constexpr uint32_t kDeviceSize = 16384;  // past the last field known (+15156)
 constexpr uint32_t kDeviceVertexConstantsDirty = 0;
 constexpr uint32_t kDevicePixelConstantsDirty = 8;
 constexpr uint32_t kDeviceShaderStateDirty = 16;
 constexpr uint32_t kDeviceRenderStateDirty = 24;
 constexpr uint32_t kDeviceOtherStateDirty = 32;
-constexpr uint32_t kDeviceCommandPointer = 80;  // SBX (ITC +40)
-constexpr uint32_t kDeviceTilingFlags = 10928;  // SBX (ITC 10808); bit 1 (0x2): predicated draws, to check
-constexpr uint32_t kDeviceHizState = 11696;     // SBX (ITC 11584)
+constexpr uint32_t kDeviceCommandPointer = 80;
+constexpr uint32_t kDeviceTilingFlags = 10928;  // bit 1 (0x2): predicated draws, to check
+constexpr uint32_t kDeviceHizState = 11696;
 constexpr uint32_t kShaderFence = 8;  // in a shader object
 // Shader state dirty bits 49-52 (vertex and pixel shaders): sub_822ABA90.
 constexpr uint64_t kShaderBits = 0xFull << 49;
@@ -93,9 +78,7 @@ uint8_t* DevicePointer(uint8_t* base, uint32_t device) {
   return REX_RAW_ADDR(device);
 }
 
-// Runs `call` and records which device words it changed (the command
-// buffer pointer aside), and whether it ended a command segment (which
-// kicks, moving fences and positions).
+// Records which device words `call` changed, besides the command pointer.
 template <typename Call>
 void Checked(Helper helper, uint8_t* base, uint32_t device, Call call) {
   std::vector<uint8_t> before(DevicePointer(base, device),
@@ -119,7 +102,7 @@ void Checked(Helper helper, uint8_t* base, uint32_t device, Call call) {
 
 void LogCheck() {
   CheckStats& c = g_check;
-  ITC_LOG_INFO("native renderer: draw writes: {} indexed draws ({} predicated, {} with a shader "
+  SBX_LOG_INFO("renderer: draw writes: {} indexed draws ({} predicated, {} with a shader "
                "load)",
                c.draws, c.predicated, c.shader_loads);
   for (int i = 0; i < kHelpers; i++) {
@@ -128,7 +111,7 @@ void LogCheck() {
     for (auto& [offset, count] : s.changed) {
       changed += fmt::format(" +{}={}", offset, count);
     }
-    ITC_LOG_INFO("native renderer: draw writes: {}: {} calls ({} ending a segment, not "
+    SBX_LOG_INFO("renderer: draw writes: {}: {} calls ({} ending a segment, not "
                  "compared); device fields changed:{}",
                  kHelperNames[i], s.calls, s.segment_ends, changed.empty() ? " none" : changed);
   }
@@ -149,22 +132,16 @@ void LogCheck() {
     renderer::Checked(helper, base, ctx.r3.u32, [&] { __imp__sub_##address(ctx, base); }); \
   }
 
-// The draw's packet writers, r3 the device: shader constants into packets,
-// register blocks from the shadow and fetch constants. (ITC's library also
-// has a second register block writer and a HiZ / surface set-up writing
-// register 0x2203 itself; SBX's draw has neither: 0x2203 is in the 0x2200
-// block, flushed with the others.) The register blocks' and fetch constants' masks
-// (r4; r5 the first register) are what the native renderer is to read
-// again (draws other than the indexed draw in exclusive mode flush with
-// them).
+// The draw's packet writers, r3 the device. Their masks (r4; r5 the first
+// register) are what the renderer reads again. Register 0x2203 is in the
+// 0x2200 block.
 NATIVE_CHECKED_HELPER(822AADE8, renderer::kConstants, )
 NATIVE_CHECKED_HELPER(822AABF0, renderer::kRegisters,
                       renderer::MarkRegistersDirty(ctx.r5.u32, ctx.r4.u64))
 NATIVE_CHECKED_HELPER(822AACB0, renderer::kFetchConstants,
                       renderer::MarkFetchConstantsDirty(ctx.r4.u64))
 
-// Ends the command segment when the buffer is full (kicking it); counted
-// so the check can leave those calls out.
+// Ends the command segment when full (kicks); counted so the check skips it.
 extern "C" REX_FUNC(sub_8229C8D8) {
   REX_FUNC_PROLOGUE();
   renderer::t_segment_ends++;
@@ -172,9 +149,7 @@ extern "C" REX_FUNC(sub_8229C8D8) {
 }
 
 // DrawIndexedVertices (sub_825A3ED0, wrapped in replay_hooks.cpp): r3
-// device, r4 primitive type, r5 base vertex, r6 start index, r7 index
-// count. Writes the dirty state's packets (five masks at device +0..+32)
-// and DRAW_INDX.
+// device, r4 primitive type, r5 base vertex, r6 start index, r7 index count.
 void renderer::DrawPackets_IndexedDraw(PPCContext& ctx, uint8_t* base) {
   uint32_t device = ctx.r3.u32;
   bool predicated = guest::LoadU8(base, device + kDeviceTilingFlags) & 0x2;
@@ -205,10 +180,8 @@ void renderer::DrawPackets_IndexedDraw(PPCContext& ctx, uint8_t* base) {
   REX_STORE_U64(device + kDevicePixelConstantsDirty, 0);
   uint64_t shader_state = REX_LOAD_U64(device + kDeviceShaderStateDirty);
   if (shader_state & kShaderBits) {
-    // A shader's fence (+8) is the command position it was last loaded at;
-    // the library patches a vertex shader in place only once the GPU has
-    // passed it, and otherwise copies it into the command buffer. Nothing
-    // reads the shaders but us, so they're never in use.
+    // Cleared fences (+8) make the library patch vertex shaders in place
+    // instead of copying them into the command buffer.
     for (uint32_t field : {kDeviceVertexShader, kDevicePixelShader}) {
       if (uint32_t shader = guest::LoadU32(base, device + field)) {
         guest::StoreU32(base, shader + kShaderFence, 0);
@@ -218,11 +191,9 @@ void renderer::DrawPackets_IndexedDraw(PPCContext& ctx, uint8_t* base) {
     ctx.r3.u64 = device;
     ctx.r4.u64 = shader_state;
     sub_822ABA90(ctx, base);
-    // The mask with the bits for what it wrote in the shadow.
     shader_state |= ctx.r3.u64;
     ctx = saved;
   }
-  // What the library's draw would have flushed: read again.
   MarkDeviceDirty(shader_state, REX_LOAD_U64(device + kDeviceRenderStateDirty),
                   REX_LOAD_U64(device + kDeviceOtherStateDirty));
   REX_STORE_U64(device + kDeviceShaderStateDirty, 0);

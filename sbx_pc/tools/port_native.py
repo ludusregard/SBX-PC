@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Port another build's native C++ (e.g. ITC-Recomp's itc_recomp/src/) to this
-build's addresses, and grade how safe each file is to bring over.
+"""Port another build's native C++ to this build's addresses, and grade how
+safe each file is to bring over.
 
-Every guest address in the source is found and mapped with the function
-matches (match_funcs.py) and the data map (port_addrs.py's, learned from
-aligned global references in matched functions):
+Every guest address in the source is mapped with the function matches
+(match_funcs.py) and port_addrs.py's data map:
 
   sub_XXXXXXXX, __imp__sub_XXXXXXXX   a function (or a code address)
   0x8XXXXXXX                          a function, code or data address
@@ -13,29 +12,24 @@ aligned global references in matched functions):
                                       (kXXXXXXXX, CameraModesStepXXXXXXXX)
 
 Grades, per address:
-  A  exact: function matched exact/shape/pinned (same instructions with
-     addresses masked, so the same struct offsets and constants); data seen
-     at 3 or more aligned references.
+  A  exact: function matched exact/shape/pinned; data seen at 3 or more
+     aligned references.
   B  high: a function matched at 0.95 or more, or with every call agreeing
      at 0.8 or more; data seen at 1-2 references.
-  C  check: anything else matched (a lower score, data only by the nearest
-     referenced address); confirm in the generated code.
+  C  check: anything else matched; confirm in the generated code.
   D  none: no match. The file can't be ported as is.
 
-A native function's own grade matters most: its C++ re-implements the
-original's struct offsets and constants, which only an exact (A) match
-guarantees are the same here. Those are the functions named in
-ITC_NATIVE_RUNNING("sub_XXXXXXXX ...") lines; they're counted separately.
-The harnesses (src/harnesses/), which compare the native code with the
-recompiled original, are the check for everything below A.
+A native function's own grade matters most: only an exact (A) match
+guarantees its struct offsets and constants are the same here. Those are
+the functions named in ITC_NATIVE_RUNNING("sub_XXXXXXXX ...") lines; they're
+counted separately. The harnesses (src/harnesses/) check everything below A.
 
   port_native.py <src gen dir> <dst gen dir> <matches.tsv> <src tree>
                  [--out DIR] [--report report.tsv] [--summary summary.md]
                  [--only subsystem,...]
 
---out writes the tree with every graded A/B/C address rewritten (D left as is
-and marked with a "// PORT: unmapped" comment on its line). Comments and
-strings are rewritten too, so the names in logs and flags stay right.
+--out writes the tree with every A/B/C address rewritten, comments and
+strings included (D is left as is, marked "// PORT: unmapped").
 """
 import argparse
 import bisect

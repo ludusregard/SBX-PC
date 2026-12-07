@@ -1,0 +1,52 @@
+#version 450
+// --ssgi (passes.cpp, TraceSsgi): the half-size bounce blended into a history,
+// reprojected with the motion vectors and dropped where the view-space
+// depth (alpha) changed, clipped to the 3x3 neighborhood's range.
+//   binding 0: this frame's bounce (rgba16f: light, view z)
+//   binding 1: the motion (UV now minus UV last frame), full size
+//   binding 2: last frame's history (rgba16f: light, view z)
+//   binding 3: this frame's history, written
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D bounce;
+layout(set = 0, binding = 1) uniform sampler2D velocity;
+layout(set = 0, binding = 2) uniform sampler2D history;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D history_out;
+
+layout(push_constant) uniform Constants {
+  float current_weight;  // this frame's share (1: no history)
+  int has_history;
+} constants;
+
+void main() {
+  ivec2 position = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 size = imageSize(history_out);
+  if (any(greaterThanEqual(position, size))) {
+    return;
+  }
+  vec4 now = texelFetch(bounce, position, 0);
+  vec3 low = now.rgb, high = now.rgb;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec3 c = texelFetch(bounce, clamp(position + ivec2(x, y), ivec2(0), size - 1), 0).rgb;
+      low = min(low, c);
+      high = max(high, c);
+    }
+  }
+  vec2 uv = (vec2(position) + 0.5) / vec2(size);
+  vec4 result = now;
+  if (constants.has_history != 0 && now.a > 0.0) {
+    vec2 last_uv = uv - textureLod(velocity, uv, 0.0).rg;
+    if (all(greaterThanEqual(last_uv, vec2(0.0))) && all(lessThanEqual(last_uv, vec2(1.0)))) {
+      vec4 last = textureLod(history, last_uv, 0.0);
+      if (abs(last.a - now.a) < 0.1 * now.a) {
+        // Widened: the bounce is noisy, a tight clip would keep the noise.
+        vec3 spread = (high - low) * 0.5;
+        vec3 kept = clamp(last.rgb, low - spread, high + spread);
+        result.rgb = mix(kept, now.rgb, constants.current_weight);
+      }
+    }
+  }
+  imageStore(history_out, position, result);
+}

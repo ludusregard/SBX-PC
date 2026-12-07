@@ -10,9 +10,8 @@
 #include <string>
 #endif
 
-SBX_SETTING_BOOL(native_renderer_disk_cache, true, "Vulkan", "Caching",
-                 "Keep translated shaders and compiled pipelines in cache/ next to the "
-                 "executable between sessions");
+SBX_SETTING_BOOL(native_renderer_disk_cache, true, "Renderer", "Caching",
+                 "Keeps shaders and pipelines in cache/ between sessions.");
 
 namespace renderer {
 
@@ -24,14 +23,14 @@ std::filesystem::path DiskCacheDirectory() {
     std::error_code error;
     std::filesystem::path folder = helpers::ExecutableFolder(error);
     if (error) {
-      ITC_LOG_WARN("native renderer: no disk cache: can't find the executable ({})",
+      SBX_LOG_WARN("renderer: no disk cache: can't find the executable ({})",
                    error.message());
       return std::filesystem::path();
     }
     std::filesystem::path path = folder / "cache";
     std::filesystem::create_directories(path, error);
     if (error) {
-      ITC_LOG_WARN("native renderer: no disk cache: can't make {} ({})", path.string(),
+      SBX_LOG_WARN("renderer: no disk cache: can't make {} ({})", path.string(),
                    error.message());
       return std::filesystem::path();
     }

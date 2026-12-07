@@ -1,14 +1,7 @@
-// The UI movies as our own C++ (--native_ui_movies, on by default): here
-// the movie file's tables (its animations, node tracks, keys,
-// sub-animations, vertices), the two magic checks, the texts' lookups by
-// id, the movie's constructor and its named animations' destroy, its update
-// and the track step. The update and the track step (sub_8211D4B8,
-// sub_82585C40) keep subtick's overrides (subtick/per_frame_logic.cpp),
-// which call ours (at the end of this file) in place of the recompiled
-// functions; the movies' own code calls them through Guest::Call so the
-// wrappers run. The nodes and texts are in ui_movie_nodes.cpp, the drawing
-// and the animations in ui_movie_draw.cpp, the text setters, the animation
-// starts and the movie table in ui_movie_text.cpp.
+// UI movies (--native_ui_movies): the movie file's tables, the update and
+// the track step. The update and track step (sub_8211D4B8, sub_82585C40)
+// keep subtick's overrides (subtick/per_frame_logic.cpp), which call ours;
+// the movies' own code calls them through Guest::Call so the wrappers run.
 //
 // Nothing is kept between calls: subtick replays updates and puts guest
 // memory back.
@@ -22,10 +15,7 @@
 #include <cmath>
 #include <cstdint>
 
-SBX_SETTING_BOOL(native_ui_movies, true, "Overrides", "Menus and UI",
-                 "Our own C++ for the UI movies (menus and HUD: loading, the update, "
-                 "drawing, nodes, texts, animations) instead of the recompiled functions; "
-                 "the ticker text's step and offset stay subtick's");
+SBX_SETTING_BOOL(native_ui_movies, true, "Overrides", "Menus and UI", "");
 
 namespace game {
 namespace {
@@ -36,13 +26,11 @@ using guest::Guest;
 
 bool On() { return SBX_GET(native_ui_movies); }
 
-// The read-only floats the originals load.
+// Read-only floats.
 constexpr float kFrameStep = 2.0f;   // 0x820021A8: the time a step adds.
 constexpr float kNearOne = 1.0e-5f;  // 0x82002A20: how near 1 a step key's time counts as there.
 constexpr float kCurve = 3.0f;       // 0x820021A4: the curve keys' factor.
 
-// The 8-byte magic at `at`: four characters, a 0, then the version's
-// three and a 0.
 bool Magic(const uint8_t* at, const char (&magic)[8]) {
   for (int i = 0; i < 8; i++) {
     if (at[i] != uint8_t(magic[i])) {
@@ -52,8 +40,7 @@ bool Magic(const uint8_t* at, const char (&magic)[8]) {
   return true;
 }
 
-// VertexOffset (sub_82582CF8): a vertex's offset in a primitive with
-// `texture_count` texture entries, 16 x (texture_count + 2 x (index + 4)).
+// VertexOffset (sub_82582CF8)
 uint32_t VertexOffset(uint32_t texture_count, uint32_t index) {
   return (((index + 4) << 1) + texture_count) << 4;
 }
@@ -66,9 +53,7 @@ bool IsMovieFile(const uint8_t* file) {
   return Magic(file + 8, {'X', '2', 'D', 0, '0', '0', '5', 0});
 }
 
-// UiMovie::UiMovie: its textures' array, its text list, its draw context
-// and its named animations made (sub_8211D3D0, recompiled), its named
-// animations' count and its text map cleared.
+// UiMovie::UiMovie
 void ConstructMovie(Guest& g, UiMovie* movie) {
   MakeWords(g, &movie->textures);
   MakeTextList(g, &movie->texts);
@@ -85,8 +70,7 @@ void ConstructMovie(Guest& g, UiMovie* movie) {
   movie->text_map.count = 0;
 }
 
-// UiMovie::DestroyNamedAnimations: each destroyed (std::string's
-// destructor, sub_820913F0, r4 = 1), last first.
+// UiMovie::DestroyNamedAnimations
 void DestroyNamedAnimations(Guest& g, NamedAnimation* named) {
   for (int i = UiMovie::kNamedAnimations - 1; i >= 0; i--) {
     g.Call(sub_820913F0, &named[i], 1u, 0u);
@@ -105,15 +89,10 @@ uint32_t TextScrolls(UiMovie* movie, uint32_t id) {
 
 namespace {
 
-// UiMovie::ApplyAnimation of a slot at its time.
 bool ApplySlot(Guest& g, AnimationSlot* slot, uint32_t backwards) {
   return ApplyAnimation(g, slot->target, slot->animation, double(float(slot->time)), backwards);
 }
 
-// The movie's nodes laid out and drawn into its lists after the
-// animations: the scene drawn, its queued texts drawn (on a draw-only pass
-// without the ticker's step), the clip reset after both of the update's
-// draw keys, and the live pose put back from the saved one.
 void FinishUpdate(Guest& g, UiMovie* movie, uint32_t draw_only) {
   DrawMovie(g, &movie->draw_context, movie->live, &movie->textures, &movie->texts, 0xFFFFFFFFu);
   DrawQueuedText(g, movie, &movie->texts, draw_only);
@@ -122,11 +101,8 @@ void FinishUpdate(Guest& g, UiMovie* movie, uint32_t draw_only) {
   RestorePose(movie->live, movie->saved, nullptr, nullptr);
 }
 
-// The live pose saved (the update's first step, and its last after the
-// ended animations).
 void SavePose(UiMovie* movie) { RestorePose(movie->saved, movie->live, nullptr, nullptr); }
 
-// A list's first link taken out of use and put first on its free links.
 void UnlinkFirst(AnimationList& list) {
   const int16_t first = list.head;
   AnimationList::Node* node = list.NodeAt(first);
@@ -136,7 +112,6 @@ void UnlinkFirst(AnimationList& list) {
   list.count = int16_t(list.count - 1);
 }
 
-// The list as a frame's local list starts: every link free.
 void ResetEnded(AnimationList& list) {
   for (int k = 0; k < 32; k++) {
     list.nodes[k].slot = int16_t(k);
@@ -150,24 +125,9 @@ void ResetEnded(AnimationList& list) {
   list.unknown_free = -1;
 }
 
-// UiMovie::Update: returns whether the movie is still going (1 on a
-// draw-only pass).
-//
-// A draw-only pass applies the queued animations (up to the last that
-// runs with its next) and the looping ones at their times, and finishes.
-// Otherwise each queued animation is applied and its time stepped (unless
-// held; backwards when set to, kept within 0 and its length). One that
-// has ended (the apply returns 0) and is taken off when it ends moves to a
-// list of ended ones; the walk stops at the first that doesn't run with
-// its next. When none is still going, the ones walked are all moved to the
-// ended list. The looping animations are applied and stepped (wrapping to
-// 0 past their length, to their length below 0). After the finish, the
-// ended animations are applied once more, in order, with the live pose
-// saved after them.
-//
-// The ended list is on the guest stack (the original's 1,616-byte frame,
-// +80): the lists' links are found by guest address (a -1 link reads the
-// memory before the list, as the game does).
+// UiMovie::Update: whether the movie is still going. The ended list is on the
+// guest stack (the original's frame, +80) because links are found by guest
+// address; a -1 link reads the memory before the list, as the game does.
 uint32_t UpdateMovie(Guest& g, UiMovie* movie, bool draw_only) {
   guest::StackFrame frame(g.ctx, 1616);
   AnimationList& ended = *At<AnimationList>(frame.Local(80));
@@ -223,7 +183,7 @@ uint32_t UpdateMovie(Guest& g, UiMovie* movie, bool draw_only) {
         going = 1;
       }
       if (slot->with_next == 0) {
-        break;  // The last of the ones that run together.
+        break;
       }
       if (!still && slot->remove_at_end != 0) {
         InsertSlot(&ended, slot, uint32_t(int32_t(ended.count)));
@@ -273,27 +233,20 @@ uint32_t UpdateMovie(Guest& g, UiMovie* movie, bool draw_only) {
   return going;
 }
 
-// A single-precision result of a double (the originals' fmuls, fadds,
-// fsubs and fmadds, on the caller's t as it came).
+// Rounds as the originals' fmuls, fadds, fsubs and fmadds do.
 double Single(double value) { return double(float(value)); }
 
-// Whether a step key's time counts as its end: |t - 1| not above
-// kNearOne (so a NaN counts as there, as the original's ble has it).
+// A NaN counts as at the end, as the original's ble has it.
 bool AtStepEnd(double t) {
   const double one = 1.0;
   const double distance = t > one ? Single(t - one) : Single(one - t);
   return !(distance > double(kNearOne));
 }
 
-// UiMovie::ApplyTrack: a track's property on the node at `t` between the
-// keys `from` and `to` (0 to 1; either key may be missing). The property's
-// descriptor gives the value's address (in the node, or in its vertex).
-//
-// With no first key, a key on the guest stack stands for it (the
-// original's 224-byte frame, +112: the recompiled unsigned curves may be
-// handed it), holding the value now when the property is set; with no
-// second, the first is used. The blended value is stored when the property
-// is set, else added to the value there.
+// UiMovie::ApplyTrack: t is 0 to 1 between the keys; either may be missing.
+// A missing first key is a local on the guest stack (the original's frame,
+// +112) because the recompiled unsigned curves may be handed it. A property
+// that isn't `set` adds to the value there.
 void ApplyTrack(Guest& g, MovieNode* node, const MovieTrack* track, const MovieTrackKey* from,
                 const MovieTrackKey* to, double t) {
   guest::StackFrame frame(g.ctx, 224);
@@ -315,7 +268,6 @@ void ApplyTrack(Guest& g, MovieNode* node, const MovieTrack* track, const MovieT
   if (from == nullptr) {
     from = local;
     if (descriptor->set != 0 && descriptor->type < 3) {
-      // The value now, a float's or a word's bits alike.
       local->value = uint32_t(*At<u32_be>(target));
     }
   }
@@ -426,13 +378,13 @@ using namespace game;
   }                                  \
   Guest g(ctx, base);
 
-// UiMovie::DestroyNamedAnimations: r3 the movie's named animations.
+// UiMovie::DestroyNamedAnimations
 extern "C" REX_FUNC(sub_8211D378) {
   SBX_UI_MOVIES_FALLBACK(sub_8211D378)
   DestroyNamedAnimations(g, At<NamedAnimation>(ctx.r3.u32));
 }
 
-// UiMovie::UiMovie: r3 the movie, returned.
+// UiMovie::UiMovie
 extern "C" REX_FUNC(sub_8211E380) {
   SBX_UI_MOVIES_FALLBACK(sub_8211E380)
   const uint32_t movie = ctx.r3.u32;
@@ -440,19 +392,19 @@ extern "C" REX_FUNC(sub_8211E380) {
   ctx.r3.u64 = movie;
 }
 
-// Animation::NodeTrack: r3 a node track list, r4 the index.
+// Animation::NodeTrack
 extern "C" REX_FUNC(sub_8258BCC8) {
   SBX_UI_MOVIES_FALLBACK(sub_8258BCC8)
   ctx.r3.u64 = AddressOf(At<MovieNodeTrackList>(ctx.r3.u32)->Track(ctx.r4.u32));
 }
 
-// Track::Key: r3 a key list, r4 the index.
+// Track::Key
 extern "C" REX_FUNC(sub_8258BCD8) {
   SBX_UI_MOVIES_FALLBACK(sub_8258BCD8)
   ctx.r3.u64 = AddressOf(At<MovieKeyList>(ctx.r3.u32)->Key(ctx.r4.u32));
 }
 
-// An animation's tables: r3 the animation, r4 the index.
+// An animation's tables.
 extern "C" REX_FUNC(sub_8258BCE8) {  // NodeTrackList
   SBX_UI_MOVIES_FALLBACK(sub_8258BCE8)
   ctx.r3.u64 = AddressOf(At<MovieAnimation>(ctx.r3.u32)->NodeTrackList(ctx.r4.u32));
@@ -468,32 +420,31 @@ extern "C" REX_FUNC(sub_8258BD18) {  // SubAnimation
   ctx.r3.u64 = AddressOf(At<MovieAnimation>(ctx.r3.u32)->SubAnimation(ctx.r4.u32));
 }
 
-// MovieFile::Animation: r3 the movie file, r4 the index.
+// MovieFile::Animation
 extern "C" REX_FUNC(sub_825865D0) {
   SBX_UI_MOVIES_FALLBACK(sub_825865D0)
   ctx.r3.u64 = At<MovieFile>(ctx.r3.u32)->Animation(ctx.r4.u32);
 }
 
-// VertexOffset: r3 a primitive's texture count, r4 a vertex's index.
+// VertexOffset
 extern "C" REX_FUNC(sub_82582CF8) {
   SBX_UI_MOVIES_FALLBACK(sub_82582CF8)
   ctx.r3.u64 = VertexOffset(ctx.r3.u32, ctx.r4.u32);
 }
 
-// IsXmd: "XMD\0001\0" at r3.
+// IsXmd
 extern "C" REX_FUNC(sub_82586358) {
   SBX_UI_MOVIES_FALLBACK(sub_82586358)
   ctx.r3.u64 = IsXmd(At<uint8_t>(ctx.r3.u32)) ? 1 : 0;
 }
 
-// IsMovieFile: "X2D\0005\0" at r3 + 8.
+// IsMovieFile
 extern "C" REX_FUNC(sub_82586538) {
   SBX_UI_MOVIES_FALLBACK(sub_82586538)
   ctx.r3.u64 = IsMovieFile(At<uint8_t>(ctx.r3.u32)) ? 1 : 0;
 }
 
-// A text's first line and whether it scrolls: r3 the movie, r4 the text's
-// id; 0 when the movie hasn't the text.
+// A text's first line and whether it scrolls; 0 for a missing text.
 extern "C" REX_FUNC(sub_8211B988) {
   SBX_UI_MOVIES_FALLBACK(sub_8211B988)
   ctx.r3.u64 = TextFirstLine(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
@@ -504,8 +455,7 @@ extern "C" REX_FUNC(sub_8211BB88) {
   ctx.r3.u64 = TextScrolls(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// UiMovie::Update: r3 the movie, r4 nonzero for a draw-only pass. Returns
-// whether the movie is still going.
+// UiMovie::Update, called from subtick's override.
 void hooks::NativeUiMovies_Update(PPCContext& ctx, uint8_t* base) {
   if (!On()) {
     __imp__sub_8211D4B8(ctx, base);
@@ -515,8 +465,7 @@ void hooks::NativeUiMovies_Update(PPCContext& ctx, uint8_t* base) {
   ctx.r3.u64 = UpdateMovie(g, At<UiMovie>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
-// UiMovie::ApplyTrack: r3 the node, r4 the track, r5 and r6 the keys the
-// time is between (either may be 0), f1 how far between them (0 to 1).
+// UiMovie::ApplyTrack, called from subtick's override.
 void hooks::NativeUiMovies_ApplyTrack(PPCContext& ctx, uint8_t* base) {
   if (!On()) {
     __imp__sub_82585C40(ctx, base);

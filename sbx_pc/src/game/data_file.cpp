@@ -1,14 +1,10 @@
-// DataFile::GetEntry as our own C++ (--native_data_files, on by default):
-// an entry of one of the game's container files. The light sets, the course
-// and car data and the font read their entries through it.
+// Native DataFile::GetEntry (--native_data_files).
 
 #include "game/data_file.h"
 
 #include "base/settings.h"
 
-SBX_SETTING_BOOL(native_data_files, true, "Overrides", "Data and Saves",
-                 "Our own C++ for DataFile::GetEntry (an entry of the game's container files) "
-                 "instead of the recompiled function");
+SBX_SETTING_BOOL(native_data_files, true, "Overrides", "Data and Saves", "Container file entries.");
 
 using game::DataFile;
 

@@ -1,6 +1,4 @@
-// A scene model: a car (or traffic) model in the car scene (pool 7 of its
-// second set), its record, its parts' objects with the flags that say
-// they're done, and its deferred build.
+// Scene model: a car or traffic model in the car scene, its parts and its deferred build.
 
 #pragma once
 
@@ -18,31 +16,44 @@ using guest::u32_be;
 
 // The scene model (pool 7 of the second set; 5,120 bytes).
 struct SceneModel {
-  static constexpr uint32_t kTraffic = 3;  // The record's kind for a traffic car.
+  static constexpr uint32_t kTraffic = 3;  // Record kind for a traffic car.
 
   uint8_t unknown_0[16];
-  u32_be state;  // 3 while in use (ScenePoolObjectHeader).
-  u32_be slot;   // Its index in pool 7; also its sound slot.
+  u32_be state;  // 3 while in use.
+  u32_be slot;   // Index in pool 7; also its sound slot.
   uint8_t unknown_24[8];
   SceneModelRecord record;
-  uint8_t unknown_4276[20];
-  // GarageStage::MakeModel's flag (0 or 1; also kept by the stage). In the
-  // front end it stands for the interior being ready (SceneModel::Update).
+  uint8_t unknown_4276[12];
+  // Set by Car::TickUpdate: 1, 9 for a racer with controls bit 0x8; +16 in reverse,
+  // +64 with controls bit 0x100; 65 or 1 when only its pose is kept.
+  guest::be<uint64_t> draw_flags;
+  // GarageStage::MakeModel's flag. Front end: interior ready. Race: set while drawn.
   u32_be unknown_4296;
-  uint8_t unknown_4300[4];
-  Matrix transform;  // The accessory's anchor is multiplied by it.
-  uint8_t unknown_4368[548];
-  f32_be unknown_4916;  // Set by SceneModel::SetUp (the scene's kind picks it).
+  u32_be unknown_4300;  // Set by Car::TickUpdate when its viewport's camera is mode 1.
+  Matrix transform;  // Accessory anchor's parent; the body's matrix in a race.
+  Matrix wheel_mounts[4];  // Turned and steered, at the axle with its travel.
+  Matrix wheel_spins[4];
+  u32_be unknown_4880;     // 1 for a traffic model whose record's +16 is 0 or 7 (RaceScene::RemakeCarModel).
+  i32_be wheel_blur[4];    // 0, 1 above 5 pi rad/s of spin, 2 above 10 pi.
+  f32_be wheel_values[4];  // Vehicle's brake_fade_copy x 0.01.
+  f32_be unknown_4916;  // Set by SceneModel::SetUp from the scene's kind.
   uint8_t unknown_4920[56];
   u32_be lights_on;    // GarageStage::SetLightsOn.
   f32_be light_value;  // 0.0 with the lights on, else the parts' light value.
-  uint8_t unknown_4984[32];
+  f32_be speed;  // km/h, each race tick.
+  f32_be revs;
+  f32_be boost;
+  uint8_t unknown_4996[4];
+  f32_be power;
+  f32_be oil_temperature;
+  f32_be water_temperature;
+  uint8_t unknown_5012[4];
   u32_be unknown_5016;
-  uint8_t unknown_5020[4];
+  u32_be unknown_5020;  // 1 once the race's tick has posed it.
   u32_be unknown_5024;  // Set by SceneModel::SetUp.
   u32_be release_pending;  // Probably.
   u32_be second_wheels_added;
-  u32_be ready;  // Everything finished and applied (SceneModel::PollLoad); cleared to load again.
+  u32_be ready;  // Everything loaded and applied; cleared to load again.
   u32_be build_pending;
   i32_be build_countdown;
   ptr<SceneCarModel> car_model;
@@ -62,12 +73,18 @@ struct SceneModel {
   u32_be wheels_ready;
   ptr<PolledWheels> second_wheels;
   u32_be unknown_5112;
-  ptr<CarSceneState> scene;
+  ptr<CarScene> scene;
 };
 GUEST_OFFSET(SceneModel, slot, 20);
 GUEST_OFFSET(SceneModel, record, 32);
 GUEST_OFFSET(SceneModel, unknown_4296, 4296);
+GUEST_OFFSET(SceneModel, draw_flags, 4288);
 GUEST_OFFSET(SceneModel, transform, 4304);
+GUEST_OFFSET(SceneModel, wheel_mounts, 4368);
+GUEST_OFFSET(SceneModel, wheel_spins, 4624);
+GUEST_OFFSET(SceneModel, wheel_blur, 4884);
+GUEST_OFFSET(SceneModel, speed, 4984);
+GUEST_OFFSET(SceneModel, unknown_5020, 5020);
 GUEST_OFFSET(SceneModel, unknown_4916, 4916);
 GUEST_OFFSET(SceneModel, lights_on, 4976);
 GUEST_OFFSET(SceneModel, unknown_5016, 5016);
@@ -88,19 +105,15 @@ GUEST_OFFSET(SceneModel, second_wheels, 5108);
 GUEST_OFFSET(SceneModel, scene, 5116);
 GUEST_SIZE(SceneModel, 5120);
 
-// The car sounds' table (writable data): two arrays of asset ids for each
-// car block (traffic is block 47).
+// Car sound asset ids per car block (traffic is block 47).
 struct CarSoundIds {
   uint8_t unknown_0[8];
-  u32_be second;  // The second load's ids, by variant.
-  u32_be first;   // The first load's ids, by variant.
+  u32_be second;  // By variant.
+  u32_be first;   // By variant.
 };
 GUEST_SIZE(CarSoundIds, 16);
 
-// --- The scene models' functions (scene_models.cpp) ---
-
-// The records' defaults (each record's Reset) and SceneModelRecord's
-// constructor.
+// Record defaults (each record's Reset) and SceneModelRecord's constructor.
 void Record12Reset(Record12& record);
 void CarRecordReset(SceneCarRecord& record);
 void CarRecordSetW(SceneCarRecord& record);  // CarRecord::CarRecord.
@@ -114,7 +127,7 @@ void SceneModelRecordInit(SceneModelRecord& record);
 
 uint32_t AccessoriesGet();
 uint32_t CarModelAllocPages(Guest& g, u32_be* out, uint32_t bytes);
-uint32_t ScenePoolsSetUpB(Guest& g, CarSceneState* scene, uint32_t pool, uint32_t index,
+uint32_t ScenePoolsSetUpB(Guest& g, CarScene* scene, uint32_t pool, uint32_t index,
                           uint32_t record);
 uint32_t SceneModelApplyRecord(Guest& g, SceneModel* model);
 void SceneModelReloadDecals(Guest& g, SceneModel* model);

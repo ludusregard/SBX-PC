@@ -1,23 +1,16 @@
-// The UI movies' texts, animation starts and stops, and the movie table as
-// our own C++ (under --native_ui_movies, defined in ui_movies.cpp): the
-// text setters (formatted strings, 8-bit strings, numbers, scrolling,
-// pages, the racers' names), the animations' starts, the moves
-// between the queue and the looping list, the finishes, the draw, and the
-// movie table's open, load, load callback, delete and destructor.
-//
-// Also the queued text draw, UiMovie::Play, LoopNamed, FinishNamed, Run and
-// the HUD's rear-view mirror. Stay recompiled: the named animations' set-up
-// (sub_8211D3D0, sub_8211E538: std::string temporaries in their frames,
-// made over stack bytes they never write). UiMovie::Update and the ticker
-// text's step and offset are called through Guest::Call (subtick wraps
-// them). Nothing is kept between calls.
+// UI movie text setters, animation starts and finishes, the draw, and the
+// movie table (--native_ui_movies, defined in ui_movies.cpp). UiMovie::Update
+// and the ticker text's step and offset go through Guest::Call because
+// subtick wraps them. Nothing is kept between calls.
 
 #include "game/ui_movie_text.h"
 
 #include "base/settings.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
+#include "game/std_types.h"
 #include "game/ui_movies.h"
+#include "hooks/intro_movie.h"
 #include "hooks/native_calls.h"
 
 #include <bit>
@@ -59,8 +52,7 @@ MoviePairs* MovieTable() { return At<MoviePairs>(kUiMovieTable); }
 
 // --- Nodes and texts ---
 
-// The node the setters name: child `child` of the live scene, or of the
-// live scene's child `scene` when that isn't -1.
+// scene -1 is the live scene itself.
 MovieTextNode* FindNode(UiMovie* movie, int32_t scene, uint32_t child) {
   MovieGroup* parent = movie->live;
   if (scene != -1) {
@@ -69,23 +61,18 @@ MovieTextNode* FindNode(UiMovie* movie, int32_t scene, uint32_t child) {
   return reinterpret_cast<MovieTextNode*>(Child(parent, child));
 }
 
-// The node's text record (UiMovie::GetText: made, and the node given an
-// id, when it has none), its buffer cleared (memset).
 MovieTextRecord* ClearedText(Guest& g, UiMovie* movie, MovieTextNode* node) {
   MovieTextRecord* text = GetText(g, movie, &node->text_id);
   g.Call(sub_8258C950, text->buffer, 0u, MovieTextRecord::kBufferSize);  // memset
   return text;
 }
 
-// The node's record kept in the movie's text map by its id (read again:
-// GetText may have just given it one).
+// Reads text_id again: GetText may have just given it one.
 void MapText(UiMovie* movie, const MovieTextNode* node, MovieTextRecord* text) {
   SetText(&movie->text_map, int32_t(uint32_t(node->text_id)), text);
 }
 
-// UiMovie::SetNodeText (sub_8211C9B0) and SetText's work: the text
-// cleared and string `string_id` formatted into it with the va_list
-// `args` (Strings::FormatV), shown from its first page.
+// UiMovie::SetNodeText (sub_8211C9B0) and SetText's work.
 void FormatText(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t string_id,
                 uint32_t args) {
   MovieTextRecord* text = ClearedText(g, movie, node);
@@ -94,7 +81,7 @@ void FormatText(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t string_i
   MapText(movie, node, text);
 }
 
-// UiMovie::SetNodeTextV (sub_8211CDA0): the same with no page reset.
+// UiMovie::SetNodeTextV (sub_8211CDA0): no page reset.
 void FormatTextV(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t string_id,
                  uint32_t args) {
   MovieTextRecord* text = ClearedText(g, movie, node);
@@ -102,18 +89,14 @@ void FormatTextV(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t string_
   MapText(movie, node, text);
 }
 
-// The text cleared and an 8-bit string converted into it by the font
-// (sub_82108B90).
 void SetCharText(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t string) {
   MovieTextRecord* text = ClearedText(g, movie, node);
   g.Call(sub_82108B90, FontAddress(), text->buffer, string);  // Font's text from 8-bit characters
   MapText(movie, node, text);
 }
 
-// The text cleared and a number formatted into it (Strings::Format):
-// string 8 for 0, else string 9 with the value (all of its register, as
-// the original hands it on). The argument goes in a va_list on the guest
-// stack (Strings::Format reads its arguments by guest address).
+// The whole register goes on, as the original hands it. The va_list is on
+// the guest stack: Strings::Format reads its arguments by guest address.
 void SetNumberText(Guest& g, UiMovie* movie, MovieTextNode* node, uint64_t value) {
   StackFrame frame(g.ctx, 96);
   const uint32_t args = frame.Local(80);
@@ -124,19 +107,19 @@ void SetNumberText(Guest& g, UiMovie* movie, MovieTextNode* node, uint64_t value
   MapText(movie, node, text);
 }
 
-// UiMovie::ClearText (sub_8211C640): the text cleared, its scroll restarted.
+// UiMovie::ClearText (sub_8211C640)
 void ClearText(Guest& g, UiMovie* movie, MovieTextNode* node) {
   MovieTextRecord* text = ClearedText(g, movie, node);
   text->scroll_frames = 0;
   MapText(movie, node, text);
 }
 
-// UiMovie::ClearNodeText (sub_8211CE18): the text cleared, nothing else.
+// UiMovie::ClearNodeText (sub_8211CE18)
 void ClearNodeText(Guest& g, UiMovie* movie, MovieTextNode* node) {
   MapText(movie, node, ClearedText(g, movie, node));
 }
 
-// sub_8211C6C0: the frames a text waits before it scrolls, and its speed.
+// sub_8211C6C0
 void SetScrollSpeed(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t delay, float speed) {
   MovieTextRecord* text = GetText(g, movie, &node->text_id);
   text->scroll_delay = int32_t(delay);
@@ -144,8 +127,7 @@ void SetScrollSpeed(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t dela
   MapText(movie, node, text);
 }
 
-// UiMovie::ScrollText (sub_8211C740): whether the text scrolls, at the
-// usual delay and speed.
+// UiMovie::ScrollText (sub_8211C740)
 void ScrollText(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t scrolling) {
   MovieTextRecord* text = GetText(g, movie, &node->text_id);
   text->scrolling = scrolling;
@@ -154,21 +136,20 @@ void ScrollText(Guest& g, UiMovie* movie, MovieTextNode* node, uint32_t scrollin
   MapText(movie, node, text);
 }
 
-// sub_8211C7C8: the text's scroll restarted.
+// sub_8211C7C8
 void RestartScroll(Guest& g, UiMovie* movie, MovieTextNode* node) {
   MovieTextRecord* text = GetText(g, movie, &node->text_id);
   text->scroll_frames = 0;
   MapText(movie, node, text);
 }
 
-// Whether there's a page after the one shown (Strings::PageCount counts
-// the text's page breaks).
+// PageCount counts page breaks.
 bool HasNextPage(const MovieTextRecord* text) {
   const int32_t pages = int32_t(PageCount(At<u16_be>(text->buffer)));
   return int32_t(text->page + 1) <= pages;
 }
 
-// sub_8211CAF8: shows the text's next page. Whether there was one.
+// sub_8211CAF8
 bool ShowNextPage(Guest& g, UiMovie* movie, MovieTextNode* node) {
   MovieTextRecord* text = GetText(g, movie, &node->text_id);
   const bool more = HasNextPage(text);
@@ -179,13 +160,12 @@ bool ShowNextPage(Guest& g, UiMovie* movie, MovieTextNode* node) {
   return more;
 }
 
-// sub_8211CB88: whether the text has a page after the one shown.
+// sub_8211CB88
 bool HasMorePages(Guest& g, UiMovie* movie, MovieTextNode* node) {
   return HasNextPage(GetText(g, movie, &node->text_id));
 }
 
-// A racer's name record (the save data's, the tuning screen's): two parts,
-// each a kind, a signed index and a flag.
+// A racer's name record (save data, tuning screen).
 struct NameRecord {
   uint8_t unknown_0[4];
   u32_be kind;
@@ -203,8 +183,6 @@ GUEST_OFFSET(NameRecord, second_kind, 12);
 GUEST_OFFSET(NameRecord, second_index, 16);
 GUEST_OFFSET(NameRecord, second_flag, 18);
 
-// The kinds' string ids: `base` + index when the index is 0 to count - 1,
-// else -1 (none).
 int32_t NameString(int32_t base, int32_t index, int32_t count) {
   return index >= 0 && index < count ? base + index : -1;
 }
@@ -238,13 +216,8 @@ int32_t SecondNamePart(const NameRecord* name) {
   }
 }
 
-// UiMovie::SetNameText (sub_8211CC68): a name record shown in a text node
-// as UiMovie::SetNodeText shows a string: a whole name (kind 5) as its
-// string; else the two parts' strings in string 533, when both have one.
-// The two parts go in a va_list on the guest stack (Strings::FormatV reads
-// its arguments by guest address); the whole name's string reads none.
-// A node that isn't a text goes to the recompiled SetNodeText (the game's
-// assert).
+// UiMovie::SetNameText (sub_8211CC68): a node that isn't a text goes to the
+// recompiled SetNodeText for the game's assert.
 void SetNameText(Guest& g, UiMovie* movie, MovieTextNode* node, const NameRecord* name) {
   StackFrame frame(g.ctx, 112);
   const uint32_t args = frame.Local(80);
@@ -276,15 +249,13 @@ void SetNameText(Guest& g, UiMovie* movie, MovieTextNode* node, const NameRecord
 
 // --- Animations ---
 
-// UiMovie::ApplyAnimation of a slot at its end: its time the animation's
-// length, or 0 when it runs backwards (applied as running forwards).
+// A backwards slot ends at 0, applied as running forwards.
 void ApplyAtEnd(Guest& g, const AnimationSlot* slot) {
   const double time =
       slot->backwards != 0 ? double(kZero) : double(float(slot->animation->length));
   ApplyAnimation(g, slot->target, slot->animation, time, 0);
 }
 
-// A list's first slot taken off (its link put first on the free links).
 void TakeFirst(AnimationList& list) {
   const int16_t first = list.head;
   AnimationList::Node* node = list.NodeAt(first);
@@ -296,18 +267,14 @@ void TakeFirst(AnimationList& list) {
 
 uint32_t Count(const AnimationList& list) { return uint32_t(int32_t(int16_t(list.count))); }
 
-// A slot queued at the end of the movie's queue and copied as the last
-// started (memcpy, through Guest::Call: an SBX hook wraps it, so the slot
-// is on the guest stack).
+// memcpy goes through Guest::Call because an SBX hook wraps it, so the
+// slot must be on the guest stack.
 void Queue(Guest& g, UiMovie* movie, AnimationSlot* slot) {
   InsertSlot(&movie->queue, slot, Count(movie->queue));
   g.Call(sub_8258CB90, &movie->last_started, slot, uint32_t(sizeof(AnimationSlot)));  // memcpy
 }
 
-// UiMovie::Play (sub_8211DB38): animation `animation` of the live scene's
-// child `scene` (the live scene itself for -1) queued as PlayNamed queues a
-// named one, unless it's looping. Its time starts at 0, or at its length
-// when it runs backwards.
+// UiMovie::Play (sub_8211DB38): scene -1 is the live scene itself.
 void Play(Guest& g, UiMovie* movie, int32_t scene, int32_t animation, uint32_t with_next,
           uint32_t backwards, uint32_t remove_at_end, uint32_t hold) {
   StackFrame frame(g.ctx, 192);
@@ -337,10 +304,7 @@ void Play(Guest& g, UiMovie* movie, int32_t scene, int32_t animation, uint32_t w
   Queue(g, movie, slot);
 }
 
-// UiMovie::PlayNamed (sub_8211DC88): named animation `named` queued at the
-// end of the queue and copied as the last started, unless it's looping.
-// Its time starts at 0, or at its length (the word as it is) when it runs
-// backwards. Nothing for a negative index.
+// UiMovie::PlayNamed (sub_8211DC88)
 void PlayNamed(Guest& g, UiMovie* movie, int32_t named, uint32_t with_next, uint32_t backwards,
                uint32_t remove_at_end, uint32_t hold) {
   StackFrame frame(g.ctx, 160);
@@ -368,9 +332,7 @@ void PlayNamed(Guest& g, UiMovie* movie, int32_t named, uint32_t with_next, uint
   Queue(g, movie, slot);
 }
 
-// The first slot in the queue (to the looping list) or the looping list (to
-// the queue) that `matches` moved to the other's end: each copied out to
-// test it (AnimationList::Get), then taken off and appended.
+// Moves the first match between the queue and the looping list.
 template <typename Match>
 void MoveSlot(UiMovie* movie, bool to_looping, Match matches) {
   AnimationList& from = to_looping ? movie->queue : movie->looping;
@@ -387,21 +349,19 @@ void MoveSlot(UiMovie* movie, bool to_looping, Match matches) {
   }
 }
 
-// UiMovie::MoveAnimation (sub_8211DDA0): by the scene's and animation's
-// indices.
+// UiMovie::MoveAnimation (sub_8211DDA0)
 void MoveAnimation(UiMovie* movie, int32_t scene, int32_t animation, bool to_looping) {
   MoveSlot(movie, to_looping, [&](const AnimationSlot& slot) {
     return slot.scene_index == scene && slot.index == animation;
   });
 }
 
-// UiMovie::MoveNamedAnimation (sub_8211DEA8): by the named animation's index.
+// UiMovie::MoveNamedAnimation (sub_8211DEA8)
 void MoveNamedAnimation(UiMovie* movie, int32_t named, bool to_looping) {
   MoveSlot(movie, to_looping, [&](const AnimationSlot& slot) { return slot.named_index == named; });
 }
 
-// UiMovie::LoopLast (sub_8211DFA8): the last started animation looped, by
-// name when it was started by name.
+// UiMovie::LoopLast (sub_8211DFA8)
 void LoopLast(UiMovie* movie) {
   const AnimationSlot& last = movie->last_started;
   if (last.named_index != -1) {
@@ -411,8 +371,7 @@ void LoopLast(UiMovie* movie) {
   MoveAnimation(movie, last.scene_index, last.index, true);
 }
 
-// The first queued slot that `matches` applied at its end and taken off:
-// the live scene keeps its end pose.
+// The live scene keeps the end pose.
 template <typename Match>
 void FinishQueued(Guest& g, UiMovie* movie, Match matches) {
   const uint32_t count = Count(movie->queue);
@@ -426,8 +385,7 @@ void FinishQueued(Guest& g, UiMovie* movie, Match matches) {
   }
 }
 
-// UiMovie::Finish (sub_8211DFF8): the animation moved off the looping list
-// to the queue, then finished there.
+// UiMovie::Finish (sub_8211DFF8)
 void Finish(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
   MoveAnimation(movie, scene, animation, false);
   FinishQueued(g, movie, [&](const AnimationSlot& slot) {
@@ -435,17 +393,14 @@ void Finish(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
   });
 }
 
-// UiMovie::FinishNamed (sub_8211E0E0): the same by a named animation's index.
+// UiMovie::FinishNamed (sub_8211E0E0)
 void FinishNamed(Guest& g, UiMovie* movie, int32_t named) {
   MoveNamedAnimation(movie, named, false);
   FinishQueued(g, movie, [&](const AnimationSlot& slot) { return slot.named_index == named; });
 }
 
-// UiMovie::FinishAll (sub_8211E1B8): every looping animation moved to the
-// queue's end, then every queued one applied at its end and taken off,
-// first to last. Each is copied out first (memcpy, through Guest::Call: an
-// SBX hook wraps it, so the copy is on the guest stack, the original's
-// 176-byte frame, +80).
+// UiMovie::FinishAll (sub_8211E1B8): the copy is on the guest stack (the
+// original's frame, +80) because an SBX hook wraps memcpy.
 void FinishAll(Guest& g, UiMovie* movie) {
   StackFrame frame(g.ctx, 176);
   AnimationSlot* copy = At<AnimationSlot>(frame.Local(80));
@@ -463,9 +418,7 @@ void FinishAll(Guest& g, UiMovie* movie) {
   }
 }
 
-// UiMovie::Draw (sub_8211D440): the movie drawn as its update draws it,
-// without applying animations: the live pose saved, the scene drawn, its
-// texts drawn (not draw-only) and the clip reset after both draw keys.
+// UiMovie::Draw (sub_8211D440): as the update draws, without applying animations.
 void Draw(Guest& g, UiMovie* movie) {
   RestorePose(movie->saved, movie->live, nullptr, nullptr);
   DrawMovie(g, &movie->draw_context, movie->live, &movie->textures, &movie->texts, 0xFFFFFFFFu);
@@ -476,8 +429,7 @@ void Draw(Guest& g, UiMovie* movie) {
 
 // --- The movie table ---
 
-// sub_8211C338: the table's value for a key set, or the pair appended when
-// the key isn't there.
+// sub_8211C338
 void SetMoviePair(Guest& g, MoviePairs* table, int32_t key, uint32_t value) {
   const uint32_t count = table->count;
   for (uint32_t i = 0; i < count; i++) {
@@ -493,18 +445,13 @@ void SetMoviePair(Guest& g, MoviePairs* table, int32_t key, uint32_t value) {
   AppendPair(g, table, pair);
 }
 
-// The table's movie for an id (UiMovies::Find), or 0: an id that isn't
-// there gives a word of the game's that is 0.
 uint32_t FindMovie(uint32_t id) { return *At<u32_be>(FindPair(MovieTable(), int32_t(id))); }
 
-// UiMovies::IsLoaded (sub_8211C068): whether the movie for an id has
-// loaded. An id that isn't there reads a movie at 0's flag, as the game.
+// UiMovies::IsLoaded (sub_8211C068): a missing id reads the flag of a movie
+// at 0, as the game does.
 bool IsLoaded(uint32_t id) { return MovieAt(FindMovie(id))->loaded != 0; }
 
-// UiMovie::~UiMovie (sub_8211E320): its named animations destroyed, its
-// draw context's destructor (sub_821611F0), its text items' array freed
-// (TextItem's deleting destructor, r4 = 3) and its textures' array
-// (operator delete[]).
+// UiMovie::~UiMovie (sub_8211E320)
 void DestroyMovie(Guest& g, UiMovie* movie) {
   DestroyNamedAnimations(g, movie->named);
   g.Call(sub_821611F0, &movie->draw_context);  // DrawContext::~DrawContext
@@ -514,9 +461,7 @@ void DestroyMovie(Guest& g, UiMovie* movie) {
   g.Call(sub_8258C940, movie->textures.data);  // operator delete[]
 }
 
-// UiMovies::Delete (sub_8211E418): the movie for an id unloaded,
-// destroyed and freed (operator delete), and the table's value for the id
-// set to 0.
+// UiMovies::Delete (sub_8211E418): the pair stays, with value 0.
 void DeleteMovie(Guest& g, uint32_t id) {
   const uint32_t movie = FindMovie(id);
   if (movie == 0) {
@@ -528,9 +473,7 @@ void DeleteMovie(Guest& g, uint32_t id) {
   SetMoviePair(g, MovieTable(), int32_t(id), 0);
 }
 
-// UiMovies::DeleteAll (sub_8211E488): each movie in the table deleted by
-// its id (the table read again after each: Delete sets values, it doesn't
-// remove pairs).
+// UiMovies::DeleteAll (sub_8211E488)
 void DeleteAllMovies(Guest& g) {
   MoviePairs* table = MovieTable();
   for (uint32_t i = 0; i < table->count; i++) {
@@ -538,10 +481,7 @@ void DeleteAllMovies(Guest& g) {
   }
 }
 
-// UiMovie::Load (sub_8211E958): the movie's file read into a buffer of its
-// size (Archive::GetSize, VirtualAlloc) by Archive::Load, with
-// UiMovie::OnLoaded as its callback and the movie as the callback's
-// context.
+// UiMovie::Load (sub_8211E958)
 void LoadMovie(Guest& g, uint32_t movie, uint32_t asset) {
   const uint32_t size = g.Call(sub_820A0860, asset);  // Archive::GetSize
   const uint32_t buffer =
@@ -549,10 +489,8 @@ void LoadMovie(Guest& g, uint32_t movie, uint32_t asset) {
   g.Call(sub_8209DF80, asset, buffer, kOnLoaded, movie, 0u, 0u);   // Archive::Load
 }
 
-// UiMovies::Open (sub_8211E9C8): unless the table has a movie for the id,
-// a movie made (operator new, UiMovie::UiMovie; 0 when the allocation
-// fails, used anyway), its lists set up, its id kept, its file loaded and
-// the movie put in the table. Whether it was opened.
+// UiMovies::Open (sub_8211E9C8): a failed allocation (0) is used anyway, as
+// in the game.
 bool OpenMovie(Guest& g, uint32_t id, uint32_t asset) {
   if (FindMovie(id) != 0) {
     return false;
@@ -568,15 +506,14 @@ bool OpenMovie(Guest& g, uint32_t id, uint32_t asset) {
   return true;
 }
 
-// The texture set's XPR file: its record count at +12.
+// The texture set's XPR file.
 struct TextureSetFile {
   uint8_t unknown_0[12];
   u32_be record_count;
 };
 GUEST_OFFSET(TextureSetFile, record_count, 12);
 
-// What Texture::GetLevelDesc writes (D3DSURFACE_DESC): width and height at
-// +24 and +28.
+// D3DSURFACE_DESC, from Texture::GetLevelDesc.
 struct LevelDescription {
   uint8_t unknown_0[24];
   u32_be width;
@@ -584,23 +521,91 @@ struct LevelDescription {
 };
 GUEST_OFFSET(LevelDescription, width, 24);
 
-// UiMovie::OnLoaded (sub_8211E6C0), Archive::Load's callback: the loaded
-// XMD archive's X2D file (entry 0, up to the end of its TRM chunk) copied
-// three times into new buffers, each fixed up and its scene kept (the live
-// one, the saved pose, the file's own); the scenes' layers set, the texts'
-// ids cleared and the texts freed, the named animations made
-// (sub_8211E538). An archive with more than one entry has a texture set as
-// entry 1: an XPR made (XPR::XPR, XPR::Create) and each texture appended
-// to the movie's textures with its width and height (Texture::GetLevelDesc,
-// into a description on the guest stack, the original's 192-byte frame at
-// +96). The archive freed, the movie marked loaded.
+// --- The named animations ---
+
+using game::String;
+
+// The game's recompiled std::string functions. The allocator arguments'
+// bytes are never read.
+void StringMake(Guest& g, String* text, uint32_t allocator) {
+  g.Call(sub_82578268, text, allocator);  // std::string::string(allocator)
+}
+void StringAppend(Guest& g, String* text, uint32_t chars, uint32_t count) {
+  g.Call(sub_820A6F18, text, chars, count);  // std::string::append(chars, count)
+}
+void StringAssign(Guest& g, uint32_t to, String* from, uint32_t allocator) {
+  g.Call(sub_825788C0, to, from, 0u, 0xFFFFFFFFu, allocator);  // std::string::assign(from, 0, npos)
+}
+void StringDestroy(Guest& g, uint32_t text) {
+  g.Call(sub_820913F0, text, 1u, 0u);  // std::string::~string
+}
+
+// The temporaries' frame, cleared first: the game makes them over stack
+// bytes it never writes (two allocator bytes, the strings' unused words).
+struct NamedFrame {
+  uint8_t linkage[80];
+  uint8_t allocators[16];
+  String path;
+  uint8_t unknown_124[4];
+  NamedAnimation named;
+  uint8_t unknown_164[12];
+};
+GUEST_OFFSET(NamedFrame, path, 96);
+GUEST_OFFSET(NamedFrame, named, 128);
+
+// NamedAnimation::NamedAnimation (sub_8211D3D0)
+void MakeNamedAnimation(Guest& g, NamedAnimation* named) {
+  StackFrame stack(g.ctx, uint32_t(sizeof(NamedFrame)));
+  NamedFrame* frame = At<NamedFrame>(stack.Local(0));
+  std::memset(frame->allocators, 0, sizeof(NamedFrame) - offsetof(NamedFrame, allocators));
+  StringMake(g, &frame->path, AddressOf(&frame->allocators[0]));
+  StringAssign(g, AddressOf(named), &frame->path, AddressOf(&frame->allocators[1]));
+  StringDestroy(g, AddressOf(&frame->path));
+  named->scene = 0;
+  named->animation = 0;
+}
+
+// UiMovie::MakeNamedAnimations (sub_8211E538): names are "scene/animation",
+// child scenes first.
+void MakeNamedAnimations(Guest& g, UiMovie* movie, MovieGroup* scene) {
+  constexpr uint32_t kSlash = 0x82001DC0;  // "/"
+  for (uint32_t i = 0; i < scene->scene_child_count; i++) {
+    MovieNode* child = Child(scene, i);
+    if (child->tag == kTagScene) {
+      MakeNamedAnimations(g, movie, reinterpret_cast<MovieGroup*>(child));
+    }
+  }
+  for (uint32_t i = 0; i < scene->animation_count; i++) {
+    MovieAnimation* animation = At<MovieAnimation>(scene->Animation(i));
+    StackFrame stack(g.ctx, uint32_t(sizeof(NamedFrame)));
+    NamedFrame* frame = At<NamedFrame>(stack.Local(0));
+    std::memset(frame->allocators, 0, sizeof(NamedFrame) - offsetof(NamedFrame, allocators));
+    StringMake(g, &frame->path, AddressOf(&frame->allocators[0]));
+    const char* name = scene->node.name;
+    StringAppend(g, &frame->path, AddressOf(name), uint32_t(std::strlen(name)));
+    StringAppend(g, &frame->path, kSlash, 1u);
+    StringAppend(g, &frame->path, AddressOf(animation->name), uint32_t(std::strlen(animation->name)));
+    StringAssign(g, AddressOf(&frame->named), &frame->path, AddressOf(&frame->allocators[1]));
+    const uint32_t index = movie->named_count;
+    frame->named.scene = AddressOf(scene);
+    frame->named.animation.address = AddressOf(animation);
+    movie->named_count = index + 1;
+    g.Call(sub_8211E4D8, &movie->named[index], &frame->named);  // NamedAnimation::Assign
+    StringDestroy(g, AddressOf(&frame->named));
+    StringDestroy(g, AddressOf(&frame->path));
+  }
+}
+
+// UiMovie::OnLoaded (sub_8211E6C0), Archive::Load's callback: XMD entry 0 is
+// the X2D file, copied three times (live, saved pose, file). Entry 1, when
+// there is one, is an XPR texture set. The level description is on the guest
+// stack at +96 of the original's frame.
 void OnLoaded(Guest& g, uint32_t archive, UiMovie* movie) {
   StackFrame frame(g.ctx, 192);
   XmdFile* xmd = At<XmdFile>(archive);
   CheckXmd(xmd);  // The answer isn't used.
   MovieChunk* file = At<MovieChunk>(XmdEntry(xmd, 0));
   MovieChunk* end_chunk = FindChunk(file, kTagEnd);
-  // The file up to the end of its end chunk.
   const uint32_t size = end_chunk->next - AddressOf(file) + AddressOf(end_chunk);
   for (u32_be& copy : movie->file_copies) {
     copy = g.Call(sub_82292DD8, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
@@ -620,7 +625,7 @@ void OnLoaded(Guest& g, uint32_t archive, UiMovie* movie) {
   ClearTextIds(movie);
   FreeTexts(g, movie);
   movie->named_count = 0;
-  g.Call(sub_8211E538, movie, movie->live);  // The named animations' set-up.
+  MakeNamedAnimations(g, movie, movie->live.get());
 
   if (g.Call(sub_822B8A88, archive) != 1) {  // XmdFile::Count
     const uint32_t records = At<TextureSetFile>(XmdEntry(xmd, 1))->record_count;
@@ -666,7 +671,7 @@ int64_t TruncateToInt64(double value) {
   return value >= kTwoTo63 ? INT64_MAX : int64_t(value);
 }
 
-// The read-only floats the text draw and the mirror load.
+// Read-only floats.
 constexpr float kOne = 1.0f;               // 0x82000A20
 constexpr float kByteToUnit = 1 / 255.0f;  // 0x820021C0
 constexpr float kByteMax = 255.0f;         // 0x82000C54
@@ -680,11 +685,9 @@ constexpr uint32_t kMirrorQuadKey = 597;
 constexpr uint32_t kMirrorBlend = 4;
 constexpr uint32_t kMirrorVertices = 16;  // The frame's room for the quad's vertices.
 
-// A word or float into one of TextStyle's unnamed 4-byte fields.
 void StoreWord(uint8_t (&field)[4], uint32_t value) { *reinterpret_cast<u32_be*>(field) = value; }
 
-// One color channel as a byte: the node's (0 to 255) as 0 to 1, times the
-// queued text's, times 255, toward zero (fctidz), its low byte.
+// Truncated with fctidz; the low byte is kept.
 uint8_t ColorByte(int32_t node_value, float item_value) {
   float value = float(node_value) * kByteToUnit;
   value = value * item_value;
@@ -692,7 +695,7 @@ uint8_t ColorByte(int32_t node_value, float item_value) {
   return uint8_t(uint64_t(TruncateToInt64(double(value))));
 }
 
-// The font page a text node's size flags pick (and its glyphs' scale).
+// kSmall also sets the glyph scale.
 uint32_t FontPageFor(uint32_t flags, TextStyle* style) {
   if ((flags & MovieTextNode::kPage0) != 0) {
     return 0;
@@ -712,14 +715,9 @@ uint32_t FontPageFor(uint32_t flags, TextStyle* style) {
   return 2;
 }
 
-// The HUD's rear-view mirror (sub_8211C0B8): a primitive node drawn as a
-// quad textured with render target 0 (sub_8209F8A0; its size from
-// Texture::GetLevelDesc): each vertex at its place plus the node's,
-// through a scale of 0.8 (Vec4::Transform), its texture coordinates its
-// pixels over the texture's size, the node's color and alpha. Recorded with
-// blend 4 under key 597. The quad, its arrays, the scale and the
-// description are on the guest stack (the original's 1,248-byte frame):
-// the recompiled callees are handed them.
+// The HUD's rear-view mirror (sub_8211C0B8): a primitive textured with
+// render target 0. Its locals are on the guest stack (the original's frame)
+// because recompiled callees are handed them.
 void DrawMirror(Guest& g, MoviePrimitive* node) {
   StackFrame frame(g.ctx, 1248);
   MovieQuad* quad = At<MovieQuad>(frame.Local(160));
@@ -770,9 +768,8 @@ void DrawMirror(Guest& g, MoviePrimitive* node) {
   DrawQuad(g, quad, kMirrorQuadKey);
 }
 
-// The registers a variadic original stores in its caller's parameter area
-// (rN at r1 + 8 x N - 8, whole), from `first` to r10. Returns the va_list
-// it hands on: the first one's address.
+// Spills r`first` to r10 into the caller's parameter area (rN at r1 + 8N - 8)
+// as a variadic original does. Returns the va_list.
 uint32_t SpillArguments(PPCContext& ctx, int first) {
   const PPCRegister* registers[] = {&ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
   for (int n = first; n <= 10; n++) {
@@ -781,8 +778,7 @@ uint32_t SpillArguments(PPCContext& ctx, int first) {
   return ctx.r1.u32 + 8 * first - 8;
 }
 
-// The registers r3 to r10 as an override came in, for a fallback after
-// calls of its own.
+// r3 to r10 as they came in, for a fallback after calls of our own.
 struct Arguments {
   explicit Arguments(const PPCContext& ctx)
       : words{ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64,
@@ -799,20 +795,9 @@ struct Arguments {
 
 }  // namespace
 
-// UiMovie::DrawQueuedText: `list`'s queued texts drawn and taken off, last
-// first. Each is copied out (TextItem::operator=); its matrix's origin
-// (Vec4::Transform) is where the text goes; the matrix's scales and the
-// item's clip are written into its text node; the font's style is built
-// from the node and the item. A scrolling text takes its x from
-// TickerText::Offset (sub_8211B9D0) and, unless this is a draw-only pass,
-// counts a frame (TickerText::Step sub_8211BB10), both through Guest::Call
-// (subtick wraps them). The text's page is copied into a buffer
-// (Strings::CopyPage) and drawn (Text::Draw), and the copy destroyed.
-//
-// The origin, the matrix's copy, the style and the buffer are on the guest
-// stack (the original's 2,704-byte frame, +96, +304, +112 and +496): the
-// recompiled Vec4::Transform, TickerText::Offset and the font's
-// recompiled layout are handed them.
+// UiMovie::DrawQueuedText: last first. TickerText::Offset and Step go
+// through Guest::Call because subtick wraps them. The locals are on the
+// guest stack (the original's frame) because recompiled callees are handed them.
 void DrawQueuedText(Guest& g, UiMovie* movie, MovieTextList* list, uint32_t draw_only) {
   StackFrame frame(g.ctx, 2704);
   Vector* origin = At<Vector>(frame.Local(96));
@@ -901,8 +886,8 @@ using namespace game;
   }                                      \
   Guest g(ctx, base);
 
-// The setters that need a text node: one that isn't loops forever in the
-// original (an assert), so the original runs for it.
+// A non-text node loops forever in the original (an assert), so the
+// original runs for it.
 #define SBX_UI_MOVIE_TEXT_NODE_CHECK(name, node, arguments) \
   if ((node)->node.tag != kTagText) {                       \
     (arguments).Restore(ctx);                               \
@@ -912,9 +897,10 @@ using namespace game;
 
 // --- Texts ---
 
-// UiMovie::SetText: r3 the movie, r4 a scene's index or -1, r5 a child's
-// index, r6 a string id, r7 on its arguments. The node must be a text.
-// Returns the movie's text map (a caller reads it).
+// Adapters: r4 is a scene's index or -1, r5 a child's index.
+
+// UiMovie::SetText: r7 on are the arguments. Returns the text map; a caller
+// reads it.
 extern "C" REX_FUNC(sub_8211C3C8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C3C8)
   const Arguments arguments(ctx);
@@ -927,8 +913,7 @@ extern "C" REX_FUNC(sub_8211C3C8) {
   ctx.r3.u64 = AddressOf(&movie->text_map);
 }
 
-// UiMovie::SetCharText: r3 the movie, r4 a scene's index or -1, r5 a
-// child's index, r6 an 8-bit string. The node must be a text.
+// UiMovie::SetCharText
 extern "C" REX_FUNC(sub_8211C498) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C498)
   const Arguments arguments(ctx);
@@ -939,15 +924,14 @@ extern "C" REX_FUNC(sub_8211C498) {
   SetCharText(g, movie, node, string);
 }
 
-// UiMovie::ClearText: r3 the movie, r4 a scene's index or -1, r5 a child's.
+// UiMovie::ClearText
 extern "C" REX_FUNC(sub_8211C640) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C640)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
   ClearText(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32));
 }
 
-// r3 the movie, r4 a scene's index or -1, r5 a child's, r6 the frames the
-// text waits before it scrolls, f1 its speed.
+// r6 the delay in frames, f1 the speed.
 extern "C" REX_FUNC(sub_8211C6C0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C6C0)
   const uint32_t delay = ctx.r6.u32;
@@ -956,9 +940,7 @@ extern "C" REX_FUNC(sub_8211C6C0) {
   SetScrollSpeed(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32), delay, speed);
 }
 
-// UiMovie::ScrollText: r3 the movie, r4 a scene's index or -1, r5 a
-// child's, r6 whether it scrolls. Returns the movie's text map (a caller
-// may read it).
+// UiMovie::ScrollText: returns the text map; a caller may read it.
 extern "C" REX_FUNC(sub_8211C740) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C740)
   const uint32_t scrolling = ctx.r6.u32;
@@ -967,16 +949,14 @@ extern "C" REX_FUNC(sub_8211C740) {
   ctx.r3.u64 = AddressOf(&movie->text_map);
 }
 
-// The text's scroll restarted: r3 the movie, r4 a scene's index or -1, r5
-// a child's.
+// Restarts the scroll.
 extern "C" REX_FUNC(sub_8211C7C8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C7C8)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
   RestartScroll(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32));
 }
 
-// UiMovie::SetNumberText: r3 the movie, r4 a scene's index or -1, r5 a
-// child's, r6 the number.
+// UiMovie::SetNumberText
 extern "C" REX_FUNC(sub_8211C908) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C908)
   const uint64_t value = ctx.r6.u64;
@@ -984,8 +964,7 @@ extern "C" REX_FUNC(sub_8211C908) {
   SetNumberText(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32), value);
 }
 
-// UiMovie::SetNodeText: r3 the movie, r4 a text node, r5 a string id, r6
-// on its arguments.
+// UiMovie::SetNodeText: r4 a text node, r6 on its arguments.
 extern "C" REX_FUNC(sub_8211C9B0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C9B0)
   MovieTextNode* node = At<MovieTextNode>(ctx.r4.u32);
@@ -998,7 +977,7 @@ extern "C" REX_FUNC(sub_8211C9B0) {
   FormatText(g, At<UiMovie>(ctx.r3.u32), node, string_id, args);
 }
 
-// UiMovie::SetNodeCharText: r3 the movie, r4 a text node, r5 an 8-bit string.
+// UiMovie::SetNodeCharText
 extern "C" REX_FUNC(sub_8211CA68) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CA68)
   MovieTextNode* node = At<MovieTextNode>(ctx.r4.u32);
@@ -1009,63 +988,59 @@ extern "C" REX_FUNC(sub_8211CA68) {
   SetCharText(g, At<UiMovie>(ctx.r3.u32), node, ctx.r5.u32);
 }
 
-// r3 the movie, r4 a text node: its next page shown. 1 when there was one.
+// Shows the next page; 1 when there was one.
 extern "C" REX_FUNC(sub_8211CAF8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CAF8)
   ctx.r3.u64 = ShowNextPage(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32)) ? 1 : 0;
 }
 
-// r3 the movie, r4 a text node: whether it has a page after the one shown.
+// Whether there's a next page.
 extern "C" REX_FUNC(sub_8211CB88) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CB88)
   ctx.r3.u64 = HasMorePages(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32)) ? 1 : 0;
 }
 
-// UiMovie::SetNodeNumberText: r3 the movie, r4 a text node, r5 the number.
+// UiMovie::SetNodeNumberText
 extern "C" REX_FUNC(sub_8211CBE0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CBE0)
   const uint64_t value = ctx.r5.u64;
   SetNumberText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32), value);
 }
 
-// UiMovie::SetNameText: r3 the movie, r4 a text node, r5 a name record.
+// UiMovie::SetNameText
 extern "C" REX_FUNC(sub_8211CC68) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CC68)
   SetNameText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32),
               At<NameRecord>(ctx.r5.u32));
 }
 
-// UiMovie::SetNodeTextV: r3 the movie, r4 a text node, r5 a string id, r6
-// a va_list of its arguments.
+// UiMovie::SetNodeTextV: r6 a va_list.
 extern "C" REX_FUNC(sub_8211CDA0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CDA0)
   FormatTextV(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
 }
 
-// UiMovie::ClearNodeText: r3 the movie, r4 a node.
+// UiMovie::ClearNodeText
 extern "C" REX_FUNC(sub_8211CE18) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CE18)
   ClearNodeText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32));
 }
 
-// UiMovie::RevealText: r3 the movie, r4 a scene's index or -1, r5 a
-// child's: its next page shown. 1 when there was one.
+// UiMovie::RevealText: 1 when there was a next page.
 extern "C" REX_FUNC(sub_8211DA40) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DA40)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
   ctx.r3.u64 = ShowNextPage(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32)) ? 1 : 0;
 }
 
-// r3 the movie, r4 a scene's index or -1, r5 a child's: whether its text
-// has a page after the one shown.
+// Whether there's a next page.
 extern "C" REX_FUNC(sub_8211DA98) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DA98)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
   ctx.r3.u64 = HasMorePages(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32)) ? 1 : 0;
 }
 
-// UiMovie::SetChildNameText: r3 the movie, r4 a scene's index or -1, r5 a
-// child's, r6 a name record.
+// UiMovie::SetChildNameText
 extern "C" REX_FUNC(sub_8211DAF0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DAF0)
   const NameRecord* name = At<NameRecord>(ctx.r6.u32);
@@ -1075,17 +1050,19 @@ extern "C" REX_FUNC(sub_8211DAF0) {
 
 // --- Animations ---
 
-// UiMovie::Draw: r3 the movie.
+// UiMovie::Draw
 extern "C" REX_FUNC(sub_8211D440) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211D440)
   Draw(g, At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovie::Play: r3 the movie, r4 a scene's index or -1, r5 an
-// animation's index in it, r6 to r9 the slot's with-next, backwards,
-// remove-at-end and hold.
+// UiMovie::Play: r5 an animation's index, r6 to r9 with_next, backwards,
+// remove_at_end and hold.
 extern "C" REX_FUNC(sub_8211DB38) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DB38)
+  if (ctx.r3.u32 != 0) {
+    hooks::IntroMovie_OnUiMovieStarted(At<UiMovie>(ctx.r3.u32)->id);
+  }
   Play(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32), ctx.r6.u32,
        ctx.r7.u32, ctx.r8.u32, ctx.r9.u32);
 }
@@ -1096,51 +1073,49 @@ extern "C" REX_FUNC(sub_8211DFA0) {
   MoveNamedAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), true);
 }
 
-// UiMovie::FinishNamed: r3 the movie, r4 a named animation's index.
+// UiMovie::FinishNamed
 extern "C" REX_FUNC(sub_8211E0E0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E0E0)
   FinishNamed(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32));
 }
 
-// UiMovie::Run: a jump to UiMovie::Update (sub_8211D4B8, through subtick's
-// override): r3 the movie, r4 1 to draw only. Returns whether it's going.
+// UiMovie::Run: a jump to UiMovie::Update (sub_8211D4B8), through
+// Guest::Call for subtick's override.
 extern "C" REX_FUNC(sub_8211E378) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E378)
   ctx.r3.u64 = g.Call(sub_8211D4B8, ctx.r3.u32, ctx.r4.u32);
 }
 
-// UiMovie::DrawQueuedText: r3 the movie, r4 its text list, r5 nonzero on a
-// draw-only pass.
+// UiMovie::DrawQueuedText
 extern "C" REX_FUNC(sub_8211CF58) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CF58)
   DrawQueuedText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextList>(ctx.r4.u32), ctx.r5.u32);
 }
 
-// The HUD's rear-view mirror: r3 the primitive node it's drawn over.
+// The HUD's rear-view mirror
 extern "C" REX_FUNC(sub_8211C0B8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C0B8)
   DrawMirror(g, At<MoviePrimitive>(ctx.r3.u32));
 }
 
-// UiMovie::PlayNamed: r3 the movie, r4 a named animation's index, r5 to r8
-// the slot's with_next, backwards, remove_at_end and hold.
+// UiMovie::PlayNamed: r5 to r8 as Play's r6 to r9.
 extern "C" REX_FUNC(sub_8211DC88) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DC88)
+  if (ctx.r3.u32 != 0) {
+    hooks::IntroMovie_OnUiMovieStarted(At<UiMovie>(ctx.r3.u32)->id);
+  }
   PlayNamed(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
             ctx.r8.u32);
 }
 
-// UiMovie::MoveAnimation: r3 the movie, r4 a scene's index or -1, r5 an
-// animation's index, r6 nonzero to loop it (queue to looping list), 0 to
-// play it out (looping list to queue).
+// UiMovie::MoveAnimation: r6 nonzero moves queue to looping list, 0 back.
 extern "C" REX_FUNC(sub_8211DDA0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DDA0)
   MoveAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32),
                 ctx.r6.u32 != 0);
 }
 
-// UiMovie::MoveNamedAnimation: r3 the movie, r4 a named animation's index,
-// r5 the direction as MoveAnimation's r6.
+// UiMovie::MoveNamedAnimation: r5 as MoveAnimation's r6.
 extern "C" REX_FUNC(sub_8211DEA8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DEA8)
   MoveNamedAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32 != 0);
@@ -1163,28 +1138,39 @@ extern "C" REX_FUNC(sub_8211DFF0) {
   MoveNamedAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), false);
 }
 
-// UiMovie::LoopLast: r3 the movie.
+// UiMovie::LoopLast
 extern "C" REX_FUNC(sub_8211DFA8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DFA8)
   LoopLast(At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovie::Finish: r3 the movie, r4 a scene's index or -1, r5 an
-// animation's index.
+// UiMovie::Finish
 extern "C" REX_FUNC(sub_8211DFF8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DFF8)
   Finish(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32));
 }
 
-// UiMovie::FinishAll: r3 the movie.
+// UiMovie::FinishAll
 extern "C" REX_FUNC(sub_8211E1B8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E1B8)
   FinishAll(g, At<UiMovie>(ctx.r3.u32));
 }
 
-// A named animation copied: r3 the entry, r4 another; its name assigned
-// (std::string::assign, sub_820917E8, all of it) and its scene and
-// animation copied. Returns r3.
+// NamedAnimation::NamedAnimation
+extern "C" REX_FUNC(sub_8211D3D0) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211D3D0)
+  const uint32_t named = ctx.r3.u32;
+  MakeNamedAnimation(g, At<NamedAnimation>(named));
+  ctx.r3.u64 = named;
+}
+
+// UiMovie::MakeNamedAnimations
+extern "C" REX_FUNC(sub_8211E538) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E538)
+  MakeNamedAnimations(g, At<UiMovie>(ctx.r3.u32), At<MovieGroup>(ctx.r4.u32));
+}
+
+// NamedAnimation::Assign
 extern "C" REX_FUNC(sub_8211E4D8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E4D8)
   const uint32_t to_address = ctx.r3.u32;
@@ -1198,25 +1184,25 @@ extern "C" REX_FUNC(sub_8211E4D8) {
 
 // --- The movie table ---
 
-// UiMovies::IsLoaded: r3 a movie's id. 1 when its file has loaded.
+// UiMovies::IsLoaded
 extern "C" REX_FUNC(sub_8211C068) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C068)
   ctx.r3.u64 = IsLoaded(ctx.r3.u32) ? 1 : 0;
 }
 
-// The table's set: r3 the table, r4 the key's address, r5 the value's.
+// The table set: r4 and r5 point at the key and value.
 extern "C" REX_FUNC(sub_8211C338) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C338)
   SetMoviePair(g, At<MoviePairs>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32), *At<u32_be>(ctx.r5.u32));
 }
 
-// UiMovie::~UiMovie: r3 the movie.
+// UiMovie::~UiMovie
 extern "C" REX_FUNC(sub_8211E320) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E320)
   DestroyMovie(g, At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovies::Delete: r3 a movie's id.
+// UiMovies::Delete
 extern "C" REX_FUNC(sub_8211E418) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E418)
   DeleteMovie(g, ctx.r3.u32);
@@ -1233,20 +1219,26 @@ extern "C" REX_FUNC(sub_8211E530) {
   DeleteAllMovies(g);
 }
 
-// UiMovie::OnLoaded: r4 the loaded archive, r6 the movie.
+// UiMovie::OnLoaded: r4 the archive, r6 the movie.
 extern "C" REX_FUNC(sub_8211E6C0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E6C0)
   OnLoaded(g, ctx.r4.u32, At<UiMovie>(ctx.r6.u32));
 }
 
-// UiMovie::Load: r3 the movie, r4 its file's id.
+// UiMovie::Load
 extern "C" REX_FUNC(sub_8211E958) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E958)
   LoadMovie(g, ctx.r3.u32, ctx.r4.u32);
 }
 
-// UiMovies::Open: r3 a movie's id, r4 its file's id. 1 when opened.
+// UiMovies::Open
 extern "C" REX_FUNC(sub_8211E9C8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E9C8)
-  ctx.r3.u64 = OpenMovie(g, ctx.r3.u32, ctx.r4.u32) ? 1 : 0;
+  const uint32_t id = ctx.r3.u32;
+  const uint32_t asset = ctx.r4.u32;
+  const bool opened = OpenMovie(g, id, asset);
+  if (opened) {
+    hooks::IntroMovie_OnUiMovieOpened(id, asset);
+  }
+  ctx.r3.u64 = opened ? 1 : 0;
 }

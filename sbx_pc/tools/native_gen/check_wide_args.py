@@ -3,18 +3,14 @@ arguments the originals read that a src/game file's C++ may not hand on.
 
   python check_wide_args.py FILE...      (names under src/game, no .cpp)
 
-Two kinds of argument are easy to lose in C++ written over registers:
-- **64-bit values.** The game passes some structs by value in 64-bit
-  registers, two words to a register (paints, TGA headers, sizes), and a
-  callee that stores the register whole (std) or does 64-bit math on it
-  reads both halves. A native that takes ctx.rN.u32, or hands on a
-  uint32_t, gives the callee 0 in the high word (the black paint of
-  2026-11-20: CarParts::SetPaint handed on the low words only).
+Easy to lose in C++ written over registers:
+- **64-bit values.** The game passes some structs by value two words to a
+  register (paints, TGA headers, sizes). A native that takes ctx.rN.u32, or
+  hands on a uint32_t, gives the callee 0 in the high word.
 - **Floats.** A callee reading f1 to f13 needs ctx.fN set before the call.
 
-Listed, from the originals' code (a linear scan; the save/restore helpers,
-memcpy and the printf family's varargs, which use only the low words, are
-left out):
+Listed, from a linear scan of the originals' code (save/restore helpers,
+memcpy and printf varargs left out):
 - A: each override whose original reads an argument register's high bits.
   Its C++ has to read that register's u64.
 - B: each call in the file to a function that reads an argument's high
@@ -23,10 +19,9 @@ left out):
 - F: each call to a function reading float arguments where no ctx.fN is
   set in the six lines before it, and each override whose original reads
   float arguments its C++ doesn't.
-Each line is something to read against the C++, not always a bug: an
-original may store a register whole and read back only its low word
-(std_list's 82099AE0), and an override may hand f1 on untouched from its
-own caller."""
+Not always a bug: an original may store a register whole and read back
+only its low word (std_list's 82099AE0), and an override may hand f1 on
+untouched from its own caller."""
 import os
 import re
 import sys

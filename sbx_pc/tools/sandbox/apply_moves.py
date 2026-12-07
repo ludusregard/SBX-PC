@@ -1,6 +1,5 @@
-"""Moves converted files: every src/game/X.cpp that still has a src/hooks/X.cpp
-removes the old one, and each merged hooks file (MERGED, old -> new) is
-removed too. CMake, the docs and comments are pointed at the new files."""
+"""Removes src/hooks/X.cpp for each src/game/X.cpp and each merged hooks file
+(MERGED, old -> new), and repoints CMake, docs and comments at src/game."""
 import os, re, glob, json
 W = '/home/claude/wp'
 MERGED = json.load(open('/home/claude/tools/merged.json')) if os.path.exists('/home/claude/tools/merged.json') else {}

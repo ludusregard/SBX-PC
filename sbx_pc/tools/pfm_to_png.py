@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Needs the native renderer (not in this project yet). Converts the native renderer's dumps (--native_renderer_dump=<dir>, PFM
-files) into PNGs beside them. Each image is scaled so its 99.5th percentile
+"""Converts the renderer's PFM dumps (--native_renderer_dump=<dir>) into
+PNGs beside them. Each image is scaled so its 99.5th percentile
 is white; single-channel images (depth) are stretched from their minimum to
 their maximum. Usage: pfm_to_png.py <dir>"""
 

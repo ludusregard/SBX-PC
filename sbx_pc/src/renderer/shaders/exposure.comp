@@ -1,0 +1,75 @@
+#version 450
+// --auto_exposure: the 3D view's luminance (a 128x72 grid of it) into a
+// 64-bin log2 histogram, the average log luminance between two percentiles
+// (--auto_exposure_low, _high), and the exposure that brings it to the key
+// (--auto_exposure_key), within +-range stops, adapted over time (faster
+// brightening than darkening) and snapped on a camera cut. One workgroup.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;  // the resolved main view
+layout(set = 0, binding = 1) buffer AutoExposure {
+  float exposure;
+  float log_average;
+  uint frames;
+  float unused;
+} state;
+
+layout(push_constant) uniform Constants {
+  ivec2 extent;
+  float low, high;     // percentiles, 0 to 1
+  float key_log2;      // log2 of the luminance the average is brought to
+  float range;         // stops either way
+  float up_rate, down_rate;  // per second
+  float dt;            // seconds since the last frame
+  int snap;            // a camera cut: no adaptation
+  float scale;         // the view's stored values to the game's
+} constants;
+
+const uint kBins = 64u;
+const float kMinLog = -10.0, kMaxLog = 6.0;
+const uvec2 kGrid = uvec2(128u, 72u);
+
+shared uint bins[kBins];
+
+void main() {
+  uint index = gl_LocalInvocationIndex;
+  if (index < kBins) {
+    bins[index] = 0u;
+  }
+  barrier();
+  for (uint p = index; p < kGrid.x * kGrid.y; p += 256u) {
+    vec2 cell = (vec2(p % kGrid.x, p / kGrid.x) + 0.5) / vec2(kGrid);
+    ivec2 at = min(ivec2(cell * vec2(constants.extent)), constants.extent - 1);
+    vec3 rgb = max(texelFetch(source, at, 0).rgb * constants.scale, vec3(0.0));
+    float log_luminance = log2(max(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-6));
+    float bin = (log_luminance - kMinLog) / (kMaxLog - kMinLog) * float(kBins);
+    atomicAdd(bins[uint(clamp(bin, 0.0, float(kBins - 1u)))], 1u);
+  }
+  barrier();
+  if (index != 0u) {
+    return;
+  }
+  float total = float(kGrid.x * kGrid.y);
+  float low = constants.low * total, high = constants.high * total;
+  float below = 0.0, weight = 0.0, sum = 0.0;
+  for (uint b = 0u; b < kBins; b++) {
+    float count = float(bins[b]);
+    // The part of this bin's samples between the percentiles.
+    float taken = max(min(below + count, high) - max(below, low), 0.0);
+    float bin_log = kMinLog + (float(b) + 0.5) / float(kBins) * (kMaxLog - kMinLog);
+    sum += taken * bin_log;
+    weight += taken;
+    below += count;
+  }
+  float average = weight > 0.0 ? sum / weight : constants.key_log2;
+  float target = clamp(constants.key_log2 - average, -constants.range, constants.range);
+  float current = state.frames > 0u ? log2(max(state.exposure, 1e-6)) : target;
+  float rate = target > current ? constants.up_rate : constants.down_rate;
+  float adapted = constants.snap != 0 || state.frames == 0u
+                      ? target
+                      : current + (target - current) * (1.0 - exp(-rate * constants.dt));
+  state.exposure = exp2(adapted);
+  state.log_average = average;
+  state.frames = state.frames + 1u;
+}

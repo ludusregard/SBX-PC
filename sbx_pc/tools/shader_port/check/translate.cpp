@@ -1,6 +1,5 @@
-// Translates Xenos microcode with the SDK's translator, the way SBX's native
-// renderer does (src/renderer/vulkan/shaders.cpp), and writes the SPIR-V and what the
-// renderer needs to bind it. For checking the ports against the translator.
+// Translates Xenos microcode with the SDK's translator as src/renderer/shaders.cpp
+// does, and writes the SPIR-V and its bindings, to check ports against.
 //   translate <vs|ps> <microcode.bin (big-endian words)> <num_reg> <interp mask>
 //             <param_gen reg or 255> <rect 0|1> <out.spv> <out.txt>
 #include <cstdio>

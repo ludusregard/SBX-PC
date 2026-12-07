@@ -1,18 +1,13 @@
-// The front end's type 6 and 7 screens and the garage stage as our own
-// C++ (--native_type67_modes, on by default): the garage's pose and
-// camera set-ups, the dialogs' movies opened, the controller options'
-// buffers freed, and the screens' state steps.
+// Front-end type 6 and 7 screens and the garage stage (--native_type67_modes).
 
 #include "base/settings.h"
 #include "game/game_modes.h"
 
-SBX_SETTING_BOOL(native_type67_modes, true, "Overrides", "Menus and UI",
-                 "Our own C++ for the type 6 and 7 screens' and garage stage's small steps "
-                 "instead of the recompiled functions");
+SBX_SETTING_BOOL(native_type67_modes, true, "Overrides", "Menus and UI", "Type 6 and 7 screens.");
 
 namespace {
 
-using game::StateMachine;
+using game::StateTable;
 using game::Vector;
 using guest::At;
 using guest::f32_be;
@@ -21,7 +16,6 @@ using guest::u32_be;
 
 constexpr uint32_t kMemRelease = 0x8000;
 
-// The garage stage's pose: a value and three points.
 struct GaragePose {
   f32_be unknown_0;
   uint8_t unknown_4[12];
@@ -39,7 +33,7 @@ struct CameraPreset {
 struct GarageCamera {
   u32_be unknown_0;
   uint8_t unknown_4[288];
-  u32_be presets;  // The camera presets' table.
+  u32_be presets;  // Table address.
   uint8_t unknown_296[4096];
   u32_be unknown_4392;
 };
@@ -47,20 +41,17 @@ GUEST_OFFSET(GarageCamera, presets, 292);
 GUEST_OFFSET(GarageCamera, unknown_4392, 4392);
 constexpr uint32_t kGarageCameraPresets = 0x82609388;
 
-// The controller options' two buffers.
 constexpr uint32_t kControllerOptionBuffers = 0x826C7F34;
 
-// The dialogs' four movie slots and their movies.
+// Four dialog movie slots and movies, from these.
 constexpr uint32_t kDialogMovieSlots = 16;
 constexpr uint32_t kDialogMovies = 0x581E;
 
-// The screens' states.
 constexpr uint32_t kControllerOptionsOpenState = 4;
 constexpr uint32_t kScreenWaitState = 9;
 
-// A screen: its state machine, then its own fields.
 struct Type6Screen {
-  StateMachine machine;
+  StateTable machine;
   uint8_t unknown_9608[32];
   u32_be buffers[3];  // Freed when the screen's left.
   uint8_t unknown_9652[104];
@@ -70,7 +61,7 @@ GUEST_OFFSET(Type6Screen, buffers, 9640);
 GUEST_OFFSET(Type6Screen, dialog_shown, 9756);
 
 struct Type7Screen {
-  StateMachine machine;
+  StateTable machine;
   uint8_t unknown_9608[36];
   u32_be buffers[3];
   uint8_t unknown_9656[104];
@@ -106,7 +97,7 @@ void SetPoint(Vector& v, float y) {
   }                                 \
   Guest g(ctx, base);
 
-// GarageStage::ResetPose: r3 the pose. Returns it.
+// GarageStage::ResetPose
 extern "C" REX_FUNC(sub_82178328) {
   SBX_TYPE67_FALLBACK(sub_82178328)
   GaragePose* pose = At<GaragePose>(ctx.r3.u32);
@@ -117,7 +108,7 @@ extern "C" REX_FUNC(sub_82178328) {
   pose->unknown_64 = 0;
 }
 
-// CameraPreset::CameraPreset: r3 the preset. Returns it.
+// CameraPreset::CameraPreset
 extern "C" REX_FUNC(sub_82179E58) {
   SBX_TYPE67_FALLBACK(sub_82179E58)
   CameraPreset* preset = At<CameraPreset>(ctx.r3.u32);
@@ -129,7 +120,7 @@ extern "C" REX_FUNC(sub_82179E58) {
   }
 }
 
-// GarageCamera::Init: r3 the camera.
+// GarageCamera::Init
 extern "C" REX_FUNC(sub_8217E808) {
   SBX_TYPE67_FALLBACK(sub_8217E808)
   GarageCamera* camera = At<GarageCamera>(ctx.r3.u32);
@@ -140,7 +131,7 @@ extern "C" REX_FUNC(sub_8217E808) {
   g.Call(sub_8217E1C0, camera);
 }
 
-// Dialog::OpenMovies: the dialog's four UI movies opened.
+// Dialog::OpenMovies
 extern "C" REX_FUNC(sub_82184340) {
   SBX_TYPE67_FALLBACK(sub_82184340)
   for (uint32_t i = 0; i < 4; i++) {
@@ -148,7 +139,7 @@ extern "C" REX_FUNC(sub_82184340) {
   }
 }
 
-// ControllerOptions::OnLeft: its two buffers freed.
+// ControllerOptions::OnLeft
 extern "C" REX_FUNC(sub_821B9708) {
   SBX_TYPE67_FALLBACK(sub_821B9708)
   u32_be* buffers = At<u32_be>(kControllerOptionBuffers);
@@ -158,19 +149,18 @@ extern "C" REX_FUNC(sub_821B9708) {
   buffers[0] = 0;
 }
 
-// ControllerOptions::Open and ScreenMachine::Wait: r3 the machine, put in
-// its state. Return r3.
+// ControllerOptions::Open and ScreenMachine::Wait
 extern "C" REX_FUNC(sub_821BABA8) {
   SBX_TYPE67_FALLBACK(sub_821BABA8)
-  At<StateMachine>(ctx.r3.u32)->state = kControllerOptionsOpenState;
+  At<StateTable>(ctx.r3.u32)->state = kControllerOptionsOpenState;
 }
 
 extern "C" REX_FUNC(sub_82274630) {
   SBX_TYPE67_FALLBACK(sub_82274630)
-  At<StateMachine>(ctx.r3.u32)->state = kScreenWaitState;
+  At<StateTable>(ctx.r3.u32)->state = kScreenWaitState;
 }
 
-// Type6Dialog::Shown and Type7Dialog::Shown: r3 the screen. Return r3.
+// Type6Dialog::Shown and Type7Dialog::Shown
 extern "C" REX_FUNC(sub_8222FA58) {
   SBX_TYPE67_FALLBACK(sub_8222FA58)
   At<Type6Screen>(ctx.r3.u32)->dialog_shown = 0;
@@ -181,8 +171,7 @@ extern "C" REX_FUNC(sub_8223F558) {
   At<Type7Screen>(ctx.r3.u32)->dialog_shown = 0;
 }
 
-// Type6Screen0::OnLeft and Type7Screen0::OnLeft: r3 the screen; its
-// buffers freed.
+// Type6Screen0::OnLeft and Type7Screen0::OnLeft
 extern "C" REX_FUNC(sub_82231C80) {
   SBX_TYPE67_FALLBACK(sub_82231C80)
   Type6Screen* screen = At<Type6Screen>(ctx.r3.u32);
@@ -205,7 +194,7 @@ extern "C" REX_FUNC(sub_82241948) {
   }
 }
 
-// PanelScreen::InitWords: r3 the screen. Returns it.
+// PanelScreen::InitWords
 extern "C" REX_FUNC(sub_8223DDA8) {
   SBX_TYPE67_FALLBACK(sub_8223DDA8)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);

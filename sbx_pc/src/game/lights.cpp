@@ -1,15 +1,10 @@
-// Lights::FindNearest as our own C++ (--native_nearest_lights, on by
-// default): the course lights nearest a point and within a cone, nearest
-// first, for the car models' lighting. It was 13% of the main thread as
-// recompiled (ITC-Recomp's measure, the same code): the translation
-// switched the flush-to-zero mode around each vector instruction and read
-// back through its stack frame what it had just stored.
+// Lights::FindNearest (--native_nearest_lights): the course lights nearest a
+// point and within a cone, nearest first, for the car models' lighting. A
+// main-thread hotspot as recompiled.
 //
-// Here the distance and cone tests run on four lights at once, with the
-// original's operations in its order (the dot product adds z² to y² + x²;
-// the reciprocal square root is 1/sqrt and one Newton step), so the same
-// lights pass. The lights that do are then merged and sorted one by one as
-// the original does.
+// The tests run on four lights at once with the original's operations in its
+// order (the dot product adds z² to y² + x²; the reciprocal square root is
+// 1/sqrt and one Newton step), so the same lights pass.
 
 #include "base/settings.h"
 #include "game/data_file.h"
@@ -22,9 +17,7 @@
 #include <iterator>
 #include <utility>
 
-SBX_SETTING_BOOL(native_nearest_lights, true, "Overrides", "Race",
-                 "Our own C++ for Lights::FindNearest (the course lights nearest a car) "
-                 "instead of the recompiled function");
+SBX_SETTING_BOOL(native_nearest_lights, true, "Overrides", "Race", "Nearest course lights.");
 
 namespace {
 
@@ -40,7 +33,6 @@ using guest::At;
 constexpr int32_t kMostLights = 32;
 constexpr float kNearLightW = 1.0f;  // 0x82000A20, read-only.
 
-// A light kept: its first 32 bytes, its position and its squared distance.
 struct Kept {
   LightHead head;
   float x, y, z;
@@ -61,9 +53,8 @@ struct Search {
   int32_t count = 0;
 };
 
-// The lights of a group that passed both tests, in order: a group scanned
-// again passes the same ones (the tests don't depend on what's kept), so
-// only these are taken again.
+// A group scanned again passes the same lights (the tests don't depend on
+// what's kept), so only these are taken again.
 struct Passed {
   struct Light {
     const CourseLight* light;
@@ -81,10 +72,8 @@ __attribute__((target("ssse3"))) __m128 LoadPosition(const CourseLight* light) {
   return _mm_castsi128_ps(_mm_shuffle_epi8(v, kReverse));
 }
 
-// One light that passed both tests: dropped or merged into a kept light
-// within the merge distance (the nearest such, searching from the last
-// kept), otherwise sorted in by distance; once full, the farthest drops off
-// the end.
+// Merges a passed light into a kept one within the merge distance (searching
+// from the last kept), otherwise sorts it in by distance.
 void Keep(const Query& query, Search& search, const CourseLight* light, float x, float y, float z,
           float distance) {
   Kept& added = search.kept[search.count];
@@ -178,10 +167,8 @@ __attribute__((target("ssse3,sse4.1"))) void ScanGroup(const Query& query, Searc
   }
 }
 
-// The search as the original walks it: each visible area's light set, each
-// group of the set, and the group's lights as many times as its scan count
-// says (the scans after the first take the lights the first passed, unless
-// there were too many to keep).
+// Scans after a group's first reuse the lights the first passed, unless
+// there were too many to keep.
 void FindNearest(LightSetOwner* owner, const Query& query, Search& search) {
   for (uint32_t i = 0; i < owner->area_count; i++) {
     DataFile* set = At<DataFile>(owner->Area(i)->lights->light_set);
@@ -213,8 +200,6 @@ void FindNearest(LightSetOwner* owner, const Query& query, Search& search) {
   }
 }
 
-// The kept lights written out: each position with w = 1.0, then its 16
-// bytes.
 void Write(const Search& search, NearLight* out) {
   for (int32_t i = 0; i < search.count; i++) {
     const LightHead& head = search.kept[i].head;

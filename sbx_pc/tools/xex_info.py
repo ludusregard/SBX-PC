@@ -2,7 +2,6 @@
 """Print an Xbox 360 image's base, entry point, title ID and sections.
 
 Usage: xex_info.py <default.xex.decrypt | image dump> [more images...]
-Handy for comparing the layout of two builds before porting addresses.
 """
 import os
 import sys

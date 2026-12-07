@@ -1,6 +1,5 @@
-// The game's fixed-size lists: N nodes linked by index (signed halfwords,
-// -1 for none), a free list and the list itself through the same nodes,
-// and N items the nodes' slots index.
+// The game's fixed-size lists: N nodes linked by i16 index (-1 for none)
+// holding both the free list and the list, and N items the slots index.
 
 #pragma once
 
@@ -24,8 +23,7 @@ struct FixedList {
   guest::i16_be unknown_count;
   T items[N];
 
-  // A node by its index. An index of -1 (or past the end) is used as the
-  // game uses it: the memory at that place.
+  // Index -1 or past the end reads the memory there, as the game does.
   Node* NodeAt(int32_t index) {
     return guest::Element<Node>(guest::AddressOf(nodes), uint32_t(index));
   }
@@ -33,7 +31,6 @@ struct FixedList {
     return guest::Element<T>(guest::AddressOf(items), uint32_t(slot));
   }
 
-  // The node `steps` along from the head.
   Node* Walk(uint32_t steps) {
     Node* node = NodeAt(head);
     for (uint32_t n = steps; n != 0; n--) {
@@ -43,7 +40,6 @@ struct FixedList {
   }
   T* ItemAtPosition(uint32_t position) { return ItemAt(Walk(position)->slot); }
 
-  // Every node free, the list empty.
   void Reset() {
     for (int i = 0; i < N; i++) {
       nodes[i].slot = int16_t(i);
@@ -57,8 +53,7 @@ struct FixedList {
     count = 0;
   }
 
-  // Takes the first free node and links it in after `position` nodes (at
-  // the head for 0). The list isn't checked for being full.
+  // Links the first free node in after `position` nodes. No full check.
   void Link(int16_t position) {
     guest::i16_be* after = &head;
     if (position != 0) {

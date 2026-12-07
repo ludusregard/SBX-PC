@@ -4,12 +4,12 @@
 #include "debug/frame_state_diff.h"
 #include "guest.h"
 #include "hooks/autosave.h"
-#include "hooks/title_screen.h"
+#include "hooks/native_calls.h"
 #include "subtick/car_transforms.h"
 #include "subtick/per_frame_logic.h"
 
-#ifdef SBX_VULKAN_RENDERER
-#include "renderer/vulkan/textures.h"
+#ifdef SBX_RENDERER
+#include "renderer/textures.h"
 #endif
 
 #include <fmt/format.h>
@@ -26,11 +26,11 @@
 #include <vector>
 
 SBX_SETTING_DECLARE(bool, subtick);
-SBX_SETTING_DECLARE(bool, redraw_rival_logo);
+// The redraw_rival_logo setting is commented out in per_frame_logic.cpp;
+// restore it there and SBX_GET it here to bring it back.
+constexpr bool kRedrawRivalLogo = true;
 SBX_SETTING_BOOL(log_message_handlers, false, "Logging", "Game",
-                 "Diagnostic: log the Update and Draw message handlers a logic pass "
-                 "delivers to whenever they change (entering a screen: finds its draw step, "
-                 "as Race::DrawStep is the race's)");
+                 "Update and Draw handler changes.");
 
 namespace subtick {
 
@@ -45,12 +45,12 @@ constexpr uint32_t kQueueReadIndexOffset = 808;
 constexpr uint32_t kQueueCapacity = 50;
 constexpr uint32_t kMessageBytes = 12;  // id and two arguments
 
-// Return addresses of the dispatcher's two calls, as the original sets them.
+// Return addresses of the dispatcher's two calls.
 constexpr uint32_t kPickHandlerReturn = 0x82106500;
 constexpr uint32_t kHandlerCallReturn = 0x82106518;
 
-// The rival intro cutscene's Update handler (per_frame_logic.cpp): the one
-// Update render-only passes still deliver, to redraw its logo.
+// The rival intro cutscene's Update handler: the one Update render-only
+// passes still deliver, to redraw its logo.
 constexpr uint32_t kRivalCutsceneHandler = 0x82157948;
 
 constexpr uint32_t kDelegateInvoke = 0x8216F0F8;
@@ -62,24 +62,21 @@ enum MessageId : uint32_t {
 };
 
 bool g_render_only_pass = false;
-bool g_delivering = false;           // main thread, during a message's delivery
-uint32_t g_handler_target = 0;       // the handler being delivered to (0 outside delivery)
-uint64_t g_ui_redrawn_pass = ~0ull;  // the render-only pass the menus' UI was redrawn on
-// The menus' logic passes in a row with the same scene mode (Scene::Draw's
-// +64), out of a race: render-only passes wait for 2 after any change.
+bool g_delivering = false;
+uint32_t g_handler_target = 0;
+uint64_t g_ui_redrawn_pass = ~0ull;
+// Menu logic passes in a row with the same scene mode (Scene::Draw's +64).
 uint32_t g_scene_mode = 0;             // as the latest Scene::Draw saw it
 uint32_t g_settled_mode = 0;           // as of the last logic pass
 uint32_t g_menu_settled_passes = 0;
 constexpr uint32_t kMenuSettledPasses = 2;
 
-// The menus' state tables (StateTable, docs/menus.md): entries of 48 bytes
-// from +0 (key: state +0, message id +4), the count at +9600, the state at
-// +9604. A menu closing waits in a state whose only entry for it is message
-// 3 (the garage's state 8: its "closed" step). With frames between ticks
-// that wait sometimes never ended (garage to course select or tuning shop,
-// John's tests 2026-11-11, until the flag for frames between ticks in the menus was turned off), so while
-// any handler waits so, the menus run at 30 Hz, as for a mode change. A
-// handler kept in such a state for over 10 s is taken as resting there.
+// The menus' state tables (StateTable, docs/menus.md): 48-byte entries from
+// +0 (state +0, message id +4), count +9600, state +9604. A closing menu waits
+// in a state whose only entry is message 3 (the garage's state 8). With frames
+// between ticks that wait sometimes never ended (garage to course select or
+// tuning shop), so while any handler waits so the menus run at 30 Hz. Over
+// 10 s in such a state is taken as resting there.
 constexpr uint32_t kStateEntryBytes = 48;
 constexpr uint32_t kStateCount = 9600;
 constexpr uint32_t kStateCurrent = 9604;
@@ -93,16 +90,15 @@ struct HandlerState {
 std::map<uint32_t, HandlerState> g_handler_states;  // by handler object
 std::vector<uint32_t> g_pass_handler_objects;       // delivered to this logic pass
 bool g_menu_waiting = false;                        // as of the last logic pass
-std::thread::id g_main_thread{};  // the thread passes are paced on
+std::atomic<bool> g_menu_hold{false};               // GameMessages_HoldMenusAt30Hz
+std::thread::id g_main_thread{};
 bool g_race_draw_step_seen = false;  // during the current logic pass
 bool g_in_race = false;              // as of the last logic pass
 uint64_t g_passes = 0;
-uint64_t g_logic_pass = 0;  // the latest logic pass's number
-// For other threads (the native renderer's diagnostics): the pass as of its
-// start, packed as number * 2 + render-only.
+uint64_t g_logic_pass = 0;
+// number * 2 + render-only, for the renderer's diagnostics.
 std::atomic<uint64_t> g_pass_any_thread{0};
-// --log_message_handlers: (message, target) delivered this logic pass, and
-// the set last logged.
+// --log_message_handlers: (message, target) this logic pass, and last logged.
 std::vector<std::pair<uint32_t, uint32_t>> g_pass_handlers, g_logged_handlers;
 
 void LogHandlersIfChanged() {
@@ -122,7 +118,6 @@ void LogHandlersIfChanged() {
   g_pass_handlers.clear();
 }
 
-// Delivers one message to each handler.
 // only_target, when set, delivers to that handler alone.
 void Deliver(PPCContext& ctx, uint8_t* base, uint32_t dispatcher, uint32_t message,
              uint32_t only_target = 0) {
@@ -141,8 +136,7 @@ void Deliver(PPCContext& ctx, uint8_t* base, uint32_t dispatcher, uint32_t messa
     sub_82106410(ctx, base);
     uint32_t object = guest::LoadU32(base, ctx.r3.u32);
     uint32_t method = guest::LoadU32(base, guest::LoadU32(base, object));
-    // Delegates (Delegate::Invoke, MemberDelegate::Invoke) keep their real
-    // target at +8: named by it for --find_per_frame_state.
+    // Delegate::Invoke and MemberDelegate::Invoke keep the real target at +8.
     uint32_t target = (method == kDelegateInvoke || method == kMemberDelegateInvoke)
                           ? guest::LoadU32(base, object + 8)
                           : method;
@@ -164,14 +158,10 @@ void Deliver(PPCContext& ctx, uint8_t* base, uint32_t dispatcher, uint32_t messa
   }
 }
 
-// A render-only pass in the menus. The menus' state
-// tables use the messages differently from the race's (0 their update and
-// UI movies, 1 their tick: set-up, loading, timers, sounds; the race draws on
-// 1), so none is delivered. The pass's own Update and Draw messages are
-// consumed, as the logic pass after it posts its own; any other message
-// (an event a tick handler posted) stays queued for that logic pass. The UI
-// movies the last logic pass's messages drew are drawn again in their place
-// (per_frame_logic.cpp).
+// A render-only pass in the menus. Their state tables tick on message 1
+// (0 is their update and UI movies), so nothing is delivered. Update and Draw
+// are consumed; other messages stay queued for the next logic pass. The last
+// logic pass's UI movies are drawn again instead.
 void DispatchMenuRenderOnly(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
   std::vector<std::array<uint32_t, 3>> kept;
   while (guest::LoadU32(base, dispatcher + kQueueCountOffset) != 0) {
@@ -199,13 +189,9 @@ void DispatchMenuRenderOnly(PPCContext& ctx, uint8_t* base, uint32_t dispatcher)
   }
   if (g_ui_redrawn_pass != g_passes) {
     g_ui_redrawn_pass = g_passes;
-    // The redraw calls what the logic pass's messages called, and those can
-    // post messages (a UI movie's animation ending, a menu stepping on):
-    // posted again, the next logic pass took them a second time, and a
-    // garage sub-menu's opening could wait on them for good (John's test,
-    // 2026-11-11: garage to course select or tuning shop hung until
-    // frames between ticks in the menus were turned off). The queue is put
-    // back as it was.
+    // The redraw can post messages (an animation ending, a menu stepping on)
+    // that the next logic pass would take twice, hanging a garage sub-menu's
+    // opening. The queue is put back as it was.
     constexpr uint32_t kQueueBytes = kQueueReadIndexOffset + 4 - kQueueOffset;
     std::array<uint8_t, kQueueBytes> queue;
     std::memcpy(queue.data(), base + dispatcher + kQueueOffset, kQueueBytes);
@@ -287,7 +273,6 @@ void DispatchMessages(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
   guest::StackFrame frame(ctx, 144);
   uint32_t message = frame.Local(80);
   while (guest::LoadU32(base, dispatcher + kQueueCountOffset) != 0) {
-    // Pop the oldest message into the local copy.
     uint32_t count = guest::LoadU32(base, dispatcher + kQueueCountOffset);
     uint32_t read = guest::LoadU32(base, dispatcher + kQueueReadIndexOffset);
     guest::StoreU32(base, dispatcher + kQueueCountOffset, count - 1);
@@ -297,9 +282,8 @@ void DispatchMessages(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
       guest::StoreU32(base, message + k, guest::LoadU32(base, slot + k));
     }
     if (guest::LoadU32(base, message) == kUpdate && g_render_only_pass && main_thread) {
-      // Render-only: the game doesn't advance. The rival intro cutscene's
-      // handler still runs, to redraw its logo (per_frame_logic.cpp).
-      if (SBX_GET(redraw_rival_logo)) {
+      // Render-only: only the rival intro cutscene's handler runs.
+      if (kRedrawRivalLogo) {
         Deliver(ctx, base, dispatcher, message, kRivalCutsceneHandler);
       }
       continue;
@@ -320,11 +304,10 @@ void GameMessages_OnPassFinished(uint8_t* base) {
   if (SBX_GET(log_message_handlers)) {
     LogHandlersIfChanged();
   }
-  // The pass that just ran was a logic pass: it decides whether we're in a
-  // race.
-#ifdef SBX_VULKAN_RENDERER
+  // A logic pass decides whether we're in a race.
+#ifdef SBX_RENDERER
   if (g_in_race && !g_race_draw_step_seen) {
-    renderer::TextureCache_RaceLeft();  // frees the race's textures
+    renderer::TextureCache_RaceLeft();
   }
 #endif
   g_in_race = g_race_draw_step_seen;
@@ -335,7 +318,8 @@ void GameMessages_OnPassFinished(uint8_t* base) {
   } else {
     NoteMenuWaits(base);
   }
-  if (g_in_race || g_scene_mode != g_settled_mode || g_menu_waiting) {
+  if (g_in_race || g_scene_mode != g_settled_mode || g_menu_waiting ||
+      g_menu_hold.load(std::memory_order_relaxed)) {
     g_menu_settled_passes = 0;
   } else if (g_menu_settled_passes < kMenuSettledPasses) {
     g_menu_settled_passes++;
@@ -365,6 +349,10 @@ uint32_t GameMessages_HandlerTarget() {
   return g_handler_target;
 }
 
+void GameMessages_HoldMenusAt30Hz(bool hold) {
+  g_menu_hold.store(hold, std::memory_order_relaxed);
+}
+
 bool GameMessages_MenusSettled() {
   return !g_in_race && g_menu_settled_passes >= kMenuSettledPasses;
 }
@@ -390,21 +378,19 @@ void GameMessages_PassFromAnyThread(uint64_t& number, bool& render_only, bool& m
 
 }  // namespace subtick
 
-// GameMessages::Dispatch: r3 = the dispatcher. Delivers each queued message
-// to every handler. Replaced (same steps as the original) whenever its
-// handlers need to be known or Update skipped; otherwise the original runs.
+// GameMessages::Dispatch (sub_82106478): r3 = the dispatcher. Replaced with
+// the same steps when Update may be skipped or handlers logged.
 extern "C" REX_FUNC(sub_82106478) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(subtick) && !SBX_GET(log_message_handlers)) {
-    __imp__sub_82106478(ctx, base);
+    hooks::NativeGameModes_Dispatch(ctx, base);
     return;
   }
   subtick::DispatchMessages(ctx, base, ctx.r3.u32);
 }
 
-// Scene::Draw: r3 = the scene (as Scene::Update's). Calls the current mode
-// object's (+64) draw, its vtable slot 5. Hooked for --log_message_handlers:
-// logs the mode object and that draw whenever they change.
+// Scene::Draw (sub_82098E68): r3 = the scene. Calls the mode object's (+64)
+// vtable slot 5.
 extern "C" REX_FUNC(sub_82098E68) {
   REX_FUNC_PROLOGUE();
   subtick::g_scene_mode = ctx.r3.u32 ? guest::LoadU32(base, ctx.r3.u32 + 64) : 0;
@@ -427,17 +413,13 @@ extern "C" REX_FUNC(sub_82098E68) {
   __imp__sub_82098E68(ctx, base);
 }
 
-// Race::DrawStep: noted to tell races from menus.
+// Race::DrawStep (sub_82159540): noted to tell races from menus.
 extern "C" REX_FUNC(sub_82159540) {
   REX_FUNC_PROLOGUE();
   subtick::g_race_draw_step_seen = true;
-  hooks::TitleScreen_OnRaceDrawn();  // ends --skip_cutscenes's fast menus
-  hooks::Autosave_OnRaceDrawn();     // a day of racing, for --autosave
-  // The cars' matrices are blended between ticks for the step, so the camera
-  // built from them moves with the cars (car_transforms.cpp).
-  // The camera passes' view-projections for this frame first (render-only
-  // passes skip the Update that builds them: the main camera, the mirror), then the race overlays recorded with it
-  // (per_frame_logic.cpp), then the cars blended for the step.
+  hooks::Autosave_OnRaceDrawn();  // a day of racing, for --autosave
+  // Order: this frame's camera passes, then the race overlays recorded with
+  // them, then the cars blended for the step.
   subtick::CarTransforms_RebuildCamera(ctx, base);
   subtick::PerFrameLogic_RecordRaceOverlays(ctx, base);
   auto restores = subtick::CarTransforms_BlendAll(base);

@@ -2,32 +2,24 @@
 """Match functions between two ReXGlue generated trees (e.g. another build of the
 game -> this one).
 
-Two builds of a game share most code at other addresses. Each generated function
-carries its PowerPC instructions as comments ("// lwz r11,9608(r30)"); this
-compares those, with addresses and large immediates masked, in passes:
+Compares the PowerPC instructions in each generated function's comments,
+with addresses and large immediates masked, in passes:
 
   0. pinned: hand-checked pairs from match_pins.tsv (next to this script).
-  1. exact:  the masked instruction sequence is unique on both sides and equal.
-     shape:  the same, with registers renamed by first use (library code
-             built with another register allocation).
-  2. calls:  for two matched functions whose call lists have the same length,
-             callees in the same position are paired when their masked code
-             is similar enough (repeated until nothing changes).
-  3. order:  an unmatched function lying between two matched neighbors on
-             both sides, compared with the candidates between them.
+  1. exact:  the masked sequence is unique on both sides and equal.
+     shape:  the same, with registers renamed by first use.
+  2. calls:  callees in the same position of two matched functions' equal-
+             length call lists, when similar enough (repeated to a fixpoint).
+  3. order:  an unmatched function between two matched neighbors on both sides.
   3b. gap:   exactly one unmatched function on each side between adjacent
              matches, with a similar mix of instructions.
-  4. local:  a non-exact match whose shift (dst - src) is far from the
-             median shift of the nearest exact matches is re-placed by the
-             best similarity (plain or register-renamed) within 0x800 of
-             the predicted address.
-  5. wanted:  addresses asked for explicitly (--want) still unmatched get the
-             local search, then the best similarity over all unmatched
-             functions ("fuzzy"), reported with its score.
-  6. target: a small function whose calls/tail calls don't land on the
-             matches of its source's targets moves to an identical candidate
-             nearby whose targets do (e.g. three identical 4-instruction
-             thunks differing only in where they branch).
+  4. local:  a non-exact match far from the median shift of the nearest exact
+             matches is re-placed by the best similarity within 0x800 of the
+             predicted address.
+  5. wanted: --want addresses still unmatched get the local search, then the
+             best similarity over all unmatched functions ("fuzzy").
+  6. target: a small function whose calls don't land on its source's targets'
+             matches moves to an identical nearby candidate whose calls do.
 
 Output (TSV): src_addr, dst_addr, method, score, src_len, dst_len, shift_ok
 (whether dst - src is within 0x4000 of the local shift), calls_agree (of the
@@ -241,9 +233,8 @@ def main():
         if not added:
             break
 
-    # Branch targets: a call or tail call to a matched function must land
-    # on its match. Among equally similar candidates (tiny thunks look
-    # alike), prefer the one whose targets agree; report agreement for all.
+    # Branch targets: a call to a matched function must land on its match.
+    # Among equally similar candidates, prefer the one whose targets agree.
     def targets(funcs, a):
         out = list(funcs[a][2])
         for ins in funcs[a][1]:
@@ -255,9 +246,8 @@ def main():
 
     def agree(s, d):
         """(hits, known): of s's calls/tail calls to matched functions, how
-        many land on their matches among d's (as a multiset: SBX often adds
-        calls to out-of-line register save/restore helpers that the other build inlines,
-        which shifts positions)."""
+        many land on their matches among d's. A multiset: SBX often calls
+        out-of-line register save/restore helpers the other build inlines."""
         td = collections.Counter(targets(dst, d))
         known = [x for x in targets(src, s) if x in match]
         hits = 0
@@ -268,10 +258,8 @@ def main():
                 hits += 1
         return hits, len(known)
 
-    # 3b. gap: exactly one unmatched function on each side between two
-    # adjacent matches, doing similar work (same multiset of mnemonics within
-    # half): pair them. Catches small library functions whose instructions
-    # the compiler scheduled differently.
+    # 3b. gap: similar mnemonic multisets within half. Catches small
+    # library functions the compiler scheduled differently.
     def bag_sim(a, b):
         ca = collections.Counter(x.split(' ', 1)[0] for x in a)
         cb = collections.Counter(x.split(' ', 1)[0] for x in b)
@@ -294,8 +282,7 @@ def main():
     print(f'gap pairs: +{gap}', file=sys.stderr)
 
     # Local shift: the median (dst - src) of the exact matches nearest an
-    # address. Code moves in blocks, so a match far off its neighbors'
-    # shift is suspect.
+    # address. Code moves in blocks.
     exact = sorted((s, d) for s, (d, how, _) in match.items() if how == 'exact')
     ex_src = [s for s, _ in exact]
 
@@ -357,7 +344,7 @@ def main():
             match[s] = (best[1], 'fuzzy', best[0])
             used.add(best[1])
 
-    # 6. branch targets (helpers defined above).
+    # 6. branch targets
     fixed = 0
     for s, (d, how, sc) in list(match.items()):
         ok, n = agree(s, d)

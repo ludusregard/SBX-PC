@@ -1,19 +1,12 @@
 """Find likely function entry points in a dumped Xbox 360 image that the
 ReXGlue analyzer misses (no RTTI, so its vtable scanner finds nothing).
 
-The image is the decrypted XEX (default.xex.decrypt) or a flat dump; its
-sections come from its PE headers. Candidates inside a .pdata function are
-dropped (switch-case labels after a bctr, whose lis/addi jump-table bases
-look like pointers, split real functions; --keep-inside-pdata keeps them),
-and so are XEX import thunks (hinted, they leave undefined sub_ symbols). A
-candidate on a .pdata function's start or end counts as an entry even after
-a bl (a leaf function after a call that doesn't return).
-
-Sources of candidates:
+Candidates:
   - 32-bit words in .rdata/.data that point into .text (vtables, callbacks)
   - lis/addi (or lis/ori) address constants in .text (member-function pointers)
-A candidate is kept only if it looks like a function entry, not a label inside
-a function.
+kept only if they look like a function entry. Candidates inside a .pdata
+function are dropped (switch-case labels split real functions;
+--keep-inside-pdata keeps them), and so are XEX import thunks.
 
 Usage:
   scan_ptrs.py <default.xex.decrypt | image dump> [manifest.toml]
@@ -78,10 +71,8 @@ def main():
         return (ins >> 16) == 0x3863 or ins == MFLR_R12 or ins in (0x81830000, 0x81840000)
 
     # .pdata starts and ends are real function boundaries. An end matters for
-    # leaf functions (no .pdata entry of their own) placed right after a
-    # function whose last instruction is a call that doesn't return (bl, not
-    # blr): e.g. the qsort comparator at 0x82383C30, reached only through a
-    # lis/addi pointer, which the rules below reject.
+    # a leaf function placed after a call that doesn't return, e.g. the qsort
+    # comparator at 0x82383C30, which the rules below reject.
     pdata_all = img.pdata_functions()
     boundaries = {b for b, _ in pdata_all} | {b + n for b, n in pdata_all}
 
@@ -134,10 +125,9 @@ def main():
                 if ((j >> 21) & 31) == rd and op not in (36, 37, 38, 44, 45, 47):
                     break  # rD overwritten (not a store)
 
-    # XEX import thunks (two import records, then mtctr r11; bctr) sit at the
-    # end of .text and data points at them, so they look like entries. The
-    # SDK turns them into imports; hinting one as a function leaves calls to
-    # an undefined sub_XXXXXXXX (link error), so drop them.
+    # XEX import thunks (two import records, then mtctr r11; bctr) look like
+    # entries. The SDK turns them into imports; hinting one leaves calls to
+    # an undefined sub_XXXXXXXX (link error).
     def import_thunk(a):
         return ((word(a) >> 24) == 0x01 and (word(a + 4) >> 24) == 0x02
                 and word(a + 8) == 0x7D6903A6 and word(a + 12) == BCTR)

@@ -1,14 +1,10 @@
-// The cars' sounds as our own C++ (--native_car_sounds, on by default): the
-// engine sound's and car sound's constructors, an engine layer's start, and
-// the car sound's channels stopped, released, paused and resumed. The
-// sounds' updates stay recompiled.
+// Native car sound set-up and channels (--native_car_sounds). The sound
+// updates are still recompiled.
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_car_sounds, true, "Overrides", "Cars",
-                 "Our own C++ for the car sounds' set-up and their channels' stop, release, "
-                 "pause and resume instead of the recompiled functions");
+SBX_SETTING_BOOL(native_car_sounds, true, "Overrides", "Cars", "Car sound set-up and channels.");
 
 namespace {
 
@@ -19,14 +15,12 @@ using guest::u32_be;
 constexpr uint32_t kChannelVtable = 0x82000A40;
 constexpr uint32_t kEngineLayerVtable = 0x82007FB0;
 
-// One playing sound of a car's.
 struct SoundChannel {
   u32_be vtable;
   u32_be unknown_4[9];
 };
 GUEST_SIZE(SoundChannel, 40);
 
-// An engine sound's layer: its own words, then its channel.
 struct EngineLayer {
   u32_be vtable;
   u32_be unknown_4[4];
@@ -88,8 +82,7 @@ void ConstructEngineSound(EngineSound* sound) {
   }
 }
 
-// The car's channels, in the order the game stops and releases them, and
-// the order it pauses and resumes them.
+// The game stops/releases and pauses/resumes channels in different orders.
 template <typename Fn>
 void EachChannelForStop(CarSound* sound, Fn fn) {
   for (SoundChannel* channel :
@@ -122,13 +115,13 @@ void EachChannelForPause(CarSound* sound, Fn fn) {
   }                                     \
   Guest g(ctx, base);
 
-// EngineSound::EngineSound: r3 the sound. Returns it.
+// EngineSound::EngineSound: returns r3.
 extern "C" REX_FUNC(sub_8210CF40) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CF40)
   ConstructEngineSound(At<EngineSound>(ctx.r3.u32));
 }
 
-// CarSound::CarSound: r3 the sound. Returns it.
+// CarSound::CarSound: returns r3.
 extern "C" REX_FUNC(sub_8210CFB8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CFB8)
   CarSound* sound = At<CarSound>(ctx.r3.u32);
@@ -141,8 +134,7 @@ extern "C" REX_FUNC(sub_8210CFB8) {
   }
 }
 
-// EngineLayer::Start: r3 the layer, r5 passed on. Its words cleared, then
-// its channel's four parts started (recompiled).
+// EngineLayer::Start: r5 passed on; sub_8210D1D8 is still recompiled.
 extern "C" REX_FUNC(sub_8210D760) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D760)
   EngineLayer* layer = At<EngineLayer>(ctx.r3.u32);
@@ -158,8 +150,7 @@ extern "C" REX_FUNC(sub_8210D760) {
   }
 }
 
-// CarSound::Release: r3 the sound; every channel stopped and its buffer
-// freed.
+// CarSound::Release
 extern "C" REX_FUNC(sub_8210E260) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E260)
   CarSound* sound = At<CarSound>(ctx.r3.u32);
@@ -170,7 +161,7 @@ extern "C" REX_FUNC(sub_8210E260) {
   sound->playing = 0;
 }
 
-// CarSound::Stop: r3 the sound; every channel stopped.
+// CarSound::Stop
 extern "C" REX_FUNC(sub_8210E308) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E308)
   CarSound* sound = At<CarSound>(ctx.r3.u32);
@@ -180,7 +171,7 @@ extern "C" REX_FUNC(sub_8210E308) {
   sound->playing = 0;
 }
 
-// CarSound::PauseAll and ResumeAll: r3 the sound.
+// CarSound::PauseAll and ResumeAll
 extern "C" REX_FUNC(sub_8210E3A8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E3A8)
   EachChannelForPause(At<CarSound>(ctx.r3.u32), [&](SoundChannel* channel) {

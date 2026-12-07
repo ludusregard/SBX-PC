@@ -1,8 +1,6 @@
-// Taking our settings off the command line before ReXGlue reads it
-// (main.cpp). On Windows the SDK splits the process's command line string
-// itself, so the arguments are removed from that string where they stand:
-// these split it as Windows does (CommandLineToArgvW's rules) and remember
-// where each argument was.
+// Splits a command line as Windows does and remembers where each argument
+// stood, so main.cpp can cut our settings out of the string in place before
+// ReXGlue reads it.
 
 #pragma once
 
@@ -13,7 +11,7 @@
 
 namespace sbx::command_line {
 
-// One argument: its text, and where it stood in the line ([begin, end)).
+// [begin, end) is where the argument stood in the line.
 template <typename Char>
 struct Token {
   std::basic_string<Char> text;
@@ -21,19 +19,15 @@ struct Token {
   size_t end = 0;
 };
 
-// Splits a command line as CommandLineToArgvW does. The program name (the
-// first argument) is read up to the next quote if it starts with one, or
-// to the next space; the rest follow the backslash and quote rules: 2n
-// backslashes before a quote are n backslashes and the quote opens or
-// closes a quoted part, 2n+1 are n and a literal quote, and backslashes
-// before anything else are kept as they are.
+// CommandLineToArgvW's rules: the program name ends at the closing quote or
+// the next space. Elsewhere 2n backslashes before a quote are n and the quote
+// toggles quoting, 2n+1 are n and a literal quote, other backslashes are literal.
 template <typename Char>
 std::vector<Token<Char>> Split(std::basic_string_view<Char> line) {
   auto is_space = [](Char c) { return c == Char(' ') || c == Char('\t'); };
   std::vector<Token<Char>> tokens;
   size_t i = 0;
 
-  // The program name.
   if (i < line.size()) {
     Token<Char> program;
     program.begin = i;
@@ -43,7 +37,7 @@ std::vector<Token<Char>> Split(std::basic_string_view<Char> line) {
         program.text += line[i++];
       }
       if (i < line.size()) {
-        i++;  // the closing quote
+        i++;
       }
     } else {
       while (i < line.size() && !is_space(line[i])) {
@@ -101,9 +95,8 @@ std::vector<Token<Char>> Split(std::basic_string_view<Char> line) {
   return tokens;
 }
 
-// The line without the arguments at `positions` (sorted, none of them 0):
-// each is cut together with the spaces before it, so the rest of the line
-// stays exactly as it was. The result is never longer than the line.
+// The line without the arguments at `positions` (sorted, none 0), each cut
+// with the spaces before it so the rest stays as it was.
 template <typename Char>
 std::basic_string<Char> Remove(std::basic_string_view<Char> line,
                                const std::vector<Token<Char>>& tokens,

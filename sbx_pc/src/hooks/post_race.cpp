@@ -1,24 +1,19 @@
-// The post-race check (sub_8218C240): r3 = the race object.
+// PostRace::Check (sub_8218C240): r3 = the race object. Also the garage top's
+// load step.
 //
-// After a race is loaded, the game counts checks in a global at 0x826C7EC4 and,
-// once the count reaches its limit, moves the race object to its next state
-// (+9604): 9, or 4 when +9612 is 0. The original limit is 60. On fast hardware
-// that leaves the screen black after quest races (Gliniak's Xenia patch,
-// xenia-project/game-compatibility#651).
+// After a race loads, the game counts checks in 0x826C7EC4 and at the limit
+// moves the race to its next state (+9604): 9, or 4 when +9612 is 0. The
+// original limit, 60, leaves the screen black after quest races on fast
+// hardware (Gliniak's Xenia patch, xenia-project/game-compatibility#651).
 //
-// --post_race_check_cycles is that limit. 60 is the original; the default 1
-// moves on at the first check. Values in between find the lowest limit that
-// doesn't hang.
+// With --subtick the check runs on logic passes only: from render-only passes
+// it would count at the frame rate and could force the next state on a pass
+// whose Update is skipped (possibly how the music cue is lost after the
+// tutorial race).
 //
-// With --subtick, the check runs on logic passes only (once per 30 Hz tick, as
-// on the Xbox); render-only passes skip it (--per_tick_post_race_check). If
-// it runs from Draw, render-only passes would otherwise count it at the frame
-// rate and could force the next state on a pass whose Update is skipped,
-// which may be how the music's cue is lost after the tutorial race.
-//
-// The whole function is overridden: the generated body is copied here with
-// its control flow written out. If codegen's output for it changes, check it
-// again: findstr /n "DEFINE_REX_FUNC(sub_8218C240)" generated\default\*.cpp
+// The whole function is overridden from the generated body. If codegen's
+// output for it changes, check it again:
+// findstr /n "DEFINE_REX_FUNC(sub_8218C240)" generated\default\*.cpp
 
 #include "base/settings.h"
 #include "guest.h"
@@ -29,13 +24,17 @@
 
 SBX_SETTING_DECLARE(bool, subtick);
 
-SBX_SETTING_INT(post_race_check_cycles, 1, "Hooks", "Fixes: Race",
-                "Post-race check: how many checks to count before the race moves to "
-                "its next screen (the original is 60; 1 fixes the black screen after "
-                "quest races)");
-SBX_SETTING_BOOL(per_tick_post_race_check, true, "Hooks", "Fixes: Race",
-                 "With --subtick, the post-race check runs once per tick (logic passes "
-                 "only), as on the Xbox");
+// Kept on purpose, fixed at their defaults. To restore one, uncomment it and
+// read it with SBX_GET where its constant is used.
+// SBX_SETTING_INT(post_race_check_cycles, 1, "Game", "Fixes: Race",
+//                 "Post-race check: how many checks to count before the race moves to "
+//                 "its next screen (the original is 60; 1 fixes the black screen after "
+//                 "quest races)");
+constexpr int32_t kPostRaceCheckCycles = 1;
+// SBX_SETTING_BOOL(per_tick_post_race_check, true, "Game", "Fixes: Race",
+//                  "With --subtick, the post-race check runs once per tick (logic passes "
+//                  "only), as on the Xbox");
+constexpr bool kPerTickPostRaceCheck = true;
 
 namespace {
 
@@ -54,7 +53,7 @@ bool PassesCheck(PPCContext& ctx, uint8_t* base, uint32_t which) {
   return ctx.r3.u32 != 0;
 }
 
-// The loading checks: all of them must pass before the race counts as loaded.
+// All must pass before the race counts as loaded.
 bool RaceLoaded(PPCContext& ctx, uint8_t* base) {
   if (!PassesCheck(ctx, base, 0) || !PassesCheck(ctx, base, 9) || !PassesCheck(ctx, base, 10)) {
     return false;
@@ -75,8 +74,6 @@ bool RaceLoaded(PPCContext& ctx, uint8_t* base) {
 extern "C" REX_FUNC(sub_8218C240) {
   REX_FUNC_PROLOGUE();
   uint32_t race = ctx.r3.u32;
-  // This is the garage top's load step (docs/menus.md): r3 is its handler
-  // object, which autosave watches.
   hooks::Autosave_OnGarageTopLoadStep(race);
 
   uint64_t pass = 0;
@@ -84,7 +81,7 @@ extern "C" REX_FUNC(sub_8218C240) {
   bool main_thread = false;
   subtick::GameMessages_PassFromAnyThread(pass, render_only, main_thread);
   render_only = render_only && main_thread && SBX_GET(subtick);
-  if (render_only && SBX_GET(per_tick_post_race_check)) {
+  if (render_only && kPerTickPostRaceCheck) {
     return;
   }
 
@@ -92,9 +89,7 @@ extern "C" REX_FUNC(sub_8218C240) {
     guest::StoreU32(base, race + kRaceLoaded, 1);
   }
 
-  // Count one check. The checks come in blocks of 15: in every other block (the
-  // first, third, ...) the game makes a call (sub_821611F0) with the arguments
-  // below before the count goes up.
+  // In every other block of 15 checks the game calls sub_821611F0 first.
   uint32_t checks = guest::LoadU32(base, kCheckCount);
   if ((checks / 15) % 2 == 0) {
     ctx.r3.u64 = 100;
@@ -110,7 +105,7 @@ extern "C" REX_FUNC(sub_8218C240) {
   if (guest::LoadU32(base, race + kRaceLoaded) == 0) {
     return;
   }
-  uint32_t limit = uint32_t(SBX_GET(post_race_check_cycles));
+  uint32_t limit = uint32_t(kPostRaceCheckCycles);
   if (checks < limit) {
     return;
   }

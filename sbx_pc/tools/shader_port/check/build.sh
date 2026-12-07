@@ -7,7 +7,7 @@ set -e
 sdk=$(cd "$1" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 src="$here/../../../src"
-vulkan="$src/renderer/vulkan"
+renderer="$src/renderer"
 out=${2:-"$here/build"}
 mkdir -p "$out/obj"
 inc="-I$sdk/include -I$sdk/src -I$sdk/thirdparty/fmt/include -I$sdk/thirdparty/spdlog/include
@@ -47,9 +47,9 @@ g++ -std=c++23 -O1 $inc "$here/translate.cpp" "$here/translate_stubs.cpp" $objec
 } > "$out/harness_shaders.h"
 g++ -std=c++20 -O1 -I"$out" "$here/vkdiff.cpp" -lvulkan -o "$out/vkdiff"
 
-# specialize and port_hookup: the renderer's own code (src/renderer/vulkan).
-g++ -std=c++20 -O1 -I"$src" -I"$vulkan" "$here/specialize.cpp" "$vulkan/port_spirv.cpp" -o "$out/specialize"
-g++ -std=c++20 -O1 -I"$src" -I"$vulkan" -I"$sdk/include" -I"$sdk/thirdparty/vulkan-headers/include" \
+# specialize and port_hookup: the renderer's own code (src/renderer).
+g++ -std=c++20 -O1 -I"$src" -I"$renderer" "$here/specialize.cpp" "$renderer/port_spirv.cpp" -o "$out/specialize"
+g++ -std=c++20 -O1 -I"$src" -I"$renderer" -I"$sdk/include" -I"$sdk/thirdparty/vulkan-headers/include" \
   -I"$sdk/thirdparty/xxHash" -I"$sdk/thirdparty/fmt/include" -DFMT_HEADER_ONLY "$here/port_hookup.cpp" \
-  "$vulkan/shader_ports.cpp" "$vulkan/port_spirv.cpp" -o "$out/port_hookup"
+  "$renderer/shader_ports.cpp" "$renderer/port_spirv.cpp" -o "$out/port_hookup"
 echo "built in $out"

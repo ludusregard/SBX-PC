@@ -14,9 +14,7 @@
 #include "game/data_tables.h"
 
 SBX_SETTING_BOOL(native_data_tables, true, "Overrides", "Data and Saves",
-                 "Our own C++ for the data tables (the item records and the tables loaded "
-                 "with them at boot: their loads, byte swaps and lookups) instead of the "
-                 "recompiled functions; the archive's loads stay recompiled");
+                 "Data tables loaded at boot.");
 
 namespace {
 
@@ -33,7 +31,7 @@ using guest::Element;
 using guest::Guest;
 using guest::u32_be;
 
-constexpr uint32_t kTables = 0x826B5980;    // [it] the table object (writable)
+constexpr uint32_t kTables = game::kDataTables;    // [it] the table object (writable)
 constexpr uint32_t kTableIds = 0x82606BEC;  // the eight 56-byte tables' asset ids (writable)
 
 // The loads' callbacks (DataTables::On...Loaded, below).
@@ -257,7 +255,7 @@ extern "C" REX_FUNC(sub_821172C0) {
 // DataTables::Item: r3 the item; its record.
 extern "C" REX_FUNC(sub_821172E0) {
   SBX_DATA_TABLES_FALLBACK(sub_821172E0)
-  ctx.r3.u64 = AddressOf(Element<ItemRecord>(Tables()->items, ctx.r3.u32));
+  ctx.r3.u64 = AddressOf(game::DataItem(ctx.r3.s32));
 }
 
 // ItemRecords::Item: r4 the item (r3 not read).

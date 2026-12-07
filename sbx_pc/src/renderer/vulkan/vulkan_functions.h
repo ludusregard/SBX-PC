@@ -1,17 +1,17 @@
-// Vulkan, loaded at runtime through SDL (see docs/native-renderer.md): no
-// Vulkan library at build time, only the headers.
+// Vulkan, loaded at runtime through SDL: no Vulkan library at build time,
+// only the headers.
 
 #pragma once
 
 // Through the SDK's Vulkan header, so every Vulkan include in the build
-// agrees on its defines (no prototypes, beta extensions, the Wayland and XCB
-// platforms): the shader translator's headers use the C++ bindings.
+// agrees on its defines (no prototypes, beta extensions, Wayland and XCB):
+// the shader translator's headers use the C++ bindings.
 #include <rex/ui/vulkan/api.h>
 
-// Functions by the level they're loaded at.
 #define NATIVE_VK_GLOBAL_FUNCTIONS(X) \
   X(vkCreateInstance)                 \
-  X(vkEnumerateInstanceVersion)
+  X(vkEnumerateInstanceVersion)       \
+  X(vkEnumerateInstanceExtensionProperties)
 
 #define NATIVE_VK_INSTANCE_FUNCTIONS(X)        \
   X(vkDestroyInstance)                         \
@@ -105,7 +105,11 @@
   X(vkCmdDispatchIndirect)             \
   X(vkCmdFillBuffer)                   \
   X(vkCmdCopyImage)                    \
-  X(vkCmdUpdateBuffer)
+  X(vkCmdUpdateBuffer)                 \
+  X(vkDestroyDescriptorSetLayout)      \
+  X(vkDestroyPipelineLayout)           \
+  X(vkDestroyDescriptorPool)           \
+  X(vkDestroySampler)
 
 namespace renderer::vk {
 
@@ -115,13 +119,12 @@ NATIVE_VK_INSTANCE_FUNCTIONS(NATIVE_VK_DECLARE)
 NATIVE_VK_DEVICE_FUNCTIONS(NATIVE_VK_DECLARE)
 #undef NATIVE_VK_DECLARE
 
-// Each returns false (and logs) if a function is missing.
+// Each returns false and logs if a function is missing.
 bool LoadGlobal(PFN_vkGetInstanceProcAddr get_instance_proc_addr);
 bool LoadInstance(VkInstance instance);
 bool LoadDevice(VkDevice device);
 
-// The loader's vkGetInstanceProcAddr (from LoadGlobal), for code that loads
-// its own functions (the overlay's ImGui back-end).
+// For code that loads its own functions (the overlay's ImGui back-end).
 PFN_vkGetInstanceProcAddr GetInstanceProcAddr();
 
 }  // namespace renderer::vk

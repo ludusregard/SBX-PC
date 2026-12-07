@@ -1,6 +1,4 @@
-// The garage stand: the stage the front end's screens show a car on (its
-// scene model and the shown car's sizes), the holder they reach it
-// through, and the screens' shared state.
+// The garage stand: the stage the front end's screens show a car on.
 
 #pragma once
 
@@ -15,9 +13,7 @@ using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
 
-// The garage stage: its scene model (pool 7 of the car scene), the model
-// block to load next, and the shown car's sizes, which the stand's camera,
-// floor and wheels use.
+// The shown car's sizes are used by the stand's camera, floor and wheels.
 struct GarageStage {
   uint8_t unknown_0[4];
   i32_be next_model_block;  // The model block to load (CarModels::BlockOf), or -1.
@@ -27,8 +23,8 @@ struct GarageStage {
   uint8_t unknown_20[6036];
   u32_be draw_word;  // GarageStage::MakeModel's flag (0 or 1), also the model's +4296.
   uint8_t unknown_6060[36];
-  // From the car data: its +1736 and +1756, then each axle record's +52,
-  // the differences, and each axle record's +208 and +212 (front, rear).
+  // From the car data (front, rear): its +1736 and +1756, then each axle
+  // record's +52, +208 and +212.
   f32_be heights[2];
   f32_be axle_heights[2];
   f32_be axle_angles[2];
@@ -38,8 +34,7 @@ struct GarageStage {
   uint8_t unknown_6144[8];
   f32_be dimensions[3];  // The car data's +4, +8, +12 (probably the wheelbase and tracks).
   uint8_t unknown_6164[12];
-  // Each axle record's first three floats, w 1.0 (front, rear; refitted to
-  // a car by GarageStage::FitAxles and FitCar).
+  // Front, rear. Refitted by GarageStage::FitAxles and FitCar.
   Vector axle_positions[2];
 };
 GUEST_OFFSET(GarageStage, next_model_block, 4);
@@ -53,13 +48,12 @@ GUEST_OFFSET(GarageStage, height_differences, 6136);
 GUEST_OFFSET(GarageStage, dimensions, 6152);
 GUEST_OFFSET(GarageStage, axle_positions, 6176);
 
-// What the screens call the stage's functions on (the r3 of every
-// GarageStage function).
+// The r3 of every GarageStage function.
 struct GarageStageHolder {
   ptr<GarageStage> stage;
 };
 
-// The stand's screens' shared state at [0x826C7E88]: their holder.
+// The stand's screens' shared state, at [kStandScreens].
 struct StandScreens {
   ptr<GarageStageHolder> holder;
   uint8_t unknown_4[16];

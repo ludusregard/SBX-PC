@@ -1,27 +1,11 @@
-// The boot up to the title screen, and the title screen's idle wait before
-// the attract race: --skip_cutscenes and --attract_after_s for automated runs,
-// --log_boot_modes to see the sequence. Ported from ITC-Recomp
-// (src/hooks/title_screen.cpp, its docs/title-screen.md); addresses through
-// docs/itc_to_sbx_functions.tsv, the globals by the title update's code.
+// The boot up to the title screen and the title's idle wait before the attract
+// race: --skip_cutscenes and --attract_after_s for automated runs,
+// --log_boot_modes to see the sequence. The front end's state objects are at
+// [0x8280DE3C], [0x8280DE40] and [0x8280DE44], created when the boot movie ends.
 //
-// The title screen's update (sub_8221FC48; ITC sub_822221A0) counts idle
-// ticks in +36 of the object at [0x8280DE44] (ITC 0x82814E34) and, at 600
-// (20 s at 30 Hz), sets the object's state (+4) to 5, which loads an
-// attract-mode race. The front end's state objects are at [0x8280DE3C],
-// [0x8280DE40] and [0x8280DE44] (ITC 0x82814E2C-34), created when the boot
-// movie ends.
-//
-// --skip_cutscenes: a boot movie reports finished as soon as the render thread
-// has started it, and the main loop runs without its 30 Hz wait
-// (subtick/renderer_hooks.cpp) through the title screen's intro (SBX: the
-// Genki logos and the warning, played by the title screen while it counts
-// idle ticks), to 10 ticks short of its attract wait; the count is then put
-// back to 0. ITC kept the fast loop until the first race, which also ran the
-// title's 20 s idle wait at once and started the attract race straight away
-// (and, with --subtick here, its load hung).
-// Failing the movie file's open instead shows the dirty disc error (ITC).
-
-#include "hooks/title_screen.h"
+// --skip_cutscenes is read by src/movies/movie.cpp: every game movie opens as a
+// missing file would, so it ends at once. Failing the game's own open of the
+// movie file instead shows the dirty disc error.
 
 #include "base/settings.h"
 #include "hooks/autosave.h"
@@ -31,19 +15,14 @@
 
 #include <rex/logging.h>
 
-#include <atomic>
 #include <format>
 #include <string>
 
 SBX_SETTING_BOOL(log_boot_modes, false, "Logging", "Game",
-                 "Log the front end's state objects as they change, and the boot movie's "
-                 "wait");
-SBX_SETTING_BOOL(skip_cutscenes, false, "Hooks", "Title",
-                 "Skip the boot movie, and run the logos and the title screen's intro "
-                 "without the 30 Hz wait (until the title screen waits for start)");
-SBX_SETTING_INT(attract_after_s, 0, "Hooks", "Title",
-                "Testing: seconds the title screen waits before the attract race "
-                "(0 = the game's 20)");
+                 "Front-end state changes and boot movie wait.");
+SBX_SETTING_BOOL(skip_cutscenes, false, "Game", "Title", "");
+SBX_SETTING_INT(attract_after_s, 0, "Game", "Title",
+                "Title screen wait before the attract race. 0: game default (20).");
 
 namespace {
 
@@ -52,42 +31,12 @@ constexpr uint32_t kTitleScreenPointer = 0x8280DE44;
 constexpr uint32_t kIdleTicksOffset = 36;
 constexpr int32_t kAttractTicks = 600;
 constexpr int32_t kTicksPerSecond = 30;
-// The title ticks --skip_cutscenes runs at once (its intro, short of the attract
-// wait).
-constexpr int32_t kFastForwardTicks = kAttractTicks - 10;
-
-std::atomic<bool> g_first_race_started{false};
-// The title screen has started counting idle ticks ("press start" is up):
-// --skip_cutscenes's fast boot ends there.
-std::atomic<bool> g_title_idle{false};
-bool g_in_movie_wait = false;
-// Set by the render thread once it has started the boot movie (see
-// sub_820AE840).
-std::atomic<bool> g_movie_started{false};
 
 }  // namespace
 
-namespace hooks {
-
-bool TitleScreen_SkipTickWait() {
-  return SBX_GET(skip_cutscenes) && !g_title_idle.load(std::memory_order_relaxed) &&
-         !g_first_race_started.load(std::memory_order_relaxed);
-}
-
-void TitleScreen_OnRaceDrawn() {
-  g_first_race_started.store(true, std::memory_order_relaxed);
-}
-
-void TitleScreen_MovieRendered() {
-  g_movie_started.store(true, std::memory_order_release);
-}
-
-}  // namespace hooks
-
-// TitleScreen::Update (ITC sub_822221A0, order 0.99; its 600 and +36 checked
-// in generated/). With --attract_after_s, after a tick that counted, the
-// counter jumps to one short of the game's limit once it reaches the wait,
-// so the next tick starts the attract race.
+// TitleScreen::Update (sub_8221FC48): counts idle ticks in +36 and at 600 sets
+// +4 to 5, loading an attract race. With --attract_after_s the counter jumps to
+// one short of the limit once it reaches the wait.
 extern "C" REX_FUNC(sub_8221FC48) {
   REX_FUNC_PROLOGUE();
   int32_t after = SBX_GET(attract_after_s) * kTicksPerSecond;
@@ -98,31 +47,15 @@ extern "C" REX_FUNC(sub_8221FC48) {
     return;
   }
   int32_t now = int32_t(guest::LoadU32(base, title + kIdleTicksOffset));
-  // --skip_cutscenes: SBX's title screen plays its intro (the Genki logos, the
-  // warning) while it counts idle ticks, and takes start only after it. So
-  // the fast boot runs the title screen until just short of its attract
-  // wait (the intro is shorter than that), then puts the count back to 0:
-  // the menu is ready and the attract race is still the game's 20 s away.
-  if (SBX_GET(skip_cutscenes) && !g_title_idle.load(std::memory_order_relaxed) &&
-      now > before && now >= kFastForwardTicks) {
-    guest::StoreU32(base, title + kIdleTicksOffset, 0);
-    now = 0;
-    g_title_idle.store(true, std::memory_order_relaxed);
-    if (SBX_GET(log_boot_modes)) {
-      REXLOG_INFO("boot modes: title screen ran {} ticks, --skip_cutscenes's fast boot ends",
-                  kFastForwardTicks);
-    }
-  }
-  if (after <= 0 || hooks::TitleScreen_SkipTickWait()) {
-    return;  // (not during --skip_cutscenes's fast-forward)
+  if (after <= 0) {
+    return;
   }
   if (now == before + 1 && now >= after && now < kAttractTicks - 1) {
     guest::StoreU32(base, title + kIdleTicksOffset, uint32_t(kAttractTicks - 1));
   }
 }
 
-// Scene::Update (ITC sub_820988C8, exact): r3 = the scene. Hooked for
-// --log_boot_modes: logs the front end's state objects as they change.
+// Scene::Update (sub_82098DF0): r3 = the scene. Hooked for --log_boot_modes.
 extern "C" REX_FUNC(sub_82098DF0) {
   REX_FUNC_PROLOGUE();
   if (SBX_GET(log_boot_modes)) {
@@ -143,13 +76,10 @@ extern "C" REX_FUNC(sub_82098DF0) {
   __imp__sub_82098DF0(ctx, base);
 }
 
-// Messages::PickHandler (sub_82106410; subtick/game_messages.cpp calls it
-// for each handler set): r3 a handler set, r4 the message (its id at +0).
-// Looks up the set's state (+9604) and the message in its table
+// StateTable::Handle (sub_82106410): r3 a handler set, r4 the message (id at
+// +0). Looks up the set's state (+9604) and the message in its table
 // (sub_82106380) and moves to the entry's next state (+28) if it has one.
-// Hooked for --log_boot_modes: logs each state change, to map the boot's
-// states (for a boot straight to the menu); and for --autosave, which watches
-// the garage menus through it (src/hooks/autosave.cpp).
+// Hooked for --log_boot_modes and autosave.
 extern "C" REX_FUNC(sub_82106410) {
   REX_FUNC_PROLOGUE();
   const bool log = SBX_GET(log_boot_modes);
@@ -172,29 +102,15 @@ extern "C" REX_FUNC(sub_82106410) {
   }
 }
 
-// Boot::WaitForMovie (ITC sub_82107C58, exact): the boot's movie step, run
-// every tick while the logo movie plays. Ends the step when the movie is
-// skippable and a button is pressed, or when it has finished
-// (Movie::IsFinished returns 1) and this+9608 is 1. With --skip_cutscenes the
-// movie reports finished as soon as the render thread has started it.
+// Boot::WaitForMovie (sub_82107D80): run each tick while the logo movie plays.
+// Ends on a button press if skippable, or when Movie::IsFinished returns 1 and
+// this+9608 is 1. Wrapped for --log_boot_modes.
 extern "C" REX_FUNC(sub_82107D80) {
   REX_FUNC_PROLOGUE();
   if (SBX_GET(log_boot_modes)) {
     REXLOG_INFO("boot modes: movie wait, this {:08X} +9608 {}", ctx.r3.u32,
                 guest::LoadU32(base, ctx.r3.u32 + 9608));
   }
-  g_in_movie_wait = SBX_GET(skip_cutscenes);
-  __imp__sub_82107D80(ctx, base);
-  g_in_movie_wait = false;
-}
-
-// Movie::IsFinished (ITC sub_820A4450, exact): 1 when the movie has finished.
-extern "C" REX_FUNC(sub_820A4678) {
-  REX_FUNC_PROLOGUE();
-  if (g_in_movie_wait && g_movie_started.load(std::memory_order_acquire)) {
-    ctx.r3.u64 = 1;
-    return;
-  }
-  __imp__sub_820A4678(ctx, base);
+  hooks::NativeBootMode_WaitForMovie(ctx, base);
 }
 

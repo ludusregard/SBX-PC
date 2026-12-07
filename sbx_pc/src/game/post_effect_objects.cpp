@@ -1,15 +1,11 @@
-// The post effects' objects as our own C++ (--native_post_effects, on by
-// default): the glare's definition built, and the color filter's, motion
-// blur's and glow's resources released when they're destroyed. The effects'
-// set-ups and draws stay recompiled (src/hooks/post_effects.cpp is SBX's
-// own --bloom hook on them).
+// Native post effect objects (--native_post_effects): the glare definition
+// and the effects' destructors. Set-ups and draws are still recompiled;
+// src/hooks/post_effects.cpp hooks them for --bloom.
 
 #include "base/settings.h"
 #include "game/math.h"
 
-SBX_SETTING_BOOL(native_post_effects, true, "Overrides", "Scene",
-                 "Our own C++ for the post effects' glare definition and their destructors "
-                 "instead of the recompiled functions");
+SBX_SETTING_BOOL(native_post_effects, true, "Overrides", "Scene", "Post effect glare definition.");
 
 namespace {
 
@@ -19,13 +15,12 @@ using guest::f32_be;
 using guest::Guest;
 using guest::u32_be;
 
-constexpr uint32_t kPostEffectVtable = 0x82008794;  // The effects' base.
+constexpr uint32_t kPostEffectVtable = 0x82008794;  // Base class.
 constexpr uint32_t kColorFilterVtable = 0x820087B4;
 constexpr uint32_t kMotionBlurVtable = 0x820087F8;
 constexpr uint32_t kGlowVtable = 0x82008800;
 
-// An effect's resources: textures (released by sub_82131EB0) and render
-// targets (sub_82132738), kept after its 8064 bytes of settings.
+// Resources follow 8064 bytes of settings.
 struct PostEffect {
   u32_be vtable;
   uint8_t unknown_4[8060];
@@ -33,7 +28,6 @@ struct PostEffect {
 };
 GUEST_OFFSET(PostEffect, resources, 8064);
 
-// The glow keeps more settings, and its resources after them.
 struct Glow {
   u32_be vtable;
   uint8_t unknown_4[8348];
@@ -73,7 +67,7 @@ void ReleaseTarget(Guest& g, u32_be& target) { g.Call(sub_82132738, &target); }
   }                                       \
   Guest g(ctx, base);
 
-// GlareDef::GlareDef: r3 the definition. Returns it.
+// GlareDef::GlareDef
 extern "C" REX_FUNC(sub_8212DAC8) {
   SBX_POST_EFFECTS_FALLBACK(sub_8212DAC8)
   GlareDef* glare = At<GlareDef>(ctx.r3.u32);
@@ -91,7 +85,7 @@ extern "C" REX_FUNC(sub_8212DAC8) {
   }
 }
 
-// ColorFilter::~ColorFilter: r3 the filter; its texture released.
+// ColorFilter::~ColorFilter
 extern "C" REX_FUNC(sub_82133C80) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133C80)
   PostEffect* filter = At<PostEffect>(ctx.r3.u32);
@@ -100,8 +94,7 @@ extern "C" REX_FUNC(sub_82133C80) {
   filter->vtable = kPostEffectVtable;
 }
 
-// MotionBlur::~MotionBlur: r3 the blur; two targets and two textures
-// released, the last first.
+// MotionBlur::~MotionBlur
 extern "C" REX_FUNC(sub_82134E68) {
   SBX_POST_EFFECTS_FALLBACK(sub_82134E68)
   PostEffect* blur = At<PostEffect>(ctx.r3.u32);
@@ -113,8 +106,7 @@ extern "C" REX_FUNC(sub_82134E68) {
   blur->vtable = kPostEffectVtable;
 }
 
-// Glow::~Glow: r3 the glow; its targets and textures released, the last
-// first.
+// Glow::~Glow
 extern "C" REX_FUNC(sub_82135908) {
   SBX_POST_EFFECTS_FALLBACK(sub_82135908)
   Glow* glow = At<Glow>(ctx.r3.u32);

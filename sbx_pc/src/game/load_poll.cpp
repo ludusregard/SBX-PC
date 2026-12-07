@@ -1,33 +1,23 @@
-// The scene models' load poll as our own C++ (--native_load_poll, on by
-// default): SceneModel::PollLoad and the finishers it runs as each part's
-// files arrive (the car model's check, the parts' build, the interior's
-// dials and gauges, the cockpit, the lights, the traffic body, the wheels),
-// then the steps run once everything is in: the palettes, the wheels'
-// points, the vinyl textures, the paints and the light kit's record.
-//
-// The first set's load checks, part lookups, palettes, paints and texture
-// binds are scene_loaders.cpp's C++, called directly; the materials, the
-// point searches and the models' own functions are called as they are.
+// SceneModel::PollLoad (--native_load_poll) and the per-part finishers it
+// runs as files arrive. Materials, point searches and model functions are
+// still recompiled and called through the guest.
 
 #include "game/load_poll.h"
 
 #include "base/settings.h"
 #include "game/car_models.h"
 #include "game/scene_models.h"
+#include "hooks/unlock_cut_cars.h"
 
 #include <cstring>
 
-SBX_SETTING_BOOL(native_load_poll, true, "Overrides", "Data and Saves",
-                 "Our own C++ for the scene models' load poll (SceneModel::PollLoad, the "
-                 "parts', interior's, cockpit's, lights', traffic's and wheels' finishers, "
-                 "the palettes, paints and records applied once they're in) instead of the "
-                 "recompiled functions");
+SBX_SETTING_BOOL(native_load_poll, true, "Overrides", "Data and Saves", "Scene model load poll.");
 
 namespace {
 
 using game::CarModel;
 using game::CarParts;
-using game::CarSceneState;
+using game::CarScene;
 using game::CockpitObject;
 using game::GaugeChoice;
 using game::InteriorDials;
@@ -56,24 +46,21 @@ using guest::u32_be;
 
 bool On() { return SBX_GET(native_load_poll); }
 
-constexpr uint32_t kCarScene = 0x826B2B24;  // Holds the car scene (writable).
-constexpr uint32_t kGauges = 0x820035E0;    // Read-only: 16 bytes an entry, two a gauge.
+constexpr uint32_t kCarScene = 0x826B2B24;
+constexpr uint32_t kGauges = 0x820035E0;    // 16 bytes an entry, two a gauge.
 
 constexpr uint32_t kAllShapes = uint32_t(-1);
 
-CarSceneState* Scene() { return At<CarSceneState>(*At<u32_be>(kCarScene)); }
+CarScene* Scene() { return At<CarScene>(*At<u32_be>(kCarScene)); }
 
-// PartModel::SetTexture (sub_820D1420): a texture on a model's shapes (-1
-// for all of them).
+// PartModel::SetTexture (sub_820D1420): shape -1 for all shapes.
 uint32_t SetTexture(Guest& g, uint32_t model, uint32_t texture, uint32_t shape) {
   return g.Call(sub_820D1420, model, texture, shape);
 }
 
-// The first set's car model, through a second-set object's car model.
 CarModel* FirstSetModel(const game::SceneCarModel* car_model) { return car_model->model; }
 
-// A paint value (a color: 16 bytes) as the game passes it, in two 64-bit
-// registers.
+// A 16-byte color as the game passes it, in two 64-bit registers.
 struct PaintWords {
   uint64_t high, low;
 
@@ -83,8 +70,6 @@ struct PaintWords {
   }
 };
 
-// The three body colors as a SetPaint walk hands them on: six 64-bit words
-// (PartPaint), each kept whole.
 PartPaint BodyPaintOf(const Vector (&colors)[3]) {
   PartPaint paint;
   for (int i = 0; i < 3; i++) {
@@ -95,14 +80,12 @@ PartPaint BodyPaintOf(const Vector (&colors)[3]) {
   return paint;
 }
 
-// The six wheel colors (PartModel::SetPaintBody's three at a time).
+// PartModel::SetPaintBody takes three at a time.
 struct WheelPaints {
   PaintWords p[6];
 };
 
-// --- The car model, parts and interior ---
-
-// CarModel::IsReady: CarModel::IsLoaded for set a or b, else 0.
+// CarModel::IsReady: only sets a and b.
 uint32_t CarModelReady(CarModel* model) {
   if (model->first_set->model_set > 1) {
     return 0;
@@ -110,8 +93,7 @@ uint32_t CarModelReady(CarModel* model) {
   return game::CarModelIsLoaded(model) ? 1 : 0;
 }
 
-// SceneParts::SetSelectedTexture: each part model present gets the car
-// model's selected texture.
+// SceneParts::SetSelectedTexture
 void SetSelectedTexture(Guest& g, PolledParts* parts) {
   for (const u32_be& part : parts->part_models) {
     if (part != 0) {
@@ -120,12 +102,15 @@ void SetSelectedTexture(Guest& g, PolledParts* parts) {
   }
 }
 
-// SceneParts::Build: the first set's part model for each kind
-// (CarParts::Part, by the record's choices), the points found on them, the
-// parts' materials walked and the selected texture set.
+// SceneParts::Build
 void BuildParts(Guest& g, PolledParts* parts) {
-  const u32_be* choice = parts->record.unknown_0;
-  // Each kind's two words for CarParts::Part (the second 0 for most).
+  // The record's words, with a cut car's missing variants made stock.
+  const int32_t block = int32_t(uint32_t(parts->parts->head.car_model->record.unknown_0));
+  uint32_t choice[13];
+  for (int i = 0; i < 13; i++) {
+    choice[i] = hooks::CutCars_PartWord(g, block, i, parts->record.unknown_0[i]);
+  }
+  // Each kind's two words for CarParts::Part.
   const uint32_t words[PolledParts::kParts][2] = {
       {choice[0], 0},         {choice[1], choice[0]}, {choice[2], 0},  {choice[3], 0},
       {choice[4], 0},         {choice[5], 0},         {choice[6], 0},  {choice[6], 0},
@@ -153,8 +138,7 @@ void BuildParts(Guest& g, PolledParts* parts) {
   SetSelectedTexture(g, parts);
 }
 
-// SceneParts::Finish: 1 once the first set's parts are loaded; then (for a
-// scene of kind 0 or 1) the parts built.
+// SceneParts::Finish
 uint32_t FinishParts(Guest& g, PolledParts* parts) {
   if (parts->loaded != 0) {
     return 1;
@@ -167,9 +151,7 @@ uint32_t FinishParts(Guest& g, PolledParts* parts) {
   return loaded;
 }
 
-// InteriorDials::SetBlock: the car's block, its record, and the dials'
-// lights by which of two lists of blocks it's in (else left as they
-// were).
+// InteriorDials::SetBlock: lights stay as they were for blocks in neither list.
 void SetDialsBlock(Guest& g, InteriorDials* dials, int32_t block) {
   dials->block = block;
   dials->block_record = g.Call(sub_820D3370, uint32_t(block));  // InteriorDials::BlockRecord
@@ -180,17 +162,13 @@ void SetDialsBlock(Guest& g, InteriorDials* dials, int32_t block) {
   }
 }
 
-// GaugeTableEntry: the gauge's first entry, or its second for levels 3 and
-// up.
 uint32_t GaugeTableEntry(uint32_t gauge, int32_t level) {
   constexpr uint32_t kEntryBytes = 16;
   const uint32_t second = level >= 3 ? 1 : 0;
   return (gauge * 2 + second) * kEntryBytes + kGauges;
 }
 
-// InteriorMeters::SetGauge: gauge 0 to 6 given its shared image's provider,
-// its point record's model and shape the choice's texture (3 at most in a
-// race), and its table entry (returned).
+// InteriorMeters::SetGauge: texture capped at 3 outside model set 0.
 uint32_t SetGauge(Guest& g, InteriorMeters* meters, uint32_t gauge, uint32_t provider) {
   static constexpr int kGaugeRecords[InteriorMeters::kGauges] = {7, 8, 11, 12, 15, 16, 17};
   meters->gauge_providers[gauge] = provider;
@@ -205,9 +183,8 @@ uint32_t SetGauge(Guest& g, InteriorMeters* meters, uint32_t gauge, uint32_t pro
   return meters->gauge_entries[gauge];
 }
 
-// SceneInterior::SetGauges: each enabled gauge set from its choice (the
-// second skipped on block 5). Returns the original's r3: the last gauge's
-// table entry, or the interior.
+// SceneInterior::SetGauges: returns the original's r3, the last gauge's
+// table entry or the interior.
 uint32_t SetGauges(Guest& g, PolledInterior* interior) {
   uint32_t result = AddressOf(interior);
   for (uint32_t gauge = 0; gauge < InteriorMeters::kGauges; gauge++) {
@@ -225,10 +202,7 @@ uint32_t SetGauges(Guest& g, PolledInterior* interior) {
   return result;
 }
 
-// SceneInterior::Finish: once the first set's interior is loaded, its six
-// part models given the texture provider and the cockpit's texture (or the
-// car model's selected one), the dials and meters set for the car's block,
-// the points found and the gauges set. Answers Interior::IsLoaded's.
+// SceneInterior::Finish
 uint32_t FinishInterior(Guest& g, PolledInterior* interior) {
   if (interior->finished != 0) {
     return 1;
@@ -261,11 +235,7 @@ uint32_t FinishInterior(Guest& g, PolledInterior* interior) {
   return loaded;
 }
 
-// --- The cockpit, lights, traffic and wheels ---
-
-// SceneCockpit::Finish: once the cockpit's body has its textures, the
-// interior given the body's texture and finished, then the body's six part
-// models and the points found.
+// SceneCockpit::Finish
 uint32_t FinishCockpit(Guest& g, PolledCockpit* cockpit) {
   if (cockpit->finished != 0) {
     return 1;
@@ -285,9 +255,7 @@ uint32_t FinishCockpit(Guest& g, PolledCockpit* cockpit) {
   return 1;
 }
 
-// SceneLights::Finish: once the pool 4 object is loaded, its model given
-// the record's texture and the car scene's light provider, and the points
-// found.
+// SceneLights::Finish
 uint32_t FinishLights(Guest& g, PolledLights* lights) {
   if (lights->finished != 0) {
     return 1;
@@ -303,16 +271,13 @@ uint32_t FinishLights(Guest& g, PolledLights* lights) {
   return 1;
 }
 
-// SceneLights::SetRecord: the record copied in, then given to the pool 4
-// object.
+// SceneLights::SetRecord
 void SetLightsRecord(Guest& g, PolledLights* lights, uint32_t record) {
   g.Call(sub_8258CB90, &lights->record, record, uint32_t(sizeof(lights->record)));  // memcpy
   game::Pool4ObjectSetRecord(g, lights->object, record);
 }
 
-// SceneLights::ApplyRecord: the points' words cleared, the record set,
-// then its texture set on the lights' model (PartModel::SetTexture's
-// answer).
+// SceneLights::ApplyRecord
 uint32_t ApplyLightsRecord(Guest& g, PolledLights* lights, uint32_t record) {
   for (u32_be& v : lights->points.unknown_8) {
     v = 0;
@@ -321,9 +286,7 @@ uint32_t ApplyLightsRecord(Guest& g, PolledLights* lights, uint32_t record) {
   return SetTexture(g, lights->model.address, lights->record.texture, kAllShapes);
 }
 
-// SceneTraffic::Finish: once the traffic body has its textures, its
-// skeleton, part models and plate textures linked and the points found.
-// (Its finished flag is never set.)
+// SceneTraffic::Finish: its finished flag is never set.
 uint32_t FinishTraffic(Guest& g, PolledTraffic* traffic) {
   if (traffic->finished != 0) {
     return 1;
@@ -342,12 +305,12 @@ uint32_t FinishTraffic(Guest& g, PolledTraffic* traffic) {
   return 1;
 }
 
-// --- The wheels' textures and palettes ---
+// --- Wheels ---
 
 // What PartModel::SetMaterials (sub_820D2F60) changes in each material:
-// six flags, then what each flag sets (three vectors at the material's +0,
-// +32, +16 and three floats at +80, +84, +88). Passed by value: its first
-// 24 bytes and the vectors in r4 to r10 and the caller's stack.
+// six flags, then the values they select (vectors at the material's +0,
+// +32, +16, floats at +80, +84, +88). Passed by value in r4 to r10 and the
+// caller's stack.
 struct MaterialChange {
   u32_be flags[6];
   uint8_t unknown_24[8];  // Not passed.
@@ -358,29 +321,25 @@ struct MaterialChange {
 GUEST_SIZE(MaterialChange, 96);
 
 // The frame the wheels' SetMaterials calls are made from (Wheels::
-// BindTextures' 352 bytes, ApplyPalette's 384): the change's tail copied
-// to +96 (SetMaterials' stack arguments), the material selectors at +132,
-// +140 and +148, the change at +160.
+// BindTextures' 352 bytes, ApplyPalette's 384).
 struct MaterialsFrame {
   uint8_t unknown_0[96];
-  uint8_t stack_tail[32];  // +96: the change's +64 to +95.
+  uint8_t stack_tail[32];  // The change's +64 to +95 (stack arguments).
   uint8_t unknown_128[4];
   i32_be unknown_132;  // -1.
   uint8_t unknown_136[4];
-  i32_be category;  // +140: the materials picked (-1 any).
+  i32_be category;  // -1 any.
   uint8_t unknown_144[4];
   i32_be unknown_148;  // -1.
   uint8_t unknown_152[8];
-  MaterialChange change;  // +160
+  MaterialChange change;
 };
 GUEST_OFFSET(MaterialsFrame, unknown_132, 132);
 GUEST_OFFSET(MaterialsFrame, category, 140);
 GUEST_OFFSET(MaterialsFrame, change, 160);
 
-// PartModel::SetMaterials on a part model with the frame's change, for
-// the materials of `category`. The change's words the originals never
-// write (they're passed on, and SetMaterials uses only what the flags
-// select) are 0 here.
+// PartModel::SetMaterials. Words the original never writes are 0 here;
+// SetMaterials only reads what the flags select.
 void SetMaterials(Guest& g, MaterialsFrame* frame, PartModel* part, int32_t category) {
   frame->unknown_132 = -1;
   frame->category = category;
@@ -393,7 +352,6 @@ void SetMaterials(Guest& g, MaterialsFrame* frame, PartModel* part, int32_t cate
          uint64_t(vectors[3]));  // PartModel::SetMaterials
 }
 
-// The change both make: every flag clear, every vector's w 1.0.
 void ClearMaterialChange(MaterialChange& change) {
   change = {};
   const float one = *At<guest::f32_be>(0x82000A20);  // 1.0 (read-only)
@@ -403,14 +361,11 @@ void ClearMaterialChange(MaterialChange& change) {
 }
 
 // Wheels::BindTextures: 0 while the calipers' second load is loading.
-// Else the models' texture providers (the tires and calipers the car
-// scene's, the rims or brakes the wheels' own), the record's tire
-// textures on the tires, and the tires' materials' +84 set to 0.0. 1.
 uint32_t BindWheelTextures(Guest& g, Wheels* wheels) {
   if (wheels->loads.slots_2088[1].state == LoadSlot::kLoading) {
     return 0;
   }
-  CarSceneState* scene = Scene();
+  CarScene* scene = Scene();
   WheelsLoads& loads = wheels->loads;
   loads.parts_48[0].model.unknown_48 = AddressOf(&scene->assets.lists_144[0]);
   loads.parts_1024[0].model.unknown_48 = AddressOf(&loads.lists[0]);
@@ -424,17 +379,15 @@ uint32_t BindWheelTextures(Guest& g, Wheels* wheels) {
   guest::StackFrame stack(g.ctx, 352);
   MaterialsFrame* frame = At<MaterialsFrame>(stack.Local(0));
   ClearMaterialChange(frame->change);
-  frame->change.flags[4] = 1;  // Set the materials' +84
-  frame->change.floats[1] = *At<guest::f32_be>(0x82000A24);  // to 0.0 (read-only).
+  frame->change.flags[4] = 1;  // Materials' +84
+  frame->change.floats[1] = *At<guest::f32_be>(0x82000A24);  // 0.0
   SetMaterials(g, frame, &loads.parts_48[0], -1);
   SetMaterials(g, frame, &loads.parts_48[1], -1);
   return 1;
 }
 
-// Wheels::ApplyPalette: the paint palette on the six models
-// (PartModel::ApplyPalette), then the tires' and rims' (or brakes')
-// materials of categories 1 and 2 given the record's two floats for their
-// end (+80, +84 of each material), front then rear.
+// Wheels::ApplyPalette: material categories 1 and 2 of the tires and rims
+// get the record's two floats per end, front then rear.
 void ApplyWheelPalette(Guest& g, Wheels* wheels) {
   WheelsLoads& loads = wheels->loads;
   guest::StackFrame stack(g.ctx, 384);
@@ -458,8 +411,7 @@ void ApplyWheelPalette(Guest& g, Wheels* wheels) {
   }
 }
 
-// SceneWheels::Finish: 1 once the first set's wheels have their textures
-// (Wheels::BindTextures).
+// SceneWheels::Finish
 uint32_t FinishWheels(Guest& g, PolledWheels* wheels) {
   if (wheels->finished != 0) {
     return 1;
@@ -471,13 +423,12 @@ uint32_t FinishWheels(Guest& g, PolledWheels* wheels) {
   return 1;
 }
 
-// Wheels::SetRecord: the record copied in (memcpy's answer).
+// Wheels::SetRecord
 uint32_t SetWheelsRecord(Guest& g, Wheels* wheels, uint32_t record) {
   return g.Call(sub_8258CB90, &wheels->record, record, uint32_t(sizeof(wheels->record)));  // memcpy
 }
 
-// Wheels::SetCaliperTexture: the record's caliper texture on both calipers
-// (the second's PartModel::SetTexture answer).
+// Wheels::SetCaliperTexture
 uint32_t SetCaliperTexture(Guest& g, Wheels* wheels) {
   uint32_t result = 0;
   for (PartModel& caliper : wheels->loads.parts_2144) {
@@ -486,10 +437,7 @@ uint32_t SetCaliperTexture(Guest& g, Wheels* wheels) {
   return result;
 }
 
-// SceneWheels::SetUpPoints: once, the points' links (the car model, or a
-// traffic car's record and tire positions; the record; the first set's
-// tires, rims or brakes and calipers), the points set up, the record given
-// to the first set's wheels and the calipers' texture set.
+// SceneWheels::SetUpPoints: runs once.
 void SetUpWheelPoints(Guest& g, PolledWheels* wheels) {
   if (wheels->points_set != 0) {
     return;
@@ -511,11 +459,9 @@ void SetUpWheelPoints(Guest& g, PolledWheels* wheels) {
   wheels->points_set = 1;
 }
 
-// --- The palettes and paints ---
+// --- Palettes and paints ---
 
-// SceneModel::ApplyPalettes: the paint palette on each part's models (the
-// first set's functions): a traffic car's body, or a car's parts, interior
-// and cockpit; then the wheels.
+// SceneModel::ApplyPalettes
 void ApplyPalettes(Guest& g, SceneModel* model) {
   if (model->record.kind == SceneModel::kTraffic) {
     if (model->traffic != nullptr) {
@@ -537,9 +483,8 @@ void ApplyPalettes(Guest& g, SceneModel* model) {
   }
 }
 
-// CarParts::SetVinylTextures: each of the first set's part models (216 in
-// set a, 187 in set b but parts 7, 9 and 14) given the car model's texture
-// provider and vinyl sheet.
+// CarParts::SetVinylTextures: 216 parts in set a, 187 in set b (skipping 7,
+// 9 and 14).
 void SetPartsVinylTextures(Guest& g, CarParts* parts) {
   int count = 0;
   if (parts->first_set->model_set == 0) {
@@ -559,8 +504,6 @@ void SetPartsVinylTextures(Guest& g, CarParts* parts) {
   }
 }
 
-// The second-set objects' paints, each handed to its first-set object's
-// (PartModel::SetPaint on the arrived parts).
 void ApplyPartsPaint(Guest& g, PolledParts* parts, const PartPaint& paint) {
   game::CarPartsSetPaint(g, parts->parts, paint);
 }
@@ -574,8 +517,7 @@ void ApplyCockpitPaint(Guest& g, PolledCockpit* cockpit, const PartPaint& paint)
   ApplyInteriorPaint(g, cockpit->interior, paint);
 }
 
-// TrafficCar::SetPaint: PartModel::SetPaint on each of the body's arrived
-// parts, the paint's six words handed on whole.
+// TrafficCar::SetPaint: arrived parts only.
 void SetTrafficPaint(Guest& g, TrafficCarObject* body, const PartPaint& paint) {
   for (int i = 0; i < 6; i++) {
     if (body->loads.part_slots[i].state == LoadSlot::kArrived) {
@@ -590,17 +532,14 @@ void ApplyTrafficPaint(Guest& g, PolledTraffic* traffic, const PartPaint& paint)
   SetTrafficPaint(g, traffic->body, paint);
 }
 
-// SceneModel::ApplyPaint: once ready, the record's three body colors on a
-// traffic car's body, or on a car's parts, interior and cockpit (the
-// cockpit's body first given the vinyl sheet).
+// SceneModel::ApplyPaint
 void ApplyPaint(Guest& g, SceneModel* model) {
   if (model->ready == 0) {
     return;
   }
   const PartPaint paint = BodyPaintOf(
       reinterpret_cast<const Vector(&)[3]>(model->record.car.unknown_16[0]));
-  // (The original hands the traffic body, parts and interior on without
-  // checking them; a car in play has its parts and interior.)
+  // The original doesn't null-check the traffic body, parts or interior.
   if (model->record.kind == SceneModel::kTraffic) {
     if (model->traffic != nullptr) {
       ApplyTrafficPaint(g, model->traffic, paint);
@@ -619,9 +558,8 @@ void ApplyPaint(Guest& g, SceneModel* model) {
   }
 }
 
-// Wheels::ApplyPaint: PartModel::SetPaintBody on the tires and the rims or
-// brakes, front with paints 0 to 2, rear with 3 to 5 (the tires with the
-// first two swapped).
+// Wheels::ApplyPaint: front paints 0-2, rear 3-5, the tires with the first
+// two swapped.
 void ApplyWheelsPaint(Guest& g, Wheels* wheels, const WheelPaints& paints) {
   auto set = [&](PartModel& part, int a, int b, int c) {
     g.Call(sub_820D0FC0, &part, paints.p[a].high, paints.p[a].low, paints.p[b].high,
@@ -633,8 +571,7 @@ void ApplyWheelsPaint(Guest& g, Wheels* wheels, const WheelPaints& paints) {
   set(wheels->loads.parts_1024[1], 3, 4, 5);
 }
 
-// SceneModel::ApplyWheelPaint: once ready, for a car whose wheels record
-// asks for it, the record's six wheel colors on the wheels.
+// SceneModel::ApplyWheelPaint
 void ApplyWheelPaint(Guest& g, SceneModel* model) {
   if (model->ready == 0 || model->record.kind == SceneModel::kTraffic ||
       model->record.wheels.unknown_4[0] == 0 || model->wheels == nullptr) {
@@ -647,10 +584,8 @@ void ApplyWheelPaint(Guest& g, SceneModel* model) {
   ApplyWheelsPaint(g, model->wheels->wheels, paints);
 }
 
-// SceneModel::ApplyLightKit: once ready, a car's light kit given its
-// record (SceneLights::ApplyRecord). Returns the original's r3 (GarageStage::
-// ClearLightKit's callers get it): the model when it isn't ready or is a
-// traffic car, 0 without lights, else the light texture's SetTexture's.
+// SceneModel::ApplyLightKit: returns the original's r3, which
+// GarageStage::ClearLightKit's callers read.
 uint32_t ApplyLightKit(Guest& g, SceneModel* model) {
   if (model->ready == 0 || model->record.kind == SceneModel::kTraffic) {
     return AddressOf(model);
@@ -661,8 +596,7 @@ uint32_t ApplyLightKit(Guest& g, SceneModel* model) {
   return ApplyLightsRecord(g, model->lights, AddressOf(&model->record.pool4));
 }
 
-// The six wheel paints as SceneWheels::ApplyPaint and Wheels::ApplyPaint
-// get them: r4 to r10, then the caller's stack from +88.
+// r4 to r10, then the caller's stack from +88.
 WheelPaints WheelPaintArguments(PPCContext& ctx) {
   const auto* stack = At<be<uint64_t>>(ctx.r1.u32 + 88);
   return {{
@@ -675,20 +609,13 @@ WheelPaints WheelPaintArguments(PPCContext& ctx) {
   }};
 }
 
-// The three body paints in r4 to r9, each register kept whole.
 PartPaint BodyPaintArguments(PPCContext& ctx) {
   return {{ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64}};
 }
 
-// --- The poll ---
-
-// SceneModel::PollLoad: 0 while a release or build is pending or any part
-// isn't finished, else 1. A traffic car's body and wheels are finished in
-// turn; a car's car model (with its decals drawn), parts, interior,
-// cockpit, lights and wheels. Once every part's flag is set the model is
-// ready; the first time it isn't, everything is marked ready and the
-// palettes, wheel points, vinyl textures, paints and light record are
-// applied.
+// SceneModel::PollLoad: the first time all parts are finished, everything
+// is marked ready and the palettes, wheel points, vinyl textures, paints
+// and light record are applied.
 uint32_t PollLoad(Guest& g, SceneModel* model) {
   if (model->release_pending != 0 || model->build_pending != 0) {
     return 0;
@@ -728,7 +655,7 @@ uint32_t PollLoad(Guest& g, SceneModel* model) {
     }
   }
   if (model->record.kind == SceneModel::kTraffic) {
-    return 1;  // (A traffic car's ready flag isn't set here.)
+    return 1;  // A traffic car's ready flag isn't set here.
   }
   if (model->car_model == nullptr && model->parts == nullptr && model->interior == nullptr &&
       model->wheels == nullptr) {
@@ -771,8 +698,6 @@ uint32_t PollLoad(Guest& g, SceneModel* model) {
 
 }  // namespace
 
-// --- What the group's other files call ---
-
 namespace game {
 
 uint32_t SceneModelPollLoad(Guest& g, SceneModel* model) { return PollLoad(g, model); }
@@ -798,19 +723,19 @@ uint32_t WheelsSetCaliperTexture(Guest& g, Wheels* wheels) { return SetCaliperTe
   }                                  \
   Guest g(ctx, base);
 
-// SceneModel::PollLoad: r3 the scene model. 1 when it's loaded.
+// SceneModel::PollLoad
 extern "C" REX_FUNC(sub_820D9FE0) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9FE0)
   ctx.r3.u64 = game::SceneModelPollLoad(g, At<SceneModel>(ctx.r3.u32));
 }
 
-// CarModel::IsReady: r3 the car model.
+// CarModel::IsReady
 extern "C" REX_FUNC(sub_820D3CE8) {
   SBX_LOAD_POLL_FALLBACK(sub_820D3CE8)
   ctx.r3.u64 = CarModelReady(At<CarModel>(ctx.r3.u32));
 }
 
-// The finishers: r3 the second-set object. 1 when it's finished.
+// The finishers: r3 the second-set object.
 extern "C" REX_FUNC(sub_820E2A30) {  // SceneParts::Finish
   SBX_LOAD_POLL_FALLBACK(sub_820E2A30)
   ctx.r3.u64 = FinishParts(g, At<PolledParts>(ctx.r3.u32));
@@ -841,7 +766,7 @@ extern "C" REX_FUNC(sub_820E6F10) {  // SceneWheels::Finish
   ctx.r3.u64 = FinishWheels(g, At<PolledWheels>(ctx.r3.u32));
 }
 
-// SceneParts::Build and SetSelectedTexture: r3 the parts.
+// SceneParts::Build and SetSelectedTexture
 extern "C" REX_FUNC(sub_820E0188) {
   SBX_LOAD_POLL_FALLBACK(sub_820E0188)
   game::ScenePartsBuild(g, At<PolledParts>(ctx.r3.u32));
@@ -852,20 +777,19 @@ extern "C" REX_FUNC(sub_820DF018) {
   SetSelectedTexture(g, At<PolledParts>(ctx.r3.u32));
 }
 
-// InteriorDials::SetBlock: r3 the dials, r4 the car's block.
+// InteriorDials::SetBlock
 extern "C" REX_FUNC(sub_820E2C08) {
   SBX_LOAD_POLL_FALLBACK(sub_820E2C08)
   SetDialsBlock(g, At<InteriorDials>(ctx.r3.u32), ctx.r4.s32);
 }
 
-// SceneInterior::SetGauges: r3 the interior.
+// SceneInterior::SetGauges
 extern "C" REX_FUNC(sub_820E3500) {
   SBX_LOAD_POLL_FALLBACK(sub_820E3500)
   ctx.r3.u64 = game::SceneInteriorSetGauges(g, At<PolledInterior>(ctx.r3.u32));
 }
 
-// InteriorMeters::SetGauge: r3 the meters, r4 the gauge, r5 its provider.
-// Gauges past 6 (never asked) run the original.
+// InteriorMeters::SetGauge: gauges past 6 run the original.
 extern "C" REX_FUNC(sub_820E2EB0) {
   REX_FUNC_PROLOGUE();
   if (!On() || ctx.r4.u32 >= uint32_t(InteriorMeters::kGauges)) {
@@ -876,14 +800,13 @@ extern "C" REX_FUNC(sub_820E2EB0) {
   ctx.r3.u64 = SetGauge(g, At<InteriorMeters>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-// GaugeTableEntry: r3 the gauge, r4 the level.
+// GaugeTableEntry
 extern "C" REX_FUNC(sub_820D32A0) {
   SBX_LOAD_POLL_FALLBACK(sub_820D32A0)
   ctx.r3.u64 = GaugeTableEntry(ctx.r3.u32, ctx.r4.s32);
 }
 
-// SceneLights::SetRecord and ApplyRecord: r3 the lights, r4 the record (52
-// bytes).
+// SceneLights::SetRecord and ApplyRecord: the record is 52 bytes.
 extern "C" REX_FUNC(sub_820DC7E8) {
   SBX_LOAD_POLL_FALLBACK(sub_820DC7E8)
   SetLightsRecord(g, At<PolledLights>(ctx.r3.u32), ctx.r4.u32);
@@ -894,55 +817,55 @@ extern "C" REX_FUNC(sub_820DC838) {
   ApplyLightsRecord(g, At<PolledLights>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// SceneModel::ApplyLightKit: r3 the scene model.
+// SceneModel::ApplyLightKit
 extern "C" REX_FUNC(sub_820D99D8) {
   SBX_LOAD_POLL_FALLBACK(sub_820D99D8)
   ctx.r3.u64 = game::SceneModelApplyLightKit(g, At<SceneModel>(ctx.r3.u32));
 }
 
-// Wheels::BindTextures: r3 the first set's wheels. 1 when bound.
+// Wheels::BindTextures
 extern "C" REX_FUNC(sub_820D9300) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9300)
   ctx.r3.u64 = BindWheelTextures(g, At<Wheels>(ctx.r3.u32));
 }
 
-// Wheels::ApplyPalette: r3 the first set's wheels.
+// Wheels::ApplyPalette
 extern "C" REX_FUNC(sub_820D8F68) {
   SBX_LOAD_POLL_FALLBACK(sub_820D8F68)
   ApplyWheelPalette(g, At<Wheels>(ctx.r3.u32));
 }
 
-// SceneWheels::SetUpPoints: r3 the wheels.
+// SceneWheels::SetUpPoints
 extern "C" REX_FUNC(sub_820E84F0) {
   SBX_LOAD_POLL_FALLBACK(sub_820E84F0)
   SetUpWheelPoints(g, At<PolledWheels>(ctx.r3.u32));
 }
 
-// Wheels::SetRecord: r3 the wheels, r4 the record (156 bytes) copied in.
+// Wheels::SetRecord: the record is 156 bytes.
 extern "C" REX_FUNC(sub_820D8B88) {
   SBX_LOAD_POLL_FALLBACK(sub_820D8B88)
   game::WheelsSetRecord(g, At<Wheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// Wheels::SetCaliperTexture: r3 the wheels.
+// Wheels::SetCaliperTexture
 extern "C" REX_FUNC(sub_820D8B98) {
   SBX_LOAD_POLL_FALLBACK(sub_820D8B98)
   game::WheelsSetCaliperTexture(g, At<Wheels>(ctx.r3.u32));
 }
 
-// SceneModel::ApplyPalettes: r3 the scene model.
+// SceneModel::ApplyPalettes
 extern "C" REX_FUNC(sub_820D9B68) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9B68)
   ApplyPalettes(g, At<SceneModel>(ctx.r3.u32));
 }
 
-// CarParts::SetVinylTextures: r3 the first set's car parts.
+// CarParts::SetVinylTextures
 extern "C" REX_FUNC(sub_820D6F88) {
   SBX_LOAD_POLL_FALLBACK(sub_820D6F88)
   SetPartsVinylTextures(g, At<CarParts>(ctx.r3.u32));
 }
 
-// SceneModel::ApplyPaint and ApplyWheelPaint: r3 the scene model.
+// SceneModel::ApplyPaint and ApplyWheelPaint
 extern "C" REX_FUNC(sub_820D9830) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9830)
   game::SceneModelApplyPaint(g, At<SceneModel>(ctx.r3.u32));
@@ -953,8 +876,7 @@ extern "C" REX_FUNC(sub_820D9918) {
   game::SceneModelApplyWheelPaint(g, At<SceneModel>(ctx.r3.u32));
 }
 
-// The objects' paints: r3 the object, r4 to r9 the three paints (each
-// register whole).
+// The objects' paints: r4 to r9 the three paints.
 extern "C" REX_FUNC(sub_820E04B0) {  // SceneParts::ApplyPaint
   SBX_LOAD_POLL_FALLBACK(sub_820E04B0)
   ApplyPartsPaint(g, At<PolledParts>(ctx.r3.u32), BodyPaintArguments(ctx));
@@ -983,9 +905,7 @@ extern "C" REX_FUNC(sub_820D7AC8) {  // TrafficCar::SetPaint
   SetTrafficPaint(g, At<TrafficCarObject>(ctx.r3.u32), BodyPaintArguments(ctx));
 }
 
-// SceneWheels::ApplyPaint and Wheels::ApplyPaint: r3 the wheels (the
-// second set's or the first's), six paints in r4 to r10 and the caller's
-// stack.
+// SceneWheels::ApplyPaint and Wheels::ApplyPaint
 extern "C" REX_FUNC(sub_820E85E8) {
   SBX_LOAD_POLL_FALLBACK(sub_820E85E8)
   ApplyWheelsPaint(g, At<PolledWheels>(ctx.r3.u32)->wheels, WheelPaintArguments(ctx));

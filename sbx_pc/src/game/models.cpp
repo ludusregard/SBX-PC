@@ -1,17 +1,6 @@
-// The models as our own C++ (--native_models, on by default): a model's
-// load (its mesh file parsed, its XPR set, its weights rounded), the models'
-// and part models' constructors, destructors, clears and releases, their
-// XPR lists (a std::vector of XPR objects by slot) and materials, an XPR's
-// release and texture lookup, the graphics resources' relocation, the
-// vertex declarations and shared shaders, the shaders' loads, the skeleton's
-// set-up over a node file (its pose reset, local and node matrices), the
-// shapes' draw recording (Model::RecordShape, and a car part's
-// Model::RecordMaterials), the memory blocks' physical allocation and
-// put-off frees, and the scoped lock.
-//
-// The functions other files of the group call are declared in model.h;
-// this file calls model_animation.cpp's (the track sets, the skeleton's
-// construction, frees and animation) directly.
+// Native models (--native_models): model loads, XPR lists and materials,
+// GPU resource relocation, vertex declarations, shader loads, skeleton
+// set-up, shape draw recording and the memory blocks' deferred frees.
 
 #include "base/settings.h"
 #include "game/model.h"
@@ -19,16 +8,13 @@
 #include "game/model_animation.h"
 #include "game/shader_objects.h"
 #include "game/std_types.h"
+#include "renderer/buffers.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_models, true, "Overrides", "Scene",
-                 "Our own C++ for the models (their loads, set-ups and releases, XPR lists, "
-                 "materials, XPRs, resource relocation, vertex declarations, skeleton "
-                 "set-ups and node matrices, memory blocks) and the shaders' loads, instead "
-                 "of the recompiled functions");
+SBX_SETTING_BOOL(native_models, true, "Overrides", "Scene", "Model loads, XPRs and shader loads.");
 
 namespace {
 
@@ -76,17 +62,14 @@ using guest::u32_be;
 constexpr uint32_t kModelVtable = 0x82069AF8;
 constexpr uint32_t kPartModelVtable = 0x8200336C;
 
-// The shaders: the global cleared before they load (the shared pairs'
-// cursor into their buffer), the buffer, and the shared ones set after.
-constexpr uint32_t kShadersLoaded = 0x826B19B8;
+constexpr uint32_t kShadersLoaded = 0x826B19B8;  // Cursor into kShaderBuffer.
 constexpr uint32_t kShaderBuffer = 0x82694E14;
 constexpr uint32_t kSharedShaders = 0x8296DC14;  // Two words.
 constexpr uint32_t kSharedVertexShaders = 0x826AF998;
 constexpr uint32_t kSharedPixelShaders = 0x826AD978;
 constexpr uint32_t kOnPairLoaded = 0x820A08B8;  // Shaders::OnPairLoaded
 
-// The shader pairs loaded: each run's first file id and first slot, and
-// how many (the file ids two apart).
+// File ids within a run are two apart.
 struct ShaderRun {
   uint32_t first_file;
   uint32_t first_slot;
@@ -98,7 +81,6 @@ constexpr ShaderRun kShaderRuns[] = {
     {24256, 2000, 56},
 };
 
-// The shared pair the context of a shared shader load carries.
 struct ShaderPairLoad {
   u32_be vertex_file;
   u32_be pixel_file;
@@ -106,15 +88,14 @@ struct ShaderPairLoad {
 };
 GUEST_SIZE(ShaderPairLoad, 12);
 
-// The vertex declarations: the stream kinds' tables (by the first and third
-// stream types) and the declarations by kind (writable data).
+// Stream kind tables by the first and third stream types.
 constexpr uint32_t kFirstStreamKinds = 0x8264E960;
 constexpr uint32_t kThirdStreamKinds = 0x8264E9A8;
 constexpr uint32_t kDeclarations = 0x8296DC54;
 constexpr uint32_t kDeclarationError = 0x82068D70;  // "...GetVertexDeclaration Error\n"
 
-// The memory blocks: each has a 4 KB header before it. A block whose header
-// carries the magic is put on the pending frees, freed some frames later.
+// Each memory block has a 4 KB header before it. A block whose header
+// carries the magic is freed some frames later.
 constexpr uint32_t kMemoryBlocksLock = 0x8296E198;
 constexpr uint32_t kPendingFrees = 0x8296E1B4;  // A PtrList of headers.
 constexpr uint32_t kBlockHeaderBytes = 4096;
@@ -130,7 +111,7 @@ struct MemoryBlockHeader {
 };
 GUEST_SIZE(MemoryBlockHeader, 16);
 
-// A graphics resource's header, as far as relocating it reads it.
+// GPU resource header, as far as relocation reads it.
 struct GpuResource {
   u32_be common;
   uint8_t unknown_4[20];
@@ -146,8 +127,7 @@ GUEST_OFFSET(GpuResource, base_address, 32);
 GUEST_OFFSET(GpuResource, mip_info, 44);
 GUEST_OFFSET(GpuResource, mip_address, 48);
 
-// The resource types (GpuResource::Type, sub_822A3788) relocation tells
-// apart.
+// GpuResource::Type (sub_822A3788) values.
 constexpr int32_t kResourceVertexBuffer = 1;
 constexpr int32_t kResourceIndexBuffer = 2;
 constexpr int32_t kResourceTexture = 3;
@@ -181,9 +161,8 @@ void MemoryMove(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) {
   g.Call(sub_8258CAC8, to, bytes, from, bytes);  // memmove_s
 }
 
-// --- The memory blocks ---
+// --- Memory blocks ---
 
-// The memory blocks' lock, held while one lives.
 class MemoryBlocksLock {
  public:
   explicit MemoryBlocksLock(Guest& g) : g_(g) { g_.Call(sub_82574178, kMemoryBlocksLock); }  // Lock
@@ -195,8 +174,7 @@ class MemoryBlocksLock {
   Guest& g_;
 };
 
-// The list's size raised by `count`; past its limit std::list throws
-// length_error (the original's, never seen).
+// Past the limit std::list throws length_error (never seen).
 void PendingFreesIncSize(Guest& g, PtrList* list, uint32_t count) {
   if (kMaxListSize - list->size < count) {
     g.Call(__imp__sub_82573EF8, list, count);
@@ -205,7 +183,6 @@ void PendingFreesIncSize(Guest& g, PtrList* list, uint32_t count) {
   list->size += count;
 }
 
-// A node holding `value` linked in before `where`.
 void PendingFreesInsert(Guest& g, PtrList* list, PtrListNode* where, uint32_t value) {
   PtrListNode* before = where->previous;
   PtrListNode* node = At<PtrListNode>(g.Call(sub_8258C000, 12u));  // operator new
@@ -220,7 +197,6 @@ void PendingFreesInsert(Guest& g, PtrList* list, PtrListNode* where, uint32_t va
   node->previous->next = node;
 }
 
-// A block's header when it carries the magic, else nullptr.
 MemoryBlockHeader* BlockHeader(uint32_t block) {
   if (block == 0) {
     return nullptr;
@@ -229,7 +205,6 @@ MemoryBlockHeader* BlockHeader(uint32_t block) {
   return header->magic == kBlockMagic ? header : nullptr;
 }
 
-// The block's header put at the end of the pending frees.
 void QueueFree(Guest& g, MemoryBlockHeader* header) {
   PtrList* list = At<PtrList>(kPendingFrees);
   PendingFreesInsert(g, list, list->head, AddressOf(header));
@@ -250,7 +225,6 @@ void FreePhysicalLater(Guest& g, uint32_t block, uint32_t attributes) {
   }
 }
 
-// `bytes` of physical memory with XMemAlloc's attributes, after a header.
 uint32_t AllocPhysical(Guest& g, uint32_t bytes, uint32_t attributes) {
   MemoryBlocksLock lock(g);
   const uint32_t pages = (bytes + kBlockHeaderBytes * 2 - 1) & ~(kBlockHeaderBytes - 1);
@@ -267,7 +241,6 @@ uint32_t AllocPhysical(Guest& g, uint32_t bytes, uint32_t attributes) {
 
 // --- XPRs ---
 
-// The resource whose record has the name (any case); 0 when none has.
 uint32_t XprFindTexture(Guest& g, XPR* xpr, uint32_t name) {
   if (xpr->records == 0 || name == 0) {
     return 0;
@@ -280,9 +253,9 @@ uint32_t XprFindTexture(Guest& g, XPR* xpr, uint32_t name) {
   return 0;
 }
 
-// --- The graphics resources' relocation ---
+// --- GPU resource relocation ---
 
-// An address field moved by `base` above its low bits, which stay.
+// Moves an address field by `base`, keeping its low bits.
 uint32_t Moved(uint32_t field, uint32_t base, uint32_t low_mask) {
   return (((field & ~low_mask) + base) & ~low_mask) | (field & low_mask);
 }
@@ -316,11 +289,10 @@ uint32_t SharedShader(uint32_t table_address, uint32_t pair) {
   return table != 0 ? uint32_t(*Element<u32_be>(table, pair)) : 0;
 }
 
-// --- The shaders' loads ---
+// --- Shader loads ---
 
-// A shared pair: the vertex file and the pixel file after it placed back
-// to back in the shaders' buffer, and both loaded; the pixel file's load
-// makes the pair (Shaders::OnPairLoaded).
+// The vertex and pixel files go back to back in the shader buffer; the
+// pixel file's load callback (Shaders::OnPairLoaded) makes the pair.
 void ShadersLoadPair(Guest& g, uint32_t vertex_file, uint32_t pair) {
   const uint32_t pixel_file = vertex_file + 1;
   const uint32_t vertex_size = g.Call(sub_820A0860, vertex_file);  // Archive::GetSize
@@ -342,8 +314,7 @@ void ShadersLoadPair(Guest& g, uint32_t vertex_file, uint32_t pair) {
 
 // --- XPR lists (std::vector of XPR pointers) ---
 
-// operator new for `count` pointers; a count whose bytes overflow takes the
-// original's path (std::bad_alloc made first; never seen).
+// An overflowing count takes the original's bad_alloc path (never seen).
 uint32_t PointersAllocate(Guest& g, PointerVector* vector, uint32_t count) {
   if (count != 0 && 0xFFFFFFFFu / count < 4) {
     return g.Call(__imp__sub_82576800, vector, count);
@@ -351,7 +322,6 @@ uint32_t PointersAllocate(Guest& g, PointerVector* vector, uint32_t count) {
   return g.Call(sub_8258C000, count * 4);  // operator new
 }
 
-// Room for `count` elements, the elements kept.
 void PointersReserve(Guest& g, PointerVector* vector, uint32_t count) {
   if (count > kMaxVectorSize) {
     g.Call(sub_82579A18);  // std::_Xlen (throws)
@@ -378,7 +348,6 @@ void FillPointers(uint32_t from, uint32_t to, uint32_t value) {
   }
 }
 
-// `count` copies of `value` inserted at `where`.
 void PointersInsertN(Guest& g, PointerVector* vector, uint32_t where, uint32_t count,
                      uint32_t value) {
   if (count == 0) {
@@ -391,8 +360,7 @@ void PointersInsertN(Guest& g, PointerVector* vector, uint32_t where, uint32_t c
   }
 
   if (capacity < vector->Size() + count) {
-    // New storage: half again the capacity (none when that would pass the
-    // limit), at least the new size; the front, the copies, then the back.
+    // Grows by half (none past the limit), at least to the new size.
     const uint32_t growth = capacity >> 1;
     uint32_t new_capacity = kMaxVectorSize - growth >= capacity ? growth + capacity : 0;
     if (new_capacity < vector->Size() + count) {
@@ -422,8 +390,6 @@ void PointersInsertN(Guest& g, PointerVector* vector, uint32_t where, uint32_t c
   const uint32_t last = vector->last;
   const uint32_t tail = uint32_t(int32_t(last - where) >> 2);
   if (tail < count) {
-    // The tail moved past the copies; the copies fill the gap and its old
-    // place.
     if (tail != 0) {
       MemoryMove(g, where + count * 4, where, tail * 4);
     }
@@ -435,8 +401,6 @@ void PointersInsertN(Guest& g, PointerVector* vector, uint32_t where, uint32_t c
     return;
   }
 
-  // The last `count` moved to the end, the rest of the tail shifted up
-  // (std::copy_backward), the copies at `where`.
   const uint32_t bytes = count * 4;
   MemoryMove(g, last, last - bytes, bytes);
   vector->last = last + bytes;
@@ -444,7 +408,7 @@ void PointersInsertN(Guest& g, PointerVector* vector, uint32_t where, uint32_t c
   FillPointers(where, where + bytes, value);
 }
 
-// The elements dropped; the storage kept. Returns the first.
+// Keeps the storage.
 uint32_t PointersClear(PointerVector* vector) {
   if (vector->first != vector->last) {
     vector->last = vector->first;
@@ -470,8 +434,7 @@ void XprListDestruct(Guest& g, XPRList* list) {
 
 // --- Models ---
 
-// Where Mesh::Parse's copies return to (the memcpy wrapper logs its
-// callers).
+// Return addresses for Mesh::Parse's copies; the memcpy wrapper logs its callers.
 constexpr uint32_t kParseHeaderCopyReturn = 0x8257BDB0;
 constexpr uint32_t kParseVertexCopyReturn = 0x8257C080;
 constexpr uint32_t kVersionError = 0x82069BC8;     // "Version Error %x\n"
@@ -483,10 +446,7 @@ void RelocateBuffer(Guest& g, game::GpuBuffer* buffer, uint32_t base) {
   RelocateResource(g, At<GpuResource>(AddressOf(buffer)), base);
 }
 
-// Mesh::Parse: the file's shaders loaded, its header copied to normal
-// memory and its offsets made addresses, the skeleton and track sets set up
-// from its sections, then its vertex data copied to physical memory and the
-// meshes' buffers relocated to it.
+// Mesh::Parse
 void MeshParse(Guest& g, Model* model, uint32_t file_address) {
   game::MeshFile* file = At<game::MeshFile>(file_address);
   if (file->version != game::MeshFile::kVersion) {
@@ -512,7 +472,7 @@ void MeshParse(Guest& g, Model* model, uint32_t file_address) {
   model->header_count_3 = header->counts[3];
   auto shape_count = [&] { return int32_t(uint32_t(model->shape_count)); };
 
-  // The shapes' and their weights' offsets made addresses in the copy.
+  // Offsets into the header copy become addresses.
   for (int32_t i = 0; i < shape_count(); i++) {
     Mesh* mesh = model->MeshAt(i);
     mesh->materials.address = mesh->materials.address + model->header_copy;
@@ -527,7 +487,7 @@ void MeshParse(Guest& g, Model* model, uint32_t file_address) {
     weights->weights = values + model->header_copy;
     weights->unknown_16 = unknown_16 + model->header_copy;
   }
-  // The materials' +384.
+  // Materials' +384.
   for (int32_t i = 0; i < shape_count(); i++) {
     for (int32_t m = 0; m < int32_t(uint32_t(model->MeshAt(i)->materials->count)); m++) {
       u32_be& word = model->MeshAt(i)->materials->materials[m].unknown_384;
@@ -535,7 +495,6 @@ void MeshParse(Guest& g, Model* model, uint32_t file_address) {
     }
   }
 
-  // The skeleton and the track sets.
   auto section = [&](uint32_t offset) { return model->header_copy + offset; };
   if (At<game::MeshFileHeader>(model->header)->has_skeleton != 0) {
     if (file->skeleton != 0) {
@@ -562,7 +521,6 @@ void MeshParse(Guest& g, Model* model, uint32_t file_address) {
   if (model->shape_count == 0) {
     return;
   }
-  // The vertex data, after the header in the file, into physical memory.
   const uint32_t data_in_file = file_address + file->header_bytes;
   model->vertex_data = g.Call(sub_82573C28, uint32_t(file->vertex_data_bytes), 0u, -1, 4u,
                                      0x404u);  // Memory::AllocPhysicalEx
@@ -574,8 +532,7 @@ void MeshParse(Guest& g, Model* model, uint32_t file_address) {
     g.Call(sub_8258CB90, model->vertex_data, data_in_file,
            uint32_t(file->vertex_data_bytes));  // memcpy
   }
-  // Each buffer's data moved from its file offset to the copy, and its
-  // header relocated; a skinned mesh has only the first buffer.
+  // A skinned mesh has only the first buffer.
   auto move_data = [&](u32_be& data) {
     data = data - file->header_bytes;
     data = model->vertex_data + data;
@@ -596,13 +553,12 @@ void MeshParse(Guest& g, Model* model, uint32_t file_address) {
   }
 }
 
-// A weight quantized to thousandths, as the game rounds it: x 1000 + 0.5
-// in one fused step, truncated to an integer (its low word, unsigned), back
-// to a float and x 0.001.
+// Rounds to thousandths as the game does: a fused x 1000 + 0.5, truncated
+// to its unsigned low word, then x 0.001.
 float QuantizeWeight(float weight) {
   const double scaled = double(float(std::fma(double(weight), 1000.0, 0.5)));
-  // As the recompiled fctidz: NaN and anything out of range below 2^63
-  // give INT64_MIN, above it INT64_MAX.
+  // Matches PPC fctidz: NaN and out-of-range values below 2^63 give
+  // INT64_MIN, above it INT64_MAX.
   int64_t truncated;
   if (std::isnan(scaled) || scaled == 0x1p63 || scaled < -0x1p63) {
     truncated = INT64_MIN;
@@ -615,8 +571,7 @@ float QuantizeWeight(float weight) {
   return float(double(whole) * double(0.001f));
 }
 
-// Each skinned mesh's weights rounded to thousandths, a vertex's last
-// weight made 1 less the others' sums (x, y and z each).
+// A vertex's last weight is 1 less the sum of the others, per axis.
 void NormalizeWeights(Model* model) {
   for (uint32_t shape = 0; shape < model->shape_count; shape++) {
     Mesh* mesh = model->MeshAt(shape);
@@ -653,12 +608,11 @@ void NormalizeWeights(Model* model) {
   }
 }
 
-// A shape's material block (the mesh's +396).
+// Mesh +396.
 MaterialList* Materials(Model* model, uint32_t shape) { return model->MeshAt(shape)->materials; }
 
 // --- Skeletons over a node file ---
 
-// The node file's sections as addresses.
 void NodeFileViewOf(NodeFileView* view, uint32_t file_address) {
   NodeFile* file = At<NodeFile>(file_address);
   view->file = file;
@@ -676,8 +630,7 @@ void NodeFileViewOf(NodeFileView* view, uint32_t file_address) {
   view->node_minus_bone_count = file->node_count - file->bone_count;
 }
 
-// operator new[]'s size for a counted array (a 16-byte header), as the
-// game asks: 0xFFFFFFFF past `max` or when the header doesn't fit.
+// Counted arrays have a 16-byte header; 0xFFFFFFFF on overflow, as the game asks.
 uint32_t CountedArraySize(uint32_t count, uint32_t bytes, uint32_t max) {
   if (count > max) {
     return 0xFFFFFFFF;
@@ -686,7 +639,6 @@ uint32_t CountedArraySize(uint32_t count, uint32_t bytes, uint32_t max) {
   return values <= 0xFFFFFFEFu ? values + 16 : 0xFFFFFFFF;
 }
 
-// A counted array: the header's count set; the elements' address, or 0.
 uint32_t NewCountedArray(Guest& g, uint32_t count, uint32_t bytes, uint32_t max) {
   const uint32_t block = NewArray(g, CountedArraySize(count, bytes, max));
   if (block == 0) {
@@ -696,8 +648,7 @@ uint32_t NewCountedArray(Guest& g, uint32_t count, uint32_t bytes, uint32_t max)
   return block + 16;
 }
 
-// Matrices whose rows' last floats are 1.0 (the rest as operator new[]
-// leaves them).
+// The rest stays as operator new[] leaves it.
 void SetRowEnds(Matrix* matrix) {
   matrix->right.w = 1.0f;
   matrix->up.w = 1.0f;
@@ -705,9 +656,7 @@ void SetRowEnds(Matrix* matrix) {
   matrix->position.w = 1.0f;
 }
 
-// The skeleton made for a node file: the old arrays freed, a cursor for
-// each instance, the file's view, a state for each node (and its own
-// matrices, unless `matrices` are given), a block for each bone.
+// Allocates its own node matrices unless `matrices` is given.
 void SkeletonSetUp(Guest& g, Skeleton* skeleton, uint32_t file, uint32_t matrices,
                    int32_t instances) {
   SkeletonBaseFree(g, skeleton);
@@ -764,14 +713,14 @@ void SkeletonSetUp(Guest& g, Skeleton* skeleton, uint32_t file, uint32_t matrice
     if (blocks != 0) {
       for (int32_t i = 0; i < int32_t(bones); i++) {
         game::BoneMatrix* block = Element<game::BoneMatrix>(blocks, i);
-        block->one_12 = 1.0f;
-        block->one_28 = 1.0f;
-        block->one_44 = 1.0f;
+        block->position.w = 1.0f;
+        block->unknown_16.w = 1.0f;
+        block->velocity.w = 1.0f;
       }
     }
     skeleton->bone_matrices = At<game::BoneMatrix>(blocks);
     for (int32_t i = 0; i < skeleton->node_file.file->bone_count && blocks != 0; i++) {
-      Element<game::BoneMatrix>(skeleton->bone_matrices.address, i)->unknown_52 = 1;
+      Element<game::BoneMatrix>(skeleton->bone_matrices.address, i)->swinging = 1;
     }
   }
   skeleton->bone_states =
@@ -779,8 +728,7 @@ void SkeletonSetUp(Guest& g, Skeleton* skeleton, uint32_t file, uint32_t matrice
                     uint32_t(sizeof(NodeState)) * skeleton->node_file.file->first_bone);
 }
 
-// Skeleton::Bind: the set-up for one instance, then a value for each node
-// (x, y, z 0.0).
+// Skeleton::Bind
 void SkeletonBind(Guest& g, Skeleton* skeleton, uint32_t file, uint32_t matrices) {
   SkeletonSetUp(g, skeleton, file, matrices, 1);
   if (skeleton->node_values.address != 0) {
@@ -799,8 +747,7 @@ void SkeletonBind(Guest& g, Skeleton* skeleton, uint32_t file, uint32_t matrices
   }
 }
 
-// Each node's state back to the file's rest pose (and its extra row, for
-// the nodes that have one), then the node channels applied.
+// Resets each node to the file's rest pose, then applies the node channels.
 void SkeletonResetPose(Guest& g, Skeleton* skeleton) {
   if (skeleton->node_values.address == 0) {
     return;
@@ -830,8 +777,7 @@ void MultiplyInto(Guest& g, Matrix* matrix, Matrix* by) {
 
 // --- Skeleton::LocalMatrices ---
 
-// Its frame (384 bytes): the rotation builders write their matrix at +208,
-// which the multiplies then read.
+// The rotation builders write their matrix at frame +208.
 constexpr uint32_t kLocalMatricesFrame = 384;
 constexpr uint32_t kRotationOffset = 208;
 
@@ -839,8 +785,7 @@ constexpr float kInverseTwoPi = std::bit_cast<float>(0x3E22F983u);  // 0x82001F7
 constexpr float kTwoPi = std::bit_cast<float>(0x40C90FDBu);         // 0x82001F80
 constexpr uint32_t kPiBits = 0x40490FDB;
 
-// fctiwz as the recompiled code does it: NaN and values below the range
-// give INT_MIN, values from INT_MAX up INT_MAX, else truncation.
+// Matches PPC fctiwz saturation; NaN gives INT_MIN.
 int32_t TruncateToInt32(double value) {
   if (std::isnan(value)) {
     return INT32_MIN;
@@ -854,8 +799,7 @@ int32_t TruncateToInt32(double value) {
   return int32_t(value);
 }
 
-// An angle brought into [-pi, pi] as the game does it: pi with the angle's
-// sign added, divided into turns (truncated), that many turns taken off.
+// Wraps into [-pi, pi] with the game's exact float steps.
 float WrapAngle(float angle) {
   const float half_turn = std::bit_cast<float>((std::bit_cast<uint32_t>(angle) & 0x80000000u) | kPiBits);
   const float shifted = float(double(half_turn) + double(angle));
@@ -869,9 +813,8 @@ const Matrix kIdentity{{1.0f, 0.0f, 0.0f, 0.0f},
                        {0.0f, 0.0f, 1.0f, 0.0f},
                        {0.0f, 0.0f, 0.0f, 1.0f}};
 
-// `matrix` turned by the three angles (RotateX, RotateY, RotateZ into the
-// frame's matrix, each multiplied in), then by the file's matrix. `angle(k)`
-// gives angle k when its turn comes.
+// X, Y, Z rotations, then the file's matrix. `angle(k)` is read when its
+// turn comes.
 template <typename Angle>
 void TurnMatrix(Guest& g, Matrix* matrix, Matrix* rotation, Angle angle, Matrix* by) {
   g.ctx.f1.f64 = double(angle(0));
@@ -886,10 +829,8 @@ void TurnMatrix(Guest& g, Matrix* matrix, Matrix* rotation, Angle angle, Matrix*
   MultiplyInto(g, matrix, by);
 }
 
-// Each node's local matrix from its state: a plain node's (kind 4 or
-// below) angles wrapped and stored back, its matrix the scale turned by the
-// angles and the file's matrix, its translation; then each bone's (bit
-// 0x80) the same without the scale or the wrap.
+// Skeleton::LocalMatrices: plain nodes wrap their angles and apply scale;
+// bones do neither.
 void SkeletonLocalMatrices(Guest& g, Skeleton* skeleton) {
   if (skeleton->node_values.address == 0) {
     return;
@@ -933,7 +874,6 @@ void SkeletonLocalMatrices(Guest& g, Skeleton* skeleton) {
     NodeState* state = Element<NodeState>(bone_states, i);
     Matrix* matrix = Element<Matrix>(matrices, first_bone + i);
     *matrix = kIdentity;
-    // The bones' angles are read as each turn comes.
     const f32_be* angles = &state->angles.x;
     TurnMatrix(g, matrix, rotation, [&](int k) { return float(*Element<f32_be>(AddressOf(angles), k)); },
                Element<Matrix>(file_matrices, first_bone + i));
@@ -945,16 +885,14 @@ void SkeletonLocalMatrices(Guest& g, Skeleton* skeleton) {
 
 // --- Model::RecordShape ---
 
-// The command list the draws are recorded into (holds its address).
-constexpr uint32_t kCommandList = 0x8296DD78;
-// The blend table render state 3 takes its value from (by the material's
-// blend index), and the constants put back after a draw that set its own
-// (writable data).
+constexpr uint32_t kCommandList = 0x8296DD78;  // Holds the list's address.
+// Render state 3 by material blend index; the defaults restore constants
+// after a draw that set its own.
 constexpr uint32_t kBlendTable = 0x8264EC14;
 constexpr uint32_t kDefaultVertexScale = 0x8264EA80;
 constexpr uint32_t kDefaultPixelColor = 0x8264EA90;
 
-// The commands' first words, and the constant registers' descriptors.
+// Command ids and constant register descriptors.
 constexpr uint32_t kRenderStates = 1;
 constexpr uint32_t kSamplerStates = 2;
 constexpr uint32_t kBlendState = 3;
@@ -973,21 +911,19 @@ constexpr uint32_t kPixelConstantsC63 = 0x01013F05;   // Five pixel constants fr
 constexpr uint32_t kVertexConstantC86 = 0x00015601;   // One vertex constant, c86.
 constexpr uint32_t kPixelConstantC76 = 0x01014C01;    // One pixel constant, c76.
 
-// A 16-byte slot of the command list.
 struct CommandSlot {
   u32_be words[4];
 };
 GUEST_SIZE(CommandSlot, 16);
 
-// The recorder's frame (304 bytes): the model's draw hook gets the blend
-// index's address and may change it.
+// The model's draw hook gets the blend index's address and may change it.
 constexpr uint32_t kRecordShapeFrame = 304;
 struct RecordShapeFrame {
   uint8_t linkage[80];
   i32_be blend;
   u32_be vertex_scale_default;  // kDefaultVertexScale's address.
   u32_be pixel_color_default;   // kDefaultPixelColor's address.
-  u32_be header;                // The chunk's header slot.
+  u32_be header;                // Chunk header slot.
   f32_be texture_z[4];          // Pixel c67.
   Vector vertex_scale;          // Vertex c86, built here.
 };
@@ -995,7 +931,7 @@ GUEST_OFFSET(RecordShapeFrame, blend, 80);
 GUEST_OFFSET(RecordShapeFrame, texture_z, 96);
 GUEST_OFFSET(RecordShapeFrame, vertex_scale, 112);
 
-// Slots from the command list (its address read again each time).
+// Rereads the list's address each time.
 CommandSlot* Slots(Guest& g, uint32_t count) {
   return At<CommandSlot>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), count));  // CommandList::AllocateSlots
 }
@@ -1012,8 +948,7 @@ CommandSlot* Put(Guest& g, uint32_t w0, uint32_t w1, uint32_t w2) {
 }
 void CopySlot(CommandSlot* slot, uint32_t from) { *slot = *At<CommandSlot>(from); }
 
-// The three vertex streams (two for two-stream types), and a skinned mesh's
-// skin indices.
+// Two streams for two-stream types, plus skin indices when skinned.
 void RecordStreams(Guest& g, Mesh* mesh, uint32_t stream_1, uint32_t stream_2) {
   const bool two_streams = mesh->stream_type_1 == 9 || mesh->stream_type_1 == 10 ||
                            mesh->stream_type_2 == 6;
@@ -1039,15 +974,12 @@ void RecordStreams(Guest& g, Mesh* mesh, uint32_t stream_1, uint32_t stream_2) {
 
 // --- Model::RecordMaterials (a car part's shape) ---
 
-// The car parts' blend table, the shared environment texture (0 when the
-// model's XPR list gives it), and the two switches the render states read
-// (writable data).
+// kSharedEnvironmentTexture is 0 when the model's XPR list gives it.
 constexpr uint32_t kPartBlendTable = 0x825F1854;
 constexpr uint32_t kSharedEnvironmentTexture = 0x8296DD50;
 constexpr uint32_t kNoRenderState48 = 0x826B4DE4;
 constexpr uint32_t kSwapCullModes = 0x826B4DE0;
 
-// The shared pairs a part's material can use.
 constexpr uint32_t kPairVinyl = 1000;
 constexpr uint32_t kPairProviderTexture = 1001;
 constexpr uint32_t kPairTextureAndVinyl = 1002;
@@ -1059,12 +991,11 @@ constexpr uint32_t kPairForced = 1005;
 constexpr int32_t kCategoryPartTexture = 3;
 constexpr int32_t kCategoryRenderTarget = 5;
 
-// A texture of the material from the model's XPR list (slot 5).
 uint32_t ListTexture(Guest& g, Model* model, uint32_t xpr, uint32_t id) {
   return g.CallVirtual(At<XPRList>(model->texture_provider.address), 5, xpr, id);  // XPRList::Texture
 }
 
-// The textures' two sampler states each (0 and 4), for `count` samplers.
+// Sampler states 0 and 4 per sampler.
 void RecordSamplerStates(Guest& g, Material* material, int32_t count) {
   Put(g, kSamplerStates, uint32_t(count) * 2, 0);
   for (int32_t t = 0; t < count; t++) {
@@ -1073,8 +1004,7 @@ void RecordSamplerStates(Guest& g, Material* material, int32_t count) {
   }
 }
 
-// Every texture of the material: `texture(t)` gives texture t as its turn
-// comes; then their sampler states.
+// `texture(t)` is called in sampler order.
 template <typename Texture>
 void RecordTextures(Guest& g, Material* material, Texture texture) {
   Put(g, kTextures, uint32_t(int32_t(material->texture_count)), 0);
@@ -1085,10 +1015,6 @@ void RecordTextures(Guest& g, Material* material, Texture texture) {
   RecordSamplerStates(g, material, material->texture_count);
 }
 
-// The textures of a material: its shared pair's (the vinyl sheet, the XPR
-// list's, the replaced one), or for the model's own pair its category's
-// (the part's texture, a render target) or the part's texture for every
-// sampler, else the XPR list's.
 void RecordPartTextures(Guest& g, PartModel* part, Material* material) {
   Model* model = &part->model;
   const uint32_t shared = material->shared_pair;
@@ -1129,7 +1055,6 @@ void RecordPartTextures(Guest& g, PartModel* part, Material* material) {
         return;
       }
       case kPairReplaced:
-        // The texture whose id the part replaces comes from the part.
         if (part->unknown_452[2] != 0 && int32_t(material->texture_ids[0]) == part->unknown_436) {
           RecordTextures(g, material, [&](int32_t t) {
             const uint32_t id = *Element<u32_be>(AddressOf(material->texture_ids), t);
@@ -1173,12 +1098,9 @@ void RecordPartTextures(Guest& g, PartModel* part, Material* material) {
   RecordTextures(g, material, list_texture);
 }
 
-// Model::RecordMaterials: a car part's shape for one material group,
-// recorded as a chunk: the vertex declaration and streams, then for each
-// material its shaders (with `set_shaders`; shared pair 1005 forced by the
-// part's +440, 1004 drawn with 1000's), blend, vertex c9-c13 and pixel
-// c63-c67, render states, textures, the environment texture and its
-// sampler's states, and the draw. Returns the chunk's header slot, or 0.
+// Model::RecordMaterials: one material group of a car part's shape. Part
+// +440 forces shared pair 1005; 1004 draws with 1000's shaders. Returns
+// the chunk's header slot, or 0.
 uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t group,
                               uint32_t set_shaders) {
   Model* model = &part->model;
@@ -1207,7 +1129,7 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
   const uint32_t first = AddressOf(Materials(model, shape)->InGroup(0, group == 0 ? 0 : 1));
   for (int32_t index = 0; index < int32_t(MaterialCount(model, shape, group)); index++) {
     Material* material = Element<Material>(first, index);
-    // Pixel c67: the first four textures' z's (any further ones go unused).
+    // Pixel c67; textures past the fourth go unused.
     f32_be texture_z[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 
     if (set_shaders != 0) {
@@ -1220,7 +1142,6 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
         Slots(g, 1)->words[0] =
             Element<ShaderPairEntry>(model->shader_pairs, material->shader_pair)->pixel;
       } else {
-        // The pair 1005 when the part forces it, 1000 for 1004, else its own.
         const bool forced = part->unknown_440 != 0;
         const bool by_field = !forced && shared != kPairVinylLike1000;
         const uint32_t pair = forced ? kPairForced : shared == kPairVinylLike1000 ? kPairVinyl : 0;
@@ -1238,8 +1159,7 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
     blend->words[0] = 0;
     blend->words[1] = *Element<u32_be>(kPartBlendTable, uint32_t(int32_t(material->blend)));
 
-    // Vertex c9-c13: four (0, 0, 0, 1) with the materials' z's kept, then
-    // each texture's color as RecordShape's, then the material's color.
+    // Vertex c9-c13.
     Put(g, kShaderConstants, 5, kVertexConstantsC9);
     CommandSlot* constants = Slots(g, 5);
     for (int32_t t = 0; t < 4; t++) {
@@ -1286,8 +1206,7 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
     c67->z = texture_z[2];
     c67->w = texture_z[3];
 
-    // Render states: 96 (group 0), 48, 100 and the cull mode (2 and 6
-    // swapped when the switch is on).
+    // Cull modes 2 and 6 swap when kSwapCullModes is on.
     if (group == 0) {
       Put(g, kRenderStates, 1, 0);
       Put(g, 96, material->has_alpha != 0 ? 1 : 0);
@@ -1306,7 +1225,7 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
 
     RecordPartTextures(g, part, material);
 
-    // The environment texture on sampler 6, with its sampler states.
+    // Environment texture on sampler 6.
     const int32_t category = material->category;
     if ((material->flags & 4) || material->shared_pair == 0 || category == 1 || category == 2 ||
         category == 7 || category == 9 || category == 10) {
@@ -1323,7 +1242,6 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
       Put(g, 6, 36, 3);
     }
 
-    // The draw.
     Put(g, kIndexBuffer, 1, 0);
     Slots(g, 1)->words[0] = AddressOf(&material->index_buffer);
     Put(g, kDraw, 1, 0);
@@ -1337,14 +1255,72 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
   return AddressOf(header);
 }
 
+
+// --- Per-frame vertex ring ---
+
+// Posed vertices of skinned meshes, written by CPU skinning (sub_82571858)
+// with plain stores. Two halves, one per frame; `half` flips elsewhere.
+struct DynamicVertices {
+  u32_be half;
+  uint8_t unknown_4[20];
+  u32_be headers_used[2];
+  u32_be bytes_used[2];
+  u32_be data[2];
+  u32_be capacity;  // Bytes in each half.
+};
+GUEST_OFFSET(DynamicVertices, headers_used, 24);
+GUEST_OFFSET(DynamicVertices, bytes_used, 32);
+GUEST_OFFSET(DynamicVertices, data, 40);
+GUEST_OFFSET(DynamicVertices, capacity, 48);
+GUEST_SIZE(DynamicVertices, 52);
+
+constexpr uint32_t kDynamicVertices = 0x8296DBE0;  // writable
+constexpr uint32_t kDynamicHeaders = 0x82959BE0;   // writable
+constexpr uint32_t kDynamicHeaderBytes = 32;
+constexpr uint32_t kDynamicHeadersPerHalf = 1280;
+constexpr uint32_t kDynamicAlignment = 128;
+constexpr uint32_t kDynamicSpaceError = 0x82068DBC;    // Half is full.
+constexpr uint32_t kDynamicHeadersError = 0x82068DB0;  // Headers used up.
+constexpr uint32_t kDynamicVerticesAllocate = 0x82570568;
+
+// DynamicVertices::Allocate (sub_82570568). When full, the game prints its
+// error and returns the half's start without a header; kept as is.
+// The space is marked written for the renderer, whose mirrors otherwise
+// only see memcpy's writes (stale cockpit charms, the only skinned meshes).
+// Skinning fills it before the frame's list is replayed.
+uint32_t DynamicVerticesAllocate(Guest& g, u32_be* header_out, uint32_t bytes) {
+  DynamicVertices* ring = At<DynamicVertices>(kDynamicVertices);
+  const uint32_t half = ring->half;
+  const uint32_t start = ring->bytes_used[half];
+  const uint32_t headers = ring->headers_used[half];
+  if (start + bytes >= ring->capacity) {
+    g.Call(sub_82586A00, kDynamicSpaceError);  // DebugPrint
+    return ring->data[half];
+  }
+  if (headers >= kDynamicHeadersPerHalf) {
+    g.Call(sub_82586A00, kDynamicHeadersError);  // DebugPrint
+    return ring->data[half];
+  }
+  const uint32_t header =
+      kDynamicHeaders + (half * kDynamicHeadersPerHalf + headers) * kDynamicHeaderBytes;
+  g.Call(sub_823547C8, bytes, 0u, 1u, start, header);  // XGSetVertexBufferHeader
+  RelocateResource(g, At<GpuResource>(header), ring->data[half]);
+  ring->headers_used[half] = headers + 1;
+  const uint32_t end = start + bytes;
+  ring->bytes_used[half] = (end + kDynamicAlignment - 1) & ~(kDynamicAlignment - 1);
+  *header_out = header;
+
+  const uint32_t vertices = ring->data[half] + start;
+  renderer::Buffers_RecordWrite(vertices, bytes, kDynamicVerticesAllocate);
+  return vertices;
+}
+
 }  // namespace
 
-// --- The functions other files of the group call (model.h) ---
+// --- model.h ---
 
 namespace game {
 
-// Its blocks put on the pending frees (the data with the attributes it was
-// made with), and every word cleared.
 void XprFree(Guest& g, XPR* xpr) {
   if (xpr->header != 0) {
     FreeLater(g, xpr->header);
@@ -1362,14 +1338,11 @@ void XprFree(Guest& g, XPR* xpr) {
 
 void XprConstruct(XPR* xpr) { *xpr = XPR{}; }
 
-// The declaration for three stream types: the first and third name their
-// kinds, the second picks the table.
+// The first and third stream types name kinds; the second picks the table.
 uint32_t VertexDeclaration(Guest& g, int32_t first, int32_t second, int32_t third) {
   const uint32_t kind = *Element<u32_be>(kFirstStreamKinds, first);
   const int32_t third_kind = int32_t(*Element<u32_be>(kThirdStreamKinds, third));
-  // The declarations are in rows of seven (by the first stream's kind),
-  // from two rows before kDeclarations; the row by the second and third
-  // streams' kinds.
+  // Rows of seven, starting two rows before kDeclarations.
   constexpr uint32_t kRowBytes = 7 * 4;
   constexpr uint32_t kFirstRow = kDeclarations - 2 * kRowBytes;
   int32_t row;
@@ -1384,7 +1357,7 @@ uint32_t VertexDeclaration(Guest& g, int32_t first, int32_t second, int32_t thir
   } else if (second == 11 && third_kind >= 0 && third_kind <= 2) {
     row = 4 - third_kind;
   } else {
-    // No declaration for these streams: the first of row 9.
+    // No match: the first of row 9.
     g.Call(sub_82586A00, kDeclarationError);  // DebugPrint
     return *Element<u32_be>(kFirstRow + 9 * kRowBytes, 0);
   }
@@ -1394,7 +1367,7 @@ uint32_t VertexDeclaration(Guest& g, int32_t first, int32_t second, int32_t thir
 uint32_t SharedVertexShader(uint32_t pair) { return SharedShader(kSharedShaders, pair); }
 uint32_t SharedPixelShader(uint32_t pair) { return SharedShader(kSharedShaders + 4, pair); }
 
-// `count` slots (-1: 64), all empty.
+// `count` -1 means 64.
 void XprListConstruct(Guest& g, XPRList* list, int32_t count) {
   list->vtable = XPRList::kVtable;
   list->items.first = 0;
@@ -1405,8 +1378,7 @@ void XprListConstruct(Guest& g, XPRList* list, int32_t count) {
   PointersAssign(g, &list->items, slots, 0);
 }
 
-// Model::Model: its XPR cleared, its XPR list (64 slots), skeleton and track
-// sets made, its other fields cleared.
+// Model::Model
 Model* ModelConstruct(Guest& g, Model* model) {
   model->vtable = kModelVtable;
   model->xpr = XPR{};
@@ -1429,8 +1401,7 @@ Model* ModelConstruct(Guest& g, Model* model) {
   return model;
 }
 
-// Model::~Model: what it loaded released, then its members destroyed, the
-// last first.
+// Model::~Model
 void ModelDestruct(Guest& g, Model* model) {
   model->vtable = kModelVtable;
   ModelRelease(g, model);
@@ -1444,8 +1415,6 @@ void ModelDestruct(Guest& g, Model* model) {
   XprFree(g, &model->xpr);  // XPR::~XPR
 }
 
-// Its blocks and shader pairs put on the pending frees, its words cleared,
-// and its XPR released.
 void ModelRelease(Guest& g, Model* model) {
   if (model->header_copy != 0) {
     FreeLater(g, model->header_copy);
@@ -1479,9 +1448,7 @@ void ModelRelease(Guest& g, Model* model) {
   XprFree(g, &model->xpr);
 }
 
-// Model::Load: what it had released, its mesh file parsed, the XPR file
-// (when given) made its XPR and put in its XPR list's slot 0, then its
-// weights rounded.
+// Model::Load
 void ModelLoad(Guest& g, Model* model, uint32_t file, uint32_t xpr_file) {
   ModelRelease(g, model);
   MeshParse(g, model, file);
@@ -1493,21 +1460,17 @@ void ModelLoad(Guest& g, Model* model, uint32_t file, uint32_t xpr_file) {
   NormalizeWeights(model);
 }
 
-// Model::MaterialCount: how many materials a shape's group has (group 0, or
-// any other number for group 1).
+// Model::MaterialCount: any nonzero group means group 1.
 uint32_t MaterialCount(Model* model, uint32_t shape, int32_t group) {
   return Materials(model, shape)->group_counts[group == 0 ? 0 : 1];
 }
 
-// Model::Material: material `index` of a shape's group.
+// Model::Material
 Material* ModelMaterial(Model* model, uint32_t shape, uint32_t index, int32_t group) {
   return Materials(model, shape)->InGroup(index, group == 0 ? 0 : 1);
 }
 
-// Each node's matrix made from its parent's, in node order: the root's by
-// the skeleton's matrix first; a plain node's by its parent's, with the
-// translation of the node it names; nodes of kind 8 and 16 by their own
-// functions; then the bones' by their parents' again.
+// Parents before children, in node order; bones last.
 void SkeletonUpdateNodeMatrices(Guest& g, Skeleton* skeleton) {
   MultiplyInto(g, skeleton->MatrixAt(skeleton->root_index), &skeleton->matrix);
   const uint32_t matrices = skeleton->matrices;
@@ -1543,13 +1506,10 @@ void SkeletonUpdateNodeMatrices(Guest& g, Skeleton* skeleton) {
   }
 }
 
-// Model::RecordShape: a shape's draws for one material group, recorded as
-// a chunk: the vertex declaration, streams and sampler state 28; then for
-// each material its shaders (with `set_shaders`), its vertex and pixel
-// constants, blend and render states, its textures, the optional constants
-// `vertex_scale` (c86) and `pixel_color` (c76) and the draw. Returns the
-// chunk's header slot, or 0 when the group has no materials. The frame
-// stays in guest memory: the model's draw hook gets the blend's address.
+// Model::RecordShape: one material group of a shape. Optional constants:
+// `vertex_scale` (c86), `pixel_color` (c76). Returns the chunk's header
+// slot, or 0. The frame stays in guest memory: the model's draw hook gets
+// the blend's address.
 uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
                           uint32_t set_shaders, uint32_t pixel_color, uint32_t vertex_scale) {
   Mesh* mesh = Element<Mesh>(model->meshes, shape);
@@ -1614,9 +1574,7 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
       }
     }
 
-    // Vertex c9-c13: each texture's color (x, y from the model's float4
-    // track value, its z kept for the pixel constants) or (0, 0, 0, 1),
-    // then the material's own color.
+    // Vertex c9-c13; each texture color's z goes to pixel c67.
     Put(g, kShaderConstants, 5, kVertexConstantsC9);
     CommandSlot* constants = Slots(g, 5);
     for (int32_t t = 0; t < material->texture_count; t++) {
@@ -1669,7 +1627,6 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
     Put(g, kRenderStates, 1, 0);
     Put(g, 56, material->cull_mode);
 
-    // Its textures from the model's XPR list, and their sampler states.
     const uint32_t textures = model->texture_provider.address;
     if (textures != 0 && material->texture_count != 0) {
       Put(g, kTextures, uint32_t(int32_t(material->texture_count)), 0);
@@ -1690,7 +1647,7 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
         Put(g, t, 0);
       }
     }
-    // The environment textures (two kinds, by the flags).
+    // Two environment texture kinds, by flag.
     const uint32_t environment_slots[2] = {6, 5};
     const uint32_t environment_flags[2] = {2, 4};
     for (int e = 0; e < 2; e++) {
@@ -1704,8 +1661,6 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
       }
     }
 
-    // The optional constants: c86 (the scale's first two and 1 / their
-    // span) and c76.
     if (vertex_scale != 0) {
       Put(g, kShaderConstants, 1, kVertexConstantC86);
       CommandSlot* slot = Slots(g, 1);
@@ -1723,7 +1678,6 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
       CopySlot(Slots(g, 1), pixel_color);
     }
 
-    // The draw.
     Put(g, kIndexBuffer, 1, 0);
     Slots(g, 1)->words[0] = AddressOf(&material->index_buffer);
     Put(g, kDraw, 1, 0);
@@ -1732,7 +1686,7 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
     draw->words[0] = material->draw_word_0;
     draw->words[2] = material->draw_word_8;
 
-    // The optional constants put back.
+    // Restore the optional constants.
     if (vertex_scale != 0) {
       Put(g, kShaderConstants, 1, kVertexConstantC86);
       CopySlot(Slots(g, 1), frame->vertex_scale_default);
@@ -1757,9 +1711,9 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
   }                                 \
   Guest g(ctx, base);
 
-// --- The shaders ---
+// --- Shaders ---
 
-// Shaders::LoadAll: every shader pair loaded, then the shared ones set.
+// Shaders::LoadAll
 extern "C" REX_FUNC(sub_820A0A88) {
   SBX_MODELS_FALLBACK(sub_820A0A88)
   *At<u32_be>(kShadersLoaded) = 0;
@@ -1772,21 +1726,20 @@ extern "C" REX_FUNC(sub_820A0A88) {
   At<u32_be>(kSharedShaders)[1] = kSharedPixelShaders;
 }
 
-// Shaders::LoadPair: r3 the vertex shader's file id, r4 the pair.
+// Shaders::LoadPair: r3 vertex shader file id, r4 pair.
 extern "C" REX_FUNC(sub_820A09D8) {
   SBX_MODELS_FALLBACK(sub_820A09D8)
   ShadersLoadPair(g, ctx.r3.u32, ctx.r4.u32);
 }
 
-// SetSharedShaders: r3 and r4 the shared shaders. Returns r3.
+// SetSharedShaders. Returns r3.
 extern "C" REX_FUNC(sub_8256F240) {
   SBX_MODELS_FALLBACK(sub_8256F240)
   At<u32_be>(kSharedShaders)[0] = ctx.r3.u32;
   At<u32_be>(kSharedShaders)[1] = ctx.r4.u32;
 }
 
-// SharedVertexShader and SharedPixelShader: r3 a pair; its shader, or 0
-// before they're set.
+// SharedVertexShader and SharedPixelShader: 0 before they're set.
 extern "C" REX_FUNC(sub_8256F258) {
   SBX_MODELS_FALLBACK(sub_8256F258)
   ctx.r3.u64 = game::SharedVertexShader(ctx.r3.u32);
@@ -1797,8 +1750,7 @@ extern "C" REX_FUNC(sub_8256F280) {
   ctx.r3.u64 = game::SharedPixelShader(ctx.r3.u32);
 }
 
-// VertexDeclaration: r3, r4, r5 a shape's three stream types. Its vertex
-// declaration.
+// VertexDeclaration
 extern "C" REX_FUNC(sub_8256F2A8) {
   SBX_MODELS_FALLBACK(sub_8256F2A8)
   ctx.r3.u64 = game::VertexDeclaration(g, ctx.r3.s32, ctx.r4.s32, ctx.r5.s32);
@@ -1806,7 +1758,7 @@ extern "C" REX_FUNC(sub_8256F2A8) {
 
 // --- Part models ---
 
-// PartModel::PartModel: r3 the part. Returns it.
+// PartModel::PartModel
 extern "C" REX_FUNC(sub_820CE6E8) {
   SBX_MODELS_FALLBACK(sub_820CE6E8)
   PartModel* part = At<PartModel>(ctx.r3.u32);
@@ -1816,7 +1768,7 @@ extern "C" REX_FUNC(sub_820CE6E8) {
   ctx.r3.u64 = AddressOf(part);
 }
 
-// PartModel::~PartModel: r3 the part.
+// PartModel::~PartModel
 extern "C" REX_FUNC(sub_820CE750) {
   SBX_MODELS_FALLBACK(sub_820CE750)
   PartModel* part = At<PartModel>(ctx.r3.u32);
@@ -1825,13 +1777,13 @@ extern "C" REX_FUNC(sub_820CE750) {
   game::ModelDestruct(g, &part->model);
 }
 
-// PartModel::Clear: r3 the part. Returns it.
+// PartModel::Clear. Returns r3.
 extern "C" REX_FUNC(sub_820CE788) {
   SBX_MODELS_FALLBACK(sub_820CE788)
   ClearPartModel(At<PartModel>(ctx.r3.u32));
 }
 
-// Model::SetVinylTextures: r3 the part, r4 and r5 the textures. Returns r3.
+// Model::SetVinylTextures. Returns r3.
 extern "C" REX_FUNC(sub_820CE7B8) {
   SBX_MODELS_FALLBACK(sub_820CE7B8)
   PartModel* part = At<PartModel>(ctx.r3.u32);
@@ -1839,10 +1791,9 @@ extern "C" REX_FUNC(sub_820CE7B8) {
   part->vinyl_textures[1] = ctx.r5.u32;
 }
 
-// --- The memory blocks ---
+// --- Memory blocks ---
 
-// ScopedLock::ScopedLock: r3 the lock holder, r4 the lock, taken. Returns
-// r3.
+// ScopedLock::ScopedLock
 extern "C" REX_FUNC(sub_82574180) {
   SBX_MODELS_FALLBACK(sub_82574180)
   ScopedLock* holder = At<ScopedLock>(ctx.r3.u32);
@@ -1851,14 +1802,13 @@ extern "C" REX_FUNC(sub_82574180) {
   ctx.r3.u64 = AddressOf(holder);
 }
 
-// ScopedLock::~ScopedLock: r3 the holder; its lock let go.
+// ScopedLock::~ScopedLock
 extern "C" REX_FUNC(sub_825741B8) {
   SBX_MODELS_FALLBACK(sub_825741B8)
   g.Call(sub_8258C4A8, At<ScopedLock>(ctx.r3.u32)->lock);  // Unlock
 }
 
-// Memory::AllocPhysical: r3 bytes, r4 XMemAlloc's attributes. The block
-// after its header, or 0.
+// Memory::AllocPhysical: r4 is XMemAlloc's attributes.
 extern "C" REX_FUNC(sub_82573CC8) {
   SBX_MODELS_FALLBACK(sub_82573CC8)
   const uint32_t bytes = ctx.r3.u32;
@@ -1866,13 +1816,13 @@ extern "C" REX_FUNC(sub_82573CC8) {
   ctx.r3.u64 = AllocPhysical(g, bytes, attributes);
 }
 
-// Memory::FreeLater: r3 a block; put on the pending frees.
+// Memory::FreeLater
 extern "C" REX_FUNC(sub_82574010) {
   SBX_MODELS_FALLBACK(sub_82574010)
   FreeLater(g, ctx.r3.u32);
 }
 
-// Memory::FreePhysicalLater: r3 a physical block, r4 its attributes.
+// Memory::FreePhysicalLater
 extern "C" REX_FUNC(sub_82574098) {
   SBX_MODELS_FALLBACK(sub_82574098)
   const uint32_t block = ctx.r3.u32;
@@ -1880,8 +1830,7 @@ extern "C" REX_FUNC(sub_82574098) {
   FreePhysicalLater(g, block, attributes);
 }
 
-// PendingFrees::Insert: r3 the list, r4 the node to insert before, r5 the
-// value's address.
+// PendingFrees::Insert: r4 is the node to insert before.
 extern "C" REX_FUNC(sub_82573F98) {
   SBX_MODELS_FALLBACK(sub_82573F98)
   PtrList* list = At<PtrList>(ctx.r3.u32);
@@ -1890,7 +1839,7 @@ extern "C" REX_FUNC(sub_82573F98) {
   PendingFreesInsert(g, list, where, value);
 }
 
-// PendingFrees::IncSize: r3 the list, r4 how many more.
+// PendingFrees::IncSize
 extern "C" REX_FUNC(sub_82573EF8) {
   SBX_MODELS_FALLBACK(sub_82573EF8)
   PtrList* list = At<PtrList>(ctx.r3.u32);
@@ -1900,13 +1849,13 @@ extern "C" REX_FUNC(sub_82573EF8) {
 
 // --- XPRs ---
 
-// XPR::XPR: r3 the XPR, empty. Returns it.
+// XPR::XPR
 extern "C" REX_FUNC(sub_8257C780) {
   SBX_MODELS_FALLBACK(sub_8257C780)
   game::XprConstruct(At<XPR>(ctx.r3.u32));
 }
 
-// XPR::~XPR and XPR::Release: r3 the XPR; its blocks freed.
+// XPR::~XPR and XPR::Release
 extern "C" REX_FUNC(sub_8257CA60) {
   SBX_MODELS_FALLBACK(sub_8257CA60)
   game::XprFree(g, At<XPR>(ctx.r3.u32));
@@ -1917,7 +1866,7 @@ extern "C" REX_FUNC(sub_8257C9C0) {
   game::XprFree(g, At<XPR>(ctx.r3.u32));
 }
 
-// XPR::FindTexture: r3 the XPR, r4 a name. That resource, or 0.
+// XPR::FindTexture: case-insensitive.
 extern "C" REX_FUNC(sub_8257C7A0) {
   SBX_MODELS_FALLBACK(sub_8257C7A0)
   XPR* xpr = At<XPR>(ctx.r3.u32);
@@ -1925,20 +1874,33 @@ extern "C" REX_FUNC(sub_8257C7A0) {
   ctx.r3.u64 = XprFindTexture(g, xpr, name);
 }
 
-// Resource::Relocate: r3 a resource's header, r4 its data's address.
+// Resource::Relocate
 extern "C" REX_FUNC(sub_82354B30) {
   SBX_MODELS_FALLBACK(sub_82354B30)
   RelocateResource(g, At<GpuResource>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// TextureHeader::Relocate: r3 a texture header, r4 its data's address, r5
-// its mips'.
+// DynamicVertices::Allocate. With --native_models off the space is still
+// marked written for the renderer.
+extern "C" REX_FUNC(sub_82570568) {
+  REX_FUNC_PROLOGUE();
+  const uint32_t bytes = ctx.r4.u32;
+  if (!On()) {
+    __imp__sub_82570568(ctx, base);
+    renderer::Buffers_RecordWrite(ctx.r3.u32, bytes, kDynamicVerticesAllocate);
+    return;
+  }
+  Guest g(ctx, base);
+  ctx.r3.u64 = DynamicVerticesAllocate(g, At<u32_be>(ctx.r3.u32), bytes);
+}
+
+// TextureHeader::Relocate
 extern "C" REX_FUNC(sub_82354AC8) {
   SBX_MODELS_FALLBACK(sub_82354AC8)
   RelocateTexture(At<GpuResource>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-// TextureHeader::MipLevelCount: r3 a texture header.
+// TextureHeader::MipLevelCount
 extern "C" REX_FUNC(sub_822A3150) {
   SBX_MODELS_FALLBACK(sub_822A3150)
   ctx.r3.u64 = MipLevelCount(At<GpuResource>(ctx.r3.u32));
@@ -1946,7 +1908,7 @@ extern "C" REX_FUNC(sub_822A3150) {
 
 // --- XPR lists ---
 
-// XPRList::XPRList: r3 the list, r4 its slot count (-1: 64). Returns it.
+// XPRList::XPRList: slot count -1 means 64.
 extern "C" REX_FUNC(sub_8257A150) {
   SBX_MODELS_FALLBACK(sub_8257A150)
   XPRList* list = At<XPRList>(ctx.r3.u32);
@@ -1954,13 +1916,13 @@ extern "C" REX_FUNC(sub_8257A150) {
   ctx.r3.u64 = AddressOf(list);
 }
 
-// XPRList::~XPRList: r3 the list.
+// XPRList::~XPRList
 extern "C" REX_FUNC(sub_82579948) {
   SBX_MODELS_FALLBACK(sub_82579948)
   XprListDestruct(g, At<XPRList>(ctx.r3.u32));
 }
 
-// XPRList::Get (vtable slot 3): r3 the list, r4 a slot. Its XPR, or 0.
+// XPRList::Get (vtable slot 3)
 extern "C" REX_FUNC(sub_82579FB8) {
   SBX_MODELS_FALLBACK(sub_82579FB8)
   const PointerVector& items = At<XPRList>(ctx.r3.u32)->items;
@@ -1968,8 +1930,7 @@ extern "C" REX_FUNC(sub_82579FB8) {
   ctx.r3.u64 = items.first != 0 && slot < items.Size() ? uint32_t(*Element<u32_be>(items.first, slot)) : 0;
 }
 
-// The vector's at: r3 the vector, r4 an index. The element's address
-// (std::_Xran, which throws, for one out of range).
+// PointerVector::at
 extern "C" REX_FUNC(sub_82579F48) {
   SBX_MODELS_FALLBACK(sub_82579F48)
   PointerVector* vector = At<PointerVector>(ctx.r3.u32);
@@ -1980,19 +1941,19 @@ extern "C" REX_FUNC(sub_82579F48) {
   ctx.r3.u64 = vector->first + index * 4;
 }
 
-// The vector's reserve: r3 the vector, r4 the count.
+// PointerVector::reserve
 extern "C" REX_FUNC(sub_82579E70) {
   SBX_MODELS_FALLBACK(sub_82579E70)
   PointersReserve(g, At<PointerVector>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// The vector's allocate: r4 the count. The storage.
+// PointerVector::allocate
 extern "C" REX_FUNC(sub_82576800) {
   SBX_MODELS_FALLBACK(sub_82576800)
   ctx.r3.u64 = PointersAllocate(g, At<PointerVector>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// The vector's assign: r3 the vector, r4 the count, r5 the value's address.
+// PointerVector::assign
 extern "C" REX_FUNC(sub_8257A0D0) {
   SBX_MODELS_FALLBACK(sub_8257A0D0)
   PointerVector* vector = At<PointerVector>(ctx.r3.u32);
@@ -2001,8 +1962,7 @@ extern "C" REX_FUNC(sub_8257A0D0) {
   PointersAssign(g, vector, count, value);
 }
 
-// The vector's insert of copies: r3 the vector, r4 where, r5 how many, r6
-// the value's address.
+// PointerVector::insert (n copies)
 extern "C" REX_FUNC(sub_82579B98) {
   SBX_MODELS_FALLBACK(sub_82579B98)
   PointerVector* vector = At<PointerVector>(ctx.r3.u32);
@@ -2012,7 +1972,7 @@ extern "C" REX_FUNC(sub_82579B98) {
   PointersInsertN(g, vector, where, count, value);
 }
 
-// The vector's clear: r3 the vector. Returns its first element's address.
+// PointerVector::clear
 extern "C" REX_FUNC(sub_825768C0) {
   SBX_MODELS_FALLBACK(sub_825768C0)
   ctx.r3.u64 = PointersClear(At<PointerVector>(ctx.r3.u32));
@@ -2020,19 +1980,19 @@ extern "C" REX_FUNC(sub_825768C0) {
 
 // --- Models ---
 
-// Model::Model: r3 the model. Returns it.
+// Model::Model
 extern "C" REX_FUNC(sub_8257A1C0) {
   SBX_MODELS_FALLBACK(sub_8257A1C0)
   ctx.r3.u64 = AddressOf(game::ModelConstruct(g, At<Model>(ctx.r3.u32)));
 }
 
-// Model::~Model: r3 the model.
+// Model::~Model
 extern "C" REX_FUNC(sub_8257A858) {
   SBX_MODELS_FALLBACK(sub_8257A858)
   game::ModelDestruct(g, At<Model>(ctx.r3.u32));
 }
 
-// Model::Load: r3 the model, r4 its mesh file, r5 an XPR file or 0.
+// Model::Load: r5 is an XPR file or 0.
 extern "C" REX_FUNC(sub_8257C238) {
   SBX_MODELS_FALLBACK(sub_8257C238)
   Model* model = At<Model>(ctx.r3.u32);
@@ -2041,7 +2001,7 @@ extern "C" REX_FUNC(sub_8257C238) {
   game::ModelLoad(g, model, file, xpr_file);
 }
 
-// Mesh::Parse: r3 the model, r4 its mesh file.
+// Mesh::Parse
 extern "C" REX_FUNC(sub_8257BD58) {
   SBX_MODELS_FALLBACK(sub_8257BD58)
   Model* model = At<Model>(ctx.r3.u32);
@@ -2049,21 +2009,19 @@ extern "C" REX_FUNC(sub_8257BD58) {
   MeshParse(g, model, file);
 }
 
-// Model::Release: r3 the model; what it loaded freed.
+// Model::Release
 extern "C" REX_FUNC(sub_8257A270) {
   SBX_MODELS_FALLBACK(sub_8257A270)
   game::ModelRelease(g, At<Model>(ctx.r3.u32));
 }
 
-// Model::MaterialCount: r3 the model, r4 a shape, r5 the group. How many
-// materials the group has.
+// Model::MaterialCount
 extern "C" REX_FUNC(sub_8257A3D8) {
   SBX_MODELS_FALLBACK(sub_8257A3D8)
   ctx.r3.u64 = game::MaterialCount(At<Model>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
-// Model::Material: r3 the model, r4 a shape, r5 an index, r6 the group.
-// That material.
+// Model::Material
 extern "C" REX_FUNC(sub_8257A420) {
   SBX_MODELS_FALLBACK(sub_8257A420)
   ctx.r3.u64 = AddressOf(game::ModelMaterial(At<Model>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.s32));
@@ -2071,14 +2029,13 @@ extern "C" REX_FUNC(sub_8257A420) {
 
 // --- Skeletons over a node file ---
 
-// NodeFile::View: r3 the view, r4 the node file.
+// NodeFile::View
 extern "C" REX_FUNC(sub_82587928) {
   SBX_MODELS_FALLBACK(sub_82587928)
   NodeFileViewOf(At<NodeFileView>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// SkeletonBase::SetUp: r3 the skeleton, r4 the node file, r5 matrices or
-// 0, r6 the instance count.
+// SkeletonBase::SetUp
 extern "C" REX_FUNC(sub_82580098) {
   SBX_MODELS_FALLBACK(sub_82580098)
   Skeleton* skeleton = At<Skeleton>(ctx.r3.u32);
@@ -2088,7 +2045,7 @@ extern "C" REX_FUNC(sub_82580098) {
   SkeletonSetUp(g, skeleton, file, matrices, instances);
 }
 
-// Skeleton::Bind: r3 the skeleton, r4 the node file, r5 matrices or 0.
+// Skeleton::Bind
 extern "C" REX_FUNC(sub_8257F1D8) {
   SBX_MODELS_FALLBACK(sub_8257F1D8)
   Skeleton* skeleton = At<Skeleton>(ctx.r3.u32);
@@ -2097,15 +2054,13 @@ extern "C" REX_FUNC(sub_8257F1D8) {
   SkeletonBind(g, skeleton, file, matrices);
 }
 
-// Skeleton::ResetPose: r3 the skeleton.
+// Skeleton::ResetPose
 extern "C" REX_FUNC(sub_8257F2A8) {
   SBX_MODELS_FALLBACK(sub_8257F2A8)
   SkeletonResetPose(g, At<Skeleton>(ctx.r3.u32));
 }
 
-// Model::RecordMaterials: r3 a car part's model, r4 a shape, r5 the
-// material group, r6 whether to set the shaders. The chunk's header slot,
-// or 0.
+// Model::RecordMaterials
 extern "C" REX_FUNC(sub_820CEA60) {
   SBX_MODELS_FALLBACK(sub_820CEA60)
   PartModel* part = At<PartModel>(ctx.r3.u32);
@@ -2115,9 +2070,7 @@ extern "C" REX_FUNC(sub_820CEA60) {
   ctx.r3.u64 = ModelRecordMaterials(g, part, shape, group, set_shaders);
 }
 
-// Model::RecordShape: r3 the model, r4 a shape, r5 the material group, r6
-// whether to set the shaders, r7 a pixel constant (c76) or 0, r8 a vertex
-// scale (c86) or 0. The chunk's header slot, or 0.
+// Model::RecordShape
 extern "C" REX_FUNC(sub_8257AE50) {
   SBX_MODELS_FALLBACK(sub_8257AE50)
   Model* model = At<Model>(ctx.r3.u32);
@@ -2129,13 +2082,13 @@ extern "C" REX_FUNC(sub_8257AE50) {
   ctx.r3.u64 = game::ModelRecordShape(g, model, shape, group, set_shaders, pixel_color, vertex_scale);
 }
 
-// Skeleton::LocalMatrices: r3 the skeleton.
+// Skeleton::LocalMatrices
 extern "C" REX_FUNC(sub_8257F410) {
   SBX_MODELS_FALLBACK(sub_8257F410)
   SkeletonLocalMatrices(g, At<Skeleton>(ctx.r3.u32));
 }
 
-// Skeleton::UpdateNodeMatrices: r3 the skeleton.
+// Skeleton::UpdateNodeMatrices
 extern "C" REX_FUNC(sub_82581AA8) {
   SBX_MODELS_FALLBACK(sub_82581AA8)
   game::SkeletonUpdateNodeMatrices(g, At<Skeleton>(ctx.r3.u32));

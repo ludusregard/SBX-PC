@@ -1,11 +1,6 @@
-// The garage stand's car as our own C++ (--native_stand_models, on by
-// default): the setters the tuning screens change it through (parts,
-// interior, paint, decals, stickers, lights, wheels and tires, each then
-// re-applied), the second wheels' steps and the wheel models' tire textures
-// and grades, and the stage's scene model made.
-//
-// The re-applies (SceneModel::ApplyRecord, ApplyPaint and the others) are
-// the scene models' and load poll's C++, called directly.
+// The garage stand's car (--native_stand_models): the setters the tuning
+// screens change it through, the second wheels' steps and the stage's
+// scene model.
 
 #include "game/stand_models.h"
 
@@ -14,22 +9,19 @@
 #include "game/physics.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
+#include "hooks/unlock_cut_cars.h"
 
 #include <algorithm>
 #include <bit>
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_stand_models, true, "Overrides", "Cars",
-                 "Our own C++ for the garage stand's car (the tuning "
-                 "screens' setters for parts, interior, paint, decals, stickers, lights, "
-                 "wheels and tires, the second wheels' steps) instead of the recompiled "
-                 "functions; the re-applies run as their own flags say");
+SBX_SETTING_BOOL(native_stand_models, true, "Overrides", "Cars", "Garage stand car.");
 
 namespace {
 
 using game::CarData;
-using game::CarSceneState;
+using game::CarScene;
 using game::GarageStage;
 using game::GarageStageHolder;
 using game::GaugeChoice;
@@ -57,13 +49,11 @@ bool On() { return SBX_GET(native_stand_models); }
 constexpr uint32_t kCarScene = 0x826B2B24;  // Holds the car scene (the second set).
 constexpr uint32_t kStageModelPool = 7;
 
-// Read-only image constants.
 constexpr float kOne = 1.0f;            // 0x82000A20
 constexpr float kLightsOnValue = 0.0f;  // 0x82000A24
 constexpr float kFlipScale = -1.0f;     // 0x82001BD8
 
-// The tuning screen, as far as the stand's steps read it: the save data
-// whose garage car it shows, and the second wheels' step.
+// The tuning screen, as far as the stand's steps read it.
 struct TuningScreen {
   uint8_t unknown_0[18904];
   ptr<game::SaveData> save;
@@ -77,34 +67,31 @@ GarageStageHolder* CurrentHolder() {
   return At<StandScreens>(*At<u32_be>(game::kStandScreens))->holder;
 }
 
-// The stage's scene model: ScenePools::GetB on the car scene's pool 7.
+// ScenePools::GetB
 SceneModel* StageModel(Guest& g, GarageStageHolder* holder) {
   const uint32_t scene = *At<u32_be>(kCarScene);
   return At<SceneModel>(g.Call(sub_820C59D8, scene, kStageModelPool,
                                uint32_t(holder->stage->model_index)));
 }
 
-// SceneModel::ApplyRecord: the model rebuilt from its record (0 while it's
-// still loading).
+// SceneModel::ApplyRecord: 0 while the model is still loading.
 uint32_t ApplyRecord(Guest& g, SceneModel* model) { return game::SceneModelApplyRecord(g, model); }
 
 InteriorRecord& Interior(SceneModel* model) { return model->record.interior; }
 
-// The interior record's gauge choice `choice`. Not checked, as the original.
+// Not range-checked, as in the original.
 GaugeChoice& Choice(SceneModel* model, uint32_t choice) { return Interior(model).Gauge(choice); }
 
-// The car record's layer `index`: the first six are the decals, then eight
-// groups of six stickers.
+// The first six layers are the decals, then eight groups of six stickers.
 RecordLayer& Layer(SceneModel* model, uint32_t index) {
-  // Not checked, as the original (the address wraps in guest memory).
+  // Not range-checked, as in the original (the address wraps in guest memory).
   return *guest::Element<RecordLayer>(AddressOf(model->record.car.layers), index);
 }
 
 // --- The stage's model ---
 
-// GarageStage::MakeModel's 4,384-byte frame: the record it makes the model
-// from, at the original's +80 (in guest memory: the model's set-up copies
-// it with memcpy).
+// GarageStage::MakeModel's frame. The record stays in guest memory because
+// the model's set-up copies it with memcpy.
 struct MakeModelFrame {
   uint8_t unknown_0[80];
   SceneModelRecord record;
@@ -113,18 +100,12 @@ struct MakeModelFrame {
 GUEST_OFFSET(MakeModelFrame, record, 80);
 GUEST_SIZE(MakeModelFrame, 4384);
 
-// GarageStage::MakeModel: unless the stage has its model, a fresh record
-// (its block `block`) made into a scene model in pool 7, its draw word set.
+// GarageStage::MakeModel
 //
-// The record's constructor and reset leave a few bytes unwritten; of those,
-// SceneModelRecord::Copy carries only the cockpit record's interior variant
-// (+20) into the model. The original left whatever the stack held there.
-// Nothing reads it before it's set: the model's cockpit record is read only
-// by SceneCockpit::SetUp (then Cockpit::BindTextures), which only
-// SceneModel::Build and ApplyRecord reach, each after filling the record in
-// (the variant from the car record); the tuning screen's backup copy of
-// the record never reads it. The record is cleared first, so those bytes
-// are 0.
+// The record's constructor and reset leave a few bytes unwritten, and the
+// original left stack garbage in the cockpit record's interior variant
+// (+20). Nothing reads it before SceneModel::Build or ApplyRecord fills it
+// in. The record is cleared first here, so those bytes are 0.
 void MakeModel(Guest& g, GarageStageHolder* holder, uint32_t block, uint32_t draw_word) {
   const uint32_t scene = *At<u32_be>(kCarScene);
   if (holder->stage->has_model != 0) {
@@ -138,17 +119,17 @@ void MakeModel(Guest& g, GarageStageHolder* holder, uint32_t block, uint32_t dra
   record->car.unknown_0 = int32_t(block);
   holder->stage->model_index = g.Call(sub_820C5868, scene, kStageModelPool, 0u);  // ScenePools::ClaimB
   SceneModel* model = At<SceneModel>(game::ScenePoolsSetUpB(
-      g, At<CarSceneState>(scene), kStageModelPool, holder->stage->model_index, AddressOf(record)));
+      g, At<CarScene>(scene), kStageModelPool, holder->stage->model_index, AddressOf(record)));
   model->unknown_4296 = draw_word;
   holder->stage->draw_word = draw_word;
   holder->stage->has_model = 1;
   At<StandScreens>(*At<u32_be>(game::kStandScreens))->unknown_20 = 1;
 }
 
-// --- The parts and the interior (each then re-applied) ---
+// --- The parts and the interior ---
 
-// GarageStage::SetPart: the parts record's word for a part slot (0 to 15;
-// slots 6 and 7, and 8 and 9, share a word; 13 has none).
+// GarageStage::SetPart: slots 6 and 7, and 8 and 9, share a word; 13 has
+// none.
 constexpr int kPartWord[16] = {0, 1, 2, 3, 4, 5, 6, 6, 7, 7, 8, 9, 10, -1, 11, 12};
 
 uint32_t SetPart(Guest& g, GarageStageHolder* holder, uint32_t slot, uint32_t word) {
@@ -159,8 +140,7 @@ uint32_t SetPart(Guest& g, GarageStageHolder* holder, uint32_t slot, uint32_t wo
   return ApplyRecord(g, model);
 }
 
-// GarageStage::SetParts: six of the parts record's words, and the aero
-// set's word cleared.
+// GarageStage::SetParts: parts[6] is the aero set's word.
 uint32_t SetParts(Guest& g, GarageStageHolder* holder, const uint32_t (&words)[6]) {
   SceneModel* model = StageModel(g, holder);
   u32_be* parts = model->record.parts.unknown_0;
@@ -174,16 +154,14 @@ uint32_t SetParts(Guest& g, GarageStageHolder* holder, const uint32_t (&words)[6
   return ApplyRecord(g, model);
 }
 
-// GarageStage::SetInteriorClass: the interior's class from a value: 0 below
-// 3, 1 below 7, else 2. Not re-applied.
+// GarageStage::SetInteriorClass: not re-applied.
 SceneModel* SetInteriorClass(Guest& g, GarageStageHolder* holder, int32_t value) {
   SceneModel* model = StageModel(g, holder);
   Interior(model).unknown_0[1] = value >= 7 ? 2 : value >= 3 ? 1 : 0;
   return model;
 }
 
-// GarageStage::SetInteriorWord: one of three interior words by a kind (1,
-// 4 or 5; others none).
+// GarageStage::SetInteriorWord
 uint32_t SetInteriorWord(Guest& g, GarageStageHolder* holder, int32_t kind, uint32_t word) {
   SceneModel* model = StageModel(g, holder);
   InteriorRecord& interior = Interior(model);
@@ -197,8 +175,7 @@ uint32_t SetInteriorWord(Guest& g, GarageStageHolder* holder, int32_t kind, uint
   return ApplyRecord(g, model);
 }
 
-// GarageStage::SetInteriorLevel: two interior words from a level: 0 below
-// 3, 1 below 6, else 2; and 0 below 1, else 1.
+// GarageStage::SetInteriorLevel
 uint32_t SetInteriorLevel(Guest& g, GarageStageHolder* holder, int32_t level) {
   SceneModel* model = StageModel(g, holder);
   InteriorRecord& interior = Interior(model);
@@ -207,8 +184,7 @@ uint32_t SetInteriorLevel(Guest& g, GarageStageHolder* holder, int32_t level) {
   return ApplyRecord(g, model);
 }
 
-// GarageStage::SetInteriorPair: the interior's part index and the word
-// before it.
+// GarageStage::SetInteriorPair
 uint32_t SetInteriorPair(Guest& g, GarageStageHolder* holder, uint32_t index, uint32_t word) {
   SceneModel* model = StageModel(g, holder);
   Interior(model).unknown_100 = int32_t(index);
@@ -216,8 +192,7 @@ uint32_t SetInteriorPair(Guest& g, GarageStageHolder* holder, uint32_t index, ui
   return ApplyRecord(g, model);
 }
 
-// GarageStage::SetChoice and ClearChoice: one of the interior's gauge
-// choices on (with its image and texture) or off.
+// GarageStage::SetChoice and ClearChoice
 uint32_t SetChoice(Guest& g, GarageStageHolder* holder, uint32_t choice, uint32_t image,
                    uint32_t texture) {
   SceneModel* model = StageModel(g, holder);
@@ -234,29 +209,27 @@ uint32_t ClearChoice(Guest& g, GarageStageHolder* holder, uint32_t choice) {
   return ApplyRecord(g, model);
 }
 
-// GarageStage::SetAero and SetAero2: a word of the car record's tail.
+// GarageStage::SetAero and SetAero2
 uint32_t SetCarWord(Guest& g, GarageStageHolder* holder, int index, uint32_t word) {
   SceneModel* model = StageModel(g, holder);
   model->record.car.unknown_3676[index] = word;
   return ApplyRecord(g, model);
 }
 
-// SceneInterior::SetRecord: the record copied into the interior and into
-// the first set's interior. Returns the second memcpy's answer.
+// SceneInterior::SetRecord: also copies into the first set's interior.
+// Returns the second memcpy's result.
 uint32_t SceneInteriorSetRecord(Guest& g, PolledInterior* interior, const InteriorRecord* record) {
   const uint32_t bytes = uint32_t(sizeof(InteriorRecord));
   g.Call(sub_8258CB90, &interior->record, record, bytes);  // memcpy
   return g.Call(sub_8258CB90, &interior->interior->record, record, bytes);  // memcpy
 }
 
-// SceneModel::ApplyInterior: the model's interior record given to its
-// interior.
+// SceneModel::ApplyInterior
 uint32_t ApplyInterior(Guest& g, SceneModel* model) {
   return SceneInteriorSetRecord(g, model->interior, &model->record.interior);
 }
 
-// GarageStage::SetAccessory: the interior's accessory (3 none) and the word
-// after it, then the interior re-applied.
+// GarageStage::SetAccessory: accessory 3 is none.
 uint32_t SetAccessory(Guest& g, GarageStageHolder* holder, int32_t accessory, uint32_t word) {
   SceneModel* model = StageModel(g, holder);
   Interior(model).accessory = accessory;
@@ -266,11 +239,10 @@ uint32_t SetAccessory(Guest& g, GarageStageHolder* holder, int32_t accessory, ui
 
 // --- Paint, decals, stickers, lights ---
 
-// GarageStage::SetColor0 to SetColor5: one of the car record's three paint
-// colors (pieces 0 to 2, and again 3 to 5), then the body's paint applied
-// (0 to 2) or the wheels' (3 to 5: those read the wheels' own colors, so
-// the color set shows only at the next body paint; the game never passes
-// 3 to 5).
+// GarageStage::SetColor0 to SetColor5: pieces 3 to 5 set the same colors
+// as 0 to 2 but apply the wheels' paint, which reads the wheels' own colors,
+// so the change shows only at the next body paint. The game never passes
+// 3 to 5.
 void SetColor(Guest& g, GarageStageHolder* holder, uint32_t piece, float h, float s, float v) {
   SceneModel* model = StageModel(g, holder);
   Vector& color = model->record.car.unknown_16[piece % 3];
@@ -285,9 +257,8 @@ void SetColor(Guest& g, GarageStageHolder* holder, uint32_t piece, float h, floa
   }
 }
 
-// GarageStage::SetDecalA and SetDecalB: one of three decals (entry 0 to 2
-// is layer 2, 1, 0 for A; 5, 4, 3 for B): its two words, position, angle and
-// size (x mirrored when `flip` is set). Not re-applied.
+// GarageStage::SetDecalA and SetDecalB: entries 0 to 2 are layers 2, 1, 0
+// for A and 5, 4, 3 for B. Not re-applied.
 SceneModel* SetDecal(Guest& g, GarageStageHolder* holder, uint32_t first_layer, uint32_t entry,
                      uint32_t word, uint32_t flip, float x, float y, float angle, float size) {
   SceneModel* model = StageModel(g, holder);
@@ -305,9 +276,8 @@ SceneModel* SetDecal(Guest& g, GarageStageHolder* holder, uint32_t first_layer, 
   return model;
 }
 
-// GarageStage::SetSticker: sticker `slot` of area 0 to 6 (any other area
-// the last group): its layer's kind (the area's), id, flag, position, angle
-// and size. Not re-applied (its caller reloads the decals after its five).
+// GarageStage::SetSticker: an area outside 0 to 6 uses the last group. Not
+// re-applied; the caller reloads the decals after its five.
 constexpr uint32_t kStickerKinds[7] = {8, 2, 1, 3, 4, 7, 6};
 constexpr uint32_t kLastStickerKind = 5;
 
@@ -335,20 +305,18 @@ SceneModel* SetSticker(Guest& g, GarageStageHolder* holder, const Sticker& stick
   return model;
 }
 
-// GarageStage::SetDecalWord: the car record's last tail word, then the
-// decals reloaded (the model fetched again).
+// GarageStage::SetDecalWord: the model is fetched again for the reload.
 void SetDecalWord(Guest& g, GarageStageHolder* holder, uint32_t word) {
   StageModel(g, holder)->record.car.unknown_3676[3] = word;
   game::SceneModelReloadDecals(g, StageModel(g, holder));
 }
 
-// SceneParts::LightValue: the value kept after the headlights' points.
+// SceneParts::LightValue
 float LightValue(const PartsPoints& points) {
   return reinterpret_cast<const f32_be&>(points.unknown_27664[0]);
 }
 
-// GarageStage::SetLightsOn: on, the model's light value 0.0; off, the
-// parts' own.
+// GarageStage::SetLightsOn
 SceneModel* SetLightsOn(Guest& g, GarageStageHolder* holder, uint32_t on) {
   SceneModel* model = StageModel(g, holder);
   if (on != 0) {
@@ -361,8 +329,7 @@ SceneModel* SetLightsOn(Guest& g, GarageStageHolder* holder, uint32_t on) {
   return model;
 }
 
-// GarageStage::ClearLightKit: a light kit group's texture word cleared (0
-// to 2, or 3 for all three), then the light kit applied.
+// GarageStage::ClearLightKit: group 3 clears all three.
 uint32_t ClearLightKit(Guest& g, GarageStageHolder* holder, int32_t group) {
   SceneModel* model = StageModel(g, holder);
   auto& colors = model->record.pool4.colors;
@@ -378,21 +345,18 @@ uint32_t ClearLightKit(Guest& g, GarageStageHolder* holder, int32_t group) {
 
 // --- The wheels ---
 
-// Wheels::SetRecord: the wheel models' record set from a scene wheels'
-// (memcpy's answer).
+// Wheels::SetRecord: returns memcpy's result.
 uint32_t WheelsSetRecord(Guest& g, PolledWheels* wheels) {
   return game::WheelsSetRecord(g, wheels->wheels, AddressOf(&wheels->record));
 }
 
-// Wheels::SetTireTextures: each tire's texture set from its grade, on every
-// pass (PartModel::SetTexture, r5 -1).
+// Wheels::SetTireTextures: PartModel::SetTexture with -1 for every pass.
 uint32_t WheelsSetTireTextures(Guest& g, Wheels* models) {
   g.Call(sub_820D1420, &models->loads.parts_48[0], models->record.unknown_4[2], -1);
   return g.Call(sub_820D1420, &models->loads.parts_48[1], models->record.unknown_28, -1);
 }
 
-// SceneWheels::SetTireGrades: the front and rear tire grades, the models'
-// record set from them, then their textures.
+// SceneWheels::SetTireGrades
 uint32_t SceneWheelsSetTireGrades(Guest& g, PolledWheels* wheels, uint32_t front,
                                   uint32_t rear) {
   wheels->record.unknown_4[2] = front;
@@ -401,8 +365,7 @@ uint32_t SceneWheelsSetTireGrades(Guest& g, PolledWheels* wheels, uint32_t front
   return WheelsSetTireTextures(g, wheels->wheels);
 }
 
-// GarageStage::SetTireGrade: the front (1), rear (2) or both (0) tires'
-// grade, then the wheels' grades set from the record.
+// GarageStage::SetTireGrade: `which` 1 front, 2 rear, 0 both.
 uint32_t SetTireGrade(Guest& g, GarageStageHolder* holder, int32_t which, uint32_t grade) {
   SceneModel* model = StageModel(g, holder);
   WheelsRecord& record = model->record.wheels;
@@ -415,8 +378,7 @@ uint32_t SetTireGrade(Guest& g, GarageStageHolder* holder, int32_t which, uint32
   return SceneWheelsSetTireGrades(g, model->wheels, record.unknown_4[2], record.unknown_28);
 }
 
-// TuningScreen::SetTireGrade: a tire choice (0 to 4) as a grade, for the
-// front (1), rear (2) or both (0).
+// TuningScreen::SetTireGrade
 constexpr uint32_t kTireGrades[5] = {0, 1, 1, 2, 2};
 
 void TuningScreenSetTireGrade(Guest& g, int32_t which, uint32_t choice) {
@@ -429,8 +391,7 @@ void TuningScreenSetTireGrade(Guest& g, int32_t which, uint32_t choice) {
   SetTireGrade(g, CurrentHolder(), which, kTireGrades[choice]);
 }
 
-// SceneWheels::SetWord68 and SetCaliperTexture: a wheels record word, the
-// models' record set from it (and for the calipers, their texture).
+// SceneWheels::SetWord68 and SetCaliperTexture
 uint32_t SceneWheelsSetWord68(Guest& g, PolledWheels* wheels, uint32_t word) {
   wheels->record.unknown_68[0] = word;
   return WheelsSetRecord(g, wheels);
@@ -442,8 +403,7 @@ uint32_t SceneWheelsSetCaliperTexture(Guest& g, PolledWheels* wheels, uint32_t t
   return game::WheelsSetCaliperTexture(g, wheels->wheels);
 }
 
-// GarageStage::SetWheelExtras: the record's word and caliper texture, each
-// given to the wheels.
+// GarageStage::SetWheelExtras
 uint32_t SetWheelExtras(Guest& g, GarageStageHolder* holder, uint32_t word, uint32_t texture) {
   SceneModel* model = StageModel(g, holder);
   model->record.wheels.unknown_68[0] = word;
@@ -452,8 +412,7 @@ uint32_t SetWheelExtras(Guest& g, GarageStageHolder* holder, uint32_t word, uint
   return SceneWheelsSetCaliperTexture(g, model->wheels, model->record.wheels.caliper_texture);
 }
 
-// SceneWheels::SetSizes: two words and the front and rear sizes, then the
-// models' record set from them.
+// SceneWheels::SetSizes
 void SceneWheelsSetSizes(Guest& g, PolledWheels* wheels, uint32_t a, uint32_t b,
                          const game::Record12& front, const game::Record12& rear) {
   wheels->record.unknown_68[2] = b;
@@ -463,8 +422,7 @@ void SceneWheelsSetSizes(Guest& g, PolledWheels* wheels, uint32_t a, uint32_t b,
   WheelsSetRecord(g, wheels);
 }
 
-// GarageStage::FitAxles: a car's vehicle set up into a car data (on the
-// original's 1,968-byte frame), its two axles' positions kept by the stage.
+// GarageStage::FitAxles
 void FitAxles(Guest& g, GarageStageHolder* holder, uint32_t car) {
   guest::StackFrame frame(g.ctx, 1968);
   CarData* data = At<CarData>(frame.Local(80));
@@ -472,58 +430,27 @@ void FitAxles(Guest& g, GarageStageHolder* holder, uint32_t car) {
   g.Call(sub_820CD368, car, data);  // Car::SetupVehicle
   GarageStage* stage = holder->stage;
   Vector& front = stage->axle_positions[0];
-  front.x = data->axles[0].values[0];
-  front.y = data->axles[0].values[1];
-  front.z = data->axles[0].values[2];
+  front.x = data->axles[0].position.x;
+  front.y = data->axles[0].position.y;
+  front.z = data->axles[0].position.z;
   front.w = kOne;
   Vector& rear = stage->axle_positions[1];
-  rear.x = data->axles[1].values[0];
-  rear.y = data->axles[1].values[1];
-  rear.z = data->axles[1].values[2];
+  rear.x = data->axles[1].position.x;
+  rear.y = data->axles[1].position.y;
+  rear.z = data->axles[1].position.z;
   rear.w = kOne;
 }
 
 // --- The selected garage car ---
 
-// A save's garage: the list of its cars' slots, the cars (the head of each
-// is a Car), and which car in the list is selected.
-struct GarageCarEntry {
-  uint8_t car[1880];  // A Car's first 1,880 bytes.
-  uint8_t unknown_1880[84];
-};
-GUEST_SIZE(GarageCarEntry, 1964);
-
-struct SaveGarage {
-  game::SaveListIndex list;
-  uint8_t unknown_210[2];
-  GarageCarEntry cars[50];
-  u32_be unknown_98412;
-  u32_be selected;  // How many steps down the list the selected car is.
-};
-GUEST_OFFSET(SaveGarage, cars, 212);
-GUEST_OFFSET(SaveGarage, selected, 104536 - 6120);
-
-SaveGarage& GarageOf(game::SaveData* save) {
-  return *reinterpret_cast<SaveGarage*>(&save->garage);
+// The saved car's first 1,880 bytes are a Car.
+uint32_t SelectedCarId(const game::SaveData* save) {
+  return At<game::Car>(AddressOf(save->garage.Selected().car))->car_id;
 }
-
-// The selected car: the list walked from its head.
-GarageCarEntry& SelectedGarageCar(SaveGarage& garage) {
-  using Node = game::SaveListIndex::Node;
-  const uint32_t nodes = AddressOf(garage.list.nodes);
-  const Node* node = guest::Element<Node>(nodes, uint32_t(int32_t(garage.list.head)));
-  for (uint32_t steps = garage.selected; steps != 0; steps--) {
-    node = guest::Element<Node>(nodes, uint32_t(int32_t(node->next)));
-  }
-  return *guest::Element<GarageCarEntry>(AddressOf(garage.cars), uint32_t(int32_t(node->slot)));
-}
-
-uint32_t CarIdOf(GarageCarEntry& entry) { return reinterpret_cast<game::Car*>(entry.car)->car_id; }
 
 // --- The aero set ---
 
-// The aero sets' table in the image: two 24-byte entries for each model
-// block, each six parts record words (-1 to keep the part).
+// Two entries per model block; -1 keeps the part.
 struct AeroSetEntry {
   i32_be words[6];
 };
@@ -531,15 +458,17 @@ GUEST_SIZE(AeroSetEntry, 24);
 constexpr uint32_t kAeroSets = 0x82009990;
 constexpr uint32_t kAeroSetFlag = 8;  // In the body kit's word: the set is kept.
 
-// GarageStage::SetAeroSet: the parts of an aero set (`set` 0 on) for the
-// selected garage car: its body kit (AeroParts::Get82 of level set + 1,
-// on the original's 224-byte frame), then the set's words into the parts
-// record (the fifth and sixth from `fifth` and `sixth` where the set has
-// none), the kit's level kept when its flag says so. Then re-applied.
+// GarageStage::SetAeroSet: `fifth` and `sixth` are used where the set has
+// none.
 uint32_t SetAeroSet(Guest& g, GarageStageHolder* holder, uint32_t set, uint32_t fifth, uint32_t sixth) {
   SceneModel* model = StageModel(g, holder);
+  // The aero set table ends after block 17: a cut car keeps its own parts.
+  if (hooks::CutCars_IsCutCarBlock(int32_t(model->record.car.unknown_0))) {
+    model->record.parts.unknown_0[6] = 0;
+    return ApplyRecord(g, model);
+  }
   auto* save = At<game::SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
-  const uint32_t car_id = CarIdOf(SelectedGarageCar(GarageOf(save)));
+  const uint32_t car_id = SelectedCarId(save);
   const uint32_t level = set + 1;
   uint32_t kit_flags = 0;
   {
@@ -572,8 +501,8 @@ constexpr float kWidthScale = 1000.0f;       // 0x82001BD4
 constexpr float kHundred = 100.0f;           // 0x82002A10
 constexpr int32_t kLastWheel = 178;
 
-// Each wheel number's model (-1 for 0, the stock wheel): the third word of
-// GarageStage::SetWheel's 179-entry table, which it builds on its frame.
+// Each wheel number's model, -1 for the stock wheel: the third word of
+// the table GarageStage::SetWheel builds on its frame.
 constexpr int8_t kWheelModels[kLastWheel + 1] = {
     -1, 0,  0,  0,  0,  1,  1,  1,  1,  2,  2,  2,  2,  3,  3,  3,  4,  4,  4,  4,  5,  5,  5,
     5,  5,  5,  6,  6,  6,  6,  7,  7,  7,  7,  8,  8,  8,  8,  8,  9,  9,  10, 11, 12, 12, 13,
@@ -598,16 +527,12 @@ int32_t TruncateToInt(float value) {
 
 float FloatBits(uint32_t bits) { return std::bit_cast<float>(bits); }
 
-// A wheel color as the record keeps it: the hue as is, saturation and value
-// from bytes to 0 to 1.
 void SetWheelColor(Vector& color, uint16_t hue, uint8_t saturation, uint8_t value) {
   color.x = float(hue);
   color.y = float(saturation) * kByteScale;
   color.z = float(value) * kByteScale;
 }
 
-// One side's wheel into the record: its model, three colors and two
-// values (`colors` the side's three color vectors, `record` its Record12).
 void SetSideWheel(const game::SpecWheel& wheel, int32_t model, Vector* colors,
                   game::Record12& record) {
   record.unknown_0 = model;
@@ -621,20 +546,16 @@ void SetSideWheel(const game::SpecWheel& wheel, int32_t model, Vector* colors,
   record.unknown_4 = FloatBits(wheel.colors[1].unknown_8);
 }
 
-// One side's tire size from the car's tire: its rim (whole), width (mm)
-// and profile (percent), probably.
+// Probably rim, width in mm and profile in percent.
 void SetSideTire(const game::Tire& tire, game::Record12& size) {
   size.unknown_0 = TruncateToInt(float(tire.rim_diameter));
   size.unknown_4 = float(tire.width) * kWidthScale;
   size.unknown_8 = float(tire.aspect_ratio) * kHundred;
 }
 
-// GarageStage::SetWheel: wheel number `number` (0 the car spec's stock
-// wheel; above 178 the last) on the front (1), rear (anything but 0 or 1)
-// or both (0), with the tires of `car`: the record's wheel models, colors
-// and sizes. Then the axles refitted to the car and the second set's wheels
-// given the sizes. A negative number (never passed) runs the original,
-// which reads below its table.
+// GarageStage::SetWheel: number 0 is the stock wheel. `which` 1 front, 0
+// both, anything else rear. A negative number (never passed) runs the
+// original, which reads below its table.
 void SetWheel(Guest& g, GarageStageHolder* holder, int32_t number, int32_t which, game::Car* car) {
   if (number < 0) {
     g.Call(__imp__sub_8217BC20, holder, number, which, car);
@@ -643,7 +564,7 @@ void SetWheel(Guest& g, GarageStageHolder* holder, int32_t number, int32_t which
   g.ctx.fpscr.disableFlushMode();  // Float math as the recompiled code's.
   SceneModel* model = StageModel(g, holder);
   auto* save = At<game::SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
-  const uint32_t car_id = CarIdOf(SelectedGarageCar(GarageOf(save)));
+  const uint32_t car_id = SelectedCarId(save);
   auto* spec = At<game::CarSpec>(g.Call(sub_820C9C38, car_id));  // Params::GetCarSpec
   number = std::min(number, kLastWheel);
   const game::SpecWheel* wheel = &spec->stock_wheel;
@@ -668,11 +589,9 @@ void SetWheel(Guest& g, GarageStageHolder* holder, int32_t number, int32_t which
                       wheels.unknown_44, wheels.unknown_56);
 }
 
-// TuningScreen::PreviewWheel: the selected garage car copied into a car (on
-// the original's 4,016-byte frame) and refreshed, then wheel `number` set
-// on the stand with its tires.
+// TuningScreen::PreviewWheel
 void PreviewWheel(Guest& g, TuningScreen* screen, int32_t number, int32_t which) {
-  GarageCarEntry& entry = SelectedGarageCar(GarageOf(screen->save));
+  game::SavedCar& entry = screen->save->garage.Selected();
   guest::StackFrame frame(g.ctx, 4016);
   game::Car* car = At<game::Car>(frame.Local(80));
   g.Call(sub_820CD378, car);                                       // Car::Init
@@ -688,8 +607,7 @@ uint32_t SecondWheelsPending(Guest& g, GarageStageHolder* holder) {
   return StageModel(g, holder)->second_wheels_added;
 }
 
-// TuningScreen::StepSecondWheels: once they're not pending, the second
-// wheels added (step 1, then 2) and painted (step 2, then 0).
+// TuningScreen::StepSecondWheels
 void StepSecondWheels(Guest& g, TuningScreen* screen) {
   if (SecondWheelsPending(g, CurrentHolder()) == 0 && screen->second_wheels_step == 1) {
     game::SceneModelAddSecondWheels(g, StageModel(g, CurrentHolder()));
@@ -703,7 +621,7 @@ void StepSecondWheels(Guest& g, TuningScreen* screen) {
 }
 
 // A 12-byte wheel size passed in two registers: the first's two words and
-// the second's high word, kept bit for bit.
+// the second's high word.
 game::Record12 SizeOf(uint64_t first, uint64_t second) {
   game::Record12 size;
   size.unknown_0 = int32_t(uint32_t(first >> 32));
@@ -712,8 +630,7 @@ game::Record12 SizeOf(uint64_t first, uint64_t second) {
   return size;
 }
 
-// The four 64-bit words of two 16-byte values passed in registers, as a
-// vector: the high word first.
+// A 16-byte vector passed in two registers, high word first.
 Vector VectorOf(uint64_t first, uint64_t second) {
   Vector v;
   v.x = std::bit_cast<float>(uint32_t(first >> 32));
@@ -913,7 +830,7 @@ extern "C" REX_FUNC(sub_82177420) {
   SetDecalWord(g, HolderArg(ctx), ctx.r4.u32);
 }
 
-// GarageStage::ReloadDecals: the stage's model's decals reloaded.
+// GarageStage::ReloadDecals
 extern "C" REX_FUNC(sub_82176F10) {
   SBX_STAND_MODELS_FALLBACK(sub_82176F10)
   game::SceneModelReloadDecals(g, StageModel(g, HolderArg(ctx)));
@@ -998,22 +915,19 @@ extern "C" REX_FUNC(sub_82176BE8) {
   FitAxles(g, HolderArg(ctx), ctx.r4.u32);
 }
 
-// GarageStage::SecondWheelsPending: whether the second wheels are still
-// to be added (the stage's model's flag).
+// GarageStage::SecondWheelsPending
 extern "C" REX_FUNC(sub_82177C98) {
   SBX_STAND_MODELS_FALLBACK(sub_82177C98)
   ctx.r3.u64 = SecondWheelsPending(g, HolderArg(ctx));
 }
 
-// GarageStage::AddSecondWheels: SceneModel::AddSecondWheels on the stage's
-// model.
+// GarageStage::AddSecondWheels
 extern "C" REX_FUNC(sub_821779E8) {
   SBX_STAND_MODELS_FALLBACK(sub_821779E8)
   ctx.r3.u64 = game::SceneModelAddSecondWheels(g, StageModel(g, HolderArg(ctx)));
 }
 
-// GarageStage::ApplyWheelPaint: SceneModel::ApplyWheelPaint on the stage's
-// model.
+// GarageStage::ApplyWheelPaint
 extern "C" REX_FUNC(sub_82177A28) {
   SBX_STAND_MODELS_FALLBACK(sub_82177A28)
   game::SceneModelApplyWheelPaint(g, StageModel(g, HolderArg(ctx)));

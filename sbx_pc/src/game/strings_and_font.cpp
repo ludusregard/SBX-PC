@@ -1,13 +1,6 @@
-// The string table and the font as our own C++ (--native_strings_and_font,
-// on by default): the table's set-up and release, the load checks, a
-// string by its id, a text's pages, a string with its arguments
-// (Strings::FormatV and Format, numbers with thousands separators); the
-// game's swprintf wrapper; the font's set-up (Font::Font, its shaders) and
-// load, its layout (a text's width, each line's start), its glyphs'
-// vertices and the draw's commands (Font::DrawPass) (game/strings.h).
-//
-// The rotation of turned text, the shader compiler and vswprintf stay
-// recompiled.
+// The string table, string formatting, the game's swprintf wrapper and the
+// font: set-up, load, layout, glyph vertices and Font::DrawPass. The rotation
+// of turned text, the shader compiler and vswprintf stay recompiled.
 
 #include "base/settings.h"
 #include "game/strings.h"
@@ -20,10 +13,7 @@
 #include <string>
 
 SBX_SETTING_BOOL(native_strings_and_font, true, "Overrides", "Menus and UI",
-                 "Our own C++ for the string table (its set-up, release, load checks, a "
-                 "string by its id, a text's pages, a string with its arguments) and the font "
-                 "(its set-up and shaders, load, text widths, line positions, glyph vertices "
-                 "and draw commands) instead of the recompiled functions");
+                 "String table and font.");
 
 namespace {
 
@@ -48,19 +38,17 @@ constexpr uint32_t kMemCommit = 0x1000;
 constexpr uint32_t kMemRelease = 0x8000;
 constexpr uint32_t kPageReadWrite = 4;
 
-// The font page and string files Text::Load asks for.
+// Text::Load's font page and string file masks.
 constexpr uint32_t kTextFontPages = 0xF;
 constexpr uint32_t kTextStringFiles = 0x8001;
 
-// The font pages' assets (22654 to 22657), one word each.
+// The font pages' asset ids (22654 to 22657), one word each.
 constexpr uint32_t kFontPageAssets = 0x82007BF4;
-// Font::OnPageLoaded, the archive's callback for a page.
+// Font::OnPageLoaded, the archive's per-page callback.
 constexpr uint32_t kFontOnPageLoaded = 0x82109280;
-// The four pixel shaders' HLSL sources (C strings), in the game's data.
+// The four pixel shaders' HLSL C strings.
 constexpr uint32_t kFontShaderTexts = 0x825F32C4;
 
-// Strings::FormatGrouped's formats (UTF-16, read-only data) are "%d",
-// ",%03d" and "-%s"; it's written out here.
 constexpr float kThousandth = 0.001f;  // 0x820029B0.
 
 // A rotation's turns per degree (0x82007C10).
@@ -73,13 +61,12 @@ StringTable* TheTable() { return At<StringTable>(*At<u32_be>(game::kStringTable)
 
 // --- Float steps as the game's code makes them ---
 
-// A fused multiply-add rounded to a float (fmadds and its kin).
+// fmadds and its kin.
 float FusedMultiplyAdd(float a, float b, float c) {
   return float(std::fma(double(a), double(b), double(c)));
 }
 
-// A float to an int toward zero (fctiwz): held at the largest int, a NaN
-// or anything below the smallest gives the smallest.
+// fctiwz: saturates; NaN gives INT32_MIN.
 int32_t TruncateToInt(double value) {
   if (std::isnan(value) || value <= -2147483649.0) {
     return INT32_MIN;
@@ -90,8 +77,7 @@ int32_t TruncateToInt(double value) {
   return int32_t(value);
 }
 
-// A float to a 64-bit int toward zero (fctidz), of which the game keeps the
-// low 16 bits.
+// fctidz, of which the game keeps the low 16 bits.
 uint16_t TruncateToHalfword(double value) {
   constexpr double kTwoTo63 = 9223372036854775808.0;
   if (std::isnan(value) || value < -kTwoTo63) {
@@ -105,7 +91,7 @@ uint16_t TruncateToHalfword(double value) {
 
 // --- The string table ---
 
-// Strings::Init: the table made once, its files, counts and mask cleared.
+// Strings::Init
 void StringsInit(Guest& g) {
   u32_be* holder = At<u32_be>(game::kStringTable);
   if (*holder != 0) {
@@ -121,7 +107,7 @@ void StringsInit(Guest& g) {
   table->file_mask = 0;
 }
 
-// Font::IsLoaded: whether a page is asked for and each one asked for is in.
+// Font::IsLoaded
 bool FontIsLoaded(Font* font) {
   int asked = 0;
   for (int i = 0; i < Font::kPages; i++) {
@@ -136,8 +122,7 @@ bool FontIsLoaded(Font* font) {
   return asked != 0;
 }
 
-// Strings::IsLoaded: whether a file is asked for, each one asked for is
-// in, and the font is.
+// Strings::IsLoaded: also needs the font loaded.
 bool TableIsLoaded(StringTable* table) {
   bool all = true;
   int asked = 0;
@@ -153,10 +138,9 @@ bool TableIsLoaded(StringTable* table) {
   return asked > 0 && all && FontIsLoaded(TheFont());
 }
 
-// A number's digits with a comma between each group of three, as
-// Strings::FormatGrouped prints them: "%d" when the magnitude times 0.001
-// is below 1, else the thousands (the same way) and ",%03d" of the rest.
-// The magnitude of the smallest int stays negative, and prints as itself.
+// Strings::FormatGrouped's "%d" / ",%03d" recursion. The game compares
+// magnitude * 0.001 with 1 in float. INT32_MIN's magnitude stays negative and
+// prints as itself.
 std::u16string GroupedDigits(int32_t magnitude) {
   if (float(magnitude) * kThousandth < 1.0f) {
     const std::string digits = std::to_string(magnitude);
@@ -171,11 +155,10 @@ std::u16string GroupedDigits(int32_t magnitude) {
   return text;
 }
 
-// Strings::FormatGrouped: `value` with thousands separators appended to
-// `out`; a negative value then has the whole output put after a '-' (so
-// the smallest int gives "--2147483648"). False, with nothing written,
-// where the original's own buffer (256 units) would overrun or its "-%s"
-// would stop at a 0xFFFF unit: the original runs instead.
+// Strings::FormatGrouped: a negative value puts the whole output after a
+// '-' via "-%s" (so INT32_MIN gives "--2147483648"). Returns false, writing
+// nothing, where the original's 256-unit buffer would overrun or "-%s" would
+// stop at a 0xFFFF unit; the caller runs the original then.
 bool StringsFormatGrouped(int32_t value, u16_be* out) {
   const bool negative = value < 0;
   const int32_t magnitude = negative ? int32_t(0u - uint32_t(value)) : value;
@@ -192,7 +175,6 @@ bool StringsFormatGrouped(int32_t value, u16_be* out) {
   }
 
   if (negative) {
-    // The output so far moved on by one for the '-'.
     for (size_t i = length; i > 0; i--) {
       out[i] = out[i - 1];
     }
@@ -208,25 +190,22 @@ bool StringsFormatGrouped(int32_t value, u16_be* out) {
 
 // --- A string with its arguments ---
 
-// The formats Strings::FormatV builds its numbers' formats with (UTF-16,
-// read-only data): "%%%dd", "%%.%df" and "%%0%dd".
+// UTF-16 "%%%dd", "%%.%df" and "%%0%dd".
 constexpr uint32_t kWidthFormat = 0x82007E40;
 constexpr uint32_t kPrecisionFormat = 0x82007E4C;
 constexpr uint32_t kZeroPaddedFormat = 0x82007E5C;
 
-// The control characters of a string with arguments. Each takes the next
-// argument (an 8-byte slot of the va_list): 0xFFD7 a string id (formatted
-// with the slots after it), 0xFFEC to 0xFFF5 an int printed at least
-// 0xFFF5 - c wide, 0xFFE2 to 0xFFEB a double with 0xFFEB - c decimals,
-// 0xFFD8 to 0xFFE1 an int with 0xFFE1 - c digits (zero-padded), 0xFFD3 an
-// int with thousands separators, 0xFFD2 a number through the font.
+// Argument codes, each taking the next 8-byte va_list slot: 0xFFD7 a string
+// id (formatted with the slots after it), 0xFFEC-0xFFF5 an int at least
+// 0xFFF5 - c wide, 0xFFE2-0xFFEB a double with 0xFFEB - c decimals,
+// 0xFFD8-0xFFE1 an int zero-padded to 0xFFE1 - c digits, 0xFFD3 an int with
+// thousands separators, 0xFFD2 a number through the font.
 constexpr uint16_t kInnerString = 0xFFD7;
 constexpr uint16_t kGroupedInt = 0xFFD3;
 constexpr uint16_t kFontNumber = 0xFFD2;
 
-// The frames Strings::FormatV and Strings::Format work in (vswprintf and
-// Font::FormatNumber are handed their words): a number's one-argument
-// va_list at +80, its format at +96, its text (2,048 bytes) at +608.
+// Stack frames of Strings::FormatV and Format; vswprintf and
+// Font::FormatNumber are handed pointers into them.
 constexpr uint32_t kFormatVFrame = 2752;
 constexpr uint32_t kFormatFrame = 2736;
 constexpr uint32_t kNumberArgument = 80;
@@ -234,8 +213,7 @@ constexpr uint32_t kNumberFormat = 96;
 constexpr uint32_t kNumberText = 608;
 constexpr uint32_t kNumberTextBytes = 2048;
 
-// A va_list's argument slot (8 bytes, 8-aligned) as the strings read it:
-// an int in its low word, a string id in its last halfword, or a double.
+// A va_list slot: 8 bytes, 8-aligned.
 struct IntSlot {
   uint8_t unknown_0[4];
   i32_be value;
@@ -249,7 +227,6 @@ GUEST_SIZE(StringIdSlot, 8);
 using DoubleSlot = guest::be<double>;
 constexpr uint32_t kSlotBytes = 8;
 
-// The next slot of a va_list (its address), the list moved past it.
 uint32_t NextSlot(uint32_t& args) {
   const uint32_t slot = (args + kSlotBytes - 1) & ~(kSlotBytes - 1);
   args = slot + kSlotBytes;
@@ -269,10 +246,9 @@ void ClearNumberText(uint32_t text) {
   std::memset(At<uint8_t>(text), 0, kNumberTextBytes);
 }
 
-// Strings::Get: string `id` (its low 16 bits, UTF-16) from the file whose
-// ids it's among (DataFile::GetEntry). An id past the last file gives the
-// table itself, as the original leaves it in r3 (and its callers read it
-// as the string).
+// Strings::Get: uses the id's low 16 bits. An id past the last file returns
+// the table itself, as the original leaves it in r3 and callers read it as
+// the string.
 uint32_t StringsGet(Guest& g, StringTable* table, uint32_t id) {
   const i32_be* first_ids = At<i32_be>(game::kStringFileFirstIds);
   const int32_t index = int32_t(id & 0xFFFF);
@@ -284,16 +260,12 @@ uint32_t StringsGet(Guest& g, StringTable* table, uint32_t id) {
   return AddressOf(table);
 }
 
-// swprintf with its arguments in a va_list (a guest address): printed by
-// vswprintf (recompiled). Returns its count.
+// `args` is a guest va_list.
 uint32_t Swprintf(Guest& g, uint32_t buffer, uint32_t format, uint32_t args) {
   return g.Call(sub_8258F420, buffer, format, args);  // vswprintf
 }
 
-// Strings::FormatV's and Strings::Format's work: string `id` (Strings::Get)
-// appended to `out` with its control characters replaced by their
-// arguments (see above; the numbers printed by the game's swprintf). Format
-// leaves 0xFFD2 as it is. Returns out.
+// Strings::FormatV and Strings::Format. Format leaves 0xFFD2 as it is.
 uint32_t FormatString(Guest& g, uint32_t table, uint32_t out, uint32_t id, uint32_t args,
                       uint32_t frame_bytes, bool font_numbers) {
   guest::StackFrame frame(g.ctx, frame_bytes);
@@ -303,8 +275,7 @@ uint32_t FormatString(Guest& g, uint32_t table, uint32_t out, uint32_t id, uint3
   const uint32_t text = StringsGet(g, At<StringTable>(table), id);
   ClearNumberText(number);
 
-  // A number printed with a format made from its width or precision (each
-  // swprintf's one argument in an 8-byte va_list slot).
+  // Builds the format from the width or precision, then prints the value.
   auto print = [&](uint32_t format_format, uint32_t width, uint64_t value) {
     *At<guest::be<uint64_t>>(argument) = width;
     Swprintf(g, format, format_format, argument);
@@ -325,7 +296,7 @@ uint32_t FormatString(Guest& g, uint32_t table, uint32_t out, uint32_t id, uint3
       Append(At<u16_be>(out), At<u16_be>(number));
     } else if (c > 0xFFE1 && c <= 0xFFEB) {
       const uint32_t slot = NextSlot(args);
-      // The double goes on as a float's value.
+      // Rounded to float, as the game does.
       const double value = float(*At<DoubleSlot>(slot));
       print(kPrecisionFormat, 0xFFEBu - c, std::bit_cast<uint64_t>(value));
       Append(At<u16_be>(out), At<u16_be>(number));
@@ -361,21 +332,17 @@ uint32_t FormatString(Guest& g, uint32_t table, uint32_t out, uint32_t id, uint3
 constexpr uint32_t kVideo = 0x8265CD68;      // Holds the video output's owner.
 constexpr uint32_t kRenderApp = 0x826AA880;  // Holds the render manager.
 
-// The font's HLSL: the vertex shader's source (a C string) at [kFontVertexSource],
-// its declaration's elements before it.
 constexpr uint32_t kFontVertexSource = 0x825F32C0;
 constexpr uint32_t kFontVertexElements = 0x825F3280;
 constexpr uint32_t kShaderEntry = 0x82001BC4;          // "main".
 constexpr uint32_t kVertexShaderProfile = 0x82001BCC;  // "vs_3_0".
 constexpr uint32_t kPixelShaderProfile = 0x82007C04;   // "ps_2_0".
 
-// Font::CreateShaders' frame (160 bytes): D3DXCompileShader's stack
-// arguments (+80 and +88, each 8-byte slot's low word read: where the
-// errors and the constant table go), the shader buffer (+96) and the
-// errors (+100) written there.
+// Font::CreateShaders' frame: D3DXCompileShader reads the low words of its
+// stack argument slots at +80 and +88.
 struct CompileFrame {
   uint8_t linkage[80];
-  u32_be unknown_80;  // Never read (the slots' high words).
+  u32_be unknown_80;  // Never read.
   u32_be errors_out;
   u32_be unknown_88;
   u32_be constant_table_out;
@@ -387,10 +354,7 @@ GUEST_SIZE(CompileFrame, 160);
 GUEST_OFFSET(CompileFrame, errors_out, 84);
 GUEST_OFFSET(CompileFrame, shader, 96);
 
-// D3DXCompileShader of `source` for `profile` into the frame's buffer; the
-// buffer's code (its slot 3) made into a shader by `create` (VertexShader::Create
-// or PixelShader::Create), then the buffer released (slot 2). No check for
-// errors, as the original.
+// No error check, as the original.
 uint32_t CompileShader(Guest& g, CompileFrame* frame, uint32_t source, uint32_t length,
                        uint32_t profile, uint32_t flags, Guest::Function* create) {
   frame->constant_table_out = 0;
@@ -403,9 +367,7 @@ uint32_t CompileShader(Guest& g, CompileFrame* frame, uint32_t source, uint32_t 
   return shader;
 }
 
-// Font::CreateShaders: the font's vertex declaration, its vertex shader
-// and its four pixel shaders (one per channel of the sheet) compiled from
-// their HLSL.
+// Font::CreateShaders
 void FontCreateShaders(Guest& g, Font* font) {
   guest::StackFrame stack(g.ctx, uint32_t(sizeof(CompileFrame)));
   CompileFrame* frame = At<CompileFrame>(stack.Local(0));
@@ -417,7 +379,7 @@ void FontCreateShaders(Guest& g, Font* font) {
   while (*At<char>(source + length) != 0) {
     length++;
   }
-  // The flags are 0 (in the original, r9 is the strlen's last byte read).
+  // Flags 0: in the original r9 is the strlen's last byte read.
   font->vertex_shader = CompileShader(g, frame, source, length, kVertexShaderProfile, 0u,
                                       sub_822A7388);  // VertexShader::Create
   const FontShaderSource* sources = At<FontShaderSource>(game::kFontShaderSources);
@@ -427,10 +389,7 @@ void FontCreateShaders(Guest& g, Font* font) {
   }
 }
 
-// Font::Font: the font set up: the video output (the owner's slot 7, then
-// slot 3), the command list and render queue (the render manager's slot 8,
-// then slots 1 and 2), the shaders made with the device locked, the pages
-// and their files cleared, the ten colors, no pages asked for.
+// Font::Font
 void FontConstruct(Guest& g, Font* font) {
   guest::StackFrame stack(g.ctx, 128);  // The original's, the lock's word at +88.
   void* owner = At<void>(g.CallVirtual(At<void>(*At<u32_be>(kVideo)), 7));
@@ -463,8 +422,7 @@ void FontConstruct(Guest& g, Font* font) {
 
 // --- The font's set-up and load ---
 
-// Font::Init: the font made (VirtualAlloc) into [kFont] and set up
-// (Font::Font).
+// Font::Init
 void FontInit(Guest& g) {
   const uint32_t font = g.Call(sub_82292DD8, 0u, uint32_t(sizeof(Font)), kMemCommit,
                                kPageReadWrite);  // VirtualAlloc
@@ -472,9 +430,7 @@ void FontInit(Guest& g) {
   FontConstruct(g, At<Font>(font));
 }
 
-// Font::Load: the pages in `mask` asked for; each one not loaded yet gets
-// a page (operator new), its file's memory (VirtualAlloc, the asset's size)
-// and its load (Archive::Load, Font::OnPageLoaded called when it's in).
+// Font::Load
 void FontLoad(Guest& g, Font* font, uint32_t mask) {
   font->page_mask = font->page_mask | mask;
   for (int i = 0; i < Font::kPages; i++) {
@@ -498,15 +454,13 @@ FontPage* PageOf(Font* font, uint32_t index) {
   return *Element<ptr<FontPage>>(AddressOf(font->pages), index);
 }
 
-// A glyph's advance in pixels: its advance in texels times the glyph
-// scale, as a whole number of pixels (its low 16 bits).
+// In whole pixels, the low 16 bits kept.
 float GlyphAdvance(const Font* font, uint16_t c, float glyph_scale) {
   const uint32_t advance = font->page->GlyphFor(c)->Advance();
   return float(TruncateToHalfword(float(advance) * glyph_scale));
 }
 
-// Font::SetParams: the style kept, the text's top left (the position moved
-// for the scale about the style's origin, a whole pixel) and the spacings.
+// Font::SetParams
 void FontSetParams(Font* font, TextStyle* style) {
   font->style = style;
   auto start = [](int32_t position, int32_t origin, float scale) {
@@ -520,8 +474,7 @@ void FontSetParams(Font* font, TextStyle* style) {
   font->line_spacing = float(int32_t(style->line_spacing));
 }
 
-// Font::LineGlyphs: the glyphs drawn in a line (to '\n', a page break or
-// the end).
+// Font::LineGlyphs
 uint16_t FontLineGlyphs(const u16_be* line) {
   uint16_t count = 0;
   for (; *line != 0; line++) {
@@ -536,9 +489,7 @@ uint16_t FontLineGlyphs(const u16_be* line) {
   return count;
 }
 
-// Font::LineWidth: a line's width, each glyph's advance and the letter
-// spacing, less the last spacing and times the scale; for justified text
-// the advances alone.
+// Font::LineWidth: justified text returns the unscaled advances alone.
 float FontLineWidth(Font* font, const u16_be* line) {
   float width = 0.0f;
   for (; *line != 0; line++) {
@@ -564,9 +515,7 @@ float FontLineWidth(Font* font, const u16_be* line) {
   return (width - font->letter_spacing) * style->scale_x;
 }
 
-// Font::TextWidth: the widest line of a text's page (up to a page break)
-// in the style, as Font::LineWidth measures them. A '\n' counts its own
-// advance in the line it starts.
+// Font::TextWidth: a '\n' counts its own advance in the line it starts.
 float FontTextWidth(Font* font, TextStyle* style, const u16_be* text) {
   FontSetParams(font, style);
   font->page = PageOf(font, style->page);
@@ -595,9 +544,8 @@ float FontTextWidth(Font* font, TextStyle* style, const u16_be* text) {
   return (widest - font->letter_spacing) * style->scale_x;
 }
 
-// Font::LineX: where a line starts, by the style's horizontal alignment in
-// its box (a whole pixel). Justified text gets the letter spacing that
-// fills the box. An unknown alignment gives the line's width.
+// Font::LineX: justify sets the letter spacing. An unknown alignment returns
+// the line's width.
 float FontLineX(Font* font, const u16_be* line) {
   const float line_width = FontLineWidth(font, line);
   const float width = float(TruncateToInt(line_width));
@@ -627,15 +575,12 @@ float FontLineX(Font* font, const u16_be* line) {
   }
 }
 
-// Font::LineY: where line `line` of `line_count` starts, by the style's
-// vertical alignment in its box. Justified text gets the line spacing that
-// fills the box (a whole pixel). An unknown alignment gives nothing (the
-// caller's f1 stays).
+// Font::LineY: justify sets the line spacing. An unknown alignment returns
+// nothing; the caller's f1 stays.
 std::optional<float> FontLineY(Font* font, uint16_t line_count, uint16_t line) {
   const TextStyle* style = font->style;
   const float glyph_scale_y = style->glyph_scale_y;
   const float scale_y = style->scale_y;
-  // A line's height, a whole pixel.
   const uint16_t line_height =
       TruncateToHalfword(float(font->page->header->cell_height) * glyph_scale_y);
   const float height = float(line_height);
@@ -671,9 +616,7 @@ std::optional<float> FontLineY(Font* font, uint16_t line_count, uint16_t line) {
   }
 }
 
-// Font::CountGlyphs: each drawn character's glyph counted in its channel's
-// count (spaces, '\n' and color codes aren't drawn). Returns the text's
-// length.
+// Font::CountGlyphs: returns the text's length.
 uint32_t FontCountGlyphs(Font* font, u32_be* counts, const u16_be* text) {
   uint32_t length = 0;
   while (text[length] != 0) {
@@ -689,9 +632,7 @@ uint32_t FontCountGlyphs(Font* font, u32_be* counts, const u16_be* text) {
   return length;
 }
 
-// Font::OutCode: where a vertex (x, y) is against the style's clip
-// rectangle: 1 left of it, 2 right of it, 4 across; 8 above, 16 below, 32
-// across.
+// Font::OutCode: 1 left, 2 right, 4 inside; 8 above, 16 below, 32 inside.
 uint32_t FontOutCode(const Font* font, float x, float y) {
   const TextStyle* style = font->style;
   const float left = float(int32_t(style->clip_left));
@@ -705,9 +646,7 @@ uint32_t FontOutCode(const Font* font, float x, float y) {
   return code;
 }
 
-// Font::ClipGlyph: a glyph's six vertices clipped to the style's clip
-// rectangle, their texture coordinates moved with them. False when the
-// glyph is wholly outside it; true with no rectangle (all 0).
+// Font::ClipGlyph: false when the glyph is wholly outside.
 bool FontClipGlyph(Font* font, GlyphVertex* vertices) {
   const TextStyle* style = font->style;
   const int32_t left = style->clip_left;
@@ -730,7 +669,6 @@ bool FontClipGlyph(Font* font, GlyphVertex* vertices) {
     if ((code & 4) && (code & 32)) {
       continue;
     }
-    // Moved to the edge, its u or v by the same distance in texels.
     if (code & 1) {
       const float old_x = vertex.x;
       const float x = float(int32_t(font->style->clip_left));
@@ -761,14 +699,9 @@ bool FontClipGlyph(Font* font, GlyphVertex* vertices) {
   return true;
 }
 
-// Font::AddGlyph: character `c`'s glyph at (x, y) in `color`: six vertices
-// (two triangles) at its channel's write pointer, its size the cell's
-// times the glyph scale and the scale, its texture coordinates its cell's
-// place in the sheet. A clipped glyph is kept (the pointer moves on) or
-// dropped (its channel's count down by one); a turned one goes through
-// Font::RotateVertex (recompiled) instead. False, with nothing written,
-// for a cell of no width or a sheet narrower than a cell (the original's
-// divisions trap): the original runs instead.
+// Font::AddGlyph: returns false, writing nothing, for a zero-width cell or a
+// sheet narrower than a cell, where the original's divisions trap; the
+// caller runs the original then.
 bool FontAddGlyph(Guest& g, Font* font, uint16_t c, uint32_t color, double x, double y) {
   const FontPage* page = font->page;
   const game::GlyphTableHeader* header = page->header;
@@ -806,7 +739,6 @@ bool FontAddGlyph(Guest& g, Font* font, uint16_t c, uint32_t color, double x, do
     vertices[i] = corners[i];
   }
 
-  // Turned unless the rotation is a whole number of turns.
   const float turns = float(double(float(style->rotation)) * kTurnsPerDegree);
   if (turns != float(TruncateToInt(turns))) {
     for (int i = 0; i < 6; i++) {
@@ -820,13 +752,9 @@ bool FontAddGlyph(Guest& g, Font* font, uint16_t c, uint32_t color, double x, do
   return true;
 }
 
-// Font::BuildVertices: a text's glyphs written as vertices (Font::AddGlyph),
-// line by line from each line's start (Font::LineX, Font::LineY), in the
-// style's color until a color code changes it (0xFFD6 back to the style's,
-// 0xFFF6 to 0xFFFF the font's ten colors; the alpha stays the style's).
-// Every character up to the end is gone through, page breaks too. With the
-// second pass on, each glyph's place for it is kept. A turned text has its
-// rotation set up first (Font::SetUpRotation, recompiled).
+// Font::BuildVertices: 0xFFD6 restores the style's color, 0xFFF6-0xFFFF pick
+// the font's ten colors; alpha stays the style's. Page breaks are walked
+// through too.
 void FontBuildVertices(Guest& g, Font* font, const u16_be* text) {
   uint32_t length = 0;
   while (text[length] != 0) {
@@ -899,8 +827,7 @@ void FontBuildVertices(Guest& g, Font* font, const u16_be* text) {
 
 // --- The draw's commands ---
 
-// A command's first slot on the command list (16 bytes a slot): its id and
-// how many slots of payload follow.
+// A command's first 16-byte slot: its id and how many payload slots follow.
 struct Command {
   u32_be id;
   u32_be count;
@@ -958,7 +885,6 @@ GUEST_SIZE(ScissorValue, 16);
 GUEST_SIZE(ObjectValue, 16);
 GUEST_SIZE(DrawValue, 16);
 
-// The command ids.
 constexpr uint32_t kSetRenderState = 1;
 constexpr uint32_t kSetSamplerState = 2;
 constexpr uint32_t kSetTexture = 4;
@@ -970,7 +896,7 @@ constexpr uint32_t kInlineData = 21;
 constexpr uint32_t kSetScissorRect = 31;
 constexpr uint32_t kEndCommands = 36;
 
-// The render and sampler states (the device's ids) and their values.
+// Device render and sampler state ids and values.
 constexpr uint32_t kCullMode = 56;
 constexpr uint32_t kAlphaBlendEnable = 60;
 constexpr uint32_t kSourceBlend = 72;
@@ -988,7 +914,6 @@ constexpr uint32_t kVerticesPerGlyph = 6;
 // The depth the second pass is drawn at (0x820067E0); the first is at 0.
 constexpr float kSecondPassDepth = -1000.0f;
 
-// Records on a command list a slot at a time (CommandList::AllocateSlots).
 class Recorder {
  public:
   Recorder(Guest& g, uint32_t list) : g_(g), list_(list) {}
@@ -1024,15 +949,9 @@ class Recorder {
   uint32_t list_;
 };
 
-// Font::DrawPass: a text drawn on the font's command list (`pass` 1 the
-// second pass, its glyphs laid out by Font::LayOutPositioned, recompiled).
-// Nothing for no text or no glyphs. In one chunk: the page's texture, the
-// blend, cull and viewport states, the scissor (the style's clip rectangle,
-// or off), the sampler's filters, the vertex declaration and shader, each
-// channel's vertices (inline, 144 bytes a glyph, Font::BuildVertices writes
-// them), then each channel's pixel shader and draw, the viewport state
-// back on. The chunk is handed to the render queue (its slot 4) at the
-// style's layer + 1.
+// Font::DrawPass: `pass` 1 is the second pass, laid out by
+// Font::LayOutPositioned (recompiled). Records one chunk and hands it to the
+// render queue (slot 4) at the style's layer + 1.
 void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
   if (text == 0) {
     return;
@@ -1106,7 +1025,7 @@ void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
   }
 
   for (int i = 0; i < 4; i++) {
-    // The counts as the clipping left them.
+    // Counts after clipping.
     const uint32_t vertex_count = channels->glyph_counts[i] * kVerticesPerGlyph;
     if (vertex_count == 0) {
       continue;
@@ -1134,8 +1053,7 @@ void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
   channels->first_slot = 0;
 }
 
-// Font::Draw: the style set, the text drawn on its page (Font::DrawPass),
-// and again on the second page with the second pass on.
+// Font::Draw
 void FontDraw(Guest& g, Font* font, TextStyle* style, uint32_t text) {
   FontSetParams(font, style);
   font->page = PageOf(font, style->page);
@@ -1146,8 +1064,7 @@ void FontDraw(Guest& g, Font* font, TextStyle* style, uint32_t text) {
   }
 }
 
-// The font's pixel shader sources set (a static initializer): one per
-// channel, each with its length.
+// The game's static initializer for kFontShaderSources.
 void SetFontShaderSources() {
   FontShaderSource* sources = At<FontShaderSource>(game::kFontShaderSources);
   for (int i = 0; i < 4; i++) {
@@ -1231,20 +1148,19 @@ void ReleaseXpr(Guest& g, u32_be* slot) {
 
 // --- The string table ---
 
-// Strings::Init: no arguments.
+// Strings::Init
 extern "C" REX_FUNC(sub_8210A990) {
   SBX_STRINGS_FALLBACK(sub_8210A990)
   StringsInit(g);
 }
 
-// Strings::OnLoaded: the archive's callback; r6 the file's loaded flag.
+// Strings::OnLoaded: archive callback; r6 is the file's loaded flag.
 extern "C" REX_FUNC(sub_8210A980) {
   SBX_STRINGS_FALLBACK(sub_8210A980)
   *At<u32_be>(ctx.r6.u32) = 1;
 }
 
-// Strings::Release: r3 the table, r4 a mask of files. Each one's use count
-// down by one; at 0 it's freed.
+// Strings::Release: r4 is a file mask.
 extern "C" REX_FUNC(sub_8210A668) {
   SBX_STRINGS_FALLBACK(sub_8210A668)
   StringTable* table = At<StringTable>(ctx.r3.u32);
@@ -1265,33 +1181,31 @@ extern "C" REX_FUNC(sub_8210A668) {
   }
 }
 
-// Font::IsLoaded: r3 the font.
+// Font::IsLoaded
 extern "C" REX_FUNC(sub_821082C0) {
   SBX_STRINGS_FALLBACK(sub_821082C0)
   ctx.r3.u64 = FontIsLoaded(At<Font>(ctx.r3.u32));
 }
 
-// Strings::IsLoaded: r3 the table.
+// Strings::IsLoaded
 extern "C" REX_FUNC(sub_8210A898) {
   SBX_STRINGS_FALLBACK(sub_8210A898)
   ctx.r3.u64 = TableIsLoaded(At<StringTable>(ctx.r3.u32));
 }
 
-// Text::IsLoaded: the table and the font.
+// Text::IsLoaded
 extern "C" REX_FUNC(sub_8220FA18) {
   SBX_STRINGS_FALLBACK(sub_8220FA18)
   ctx.r3.u64 = TableIsLoaded(TheTable()) && FontIsLoaded(TheFont());
 }
 
-// Strings::Get: r3 the table, r4 the string's id. The string, or the table
-// for an id past the last file.
+// Strings::Get
 extern "C" REX_FUNC(sub_8210A930) {
   SBX_STRINGS_FALLBACK(sub_8210A930)
   ctx.r3.u64 = StringsGet(g, At<StringTable>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// Strings::FormatGrouped: r3 unused, r4 the number, r5 the output (appended
-// to). Returns the output.
+// Strings::FormatGrouped: r3 unused.
 extern "C" REX_FUNC(sub_8210A7B0) {
   SBX_STRINGS_FALLBACK(sub_8210A7B0)
   const uint32_t out = ctx.r5.u32;
@@ -1302,17 +1216,15 @@ extern "C" REX_FUNC(sub_8210A7B0) {
   ctx.r3.u64 = out;
 }
 
-// Strings::FormatV: r3 the table, r4 the output (appended to), r5 the
-// string's id, r6 the arguments (a va_list). Returns the output.
+// Strings::FormatV
 extern "C" REX_FUNC(sub_8210AAC0) {
   SBX_STRINGS_FALLBACK(sub_8210AAC0)
   ctx.fpscr.disableFlushMode();
   ctx.r3.u64 = game::StringsFormatV(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
-// Strings::Format: as Strings::FormatV, the arguments from r6 on (varargs:
-// r6 to r10 stored in the caller's parameter area, the rest after them).
-// No 0xFFD2.
+// Strings::Format: varargs from r6; r6-r10 are stored into the caller's
+// parameter area so the rest follow them as one va_list.
 extern "C" REX_FUNC(sub_8210ACF0) {
   SBX_STRINGS_FALLBACK(sub_8210ACF0)
   ctx.fpscr.disableFlushMode();
@@ -1329,9 +1241,8 @@ extern "C" REX_FUNC(sub_8210ACF0) {
   ctx.r3.u64 = game::StringsFormat(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, args);
 }
 
-// swprintf: r3 the buffer, r4 the format (UTF-16), the arguments from r5
-// on (varargs: r5 to r10 stored in the caller's parameter area at +32, the
-// rest after them, as the va_list). Returns vswprintf's count.
+// swprintf: varargs from r5; r5-r10 are stored into the caller's parameter
+// area at +32 so the rest follow them as one va_list.
 extern "C" REX_FUNC(sub_8210A5C0) {
   SBX_STRINGS_FALLBACK(sub_8210A5C0)
   struct CallerParameters {
@@ -1347,15 +1258,13 @@ extern "C" REX_FUNC(sub_8210A5C0) {
   ctx.r3.u64 = Swprintf(g, ctx.r3.u32, ctx.r4.u32, args);
 }
 
-// Strings::PageCount: r4 the text; how many page breaks it has.
+// Strings::PageCount
 extern "C" REX_FUNC(sub_8210A6F0) {
   SBX_STRINGS_FALLBACK(sub_8210A6F0)
   ctx.r3.u64 = game::PageCount(At<u16_be>(ctx.r4.u32));
 }
 
-// Strings::CopyPage: r4 out, r5 the text, r6 the page, r7 the lines to
-// skip. The page's characters (up to the next break) appended to `out`,
-// from the line after the skipped ones. Returns out.
+// Strings::CopyPage
 extern "C" REX_FUNC(sub_8210A718) {
   SBX_STRINGS_FALLBACK(sub_8210A718)
   const uint32_t out = ctx.r4.u32;
@@ -1365,21 +1274,21 @@ extern "C" REX_FUNC(sub_8210A718) {
 
 // --- Text: the font and the table together ---
 
-// Text::Init: no arguments; once at boot. The font made, then the table.
+// Text::Init: once at boot.
 extern "C" REX_FUNC(sub_8210AEF8) {
   SBX_STRINGS_FALLBACK(sub_8210AEF8)
   FontInit(g);
   StringsInit(g);
 }
 
-// Text::Load: the font's pages and the text's string files asked for.
+// Text::Load
 extern "C" REX_FUNC(sub_8210AF20) {
   SBX_STRINGS_FALLBACK(sub_8210AF20)
   FontLoad(g, TheFont(), kTextFontPages);
   g.Call(sub_8210AA00, TheTable(), kTextStringFiles);  // Strings::Load
 }
 
-// Text::Draw: r4 the style, r5 the text, on the font.
+// Text::Draw
 extern "C" REX_FUNC(sub_8210A888) {
   SBX_STRINGS_FALLBACK(sub_8210A888)
   game::TextDraw(g, At<TextStyle>(ctx.r4.u32), ctx.r5.u32);
@@ -1387,51 +1296,50 @@ extern "C" REX_FUNC(sub_8210A888) {
 
 // --- The font ---
 
-// Font::Init: no arguments; once at boot (from Text::Init).
+// Font::Init
 extern "C" REX_FUNC(sub_82109B28) {
   SBX_STRINGS_FALLBACK(sub_82109B28)
   FontInit(g);
 }
 
-// Font::Font: r3 the font.
+// Font::Font
 extern "C" REX_FUNC(sub_82109348) {
   SBX_STRINGS_FALLBACK(sub_82109348)
   FontConstruct(g, At<Font>(ctx.r3.u32));
 }
 
-// Font::CreateShaders: r3 the font.
+// Font::CreateShaders
 extern "C" REX_FUNC(sub_821089D8) {
   SBX_STRINGS_FALLBACK(sub_821089D8)
   FontCreateShaders(g, At<Font>(ctx.r3.u32));
 }
 
-// Font::Load: r3 the font, r4 a mask of pages.
+// Font::Load: r4 is a page mask.
 extern "C" REX_FUNC(sub_821095B8) {
   SBX_STRINGS_FALLBACK(sub_821095B8)
   FontLoad(g, At<Font>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// The font's pixel shader sources: a static initializer (the C runtime's
-// start-up table).
+// Static initializer for the font's pixel shader sources.
 extern "C" REX_FUNC(sub_825BE990) {
   SBX_STRINGS_FALLBACK(sub_825BE990)
   SetFontShaderSources();
 }
 
-// Font::Draw: r3 the font, r4 the style, r5 the text.
+// Font::Draw
 extern "C" REX_FUNC(sub_8210A530) {
   SBX_STRINGS_FALLBACK(sub_8210A530)
   FontDraw(g, At<Font>(ctx.r3.u32), At<TextStyle>(ctx.r4.u32), ctx.r5.u32);
 }
 
-// Font::SetParams: r3 the font, r4 the style.
+// Font::SetParams
 extern "C" REX_FUNC(sub_82108488) {
   SBX_STRINGS_FALLBACK(sub_82108488)
   ctx.fpscr.disableFlushMode();
   FontSetParams(At<Font>(ctx.r3.u32), At<TextStyle>(ctx.r4.u32));
 }
 
-// Font::TextWidth: r3 the font, r4 the style, r5 the text. The width in f1.
+// Font::TextWidth
 extern "C" REX_FUNC(sub_82108C50) {
   SBX_STRINGS_FALLBACK(sub_82108C50)
   ctx.fpscr.disableFlushMode();
@@ -1439,27 +1347,27 @@ extern "C" REX_FUNC(sub_82108C50) {
                              At<u16_be>(ctx.r5.u32));
 }
 
-// Font::LineWidth: r3 the font, r4 the line. The width in f1.
+// Font::LineWidth
 extern "C" REX_FUNC(sub_82108578) {
   SBX_STRINGS_FALLBACK(sub_82108578)
   ctx.fpscr.disableFlushMode();
   ctx.f1.f64 = FontLineWidth(At<Font>(ctx.r3.u32), At<u16_be>(ctx.r4.u32));
 }
 
-// Font::LineX: r3 the font, r4 the line. Its x in f1.
+// Font::LineX
 extern "C" REX_FUNC(sub_82109100) {
   SBX_STRINGS_FALLBACK(sub_82109100)
   ctx.fpscr.disableFlushMode();
   ctx.f1.f64 = FontLineX(At<Font>(ctx.r3.u32), At<u16_be>(ctx.r4.u32));
 }
 
-// Font::LineGlyphs: r4 the line. The count in r3.
+// Font::LineGlyphs
 extern "C" REX_FUNC(sub_82108930) {
   SBX_STRINGS_FALLBACK(sub_82108930)
   ctx.r3.u64 = FontLineGlyphs(At<u16_be>(ctx.r4.u32));
 }
 
-// Font::LineY: r3 the font, r4 the line count, r5 the line. Its y in f1.
+// Font::LineY
 extern "C" REX_FUNC(sub_82108688) {
   SBX_STRINGS_FALLBACK(sub_82108688)
   ctx.fpscr.disableFlushMode();
@@ -1469,15 +1377,14 @@ extern "C" REX_FUNC(sub_82108688) {
   }
 }
 
-// Font::CountGlyphs: r3 the font, r4 the four counts, r5 the text. Returns
-// the text's length.
+// Font::CountGlyphs
 extern "C" REX_FUNC(sub_82108330) {
   SBX_STRINGS_FALLBACK(sub_82108330)
   ctx.r3.u64 = FontCountGlyphs(At<Font>(ctx.r3.u32), At<u32_be>(ctx.r4.u32),
                                At<u16_be>(ctx.r5.u32));
 }
 
-// Font::OutCode: r3 the font, r4 the vertex (x, y floats).
+// Font::OutCode
 extern "C" REX_FUNC(sub_821083C0) {
   SBX_STRINGS_FALLBACK(sub_821083C0)
   ctx.fpscr.disableFlushMode();
@@ -1485,16 +1392,14 @@ extern "C" REX_FUNC(sub_821083C0) {
   ctx.r3.u64 = FontOutCode(At<Font>(ctx.r3.u32), vertex[0], vertex[1]);
 }
 
-// Font::ClipGlyph: r3 the font, r4 the glyph's six vertices. 0 when
-// nothing is left of it.
+// Font::ClipGlyph
 extern "C" REX_FUNC(sub_82108DB0) {
   SBX_STRINGS_FALLBACK(sub_82108DB0)
   ctx.fpscr.disableFlushMode();
   ctx.r3.u64 = FontClipGlyph(At<Font>(ctx.r3.u32), At<GlyphVertex>(ctx.r4.u32));
 }
 
-// Font::AddGlyph: r3 the font, r6 the character, r7 the color, f1 and f2
-// the glyph's top left.
+// Font::AddGlyph
 extern "C" REX_FUNC(sub_82109680) {
   SBX_STRINGS_FALLBACK(sub_82109680)
   ctx.fpscr.disableFlushMode();
@@ -1504,14 +1409,14 @@ extern "C" REX_FUNC(sub_82109680) {
   }
 }
 
-// Font::DrawPass: r3 the font, r4 the text, r5 the pass.
+// Font::DrawPass
 extern "C" REX_FUNC(sub_8210A020) {
   SBX_STRINGS_FALLBACK(sub_8210A020)
   ctx.fpscr.disableFlushMode();
   FontDrawPass(g, At<Font>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-// Font::BuildVertices: r3 the font, r4 the text. Returns 0.
+// Font::BuildVertices
 extern "C" REX_FUNC(sub_82109BD0) {
   SBX_STRINGS_FALLBACK(sub_82109BD0)
   ctx.fpscr.disableFlushMode();
@@ -1519,9 +1424,7 @@ extern "C" REX_FUNC(sub_82109BD0) {
   ctx.r3.u64 = 0;
 }
 
-// XPR::Release: r3 a slot holding an XPR (a texture set). When there's
-// one, it's destroyed (XPR::~XPR), freed (operator delete) and the slot
-// cleared.
+// XPR::Release
 extern "C" REX_FUNC(sub_82108980) {
   SBX_STRINGS_FALLBACK(sub_82108980)
   game::ReleaseXpr(g, At<u32_be>(ctx.r3.u32));

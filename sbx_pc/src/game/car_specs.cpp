@@ -1,13 +1,6 @@
-// The car parameter tables as our own C++ (--native_car_specs, on by
-// default): assets 72 to 83, set up and loaded once at boot into one
-// block, byte-swapped by the loads' callbacks, then read by the getters all
-// through the game; and Car::Refresh, which builds a car's working copy of
-// its spec, tires, aero parts and wheels from the tables and its settings,
-// with Tire::InchUp (the tire's size and grip for bigger rims). The
-// archive, the heap and memcpy stay recompiled, called from here.
-//
-// SBX's car record has its settings 4 bytes earlier than ITC-Recomp's from
-// +1652 on, so Car::Refresh and its helpers are written from SBX's code.
+// Native car parameter tables (--native_car_specs): assets 72 to 83, loaded
+// once at boot into one block, byte-swapped by the load callbacks and read
+// by the getters; and Car::Refresh with Tire::InchUp.
 
 #include "base/settings.h"
 #include "game/archive.h"
@@ -19,10 +12,7 @@
 #include <cmath>
 
 SBX_SETTING_BOOL(native_car_specs, true, "Overrides", "Cars",
-                 "Our own C++ for the car parameter tables (their set-up, loads and byte "
-                 "swaps, the getters, the aero parts) and Car::Refresh with Tire::InchUp "
-                 "instead of the recompiled functions; the archive, the heap and memcpy "
-                 "stay recompiled");
+                 "Car parameter tables and Car::Refresh.");
 
 namespace {
 
@@ -53,9 +43,9 @@ using guest::Element;
 using guest::Guest;
 using guest::u32_be;
 
-constexpr uint32_t kParams = 0x826B2B28;  // [it] the parameter object (writable)
+constexpr uint32_t kParams = 0x826B2B28;  // Holds the parameter object (writable).
 
-// The loads' callbacks (Params::On...Loaded, below), by asset.
+// Load callbacks (Params::On...Loaded), by asset.
 constexpr uint32_t kOnCarSpecsLoaded = 0x820CBFE8;  // 72
 constexpr uint32_t kOnWheelsLoaded = 0x820CBE48;    // 73
 constexpr uint32_t kOnLoaded = 0x820C9B90;          // 74 to 82
@@ -74,23 +64,21 @@ struct SpecWords {
   u32_be words[N];
 };
 
-// --- The swaps -------------------------------------------------------------
+// --- Swaps ---
 //
-// The originals swap each word through a float register (lfs, stfs to the
-// stack, the bytes stored reversed), which on the 360 keeps every word's
-// bits as they are. The bytes are swapped here, which does the same. The
-// recompiled round trip doesn't quite: a word that reads as a signaling NaN
-// comes out quieted, so with the flag off such a word differs from the
-// 360's. (The originals leave an address in r3; their callers are all
-// here, so these return nothing.)
+// The originals swap each word through a float register, which keeps the
+// bits on the 360. The recompiled round trip quiets a signaling NaN, so with
+// the flag off such a word differs from the 360's; swapping bytes here
+// matches the 360. The originals leave an address in r3; all callers are
+// here, so these return nothing.
 
-// CarSpec::SwapVector (sub_820C94F0): x, y, z swapped and w set to 1.0.
+// CarSpec::SwapVector (sub_820C94F0)
 void SwapVector(SpecVector& v) {
   SwapBytes(v.xyz);
   v.w = 1.0f;
 }
 
-// CarSpec::Swap3, Swap4, Swap5 and SwapMatrix (16 words), on their own.
+// CarSpec::Swap3, Swap4, Swap5 and SwapMatrix
 template <int N>
 void SwapWords(SpecWords<N>& run) {
   SwapBytes(run.words);
@@ -103,7 +91,7 @@ void SwapColor(WheelColor& color) {
   SwapBytes(color.unknown_8);
 }
 
-// Wheel::Swap (sub_820CB328): its two colors and four words.
+// Wheel::Swap (sub_820CB328)
 void SwapWheel(SpecWheel& wheel) {
   SwapColor(wheel.colors[0]);
   SwapColor(wheel.colors[1]);
@@ -112,10 +100,8 @@ void SwapWheel(SpecWheel& wheel) {
   SwapBytes(wheel.unknown_44);
 }
 
-// Paint::Swap (sub_820CB1F8): each paint's five halves, and its second
-// shade by its type (solid: a dark gray; two-shade: the color's hue at
-// 60% of its saturation, value 204; other types keep theirs); then the
-// word after (the number of paints).
+// Paint::Swap (sub_820CB1F8): also sets the second shade by type; other
+// types keep theirs.
 void SwapPaints(SpecPaints& paints) {
   for (Paint& paint : paints.paints) {
     SwapBytes(paint.type);
@@ -136,18 +122,15 @@ void SwapPaints(SpecPaints& paints) {
   SwapBytes(paints.unknown_268);
 }
 
-// CarSpec::SwapBlock1At264 (sub_820CA098): two runs of three words and 15
-// words after.
+// CarSpec::SwapBlock1At264 (sub_820CA098)
 void SwapBlock1At264(SpecBlock264& block) {
   SwapBytes(block.words_0);
   SwapBytes(block.words_16);
   SwapBytes(block.words_32);
 }
 
-// CarSpec::SwapBlock1 (sub_820CA2A0): its vectors, two matrices, the runs
-// of five and three, the words at +368 (CarSpec::SwapBlock1At368,
-// sub_820C9F38: four words, then four arrays of nine, the gear ratios
-// among them) and the words after.
+// CarSpec::SwapBlock1 (sub_820CA2A0); +368 is CarSpec::SwapBlock1At368
+// (sub_820C9F38).
 void SwapBlock1(SpecBlock1& block) {
   for (SpecVector& v : block.vectors) {
     SwapVector(v);
@@ -162,8 +145,7 @@ void SwapBlock1(SpecBlock1& block) {
   SwapBytes(block.words_528);
 }
 
-// CarSpec::SwapBlock2At8 (sub_820CACC0): five words and the last swapped,
-// the nine floats between set to 0.0.
+// CarSpec::SwapBlock2At8 (sub_820CACC0)
 void SwapBlock2At8(SpecBlock2At8& block) {
   SwapBytes(block.words_0);
   for (auto& v : block.zeros) {
@@ -172,8 +154,7 @@ void SwapBlock2At8(SpecBlock2At8& block) {
   SwapBytes(block.word_56);
 }
 
-// CarSpec::SwapBlock2At132 (sub_820CAE60): 42 words, three of them runs of
-// five.
+// CarSpec::SwapBlock2At132 (sub_820CAE60)
 void SwapBlock2At132(SpecBlock2At132& block) {
   SwapBytes(block.words_0);
   for (auto& group : block.groups) {
@@ -182,7 +163,7 @@ void SwapBlock2At132(SpecBlock2At132& block) {
   SwapBytes(block.words_100);
 }
 
-// CarSpec::SwapBlock2 (sub_820CBC10). The bytes at +68 and +128 and the
+// CarSpec::SwapBlock2 (sub_820CBC10): the bytes at +68 and +128 and the
 // model name aren't swapped.
 void SwapBlock2(SpecBlock2& block) {
   SwapBlock2At8(block.block_8);
@@ -191,11 +172,10 @@ void SwapBlock2(SpecBlock2& block) {
   SwapBytes(block.words_300);  // Swap4
 }
 
-// EngineStage::Swap (sub_820CA780): its words from +8 (the first 8 bytes
-// and the last 4 are bytes).
+// EngineStage::Swap (sub_820CA780)
 void SwapEngineStage(EngineStage& stage) { SwapBytes(stage.words); }
 
-// Tire::Swap (sub_820CAA48): its words from +8.
+// Tire::Swap (sub_820CAA48)
 void SwapTire(Tire& tire) {
   SwapBytes(tire.unknown_8);
   SwapBytes(tire.radius);
@@ -209,8 +189,7 @@ void SwapTire(Tire& tire) {
   SwapBytes(tire.rim_width);
 }
 
-// CarSpec::Swap (sub_820CBF08): the two blocks, 16 engine stages, 21 front
-// and 21 rear tires (in pairs), the paints, the stock wheel.
+// CarSpec::Swap (sub_820CBF08)
 void SwapCarSpec(CarSpec& spec) {
   SwapBlock1(spec.block1);
   SwapBlock2(spec.block2);
@@ -225,16 +204,14 @@ void SwapCarSpec(CarSpec& spec) {
   SwapWheel(spec.stock_wheel);
 }
 
-// Params::SwapCarSpecs (sub_820CBF90): every spec, the count and table
-// read from the parameter object each time.
+// Params::SwapCarSpecs (sub_820CBF90): rereads the count and table each time.
 void SwapCarSpecs() {
   for (int32_t i = 0; i < int32_t(Params()->spec_count); i++) {
     SwapCarSpec(*Element<CarSpec>(Params()->specs, uint32_t(i)));
   }
 }
 
-// Params::SwapWheels (sub_820CBBB0): every wheel record (one at address 0
-// skipped).
+// Params::SwapWheels (sub_820CBBB0): skips a record at address 0.
 void SwapWheels() {
   for (int32_t i = 0; i < int32_t(Params()->wheel_count); i++) {
     if (SpecWheel* wheel = Element<SpecWheel>(Params()->wheels, uint32_t(i))) {
@@ -247,7 +224,7 @@ void SwapWheels() {
 void SwapRecord83(Record83& record) { SwapBytes(record.words); }
 
 // AeroPart::Swap (sub_820CB468) and AeroPart::Swap36 (sub_820CB588), on a
-// copy of a record.
+// copy.
 void SwapAeroPart(AeroPart& part) {
   SwapBytes(part.values);
   SwapBytes(part.scales);
@@ -260,20 +237,20 @@ void SwapAeroPart36(AeroPart36& part) {
   SwapBytes(part.unknown_32);
 }
 
-// The archive's TOC (sub_8209D988), for asset `id`.
+// sub_8209D988: the archive's TOC entry.
 uint32_t Toc(Guest& g, uint32_t id) { return g.Call(sub_8209D988, id); }
 
-// Archive::Load (sub_8209DF80): asset `id` into `to`, `callback` called
-// with r6 = `context` once it's loaded; its serial.
+// Archive::Load (sub_8209DF80): `callback` gets r6 = `context`. Returns the
+// serial.
 uint32_t Load(Guest& g, uint32_t id, uint32_t to, uint32_t callback, uint32_t context) {
   return g.Call(sub_8209DF80, id, to, callback, context, 0u, 0u);
 }
 
-// --- The getters -----------------------------------------------------------
+// --- Getters ---
 
 CarSpec* GetCarSpec(uint32_t id) { return Element<CarSpec>(Params()->specs, id); }
 
-// Wheel number n (1 up), or none.
+// n counts from 1.
 SpecWheel* GetWheel(int32_t n) {
   if (n < 1) {
     return nullptr;
@@ -281,15 +258,14 @@ SpecWheel* GetWheel(int32_t n) {
   return Element<SpecWheel>(Params()->wheels, uint32_t(n) - 1);
 }
 
-// The spec's tire: type 0 is record 0, else type x 5 + grade - 5.
 Tire* GetTire(CarSpec* spec, int32_t type, uint32_t grade, bool rear) {
   const uint32_t index = type == 0 ? 0 : uint32_t(type) * 5 + grade - 5;
   return Element<Tire>(AddressOf(rear ? spec->rear_tires : spec->front_tires), index);
 }
 
-// --- The aero parts --------------------------------------------------------
+// --- Aero parts ---
 
-// The parts block a caller passes (Params::GetCarParts' 9 words).
+// The 9 words from Params::GetCarParts.
 void ReadParts(uint32_t address, uint32_t parts[CarParams::kPartTables]) {
   const u32_be* words = At<u32_be>(address);
   for (int i = 0; i < CarParams::kPartTables; i++) {
@@ -297,18 +273,16 @@ void ReadParts(uint32_t address, uint32_t parts[CarParams::kPartTables]) {
   }
 }
 
-// memcpy (sub_8258CB90).
 void Memcpy(Guest& g, void* to, uint32_t from, uint32_t size) {
   g.Call(sub_8258CB90, to, from, size);
 }
 
-// AeroParts::Get74 to Get82: the record for `level` (1 up) of table
-// `table` copied to `out` and swapped (AeroPart::Swap, and Swap36); with
-// no level, the defaults.
+// AeroParts::Get74 to Get82: `level` counts from 1; with no level, the
+// defaults.
 struct AeroGetter {
   int table;
-  bool wide;           // The 36-byte parts (tables 81 and 82).
-  bool positive_only;  // Get77: a level above 0 (ble), the others not 0.
+  bool wide;           // AeroPart36 (tables 81 and 82).
+  bool positive_only;  // Get77 tests level > 0 (ble), the others level != 0.
 };
 constexpr AeroGetter kGet74{0, false, false}, kGet75{1, false, false}, kGet76{2, false, false},
     kGet77{3, false, true}, kGet78{4, false, false}, kGet79{5, false, false},
@@ -345,14 +319,12 @@ void GetAeroPart(Guest& g, const AeroGetter& getter, AeroPart& out,
   GetAeroPart(g, getter, *At<AeroPart36>(AddressOf(&out)), parts, level);
 }
 
-// --- Car::Refresh ------------------------------------------------------------
+// --- Car::Refresh ---
 
-// A fused multiply-add as the generated code does it (the product and sum
-// in double, rounded to float once).
+// Fused multiply-add as the generated code does it: double, rounded once.
 float Fma(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 
-// A float truncated to an integer as the 360 does it (fctiwz): NaN and
-// values below the range give INT_MIN, values above it INT_MAX.
+// fctiwz: NaN and values below the range give INT_MIN, above it INT_MAX.
 int32_t Truncate(double value) {
   if (std::isnan(value) || value <= double(INT32_MIN)) {
     return INT32_MIN;
@@ -363,21 +335,17 @@ int32_t Truncate(double value) {
   return int32_t(value);
 }
 
-// The tire's radius (m) from its rim (inches), width (m) and aspect ratio.
+// Meters, from the rim in inches and the width in meters.
 float RadiusOf(float rim_diameter, float width, float aspect_ratio) {
   return Fma(width * aspect_ratio, 2000.0f, rim_diameter * 25.4f) * 0.0005f;
 }
 
-// How a tire's grip grows with its size: 1 + 3.67 sqrt(radius x width).
 float GripFactor(float radius, float width) {
   return Fma(std::sqrt(radius * width), 3.67f, 1.0f);
 }
 
-// Tire::InchUp (sub_820C44C8): the tire on rims `inches` bigger (0:
-// unchanged). The width grows 5% an inch, rounded down to 5 mm; the aspect
-// ratio keeps the tire's radius; the rim width is 3.5 + (width mm - 135) /
-// 20 inches (0.5 less from 175 mm), rounded down to a whole inch; and grip
-// scales with GripFactor. Single-precision steps in the original's order.
+// Tire::InchUp (sub_820C44C8): the tire on rims `inches` bigger; the aspect
+// ratio keeps the radius. Single-precision steps in the original's order.
 void InchUp(Tire& tire, int32_t inches) {
   if (inches == 0) {
     return;
@@ -413,9 +381,7 @@ void InchUp(Tire& tire, int32_t inches) {
   tire.grip_lateral = grip_new;
 }
 
-// Car::CopySpec (sub_820C4698): the spec's blocks, its engine stage, paints
-// and the two tires into the car, the tires inched up, and how far that
-// moved each tire's width.
+// Car::CopySpec (sub_820C4698)
 void CopySpec(Guest& g, CarSetup& car, CarSpec* spec) {
   car.front_width_change = 0.0f;
   car.rear_width_change = 0.0f;
@@ -437,38 +403,34 @@ void CopySpec(Guest& g, CarSetup& car, CarSpec* spec) {
   car.rear_width_change = car.rear_tire.width - rear;
 }
 
-// Car::CopyAeroParts (sub_820C4378): each part by its level (the rear
-// spoiler's -1 read as 0; the bonnet from table 78, or 79 by aero level
-// 5). The original builds each in its frame and copies it in; the result
-// in the car is the same.
+// Car::CopyAeroParts (sub_820C4378): the rear spoiler's -1 reads as 0; the
+// bonnet is table 78, or 79 by aero level 5. The original builds each part in
+// its frame and copies it; the result is the same.
 void CopyAeroParts(Guest& g, CarSetup& car, const uint32_t parts[CarParams::kPartTables]) {
   const auto& level = car.aero_levels;
   const int32_t level_77 = level[3] == -1 ? 0 : int32_t(level[3]);
-  GetAeroPart(g, kGet74, car.aero_74, parts, level[0]);
-  GetAeroPart(g, kGet75, car.aero_75, parts, level[1]);
-  GetAeroPart(g, kGet76, car.aero_76, parts, level[2]);
-  GetAeroPart(g, kGet77, car.aero_77, parts, level_77);
-  GetAeroPart(g, kGet80, car.aero_80, parts, level[6]);
-  GetAeroPart(g, kGet81, car.aero_81, parts, level[9]);
-  GetAeroPart(g, kGet82, car.aero_82, parts, level[10]);
-  GetAeroPart(g, level[5] == 0 ? kGet78 : kGet79, car.aero_78, parts, level[4]);
+  GetAeroPart(g, kGet74, car.aero_parts[0], parts, level[0]);
+  GetAeroPart(g, kGet75, car.aero_parts[1], parts, level[1]);
+  GetAeroPart(g, kGet76, car.aero_parts[2], parts, level[2]);
+  GetAeroPart(g, kGet77, car.aero_parts[3], parts, level_77);
+  GetAeroPart(g, kGet80, car.aero_parts[5], parts, level[6]);
+  GetAeroPart(g, kGet81, car.body_kits[0], parts, level[9]);
+  GetAeroPart(g, kGet82, car.body_kits[1], parts, level[10]);
+  GetAeroPart(g, level[5] == 0 ? kGet78 : kGet79, car.aero_parts[4], parts, level[4]);
 }
 
-// A wheel: the spec's stock one for 0, else table 73's.
+// 0 is the spec's stock wheel.
 uint32_t WheelOf(int32_t n, CarSpec* spec) {
   return n == 0 ? AddressOf(&spec->stock_wheel) : AddressOf(GetWheel(n));
 }
 
 }  // namespace
 
-// --- The set-up and the loads (once, at boot) --------------------------------
+// --- Set-up and loads (once, at boot) ---
 
-// Params::Init: the parameter object made (operator new) into
-// [0x826B2B28], no wheel model yet, then two passes over the twelve assets:
-// the first works out the sizes (each table 0, there being no block yet),
-// then the block (operator new[] of the total), and the second sets each
-// table's address in it. The loads pending are counted up from 0 for each
-// table, each pass. A total of 0 would loop for good, as the original.
+// Params::Init: two passes over the twelve assets; the first sizes the block,
+// the second sets each table's address. A total of 0 loops forever, as in
+// the original.
 void game::InitCarParams(Guest& g) {
   const uint32_t object = g.Call(sub_8258C000, uint32_t(sizeof(CarParams)));  // operator new
   *At<u32_be>(kParams) = object;
@@ -483,8 +445,7 @@ void game::InitCarParams(Guest& g) {
   if (Params()->block != 0) {
     return;
   }
-  // The table `size` bytes into the block, or 0 while there's no block
-  // (`at` the table before it, 0 then too).
+  // 0 while there's no block.
   auto after = [](uint32_t at, uint32_t size) { return at != 0 ? Params()->block + size : 0; };
   uint32_t total = 0;
   for (;;) {
@@ -519,8 +480,7 @@ void game::InitCarParams(Guest& g) {
   }
 }
 
-// Params::Load: the twelve loads into the tables Init set, the parameter
-// object as each callback's context.
+// Params::Load
 void game::LoadCarParams(Guest& g) {
   Load(g, kCarSpecsAsset, Params()->specs, kOnCarSpecsLoaded, AddressOf(Params()));
   Load(g, kWheelsAsset, Params()->wheels, kOnWheelsLoaded, AddressOf(Params()));
@@ -530,14 +490,14 @@ void game::LoadCarParams(Guest& g) {
   Load(g, kAsset83, Params()->table_83, kOnTable83Loaded, AddressOf(Params()));
 }
 
-// Params::Free: the block and the object freed.
+// Params::Free
 void game::FreeCarParams(Guest& g) {
   g.Call(sub_8258C940, Params()->block);  // operator delete[]
   g.Call(sub_8258C868, Params());         // operator delete
   *At<u32_be>(kParams) = 0;
 }
 
-// Params::GetCarParts: tables 74 to 82, at car `car`'s records.
+// Params::GetCarParts
 void game::GetCarParts(uint32_t car, uint32_t parts[CarParams::kPartTables]) {
   static constexpr uint32_t kRecordBytes[CarParams::kPartTables] = {280, 280, 280, 280, 168,
                                                                     168, 84,  108, 72};
@@ -553,9 +513,7 @@ void game::GetBodyKitPart(Guest& g, AeroPart36& out, const uint32_t parts[CarPar
   GetAeroPart(g, kGet82, out, parts, level);
 }
 
-// Car::Refresh: its spec (by its id at +12), the parts of that car (of car
-// 0 when the spec says it has none of its own), the aero parts, the two
-// wheels.
+// Car::Refresh: uses car 0's parts when the spec has none of its own.
 void game::RefreshCar(Guest& g, Car& car) {
   g.ctx.fpscr.disableFlushMode();  // As the original's float loads leave it.
   CarSetup& setup = car.setup;
@@ -568,6 +526,18 @@ void game::RefreshCar(Guest& g, Car& car) {
   Memcpy(g, &setup.rear_wheel_record, WheelOf(setup.rear_wheel, spec), sizeof(SpecWheel));
 }
 
+bool game::CarParamsLoaded() { return Params() != nullptr; }
+
+uint32_t game::FirstWheelOfModel(int32_t model) {
+  if (model < 1) {
+    return 0;
+  }
+  const u32_be* first = Element<u32_be>(AddressOf(Params()->first_wheel_of_model), uint32_t(model));
+  return uint32_t(*first + 1);
+}
+
+CarSpec* game::CarSpecOf(uint32_t id) { return GetCarSpec(id); }
+
 #define SBX_CAR_SPECS_FALLBACK(name)     \
   REX_FUNC_PROLOGUE();                   \
   if (!SBX_GET(native_car_specs)) {  \
@@ -576,7 +546,7 @@ void game::RefreshCar(Guest& g, Car& car) {
   }                                      \
   Guest g(ctx, base);
 
-// --- The set-up and the loads (from BootData::Load) ---
+// --- Set-up and loads (from BootData::Load) ---
 
 extern "C" REX_FUNC(sub_820C9700) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9700)
@@ -593,11 +563,10 @@ extern "C" REX_FUNC(sub_820C9B30) {
   game::FreeCarParams(g);
 }
 
-// --- The loads' callbacks (through Archive::Load's function pointer): r6 =
-// the parameter object. They turn flush-to-zero off, as the originals' lfs
-// leave it.
+// --- Load callbacks: r6 = the parameter object. Flush-to-zero is turned
+// off, as the originals' lfs leave it.
 
-// Table 72: the spec count, then each spec swapped.
+// Table 72
 extern "C" REX_FUNC(sub_820CBFE8) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBFE8)
   CarParams* object = At<CarParams>(ctx.r6.u32);
@@ -608,8 +577,7 @@ extern "C" REX_FUNC(sub_820CBFE8) {
   object->loads_pending -= 1;
 }
 
-// Table 73: the wheel count, each wheel swapped, each record's model up by
-// one, and each model's first record kept.
+// Table 73: models count from 1 once loaded.
 extern "C" REX_FUNC(sub_820CBE48) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBE48)
   CarParams* object = At<CarParams>(ctx.r6.u32);
@@ -631,13 +599,13 @@ extern "C" REX_FUNC(sub_820CBE48) {
   object->loads_pending -= 1;
 }
 
-// Tables 74 to 82: nothing to swap here (their getters swap a copy).
+// Tables 74 to 82: their getters swap a copy.
 extern "C" REX_FUNC(sub_820C9B90) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9B90)
   At<CarParams>(ctx.r6.u32)->loads_pending -= 1;
 }
 
-// Table 83: its 40-byte records swapped.
+// Table 83
 extern "C" REX_FUNC(sub_820CBB30) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBB30)
   CarParams* object = At<CarParams>(ctx.r6.u32);
@@ -650,9 +618,8 @@ extern "C" REX_FUNC(sub_820CBB30) {
   object->loads_pending -= 1;
 }
 
-// --- The swaps on their own: r3 the record (the two loops none). Only the
-// loads' callbacks above call them; some of their callers keep r4 or r7
-// across the call, which these don't touch.
+// --- Swaps: r3 the record. Some callers keep r4 or r7 across the call,
+// which these don't touch.
 
 #define SBX_CAR_SPECS_SWAP(name, Type, swap)  \
   extern "C" REX_FUNC(name) {                 \
@@ -666,7 +633,7 @@ SBX_CAR_SPECS_SWAP(sub_820C9CB0, SpecWords<16>, SwapWords)  // SwapMatrix
 SBX_CAR_SPECS_SWAP(sub_820CAD90, SpecWords<5>, SwapWords)   // Swap5
 SBX_CAR_SPECS_SWAP(sub_820CA220, SpecWords<3>, SwapWords)   // Swap3
 SBX_CAR_SPECS_SWAP(sub_820CB150, SpecWords<4>, SwapWords)   // Swap4
-SBX_CAR_SPECS_SWAP(sub_820C9F38, SpecWords<40>, SwapWords)  // SwapBlock1At368 (its +368 words)
+SBX_CAR_SPECS_SWAP(sub_820C9F38, SpecWords<40>, SwapWords)  // SwapBlock1At368
 SBX_CAR_SPECS_SWAP(sub_820CA098, SpecBlock264, SwapBlock1At264)
 SBX_CAR_SPECS_SWAP(sub_820CA2A0, SpecBlock1, SwapBlock1)
 SBX_CAR_SPECS_SWAP(sub_820CACC0, SpecBlock2At8, SwapBlock2At8)
@@ -684,7 +651,7 @@ SBX_CAR_SPECS_SWAP(sub_820CBF08, CarSpec, SwapCarSpec)
 
 #undef SBX_CAR_SPECS_SWAP
 
-// Params::SwapCarSpecs and Params::SwapWheels.
+// Params::SwapCarSpecs and Params::SwapWheels
 extern "C" REX_FUNC(sub_820CBF90) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBF90)
   ctx.fpscr.disableFlushMode();
@@ -697,42 +664,36 @@ extern "C" REX_FUNC(sub_820CBBB0) {
   SwapWheels();
 }
 
-// --- The getters
+// --- Getters
 
 // Params::GetCarSpec: r3 the car id.
 extern "C" REX_FUNC(sub_820C9C38) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9C38)
-  ctx.r3.u64 = AddressOf(GetCarSpec(ctx.r3.u32));
+  ctx.r3.u64 = AddressOf(game::CarSpecOf(ctx.r3.u32));
 }
 
-// Params::GetWheel: r3 the wheel number; 0 below 1.
+// Params::GetWheel: 0 below 1.
 extern "C" REX_FUNC(sub_820C9C50) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9C50)
   ctx.r3.u64 = AddressOf(GetWheel(ctx.r3.s32));
 }
 
-// Params::FirstWheelOfModel: r3 the model; its first record + 1, or 0.
+// Params::FirstWheelOfModel
 extern "C" REX_FUNC(sub_820C9C80) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9C80)
-  const int32_t model = ctx.r3.s32;
-  if (model < 1) {
-    ctx.r3.u64 = 0;
-    return;
-  }
-  const u32_be* first = Element<u32_be>(AddressOf(Params()->first_wheel_of_model), uint32_t(model));
-  ctx.r3.u64 = uint32_t(*first + 1);
+  ctx.r3.u64 = game::FirstWheelOfModel(ctx.r3.s32);
 }
 
-// Params::Exists.
+// Params::Exists
 extern "C" REX_FUNC(sub_820C9B78) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9B78)
-  ctx.r3.u64 = Params() != nullptr ? 1 : 0;
+  ctx.r3.u64 = game::CarParamsLoaded() ? 1 : 0;
 }
 
-// CarSpec::GetTire: r3 the spec, r4 the type, r5 the grade, r6 rear.
+// CarSpec::GetTire: r3 spec, r4 type, r5 grade, r6 rear. The spec isn't
+// read.
 extern "C" REX_FUNC(sub_820C96C8) {
   SBX_CAR_SPECS_FALLBACK(sub_820C96C8)
-  // Worked out as guest addresses (the spec isn't read).
   const uint32_t spec = ctx.r3.u32;
   const int32_t type = ctx.r4.s32;
   const uint32_t index = type == 0 ? 0 : uint32_t(type) * 5 + ctx.r5.u32 - 5;
@@ -740,8 +701,8 @@ extern "C" REX_FUNC(sub_820C96C8) {
   ctx.r3.u64 = uint32_t(index * sizeof(Tire) + spec + tires);
 }
 
-// Params::GetCarParts: r3 the 9 words out (left in r3, which its callers
-// read), r4 the car id.
+// Params::GetCarParts: r3 the 9 words out, left in r3 for the callers; r4
+// the car id.
 extern "C" REX_FUNC(sub_820C9BA0) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9BA0)
   uint32_t parts[CarParams::kPartTables];
@@ -752,8 +713,7 @@ extern "C" REX_FUNC(sub_820C9BA0) {
   }
 }
 
-// The aero part getters: r3 the part out (returned), r4 the parts (9
-// pointers), r5 the level.
+// Aero part getters: r3 out (returned), r4 the 9 part pointers, r5 level.
 #define SBX_AERO_GETTER(name, getter)                        \
   extern "C" REX_FUNC(name) {                                \
     SBX_CAR_SPECS_FALLBACK(name)                             \
@@ -778,9 +738,8 @@ SBX_AERO_GETTER(sub_820CBA30, kGet82)
 
 #undef SBX_AERO_GETTER
 
-// r3 the parts: how many of the last parts table's (+32) first two
-// records (the body kits) have a first float other than 0.0. The original
-// copies each to its frame and swaps it there; only that float is read.
+// sub_820CBAC0: counts the body kits (table 82's first two records) whose
+// first float isn't 0.0. The original swaps a copy; only that float is read.
 extern "C" REX_FUNC(sub_820CBAC0) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBAC0)
   ctx.fpscr.disableFlushMode();
@@ -796,23 +755,23 @@ extern "C" REX_FUNC(sub_820CBAC0) {
   ctx.r3.u64 = count;
 }
 
-// --- Car::Refresh and its steps
+// --- Car::Refresh
 
-// Tire::InchUp: r3 the tire, r4 the inches.
+// Tire::InchUp: r4 the inches.
 extern "C" REX_FUNC(sub_820C44C8) {
   SBX_CAR_SPECS_FALLBACK(sub_820C44C8)
   ctx.fpscr.disableFlushMode();
   InchUp(*At<Tire>(ctx.r3.u32), ctx.r4.s32);
 }
 
-// Car::CopySpec: r3 the car, r4 its spec.
+// Car::CopySpec: r4 the spec.
 extern "C" REX_FUNC(sub_820C4698) {
   SBX_CAR_SPECS_FALLBACK(sub_820C4698)
   ctx.fpscr.disableFlushMode();
   CopySpec(g, At<Car>(ctx.r3.u32)->setup, At<CarSpec>(ctx.r4.u32));
 }
 
-// Car::CopyAeroParts: r3 the car, r4 its parts (Params::GetCarParts').
+// Car::CopyAeroParts: r4 the parts from Params::GetCarParts.
 extern "C" REX_FUNC(sub_820C4378) {
   SBX_CAR_SPECS_FALLBACK(sub_820C4378)
   ctx.fpscr.disableFlushMode();
@@ -821,7 +780,7 @@ extern "C" REX_FUNC(sub_820C4378) {
   CopyAeroParts(g, At<Car>(ctx.r3.u32)->setup, parts);
 }
 
-// Car::Refresh: r3 the car.
+// Car::Refresh
 extern "C" REX_FUNC(sub_820C47A8) {
   SBX_CAR_SPECS_FALLBACK(sub_820C47A8)
   game::RefreshCar(g, *At<Car>(ctx.r3.u32));

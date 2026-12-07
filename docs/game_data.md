@@ -132,6 +132,27 @@ a loose file on disc, and the entry only gives its size. The table at
 | 22886 | `DATA/AUDIO/SB_SYSTEM_SE.XWB` |
 | 22887 | `DATA/AUDIO/CAR_SE.XWB` |
 
+Each language can have its own cutscenes: a movie in
+`ADDON_DATA/LANGUAGE/<code>/MOVIE/` with a game movie's name (`OPENING`,
+`STAGE1_OPENING`... with any extension) plays in its place for that
+language (`src/movies/movie.cpp`). A language without one uses the one in
+`ADDON_DATA/LANGUAGE/JP/MOVIE/` (the disc's movies re-encoded, so the
+stage and credits movies needn't be copied to each language), else the
+disc's. The
+language is `--movie_language` (F4, Game/Language, a list like
+`--language`'s): empty is the game's language (`--language`), `DISC` the
+disc's movies. The patch loader leaves the `MOVIE` folders alone.
+Only the name counts (`OPENING.mp4` for `OPENING.wmv`): any file our FFmpeg
+reads (MP4 with HEVC or H.264 video and AC3 or AAC sound, or WMV; 8-bit or
+high bit depth such as 10-bit HEVC, 4:2:0, any size). Sound at any rate or
+layout is converted to 48 kHz stereo, and high bit depth video is cut to 8
+bits for the renderer (`src/movies/player.h`). Decoding is in software
+without assembly, so a 4K HEVC movie may be heavy. SBX's
+own intro movie (`--intro_movie`, `src/hooks/intro_movie.cpp`) isn't one of
+the game's files: `INTRO` in the language's `MOVIE` folder, else in
+`PATCH_DATA/TXR/MOVIE/`, plays before the title screen (`docs/menus.md`,
+"Boot, title and the intro movie").
+
 The movies and the XACT audio (global settings, a sound bank and two wave
 banks) are therefore plain files, not archive entries.
 
@@ -189,7 +210,7 @@ from the TOC.
 ### Patch data (`PATCH_DATA`)
 
 The port's patch loader replaces archive entries with loose files
-(`src/hooks/patch_loader.cpp`, `--patch_loader`):
+(`src/hooks/patch_loader.cpp`, `--enable_mods_patches`):
 
 ```
 assets/PATCH_DATA/BUILD/TXR/BUILD/<id>.<any extension>       BUILD ids 0-23008
@@ -203,30 +224,43 @@ that archive (0-1358).
 
 Both folders are read with their sub-folders, so files can be organized
 as the modder likes (`cars/z33/00003152.node`). A file with any other
-name gets its id from the folder's `TOC.xml`, which maps ids to paths in
-the folder:
+name gets its id from a TOC (Table of Contents). Each folder's **master
+TOC** is named after it, `BUILD/BUILD.xml` and `BUILD_CRS/BUILD_CRS.xml`,
+and can name more TOCs in its sub-folders; each TOC maps ids to paths
+from its own folder:
 
 ```xml
 <TOC>
+  <Toc Path="UI/UI.xml"/>
   <File Id="3152" Path="cars/z33/z33_a_tr.node"/>
 </TOC>
 ```
 
-- `TOC.xml` is only read at the folder's root (`BUILD/TOC.xml`,
-  `BUILD_CRS/TOC.xml`). `Id` reads as a file name's does; `Path` is
-  relative to the folder, with `/` or `\`, and can't leave it (`..`).
-- A `TOC.xml` entry wins over a file named by the same id, and a file it
-  lists isn't also read by its own name. Otherwise the first file for an
-  id wins, by path order. Every file skipped is logged with the reason.
-- Names starting with a dot are skipped (the submodule's `.git`), files
-  and folders; so are files that are neither named by an id nor listed.
-  A missing `TOC.xml` file or a bad entry is logged and skipped.
+- Only the master is looked for; every other TOC is read because a TOC
+  names it (`<Toc Path>`, from the naming TOC's folder, matched without
+  case). They're read depth first, each once (16 deep at most). The same
+  TOCs name the texture library's redraws (`<ByHash>`, `<ById>`, "Texture
+  library" below). An old `TOC.xml` isn't read (logged).
+- `Id` reads as a file name's does; `Path` is with `/` or `\`, and can't
+  leave the TOC's folder (`..`).
+- A TOC entry wins over a file named by the same id (the master's first,
+  then the TOCs it names in order), and a file a TOC lists isn't also
+  read by its own name. Otherwise the first file for an id wins, by path
+  order. Every file skipped is logged with the reason.
+- Names starting with a dot are skipped (a `.git` folder, for example),
+  files and folders; so are files that are neither named by an id nor
+  listed. TOCs and redraws (`.xml`, `.dds`) aren't archive files. A missing
+  file or a bad entry is logged and skipped.
 - The folders are read once, in `Archive::Init`; a load looks its id up
   in a table, so the folder layout doesn't change load times.
 
-sbxr_tools sets up and checks `TOC.xml`: `sbxr toc`, and the explorer's
+sbxr_tools sets up and checks the master TOCs: `sbxr toc`, and the explorer's
 Working tree (see its README). Files are uncompressed, like the dumps, and may be
 larger or smaller than the original; their format is up to the modder.
+That works because `Archive::Load` (`sub_8209DF80`) reads the size from the
+TOC entry on every load, and so do the callers that size their buffers from
+it (`sub_820C9700` for the parameter tables; "How the game loads an entry"
+above), so the changed entry's size is the one used.
 Files the game loads into the shared load buffer (above) must still fit
 in it: set-b and set-c car textures and the decal TGAs.
 
@@ -237,21 +271,29 @@ decompressed size 0, which makes it a loose file stored as is; then
 (`PATCH_DATA\BUILD\TXR\BUILD\00000072.bin`, under `game:\`). The `.TOC`
 and `.DAT` files aren't changed. Only existing ids can be replaced
 (adding ids needs the counts above patched). The log names each override
-at boot and each time one is loaded. A file may have full-size textures
-in a sidecar beside it ("Sidecar textures (SBPR)" below).
+at boot and each time one is loaded. Textures are replaced or added by the
+texture library instead ("Texture library" below).
 
-`assets/PATCH_DATA/BUILD/TXR/BUILD/` is a git submodule (`SBXR_MOD`): the
-`gut_archive_files` branch of Shutoko Battle X Restored, which holds that
-patch's archive files at its root (text tables 22637-22653, fonts 1, 2
-and 22654-22657, menu screens). `.gitignore` ignores `assets/` except
-`PATCH_DATA` and `ADDON_DATA`. Files added next to the submodule (another archive's folder,
-local overrides) show up as untracked.
+In the repo, `assets/PATCH_DATA/BUILD/TXR/BUILD/` holds `BUILD.xml`,
+`CARS/` (the car specs, `00000072.bin`, and car model and texture files,
+the cut cars' among them) and `UI/` (the generic UI redraws, named by
+`UI/UI.xml`). The Restored patch's text tables (22637-22653) and its
+localized menu screens are the English language's files
+(`ADDON_DATA/LANGUAGE/EN/`), and the fonts are in `ADDON_DATA/LANGUAGE/FONTS/`
+("SDF fonts" below). `.gitignore` ignores `assets/` except `PATCH_DATA` and
+`ADDON_DATA`.
 
-Not covered yet: the loose files on disc (movies, XACT audio), and new
-archives (e.g. new maps).
+Not covered: the XACT audio's loose files and new archives (e.g. new
+maps). The movies are replaced per language instead ("Loose files"
+above).
 
-`assets/ADDON_DATA/` is for new content beside the base game, for the
-addon loader (`docs/modding-plan.md`); nothing reads it yet.
+`assets/ADDON_DATA/` is for content beside the base game. Its master TOC,
+`ADDON_DATA/ADDON.xml`, names the languages and font scripts and their
+folders ("Languages" in `docs/modding-plan.md`). The same overlay serves a
+language's files; the languages are read once, at `Archive::Init`, so a
+change of language applies at the next start. The custom music is in
+`ADDON_DATA/CUSTOM_MUSIC/`. The addon loader for new content
+(`docs/modding-plan.md`) isn't built yet.
 
 ## Containers (`.dat` inside the archive)
 
@@ -271,19 +313,15 @@ are containers like this.
 
 ## Courses (`BUILD_CRS`)
 
-The files' contents (route, AI corners, collision mesh, set files, lights,
-time of day) are in `courses.md`.
-
 Every `BUILD_CRS` id is part of a course, except the course shaders
 (24256-24367, see "Shaders"). A course is the world drawn and driven in
 a race or behind a front-end screen: a collision mesh, a route, a shared
 set of textures and models, and areas of models streamed in around the
-camera. The function names below are ITC-Recomp's for the same code in Import
-Tuner Challenge (addresses mapped with
-`docs/itc_to_sbx_functions.tsv`). "Confirmed" means read in this game's
-code and checked against this copy's `BUILD_CRS.TOC`; the `.DAT`'s
-contents haven't been dumped yet, so the formats inside the files are
-from the matched code only.
+camera. This section has the course table, the ids and how a course
+loads; what's inside the files (route, AI corners, collision mesh, set
+files, lights, time of day) and what mods can change is in `courses.md`.
+"Confirmed" means read in this game's code and checked against this
+copy's `BUILD_CRS.TOC`.
 
 ### The course table (confirmed)
 
@@ -401,60 +439,13 @@ placeholder mesh (8 bytes) and route (75 bytes).
    (`TrackRoute::Load`, `sub_820F9D08`, to `0x826B57F0`), each into a
    block sized from the TOC.
 
-### Inside the course files (from the matched code)
+### Inside the course files
 
 The set files, light files and models are containers (see "Containers"),
-like the `BUILD` model entries: this is why one TOC entry holds a whole
-group of files.
-
-| File | Entries |
-|---|---|
-| Set file 1 | 0 an XPR2 (the course's textures), 1 a model, 2-6 five lists of models, 7 another list |
-| Set file 2 | 0 the areas (a little-endian count; each area its four corners in x and z and 96-byte model records), 1 the light groups' textures and animations, 2 the light groups |
-| An area's light file | 0 the light set `Lights::FindNearest` reads |
-| An area's model | 0 the model (node and part files, see "Models"), 1 its XPR2 |
-
-The collision mesh: a table of sections, each a run of slices along the
-road with its vertices, triangles (with a surface kind) and walls (with a
-kind; `WallQuery::IgnoresWall`, `sub_820FD5A8`, skips some kinds by the
-race mode and the stage flags, probably how roads are closed off).
-
-The route: the road as a graph of sections (each a run of 84-byte
-slices: center, width, lane count, directions, links to the next,
-previous and side sections), then a table of corners, then 12 lists, one
-per bit of the race data's +24. `TrackRoute::OnLoaded` (`sub_820F8F30`,
-confirmed) turns the file's offsets into pointers and, for each of those
-bits that is set, narrows the listed slices' limits (floats +24 and +28
-of the slice record) to the values listed.
-
-### The AI's data
-
-The AI drivers' braking and speed points are in the route file: its
-corner table. Each slice lists corners by number; a corner holds
-floats that are probably the target speeds at its points, and the slices
-where it probably begins, turns in, reaches its apex and exits. The AI
-builds its path ahead through them (`AiPath::AddCornersAt`,
-`sub_8213D278`, and its callers). Not in the course files: the sections
-each AI profile prefers at forks (a table in `.data`, read by
-`AiPath::PreferredSections`, `sub_8213ADD8`), and the 70 route zones the
-HUD checks for road names and signs (hard-coded ranges,
-`TrackZones::Update`, `sub_82289118`).
-
-### What this means for mods
-
-- Any course file can already be replaced with the patch loader
-  (`PATCH_DATA/BUILD/TXR/BUILD_CRS/`). A model must still fit the shared
-  load buffer: 13,107,200 bytes, and the largest stock model (23536) is
-  12,749,948 unpacked.
-- More models in an area need more ids: an area's models are one
-  continuous id range in the course table, and their records are in set
-  file 2. That means new archive ids (the addon loader) and a patched
-  course table.
-- A new map needs its own course record, header and table entry (all 24
-  entries are used; an addon could take over a place or the table could
-  be moved), plus a mesh, a route with its corners for the AI, set files
-  and areas. The parts that are code, not data: the race's place choice,
-  the HUD's route zones, the AI's preferred sections and the wall kinds.
+like the `BUILD` model entries, which is why one TOC entry holds a whole
+group of files. Their contents, the route with the AI's corners, the
+collision mesh, the parts that are code rather than data, and what this
+means for mods are in `courses.md`.
 
 ## String tables (confirmed)
 
@@ -473,9 +464,9 @@ new characters, so the old tools added accented Latin letters by reusing
 kanji the text doesn't need (`string_remap.py` in the old research,
 Restored's `string_edit.py`), with those glyphs redrawn in the font sheet.
 SBX's own fonts (below, "SDF fonts") give the accents cells of their own at
-their real codes, and the EN strings are in real code points (2026-11-20:
-the 18 remapped letters, all ō in "Shin-Kanjō" in 22638, 22640 and 22644,
-converted; 22652's untranslated Japanese left as it is).
+their real codes, and the EN strings are in real code points (the 18
+remapped letters, all ō in "Shin-Kanjō" in 22638, 22640 and 22644, were
+converted; 22652's untranslated Japanese is left as it is).
 
 | Id | Contents |
 |---|---|
@@ -551,6 +542,19 @@ original 576 x 928 for a sheet that is an exact multiple of it (2304 x
 larger sheet. The table stays as it is. The sheet has no mip levels;
 drawn much smaller than its cells, a large sheet may shimmer.
 
+### The disc's four fonts (confirmed from the files)
+
+22654-22657 are all this container (u32 LE count 2, offsets 14 and
+0x40013): the glyph table, then an XPR2 with one A8R8G8B8 texture
+`TSPFONT`, tiled, no mips. Cells: 22654 48 x 24 (sheet 384 x 96), 22655
+36 x 32, 22656 28 x 28 (576 x 928), 22657 40 x 24. sbxr_tools reads and
+writes all four byte for byte (`formats/font.rs`, `sbxr font-unpack/pack`).
+
+The loose `DATA/FONT/TSP_FONT_*.DAT` files are an older form of the same
+container: their XPR2 uses 40-byte texture headers (4 D3D words) and
+format 0x0F, 4_4_4_4 (16-bit ARGB), likely the "TSPEFFECT format 0x0F"
+seen before. The game loads the BUILD fonts; sbxr_tools doesn't read these.
+
 ### SDF fonts (SBX's own)
 
 sbxr_tools' `font_upscale` (its own workspace in `font_upscale/`) makes
@@ -560,44 +564,64 @@ asks for files 0 and 1), the SBXF:
 
 ```
 container (LE): u32 3, u32 offset of the table, of the XPR2, of the SBXF
-SBXF (BE):      "SBXF", u32 version (1), u32 flags (1: distance field),
-                u32 sheet pixels per cell, f32 spread (sheet pixels from the
-                edge to 0 or 255), u32 columns, u32 rows
+SBXF (BE):      "SBXF", u32 version (1 or 2), u32 flags (1: distance
+                field, 2: glow), u32 sheet pixels per cell, f32 spread
+                (sheet pixels from the edge to 0 or 255), u32 columns,
+                u32 rows; version 2: f32 glow strength (at the edge, 0 to
+                1), f32 glow radius (sheet pixels to fall to 1/e)
 ```
 
 `src/hooks/font.cpp` gives `Font::LoadSheet` the sheet's size divided by
 its cells' scale (cell pixels over the table's), so any grid maps: the
 2048 x 2048 sheet of 56-pixel cells reads as 1024 x 1024, 36 columns of 28
 (the 32-pixel strip left at the right and bottom is never addressed). With
-the distance-field flag it hands the renderer the sheet's address and
-spread, and the font shaders threshold the distance (`docs/shaders.md`,
+the distance-field flag it hands the renderer the sheet's address, spread
+and glow (up to four sheets at once, one per font page), and the font
+shaders threshold the distance and add the glow (`docs/shaders.md`,
 "Distance-field font").
 
-The fonts: every glyph of the disc's 22656 and the 186 the Restored SD
-Latin font added (182 accented letters it drew in kanji cells, redrawn Ⅰ,
-Ⅳ, ○, △), each in its own cell of 36 x 36 cells a channel (5,184 slots),
-the same cell in every font. One sheet per size, two tables:
+The main font: every glyph of the disc's 22656 and the 186 the Restored
+SD Latin font added (182 accented letters it drew in kanji cells, redrawn
+Ⅰ, Ⅳ, ○, △), each in its own cell of 36 x 36 cells a channel (5,184
+slots). One font for every language, in `FONTS/DEFAULT/<SDF|SD>/TYPEFACE/`: the
+disc's table plus the accented letters at their own codes (ō at U+014D),
+for text in real code points. The kanji the old remap borrowed stay kanji,
+so Japanese shows in any language. Latin letters (and the accents) are
+spaced by their ink; digits keep one width so numbers don't jump. Codes
+without a glyph advance 14.
 
-- **JAPANESE**: the disc's table, its codes on their glyphs, the disc's
-  advances.
-- **LATIN**: for text in real code points. The disc's table plus the
-  accented letters at their own codes (ō at U+014D); the kanji the old
-  remap borrowed stay kanji, so untranslated Japanese in a Latin language
-  shows. Latin letters (and the accents) spaced by their ink; digits keep
-  one width so numbers don't jump. Codes neither font has advance 14.
+Two sizes, the same cells and the same advances:
 
-Two sizes, the same layout and the same advances:
-
-- **SDF** (`FONTS/SDF/<script>/00022656.dat`): from 4x redraws, 56-pixel
+- **SDF** (`FONTS/DEFAULT/SDF/TYPEFACE/00022656.dat`): from 4x redraws, 56-pixel
   distance fields (spread 4) in a 2048 x 2048 sheet. Sharp at any
   resolution; needs `native_shaders`.
-- **SD** (`FONTS/SD/<script>/00022656.dat`): the 28-pixel originals (and
+- **SD** (`FONTS/DEFAULT/SD/TYPEFACE/00022656.dat`): the 28-pixel originals (and
   Restored's accents) as coverage, in a 1024 x 1024 sheet (1024 / 28 = 36
   columns; SBXF flags 0).
 
-SDF is the standard: the loader looks in `FONTS/SDF/` first and uses SD
-only as the fallback, for a font SDF lacks or with `native_shaders` off
-(there's no setting).
+SDF is the standard: the loader looks in the `SDF/TYPEFACE` folders first
+and uses SD only as the fallback, for a font SDF lacks or with
+`native_shaders` off (there's no setting). The folders and the lookup
+order (the language's script folder, then `FONTS/DEFAULT/`) are in
+`docs/modding-plan.md`, "Languages".
+
+The game's other text fonts, 22654, 22655 and 22657, are Latin only and
+the same in every language, so their SDF versions are in DEFAULT too
+(`FONTS/DEFAULT/SDF/TYPEFACE/`), from 2x redraws into the disc's tables (advances
+unchanged); the disc's (already English) are their fallback, with no SD
+copy:
+
+| Font | Sheet | Cells | Spread | Glow |
+|---|---|---|---|---|
+| 22654 | 768 x 192 | 96 x 48 | 4 | |
+| 22655 | 576 x 256 | 72 x 64 | 16 | 0.484, radius 3.08 |
+| 22657 | 640 x 192 | 80 x 48 | 4 | |
+
+22655 is 22654 with a glow: its glyphs are 22654's at 1.12 times, moved
+per glyph to where the disc's 22655 has them (font_upscale's
+`22655_placement.csv`), and the glow is the shader's, fitted to the disc's
+sheet. Its larger spread lets the distance reach as far as the glow
+does.
 
 ## Parameter tables (BUILD 72-83)
 
@@ -783,10 +807,35 @@ the cut cars (the port gives them 3 and 4, `--cut_car_wheels`).
 +0   u16  type: 0 solid, 1 metallic, 2 (only rivals)
 +2   2 bytes of zero
 +4   u16 hue (0-359), u8 saturation, u8 value: the color
-+8   a second color, same layout: only the SUPRA70 and one WON03 slot
++8   the second color, same layout: drawn only on pair-1004 materials (below)
 +12  the paint's second shade, same layout
 +16  a fourth color field, zero in all 72
 ```
+
+All little-endian in the file (the swap turns them around); the paint
+count is the u32 after the 13 slots (+268 of the paint block).
+
+**How the colors reach the car** (confirmed in game, 2026-12-03):
+`PartModel::SetPaint` (`sub_820D0AF0`) turns the three colors into RGB and
+writes them into each material: materials on shared pair 1000 or 1001 (or
+material group +0x1A0 = 1) get the color, materials on pair 1004 (or group
+2) get the second color, and both get the shade, as their specular color.
+Pair 1004's pixel shader (`ps_AFAAAD8C18FA5956`, BUILD 22809) has no
+`BaseColor`: its color is the vertex color times `MatColorVS`, which is the
+second color, with the shade added as specular. Only three cars have
+pair-1004 materials: the L86 and T86 (their lower body, 14 draws each) and
+the SUPRA70 (11). On the L86/T86 it's a real two-tone: the lower body
+shows the second color, and a second color of 0 is black (which made
+every L86/T86 paint a panda until SBX PC's patch set it). The SUPRA70
+uses it for trim that the real car had body-colored on some paints and
+black on others: its second colors are the main color or a dark one
+(the green's is 115/30/25). On every other car the second color isn't
+drawn.
+The SBX PC patch's paints (`PATCH_DATA/.../CARS/00000072.bin`): the
+L86/T86 get the 1983 colors and the GT-APEX two-tones (second color black)
+plus the kouki High Sonic Toning (2X1, black over bluish gray); the
+ECLI the 2006 Eclipse's eight, the S30 the 1970 240Z's eight. The SUPRA70
+keeps its stock paints.
 
 The swap after loading (`sub_820CB1F8`) fills in the second shade at
 +12 for types 0 and 1: solid gets hue 0, saturation 0, value 25;
@@ -948,7 +997,7 @@ one of them.
 | Format | Magic | Notes |
 |---|---|---|
 | XPR2 (`.xpr`) | `XPR2` | Xbox packed resource (the XDK's format, not Genki's); here only bitmaps. Header (BE): magic, header size, data size, texture count; then 16-byte `TX2D` records; then names. Formats seen: `0x52` DXT1, `0x53` DXT3, `0x54` DXT5, `0x71` DXT5 packed normal map, `0x7C` DXT1 packed normal map, `0x86` A8R8G8B8. Texture data is tiled. Rebuilt with the XDK's `Bundler`/`UnBundler` from an `.rdf` (XML) list. How the game loads them: below. |
-| XMD (`.xmd`) | `XMD\0` | Menu and HUD screens; the bitmaps for a screen are XPR2 nested inside. |
+| XMD (`.xmd`) | `XMD\0` | Menu and HUD screens; the bitmaps for a screen are XPR2 nested inside. Layout: "Menu screens (XMD)" below. |
 | XMDL (`.xmdl`) | `0IVX00.1` | Models (name from GUT Archive Tools). |
 | XFN (`.xfn`) | `FF AA FF AA` | Probably fonts (name only). |
 | XACT | `.xgs`, `.xsb` (`KBDS`), `.xwb` (`DNBW`) | Audio: global settings, sound banks, wave banks. Layouts in "Formats" in `docs/audio.md`. |
@@ -1000,72 +1049,252 @@ material record (0x200 bytes) names its textures (`Model::RecordShape`,
 +0xB8  8 x s32: for each, the texture's index in that XPR2 (-1 = none)
 ```
 
-### Sidecar textures (SBPR)
+### Texture library (SBX's own)
 
-A pack served from `PATCH_DATA` or a language folder can carry full-size
-versions of its textures beside it, in `<same name>.sbpr`
-(`00022695.sbpr` next to `00022695.xpr`; any file holding XPR2s works, a
-screen or a font as well). sbxr_tools writes both (`sbxr xpr-pack`, the
-explorer's "sidecar" switch). The game never sees the sidecar: the pack
-holds a **stand-in** for each such texture, a texture of the size and
-format the game expects (a smaller copy, or its header alone over one
-blank 4 KiB page). Its code, UV rectangles, memory and the shared load
-buffer see only the stand-ins.
+Redraws as loose DDS files, drawn in the place of the game's textures
+(`src/hooks/texture_library.cpp`, `src/renderer/replaced_textures.cpp`,
+the texture cache in `src/renderer/textures.cpp`;
+drawn with the mods and patches, `--enable_mods_patches`). A redraw can replace a bitmap by its
+**content hash**, wherever it appears, or a texture by its **archive id and
+number**, which can also **add** textures past a pack's end.
 
-The sidecar, little-endian:
+The 87 menu screens (XMDs) with bitmaps hold 6,974 textures but only 1,917
+distinct bitmaps (85 MB of 268): the header bar, button prompts, cursors
+and the rest are copied into nearly every screen, so matching by content
+replaces a bitmap on every screen at once.
+
+**The content hash** of an XPR2 texture as stored: XXH3-64 of its level 0's
+stored bytes, seeded with `format << 32 | (width - 1) << 16 | (height - 1)`.
+The span starts at the texture's base in the data block and is level 0's
+padded size (its pitch in blocks, at least its width, rounded up to 32, or
+32 for a packed-mip texture whose power-of-two width or height is 16 or
+less; times its height in blocks rounded up to 32; times the block's bytes;
+4 KiB aligned), cut at the next texture's base or mip address and at the
+data's end. Cube maps get none. On all 87 screens this groups the textures
+exactly as hashing their decoded pixels does. The definition is shared
+with sbxr_tools (`formats/ui_catalog.rs`, `ContentHashes`), so the two
+must change together. sbxr_tools' `ui-catalog`
+writes every distinct bitmap once (`<category>/<name>.png`), a CSV (hash,
+names, size, format, the screens using it, a suggested category), contact
+sheets per category, and `UI.xml`, a TOC listing them all; `ui-toc`
+rebuilds a TOC from the folders the redraws were sorted into (keeping the
+lines of bitmaps not redrawn yet), and `toc-redraws` writes lines by
+number from a folder of images. The explorer changes files only and
+writes the TOCs in one go at **Regen TOCs** (`sbxr toc-regen`): a DDS
+under `TEXTURES/<id>/[<pack>/]` named as a texture of that pack is its
+line by number (other names are added textures), any other DDS named as a
+catalog bitmap is its line by hash, `<File>` ids follow moved files, and
+`ADDON.xml` is left alone. Its UI library panel lists the catalog with
+each bitmap's state; its texture editor saves full-size copies by hash or
+by number (asked each time) by where it puts them. An added texture's DDS
+carries the size the game is told at byte 48 of its header: "SBXG", u32
+width, u32 height (little-endian; the tools read it, SBX PC reads the
+line's `Size`).
+
+**The TOCs.** The same TOCs as the patch loader's (see "Patch data") say
+what each redraw replaces, so the files keep clean names:
+
+```xml
+<TOC>
+  <ByHash>
+    <Bitmap Hash="B1C18BC971691CFF" File="SDF/cursors/menu_com_pagecursor_m00.dds"/>
+    <Bitmap Hash="2DD85DD5B15CD0F7" Id="22544" File="headers/garage.dds"/>
+  </ByHash>
+  <ById>
+    <Xpr Id="22591" Pack="0">
+      <Bitmap Index="0" File="TEXTURES/22591/Logo_genki00.dds"/>
+      <Bitmap Index="5" Size="256x64" File="logos/new_badge.dds"/>
+    </Xpr>
+  </ById>
+</TOC>
+```
+
+- `ByHash`: `Hash` is the content hash (16 hex digits). With `Id`, only in
+  that id's packs; such a line wins over one for everywhere.
+- `ById`: an `Xpr` is one pack of an id (`Pack`: its file's nth XPR2,
+  0 by default). `Index` below the pack's texture count replaces that
+  texture; past it, it **adds** one, told the game as `Size` (else the
+  redraw's size). Numbers skipped below the highest added one repeat the
+  pack's last texture (logged). A texture with a line by number isn't
+  matched by hash.
+- `File` is a DDS from the TOC's folder (any name and depth, matched
+  without case; `..` refused). `Size` on a ByHash line and `Name` are for
+  reference only.
+- A line whose file isn't there is skipped, so a catalog's whole TOC can
+  stay in place while redraws come in. A DDS no line names isn't used (the
+  log counts them). Two lines may name one file.
+
+The TOCs, first line for a hash or texture wins, in this order:
 
 ```
-+0  "SBPR"  u32 version (1)  u32 entries  u32 header size (to the first DDS)
-+16 entries, 64 bytes each:
-      u32 the XPR2's offset in the file it's beside (0 for an .xpr; a
-          screen's pack is at its header's +20, a font's at 0x40013)
-      u32 the texture's record number in that XPR2
-      char[32] its name (NUL-padded)
-      u32 width, height (the full-size texture's)
-      u32 width, height (its stand-in's)
-      u32 offset of its DDS in this file, u32 its size
-then the DDS files, 16-byte aligned
+ADDON_DATA/ADDON.xml, the chosen <Language>'s TOCs   e.g. LANGUAGE/EN/EN.xml (its DDS
+                                                    files in LANGUAGE/EN/TEXTURES/)
+ADDON_DATA/ADDON.xml, the <Font>s' TOCs             menu headers as distance fields
+                                                    (the language's script, then DEFAULT)
+PATCH_DATA/BUILD/TXR/BUILD/BUILD.xml and its TOCs   UI/UI.xml: the generic UI, raster
+                                                    redraws in UI/TEXTURES/, distance
+                                                    fields in UI/SDF/
+PATCH_DATA/BUILD/TXR/BUILD_CRS/BUILD_CRS.xml and its TOCs
 ```
 
-DDS formats read: DXT1, DXT3, DXT5 (FourCC or DX10), BC7, R8G8B8A8,
-B8G8R8A8, R16G16B16A16 (UNORM and float), with their mip levels.
+The repo's EN redraws (the 22591 logos and the 22604 meters) are in
+`LANGUAGE/EN/TEXTURES/`.
 
-How it's used (`src/hooks/sidecar.cpp`, `src/renderer/sidecar_textures.cpp`,
-the texture cache in `src/renderer/vulkan/textures.cpp`):
+"Under an SDF folder" is counted from the data root (the language's or
+font script's folder, or the archive's patch folder).
 
-1. At `Archive::Init` the patch loader hands over the files it serves.
-   For each with a sidecar, every XPR2 the sidecar names is read from the
-   file and its header bytes (the 12-byte head and the header block) are
-   hashed. A sidecar isn't an archive file itself (the scan skips
-   `.sbpr`).
-2. `XPR::Create`'s wrapper hashes the same bytes of the XPR2 it's given.
-   For a known pack, after the original has relocated it, each listed
-   texture's record is checked by name, and its fetch constant (texture
-   header +0x1C) gives the stand-in's address, format and size. These are
-   registered with the renderer with a hash of the stand-in's first 4 KiB
-   of data.
-   The header's address is the data's virtual address (0xFC8E8000 for
-   22591's first logo); the GPU reads 0xE0000000-view addresses as physical
-   + 4 KiB (0x1C8E9000), so that is the page registered (seen 2026-11-17:
-   registering the page as written found nothing).
+**Distance fields.** Alpha is the distance to the shape's edge (0.5 on it,
+1 at `spread` DDS pixels inside, 0 as far outside), RGB the color, carried
+past the edge. The parameters are in the DDS header's reserved words:
+"SBXS" at byte 32, then f32 spread, glow strength and glow radius (DDS
+pixels, little-endian). A redraw under an SDF folder without them has
+spread 4, no glow; one anywhere with them is a distance field. sbxr's
+`ui-sdf` makes them from an HD redraw (PNG): R8G8B8A8 with every mip
+level. They're drawn by the textured sprite shaders' mode 3
+(`docs/shaders.md`, "UI library distance fields"), so they need
+`--native_shaders`; without it they're skipped. Make them from clean HD
+redraws: a field made from the 1x bitmaps loses shading, see-through fills
+and glows.
+
+How it's drawn:
+
+1. At `Archive::Init`, once the language is chosen, the TOCs' texture
+   lines are read (`texture_library::Scan`). For each id the TOCs name (by number, or a
+   hash line kept to it) the patch loader hands the file the id is served
+   as (its PATCH_DATA or language file, else the `.DAT` entry read and
+   unpacked on the host) to `texture_library::Prepare`. Each of its XPR2s
+   with lines by number, or of an id a hash line is kept to, has its
+   header bytes (the 12-byte head and the header block) hashed, after
+   being made again if textures are added. So a pack is prepared on the
+   file it's served as: a replaced or language file's packs, not the
+   disc's. A pack made again gets a DXT1
+   header per added texture (a 4 KiB page of its own, marked "SBXT" with
+   the id and number) and is served from host memory (needs
+   `--native_archive`, and the XPR2 at the end of its file: XMDs and
+   `.xpr` files, not font containers).
+2. `XPR::Create`'s wrapper hashes the same header bytes of the XPR2 it's
+   given (to know an id's pack) and, while there are hash lines, each
+   texture's content hash. After the original has relocated it, each
+   texture with a line has its fetch constant (texture header +0x1C) read
+   for its address, format and size (a replaced texture's must be the
+   ones prepared). They are registered with the renderer with a hash of
+   the first 4 KiB of the texture's data. The header's address is the
+   data's virtual address (0xFC8E8000 for 22591's first logo); the GPU
+   reads 0xE0000000-view addresses as physical + 4 KiB (0x1C8E9000), so
+   that is the page registered.
 3. The texture cache, making a texture whose fetch constant has a
    registered address, format and size, and whose memory still hashes as
-   registered, reads the DDS from the sidecar (kept while a
-   texture uses it; a texture made before the registration reached the
-   cache is made again) and makes the image from it at its own size, format and
-   levels; the sampler uses its levels. Memory written there later (the
-   pack freed, something else loaded) makes the texture again from guest
-   memory. An A8R8G8B8 stand-in's fetch constant swizzles B, G, R: the
-   full-size texture gets the swizzle with its first and third swapped.
-4. `--sidecar_textures=false` (F4) draws the stand-ins instead. The log
-   names each pack indexed, each stand-in registered and each DDS read.
+   registered, reads the redraw (kept while a texture uses it; a texture
+   made before the registration reached the cache is made again) and
+   makes the image from it at its own size, format and levels; the
+   sampler uses its levels. Memory written there later (the pack freed,
+   something else loaded) makes the texture again from guest memory. An
+   A8R8G8B8 texture's fetch constant swizzles B, G, R: the redraw gets the
+   swizzle with its first and third swapped.
+4. `--enable_mods_patches=false` (a restart) draws the game's textures instead (an
+   added one is then its blank page). The log names each TOC read, each
+   pack prepared, each texture registered and each DDS read.
 
 Shaders sample in normalized coordinates, so a larger texture lines up.
-Code that works in texels from the texture's size reads the stand-in's
-(the font's glyph mapping does: an HD sheet as a sidecar keeps the
-original's size in the pack). A DDS larger than the staging buffer (64
-MB) isn't drawn. Only XPR2 textures: the decal TGAs don't go through
-`XPR::Create`. Only the native renderer.
+Code that works in texels from the texture's size reads the game's (the
+font's glyph mapping does). A DDS larger than the staging buffer (64 MB)
+isn't drawn. Only XPR2 textures: the decal TGAs don't go through
+`XPR::Create`.
+
+### Menu screens (XMD)
+
+Worked out from the files, not from the menu code (not traced yet). Every
+field marked known holds in the screens read (22544, 22545, 22547, 22559,
+22605, 22621, 22622); the named fields (flips and the rest) were checked in
+the game. sbxr_tools reads, lays out and edits them
+(`crates/sbx_formats/src/formats/xmd.rs`, the explorer's Screen tab), and
+every screen read writes back byte for byte. All big-endian.
+
+```
++0   "XMD\0" "001\0" u32 0 u32 2 (sections)
++16  u32 the scene's offset (32), u32 the XPR2's offset (where the scene ends)
++32  chunks back to back: char[4] tag ("PIC\0"), u32 size (with these 8 bytes), body
+...  the XPR2 with the screen's bitmaps, to the end of the file
+```
+
+Two files (22692, 22693) have no `DOC` at +32 and no XPR2: another kind
+(UI movies?), not decoded.
+
+Chunks (counts across seven screens): MOT 2428, CRV 1547, PIC 601, ANM 297,
+GRP 265, AND 159, TXT 128, PRM 93, SCE 79, DOC and TRM one each. They end
+exactly where the XPR2 starts, `TRM` last. MOT, CRV, PIC and PRM sizes
+follow from their counts; DOC, SCE and ANM have zero padding after their
+lists (kept when written back).
+
+- **DOC** (first): "X2D\0" "005\0", u32 0, u32 animations (twice), u32 0,
+  then from word 6 (u32 offset from the DOC, u32 0) for each ANM.
+- **SCE**: a scene. Node header, then word 24 the number of its children
+  in no group, 26 and 27 the child count, 28 its animations' count, 29 the
+  two added; from word 30 (u32 offset from the SCE, u32 0) per child, then
+  (u32 animation number in the DOC's list, u32 0) per animation. The file
+  holds the tree in pre-order (a scene, then its children).
+- **GRP**: a group ("Null_..." names): `count` (word 24) of its scene's
+  children from child `first` (word 23). Groups nest. Its transform
+  (position, pivot, scale, rotation) and color apply to its members.
+- **PIC**: a picture. Node header, then 23-24 width and height (f32), 25 ?
+  (89 on the 90-frame flipbook), 27-30 the texture's rectangle as corners:
+  left, top, right, bottom in texture pixels (right is never below left,
+  nor bottom above top, in the 1,270 pictures read). A 32-pixel strip
+  stretched over 424 is how a window's edges are made. 31-32 flip x / flip
+  y (they swap the corners), 33 frame count, from 34 the frames, 16 bytes
+  each, the first word the texture's number in the screen's XPR2. No blend
+  field: word 26 is 0 on all 1,270 and the added-looking flipbooks are DXT1
+  like the backgrounds, so a picture's blending is likely set in code.
+- **TXT**: a text box: width, height at 23-24; the text is set by the game.
+- **PRM**: a primitive: 23 a mode (0 or 2; 2 on the lights, lusters, glows,
+  logos and the map's areas: likely added blending), 26 its frame count, 27
+  its vertex count, from 30 the frames (16 bytes, a texture number first),
+  then the vertices, 32 bytes each: x, y (f32), R, G, B (int), alpha (f32),
+  u, v (int, texture pixels). A triangle strip (a window's fill is 12
+  vertices making its stepped shape; the backgrounds' fades are alpha
+  ramps).
+- **ANM**: an animation: word 0 60.0 (fps?), 1 its length (frames), 2-5 its
+  name, 7 and 8 its MOT count, 9 its CRV count, 10 the two added, 11 its AND
+  count, 12 its items' count, from 14 (offset from the ANM, 0) per item.
+- **MOT**: word 0 the node id it moves, 1 the track count, then tracks of 16
+  bytes: (property, curve number in the animation's CRVs, 0, 0); the
+  property is a node-header word minus one (11-13 color, 14 alpha, 0-1
+  position, 4-5 scale ...).
+- **CRV**: word 1 the key count, then 32-byte keys: interpolation (1, 3),
+  time (f32), value (int or f32 as the property is), tangents.
+- **AND**: not worked out. **TRM**: the end (16 bytes).
+
+Node header (SCE, GRP, PIC, TXT, PRM), body words:
+
+| Word | Field |
+|---|---|
+| 0 | id (MOT names nodes by it) |
+| 1, 2 | x, y (f32, in the parent's space) |
+| 3, 4 | pivot x, y (int): rotation and scale are about it |
+| 5, 6 | scale x, y (f32) |
+| 7 | rotation in degrees, clockwise on screen |
+| 8-11 | ints on scenes and groups (1160, 208, 1280, 128 ...): a rectangle? |
+| 12-14 | color R, G, B (0-255) |
+| 15 | alpha (f32) |
+| 16 | layer: draw order among siblings, higher in front (used mostly on backgrounds) |
+| 17 | ? (texts 1, 2, 4, 8, 16: alignment flags?) |
+| 18 | shown (1; 0 = hidden until an animation shows it) |
+| 19-22 | name, 16 bytes |
+
+Draw order: a scene's items front to back in list order, a group standing
+for its members at the group's place, siblings sorted by layer first
+(higher in front); drawn back first. A node's transform: its position,
+then rotation and scale about its pivot, inside its groups' transforms,
+inside its scene's.
+
+Editing (sbxr_tools `xmd::Doc`): the lists are kept as chunk numbers and
+written back as offsets; a copied node gets the file's highest id + 1 and
+joins the groups of the node it copies (their counts grow, later ranges
+move); taking a node out shrinks them. An animation track for a taken-out
+node stays.
+
+Open: words 17 and 8-11, PIC 25, how pictures are blended, confirming PRM
+mode 2 is added, AND, the curves' tangents and interpolation codes.
 
 ### Car decals (TGA) and the vinyl sheet (confirmed)
 
@@ -1109,7 +1338,7 @@ reads itself, and draws into each car's vinyl sheet **on the CPU**:
    code reads +392 from a pointer to the material record's +8, which is
    the record's +0x190 ("Part files"); the value is in the files (1000
    on the RX7's `vinyl_emp` draws). 1001-1003 take their own branches
-   (not traced).
+   (not traced). Pair 1004 takes the paint's second color ("Paint" above).
 
 Where each decal lands is a region of the sheet, in pixels, from a table
 at `0x825F2A00` (x0, y0, x1, y1):
@@ -1436,7 +1665,9 @@ material records of 0x200 bytes from +8. One record is one draw:
 +0x180  offset of the indices from the vertex data
 +0x184  size of the indices, rounded up to 4 bytes
 +0x188  offset of the indices in the file
-+0x190  shared material shader pair (1000-1005, BUILD 22800-22811) or 0
++0x190  shared material shader pair (1000-1005, BUILD 22800-22811) or 0;
+          1004 takes the paint's second color ("Paint"); `PartModel::SetPaint`
+          also treats +0x1A0 = 1 as paint and 2 as the lower body
 +0x194  -1, then mostly zero, with a small number at +0x1A0 (0-10). It
           groups draws by kind: on the SKY35 3 is the interior-textured
           shapes, 4 the `punch` shapes (grille and mesh covers), 6 the
@@ -1711,6 +1942,47 @@ headlights, +6 tail lights. Order: `lorry`, `track01`, `track02`, `bus`,
 same 8 files per model in the same order, byte for byte, each followed by
 up to 32 bytes of zero padding.
 
+#### Parts record words, body kits and the cut cars (confirmed against the data)
+
+The scene model's parts record (13 words) picks a variant per kind;
+`CarParts::SlotOf` turns a word into a set-a slot (asset `893 + 226 x
+block + slot`): 0 front bumper (slot = word), 1 coolers (13 + 7 x word 0 +
+word 1), 2 rear bumper (104 + word), 3 side skirts (117 +), 4 rear
+spoiler (130 +, 13 for none), 5 bonnet (143 +, 8 slots), 6 the body kit
+shown, 7 and 8 mirrors and headlights (8: 181 +), 9 tail lights (185 +),
+10 fenders (190 +), 11 the engine stage (not a part), 12 mufflers (211 +).
+A word points at an empty slot when the car has no such variant: the
+slot never loads, `CarParts::Part` gives 0 and `PartsPoints::Find` skips
+it, so nothing is drawn.
+
+The body kit table (`0x82009318`) and the aero set table (`0x82009990`,
+the same values) hold 36 entries of 24 bytes: two kits for each of model
+blocks 0-17. Blocks 18 and up (CON_X, the cut cars, the rivals) read past
+the end, into float data (the ECLI's come out as words like 1018175685),
+which as part words index far outside the slots. A body kit on a cut car
+is the likely cause of the crashes seen when picking parts on them.
+
+The cut cars' variants (set a and set b agree):
+
+| Car | Front bumper | Rear bumper | Skirts | Spoiler | Bonnet |
+|---|---|---|---|---|---|
+| RX7 (for scale) | 0-4, 11 | 0-4, 11 | 0-4, 11 | 0-4, 11 | 0-4, 6 |
+| ECLI | 0 | 0 | none | 0, 1 | none |
+| S30 | 0, 1 | 0, 1 | 1 | 0-2 | none |
+| L86, T86 | 0-3 | 0-2 | 0-3 | 1-3 | 0-4 |
+
+WON04 and LEAD04 match the ECLI with spoiler 0 only. Their aero records
+(tables 74-82) are filled at every level, so only the models run out.
+`--unlock_cut_cars` (`src/hooks/unlock_cut_cars.cpp`) gives the four cut
+cars no body kit and makes a word with no model the stock part (none for
+the spoiler), by the asset's size, so a variant added through
+`PATCH_DATA` shows.
+
+No part is shared between cars: of the 2,521 distinct set-a part files,
+only 5 are byte-identical across blocks (the L86 and T86 rear spoiler 1,
+the placeholder doors of the cut cars and rivals, and the doors BOSS00,
+LEAD01 and LEAD02 share). Wheels are the only parts made for any car.
+
 #### Wheels (confirmed against the data)
 
 The wheel models are parts below the first car block, three ids each:
@@ -1839,7 +2111,15 @@ bytes, so one of those boundaries is slightly off.)
 Car colors in the save presumably use the same 20-byte paint record as
 the car specs (above): `paintmaker.py` writes that layout but with the hue
 big-endian, while the specs store it little-endian, as `car_color.py`
-does. Check a save before relying on either. The shop-unlock bits for the cut cars are three bytes at `0x1985D`.
+does. Check a save before relying on either.
+
+The car unlock bits are at save + `0x1985C` (`src/hooks/unlock_cut_cars.cpp`):
+big-endian words, bit n of the first word for car id n. The starter and
+shop lists (`sub_8217F2A0`, `sub_82272370`, `sub_8224A0E8`) offer only cars
+whose bit is set. The cut cars (ECLI 3, S30 9, L86 18, T86 20) are all in
+the first word, so their bits are in its bytes `0x1985D`-`0x1985F`. The
+area is three words (96 cars; `docs/modding-plan.md`, "Example: more
+cars").
 
 Import Tuner Challenge's save is 129,400 bytes with 1,968-byte car blocks;
 the two convert into each other except for licence plates, which work
@@ -1879,9 +2159,10 @@ differently.
   fields marked inferred, the small sections at +0x28-0x3C, what the
   tire morph targets and the `_12`/`_20` wheel shapes are for), and the
   rest of the unknown `.bin`s.
+- Where the tuning shop gets each car's part option counts (lead: its
+  set-up `sub_821DFF48` reads spec block bytes +68, +69, +120, +130 and
+  the body kit count, then builds the pages).
 - The car modes (what sets a and b are used for), where the paint color
   and the environment maps are bound, and the interior textures
   (891 ...).
-- The course files' contents (needs a dump of `BUILD_CRS`): the formats
-  above are from the code only. Also what the race map's three variants
-  are, and what the header assets (23009, 23010) hold.
+- What's still unknown in the course files: `courses.md`, "Not known yet".

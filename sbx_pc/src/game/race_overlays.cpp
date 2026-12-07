@@ -1,16 +1,13 @@
-// The race overlays' objects as our own C++ (--native_race_overlays, on by
-// default): the overlays' constructors, resets and destructors, the small
-// setters, and the overlay views' getters. The overlays' updates and
-// recordings stay recompiled (src/subtick/per_frame_logic.cpp wraps them for
-// --subtick).
+// Race overlays (--native_race_overlays): constructors, resets, destructors,
+// setters and overlay view getters. Updates and recordings stay recompiled;
+// subtick/per_frame_logic.cpp wraps them for --subtick.
 
 #include "base/settings.h"
 #include "game/game_modes.h"
 #include "game/race_overlays.h"
 
 SBX_SETTING_BOOL(native_race_overlays, true, "Overrides", "Race",
-                 "Our own C++ for the race overlays' set-ups, resets, small setters and getters "
-                 "instead of the recompiled functions");
+                 "");
 
 namespace {
 
@@ -35,7 +32,7 @@ using guest::ptr;
 
 bool On() { return SBX_GET(native_race_overlays); }
 
-// The particles' destructor: an empty one.
+// An empty function.
 constexpr uint32_t kParticleDestructor = 0x821611F0;
 
 void SetW(Vector& v) { v.w = 1.0f; }
@@ -47,7 +44,6 @@ void SetOrigin(Vector& v) {
   v.w = 1.0f;
 }
 
-// What every sprite's reset does to its state.
 void ResetState(SpriteState& state) {
   for (Vector& point : state.points) {
     SetOrigin(point);
@@ -63,11 +59,10 @@ void ResetState(SpriteState& state) {
   state.unknown_112 = 0;
 }
 
-// Overlay::Overlay (sub_82126068, ours below): the base's vtable. The
-// destructors call it too, to put the base's vtable back.
+// Overlay::Overlay (sub_82126068). Destructors call it too, to restore the base vtable.
 void ConstructOverlay(Guest& g, void* overlay) { g.Call(sub_82126068, overlay); }
 
-// The C runtime's array destructor: `destructor` on each element, last first.
+// CRT vector destructor iterator (sub_820900C0).
 template <typename T, size_t N>
 void DestroyArray(Guest& g, T (&array)[N], uint32_t destructor) {
   g.Call(sub_820900C0, array, uint32_t(sizeof(T)), uint32_t(N), destructor);
@@ -183,8 +178,7 @@ extern "C" REX_FUNC(sub_8212BD78) {
   At<Marker>(ctx.r3.u32)->camera_position = *At<Vector>(ctx.r4.u32);
 }
 
-// SmokeEmitter::SmokeEmitter: r3 the emitter. Its particles are made by
-// their own constructor (Particle::Particle) later.
+// SmokeEmitter::SmokeEmitter: r3 the emitter. Particle::Particle runs later.
 extern "C" REX_FUNC(sub_8212ACC0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212ACC0)
   SmokeEmitter* emitter = At<SmokeEmitter>(ctx.r3.u32);
@@ -208,8 +202,7 @@ extern "C" REX_FUNC(sub_8212AE38) {
   SetW(particle->points[1]);
 }
 
-// Smoke::~Smoke: r3 the smoke. Each emitter's particles destroyed, the last
-// emitter first. Returns it.
+// Smoke::~Smoke: r3 the smoke. Returns it.
 extern "C" REX_FUNC(sub_8212AD18) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212AD18)
   Smoke* smoke = At<Smoke>(ctx.r3.u32);
@@ -227,15 +220,14 @@ extern "C" REX_FUNC(sub_8212A2D0) {
   At<Smoke>(ctx.r3.u32)->velocity = *At<Vector>(ctx.r4.u32);
 }
 
-// ParticlesB::~ParticlesB: r3 the particles. Each slot's particle
-// destroyed, the last first. Returns it.
+// ParticlesB::~ParticlesB: r3 the particles. Returns it.
 extern "C" REX_FUNC(sub_8212B9F0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212B9F0)
   ParticlesB* particles = At<ParticlesB>(ctx.r3.u32);
   particles->overlay.vtable = ParticlesB::kVtable;
   for (int i = 14; i >= 0; i--) {
     g.Call(sub_820900C0, &particles->slots[i].particle, uint32_t(sizeof(Particle)), 1u,
-           kParticleDestructor);  // The vector destructor iterator, on one particle.
+           kParticleDestructor);
   }
   ConstructOverlay(g, particles);
   ctx.r3.u64 = guest::AddressOf(particles);
@@ -293,15 +285,13 @@ extern "C" REX_FUNC(sub_821262A8) {
   At<OverlayView>(ctx.r3.u32)->desc = *At<ViewDesc>(ctx.r4.u32);
 }
 
-// OverlayView::WheelSlip: r3 the view; the slip object's answer
-// (sub_820BFFB8 on it, the other arguments passed on).
+// OverlayView::WheelSlip: r3 the view; other arguments pass through.
 extern "C" REX_FUNC(sub_82126478) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126478)
   g.Call(sub_820BFFB8, At<OverlayView>(ctx.r3.u32)->desc.slip);
 }
 
-// OverlayView::HasPoint: r3 the view; the point object's answer
-// (sub_820D9A78 on it, the other arguments passed on).
+// OverlayView::HasPoint: r3 the view; other arguments pass through.
 extern "C" REX_FUNC(sub_82126480) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126480)
   g.Call(sub_820D9A78, At<OverlayView>(ctx.r3.u32)->desc.point);
@@ -323,7 +313,7 @@ extern "C" REX_FUNC(sub_82125F38) {
   }
 }
 
-// RaceOverlays::Clear: r3 the list of 25 overlays; every one unset.
+// RaceOverlays::Clear: r3 the overlay list.
 extern "C" REX_FUNC(sub_8215BDE0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215BDE0)
   ptr<game::RaceOverlay>* overlays = At<ptr<game::RaceOverlay>>(ctx.r3.u32);

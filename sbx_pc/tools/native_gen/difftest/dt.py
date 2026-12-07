@@ -10,9 +10,8 @@ values; leaves, and callees the override does in line, run for real. What
 each run wrote to memory, the calls it made with the registers their callees
 read, and r3 and f1 at the end are compared.
 
-Linux only (clang++, mmap, signals); needs the index (index.py). A helper
-for writing native code: nothing here is part of the game's build. A
-difference isn't always a fault: r3 left by a function that returns nothing,
+Linux only (clang++, mmap, signals); needs the index (index.py). Not part
+of the game's build. A difference isn't always a fault: r3 left by a function that returns nothing,
 or an argument register the callee doesn't really read. "Could not run"
 means the original ran away on the test's random memory."""
 import sys, os, re, subprocess, pickle, hashlib, collections
@@ -31,8 +30,7 @@ def sh(cmd, **kw):
 
 _GEN = None
 def helpers(gen):
-    """The register save and restore helpers (__savegprlr_14 and the like), from
-    the generated code."""
+    """The register save and restore helpers (__savegprlr_14 and the like)."""
     import glob
     out = []
     for path in sorted(glob.glob(os.path.join(paths.GENERATED, 'sbx_recomp.*.cpp'))):
@@ -67,8 +65,7 @@ def build(native, only=None):
         for a in addrs:
             for t in re.findall(r'// bl? 0x([0-9a-f]{8})', gen[a]):
                 t = t.upper()
-                # Linked for real: leaves, and callees the native never names (its
-                # C++ does their work in line).
+                # Linked for real: leaves, and callees the native does in line.
                 if t not in addrs and t in gen and (is_leaf(t) or not re.search(rf'\bsub_{t}\b', src)):
                     leaves.add(t)
         for a in addrs + sorted(leaves):
@@ -156,8 +153,7 @@ def compare(runs, test, seeds):
                 continue
             for i, ((t, oa), (_, na)) in enumerate(zip(o['calls'], n['calls'])):
                 need = set(live.reads(t)) if t in live.gen else set(f'r{i}' for i in range(3, 11))
-                # Every integer (or float) argument register read: an indirect call or
-                # an import inside, where the scan can't tell arguments from leftovers.
+                # All argument registers read: an indirect call or import inside.
                 if all(f'r{i}' in need for i in range(3, 11)):
                     need -= {'r7', 'r8', 'r9', 'r10'}
                 if all(f'f{i}' in need for i in range(1, 9)):
@@ -191,7 +187,7 @@ def clobbers(runs, test, seeds):
             for k, v in o['regs'].items():
                 if k in ('r1', 'r31', 'r3', 'f1'): continue
                 if n['regs'][k] != v and runs.get((a, s, 'init'), {}).get(k, v) == v:
-                    # original value equals native's? no: they differ; was the original's unchanged?
+                    # the original left it as it came; the native didn't
                     bad.add(k)
         out[a] = bad
     return out

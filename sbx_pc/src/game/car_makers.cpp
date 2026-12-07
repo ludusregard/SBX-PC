@@ -1,31 +1,21 @@
-// The garage's cars and stage as our own C++ (--native_car_makers, on by
-// default): a garage car's reset and the garage cars' static set-up; the
-// garage stage's car (a car object built in the frame, its scene model's
-// record filled from it, the stage's car sizes, the model's reload and the
-// record's re-applies); a scene model record's paint, wheels, interior
-// choices, parts, decals and part order from a car
-// (SceneModelRecord::FromCar); the tuning screen's car data; the
-// stand's busy marker.
-//
-// The scene pools, the scene models' applies and loads, the car physics'
-// set-up and the UI movies stay recompiled (or their own subsystems' C++),
-// called from here.
+// The garage cars and stage (--native_car_makers): garage car resets, the stage's car
+// and its scene model record (SceneModelRecord::FromCar), the tuning screen's car data
+// and the stand's busy marker. Scene pools, model applies and loads, car physics set-up
+// and UI movies stay recompiled or in their own subsystems.
 
 #include "game/car_makers.h"
 #include "base/settings.h"
 #include "game/car_spec.h"
 #include "game/race_setup.h"
 #include "game/scene_models.h"
+#include "hooks/unlock_cut_cars.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 
 SBX_SETTING_BOOL(native_car_makers, true, "Overrides", "Cars",
-                 "Our own C++ for the garage cars' resets, the garage stage's car (its set-up, "
-                 "sizes, model reload and re-applies), a scene model record's paint, wheels, "
-                 "choices, parts, decals and part order from a car, the tuning screen's car data and the "
-                 "stand's busy marker instead of the recompiled functions");
+                 "Garage stage car setup and records.");
 
 namespace {
 
@@ -55,7 +45,7 @@ using guest::f32_be;
 using guest::Guest;
 using guest::u32_be;
 
-// A car in the garage (two of them, kept one after the other).
+// A garage car; two are kept back to back.
 struct GarageCar {
   uint8_t car[1880];  // The car itself (Car::Reset).
   u32_be unknown_1880;
@@ -82,8 +72,7 @@ constexpr uint32_t kMovieTable = 0x826B59AC;  // The UI movies (writable)
 constexpr uint32_t kStagePool = 7;  // The car scene's pool the stage's model is in.
 constexpr uint32_t kGarageMovie = 6;
 
-// A car record's part slots (SceneCarRecord::part_order): which part goes
-// in each, in order.
+// A car record's part slots (SceneCarRecord::part_order).
 struct PartOrder {
   u32_be slots[11];
 };
@@ -124,8 +113,7 @@ void ResetGarageCar(Guest& g, GarageCar* car) {
 
 // --- A scene model record from a car -----------------------------------------
 
-// CarModels::BlockOf (sub_82158AD0): a car id's model block (the car
-// models' order isn't the car specs'); 0 for an id out of range.
+// CarModels::BlockOf (sub_82158AD0): the car models' order isn't the car specs'.
 uint32_t BlockOf(uint32_t car_id) {
   static constexpr uint8_t kBlocks[71] = {
       1,  18, 19, 2,  4,  3,  10, 9,  21, 5,  8,  7,  6,  12, 11, 13, 14, 20,
@@ -135,16 +123,14 @@ uint32_t BlockOf(uint32_t car_id) {
   return car_id - 1 < 71 ? kBlocks[car_id - 1] : 0;
 }
 
-// CarRecord::ResetBytes (sub_820D06C0): the default part order.
+// CarRecord::ResetBytes (sub_820D06C0)
 void ResetPartOrder(PartOrder& order) {
   for (int i = 0; i < 11; i++) {
     order.slots[i] = kDefaultPartOrder[i];
   }
 }
 
-// CarRecord::SetBytes (sub_821590E0): the record's part order from the
-// car's option bytes (signed), with 10 meaning the twelfth part in two of
-// them.
+// CarRecord::SetBytes (sub_821590E0): the part order from the car's signed option bytes.
 void SetPartOrder(SceneCarRecord& record, const CarOptions& options) {
   auto option = [&](int i) { return int32_t(int8_t(options.bytes[i])); };
   ResetPartOrder(*At<PartOrder>(AddressOf(record.part_order)));
@@ -162,9 +148,7 @@ void SetPartOrder(SceneCarRecord& record, const CarOptions& options) {
   record.unknown_3676[1] = option(0);
 }
 
-// SceneModelRecord::SetChoice (sub_821591C8): an interior choice {a, b,
-// c} as the record keeps it: none for c 0, else c - 1 and 3a - 3 plus a
-// step for (a, b) of (1, 0) or (2, 1): 1, and (1, 1): 2.
+// SceneModelRecord::SetChoice (sub_821591C8)
 struct InteriorChoice {
   u32_be chosen;
   u32_be index;
@@ -187,10 +171,8 @@ void SetChoice(InteriorChoice& out, int32_t a, uint32_t b, uint32_t c) {
   out.variant = uint32_t(a * 3 + step - 3);
 }
 
-// SceneModelRecord::SetWheels (sub_82159260): the wheels' record from the
-// car: the wheel numbers (counted from 0, -1 the stock wheel), two
-// choices, the brake calipers (the spec sheet's, when it has one), and
-// each tire's rim (inches), width (mm) and aspect ratio (percent).
+// SceneModelRecord::SetWheels (sub_82159260): wheel numbers count from 0, -1 the stock
+// wheel; rim in inches, width in mm, aspect ratio in percent.
 void SetWheels(SceneModelRecord& record, Car& car) {
   game::WheelsRecord& wheels = record.wheels;
   wheels.unknown_16.unknown_0 = car.setup.front_wheel_record.model - 1;
@@ -225,8 +207,7 @@ void SetPaintColors(SceneCarRecord& record, const Paint& paint) {
   SetColor(record.unknown_16[2], paint.shade2_hue, paint.shade2_saturation, paint.shade2_value);
 }
 
-// A wheel's three colors (the first of its first color record, both of
-// its second).
+// A wheel's three colors.
 void SetWheelColors(Vector* to, const SpecWheel& wheel) {
   const WheelColor& a = wheel.colors[0];
   const WheelColor& b = wheel.colors[1];
@@ -235,10 +216,8 @@ void SetWheelColors(Vector* to, const SpecWheel& wheel) {
   SetColor(to[2], b.unknown_4, b.unknown_6[0], b.unknown_6[1]);
 }
 
-// SceneModelRecord::SetPaint (sub_82158C70): the record's paint from the
-// car: `pick` the paint (-1 the car's own pick, -2 the car's custom color
-// over its first paint); traffic (kind 3) keeps only the pick. Then the
-// wheels' colors from the car's copies of its wheels.
+// SceneModelRecord::SetPaint (sub_82158C70): `pick` -1 is the car's own pick, -2 its
+// custom color over its first paint. Traffic keeps only the pick.
 void SetPaint(SceneModelRecord& record, const Car& car, int32_t pick) {
   static constexpr uint32_t kTraffic = 3;
   static constexpr int32_t kCustom = -2;
@@ -251,8 +230,7 @@ void SetPaint(SceneModelRecord& record, const Car& car, int32_t pick) {
     paint.unknown_160[0] = uint32_t(pick);
   } else if (pick == kCustom) {
     SetPaintColors(paint, paints.paints[0]);
-    // The custom color in both colors; the second shade by its type
-    // (solid: dark gray; two-shade: its hue at 60% saturation, value 204).
+    // The custom color in both; the second shade by paint type.
     SetColor(paint.unknown_16[0], car.unknown_8, car.unknown_10, car.unknown_11);
     SetColor(paint.unknown_16[1], car.unknown_8, car.unknown_10, car.unknown_11);
     if (car.unknown_6 == Paint::kSolid) {
@@ -312,8 +290,7 @@ GUEST_SIZE(FromCarFrame, 256);
 GUEST_OFFSET(FromCarFrame, parts, 128);
 GUEST_OFFSET(FromCarFrame, body_kit, 128);
 
-// A decal of the car as a record layer: its image and word, its position
-// (two floats and a third) and its scale. The floats are copied as bits.
+// A car decal as a record layer. The floats are copied as bits.
 void SetLayer(game::RecordLayer& layer, const game::Decal& decal) {
   layer.unknown_0 = decal.image;
   layer.unknown_4 = decal.unknown_28;
@@ -324,9 +301,7 @@ void SetLayer(game::RecordLayer& layer, const game::Decal& decal) {
   layer.unknown_48.y = decal.scale[1];
 }
 
-// The car's decals into the record's layers: its six first ones (2, 1, 0
-// into layers 0 to 2 and 5, 4, 3 into 3 to 5), then its forty others in
-// eight runs of five, in the original's order.
+// The car's decals into the record's layers, in the original's order.
 void SetDecals(SceneCarRecord& record, const Car& car) {
   for (int i = 0; i < 3; i++) {
     SetLayer(record.layers[i], car.decals_96[2 - i]);
@@ -350,10 +325,8 @@ void SetChoice(u32_be& out, const game::CarInteriorChoice& choice) {
   SetChoice(*At<InteriorChoice>(AddressOf(&out)), choice.a, choice.b, choice.c);
 }
 
-// The player's cockpit and interior: the cockpit record reset and set from
-// the aero levels, the light kits, the interior's five choices (two of
-// them in the second set's slots once there's a second light kit, or the
-// spec sheet asks for it) and the accessory (3: none, the record's kept).
+// The player's cockpit and interior. Two choices go in the second set's slots with a
+// second light kit or when the spec sheet asks for it.
 void SetInterior(Guest& g, SceneModelRecord& record, const Car& car) {
   const CarSetupWords& words = *At<CarSetupWords>(AddressOf(&car.setup));
   const auto& level = car.setup.aero_levels;
@@ -403,11 +376,8 @@ void SetInterior(Guest& g, SceneModelRecord& record, const Car& car) {
   }
 }
 
-// The car's parts into the record: the engine stage (and its class: 2 from
-// stage 7, 1 from 3), two power parts, the lights and mirror, and the aero
-// parts: the car's own levels, or with a body kit (aero level 10) the
-// kit's entry for the model block over them (-1 keeps the car's), its
-// flags (AeroParts::Get82's +24) choosing what else the car keeps.
+// The car's parts into the record. A body kit (aero level 10) overrides the aero levels
+// with its entry for the model block; its flags (AeroParts::Get82's +24) pick what stays.
 void SetParts(Guest& g, SceneModelRecord& record, const Car& car, FromCarFrame& frame) {
   const CarSetupWords& words = *At<CarSetupWords>(AddressOf(&car.setup));
   const auto& level = car.setup.aero_levels;
@@ -420,7 +390,9 @@ void SetParts(Guest& g, SceneModelRecord& record, const Car& car, FromCarFrame& 
   part[7] = uint32_t(int32_t(level[6]));
   part[8] = uint32_t(int32_t(level[7]));
   part[9] = uint32_t(int32_t(level[8]));
-  const int32_t kit = uint32_t(int32_t(level[10]));
+  // The body kit table ends after block 17: the cut cars get no kit.
+  const int32_t block = int32_t(record.car.unknown_0);
+  const int32_t kit = hooks::CutCars_IsCutCarBlock(block) ? 0 : int32_t(level[10]);
   if (kit == 0) {
     part[0] = uint32_t(int32_t(level[0]));
     part[2] = uint32_t(int32_t(level[2]));
@@ -477,16 +449,8 @@ void SetParts(Guest& g, SceneModelRecord& record, const Car& car, FromCarFrame& 
   }
 }
 
-// SceneModelRecord::FromCar (sub_82159880): the record reset and made from
-// the car: its kind and model block, wheels and paint (`pick`), for the
-// players' cars the cockpit and interior, for cars (not traffic) the parts
-// and decals, the class flag (the car's +4 of 1, 2 or 4), for cars the pool
-// 4 record from the car's three slots and each tire's grade class, last
-// the part order. Returns SetBytes' (the record's part order).
-//
-// The tire grades' class is looked up in a five-word table in the frame,
-// unchecked, as the original does; a grade of 5 reads the frame's next
-// word (the body kit entry's last, or whatever the stack held).
+// SceneModelRecord::FromCar (sub_82159880). The tire grade class lookup in the frame's
+// five-word table is unchecked, as in the original: grade 5 reads the frame's next word.
 void FromCar(Guest& g, SceneModelRecord& record, Car& car, uint32_t pick) {
   guest::StackFrame stack(g.ctx, sizeof(FromCarFrame));
   FromCarFrame& frame = *At<FromCarFrame>(stack.Local(0));
@@ -542,16 +506,13 @@ SceneModel* StageModel(Guest& g, GarageStageHolder* holder) {
   return At<SceneModel>(g.Call(sub_820C59D8, scene, kStagePool, holder->stage->scene_model));
 }
 
-// GarageStage::CopyRecord (sub_8217DB48): `record` copied to the stage's
-// scene model's record (SceneModelRecord::Copy). Returns Copy's r3.
+// GarageStage::CopyRecord (sub_8217DB48). Returns Copy's r3.
 uint32_t CopyRecord(Guest& g, GarageStageHolder* holder, uint32_t record) {
   SceneModel* model = StageModel(g, holder);
   return g.Call(sub_820DAF58, &model->record, record);  // SceneModelRecord::Copy
 }
 
-// GarageStage::ReapplyRecord (sub_82176E48) and ReapplyRecordNoDecals
-// (sub_82176EB0): the stage's scene model's paint, wheel paint, record and
-// light kit applied again, then (with `decals`) its decals reloaded.
+// GarageStage::ReapplyRecord (sub_82176E48) and ReapplyRecordNoDecals (sub_82176EB0).
 // Returns the last call's r3.
 uint32_t ReapplyRecord(Guest& g, GarageStageHolder* holder, bool decals) {
   SceneModel* model = StageModel(g, holder);
@@ -565,50 +526,44 @@ uint32_t ReapplyRecord(Guest& g, GarageStageHolder* holder, bool decals) {
   return g.Call(sub_820D9A10, model);  // SceneModel::ReloadDecals
 }
 
-// GarageStage::FitCar (sub_82176C90): the car's data built in the frame
-// (CarData::CarData, Vehicle::SetupFromCar), then the stage's car sizes
-// from it. f1 is left as the second sin's (as the original leaves it).
+// GarageStage::FitCar (sub_82176C90): f1 is left as the second sin's, as in the original.
 void FitCar(Guest& g, GarageStageHolder* holder, uint32_t car) {
   guest::StackFrame frame(g.ctx, 1968);
   CarData* data = At<CarData>(frame.Local(80));
   g.Call(sub_820AEE68, data);        // CarData::CarData
   g.Call(sub_820C2608, data, car);   // Vehicle::SetupFromCar
-  const game::DrivetrainAxle* axles = data->axles;
+  const game::CarAxle* axles = data->axles;
   GarageStage* stage = holder->stage;
   stage->heights[0] = data->unknown_1736[0];
   stage->heights[1] = data->unknown_1756;
-  stage->axle_heights[0] = axles[0].values[13];
-  stage->axle_heights[1] = axles[1].values[13];
+  stage->axle_heights[0] = axles[0].radius;
+  stage->axle_heights[1] = axles[1].radius;
   for (int i = 0; i < 2; i++) {
     stage->height_differences[i] = float(stage->axle_heights[i]) - float(stage->heights[i]);
   }
   stage->dimensions[0] = data->unknown_0.y;
   stage->dimensions[1] = data->unknown_0.z;
   stage->dimensions[2] = data->unknown_0.w;
-  stage->axle_angles[0] = axles[0].values[52];
-  stage->axle_angles[1] = axles[1].values[52];
-  stage->axle_values_212[0] = axles[0].values[53];
-  stage->axle_values_212[1] = axles[1].values[53];
+  stage->axle_angles[0] = axles[0].camber_angle;
+  stage->axle_angles[1] = axles[1].camber_angle;
+  stage->axle_values_212[0] = axles[0].toe;
+  stage->axle_values_212[1] = axles[1].toe;
   for (int i = 0; i < 2; i++) {
-    g.ctx.f1.f64 = double(float(axles[i].values[52]) * kDegreesToRadians);
+    g.ctx.f1.f64 = double(float(axles[i].camber_angle) * kDegreesToRadians);
     g.Call(sub_8258E140);  // sin
-    holder->stage->angle_offsets[i] = float(g.ctx.f1.f64) * float(axles[i].values[13]);
+    holder->stage->angle_offsets[i] = float(g.ctx.f1.f64) * float(axles[i].radius);
   }
   for (int i = 0; i < 2; i++) {
     Vector& position = holder->stage->axle_positions[i];
-    position.x = axles[i].values[0];
-    position.y = axles[i].values[1];
-    position.z = axles[i].values[2];
+    position.x = axles[i].position.x;
+    position.y = axles[i].position.y;
+    position.z = axles[i].position.z;
     position.w = 1.0f;
   }
 }
 
-// GarageStage::SetCar (sub_8217DC40) and SetCarClass (sub_8217DCB0): the
-// stage's scene model's record made from the car (SceneModelRecord::
-// FromCar, `pick` the paint), copied onto itself, then either the stage
-// fitted to the car and the record re-applied, or (SetCarClass) the
-// record's class flag set from `pick` (1, 2 or 4) and the record
-// re-applied without its decals. Returns the re-apply's r3.
+// GarageStage::SetCar (sub_8217DC40) and SetCarClass (sub_8217DCB0). SetCarClass takes
+// the class flag from `pick` instead of fitting the stage. Returns the re-apply's r3.
 uint32_t SetCar(Guest& g, GarageStageHolder* holder, uint32_t car, uint32_t pick) {
   SceneModel* model = StageModel(g, holder);
   FromCar(g, model->record, *At<Car>(car), pick);
@@ -626,10 +581,8 @@ uint32_t SetCarClass(Guest& g, GarageStageHolder* holder, uint32_t car, uint32_t
   return ReapplyRecord(g, holder, false);
 }
 
-// GarageStage::ShowCarById (sub_82180B40) and ShowCarByIdWithClass
-// (sub_82180BE0): the car dealer's shown car built in the frame (Car::Init,
-// Car::SetModel by its id, flag 0x1, Car::Refresh) and set on the stage
-// (SetCar or SetCarClass, `pick` passed on).
+// GarageStage::ShowCarById (sub_82180B40) and ShowCarByIdWithClass (sub_82180BE0): the
+// car dealer's shown car set on the stage.
 void ShowCarById(Guest& g, uint32_t pick, bool with_class) {
   guest::StackFrame frame(g.ctx, 4016);
   StageModel(g, StandHolder());  // Its answer isn't used.
@@ -637,8 +590,8 @@ void ShowCarById(Guest& g, uint32_t pick, bool with_class) {
   const u32_be* entries = At<u32_be>(list->entries);
   const uint32_t car_id = At<CarDealerEntry>(entries[list->first + list->offset])->car_id;
   Car* car = At<Car>(frame.Local(80));
-  g.Call(sub_820CD378, car);          // Car::Init
-  g.Call(sub_820CD648, car, car_id);  // Car::SetModel
+  game::race_setup::InitCar(g, car);
+  game::race_setup::SetModel(g, car, car_id);
   car->unknown_3888 |= 1;
   game::RefreshCar(g, *car);
   GarageStageHolder* holder = StandHolder();
@@ -649,11 +602,8 @@ void ShowCarById(Guest& g, uint32_t pick, bool with_class) {
   }
 }
 
-// GarageStage::ReloadModel (sub_8217D768): counts the frames since the
-// last reload (`block` the model block to load next, -1 to keep it); the
-// car scene updates each frame. From the fourth frame on, once the stage's
-// scene model has finished loading, the old model is released and a new
-// one set up for the block: 1 then, else 0.
+// GarageStage::ReloadModel (sub_8217D768): from the fourth frame since the last reload,
+// once loading is done, a new model replaces the old one. Returns 1 then, else 0.
 uint32_t ReloadModel(Guest& g, GarageStageHolder* holder, int32_t block) {
   guest::StackFrame frame(g.ctx, 4400);
   const uint32_t scene = CarScene();
@@ -696,15 +646,12 @@ uint32_t ReloadModel(Guest& g, GarageStageHolder* holder, int32_t block) {
 
 // --- The tuning screen's car ---------------------------------------------------
 
-// CarData::FromGarageCar (sub_82177AB0): a car object built in the frame
-// from a garage car (Car::Init, its first 1,880 bytes copied over,
-// Car::Refresh), added as a racer (Race::AddRacer, which sets its flags),
-// then `data` set up from it (Car::SetupVehicle, then Vehicle::SetupFromCar
-// again). r3 and f1 as the last call leaves them.
+// CarData::FromGarageCar (sub_82177AB0): Race::AddRacer sets the car's flags. r3 and f1
+// as the last call leaves them.
 void FromGarageCar(Guest& g, uint32_t garage_car, uint32_t data) {
   guest::StackFrame frame(g.ctx, 4016);
   Car* car = At<Car>(frame.Local(80));
-  g.Call(sub_820CD378, car);  // Car::Init
+  game::race_setup::InitCar(g, car);
   g.Call(sub_8258CB90, car, garage_car, SavedCar::kCarBytes);  // memcpy
   game::RefreshCar(g, *car);
   // Race::AddRacer reads r3, r5, r6 and f1.
@@ -716,25 +663,15 @@ void FromGarageCar(Guest& g, uint32_t garage_car, uint32_t data) {
   g.Call(sub_820C2608, data, car); // Vehicle::SetupFromCar
 }
 
-// TuningScreen::SetUpCarData (sub_821DD738): the screen's car data from
-// the selected garage car (the save's garage list walked from its head to
-// the selected place).
+// TuningScreen::SetUpCarData (sub_821DD738)
 void TuningScreenSetUpCarData(Guest& g, TuningScreen& screen) {
-  SaveGarage& garage = screen.save->garage;
-  using Node = game::SaveListIndex::Node;
-  const uint32_t nodes = AddressOf(garage.list.nodes);
-  const Node* node = Element<Node>(nodes, uint32_t(int32_t(garage.list.head)));
-  for (uint32_t n = garage.selected; n != 0; n--) {
-    node = Element<Node>(nodes, uint32_t(int32_t(node->next)));
-  }
-  const SavedCar* car = Element<SavedCar>(AddressOf(garage.cars), uint32_t(int32_t(node->slot)));
-  FromGarageCar(g, AddressOf(car), AddressOf(&screen.car_data));
+  const SavedCar& car = screen.save->garage.Selected();
+  FromGarageCar(g, AddressOf(&car), AddressOf(&screen.car_data));
 }
 
 // --- The stand's busy marker -------------------------------------------------
 
-// The garage's UI movie (UiMovies::Find, its key passed by address, in
-// the caller's frame).
+// The garage's UI movie (UiMovies::Find, its key in the caller's frame).
 uint32_t GarageMovie(Guest& g, const guest::StackFrame& frame) {
   u32_be* key = At<u32_be>(frame.Local(80));
   *key = kGarageMovie;
@@ -765,8 +702,7 @@ void ShowBusyMarker(Guest& g) {
   g.Call(sub_8211DFA0, movie, kMarkerLoop);  // UiMovie::LoopNamed
 }
 
-// GarageScreen::HideBusyMarker (sub_8219D2D0) and sub_8219D350 (the same,
-// the hide finished at once too).
+// GarageScreen::HideBusyMarker (sub_8219D2D0) and sub_8219D350, which also finishes the hide.
 void HideBusyMarker(Guest& g, bool finish_hide) {
   guest::StackFrame frame(g.ctx, 112);
   const uint32_t movie = GarageMovie(g, frame);
@@ -784,16 +720,14 @@ void HideBusyMarker(Guest& g, bool finish_hide) {
 constexpr uint32_t kRivalListMachine = 0x826C7EE4;  // [it] (writable)
 constexpr uint32_t kRivalListScreen = 0x826C7EF0;   // [it] (writable)
 
-// The screen's 21 transitions, by number (each gets the machine's step
-// word; nonzero once it's done).
+// The screen's 21 transitions; each takes the step word and returns nonzero when done.
 Guest::Function* const kTransitions[21] = {
     sub_8219EDF8, sub_8219AA48, sub_8219ABF0, sub_8219E028, sub_8219E180, sub_8219AD70,
     sub_8219F658, sub_8219AE18, sub_8219D8C0, sub_8219F370, sub_8219EF58, sub_8219E330,
     sub_8219AF28, sub_8219B038, sub_8219DA40, sub_8219F058, sub_8219F778, sub_8219E3E8,
     sub_8219B0F8, sub_8219DBB0, sub_8219E498};
 
-// A finished transition: the queued one runs next, or with none queued the
-// screen settles on the transition's level.
+// A finished transition: run the queued one or settle on the level.
 void NextTransition(game::RivalListMachine& machine) {
   if (machine.queued == game::RivalListMachine::kNone) {
     machine.level = int32_t(machine.next_level);
@@ -806,19 +740,9 @@ void NextTransition(game::RivalListMachine& machine) {
   machine.step = 0;
 }
 
-// The rival list screen's update (sub_8219F8A0, through its vtable): the
-// running transition (none: the movie runs unless the screen is leaving),
-// then the stand: the busy marker shown while the garage stage is busy,
-// the stage's model reloaded until it's ready and the selected entry's
-// car built in the frame (Car::Init, Car::FromBuild, flag 0x1,
-// Car::Refresh) and set on it (GarageStage::SetCar, then Command 54), and
-// once shown the stage stepped. With no car to show, a shown busy marker
-// is put away.
-//
-// The original builds its 21 transitions' addresses in its frame (+96)
-// and calls the running one from there; nothing else reads that table, so
-// it's a plain table here. A transition number past 20 would call
-// whatever followed the table in the frame: nothing runs then.
+// The rival list screen's update (sub_8219F8A0, through its vtable). The original
+// builds its transition table in its frame (+96); a number past 20 would call whatever
+// followed it there, so nothing runs then.
 void RivalListUpdate(Guest& g) {
   guest::StackFrame frame(g.ctx, 4224);
   u32_be* key = At<u32_be>(frame.Local(80));
@@ -866,8 +790,8 @@ void RivalListUpdate(Guest& g) {
   const game::RivalListEntry* entry =
       Element<game::RivalListEntry>(AddressOf(screen()->entries), screen()->selected);
   Car* car = At<Car>(frame.Local(192));
-  g.Call(sub_820CD378, car);  // Car::Init
-  g.Call(sub_820CDA98, car, entry->build);  // Car::FromBuild
+  game::race_setup::InitCar(g, car);
+  game::race_setup::FromBuild(g, car, At<game::CarBuild>(entry->build));
   car->unknown_3888 |= 1;
   game::RefreshCar(g, *car);
   SetCar(g, StandHolder(), AddressOf(car), uint32_t(-1));
@@ -890,7 +814,7 @@ extern "C" REX_FUNC(sub_82110370) {
   ResetGarageCar(g, At<GarageCar>(ctx.r3.u32));
 }
 
-// GarageCars::StaticInit: both garage cars reset.
+// GarageCars::StaticInit
 extern "C" REX_FUNC(sub_825BF2C8) {
   SBX_CAR_MAKERS_FALLBACK(sub_825BF2C8)
   for (int i = 0; i < 2; i++) {
@@ -920,8 +844,7 @@ extern "C" REX_FUNC(sub_82158AD0) {
   ctx.r3.u64 = BlockOf(ctx.r3.u32);
 }
 
-// CarModels::BlockOf's case for car id 1 (the jump table's first entry),
-// a function of its own.
+// CarModels::BlockOf's case for car id 1, a function of its own.
 extern "C" REX_FUNC(sub_82158B04) {
   SBX_CAR_MAKERS_FALLBACK(sub_82158B04)
   ctx.r3.u64 = BlockOf(1);

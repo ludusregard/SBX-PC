@@ -1,8 +1,7 @@
 # Custom music
 
 Your own music files played in the place of the game's music. Off until a
-chance is set. Working in the game (2026-10-26): the menu songs, roaming,
-and shuffle.
+chance is set.
 
 The user-facing guide is
 `assets/ADDON_DATA/CUSTOM_MUSIC/CUSTOM_MUSIC_README.md`; keep it in step
@@ -53,24 +52,35 @@ default), or per folder with `ReplaceChance` in its `metadata.xml`.
   one. A loop region is ignored (the whole file plays). The folder's
   tracks only: there is no roll against the game's music at this point.
   `--custom_music_shuffle=false` loops the track instead.
+- **Playlist:** with `--custom_music_playlist` (on by default), every track
+  of a folder (weight above 0) plays once before any plays again. A round
+  lasts the whole session and carries across music changes: each pick in
+  the category (a roll's hit, a blocked song's stand-in, shuffle's next
+  track) comes from the tracks not yet played this round. Weights then
+  only set the order within a round, not how often a track plays. When the
+  round is done a new one starts, never with the track that ended the last
+  one (unless the folder has only one). Game songs aren't part of the
+  round: the roll still decides between the game's music and the folder's.
 - **Logs:** each music start is logged (`custom_music:`), with what the
   game picked, the category, the roll and the track. `--custom_music_log`
   adds when each track starts and the game's loop count.
-- **Off:** `--custom_music=false`.
+- **Off:** `--custom_music=false`. It's read at start-up, for the scan,
+  and at each `Bgm::Load`, so turning it off while the game runs takes
+  effect at the next music change.
 
 ### Categories
 
-| Folder | When | The game's tracks |
-|---|---|---|
-| `ROAMING` | Driving on the highway | `bgm_tmp_06`, or one of `bgm_tmp_07`, 01, 15, 05, 10 at random |
-| `BATTLE` | A battle (rival classes 0-2) | `bgm_tmp_07`, 01 or 15; `bgm_tmp_10`; `bgm_tmp_05` |
-| `BOSS` | A battle (rival classes 3-5) | `bgm_tmp_03`, 09, 17, 11, 16 |
-| `RACE_WIN` | After a race won | `bgm_tmp_14` |
-| `RACE_LOSE` | After a race lost | `bgm_tmp_08` |
-| `MENU_COURSE` | The course select | `BGM_SYSTEM`, song 0 |
-| `MENU_MAIN` | The main menu | `BGM_SYSTEM`, song 1 |
-| `MENU_GENERAL` | The other menus (dialogs, garage, car select) | `BGM_SYSTEM`, song 2 |
-| `MENU_STORY` | The dialog after some story events | `BGM_SYSTEM`, song 3 |
+| Folder | When | The game's tracks | `Bgm::Load` caller (return address) |
+|---|---|---|---|
+| `ROAMING` | Driving on the highway | `bgm_tmp_06`, or one of `bgm_tmp_07`, 01, 15, 05, 10 at random | `0x82173D80` |
+| `BATTLE` | A battle (rival classes 0-2) | `bgm_tmp_07`, 01 or 15; `bgm_tmp_10`; `bgm_tmp_05` | `0x8217424C`, `0x8217427C`, `0x821742AC` |
+| `BOSS` | A battle (rival classes 3-5) | `bgm_tmp_03`, 09, 17, 11, 16 | `0x821742DC`, `0x8217430C`, `0x8217433C`, `0x8217436C`, `0x8217439C` |
+| `RACE_WIN` | After a race won | `bgm_tmp_14` | `0x82262678`; `0x82174C84` with `bgm_tmp_14` |
+| `RACE_LOSE` | After a race lost | `bgm_tmp_08` | `0x822626B0`; `0x82174C84` with `bgm_tmp_08` |
+| `MENU_COURSE` | The course select | `BGM_SYSTEM`, song 0 | `0x82107B38` (the bank, once; the songs by their data) |
+| `MENU_MAIN` | The main menu | `BGM_SYSTEM`, song 1 | the same |
+| `MENU_GENERAL` | The other menus (dialogs, garage, car select) | `BGM_SYSTEM`, song 2 | the same |
+| `MENU_STORY` | The dialog after some story events | `BGM_SYSTEM`, song 3 | the same |
 
 `BGM_SYSTEM` holds four songs and the game starts them without loading it
 again, so each menu song rolls on its own every time it starts (going into
@@ -80,10 +90,12 @@ bytes' CRC-32, else the length; `kMenuSongs` in `custom_music.cpp`). Each
 folder is separate: none falls back to another. Race music is split the
 same way: `bgm_tmp_14` is the win music and `bgm_tmp_08` the lose music.
 
-These are worked out from the code ("Music" in `docs/audio.md`) and not
-yet checked in play: the log names each music start's category, so a wrong
-label shows up there. The music select (the player's own pick) is never
-replaced.
+The callers are in `docs/audio.md`, "Menu music (slot 1)" and "Highway and
+race music (slot 2)". The menu and roaming labels are confirmed in play; the
+others are worked out from the code: the log names each music start's
+category, so a wrong label shows up there. Never replaced: the music select
+(the player's own pick, `0x821B8788`) and `SB_SYSTEM_SE` at boot
+(`0x82110280`, the sound effects).
 
 ### metadata.xml
 
@@ -102,7 +114,7 @@ replaced.
   `--new_music_roll`.
 - `Track File` (required): a file in the folder.
 - `Weight` (optional, 1 by default, 0 or more): how likely the track is
-  picked. 0 keeps it in the folder but never picks it.
+  picked (with the playlist on, how early in each round). 0 keeps it in the folder but never picks it.
 - `LoopIn`, `LoopOut` (optional, seconds, both or neither): the loop
   region. The track plays from its start, then loops between the two.
 - `Volume` (optional, 0 to 2, 1 by default): the track's level, as a factor
@@ -191,7 +203,13 @@ the folders and picks), and `src/hooks/xma.cpp` (the swap).
    to its end, chains it on (`Track::Chain`), and the track takes its place
    at the end (`Track::Adopt`), freeing the old samples. If none can be
    made, the track loops.
-6. **Random numbers:** the rolls and picks use their own generator, seeded
+6. **Playlist:** `custom_music.cpp` keeps each category's round (`g_played`,
+   the tracks played so far) and passes it to `Library::Pick` and
+   `PickSubstitute`. `Library::TrackWeights` sets the played tracks' weights
+   to 0, starts a new round when nothing is left, and drops the track to
+   avoid; the pick is added to the round. The rounds are cleared at the
+   scan.
+7. **Random numbers:** the rolls and picks use their own generator, seeded
    at start-up from the system's random source, the system time (both
    clocks) and an address, so each run differs. A start the game always
    makes the same way (the menu's one track) still rolls fresh each time.

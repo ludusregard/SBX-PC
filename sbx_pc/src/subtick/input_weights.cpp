@@ -1,17 +1,9 @@
-// The input a tick's physics uses, from the samples taken over the last tick's
-// interval (--subtick_input_sensitivity, 0.0 to 1.0).
-//
-// The samples are weighted as a whole (all five axes together, so a steering
-// flick and a brake blip count the same way). Two things add weight:
-//   - the newest sample, the tick's own record (F): weight L;
-//   - the size of a sample's change from the one before it, relative to the
-//     biggest change in the interval: weight P, from 0 to 1. A quick steering
-//     flick or brake blip gets its weight from this.
-// The first sample is last tick's and gets no weight. At sensitivity s the
-// weight of a sample is (1 - s) L + s (L + P) / 2, normalized to sum to 1:
-//   0: the tick's own record only, as the game reads it;
-//   1: half newest, half the biggest changes.
-// The result is a weighted average of the samples' axes.
+// The tick's physics input from the samples over the last tick's interval
+// (--subtick_input_sensitivity s). Weights cover all five axes together:
+// L is 1 for the newest sample (the tick's own record), P is a sample's change
+// relative to the interval's biggest. Weight = (1 - s) L + s (L + P) / 2,
+// normalized: 0 is the game's own reading, 1 half newest, half the biggest
+// changes. The first sample is last tick's and gets no weight.
 
 #include "base/settings.h"
 #include "subtick/input.h"
@@ -20,10 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 
-SBX_SETTING_DOUBLE(subtick_input_sensitivity, 0.5, "Graphics", "Frame Rate",
-                   "With --subtick_input: how much the input's biggest changes between ticks "
-                   "count toward a tick's input, from 0.0 (the tick's own input only) to 1.0 "
-                   "(half the newest input, half the biggest changes)");
+SBX_SETTING_DOUBLE(subtick_input_sensitivity, 0.5, "Graphics", "Game/Frame Rate", "0.0-1.0.");
 
 namespace subtick {
 
@@ -37,8 +26,7 @@ ControlSample Input_Aggregate(const std::vector<ControlSample>& samples) {
   }
   const double s = std::clamp(SBX_GET(subtick_input_sensitivity), 0.0, 1.0);
 
-  // Each sample's change from the one before it, over all axes, with each axis
-  // scaled to the 16-bit range.
+  // Change from the previous sample, each axis scaled to the 16-bit range.
   std::vector<double> change(samples.size(), 0.0);
   double peak = 0;
   for (size_t i = 1; i < samples.size(); i++) {
@@ -64,7 +52,7 @@ ControlSample Input_Aggregate(const std::vector<ControlSample>& samples) {
 
   ControlSample out;
   out.at = samples[last].at;
-  out.presence = samples[last].presence;  // the presence bits are flags, not blended
+  out.presence = samples[last].presence;  // flags, not blended
   for (int k = 0; k < 5; k++) {
     double value = 0;
     for (size_t i = 1; i < samples.size(); i++) {

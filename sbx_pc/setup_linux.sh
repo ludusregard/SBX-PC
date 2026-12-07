@@ -30,4 +30,4 @@ $SUDO apt-get install -y \
     libasound2-dev libpulse-dev libpipewire-0.3-dev
 
 echo
-echo "Done. Build with ./build_vulkan.sh"
+echo "Done. Build with ./build.sh"

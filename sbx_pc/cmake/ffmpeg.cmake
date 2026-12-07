@@ -1,21 +1,13 @@
-# Upstream FFmpeg (sbx_pc/thirdparty/FFmpeg, a submodule pinned to the
-# release ITC-Recomp uses, n9.0.2) with only what we need: the asf demuxer
-# with the wmv3 and wmav2 decoders for the game's movies (ITC's
-# docs/native-movies.md), the xma2 decoder for its XMA sounds (ITC's B2, later
-# here), and for custom music (src/audio/music/) the ogg, flac, mp3 and wav
-# demuxers, the vorbis, opus, flac, mp3 and PCM decoders, and libswresample.
-# Built from the files configure made, first copied from ITC-Recomp into
-# sbx_pc/thirdparty/ffmpeg-config/<platform>/ (configure never runs here).
-# The custom music components were added by running configure (n9.0.2, Linux)
-# with the old and the new options and carrying the difference over to both
-# platforms; the new options are in each config.h's FFMPEG_CONFIGURATION.
-# Static libraries with hidden symbols: the SDK's own FFmpeg (Xenia's fork, in
-# rexruntime) is separate and exports none of its symbols, so the two don't
-# meet. Ported from ITC-Recomp's itc_recomp/cmake/ffmpeg.cmake.
-#
-# Targets: sbx_avutil, sbx_avcodec (links sbx_avutil), sbx_avformat
-# (links sbx_avcodec) and sbx_swresample (links sbx_avutil). Named apart
-# from the SDK's libavutil and libavcodec targets.
+# Upstream FFmpeg n9.0.2 (thirdparty/FFmpeg submodule), trimmed to: asf demuxer
+# with wmv3/wmav2 for the game's movies, xma2 for XMA sounds, ogg/flac/mp3/wav
+# demuxers with vorbis/opus/flac/mp3/PCM decoders and libswresample for custom
+# music, and mov with hevc/h264/ac3/aac for loose MP4 movies.
+# configure never runs here: its output lives in thirdparty/ffmpeg-config/<platform>/.
+# To add a component, run configure (n9.0.2, Linux) with the old and new options
+# and carry the difference to both platforms; the options are in each config.h's
+# FFMPEG_CONFIGURATION.
+# Static with hidden symbols, so they don't clash with the SDK's own FFmpeg in
+# rexruntime. Targets are named sbx_* to stay apart from the SDK's libav* targets.
 
 enable_language(C)
 
@@ -39,8 +31,7 @@ set(SBX_AVFORMAT_SOURCES ${SBX_FFMPEG_SOURCES})
 list(FILTER SBX_AVFORMAT_SOURCES INCLUDE REGEX "^libavformat/")
 set(SBX_SWRESAMPLE_SOURCES ${SBX_FFMPEG_SOURCES})
 list(FILTER SBX_SWRESAMPLE_SOURCES INCLUDE REGEX "^libswresample/")
-# The generated lists are #included from the config directory (allcodecs.c
-# and friends), not compiled on their own.
+# The generated *_list.c files are #included by allcodecs.c and friends.
 set(SBX_FFMPEG_LISTS "/(codec|parser|bsf|demuxer|muxer|protocol)_list\\.c$")
 list(FILTER SBX_AVCODEC_SOURCES EXCLUDE REGEX ${SBX_FFMPEG_LISTS})
 list(FILTER SBX_AVFORMAT_SOURCES EXCLUDE REGEX ${SBX_FFMPEG_LISTS})
@@ -58,7 +49,7 @@ add_library(sbx_swresample STATIC ${SBX_SWRESAMPLE_SOURCES})
 target_link_libraries(sbx_swresample PUBLIC sbx_avutil)
 
 foreach(target sbx_avutil sbx_avcodec sbx_avformat sbx_swresample)
-    # As FFmpeg's own build: the generated files first, then the sources.
+    # Generated files first, as FFmpeg's own build does.
     target_include_directories(${target} BEFORE PUBLIC ${SBX_FFMPEG_CONFIG} ${SBX_FFMPEG_DIR})
     # configure's CPPFLAGS and CFLAGS (ffbuild/config.mak), without its warnings.
     target_compile_definitions(${target} PRIVATE

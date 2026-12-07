@@ -1,5 +1,4 @@
-// The vertex and index buffers draws use, and where their data comes from
-// (--native_renderer_log_buffers; see buffers.cpp).
+// The vertex and index buffers draws use, and where their data comes from.
 
 #pragma once
 
@@ -12,49 +11,40 @@ namespace renderer {
 
 bool Buffers_Logging();
 
-// Render thread, before a command handler runs: the buffer objects commands
-// 11 and 12 bind.
+// Render thread: the buffer objects commands 11 and 12 bind.
 void Buffers_OnCommand(uint8_t* base, uint32_t id, uint32_t payload, uint32_t count);
 
-// Render thread: the sequence number of the newest write the library's
-// memcpy made into [physical, physical + size), 0 if none; and the newest
-// sequence number of all. A range read when the sequence was S needs reading
-// again only if Buffers_NewestWrite returns more than S.
+// Render thread: sequence of the newest memcpy write into [physical,
+// physical + size), 0 if none. A range read at sequence S is stale only if
+// this returns more than S.
 uint64_t Buffers_NewestWrite(uint32_t physical, uint32_t size);
+// Any thread: a guest write made outside the library's memcpy, so the mirrors
+// copy the range again. Non-physical addresses are ignored.
+void Buffers_RecordWrite(uint32_t address, uint32_t size, uint32_t caller);
+
 uint64_t Buffers_Sequence();
-// Render thread: what the library's memcpy wrote into [physical, physical +
-// size): bytes covered, the first segment's caller, and the newest write's
-// sequence and caller.
+// Render thread: what memcpy wrote into [physical, physical + size).
 struct Buffers_Coverage {
   uint64_t bytes = 0, newest = 0;
   uint32_t newest_caller = 0, first_caller = 0;
 };
 Buffers_Coverage Buffers_CoverageOf(uint32_t physical, uint32_t size);
-// Render thread: the ranges [start, end) memcpy has written into the
-// physical views since the last call, appended to `out` (the texture cache
-// marks the textures they overlap as changed).
+// Render thread: ranges memcpy wrote since the last call, appended to `out`.
 void Buffers_TakeNewWrites(std::vector<std::pair<uint32_t, uint32_t>>& out);
-// Render thread (--native_renderer_mirror_by_tick): from the first call
-// to Buffers_CollectMirrorWrites on, the same writes kept for the mirrors,
-// taken by Buffers_TakeMirrorWrites (all of them since start up, as pending
-// writes are kept until taken).
+// Render thread (--native_renderer_mirror_by_tick): once collecting, the same
+// writes are kept for the mirrors until taken.
 void Buffers_CollectMirrorWrites();
 void Buffers_TakeMirrorWrites(std::vector<std::pair<uint32_t, uint32_t>>& out);
-// Render thread: whether to keep the segments memcpy wrote (for
-// Buffers_NewestWrite and Buffers_CoverageOf; on by default). Off with
-// --native_renderer_mirror_by_tick unless a diagnostic asks of them: writes
-// taken while off are missing from the answers.
+// Render thread: keep memcpy segments for NewestWrite/CoverageOf. Writes made
+// while off are missing from their answers.
 void Buffers_KeepSegments(bool keep);
 
-// Render thread, with logging: a vertex or index range (physical) copied
-// into the mirror, the first time in a frame.
+// Render thread, logging only.
 void Buffers_OnMirror(uint32_t physical, uint32_t size, bool index);
 
-// --native_renderer_log_physical_writes (see buffers.cpp).
 bool Buffers_LogPhysicalWrites();
-// Render thread: a frame's recording starts (is_texture: whether a physical
-// range overlaps a texture the cache holds) and ends; and each vertex or
-// index range it draws, the first time in the frame.
+// Render thread, logging only. is_texture: whether a physical range overlaps
+// a cached texture.
 void Buffers_OnFrameStart(const std::function<bool(uint32_t, uint32_t)>& is_texture);
 void Buffers_OnFrameEnd();
 void Buffers_OnDrawnRange(uint32_t physical, uint32_t size, bool index);

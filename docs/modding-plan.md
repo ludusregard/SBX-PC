@@ -1,24 +1,25 @@
 # Modding plan
 
 A plan for mod support beyond today's file replacement, kept for later
-reference. Nothing here is built yet except the patch loader, and custom
-music (`assets/ADDON_DATA/CUSTOM_MUSIC/`, `docs/custom_music.md`), which
-reads its own folder and needs neither loader. Function names
-and data formats are in `docs/functions.md` and `docs/game_data.md`.
+reference. Built so far: the patch loader, languages ("Languages" below),
+the texture library and per-language cutscenes (`docs/game_data.md`,
+"Texture library" and "Loose files"), and custom music
+(`assets/ADDON_DATA/CUSTOM_MUSIC/`, `docs/custom_music.md`), which reads its
+own folder and needs neither loader. The addon loader and the rest of this
+plan aren't built. Function names and data formats are in
+`docs/functions.md` and `docs/game_data.md`.
 
 ## Two loaders
 
 Replacing something that exists and adding something new are different
 problems, so they get separate loaders on a shared base.
 
-**Patch loader** (`src/hooks/patch_loader.cpp`, `assets/PATCH_DATA/`):
-replaces existing archive ids with loose files. It doesn't need to know
-what the files mean, and it already works for anything from one file to
-the whole Restored patch. It uses the game's own loose-file support: the
-TOC entry is changed in memory after `Archive::Init`, and
-`Archive::FindLooseFile` returns the file's path. Files can sit in
-sub-folders, and a `TOC.xml` gives ids to files with other names
-(`docs/game_data.md`, "Patch data").
+**Patch loader** (`src/hooks/patch_loader.cpp`, `assets/PATCH_DATA/`,
+built): replaces existing archive ids with loose files. It doesn't need to
+know what the files mean, and works for anything from one file to the
+whole Restored patch, through the game's own loose-file support. The
+folders, the TOCs and how it works are in `docs/game_data.md`, "Patch
+data".
 
 **Addon loader** (`assets/ADDON_DATA/`): new content loaded beside the
 base game, like DLC. Two layers:
@@ -51,8 +52,9 @@ setting each.
   game and Import Tuner Challenge. A save that references a missing addon
   must still load (skip the car, or fall back to a stock one).
 - **Folder layout:** patches in `assets/PATCH_DATA/`, laid out like the
-  game's files (`PATCH_DATA/BUILD/TXR/BUILD/`, where the Restored submodule
-  lives); addons in `assets/ADDON_DATA/<name>/`.
+  game's files (`PATCH_DATA/BUILD/TXR/BUILD/`); languages in
+  `assets/ADDON_DATA/LANGUAGE/` (below); addons in
+  `assets/ADDON_DATA/<name>/`.
 
 ## Example: more cars
 
@@ -64,7 +66,7 @@ the code that uses car ids:
 | Limit | Where | What breaks |
 |---|---|---|
 | 72 cars | About 15 functions compare against 72, including the starter/shop list builders (`sub_8217F2A0`, `sub_82272370`, `sub_8224A0E8`); not all of them are about cars. | Cars past 72 are never listed. |
-| 96 cars | The save's car unlock bits are three words (`0x1985C`). | Ids 72-95 fit; 96 and up need more save space. |
+| 96 cars | The save's car unlock bits are three words at `0x1985C`, bit n of the first word for car id n (`docs/game_data.md`, "Saves"). | Ids 72-95 fit; 96 and up need more save space. |
 | 23 road cars | `Params::GetCarParts` indexes the aero tables (74-82) by car id; they hold 23 records. | A new road car (car list 0) reads past the tables. |
 | 45 models | Car models are fixed id runs in `BUILD` (45 cars x 226/197/55 ids). | New models need new archive ids. |
 | Names, pictures, sounds | String table 22637, the menu XMDs, the engine sound byte. | Each needs an entry for the new car; how the game finds them isn't traced yet. |
@@ -89,43 +91,97 @@ In stages:
    - **Archive ids:** the virtual id range above.
    - **Save:** the sidecar save.
 
+## Example: car parts
+
+Parts are spread over code and data: the levels in the car's tuning
+(car +1740 to +1780, kept in the save as values), their stats (tables
+74-82, by car id), the parts record words that pick a model variant, the
+model slots (fixed id runs per car: 226 in set a, 197 in set b, 55 in set
+c), the body kit and aero set tables (`0x82009318`, `0x82009990`, blocks
+0-17 only) and the tuning shop's option counts (not traced yet).
+`docs/game_data.md`, "Parts record words, body kits and the cut cars".
+
+The plan is a native parts catalog, per car (the game shares no parts
+between cars; wheels are the only generic ones):
+
+- `ADDON_DATA/CARS/_STOCK/` exported from the game's tables and model
+  slots (only variants that exist), overrides in
+  `ADDON_DATA/CARS/<CAR>/PARTS.xml`: kind, level, name string, price,
+  stats, model files by path (virtual ids from the addon loader).
+- The stats (`Params::GetCarParts`), the model loads (sets a, b, c) and
+  the body kits ask the catalog. The saves keep their level words; a
+  level whose mod part is missing falls back to stock.
+- With tier 3 (the tuning shop is menu code): option counts, names and
+  prices from the catalog, and a set-a loader that loads only the picked
+  parts (more than 13 variants a kind, shorter garage loads).
+
+Until the addon loader exists, a new variant can fill an empty slot
+through `PATCH_DATA`; e.g. the ECLI's front bumper 1 is set-a asset 5188
+and set-b asset 14807. With `--unlock_cut_cars` it shows as soon as the
+set-a file is there; the menu has to offer the level.
+
 ## Languages
 
-Built 2026-11-06 (phase 1 of the language plan: a language chosen at
-startup), not yet tested. `src/hooks/patch_loader.cpp` serves a language's
-files through the same overlay as `PATCH_DATA`:
+Built and working (phase 1 of the language plan: a language chosen at
+start-up). `src/hooks/patch_loader.cpp` serves a language's files through
+the same overlay as `PATCH_DATA`:
 
 ```
-assets/ADDON_DATA/LANGUAGES/
-  EN/
-    language.xml              <Language Name="English" Font="LATIN"/>
-    00022637.bin ...          string tables, text screens, by archive id
-  JP/                         empty or missing: the disc's
-  FONTS/
-    HD/LATIN/00022656.dat ... whole font containers, by archive id
-    SD/LATIN/
-    HD/JAPANESE/
+assets/ADDON_DATA/
+  ADDON.xml                     the master TOC: the languages and font scripts
+  LANGUAGE/
+    EN/
+      EN.xml                    its TOC: texture redraws (TEXTURES/...)
+      00022637.bin ...          string tables and localized bitmaps, by archive id
+    JP/                         no files: the disc's
+    FONTS/
+      DEFAULT/                  the fonts every language shares
+        SDF/TYPEFACE/00022654.dat ... distance-field font containers, by archive id
+        SDF/HEADERS/            SBX's own menu headers (not archive ids; not scanned)
+        SD/TYPEFACE/00022656.dat      the 720p fallback
+      <SCRIPT>/                 a script DEFAULT can't show (HANGUL...), same layout
 ```
 
-- `--language` (empty: EN if that folder exists, else JP) picks the folder;
-  `--font_quality` (hd, sd) which font folder is looked in first. Both are
-  read at startup; F4 lists the languages found.
+- `ADDON_DATA/ADDON.xml` says which languages and font scripts there are;
+  no folder is searched for. Paths are from ADDON_DATA:
+
+  ```xml
+  <TOC>
+    <Language Code="EN" Name="English" Path="LANGUAGE/EN">
+      <Toc Path="LANGUAGE/EN/EN.xml"/>
+    </Language>
+    <Language Code="JP" Name="Japanese"/>          no Path: the disc's
+    <Font Script="DEFAULT" Path="LANGUAGE/FONTS/DEFAULT"/>
+  </TOC>
+  ```
+
+  A `<Language>` can name its font script (`Font="HANGUL"`, else DEFAULT);
+  a `<Language>` or `<Font>` names the TOCs of its texture redraws. Without
+  `ADDON.xml`, languages are off (logged).
+- `--language` (a `Code`; empty: EN if `ADDON.xml` has it, else JP) picks
+  the language. The languages are read once, at `Archive::Init`, so a
+  change applies at the next start; F4 lists the languages `ADDON.xml`
+  names.
+  There is no font quality setting: SDF is the standard, SD the fallback.
+- Generic UI art isn't per language: it's a patch,
+  `PATCH_DATA/BUILD/TXR/BUILD/UI/` (named by `BUILD.xml`'s
+  `<Toc Path="UI/UI.xml"/>`): redrawn raster bitmaps in `UI/TEXTURES/`,
+  single-color elements as distance fields in `UI/SDF/`.
 - Every id found in any language or font folder is a language id. For those
   ids a `PATCH_DATA` file is ignored (logged), so English text left in
   `PATCH_DATA` can't show in Japanese; the chosen language's file is served,
   else the disc's.
-- A font id is looked for in `FONTS/<quality>/<script>/` (the script from
-  `language.xml`'s `Font`; without one, JP uses JAPANESE and the rest
-  LATIN), then the other quality, then the disc's.
+- A font id is looked for in `FONTS/<script>/SDF/TYPEFACE/`, then
+  `FONTS/DEFAULT/SDF/TYPEFACE/`, then the same two with `SD`, then the
+  disc's. The script is the `<Language>`'s `Font`, else DEFAULT. Without
+  `--native_shaders` (which the SDF fonts need), only SD.
 - Files in a language folder are flat and named by archive id: 0-23008 are
   BUILD ids, 23009-24367 BUILD_CRS ids.
-- Until `LANGUAGES/` holds archive files nothing changes, so Restored keeps
-  loading from `PATCH_DATA`. To try it, copy Restored's text and screens
-  (22591, 22604, 22624-22653, 71) into `LANGUAGES/EN/` and its fonts
-  (22654-22657, 1, 2) into `FONTS/HD/LATIN/`.
+- A language folder without archive files changes nothing: the disc's
+  (or `PATCH_DATA`'s) files are served. The repo's `LANGUAGE/EN/` holds the
+  Restored patch's text tables (22637-22653) and localized menu screens.
 
-Switching while the game runs and live reload (phases 2-4) are still plans
-(the Project's language toggle plan).
+Switching while the game runs and live reload (phases 2-4) aren't built.
 
 ## What has to be traced first
 

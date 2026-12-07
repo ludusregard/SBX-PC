@@ -1,9 +1,7 @@
-// A movie played through our own FFmpeg (the asf demuxer, the wmv3 and wmav2
-// decoders), in place of the movie library linked into the game: the file
-// decoded on a thread of its own a little ahead of a clock, the frames as
-// three 8-bit planes (YUV 4:2:0) for the renderer to draw, and the sound as
-// 48 kHz stereo for our audio output. Plain C++. From ITC-Recomp (src/movies/player.h, its
-// docs/native-movies.md).
+// A movie played through our own FFmpeg in place of the game's movie library:
+// the game's WMV files and loose MP4 movies such as the intro. Decoded on its
+// own thread a little ahead of a clock, to YUV 4:2:0 8-bit planes and 48 kHz
+// stereo sound.
 
 #pragma once
 
@@ -16,43 +14,40 @@
 
 namespace movies {
 
-// A decoded frame: the Y plane (width x height) and the two chroma planes
-// (width / 2 x height / 2), each row after row with no padding.
+// Y plane at width x height, chroma planes at half size, rows unpadded.
 struct Frame {
-  int64_t time_us = 0;  // from the movie's start
+  int64_t time_us = 0;      // from the movie's start
+  int64_t duration_us = 0;
   uint32_t width = 0, height = 0;
   std::vector<uint8_t> y, u, v;
 };
 
 class Player {
  public:
-  // Opens a movie and starts decoding it; nothing if the file can't be read
-  // or has no WMV3 video (and why in `error`).
+  // Null if the file can't be read or has no decodable video; why in `error`.
   static std::unique_ptr<Player> Open(const std::filesystem::path& path,
                                       std::string* error = nullptr);
   ~Player();
   Player(const Player&) = delete;
   Player& operator=(const Player&) = delete;
 
-  // Whether it has 48 kHz stereo WMA v2 sound (it plays silent otherwise).
   bool HasSound() const;
+  // For the log, e.g. "hevc and ac3".
+  std::string Codecs() const;
 
   // The clock: stopped until Start, held while paused.
   void Start();
   void Pause();
   void Resume();
 
-  // The frame due at the clock's time (the first before Start), or null
-  // when none is decoded yet. Valid until the next call. Any thread, but one
-  // at a time.
+  // The frame due now (the first before Start), or null when none is decoded
+  // yet. Valid until the next call. Any thread, but one at a time.
   const Frame* CurrentFrame();
 
-  // Whether the clock has passed the last frame's end.
   bool Ended();
 
-  // Adds the next `samples` stereo samples (interleaved, left then right) to
-  // `out` while the clock runs; nothing while stopped or paused, and
-  // silence where the decoder is behind. The audio thread's.
+  // Adds the next `samples` interleaved stereo samples to `out` while the
+  // clock runs; silence where the decoder is behind. Audio thread only.
   void MixAudio(float* out, size_t samples);
 
  private:
@@ -61,10 +56,9 @@ class Player {
   std::unique_ptr<Impl> impl_;
 };
 
-// The movie whose sound goes to our audio output (set while one plays).
+// The movie whose sound goes to our audio output while it plays.
 void SetSounding(Player* player);
-// Our audio output's thread: adds the sounding movie's next samples, as
-// MixAudio.
+// Audio thread: MixAudio on the sounding movie.
 void MixSoundingAudio(float* out, size_t samples);
 
 }  // namespace movies
