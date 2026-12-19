@@ -11,8 +11,9 @@
 
 #include "base/settings.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
 
 SBX_SETTING_BOOL(parking_area_garage_wheels, true, "Game", "Cars",
                  "Detailed garage wheels on parking area cars.");
@@ -51,25 +52,29 @@ bool ParkingArea_GarageWheels() { return garage_wheels; }
 extern "C" REX_FUNC(sub_82225548) {
   garage_wheels = SBX_GET(parking_area_garage_wheels);
   if (garage_wheels) {
-    REXLOG_INFO("parking_area_garage_wheels: parking area scene: garage wheels");
+    SBX_LOG_INFO("parking_area_garage_wheels: parking area scene: garage wheels");
   }
-  __imp__sub_82225548(ctx, base);
+  hooks::NativeLocationScreen_SetUpScene(ctx, base);
 }
 
 // The race's car scene set-up (sub_8215A250).
 extern "C" REX_FUNC(sub_8215A250) {
   garage_wheels = false;
-  __imp__sub_8215A250(ctx, base);
+  hooks::NativeRaceScene_SetUpCarScene(ctx, base);
 }
 
 // GarageStage's car scene set-up (sub_8217E9F0), already set a.
 extern "C" REX_FUNC(sub_8217E9F0) {
   garage_wheels = false;
-  __imp__sub_8217E9F0(ctx, base);
+  hooks::NativeType67Modes_CreateStandScene(ctx, base);
 }
 
 // WheelPoints::SetUp (sub_820E8250)
-extern "C" REX_FUNC(sub_820E8250) { AsSetA(ctx, base, __imp__sub_820E8250); }
+extern "C" REX_FUNC(sub_820E8250) {
+  AsSetA(ctx, base, hooks::NativeSecondSet_WheelPointsSetUp);
+}
 
 // SceneWheels::Draw (sub_820ECA60)
-extern "C" REX_FUNC(sub_820ECA60) { AsSetA(ctx, base, __imp__sub_820ECA60); }
+extern "C" REX_FUNC(sub_820ECA60) {
+  AsSetA(ctx, base, hooks::NativePartDraws_SceneWheelsDraw);
+}

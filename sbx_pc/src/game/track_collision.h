@@ -237,4 +237,14 @@ GUEST_OFFSET(WallQuery, wall_start_along, 1456);
 
 constexpr uint32_t kRaceDataHolder = 0x826B580C;  // Holds the race data's address.
 
+int32_t CourseIndex(int32_t place, int32_t variant);
+void TrackCollisionResetWorld(guest::Guest& g);
+// TrackCollision::Load, Tick and Unload (sub_820FF4B8, sub_820FF1A0, sub_820FF100)
+void TrackCollisionLoad(guest::Guest& g);
+void TrackCollisionTick(guest::Guest& g);
+void TrackCollisionUnload(guest::Guest& g, uint32_t world);
+// TrackPosition::Init and Update (sub_820F8458, sub_820F8350)
+void RoutePositionInit(guest::Guest& g, RoutePosition* position);
+void RoutePositionUpdate(guest::Guest& g, RoutePosition* position);
+
 }  // namespace game

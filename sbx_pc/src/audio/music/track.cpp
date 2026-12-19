@@ -1,4 +1,5 @@
 #include "audio/music/track.h"
+#include "base/media_file.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -22,48 +23,6 @@ namespace {
 
 constexpr uint32_t kLoopForever = 255;
 constexpr size_t kIoBufferSize = 64 * 1024;
-
-// Our own AVIO, since our FFmpeg has no file protocol. 64-bit positions.
-int Seek64(FILE* file, int64_t offset, int whence) {
-#ifdef _WIN32
-  return _fseeki64(file, offset, whence);
-#else
-  return fseeko(file, offset, whence);
-#endif
-}
-
-int64_t Tell64(FILE* file) {
-#ifdef _WIN32
-  return _ftelli64(file);
-#else
-  return ftello(file);
-#endif
-}
-
-FILE* OpenForReading(const std::filesystem::path& path) {
-#ifdef _WIN32
-  return _wfopen(path.c_str(), L"rb");
-#else
-  return std::fopen(path.c_str(), "rb");
-#endif
-}
-
-int ReadFile(void* opaque, uint8_t* buffer, int size) {
-  size_t read = std::fread(buffer, 1, size_t(size), static_cast<FILE*>(opaque));
-  return read ? int(read) : AVERROR_EOF;
-}
-
-int64_t SeekFile(void* opaque, int64_t offset, int whence) {
-  FILE* file = static_cast<FILE*>(opaque);
-  if (whence == AVSEEK_SIZE) {
-    int64_t at = Tell64(file);
-    Seek64(file, 0, SEEK_END);
-    int64_t size = Tell64(file);
-    Seek64(file, at, SEEK_SET);
-    return size;
-  }
-  return Seek64(file, offset, whence & ~AVSEEK_FORCE) == 0 ? Tell64(file) : -1;
-}
 
 std::string ErrorText(int error) {
   char text[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -118,14 +77,14 @@ struct Track::Impl {
   bool Open(const std::filesystem::path& path, std::string* error) {
     static std::once_flag log_level;
     std::call_once(log_level, [] { av_log_set_level(AV_LOG_ERROR); });
-    file = OpenForReading(path);
+    file = base::media_file::Open(path);
     if (!file) {
       *error = "can't be opened";
       return false;
     }
     auto* buffer = static_cast<uint8_t*>(av_malloc(kIoBufferSize));
-    io = buffer ? avio_alloc_context(buffer, int(kIoBufferSize), 0, file, ReadFile, nullptr,
-                                     SeekFile)
+    io = buffer ? avio_alloc_context(buffer, int(kIoBufferSize), 0, file, base::media_file::Read, nullptr,
+                                     base::media_file::Seek)
                 : nullptr;
     format = avformat_alloc_context();
     if (!io || !format) {

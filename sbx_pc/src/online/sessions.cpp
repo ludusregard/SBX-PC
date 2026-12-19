@@ -1,14 +1,19 @@
-// The game's Live sessions and profile calls. ReXGlue answers every session
-// message with "success" and fills nothing in, so the game's wrappers still
-// run (they complete the request the way the game waits for it) and we fill
-// in what Live would have. Sessions without matchmaking or a peer network,
+// The game's Live sessions and profile calls. The system answers every
+// session call with "success" and fills nothing in (offline_answers.h: the
+// request completed the way the game waits for it), and we fill in what Live
+// would have. Sessions without matchmaking or a peer network,
 // the stats-only time-record path, are left alone.
 //
 // The profile calls answer as signed in to Live: the online menus and the
-// stats code want XUserGetSigninState 2 (ReXGlue says 1), and
+// stats code want XUserGetSigninState 2 (the local profile is 1), and
 // XUserCheckPrivilege refuses local profiles.
+//
+// What the system answers underneath (and alone with online off) is
+// offline_answers.cpp's with --sbx_system_offline, else ReXGlue's apps under
+// the recompiled session layer.
 
 #include "online/host_net.h"
+#include "online/offline_answers.h"
 #include "online/online.h"
 #include "online/tick_sync.h"
 
@@ -235,29 +240,30 @@ void RefreshAdvertisement() {
 
 using namespace sbx::online;
 
-#define SBX_ONLINE_OFF_PASSTHROUGH(name) \
-  if (!Enabled()) {                      \
-    __imp__##name(ctx, base);            \
-    return;                              \
+// With online off, the system's answer alone.
+#define SBX_ONLINE_OFF_ANSWER(answer) \
+  if (!Enabled()) {                   \
+    offline::answer(ctx, base);       \
+    return;                           \
   }
 
 // XUserSetContext(user, id, value, overlapped)
 extern "C" REX_FUNC(sub_82292918) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292918);
+  SBX_ONLINE_OFF_ANSWER(AnswerSetContext);
   std::lock_guard hold(Lock());
   if (ctx.r3.u32 == 0) {
     Log("XUserSetContext {:#x} = {}", ctx.r4.u32, ctx.r5.u32);
     SetContext(g_user_contexts, ctx.r4.u32, ctx.r5.u32);
     UpdateHostedRules();
   }
-  __imp__sub_82292918(ctx, base);
+  offline::AnswerSetContext(ctx, base);
 }
 
 // XUserSetProperty(user, id, size, value, overlapped)
 extern "C" REX_FUNC(sub_822929B8) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_822929B8);
+  SBX_ONLINE_OFF_ANSWER(AnswerSetProperty);
   std::lock_guard hold(Lock());
   const uint32_t size = ctx.r5.u32;
   if (ctx.r3.u32 == 0 && ctx.r6.u32 && (size == 4 || size == 8)) {
@@ -278,14 +284,14 @@ extern "C" REX_FUNC(sub_822929B8) {
     }
     UpdateHostedRules();
   }
-  __imp__sub_822929B8(ctx, base);
+  offline::AnswerSetProperty(ctx, base);
 }
 
 // XSessionCreate(flags, user, public slots, private slots, nonce*, info*,
 // overlapped, handle*)
 extern "C" REX_FUNC(sub_8255BC88) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_8255BC88);
+  SBX_ONLINE_OFF_ANSWER(AnswerCreateSession);
   std::lock_guard hold(Lock());
   Pump();
   const uint32_t flags = ctx.r3.u32;
@@ -295,7 +301,7 @@ extern "C" REX_FUNC(sub_8255BC88) {
   const uint32_t info = ctx.r8.u32;
   const uint32_t handle_out = ctx.r10.u32;
 
-  __imp__sub_8255BC88(ctx, base);
+  offline::AnswerCreateSession(ctx, base);
   if (!Succeeded(ctx.r3.u32) || !handle_out) return;
 
   LocalSession session;
@@ -337,7 +343,7 @@ extern "C" REX_FUNC(sub_8255BC88) {
 // XSessionDelete(handle, overlapped)
 extern "C" REX_FUNC(sub_8255BEB8) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_8255BEB8);
+  SBX_ONLINE_OFF_ANSWER(AnswerDeleteSession);
   std::lock_guard hold(Lock());
   const uint32_t handle = ctx.r3.u32;
   if (LocalSession* s = FindSession(handle)) {
@@ -347,13 +353,13 @@ extern "C" REX_FUNC(sub_8255BEB8) {
     }
     std::erase_if(g_sessions, [&](const LocalSession& x) { return x.handle == handle; });
   }
-  __imp__sub_8255BEB8(ctx, base);
+  offline::AnswerDeleteSession(ctx, base);
 }
 
 // XSessionModify(handle, flags, public slots, private slots, overlapped)
 extern "C" REX_FUNC(sub_8255BE18) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_8255BE18);
+  SBX_ONLINE_OFF_ANSWER(AnswerModifySession);
   std::lock_guard hold(Lock());
   if (LocalSession* s = FindSession(ctx.r3.u32); s && s->host) {
     s->ad.max_public = uint8_t(std::min<uint32_t>(ctx.r5.u32, 255));
@@ -362,13 +368,13 @@ extern "C" REX_FUNC(sub_8255BE18) {
     s->ad.properties = g_user_properties;
     if (s->listed) s->changed = true;  // sent by RefreshAdvertisement
   }
-  __imp__sub_8255BE18(ctx, base);
+  offline::AnswerModifySession(ctx, base);
 }
 
 // XSessionStart(handle, flags, overlapped): unlisted until the lobby after the race.
 extern "C" REX_FUNC(sub_8255C2E0) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_8255C2E0);
+  SBX_ONLINE_OFF_ANSWER(AnswerStartSession);
   std::lock_guard hold(Lock());
   if (LocalSession* s = FindSession(ctx.r3.u32); s && s->host && !s->started) {
     s->started = true;
@@ -376,7 +382,7 @@ extern "C" REX_FUNC(sub_8255C2E0) {
     GetLink().Advertise(nullptr);
     Log("hosted session started");
   }
-  __imp__sub_8255C2E0(ctx, base);
+  offline::AnswerStartSession(ctx, base);
 }
 
 // XSessionSearchEx(procedure, user, max results, users, property count,
@@ -384,7 +390,7 @@ extern "C" REX_FUNC(sub_8255C2E0) {
 // overlapped). The wrapper clears the result count, so ours go in after it.
 extern "C" REX_FUNC(sub_8255C428) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_8255C428);
+  SBX_ONLINE_OFF_ANSWER(AnswerSearchSessions);
   std::lock_guard hold(Lock());
   const uint32_t max_results = ctx.r5.u32;
   const uint32_t property_count = ctx.r7.u32 & 0xFFFF;
@@ -401,7 +407,7 @@ extern "C" REX_FUNC(sub_8255C428) {
   }
   const auto search_properties = LoadProperties(base, properties, property_count);
 
-  __imp__sub_8255C428(ctx, base);
+  offline::AnswerSearchSessions(ctx, base);
   if (!Succeeded(ctx.r3.u32) || !results || !size_address) return;
 
   std::vector<SessionAd> found;
@@ -463,17 +469,17 @@ extern "C" REX_FUNC(sub_8255C428) {
 // XUserGetSigninState(user): 2, signed in to Live.
 extern "C" REX_FUNC(sub_82292A68) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292A68);
+  SBX_ONLINE_OFF_ANSWER(AnswerSignInState);
   ctx.r3.u64 = ctx.r3.u32 == 0 ? 2 : 0;
 }
 
 // XUserCheckPrivilege(user, privilege, result*): every privilege granted.
 extern "C" REX_FUNC(sub_82292A70) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292A70);
+  SBX_ONLINE_OFF_ANSWER(AnswerCheckPrivilege);
   const uint32_t user = ctx.r3.u32;
   if (user != 0 && user != 0xFF) {
-    __imp__sub_82292A70(ctx, base);
+    offline::AnswerCheckPrivilege(ctx, base);
     return;
   }
   if (ctx.r5.u32) guest::StoreU32(base, ctx.r5.u32, 1);
@@ -483,9 +489,9 @@ extern "C" REX_FUNC(sub_82292A70) {
 // XUserGetXUID(user, xuid*)
 extern "C" REX_FUNC(sub_82292CA8) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292CA8);
+  SBX_ONLINE_OFF_ANSWER(AnswerGetProfileId);
   if (ctx.r3.u32 != 0 || !ctx.r4.u32) {
-    __imp__sub_82292CA8(ctx, base);
+    offline::AnswerGetProfileId(ctx, base);
     return;
   }
   const uint64_t xuid = LocalXuid();
@@ -497,11 +503,11 @@ extern "C" REX_FUNC(sub_82292CA8) {
 // XUserGetName(user, buffer, size)
 extern "C" REX_FUNC(sub_82292A60) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292A60);
+  SBX_ONLINE_OFF_ANSWER(AnswerGetProfileName);
   const uint32_t buffer = ctx.r4.u32;
   const uint32_t size = std::min<uint32_t>(ctx.r5.u32, 16);
   if (ctx.r3.u32 != 0 || !buffer || size == 0) {
-    __imp__sub_82292A60(ctx, base);
+    offline::AnswerGetProfileName(ctx, base);
     return;
   }
   const std::string& name = LocalName();
@@ -513,16 +519,16 @@ extern "C" REX_FUNC(sub_82292A60) {
 
 // XUserReadProfileSettings(title, user, count, ids*, size*, results*,
 // overlapped). The net layer reads 26 settings (sub_821479C8, ids at
-// 0x82008DE0) and keeps the gamercard region (sub_8214C8D0); ReXGlue's is 0.
-// ReXGlue fills the results before it returns, so online_region goes over
+// 0x82008DE0) and keeps the gamercard region (sub_8214C8D0); the system's is
+// 0. The system fills the results before it returns, so online_region goes over
 // them afterwards. XUSER_READ_PROFILE_SETTING_RESULT (count, settings*), then
 // 40-byte XUSER_PROFILE_SETTINGs: source +0, ID +16, type +24, value +32.
 extern "C" REX_FUNC(sub_8255CCB8) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_8255CCB8);
+  SBX_ONLINE_OFF_ANSWER(AnswerReadProfileSettings);
   const uint32_t user = ctx.r4.u32;
   const uint32_t results = ctx.r8.u32;
-  __imp__sub_8255CCB8(ctx, base);
+  offline::AnswerReadProfileSettings(ctx, base);
   if (user != 0 || !results || !Succeeded(ctx.r3.u32)) return;
   constexpr uint32_t kGamercardRegion = 0x10040005;
   constexpr uint32_t kSettingSize = 40;

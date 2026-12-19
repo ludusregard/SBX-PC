@@ -26,8 +26,10 @@ struct GamePortSampler {
 
 struct GamePort {
   ShaderStage stage;
-  // Pixel: MicrocodeHash. Vertex: LayoutFreeHash, since the game patches
-  // the fetch layouts for the vertex declaration in use.
+  // Pixel: MicrocodeHash. Vertex: the file's microcode hashed with each
+  // vertex fetch's layout (its fetch constant, format, stride and offset)
+  // zeroed, since the game patches the fetches for the vertex declaration in
+  // use.
   uint64_t hash;
   uint32_t microcode_words;
   const uint32_t* spirv;
@@ -36,6 +38,8 @@ struct GamePort {
   // Instruction indices (words 3n to 3n+2 of the microcode).
   std::array<uint16_t, 16> vertex_fetches;
   uint32_t vertex_fetch_count;
+  // Each vertex fetch's first two words as in the file.
+  std::array<std::array<uint32_t, 2>, 16> vertex_fetch_words;
   std::array<GamePortTexture, 32> textures;
   uint32_t texture_count;
   std::array<GamePortSampler, 16> samplers;
@@ -46,8 +50,11 @@ struct GamePort {
 const GamePort* FindGamePort(ShaderStage stage, const uint8_t* ucode, uint32_t size_bytes,
                              uint64_t hash);
 
-// The microcode's hash with the port's vertex fetches' layout fields zeroed.
-uint64_t LayoutFreeHash(const GamePort& port, const uint8_t* ucode, uint32_t size_bytes);
+// For each of the port's vertex fetches, the patched microcode's instruction
+// that does it: the game sorts the fetches, so they can change places. False
+// if the microcode isn't the port's.
+bool MatchVertexFetches(const GamePort& port, const uint8_t* ucode, uint32_t size_bytes,
+                        std::array<uint16_t, 16>& instructions);
 
 // Sample multipliers for the hand-written post effects (1: the game's), and
 // the shadow map's filtering (--shadow_quality 2x or 4x).

@@ -4,27 +4,33 @@
 
 #include "renderer/overlay.h"
 
+#include "base/imgui_style.h"
+#include "base/setting_choices.h"
 #include "base/settings.h"
 #include "base/log.h"
 #include "base/settings_file.h"
 #include "renderer/debug_camera.h"
 #include "renderer/generated_overlay_font.h"
+#include "renderer/overlay_system.h"
 #include "renderer/gpu_memory.h"
 #include "renderer/system_stats.h"
 #include "renderer/window.h"
+#include "hooks/kd3_test.h"
 #include "hooks/patch_loader.h"
+#include "input/pads.h"
 #include "online/regions.h"
+#include "system/system_ui.h"
 
 SBX_SETTING_DECLARE(int32_t, render_scale);       // renderer/renderer.cpp
 SBX_SETTING_DECLARE(std::string, anti_aliasing);  // renderer/renderer.cpp
 SBX_SETTING_DECLARE(bool, span_displays);         // renderer/window.cpp
 SBX_SETTING_DECLARE(bool, ao);                    // renderer/renderer.cpp
+SBX_SETTING_DECLARE(std::string, tick_replay);    // subtick/tick_tags.cpp
 
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 
-#include <fmt/format.h>
-#include <rex/cvar.h>
+#include "base/log_sdk.h"
 
 SBX_SETTING_STRING(hud, "off", "Graphics", "Debugging", "");
 
@@ -46,11 +52,14 @@ SBX_SETTING_STRING(hud, "off", "Graphics", "Debugging", "");
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <format>
 
 namespace renderer::overlay {
 namespace {
 
 std::atomic<bool> g_panels{false};
+// The next panels frame selects the Online tab (the game asked for the profile card).
+std::atomic<bool> g_select_online{false};
 std::atomic<uint32_t> g_max_samples{8};  // SetMaxSamples  // F4: settings and renderer
 // F3: --hud.
 enum class HudMode { kOff, kSimple, kAdvanced, kVerbose };
@@ -94,8 +103,7 @@ constexpr size_t kGraphFrames = 240;
 std::array<float, kHistory> g_frame_ms{};
 size_t g_frame_ms_next = 0;
 
-// #cdeb43.
-constexpr ImVec4 kAccent{0.804f, 0.922f, 0.263f, 1.0f};
+constexpr ImVec4 kAccent = base::kImGuiAccent;
 constexpr ImVec4 kWarning{1.0f, 0.75f, 0.3f, 1.0f};
 constexpr ImVec4 kError{1.0f, 0.4f, 0.35f, 1.0f};
 
@@ -157,58 +165,44 @@ std::string Lower(std::string text) {
   return text;
 }
 
-// The title bar stays dark.
-void ApplyAccent(ImGuiStyle& style) {
-  // ImGui's dark theme's blues go to greys first.
-  for (ImVec4& shade : style.Colors) {
-    if (shade.z > shade.x + 0.05f && shade.z > shade.y) {
-      const float grey = (shade.x + shade.y + shade.z) / 3.0f;
-      shade = ImVec4(grey, grey, grey, shade.w);
-    }
-  }
-  auto grey = [&style](ImGuiCol which, float value, float alpha) {
-    style.Colors[which] = ImVec4(value, value, value, alpha);
-  };
-  grey(ImGuiCol_FrameBg, 0.14f, 0.6f);
-  grey(ImGuiCol_FrameBgHovered, 0.22f, 0.6f);
-  grey(ImGuiCol_FrameBgActive, 0.28f, 0.7f);
-  grey(ImGuiCol_Tab, 0.13f, 0.9f);
-  grey(ImGuiCol_TabDimmed, 0.10f, 0.8f);
-  auto tint = [&style](ImGuiCol which, float alpha) {
-    style.Colors[which] = ImVec4(kAccent.x, kAccent.y, kAccent.z, std::min(alpha * 1.5f, 1.0f));
-  };
-  tint(ImGuiCol_ResizeGrip, 0.2f);
-  tint(ImGuiCol_CheckMark, 1.0f);
-  tint(ImGuiCol_SliderGrab, 0.8f);
-  tint(ImGuiCol_SliderGrabActive, 1.0f);
-  tint(ImGuiCol_Button, 0.25f);
-  tint(ImGuiCol_ButtonHovered, 0.45f);
-  tint(ImGuiCol_ButtonActive, 0.65f);
-  tint(ImGuiCol_Header, 0.3f);
-  tint(ImGuiCol_HeaderHovered, 0.45f);
-  tint(ImGuiCol_HeaderActive, 0.6f);
-  tint(ImGuiCol_SeparatorHovered, 0.6f);
-  tint(ImGuiCol_SeparatorActive, 0.9f);
-  tint(ImGuiCol_ResizeGripHovered, 0.6f);
-  tint(ImGuiCol_ResizeGripActive, 0.9f);
-  tint(ImGuiCol_TabHovered, 0.55f);
-  tint(ImGuiCol_TabSelected, 0.45f);
-  tint(ImGuiCol_TabSelectedOverline, 1.0f);
-  tint(ImGuiCol_TabDimmedSelected, 0.3f);
-  tint(ImGuiCol_TabDimmedSelectedOverline, 0.6f);
-  tint(ImGuiCol_PlotLines, 1.0f);
-  tint(ImGuiCol_PlotLinesHovered, 1.0f);
-  tint(ImGuiCol_PlotHistogram, 0.8f);
-  tint(ImGuiCol_PlotHistogramHovered, 1.0f);
-  tint(ImGuiCol_TextSelectedBg, 0.35f);
-  tint(ImGuiCol_NavCursor, 0.8f);
-  tint(ImGuiCol_DragDropTarget, 0.9f);
-  style.Colors[ImGuiCol_TitleBgActive] =
-      ImVec4(kAccent.x * 0.2f, kAccent.y * 0.2f, kAccent.z * 0.2f, 1.0f);
-}
 
 // In window units; the scale is applied on top.
 constexpr float kFontSize = 15.0f;
+
+// Japanese text (the game's message boxes, the achievements in Japanese)
+// from a system font merged into the built-in one, if one is there.
+void MergeJapaneseFont(ImGuiIO& io, float size) {
+  std::vector<std::filesystem::path> candidates;
+#ifdef _WIN32
+  const char* windows = std::getenv("WINDIR");
+  if (windows == nullptr) {
+    return;
+  }
+  const std::filesystem::path fonts = std::filesystem::path(windows) / "Fonts";
+  for (const char* name : {"YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"}) {
+    candidates.push_back(fonts / name);
+  }
+#else
+  for (const char* path : {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                           "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                           "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                           "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"}) {
+    candidates.push_back(path);
+  }
+#endif
+  for (const std::filesystem::path& path : candidates) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)) {
+      continue;
+    }
+    ImFontConfig config;
+    config.MergeMode = true;
+    if (io.Fonts->AddFontFromFileTTF(path.string().c_str(), size, &config) != nullptr) {
+      SBX_LOG_INFO("renderer: overlay: Japanese text from {}", path.string());
+      return;
+    }
+  }
+}
 
 bool LoadFont(ImGuiIO& io, float size) {
   ImFontConfig config;
@@ -218,6 +212,7 @@ bool LoadFont(ImGuiIO& io, float size) {
           const_cast<uint8_t*>(k_overlay_font),
           int(k_overlay_font_size), size, &config)) {
     io.FontDefault = font;
+    MergeJapaneseFont(io, size);
     return true;
   }
 
@@ -230,10 +225,10 @@ struct Place {
   std::string group;
 };
 
-// One of our settings (base/settings.h) or one of ReXGlue's cvars.
+// One of our settings (base/settings.h) or one of ReXGlue's cvars (base/log_sdk.h).
 struct Row {
   sbx::SettingBase* ours = nullptr;
-  const rex::cvar::FlagEntry* sdk = nullptr;
+  std::shared_ptr<const base::SdkFlag> sdk;
   Place place;
 };
 
@@ -253,7 +248,7 @@ std::string RowValue(const Row& row) {
   if (row.ours) {
     return row.ours->ValueText();
   }
-  return row.sdk->getter ? row.sdk->getter() : std::string();
+  return row.sdk->value ? row.sdk->value() : std::string();
 }
 
 // ReXGlue cvars our code reads, shown with ours. The rest go in the ReXGlue tab.
@@ -262,7 +257,6 @@ const std::map<std::string, Place, std::less<>>& SdkPlaces() {
       {"fullscreen", {"Graphics", "Window"}},
       {"audio_maxqframes", {"Game", "Audio"}},
       {"audio_mute", {"Game", "Audio"}},
-      {"half_pixel_offset", {"Renderer", "Renderer"}},
       {"dump_shaders", {"Logging", "Renderer"}},
       {"log_bgm", {"Logging", "Game"}},
   };
@@ -276,7 +270,7 @@ const std::set<std::string, std::less<>>& SdkStartOnly() {
   return kStartOnly;
 }
 
-Place PlaceSdkFlag(const rex::cvar::FlagEntry& entry) {
+Place PlaceSdkFlag(const base::SdkFlag& entry) {
   if (auto it = SdkPlaces().find(entry.name); it != SdkPlaces().end()) {
     return it->second;
   }
@@ -309,8 +303,8 @@ std::vector<Row> AllRows() {
       row.place.group = "Other";
     }
   }
-  for (const rex::cvar::FlagEntry& entry : rex::cvar::GetRegistry()) {
-    if (entry.type == rex::cvar::FlagType::Command || sbx::settings::Find(entry.name)) {
+  for (base::SdkFlag& entry : base::SdkFlags()) {
+    if (sbx::settings::Find(entry.name)) {
       continue;
     }
     Place place = PlaceSdkFlag(entry);
@@ -318,7 +312,7 @@ std::vector<Row> AllRows() {
       continue;
     }
     Row& row = rows.emplace_back();
-    row.sdk = &entry;
+    row.sdk = std::make_shared<const base::SdkFlag>(std::move(entry));
     row.place = std::move(place);
   }
   return rows;
@@ -328,24 +322,18 @@ bool AppliesOnRestart(const Row& row) {
   if (row.ours) {
     return row.ours->restart();
   }
-  return SdkStartOnly().count(row.sdk->name) ||
-         row.sdk->lifecycle == rex::cvar::Lifecycle::kRequiresRestart ||
-         row.sdk->lifecycle == rex::cvar::Lifecycle::kInitOnly;
+  return SdkStartOnly().count(row.sdk->name) || row.sdk->restart;
 }
 
 bool InitOnly(const Row& row) {
-  return row.sdk && row.sdk->lifecycle == rex::cvar::Lifecycle::kInitOnly;
+  return row.sdk && row.sdk->init_only;
 }
 
 // Launch options win over the file.
 bool FromLaunchOption(const Row& row) {
-  if (row.ours) {
-    sbx::SettingSource source = row.ours->source();
-    return source == sbx::SettingSource::kCommandLine ||
-           source == sbx::SettingSource::kEnvironment;
-  }
-  using rex::cvar::Source;
-  return row.sdk->source == Source::kCommandLine || row.sdk->source == Source::kEnvironment;
+  sbx::SettingSource source = row.ours ? row.ours->source() : row.sdk->source;
+  return source == sbx::SettingSource::kCommandLine ||
+         source == sbx::SettingSource::kEnvironment;
 }
 
 // Init-only SDK cvars keep it for the next start; the rest are set now.
@@ -357,13 +345,13 @@ void Apply(const Row& row, const std::string& value) {
       return;
     }
   } else if (InitOnly(row)) {
-    std::string current = row.sdk->getter ? row.sdk->getter() : std::string();
+    std::string current = row.sdk->value ? row.sdk->value() : std::string();
     if (value == current) {
       g_next_start.erase(name);
     } else {
       g_next_start[name] = value;
     }
-  } else if (!rex::cvar::SetFlagByName(name, value)) {
+  } else if (!base::SetSdkFlag(name, value)) {
     SBX_LOG_WARN("settings: {} = {} wasn't accepted", name, value);
     return;
   }
@@ -373,35 +361,23 @@ void Apply(const Row& row, const std::string& value) {
 
 enum class Editor { kBool, kInt, kNumber, kText };
 
+sbx::SettingType RowType(const Row& row) {
+  return row.ours ? row.ours->type() : row.sdk->type;
+}
+
 Editor EditorFor(const Row& row) {
-  if (row.ours) {
-    switch (row.ours->type()) {
-      case sbx::SettingType::kBool:
-        return Editor::kBool;
-      case sbx::SettingType::kInt:
-        return Editor::kInt;
-      case sbx::SettingType::kFloat:
-      case sbx::SettingType::kDouble:
-        return Editor::kNumber;
-      case sbx::SettingType::kString:
-        return Editor::kText;
-    }
-    return Editor::kText;
-  }
-  using rex::cvar::FlagType;
-  switch (row.sdk->type) {
-    case FlagType::Boolean:
+  switch (RowType(row)) {
+    case sbx::SettingType::kBool:
       return Editor::kBool;
-    case FlagType::Int32:
-    case FlagType::Int64:
-    case FlagType::Uint32:
-    case FlagType::Uint64:
+    case sbx::SettingType::kInt:
       return Editor::kInt;
-    case FlagType::Double:
+    case sbx::SettingType::kFloat:
+    case sbx::SettingType::kDouble:
       return Editor::kNumber;
-    default:
+    case sbx::SettingType::kString:
       return Editor::kText;
   }
+  return Editor::kText;
 }
 
 // Values this build can't use are shown but not selectable.
@@ -414,39 +390,8 @@ std::vector<Choice> FixedChoices(const std::string& name) {
     return {{"vulkan", "Vulkan", gpu::HasBackend(gpu::Api::kVulkan)},
             {"d3d12", "D3D12", gpu::HasBackend(gpu::Api::kD3D12)}};
   }
-  if (name == "vsync") {
-    return {{"off", "Off"},
-            {"fast", "Fast"},
-            {"double", "Double-buffered"},
-            {"triple", "Triple-buffered"},
-            {"adaptive", "Adaptive"}};
-  }
-  if (name == "hud") {
-    return {{"off", "Off"}, {"simple", "Simple"}, {"advanced", "Advanced"}, {"verbose", "Verbose"}};
-  }
-  if (name == "online_backend") {
-    return {{"eos", "EOS (internet)"}, {"lan", "LAN"}, {"off", "Off"}};
-  }
-  if (name == "aspect_ratio") {
-    return {{"auto", "Auto"},   {"4:3", "4:3"},   {"16:10", "16:10"}, {"16:9", "16:9"},
-            {"21:9", "21:9"},   {"32:9", "32:9"}, {"48:9", "48:9"}};
-  }
-  if (name == "ao_method") {
-    return {{"cortao", "CORTAO"}, {"xegtao", "XeGTAO"}};
-  }
-  if (name == "tone_mapping") {
-    return {{"off", "Off"}, {"gt7", "GT7"}};
-  }
-  if (name == "anti_aliasing") {
-    return {{"off", "Off"},   {"msaa", "MSAA"},          {"cmaa2", "CMAA2"},
-            {"fxaa", "FXAA"}, {"dlaa", "DLAA"},          {"fsr", "FSR Native AA"},
-            {"xess", "XeSS Native AA"}};
-  }
-  if (name == "upscaler") {
-    return {{"dlss", "DLSS"}, {"fsr", "FSR"}, {"xess", "XeSS"}};
-  }
   if (name == "msaa") {
-    // Past what the GPU takes for the 3D views' formats: greyed out.
+    // Past what the GPU takes for the 3D views' formats: grayed out.
     const uint32_t most = g_max_samples.load();
     return {{"game", "Original"},
             {"2x", "2x", most >= 2},
@@ -454,36 +399,19 @@ std::vector<Choice> FixedChoices(const std::string& name) {
             {"8x", "8x", most >= 8},
             {"16x", "16x", most >= 16}};
   }
-  // The game's buffers: their size at each multiple.
-  struct GameBuffer {
-    const char* name;
-    uint32_t width, height;
-  };
-  static constexpr GameBuffer kGameBuffers[] = {{"shadow_quality", 1024, 1024},
-                                                {"reflection_quality", 256, 256},
-                                                {"projected_texture_quality", 512, 512},
-                                                {"mirror_quality", 512, 128}};
-  for (const GameBuffer& buffer : kGameBuffers) {
-    if (name != buffer.name) {
-      continue;
-    }
-    std::vector<Choice> choices = {{"auto", "Auto (resolution)"}};
-    for (uint32_t times : {1u, 2u, 4u}) {
-      const uint32_t width = buffer.width * times;
-      const uint32_t height = buffer.height * times;
-      choices.push_back({fmt::format("{}x", times),
-                         width == height ? fmt::format("{}x ({})", times, width)
-                                         : fmt::format("{}x ({}x{})", times, width, height)});
-    }
-    return choices;
+  // The rest: the lists the launcher shows too (base/setting_choices.h).
+  std::vector<Choice> choices;
+  for (sbx::settings::Choice& choice : sbx::settings::Choices(name)) {
+    choices.push_back({std::move(choice.value), std::move(choice.label)});
   }
-  if (name == "anisotropic_filtering") {
-    return {{"off", "Off"}, {"2x", "2x"}, {"4x", "4x"}, {"8x", "8x"}, {"16x", "16x"}};
-  }
-  if (name == "xbox_gamma") {
-    return {{"off", "Off"}, {"hdtv", "HDTV"}, {"power", "Power"}};
-  }
-  return {};
+  return choices;
+}
+
+// Settings that do nothing with tick replay off.
+bool TickReplaySetting(std::string_view name) {
+  return name == "tick_replay_ui" || name == "tick_replay_reflection_map" ||
+         name == "tick_replay_light_lag_fix" || name == "tick_replay_self_test" ||
+         name == "tick_replay_move_constants" || name == "log_tick_replay";
 }
 
 void FlagRow(const Row& row) {
@@ -515,6 +443,9 @@ void FlagRow(const Row& row) {
     if (init_only) {
       tip += "\nRead once at startup: a change here is saved for the next start.";
     }
+    if (row.ours && !row.ours->available()) {
+      tip += "\nNot available: " + std::string(row.ours->required_text());
+    }
     tip += "\nRight-click to reset.";
     ImGui::SetTooltip("%s", tip.c_str());
   }
@@ -538,7 +469,9 @@ void FlagRow(const Row& row) {
                                     (name == "ssgi" && !SBX_GET(ao)) ||
                                     (name == "span_displays" && !SpanningSupported()) ||
                                     ((name == "bezel_width" || name == "display_angle") &&
-                                     (!SBX_GET(span_displays) || !SpanningSupported()))));
+                                     (!SBX_GET(span_displays) || !SpanningSupported())) ||
+                                    (TickReplaySetting(name) && SBX_GET(tick_replay) == "off") ||
+                                    !row.ours->available()));
   switch (EditorFor(row)) {
     case Editor::kBool: {
       bool on = value == "true" || value == "1";
@@ -572,8 +505,8 @@ void FlagRow(const Row& row) {
         const std::vector<std::string> names = DisplayNames();
         auto label = [&](int index) {
           return index == 0 ? std::string("Main")
-                 : index <= int(names.size()) ? fmt::format("{}: {}", index, names[index - 1])
-                                              : fmt::format("{} (not connected)", index);
+                 : index <= int(names.size()) ? std::format("{}: {}", index, names[index - 1])
+                                              : std::format("{} (not connected)", index);
         };
         if (ImGui::BeginCombo("##v", label(number).c_str())) {
           for (int index = 0; index <= int(names.size()); index++) {
@@ -610,11 +543,11 @@ void FlagRow(const Row& row) {
         break;
       }
       if (ImGui::InputInt("##v", &number, 1, 10, ImGuiInputTextFlags_EnterReturnsTrue)) {
-        if (row.sdk && row.sdk->constraints.min) {
-          number = std::max(number, int(*row.sdk->constraints.min));
+        if (row.sdk && row.sdk->min) {
+          number = std::max(number, int(*row.sdk->min));
         }
-        if (row.sdk && row.sdk->constraints.max) {
-          number = std::min(number, int(*row.sdk->constraints.max));
+        if (row.sdk && row.sdk->max) {
+          number = std::min(number, int(*row.sdk->max));
         }
         Apply(row, std::to_string(number));
       }
@@ -656,7 +589,7 @@ void FlagRow(const Row& row) {
       // Folders in ADDON_DATA/LANGUAGE/, by their language.xml names.
       if (row.ours && name == "language") {
         std::vector<std::pair<std::string, std::string>> options;  // value, label
-        options.push_back({"", "Automatic (EN if found, else JP)"});
+        options.push_back({"", "Automatic (the system's language)"});
         bool has_jp = false;
         for (const patch_loader::Language& language : patch_loader::Languages()) {
           options.push_back({language.code, language.name + " (" + language.code + ")"});
@@ -703,9 +636,9 @@ void FlagRow(const Row& row) {
           break;
         }
       }
-      if (row.sdk && !row.sdk->constraints.allowed_values.empty()) {
+      if (row.sdk && !row.sdk->allowed.empty()) {
         if (ImGui::BeginCombo("##v", value.c_str())) {
-          for (const std::string& option : row.sdk->constraints.allowed_values) {
+          for (const std::string& option : row.sdk->allowed) {
             if (ImGui::Selectable(option.c_str(), option == value)) {
               Apply(row, option);
             }
@@ -882,8 +815,7 @@ void SaveSettings() {
     std::string value = next != g_next_start.end() ? next->second : RowValue(row);
     settings_file::Entry& saved = entries.emplace_back();
     saved.name = name;
-    saved.value = row.ours ? settings_file::TOMLValue(row.ours->type(), value)
-                           : settings_file::TOMLValue(row.sdk->type, value);
+    saved.value = settings_file::TOMLValue(RowType(row), value);
     saved.is_default = value == RowDefault(row);
     std::string group = row.place.group;
     for (size_t at = group.find('/'); at != std::string::npos; at = group.find('/', at + 3)) {
@@ -1022,6 +954,53 @@ void HudPercent(float percent) {
   ImGui::TextColored(color, "%3.0f%%", percent);
 }
 
+// The render timings (frame_timings.h): the GPU's time by section, the
+// render thread's draw zones, and (verbose) the draw caches.
+void RenderTimingRows(const timings::Shown& t, HudMode mode) {
+  HudLabel("GPU time");
+  if (t.gpu_total_ms < 0) {
+    ImGui::TextColored(kHudDim, "--");
+  } else {
+    ImGui::Text("%.2f ms", t.gpu_total_ms);
+    // The largest sections (verbose: every one that took time).
+    uint32_t order[timings::kSectionCount];
+    for (uint32_t i = 0; i < timings::kSectionCount; i++) {
+      order[i] = i;
+    }
+    std::stable_sort(std::begin(order), std::end(order),
+                     [&](uint32_t a, uint32_t b) { return t.gpu_ms[a] > t.gpu_ms[b]; });
+    const uint32_t shown = mode == HudMode::kVerbose ? timings::kSectionCount : 3;
+    for (uint32_t i = 0; i < shown; i++) {
+      if (t.gpu_ms[order[i]] < 0.005f) {
+        break;
+      }
+      ImGui::SameLine();
+      ImGui::TextColored(kHudDim, " %s %.2f", timings::kSectionNames[order[i]],
+                         t.gpu_ms[order[i]]);
+    }
+  }
+  HudLabel("Draw CPU");
+  if (t.cpu_ms[timings::kDraws] < 0) {
+    ImGui::TextColored(kHudDim, "--");
+  } else {
+    ImGui::Text("%.2f ms", t.cpu_ms[timings::kDraws]);
+    ImGui::SameLine();
+    ImGui::TextColored(kHudDim, " constants %.2f  textures %.2f  pipelines %.2f  submit %.2f",
+                       t.cpu_ms[timings::kConstants], t.cpu_ms[timings::kTextures],
+                       t.cpu_ms[timings::kPipelines], t.cpu_ms[timings::kSubmit]);
+  }
+  if (mode == HudMode::kVerbose) {
+    HudLabel("Draw caches");
+    const float written = t.counts[timings::kConstantsWritten];
+    const float shared = t.counts[timings::kConstantsShared];
+    ImGui::TextColored(kHudDim,
+                       "sets %.0f made, %.0f kept, %.2f drops  constants %.0f%% shared",
+                       t.counts[timings::kSetsMade], t.counts[timings::kSetsKept],
+                       t.counts[timings::kSetCacheDrops],
+                       written + shared > 0 ? 100.0f * shared / (written + shared) : 0.0f);
+  }
+}
+
 // Also used by the Renderer tab.
 void StatsTable(const FrameInfo& frame, HudMode mode, const FrameStats& f) {
   const system_stats::Stats s = system_stats::Get();
@@ -1043,6 +1022,29 @@ void StatsTable(const FrameInfo& frame, HudMode mode, const FrameStats& f) {
       ImGui::SameLine();
       ImGui::TextColored(kHudDim, " min %.2f  max %.2f", f.min_ms, f.max_ms);
     }
+    // The threads' times: a pass's work on the main thread and its draw
+    // step, for ticks and render-only passes (frames between ticks), the main
+    // thread's waits between passes, and the render thread's frame.
+    auto pass_row = [&](const char* label, float ms, float draw_ms, float per_second) {
+      HudLabel(label);
+      if (per_second <= 0.0f) {
+        ImGui::TextColored(kHudDim, "--");
+        return;
+      }
+      ImGui::Text("%.2f ms", ms);
+      ImGui::SameLine();
+      ImGui::TextColored(kHudDim, " draw %.2f ms  %.0f/s", draw_ms, per_second);
+    };
+    pass_row("Tick pass", frame.tick_ms, frame.tick_draw_ms, frame.ticks);
+    pass_row("Render-only", frame.between_ms, frame.between_draw_ms, frame.between);
+    HudLabel("Main waits");
+    ImGui::Text("%.2f ms", frame.main_wait_ms);
+    HudLabel("Render");
+    ImGui::Text("%.2f ms", frame.render_ms);
+    ImGui::SameLine();
+    ImGui::TextColored(kHudDim, " GPU wait %.2f ms  present %.2f ms", frame.gpu_wait_ms,
+                       frame.present_ms);
+    RenderTimingRows(frame.timings, mode);
     HudLabel("CPU");
     HudPercent(s.cpu_system);
     if (mode == HudMode::kVerbose) {
@@ -1172,9 +1174,14 @@ void ShaderIdLegend(const FrameInfo& frame) {
                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs)) {
-    static const char* const kModes[] = {"", "pixel shader", "draw", "vertex shader"};
-    const int mode = std::clamp(frame.shader_id_view, 0, 3);
-    ImGui::Text("Shader IDs by %s: %zu", kModes[mode], frame.shader_ids.size());
+    static const char* const kModes[] = {"", "pixel shader", "draw", "vertex shader",
+                                         "material"};
+    const int mode = std::clamp(frame.shader_id_view, 0, 4);
+    if (mode == 4) {
+      ImGui::Text("Materials: %zu", frame.shader_ids.size());
+    } else {
+      ImGui::Text("Shader IDs by %s: %zu", kModes[mode], frame.shader_ids.size());
+    }
     constexpr size_t kShown = 40;
     const float swatch = ImGui::GetFontSize();
     for (size_t i = 0; i < frame.shader_ids.size() && i < kShown; i++) {
@@ -1182,10 +1189,22 @@ void ShaderIdLegend(const FrameInfo& frame) {
       ImGui::ColorButton("##swatch", ImVec4(id.color[0], id.color[1], id.color[2], 1.0f),
                          ImGuiColorEditFlags_NoTooltip, ImVec2(swatch, swatch));
       ImGui::SameLine();
-      ImGui::Text("ps %016llX  vs %016llX  %u draw%s",
-                  static_cast<unsigned long long>(id.pixel_shader),
-                  static_cast<unsigned long long>(id.vertex_shader), id.draws,
-                  id.draws == 1 ? "" : "s");
+      if (mode == 4) {
+        ImGui::Text("%s  %u draw%s", id.material.c_str(), id.draws, id.draws == 1 ? "" : "s");
+      } else {
+        ImGui::Text("ps %016llX  vs %016llX  %u draw%s",
+                    static_cast<unsigned long long>(id.pixel_shader),
+                    static_cast<unsigned long long>(id.vertex_shader), id.draws,
+                    id.draws == 1 ? "" : "s");
+        if (!id.material.empty()) {
+          ImGui::SameLine();
+          ImGui::TextUnformatted(id.material.c_str());
+        }
+      }
+      if (!id.origin.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "[%s]", id.origin.c_str());
+      }
     }
     if (frame.shader_ids.size() > kShown) {
       ImGui::TextDisabled("... %zu more", frame.shader_ids.size() - kShown);
@@ -1218,6 +1237,14 @@ void Notice() {
   ImGui::End();
 }
 
+// Selects the Online tab once after the game asked for the profile card.
+ImGuiTabItemFlags OnlineTabFlags(std::string_view tab) {
+  if (tab == "Online" && g_select_online.exchange(false)) {
+    return ImGuiTabItemFlags_SetSelected;
+  }
+  return 0;
+}
+
 void Panels(const FrameInfo& frame) {
   const ImGuiViewport* viewport = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.05f,
@@ -1247,10 +1274,18 @@ void Panels(const FrameInfo& frame) {
         if (std::find_if(kTabs.begin(), kTabs.end(), [&](const char* listed) {
               return tab == listed;
             }) == kTabs.end() &&
-            ImGui::BeginTabItem(tab.c_str())) {
+            ImGui::BeginTabItem(tab.c_str(), nullptr, OnlineTabFlags(tab))) {
           GroupedFlags(tab, groups);
           ImGui::EndTabItem();
         }
+      }
+      if (ImGui::BeginTabItem("KD3")) {  // temporary, until addon courses load on their own
+        kd3_test::DrawTab();
+        ImGui::EndTabItem();
+      }
+      if (ImGui::BeginTabItem("Achievements")) {
+        system::AchievementsTab();
+        ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem("Performance")) {
         PerformanceTab(frame);
@@ -1292,7 +1327,7 @@ bool BeginInit(SDL_Window* window, Backend backend) {
   // The cursor is the game's; SDL's cursor calls belong on the main thread.
   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
   ImGui::StyleColorsDark();
-  ApplyAccent(ImGui::GetStyle());
+  base::ApplyImGuiAccent(ImGui::GetStyle());
   if (LoadFont(io, kFontSize)) {
     ImGui::GetStyle().FontSizeBase = kFontSize;
   }
@@ -1346,6 +1381,7 @@ void EndInit(bool ready) {
   g_ready_once = true;
   g_window = g_init_window;
   g_ready = true;
+  sbx::system_ui::SetDrawn(true);  // System dialogs are drawn from now on.
   SBX_LOG_INFO("renderer: overlay ready (ImGui {}): F4 settings and renderer, F3 "
                "performance overlay",
                IMGUI_VERSION);
@@ -1354,11 +1390,15 @@ void EndInit(bool ready) {
 namespace {
 
 // Main thread: also switches SDL's text input and the cursor.
+// Main thread: a system dialog is open (SetDialogCursor).
+bool g_dialog_open = false;
+
 void SetPanels(bool shown) {
   if (shown == g_panels.load()) {
     return;
   }
   g_panels = shown;
+  input::SetOverlayOpen(shown || g_dialog_open);  // lets go of the pointer first
   if (SDL_Window* window = g_window.load()) {
     if (shown) {
       SDL_StartTextInput(window);
@@ -1375,6 +1415,26 @@ void SetPanels(bool shown) {
   }
 }
 
+// Main thread: the cursor shows while a system dialog is open (unless the
+// panels already show it).
+void SetDialogCursor(bool shown) {
+  static bool cursor_was_visible = true;
+  g_dialog_open = shown;
+  input::SetOverlayOpen(shown || g_panels.load());
+  if (g_panels.load()) {
+    return;
+  }
+  if (shown) {
+    cursor_was_visible = SDL_CursorVisible();
+    SDL_ShowCursor();
+  } else if (!cursor_was_visible) {
+    SDL_HideCursor();
+  }
+}
+
+// Render thread: a system dialog was open last frame.
+bool g_dialog_was_open = false;
+
 }  // namespace
 
 void OnEvent(const SDL_Event& event, SDL_WindowID our_window) {
@@ -1390,7 +1450,7 @@ void OnEvent(const SDL_Event& event, SDL_WindowID our_window) {
       return;
     }
   }
-  if (!g_panels || EventWindow(event) != our_window) {
+  if ((!g_panels && !system::TakesInput()) || EventWindow(event) != our_window) {
     return;
   }
   std::lock_guard lock(g_queue_mutex);
@@ -1411,8 +1471,13 @@ bool PanelsShown() {
 }
 
 bool Visible() {
-  return g_ready &&
-         (g_panels || CurrentHud() != HudMode::kOff || g_shader_ids || NoticeShown());
+  return g_ready && (g_panels || CurrentHud() != HudMode::kOff || g_shader_ids || NoticeShown() ||
+                     system::Visible());
+}
+
+bool TimingsShown() {
+  const HudMode hud = CurrentHud();
+  return g_ready && (g_panels || hud == HudMode::kAdvanced || hud == HudMode::kVerbose);
 }
 
 void OnFrame(const FrameInfo& frame) {
@@ -1425,18 +1490,31 @@ ImDrawData* BuildFrame(const FrameInfo& frame, NewFrameFn new_frame) {
   if (!g_ready) {
     return nullptr;
   }
+  // The game's profile card (sbx::system_ui): the panels open on the Online tab.
+  if (sbx::system_ui::TakeProfileCardRequest()) {
+    g_select_online = true;
+    SDL_RunOnMainThread([](void*) { SetPanels(true); }, nullptr, false);
+  }
   bool panels = g_panels;
   const bool shader_ids = !frame.shader_ids.empty();
   const HudMode hud = CurrentHud();
-  if (!panels && hud == HudMode::kOff && !shader_ids && !NoticeShown()) {
+  const bool system_shown = system::Visible();
+  const bool dialog = system::TakesInput();
+  if (dialog != g_dialog_was_open) {
+    g_dialog_was_open = dialog;
+    SDL_RunOnMainThread([](void* shown) { SetDialogCursor(shown != nullptr); },
+                        dialog ? &g_dialog_was_open : nullptr, false);
+  }
+  if (!panels && hud == HudMode::kOff && !shader_ids && !NoticeShown() && !system_shown) {
     return nullptr;
   }
   ImGuiIO& io = ImGui::GetIO();
-  if (panels != g_panels_were_shown) {
-    // Keys and buttons held when the panels closed don't stay down.
+  const bool takes_input = panels || dialog;
+  if (takes_input != g_panels_were_shown) {
+    // Keys and buttons held when the panels or a dialog closed don't stay down.
     io.ClearInputKeys();
     io.ClearInputMouse();
-    g_panels_were_shown = panels;
+    g_panels_were_shown = takes_input;
   }
   std::vector<QueuedEvent> events;
   {
@@ -1449,7 +1527,7 @@ ImDrawData* BuildFrame(const FrameInfo& frame, NewFrameFn new_frame) {
     } else if (queued.event.type == SDL_EVENT_TEXT_EDITING) {
       queued.event.edit.text = queued.text.c_str();
     }
-    if (panels) {
+    if (takes_input) {
       ImGui_ImplSDL3_ProcessEvent(&queued.event);
     }
   }
@@ -1467,6 +1545,7 @@ ImDrawData* BuildFrame(const FrameInfo& frame, NewFrameFn new_frame) {
   if (panels) {
     Panels(frame);
   }
+  system::Draw();
   ImGui::Render();
   ImDrawData* data = ImGui::GetDrawData();
   return data && data->CmdListsCount ? data : nullptr;

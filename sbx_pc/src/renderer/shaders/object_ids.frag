@@ -1,5 +1,5 @@
 #version 450
-// Object motion IDs (passes.cpp, DrawObjectMotion): a 3D view's opaque model
+// Object motion IDs (passes_ao.cpp, DrawObjectMotion): a 3D view's opaque model
 // draws drawn again after the scene, each writing its number (its
 // reprojection's index this frame) and its depth. depth_motion.frag reads
 // them. R32G32_UINT; the vertex shader is the draw's own.

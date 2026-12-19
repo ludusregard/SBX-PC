@@ -38,6 +38,18 @@ bool ForEachInstruction(const std::vector<uint32_t>& words, Fn fn) {
 
 }  // namespace
 
+bool HasSpecId(const std::vector<uint32_t>& spirv, uint32_t spec_id) {
+  if (spirv.size() < 5 || spirv[0] != kSpirvMagic) {
+    return false;
+  }
+  bool found = false;
+  ForEachInstruction(spirv, [&](size_t at, uint32_t opcode, uint32_t count) {
+    found |= opcode == kOpDecorate && count >= 4 && spirv[at + 2] == kDecorationSpecId &&
+             spirv[at + 3] == spec_id;
+  });
+  return found;
+}
+
 std::vector<uint32_t> SpecializePort(const uint32_t* spirv, size_t word_count,
                                      const PortSpecialization& specialization) {
   std::vector<uint32_t> words(spirv, spirv + word_count);

@@ -191,8 +191,11 @@ void ModeAfterRace(guest::Guest& g, NextMode* answer);
 namespace race_flow {
 
 // RaceFlow::Init (sub_8215E9A8), in race_flow.cpp.
-void Init(RaceFlow* flow);
+void Init(guest::Guest& g, RaceFlow* flow);
 
 }  // namespace race_flow
+
+void LoadingScreenFinish(guest::Guest& g, int32_t screen);
+void LoadingScreenRun(guest::Guest& g, int32_t screen);
 
 }  // namespace game

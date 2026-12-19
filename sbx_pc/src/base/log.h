@@ -1,6 +1,8 @@
-// Our log: std::format lines written to the SDK's log file, one flushed write
-// a line. The SDK names and opens the file; its own lines are forwarded into
-// ours (log_sdk.cpp).
+// Our log: std::format lines written to the log file by a writer thread
+// (error lines at once, by their caller), at the level of the log_level
+// setting (log.cpp). While ReXGlue is
+// linked it names and opens the file and its own lines are forwarded into
+// ours (log_sdk.cpp); nothing here uses the SDK.
 
 #pragma once
 
@@ -30,9 +32,21 @@ inline bool InfoLogEnabled() { return LogEnabled(LogLevel::kInfo); }
 // LogEnabled first.
 void WriteLogLine(LogLevel level, std::string_view category, std::string_view text);
 
-// Opens the log file for appending, sets the level from the SDK's log_level
-// names and writes the lines kept so far that pass it. Opens nothing when off.
+// Opens the log file for appending, sets the level from log_level's names
+// (trace, debug, info, warn, error, critical, off) and writes the lines kept
+// so far that pass it. Opens nothing when off.
 void StartLogFile(const std::string& path, std::string_view level);
+
+// Writes and flushes the lines still queued. Called at exit; call it before
+// ending the process without exit (std::_Exit) after info or warning lines.
+void FlushLog();
+
+// A change of log_level once the file is open; "off" stops the lines, a level
+// set after starting off opens nothing.
+void SetLogLevel(std::string_view level);
+
+// The log_level setting's value.
+const std::string& LogLevelName();
 
 template <typename... Args>
 void Log(LogLevel level, std::format_string<Args...> format, Args&&... args) {
@@ -58,12 +72,6 @@ void Log(LogLevel level, std::format_string<Args...> format, Args&&... args) {
   do {                             \
     if (SBX_GET(flag))             \
       SBX_LOG_INFO(__VA_ARGS__);   \
-  } while (0)
-// The same with the SDK's REXLOG_INFO.
-#define SBX_REXLOG_INFO_IF(flag, ...) \
-  do {                                \
-    if (SBX_GET(flag))                \
-      REXLOG_INFO(__VA_ARGS__);       \
   } while (0)
 
 namespace base::log_detail {

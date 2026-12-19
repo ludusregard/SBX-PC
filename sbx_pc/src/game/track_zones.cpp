@@ -11,6 +11,11 @@
 SBX_SETTING_BOOL(native_track_zones, true, "Overrides", "Race", "");
 
 namespace {
+using game::RouteRangeUpdate;
+using game::RouteRangeTest;
+using game::RacerVehicle;
+using game::RouteRangeInit;
+using game::RouteRangeAddBranch;
 
 using game::FixedList;
 using game::RoutePoint;
@@ -173,37 +178,7 @@ uint32_t OnPath(RouteRange* range, RoutePoint point) {
   }
 }
 
-// RouteRange::Test
-uint32_t Test(RouteRange* range, RoutePoint point) {
-  if (range->state == RouteRange::kOff) {
-    return RouteRange::kOff;
-  }
-  if (range->excluded.Contains(point.section)) {
-    return RouteRange::kNotOnIt;
-  }
-  const uint32_t result = OnPath(range, point);
-  if (range->include_beside == 0 || result == RouteRange::kOnIt) {
-    return result;
-  }
-  const RouteSection* section = Section(point.section);
-  for (int k = 0; k < 4; k++) {
-    const int16_t beside = section->links[kBeside + k].section;
-    RoutePoint moved;
-    if (beside != -1 && ToNeighbor(&moved, beside, point) &&
-        OnPath(range, moved) == RouteRange::kOnIt) {
-      return RouteRange::kOnIt;
-    }
-  }
-  return result;
-}
 
-// RouteRange::Update
-bool UpdateRange(RouteRange* range, RoutePoint point) {
-  if (uint16_t(point.section) < 0x8000) {
-    range->state = Test(range, point);
-  }
-  return range->state == RouteRange::kOnIt;
-}
 
 // Zone::Update
 void UpdateZone(Guest& g, Zone* zone) {
@@ -212,7 +187,7 @@ void UpdateZone(Guest& g, Zone* zone) {
   const RoutePoint point{int16_t(position->section), int16_t(position->slice)};
   zone->inside = 0;
   for (uint32_t i = 0; i < uint32_t(int32_t(zone->ranges.count)); i++) {
-    if (UpdateRange(zone->ranges.ItemAtPosition(i), point)) {
+    if (RouteRangeUpdate(zone->ranges.ItemAtPosition(i), point)) {
       zone->inside = 1;
       break;
     }
@@ -225,20 +200,7 @@ Zone* ZoneAt(TrackZones* zones, uint32_t position) {
 
 // --- The set-ups ---
 
-// RouteRange::Init
-void InitRange(RouteRange* range, RoutePoint start, RoutePoint end) {
-  range->start = start;
-  range->end = end;
-  range->forks.Reset();
-  range->excluded.Reset();
-  range->state = RouteRange::kNotOnIt;
-  range->include_beside = 1;
-}
 
-// RouteRange::AddBranch
-void AddBranch(RouteRange* range, int32_t section) {
-  range->forks.Insert(section, uint32_t(int32_t(range->forks.count)));
-}
 
 // ZoneRanges::Insert
 RouteRange* InsertRange(Guest& g, FixedList<16, RouteRange>* list, const RouteRange* range,
@@ -500,9 +462,9 @@ void SetUpZone(Guest& g, Zone* zone, const ZoneSetUp& setup, uint32_t index, uin
     if (range.zone != number) {
       continue;
     }
-    InitRange(work, range.start.Point(), range.end.Point());
+    RouteRangeInit(work, range.start.Point(), range.end.Point());
     if (range.fork != ZoneRange::kNoFork) {
-      AddBranch(work, range.fork);
+      RouteRangeAddBranch(work, range.fork);
     }
     InsertRange(g, &zone->ranges, work, uint32_t(int32_t(zone->ranges.count)));
   }
@@ -518,17 +480,6 @@ TrackZones* ConstructTrackZones(TrackZones* zones) {
   return zones;
 }
 
-// Racers::Vehicle: 0 when the racer isn't in the race.
-uint32_t RacerVehicle(Guest& g, uint32_t number) {
-  const uint32_t racers = *At<u32_be>(game::kRaceRacers);
-  // The table is at +2868; number isn't bounds-checked, as in the original.
-  const game::RaceRacer* racer =
-      At<game::RaceRacer>(*guest::Element<u32_be>(racers, number + kRacersFirst));
-  if (racer == nullptr || (racer->flags & game::RaceRacer::kActive) == 0) {
-    return 0;
-  }
-  return AddressOf(game::VehicleGet(racer->vehicle));
-}
 
 game::RaceData* RaceData() { return At<game::RaceData>(*At<u32_be>(kRaceData)); }
 
@@ -539,8 +490,8 @@ uint32_t FollowedRacer(Guest& g, int32_t word_444820, uint32_t stage) {
   if (race->play_mode != game::RaceData::kPlaySystemLink || word_444820 != 2) {
     return 0;
   }
-  const game::Stage* current =
-      At<game::Stage>(g.Call(sub_820FFED8, stage, &race->stages, -1));  // Stages::Copy
+  game::Stage* current = At<game::Stage>(stage);
+  game::StagesCopy(g, current, &race->stages, -1);
   if (current->unknown_0 == 1) {
     return 0;
   }
@@ -594,6 +545,140 @@ void CreateTrackZones(Guest& g) {
 
 // --- The lists ---
 
+namespace game {
+
+// TrackZones::Destroy
+void TrackZonesDestroy(Guest& g) {
+  u32_be* owner = At<u32_be>(game::kTrackZones);
+  if (*owner != 0) {
+    g.Call(sub_8258C868, *owner);  // operator delete
+    *owner = 0;
+  }
+}
+
+// RouteRange::AddBranch
+void RouteRangeAddBranch(RouteRange* range, int32_t section) {
+  range->forks.Insert(section, uint32_t(int32_t(range->forks.count)));
+}
+
+// RouteRange::Init
+void RouteRangeInit(RouteRange* range, RoutePoint start, RoutePoint end) {
+  range->start = start;
+  range->end = end;
+  range->forks.Reset();
+  range->excluded.Reset();
+  range->state = RouteRange::kNotOnIt;
+  range->include_beside = 1;
+}
+
+// Racers::Vehicle: 0 when the racer isn't in the race.
+uint32_t RacerVehicle(Guest& g, uint32_t number) {
+  const uint32_t racers = *At<u32_be>(game::kRaceRacers);
+  // The table is at +2868; number isn't bounds-checked, as in the original.
+  const game::RaceRacer* racer =
+      At<game::RaceRacer>(*guest::Element<u32_be>(racers, number + kRacersFirst));
+  if (racer == nullptr || (racer->flags & game::RaceRacer::kActive) == 0) {
+    return 0;
+  }
+  return AddressOf(game::VehicleGet(racer->vehicle));
+}
+
+// RouteRange::Test
+uint32_t RouteRangeTest(RouteRange* range, RoutePoint point) {
+  if (range->state == RouteRange::kOff) {
+    return RouteRange::kOff;
+  }
+  if (range->excluded.Contains(point.section)) {
+    return RouteRange::kNotOnIt;
+  }
+  const uint32_t result = OnPath(range, point);
+  if (range->include_beside == 0 || result == RouteRange::kOnIt) {
+    return result;
+  }
+  const RouteSection* section = Section(point.section);
+  for (int k = 0; k < 4; k++) {
+    const int16_t beside = section->links[kBeside + k].section;
+    RoutePoint moved;
+    if (beside != -1 && ToNeighbor(&moved, beside, point) &&
+        OnPath(range, moved) == RouteRange::kOnIt) {
+      return RouteRange::kOnIt;
+    }
+  }
+  return result;
+}
+
+// RouteRange::CrossedStart: whether the range's start lies between its
+// last point (`end`) and `point`: kNotOnIt for an excluded section; a point
+// on a section beside the last one is moved onto it (the slice shifted by the
+// sections' slice counts, kept when it stays at 0 or more). A range over the
+// two points in order (with the forks and include_beside copied, built on the
+// original's frame) is tested at the start.
+uint32_t RouteRangeCrossedStart(Guest& g, RouteRange* range, const RoutePoint* point) {
+  guest::StackFrame frame(g.ctx, 1200);
+  RoutePoint moved = *point;
+  if (range->excluded.Contains(point->section)) {
+    return RouteRange::kNotOnIt;
+  }
+  const int16_t last = range->end.section;
+  if (last != point->section) {
+    for (int k = 0; k < 4; k++) {
+      const int16_t beside = Section(point->section)->links[kBeside + k].section;
+      if (beside == -1 || beside != last) {
+        continue;
+      }
+      const int32_t count = Section(point->section)->slice_count;
+      const int32_t beside_count = Section(beside)->slice_count;
+      int32_t slice = point->slice;
+      if (count != beside_count) {
+        slice = int32_t(point->slice) - count + beside_count;
+        if (slice < 0) {
+          continue;
+        }
+      }
+      moved.section = beside;
+      moved.slice = int16_t(slice);
+    }
+  }
+  RoutePoint from = range->end;
+  RoutePoint to = moved;
+  if (last == moved.section && range->end.slice > moved.slice) {
+    from = moved;
+    to = range->end;
+  }
+  RouteRange* passed = At<RouteRange>(frame.Local(96));
+  RouteRangeInit(passed, from, to);
+  passed->include_beside = range->include_beside;
+  for (uint32_t i = 0; i < uint32_t(int32_t(range->forks.count)); i++) {
+    passed->forks.Insert(*range->forks.ItemAtPosition(i), uint32_t(int32_t(passed->forks.count)));
+  }
+  return RouteRangeTest(passed, range->start) == RouteRange::kOnIt ? RouteRange::kOnIt
+                                                                    : RouteRange::kNotOnIt;
+}
+
+// RouteRange::UpdateCrossing: the last point set on the first call; true
+// once the range's start was crossed. The last point becomes `point`.
+bool RouteRangeUpdateCrossing(Guest& g, RouteRange* range, const RoutePoint* point) {
+  if (uint16_t(range->end.section) >= 0x8000) {
+    range->end = *point;
+  }
+  if (uint16_t(point->section) < 0x8000) {
+    range->state = RouteRangeCrossedStart(g, range, point);
+  }
+  const bool crossed = range->state == RouteRange::kOnIt;
+  range->end = *point;
+  return crossed;
+}
+
+// RouteRange::Update
+bool RouteRangeUpdate(RouteRange* range, RoutePoint point) {
+  if (uint16_t(point.section) < 0x8000) {
+    range->state = RouteRangeTest(range, point);
+  }
+  return range->state == RouteRange::kOnIt;
+}
+
+}  // namespace game
+
 // List16::Link, List64::Link, List128::Link
 extern "C" REX_FUNC(sub_82151288) {
   SBX_TRACK_ZONES_FALLBACK(sub_82151288)
@@ -627,13 +712,40 @@ extern "C" REX_FUNC(sub_82289000) {
 extern "C" REX_FUNC(sub_820FDE20) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FDE20)
   const RoutePoint* ends = At<RoutePoint>(ctx.r4.u32);
-  InitRange(At<RouteRange>(ctx.r3.u32), ends[0], ends[1]);
+  RouteRangeInit(At<RouteRange>(ctx.r3.u32), ends[0], ends[1]);
+}
+
+// RouteRange::InitAt: r4 the start's address; no end yet (-1, -1).
+extern "C" REX_FUNC(sub_820FE090) {
+  SBX_TRACK_ZONES_FALLBACK(sub_820FE090)
+  RouteRangeInit(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32), RoutePoint{-1, -1});
+}
+
+// RouteRange::Exclude: r4 a section that doesn't count.
+extern "C" REX_FUNC(sub_820FE988) {
+  SBX_TRACK_ZONES_FALLBACK(sub_820FE988)
+  RouteRange* range = At<RouteRange>(ctx.r3.u32);
+  range->excluded.Insert(int32_t(ctx.r4.u32), uint32_t(int32_t(range->excluded.count)));
+  ctx.r3.u64 = AddressOf(&range->excluded);  // As List64::Insert leaves it.
+}
+
+// RouteRange::CrossedStart: r4 the point's address.
+extern "C" REX_FUNC(sub_820FE780) {
+  SBX_TRACK_ZONES_FALLBACK(sub_820FE780)
+  ctx.r3.u64 = game::RouteRangeCrossedStart(g, At<RouteRange>(ctx.r3.u32), At<RoutePoint>(ctx.r4.u32));
+}
+
+// RouteRange::UpdateCrossing: r4 the point's address.
+extern "C" REX_FUNC(sub_820FE9B8) {
+  SBX_TRACK_ZONES_FALLBACK(sub_820FE9B8)
+  ctx.r3.u64 =
+      game::RouteRangeUpdateCrossing(g, At<RouteRange>(ctx.r3.u32), At<RoutePoint>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // RouteRange::AddBranch
 extern "C" REX_FUNC(sub_820FE750) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE750)
-  AddBranch(At<RouteRange>(ctx.r3.u32), int32_t(ctx.r4.u32));
+  RouteRangeAddBranch(At<RouteRange>(ctx.r3.u32), int32_t(ctx.r4.u32));
 }
 
 // RouteRange::ToNeighbor
@@ -657,12 +769,12 @@ extern "C" REX_FUNC(sub_820FE220) {
 
 extern "C" REX_FUNC(sub_820FE580) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE580)
-  ctx.r3.u64 = Test(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
+  ctx.r3.u64 = RouteRangeTest(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
 }
 
 extern "C" REX_FUNC(sub_820FE700) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE700)
-  ctx.r3.u64 = UpdateRange(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
+  ctx.r3.u64 = RouteRangeUpdate(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
 }
 
 // --- The zones ---
@@ -711,11 +823,7 @@ extern "C" REX_FUNC(sub_822889F0) {
 // TrackZones::Destroy
 extern "C" REX_FUNC(sub_822888E8) {
   SBX_TRACK_ZONES_FALLBACK(sub_822888E8)
-  u32_be* owner = At<u32_be>(game::kTrackZones);
-  if (*owner != 0) {
-    g.Call(sub_8258C868, *owner);  // operator delete
-    *owner = 0;
-  }
+  game::TrackZonesDestroy(g);
 }
 
 // TrackZones::Update: Zone::Update is virtual slot 1.

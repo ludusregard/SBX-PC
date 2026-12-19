@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -12,6 +13,10 @@ namespace patch_loader {
 // The game data root (assets/). Set by SbxApp before the game starts.
 void SetGameDataRoot(const std::filesystem::path& root);
 std::filesystem::path GameDataRoot();
+
+// The file an archive id is served from, or empty: the .DAT's (or made in
+// memory). After Archive::Init.
+std::filesystem::path FileOf(uint32_t id);
 
 // A <Language> of ADDON_DATA/ADDON.xml.
 struct Language {

@@ -24,7 +24,7 @@ struct Scale2 {
   bool Stretched() const { return std::abs(x - y) > 1e-3f * std::max(x, y); }
 };
 
-// A shader's sampler binding. Filters are xenos::TextureFilter/AnisoFilter
+// A shader's sampler binding. Filters are guest_gpu::TextureFilter/AnisoFilter
 // values; 3 and 7 mean "from the fetch constant".
 struct SamplerOverrides {
   uint32_t fetch_constant;
@@ -117,6 +117,9 @@ class TextureCache {
   // Debug: hash every texture used each frame to catch memory changes that
   // bypass the library's memcpy (counted and reloaded).
   void set_verify_every_frame(bool every) { verify_every_frame_ = every; }
+  // Tick replay: frames between ticks don't take the game's texture writes
+  // (they show the tick's textures); the next tick frame takes them.
+  void set_hold_writes(bool hold) { hold_writes_ = hold; }
   void set_debug_hide(Hide hide, uint32_t value = 0) {
     if (hide != debug_hide_ || value != debug_hide_value_) {
       generation_++;
@@ -144,6 +147,10 @@ class TextureCache {
   // Answers not kept in the table so far (null, a reload deferred, or the
   // table off), so a caller can tell whether its built state is complete.
   uint64_t unkept_answers() const { return unkept_answers_; }
+  // Views destroyed so far (each once the frames that could use it are
+  // done, at BeginFrame): what holds a view across frames drops it when
+  // this changes, as a new view may then take a destroyed one's address.
+  uint64_t views_destroyed() const;
   // Diagnostic: what bumped it, and textures made, since the last call.
   struct GenerationEvents {
     uint64_t marked_frames = 0, resolve_changes = 0, created = 0;
@@ -152,6 +159,9 @@ class TextureCache {
 
   // This frame's uploads, to be submitted before its drawing; null if none.
   gpu::CommandList* EndUploads();
+  // This frame's upload list, begun if it isn't: for other copies that must
+  // land before the frame (Passes' GPU-memory mirrors).
+  gpu::CommandList* UploadCommands();
 
   struct Stats {
     uint64_t loaded = 0, reloaded = 0, loaded_bytes = 0, unsupported = 0, mismatched = 0,
@@ -199,6 +209,7 @@ class TextureCache {
   uint32_t surface_anisotropy_ = 1;
   float surface_lod_bias_ = 0.0f;
   bool verify_every_frame_ = false;
+  bool hold_writes_ = false;
   // Last seen; BeginFrame reloads everything when it changes.
   bool replacement_enabled_ = true;
   uint32_t debug_hide_value_ = 0;

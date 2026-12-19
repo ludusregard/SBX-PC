@@ -7,6 +7,7 @@
 // the constructors here do the same per member.
 
 #include "base/settings.h"
+#include "game/collision.h"
 #include "game/math.h"
 #include "game/physics.h"
 
@@ -18,6 +19,9 @@ SBX_SETTING_BOOL(native_car_physics, true, "Overrides", "Cars",
                  "Car physics: rigid body, collision world, vehicle step.");
 
 namespace {
+using game::SetCarDataDefaults;
+using game::CollisionSurfacesReset;
+using game::ConstructCollisionObject;
 
 using game::CarData;
 using game::CollisionObject;
@@ -48,57 +52,6 @@ void Set(Vector& v, float x, float y, float z, float w) {
   v.y = y;
   v.z = z;
   v.w = w;
-}
-
-// CarData::SetDefaults: values before the spec is applied.
-void SetCarDataDefaults(CarData* data) {
-  Set(data->unknown_0, 1.0f, 1.0f, 1.0f, 1.0f);
-  Set(data->unknown_32[0], 1.0f, 1.0f, 1.0f, 0.0f);
-  Set(data->unknown_32[2], 1.0f, 1.0f, 1.0f, 0.0f);
-  data->unknown_32[3] = *At<Vector>(game::kZeroVector);
-  data->unknown_32[5] = *At<Vector>(game::kZeroVector);
-  data->handbrake_rate = 0.0f;
-  data->unknown_132[0] = 0.0f;
-  data->unknown_132[1] = 0.0f;
-  data->unknown_180 = 0.0f;
-  data->unknown_264[0] = 0.0f;
-  data->unknown_264[1] = 0.0f;
-  for (f32_be& v : data->unknown_276) {
-    v = 0.0f;
-  }
-  data->unknown_316 = 1.0f;
-  data->unknown_320 = 2.8f;
-  data->unknown_324 = 0.0f;
-  data->unknown_332 = 0.0f;
-  for (game::CarAxle& axle : data->axles) {
-    std::memset(&axle, 0, sizeof(axle));
-    axle.unknown_152 = 1.0f;
-    axle.unknown_160 = 1.0f;
-    axle.unknown_164 = 1.0f;
-  }
-  for (f32_be& v : data->unknown_880) {
-    v = 0.0f;
-  }
-  data->reverse_throttle_rate = 0.0f;
-  for (f32_be& v : data->drivetrain) {
-    v = 0.0f;
-  }
-  Set(data->unknown_1704, 0.0f, 0.0f, 0.0f, 0.0f);
-  for (f32_be& v : data->unknown_1720) {
-    v = 0.0f;
-  }
-  for (f32_be& v : data->unknown_1736) {
-    v = 0.0f;
-  }
-  data->unknown_1748 = 0.0f;
-  data->unknown_1756 = 0.0f;
-  Set(data->unknown_1760, -0.5f, -0.5f, -0.5f, 0.0f);
-  Set(data->unknown_1776, 0.5f, 0.5f, 0.5f, 0.0f);
-  data->unknown_1792[0] = 0.0f;
-  data->unknown_1792[1] = 0.0f;
-  for (f32_be& v : data->unknown_1808) {
-    v = 0.0f;
-  }
 }
 
 // Vehicle::Vehicle
@@ -146,7 +99,7 @@ void ConstructVehicleDynamics(Guest& g, VehicleDynamics* d) {
   d->body = nullptr;
   d->collision_object = nullptr;
   d->other_object = 0;
-  g.Call(sub_820B0DD0, d);  // Vehicle::SetUp
+  game::ResetVehicle(g, d);  // Vehicle::SetUp
   d->unknown_2624 = 0;
 }
 
@@ -157,7 +110,7 @@ void ConstructRigidBody(Guest& g, RigidBody* body) {
                     &body->unknown_400, &body->unknown_480, &body->unknown_496}) {
     v->w = 0.0f;
   }
-  g.Call(sub_820B7670, body);  // RigidBody::Reset
+  game::RigidBodyReset(g, body);
 }
 
 void InitCollisionShape(game::CollisionShape* shape) {
@@ -166,15 +119,6 @@ void InitCollisionShape(game::CollisionShape* shape) {
   shape->bounds_high.w = 0.0f;
   shape->previous = nullptr;
   shape->current = nullptr;
-}
-
-void ConstructCollisionObject(CollisionObject* object) {
-  object->vtable = kCollisionObjectVtable;
-  InitCollisionShape(&object->shape);
-  object->unknown_160[0].w = 0.0f;
-  object->unknown_160[1].w = 0.0f;
-  object->size.w = 0.0f;
-  object->unknown_304.w = 0.0f;
 }
 
 // Each collision surface value's slots for the three surface kinds and the
@@ -211,16 +155,6 @@ void SurfaceSet(const SurfaceValue& value, uint32_t bits, float v) {
     if (bits & kKindBits[kind]) {
       Surfaces()->slots[value.kind_slots[kind]] = v;
     }
-  }
-}
-
-void ResetSurfaces() {
-  for (const SurfaceValue* value : {&kSurfaceA, &kSurfaceB, &kSurfaceC, &kSurfaceD}) {
-    for (int slot : value->kind_slots) {
-      Surfaces()->slots[slot] = value->reset;
-    }
-    Surfaces()->slots[value->get_default] = value->reset;
-    Surfaces()->slots[value->set_default] = value->reset;
   }
 }
 
@@ -295,43 +229,206 @@ int GearIndex(int32_t gear) {
   }                                      \
   Guest g(ctx, base);
 
+namespace game {
+
+void VehicleRampReverseThrottle(VehicleDynamics* d, bool held, double step) {
+  Ramp(d->reverse_throttle, d->car_data->reverse_throttle_rate, held, step);
+}
+void VehicleRampHandbrake(VehicleDynamics* d, bool held, double step) {
+  Ramp(d->handbrake, d->car_data->handbrake_rate, held, step);
+}
+
+void VehicleSetValue2388(VehicleDynamics* d, double value, uint8_t flag) {
+  d->unknown_2388 = Clamp01(float(value));
+  d->unknown_2385 = flag;
+  d->unknown_2396 = Clamp01(float(std::fma(-value, double(0.9f), 1.0)));
+}
+
+// Vehicle::SurfaceValue: 0 off any surface.
+float VehicleSurfaceValue(VehicleDynamics* d, uint32_t wheel) {
+  const f32_be* record = SurfaceRecord(d, wheel);
+  return record != nullptr ? float(record[0]) : 0.0f;
+}
+
+// RigidBody::SetInertia
+void RigidBodySetInertia(Guest& g, RigidBody* body, const Vector* inertia) {
+  body->inertia.x = inertia->x;
+  body->inertia.y = inertia->y;
+  body->inertia.z = inertia->z;
+  body->inverse_inertia.x = 1.0f / body->inertia.x;
+  body->inverse_inertia.y = 1.0f / body->inertia.y;
+  body->inverse_inertia.z = 1.0f / body->inertia.z;
+  game::RigidBodyUpdateOrientation(g, body);  // RigidBody::UpdateOrientation
+}
+
+void RigidBodySetCenterOfMassPosition(Guest& g, RigidBody* body, const Vector* position) {
+  g.ctx.fpscr.disableFlushMode();
+  game::vec::SetTranslation(body->orientation, *position);  // Matrix::SetTranslation
+  game::RigidBodyUpdateOrigin(g, body);
+}
+
+// RigidBody::SetVelocity: stored as momentum.
+void RigidBodySetVelocity(Guest& g, RigidBody* body, const Vector* velocity) {
+  g.ctx.fpscr.disableFlushMode();
+  Vector scaled;
+  game::vec::Scaled(scaled, *velocity, double(float(body->mass)));
+  body->momentum = scaled;
+  game::RigidBodyUpdateVelocity(g, body);
+}
+
+// Vehicle::SetGearValues
+void VehicleSetGearValues(VehicleDynamics* d) {
+  CarData* data = d->car_data;
+  const int gear = GearIndex(d->gear);
+  // The gearbox's two tables and their scales.
+  const float ratio_a = data->drivetrain[74 + gear] * data->drivetrain[83];
+  const float ratio_b = data->drivetrain[58 + gear] * data->drivetrain[69];
+  d->unknown_2324 = d->engine_inertia;
+  d->unknown_2320 = 0.0f;
+  d->unknown_2312 = d->driven_wheel_inertia + d->engine_inertia;
+  d->gear_value_2304 = std::fabs(ratio_a);
+  d->gear_value_2308 = ratio_b;
+}
+
+// CarData::CarData
+uint32_t CarDataConstruct(Guest& g, CarData* data) {
+  for (Vector& v : data->unknown_32) {
+    v.w = 0.0f;
+  }
+  data->unknown_1760.w = 0.0f;
+  data->unknown_1776.w = 0.0f;
+  game::SetCarDataDefaults(data);  // CarData::SetDefaults
+  return guest::AddressOf(data);
+}
+
+// Vehicle::Vehicle
+uint32_t VehicleConstruct(Guest& g, VehicleDynamics* d) {
+  ConstructVehicleDynamics(g, d);
+  return guest::AddressOf(d);
+}
+
+// Vehicle::RefreshFromBody: sub_820B12B0 is still recompiled.
+void VehicleRefreshFromBody(Guest& g, VehicleDynamics* d) {
+  game::SyncVehicleFromBody(g, d);
+  game::VehicleProbeGround(g, *d);
+  game::VehicleUpdateWheelAxes(g, *d);
+}
+
+// RigidBody::SetOrientation
+void RigidBodySetOrientation(Guest& g, RigidBody* body, Vector* rotation) {
+  body->rotation = *rotation;
+  g.Call(sub_82291950, &body->rotation, rotation);  // Quaternion::Normalize
+  game::RigidBodyUpdateOrientation(g, body);
+  game::RigidBodyUpdateOrigin(g, body);
+}
+
+// CollisionObject::~CollisionObject
+void CollisionObjectDestruct(Guest& g, CollisionObject* object) {
+  object->vtable = kCollisionObjectVtable;
+  object->unknown_268 = 0;
+  game::CollisionShapeDestruct(g, &object->shape);  // CollisionShape::~CollisionShape
+}
+
+void ConstructCollisionObject(CollisionObject* object) {
+  object->vtable = kCollisionObjectVtable;
+  InitCollisionShape(&object->shape);
+  object->unknown_160[0].w = 0.0f;
+  object->unknown_160[1].w = 0.0f;
+  object->size.w = 0.0f;
+  object->unknown_304.w = 0.0f;
+}
+
+void CollisionSurfacesReset() {
+  for (const SurfaceValue* value : {&kSurfaceA, &kSurfaceB, &kSurfaceC, &kSurfaceD}) {
+    for (int slot : value->kind_slots) {
+      Surfaces()->slots[slot] = value->reset;
+    }
+    Surfaces()->slots[value->get_default] = value->reset;
+    Surfaces()->slots[value->set_default] = value->reset;
+  }
+}
+
+// CarData::SetDefaults: values before the spec is applied.
+void SetCarDataDefaults(CarData* data) {
+  Set(data->unknown_0, 1.0f, 1.0f, 1.0f, 1.0f);
+  Set(data->unknown_32[0], 1.0f, 1.0f, 1.0f, 0.0f);
+  Set(data->unknown_32[2], 1.0f, 1.0f, 1.0f, 0.0f);
+  data->unknown_32[3] = *At<Vector>(game::kZeroVector);
+  data->unknown_32[5] = *At<Vector>(game::kZeroVector);
+  data->handbrake_rate = 0.0f;
+  data->unknown_132[0] = 0.0f;
+  data->unknown_132[1] = 0.0f;
+  data->unknown_180 = 0.0f;
+  data->unknown_264[0] = 0.0f;
+  data->unknown_264[1] = 0.0f;
+  for (f32_be& v : data->unknown_276) {
+    v = 0.0f;
+  }
+  data->unknown_316 = 1.0f;
+  data->unknown_320 = 2.8f;
+  data->unknown_324 = 0.0f;
+  data->unknown_332 = 0.0f;
+  for (game::CarAxle& axle : data->axles) {
+    std::memset(&axle, 0, sizeof(axle));
+    axle.unknown_152 = 1.0f;
+    axle.unknown_160 = 1.0f;
+    axle.unknown_164 = 1.0f;
+  }
+  for (f32_be& v : data->unknown_880) {
+    v = 0.0f;
+  }
+  data->reverse_throttle_rate = 0.0f;
+  for (f32_be& v : data->drivetrain) {
+    v = 0.0f;
+  }
+  Set(data->unknown_1704, 0.0f, 0.0f, 0.0f, 0.0f);
+  for (f32_be& v : data->unknown_1720) {
+    v = 0.0f;
+  }
+  for (f32_be& v : data->unknown_1736) {
+    v = 0.0f;
+  }
+  data->unknown_1748 = 0.0f;
+  data->unknown_1756 = 0.0f;
+  Set(data->unknown_1760, -0.5f, -0.5f, -0.5f, 0.0f);
+  Set(data->unknown_1776, 0.5f, 0.5f, 0.5f, 0.0f);
+  data->unknown_1792[0] = 0.0f;
+  data->unknown_1792[1] = 0.0f;
+  for (f32_be& v : data->unknown_1808) {
+    v = 0.0f;
+  }
+}
+
+}  // namespace game
+
 // CarData::SetDefaults
 extern "C" REX_FUNC(sub_820AEBA0) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820AEBA0)
   SetCarDataDefaults(At<CarData>(ctx.r3.u32));
 }
 
-// CarData::CarData: returns r3.
+// CarData::CarData
 extern "C" REX_FUNC(sub_820AEE68) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820AEE68)
-  CarData* data = At<CarData>(ctx.r3.u32);
-  for (Vector& v : data->unknown_32) {
-    v.w = 0.0f;
-  }
-  data->unknown_1760.w = 0.0f;
-  data->unknown_1776.w = 0.0f;
-  g.Call(sub_820AEBA0, data);  // CarData::SetDefaults
-  ctx.r3.u64 = guest::AddressOf(data);
+  ctx.r3.u64 = game::CarDataConstruct(g, At<CarData>(ctx.r3.u32));
 }
 
-// Vehicle::Vehicle: r3 the vehicle's physics part. Returns it.
+// Vehicle::Vehicle
 extern "C" REX_FUNC(sub_820B4160) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B4160)
-  VehicleDynamics* d = At<VehicleDynamics>(ctx.r3.u32);
-  ConstructVehicleDynamics(g, d);
-  ctx.r3.u64 = guest::AddressOf(d);
+  ctx.r3.u64 = game::VehicleConstruct(g, At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // CollisionSurfaces::Reset: r3 the table's owner. Returns it.
 extern "C" REX_FUNC(sub_820BC280) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820BC280)
-  ResetSurfaces();
+  CollisionSurfacesReset();
 }
 
 // CollisionWorld::ResetSurfaces
 extern "C" REX_FUNC(sub_820BC398) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820BC398)
-  g.Call(sub_820BC280, game::kCollisionSurfacesOwner);  // CollisionSurfaces::Reset
+  game::CollisionSurfacesReset();  // CollisionSurfaces::Reset
 }
 
 // CollisionShape::Init: returns r3.
@@ -349,10 +446,7 @@ extern "C" REX_FUNC(sub_820B7988) {
 // CollisionObject::~CollisionObject
 extern "C" REX_FUNC(sub_820B79E0) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B79E0)
-  CollisionObject* object = At<CollisionObject>(ctx.r3.u32);
-  object->vtable = kCollisionObjectVtable;
-  object->unknown_268 = 0;
-  g.Call(sub_820BA8F8, &object->shape);  // CollisionShape::~CollisionShape
+  game::CollisionObjectDestruct(g, At<CollisionObject>(ctx.r3.u32));
 }
 
 // RigidBody::RigidBody: returns r3.
@@ -363,13 +457,10 @@ extern "C" REX_FUNC(sub_820B77C8) {
   ctx.r3.u64 = guest::AddressOf(body);
 }
 
-// Vehicle::RefreshFromBody: sub_820B12B0 is still recompiled.
+// Vehicle::RefreshFromBody
 extern "C" REX_FUNC(sub_820B6180) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B6180)
-  VehicleDynamics* d = At<VehicleDynamics>(ctx.r3.u32);
-  g.Call(sub_820B12B0, d);
-  game::VehicleProbeGround(g, *d);
-  game::VehicleUpdateWheelAxes(g, *d);
+  game::VehicleRefreshFromBody(g, At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // Collision surface getters (r3 bits, value in f1) and setters (r4 bits, f1
@@ -420,27 +511,13 @@ SBX_INPUT_SETTER(820B3D00, throttle)
 // Vehicle::SetValue2388: f1 value, r4 flag.
 extern "C" REX_FUNC(sub_820B3AB8) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B3AB8)
-  VehicleDynamics* d = At<VehicleDynamics>(ctx.r3.u32);
-  const double value = ctx.f1.f64;
-  d->unknown_2388 = Clamp01(float(value));
-  d->unknown_2385 = uint8_t(ctx.r4.u32);
-  d->unknown_2396 = Clamp01(float(std::fma(-value, double(0.9f), 1.0)));
+  game::VehicleSetValue2388(At<VehicleDynamics>(ctx.r3.u32), ctx.f1.f64, uint8_t(ctx.r4.u32));
 }
 
 // Vehicle::SetGearValues
 extern "C" REX_FUNC(sub_820B3B28) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B3B28)
-  VehicleDynamics* d = At<VehicleDynamics>(ctx.r3.u32);
-  CarData* data = d->car_data;
-  const int gear = GearIndex(d->gear);
-  // The gearbox's two tables and their scales.
-  const float ratio_a = data->drivetrain[74 + gear] * data->drivetrain[83];
-  const float ratio_b = data->drivetrain[58 + gear] * data->drivetrain[69];
-  d->unknown_2324 = d->engine_inertia;
-  d->unknown_2320 = 0.0f;
-  d->unknown_2312 = d->driven_wheel_inertia + d->engine_inertia;
-  d->gear_value_2304 = std::fabs(ratio_a);
-  d->gear_value_2308 = ratio_b;
+  game::VehicleSetGearValues(At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // Vehicle::RampReverseThrottle and RampHandbrake: r4 held, f1 step length.
@@ -460,8 +537,7 @@ extern "C" REX_FUNC(sub_820B03A8) {
 // Vehicle::SurfaceValue: r4 the wheel.
 extern "C" REX_FUNC(sub_820B03F0) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B03F0)
-  const f32_be* record = SurfaceRecord(At<VehicleDynamics>(ctx.r3.u32), ctx.r4.u32);
-  ctx.f1.f64 = record != nullptr ? double(float(record[0])) : 0.0;
+  ctx.f1.f64 = double(game::VehicleSurfaceValue(At<VehicleDynamics>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // Surface values a wheel keeps; also returned in f1.
@@ -500,21 +576,13 @@ extern "C" REX_FUNC(sub_820B0BA8) {
 // RigidBody::SetCenterOfMassPosition
 extern "C" REX_FUNC(sub_820B7050) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B7050)
-  RigidBody* body = At<RigidBody>(ctx.r3.u32);
-  g.ctx.fpscr.disableFlushMode();
-  game::vec::SetTranslation(body->orientation, *At<Vector>(ctx.r4.u32));  // Matrix::SetTranslation
-  g.Call(sub_820B6D10, body);                            // RigidBody::UpdateOrigin
+  game::RigidBodySetCenterOfMassPosition(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
-// RigidBody::SetOrientation: r4 a quaternion.
+// RigidBody::SetOrientation
 extern "C" REX_FUNC(sub_820B7088) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B7088)
-  RigidBody* body = At<RigidBody>(ctx.r3.u32);
-  const Vector* rotation = At<Vector>(ctx.r4.u32);
-  body->rotation = *rotation;
-  g.Call(sub_82291950, &body->rotation, rotation);  // Quaternion::Normalize
-  g.Call(sub_820B6DD8, body);                       // RigidBody::UpdateOrientation
-  g.Call(sub_820B6D10, body);                       // RigidBody::UpdateOrigin
+  game::RigidBodySetOrientation(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::SetVelocity: stored as momentum.
@@ -522,25 +590,13 @@ extern "C" REX_FUNC(sub_820B70D8) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B70D8)
   RigidBody* body = At<RigidBody>(ctx.r3.u32);
   ctx.f1.f64 = double(float(body->mass));  // Left in f1, as the original.
-  g.ctx.fpscr.disableFlushMode();
-  Vector scaled;
-  game::vec::Scaled(scaled, *At<Vector>(ctx.r4.u32), ctx.f1.f64);
-  body->momentum = scaled;
-  g.Call(sub_820B6F68, body);  // RigidBody::UpdateVelocity
+  game::RigidBodySetVelocity(g, body, At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::SetInertia
 extern "C" REX_FUNC(sub_820B7120) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B7120)
-  RigidBody* body = At<RigidBody>(ctx.r3.u32);
-  const Vector* inertia = At<Vector>(ctx.r4.u32);
-  body->inertia.x = inertia->x;
-  body->inertia.y = inertia->y;
-  body->inertia.z = inertia->z;
-  body->inverse_inertia.x = 1.0f / body->inertia.x;
-  body->inverse_inertia.y = 1.0f / body->inertia.y;
-  body->inverse_inertia.z = 1.0f / body->inertia.z;
-  g.Call(sub_820B6DD8, body);  // RigidBody::UpdateOrientation
+  game::RigidBodySetInertia(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Matrix::Copy, the physics' own: r4 into r3. Returns r3.

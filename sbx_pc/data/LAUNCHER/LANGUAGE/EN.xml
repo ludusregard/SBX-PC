@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher's text in English (src/launcher/text.h): one file per language,
+     <CODE>.xml as the game's language setting names it. Key: the English text in
+     the code; Text: what the launcher shows. A missing Key shows the English;
+     placeholders (%s, %zu, {}) must match the Key's, in the same order. \n is a
+     new line. Copy this file to make another language. -->
+<Strings Language="EN" Name="English">
+  <String Key="Not saved: {}" Text="Not saved: {}"/>
+  <String Key="Mod list not saved: {}" Text="Mod list not saved: {}"/>
+  <String Key="Made the profile {} in {}." Text="Made the profile {} in {}."/>
+  <String Key="No profile made: {}. Nothing was moved; the game runs without a profile." Text="No profile made: {}. Nothing was moved; the game runs without a profile."/>
+  <String Key="Not copied: {}" Text="Not copied: {}"/>
+  <String Key="Not moved: {}" Text="Not moved: {}"/>
+  <String Key="Save location not saved: {}" Text="Save location not saved: {}"/>
+  <String Key="The save location is {}." Text="The save location is {}."/>
+  <String Key="No settings tabs: {}" Text="No settings tabs: {}"/>
+  <String Key="Reading {}..." Text="Reading {}..."/>
+  <String Key="Not set up: {}" Text="Not set up: {}"/>
+  <String Key="Found {} ({})." Text="Found {} ({})."/>
+  <String Key="{} is set up." Text="{} is set up."/>
+  <String Key="Unpacking the game data and the courses..." Text="Unpacking the game data and the courses..."/>
+  <String Key="Unpacking the game data..." Text="Unpacking the game data..."/>
+  <String Key="Not unpacked: {}" Text="Not unpacked: {}"/>
+  <String Key="Unpacked {} files ({} MB) into DATA/BUILD and DATA/BUILD_CRS." Text="Unpacked {} files ({} MB) into DATA/BUILD and DATA/BUILD_CRS."/>
+  <String Key="Unpacked {} files ({} MB) into DATA/BUILD." Text="Unpacked {} files ({} MB) into DATA/BUILD."/>
+  <String Key="Packed archive kept: {}" Text="Packed archive kept: {}"/>
+  <String Key="Removed the packed course archive: the unpacked files have it all." Text="Removed the packed course archive: the unpacked files have it all."/>
+  <String Key="Removed the packed main archive: the unpacked files have it all." Text="Removed the packed main archive: the unpacked files have it all."/>
+  <String Key="Not uninstalled: {}" Text="Not uninstalled: {}"/>
+  <String Key="{} is uninstalled." Text="{} is uninstalled."/>
+  <String Key="Checking {}..." Text="Checking {}..."/>
+  <String Key="Check stopped: {}" Text="Check stopped: {}"/>
+  <String Key="Every file checks out." Text="Every file checks out."/>
+  <String Key="{} file(s) need a repair: Set up again from the same disc." Text="{} file(s) need a repair: Set up again from the same disc."/>
+  <String Key="Unpacked files not checked: {}" Text="Unpacked files not checked: {}"/>
+  <String Key="missing" Text="missing"/>
+  <String Key="changed" Text="changed"/>
+  <String Key="{} unpacked file(s) changed: Restore unpacks them again." Text="{} unpacked file(s) changed: Restore unpacks them again."/>
+  <String Key="Not restored: {}" Text="Not restored: {}"/>
+  <String Key="The unpacked files check out." Text="The unpacked files check out."/>
+  <String Key="Set up again from the same disc: it puts the archive back, unpacks and removes it again." Text="Set up again from the same disc: it puts the archive back, unpacks and removes it again."/>
+  <String Key="Unpacked {} file(s) again." Text="Unpacked {} file(s) again."/>
+  <String Key="Tables not dumped: {}" Text="Tables not dumped: {}"/>
+  <String Key="  kept (edited): {}" Text="  kept (edited): {}"/>
+  <String Key="Dumped {} tables." Text="Dumped {} tables."/>
+  <String Key="Disc images and archives" Text="Disc images and archives"/>
+  <String Key="All files" Text="All files"/>
+  <String Key="Uninstall" Text="Uninstall"/>
+  <String Key="Uninstall %s?" Text="Uninstall %s?"/>
+  <String Key="The game won't start until a disc is installed again." Text="The game won't start until a disc is installed again."/>
+  <String Key="The shared files are %s's. Pick the %s disc to copy them from." Text="The shared files are %s's. Pick the %s disc to copy them from."/>
+  <String Key="File..." Text="File..."/>
+  <String Key="Folder..." Text="Folder..."/>
+  <String Key="Cancel" Text="Cancel"/>
+  <String Key="No game folders next to the launcher (a folder with a game.xml)." Text="No game folders next to the launcher (a folder with a game.xml)."/>
+  <String Key="game.xml doesn't read: %s" Text="game.xml doesn't read: %s"/>
+  <String Key="%s installed" Text="%s installed"/>
+  <String Key="Not set up. Pick your own copy of Shutokou Battle X or Import Tuner Challenge: a disc image, a ZArchive, a .hash list or an extracted folder." Text="Not set up. Pick your own copy of Shutokou Battle X or Import Tuner Challenge: a disc image, a ZArchive, a .hash list or an extracted folder."/>
+  <String Key="Verify" Text="Verify"/>
+  <String Key="Unpack data" Text="Unpack data"/>
+  <String Key="With the courses (3.3 GB)" Text="With the courses (3.3 GB)"/>
+  <String Key="Keep packed archives as backup" Text="Keep packed archives as backup"/>
+  <String Key="Restore unpacked" Text="Restore unpacked"/>
+  <String Key="Play" Text="Play"/>
+  <String Key="The game closed." Text="The game closed."/>
+  <String Key="The game closed with code {}." Text="The game closed with code {}."/>
+  <String Key="Started {}." Text="Started {}."/>
+  <String Key="Started {} with the profile {}." Text="Started {} with the profile {}."/>
+  <String Key="Not started: {}" Text="Not started: {}"/>
+  <String Key="Automatic (the system's language)" Text="Automatic (the system's language)"/>
+  <String Key="Language" Text="Language"/>
+  <String Key="The launcher now, the game at its next start." Text="The launcher now, the game at its next start."/>
+  <String Key="  (not set up)" Text="  (not set up)"/>
+  <String Key="  (error)" Text="  (error)"/>
+  <String Key="Profile name" Text="Profile name"/>
+  <String Key="OK" Text="OK"/>
+  <String Key="Not done: {}" Text="Not done: {}"/>
+  <String Key="Delete profile" Text="Delete profile"/>
+  <String Key="Delete %s?" Text="Delete %s?"/>
+  <String Key="Its settings, saves and achievements are deleted with it." Text="Its settings, saves and achievements are deleted with it."/>
+  <String Key="Delete" Text="Delete"/>
+  <String Key="Deleted the profile {}." Text="Deleted the profile {}."/>
+  <String Key="Not deleted: {}" Text="Not deleted: {}"/>
+  <String Key="Achievements" Text="Achievements"/>
+  <String Key="Profile: %s" Text="Profile: %s"/>
+  <String Key="Close" Text="Close"/>
+  <String Key="Save location" Text="Save location"/>
+  <String Key="New save location: %s" Text="New save location: %s"/>
+  <String Key="That's the save location already." Text="That's the save location already."/>
+  <String Key="Move the %zu profile(s) from %s there?" Text="Move the %zu profile(s) from %s there?"/>
+  <String Key="Can't move: it already has %s." Text="Can't move: it already has %s."/>
+  <String Key="Move profiles" Text="Move profiles"/>
+  <String Key="Use" Text="Use"/>
+  <String Key="Don't move" Text="Don't move"/>
+  <String Key="Bring saves" Text="Bring saves"/>
+  <String Key="%s has saves:" Text="%s has saves:"/>
+  <String Key="the profile %s" Text="the profile %s"/>
+  <String Key="saves without a profile (copied as the profile %s)" Text="saves without a profile (copied as the profile %s)"/>
+  <String Key="Already in the portable save location, not copied: %s" Text="Already in the portable save location, not copied: %s"/>
+  <String Key="Copy them to %s?" Text="Copy them to %s?"/>
+  <String Key="Each copy is checked; the originals stay where they are." Text="Each copy is checked; the originals stay where they are."/>
+  <String Key="Copy" Text="Copy"/>
+  <String Key="Leave them" Text="Leave them"/>
+  <String Key="Open" Text="Open"/>
+  <String Key="Change" Text="Change"/>
+  <String Key="Default" Text="Default"/>
+  <String Key="No profile made: %s" Text="No profile made: %s"/>
+  <String Key="  ({} achievements)" Text="  ({} achievements)"/>
+  <String Key=" copy" Text=" copy"/>
+  <String Key="Region" Text="Region"/>
+  <String Key="The flag shown online with the profile's name." Text="The flag shown online with the profile's name."/>
+  <String Key="Online" Text="Online"/>
+  <String Key="Portable" Text="Portable"/>
+  <String Key="The launcher's settings are now in {}." Text="The launcher's settings are now in {}."/>
+  <String Key="Not changed: {}" Text="Not changed: {}"/>
+  <String Key="Keeps the launcher's settings, and by default the profiles, next to the launcher." Text="Keeps the launcher's settings, and by default the profiles, next to the launcher."/>
+  <String Key="Missing Mods Referenced By Save File: %zu" Text="Missing Mods Referenced By Save File: %zu"/>
+  <String Key="Kept in the save, not deleted. Enable or install the package again, change the car in the game, or Delete from Save to drop an entry from the save's addon file at the game's next load of that save (Undo until then; the save itself is never changed)." Text="Kept in the save, not deleted. Enable or install the package again, change the car in the game, or Delete from Save to drop an entry from the save's addon file at the game's next load of that save (Undo until then; the save itself is never changed)."/>
+  <String Key="the car" Text="the car"/>
+  <String Key="Undo" Text="Undo"/>
+  <String Key="%s: %s: deleted from the save at its next load" Text="%s: %s: deleted from the save at its next load"/>
+  <String Key="Delete from Save" Text="Delete from Save"/>
+  <String Key="the car {}" Text="the car {}"/>
+  <String Key="Delete %s (%s) from the save?" Text="Delete %s (%s) from the save?"/>
+  <String Key="The game drops it from the save's addon file at its next load of that save. Installing the package again won't bring it back. The save itself isn't changed." Text="The game drops it from the save's addon file at its next load of that save. Installing the package again won't bring it back. The save itself isn't changed."/>
+  <String Key="Couldn't write %s: %s" Text="Couldn't write %s: %s"/>
+  <String Key="Rescan" Text="Rescan"/>
+  <String Key="Open folder" Text="Open folder"/>
+  <String Key="Later in the list wins. Changes apply the next time the game starts." Text="Later in the list wins. Changes apply the next time the game starts."/>
+  <String Key="Mod list not read: %s" Text="Mod list not read: %s"/>
+  <String Key="No packages in %s. A package is a folder there with a MOD.xml." Text="No packages in %s. A package is a folder there with a MOD.xml."/>
+  <String Key="On" Text="On"/>
+  <String Key="Name" Text="Name"/>
+  <String Key="Version" Text="Version"/>
+  <String Key="Author" Text="Author"/>
+  <String Key="Status" Text="Status"/>
+  <String Key="Disabled: %s" Text="Disabled: %s"/>
+  <String Key="loads {}, {} conflicts" Text="loads {}, {} conflicts"/>
+  <String Key="loads {}" Text="loads {}"/>
+  <String Key="off" Text="off"/>
+  <String Key="Up" Text="Up"/>
+  <String Key="Down" Text="Down"/>
+  <String Key="Error: %s" Text="Error: %s"/>
+  <String Key="New files and text ({})" Text="New files and text ({})"/>
+  <String Key="none" Text="none"/>
+  <String Key="Not saved: %s" Text="Not saved: %s"/>
+  <String Key="Home" Text="Home"/>
+  <String Key="Mods" Text="Mods"/>
+  <String Key="Copy log" Text="Copy log"/>
+  <String Key="Stop" Text="Stop"/>
+  <String Key="Japanese (JP, the disc's)" Text="Japanese (JP, the disc's)"/>
+  <String Key="PC" Text="PC"/>
+  <String Key="Profile (PC's)" Text="Profile (PC's)"/>
+  <String Key="The profile uses this PC's value; a change is kept in the profile." Text="The profile uses this PC's value; a change is kept in the profile."/>
+  <String Key="Profile" Text="Profile"/>
+  <String Key="Reset" Text="Reset"/>
+  <String Key="Use this PC's value: %s" Text="Use this PC's value: %s"/>
+  <String Key="%s (restart)" Text="%s (restart)"/>
+  <String Key="Default: {}" Text="Default: {}"/>
+  <String Key="Kept in the profile." Text="Kept in the profile."/>
+  <String Key="Kept on this PC." Text="Kept on this PC."/>
+  <String Key="Not available: {}" Text="Not available: {}"/>
+  <String Key="Right-click to reset." Text="Right-click to reset."/>
+  <String Key="Use this PC's value" Text="Use this PC's value"/>
+  <String Key="Reset to default" Text="Reset to default"/>
+  <String Key="Main" Text="Main"/>
+  <String Key="{} (not connected)" Text="{} (not connected)"/>
+  <String Key="Same as the game's language" Text="Same as the game's language"/>
+  <String Key="The disc's movies" Text="The disc's movies"/>
+  <String Key="Setting" Text="Setting"/>
+  <String Key="Value" Text="Value"/>
+  <String Key="Kept in" Text="Kept in"/>
+  <String Key="No achievements: install the game to get its list." Text="No achievements: install the game to get its list."/>
+  <String Key="%u of %zu unlocked, %u of %u points" Text="%u of %zu unlocked, %u of %u points"/>
+  <String Key="(no pictures: install the game to get them)" Text="(no pictures: install the game to get them)"/>
+  <String Key="wrong size" Text="wrong size"/>
+  <String Key="New" Text="New"/>
+  <String Key="Rename" Text="Rename"/>
+  <String Key="The game is running: change this when it closes." Text="The game is running: change this when it closes."/>
+  <String Key="The game is running with this profile." Text="The game is running with this profile."/>
+  <String Key="Secret achievement" Text="Secret achievement"/>
+  <String Key="Keep playing to unlock this achievement." Text="Keep playing to unlock this achievement."/>
+</Strings>

@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <rex/logging.h>
 
 #include <cctype>
 #include <cstring>
@@ -16,15 +15,13 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+#include "base/log.h"
+#include "base/text.h"
+#include "base/xml_attribute.h"
 
 namespace toc_xml {
 
-inline std::string Upper(std::string text) {
-  for (char& c : text) {
-    c = char(std::toupper(static_cast<unsigned char>(c)));
-  }
-  return text;
-}
+using base::Upper;
 
 // A file's text with its comments taken out (empty if it can't be read).
 inline std::string Read(const std::filesystem::path& file) {
@@ -37,30 +34,7 @@ inline std::string Read(const std::filesystem::path& file) {
   return text;
 }
 
-// Unescaped; empty if missing.
-inline std::string Attribute(const std::string& element, const std::string& name) {
-  for (size_t at = 0; (at = element.find(name + "=\"", at)) != std::string::npos;
-       at += name.size()) {
-    if (at > 0 && !std::isspace(static_cast<unsigned char>(element[at - 1]))) {
-      continue;
-    }
-    const size_t start = at + name.size() + 2;
-    const size_t end = element.find('"', start);
-    if (end == std::string::npos) {
-      return {};
-    }
-    std::string value = element.substr(start, end - start);
-    const std::pair<const char*, char> escapes[] = {
-        {"&quot;", '"'}, {"&apos;", '\''}, {"&lt;", '<'}, {"&gt;", '>'}, {"&amp;", '&'}};
-    for (const auto& [code, c] : escapes) {
-      for (size_t p; (p = value.find(code)) != std::string::npos;) {
-        value.replace(p, std::strlen(code), 1, c);
-      }
-    }
-    return value;
-  }
-  return {};
-}
+using base::xml::Attribute;
 
 // `head`: from `<` to `>`. `body`: up to `</tag>`, empty if self-closed.
 struct Element {
@@ -165,15 +139,15 @@ inline std::vector<std::filesystem::path> Tree(const std::filesystem::path& root
     }
     out.push_back(file);
     if (depth >= 16) {
-      REXLOG_WARN("toc: {}: TOCs nested 16 deep; the ones it names aren't read", shown(file));
+      SBX_LOG_WARN("toc: {}: TOCs nested 16 deep; the ones it names aren't read", shown(file));
       return;
     }
     for (const Element& e : Elements(Read(file), "Toc")) {
       const std::string path = Attribute(e.head, "Path");
       const std::filesystem::path next = FileIn(file.parent_path(), path);
       if (next.empty()) {
-        REXLOG_WARN("toc: {}: <Toc Path=\"{}\"> isn't a file in its folder; skipped",
-                    shown(file), path);
+        SBX_LOG_WARN("toc: {}: <Toc Path=\"{}\"> isn't a file in its folder; skipped",
+                     shown(file), path);
         continue;
       }
       self(self, next, depth + 1);

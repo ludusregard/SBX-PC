@@ -293,26 +293,15 @@ constexpr uint32_t kShotKinds = 16;
 
 // --- The front end's views ---
 
-// The parking area view on the location screen ([0x8280DE60]). CourseView::Draw.
-struct CourseView {
-  uint8_t unknown_0[552];
-  u32_be scenery;
-  uint8_t unknown_556[36];
-  Vector eye;
-  Vector target;
-  uint8_t unknown_624[40];
-  f32_be roll;
-  f32_be zoom;
-};
-GUEST_OFFSET(CourseView, scenery, 552);
-GUEST_OFFSET(CourseView, eye, 592);
-GUEST_OFFSET(CourseView, target, 608);
-GUEST_OFFSET(CourseView, roll, 664);
-GUEST_OFFSET(CourseView, zoom, 668);
-
 // The zones a TV camera is in (in its frame).
 using ZoneList = FixedList<40, i32_be>;
 GUEST_OFFSET(ZoneList, free_head, 160);
 GUEST_OFFSET(ZoneList, items, 172);
+
+CameraAnimations* TheCameraAnimations();
+void CameraTargetTrack(guest::Guest& g, game::CameraTarget* target, game::Vehicle* vehicle);
+
+// Camera::ZoomFromFov (sub_82150A50)
+float CameraZoomFromFov(guest::Guest& g, double degrees, double width);
 
 }  // namespace game

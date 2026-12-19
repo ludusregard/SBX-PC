@@ -6,9 +6,9 @@
 #include "base/log.h"
 #include "base/settings.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
 #include "renderer/renderer.h"
 
-#include <rex/logging.h>
 
 #include <bit>
 
@@ -74,7 +74,7 @@ extern "C" REX_FUNC(sub_82109280) {
   REX_FUNC_PROLOGUE();
   const uint32_t container = ctx.r4.u32;
   const uint32_t description = ctx.r6.u32;
-  __imp__sub_82109280(ctx, base);
+  hooks::NativeStringsAndFont_LoadSheet(ctx, base);
 
   const uint32_t width = guest::LoadU32(base, description + kTextureWidth);
   const uint32_t height = guest::LoadU32(base, description + kTextureHeight);
@@ -85,9 +85,9 @@ extern "C" REX_FUNC(sub_82109280) {
     const uint32_t cell = guest::LoadU16(base, header);
     const uint32_t scale = cell != 0 && sbxf.cell_pixels % cell == 0 ? sbxf.cell_pixels / cell : 0;
     if (scale == 0 || width % scale != 0 || height % scale != 0) {
-      REXLOG_WARN("font: SBXF's {}-pixel cells don't fit the table's {} on a {}x{} sheet; left as "
-                  "loaded",
-                  sbxf.cell_pixels, cell, width, height);
+      SBX_LOG_WARN("font: SBXF's {}-pixel cells don't fit the table's {} on a {}x{} sheet; left as "
+                   "loaded",
+                   sbxf.cell_pixels, cell, width, height);
       return;
     }
     guest::StoreU32(base, description + kTextureWidth, width / scale);
@@ -100,16 +100,16 @@ extern "C" REX_FUNC(sub_82109280) {
                                               sbxf.glow_radius);
     }
     if (distance_field) {
-      SBX_REXLOG_INFO_IF(log_patch_loads,
-                         "font: sheet is {}x{}, {}x{} cells of {} ({}x), a distance field (spread {}, "
-                         "glow {} over {}); glyphs mapped as on {}x{}",
-                         width, height, sbxf.columns, sbxf.rows, sbxf.cell_pixels, scale, sbxf.spread,
-                         sbxf.glow_strength, sbxf.glow_radius, width / scale, height / scale);
+      SBX_LOG_INFO_IF(log_patch_loads,
+                      "font: sheet is {}x{}, {}x{} cells of {} ({}x), a distance field (spread {}, "
+                      "glow {} over {}); glyphs mapped as on {}x{}",
+                      width, height, sbxf.columns, sbxf.rows, sbxf.cell_pixels, scale, sbxf.spread,
+                      sbxf.glow_strength, sbxf.glow_radius, width / scale, height / scale);
     } else {
-      SBX_REXLOG_INFO_IF(log_patch_loads,
-                         "font: sheet is {}x{}, {}x{} cells of {} ({}x); glyphs mapped as on {}x{}", width,
-                         height, sbxf.columns, sbxf.rows, sbxf.cell_pixels, scale, width / scale,
-                         height / scale);
+      SBX_LOG_INFO_IF(log_patch_loads,
+                      "font: sheet is {}x{}, {}x{} cells of {} ({}x); glyphs mapped as on {}x{}", width,
+                      height, sbxf.columns, sbxf.rows, sbxf.cell_pixels, scale, width / scale,
+                      height / scale);
     }
     return;
   }
@@ -119,13 +119,13 @@ extern "C" REX_FUNC(sub_82109280) {
   }
   const uint32_t scale = width / kSheetWidth;
   if (scale < 2 || width != kSheetWidth * scale || height != kSheetHeight * scale) {
-    REXLOG_INFO("font: sheet is {}x{}, not a multiple of {}x{}; left as loaded", width, height,
-                kSheetWidth, kSheetHeight);
+    SBX_LOG_INFO("font: sheet is {}x{}, not a multiple of {}x{}; left as loaded", width, height,
+                 kSheetWidth, kSheetHeight);
     return;
   }
   guest::StoreU32(base, description + kTextureWidth, kSheetWidth);
   guest::StoreU32(base, description + kTextureHeight, kSheetHeight);
-  SBX_REXLOG_INFO_IF(log_patch_loads,
-                     "font: sheet is {}x{} ({}x); glyphs mapped as on {}x{}", width, height, scale,
-                     kSheetWidth, kSheetHeight);
+  SBX_LOG_INFO_IF(log_patch_loads,
+                  "font: sheet is {}x{} ({}x); glyphs mapped as on {}x{}", width, height, scale,
+                  kSheetWidth, kSheetHeight);
 }

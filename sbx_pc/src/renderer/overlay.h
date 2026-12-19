@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "renderer/frame_timings.h"
 #include "renderer/gpu/gpu.h"
 
 #include <SDL3/SDL.h>
@@ -30,7 +31,7 @@ void EndInit(bool ready);
 // Render thread, as the drawer's back-end stops (a renderer switch): no
 // frames are built until EndInit(true) again.
 void EndBackend();
-// The most MSAA samples the device takes (the msaa choices past it greyed).
+// The most MSAA samples the device takes (the msaa choices past it grayed).
 void SetMaxSamples(uint32_t samples);
 
 // Main thread (an SDL event watch). Input is queued only while a panel is shown.
@@ -42,6 +43,7 @@ struct ShaderId {
   float color[3] = {};
   uint64_t pixel_shader = 0, vertex_shader = 0;
   uint32_t draws = 0;
+  std::string material, origin;  // by draw or material only; origin empty for the game's
 };
 
 struct FrameInfo {
@@ -52,6 +54,18 @@ struct FrameInfo {
   const char* api = nullptr;
   std::string adapter;
   const char* vsync = nullptr;
+  // F3's thread times, ms a frame or pass, averaged over half a second. The
+  // render thread: a frame's work, its wait for a frame in flight (the GPU)
+  // and its present. The main thread: a tick's pass and its draw step, a
+  // frame between ticks (a render-only pass) and its draw step, the passes a
+  // second of each, and the wait between passes.
+  float render_ms = 0, gpu_wait_ms = 0, present_ms = 0;
+  float tick_ms = 0, tick_draw_ms = 0, ticks = 0;
+  float between_ms = 0, between_draw_ms = 0, between = 0;
+  float main_wait_ms = 0;
+  // F3's advanced and verbose views: the render thread's draw zones, the
+  // GPU's sections and the draw caches' counts (frame_timings.h).
+  timings::Shown timings;
   // --shader_id_view's mode (0 off) and last frame's IDs, most drawn first.
   int shader_id_view = 0;
   std::vector<ShaderId> shader_ids;
@@ -61,6 +75,9 @@ void OnFrame(const FrameInfo& frame);
 
 // Render thread.
 bool Visible();
+// Render thread: F3's advanced or verbose view, or the F4 panels, are shown:
+// the render timings are gathered (frame_timings.h).
+bool TimingsShown();
 // Any thread: the F4 panels are shown (they take the keyboard and mouse).
 bool PanelsShown();
 

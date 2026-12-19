@@ -77,14 +77,19 @@ the shader; the ports write them in place.
 
 **Vertex fetches** (confirmed). In the files every vertex fetch reads fetch
 constant 95 with format, stride and offset 0. The game fills them in for
-the vertex declaration in use (the vertex shader patcher, `sub_822AB028`),
-so one shader file runs with several layouts and its hash at run time isn't
-the file's. A port takes each fetch's fields (`XE_VF<n>_CONSTANT`,
-`_OFFSET`, `_STRIDE`, `_FORMAT`, `_FLAGS`, `_EXP_ADJUST`) as specialization
-constants, which the renderer reads from the patched instruction. The
-"layout-free hash" is the microcode's hash with the patched fields zeroed
-(each vertex fetch's bits 20-26 of word 0, bits 12-29 of word 1, and word
-2); the renderer finds a vertex shader's port by it.
+the vertex declaration in use (the vertex shader patcher, `sub_822AB028`;
+`PatchVertexShader` in `device_draws.cpp`), so one shader file runs with
+several layouts and its hash at run time isn't the file's. The patcher
+does more than fill in the fields: it sets where each component comes from
+(the swizzle), sorts the fetches, and sets the mini-fetch and prefetch
+bits. A port takes each fetch's fields (`XE_VF<n>_CONSTANT`, `_OFFSET`,
+`_STRIDE`, `_FORMAT`, `_FLAGS`, `_EXP_ADJUST`, `_SWIZZLE`) as
+specialization constants, which the renderer reads from the patched
+instruction that does that fetch. The "layout-free hash" is the file's
+microcode hash with the patched fields zeroed (each vertex fetch's bits
+20-26 of word 0, bits 12-29 of word 1, and word 2); the table keeps each
+fetch's first two words from the file (`vertex_fetch_words`) so the
+renderer can match a patched shader to it (see "In the renderer").
 
 ## Same as the translation
 
@@ -139,22 +144,25 @@ sprites' generated coordinates (`param_gen_point`) aren't made either.
 `ShaderCache::Get` (`shaders.cpp`) uses it in place of a translation with
 `--native_shaders`:
 
-- A pixel shader's port is found by its microcode hash, a vertex shader's by
-  the layout-free hash (the table, `game_shader_ports.h`, is written by
-  `port_all.py`).
+- A pixel shader's port is found by its microcode hash (the table,
+  `game_shader_ports.h`, is written by `port_all.py`). A vertex shader's is
+  found by `MatchVertexFetches`: for each of the port's fetches it finds the
+  patched instruction that does it (same register, source and written
+  components, in any order), puts the file's fetch words back and compares
+  the layout-free hash.
 - The port's SPIR-V is copied and fitted (`port_spirv.cpp`): the
   specialization constants' values (the interpolator mask and the
   generated parameter's register; rectangle lists and each vertex fetch's
-  fields, read from the patched microcode) and the interpolators'
-  locations (an interpolator in the mask goes at its index among the
-  mask's, the translator's locations; one that isn't goes at 16 + n, where
+  fields and swizzle, read from the matched instruction) and the
+  interpolators' locations (an interpolator in the mask goes at its index
+  among the mask's, the translator's locations; one that isn't goes at 16 + n, where
   nothing reads it). So the pipeline needs no VkSpecializationInfo.
 - The constants and vertex buffers a shader reads still come from the
   microcode's analysis; the texture and sampler lists from the table.
 - Ported vertex shaders read guest memory as one buffer, as the translator
   does when the device allows a 512 MB storage buffer; on a device that
   doesn't, vertex shaders are translated.
-- `--native_shaders_off=<hash>,<hash>` keeps the listed shaders translated
+- `--native_shaders_off=<hash>,<hash>` keeps the listed shaders translated (until the cut, which drops the translator: a shader with no port then logs once and its draws are skipped)
   (the hash at run time or the port's), to find which port a difference
   comes from. Ports aren't written to the disk cache.
 - `SystemConstants`' offsets the ports read are `static_assert`ed in
@@ -452,7 +460,11 @@ thousands; it passes at 1e-3 on every seed. 22805 passes at 1e-4 (seed 1,
 4 values past it) and 1e-3 (seeds 2-5). The 30 earlier vertex shaders pass at 1e-4
 (seed 1) and 1e-3 (seeds 2 and 3), 6 cases each with random vertex
 layouts (every other case a rectangle list), checked against their ports
-(which match the translation bit for bit). The 25 course model shaders with
+(which match the translation bit for bit). Until 2026-12-16 those layouts
+had no swizzles or sorting, which is how the old lookup missed nearly every
+patched vertex shader; with the patcher's swizzles, sorting and
+mini-fetches all 39 vertex shaders pass (the ports bit for bit, the shipped
+ones within 1e-4, 6 cases each). The 25 course model shaders with
 fog pass at 1e-4 (seeds 1-3, 6 cases; seed 1 also 16 cases)
 and 1e-3 (seeds 2-7), also through `--hookup` (seeds 1-3);
 2C24438EE5261A70, 78E50AFCBDBBEFE3 and 2A3C54DD81674719 have 1-3 values

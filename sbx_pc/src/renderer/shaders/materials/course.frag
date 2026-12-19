@@ -8,7 +8,7 @@
 //                 through, unread by the game's shader; AO normals only
 #include "common.glsl"
 
-// passes.cpp's ShaderFamily, read from the SPIR-V.
+// passes_state.h's ShaderFamily, read from the SPIR-V.
 layout(constant_id = 901) const int SBX_FAMILY = 3;
 
 #ifdef POSITION_REG
@@ -36,6 +36,7 @@ layout(location = STREAM_NORMAL_REG) in vec4 v_stream_normal;
 #endif
 
 #include "course_surface.glsl"
+#include "course_fog.glsl"
 #ifdef POINT_LIGHTS
 #include "course_lights.glsl"
 #endif
@@ -77,6 +78,7 @@ void main() {
   if (UseProjTex) color.rgb = max(color.rgb, 0.0);
 
   if (!xe_alpha_test_passes(color.a)) discard;
+  course_fog(color);
   out_color = xe_color_output(color, 0);
 #ifdef NORMAL_REG
   write_normal(v_normal.xyz);

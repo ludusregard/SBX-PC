@@ -6,22 +6,34 @@
 
 #include "game/archive.h"
 
+#include "base/launch.h"
+#include "base/load_counts.h"
 #include "base/settings.h"
 #include "game/app.h"
+#include "game/critical_section.h"
+#include "game/toc_remap.h"
 #include "game/ucl.h"
 #include "hooks/native_calls.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
+#include <rex/system.h>
+#ifdef SBX_OWN_MAIN
+#include <SDL3/SDL.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +49,8 @@ SBX_SETTING_INT(archive_shared_buffer_kb, game::kGameSharedBufferSize / 1024, "G
 namespace {
 
 std::filesystem::path g_data_root;
+
+void RequireGameData();
 
 // Files served from host memory (ServeFromHost), read by the loader thread.
 std::mutex g_host_files_mutex;
@@ -54,7 +68,14 @@ namespace game {
 
 bool NativeArchive() { return SBX_GET(native_archive); }
 
-void SetArchiveDataRoot(const std::filesystem::path& root) { g_data_root = root; }
+// With the native archive the game's data is checked here, at start-up: the
+// game can't run without it.
+void SetArchiveDataRoot(const std::filesystem::path& root) {
+  g_data_root = root;
+  if (NativeArchive()) {
+    RequireGameData();
+  }
+}
 
 }  // namespace game
 
@@ -148,7 +169,7 @@ void DeleteNodes(Guest& g, uint32_t node, bool delete_nodes) {
     ListNode* at = At<ListNode>(node);
     node = at->next;
     if (delete_nodes) {
-      g.CallVirtual(at, 0, 1u);
+      g.CallVirtual(at, guest::kDeletingDestructorSlot, 1);
     }
   }
 }
@@ -176,8 +197,41 @@ void DeleteIf(Guest& g, void* object, uint32_t flags) {
 
 // The queue
 
-void Wait(Guest& g, GuestSemaphore& semaphore) { g.Call(sub_82577EF0, &semaphore); }
-void Signal(Guest& g, GuestSemaphore& semaphore) { g.Call(sub_82577F68, &semaphore); }
+// A semaphore is a kernel event and a count under a lock: Wait blocks on
+// the event while the count is 0 or less, then takes one.
+
+// Semaphore::Init (sub_82577E70)
+void InitSemaphore(Guest& g, GuestSemaphore& semaphore) {
+  g.Call(sub_82573858, &semaphore);  // Event::Event
+  game::CriticalSectionInit(g, AddressOf(&semaphore.lock));
+  semaphore.count = 1;
+  semaphore.unknown_36 = 1;
+}
+
+// Semaphore::Wait (sub_82577EF0)
+void Wait(Guest& g, GuestSemaphore& semaphore) {
+  const uint32_t lock = AddressOf(&semaphore.lock);
+  game::CriticalSectionEnter(g, lock);
+  while (semaphore.count <= 0) {
+    g.Call(sub_8258C4A8, lock);  // LeaveCriticalSection
+    // The timeout (-1, none) is a word on the original's frame.
+    guest::StackFrame frame(g.ctx, 128);
+    *At<u32_be>(frame.Local(80)) = 0xFFFFFFFFu;
+    g.Call(sub_82573920, &semaphore, frame.Local(80));  // Event::Wait
+    game::CriticalSectionEnter(g, lock);
+  }
+  semaphore.count = semaphore.count - 1;
+  g.Call(sub_8258C4A8, lock);
+}
+
+// Semaphore::Signal (sub_82577F68)
+void Signal(Guest& g, GuestSemaphore& semaphore) {
+  const uint32_t lock = AddressOf(&semaphore.lock);
+  game::CriticalSectionEnter(g, lock);
+  semaphore.count = semaphore.count + 1;
+  g.Call(sub_8258C4A8, lock);  // LeaveCriticalSection
+  g.Call(sub_82573908, &semaphore);  // Event::Set
+}
 
 class QueueLock {
  public:
@@ -245,7 +299,13 @@ void WaitIdle(Guest& g) {
     }
   }
   if (State().idle_wanted != 0) {
+    const auto start = std::chrono::steady_clock::now();
     Wait(g, Queue().idle);
+    if (base::load_counts::On()) {
+      base::load_counts::g_idle_wait_us.fetch_add(
+          base::load_counts::Microseconds(std::chrono::steady_clock::now() - start),
+          std::memory_order_relaxed);
+    }
   }
 }
 
@@ -282,19 +342,19 @@ struct DatFiles {
   bool Open() {
     const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
     return OpenOne(build, build_size, folder / "BUILD.DAT") &&
-           OpenOne(crs, crs_size, folder / "BUILD_CRS.DAT");
+           OpenOne(crs, crs_size, sbx::launch::PerSourceFile(folder, "BUILD_CRS.DAT"));
   }
 
   static bool OpenOne(std::ifstream& file, uint64_t& size, const std::filesystem::path& path) {
     std::error_code error;
     size = std::filesystem::file_size(path, error);
     if (error) {
-      REXLOG_ERROR("archive: can't open {}: {}", path.string(), error.message());
+      SBX_LOG_ERROR("archive: can't open {}: {}", path.string(), error.message());
       return false;
     }
     file.open(path, std::ios::binary);
     if (!file) {
-      REXLOG_ERROR("archive: can't open {}", path.string());
+      SBX_LOG_ERROR("archive: can't open {}", path.string());
       return false;
     }
     return true;
@@ -532,10 +592,10 @@ bool Fits(const RequestSlot& slot) {
   if (uint64_t(slot.request.size) <= room) {
     return true;
   }
-  REXLOG_ERROR("archive: id {} ({} bytes) doesn't fit the shared load buffer ({} bytes from "
-               "{:08X}); not loaded. A bigger --archive_shared_buffer_kb makes room",
-               uint32_t(slot.request.id), uint32_t(slot.request.size), room,
-               uint32_t(slot.request.destination));
+  SBX_LOG_ERROR("archive: id {} ({} bytes) doesn't fit the shared load buffer ({} bytes from "
+                "{:08X}); not loaded. A bigger --archive_shared_buffer_kb makes room",
+                uint32_t(slot.request.id), uint32_t(slot.request.size), room,
+                uint32_t(slot.request.destination));
   return false;
 }
 
@@ -573,8 +633,8 @@ void Deliver(Guest& g, RequestSlot& slot, const DatRead& read, LoadTimes& times)
   const LoadRequest& request = slot.request;
   const auto start = Clock::now();
   if (!read.ok) {
-    REXLOG_ERROR("archive: reading id {} ({} bytes at {}) failed", uint32_t(request.id),
-                 read.length, read.offset);
+    SBX_LOG_ERROR("archive: reading id {} ({} bytes at {}) failed", uint32_t(request.id),
+                  read.length, read.offset);
   } else if (Fits(slot)) {
     uint8_t* destination = At<uint8_t>(request.destination);
     if (Compressed(slot)) {
@@ -586,16 +646,16 @@ void Deliver(Guest& g, RequestSlot& slot, const DatRead& read, LoadTimes& times)
                                     CopyStoredBlock(g, to, from, size);
                                   });
       if (!ok) {
-        REXLOG_ERROR("archive: id {} didn't unpack to its {} bytes", uint32_t(request.id),
-                     uint32_t(request.size));
+        SBX_LOG_ERROR("archive: id {} didn't unpack to its {} bytes", uint32_t(request.id),
+                      uint32_t(request.size));
       }
     } else {
       // The game's read also writes the rest of the last sector; nothing
       // reads it.
       const size_t size = std::min<size_t>(uint32_t(request.size), read.size);
       if (size < uint32_t(request.size)) {
-        REXLOG_ERROR("archive: id {}: {} of its {} bytes read", uint32_t(request.id), size,
-                     uint32_t(request.size));
+        SBX_LOG_ERROR("archive: id {}: {} of its {} bytes read", uint32_t(request.id), size,
+                      uint32_t(request.size));
       }
       std::memcpy(destination, read.bytes.get(), size);
     }
@@ -603,10 +663,23 @@ void Deliver(Guest& g, RequestSlot& slot, const DatRead& read, LoadTimes& times)
   times.unpack_ms = MillisecondsSince(start);
 }
 
+// Callers' holds (ArchiveCallbackHold).
+std::mutex g_hold_mutex;
+std::condition_variable g_hold_released;
+int g_holds = 0;
+
+// Waits until no caller is between Archive::Load and writing its request's
+// serial or state.
+void WaitForHolds() {
+  std::unique_lock lock(g_hold_mutex);
+  g_hold_released.wait(lock, [] { return g_holds == 0; });
+}
+
 // Runs the callback and frees the slot.
 void FinishRequest(Guest& g, RequestSlot& slot) {
   const LoadRequest& request = slot.request;
   if ((request.flags & LoadRequest::kHasCallback) != 0) {
+    WaitForHolds();
     *At<u32_be>(kCallbackSerial) = uint32_t(slot.serial);
     g.CallAddress(request.callback, uint32_t(slot.serial), uint32_t(slot.data),
                   uint32_t(request.size), uint32_t(request.context));
@@ -621,19 +694,19 @@ void FinishRequest(Guest& g, RequestSlot& slot) {
 void LogLoad(const RequestSlot& slot, const LoadTimes& times) {
   const uint32_t id = slot.request.id;
   if (!FromDat(slot)) {
-    REXLOG_INFO("archive: id {} from a loose file, {} bytes: read {:.2f} ms (on the loader "
-                "thread), callback {:.2f} ms",
-                id, uint32_t(slot.request.size), times.read_ms, times.callback_ms);
+    SBX_LOG_INFO("archive: id {} from a loose file, {} bytes: read {:.2f} ms (on the loader "
+                 "thread), callback {:.2f} ms",
+                 id, uint32_t(slot.request.size), times.read_ms, times.callback_ms);
     return;
   }
   // The loader only waited for the part the previous delivery didn't cover.
   const double overlapped = std::max(0.0, times.read_ms - times.waited_ms);
-  REXLOG_INFO("archive: id {} from {}, {} bytes{}: read {:.2f} ms ({:.2f} ms waited for, "
-              "{:.2f} ms overlapped), {} {:.2f} ms, callback {:.2f} ms",
-              id, id < kFirstCrsId ? "BUILD.DAT" : "BUILD_CRS.DAT", uint32_t(slot.request.size),
-              Compressed(slot) ? " (compressed)" : "", times.read_ms, times.waited_ms,
-              overlapped, Compressed(slot) ? "unpack" : "copy", times.unpack_ms,
-              times.callback_ms);
+  SBX_LOG_INFO("archive: id {} from {}, {} bytes{}: read {:.2f} ms ({:.2f} ms waited for, "
+               "{:.2f} ms overlapped), {} {:.2f} ms, callback {:.2f} ms",
+               id, id < kFirstCrsId ? "BUILD.DAT" : "BUILD_CRS.DAT", uint32_t(slot.request.size),
+               Compressed(slot) ? " (compressed)" : "", times.read_ms, times.waited_ms,
+               overlapped, Compressed(slot) ? "unpack" : "copy", times.unpack_ms,
+               times.callback_ms);
 }
 
 // Loads queued requests in order until none is waiting.
@@ -665,8 +738,8 @@ void LoadQueued(Guest& g, Loader& loader) {
       // The game's loose read signals read_done, taken back here as the
       // game's loader does.
       if (Compressed(*slot)) {
-        REXLOG_ERROR("archive: id {} is a compressed loose file; not supported",
-                     uint32_t(slot->request.id));
+        SBX_LOG_ERROR("archive: id {} is a compressed loose file; not supported",
+                      uint32_t(slot->request.id));
       } else if (auto host = HostFile(slot->request.id)) {
         // A texture library XPR built at start-up: copied as the loose read
         // would.
@@ -699,6 +772,8 @@ void LoadQueued(Guest& g, Loader& loader) {
     const RequestSlot finished = *slot;  // For the log, once the slot is free.
     FinishRequest(g, *slot);
     times.callback_ms = MillisecondsSince(callback_start);
+    base::load_counts::AddFile(uint32_t(finished.request.size), times.waited_ms,
+                               times.callback_ms);
     if (SBX_GET(log_archive)) {
       LogLoad(finished, times);
     }
@@ -750,8 +825,10 @@ bool ReadOriginal(uint32_t id, std::vector<uint8_t>& out, std::string& error) {
     error = stored ? "a loose file on the disc" : "an empty entry";
     return false;
   }
-  const std::filesystem::path dat = g_data_root / "DATA" / "BUILD" / "TXR" /
-                                    (id < kFirstCrsId ? "BUILD.DAT" : "BUILD_CRS.DAT");
+  const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
+  const std::filesystem::path dat = id < kFirstCrsId
+                                        ? folder / "BUILD.DAT"
+                                        : sbx::launch::PerSourceFile(folder, "BUILD_CRS.DAT");
   std::ifstream in(dat, std::ios::binary);
   std::vector<uint8_t> bytes(stored);
   in.seekg(std::streamoff(uint64_t(uint32_t(entry.start_sector)) * 2048));
@@ -771,6 +848,18 @@ bool ReadOriginal(uint32_t id, std::vector<uint8_t>& out, std::string& error) {
     return false;
   }
   return true;
+}
+
+ArchiveCallbackHold::ArchiveCallbackHold() {
+  std::lock_guard lock(g_hold_mutex);
+  g_holds++;
+}
+
+ArchiveCallbackHold::~ArchiveCallbackHold() {
+  std::lock_guard lock(g_hold_mutex);
+  if (--g_holds == 0) {
+    g_hold_released.notify_all();
+  }
 }
 
 void ServeFromHost(uint32_t id, std::shared_ptr<const std::vector<uint8_t>> bytes) {
@@ -891,14 +980,31 @@ extern "C" REX_FUNC(sub_825C00D8) {
 
 namespace {
 
-// Semaphore::~Semaphore (sub_82577EB8). sub_821611F0 is empty;
+// Semaphore::~Semaphore (sub_82577EB8):
 // sub_825738F0 closes the handle unless -1.
 void DestroySemaphore(Guest& g, GuestSemaphore& semaphore) {
-  g.Call(sub_821611F0, &semaphore.unknown_4);
   g.Call(sub_825738F0, &semaphore);
 }
 
 }  // namespace
+
+// Semaphore::Init: returns the semaphore.
+extern "C" REX_FUNC(sub_82577E70) {
+  SBX_ARCHIVE_FALLBACK(sub_82577E70)
+  GuestSemaphore* semaphore = At<GuestSemaphore>(ctx.r3.u32);
+  InitSemaphore(g, *semaphore);
+  ctx.r3.u64 = AddressOf(semaphore);
+}
+
+extern "C" REX_FUNC(sub_82577EF0) {
+  SBX_ARCHIVE_FALLBACK(sub_82577EF0)
+  Wait(g, *At<GuestSemaphore>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_82577F68) {
+  SBX_ARCHIVE_FALLBACK(sub_82577F68)
+  Signal(g, *At<GuestSemaphore>(ctx.r3.u32));
+}
 
 // Semaphore::~Semaphore
 extern "C" REX_FUNC(sub_82577EB8) {
@@ -1122,17 +1228,87 @@ GUEST_OFFSET(LoaderFunctor, call, 24);
 
 // A TOC's size from its file (the same as the xex's counts for the game's
 // own files). 0 when it can't be read.
-uint32_t TocFileSize(const char* name) {
-  std::error_code error;
-  const uint64_t size =
-      std::filesystem::file_size(g_data_root / "DATA" / "BUILD" / "TXR" / name, error);
-  return error || size < sizeof(TocHeader) || size > 0x10000000 ? 0 : uint32_t(size);
+// The shipped TOC maps, in the content folder (assets\REMAP) beside PATCH_DATA
+// and ADDON_DATA.
+std::filesystem::path RemapFolder() { return g_data_root / "REMAP"; }
+
+// A TOC as the game gets it: the course archive's under the course source's
+// prefix, and the main archive in SBX's order (another disc's through its map).
+// Read once; empty when it can't be read or mapped.
+const std::vector<uint8_t>& TocFile(const char* name) {
+  static std::vector<uint8_t> build, crs;
+  static bool build_read = false, crs_read = false;
+  const bool is_build = std::string_view(name) == "BUILD.TOC";
+  std::vector<uint8_t>& toc = is_build ? build : crs;
+  bool& read = is_build ? build_read : crs_read;
+  if (read) {
+    return toc;
+  }
+  read = true;
+  const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
+  const std::filesystem::path path =
+      is_build ? folder / name : sbx::launch::PerSourceFile(folder, name);
+  std::ifstream file(path, std::ios::binary);
+  toc.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  if (toc.size() < sizeof(TocHeader) || toc.size() > 0x10000000) {
+    toc.clear();
+    return toc;
+  }
+  if (is_build) {
+    std::string error;
+    if (!game::toc_remap::ToSbxOrder(toc, game::toc_remap::LoadMaps(RemapFolder()), error)) {
+      SBX_LOG_ERROR("archive: {}: {}", path.string(), error);
+      toc.clear();
+    } else if (toc.size() != std::filesystem::file_size(path)) {
+      SBX_LOG_INFO("archive: {} read in SBX's order through its map", path.string());
+    }
+  }
+  return toc;
+}
+
+uint32_t TocFileSize(const char* name) { return uint32_t(TocFile(name).size()); }
+
+std::filesystem::path ArchiveFolder() { return g_data_root / "DATA" / "BUILD" / "TXR"; }
+
+// The game can't run without its archives: the reason is logged and shown in
+// a message box, and the process ends.
+[[noreturn]] void GameDataError(const std::string& reason) {
+  // Error lines are written and flushed at once (base/log.h).
+  SBX_LOG_ERROR("archive: {}", reason);
+  const std::string text =
+      reason + "\n\nThe game data folder is the launcher's --assets (or assets beside sbx.exe).";
+#ifdef SBX_OWN_MAIN
+  SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Shutokou Battle X", text.c_str(), nullptr);
+#else
+  rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, text);
+#endif
+  std::fflush(nullptr);
+  std::_Exit(1);
+}
+
+// The data root, both TOCs and both DATs (each failure's path is logged).
+void RequireGameData() {
+  if (g_data_root.empty()) {
+    GameDataError("No game data folder is set.");
+  }
+  for (const char* name : {"BUILD.TOC", "BUILD_CRS.TOC"}) {
+    if (TocFileSize(name) == 0) {
+      GameDataError(std::string(name) + " can't be read in " + ArchiveFolder().string() + ".");
+    }
+  }
+  DatFiles dats;
+  if (!dats.Open()) {
+    GameDataError("BUILD.DAT or BUILD_CRS.DAT can't be opened in " + ArchiveFolder().string() + ".");
+  }
 }
 
 bool ReadTocFile(const char* name, uint32_t to, uint32_t size) {
-  std::ifstream file(g_data_root / "DATA" / "BUILD" / "TXR" / name, std::ios::binary);
-  file.read(reinterpret_cast<char*>(At<uint8_t>(to)), std::streamsize(size));
-  return bool(file);
+  const std::vector<uint8_t>& toc = TocFile(name);
+  if (toc.size() != size) {
+    return false;
+  }
+  std::memcpy(At<uint8_t>(to), toc.data(), size);
+  return true;
 }
 
 uint32_t VirtualAlloc(Guest& g, uint32_t size, uint32_t type) {
@@ -1141,6 +1317,24 @@ uint32_t VirtualAlloc(Guest& g, uint32_t size, uint32_t type) {
 
 void VirtualFree(Guest& g, uint32_t address, uint32_t size) {
   g.Call(sub_82292D70, address, size, kMemDecommit);
+}
+
+// The course archive's path for the game's own open: the image's
+// "game:\DATA\BUILD\TXR\BUILD_CRS.DAT", or the per-source name an install has,
+// in a guest buffer allocated once.
+uint32_t CrsDatPath(Guest& g) {
+  const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
+  const std::string name = sbx::launch::PerSourceFile(folder, "BUILD_CRS.DAT").filename().string();
+  if (name == "BUILD_CRS.DAT") {
+    return kCrsDatPath;
+  }
+  static uint32_t path = 0;
+  if (!path) {
+    path = VirtualAlloc(g, 4096, kMemCommit);
+  }
+  const std::string text = "game:\\DATA\\BUILD\\TXR\\" + name;
+  std::memcpy(At<char>(path), text.c_str(), text.size() + 1);
+  return path;
 }
 
 // Opened for the game's own loader and closed by Archive::Shutdown.
@@ -1168,8 +1362,8 @@ void AllocateSharedBuffer(Guest& g, uint32_t game_size) {
   uint32_t buffer = VirtualAlloc(g, size, kMemCommitLargePages);
   uint32_t got = size;
   if (buffer == 0 && size != game_size) {
-    REXLOG_ERROR("archive: no room for a {} KiB shared load buffer; the game's {} KiB",
-                 size / 1024, game_size / 1024);
+    SBX_LOG_ERROR("archive: no room for a {} KiB shared load buffer; the game's {} KiB",
+                  size / 1024, game_size / 1024);
     buffer = VirtualAlloc(g, game_size, kMemCommitLargePages);
     got = game_size;
   }
@@ -1179,8 +1373,8 @@ void AllocateSharedBuffer(Guest& g, uint32_t game_size) {
   state.shared_buffer = buffer;
   state.shared_buffer_size = got;
   if (got != game_size) {
-    REXLOG_INFO("archive: shared load buffer: {} KiB at {:08X} (the game's is {} KiB)",
-                got / 1024, buffer, game_size / 1024);
+    SBX_LOG_INFO("archive: shared load buffer: {} KiB at {:08X} (the game's is {} KiB)",
+                 got / 1024, buffer, game_size / 1024);
   }
 }
 
@@ -1190,7 +1384,7 @@ bool Init(Guest& g, uint32_t runner, uint32_t shared_size) {
   const uint32_t build_size = TocFileSize("BUILD.TOC");
   const uint32_t crs_size = TocFileSize("BUILD_CRS.TOC");
   if (build_size == 0 || crs_size == 0) {
-    REXLOG_ERROR("archive: the .TOC files can't be read; the game's Archive::Init runs");
+    SBX_LOG_ERROR("archive: the .TOC files can't be read");
     return false;
   }
 
@@ -1205,7 +1399,7 @@ bool Init(Guest& g, uint32_t runner, uint32_t shared_size) {
   state.crs_toc_size = crs_size;
   if (build_size != (uint32_t(*At<u32_be>(kBuildCountCopy)) + 1) * 16 ||
       crs_size != (uint32_t(*At<u32_be>(kCrsCountCopy)) + 1) * 16) {
-    REXLOG_INFO("archive: TOC sizes from the files: {} and {} bytes", build_size, crs_size);
+    SBX_LOG_INFO("archive: TOC sizes from the files: {} and {} bytes", build_size, crs_size);
   }
 
   LoaderFunctor& functor = *At<LoaderFunctor>(kLoaderFunctor);
@@ -1242,11 +1436,11 @@ bool Init(Guest& g, uint32_t runner, uint32_t shared_size) {
 
   if (!ReadTocFile("BUILD.TOC", state.build_toc, build_size) ||
       !ReadTocFile("BUILD_CRS.TOC", state.crs_toc, crs_size)) {
-    REXLOG_ERROR("archive: reading the .TOC files failed");
+    SBX_LOG_ERROR("archive: reading the .TOC files failed");
   }
 
   *At<u32_be>(kBuildDatHandle) = OpenDat(g, kBuildDatPath);
-  *At<u32_be>(kCrsDatHandle) = OpenDat(g, kCrsDatPath);
+  *At<u32_be>(kCrsDatHandle) = OpenDat(g, CrsDatPath(g));
 
   // Start the loader thread.
   g.CallVirtual(At<uint8_t>(runner), 1, &functor, 1u);
@@ -1277,14 +1471,17 @@ void Shutdown(Guest& g) {
 
 // Archive::Init (sub_8209E348), called from the patch loader's wrapper, which
 // applies the TOC overrides after it.
+// The game data was checked at start-up; a TOC that can't be read now ends
+// the game the same way.
 void hooks::NativeArchive_Init(PPCContext& ctx, uint8_t* base) {
-  if (game::NativeArchive() && !g_data_root.empty()) {
-    Guest g(ctx, base);
-    if (Init(g, ctx.r3.u32, ctx.r4.u32)) {
-      return;
-    }
+  if (!game::NativeArchive()) {
+    __imp__sub_8209E348(ctx, base);
+    return;
   }
-  __imp__sub_8209E348(ctx, base);
+  Guest g(ctx, base);
+  if (!Init(g, ctx.r3.u32, ctx.r4.u32)) {
+    GameDataError("BUILD.TOC or BUILD_CRS.TOC can't be read in " + ArchiveFolder().string() + ".");
+  }
 }
 
 // Archive::Shutdown
@@ -1295,18 +1492,18 @@ extern "C" REX_FUNC(sub_8209D4D0) {
 
 // The loader thread
 
-// The loader thread's body: never returns. The game's runs if the DAT files
-// don't open on the host.
+// The loader thread's body: never returns. DAT files that don't open (checked
+// at start-up already) end the game.
 extern "C" REX_FUNC(sub_8209E250) {
   REX_FUNC_PROLOGUE();
-  // Never destroyed: the reader thread waits on it until the process ends.
-  static Loader& loader = *new Loader;
-  if (!game::NativeArchive() || g_data_root.empty() || !loader.dats.Open()) {
-    if (game::NativeArchive()) {
-      REXLOG_ERROR("archive: the .DAT files didn't open; the game's loader runs instead");
-    }
+  if (!game::NativeArchive()) {
     __imp__sub_8209E250(ctx, base);
     return;
+  }
+  // Never destroyed: the reader thread waits on it until the process ends.
+  static Loader& loader = *new Loader;
+  if (!loader.dats.Open()) {
+    GameDataError("BUILD.DAT or BUILD_CRS.DAT can't be opened in " + ArchiveFolder().string() + ".");
   }
   loader.reader = std::make_unique<DatReader>(loader.dats);
   Guest g(ctx, base);
@@ -1332,4 +1529,71 @@ extern "C" REX_FUNC(sub_8209E088) {
     copy->function = At<ThreadCall>(from)->function;
   }
   ctx.r3.u64 = AddressOf(copy);
+}
+
+// --- The loose read ---
+
+namespace {
+
+// The loose file read (sub_8209E0E0): the slot's file name with '/' made
+// '\', opened (GameFile and the strings on its 240-byte frame), sought to the
+// slot's offset and read whole into its buffer; a failed open or read is the
+// read error. Then read_done is signaled.
+void ReadLooseFile(Guest& g, RequestSlot* slot) {
+  constexpr uint32_t kOpenFlag = 80;
+  constexpr uint32_t kAllocator1 = 81;  // The strings' allocators: bytes never written.
+  constexpr uint32_t kAllocator2 = 82;
+  constexpr uint32_t kAllocator3 = 83;
+  constexpr uint32_t kOffsetLow = 84;
+  constexpr uint32_t kOffsetHigh = 88;
+  constexpr uint32_t kFile = 96;
+  constexpr uint32_t kPath = 112;
+  constexpr uint32_t kName = 144;
+  constexpr uint32_t kFixed = 176;
+  constexpr uint32_t kSlash = 0x82001DC0;      // "/"
+  constexpr uint32_t kBackslash = 0x82001DC4;  // "\\"
+  constexpr int32_t kToEnd = -1;  // npos
+  guest::StackFrame frame(g.ctx, 240);
+  const uint32_t file = frame.Local(kFile);
+  const uint32_t path = frame.Local(kPath);
+  g.Call(sub_820A69B8, file);                                    // GameFile::GameFile
+  g.Call(sub_82578268, path, frame.Local(kAllocator1));          // string::string()
+  g.Call(sub_82578A50, frame.Local(kName), uint32_t(slot->request.loose_path),
+         frame.Local(kAllocator2));                              // string::string(text)
+  g.Call(sub_820917E8, path, frame.Local(kName), 0u, kToEnd);   // assign
+  game::StringTidy(g, At<game::String>(frame.Local(kName)), true, 0);
+  const uint32_t fixed = g.Call(sub_82578908, path, kSlash, kBackslash, 0u);  // ReplaceAll
+  g.Call(sub_82578A50, frame.Local(kFixed), fixed, frame.Local(kAllocator3));
+  g.Call(sub_820917E8, path, frame.Local(kFixed), 0u, kToEnd);
+  game::StringTidy(g, At<game::String>(frame.Local(kFixed)), true, 0);
+  const char* text = At<game::String>(path)->Text();
+  *At<uint8_t>(frame.Local(kOpenFlag)) = 1;
+  if (uint8_t(g.Call(sub_820A6A70, file, text, frame.Local(kOpenFlag))) != 0) {  // GameFile::OpenRead
+    *At<u32_be>(frame.Local(kOffsetLow)) = slot->loose_offset;
+    *At<u32_be>(frame.Local(kOffsetHigh)) = 0;
+    g.Call(sub_825722A0, file, frame.Local(kOffsetLow), frame.Local(kOffsetHigh));  // File::Seek
+    if (g.Call(sub_82572370, file, uint32_t(slot->data), &slot->read_size) == 0) {  // File::ReadAll
+      g.Call(sub_8209AD48);  // ReportReadError
+    }
+    g.Call(sub_82572250, file);  // File::Close
+  } else {
+    g.Call(sub_8209AD48);  // ReportReadError
+  }
+  Signal(g, Queue().read_done);
+  game::StringTidy(g, At<game::String>(path), true, 0);
+  g.Call(sub_820A69F8, file);  // GameFile::~GameFile
+}
+
+}  // namespace
+
+// The loose read: r3 the slot.
+extern "C" REX_FUNC(sub_8209E0E0) {
+  SBX_ARCHIVE_FALLBACK(sub_8209E0E0)
+  ReadLooseFile(g, At<RequestSlot>(ctx.r3.u32));
+}
+
+// Signals read_done (the original loader's).
+extern "C" REX_FUNC(sub_8209D928) {
+  SBX_ARCHIVE_FALLBACK(sub_8209D928)
+  Signal(g, Queue().read_done);
 }

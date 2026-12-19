@@ -54,7 +54,7 @@ void vertex_shader(float vertex_index) {
     vec3 stream_normal = vec3(0.0);
     if (belongs) {
       // 16_16_16_16_FLOAT (32), 4 words a vertex.
-      stream_normal = xe_vfetch(kNormalStream, 0, 4u, 32u, 0u, 0, vertex_index, 7u).xyz;
+      stream_normal = xe_vfetch(kNormalStream, 0, 4u, 32u, 0u, 0, kXeVfSwizzleNone, vertex_index, 7u).xyz;
 #ifdef matWorldVS
       stream_normal = MATRIX3(matWorldVS) * stream_normal;
 #endif

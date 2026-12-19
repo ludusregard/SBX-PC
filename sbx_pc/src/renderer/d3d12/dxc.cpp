@@ -7,10 +7,11 @@
 
 #include <unknwn.h>
 
-#include <fmt/format.h>
 
 #include <filesystem>
 #include <mutex>
+#include <format>
+#include <vector>
 
 namespace renderer::gpu::d3d12 {
 namespace {
@@ -71,10 +72,14 @@ std::wstring Widen(const std::string& text) {
 
 struct Dxc::Impl {
   HMODULE module = nullptr;
-  IDxcCompiler3* compiler = nullptr;
-  std::mutex mutex;  // one compile at a time on the compiler
+  CreateInstanceFn create = nullptr;
+  // Compilers not compiling. A compiler runs one compile at a time, so each
+  // compile takes one (made when none is free: the pipeline warm-up's
+  // workers compile side by side) and gives it back.
+  std::vector<IDxcCompiler3*> idle;
+  std::mutex mutex;  // idle
   ~Impl() {
-    if (compiler) {
+    for (IDxcCompiler3* compiler : idle) {
       compiler->Release();
     }
     if (module) {
@@ -97,17 +102,20 @@ bool Dxc::Init() {
   }
   auto create = reinterpret_cast<CreateInstanceFn>(
       reinterpret_cast<void*>(GetProcAddress(impl_->module, "DxcCreateInstance")));
+  IDxcCompiler3* compiler = nullptr;
   if (!create ||
-      FAILED(create(kClsidCompiler, kIidCompiler3, reinterpret_cast<void**>(&impl_->compiler)))) {
+      FAILED(create(kClsidCompiler, kIidCompiler3, reinterpret_cast<void**>(&compiler)))) {
     SBX_LOG_ERROR("renderer: D3D12: dxcompiler.dll: no compiler");
     return false;
   }
+  impl_->create = create;
+  impl_->idle.push_back(compiler);
   version_ = "dxc";
   IDxcVersionInfo* info = nullptr;
-  if (SUCCEEDED(impl_->compiler->QueryInterface(kIidVersionInfo, reinterpret_cast<void**>(&info)))) {
+  if (SUCCEEDED(compiler->QueryInterface(kIidVersionInfo, reinterpret_cast<void**>(&info)))) {
     UINT32 major = 0, minor = 0;
     info->GetVersion(&major, &minor);
-    version_ = fmt::format("dxc {}.{}", major, minor);
+    version_ = std::format("dxc {}.{}", major, minor);
     info->Release();
   }
   if (!std::filesystem::exists(folder / L"dxil.dll", error)) {
@@ -132,15 +140,31 @@ bool Dxc::Compile(const std::string& source, const std::string& profile,
     arguments.push_back(string.c_str());
   }
   DxcBuffer buffer{source.data(), source.size(), kUtf8};
-  IDxcOperationResult* result = nullptr;
+  IDxcCompiler3* compiler = nullptr;
   {
     std::lock_guard lock(impl_->mutex);
-    if (FAILED(impl_->compiler->Compile(&buffer, arguments.data(), UINT32(arguments.size()),
-                                        nullptr, kIidOperationResult,
-                                        reinterpret_cast<void**>(&result)))) {
-      error = "DXC failed to run";
-      return false;
+    if (!impl_->idle.empty()) {
+      compiler = impl_->idle.back();
+      impl_->idle.pop_back();
     }
+  }
+  if (!compiler && (!impl_->create ||
+                    FAILED(impl_->create(kClsidCompiler, kIidCompiler3,
+                                         reinterpret_cast<void**>(&compiler))))) {
+    error = "DXC: no compiler";
+    return false;
+  }
+  IDxcOperationResult* result = nullptr;
+  const HRESULT ran = compiler->Compile(&buffer, arguments.data(), UINT32(arguments.size()),
+                                        nullptr, kIidOperationResult,
+                                        reinterpret_cast<void**>(&result));
+  {
+    std::lock_guard lock(impl_->mutex);
+    impl_->idle.push_back(compiler);
+  }
+  if (FAILED(ran) || !result) {
+    error = "DXC failed to run";
+    return false;
   }
   HRESULT status = E_FAIL;
   result->GetStatus(&status);

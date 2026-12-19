@@ -23,38 +23,70 @@ int32_t SignExtend(uint32_t value, int bits) {
 constexpr uint32_t kSpecInterpolatorMask = 0;   // pixel
 constexpr uint32_t kSpecParamGenRegister = 1;   // pixel; -1 for none
 constexpr uint32_t kSpecRectangleList = 2;      // vertex
-constexpr uint32_t kSpecVertexFetches = 100;    // vertex: 10 a fetch, from 100
+constexpr uint32_t kSpecVertexFetches = 100;    // vertex: 10 a fetch, from 100 (7 used)
 // The hand-written post effects' sample counts (shaders/post).
 constexpr uint32_t kSpecMotionBlurQuality = 10;  // pixel
 constexpr uint32_t kSpecBloomQuality = 11;       // pixel
 constexpr uint32_t kSpecDofQuality = 12;         // pixel
 // The material shaders' shadow map filtering (shaders/materials/common.glsl).
 constexpr uint32_t kSpecShadowFilter = 13;  // pixel
+// Pixel, set per pipeline (passes_pipelines.cpp), not here: XE_NO_ALPHA_TEST.
+constexpr uint32_t kSpecNoAlphaTest = 902;
 
 }  // namespace
 
 uint32_t GamePortCount() { return uint32_t(std::size(kGamePorts)); }
 
-uint64_t LayoutFreeHash(const GamePort& port, const uint8_t* ucode, uint32_t size_bytes) {
-  std::vector<uint8_t> masked(ucode, ucode + size_bytes);
-  auto clear = [&](uint32_t word, uint32_t bits) {
-    uint8_t* p = masked.data() + size_t(word) * 4;
-    uint32_t v = (uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]) & ~bits;
-    p[0] = uint8_t(v >> 24);
-    p[1] = uint8_t(v >> 16);
-    p[2] = uint8_t(v >> 8);
-    p[3] = uint8_t(v);
+bool MatchVertexFetches(const GamePort& port, const uint8_t* ucode, uint32_t size_bytes,
+                        std::array<uint16_t, 16>& instructions) {
+  if (port.microcode_words * 4 != size_bytes) {
+    return false;
+  }
+  // What the game patches (PatchVertexShader, device_draws.cpp): the fetch
+  // constant and the prefetch count; the format, the mini-fetch bit and where
+  // each component comes from (but not which ones are written).
+  constexpr uint32_t kPatched0 = 0x3FF00000, kPatched1 = 0x7FFFFFFF;
+  auto written = [](uint32_t word_1) {
+    uint32_t mask = 0;
+    for (uint32_t c = 0; c < 4; c++) {
+      mask |= uint32_t(((word_1 >> (3 * c)) & 7) != 7) << c;
+    }
+    return mask;
+  };
+  uint32_t taken = 0;
+  for (uint32_t i = 0; i < port.vertex_fetch_count; i++) {
+    const auto& file = port.vertex_fetch_words[i];
+    uint32_t k = 0;
+    for (; k < port.vertex_fetch_count; k++) {
+      const uint32_t at = port.vertex_fetches[k] * 3u;
+      const uint32_t w0 = Word(ucode, at), w1 = Word(ucode, at + 1);
+      if (!((taken >> k) & 1) && ((w0 ^ file[0]) & ~kPatched0) == 0 &&
+          ((w1 ^ file[1]) & ~kPatched1) == 0 && written(w1) == written(file[1])) {
+        break;
+      }
+    }
+    if (k == port.vertex_fetch_count) {
+      return false;
+    }
+    taken |= 1u << k;
+    instructions[i] = port.vertex_fetches[k];
+  }
+  // The rest of the microcode, with the fetches as the table's hash has them.
+  std::vector<uint8_t> original(ucode, ucode + size_bytes);
+  auto put = [&](uint32_t word, uint32_t value) {
+    uint8_t* p = original.data() + size_t(word) * 4;
+    p[0] = uint8_t(value >> 24);
+    p[1] = uint8_t(value >> 16);
+    p[2] = uint8_t(value >> 8);
+    p[3] = uint8_t(value);
   };
   for (uint32_t i = 0; i < port.vertex_fetch_count; i++) {
-    uint32_t at = port.vertex_fetches[i] * 3u;
-    if ((at + 3) * 4 > size_bytes) {
-      return 0;
-    }
-    clear(at, 0x7Fu << 20);         // fetch constant
-    clear(at + 1, 0x3FFFFu << 12);  // format, signedness, exponent
-    clear(at + 2, 0xFFFFFFFFu);     // stride, offset
+    const uint32_t at = port.vertex_fetches[i] * 3u;
+    put(at, port.vertex_fetch_words[i][0] & ~(0x7Fu << 20));
+    put(at + 1, port.vertex_fetch_words[i][1] & ~(0x3FFFFu << 12));
+    put(at + 2, 0);
   }
-  return MicrocodeHash(masked.data(), size_bytes);
+  return MicrocodeHash(original.data(), size_bytes) == port.hash;
 }
 
 const GamePort* FindGamePort(ShaderStage stage, const uint8_t* ucode, uint32_t size_bytes,
@@ -63,8 +95,9 @@ const GamePort* FindGamePort(ShaderStage stage, const uint8_t* ucode, uint32_t s
     if (port.stage != stage || port.microcode_words * 4 != size_bytes) {
       continue;
     }
+    std::array<uint16_t, 16> instructions;
     if (stage == ShaderStage::kPixel ? port.hash == hash
-                                     : port.hash == LayoutFreeHash(port, ucode, size_bytes)) {
+                                     : MatchVertexFetches(port, ucode, size_bytes, instructions)) {
       return &port;
     }
   }
@@ -82,11 +115,12 @@ bool MakeFromPort(const GamePort& port, const uint8_t* ucode, uint32_t size_byte
   if (specialization.vertex) {
     constants.push_back({kSpecRectangleList, rectangle_list ? 1u : 0u});
     // Each vertex fetch's fields as the game patched them.
+    std::array<uint16_t, 16> instructions;
+    if (!MatchVertexFetches(port, ucode, size_bytes, instructions)) {
+      return false;
+    }
     for (uint32_t i = 0; i < port.vertex_fetch_count; i++) {
-      uint32_t at = port.vertex_fetches[i] * 3u;
-      if ((at + 3) * 4 > size_bytes) {
-        return false;
-      }
+      uint32_t at = instructions[i] * 3u;
       uint32_t w0 = Word(ucode, at), w1 = Word(ucode, at + 1), w2 = Word(ucode, at + 2);
       uint32_t fetch_constant = ((w0 >> 20) & 31) * 3 + ((w0 >> 25) & 3);
       uint32_t flags = ((w1 >> 12) & 1)          // signed
@@ -100,6 +134,16 @@ bool MakeFromPort(const GamePort& port, const uint8_t* ucode, uint32_t size_byte
       constants.push_back({base + 3, (w1 >> 16) & 63});
       constants.push_back({base + 4, flags});
       constants.push_back({base + 5, uint32_t(SignExtend((w1 >> 24) & 63, 6))});
+      // Where the attribute's components come from: the patched swizzle, put
+      // in the order of the file's, which the port applies itself. 4 is 0.
+      uint32_t swizzle = 4u | 4u << 3 | 4u << 6 | 4u << 9;
+      for (uint32_t c = 0; c < 4; c++) {
+        const uint32_t from = (port.vertex_fetch_words[i][1] >> (3 * c)) & 7;
+        if (from < 4) {
+          swizzle = (swizzle & ~(7u << (3 * from))) | ((w1 >> (3 * c)) & 7) << (3 * from);
+        }
+      }
+      constants.push_back({base + 6, swizzle});
     }
   } else {
     constants.push_back({kSpecInterpolatorMask, specialization.interpolator_mask});
@@ -114,6 +158,8 @@ bool MakeFromPort(const GamePort& port, const uint8_t* ucode, uint32_t size_byte
   if (shader.spirv.empty()) {
     return false;
   }
+  shader.alpha_test_constant =
+      !specialization.vertex && HasSpecId(shader.spirv, kSpecNoAlphaTest);
   shader.textures.clear();
   for (uint32_t i = 0; i < port.texture_count; i++) {
     const GamePortTexture& t = port.textures[i];

@@ -1,6 +1,6 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
-// --ao with --native_shaders (passes.cpp, MergeNormals): writes the
+// --ao with --native_shaders (passes_ao.cpp, MergeNormals): writes the
 // materials' smooth world-space normals (normals_out.glsl) over XeGTAO's
 // normals from depth, in its view space and packing. Taken only where the
 // written distance matches the depth: where a later draw wrote depth but no

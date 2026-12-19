@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "renderer/gpu/gpu.h"
@@ -82,6 +83,21 @@ class Passes {
   // then shown.
   void FrontBufferResolve(gpu::CommandList* commands, uint8_t* base, uint32_t device,
                           uint32_t front_buffer);
+  // Tick replay (docs/renderer.md, "Tick replay"): a frame between ticks
+  // drawn from the kept tick frame, its entries run again in order with
+  // their inputs as recorded, constants moved to `amount` (the frame's point
+  // in the tick). set_drawing_kept(true) before its BeginFrame, false after
+  // its EndFrame. CanDrawKept: whether the last tick's frame can be.
+  void set_drawing_kept(bool drawing);
+  bool CanDrawKept() const;
+  // Why the kept frame can't be drawn from (nullptr: it can); for the
+  // opt-in tick replay summary.
+  const char* KeptBlocker() const;
+  void DrawKept(gpu::CommandList* commands, uint8_t* base, float amount);
+  // Tick replay's checks' time on frames between since the last call
+  // (--tick_replay_self_test and the smoothness capture), in ms, and the
+  // most on one frame.
+  void TakeKeptCheckTime(double& total_ms, double& most_ms);
   // Puts what's to be shown into `shown()`, in TRANSFER_SRC_OPTIMAL: the
   // front buffer (else the main view), or with show_resolve >= 0 that
   // resolve. Returns its size. dump: copy it for WriteDump.
@@ -121,7 +137,7 @@ class Passes {
   // For set_skip_pixel_shader: skip the draws without a pixel shader.
   static constexpr uint64_t kSkipNoPixelShader = 1;
   void set_record_draws(bool record);
-  // 0 off; color by 1 pixel shader, 2 draw, 3 vertex shader.
+  // 0 off; color by 1 pixel shader, 2 draw, 3 vertex shader, 4 material.
   void set_shader_id_view(int mode);
   // The last frame's IDs for the overlay legend, most drawn first.
   struct ShaderIdEntry {
@@ -129,6 +145,9 @@ class Passes {
     float color[3] = {};
     uint64_t pixel_shader = 0, vertex_shader = 0;
     uint32_t draws = 0;
+    // Modes 2 and 4: the material, and the PATCH_DATA or mod file drawn in
+    // place of one of its textures (empty: the game's). material_names.h.
+    std::string material, origin;
   };
   std::vector<ShaderIdEntry> shader_id_legend() const;
   // shaders/shader_id_view.frag's palette.
@@ -141,6 +160,9 @@ class Passes {
   void set_copy_all(bool copy_all);
   void set_skip_repeated_state(bool skip);
   void set_reuse_constants(bool reuse);
+  // A constant block equal to any placed earlier in the frame points at it
+  // (with reuse_constants).
+  void set_dedupe_constants(bool dedupe);
   void set_log_constant_changes(bool log);
   void set_log_register_reads(bool log);
   // Keep index ranges' min and max index until memcpy writes them.
@@ -149,6 +171,8 @@ class Passes {
   std::string TakeIndexRanges();
   void set_log_texture_bindings(bool log);
   void set_reuse_texture_sets(bool reuse);
+  // Texture sets kept across frames until the texture cache destroys a view.
+  void set_keep_texture_sets(bool keep);
   std::string TakeTextureBindings();
   // Key shader lookups by what draws read from the shader objects instead
   // of hashing the microcode.
@@ -247,6 +271,10 @@ class Passes {
     // Reused blocks: system, vertex floats, pixel floats, bool/loop, fetch.
     uint64_t constants_draws = 0, constant_bytes = 0;
     std::array<uint64_t, 5> constants_reused{};
+    // With log_shader_ports: drawn with a vertex shader from a port, from the
+    // translator; the same for pixel shaders. Draws by translated shader hash.
+    std::array<uint64_t, 4> shader_ports{};
+    std::unordered_map<uint64_t, uint64_t> without_port;
     // With log_constant_changes: per-block offset differences when the
     // descriptor sets repeat, and why the fetch block changed (a read
     // texture or vertex fetch constant, its address alone, or unread slots).

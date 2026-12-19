@@ -13,6 +13,7 @@
 
 #include <smmintrin.h>
 
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <utility>
@@ -24,6 +25,7 @@ namespace {
 using game::CourseLight;
 using game::DataFile;
 using game::LightGroup;
+using game::LightGroups;
 using game::LightHead;
 using game::LightSetOwner;
 using game::NearLight;
@@ -39,7 +41,7 @@ struct Kept {
   float distance;
 };
 
-struct Query {
+struct LightQuery {
   float px, py, pz;
   __m128 dx, dy, dz;    // The direction, each component in every lane.
   float merge_squared;  // A light this near one kept is merged with it.
@@ -74,7 +76,7 @@ __attribute__((target("ssse3"))) __m128 LoadPosition(const CourseLight* light) {
 
 // Merges a passed light into a kept one within the merge distance (searching
 // from the last kept), otherwise sorts it in by distance.
-void Keep(const Query& query, Search& search, const CourseLight* light, float x, float y, float z,
+void Keep(const LightQuery& query, Search& search, const CourseLight* light, float x, float y, float z,
           float distance) {
   Kept& added = search.kept[search.count];
   added.head = light->head;
@@ -107,7 +109,7 @@ void Keep(const Query& query, Search& search, const CourseLight* light, float x,
 // Tests a group's lights four at a time. SSE4.1 (_mm_blendv_ps) is enabled
 // for these functions alone: the SDK reaches SIMD through simde, so the
 // build doesn't turn it on everywhere.
-__attribute__((target("ssse3,sse4.1"))) void ScanGroup(const Query& query, Search& search,
+__attribute__((target("ssse3,sse4.1"))) void ScanGroup(const LightQuery& query, Search& search,
                                                         LightGroup* group, Passed* passed_lights) {
   const uint32_t count = group->light_count;
   const __m128 px = _mm_set1_ps(query.px), py = _mm_set1_ps(query.py),
@@ -169,18 +171,20 @@ __attribute__((target("ssse3,sse4.1"))) void ScanGroup(const Query& query, Searc
 
 // Scans after a group's first reuse the lights the first passed, unless
 // there were too many to keep.
-void FindNearest(LightSetOwner* owner, const Query& query, Search& search) {
+void FindNearest(LightSetOwner* owner, const LightQuery& query, Search& search) {
   for (uint32_t i = 0; i < owner->area_count; i++) {
     DataFile* set = At<DataFile>(owner->Area(i)->lights->light_set);
     if (set == nullptr) {
       continue;
     }
     for (uint32_t j = 0; j < set->count; j++) {
-      LightGroup* group = reinterpret_cast<LightGroup*>(set->Entry(j, false));
+      // The original scans the entry's first group once for each of its groups.
+      LightGroups* groups = reinterpret_cast<LightGroups*>(set->Entry(j, false));
+      LightGroup* group = &groups->first;
       if (group->light_count == 0) {
         continue;
       }
-      const uint32_t scans = group->scans;
+      const uint32_t scans = groups->count;
       if (scans == 1) {
         ScanGroup(query, search, group, nullptr);
         continue;
@@ -207,11 +211,21 @@ void Write(const Search& search, NearLight* out) {
     out[i].y = head.y;
     out[i].z = head.z;
     out[i].w = kNearLightW;
-    std::memcpy(out[i].unknown_16, head.unknown_16, sizeof(out[i].unknown_16));
+    std::memcpy(out[i].unknown_16, &head.red, sizeof(out[i].unknown_16));  // The color.
   }
 }
 
-bool IsFloat(double value) { return double(float(value)) == value; }
+// The original compares each float distance and dot product with the caller's
+// doubles. A float is above a double exactly when it's above the largest
+// float not above it, and below one when below the least float not below it.
+float FloatAtMost(double value) {
+  const float f = float(value);
+  return double(f) > value ? std::nextafter(f, -INFINITY) : f;
+}
+float FloatAtLeast(double value) {
+  const float f = float(value);
+  return double(f) < value ? std::nextafter(f, INFINITY) : f;
+}
 
 }  // namespace
 
@@ -223,10 +237,7 @@ bool IsFloat(double value) { return double(float(value)) == value; }
 extern "C" REX_FUNC(sub_820F3FF8) {
   REX_FUNC_PROLOGUE();
   ctx.fpscr.disableFlushMode();
-  // The original compares in double what's made here in float: the caller
-  // passes floats, but anything else goes to the original.
-  if (!SBX_GET(native_nearest_lights) || !IsFloat(ctx.f2.f64) || !IsFloat(ctx.f3.f64))
-      [[unlikely]] {
+  if (!SBX_GET(native_nearest_lights)) {
     __imp__sub_820F3FF8(ctx, base);
     return;
   }
@@ -238,8 +249,8 @@ extern "C" REX_FUNC(sub_820F3FF8) {
     return;
   }
   const game::Vector* point = At<game::Vector>(ctx.r5.u32);
-  const game::Vector* direction = At<game::Vector>(ctx.r9.u32 & ~0xFu);  // Aligned, as lvx.
-  Query query;
+  const game::Vector* direction = At<game::Vector>(ctx.r9.u32 & ~0xFu);  // Aligned, as vector loads.
+  LightQuery query;
   query.px = point->x;
   query.py = point->y;
   query.pz = point->z;
@@ -247,8 +258,8 @@ extern "C" REX_FUNC(sub_820F3FF8) {
   query.dy = _mm_set1_ps(direction->y);
   query.dz = _mm_set1_ps(direction->z);
   query.merge_squared = float(ctx.f1.f64 * ctx.f1.f64);
-  query.farthest = _mm_set1_ps(float(ctx.f2.f64));
-  query.least_dot = _mm_set1_ps(float(ctx.f3.f64));
+  query.farthest = _mm_set1_ps(FloatAtMost(ctx.f2.f64));
+  query.least_dot = _mm_set1_ps(FloatAtLeast(ctx.f3.f64));
   query.most = most;
   Search search;
   FindNearest(owner, query, search);

@@ -2,15 +2,27 @@
 // loading screen movies, UiMovie::SetFrames and the pending system request.
 
 #include "base/settings.h"
+#include "game/online_requests.h"
+#include "game/type12_screens.h"
+#include "game/course_scenery.h"
+#include "game/data_tables.h"
 #include "game/race_states.h"
 #include "game/game_modes.h"
 #include "game/mode_tick.h"
 #include "game/race_camera.h"
+#include "game/front_end_movies.h"
 #include "game/race_setup.h"
+#include "game/save_interface.h"
+#include "game/scene.h"
+#include "game/ui_movie_nodes.h"
+#include "game/ui_movie_text.h"
+#include "game/ui_movies.h"
 
 SBX_SETTING_BOOL(native_race_loading, true, "Overrides", "Race", "Race loading.");
 
 namespace {
+using game::LoadingScreenRun;
+using game::LoadingScreenFinish;
 
 using game::MessageDispatcher;
 using game::ScreenFades;
@@ -67,19 +79,6 @@ constexpr uint32_t kChunkText = 0x54585400;     // "TXT"
 constexpr uint32_t kChunkPrimary = 0x50524D00;  // "PRM"
 constexpr uint32_t kChunkPicture = 0x50494300;  // "PIC"
 
-struct MovieChunk {
-  u32_be tag;
-  u32_be size;  // To the next chunk.
-  uint8_t unknown_8[64];
-  u32_be frames;
-};
-GUEST_OFFSET(MovieChunk, frames, 72);
-
-struct UiMovieData {
-  uint8_t unknown_0[16];
-  u32_be chunks;  // The live scene's first chunk.
-};
-
 bool On() { return SBX_GET(native_race_loading); }
 
 // CourseSetup handlers.
@@ -103,39 +102,32 @@ constexpr game::Transition kCourseSetupRules[] = {
 
 uint32_t Word(uint32_t address) { return *At<u32_be>(address); }
 
-void Post(MessageDispatcher& dispatcher, uint32_t id) {
-  dispatcher.queued += 1;
-  const uint32_t slot = (dispatcher.read + dispatcher.queued - 1) % MessageDispatcher::kQueue;
-  game::Message& message = dispatcher.queue[slot];
-  message.id = id;
-  message.arguments[0] = 0;
-  message.arguments[1] = 0;
-}
+using game::QueueMessage;
 
 void DebugPrint(Guest& g, uint32_t text) {
-  g.Call(sub_821611F0, 500u, 100u, 0u, text);  // Compiled out.
+  // Compiled out in the game.
 }
 
 ScreenFades& Fades() { return *At<ScreenFades>(game::kScreenFades); }
 
 // CourseSetup::Start: returns the passes, as the fade leaves r3.
 int32_t Start(MessageDispatcher& dispatcher) {
-  Post(dispatcher, kMessageStarted);
+  QueueMessage(&dispatcher, kMessageStarted);
   game::ScreenFadesFadeIn(kFadeInPasses, 0, 0, 0, 0);
   return kFadeInPasses;
 }
 
 // CourseSetup::WaitCourse
 void WaitCourse(Guest& g, CourseSetup& setup, MessageDispatcher& dispatcher) {
-  const bool ready = g.Call(sub_820F1DF8, Word(kScenery)) != 0 &&  // Scenery::IsLoaded
+  const bool ready = (game::SceneryIsLoaded(g, At<game::SceneryManager>(Word(kScenery)))) != 0 &&  // Scenery::IsLoaded
                      Word(kTrackMesh + 8) == kLoaded && Word(kRoute + 8) == kLoaded &&
-                     g.Call(sub_8220FA18, Word(kText)) != 0 &&  // Text::IsLoaded
-                     g.Call(sub_821172C0) == 0;                 // DataTables::IsLoading
+                     game::TextIsLoaded() &&
+                     (game::TheDataTables()->loads_pending != 0) == 0;                 // DataTables::IsLoading
   if (!ready) {
     DebugPrint(g, kWaitingCourseText);
     return;
   }
-  Post(dispatcher, kMessageCourseReady);
+  QueueMessage(&dispatcher, kMessageCourseReady);
   setup.fading = 0;
 }
 
@@ -149,7 +141,7 @@ void WaitDraw(Guest& g, CourseSetup& setup, MessageDispatcher& dispatcher) {
       setup.fading = 1;
     }
   } else if (Fades().alpha[0] == kOpaque) {
-    Post(dispatcher, kMessageDrawn);
+    QueueMessage(&dispatcher, kMessageDrawn);
     setup.unknown_9608 = 0;
     setup.fading = 0;
     return;
@@ -160,18 +152,18 @@ void WaitDraw(Guest& g, CourseSetup& setup, MessageDispatcher& dispatcher) {
 // CourseSetup::Restart
 void Restart(CourseSetup& setup, MessageDispatcher& dispatcher) {
   setup.machine.state = kStateWaitCourse;
-  Post(dispatcher, kMessageCourseReady);
+  QueueMessage(&dispatcher, kMessageCourseReady);
 }
 
 // CourseSetup::EndTick
 void EndTick(Guest& g, CourseSetup& setup, MessageDispatcher& dispatcher) {
   setup.end_ticks = setup.end_ticks + 1;
-  const bool done = g.Call(sub_820F1DF8, Word(kScenery)) != 0 &&            // Scenery::IsLoaded
-                    int32_t(g.Call(sub_820C5550, Word(kCarScene))) == 1 &&  // CarScene::LoadsDone
+  const bool done = (game::SceneryIsLoaded(g, At<game::SceneryManager>(Word(kScenery)))) != 0 &&            // Scenery::IsLoaded
+                    game::CarSceneLoadsDone(g, *At<game::CarScene>(Word(kCarScene))) &&
                     g.Call(sub_8209D8D0) == 0 &&                            // Archive::QueueLength
                     setup.end_ticks > 2 && (Fades().out_count[0] | Fades().in_count[0]) == 0;
   if (done) {
-    Post(dispatcher, kMessageDone);
+    QueueMessage(&dispatcher, kMessageDone);
   } else {
     g.Call(sub_820C93A8);  // CarScene::Update
   }
@@ -181,35 +173,77 @@ int32_t LoadingScreenIndex(int32_t screen) {
   return screen == -1 ? int32_t(*At<i32_be>(kLoadingScreen)) : screen;
 }
 
-// LoadingScreen::Run
-void LoadingScreenRun(Guest& g, int32_t screen) {
-  if (screen >= kLoadingScreens) {
-    return;
-  }
-  const int32_t index = LoadingScreenIndex(screen);
-  g.Call(sub_8211E378, *guest::Element<u32_be>(kLoadingMovies, index), 0u);  // UiMovie::Run
-}
 
-// LoadingScreen::Finish
-void LoadingScreenFinish(Guest& g, int32_t screen) {
-  if (screen >= kLoadingScreens) {
-    return;
-  }
-  const int32_t index = LoadingScreenIndex(screen);
-  g.Call(sub_8211E0E0, *guest::Element<u32_be>(kLoadingMovies, index),
-         *guest::Element<u32_be>(kLoadingAnimations, index));  // UiMovie::FinishNamed
-}
 
-// UiMovie::SetFrames
-void SetFrames(UiMovieData& movie, uint32_t frames, uint32_t text_frames) {
-  for (MovieChunk* chunk = At<MovieChunk>(movie.chunks); chunk->tag != kChunkEnd;
-       chunk = At<MovieChunk>(guest::AddressOf(chunk) + chunk->size)) {
-    if (chunk->tag == kChunkText) {
-      chunk->frames = text_frames;
-    } else if (chunk->tag == kChunkPrimary || chunk->tag == kChunkPicture) {
-      chunk->frames = frames;
+// UiMovie::SetFrames: the live scene's nodes' drawing layers.
+void SetFrames(game::UiMovie& movie, uint32_t frames, uint32_t text_frames) {
+  for (game::MovieNode* node = At<game::MovieNode>(movie.live.address); node->tag != kChunkEnd;
+       node = At<game::MovieNode>(guest::AddressOf(node) + node->size)) {
+    if (node->tag == kChunkText) {
+      node->layer = int32_t(text_frames);
+    } else if (node->tag == kChunkPrimary || node->tag == kChunkPicture) {
+      node->layer = int32_t(frames);
     }
   }
+}
+
+// Set once LoadingScreen::Show has run.
+constexpr uint32_t kLoadingShown = 0x8280EE68;
+// The loading screens' texts: "now loading" (child 3) on screens 0 and 2,
+// and screen 0's tip, a pair of strings (children 9 and 10) of 14.
+constexpr uint32_t kNowLoadingText = 1201;
+constexpr uint32_t kFirstTip = 601;
+constexpr int32_t kTips = 14;
+
+void SetNodeVisible(game::UiMovie* movie, int32_t child, bool visible) {
+  game::UiMovieFindNode(movie, -1, child)->visible = visible ? 1 : 0;
+}
+
+// LoadingScreen::Show (sub_82245470): screen 0 to 2's movie (the one shown
+// from then on) back to its pose, its frames set (unless -1), its texts and
+// nodes set by screen, its animation restarted and looped. Screen 0 shows a
+// tip picked by the clock's milliseconds, or hides the tip.
+void LoadingScreenShow(Guest& g, uint32_t show_tip, uint32_t screen, int32_t frames) {
+  if (screen >= uint32_t(kLoadingScreens)) {
+    return;
+  }
+  guest::StackFrame frame(g.ctx, 144);
+  const uint32_t movie_address = *guest::Element<u32_be>(kLoadingMovies, screen);
+  game::UiMovie* movie = game::MovieAt(movie_address);
+  i32_be& shown = *At<i32_be>(kLoadingScreen);
+  shown = int32_t(screen);
+  game::ResetPose(g, movie);
+  if (frames != -1) {
+    SetFrames(*movie, uint32_t(frames), uint32_t(frames));
+  }
+  if (shown != 1) {
+    game::SetMovieText(g, movie, 3, kNowLoadingText);
+  }
+  if (shown == 0) {
+    if (show_tip != 0) {
+      game::LocalTime* time = At<game::LocalTime>(frame.Local(80));
+      g.Call(sub_82294300, time);  // Local time.
+      const uint32_t tip = uint32_t(int32_t(time->millisecond) % kTips + int32_t(kFirstTip)) * 2;
+      SetNodeVisible(movie, 9, true);
+      SetNodeVisible(movie, 10, true);
+      game::SetMovieText(g, movie, 9, tip);
+      game::SetMovieText(g, movie, 10, tip + 1);
+    } else {
+      SetNodeVisible(movie, 9, false);
+      SetNodeVisible(movie, 10, false);
+    }
+  } else if (shown == 2) {
+    SetNodeVisible(movie, 6, false);
+    SetNodeVisible(movie, 8, false);
+    SetNodeVisible(movie, 7, false);
+  }
+  const auto animation = [&] {
+    return int32_t(*guest::Element<u32_be>(kLoadingAnimations, uint32_t(int32_t(shown))));
+  };
+  game::UiMovieFinishNamed(g, movie, animation());
+  game::UiMoviePlayNamed(g, movie, animation(), 0, 0, 0, 0);
+  game::LoopLastStarted(g, movie);
+  *At<u32_be>(kLoadingShown) = 1;
 }
 
 // --- System request ---
@@ -231,10 +265,11 @@ constexpr uint32_t kRequestTextC = 0x820120EC;
 constexpr uint32_t kKind4113Text = 0x82011E5C;
 
 void Print(Guest& g, uint32_t x, uint32_t y, uint32_t color, uint32_t text) {
-  g.Call(sub_821611F0, x, y, color, text);  // Compiled out.
+  // Compiled out in the game.
 }
 
-// SystemRequest::Check: the per-kind steps stay recompiled.
+// SystemRequest::Check: the request's range and the pad's bits, then the
+// step for the net state (online_requests.cpp).
 bool CheckSystemRequest(Guest& g, uint32_t request) {
   const uint32_t value = Word(kRequestValue);
   if (value < Word(kRequestLowest) || value > Word(kRequestHighest)) {
@@ -246,26 +281,27 @@ bool CheckSystemRequest(Guest& g, uint32_t request) {
   if ((bit & Word(kRequestMaskA)) == 0 || (bit & Word(kRequestMaskB)) == 0) {
     return false;
   }
+  game::OnlineMatch* match = At<game::OnlineMatch>(request);
   switch (int32_t(Word(kRequestKind))) {
     case 0:
-      g.Call(sub_8228FCD8, request);
+      game::OnlineRequestCheckIdle(g, match);
       break;
     case 4109:
-      g.Call(sub_82290638, request);
+      game::OnlineRequestCheckRanking(g, match);
       break;
     case 4110:
-      g.Call(sub_8228FD88, request);
+      game::OnlineRequestCheckBoardRead(g, match);
       break;
     case 4111:
-      g.Call(sub_82290360, request);
+      game::OnlineRequestCheckSession(g, match);
       break;
     case 4112:
-      if (int32_t(g.Call(sub_8228EF00, request)) < 0) {
+      if (game::OnlineRequestCheckReadBoard(g, match) < 0) {
         return false;
       }
       break;
     case 4113:
-      g.Call(sub_8228EB10, request);
+      game::OnlineRequestCheckLeft(g, match);
       break;
     default:
       break;
@@ -273,7 +309,8 @@ bool CheckSystemRequest(Guest& g, uint32_t request) {
   return true;
 }
 
-// SystemRequest::Answer: the per-kind answers stay recompiled.
+// SystemRequest::Answer: the board read's answer (4112); the other kinds'
+// answers only print (compiled out).
 void AnswerRequest(Guest& g, uint32_t request) {
   Print(g, 100, 30, 0, kRequestTextA);
   Print(g, 100, 630, 0, kRequestTextB);
@@ -281,20 +318,8 @@ void AnswerRequest(Guest& g, uint32_t request) {
     Print(g, 600, 400, 1, kRequestTextC);
   }
   switch (int32_t(Word(kRequestKind))) {
-    case 0:
-      g.Call(sub_8228EA80, request);
-      break;
-    case 4109:
-      g.Call(sub_8228EFF8, request);
-      break;
-    case 4110:
-      g.Call(sub_8228F0D8, request);
-      break;
-    case 4111:
-      g.Call(sub_8228F2D0, request);
-      break;
     case 4112:
-      g.Call(sub_8228F3D0, request);
+      game::OnlineRequestAnswerReadBoard(g, At<game::OnlineMatch>(request));
       break;
     case 4113:
       Print(g, 500, 100, 0, kKind4113Text);
@@ -363,10 +388,10 @@ bool LeaveMode(Guest& g, game::RaceMode& mode, uint32_t kind) {
   if (kind < 4) {
     Race()->camera_flags |= kind < 2 ? kTitleFlag : kSessionFlag;
     if (system_link) {
-      g.Call(sub_8225E218);
+      game::SystemLinkEndSession(g);  // SystemLink::EndSession
     }
   } else if (kind == 4) {
-    g.Call(sub_8225E218);
+    game::SystemLinkEndSession(g);  // SystemLink::EndSession
     Race()->camera_flags |= kTitleFlag;
   } else if (kind < 7) {
     Race()->camera_flags |= kSessionFlag;
@@ -376,6 +401,7 @@ bool LeaveMode(Guest& g, game::RaceMode& mode, uint32_t kind) {
 
 // RaceMode::NextMode: runs every tick.
 void NextMode(Guest& g, game::RaceMode& mode, game::NextMode* next) {
+  guest::StackFrame frame(g.ctx, 112);  // The original's, so ModeAfterRace's frame sits as it did.
   next->change = 0;
   next->mode = 0;
   const bool initialized = mode.initialized != 0;
@@ -395,9 +421,12 @@ void NextMode(Guest& g, game::RaceMode& mode, game::NextMode* next) {
 }
 
 // CourseSetup::Init
-void InitCourseSetup(CourseSetup& setup) {
+void InitCourseSetup(guest::Guest& g, CourseSetup& setup) {
+  static constexpr game::FunctorSlots kSlots[] = {
+      {228, 356}, {164, 452}, {292, 580}, {100, 516}, {132, 388}, {740, 420}, {772, 484},
+      {196, 548}, {708, 612}, {260, 676}, {324, 644}};
   setup.machine.state = 1;
-  game::AddTransitions(&setup.machine, guest::AddressOf(&setup), kCourseSetupRules);
+  game::AddTransitionsOnFrame(g, &setup.machine, guest::AddressOf(&setup), kCourseSetupRules, kSlots, 864);
   setup.end_ticks = 0;
 }
 
@@ -410,6 +439,28 @@ void InitCourseSetup(CourseSetup& setup) {
     return;                             \
   }                                     \
   Guest g(ctx, base);
+
+namespace game {
+
+// LoadingScreen::Finish
+void LoadingScreenFinish(Guest& g, int32_t screen) {
+  if (screen >= kLoadingScreens) {
+    return;
+  }
+  const int32_t index = LoadingScreenIndex(screen);
+  game::UiMovieFinishNamed(g, At<UiMovie>(*guest::Element<u32_be>(kLoadingMovies, index)), int32_t(*guest::Element<u32_be>(kLoadingAnimations, index)));  // UiMovie::FinishNamed
+}
+
+// LoadingScreen::Run
+void LoadingScreenRun(Guest& g, int32_t screen) {
+  if (screen >= kLoadingScreens) {
+    return;
+  }
+  const int32_t index = LoadingScreenIndex(screen);
+  g.Call(sub_8211E378, *guest::Element<u32_be>(kLoadingMovies, index), 0u);  // UiMovie::Run
+}
+
+}  // namespace game
 
 // CourseSetup::OnCourseReady: r3 the set-up. Returns it.
 extern "C" REX_FUNC(sub_8214F450) {
@@ -469,10 +520,17 @@ extern "C" REX_FUNC(sub_82245618) {
   LoadingScreenFinish(g, ctx.r3.s32);
 }
 
+// LoadingScreen::Show: r3 show the tip (screen 0), r4 the screen, r5 the
+// movie's frames or -1.
+extern "C" REX_FUNC(sub_82245470) {
+  SBX_RACE_LOADING_FALLBACK(sub_82245470)
+  LoadingScreenShow(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32);
+}
+
 // UiMovie::SetFrames: r3 the movie, r4 the frames, r5 the text's.
 extern "C" REX_FUNC(sub_8228DF18) {
   SBX_RACE_LOADING_FALLBACK(sub_8228DF18)
-  SetFrames(*At<UiMovieData>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+  SetFrames(*At<game::UiMovie>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // RaceMode steps: r3 the mode's interface at +32. sub_8214F848 also takes r4 the kind.
@@ -524,5 +582,15 @@ extern "C" REX_FUNC(sub_82290810) {
 // CourseSetup::Init: r3 the set-up.
 extern "C" REX_FUNC(sub_8214FE68) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FE68)
-  InitCourseSetup(*At<CourseSetup>(ctx.r3.u32));
+  InitCourseSetup(g, *At<CourseSetup>(ctx.r3.u32));
+}
+
+// Empty functions (a lone return; nothing in the image refers to them).
+extern "C" REX_FUNC(sub_8224546C) {
+  SBX_RACE_LOADING_FALLBACK(sub_8224546C)
+  (void)g;
+}
+extern "C" REX_FUNC(sub_82245654) {
+  SBX_RACE_LOADING_FALLBACK(sub_82245654)
+  (void)g;
 }

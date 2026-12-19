@@ -4,6 +4,7 @@
 #include "online/online.h"
 
 #include "base/log.h"
+#include "base/paths.h"
 #include "base/settings.h"
 #include "guest.h"
 #include "online/host_net.h"
@@ -11,13 +12,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <thread>
 
 SBX_SETTING_STRING(online_backend, "eos", "Online", "General",
                    "EOS, LAN or off. EOS needs eos/config.ini (else LAN).",
                    sbx::kRestart);
-SBX_SETTING_STRING(online_name, "", "Online", "General",
-                   "Empty: this PC's user name. 15 characters at most.");
 SBX_SETTING_INT(online_region, 0, "Online", "General",
                 "Xbox Live country code for the lobby flag. 0: none.");
 SBX_SETTING_BOOL(online_log, false, "Logging", "Online", "Sessions and peers.");
@@ -89,7 +89,11 @@ void Pump() {
 }
 
 std::string LocalName() {
-  std::string chosen = SBX_GET(online_name);
+  // The profile's name (its folder's); without a profile, this PC's user name.
+  std::filesystem::path folder = paths::ProfileFolder();
+  if (!folder.empty() && !folder.has_filename()) folder = folder.parent_path();
+  const std::u8string profile = folder.filename().u8string();
+  std::string chosen(profile.begin(), profile.end());
   if (chosen.empty()) {
     const char* user = std::getenv("USERNAME");
     if (!user) user = std::getenv("USER");

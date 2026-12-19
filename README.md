@@ -100,6 +100,12 @@ the WSL build, logs and releases are in [docs/build_run.md](docs/build_run.md).
   specs.
 - [Shutokō Battle Discord](https://discord.gg/n4FvF3VkHQ): the series'
   community, for support and feedback.
+- XboxKit (MIT): the `.hash` disc file lists the launcher checks installs
+  against.
+- The ZArchive format by Exzap (MIT-0): the `.zar` disc images the launcher reads.
+- [zstd](https://github.com/facebook/zstd) (BSD), [libmspack](https://www.cabextract.org.uk/libmspack/)
+  (LGPL 2.1, the LZX decoder) and [bc7enc_rdo](https://github.com/richgel999/bc7enc_rdo) (MIT or public
+  domain, the vinyl sheet's BC7) in `sbx_pc/thirdparty/`.
 
 ## Documentation (This is written by LLMs primarily for LLMs)
 

@@ -3,10 +3,15 @@
 // ScreenPages block; the options screen's pages are another.
 
 #include "base/settings.h"
+#include "game/front_end_movies.h"
 #include "game/menu.h"
+#include "game/options_pages.h"
 #include "game/options_load_save.h"
 #include "game/race_screens.h"
+#include "game/save_data.h"
 #include "game/save_interface.h"
+#include "game/ui_movie_nodes.h"
+#include "game/ui_movie_text.h"
 
 SBX_SETTING_BOOL(native_options_load_save, true, "Overrides", "Data and Saves",
                  "Options screen load and save pages.");
@@ -86,15 +91,7 @@ ScreenPages* Pages(uint32_t global) { return At<ScreenPages>(*At<u32_be>(global)
 OptionsScreen* Options() { return At<OptionsScreen>(*At<u32_be>(kOptionsScreen)); }
 MenuCursor* DialogMenu() { return At<MenuCursor>(*At<u32_be>(kDialogMenu)); }
 
-void ShowPage(ScreenPages* pages, int32_t next, int32_t pending, int32_t pending_after) {
-  if (pages->page != next) {
-    pages->unknown_8 = pages->page;
-  }
-  pages->pending = pending;
-  pages->pending_after = pending_after;
-  pages->next = next;
-  pages->page = -1;
-}
+using game::StartTransition;
 
 void SetSubPage(const LoadSavePage& page, int32_t sub_page) {
   ScreenPages* pages = Pages(page.sub_pages);
@@ -109,7 +106,7 @@ void SetSubPage(const LoadSavePage& page, int32_t sub_page) {
 // LoadPage::SetDialog and SavePage::SetDialog (sub_821B9D88, sub_821B9C38)
 void SetDialog(const LoadSavePage& page, int32_t kind, uint32_t dialog) {
   if (dialog <= kWaitDialog) {
-    ShowPage(Pages(kScreenPages), page.page, page.dialog_step, page.dialog_step_after);
+    StartTransition(Pages(kScreenPages), page.dialog_step, page.dialog_step_after, page.page);
     SetSubPage(page, int32_t(dialog) + 1);
     Options()->*page.dialog = int32_t(dialog);
   }
@@ -121,9 +118,9 @@ void RequestDevice(Guest& g) { g.Call(sub_8228CD98, kPlayer); }  // SaveSlots::R
 
 // MenuCursor::Update. True when the cursor moved.
 bool StepMenu(Guest& g, const LoadSavePage& page) {
-  g.Call(sub_82184468, DialogMenu());
+  game::MenuCursorUpdate(g, DialogMenu());
   if (DialogMenu()->moved != 0) {
-    ShowPage(Pages(kScreenPages), page.page, page.move_step, -1);
+    StartTransition(Pages(kScreenPages), page.move_step, -1, page.page);
     PlaySound(g, kMoveSound);
     return true;
   }
@@ -131,7 +128,7 @@ bool StepMenu(Guest& g, const LoadSavePage& page) {
 }
 
 bool Pressed(Guest& g, uint32_t action) {
-  return g.Call(sub_821843C8, DialogMenu(), action) != 0;  // MenuCursor::Pressed
+  return game::MenuCursorPressed(g, DialogMenu(), action);
 }
 
 // LoadPage::CheckDevice and SavePage::CheckDevice (sub-page 0)
@@ -247,7 +244,7 @@ void SaveAnswer(Guest& g) {
 // Note kind 3 (no device at the start) asks for a device by itself after
 // 45 ticks.
 bool NoteTimedOut(Guest& g, const LoadSavePage& page) {
-  g.Call(sub_82184468, DialogMenu());  // MenuCursor::Update
+  game::MenuCursorUpdate(g, DialogMenu());
   OptionsScreen* options = Options();
   options->*page.ticks += 1;
   if (options->*page.ticks >= 45 && options->*page.kind == 3) {
@@ -355,6 +352,59 @@ void SaveWait(Guest& g) {
   }
 }
 
+// LoadPage::Wait (sub-page 3): kind 0 is the check; kinds 1 to 8 the load.
+// A failed load asks about the device (sub-page 6) when the device was
+// changed; a finished one takes the loaded save when it has cars and reads
+// the settings again.
+void LoadWait(Guest& g) {
+  constexpr uint32_t kSlotState8 = 8;  // A SaveSlots state the wait leaves alone.
+  constexpr int32_t kDeviceChanged = 4;  // SaveSlots::Failure
+  constexpr uint32_t kSaveBuffers = 0x8280F1F8;  // SaveBuffers
+  const LoadSavePage& page = kLoadPage;
+  guest::StackFrame frame(g.ctx, 96);  // The original's, for its callees.
+  const uint32_t state = g.Call(sub_8228CDD0, kPlayer);  // SaveSlots::State
+  if (state == kSlotNoDevice) {
+    SetDialog(page, 4, kQuestionDialog);
+    return;
+  }
+  OptionsScreen* options = Options();
+  options->load_ticks += 1;
+  if (options->load_ticks < 90) {
+    return;
+  }
+  const uint32_t kind = uint32_t(int32_t(options->load_kind));
+  if (kind == 0) {
+    switch (g.Call(sub_8228D038, kPlayer)) {  // GameData::Check
+      case 0:
+      case 2:
+        SetDialog(page, 5, kNoteDialog);
+        break;
+      case 1:
+        SetDialog(page, 1, kQuestionDialog);
+        break;
+    }
+  } else if (kind < 9 && state != kSlotState8) {
+    if (state == kSlotFailed) {
+      const int32_t failure = int32_t(g.Call(sub_8228CE08, kPlayer));  // SaveSlots::Failure
+      g.Call(sub_8228CE40, kPlayer);  // SaveSlots::AcknowledgeFailure
+      if (failure == kDeviceChanged) {
+        SetSubPage(page, kDeviceAnswer);
+      }
+    } else if (state == kSlotReady) {
+      game::SaveData* save = game::SaveDataOf(kPlayer);
+      const game::SaveBuffers* buffers = At<game::SaveBuffers>(*At<u32_be>(kSaveBuffers));
+      const game::SaveData* loaded = At<game::SaveData>(buffers->game_data);
+      if (loaded->garage.list.count != 0) {
+        g.Call(sub_8258CB90, save, loaded, game::SaveBuffers::kGameDataBytes);  // memcpy
+        SetDialog(page, 9, kNoteDialog);
+        game::ReloadSettings(g);
+      } else {
+        SetDialog(page, 12, kNoteDialog);
+      }
+    }
+  }
+}
+
 // LoadPage::DeviceAnswer (sub-page 6): GameData::Find gives 3 none,
 // 7 good, 8 damaged.
 void LoadDeviceAnswer(Guest& g) {
@@ -370,7 +420,7 @@ void LoadDeviceAnswer(Guest& g) {
 
 // LoadPage::Close and SavePage::Close (sub-page 4)
 void ClosePage(const LoadSavePage& page) {
-  ShowPage(Pages(kScreenPages), -1, page.close_step, -1);
+  StartTransition(Pages(kScreenPages), page.close_step, -1, -1);
   Options()->page_closing = 1;
 }
 
@@ -384,17 +434,17 @@ uint32_t LeavePage(Guest& g, const LoadSavePage& page, u32_be* started) {
   guest::StackFrame frame(g.ctx, 128);
   u32_be* key = &At<LeaveFrame>(frame.Local(0))->movie_key;
   *key = kOptionsMovie;
-  const uint32_t movie = *At<u32_be>(g.Call(sub_8211B5C0, kMovieTable, key));  // UiMovies::Find
+  const uint32_t movie = *At<u32_be>(game::FindPair(At<game::MoviePairs>(kMovieTable), *key));  // UiMovies::Find
   if (*started == 0) {
     const int32_t row = DialogMenu()->row;
-    g.Call(sub_8211E0E0, movie, page.first_movie_label);  // UiMovie::Finish
-    g.Call(sub_8211E0E0, movie, page.cursor_movie_labels + uint32_t(row));
+    game::UiMovieFinishNamed(g, At<game::UiMovie>(movie), int32_t(page.first_movie_label));  // UiMovie::Finish
+    game::UiMovieFinishNamed(g, At<game::UiMovie>(movie), int32_t(page.cursor_movie_labels + uint32_t(row)));
     g.Call(sub_8211DB38, movie, -1, page.leave_animation, 0u, 0u, 0u, 0u);  // UiMovie::Play
     g.Call(sub_821C3180);  // Options::SetUpCategoryPage
     *started = 1;
   }
   if (g.Call(sub_8211E378, movie, 0u) == 0) {  // UiMovie::Run
-    ShowPage(Pages(kScreenPages), 0, 5, -1);
+    StartTransition(Pages(kScreenPages), 5, -1, 0);
     Pages(kScreenPages)->unknown_24 = 0;
     game::DestroySaveBuffers(g);
   }
@@ -441,6 +491,12 @@ SBX_SUB_PAGE(821BA268, SaveWait(g))                // SavePage::Wait
 SBX_SUB_PAGE(821B8998, ClosePage(kSavePage))       // SavePage::Close
 
 #undef SBX_SUB_PAGE
+
+// LoadPage::Wait (sub-page 3); r3 isn't read.
+extern "C" REX_FUNC(sub_821C0B80) {
+  SBX_OPTIONS_LOAD_SAVE_FALLBACK(sub_821C0B80)
+  LoadWait(g);
+}
 
 // OptionsSavePages::Cancel (sub-page 5 of both pages)
 extern "C" REX_FUNC(sub_821B89E0) {

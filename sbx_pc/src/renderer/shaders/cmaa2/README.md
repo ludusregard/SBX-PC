@@ -7,4 +7,4 @@ and http://www.apache.org/licenses/LICENSE-2.0).
 
 `../compile_cmaa2.py` patches it for Vulkan as it compiles it (listed at the
 top of that script) into `../../generated_cmaa2.h`, used by `--cmaa2`
-(`ApplyCmaa2` in `../../passes.cpp`).
+(`ApplyCmaa2` in `../../passes_post.cpp`).

@@ -103,6 +103,7 @@ def table_entry(e, port):
     lines = ["  {ShaderStage::%s, 0x%016Xull, %d, k_game_%s, std::size(k_game_%s), \"%s\"," % (
         stage, e["lookup_hash"], len(port.s.words), e["name"], e["name"], e["title"])]
     lines.append("   {{%s}}, %d," % (", ".join(str(f.address) for f in port.vfetches), len(port.vfetches)))
+    lines.append("   {{%s}}," % ", ".join("{0x%08X, 0x%08X}" % f.words[:2] for f in port.vfetches))
     lines.append("   {{%s}}, %d," % (", ".join("{%d, %s, %s}" % (fc, "true" if dim == 3 else "false",
                                                                 "true" if signed else "false")
                                              for fc, dim, signed in port.textures), len(port.textures)))

@@ -11,7 +11,7 @@ layout(push_constant) uniform Constants {
 
 layout(location = 0) out vec4 color_out;
 
-// Must match ShaderIdColor in passes.cpp (overlay legend).
+// Must match ShaderIdColor in passes_debug.cpp (overlay legend).
 vec3 IdColor(uint id) {
   uint h = id;
   h ^= h >> 16;

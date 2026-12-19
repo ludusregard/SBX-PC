@@ -274,14 +274,21 @@ struct SpecBlock2 {
     struct {
       uint8_t unknown_0_b[8];
       u32_be displacement;
-      uint8_t unknown_12[56];
+      f32_be unknown_12;  // The dealer shows it as a whole number.
+      f32_be unknown_16;
+      f32_be unknown_20;  // The dealer shows it with string 437.
+      f32_be unknown_24;
+      uint8_t unknown_28[40];
       uint8_t engine_type;  // Cylinders: 0 three, 1 four, 2 six...; race event kind 34 looks for 7.
       uint8_t turbo;
       uint8_t unknown_70[18];
       u32_be model_year;  // Race event kind 36: 1990 to 1999.
       u32_be unknown_92;  // Race event kind 37: 4, with unknown_96 0.
       u32_be unknown_96;
-      uint8_t unknown_100[20];
+      u32_be unknown_100;  // Shown by the car settings screen (its data's +600).
+      u32_be value;  // The car's value, a garage car's first (Car::SpecValue).
+      u32_be unknown_108;  // A garage car's +1880 (Car::SetModelAndClass).
+      uint8_t unknown_112[8];
       u32_be unknown_120;  // Set: race event kind 49 counts a level of 0.
       uint8_t unknown_124[5];
       uint8_t unknown_129;  // Race event kind 32 matches one of its arguments.
@@ -300,9 +307,12 @@ GUEST_OFFSET(SpecBlock2, uses_car0_parts, 131);
 GUEST_OFFSET(SpecBlock2, block_132, 132);
 GUEST_OFFSET(SpecBlock2, words_300, 300);
 GUEST_OFFSET(SpecBlock2, displacement, 8);
+GUEST_OFFSET(SpecBlock2, unknown_20, 20);
+GUEST_OFFSET(SpecBlock2, unknown_28, 28);
 GUEST_OFFSET(SpecBlock2, engine_type, 68);
 GUEST_OFFSET(SpecBlock2, turbo, 69);
 GUEST_OFFSET(SpecBlock2, model_year, 88);
+GUEST_OFFSET(SpecBlock2, value, 104);
 GUEST_OFFSET(SpecBlock2, unknown_120, 120);
 GUEST_OFFSET(SpecBlock2, unknown_129, 129);
 GUEST_OFFSET(SpecBlock2, ride_height_steps, 300);
@@ -553,5 +563,7 @@ CarSpec* CarSpecOf(uint32_t id);
 // Params::FirstWheelOfModel (sub_820C9C80): first record + 1, or 0 for a
 // model below 1.
 uint32_t FirstWheelOfModel(int32_t model);
+SpecWheel* ParamsGetWheel(int32_t n);
+void UnloadBootData(guest::Guest& g);
 
 }  // namespace game

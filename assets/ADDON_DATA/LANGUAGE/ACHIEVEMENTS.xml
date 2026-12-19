@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The achievements' texts for the languages (system/achievements.h). Each
+     achievement's names, descriptions and locked texts by language; the pictures
+     still come from the player's disc at install (ACHIEVEMENTS/<SBX|ITC>).
+     Sources: "ja" is SBX's own (its executable's achievement table; one
+     missing mark fixed in 24). "en" is a translation of it, keeping the rival
+     names of the other disc's published English text. <Secret> is the text
+     shown for a hidden achievement (no "shown before unlocked" flag) until it
+     unlocks: SBX's own wording. -->
+<Achievements Language="en">
+  <Secret>
+    <Text Language="en" Name="Secret achievement" Description="Keep playing to unlock this achievement." />
+    <Text Language="ja" Name="シークレット実績" Description="プレイを続けるとこの実績のロックが解除されます。" />
+  </Secret>
+  <Achievement Id="2" Points="10" Flags="0xE">
+    <Text Language="en" Name="Defeat Bloodhound" Description="Defeated Bloodhound." Locked="Unlocked by defeating the rival Bloodhound." />
+    <Text Language="ja" Name="ブラッドハウンドを撃破" Description="”ブラッドハウンド”を撃破しました。" Locked="ライバル”ブラッドハウンド”を倒すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="3" Points="10" Flags="0xE">
+    <Text Language="en" Name="Defeat Midnight Cinderella" Description="Defeated Midnight Cinderella." Locked="Unlocked by defeating the rival Midnight Cinderella." />
+    <Text Language="ja" Name="１２時過ぎのシンデレラを撃破" Description="”１２時過ぎのシンデレラ”を撃破しました。" Locked="ライバル”１２時過ぎのシンデレラ”を倒すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="4" Points="10" Flags="0xE">
+    <Text Language="en" Name="Defeat Platinum Prince" Description="Defeated Platinum Prince." Locked="Unlocked by defeating the rival Platinum Prince." />
+    <Text Language="ja" Name="白銀の貴公子を撃破" Description="”白銀の貴公子”を撃破しました。" Locked="ライバル”白銀の貴公子”を倒すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="5" Points="20" Flags="0xE">
+    <Text Language="en" Name="Defeat Garnet Dawn" Description="Defeated Garnet Dawn." Locked="Unlocked by defeating the rival Garnet Dawn." />
+    <Text Language="ja" Name="夜明けのガーネットを撃破" Description="”夜明けのガーネット”を撃破しました。" Locked="ライバル”夜明けのガーネット”を倒すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="6" Points="20" Flags="0xE">
+    <Text Language="en" Name="Defeat Silent Cassiopeia" Description="Defeated Silent Cassiopeia." Locked="Unlocked by defeating the rival Silent Cassiopeia." />
+    <Text Language="ja" Name="沈黙のカシオペアを撃破" Description="”沈黙のカシオペア”を撃破しました。" Locked="ライバル”沈黙のカシオペア”を倒すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="7" Points="20" Flags="0xE">
+    <Text Language="en" Name="Defeat Azure Sniper" Description="Defeated Azure Sniper." Locked="Unlocked by defeating the rival Azure Sniper." />
+    <Text Language="ja" Name="紺碧のスナイパーを撃破" Description="”紺碧のスナイパー”を撃破しました。" Locked="ライバル”紺碧のスナイパー”を倒すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="8" Points="30" Flags="0x6">
+    <Text Language="en" Name="Defeat Skull Bullet" Description="Defeated Skull Bullet." Locked="" />
+    <Text Language="ja" Name="スカールパレットを撃破" Description="”スカールパレット”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="9" Points="50" Flags="0x6">
+    <Text Language="en" Name="Defeat a Phantom9 Member" Description="Defeated a member of Phantom9." Locked="" />
+    <Text Language="ja" Name="Phantom9のメンバーを撃破" Description="”Phantom9”のメンバーを撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="10" Points="50" Flags="0x6">
+    <Text Language="en" Name="Defeat Snake Eyes" Description="Defeated Snake Eyes." Locked="" />
+    <Text Language="ja" Name="スネークアイズを撃破" Description="”スネークアイズ”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="11" Points="30" Flags="0x6">
+    <Text Language="en" Name="Defeat Crimson Devil" Description="Defeated Crimson Devil." Locked="" />
+    <Text Language="ja" Name="紅の悪魔を撃破" Description="”紅の悪魔”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="12" Points="30" Flags="0x6">
+    <Text Language="en" Name="Defeat Melancholy Angel" Description="Defeated Melancholy Angel." Locked="" />
+    <Text Language="ja" Name="ユウウツな天使を撃破" Description="”ユウウツな天使”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="13" Points="30" Flags="0x6">
+    <Text Language="en" Name="Defeat D3" Description="Defeated D3." Locked="" />
+    <Text Language="ja" Name="Ｄ３を撃破" Description="”Ｄ３”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="14" Points="30" Flags="0x6">
+    <Text Language="en" Name="Defeat White Charisma" Description="Defeated White Charisma." Locked="" />
+    <Text Language="ja" Name="白いカリスマを撃破" Description="”白いカリスマ”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="15" Points="60" Flags="0x1">
+    <Text Language="en" Name="Defeat King Speed" Description="Defeated King Speed." Locked="" />
+    <Text Language="ja" Name="迅帝を撃破" Description="”迅帝”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="16" Points="100" Flags="0x1">
+    <Text Language="en" Name="Defeat ???" Description="Defeated ???." Locked="" />
+    <Text Language="ja" Name="？？？を撃破" Description="”？？？”を撃破しました。" Locked="" />
+  </Achievement>
+  <Achievement Id="17" Points="40" Flags="0xE">
+    <Text Language="en" Name="C1 Inner Loop Time Attack" Description="Finished C1 Inner Loop in under 5'00&quot;000." Locked="Unlocked by finishing C1 Inner Loop in under 5'00&quot;000 in Time Attack." />
+    <Text Language="ja" Name="C１内回りのタイムアタック制覇" Description="C１内回りを５'００''０００以内で走りきりました。" Locked="C１内回りのタイムアタックで５'００''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="18" Points="40" Flags="0xE">
+    <Text Language="en" Name="C1 Outer Loop Time Attack" Description="Finished C1 Outer Loop in under 5'00&quot;000." Locked="Unlocked by finishing C1 Outer Loop in under 5'00&quot;000 in Time Attack." />
+    <Text Language="ja" Name="C１外回りのタイムアタック制覇" Description="C１外回りを５'００''０００以内で走りきりました。" Locked="C１外回りのタイムアタックで５'００''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="19" Points="40" Flags="0xE">
+    <Text Language="en" Name="Shinkanjo Counterclockwise Time Attack" Description="Finished Shinkanjo Counterclockwise in under 6'00&quot;000." Locked="Unlocked by finishing Shinkanjo Counterclockwise in under 6'00&quot;000 in Time Attack." />
+    <Text Language="ja" Name="新環状左回りのタイムアタック制覇" Description="新環状左回りを６'００''０００以内で走りきりました。" Locked="新環状左回りのタイムアタックで６'００''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="20" Points="40" Flags="0xE">
+    <Text Language="en" Name="Shinkanjo Clockwise Time Attack" Description="Finished Shinkanjo Clockwise in under 6'00&quot;000." Locked="Unlocked by finishing Shinkanjo Clockwise in under 6'00&quot;000 in Time Attack." />
+    <Text Language="ja" Name="新環状右回りのタイムアタック制覇" Description="新環状右回りを６'００''０００以内で走りきりました。" Locked="新環状右回りのタイムアタックで６'００''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="21" Points="40" Flags="0xE">
+    <Text Language="en" Name="Route 3 Shibuya Time Attack" Description="Finished Route 3 Shibuya in under 3'30&quot;000." Locked="Unlocked by finishing Route 3 Shibuya in under 3'30&quot;000 in Time Attack." />
+    <Text Language="ja" Name="３号渋谷線のタイムアタック制覇" Description="３号渋谷線を３'３０''０００以内で走りきりました。" Locked="３号渋谷線のタイムアタックで３'３０''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="22" Points="40" Flags="0xE">
+    <Text Language="en" Name="Route 4 Shinjuku Time Attack" Description="Finished Route 4 Shinjuku in under 6'00&quot;000." Locked="Unlocked by finishing Route 4 Shinjuku in under 6'00&quot;000 in Time Attack." />
+    <Text Language="ja" Name="４号新宿線のタイムアタック制覇" Description="４号新宿線を６'００''０００以内で走りきりました。" Locked="４号新宿線のタイムアタックで６'００''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="23" Points="40" Flags="0xE">
+    <Text Language="en" Name="Full Loop Counterclockwise Time Attack" Description="Finished Full Loop Counterclockwise in under 16'30&quot;000." Locked="Unlocked by finishing Full Loop Counterclockwise in under 16'30&quot;000 in Time Attack." />
+    <Text Language="ja" Name="全周左回りのタイムアタック制覇" Description="全周左回りを１６'３０''０００以内で走りきりました。" Locked="全周左回りのタイムアタックで１６'３０''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="24" Points="40" Flags="0xE">
+    <Text Language="en" Name="Full Loop Clockwise Time Attack" Description="Finished Full Loop Clockwise in under 16'30&quot;000." Locked="Unlocked by finishing Full Loop Clockwise in under 16'30&quot;000 in Time Attack." />
+    <Text Language="ja" Name="全周右回りのタイムアタック制覇" Description="全周右回りを１６'３０''０００以内で走りきりました。" Locked="全周右回りのタイムアタックで１６'３０''０００以内のタイムを出すことで達成できます。" />
+  </Achievement>
+  <Achievement Id="25" Points="10" Flags="0xE">
+    <Text Language="en" Name="First Ranked Online Win" Description="Won your first ranked online battle." Locked="Unlocked by winning a ranked online battle." />
+    <Text Language="ja" Name="ネットワークバトルのランクマッチで初勝利" Description="ネットワークバトルのランクマッチで初勝利を達成しました。" Locked="ネットワークバトルのランクマッチで１勝することで達成できます。" />
+  </Achievement>
+  <Achievement Id="26" Points="20" Flags="0xE">
+    <Text Language="en" Name="10 Ranked Online Wins" Description="Won 10 ranked online battles in total." Locked="Unlocked by winning 10 ranked online battles." />
+    <Text Language="ja" Name="ネットワークバトルのランクマッチで１０勝" Description="ネットワークバトルのランクマッチで通算１０勝を達成しました。" Locked="ネットワークバトルのランクマッチで１０勝をすることで達成できます。" />
+  </Achievement>
+  <Achievement Id="27" Points="50" Flags="0xE">
+    <Text Language="en" Name="50 Ranked Online Wins" Description="Won 50 ranked online battles in total." Locked="Unlocked by winning 50 ranked online battles." />
+    <Text Language="ja" Name="ネットワークバトルのランクマッチで５０勝" Description="ネットワークバトルのランクマッチで通算５０勝を達成しました。" Locked="ネットワークバトルのランクマッチで５０勝をすることで達成できます。" />
+  </Achievement>
+  <Achievement Id="28" Points="100" Flags="0xE">
+    <Text Language="en" Name="100 Ranked Online Wins" Description="Won 100 ranked online battles in total." Locked="Unlocked by winning 100 ranked online battles." />
+    <Text Language="ja" Name="ネットワークバトルのランクマッチで１００勝" Description="ネットワークバトルのランクマッチで通算１００勝を達成しました。" Locked="ネットワークバトルのランクマッチで１００勝をすることで達成できます。" />
+  </Achievement>
+</Achievements>

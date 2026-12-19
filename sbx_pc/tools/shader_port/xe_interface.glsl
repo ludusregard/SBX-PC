@@ -360,16 +360,25 @@ uint xe_vf_needed_words(uint format, uint used) {
   return used;
 }
 
+// swizzle: where each result component comes from, 3 bits each from x: 0-3 a
+// component of the format, 4 for 0, 5 for 1 (a 3-component position's w is 1,
+// a color's bytes are in another order).
+const uint kXeVfSwizzleNone = 0x688u;
 // used: the result components the shader reads (a bit each).
 vec4 xe_vfetch(uint fetch_constant, int offset, uint stride, uint format, uint flags,
-               int exp_adjust, float index, uint used) {
+               int exp_adjust, uint swizzle, float index, uint used) {
+  uint read = 0u;  // the format's components
+  for (int c = 0; c < 4; c++) {
+    uint from = bitfieldExtract(swizzle, 3 * c, 3);
+    if ((used & (1u << c)) != 0u && from < 4u) read |= 1u << from;
+  }
   uint word_0 = xe_fetch_word(fetch_constant * 2u), word_1 = xe_fetch_word(fetch_constant * 2u + 1u);
   int address = int(word_0 >> 2u);
   if (stride != 0u) {
     precise float i = (flags & kXeVfIndexRounded) != 0u ? index + 0.5 : index;
     address += int(floor(i)) * int(stride);
   }
-  uint needed = xe_vf_needed_words(format, used);
+  uint needed = xe_vf_needed_words(format, read);
   uvec4 w = uvec4(0u);
   for (int i = 0; i < 4; i++) {
     if ((needed & (1u << i)) != 0u) {
@@ -415,7 +424,12 @@ vec4 xe_vfetch(uint fetch_constant, int offset, uint stride, uint format, uint f
   }
   // Components past the format's are 0.
   for (uint c = xe_vf_component_count(format); c < 4u; c++) r[c] = 0.0;
-  precise vec4 result = r * ldexp(1.0, exp_adjust);
+  precise vec4 scaled = r * ldexp(1.0, exp_adjust);
+  vec4 result;
+  for (int c = 0; c < 4; c++) {
+    uint from = bitfieldExtract(swizzle, 3 * c, 3);
+    result[c] = from < 4u ? scaled[from] : (from == 5u ? 1.0 : 0.0);
+  }
   return result;
 }
 

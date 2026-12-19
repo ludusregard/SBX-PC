@@ -4,10 +4,17 @@
 // and UI movies stay recompiled or in their own subsystems.
 
 #include "game/car_makers.h"
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/car_spec.h"
+#include "game/front_end_movies.h"
+#include "game/load_poll.h"
+#include "game/physics.h"
 #include "game/race_setup.h"
+#include "game/scene.h"
 #include "game/scene_models.h"
+#include "game/ui_movie_nodes.h"
+#include "game/ui_movie_text.h"
 #include "hooks/unlock_cut_cars.h"
 
 #include <bit>
@@ -16,6 +23,9 @@
 
 SBX_SETTING_BOOL(native_car_makers, true, "Overrides", "Cars",
                  "Garage stage car setup and records.");
+SBX_SETTING_BOOL(rival_list_decals, true, "Game", "Cars",
+                 "Rival cars on the rival list's stand show their vinyls and stickers (the "
+                 "original never draws them).");
 
 namespace {
 
@@ -25,6 +35,7 @@ using game::CarDealerEntry;
 using game::CarDealerList;
 using game::CarOptions;
 using game::CarSetupWords;
+using game::GarageCar;
 using game::GarageStage;
 using game::GarageStageHolder;
 using game::Paint;
@@ -38,6 +49,7 @@ using game::Tire;
 using game::TuningScreen;
 using game::Vector;
 using game::WheelColor;
+using game::kGarageCars;
 using guest::AddressOf;
 using guest::At;
 using guest::Element;
@@ -45,22 +57,6 @@ using guest::f32_be;
 using guest::Guest;
 using guest::u32_be;
 
-// A garage car; two are kept back to back.
-struct GarageCar {
-  uint8_t car[1880];  // The car itself (Car::Reset).
-  u32_be unknown_1880;
-  f32_be unknown_1884[2];
-  u32_be unknown_1892[2];
-  struct Settings {
-    u32_be words[15];
-  } settings;  // Copied from the defaults at 0x826B2D24.
-  u32_be unknown_1960;
-  u32_be unknown_1964;
-};
-GUEST_SIZE(GarageCar, 1968);
-GUEST_OFFSET(GarageCar, settings, 1900);
-
-constexpr uint32_t kGarageCars = 0x8280DEC8;
 constexpr uint32_t kDefaultSettings = 0x826B2D24;
 
 constexpr uint32_t kCarScene = 0x826B2B24;    // [it] the car scene (writable)
@@ -86,22 +82,10 @@ constexpr float kDegreesToRadians = std::bit_cast<float>(0x3C8EFA35u);  // At 0x
 
 bool On() { return SBX_GET(native_car_makers); }
 
-// A float truncated to an integer as the 360 does it (fctiwz): NaN and
-// values below the range give INT_MIN, values above it INT_MAX.
-int32_t Truncate(double value) {
-  if (std::isnan(value) || value <= double(INT32_MIN)) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
-
 // --- The garage cars ---------------------------------------------------------
 
 void ResetGarageCar(Guest& g, GarageCar* car) {
-  g.Call(sub_820CD590, car->car);  // Car::Reset
+  game::race_setup::ClearCar(g, reinterpret_cast<Car*>(car->car));
   car->unknown_1880 = 0;
   car->unknown_1884[0] = 0.0f;
   car->unknown_1884[1] = 0.0f;
@@ -187,7 +171,7 @@ void SetWheels(SceneModelRecord& record, Car& car) {
   for (int rear = 0; rear < 2; rear++) {
     const Tire& tire = rear ? car.setup.rear_tire : car.setup.front_tire;
     game::Record12& size = rear ? wheels.unknown_56 : wheels.unknown_44;
-    size.unknown_0 = Truncate(float(tire.rim_diameter));
+    size.unknown_0 = base::TruncateToInt32(float(tire.rim_diameter));
     size.unknown_4 = float(tire.width) * 1000.0f;
     size.unknown_8 = float(tire.aspect_ratio) * 100.0f;
   }
@@ -332,7 +316,7 @@ void SetInterior(Guest& g, SceneModelRecord& record, const Car& car) {
   const auto& level = car.setup.aero_levels;
   game::CockpitRecord& cockpit = record.cockpit;
   game::InteriorRecord& interior = record.interior;
-  g.Call(sub_820D3100, &cockpit);  // CockpitRecord::Reset
+  game::CockpitRecordReset(*(&cockpit));
   cockpit.unknown_0[0] = uint32_t(int32_t(level[4]));
   cockpit.unknown_0[1] = uint32_t(int32_t(level[4]));
   cockpit.unknown_0[4] = uint32_t(int32_t(level[9]));
@@ -454,7 +438,7 @@ void SetParts(Guest& g, SceneModelRecord& record, const Car& car, FromCarFrame& 
 void FromCar(Guest& g, SceneModelRecord& record, Car& car, uint32_t pick) {
   guest::StackFrame stack(g.ctx, sizeof(FromCarFrame));
   FromCarFrame& frame = *At<FromCarFrame>(stack.Local(0));
-  g.Call(sub_820D94D8, &record);  // SceneModelRecord::Reset
+  game::SceneModelRecordReset(*(&record));
   const uint32_t flags = car.unknown_3888;
   const bool is_car = (flags & 0x81) != 0 || (flags & 0x2) != 0;
   record.kind = (flags & 0x81) != 0 ? kPlayerCar : (flags & 0x2) != 0 ? kOtherCar : kTrafficCar;
@@ -503,23 +487,24 @@ GarageStageHolder* StandHolder() { return At<GarageStageHolder>(*At<u32_be>(*At<
 // The stage's scene model (ScenePools::GetB, sub_820C59D8).
 SceneModel* StageModel(Guest& g, GarageStageHolder* holder) {
   const uint32_t scene = CarScene();
-  return At<SceneModel>(g.Call(sub_820C59D8, scene, kStagePool, holder->stage->scene_model));
+  return At<SceneModel>((AddressOf(game::CarScenePoolObject(At<game::CarScene>(scene), kStagePool, holder->stage->model_index))));
 }
 
 // GarageStage::CopyRecord (sub_8217DB48). Returns Copy's r3.
 uint32_t CopyRecord(Guest& g, GarageStageHolder* holder, uint32_t record) {
   SceneModel* model = StageModel(g, holder);
-  return g.Call(sub_820DAF58, &model->record, record);  // SceneModelRecord::Copy
+  game::SceneModelRecordCopy(g, model->record, *At<SceneModelRecord>(record));
+  return guest::AddressOf(&model->record);
 }
 
 // GarageStage::ReapplyRecord (sub_82176E48) and ReapplyRecordNoDecals (sub_82176EB0).
 // Returns the last call's r3.
 uint32_t ReapplyRecord(Guest& g, GarageStageHolder* holder, bool decals) {
   SceneModel* model = StageModel(g, holder);
-  g.Call(sub_820D9830, model);  // SceneModel::ApplyPaint
-  g.Call(sub_820D9918, model);  // SceneModel::ApplyWheelPaint
-  g.Call(sub_820DA420, model);  // SceneModel::ApplyRecord
-  const uint32_t r3 = g.Call(sub_820D99D8, model);  // SceneModel::ApplyLightKit
+  game::SceneModelApplyPaint(g, model);
+  game::SceneModelApplyWheelPaint(g, model);
+  game::SceneModelApplyRecord(g, model);
+  const uint32_t r3 = game::SceneModelApplyLightKit(g, model);
   if (!decals) {
     return r3;
   }
@@ -530,8 +515,8 @@ uint32_t ReapplyRecord(Guest& g, GarageStageHolder* holder, bool decals) {
 void FitCar(Guest& g, GarageStageHolder* holder, uint32_t car) {
   guest::StackFrame frame(g.ctx, 1968);
   CarData* data = At<CarData>(frame.Local(80));
-  g.Call(sub_820AEE68, data);        // CarData::CarData
-  g.Call(sub_820C2608, data, car);   // Vehicle::SetupFromCar
+  game::CarDataConstruct(g, data);
+  game::SetUpCarData(g, data, At<Car>(car));   // Vehicle::SetupFromCar
   const game::CarAxle* axles = data->axles;
   GarageStage* stage = holder->stage;
   stage->heights[0] = data->unknown_1736[0];
@@ -607,14 +592,14 @@ void ShowCarById(Guest& g, uint32_t pick, bool with_class) {
 uint32_t ReloadModel(Guest& g, GarageStageHolder* holder, int32_t block) {
   guest::StackFrame frame(g.ctx, 4400);
   const uint32_t scene = CarScene();
-  SceneModel* model = At<SceneModel>(g.Call(sub_820C59D8, scene, kStagePool, holder->stage->scene_model));
+  SceneModel* model = At<SceneModel>((AddressOf(game::CarScenePoolObject(At<game::CarScene>(scene), kStagePool, holder->stage->model_index))));
   u32_be* count = At<u32_be>(kReloadCount);
   model->unknown_4296 = 0;
   *count += 1;
   if (block != -1) {
     holder->stage->next_model_block = block;
   }
-  const auto loaded = [&] { return int32_t(g.Call(sub_820D9FE0, model)) != 0; };  // SceneModel::PollLoad
+  const auto loaded = [&] { return int32_t(game::SceneModelPollLoad(g, model)) != 0; };
   if (!(*count >= 4 && loaded())) {
     g.Call(sub_820C93A8);  // CarScene::Update
   }
@@ -626,19 +611,20 @@ uint32_t ReloadModel(Guest& g, GarageStageHolder* holder, int32_t block) {
     return 0;
   }
   if (holder->stage->has_model != 0) {
-    g.Call(sub_820C5A40, scene, kStagePool, holder->stage->scene_model);  // ScenePools::ReleaseB
+    g.Call(sub_820C5A40, scene, kStagePool, holder->stage->model_index);  // ScenePools::ReleaseB
     holder->stage->has_model = 0;
   }
   g.Call(sub_820C93A8);  // CarScene::Update
   SceneModelRecord* record = At<SceneModelRecord>(frame.Local(80));
-  g.Call(sub_820DAF08, record);  // SceneModelRecord::SceneModelRecord
-  g.Call(sub_820D94D8, record);  // SceneModelRecord::Reset
+  game::SceneModelRecordInit(*record);
+  game::SceneModelRecordReset(*record);
   record->car.unknown_0 = holder->stage->next_model_block;
-  holder->stage->scene_model = g.Call(sub_820C5868, scene, kStagePool, 0u);  // ScenePools::ClaimB
-  g.Call(sub_820C58E0, scene, kStagePool, holder->stage->scene_model, record);  // ScenePools::SetUpB
+  holder->stage->model_index = (game::CarScenePoolClaim(At<game::CarScene>(scene), kStagePool));  // ScenePools::ClaimB
+  game::ScenePoolsSetUpB(g, At<game::CarScene>(scene), kStagePool, holder->stage->model_index,
+                         guest::AddressOf(record));
   model->unknown_4296 = 1;
   *count = 0;
-  holder->stage->unknown_6056 = 1;
+  holder->stage->draw_word = 1;
   holder->stage->has_model = 1;
   holder->stage->next_model_block = -1;
   return 1;
@@ -660,7 +646,7 @@ void FromGarageCar(Guest& g, uint32_t garage_car, uint32_t data) {
   g.ctx.f1.f64 = 0.0;
   g.Call(sub_82101910, car);       // Race::AddRacer
   g.Call(sub_820CD368, car, data); // Car::SetupVehicle
-  g.Call(sub_820C2608, data, car); // Vehicle::SetupFromCar
+  game::SetUpCarData(g, At<CarData>(data), car); // Vehicle::SetupFromCar
 }
 
 // TuningScreen::SetUpCarData (sub_821DD738)
@@ -675,7 +661,7 @@ void TuningScreenSetUpCarData(Guest& g, TuningScreen& screen) {
 uint32_t GarageMovie(Guest& g, const guest::StackFrame& frame) {
   u32_be* key = At<u32_be>(frame.Local(80));
   *key = kGarageMovie;
-  return *At<u32_be>(g.Call(sub_8211B5C0, kMovieTable, key));
+  return *At<u32_be>(game::FindPair(At<game::MoviePairs>(kMovieTable), *key));
 }
 
 // The marker's named animations.
@@ -684,11 +670,11 @@ constexpr uint32_t kMarkerShow = 86;
 constexpr uint32_t kMarkerHide = 87;
 
 void Finish(Guest& g, uint32_t movie, uint32_t animation) {
-  g.Call(sub_8211E0E0, movie, animation);  // UiMovie::FinishNamed
+  game::UiMovieFinishNamed(g, At<game::UiMovie>(movie), int32_t(animation));  // UiMovie::FinishNamed
 }
 
 void Play(Guest& g, uint32_t movie, uint32_t animation) {
-  g.Call(sub_8211DC88, movie, animation, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+  game::UiMoviePlayNamed(g, At<game::UiMovie>(movie), int32_t(animation), 0, 0, 0, 0);
 }
 
 // GarageScreen::ShowBusyMarker (sub_8219D230): shown, then looped.
@@ -699,7 +685,7 @@ void ShowBusyMarker(Guest& g) {
   Finish(g, movie, kMarkerHide);
   Play(g, movie, kMarkerShow);
   Play(g, movie, kMarkerLoop);
-  g.Call(sub_8211DFA0, movie, kMarkerLoop);  // UiMovie::LoopNamed
+  game::UiMovieMoveNamedAnimation(At<game::UiMovie>(movie), int32_t(kMarkerLoop), true);  // UiMovie::LoopNamed
 }
 
 // GarageScreen::HideBusyMarker (sub_8219D2D0) and sub_8219D350, which also finishes the hide.
@@ -717,7 +703,7 @@ void HideBusyMarker(Guest& g, bool finish_hide) {
 
 // --- The rival list screen ---------------------------------------------------
 
-constexpr uint32_t kRivalListMachine = 0x826C7EE4;  // [it] (writable)
+constexpr uint32_t kRivalListPages = 0x826C7EE4;  // [it]: its ScreenPages (writable)
 constexpr uint32_t kRivalListScreen = 0x826C7EF0;   // [it] (writable)
 
 // The screen's 21 transitions; each takes the step word and returns nonzero when done.
@@ -727,18 +713,7 @@ Guest::Function* const kTransitions[21] = {
     sub_8219AF28, sub_8219B038, sub_8219DA40, sub_8219F058, sub_8219F778, sub_8219E3E8,
     sub_8219B0F8, sub_8219DBB0, sub_8219E498};
 
-// A finished transition: run the queued one or settle on the level.
-void NextTransition(game::RivalListMachine& machine) {
-  if (machine.queued == game::RivalListMachine::kNone) {
-    machine.level = int32_t(machine.next_level);
-    machine.running = game::RivalListMachine::kNone;
-  } else {
-    machine.running = int32_t(machine.queued);
-    machine.queued = game::RivalListMachine::kNone;
-    machine.unknown_20 = 0;
-  }
-  machine.step = 0;
-}
+using game::FinishTransition;
 
 // The rival list screen's update (sub_8219F8A0, through its vtable). The original
 // builds its transition table in its frame (+96); a number past 20 would call whatever
@@ -747,24 +722,29 @@ void RivalListUpdate(Guest& g) {
   guest::StackFrame frame(g.ctx, 4224);
   u32_be* key = At<u32_be>(frame.Local(80));
   *key = kGarageMovie;
-  const uint32_t movie = *At<u32_be>(g.Call(sub_8211B5C0, kMovieTable, key));  // UiMovies::Find
-  game::RivalListMachine& machine = *At<game::RivalListMachine>(*At<u32_be>(kRivalListMachine));
-  const int32_t running = machine.running;
-  if (running == game::RivalListMachine::kNone) {
-    if (machine.level != 4) {
+  const uint32_t movie = *At<u32_be>(game::FindPair(At<game::MoviePairs>(kMovieTable), *key));  // UiMovies::Find
+  game::ScreenPages& pages = *At<game::ScreenPages>(*At<u32_be>(kRivalListPages));
+  const int32_t running = pages.pending;
+  if (running == game::kNoPage) {
+    if (pages.page != 4) {
       g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
     }
   } else if (running < 0) {
-    NextTransition(machine);
+    FinishTransition(&pages);
   } else if (running < 21) {
-    const uint32_t done = g.Call(kTransitions[running], &machine.step);
+    const uint32_t done = g.Call(kTransitions[running], &pages.unknown_24);
     if (int32_t(done) != 0) {
-      NextTransition(*At<game::RivalListMachine>(*At<u32_be>(kRivalListMachine)));
+      FinishTransition(At<game::ScreenPages>(*At<u32_be>(kRivalListPages)));
     }
   }
 
   auto screen = [] { return At<game::RivalListScreen>(*At<u32_be>(kRivalListScreen)); };
+  // The shown car's decals, once its model has loaded (--rival_list_decals).
+  // The car is set on the stand right after the reload starts the model's
+  // load, so SetCar's ReloadDecals finds it still loading and does nothing.
+  static bool decals_pending = false;
   if (screen()->shows_car == 0) {
+    decals_pending = false;
     if (screen()->busy_shown != 0) {
       HideBusyMarker(g, true);  // sub_8219D350
       screen()->busy_shown = 0;
@@ -781,8 +761,16 @@ void RivalListUpdate(Guest& g) {
   }
   if (screen()->car_shown != 0) {
     g.Call(sub_8217DD48, StandHolder(), 0u, 1u);  // GarageStage::Step
+    if (decals_pending) {
+      SceneModel* model = StageModel(g, StandHolder());
+      if (model->ready != 0) {
+        decals_pending = false;
+        g.Call(sub_820D9A10, model);  // SceneModel::ReloadDecals
+      }
+    }
     return;
   }
+  decals_pending = false;
   screen()->car_shown = ReloadModel(g, StandHolder(), -1);
   if (screen()->car_shown == 0) {
     return;
@@ -796,6 +784,7 @@ void RivalListUpdate(Guest& g) {
   game::RefreshCar(g, *car);
   SetCar(g, StandHolder(), AddressOf(car), uint32_t(-1));
   g.Call(sub_8217DFF0, StandHolder(), 54u);  // GarageStage::Command
+  decals_pending = SBX_GET(rival_list_decals) && StageModel(g, StandHolder())->ready == 0;
 }
 
 }  // namespace
@@ -820,7 +809,7 @@ extern "C" REX_FUNC(sub_825BF2C8) {
   for (int i = 0; i < 2; i++) {
     GarageCar* car = Element<GarageCar>(kGarageCars, i);
     ResetGarageCar(g, car);
-    car->unknown_1964 = 0;
+    car->from_garage = 0;
   }
 }
 

@@ -68,6 +68,13 @@ int32_t EaseInteger(guest::Guest& g, const MovieTrackKey* from, const MovieTrack
 double CubicFloat(guest::Guest& g, const MovieTrackKey* from, const MovieTrackKey* to, double t);
 int32_t CubicInteger(guest::Guest& g, const MovieTrackKey* from, const MovieTrackKey* to,
                      double t);
+// The unsigned words' (sub_825851A0, sub_82585438): the low word of the result.
+uint32_t EaseUnsigned(guest::Guest& g, const MovieTrackKey* from, const MovieTrackKey* to,
+                      double t);
+uint32_t CubicUnsigned(guest::Guest& g, const MovieTrackKey* from, const MovieTrackKey* to,
+                       double t);
+// TextList::Grow (sub_82584350)
+void GrowTextList(guest::Guest& g, MovieTextList* list, uint32_t capacity);
 
 // XmdFile::Entry, XmdFile::Check, MovieFile::Scene, UiMovie::FixUpFile
 // (sub_825863C8, sub_825863F0, sub_825865A8, sub_825865E8).

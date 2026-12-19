@@ -1,6 +1,6 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
-// --ao (passes.cpp, ApplyXeGTAO): the raw depth (0..1) XeGTAO works from.
+// --ao (passes_ao.cpp, ApplyXeGTAO): the raw depth (0..1) XeGTAO works from.
 // With NORMALS, the normals target's view distance (normals_out.glsl) packed
 // back through XeGTAO's unpacking; where none was written, far away. Glass
 // writes the view's depth but no distance, so it stays out of the AO (else a

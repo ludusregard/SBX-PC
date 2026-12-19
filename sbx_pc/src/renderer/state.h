@@ -5,7 +5,7 @@
 
 #include <cstdint>
 #include <vector>
-#include <rex/graphics/register_file.h>
+#include "renderer/gpu_defs.h"
 
 namespace renderer {
 
@@ -44,7 +44,7 @@ constexpr uint32_t kDeviceVertexFloatConstants = 1920, kDevicePixelFloatConstant
 // and the fetch, bool and loop constants, copying only words marked dirty
 // since the last call. Zero regs once before the first call: clearing all
 // 80 KB every draw cost ~10% of the render thread.
-void ReadRegisters(uint8_t* base, uint32_t device, rex::graphics::RegisterFile& regs);
+void ReadRegisters(uint8_t* base, uint32_t device, guest_gpu::RegisterFile& regs);
 
 // Render thread. The library marks shadow writes dirty in three device
 // masks (+16 shader state, +24 render state, +32 other state), cleared by
@@ -62,8 +62,10 @@ struct RegisterReadStats {
   uint64_t calls = 0, calls_changed = 0, words = 0, words_copied = 0, words_changed = 0;
   uint64_t blocks_changed[kRegisterReadBlocks] = {};
 };
-void ReadRegisters(uint8_t* base, uint32_t device, rex::graphics::RegisterFile& regs,
+void ReadRegisters(uint8_t* base, uint32_t device, guest_gpu::RegisterFile& regs,
                    RegisterReadStats& stats);
+// Every register ReadRegisters can write (tick replay keeps them per draw).
+void ReadRegisterNumbers(std::vector<uint32_t>& out);
 
 // As the graphics library converts it (IM_LOAD, SetTexture, SetStreamSource).
 inline uint32_t GpuPhysicalAddress(uint32_t address) {
@@ -71,7 +73,7 @@ inline uint32_t GpuPhysicalAddress(uint32_t address) {
 }
 
 // Guest physical memory is one 512 MB mapping 4 GB above the virtual base
-// (rex::memory::Memory: physical membase = mapping base + 4 GB).
+// (physical membase = mapping base + 4 GB).
 constexpr uint64_t kPhysicalMemoryOffset = 0x100000000ull;
 constexpr uint32_t kPhysicalMemorySize = 0x20000000u;
 

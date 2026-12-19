@@ -5,6 +5,7 @@
 
 #include "game/fixed_list.h"
 #include "game/guest_types.h"
+#include "game/std_types.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 
@@ -206,7 +207,7 @@ static_assert(sizeof(AnimationList) == 1420);
 
 // Made by sub_8211D3D0, destroyed by sub_820913F0.
 struct NamedAnimation {
-  uint8_t name[28];  // std::string, "scene/animation".
+  String name;  // "scene/animation".
   u32_be scene;
   ptr<MovieAnimation> animation;
 };
@@ -233,7 +234,8 @@ struct UiMovie {
   u32_be loaded;  // Its file has loaded (UiMovie::OnLoaded).
   u32_be id;      // Its key in the movie table.
   AnimationSlot last_started;  // A copy of the last animation started.
-  uint8_t unknown_40960[16];
+  u32_be cursor;  // A dialog's selected button (the race menu's confirmation: 0 yes).
+  uint8_t unknown_40964[12];
 };
 GUEST_OFFSET(UiMovie, live, 16);
 GUEST_OFFSET(UiMovie, textures, 28);
@@ -269,5 +271,6 @@ void DestroyNamedAnimations(guest::Guest& g, NamedAnimation* named);
 // sub_8211B988, sub_8211BB88: 0 for a missing text.
 uint32_t TextFirstLine(UiMovie* movie, uint32_t id);
 uint32_t TextScrolls(UiMovie* movie, uint32_t id);
+uint32_t UiMovieConstruct(guest::Guest& g, uint32_t movie);  // sub_8211E380
 
 }  // namespace game

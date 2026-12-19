@@ -46,7 +46,7 @@ def fold(h):
 
 
 def id_color(i):
-    """passes.cpp's ShaderIdColor and shaders/shader_id_view.frag's IdColor."""
+    """passes_debug.cpp's ShaderIdColor and shaders/shader_id_view.frag's IdColor."""
     h = i & 0xFFFFFFFF
     h ^= h >> 16
     h = (h * 0x7FEB352D) & 0xFFFFFFFF

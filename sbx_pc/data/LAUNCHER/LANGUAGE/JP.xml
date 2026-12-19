@@ -1,0 +1,180 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher's text in Japanese (src/launcher/text.h; format: EN.xml).
+     MACHINE-WRITTEN: every Text here needs a review by a Japanese speaker. -->
+<Strings Language="JP" Name="日本語">
+  <String Key="Not saved: {}" Text="保存されませんでした: {}"/>
+  <String Key="Mod list not saved: {}" Text="MODリストを保存できませんでした: {}"/>
+  <String Key="Made the profile {} in {}." Text="プロファイル {} を {} に作成しました。"/>
+  <String Key="No profile made: {}. Nothing was moved; the game runs without a profile." Text="プロファイルを作成できませんでした: {}。何も移動していません。ゲームはプロファイルなしで起動します。"/>
+  <String Key="Not copied: {}" Text="コピーされませんでした: {}"/>
+  <String Key="Not moved: {}" Text="移動されませんでした: {}"/>
+  <String Key="Save location not saved: {}" Text="セーブ先を保存できませんでした: {}"/>
+  <String Key="The save location is {}." Text="セーブ先: {}"/>
+  <String Key="No settings tabs: {}" Text="設定タブがありません: {}"/>
+  <String Key="Reading {}..." Text="{} を読み込み中..."/>
+  <String Key="Not set up: {}" Text="セットアップできませんでした: {}"/>
+  <String Key="Found {} ({})." Text="{}（{}）が見つかりました。"/>
+  <String Key="{} is set up." Text="{} のセットアップが完了しました。"/>
+  <String Key="Unpacking the game data and the courses..." Text="ゲームデータとコースを展開中..."/>
+  <String Key="Unpacking the game data..." Text="ゲームデータを展開中..."/>
+  <String Key="Not unpacked: {}" Text="展開できませんでした: {}"/>
+  <String Key="Unpacked {} files ({} MB) into DATA/BUILD and DATA/BUILD_CRS." Text="{} 個のファイル（{} MB）を DATA/BUILD と DATA/BUILD_CRS に展開しました。"/>
+  <String Key="Unpacked {} files ({} MB) into DATA/BUILD." Text="{} 個のファイル（{} MB）を DATA/BUILD に展開しました。"/>
+  <String Key="Packed archive kept: {}" Text="アーカイブを残しました: {}"/>
+  <String Key="Removed the packed course archive: the unpacked files have it all." Text="コースのアーカイブを削除しました（展開済みファイルにすべて含まれています）。"/>
+  <String Key="Removed the packed main archive: the unpacked files have it all." Text="メインのアーカイブを削除しました（展開済みファイルにすべて含まれています）。"/>
+  <String Key="Not uninstalled: {}" Text="アンインストールできませんでした: {}"/>
+  <String Key="{} is uninstalled." Text="{} をアンインストールしました。"/>
+  <String Key="Checking {}..." Text="{} を確認中..."/>
+  <String Key="Check stopped: {}" Text="確認を中止しました: {}"/>
+  <String Key="Every file checks out." Text="すべてのファイルに問題はありません。"/>
+  <String Key="{} file(s) need a repair: Set up again from the same disc." Text="{} 個のファイルに修復が必要です。同じディスクからもう一度セットアップしてください。"/>
+  <String Key="Unpacked files not checked: {}" Text="展開済みファイルを確認できませんでした: {}"/>
+  <String Key="missing" Text="見つかりません"/>
+  <String Key="changed" Text="変更されています"/>
+  <String Key="{} unpacked file(s) changed: Restore unpacks them again." Text="{} 個の展開済みファイルが変更されています。「展開を復元」でもう一度展開できます。"/>
+  <String Key="Not restored: {}" Text="復元できませんでした: {}"/>
+  <String Key="The unpacked files check out." Text="展開済みファイルに問題はありません。"/>
+  <String Key="Set up again from the same disc: it puts the archive back, unpacks and removes it again." Text="同じディスクからもう一度セットアップしてください。アーカイブを戻し、展開してから再び削除します。"/>
+  <String Key="Unpacked {} file(s) again." Text="{} 個のファイルを再展開しました。"/>
+  <String Key="Tables not dumped: {}" Text="テーブルを書き出せませんでした: {}"/>
+  <String Key="  kept (edited): {}" Text="  保持（編集済み）: {}"/>
+  <String Key="Dumped {} tables." Text="{} 個のテーブルを書き出しました。"/>
+  <String Key="Disc images and archives" Text="ディスクイメージとアーカイブ"/>
+  <String Key="All files" Text="すべてのファイル"/>
+  <String Key="Uninstall" Text="アンインストール"/>
+  <String Key="Uninstall %s?" Text="%s をアンインストールしますか？"/>
+  <String Key="The game won't start until a disc is installed again." Text="ディスクを再びインストールするまでゲームは起動しません。"/>
+  <String Key="The shared files are %s's. Pick the %s disc to copy them from." Text="共有ファイルは %s のものです。コピー元として %s のディスクを選んでください。"/>
+  <String Key="File..." Text="ファイル..."/>
+  <String Key="Folder..." Text="フォルダー..."/>
+  <String Key="Cancel" Text="キャンセル"/>
+  <String Key="No game folders next to the launcher (a folder with a game.xml)." Text="ランチャーの隣にゲームフォルダー（game.xml のあるフォルダー）がありません。"/>
+  <String Key="game.xml doesn't read: %s" Text="game.xml を読み込めません: %s"/>
+  <String Key="%s installed" Text="%s インストール済み"/>
+  <String Key="Not set up. Pick your own copy of Shutokou Battle X or Import Tuner Challenge: a disc image, a ZArchive, a .hash list or an extracted folder." Text="未セットアップです。お持ちの「首都高バトルX」または「Import Tuner Challenge」を選んでください（ディスクイメージ、ZArchive、.hash リスト、または展開済みフォルダー）。"/>
+  <String Key="Verify" Text="検証"/>
+  <String Key="Unpack data" Text="データを展開"/>
+  <String Key="With the courses (3.3 GB)" Text="コースも含める（3.3 GB）"/>
+  <String Key="Keep packed archives as backup" Text="アーカイブをバックアップとして残す"/>
+  <String Key="Restore unpacked" Text="展開を復元"/>
+  <String Key="Play" Text="プレイ"/>
+  <String Key="The game closed." Text="ゲームが終了しました。"/>
+  <String Key="The game closed with code {}." Text="ゲームがコード {} で終了しました。"/>
+  <String Key="Started {}." Text="{} を起動しました。"/>
+  <String Key="Started {} with the profile {}." Text="{} をプロファイル {} で起動しました。"/>
+  <String Key="Not started: {}" Text="起動できませんでした: {}"/>
+  <String Key="Automatic (the system's language)" Text="自動（システムの言語）"/>
+  <String Key="Language" Text="言語"/>
+  <String Key="The launcher now, the game at its next start." Text="ランチャーはすぐに、ゲームは次回の起動から切り替わります。"/>
+  <String Key="  (not set up)" Text="  （未セットアップ）"/>
+  <String Key="  (error)" Text="  （エラー）"/>
+  <String Key="Profile name" Text="プロファイル名"/>
+  <String Key="OK" Text="OK"/>
+  <String Key="Not done: {}" Text="実行できませんでした: {}"/>
+  <String Key="Delete profile" Text="プロファイルを削除"/>
+  <String Key="Delete %s?" Text="%s を削除しますか？"/>
+  <String Key="Its settings, saves and achievements are deleted with it." Text="設定、セーブデータ、実績も一緒に削除されます。"/>
+  <String Key="Delete" Text="削除"/>
+  <String Key="Deleted the profile {}." Text="プロファイル {} を削除しました。"/>
+  <String Key="Not deleted: {}" Text="削除できませんでした: {}"/>
+  <String Key="Achievements" Text="実績"/>
+  <String Key="Profile: %s" Text="プロファイル: %s"/>
+  <String Key="Close" Text="閉じる"/>
+  <String Key="Save location" Text="セーブ先"/>
+  <String Key="New save location: %s" Text="新しいセーブ先: %s"/>
+  <String Key="That's the save location already." Text="すでにそのセーブ先です。"/>
+  <String Key="Move the %zu profile(s) from %s there?" Text="%zu 個のプロファイルを %s から移動しますか？"/>
+  <String Key="Can't move: it already has %s." Text="移動できません: 移動先にはすでに %s があります。"/>
+  <String Key="Move profiles" Text="プロファイルを移動"/>
+  <String Key="Use" Text="使用する"/>
+  <String Key="Don't move" Text="移動しない"/>
+  <String Key="Bring saves" Text="セーブデータの取り込み"/>
+  <String Key="%s has saves:" Text="%s にセーブデータがあります:"/>
+  <String Key="the profile %s" Text="プロファイル %s"/>
+  <String Key="saves without a profile (copied as the profile %s)" Text="プロファイルのないセーブデータ（プロファイル %s としてコピー）"/>
+  <String Key="Already in the portable save location, not copied: %s" Text="ポータブルのセーブ先にすでにあるためコピーしません: %s"/>
+  <String Key="Copy them to %s?" Text="%s にコピーしますか？"/>
+  <String Key="Each copy is checked; the originals stay where they are." Text="コピーはそれぞれ確認されます。元のファイルはそのまま残ります。"/>
+  <String Key="Copy" Text="コピー"/>
+  <String Key="Leave them" Text="そのままにする"/>
+  <String Key="Open" Text="開く"/>
+  <String Key="Change" Text="変更"/>
+  <String Key="Default" Text="標準"/>
+  <String Key="No profile made: %s" Text="プロファイルを作成できませんでした: %s"/>
+  <String Key="  ({} achievements)" Text="  （実績 {} 個）"/>
+  <String Key=" copy" Text=" のコピー"/>
+  <String Key="Region" Text="地域"/>
+  <String Key="The flag shown online with the profile's name." Text="オンラインでプロファイル名と一緒に表示される国旗。"/>
+  <String Key="Online" Text="オンライン"/>
+  <String Key="Portable" Text="ポータブル"/>
+  <String Key="The launcher's settings are now in {}." Text="ランチャーの設定の保存先: {}"/>
+  <String Key="Not changed: {}" Text="変更できませんでした: {}"/>
+  <String Key="Keeps the launcher's settings, and by default the profiles, next to the launcher." Text="ランチャーの設定と（標準では）プロファイルを、ランチャーの隣に保存します。"/>
+  <String Key="Missing Mods Referenced By Save File: %zu" Text="セーブデータが参照している見つからないMOD: %zu"/>
+  <String Key="Kept in the save, not deleted. Enable or install the package again, change the car in the game, or Delete from Save to drop an entry from the save's addon file at the game's next load of that save (Undo until then; the save itself is never changed)." Text="セーブデータに保持されており、削除されていません。パッケージを再び有効化またはインストールするか、ゲーム内で車を変更するか、「セーブから削除」でその項目をセーブのアドオンファイルから外してください（そのセーブを次に読み込むときに反映されます。それまでは「元に戻す」で取り消せます。セーブ本体は変更されません）。"/>
+  <String Key="the car" Text="車"/>
+  <String Key="Undo" Text="元に戻す"/>
+  <String Key="%s: %s: deleted from the save at its next load" Text="%s: %s: 次回の読み込み時にセーブから削除"/>
+  <String Key="Delete from Save" Text="セーブから削除"/>
+  <String Key="the car {}" Text="車 {}"/>
+  <String Key="Delete %s (%s) from the save?" Text="%s（%s）をセーブから削除しますか？"/>
+  <String Key="The game drops it from the save's addon file at its next load of that save. Installing the package again won't bring it back. The save itself isn't changed." Text="そのセーブを次に読み込むとき、ゲームがセーブのアドオンファイルからこの項目を外します。パッケージを再インストールしても元には戻りません。セーブ本体は変更されません。"/>
+  <String Key="Couldn't write %s: %s" Text="%s を書き込めませんでした: %s"/>
+  <String Key="Rescan" Text="再スキャン"/>
+  <String Key="Open folder" Text="フォルダーを開く"/>
+  <String Key="Later in the list wins. Changes apply the next time the game starts." Text="リストの下にあるものが優先されます。変更は次回のゲーム起動時に反映されます。"/>
+  <String Key="Mod list not read: %s" Text="MODリストを読み込めませんでした: %s"/>
+  <String Key="No packages in %s. A package is a folder there with a MOD.xml." Text="%s にパッケージがありません。パッケージとは、そこにある MOD.xml を含むフォルダーです。"/>
+  <String Key="On" Text="有効"/>
+  <String Key="Name" Text="名前"/>
+  <String Key="Version" Text="バージョン"/>
+  <String Key="Author" Text="作者"/>
+  <String Key="Status" Text="状態"/>
+  <String Key="Disabled: %s" Text="無効: %s"/>
+  <String Key="loads {}, {} conflicts" Text="読み込み順 {}、競合 {} 件"/>
+  <String Key="loads {}" Text="読み込み順 {}"/>
+  <String Key="off" Text="オフ"/>
+  <String Key="Up" Text="上へ"/>
+  <String Key="Down" Text="下へ"/>
+  <String Key="Error: %s" Text="エラー: %s"/>
+  <String Key="New files and text ({})" Text="新しいファイルとテキスト（{}）"/>
+  <String Key="none" Text="なし"/>
+  <String Key="Not saved: %s" Text="保存されませんでした: %s"/>
+  <String Key="Home" Text="ホーム"/>
+  <String Key="Mods" Text="MOD"/>
+  <String Key="Copy log" Text="ログをコピー"/>
+  <String Key="Stop" Text="中止"/>
+  <String Key="Japanese (JP, the disc's)" Text="日本語（JP、ディスク収録）"/>
+  <String Key="PC" Text="PC"/>
+  <String Key="Profile (PC's)" Text="プロファイル（PCの値）"/>
+  <String Key="The profile uses this PC's value; a change is kept in the profile." Text="プロファイルはこのPCの値を使っています。変更するとプロファイルに保存されます。"/>
+  <String Key="Profile" Text="プロファイル"/>
+  <String Key="Reset" Text="リセット"/>
+  <String Key="Use this PC's value: %s" Text="このPCの値を使う: %s"/>
+  <String Key="%s (restart)" Text="%s（要再起動）"/>
+  <String Key="Default: {}" Text="標準値: {}"/>
+  <String Key="Kept in the profile." Text="プロファイルに保存されます。"/>
+  <String Key="Kept on this PC." Text="このPCに保存されます。"/>
+  <String Key="Not available: {}" Text="使用できません: {}"/>
+  <String Key="Right-click to reset." Text="右クリックでリセットできます。"/>
+  <String Key="Use this PC's value" Text="このPCの値を使う"/>
+  <String Key="Reset to default" Text="標準値に戻す"/>
+  <String Key="Main" Text="メイン"/>
+  <String Key="{} (not connected)" Text="{}（未接続）"/>
+  <String Key="Same as the game's language" Text="ゲームの言語と同じ"/>
+  <String Key="The disc's movies" Text="ディスクのムービー"/>
+  <String Key="Setting" Text="設定"/>
+  <String Key="Value" Text="値"/>
+  <String Key="Kept in" Text="保存先"/>
+  <String Key="No achievements: install the game to get its list." Text="実績がありません。ゲームをインストールすると一覧が表示されます。"/>
+  <String Key="%u of %zu unlocked, %u of %u points" Text="解除 %u / %zu、ポイント %u / %u"/>
+  <String Key="(no pictures: install the game to get them)" Text="（画像なし: ゲームをインストールすると表示されます）"/>
+  <String Key="wrong size" Text="サイズが違います"/>
+  <String Key="New" Text="新規"/>
+  <String Key="Rename" Text="名前を変更"/>
+  <String Key="The game is running: change this when it closes." Text="ゲームの実行中です。ゲームを終了してから変更してください。"/>
+  <String Key="The game is running with this profile." Text="このプロファイルでゲームが実行中です。"/>
+  <String Key="Secret achievement" Text="シークレット実績"/>
+  <String Key="Keep playing to unlock this achievement." Text="プレイを続けるとこの実績を解除できます。"/>
+</Strings>

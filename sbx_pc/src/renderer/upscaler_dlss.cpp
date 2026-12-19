@@ -21,11 +21,11 @@
 #include <nvsdk_ngx_helpers_d3d.h>
 #endif
 
-#include <fmt/format.h>
 
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <format>
 
 namespace renderer {
 
@@ -41,7 +41,7 @@ std::string ResultText(NVSDK_NGX_Result result) {
   for (; text && *text; text++) {
     out += *text < 0x80 ? char(*text) : '?';
   }
-  return fmt::format("{} (0x{:08X})", out, uint32_t(result));
+  return std::format("{} (0x{:08X})", out, uint32_t(result));
 }
 
 // NGX's logs go to the folder it's given.

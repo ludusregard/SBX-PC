@@ -450,7 +450,7 @@ class Port:
                 return
             index = "r%d.%s" % (i.source, XYZW[i.source_component])
             call = ("xe_vfetch(XE_VF%d_CONSTANT, XE_VF%d_OFFSET, XE_VF%d_STRIDE, XE_VF%d_FORMAT, "
-                    "XE_VF%d_FLAGS, XE_VF%d_EXP_ADJUST, %s, %du)" % ((slot,) * 6 + (index, used)))
+                    "XE_VF%d_FLAGS, XE_VF%d_EXP_ADJUST, XE_VF%d_SWIZZLE, %s, %du)" % ((slot,) * 7 + (index, used)))
             lines = []
             self.store_fetch(lines, i.dest, i.dest_swizzle, "f")
             if len(lines) == 1 and lines[0].count(" = f") == 1:
@@ -648,7 +648,8 @@ class Port:
                 for k, (field, ty, value) in enumerate((
                         ("CONSTANT", "uint", "%du" % f.fetch_constant), ("OFFSET", "int", str(f.offset_words)),
                         ("STRIDE", "uint", "%du" % f.stride_words), ("FORMAT", "uint", "%du" % f.format),
-                        ("FLAGS", "uint", "%du" % flags), ("EXP_ADJUST", "int", str(f.exp_adjust)))):
+                        ("FLAGS", "uint", "%du" % flags), ("EXP_ADJUST", "int", str(f.exp_adjust)),
+                        ("SWIZZLE", "uint", "0x688u"))):
                     L.append("layout(constant_id = %d) const %s XE_VF%d_%s = %s;" % (100 + 10 * n + k, ty, n, field, value))
             L += ["// Drawing a rectangle list: each invocation runs the shader for the",
                   "// rectangle's three vertices and makes the fourth.",

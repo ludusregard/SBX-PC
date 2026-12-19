@@ -2,10 +2,13 @@
 // Depth and motion vectors for the AO and the temporal passes, from a 3D
 // view's depth:
 //   0: depth (R32G32F): depth as drawn (0..1), view distance (clip w, game units).
-//   1: velocity (R16G16F): now minus last frame, in UV. The camera's motion,
-//      or where an object's draw is the surface seen, its own (its
+//   1: velocity (RGBA16F): .rg now minus last frame, in UV. The camera's
+//      motion, or where an object's draw is the surface seen, its own (its
 //      reprojection: this frame's matrix inverted, then last frame's; IDs
-//      from shaders/object_ids.frag).
+//      from shaders/object_ids.frag). .b the same point's view distance last
+//      frame over this frame's (1 without a last frame), so the temporal
+//      passes can tell a disocclusion from a point that moved toward the
+//      camera.
 //   2: depth (R32F): depth as drawn, for the upscaler (one channel).
 // With DLAA's jitter the depth is drawn at the pixel's center moved by it;
 // the point is taken back there, so the motion has no jitter in it.
@@ -36,7 +39,7 @@ layout(push_constant) uniform Constants {
 } constants;
 
 layout(location = 0) out vec2 depth_out;
-layout(location = 1) out vec2 velocity_out;
+layout(location = 1) out vec4 velocity_out;
 layout(location = 2) out float upscale_depth_out;
 
 void main() {
@@ -53,6 +56,9 @@ void main() {
   upscale_depth_out = depth;
 
   vec2 velocity = vec2(0.0);
+  // Last frame's view distance over this frame's: previous.w below (last
+  // frame's clip w times this frame's 1 / clip w).
+  float distance_ratio = 1.0;
   if (constants.has_previous != 0 && w != 0.0) {
     // Last frame's clip position, times w (cancels below).
     vec4 previous = constants.reprojection * ndc;
@@ -60,6 +66,7 @@ void main() {
       vec2 previous_ndc = previous.xy / previous.w;
       vec2 previous_uv = vec2(previous_ndc.x * 0.5 + 0.5, 0.5 - previous_ndc.y * 0.5);
       velocity = uv - previous_uv;
+      distance_ratio = previous.w;
     }
     if (constants.has_objects != 0) {
       // The draw seen here: its view distance within 2% of the view's (the
@@ -75,10 +82,11 @@ void main() {
           if (previous.w > 1e-6) {
             vec2 previous_ndc = previous.xy / previous.w;
             velocity = uv - vec2(previous_ndc.x * 0.5 + 0.5, 0.5 - previous_ndc.y * 0.5);
+            distance_ratio = previous.w;
           }
         }
       }
     }
   }
-  velocity_out = velocity;
+  velocity_out = vec4(velocity, distance_ratio, 0.0);
 }

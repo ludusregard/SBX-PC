@@ -11,12 +11,21 @@
 #include "game/car_spec.h"
 #include "game/data_tables.h"
 #include "game/math.h"
+#include "game/model.h"
+#include "game/race_setup.h"
+#include "game/render_services.h"
 #include "game/replay_snapshots.h"
 #include "game/save_data.h"
+#include "game/strings.h"
+#include "game/ui_movie_draw.h"
+#include "game/ui_movie_nodes.h"
+#include "game/ui_movie_text.h"
+#include "game/ui_movies.h"
 
 SBX_SETTING_BOOL(native_data_load, true, "Overrides", "Data and Saves", "Boot data set-up.");
 
 namespace {
+using game::UnloadBootData;
 
 using game::InputRecordings;
 using game::Member4080;
@@ -51,10 +60,6 @@ constexpr uint32_t kOtherMovieWord = 0x8280F608;
 constexpr uint32_t kOtherMovieFlag = 0x82628088;
 // Render app vtable slot 8 is the render manager; its slots 1 and 2 return
 // the command list and renderer.
-constexpr uint32_t kRenderApp = 0x826AA880;
-constexpr uint32_t kRenderManagerSlot = 8;
-constexpr uint32_t kCommandListSlot = 1;
-constexpr uint32_t kRendererSlot = 2;
 
 constexpr uint32_t kUiMovieBytes = 40976;
 
@@ -207,10 +212,10 @@ void InitDefaults() {
 void AddMovie(Guest& g, MovieList* list, uint32_t id) {
   uint32_t movie = g.Call(sub_8258C000, kUiMovieBytes);  // operator new
   if (movie != 0) {
-    movie = g.Call(sub_8211E380, movie);  // UiMovie::UiMovie
+    movie = game::UiMovieConstruct(g, movie);
   }
-  g.Call(sub_8211ABB8, movie);
-  g.Call(sub_8211E958, movie, id);  // UiMovie::Load
+  game::InitAnimationLists(At<game::UiMovie>(movie));
+  game::UiMovieLoad(g, movie, id);
   const uint32_t index = list->count;
   list->count = index + 1;
   list->Movie(index) = movie;
@@ -223,7 +228,7 @@ void FreeMovies(Guest& g, MovieList* list) {
     list->count = index;
     const uint32_t movie = list->Movie(index);
     if (movie != 0) {
-      g.Call(sub_8211E320, movie);  // UiMovie::~UiMovie
+      game::UiMovieDestruct(g, At<game::UiMovie>(movie));  // UiMovie::~UiMovie
       g.Call(sub_8258C868, movie);  // operator delete
     }
   }
@@ -278,7 +283,7 @@ void InitStaticReplay(Guest& g, uint32_t records, uint32_t destructor) {
 void CreateRaceData(Guest& g) {
   uint32_t data = g.Call(sub_8258C000, 827904u);  // operator new
   if (data != 0) {
-    data = g.Call(sub_82102340, data);
+    data = game::RaceDataConstruct(g, At<game::RaceData>(data));
   }
   *At<u32_be>(kRaceData) = data;
 }
@@ -340,18 +345,82 @@ void LoadOtherMovies(Guest& g) {
   }
   *At<u32_be>(kOtherMovieWord) = 0;
   *At<u32_be>(kOtherMovieFlag) = 0;
-  void* app = At<u32_be>(*At<u32_be>(kRenderApp));
+  void* app = At<u32_be>(*At<u32_be>(game::kRenderManager));
   const uint32_t command_list =
-      g.CallVirtual(At<u32_be>(g.CallVirtual(app, kRenderManagerSlot)), kCommandListSlot);
+      g.CallVirtual(At<u32_be>(g.CallVirtual(app, game::RenderManagerSlots::kScene)), game::RenderSceneSlots::kCommandList);
   const uint32_t renderer =
-      g.CallVirtual(At<u32_be>(g.CallVirtual(app, kRenderManagerSlot)), kRendererSlot);
-  g.Call(sub_82582E90, renderer, command_list);  // UiMovie::SetRenderer
+      g.CallVirtual(At<u32_be>(g.CallVirtual(app, game::RenderManagerSlots::kScene)), game::RenderSceneSlots::kRenderQueue);
+  game::SetMovieRenderer(renderer, command_list);  // UiMovie::SetRenderer
 }
 
-// Text::Unload (sub_8210AF60): sub_82109B68 is the font's teardown.
+constexpr uint32_t kMemRelease = 0x8000;
+// The teardowns' debug messages.
+constexpr uint32_t kFontFinalizeError = 0x82007C18;     // "error ... TSP_FontManager::Finalize"
+constexpr uint32_t kMessagesFinalizeError = 0x82007DF8;  // "error ... TSP_MessageManager::Finalize"
+
+// Font::ReleaseShaders: the vertex declaration, vertex shader and the four pixel shaders.
+void ReleaseFontShaders(Guest& g, game::Font* font) {
+  g.Call(sub_822A3DB8, font->vertex_declaration);  // GPU resource Release
+  g.Call(sub_822A3DB8, font->vertex_shader);
+  for (const u32_be& shader : font->pixel_shaders) {
+    g.Call(sub_822A3DB8, shader);
+  }
+}
+
+// Font::Destroy: each page (its XPR, then the page) and page file, then the shaders
+// with the GPU device held. The device sits at +80 of the original's 128-byte frame,
+// where the unlock clears it.
+void DestroyFont(Guest& g, game::Font* font) {
+  guest::StackFrame frame(g.ctx, 128);
+  for (int i = 0; i < game::Font::kPages; i++) {
+    if (game::FontPage* page = font->pages[i]) {
+      game::ReleaseXpr(g, &page->xpr);
+      g.Call(sub_8258C868, font->pages[i]);  // operator delete
+    }
+    if (font->page_files[i] != 0) {
+      g.Call(sub_82292D70, font->page_files[i], 0u, kMemRelease);  // VirtualFree
+    }
+  }
+  u32_be* device = At<u32_be>(frame.Local(80));
+  *device = g.Call(sub_82573468, font->video_output);  // VideoOutput::LockDevice
+  ReleaseFontShaders(g, font);
+  g.Call(sub_825734A8, font->video_output, device);  // VideoOutput::UnlockDevice
+}
+
+// Font::Finalize: destroys and frees the font. With none (the second call of Text::Unload)
+// the original's Font::Destroy reads through address 0; ours skips it.
+void FinalizeFont(Guest& g) {
+  guest::StackFrame frame(g.ctx, 96);  // The original's, so Font::Destroy's sits where it did.
+  u32_be* slot = At<u32_be>(game::kFont);
+  if (*slot != 0) {
+    DestroyFont(g, At<game::Font>(*slot));
+  }
+  if (*slot != 0) {
+    g.Call(sub_82292D70, *slot, 0u, kMemRelease);  // VirtualFree
+    *slot = 0;
+  } else {
+    g.Call(sub_82293CB8, kFontFinalizeError);  // OutputDebugStringA
+  }
+}
+
+// Strings::Finalize: the font again (already gone, so only its message), then the
+// string table.
+void FinalizeStrings(Guest& g) {
+  guest::StackFrame frame(g.ctx, 96);
+  FinalizeFont(g);
+  u32_be* slot = At<u32_be>(game::kStringTable);
+  if (*slot != 0) {
+    g.Call(sub_82292D70, *slot, 0u, kMemRelease);  // VirtualFree
+    *slot = 0;
+  } else {
+    g.Call(sub_82293CB8, kMessagesFinalizeError);  // OutputDebugStringA
+  }
+}
+
+// Text::Unload (sub_8210AF60)
 void UnloadText(Guest& g) {
-  g.Call(sub_82109B68);
-  g.Call(sub_8210A608);
+  FinalizeFont(g);
+  FinalizeStrings(g);
 }
 
 // BootData::Load (sub_821067A0): sub_822927E0 is probably
@@ -369,8 +438,8 @@ void LoadBootData(Guest& g) {
   guest::StackFrame frame(g.ctx, 128);
   uint8_t* memory_status = At<BootLoadFrame>(frame.Local(0))->memory_status;
   g.Call(sub_822927E0, memory_status);
-  g.Call(sub_820A0A88);
-  g.Call(sub_8210AF20);
+  game::ShadersLoadAll(g);
+  game::TextLoad(g);
   CreateBootObjects(g);
   LoadLoadingScreen(g);
   LoadOtherMovies(g);
@@ -378,6 +447,19 @@ void LoadBootData(Guest& g) {
   game::LoadCarParams(g);
   g.Call(sub_822927E0, memory_status);
 }
+
+
+}  // namespace
+
+#define SBX_DATA_LOAD_FALLBACK(name) \
+  REX_FUNC_PROLOGUE();               \
+  if (!On()) {                       \
+    __imp__##name(ctx, base);        \
+    return;                          \
+  }                                  \
+  Guest g(ctx, base);
+
+namespace game {
 
 // BootData::Unload (sub_82106858): doesn't clear the loaded flag.
 void UnloadBootData(Guest& g) {
@@ -389,18 +471,9 @@ void UnloadBootData(Guest& g) {
   FreeMovies(g, At<MovieList>(kLoadingScreenMovies));
   game::TearDownBootObjects(g);
   UnloadText(g);
-  g.Call(sub_821611F0);
 }
 
-}  // namespace
-
-#define SBX_DATA_LOAD_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
-  Guest g(ctx, base);
+}  // namespace game
 
 // LoadingScreen::Load.
 extern "C" REX_FUNC(sub_82245750) {
@@ -536,4 +609,25 @@ extern "C" REX_FUNC(sub_821059D8) {
 extern "C" REX_FUNC(sub_821067A0) {
   SBX_DATA_LOAD_FALLBACK(sub_821067A0)
   LoadBootData(g);
+}
+
+// Font::ReleaseShaders, Font::Destroy, Font::Finalize, Strings::Finalize
+extern "C" REX_FUNC(sub_82108B28) {
+  SBX_DATA_LOAD_FALLBACK(sub_82108B28)
+  ReleaseFontShaders(g, At<game::Font>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_82109520) {
+  SBX_DATA_LOAD_FALLBACK(sub_82109520)
+  DestroyFont(g, At<game::Font>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_82109B68) {
+  SBX_DATA_LOAD_FALLBACK(sub_82109B68)
+  FinalizeFont(g);
+}
+
+extern "C" REX_FUNC(sub_8210A608) {
+  SBX_DATA_LOAD_FALLBACK(sub_8210A608)
+  FinalizeStrings(g);
 }

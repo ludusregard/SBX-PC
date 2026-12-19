@@ -8,7 +8,9 @@
 // vector dot products and normalizes copy the recompiled SIMD steps, with
 // flush to zero around them as it has it.
 
+#include "game/collision.h"
 #include "game/math.h"
+#include "game/physics.h"
 #include "game/track_collision.h"
 
 #include <simde/x86/sse4.1.h>
@@ -20,6 +22,7 @@
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/track_route.h"
+#include "game/vector_unit.h"
 #include "game/vehicle.h"
 
 // No multiply and add may be fused unless written so.
@@ -30,6 +33,8 @@
 SBX_SETTING_BOOL(native_track_collision, true, "Overrides", "Race", "Track collision.");
 
 namespace {
+using game::TrackCollisionResetWorld;
+using game::CourseIndex;
 
 using game::BoxFace;
 using game::BoxShape;
@@ -54,12 +59,14 @@ using game::TrackTriangle;
 using game::TrackVertex;
 using game::TrackWall;
 using game::Vector;
+using game::vu::VectorMode;
 using game::WallQuery;
 using guest::AddressOf;
 using guest::At;
 using guest::Element;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
 using guest::i16_be;
 using guest::ptr;
 using guest::u16_be;
@@ -90,19 +97,7 @@ void VirtualFree(Guest& g, uint32_t block) { g.Call(sub_82292D70, block, 0u, kMe
 // into recompiled code.
 void ScalarMode(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// Flush to zero for the vector unit while alive.
-class VectorMode {
- public:
-  explicit VectorMode(Guest& g) : g_(g) { g_.ctx.fpscr.enableFlushModeUnconditional(); }
-  ~VectorMode() { g_.ctx.fpscr.disableFlushModeUnconditional(); }
-  VectorMode(const VectorMode&) = delete;
-  VectorMode& operator=(const VectorMode&) = delete;
-
- private:
-  Guest& g_;
-};
-
-// fmadds, fmsubs.
+// a * b + c and a * b - c, each rounded once.
 float MulAdd(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 float MulSub(float a, float b, float c) { return float(std::fma(double(a), double(b), -double(c))); }
 
@@ -120,13 +115,9 @@ Flat Offset(const TrackOutlinePoint& v, const Vector& from) { return {v.x - from
 // As the recompiled code holds it: x in the last lane.
 simde__m128 Lanes(const Vector& v) { return simde_mm_set_ps(v.x, v.y, v.z, v.w); }
 
-Vector FromLanes(simde__m128 lanes) {
-  alignas(16) float f[4];
-  simde_mm_store_ps(f, lanes);
-  return Vector{f[3], f[2], f[1], f[0]};
-}
+using game::vu::FromLanes;
 
-// vmsum3fp, in every lane.
+// The dot of x, y and z in every lane.
 simde__m128 Dot3Lanes(simde__m128 a, simde__m128 b) { return simde_mm_dp_ps(a, b, 0xEF); }
 
 float Dot3(Guest& g, const Vector& a, const Vector& b) {
@@ -138,21 +129,7 @@ float Dot3(Guest& g, const Vector& a, const Vector& b) {
 // Every lane is scaled, w too.
 Vector Normalized(Guest& g, const Vector& v) {
   VectorMode mode(g);
-  const simde__m128 a = Lanes(v);
-  const simde__m128 dot = Dot3Lanes(a, a);
-  const simde__m128 half = simde_mm_set1_ps(0.5f);
-  simde__m128 estimate = simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(dot));
-  const simde__m128 half_dot = simde_mm_mul_ps(dot, half);
-  const simde__m128 zero = simde_mm_cmpeq_ps(dot, simde_mm_setzero_ps());
-  const simde__m128 squared = simde_mm_mul_ps(estimate, estimate);
-  const simde__m128 step = simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(half_dot, squared), half),
-                                           simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));
-  estimate = simde_mm_add_ps(simde_mm_mul_ps(estimate, step), estimate);
-  const simde__m128 scaled = simde_mm_mul_ps(a, estimate);
-  const simde__m128i picked =
-      simde_mm_or_si128(simde_mm_andnot_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(scaled)),
-                        simde_mm_and_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(dot)));
-  return FromLanes(simde_mm_castsi128_ps(picked));
+  return FromLanes(game::vu::Normalize(Lanes(v)));
 }
 
 // The vector unit's cross product: permutes, a multiply, a negated
@@ -173,7 +150,7 @@ Vector CrossProduct(Guest& g, const Vector& a, const Vector& b) {
 }
 
 void VectorCopy(Guest& g, Vector* to, const Vector* from) {
-  g.Call(sub_82291B20, to, from);
+  *to = *from;
   ScalarMode(g);
 }
 
@@ -457,13 +434,166 @@ bool CrossSection(RoutePosition* position, const TrackMesh* mesh, const Vector& 
   return found;
 }
 
-// TrackPosition::FindCell: only a position left with no slice runs the
-// recompiled full searches, which never ran in play. Returns 0, or -1 / -2
-// when the first / second full search found it, -3 when neither did.
+// TrackSection::Outcode: where a point lies against the section's bounds, 10 out on
+// each side: 1 / 2 below / above x, 4 / 8 below / above y, 16 / 32 below / above z.
+uint32_t SectionOutcode(const TrackMesh* mesh, const Vector& point, int16_t number) {
+  constexpr float kMargin = 10.0f;
+  const TrackSection* section = Section(mesh, number);
+  uint32_t code = 0;
+  if (!(point.x >= section->min_x - kMargin)) {
+    code = 1;
+  } else if (!(point.x <= section->max_x + kMargin)) {
+    code = 2;
+  }
+  const float half_height = section->half_height;
+  const float center_y = section->center_y;
+  if (!(point.y >= (center_y - half_height) - kMargin)) {
+    code |= 4;
+  } else if (!(point.y <= (half_height + center_y) + kMargin)) {
+    code |= 8;
+  }
+  if (!(point.z >= section->min_z - kMargin)) {
+    code |= 16;
+  } else if (!(point.z <= section->max_z + kMargin)) {
+    code |= 32;
+  }
+  return code;
+}
+
+// TrackSection::NearestSlice: the first slice whose outline holds the point (*nearest
+// 0), else the one whose corners' center is nearest in x and z, within 250 and nearer
+// than *nearest (which gets its distance squared); -1 for none. Slices more than 1000
+// above or below the point are passed over.
+int32_t NearestSlice(const TrackSection* section, const Vector& point, f32_be* nearest) {
+  constexpr float kHeightRange = 1000.0f;
+  constexpr float kRangeSquared = 62500.0f;
+  const TrackOutlinePoint* outline = section->OutlinePoint(0);
+  const uint32_t outline_address = AddressOf(outline);
+  float best = *nearest;
+  int32_t found = -1;
+  for (int32_t i = 0; i < int16_t(section->slice_count); i++) {
+    const TrackSlice* slice = section->Slice(i);
+    const float height = slice->height;
+    if (point.y > height + kHeightRange || !(point.y >= height - kHeightRange)) {
+      continue;
+    }
+    const int count = slice->corners[3] != 0xFFFF ? 4 : 3;
+    float sum_x = 0.0f;
+    float sum_z = 0.0f;
+    for (int k = 0; k < count; k++) {
+      const TrackOutlinePoint& corner = *Element<TrackOutlinePoint>(outline_address, slice->corners[k]);
+      sum_x = corner.x + sum_x;
+      sum_z = corner.z + sum_z;
+    }
+    const float inverse = 1.0f / float(count);
+    const float off_x = inverse * sum_x - point.x;
+    const float off_z = inverse * sum_z - point.z;
+    const float distance = MulAdd(off_z, off_z, off_x * off_x);
+    if (distance > kRangeSquared) {
+      continue;
+    }
+    if (!(best <= distance)) {
+      *nearest = distance;
+      best = distance;
+      found = i;
+    }
+    if (SliceContains(slice, outline, point)) {
+      *nearest = 0.0f;
+      return i;
+    }
+  }
+  return found;
+}
+
+// TrackPosition::SearchNearest: every section whose bounds hold the point, for its
+// nearest slice. The last found is kept; a slice that holds the point ends the search.
+bool SearchNearest(RoutePosition* position, const Vector& point, const TrackMesh* mesh) {
+  constexpr float kFarthest = 1000000.0f;
+  f32_be nearest = kFarthest;
+  bool found = false;
+  for (int32_t i = 0; i < int32_t(mesh->file->section_count); i++) {
+    const int16_t number = int16_t(i);
+    if (SectionOutcode(mesh, point, number) != 0) {
+      continue;
+    }
+    const int32_t slice = NearestSlice(mesh->file->Section(i), point, &nearest);
+    if (slice == -1) {
+      continue;
+    }
+    found = true;
+    position->cell_slice = uint16_t(slice);
+    position->cell_section = uint16_t(number);
+    if (nearest == 0.0f) {
+      break;
+    }
+  }
+  return found;
+}
+
+// The sections TrackPosition::Search tried through links: up to 6, ended by -1
+// (written at [6] when all 6 were tried). Writable.
+constexpr uint32_t kSearchedSections = 0x826B57E4;
+constexpr int kSearchedCount = 6;
+
+// TrackPosition::Search: the position's section's links first, then every section
+// not tried through them, for a slice that holds the point.
+bool Search(RoutePosition* position, const Vector& point, const TrackMesh* mesh) {
+  i16_be* searched = At<i16_be>(kSearchedSections);
+  for (int i = 0; i < kSearchedCount; i++) {
+    searched[i] = -1;
+  }
+  int32_t count = 0;
+  if (int16_t(position->cell_section) != -1) {
+    const TrackSection* section = Section(mesh, int16_t(position->cell_section));
+    for (const TrackLink& link : section->links) {
+      if (link.from_slice == 0xFFFF) {
+        continue;
+      }
+      const int16_t number = int16_t(link.section);
+      if (SectionOutcode(mesh, point, number) != 0) {
+        continue;
+      }
+      const int32_t slice = FindSlice(mesh->file->Section(number), -1, point);
+      if (slice != -1) {
+        position->cell_slice = uint16_t(slice);
+        position->cell_section = uint16_t(number);
+        searched[count] = -1;
+        return true;
+      }
+      searched[count] = number;
+      count++;
+    }
+    searched[count] = -1;
+  }
+  const TrackMeshFile* file = mesh->file;
+  for (int32_t i = 0; i < int32_t(file->section_count); i++) {
+    bool tried = false;
+    for (int32_t k = 0; k < count; k++) {
+      if (int16_t(searched[k]) == i) {
+        tried = true;
+        break;
+      }
+    }
+    if (tried || SectionOutcode(mesh, point, int16_t(i)) != 0) {
+      continue;
+    }
+    const int32_t slice = FindSlice(file->Section(i), -1, point);
+    if (slice != -1) {
+      position->cell_slice = uint16_t(slice);
+      position->cell_section = uint16_t(i);
+      return true;
+    }
+  }
+  return false;
+}
+
+// TrackPosition::FindCell: only a position left with no slice runs the full
+// searches, which never ran in play. Returns 0, or -1 / -2 when the first / second
+// full search found it, -3 when neither did.
 int32_t FindCell(Guest& g, const TrackMesh* mesh, RoutePosition* position, const Vector* point) {
   const uint16_t start_slice = position->cell_slice;
   if (int16_t(position->cell_section) == -1) {
-    g.Call(sub_820F7DC8, position, point, mesh);  // TrackPosition::SearchAll
+    Search(position, *point, mesh);
     ScalarMode(g);
     return 0;
   }
@@ -537,11 +667,11 @@ int32_t FindCell(Guest& g, const TrackMesh* mesh, RoutePosition* position, const
   if (position->cell_slice != 0xFFFF) {
     return 0;
   }
-  if (g.Call(sub_820F7DC8, position, point, mesh) == 1) {  // TrackPosition::SearchAll
+  if (Search(position, *point, mesh)) {
     ScalarMode(g);
     return -1;
   }
-  if (g.Call(sub_820F7D10, position, point, mesh) == 1) {  // TrackPosition::SearchLinked
+  if (SearchNearest(position, *point, mesh)) {
     ScalarMode(g);
     return -2;
   }
@@ -941,12 +1071,12 @@ bool AddCell(WallQuery* query, TrackCell cell) {
 
 // WallQuery::GatherCells
 int32_t GatherCells(Guest& g, WallQuery* query, const TrackMesh* mesh) {
-  Shape* box = At<Shape>(g.Call(sub_820BAC88, query->shape));  // CollisionShape::Current
-  const uint32_t lower_corners = uint32_t(int32_t(g.CallVirtual(box, 11)) / 2);  // Its corner count.
+  Shape* box = game::CollisionShapeCurrent(g, query->shape);
+  const uint32_t lower_corners = uint32_t(int32_t(g.CallVirtual(box, game::kShapeCornerCount)) / 2);  // Its corner count.
   query->cell_count = 0;
   for (uint32_t i = 0; i < lower_corners; i++) {
     // The corner's track position (BoxShape::CacheWord).
-    const RoutePosition* position = At<RoutePosition>(g.CallVirtual(box, 21, i));
+    const RoutePosition* position = At<RoutePosition>(g.CallVirtual(box, game::kShapeTrackPosition, i));
     const uint16_t section_number = position->cell_section;
     const uint16_t slice = position->cell_slice;
     if (!AddCell(query, Cell(section_number, slice))) {
@@ -976,7 +1106,7 @@ int32_t GatherCells(Guest& g, WallQuery* query, const TrackMesh* mesh) {
 
 // WallQuery::AddHit: reuses the last record once all are used.
 uint32_t AddHit(Guest& g, WallQuery* query, uint32_t surface) {
-  const int32_t room = int32_t(g.Call(sub_820B8B28));  // CollisionWorld's hit room
+  const int32_t room = int32_t(game::TheCollisionWorld()->query_capacity);  // CollisionWorld's hit room
   const int32_t count = query->hit_count;
   const int32_t index = room > count ? count : room - 1;
   CollisionHit* hit = Element<CollisionHit>(query->hits.address, uint32_t(index));
@@ -1014,15 +1144,15 @@ bool BetweenEnds(float start, float end, float along) {
 
 // WallQuery::CornersThroughWall
 bool CornersThroughWall(Guest& g, WallQuery* query) {
-  Shape* previous = At<Shape>(g.Call(sub_820BAC48, query->shape));  // CollisionShape::Previous
-  Shape* current = At<Shape>(g.Call(sub_820BAC88, query->shape));   // CollisionShape::Current
+  Shape* previous = At<Shape>(game::CollisionShapePrevious(g, query->shape));
+  Shape* current = game::CollisionShapeCurrent(g, query->shape);
   bool hit = false;
   Vector motion;
   motion.w = 1.0f;
-  for (uint32_t i = 0; i < g.CallVirtual(current, 11); i++) {  // Its corner count.
+  for (uint32_t i = 0; i < g.CallVirtual(current, game::kShapeCornerCount); i++) {  // Its corner count.
     const uint32_t corner = (i < 8 ? kCornerOrder[i] : i) & 0xFF;
-    const Vector& from = *At<Vector>(g.CallVirtual(previous, 12, corner));  // BoxShape::Corner
-    const Vector& to = *At<Vector>(g.CallVirtual(current, 12, corner));
+    const Vector& from = *At<Vector>(g.CallVirtual(previous, game::kShapeCorner, corner));  // BoxShape::Corner
+    const Vector& to = *At<Vector>(g.CallVirtual(current, game::kShapeCorner, corner));
     ScalarMode(g);
     motion.x = to.x - from.x;
     motion.y = to.y - from.y;
@@ -1176,19 +1306,6 @@ bool IgnoresWall(uint16_t kind, uint32_t box_word) {
 
 // The world's up vector.
 constexpr uint32_t kWallUp = 0x82628200;
-
-// The original's stack frame, temporaries from +80, for the vector library.
-template <typename T>
-class GuestFrame {
- public:
-  GuestFrame(Guest& g, uint32_t size) : frame_(g.ctx, size), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-  T* get() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
 
 constexpr float kOne = 1.0f;
 constexpr float kHalf = 0.5f;
@@ -1447,8 +1564,8 @@ bool EdgeBesideWall(Guest& g, WallQuery* query, Shape* current, uint32_t edge, c
 // WallQuery::EdgesAcrossWall: skips edges 1, 3, 9 and 10.
 bool EdgesAcrossWall(Guest& g, WallQuery* query) {
   GuestFrame<EdgeTemporaries> t(g, 944);
-  Shape* previous = At<Shape>(g.Call(sub_820BAC48, query->shape));  // CollisionShape::Previous
-  Shape* current = At<Shape>(g.Call(sub_820BAC88, query->shape));   // CollisionShape::Current
+  Shape* previous = At<Shape>(game::CollisionShapePrevious(g, query->shape));
+  Shape* current = game::CollisionShapeCurrent(g, query->shape);
   ScalarMode(g);
   t->start_out.w = kOne;
   t->end_out.w = kOne;
@@ -1518,8 +1635,8 @@ void TestCell(Guest& g, WallQuery* query, const TrackMesh* mesh, TrackCell cell)
   const uint16_t section_number = uint16_t(int16_t(cell.section));
   const TrackSection* section = Section(mesh, int16_t(cell.section));
   const TrackSlice* slice = section->Slice(int16_t(cell.slice));
-  g.Call(sub_820BAC48, query->shape);  // CollisionShape::Previous (not used)
-  g.Call(sub_820BAC88, query->shape);  // CollisionShape::Current (not used)
+  game::CollisionShapePrevious(g, query->shape);  // CollisionShape::Previous (not used)
+  game::CollisionShapeCurrent(g, query->shape);  // Not used.
   ScalarMode(g);
   const uint32_t first_wall = slice->first_wall;
   const uint32_t wall_count = slice->wall_count;
@@ -1669,22 +1786,19 @@ void GroundCallback(Guest& g, GroundResult* result, const Vector* point, RoutePo
   result->surface &= 0x80FFFFFF;
 }
 
-constexpr uint32_t kBoxShapeVtable = 0x82002B10;
+// GroundHits' frame: the ground results sit on it.
+constexpr uint32_t kGroundHitsFrame = 384;
+constexpr float kGroundSkin = 0.01f;  // 0x820021EC (read-only)
 
-// TrackCollision::GroundHits: the collision world's second query. Only the
-// lowest corner against its track position's last height is tested.
-int32_t GroundHits(Guest& g, CollisionHit* hits, BoxShape* box) {
-  const int32_t room = int32_t(g.Call(sub_820B8B28));  // CollisionWorld's hit room
-  ScalarMode(g);
-  hits->depth = 0.0f;
-  g.CallVirtual(box, 4);  // Its type (a box).
-  // On the stack: the vector library is handed its parts.
-  guest::StackFrame frame(g.ctx, 384);
+// A box: only the lowest corner against its track position's last height is
+// tested.
+int32_t BoxGroundHits(Guest& g, CollisionHit* hits, BoxShape* box, int32_t room,
+                      const guest::StackFrame& frame) {
   GroundResult* ground = At<GroundResult>(frame.Local(224));
   // Corner kOrder[i] pairs with track position i.
   constexpr uint32_t kOrder[4] = {0, 2, 1, 3};
-  auto lower_corner = [&](uint32_t i) { return At<Vector>(g.Call(sub_820BA1C8, box, i)); };
-  auto track_position = [&](uint32_t i) { return At<RoutePosition>(g.CallVirtual(box, 21, i)); };
+  auto lower_corner = [&](uint32_t i) { return game::BoxLowerCorner(box, i); };
+  auto track_position = [&](uint32_t i) { return At<RoutePosition>(g.CallVirtual(box, game::kShapeTrackPosition, i)); };
   float lowest = 0.0f;
   uint32_t lowest_place = 0;
   for (uint32_t place = 0; place < 4; place++) {
@@ -1712,17 +1826,105 @@ int32_t GroundHits(Guest& g, CollisionHit* hits, BoxShape* box) {
   hits->key = 0;
   VectorCopy(g, &hits->normal, &ground->normal);
   VectorCopy(g, &hits->push, &ground->normal_again);
-  hits->depth = 0.01f - ground->depth;
+  hits->depth = kGroundSkin - ground->depth;
   VectorCopy(g, &hits->point, corner);
   hits->surface = ground->surface;
   return room > 0 ? 1 : 0;
+}
+
+// A shape of type 1: each of its corners against the ground, one hit for
+// each below it (the last hit is written over once there's no more room).
+// Each corner's track position is stored back.
+int32_t CornerGroundHits(Guest& g, CollisionHit* hits, Shape* shape, int32_t room,
+                         const guest::StackFrame& frame) {
+  GroundResult* ground = At<GroundResult>(frame.Local(160));
+  if (g.CallVirtual(shape, game::kShapeCornerCount) == 0) {
+    return 0;
+  }
+  int32_t found = 0;
+  CollisionHit* hit = hits;
+  uint32_t corner = 0;
+  do {
+    ScalarMode(g);
+    ground->normal.w = 0.0f;
+    ground->normal_again.w = 0.0f;
+    RoutePosition* position =
+        At<RoutePosition>(g.CallVirtual(shape, game::kShapeTrackPosition, corner));
+    const Vector* point = At<Vector>(g.CallVirtual(shape, game::kShapeCorner, corner));
+    Ground(g, ground, point, position);
+    ScalarMode(g);
+    if (-ground->depth > 0.0f) {
+      hit->key = uint32_t(found);
+      VectorCopy(g, &hit->normal, &ground->normal);
+      VectorCopy(g, &hit->push, &ground->normal_again);
+      hit->depth = -ground->depth;
+      VectorCopy(g, &hit->point, At<Vector>(g.CallVirtual(shape, game::kShapeCorner, corner)));
+      ScalarMode(g);
+      hit->depth = hit->depth + kGroundSkin;
+      hit->surface = ground->surface;
+      if (found < room) {
+        found++;
+        hit++;
+      }
+    }
+    g.CallVirtual(shape, game::kShapeSetTrackPosition, corner, ground->position.address);
+    corner++;
+  } while (corner < g.CallVirtual(shape, game::kShapeCornerCount));
+  return found;
+}
+
+// Any other shape (a sphere): flat ground at height 0 under its center, the
+// world's up as the normal, no surface; a hit when the radius reaches below
+// it, at the center less the radius in z.
+int32_t SphereGroundHits(Guest& g, CollisionHit* hits, Shape* shape, int32_t room,
+                         const guest::StackFrame& frame) {
+  GroundResult* ground = At<GroundResult>(frame.Local(96));
+  ground->normal.w = 0.0f;
+  ground->normal_again.w = 0.0f;
+  const Vector* center = &shape->center;
+  ground->position = nullptr;
+  const Vector* up = At<Vector>(kGroundUp);
+  VectorCopy(g, &ground->normal, up);
+  VectorCopy(g, &ground->normal_again, up);
+  ground->depth = center->y;
+  ground->surface = GroundResult::kNoSurface;
+  const float depth = float(shape->radius) - ground->depth;
+  if (!(depth > 0.0f)) {
+    return 0;
+  }
+  hits->key = 0;
+  VectorCopy(g, &hits->normal, &ground->normal);
+  VectorCopy(g, &hits->push, &ground->normal_again);
+  hits->depth = depth + kGroundSkin;
+  VectorCopy(g, &hits->point, &shape->center);
+  hits->point.z = hits->point.z - float(shape->radius);
+  hits->surface = ground->surface;
+  return room > 0 ? 1 : 0;
+}
+
+// TrackCollision::GroundHits: the collision world's second query, by the
+// shape's type.
+int32_t GroundHits(Guest& g, CollisionHit* hits, Shape* shape) {
+  constexpr uint32_t kCornersType = 1;
+  guest::StackFrame frame(g.ctx, kGroundHitsFrame);
+  const int32_t room = int32_t(game::TheCollisionWorld()->query_capacity);  // CollisionWorld's hit room
+  ScalarMode(g);
+  hits->depth = 0.0f;
+  const uint32_t type = g.CallVirtual(shape, game::kShapeType);
+  ScalarMode(g);
+  if (type == kCornersType) {
+    return CornerGroundHits(g, hits, shape, room, frame);
+  }
+  if (type == game::kBoxType) {
+    return BoxGroundHits(g, hits, reinterpret_cast<BoxShape*>(shape), room, frame);
+  }
+  return SphereGroundHits(g, hits, shape, room, frame);
 }
 
 // --- The race ---
 
 int32_t RacerCount() { return game::RaceRacerCount(); }
 
-int32_t CourseIndex(int32_t place, int32_t variant) { return place * 3 + variant; }
 
 // Racers::CarsCollide: a car's 0x8 marks it not to collide.
 bool CarsCollide(const Racers* racers) {
@@ -1743,8 +1945,7 @@ constexpr uint32_t kTickStep = 0x825F3204;  // The world's step (1/30 s).
 
 // A step of 0.0 doesn't solve the cars against each other.
 void UpdateWorld(Guest& g, float step) {
-  g.ctx.f1.f64 = step;
-  g.Call(sub_820B9158);  // CollisionWorld::Update
+  game::CollisionWorldUpdate(g, double(step));
   ScalarMode(g);
 }
 
@@ -1773,14 +1974,14 @@ void Tick(Guest& g) {
     uint32_t contact = vehicle->dynamics.collision_object->contacts;
     vehicle->contact_flags = 0;
     while (contact != 0) {
-      if (g.Call(sub_820B8B58, contact) != 0) {  // Contact::Object
+      if ((AddressOf(game::ContactObject(At<game::Contact>(contact)))) != 0) {  // Contact::Object
         vehicle->contact_flags |= Vehicle::kTouchedObject;
       } else {
-        g.Call(sub_820B8B78, contact);
+        AddressOf(game::ContactOtherObject(At<game::Contact>(contact)));
         vehicle->contact_flags |= Vehicle::kTouchedTrack;
         state.track_contact_strength = ContactStrength(g, contact);
       }
-      contact = g.Call(sub_820B8BA0, contact, -1);  // Contact::Next
+      contact = AddressOf(game::ContactNext(At<game::Contact>(contact), -1));  // Contact::Next
     }
     if (vehicle->dynamics.wheels_down == 0) {
       state.air_ticks = state.air_ticks + 1;
@@ -1804,22 +2005,6 @@ constexpr uint32_t kSurfaceA = 0x02000000;
 constexpr uint32_t kSurfaceB = 0x01000000;
 constexpr uint32_t kSurfaceC = 0x04000000;
 
-// TrackCollision::ResetWorld
-void ResetWorld(Guest& g) {
-  g.Call(sub_820B8480);  // CollisionWorld::Reset
-  for (uint32_t surface : {kSurfaceA, kSurfaceB, kSurfaceC}) {
-    SetSurface(g, sub_820BC1F0, surface, 0.0f);
-  }
-  SetSurface(g, sub_820BC238, kSurfaceA, 0.0f);
-  SetSurface(g, sub_820BC238, kSurfaceB, 1.0f);
-  SetSurface(g, sub_820BC238, kSurfaceC, 1.0f);
-  SetSurface(g, sub_820BC160, kSurfaceA, 0.0f);
-  SetSurface(g, sub_820BC160, kSurfaceB, 0.5f);
-  SetSurface(g, sub_820BC160, kSurfaceC, 0.25f);
-  for (uint32_t surface : {kSurfaceA, kSurfaceB, kSurfaceC}) {
-    SetSurface(g, sub_820BC1A8, surface, 0.0f);
-  }
-}
 
 constexpr uint32_t kTrackBlock = 0x826B5808;  // 4 bytes, use unknown.
 
@@ -1841,7 +2026,7 @@ void Load(Guest& g) {
     *At<u32_be>(block) = 0;
   }
   *At<u32_be>(kTrackBlock) = block;
-  g.Call(sub_820FF3A0);  // CollisionWorld::Setup
+  game::CollisionWorldSetup(g);
   ScalarMode(g);
   *At<u32_be>(*At<u32_be>(kTrackBlock)) = 4;
   const RaceData* race = RaceTrack();
@@ -1861,7 +2046,7 @@ void Load(Guest& g) {
 
 // TrackCollision::Unload
 void Unload(Guest& g, uint32_t world) {
-  g.Call(sub_820B8550, world);  // CollisionWorld::Clear
+  game::CollisionWorldDestroy(g);  // CollisionWorld::Clear
   FreeMesh(g, Mesh());
   FreeRoute(g, CourseRoute());
   g.Call(sub_8258C868, *At<u32_be>(kTrackBlock));  // operator delete
@@ -1879,6 +2064,35 @@ void Unload(Guest& g, uint32_t world) {
   ScalarMode(g);
 
 // --- The files ---
+
+namespace game {
+
+int32_t CourseIndex(int32_t place, int32_t variant) { return place * 3 + variant; }
+
+// TrackCollision::ResetWorld
+void TrackCollisionResetWorld(Guest& g) {
+  game::CollisionWorldReset(g);
+  for (uint32_t surface : {kSurfaceA, kSurfaceB, kSurfaceC}) {
+    SetSurface(g, sub_820BC1F0, surface, 0.0f);
+  }
+  SetSurface(g, sub_820BC238, kSurfaceA, 0.0f);
+  SetSurface(g, sub_820BC238, kSurfaceB, 1.0f);
+  SetSurface(g, sub_820BC238, kSurfaceC, 1.0f);
+  SetSurface(g, sub_820BC160, kSurfaceA, 0.0f);
+  SetSurface(g, sub_820BC160, kSurfaceB, 0.5f);
+  SetSurface(g, sub_820BC160, kSurfaceC, 0.25f);
+  for (uint32_t surface : {kSurfaceA, kSurfaceB, kSurfaceC}) {
+    SetSurface(g, sub_820BC1A8, surface, 0.0f);
+  }
+}
+
+void TrackCollisionLoad(Guest& g) { ::Load(g); }
+void TrackCollisionTick(Guest& g) { ::Tick(g); }
+void TrackCollisionUnload(Guest& g, uint32_t world) { ::Unload(g, world); }
+void RoutePositionInit(Guest& g, RoutePosition* position) { ::InitPosition(g, position); }
+void RoutePositionUpdate(Guest& g, RoutePosition* position) { ::UpdatePosition(g, position); }
+
+}  // namespace game
 
 // TrackMesh::InitScratch
 extern "C" REX_FUNC(sub_820F6778) {
@@ -2056,15 +2270,10 @@ extern "C" REX_FUNC(sub_820FEC00) {
   ctx.r3.u64 = 1;
 }
 
-// TrackCollision::GroundHits
+// TrackCollision::GroundHits: r3 the hits, r4 the shape.
 extern "C" REX_FUNC(sub_820FED20) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FED20)
-  BoxShape* box = At<BoxShape>(ctx.r4.u32);
-  if (box->shape.vtable != kBoxShapeVtable) {
-    __imp__sub_820FED20(ctx, base);
-    return;
-  }
-  ctx.r3.s64 = GroundHits(g, At<CollisionHit>(ctx.r3.u32), box);
+  ctx.r3.s64 = GroundHits(g, At<CollisionHit>(ctx.r3.u32), At<Shape>(ctx.r4.u32));
 }
 
 // --- The walls ---
@@ -2142,7 +2351,7 @@ extern "C" REX_FUNC(sub_820FF300) {
 // TrackCollision::ResetWorld
 extern "C" REX_FUNC(sub_820FEC48) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FEC48)
-  ResetWorld(g);
+  TrackCollisionResetWorld(g);
 }
 
 // Racers::CarsCollide
@@ -2167,4 +2376,36 @@ extern "C" REX_FUNC(sub_8216E4A0) {
 extern "C" REX_FUNC(sub_8228C478) {
   SBX_TRACK_COLLISION_FALLBACK(sub_8228C478)
   ctx.r3.s64 = CourseIndex(ctx.r3.s32, ctx.r4.s32);
+}
+
+// TrackSection::Outcode: r3 the mesh, r4 the point, r5 the section (its halfword).
+extern "C" REX_FUNC(sub_820F7C50) {
+  SBX_TRACK_COLLISION_FALLBACK(sub_820F7C50)
+  ctx.r3.u64 = SectionOutcode(At<TrackMesh>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), int16_t(ctx.r5.u32));
+}
+
+// TrackSection::NearestSlice: r3 the section, r4 the point, r5 the nearest distance.
+extern "C" REX_FUNC(sub_820F6B68) {
+  SBX_TRACK_COLLISION_FALLBACK(sub_820F6B68)
+  ctx.r3.s64 = NearestSlice(At<TrackSection>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
+}
+
+// TrackPosition::SearchNearest and Search: r3 the position, r4 the point, r5 the mesh.
+extern "C" REX_FUNC(sub_820F7D10) {
+  SBX_TRACK_COLLISION_FALLBACK(sub_820F7D10)
+  ctx.r3.u64 = SearchNearest(At<RoutePosition>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), At<TrackMesh>(ctx.r5.u32));
+}
+
+extern "C" REX_FUNC(sub_820F7DC8) {
+  SBX_TRACK_COLLISION_FALLBACK(sub_820F7DC8)
+  ctx.r3.u64 = Search(At<RoutePosition>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), At<TrackMesh>(ctx.r5.u32));
+}
+
+// TrackRoute::SlicePointAtIndex: r3 out (x, y, z), r4 which point, r5 a
+// linear route index (TrackRoute::SlicePoint at its place).
+extern "C" REX_FUNC(sub_820F9CB0) {
+  SBX_TRACK_COLLISION_FALLBACK(sub_820F9CB0)
+  const game::track_route::Place place = game::track_route::FromIndex(ctx.r5.s32);
+  game::track_route::SlicePoint(g, At<game::track_route::Point3>(ctx.r3.u32), ctx.r4.u32,
+                                uint16_t(int16_t(place.section)), int16_t(place.slice));
 }

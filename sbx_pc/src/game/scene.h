@@ -130,8 +130,37 @@ struct CarScene {
   u32_be unknown_5004;
   u32_be load_buffer;  // Cleared at the teardown when own_buffer is 0.
   u32_be load_buffer_size;
-  uint8_t unknown_5016[104];
-  Vector unknown_5120[5];  // Made with w = 1.0.
+  uint8_t unknown_5016[8];
+  u32_be current_pass;  // The camera pass the car draws use.
+  u32_be ground_shadow_pass;  // The camera pass of the shadows on the ground (draw option 0x4).
+  uint8_t unknown_5032[4];
+  u32_be light_kit_pass;  // The camera pass of the light kits' draws (draw option 0x8).
+  u32_be shadow_pass;  // The camera pass of the cars' shadow map.
+  // The draw groups' render queue keys and draw kind the car draws use
+  // (CarScene::DrawObjects puts them in [0x8296DD6C], [0x8296DD60] and
+  // [0x8296DD68] for each car).
+  u32_be group0_key;
+  u32_be group1_key;
+  u32_be draw_kind;
+  u32_be ground_shadow_key;  // The render queue key of the ground shadow draws.
+  uint8_t unknown_5060[16];
+  u32_be light_kit_key;  // The render queue key of the light kits' draws.
+  u32_be shadow_key;    // The render queue key the shadow draws use.
+  u32_be draw_options;  // 0x100: the cars cast shadows; 0x2: the interior draws its depth.
+  // The keys and kind those words held, put back after each car.
+  u32_be saved_group0_key;
+  u32_be saved_group1_key;
+  u32_be saved_draw_kind;
+  u32_be saved_depth_key;   // The depth keys while a shadow draw swaps them.
+  u32_be saved_depth_key2;
+  uint8_t unknown_5108[12];
+  union {
+    Vector unknown_5120[5];  // Made with w = 1.0.
+    struct {
+      Vector shadow_direction;  // Normalized (sub_820C4CB0).
+      Matrix shadow_view;  // Into the shadow pass's view from the world.
+    };
+  };
   CarSceneLighting lighting;
   uint8_t unknown_5476[12];
 };
@@ -143,6 +172,20 @@ GUEST_OFFSET(CarScene, first_set, 4992);
 GUEST_OFFSET(CarScene, unknown_5000, 5000);
 GUEST_OFFSET(CarScene, load_buffer, 5008);
 GUEST_OFFSET(CarScene, unknown_5120, 5120);
+GUEST_OFFSET(CarScene, current_pass, 5024);
+GUEST_OFFSET(CarScene, ground_shadow_pass, 5028);
+GUEST_OFFSET(CarScene, shadow_pass, 5040);
+GUEST_OFFSET(CarScene, light_kit_pass, 5036);
+GUEST_OFFSET(CarScene, light_kit_key, 5076);
+GUEST_OFFSET(CarScene, ground_shadow_key, 5056);
+GUEST_OFFSET(CarScene, shadow_key, 5080);
+GUEST_OFFSET(CarScene, group0_key, 5044);
+GUEST_OFFSET(CarScene, draw_kind, 5052);
+GUEST_OFFSET(CarScene, draw_options, 5084);
+GUEST_OFFSET(CarScene, saved_group0_key, 5088);
+GUEST_OFFSET(CarScene, saved_draw_kind, 5096);
+GUEST_OFFSET(CarScene, saved_depth_key, 5100);
+GUEST_OFFSET(CarScene, shadow_view, 5136);
 GUEST_OFFSET(CarScene, lighting, 5200);
 GUEST_SIZE(CarScene, 5488);
 
@@ -154,5 +197,17 @@ struct SceneSetUp {
   u32_be unknown_36[2];
 };
 GUEST_OFFSET(SceneSetUp, unknown_36, 36);
+
+void CarSceneGetTga(guest::Guest& g, CarScene& scene, uint32_t header, u32_be* pixels);
+void CarSceneLoadAssets(guest::Guest& g, CarScene& scene);
+PoolNodeList* CarSceneList(CarScene* scene, uint32_t index);
+// ScenePools::ReleaseB (sub_820C5A40): a pool object back to its pool, by index.
+void ScenePoolsReleaseB(guest::Guest& g, CarScene* scene, uint32_t pool, int32_t index);
+// CarScene::UpdateModels (sub_820C5818)
+void CarSceneUpdateModels(guest::Guest& g, CarScene* scene);
+int32_t CarScenePoolClaim(CarScene* scene, uint32_t pool);                   // sub_820C5868
+PoolNode* CarScenePoolObject(CarScene* scene, uint32_t pool, int32_t index);  // sub_820C59D8
+void ScaleMaterials(guest::Guest& g, game::Model* model, uint32_t shape, float factor);
+bool CarSceneLoadsDone(guest::Guest& g, CarScene& scene);
 
 }  // namespace game

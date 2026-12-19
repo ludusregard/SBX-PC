@@ -3,19 +3,28 @@
 // Still recompiled: screen fades, the loading screen, AI driver group calls,
 // replay recording, the racer manager and start placing.
 
+#include "game/ai_drivers.h"
+#include "game/game_modes.h"
 #include "game/math.h"
+#include "game/mode_tick.h"
+#include "game/race_camera.h"
+#include "game/race_event.h"
 #include "game/race_states.h"
 
 #include "base/settings.h"
 #include "game/data_tables.h"
 #include "game/menu.h"
+#include "game/network.h"
 #include "game/physics.h"
 #include "game/load_poll.h"
 #include "game/race_scene.h"
+#include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/race_world.h"
+#include "game/replay_snapshots.h"
 #include "game/save_data.h"
 #include "game/track_route.h"
+#include "game/vector_unit.h"
 #include "game/vehicle.h"
 
 #include <cmath>
@@ -35,10 +44,8 @@ using track_route::Section;
 
 namespace {
 
-// Fade quad alpha (255 black) and layer 0's fade-out/fade-in counts.
+// Fade quad alpha (255 black).
 constexpr uint32_t kFadeAlpha = 0x82694DB4;
-constexpr uint32_t kFadeOutCount = 0x82694DBC;
-constexpr uint32_t kFadeInCount = 0x82694DC4;
 // Cleared when the standing start begins.
 constexpr uint32_t kStandingStartWord = 0x826B65D0;
 
@@ -89,32 +96,26 @@ RaceRacers* Manager() { return At<RaceRacers>(*At<u32_be>(kRaceRacers)); }
 // The game's scalar float math runs with flush-to-zero off.
 void ScalarFloats(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-bool FadesDone() { return (*At<u32_be>(kFadeInCount) | *At<u32_be>(kFadeOutCount)) == 0; }
 bool ScreenBlack() { return int32_t(*At<u32_be>(kFadeAlpha)) == 255; }
 
-void FadeIn(Guest& g) { g.Call(sub_8209D158, uint32_t(*At<u32_be>(kFadeInScreen)), 0u, 0u, 0u, 0u); }
-void FadeOut(Guest& g) { g.Call(sub_8209D1E8, uint32_t(*At<u32_be>(kFadeOutScreen)), 0u, 0u, 0u, 0u); }
+void FadeIn(Guest& g) { game::ScreenFadesFadeIn(uint32_t(*At<u32_be>(kFadeInScreen)), 0, 0, 0, 0); }
+void FadeOut(Guest& g) { game::ScreenFadesFadeOut(uint32_t(*At<u32_be>(kFadeOutScreen)), 0, 0, 0, 0); }
 
 // The loading screen (recompiled).
 void ShowLoadingScreen(Guest& g) { g.Call(sub_82245470, 0u, 2u, kLoadingText); }
-void RunLoadingScreen(Guest& g) { g.Call(sub_82245438, -1); }
-void FinishLoadingScreen(Guest& g) { g.Call(sub_82245618, -1); }
+void RunLoadingScreen(Guest& g) { game::LoadingScreenRun(g, -1); }
+void FinishLoadingScreen(Guest& g) { game::LoadingScreenFinish(g, -1); }
 bool Loading(Guest& g) { return g.Call(sub_8209D8D0) != 0; }  // Archive::QueueLength
 
 void Post(MessageDispatcher* dispatcher, uint32_t id) {
-  dispatcher->queued += 1;
-  const uint32_t slot = (dispatcher->read + dispatcher->queued - 1) % MessageDispatcher::kQueue;
-  game::Message& message = dispatcher->queue[slot];
-  message.id = id;
-  message.arguments[0] = 0;
-  message.arguments[1] = 0;
+  QueueMessage(dispatcher, id);
 }
 
 int32_t RacerCount(Guest& g) { return game::RaceRacerCount(); }
 
 // Stages::HasRacer
 bool InStage(Guest& g, int32_t record) {
-  return g.Call(sub_820FFE48, StagesAddress(), record, -1) != 0;
+  return At<Stages>(StagesAddress())->HasRacer(record, -1);
 }
 
 // RaceStates::CarsLoaded
@@ -143,16 +144,22 @@ bool IsPlayerRecord(int32_t record) {
   return (RecordAt(record)->car.unknown_3888 & RacerFlags::kPlayer) != 0;
 }
 
-// The manager's entry for the first player record, or null.
-RaceRacer* PlayerRacer(Guest& g) {
+// The first player record, or -1.
+int32_t PlayerRecord() {
   const Racers& racers = TheRaceData()->racers;
   const int32_t count = int32_t(racers.unknown_444768[0]);
   for (int32_t record = 0; record < count; record++) {
     if (IsPlayerRecord(record)) {
-      return At<RaceRacer>(g.Call(sub_8216E450, record));  // RaceManager::EntryOfRecord
+      return record;
     }
   }
-  return nullptr;
+  return -1;
+}
+
+// The manager's entry for the first player record, or null.
+RaceRacer* PlayerRacer(Guest&) {
+  const int32_t record = PlayerRecord();
+  return record >= 0 ? game::RaceManagerEntryOfRecord(record) : nullptr;
 }
 
 // RaceManager::EntryOfRecord's result (0 when the manager lacks the record).
@@ -166,14 +173,7 @@ const RaceEntry* EntryAt(uint32_t address) {
 
 const Section* SectionOf(uint16_t number) { return TheRoute()->SectionAt(number); }
 
-// Squared length as vmsum3fp computes it.
-float SquaredLength(Guest& g, float x, float y, float z) {
-  g.ctx.fpscr.enableFlushModeUnconditional();
-  const simde__m128 v = simde_mm_set_ps(x, y, z, 1.0f);
-  const float squared = simde_mm_cvtss_f32(simde_mm_dp_ps(v, v, 0xEF));
-  g.ctx.fpscr.disableFlushModeUnconditional();
-  return squared;
-}
+using game::vu::SquaredLength;
 
 // A loading wait's tick: calls `done` once nothing is queued and
 // kLeastLoadTicks have passed.
@@ -232,16 +232,19 @@ bool RacersNear(Guest& g) {
   return true;
 }
 
-// RaceStates::RacersClose: by slice centers. Without a player record the
-// original reads stale stack data, so it runs then.
+// RaceStates::RacersClose: by slice centers. The player's center is kept on
+// the original's frame (+96): without a player record it's what the stack
+// held there; a player record the manager lacks is read at address 0, as the
+// game does.
 bool RacersClose(Guest& g) {
-  const RaceRacer* player = PlayerRacer(g);
-  if (player == nullptr) {
-    return g.Call(__imp__sub_82163B20) != 0;
+  guest::StackFrame frame(g.ctx, 208);
+  track_route::Point3& center = *At<track_route::Point3>(frame.Local(96));
+  const int32_t player_record = PlayerRecord();
+  if (player_record >= 0) {
+    const RaceRacer* player = RacerAt(AddressOf(game::RaceManagerEntryOfRecord(player_record)));
+    ScalarFloats(g);
+    center = SectionOf(player->place.section)->SliceAt(player->place.slice).center;
   }
-  ScalarFloats(g);
-  const track_route::Point3 center =
-      SectionOf(player->place.section)->SliceAt(player->place.slice).center;
   for (int32_t i = 0; i < RacerCount(g); i++) {
     const RaceRacer* racer = Manager()->racers[i];
     if (!InStage(g, racer->record) || IsPlayerRecord(racer->record)) {
@@ -286,20 +289,20 @@ bool RacersStill(Guest& g, u32_be* still_ticks) {
 // an item starts the item's event, or its screen when locked (then false).
 bool NewStage(Guest& g, int32_t player, int32_t rival) {
   const uint32_t stages = StagesAddress();
-  g.Call(sub_82101A50, stages);  // Stages::Clear
+  race_setup::ClearStages(g, At<Stages>(stages));
   const RacerRecord* record = RecordAt(Manager()->racers[rival]->record);
   if (record->unknown_3912 != -1) {
-    if (g.Call(sub_82141F50, int32_t(record->unknown_3912)) != 0) {
+    if (race_event::ItemAvailable(g, int32_t(record->unknown_3912)) != 0) {
       race_setup::SetUpRival(g, 48, int32_t(record->unknown_3912), false);
       return true;
     }
-    const uint32_t save = g.Call(sub_82105790, 0u);  // SaveData::Of
+    const uint32_t save = AddressOf(game::SaveDataOf(0));
     g.Call(sub_82111650, save, int32_t(record->unknown_3912));
     return false;
   }
-  g.Call(sub_820FFC08, StagesAddress(), int32_t(Manager()->racers[player]->record), 2u, -1);  // Stages::AddRacer
-  g.Call(sub_820FFC08, StagesAddress(), int32_t(Manager()->racers[rival]->record), 2u, -1);
-  g.Call(sub_820FFBA0, StagesAddress(), 0u, -1);  // Stages::SetType
+  game::race_setup::StagesAddRacer(At<Stages>(StagesAddress()), int32_t(Manager()->racers[player]->record), 2, -1);
+  game::race_setup::StagesAddRacer(At<Stages>(StagesAddress()), int32_t(Manager()->racers[rival]->record), 2, -1);
+  At<Stages>(StagesAddress())->SetType(0, -1);  // Stages::SetType
   return true;
 }
 
@@ -331,18 +334,15 @@ int32_t StartingSp(const RacerRecord* record) {
 void SetUpStage(Guest& g, RaceStates* states) {
   RaceData* race = TheRaceData();
   const uint32_t stages = StagesAddress();
-  const RaceRacer* player = PlayerRacer(g);
-  if (player == nullptr) {
-    // The original places a restarting racer from address 8 here.
-    g.Call(__imp__sub_821633C8, states);
-    return;
-  }
+  // Without a player the game places a restarting racer from address 8 (the
+  // place of a racer at address 0), as here.
+  const RaceRacer* player = RacerAt(AddressOf(PlayerRacer(g)));
   int32_t stage = 0;
   int32_t carried_sp = kStartSp;
   if (race->play_mode == game::RaceData::kPlayCareer && (race->camera_flags & RaceFlags::kReplay) == 0) {
     stage = int32_t(At<Stages>(stages)->unknown_804);
     if (stage >= 1) {
-      const RaceEntry* last = EntryAt(g.Call(sub_820FFFA8, &race->entries, -1));  // RaceEntries::At
+      const RaceEntry* last = EntryAt(AddressOf(game::RaceEntriesAt(&race->entries, -1)));
       for (int32_t k = 0; k < int32_t(last->unknown_0); k++) {
         if (RecordAt(int32_t(last->parts[k].unknown_0))->car.unknown_3888 & RacerFlags::kPlayer) {
           carried_sp = int32_t(last->parts[k].unknown_784);
@@ -353,23 +353,27 @@ void SetUpStage(Guest& g, RaceStates* states) {
   }
   bool no_items = false;
   ResetProgress(g, states->progress);
-  const uint32_t word = g.Call(sub_820FFD58, stages, -1);  // Stages::Word4
-  const uint32_t type = g.Call(sub_820FFD38, stages, -1);  // Stages::Type
+  const uint32_t word = At<Stages>(stages)->StageAt(-1).unknown_4;
+  const uint32_t type = At<Stages>(stages)->StageAt(-1).unknown_0;  // Stages::Type
   SetChecks(states->progress, int32_t(TheRaceData()->play_mode), type, word);
   {
+    // Copied through the stack, as the original.
     guest::StackFrame frame(g.ctx, 288);
-    const uint32_t route = g.Call(sub_820FFE98, frame.Local(112), StagesAddress(), -1);  // Stages::Words24
-    states->progress->Route() = *At<CourseRoute>(route);
+    u32_be* words = At<u32_be>(frame.Local(112));
+    for (int i = 0; i < 4; i++) {
+      words[i] = At<Stages>(stages)->StageAt(-1).unknown_24[i];
+    }
+    states->progress->Route() = *reinterpret_cast<const CourseRoute*>(words);
   }
   for (i32_be& listed : states->progress->records) {
     listed = -1;
   }
   int32_t step_back = -2;
   uint32_t items_listed = 0;
-  for (int32_t k = 0; k < int32_t(g.Call(sub_820FFDC0, stages, -1)); k++) {  // Stages::Word76
-    const int32_t index = int32_t(g.Call(sub_820FFDE8, stages, k, -1));       // Stages::Racer
+  for (int32_t k = 0; k < int32_t(At<Stages>(stages)->StageAt(-1).unknown_76); k++) {
+    const int32_t index = game::StagePairAt(&At<Stages>(stages)->StageAt(-1), k)->unknown_0;
     RacerRecord* record = const_cast<RacerRecord*>(RecordAt(index));
-    RaceRacer* racer = RacerAt(g.Call(sub_8216E450, index));  // RaceManager::EntryOfRecord
+    RaceRacer* racer = RacerAt(guest::AddressOf(game::RaceManagerEntryOfRecord(index)));
     racer->flags |= RacerFlags::kInStage;
     if (record->car.unknown_3888 & 0x800) {
       racer->flags |= RacerFlags::kHeld;
@@ -378,18 +382,18 @@ void SetUpStage(Guest& g, RaceStates* states) {
       racer->flags &= ~RacerFlags::kRestart;
       racer->place.section = player->place.section;
       racer->place.slice = player->place.slice;
-      g.Call(sub_8216EDC0, &racer->place, int32_t(int16_t(step_back)), -1);  // RoutePosition::StepToMainRoad
+      game::RoutePositionStepToMainRoad(g, &racer->place, int16_t(step_back), -1);
       record->start.section = int16_t(racer->place.section);
       record->start.slice = racer->place.slice;
       step_back -= 2;
     }
     RaceProgress* progress = states->progress;
     progress->entries[int32_t(progress->entry.unknown_0)].racer = racer;
-    g.Call(sub_820FFF28, &progress->entry, int32_t(racer->record),
-           int32_t(RecordAt(racer->record)->unknown_3912));  // RaceEntry::AddPart
-    const int32_t count = int32_t(g.Call(sub_820FFDC0, stages, -1));
+    game::RaceEntryAddPart(&progress->entry, int32_t(racer->record), int32_t(RecordAt(racer->record)->unknown_3912));
+    const int32_t count = int32_t(At<Stages>(stages)->StageAt(-1).unknown_76);
     states->progress->entry.parts[k].place = count - k - 1;
-    states->progress->entries[k].unknown_528 = int32_t(g.Call(sub_820FFE18, stages, k, -1));  // Stages::RacerWord
+    states->progress->entries[k].unknown_528 =
+        int32_t(game::StagePairAt(&At<Stages>(stages)->StageAt(-1), k)->unknown_4);
     RaceEntryPart& result = states->progress->entry.parts[k];
     result.unknown_784 = uint32_t(StartingSp(record));
     result.unknown_788 = result.unknown_784;
@@ -398,7 +402,7 @@ void SetUpStage(Guest& g, RaceStates* states) {
       *reinterpret_cast<u32_be*>(states->progress->entry.unknown_3928) = result.unknown_784;
     } else if (racer->flags & RacerFlags::kFirstHuman) {
       if (mode == kReplayMode || (TheRaceData()->camera_flags & RaceFlags::kReplay) != 0) {
-        const RaceEntry* last = EntryAt(g.Call(sub_820FFFA8, &TheRaceData()->entries, -1));
+        const RaceEntry* last = EntryAt(AddressOf(game::RaceEntriesAt(&TheRaceData()->entries, -1)));
         result.unknown_784 = *reinterpret_cast<const u32_be*>(last->unknown_3928);
       } else if (stage >= 1) {
         const int32_t start = int32_t(result.unknown_784);
@@ -412,7 +416,7 @@ void SetUpStage(Guest& g, RaceStates* states) {
     if ((racer->flags & RacerFlags::kFirstHuman) == 0 && record->unknown_3912 != -1) {
       if (racer->flags & RacerFlags::kHeld2) {
         no_items = true;
-      } else if (At<ItemRecord>(g.Call(sub_821172E0, int32_t(record->unknown_3912)))->kind != 0) {  // DataTables::Item
+      } else if (At<ItemRecord>((AddressOf(game::DataItem(int32_t(record->unknown_3912)))))->kind != 0) {  // DataTables::Item
         *guest::Element<i32_be>(AddressOf(states->progress->records), items_listed) = index;
         items_listed++;
         racer->flags |= RacerFlags::kItem;
@@ -424,8 +428,8 @@ void SetUpStage(Guest& g, RaceStates* states) {
       listed = -1;
     }
   }
-  g.Call(sub_8216F838, uint32_t(*At<u32_be>(kRaceRacers)));  // RaceManager::Refresh
-  if (g.Call(sub_820FFD80, StagesAddress(), -1) != 0) {      // Stages::IsType2Or3
+  game::RaceManagerRefresh(g, *At<RaceRacers>(uint32_t(*At<u32_be>(kRaceRacers))));  // RaceManager::Refresh
+  if (At<Stages>(StagesAddress())->IsType2Or3(-1)) {      // Stages::IsType2Or3
     Flags() |= RaceFlags::kFlag1000;
   }
   Flags() &= ~RaceFlags::kPaused;
@@ -443,16 +447,16 @@ void SetUpStage(Guest& g, RaceStates* states) {
 uint32_t NextMessage(Guest& g, RaceStates* states) {
   RaceData* race = TheRaceData();
   const uint32_t stages = StagesAddress();
-  const RaceEntry* last = EntryAt(g.Call(sub_820FFFA8, &race->entries, -1));  // RaceEntries::At
+  const RaceEntry* last = EntryAt(AddressOf(game::RaceEntriesAt(&race->entries, -1)));
   guest::StackFrame frame(g.ctx, 3184);
   const auto decide = [&]() -> uint32_t {
-    if (g.Call(sub_820FFB80, stages) != 0) {  // Stages::HasNext
+    if ((game::StagesHasNext(At<Stages>(stages))) != 0) {
       if (TheRaceData()->play_mode == kTwoPlayers) {
         const int32_t half = int32_t(uint32_t(At<Stages>(stages)->unknown_800 - 3) >> 1);
         int32_t first = 0;
         int32_t second = 0;
         for (int32_t k = 0; k < int32_t(TheRaceData()->entries.unknown_381792); k++) {
-          const RaceEntry* entry = EntryAt(g.Call(sub_820FFFA8, &race->entries, k));
+          const RaceEntry* entry = EntryAt(AddressOf(game::RaceEntriesAt(&race->entries, k)));
           if (entry->unknown_3920 == 0) {
             break;
           }
@@ -468,7 +472,7 @@ uint32_t NextMessage(Guest& g, RaceStates* states) {
         return RaceMessage::kNextStage;
       }
     }
-    if (g.Call(sub_820FFDB8, StagesAddress()) != 0) {  // Stages::Word808
+    if (At<Stages>(StagesAddress())->unknown_808 != 0) {  // Stages::Word808
       return RaceMessage::kEnd;
     }
     if (TheRaceData()->play_mode != game::RaceData::kPlayCareer) {
@@ -476,10 +480,10 @@ uint32_t NextMessage(Guest& g, RaceStates* states) {
     }
     const uint32_t entry = g.Call(sub_8216E4B0, uint32_t(*At<u32_be>(kRaceRacers)), 1u);  // Race::FindPlayerEntry
     int32_t rival = -1;
-    if (g.Call(sub_82141E70) != 0) {  // RaceEvent::Current
+    if ((guest::AddressOf(game::race_event::Current())) != 0) {  // RaceEvent::Current
       const uint32_t order = frame.Local(80);
       *At<u32_be>(order) = 1;
-      rival = int32_t(g.Call(sub_82142C60, entry + 8, order));
+      rival = race_event::PlaceUnlockedCurrent(g, At<track_route::Place>(entry + 8), At<i32_be>(order));
     }
     if (rival != -1) {
       race_setup::SetUpRival(g, int32_t(TheRaceData()->rival_course), rival, false);
@@ -493,13 +497,13 @@ uint32_t NextMessage(Guest& g, RaceStates* states) {
       if (record->unknown_3912 == -1) {
         continue;
       }
-      const SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
+      const SaveData* save = game::SaveDataOf(0);
       const int32_t item = record->unknown_3912;
       if (guest::Element<ItemResult>(AddressOf(save->item_results), uint32_t(item))->wins != 1) {
         continue;
       }
       const uint32_t copy = frame.Local(112);
-      g.Call(sub_8258CB90, copy, g.Call(sub_821172E0, item), uint32_t(sizeof(ItemRecord)));  // memcpy
+      g.Call(sub_8258CB90, copy, AddressOf(game::DataItem(item)), uint32_t(sizeof(ItemRecord)));  // memcpy
       const int8_t kind = At<ItemRecord>(copy)->kind;
       if (kind == 4 || kind == 5 || kind == 3) {
         return RaceMessage::kEnd;
@@ -556,10 +560,10 @@ constexpr float kZero = 0.0f;  // 0x82000A24
 
 }  // namespace
 
-// Index of the first racer with the player's car (in_world 0x1), or -1.
+// Index of the first racer with the player's car (owner_flags 0x1), or -1.
 int32_t FindPlayerCar(int32_t count) {
   for (int32_t i = 0; i < count; i++) {
-    if (VehicleGet(Manager()->racers[i]->vehicle)->in_world & 0x1) {
+    if (VehicleGet(Manager()->racers[i]->vehicle)->owner_flags & 0x1) {
       return i;
     }
   }
@@ -568,14 +572,12 @@ int32_t FindPlayerCar(int32_t count) {
 
 // RaceStates::LinkTick: the free run (race mode 2). A special place starts
 // its event; flashing the lights at a rival just ahead starts a battle.
+// With no player car it goes straight to the rival place check, whose place
+// word on the frame (+80) is then what the stack held there.
 void LinkTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
+  guest::StackFrame frame(g.ctx, 464);
   const int32_t count = RacerCount(g);
   const int32_t player = FindPlayerCar(count);
-  if (player < 0) {
-    // The original reads stale stack data here, so it runs.
-    g.Call(__imp__sub_82164500, states, dispatcher);
-    return;
-  }
   states->progress->item = 0xFFFFFFFFu;
   RaceData* race = TheRaceData();
   race->free_run_ticks = race->free_run_ticks + 1;
@@ -583,23 +585,26 @@ void LinkTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
   if (!(SpeedKmh(g, VehicleGet(0)) >= kSlowSpeed)) {
     race->free_run_slow_ticks = race->free_run_slow_ticks + 1;
   }
-  guest::StackFrame frame(g.ctx, 464);
   const uint32_t place_word = frame.Local(80);
   const auto look_for_stage = [&] {
-    const int32_t next = int32_t(g.Call(sub_82141E28, place_word));  // RaceEvent::NextStageAt
+    const int32_t next = race_event::SectionRivalCurrent(g, At<track_route::Place>(place_word));
     if (next < 0) {
       return;
     }
-    g.Call(sub_82101A50, StagesAddress());  // Stages::Clear
+    race_setup::ClearStages(g, At<Stages>(StagesAddress()));
     race_setup::SetUpRival(g, 48, next, false);
     Post(dispatcher, RaceMessage::kStageLoad);
   };
+  if (player < 0) {
+    look_for_stage();
+    return;
+  }
   const uint32_t player_handle = Manager()->racers[player]->vehicle;
   Vehicle* car = VehicleGet(player_handle);
   *At<u32_be>(place_word) = track_route::Pack(CarPlace(car));
   const int32_t special = track_route::SpecialSection(TheRoute(), At<Place>(place_word));
   if (special != -1) {
-    At<SaveData>(g.Call(sub_82105790, 0u))->unknown_6112 = uint32_t(special) + kSpecialPlaceBase;  // SaveData::Of
+    game::SaveDataOf(0)->unknown_6112 = uint32_t(special) + kSpecialPlaceBase;
     Post(dispatcher, RaceMessage::kFreeRunEvent);
     Flags() &= ~RaceFlags::kFlag8;
     Flags() |= RaceFlags::kFlag10;
@@ -625,7 +630,7 @@ void LinkTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
       continue;
     }
     Vehicle* other = VehicleGet(handle);
-    if (other->in_world & 0x4) {
+    if (other->owner_flags & 0x4) {
       continue;
     }
     const int16_t other_section = int16_t(other->route_position.section);
@@ -694,7 +699,7 @@ void OnStandingStart(Guest& g, RaceStates* states) {
   states->settled = 0;
   states->settle_ticks = 0;
   *At<u32_be>(kStandingStartWord) = 0;
-  g.Call(sub_82139350);
+  game::AiDriversStartRanked(g);
 }
 
 // RaceStates::Begin
@@ -740,7 +745,7 @@ void StartDemo(Guest& g, RaceStates* states) {
 
 void OnCountdown(Guest& g, RaceStates* states) {
   if ((Flags() & RaceFlags::kReplay) == 0) {
-    g.Call(sub_82104EB0);
+    game::RaceReplaySaveStart(g);
     Flags() |= RaceFlags::kHudShown;
   }
   const int32_t type = states->progress->StageType();
@@ -786,8 +791,8 @@ void OnReplayStart(Guest& g, RaceStates* states) {
   states->ticks = 0;
   guest::StackFrame frame(g.ctx, 192);
   const uint32_t stage = frame.Local(80);
-  g.Call(sub_820FFED8, stage, StagesAddress(), -1);  // Stages::Copy
-  const bool battle = g.Call(sub_820FFD80, StagesAddress(), -1) != 0;  // Stages::IsType2Or3
+  game::StagesCopy(g, At<Stage>(stage), At<Stages>(StagesAddress()), -1);
+  const bool battle = At<Stages>(StagesAddress())->IsType2Or3(-1);  // Stages::IsType2Or3
   if (battle || (TheRaceData()->play_mode == kTwoPlayers && At<Stage>(stage)->unknown_0 != 1)) {
     Flags() |= RaceFlags::kFlag2000;
   }
@@ -807,7 +812,7 @@ void OnWorldLoaded(Guest& g, MessageDispatcher* dispatcher) {
   } else if (mode == kReplayMode) {
     message = RaceMessage::kReplayAgain;
   } else {
-    message = g.Call(sub_820FFD38, StagesAddress(), -1) == kFreeRunStage ? RaceMessage::kFreeStart : RaceMessage::kStageLoad;
+    message = At<Stages>(StagesAddress())->StageAt(-1).unknown_0 == kFreeRunStage ? RaceMessage::kFreeStart : RaceMessage::kStageLoad;
   }
   Post(dispatcher, message);
 }
@@ -859,7 +864,7 @@ void CalledOffTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
     states->ticks = states->ticks + 1;
     return;
   }
-  const bool last = g.Call(sub_820FFDB8, StagesAddress()) != 0;  // Stages::Word808
+  const bool last = At<Stages>(StagesAddress())->unknown_808 != 0;  // Stages::Word808
   Post(dispatcher, last ? RaceMessage::kEnd : RaceMessage::kFreeRun);
   ReleaseRacers(g, states->progress);
   ResetProgress(g, states->progress);
@@ -872,14 +877,14 @@ void CountdownTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
     Post(dispatcher, RaceMessage::kCalledOff);
     states->ticks = 0;
     states->unknown_9620 = 0;
-    g.Call(sub_82138BF0);  // AiDrivers::ClearAll
+    game::AiDriversClearAll(g);
   } else if (states->ticks >= kCountdownTicks) {
     Post(dispatcher, RaceMessage::kCountdownDone);
     states->ticks = 0;
     states->unknown_9620 = 0;
     Flags() &= ~RaceFlags::kFlag1000;
     Flags() &= ~RaceFlags::kFlag2000;
-    g.Call(sub_82138180);  // AiDrivers::ResetAll
+    game::AiDriversResetAll(g);
   } else {
     states->ticks = states->ticks + 1;
   }
@@ -935,7 +940,7 @@ void RaceTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
   states->progress->entry.unknown_3924 = check.reason;
   if (check.ended != 0) {
     Post(dispatcher, states->progress->entry.unknown_3920 == 9 ? RaceMessage::kStageEnd : RaceMessage::kRaceOver);
-    g.Call(sub_82138BF0);  // AiDrivers::ClearAll
+    game::AiDriversClearAll(g);
   }
 }
 
@@ -997,6 +1002,8 @@ void ReplayLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher)
 }
 
 void RollingStartTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
+  // The original's frame: RaceStart::PlaceRolling builds its inputs below it.
+  guest::StackFrame frame(g.ctx, 112);
   if (!FadesDone()) {
     return;
   }
@@ -1006,10 +1013,60 @@ void RollingStartTick(Guest& g, RaceStates* states, MessageDispatcher* dispatche
   }
   Flags() |= RaceFlags::kFlag2000;
   Flags() |= RaceFlags::kFlag4000;
-  g.Call(sub_8216F838, uint32_t(*At<u32_be>(kRaceRacers)));  // RaceManager::Refresh
-  g.Call(sub_82164188, states, 1u);                          // RaceStart::PlaceRolling
+  game::RaceManagerRefresh(g, *At<RaceRacers>(uint32_t(*At<u32_be>(kRaceRacers))));  // RaceManager::Refresh
+  game::RaceStartPlaceRolling(g, states, 1 != 0);
   Post(dispatcher, RaceMessage::kRollingLoad);
   states->phase = 0;
+}
+
+// State 31 (after the menu's next stage), once the fades are done: the racers
+// other than the humans to restart, the next stage, every racer of it put
+// 10, 12, 14... slices behind the first human (its record's start too), the
+// racers placed (RaceStart::Place, settling) and listed, then the stage load.
+void NextStageSetUpTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
+  constexpr int32_t kFirstGap = -10;  // Slices behind the human, two more for each racer.
+  if (!FadesDone()) {
+    return;
+  }
+  RaceData* race = TheRaceData();
+  uint32_t human = 0;  // The first human's entry; 0 without one.
+  for (int32_t i = 0; i < int32_t(race->racers.unknown_444768[0]); i++) {
+    if ((race->racers.records[i].car.unknown_3888 & 1) != 0) {
+      human = AddressOf(game::RaceManagerEntryOfRecord(i));
+      break;
+    }
+  }
+  Post(dispatcher, RaceMessage::kLoaded);
+  Flags() |= RaceFlags::kStarted;
+  Flags() |= RaceFlags::kFlag2000;
+  Flags() |= RaceFlags::kFlag4000;
+  Stages* stages = &race->stages;
+  const int32_t stage = int32_t(uint32_t(stages->unknown_804));
+  for (int32_t i = 0; i < int32_t(uint32_t(stages->StageAt(stage).unknown_76)); i++) {
+    RaceRacer* entry = game::RaceManagerEntryOfRecord(game::StagePairAt(&stages->StageAt(stage), i)->unknown_0);
+    if ((entry->flags & (RaceRacer::kHuman | RaceRacer::kSecondHuman)) == 0) {
+      entry->flags |= RaceRacer::kRestart;
+    }
+  }
+  g.Call(sub_82101A90, stages);  // Stages::Next
+  const int32_t next = int32_t(uint32_t(stages->unknown_804));
+  for (int32_t i = 0; i < int32_t(uint32_t(stages->StageAt(next).unknown_76)); i++) {
+    RaceRacer* entry = game::RaceManagerEntryOfRecord(game::StagePairAt(&stages->StageAt(next), i)->unknown_0);
+    entry->flags = (entry->flags & ~uint32_t(RaceRacer::kStage | RaceRacer::kRestart)) | RaceRacer::kStage;
+    // The human's place (without one the game reads guest address 0's entry).
+    entry->place = reinterpret_cast<const RaceRacer*>(guest::Host(human))->place;
+    game::RoutePositionStep(g, &entry->place, int16_t(kFirstGap - 2 * i), -1);
+    const uint32_t record = AddressOf(&race->racers.records[0]) + uint32_t(int32_t(entry->record)) * sizeof(RacerRecord);
+    if (record != 0) {
+      At<RacerRecord>(record)->start = entry->place;
+    }
+  }
+  game::RaceManagerRefresh(g, *Manager());
+  game::RaceStartPlace(g, states, true, false);
+  game::RaceManagerListRacers(g, *Manager());
+  Flags() &= ~RaceFlags::kFlag2000;
+  Flags() &= ~RaceFlags::kFlag4000;
+  Post(dispatcher, RaceMessage::kStageLoad);
 }
 
 // Waits while a human car is on a slice SliceTest holds.
@@ -1019,7 +1076,7 @@ void FreeStartTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
     bool hold = false;
     for (int32_t index = 0; index < count; index++) {
       const Vehicle* vehicle = VehicleGet(uint32_t(index));
-      if (vehicle == nullptr || (vehicle->in_world & 0x81) == 0) {
+      if (vehicle == nullptr || (vehicle->owner_flags & 0x81) == 0) {
         continue;
       }
       const Place place{int16_t(vehicle->route_position.section),
@@ -1048,7 +1105,7 @@ void AfterReplayTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher
       states->phase = 2;
     }
   } else if (states->phase == 2) {
-    g.Call(sub_82104A08);
+    game::RaceReplayRestoreSnapshot(g, &InputRecordings::end, true);
     Flags() &= ~RaceFlags::kReplay;
     Flags() &= ~RaceFlags::kHudShown;
     Flags() &= ~RaceFlags::kInputReplayed;
@@ -1065,11 +1122,11 @@ void ReplaySetUpTick(Guest& g, MessageDispatcher* dispatcher) {
   Flags() |= RaceFlags::kReplay;
   Flags() |= RaceFlags::kInputReplayed;
   if (TheRaceData()->play_mode != kReplayMode) {
-    g.Call(sub_82104FD8);  // RaceReplay::SaveEnd
+    game::RaceReplaySaveEnd(g);  // RaceReplay::SaveEnd
   }
   Post(dispatcher, RaceMessage::kLoaded);
   Flags() |= RaceFlags::kStarted;
-  g.Call(sub_82104868);
+  game::RaceReplayRestoreSnapshot(g, &InputRecordings::start, false);
   Post(dispatcher, RaceMessage::kReplayStart);
 }
 
@@ -1077,22 +1134,54 @@ void ReplaySetUpTick(Guest& g, MessageDispatcher* dispatcher) {
 void ReplayModeTick(Guest& g, MessageDispatcher* dispatcher) {
   Flags() |= RaceFlags::kReplay;
   Flags() |= RaceFlags::kInputReplayed;
-  g.Call(sub_82104868);
+  game::RaceReplayRestoreSnapshot(g, &InputRecordings::start, false);
   Post(dispatcher, RaceMessage::kReplayStart);
 }
 
 void PlaceRacers(Guest& g, RaceStates* states, uint32_t first, uint32_t second) {
-  g.Call(sub_82163CC8, states, first, second);                // RaceStart::Place
-  g.Call(sub_8216FD10, uint32_t(*At<u32_be>(kRaceRacers)));  // RaceManager::ListRacers
+  game::RaceStartPlace(g, states, first != 0, second != 0);
+  game::RaceManagerListRacers(g, *At<RaceRacers>(uint32_t(*At<u32_be>(kRaceRacers))));
+}
+
+// A link race's "loaded" message (21) to the other console: built on the
+// standing start's frame (+160 for the first, sent reliably; +1440 after),
+// only its type written (the rest is what the frame holds), to each link
+// peer, or the host when the link list isn't in use.
+void SendLoaded(Guest& g, const guest::StackFrame& frame, bool first) {
+  constexpr uint8_t kLoadedMessage = 21;
+  game::NetMessage* message = At<game::NetMessage>(frame.Local(first ? 160 : 1440));
+  message->type = kLoadedMessage;
+  auto send = [&](uint32_t connection) {
+    if (first) {
+      game::network::SendReliable(g, message, connection);
+    } else {
+      game::network::Send(g, message, connection);
+    }
+  };
+  if (At<game::SystemLinkMode>(game::kSystemLinkMode)->list_in_use == 0) {
+    send(At<game::LinkPeer>(game::kLinkPeerDefault)->connection);
+    return;
+  }
+  // Read again after each send; the game's iterator checks only log.
+  const game::LinkPeers* peers = At<game::LinkPeers>(game::kLinkPeers);
+  for (uint32_t peer = peers->begin; peer != peers->end; peer += sizeof(game::LinkPeer)) {
+    send(At<game::LinkPeer>(peer)->connection);
+  }
 }
 
 // State 21. From kSettleTicks on, the racers are put back at the start in
-// five steps. Two-player races run the original: their system link messages
-// carry stack words it never writes.
+// five steps. A two-player link race (not a stage of type 1) skips the
+// closeness count and the AI's settling, and once settled sends the other
+// console "loaded" each tick instead of starting the countdown; when its own
+// arrives, this console's side byte is set to 255.
 void StandingStartTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
+  constexpr uint32_t kOtherLoaded = 0x826B65D0;  // Set by the other console's message 21.
+  constexpr uint32_t kLinkSide = 0x826B65D8;     // A byte.
+  // The original's frame: RaceStart::Place builds its inputs below it.
+  guest::StackFrame frame(g.ctx, 2816);
   if (!RacersNear(g)) {
     Post(dispatcher, RaceMessage::kCalledOff);
-    g.Call(sub_82138BF0);  // AiDrivers::ClearAll
+    game::AiDriversClearAll(g);
     return;
   }
   if (states->ticks >= kSettleTicks) {
@@ -1109,7 +1198,7 @@ void StandingStartTick(Guest& g, RaceStates* states, MessageDispatcher* dispatch
         Flags() |= RaceFlags::kStarted;
         Flags() |= RaceFlags::kFlag2000;
         Flags() |= RaceFlags::kFlag4000;
-        g.Call(sub_8216F838, uint32_t(*At<u32_be>(kRaceRacers)));  // RaceManager::Refresh
+        game::RaceManagerRefresh(g, *At<RaceRacers>(uint32_t(*At<u32_be>(kRaceRacers))));  // RaceManager::Refresh
         states->phase = 2;
         return;
       case 2:
@@ -1135,21 +1224,22 @@ void StandingStartTick(Guest& g, RaceStates* states, MessageDispatcher* dispatch
         return;
     }
   }
-  if (!RacersClose(g)) {
-    states->ticks = kSettleTicks;
-  } else {
-    states->ticks = states->ticks + 1;
+  const bool two_players = TheRaceData()->play_mode == kTwoPlayers;
+  if (!two_players) {
+    if (!RacersClose(g)) {
+      states->ticks = kSettleTicks;
+    } else {
+      states->ticks = states->ticks + 1;
+    }
   }
-  {
-    // Kept from the original's two-player test.
-    guest::StackFrame frame(g.ctx, 2816);
-    g.Call(sub_820FFED8, frame.Local(80), StagesAddress(), -1);  // Stages::Copy
-  }
+  Stage* stage = At<Stage>(frame.Local(80));
+  game::StagesCopy(g, stage, At<Stages>(StagesAddress()), -1);
+  const auto link_race = [&] { return TheRaceData()->play_mode == kTwoPlayers && stage->unknown_0 != 1; };
   if (states->settled == 0) {
     if (!RacersStill(g, &states->still_ticks) || !FadesDone()) {
       return;
     }
-    if (g.Call(sub_82139898) == 0) {  // AiDrivers::AllSettled
+    if (!link_race() && game::AiDriversAllSettled(g) == 0) {
       return;
     }
     states->settled = 1;
@@ -1164,13 +1254,21 @@ void StandingStartTick(Guest& g, RaceStates* states, MessageDispatcher* dispatch
     }
     return;
   }
+  if (link_race()) {
+    SendLoaded(g, frame, states->settle_ticks == 0);
+    states->settle_ticks = states->settle_ticks + 1;
+    if (*At<u32_be>(kOtherLoaded) == 1) {
+      *At<uint8_t>(kLinkSide) = 255;
+    }
+    return;
+  }
   Post(dispatcher, RaceMessage::kCountdownStart);
   states->still_ticks = 0;
   states->unknown_9632 = 0;
   states->ticks = 0;
   states->settled = 0;
   states->settle_ticks = 0;
-  g.Call(sub_82138BF0);  // AiDrivers::ClearAll
+  game::AiDriversClearAll(g);
 }
 
 // State 16. A career uses a rolling start on day 1 or with a listed racer.
@@ -1179,7 +1277,7 @@ void StageLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
     return;
   }
   if (TheRaceData()->play_mode == game::RaceData::kPlayCareer) {
-    const SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
+    const SaveData* save = game::SaveDataOf(0);
     const int32_t day = save->day;
     if ((day <= 999 && day == 1) || states->progress->records[0] != -1) {
       Post(dispatcher, RaceMessage::kRollingStart);
@@ -1217,13 +1315,12 @@ void StageLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
   FinishLoadingScreen(g);
   guest::StackFrame frame(g.ctx, 224);
   const uint32_t stage = frame.Local(80);
-  g.Call(sub_820FFED8, stage, StagesAddress(), -1);  // Stages::Copy
+  game::StagesCopy(g, At<Stage>(stage), At<Stages>(StagesAddress()), -1);
   if (TheRaceData()->play_mode == kTwoPlayers && At<Stage>(stage)->unknown_0 != 1) {
     // The dispatcher is a member of the race mode; find its camera from it.
     const uint32_t race_mode = dispatcher != nullptr ? AddressOf(dispatcher) - kDispatcherInRaceMode : 0;
     const Viewports* viewports = At<Viewports>(*At<u32_be>(kViewports));
-    g.Call(sub_82157188, race_mode + kCameraInRaceMode,
-           uint32_t(viewports->players[0]->mode));  // RaceCamera::SetMode
+    game::RaceCameraSetMode(g, At<RaceModeMember>(race_mode + kCameraInRaceMode), uint32_t(viewports->players[0]->mode));
   }
   states->phase = 1;
   states->ticks = 0;
@@ -1231,6 +1328,9 @@ void StageLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
 
 // State 11.
 void RollingLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
+  // The original's frame: RaceStart::Place builds its inputs below it; the
+  // stage copy at +80.
+  guest::StackFrame frame(g.ctx, 224);
   switch (uint32_t(states->phase)) {
     case 0:
       if (Loading(g) || states->ticks <= kLeastLoadTicks) {
@@ -1244,7 +1344,7 @@ void RollingLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher
       Post(dispatcher, RaceMessage::kLoaded);
       Flags() &= ~RaceFlags::kStarted;
       Post(dispatcher, RaceMessage::kLoadingDone);
-      g.Call(sub_82138AB0);  // AiDrivers::StartGroup
+      game::AiDriversStartGroup(g);
       states->phase = 1;
       FinishLoadingScreen(g);
       states->ticks = 0;
@@ -1264,14 +1364,13 @@ void RollingLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher
       Post(dispatcher, RaceMessage::kLoaded);
       Flags() |= RaceFlags::kStarted;
       PlaceRacers(g, states, 1, 0);
-      guest::StackFrame frame(g.ctx, 224);
       const uint32_t stage = frame.Local(80);
-      g.Call(sub_820FFED8, stage, StagesAddress(), -1);  // Stages::Copy
+      game::StagesCopy(g, At<Stage>(stage), At<Stages>(StagesAddress()), -1);
       if (At<Stage>(stage)->unknown_0 != 3) {
         Flags() &= ~RaceFlags::kFlag2000;
       }
       Flags() &= ~RaceFlags::kFlag4000;
-      g.Call(sub_82138BF0);  // AiDrivers::ClearAll
+      game::AiDriversClearAll(g);
       Post(dispatcher, RaceMessage::kRollingLoaded);
       Post(dispatcher, RaceMessage::kSetUpStage);
       states->phase = 0;
@@ -1284,6 +1383,8 @@ void RollingLoadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher
 
 // State 14.
 void RollingReloadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
+  // The original's frame: RaceStart::Place builds its inputs below it.
+  guest::StackFrame frame(g.ctx, 160);
   switch (uint32_t(states->phase)) {
     case 0:
       if (Loading(g) || states->ticks <= kLeastLoadTicks || !CarsLoaded(g)) {
@@ -1330,6 +1431,8 @@ void RollingReloadTick(Guest& g, RaceStates* states, MessageDispatcher* dispatch
 
 // State 13: the last stage's item adds its rivals behind the player's car.
 void NextStageTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
+  // The original's frame: RaceStart::PlaceRolling builds its inputs below it.
+  guest::StackFrame frame(g.ctx, 192);
   if (!FadesDone()) {
     return;
   }
@@ -1339,22 +1442,24 @@ void NextStageTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
   Flags() |= RaceFlags::kFlag4000;
   RaceData* race = TheRaceData();
   const uint32_t current = At<Stages>(StagesAddress())->unknown_804;
-  const ItemRecord* item = At<ItemRecord>(g.Call(sub_821172E0, int32_t(states->progress->records[0])));  // DataTables::Item
-  const RaceRacer* player = PlayerRacer(g);
+  const ItemRecord* item = At<ItemRecord>((AddressOf(game::DataItem(int32_t(states->progress->records[0])))));  // DataTables::Item
+  // Without a player the game places the rivals from address 8 (the place
+  // of a racer at address 0), as here.
+  const RaceRacer* player = RacerAt(AddressOf(PlayerRacer(g)));
   race_setup::StagesSetWord4(At<Stages>(StagesAddress()), 0, int32_t(current));
   for (int k = 0; k < 3; k++) {
     const int32_t id = item->rivals[k];
     if (id == -1) {
       break;
     }
-    const int32_t index = int32_t(g.Call(sub_820FFB48, &race->racers, id));  // Racers::IndexOf
-    g.Call(sub_820FFC08, StagesAddress(), index, 2u, current);  // Stages::AddRacer
-    RaceRacer* racer = RacerAt(g.Call(sub_8216E450, index));  // RaceManager::EntryOfRecord
+    const int32_t index = int32_t((&race->racers)->IndexOf(id));  // Racers::IndexOf
+    game::race_setup::StagesAddRacer(At<Stages>(StagesAddress()), index, 2, current);
+    RaceRacer* racer = RacerAt(guest::AddressOf(game::RaceManagerEntryOfRecord(index)));
     racer->flags = (racer->flags & ~RacerFlags::kRestart) | 0x2410u;
     racer->place.section = player->place.section;
     racer->place.slice = player->place.slice;
-    g.Call(sub_8216EDC0, &racer->place, int32_t(int16_t(-20 - 2 * k)),
-           int32_t(item->location));  // RoutePosition::StepToMainRoad
+    game::RoutePositionStepToMainRoad(g, &racer->place, int16_t(-20 - 2 * k),
+                                      int16_t(item->location));
     RacerRecord* record = const_cast<RacerRecord*>(RecordAt(racer->record));
     if (record != nullptr) {
       racer->flags |= RacerFlags::kHeld;
@@ -1362,9 +1467,9 @@ void NextStageTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) 
       record->start.slice = racer->place.slice;
     }
   }
-  g.Call(sub_8216F838, uint32_t(*At<u32_be>(kRaceRacers)));  // RaceManager::Refresh
-  g.Call(sub_82164188, states, 1u);                          // RaceStart::PlaceRolling
-  g.Call(sub_8216FD10, uint32_t(*At<u32_be>(kRaceRacers)));  // RaceManager::ListRacers
+  game::RaceManagerRefresh(g, *At<RaceRacers>(uint32_t(*At<u32_be>(kRaceRacers))));  // RaceManager::Refresh
+  game::RaceStartPlaceRolling(g, states, 1 != 0);
+  game::RaceManagerListRacers(g, *At<RaceRacers>(uint32_t(*At<u32_be>(kRaceRacers))));
   states->phase = 2;
   Post(dispatcher, RaceMessage::kNextStageSet);
 }
@@ -1375,15 +1480,15 @@ void DemoTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
     return;
   }
   const u32_be* indexes = At<u32_be>(kPlayerEntryIndex);
-  MapperEntry* players[kPlayers];
+  ActionMapperEntry* players[kPlayers];
   for (int p = 0; p < kPlayers; p++) {
-    players[p] = guest::Element<MapperEntry>(kMapperEntries, indexes[p]);
+    players[p] = guest::Element<ActionMapperEntry>(kMapperEntries, indexes[p]);
   }
   bool pressed = false;
   for (int p = 0; p < kPlayers && !pressed; p++) {
     for (uint32_t action : {kDemoStartAction, uint32_t(kMenuAccept)}) {
-      if (players[p]->blocked != 1 &&
-          (g.CallVirtual(At<u32_be>(players[p]->mapper), kMapperPressedSlot, action) & 0xFF) != 0) {
+      if (players[p]->disabled != 1 &&
+          (g.CallVirtual(players[p]->mapper.get(), kMapperPressedSlot, action) & 0xFF) != 0) {
         pressed = true;
         break;
       }
@@ -1451,7 +1556,7 @@ constexpr uint32_t kReplayLoadTick = 0x821667A8;  // RaceStates::ReplayLoadTick
 constexpr uint32_t kEndWhenFaded = 0x82166940;  // RaceStates::EndWhenFaded
 constexpr uint32_t kOnWorldLoaded = 0x821669A8;  // RaceStates::OnWorldLoaded
 constexpr uint32_t kFreeStartTick = 0x82166A80;  // RaceStates::FreeStartTick
-constexpr uint32_t kState31Tick = 0x82166B80;  // sub_82166B80 (recompiled, not named yet)
+constexpr uint32_t kState31Tick = 0x82166B80;  // RaceStates::NextStageSetUpTick
 constexpr uint32_t kOnContinue = 0x82166E50;  // RaceStates::OnContinue
 constexpr uint32_t kDemoTick = 0x82166EC8;  // RaceStates::DemoTick
 constexpr uint32_t kFreeRunTick = 0x82167128;  // RaceStates::FreeRunTick
@@ -1551,11 +1656,29 @@ constexpr Transition kTransitions[] = {
 
 // RaceStates::Init
 void Init(Guest& g, RaceStates* states) {
+  guest::StackFrame frame(g.ctx, 5824);  // The original's: its callees and the functors sit on it.
   CreateProgress(g);
   states->progress = At<RaceProgress>(*At<u32_be>(kRaceProgress));
   ResetProgress(g, states->progress);
   states->machine.state = RaceState::kStart;
-  AddTransitions(&states->machine, AddressOf(states), kTransitions);
+  static constexpr game::FunctorSlots kSlots[] = {
+      {1284, 4580}, {2180, 2596}, {196, 3940}, {1348, 2660}, {260, 2500}, {1924, 2724},
+      {324, 4004}, {5348, 2788}, {1412, 4644}, {5604, 2852}, {388, 4068}, {5412, 2916},
+      {2436, 4964}, {452, 2980}, {1476, 4132}, {516, 3044}, {5540, 4708}, {5476, 3108},
+      {1988, 4196}, {580, 3172}, {5316, 5220}, {1540, 3236}, {644, 4260}, {2244, 3300},
+      {708, 4772}, {1604, 3364}, {5380, 4324}, {772, 3428}, {2052, 5028}, {836, 3492},
+      {1668, 4388}, {900, 3556}, {2372, 4836}, {964, 3620}, {1732, 4452}, {1028, 3684},
+      {2116, 5156}, {1092, 3748}, {1796, 4516}, {1156, 3812}, {2308, 4900}, {1220, 3876},
+      {1860, 2532}, {5444, 2564}, {5508, 2628}, {5572, 2692}, {5636, 2756}, {100, 2820},
+      {132, 2884}, {164, 2948}, {228, 3012}, {292, 3076}, {356, 3140}, {420, 3204}, {484, 3268},
+      {548, 3332}, {612, 3396}, {676, 3460}, {740, 3524}, {804, 3588}, {868, 3652}, {932, 3716},
+      {996, 3780}, {1060, 3844}, {1124, 3908}, {1188, 3972}, {1252, 4036}, {1316, 4100},
+      {1380, 4164}, {1444, 4228}, {1508, 4292}, {1572, 4356}, {5284, 4420}, {1636, 4484},
+      {1700, 4548}, {1764, 4612}, {1828, 4676}, {1892, 4740}, {1956, 4804}, {2020, 4868},
+      {2084, 4932}, {2148, 4996}, {2212, 5060}, {2276, 5124}, {2340, 5188}, {2404, 5252},
+      {2468, 5092}};
+  AddTransitionsOnFrame(g, &states->machine, AddressOf(states), kTransitions, kSlots,
+                        kCallerFrame);
 }
 
 }  // namespace game::race_states
@@ -1730,6 +1853,10 @@ extern "C" REX_FUNC(sub_82164CE8) {
   SBX_RACE_STATES_FALLBACK(sub_82164CE8)
   rs::RollingStartTick(g, States(ctx), Dispatcher(ctx));
 }
+extern "C" REX_FUNC(sub_82166B80) {
+  SBX_RACE_STATES_FALLBACK(sub_82166B80)
+  rs::NextStageSetUpTick(g, States(ctx), Dispatcher(ctx));
+}
 extern "C" REX_FUNC(sub_82166A80) {
   SBX_RACE_STATES_FALLBACK(sub_82166A80)
   rs::FreeStartTick(g, States(ctx), Dispatcher(ctx));
@@ -1748,10 +1875,6 @@ extern "C" REX_FUNC(sub_821666F0) {
 }
 extern "C" REX_FUNC(sub_82167160) {
   SBX_RACE_STATES_FALLBACK(sub_82167160)
-  if (At<game::RaceData>(*At<guest::u32_be>(game::kRaceData))->play_mode == 6) {
-    __imp__sub_82167160(ctx, base);  // Two players: the original (see StandingStartTick).
-    return;
-  }
   rs::StandingStartTick(g, States(ctx), Dispatcher(ctx));
 }
 extern "C" REX_FUNC(sub_821649E8) {
@@ -1768,15 +1891,7 @@ extern "C" REX_FUNC(sub_82165EB0) {
 }
 extern "C" REX_FUNC(sub_82165C20) {
   SBX_RACE_STATES_FALLBACK(sub_82165C20)
-  RaceStates* states = States(ctx);
-  MessageDispatcher* dispatcher = Dispatcher(ctx);
-  if (rs::PlayerRacer(g) == nullptr) {
-    ctx.r3.u64 = guest::AddressOf(states);
-    ctx.r4.u64 = guest::AddressOf(dispatcher);
-    __imp__sub_82165C20(ctx, base);  // The original reads the place at address 8.
-    return;
-  }
-  rs::NextStageTick(g, states, dispatcher);
+  rs::NextStageTick(g, States(ctx), Dispatcher(ctx));
 }
 extern "C" REX_FUNC(sub_82166EC8) {
   SBX_RACE_STATES_FALLBACK(sub_82166EC8)

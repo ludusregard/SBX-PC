@@ -21,6 +21,13 @@
 SBX_SETTING_BOOL(native_vehicle_accessors, true, "Overrides", "Cars", "Vehicle accessors.");
 
 namespace {
+using game::StagesHasNext;
+using game::StagePairAt;
+using game::ScenePoolSetList;
+using game::CarSceneList;
+using game::RaceEntryAddPart;
+using game::RaceEntriesAt;
+using game::RaceEntriesAdd;
 
 using game::BoxShape;
 using game::Car;
@@ -52,6 +59,7 @@ using guest::At;
 using guest::Element;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
 using guest::ptr;
 using guest::u16_be;
 using guest::u32_be;
@@ -82,22 +90,9 @@ bool On() { return SBX_GET(native_vehicle_accessors); }
 // Flush to zero off for the scalar float steps that follow, as the original sets it.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// The vector library's temporaries on the guest stack, locals from +80 as in
-// the original's frame.
-template <typename T>
-class GuestFrame {
- public:
-  GuestFrame(Guest& g, uint32_t size) : frame_(g.ctx, size), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
-
 // --- The vector library (matrix_math.cpp) ---
 
-void Copy(Guest& g, Vector* to, const Vector* from) { g.Call(sub_82291B20, to, from); }
+void Copy(Guest& g, Vector* to, const Vector* from) { *to = *from; }
 // All four lanes, w first set to 0.0.
 Vector* Scaled(Guest& g, Vector* out, const Vector* v, double by) {
   Scalar(g);
@@ -208,6 +203,13 @@ Vector* RigidBodyPointVelocity(Guest& g, Vector* out, const RigidBody* body, con
   Vector* spin = Cross(g, &t->spin, &body->angular_velocity, &t->offset);
   Sum(g, out, &body->velocity, spin);
   return out;
+}
+
+void RigidBodyAddForce(Guest& g, RigidBody* body, const Vector* force) {
+  AddTo(g, &body->force, force);
+}
+void RigidBodyAddTorque(Guest& g, RigidBody* body, const Vector* torque) {
+  AddTo(g, &body->torque, torque);
 }
 
 void RigidBodyAddForceAt(Guest& g, RigidBody* body, const Vector* force, const Vector* point) {
@@ -329,7 +331,7 @@ void CollisionObjectAddGroups(Guest& g, CollisionObject* object, uint32_t groups
   }
   object->collides_with = object->collides_with | groups;
   if (added & 0x00FFFFFF) {
-    g.Call(sub_820B9340, object, added);  // CollisionWorld::AddPairs
+    game::CollisionWorldAddPairs(g, object, added);
   }
 }
 
@@ -340,7 +342,7 @@ void CollisionObjectRemoveGroups(Guest& g, CollisionObject* object, uint32_t gro
   }
   object->collides_with = object->collides_with & ~groups;
   if (removed & 0x00FFFFFF) {
-    g.Call(sub_820B8990, object, removed);  // CollisionWorld::RemovePairsByGroups
+    game::CollisionWorldRemovePairsByGroups(g, object, removed);
   }
 }
 
@@ -389,6 +391,8 @@ float VehicleDistancePerFrame(Guest& g, const Vehicle* vehicle) {
   Scalar(g);
   return vehicle->dynamics.speed * kFrameTime;
 }
+
+float VehicleSpeedKmh(const Vehicle* vehicle) { return vehicle->dynamics.speed * 3.6f; }
 
 RoutePosition* VehicleWheelRoutePosition(Vehicle* vehicle, uint32_t wheel) {
   return Element<RoutePosition>(AddressOf(vehicle->wheel_route_positions), wheel);
@@ -448,6 +452,60 @@ PoolNode* ListAt(const PoolNodeList* list, int32_t n) {
   return first;
 }
 
+// CollisionWorld::Callback: calls the ground callback with the same registers.
+void CollisionWorldCallback(Guest& g) {
+  g.CallAddress(game::TheCollisionWorld()->callback);
+}
+
+// unknown_381792 the count; copied by the game's memcpy.
+void RaceEntriesAdd(Guest& g, RaceEntries* entries, uint32_t from) {
+  g.Call(sub_8258CB90, Element<RaceEntry>(AddressOf(entries->entries), entries->unknown_381792),
+         from, uint32_t(sizeof(RaceEntry)));
+  entries->unknown_381792 = entries->unknown_381792 + 1;
+}
+
+// -1 the last.
+RaceEntry* RaceEntriesAt(RaceEntries* entries, int32_t index) {
+  if (index == -1) {
+    const int32_t count = int32_t(entries->unknown_381792);
+    if (count <= 0) {
+      return nullptr;
+    }
+    return Element<RaceEntry>(AddressOf(entries->entries), uint32_t(count - 1));
+  }
+  return Element<RaceEntry>(AddressOf(entries->entries), uint32_t(index));
+}
+
+void RaceEntryAddPart(RaceEntry* entry, uint32_t a, uint32_t b) {
+  Element<game::RaceEntryPart>(AddressOf(entry->parts), entry->unknown_0)->unknown_0 = a;
+  Element<game::RaceEntryPart>(AddressOf(entry->parts), entry->unknown_0)->unknown_4 = b;
+  entry->unknown_0 = entry->unknown_0 + 1;
+}
+
+PoolNodeList* CarSceneList(CarScene* scene, uint32_t index) {
+  return Element<PoolNodeList>(AddressOf(scene->pools), index);
+}
+
+PoolNodeList* ScenePoolSetList(ScenePoolSet* set, uint32_t pool) {
+  return Element<PoolNodeList>(AddressOf(set->lists), pool);
+}
+
+// No bounds check.
+game::StagePair* StagePairAt(Stage* stage, int32_t n) {
+  return Element<game::StagePair>(AddressOf(stage->pairs), uint32_t(n));
+}
+
+// unknown_800 the count, unknown_804 the current one.
+bool StagesHasNext(const Stages* stages) {
+  return int32_t(stages->unknown_804) < int32_t(stages->unknown_800) - 1;
+}
+
+// Stages::Copy: the stage (-1 the current one) copied through the game's memcpy, which an
+// SBX hook wraps.
+void StagesCopy(Guest& g, Stage* out, Stages* stages, int32_t index) {
+  g.Call(sub_8258CB90, out, &stages->StageAt(index), uint32_t(sizeof(Stage)));
+}
+
 }  // namespace game
 
 namespace {
@@ -466,13 +524,7 @@ bool IsInUse(PoolNode* node) {
 }
 
 constexpr uint32_t kSceneModels = 7;
-PoolNodeList* SceneList(CarScene* scene, uint32_t index) {
-  return Element<PoolNodeList>(AddressOf(scene->pools), index);
-}
 
-PoolNodeList* SetList(ScenePoolSet* set, uint32_t pool) {
-  return Element<PoolNodeList>(AddressOf(set->lists), pool);
-}
 
 // Marks the first free object in use; its index, or -1.
 int32_t ClaimFree(PoolNodeList* list) {
@@ -505,7 +557,7 @@ PPCFunc* const kPoolSetUps[] = {
 
 PoolNode* ScenePoolsSetUp(Guest& g, ScenePoolSet* set, uint32_t pool, int32_t index,
                           uint32_t record) {
-  PoolNode* node = ListAt(SetList(set, pool), index);
+  PoolNode* node = ListAt(ScenePoolSetList(set, pool), index);
   if (!IsInUse(node)) {
     return nullptr;
   }
@@ -516,7 +568,7 @@ PoolNode* ScenePoolsSetUp(Guest& g, ScenePoolSet* set, uint32_t pool, int32_t in
 }
 
 void SceneUpdateModels(Guest& g, CarScene* scene) {
-  PoolNodeList* models = SceneList(scene, kSceneModels);
+  PoolNodeList* models = CarSceneList(scene, kSceneModels);
   const int32_t count = int32_t(models->count);
   for (int32_t i = 0; i < count; i++) {
     PoolNode* node = ListAt(models, i);
@@ -527,7 +579,7 @@ void SceneUpdateModels(Guest& g, CarScene* scene) {
 }
 
 CarSceneItem* SceneFindModel(CarScene* scene, uint32_t type, int32_t nth) {
-  PoolNodeList* models = SceneList(scene, kSceneModels);
+  PoolNodeList* models = CarSceneList(scene, kSceneModels);
   const int32_t count = int32_t(models->count);
   int32_t found = 0;
   for (int32_t i = 0; i < count; i++) {
@@ -553,15 +605,7 @@ Stage* StageAt(Stages* stages, int32_t index) {
   return Element<Stage>(AddressOf(stages->stages), i);
 }
 
-// No bounds check.
-game::StagePair* StagePairAt(Stage* stage, int32_t n) {
-  return Element<game::StagePair>(AddressOf(stage->pairs), uint32_t(n));
-}
 
-// unknown_800 the count, unknown_804 the current one.
-bool StagesHasNext(const Stages* stages) {
-  return int32_t(stages->unknown_804) < int32_t(stages->unknown_800) - 1;
-}
 
 bool StagesHasRacer(Stages* stages, int32_t racer, int32_t index) {
   const Stage* stage = StageAt(stages, index);
@@ -576,30 +620,8 @@ bool StagesHasRacer(Stages* stages, int32_t racer, int32_t index) {
   return false;
 }
 
-void RaceEntryAddPart(RaceEntry* entry, uint32_t a, uint32_t b) {
-  Element<game::RaceEntryPart>(AddressOf(entry->parts), entry->unknown_0)->unknown_0 = a;
-  Element<game::RaceEntryPart>(AddressOf(entry->parts), entry->unknown_0)->unknown_4 = b;
-  entry->unknown_0 = entry->unknown_0 + 1;
-}
 
-// unknown_381792 the count; copied by the game's memcpy.
-void RaceEntriesAdd(Guest& g, RaceEntries* entries, uint32_t from) {
-  g.Call(sub_8258CB90, Element<RaceEntry>(AddressOf(entries->entries), entries->unknown_381792),
-         from, uint32_t(sizeof(RaceEntry)));
-  entries->unknown_381792 = entries->unknown_381792 + 1;
-}
 
-// -1 the last.
-RaceEntry* RaceEntriesAt(RaceEntries* entries, int32_t index) {
-  if (index == -1) {
-    const int32_t count = int32_t(entries->unknown_381792);
-    if (count <= 0) {
-      return nullptr;
-    }
-    return Element<RaceEntry>(AddressOf(entries->entries), uint32_t(count - 1));
-  }
-  return Element<RaceEntry>(AddressOf(entries->entries), uint32_t(index));
-}
 
 // The pair before the first unused one (first 0xFFFF), or the last. When the
 // first is unused, the four bytes before the list.
@@ -911,10 +933,10 @@ extern "C" REX_FUNC(sub_820B8620) {
   game::TheCollisionWorld()->callback = ctx.r3.u32;
 }
 
-// CollisionWorld::Callback: calls the ground callback with the same registers.
+// CollisionWorld::Callback
 extern "C" REX_FUNC(sub_820B8630) {
   SBX_ACCESSORS_FALLBACK(sub_820B8630)
-  g.CallAddress(game::TheCollisionWorld()->callback);
+  game::CollisionWorldCallback(g);
 }
 
 // CollisionWorld::NewContact: the pool's next contact, or 0.
@@ -970,6 +992,22 @@ extern "C" REX_FUNC(sub_820BFF88) {
   ctx.f1.f64 = double(game::VehicleDistancePerFrame(g, At<Vehicle>(ctx.r3.u32)));
 }
 
+// Vehicle::GetSpeedKmh: r3 the vehicle; f1.
+extern "C" REX_FUNC(sub_820BFF60) {
+  SBX_ACCESSORS_FALLBACK(sub_820BFF60)
+  ctx.fpscr.disableFlushMode();
+  ctx.f1.f64 = double(game::VehicleSpeedKmh(At<Vehicle>(ctx.r3.u32)));
+}
+
+// Two empty functions; nothing in the image refers to them.
+extern "C" REX_FUNC(sub_820B7B8C) {
+  SBX_ACCESSORS_FALLBACK(sub_820B7B8C)
+}
+
+extern "C" REX_FUNC(sub_820B7BB4) {
+  SBX_ACCESSORS_FALLBACK(sub_820B7BB4)
+}
+
 // Vehicle::WheelContact: r3 the vehicle, r4 the wheel; its route position.
 extern "C" REX_FUNC(sub_820BFFA8) {
   SBX_ACCESSORS_FALLBACK(sub_820BFFA8)
@@ -1010,28 +1048,56 @@ extern "C" REX_FUNC(sub_82579570) {
   ctx.r3.u64 = AddressOf(ListAt(At<PoolNodeList>(ctx.r3.u32), ctx.r4.s32));
 }
 
+namespace game {
+
+void CarSceneUpdateModels(Guest& g, CarScene* scene) { SceneUpdateModels(g, scene); }
+CarSceneItem* CarSceneFindModel(CarScene* scene, uint32_t type, int32_t nth) {
+  return SceneFindModel(scene, type, nth);
+}
+
+// ScenePools::ClaimB: marks the pool's first free object in use; its index, or -1.
+int32_t CarScenePoolClaim(CarScene* scene, uint32_t pool) { return ClaimFree(CarSceneList(scene, pool)); }
+
+// ScenePools::GetB: the object if it's in use, else null.
+PoolNode* CarScenePoolObject(CarScene* scene, uint32_t pool, int32_t index) {
+  return InUse(CarSceneList(scene, pool), index);
+}
+
+int32_t ScenePoolSetClaim(ScenePoolSet* set, uint32_t pool) {
+  return ClaimFree(ScenePoolSetList(set, pool));
+}
+PoolNode* ScenePoolSetObject(ScenePoolSet* set, uint32_t pool, int32_t index) {
+  return InUse(ScenePoolSetList(set, pool), index);
+}
+PoolNode* ScenePoolSetSetUp(Guest& g, ScenePoolSet* set, uint32_t pool, int32_t index,
+                            uint32_t record) {
+  return ScenePoolsSetUp(g, set, pool, index, record);
+}
+
+}  // namespace game
+
 // ScenePools::ClaimA and ClaimB: r3 the pool set or car scene, r4 the pool.
 // The object's index, or -1.
 extern "C" REX_FUNC(sub_820C40D8) {
   SBX_ACCESSORS_FALLBACK(sub_820C40D8)
-  ctx.r3.s64 = ClaimFree(SetList(At<ScenePoolSet>(ctx.r3.u32), ctx.r4.u32));
+  ctx.r3.s64 = ClaimFree(ScenePoolSetList(At<ScenePoolSet>(ctx.r3.u32), ctx.r4.u32));
 }
 
 extern "C" REX_FUNC(sub_820C5868) {
   SBX_ACCESSORS_FALLBACK(sub_820C5868)
-  ctx.r3.s64 = ClaimFree(SceneList(At<CarScene>(ctx.r3.u32), ctx.r4.u32));
+  ctx.r3.s64 = game::CarScenePoolClaim(At<CarScene>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ScenePools::GetA and GetB: r3 the pool set or car scene, r4 the pool, r5
 // the index. The object if it's in use, else 0.
 extern "C" REX_FUNC(sub_820C4230) {
   SBX_ACCESSORS_FALLBACK(sub_820C4230)
-  ctx.r3.u64 = AddressOf(InUse(SetList(At<ScenePoolSet>(ctx.r3.u32), ctx.r4.u32), ctx.r5.s32));
+  ctx.r3.u64 = AddressOf(InUse(ScenePoolSetList(At<ScenePoolSet>(ctx.r3.u32), ctx.r4.u32), ctx.r5.s32));
 }
 
 extern "C" REX_FUNC(sub_820C59D8) {
   SBX_ACCESSORS_FALLBACK(sub_820C59D8)
-  ctx.r3.u64 = AddressOf(InUse(SceneList(At<CarScene>(ctx.r3.u32), ctx.r4.u32), ctx.r5.s32));
+  ctx.r3.u64 = AddressOf(game::CarScenePoolObject(At<CarScene>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32));
 }
 
 // ScenePools::SetUp: r3 the pool set, r4 the pool, r5 the index, r6 the
@@ -1154,8 +1220,7 @@ extern "C" REX_FUNC(sub_820FFE98) {
 extern "C" REX_FUNC(sub_820FFED8) {
   SBX_ACCESSORS_FALLBACK(sub_820FFED8)
   const uint32_t out = ctx.r3.u32;
-  Stage* stage = StageAt(At<Stages>(ctx.r4.u32), ctx.r5.s32);
-  g.Call(sub_8258CB90, out, stage, uint32_t(sizeof(Stage)));
+  game::StagesCopy(g, At<Stage>(out), At<Stages>(ctx.r4.u32), ctx.r5.s32);
   ctx.r3.u64 = out;
 }
 

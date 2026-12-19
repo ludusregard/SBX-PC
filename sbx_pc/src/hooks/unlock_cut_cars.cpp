@@ -16,8 +16,8 @@
 #include "game/guest_types.h"
 #include "guest.h"
 #include "hooks/native_calls.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
 
 SBX_SETTING_BOOL(unlock_cut_cars, true, "Game", "Cars",
                  "Cut cars available from a new game. Experimental.");
@@ -75,8 +75,8 @@ void UnlockCutCars(uint8_t* base, uint32_t save) {
   uint32_t address = save + kCarUnlockBits;
   uint32_t bits = guest::LoadU32(base, address);
   guest::StoreU32(base, address, bits | kCutCars);
-  REXLOG_INFO("unlock_cut_cars: cut cars unlocked in the save at {:08X} (bits {:08X})",
-              save, bits);
+  SBX_LOG_INFO("unlock_cut_cars: cut cars unlocked in the save at {:08X} (bits {:08X})",
+               save, bits);
 }
 
 }  // namespace
@@ -92,7 +92,7 @@ extern "C" REX_FUNC(sub_82113FB0) {
 // copies the old unlock bits back.
 extern "C" REX_FUNC(sub_82114278) {
   uint32_t save = ctx.r3.u32;
-  __imp__sub_82114278(ctx, base);
+  hooks::NativeSaveData_NewGameKeepCars(ctx, base);
   UnlockCutCars(base, save);
 }
 

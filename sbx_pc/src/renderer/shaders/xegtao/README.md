@@ -17,5 +17,5 @@ AO multiplied into the 3D view, and `--ao_debug`'s views.
 `../compile_xegtao.py` compiles them all (patching `XeGTAO.hlsli` as text
 for glslang, and adding `XeGtao::plane_bias`'s test and CORTAO's
 screen-space radius cap to the main pass; listed at the top of that script) into `../../generated_xegtao.h`, used by
-`--ao` (`ApplyXeGTAO` in `../../passes.cpp`). `passes.cpp` also
+`--ao` (`ApplyXeGTAO` in `../../passes_ao.cpp`). `passes_state.h` also
 includes `XeGTAO.h` itself, for `XeGTAO::GTAOUpdateConstants`.

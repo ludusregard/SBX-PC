@@ -28,19 +28,31 @@ layout(set = 1, binding = 0, scalar) uniform XeSystemConstants {
   layout(offset = 124) vec3 ndc_scale;
   // SBX's own: the translator's point_vertex_diameter_min, which no port
   // reads (ports don't make point sprites) and the renderer doesn't set
-  // otherwise; the 2D sprite shaders' mode (passes.cpp), its low byte:
+  // otherwise; the 2D sprite shaders' mode (passes*.cpp), its low byte:
   // 1 menu texture filtering (boot/menu_filter.glsl); 2 a distance-field
   // font, its spread in 1/256 sheet pixels from bit 8 (boot/font_sdf.glsl);
   // 4 the first frame after a camera cut (post/adapted_luminance.frag).
   layout(offset = 136) uint sbx_sprite_mode;
   layout(offset = 140) vec3 ndc_offset;
   // SBX's own: the translator's point_vertex_diameter_max, which no port
-  // reads; with sbx_sprite_mode 2, the font sheet's glow (passes.cpp): its
+  // reads; with sbx_sprite_mode 2, the font sheet's glow (passes*.cpp): its
   // strength in 1/255 (low byte; 0 none), its radius in 1/256 sheet pixels
   // from bit 8 (boot/font_sdf.glsl).
   layout(offset = 152) uint sbx_sprite_glow;
+#ifdef SBX_COURSE_FOG
+  // SBX's own: the translator's point_constant_diameter and the two fields
+  // after it, which no port reads; a course's fog (passes*.cpp): its color,
+  // where it starts (meters from the camera) and 1 / its depth (0: none);
+  // in alpha_to_mask, where nothing is drawn any more.
+  layout(offset = 156) vec3 sbx_fog_color;
+  layout(offset = 168) float sbx_fog_start;
+  layout(offset = 172) float sbx_fog_scale;
+#endif
   layout(offset = 176) uint texture_swizzled_signs[8];
   layout(offset = 272) float alpha_test_reference;
+#ifdef SBX_COURSE_FOG
+  layout(offset = 276) float sbx_fog_hide;
+#endif
   layout(offset = 288) vec4 color_exp_bias;
   layout(offset = 496) uint vertex_index_min;
   layout(offset = 500) uint vertex_index_max;
@@ -58,9 +70,9 @@ const uint kXeFlagAlphaTestShift = 16u;  // 3 bits: the compare function
 const uint kXeFlagConvertColor0ToGamma = 1u << 19;
 // SBX's own (bit 31, past the translator's): the alpha test is a dither
 // instead, passing where the alpha is over a per-pixel threshold that the
-// reference moves each frame (passes.cpp, the smooth-alpha solids' copies).
+// reference moves each frame (passes*.cpp, the smooth-alpha solids' copies).
 const uint kXeFlagSbxDitheredAlpha = 1u << 31;
-// SBX's own (bit 30): the draw takes no AO (passes.cpp: the mirrors, the
+// SBX's own (bit 30): the draw takes no AO (passes*.cpp: the mirrors, the
 // sky); in the normals target its view distance is the sign bit alone.
 const uint kXeFlagSbxNoAo = 1u << 30;
 
@@ -385,16 +397,25 @@ uint xe_vf_needed_words(uint format, uint used) {
   return used;
 }
 
+// swizzle: where each result component comes from, 3 bits each from x: 0-3 a
+// component of the format, 4 for 0, 5 for 1 (a 3-component position's w is 1,
+// a color's bytes are in another order).
+const uint kXeVfSwizzleNone = 0x688u;
 // used: the result components the shader reads (a bit each).
 vec4 xe_vfetch(uint fetch_constant, int offset, uint stride, uint format, uint flags,
-               int exp_adjust, float index, uint used) {
+               int exp_adjust, uint swizzle, float index, uint used) {
+  uint read = 0u;  // the format's components
+  for (int c = 0; c < 4; c++) {
+    uint from = bitfieldExtract(swizzle, 3 * c, 3);
+    if ((used & (1u << c)) != 0u && from < 4u) read |= 1u << from;
+  }
   uint word_0 = xe_fetch_word(fetch_constant * 2u), word_1 = xe_fetch_word(fetch_constant * 2u + 1u);
   int address = int(word_0 >> 2u);
   if (stride != 0u) {
     precise float i = (flags & kXeVfIndexRounded) != 0u ? index + 0.5 : index;
     address += int(floor(i)) * int(stride);
   }
-  uint needed = xe_vf_needed_words(format, used);
+  uint needed = xe_vf_needed_words(format, read);
   uvec4 w = uvec4(0u);
   for (int i = 0; i < 4; i++) {
     if ((needed & (1u << i)) != 0u) {
@@ -440,7 +461,12 @@ vec4 xe_vfetch(uint fetch_constant, int offset, uint stride, uint format, uint f
   }
   // Components past the format's are 0.
   for (uint c = xe_vf_component_count(format); c < 4u; c++) r[c] = 0.0;
-  precise vec4 result = r * ldexp(1.0, exp_adjust);
+  precise vec4 scaled = r * ldexp(1.0, exp_adjust);
+  vec4 result;
+  for (int c = 0; c < 4; c++) {
+    uint from = bitfieldExtract(swizzle, 3 * c, 3);
+    result[c] = from < 4u ? scaled[from] : (from == 5u ? 1.0 : 0.0);
+  }
   return result;
 }
 
@@ -482,8 +508,15 @@ vec4 xe_param_gen() {
   return vec4(x, abs(floor(gl_FragCoord.y)), z, 0.0);
 }
 
-// The alpha test, on the first color target's alpha.
+// The alpha test, on the first color target's alpha. XE_NO_ALPHA_TEST: the
+// renderer's pipeline for a draw whose test always passes (compare
+// "always", not dithered), so the discard after it compiles out and the
+// GPU keeps its early depth test.
+layout(constant_id = 902) const bool XE_NO_ALPHA_TEST = false;
 bool xe_alpha_test_passes(float alpha) {
+  if (XE_NO_ALPHA_TEST) {
+    return true;
+  }
   if ((xe_sys.flags & kXeFlagSbxDitheredAlpha) != 0u) {
     // Interleaved gradient noise (Jimenez), shifted each frame.
     vec2 p = floor(gl_FragCoord.xy) + 5.588238 * xe_sys.alpha_test_reference;
@@ -502,7 +535,7 @@ bool xe_alpha_test_passes(float alpha) {
 // target's exponent bias, and gamma if the target is gamma but its format
 // isn't.
 //
-// SBX's light target (--ao; passes.cpp, "View targets"): render target
+// SBX's light target (--ao; passes*.cpp, "View targets"): render target
 // 0's color goes to location 2 as well, blended the same way, when the
 // renderer says the draw only adds light (XE_LIGHT: the models' unlit
 // material, additive blends); otherwise the part of the color a shader put

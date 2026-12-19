@@ -355,10 +355,30 @@ constexpr int kAiPathEntries = 80;
 
 // AiDriver::ResetControl (sub_82137FD8)
 void AiDriverResetControl(AiDriver* driver);
+// AiDriver::Reset (sub_82139548)
+void AiDriverReset(AiDriver* driver);
+// AiDrivers::ResetAll (sub_82138180)
+void AiDriversResetAll(guest::Guest& g);
+// AiDriver::UpdateIdle (sub_821383D8), SetParams (sub_821377D8; profile an
+// item record or 0) and StartRace (sub_821387D0).
+void AiDriverUpdateIdle(guest::Guest& g, AiDriver* driver);
+void AiDriverSetParams(AiDriver* driver, uint32_t profile);
+void AiDriverStartRace(AiDriver* driver);
 
 // CarInput::Clear (sub_820C9488): keeps the last two bytes.
 void CarInputClear(CarInput* input);
 // AiDriver::DriveCar (sub_8215D5C8): stop not 0 holds the car.
 void AiDriverDriveCar(guest::Guest& g, CarInput* input, int32_t index, int32_t stop);
+bool AiDriversAllSettled(guest::Guest& g);
+uint32_t BranchMasksFor(int32_t kind);
+void AiDriversClearAll(guest::Guest& g);
+void ClearCarInput(CarInput* input);
+void AiDriversCreate(guest::Guest& g);
+void AiDriversDestroy(guest::Guest& g);
+uint32_t RaceTimeFromTicks(int32_t ticks);
+void AiDriversStartGroup(guest::Guest& g);
+void AiDriversStartRanked(guest::Guest& g);
+void AiDriversUpdateAll(guest::Guest& g);
+AiDriver* AiDriverOf(int32_t index);
 
 }  // namespace game

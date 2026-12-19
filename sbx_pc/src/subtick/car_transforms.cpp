@@ -14,7 +14,8 @@
 // (+416), up (+432) and roll (+448), several times a Draw. Calls on a pass are
 // matched by their order within the main loop pass; a call given exactly the
 // tick's values builds from the blend instead. The game's camera switches
-// (camera_cuts.cpp) aren't blended.
+// (camera_cuts.cpp) aren't blended, nor a jump between two ticks no camera
+// makes while following (CameraJumped): a switch the game doesn't report.
 //
 // The blend stays in the pass until CarTransforms_EndFrame: the draw also
 // reads the eye for the cars' reflections (0x8264EA40, set per view by
@@ -27,7 +28,15 @@
 // The menus' garage stage (sub_8217DD48) is blended the same way, its calls
 // counted only within the stage's steps.
 //
-// Wheel spin and steering still change once a tick. See docs/functions.md.
+// Wheels (--subtick_wheels): Car::TickUpdate (sub_8215A788) poses each
+// wheel once a tick into two matrix arrays after the world matrix: the mounts
+// (car+80: camber, toe and steering, at the axle lowered by the travel) and
+// the spins (car+336: the turn about the axle). They're recorded and blended
+// with the world matrix: the mounts row by row as the car, the spins by their
+// angle the shorter way round (Vehicle::TurnWheels moves the shown angle by
+// under 0.52 rad a step, so about 1 rad a tick at most: the shorter way is
+// always the way it turned). Not across a car's cut, a wheel mount moving over
+// kWheelCut (a model remade), a camera cut, or with tick replay on.
 
 #include "subtick/car_transforms.h"
 
@@ -37,9 +46,8 @@
 #include "hooks/native_calls.h"
 #include "subtick/frame_pacer.h"
 #include "subtick/game_messages.h"
+#include "subtick/tick_tags.h"
 
-#include <fmt/format.h>
-#include <rex/logging.h>
 #include "base/log.h"
 
 #include <algorithm>
@@ -49,6 +57,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <format>
 
 SBX_SETTING_DECLARE(bool, subtick);
 
@@ -56,6 +65,11 @@ SBX_SETTING_BOOL(log_record_matrix, false, "Logging", "Debugging",
                  "First 40 view-projections the recorder uses.");
 SBX_SETTING_BOOL(subtick_camera_cuts, true, "Graphics", "Game/Frame Rate",
                  "No camera blending across the game's camera switches.");
+SBX_SETTING_BOOL(subtick_camera_jumps, true, "Graphics", "Game/Frame Rate",
+                 "Also no camera blending across a jump between two ticks no following camera "
+                 "makes (over 6 m or 45 degrees): switches the game doesn't report.");
+SBX_SETTING_BOOL(subtick_wheels, true, "Graphics", "Game/Frame Rate",
+                 "Wheel spin, steering and suspension between ticks.");
 SBX_SETTING_BOOL(log_camera_cuts, false, "Logging", "Game", "Camera cuts and camera passes.");
 SBX_SETTING_INT(camera_fov, 0, "Graphics", "Game/Camera",
                 "Vertical FOV in degrees (10-170). 0: game default.");
@@ -67,14 +81,27 @@ namespace {
 constexpr uint32_t kWorldMatrix = 16;  // car+16
 // A move between ticks above this is a cut (not blended).
 constexpr float kCut = 8.0f;
+// The wheels' matrices: 4 mounts (car+80), then 4 spins (car+336).
+constexpr uint32_t kWheelMatrices = 80;
+constexpr int kWheelFloats = CarTransformRestore::kWheelFloats;
+constexpr int kWheelSpins = 64;  // the spins' first float
+// A wheel mount moving more than this between ticks isn't blended.
+constexpr float kWheelCut = 0.5f;
 
 constexpr uint32_t kCameraState = 400;  // eye, target, up, roll
+// A camera move between two ticks taken as a switch (a cut): the eye moving
+// over kCameraCutDistance (twice the fastest car's 2.8 a tick at 300 km/h), or
+// the view turning over kCameraCutTurn degrees.
+constexpr float kCameraCutDistance = 6.0f;
+constexpr float kCameraCutTurnCos = 0.70710678f;  // 45 degrees
 constexpr int kCameraFloats = 13;       // eye xyzw, target xyzw, up xyzw, roll
 constexpr int kMaxCameraCalls = 16;     // per camera per pass
 
 struct Pose {
   float prev[16] = {};
   float cur[16] = {};
+  float wheels_prev[kWheelFloats] = {};
+  float wheels_cur[kWheelFloats] = {};
   uint64_t tick = ~0ull;  // last recording tick
 };
 
@@ -109,6 +136,7 @@ struct Camera {
   // The blend held in the pass until the next main loop pass, and the tick's
   // values it replaced.
   bool held = false;
+  int held_call = -1;  // the call whose pose the blend came from
   float raw[kCameraFloats];
   float blend[kCameraFloats];
 };
@@ -134,13 +162,13 @@ void NoteMenuSceneCamera(uint32_t address) {
         const uint32_t offset = camera - kCameraPasses;
         passes += camera >= kCameraPasses && offset % kCameraPassSize == 0 &&
                           offset / kCameraPassSize < 21
-                      ? fmt::format(" {}", offset / kCameraPassSize)
-                      : fmt::format(" {:08X}", camera);
+                      ? std::format(" {}", offset / kCameraPassSize)
+                      : std::format(" {:08X}", camera);
       }
       if (g_logged_menu_scene_cameras.size() < 16 &&
           g_logged_menu_scene_cameras.insert(passes).second) {
-        SBX_REXLOG_INFO_IF(log_camera_cuts,
-                           "menu scene camera passes:{}", passes);
+        SBX_LOG_INFO_IF(log_camera_cuts,
+                        "menu scene camera passes:{}", passes);
       }
     }
     g_menu_scene_pass = pass;
@@ -197,6 +225,11 @@ bool CarsEnabled() {
   return SBX_GET(subtick);
 }
 
+bool WheelsEnabled() {
+  return SBX_GET(subtick) && SBX_GET(subtick_wheels) &&
+         TickReplay_Mode() != TickReplayMode::kOn;
+}
+
 bool CameraEnabled() {
   return SBX_GET(subtick) && (GameMessages_InRace() || g_in_menu_stage);
 }
@@ -206,7 +239,17 @@ float Progress() {
   return std::clamp(GetFramePacer().FrameProgress(), 0.0f, 1.0f);
 }
 
-void TakePose(Pose& pose, bool fresh, uint64_t tick, const float* now) {
+// A wheel mount (its position row) moved too far between two ticks to blend.
+bool WheelsJumped(const float* last, const float* now) {
+  for (int k = 0; k < 4; k++) {
+    if (Distance3(last + 16 * k + 12, now + 16 * k + 12) > kWheelCut) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void TakePose(Pose& pose, bool fresh, uint64_t tick, const float* now, const float* wheels) {
   bool consecutive = !fresh && pose.tick + 1 == tick;
   bool cut = consecutive && Distance3(now + 12, pose.cur + 12) > kCut;
   if (consecutive && !cut) {
@@ -215,7 +258,30 @@ void TakePose(Pose& pose, bool fresh, uint64_t tick, const float* now) {
     std::copy(now, now + 16, pose.prev);  // no blending across a gap or a cut
   }
   std::copy(now, now + 16, pose.cur);
+  if (consecutive && !cut && !WheelsJumped(pose.wheels_cur, wheels)) {
+    std::copy(pose.wheels_cur, pose.wheels_cur + kWheelFloats, pose.wheels_prev);
+  } else {
+    std::copy(wheels, wheels + kWheelFloats, pose.wheels_prev);
+  }
+  std::copy(wheels, wheels + kWheelFloats, pose.wheels_cur);
   pose.tick = tick;
+}
+
+// Two ticks' camera values (eye, target, up, roll) too far apart to blend.
+bool CameraJumped(const float* last, const float* now) {
+  if (Distance3(last, now) > kCameraCutDistance) {
+    return true;
+  }
+  float a[3], b[3];
+  for (int i = 0; i < 3; i++) {
+    a[i] = last[4 + i] - last[i];
+    b[i] = now[4 + i] - now[i];
+  }
+  const float la = RowLength(a), lb = RowLength(b);
+  if (la <= 0.0f || lb <= 0.0f) {
+    return false;
+  }
+  return (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb) < kCameraCutTurnCos;
 }
 
 // Before a CameraPass::Update call: records the tick's values on a logic
@@ -252,15 +318,21 @@ void CameraBegin(uint8_t* base, uint32_t address) {
     bool consecutive = pose.tick + 1 == tick;
     const bool game_cut = pose.game_cut != g_game_cuts && SBX_GET(subtick_camera_cuts);
     pose.game_cut = g_game_cuts;
-    const bool cut = consecutive && game_cut;
-    if (cut && (address == kCameraPasses || g_in_menu_stage)) {
+    // A switch the game didn't report: too far from last tick's values.
+    const bool jumped =
+        SBX_GET(subtick_camera_jumps) && pose.tick != ~0ull && CameraJumped(pose.cur, now);
+    const bool cut = consecutive && (game_cut || jumped);
+    // Not blended across a gap either, but the renderer's history is reset
+    // only for a jump (a camera skipped for a tick otherwise goes on).
+    const bool view_cut = cut || (!consecutive && jumped);
+    if (view_cut && (address == kCameraPasses || g_in_menu_stage)) {
       g_view_cuts++;
       g_view_cut_tick = tick;
     }
-    if (cut && SBX_GET(log_camera_cuts) && g_logged_cuts < kMaxLoggedCuts) {
+    if (view_cut && SBX_GET(log_camera_cuts) && g_logged_cuts < kMaxLoggedCuts) {
       g_logged_cuts++;
-      REXLOG_INFO("camera cut, pass {:08X} call {}, tick {}: {}", address, call, tick,
-                  g_game_cut_reason);
+      SBX_LOG_INFO("camera cut, pass {:08X} call {}, tick {}: {}", address, call, tick,
+                   game_cut ? g_game_cut_reason : "a jump between ticks");
     }
     if (consecutive && !cut) {
       std::copy(pose.cur, pose.cur + kCameraFloats, pose.prev);
@@ -283,6 +355,7 @@ void CameraBegin(uint8_t* base, uint32_t address) {
   std::copy(now, now + kCameraFloats, camera.raw);
   std::copy(out, out + kCameraFloats, camera.blend);
   camera.held = true;
+  camera.held_call = call;
 }
 
 // --camera_fov: scales pass 0's projection (+80 row-major: P00 +80, P11 +100).
@@ -415,7 +488,7 @@ void MainCameraFov(uint8_t* base, uint32_t address) {
     degrees = renderer::debug_camera::Current().fov;
   }
   // Below 16:9 the menus and the parking area are drawn 16:9, letterboxed
-  // (renderer/passes.cpp, boxed): no change there.
+  // (renderer/passes*.cpp, boxed): no change there.
   float aspect = renderer::Renderer_FrameAspect();
   if (aspect < 1.0f && !GameMessages_InRace()) {
     aspect = 1.0f;
@@ -469,6 +542,58 @@ void MainCameraFov(uint8_t* base, uint32_t address) {
   }
 }
 
+// A spin matrix that only turns about x (a race's wheels; the garage's and
+// the parking area's also lean or toe theirs).
+bool TurnsAboutX(const float* m) {
+  constexpr float kEpsilon = 1e-4f;
+  static constexpr int kZeros[] = {1, 2, 3, 4, 7, 8, 11, 12, 13, 14};
+  for (int i : kZeros) {
+    if (std::fabs(m[i]) > kEpsilon) {
+      return false;
+    }
+  }
+  return std::fabs(m[0] - 1.0f) <= kEpsilon && std::fabs(m[15] - 1.0f) <= kEpsilon;
+}
+
+// A wheel's spin: its angle about x moved the shorter way round.
+void BlendSpin(const float* a, const float* b, float t, float* out) {
+  if (!TurnsAboutX(a) || !TurnsAboutX(b)) {
+    Blend(a, b, t, out);
+    return;
+  }
+  const float from = std::atan2(a[6], a[5]);
+  const float step = std::remainder(std::atan2(b[6], b[5]) - from, 2.0f * kPi);
+  const float angle = from + step * t;
+  const float c = std::cos(angle), s = std::sin(angle);
+  std::copy(a, a + 16, out);
+  out[5] = c;
+  out[6] = s;
+  out[9] = -s;
+  out[10] = c;
+}
+
+// The wheels' matrices between two ticks. Exactly `a` at 0.
+void BlendWheels(const float* a, const float* b, float t, float* out) {
+  for (int k = 0; k < 4; k++) {
+    const float* mount_a = a + 16 * k;
+    const float* mount_b = b + 16 * k;
+    const float* spin_a = a + kWheelSpins + 16 * k;
+    const float* spin_b = b + kWheelSpins + 16 * k;
+    Blend(mount_a, mount_b, t, out + 16 * k);
+    if (t <= 0.0f || std::memcmp(spin_a, spin_b, 16 * sizeof(float)) == 0) {
+      std::copy(spin_a, spin_a + 16, out + kWheelSpins + 16 * k);
+    } else {
+      BlendSpin(spin_a, spin_b, t, out + kWheelSpins + 16 * k);
+    }
+  }
+}
+
+// The wheels are blended this tick: on, and no camera cut.
+bool BlendsWheels(uint64_t tick) {
+  return WheelsEnabled() && g_view_cut_tick != tick &&
+         !(SBX_GET(subtick_camera_cuts) && g_game_cut_tick == tick);
+}
+
 }  // namespace
 
 void CarTransforms_Record(uint8_t* base, uint32_t car) {
@@ -482,8 +607,10 @@ void CarTransforms_Record(uint8_t* base, uint32_t car) {
     return;  // already recorded this tick (another view's draw, or before the blend)
   }
   float now[16];
+  float wheels[kWheelFloats];
   ReadFloats(base, car + kWorldMatrix, now, 16);
-  TakePose(pose, fresh, tick, now);
+  ReadFloats(base, car + kWheelMatrices, wheels, kWheelFloats);
+  TakePose(pose, fresh, tick, now, wheels);
 }
 
 std::vector<CarTransformRestore> CarTransforms_BlendAll(uint8_t* base) {
@@ -499,24 +626,34 @@ std::vector<CarTransformRestore> CarTransforms_BlendAll(uint8_t* base) {
         continue;
       }
       float now[16];
+      float wheels[kWheelFloats];
       ReadFloats(base, car + kWorldMatrix, now, 16);
-      if (std::memcmp(now, pose.cur, sizeof(now)) != 0) {
-        TakePose(pose, false, tick, now);
+      ReadFloats(base, car + kWheelMatrices, wheels, kWheelFloats);
+      if (std::memcmp(now, pose.cur, sizeof(now)) != 0 ||
+          std::memcmp(wheels, pose.wheels_cur, sizeof(wheels)) != 0) {
+        TakePose(pose, false, tick, now, wheels);
       }
     }
   }
   float t = Progress();
+  const bool wheels = BlendsWheels(tick);
   restores.reserve(g_poses.size());
   for (const auto& [car, pose] : g_poses) {
     if (pose.tick != tick) {
       continue;  // not recorded this tick: stale, or not yet moved on
     }
-    CarTransformRestore restore;
+    CarTransformRestore& restore = restores.emplace_back();
     restore.address = car + kWorldMatrix;
+    restore.body = true;
     ReadFloats(base, restore.address, restore.saved, 16);
     Blend(pose.prev, pose.cur, t, restore.written);
     WriteFloats(base, restore.address, restore.written, 16);
-    restores.push_back(restore);
+    if (wheels) {
+      restore.wheels = true;
+      ReadFloats(base, car + kWheelMatrices, restore.wheels_saved, kWheelFloats);
+      BlendWheels(pose.wheels_prev, pose.wheels_cur, t, restore.wheels_written);
+      WriteFloats(base, car + kWheelMatrices, restore.wheels_written, kWheelFloats);
+    }
   }
   return restores;
 }
@@ -531,38 +668,63 @@ CarTransformRestore CarTransforms_DrawBegin(uint8_t* base, uint32_t car) {
     return restore;
   }
   const Pose& pose = it->second;
+  const float t = Progress();
   float blended[16];
-  Blend(pose.prev, pose.cur, Progress(), blended);
+  Blend(pose.prev, pose.cur, t, blended);
   float now[16];
   ReadFloats(base, car + kWorldMatrix, now, 16);
-  if (std::memcmp(now, blended, sizeof(now)) == 0) {
-    return restore;  // already blended before Race::DrawStep
+  if (std::memcmp(now, blended, sizeof(now)) != 0) {
+    restore.body = true;
+    std::copy(now, now + 16, restore.saved);
+    std::copy(blended, blended + 16, restore.written);
+    WriteFloats(base, car + kWorldMatrix, blended, 16);
+  }  // else already blended before Race::DrawStep
+  if (BlendsWheels(GetFramePacer().TicksReleased())) {
+    BlendWheels(pose.wheels_prev, pose.wheels_cur, t, restore.wheels_written);
+    ReadFloats(base, car + kWheelMatrices, restore.wheels_saved, kWheelFloats);
+    if (std::memcmp(restore.wheels_saved, restore.wheels_written, sizeof(restore.wheels_saved)) != 0) {
+      restore.wheels = true;
+      WriteFloats(base, car + kWheelMatrices, restore.wheels_written, kWheelFloats);
+    }
   }
-  restore.address = car + kWorldMatrix;
-  std::copy(now, now + 16, restore.saved);
-  std::copy(blended, blended + 16, restore.written);
-  WriteFloats(base, restore.address, blended, 16);
+  if (restore.body || restore.wheels) {
+    restore.address = car + kWorldMatrix;
+  }
   return restore;
 }
 
-void CarTransforms_DrawEnd(uint8_t* base, const CarTransformRestore& restore) {
+namespace {
+// Puts back what the blend replaced, each part only if it still holds the
+// blend (otherwise the game wrote a new pose during the draw: keep it).
+void Restore(uint8_t* base, const CarTransformRestore& restore) {
   if (restore.address == 0) {
     return;
   }
-  float now[16];
-  ReadFloats(base, restore.address, now, 16);
-  if (std::memcmp(now, restore.written, sizeof(now)) == 0) {
-    WriteFloats(base, restore.address, restore.saved, 16);
-  }
-}
-
-void CarTransforms_RestoreAll(uint8_t* base, const std::vector<CarTransformRestore>& restores) {
-  for (const CarTransformRestore& restore : restores) {
+  if (restore.body) {
     float now[16];
     ReadFloats(base, restore.address, now, 16);
     if (std::memcmp(now, restore.written, sizeof(now)) == 0) {
       WriteFloats(base, restore.address, restore.saved, 16);
-    }  // otherwise the game wrote a new pose during the draw: keep it
+    }
+  }
+  if (restore.wheels) {
+    const uint32_t wheels = restore.address - kWorldMatrix + kWheelMatrices;
+    float now[kWheelFloats];
+    ReadFloats(base, wheels, now, kWheelFloats);
+    if (std::memcmp(now, restore.wheels_written, sizeof(now)) == 0) {
+      WriteFloats(base, wheels, restore.wheels_saved, kWheelFloats);
+    }
+  }
+}
+}  // namespace
+
+void CarTransforms_DrawEnd(uint8_t* base, const CarTransformRestore& restore) {
+  Restore(base, restore);
+}
+
+void CarTransforms_RestoreAll(uint8_t* base, const std::vector<CarTransformRestore>& restores) {
+  for (const CarTransformRestore& restore : restores) {
+    Restore(base, restore);
   }
 }
 
@@ -783,6 +945,76 @@ void CarTransforms_ViewCut() {
   g_view_cuts++;
 }
 
+float CarTransforms_Progress() {
+  return Progress();
+}
+
+void CarTransforms_TickCars(std::vector<TickCar>& out) {
+  out.clear();
+  if (!CarsEnabled()) {
+    return;
+  }
+  const uint64_t tick = GetFramePacer().TicksReleased();
+  for (const auto& [car, pose] : g_poses) {
+    if (pose.tick != tick) {
+      continue;
+    }
+    TickCar& entry = out.emplace_back();
+    entry.car = car;
+    std::copy(pose.prev, pose.prev + 16, entry.pose[0]);
+    std::copy(pose.cur, pose.cur + 16, entry.pose[1]);
+  }
+}
+
+bool CarTransforms_CameraEnds(PPCContext& ctx, uint8_t* base, uint32_t address, TickCamera& out) {
+  out = {};
+  if (address == 0) {
+    return false;
+  }
+  out.pass = address;
+  auto read = [&](int end) {
+    ReadFloats(base, address + kView, out.view[end], 16);
+    ReadFloats(base, address + kProjection, out.projection[end], 16);
+    ReadFloats(base, address + kViewProjection, out.view_projection[end], 16);
+  };
+  auto it = g_cameras.find(address);
+  const bool blended = CameraEnabled() && it != g_cameras.end() && it->second.held &&
+                       it->second.held_call >= 0 &&
+                       it->second.held_call < int(it->second.poses.size()) &&
+                       !(renderer::debug_camera::Active() && address == g_debug_pass);
+  if (!blended) {
+    // Not blended this frame: the same camera at both ends.
+    read(0);
+    std::copy(out.view[0], out.view[0] + 16, out.view[1]);
+    std::copy(out.projection[0], out.projection[0] + 16, out.projection[1]);
+    std::copy(out.view_projection[0], out.view_projection[0] + 16, out.view_projection[1]);
+    out.valid = true;
+    return true;
+  }
+  const CameraPose& pose = it->second.poses[it->second.held_call];
+  // The pass built again from each end's values, then put back as it was.
+  uint8_t saved[kCameraPassSize];
+  std::memcpy(saved, base + address, kCameraPassSize);
+  const uint64_t r3 = ctx.r3.u64;
+  const uint64_t lr = ctx.lr;
+  for (int end = 0; end < 2; end++) {
+    WriteFloats(base, address + kCameraState, end == 0 ? pose.prev : pose.cur, kCameraFloats);
+    ctx.r3.u64 = address;
+    hooks::NativeCameras_PassUpdate(ctx, base);
+    MainCameraFov(base, address);
+    read(end);
+  }
+  ctx.r3.u64 = r3;
+  ctx.lr = lr;
+  std::memcpy(base + address, saved, kCameraPassSize);
+  out.valid = true;
+  return true;
+}
+
+void TickTags_BlendPose(const float* a, const float* b, float t, float* out) {
+  Blend(a, b, t, out);
+}
+
 }  // namespace subtick
 
 // CameraPass::Update (sub_820A3B98): r3 = the camera pass.
@@ -813,11 +1045,24 @@ extern "C" REX_FUNC(sub_8257ACD0) {
       if (matrix >= 0x826AA8E0u && offset < 21 * 592 && offset % 592 == 0x90) {
         pass = int(offset / 592);
       }
-      REXLOG_INFO("record matrix {:08X} (camera pass {}, from {:08X}): row0 {} {} {} {}",
-                  matrix, pass, uint32_t(ctx.lr), guest::LoadFloat(base, matrix),
-                  guest::LoadFloat(base, matrix + 4), guest::LoadFloat(base, matrix + 8),
-                  guest::LoadFloat(base, matrix + 12));
+      SBX_LOG_INFO("record matrix {:08X} (camera pass {}, from {:08X}): row0 {} {} {} {}",
+                   matrix, pass, uint32_t(ctx.lr), guest::LoadFloat(base, matrix),
+                   guest::LoadFloat(base, matrix + 4), guest::LoadFloat(base, matrix + 8),
+                   guest::LoadFloat(base, matrix + 12));
+    }
+  }
+  // Tick replay: a car's object, by the view-projection it's recorded with
+  // (read first: it may sit in the caller's frame).
+  float view_projection[16];
+  const uint32_t matrix = ctx.r4.u32;
+  const bool note = subtick::TickReplay_Mode() != subtick::TickReplayMode::kOff && matrix != 0;
+  if (note) {
+    for (int i = 0; i < 16; i++) {
+      view_projection[i] = guest::LoadFloat(base, matrix + 4u * uint32_t(i));
     }
   }
   hooks::NativeSceneryLists_RecordObject(ctx, base);  // Our C++ (--native_scenery_lists)
+  if (note) {
+    subtick::TickTags_NoteObject(ctx.r3.u32, view_projection);
+  }
 }

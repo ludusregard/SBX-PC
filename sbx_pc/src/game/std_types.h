@@ -67,4 +67,22 @@ void PtrListInsert(guest::Guest& g, PtrList* list, PtrListNode* where, uint32_t 
 // each node.
 void PtrListRemove(guest::Guest& g, PtrList* list, const guest::u32_be* value);
 
+void StringTidy(guest::Guest& g, String* string, bool built, uint32_t keep);  // sub_820913F0
+
+void ArrayConstruct(guest::Guest& g, void* first, uint32_t size, int32_t count, uint32_t constructor);  // sub_82091278
+void ArrayDestroy(guest::Guest& g, void* first, uint32_t size, int32_t count, uint32_t destructor);  // sub_820900C0
+void PtrListConstruct(guest::Guest& g, PtrList* list);
+// PtrList::AllocateNodes (sub_820993A8): room for `count` nodes.
+uint32_t PtrListAllocateNodes(guest::Guest& g, uint32_t count);
+
+// std::_Allocate: `count` elements of `size` bytes from operator new. Past the
+// largest count it raises bad_alloc (on a record on its own frame), then
+// allocates the wrapped size as the game's allocators do.
+uint32_t AllocateArray(guest::Guest& g, uint32_t count, uint32_t size);
+// The containers' length and range errors ("map/set<T> too long" and the
+// like): a std::string of the C string `message` at frame +80, the error made
+// from it at +112, raised, then destroyed with the string. The caller goes on
+// after it as the game does. `frame` is the caller's, at its original size.
+void RaiseLogicError(guest::Guest& g, const guest::StackFrame& frame, uint32_t message);
+
 }  // namespace game

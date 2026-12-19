@@ -16,7 +16,7 @@
 // shadow_taps; shader_ports.cpp, kSpecShadowFilter).
 layout(constant_id = 13) const bool SHADOW_FILTER = false;
 
-// passes.cpp's ShaderFamily, read from the SPIR-V.
+// passes_state.h's ShaderFamily, read from the SPIR-V.
 layout(constant_id = 901) const int SBX_FAMILY = 3;
 
 layout(location = POSITION_REG) in vec4 v_position;
@@ -40,6 +40,7 @@ layout(location = 0) out vec4 out_color;
 #include "normals_out.glsl"
 
 #include "course_surface.glsl"
+#include "course_fog.glsl"
 #include "course_lights.glsl"
 
 const float kShininess = 30.0;
@@ -132,6 +133,7 @@ void main() {
   }
 
   if (!xe_alpha_test_passes(color.a)) discard;
+  course_fog(color);
   out_color = xe_color_output(color, 0);
   write_normal(v_normal.xyz);  // geometry normal, not the normal map's
 }

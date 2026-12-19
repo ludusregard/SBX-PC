@@ -1,6 +1,10 @@
 #include "renderer/renderer.h"
 #include "renderer/debug_camera.h"
 #include "renderer/frame_costs.h"
+#include "renderer/frame_timings.h"
+#include "renderer/hitch_log.h"
+#include "renderer/kept_frame.h"
+#include "renderer/kept_patches.h"
 #include "base/log.h"
 
 #include "renderer/buffers.h"
@@ -12,7 +16,10 @@
 #include "renderer/presenter.h"
 #include "renderer/passes.h"
 #include "renderer/shaders.h"
+#include "renderer/vblank_clock.h"
 #include "renderer/window.h"
+#include "subtick/frame_pacer.h"
+#include "subtick/tick_tags.h"
 
 #include "guest.h"
 #include "helpers/executable.h"
@@ -28,9 +35,10 @@
 #include <future>
 #include <memory>
 #include <mutex>
-#include <rex/cvar.h>
+#include <map>
 #include <string>
 #include <vector>
+#include <format>
 #include "base/log.h"
 #include "base/settings.h"
 
@@ -38,6 +46,9 @@ SBX_SETTING_BOOL(log_gpu_memory, false, "Logging", "Renderer",
                  "Every 5 s, GPU memory by use.");
 SBX_SETTING_BOOL(native_renderer_log_stats, false, "Logging", "Renderer",
                  "Every 5 s, renderer counts, and long frames.");
+SBX_SETTING_BOOL(log_shader_ports, false, "Logging", "Renderer",
+                 "Every 5 s, draws with a shader port and draws on the translator, and the "
+                 "shaders drawn most without a port.");
 SBX_SETTING_BOOL(native_renderer_log_details, false, "Logging", "Renderer",
                  "First-seen targets, resolves, textures and shaders.");
 SBX_SETTING_BOOL(native_renderer_validation, false, "Renderer", "Validation",
@@ -71,6 +82,10 @@ SBX_SETTING_BOOL(native_renderer_log_shader_lookups, false, "Logging", "Renderer
                  "Shader lookup repeats.");
 SBX_SETTING_BOOL(native_renderer_reuse_texture_sets, true, "Renderer", "Caching",
                  "Reuses unchanged texture sets.");
+SBX_SETTING_BOOL(native_renderer_keep_texture_sets, true, "Renderer", "Caching",
+                 "Keeps texture sets across frames.");
+SBX_SETTING_BOOL(native_renderer_dedupe_constants, true, "Renderer", "Caching",
+                 "Shares identical constant blocks within a frame.");
 SBX_SETTING_BOOL(native_renderer_copy_all, false, "Renderer", "Debugging",
                  "Copies every vertex and index range each frame.");
 SBX_SETTING_BOOL(native_renderer_mirror_by_tick, true, "Renderer", "Debugging",
@@ -114,7 +129,7 @@ SBX_SETTING_BOOL(ao, false, "Graphics", "Enhancements/Ambient Occlusion",
 SBX_SETTING_BOOL(ao_mirror, false, "Graphics", "Enhancements/Ambient Occlusion",
                  "Also in the rear-view mirror.");
 SBX_SETTING_STRING(ao_temporal, "0.05", "Graphics", "Enhancements/Ambient Occlusion",
-                   "Per-frame blend. Lower is smoother. 1: off.");
+                   "Per-frame blend at 60 fps (scaled to the frame rate). Lower is smoother. 1: off.");
 SBX_SETTING_INT(ao_quality, 2, "Graphics", "Enhancements/Ambient Occlusion",
                 "0 low, 1 medium, 2 high, 3 ultra.");
 SBX_SETTING_INT(ao_denoise, 2, "Graphics", "Enhancements/Ambient Occlusion",
@@ -125,9 +140,9 @@ SBX_SETTING_STRING(ao_strength, "1.0", "Graphics", "Enhancements/Ambient Occlusi
 SBX_SETTING_INT(ao_debug, 0, "Graphics", "Debugging",
                 "0 off, 1 AO, 2 normals, 3 denoiser edges, 4 motion vectors, 5 SSGI.");
 SBX_SETTING_INT(shader_id_view, 0, "Graphics", "Debugging",
-                "Colors surfaces by 1 pixel shader, 2 draw or 3 vertex shader. 0: off.");
+                "Colors surfaces by 1 pixel shader, 2 draw, 3 vertex shader or 4 material. 0: off.");
 SBX_SETTING_BOOL(aa_debug, false, "Graphics", "Debugging",
-                 "Where anti-aliasing changes the picture: red over grey.");
+                 "Where anti-aliasing changes the picture: red over gray.");
 SBX_SETTING_STRING(native_renderer_skip_pixel_shader, "", "Renderer", "Debugging",
                    "Skips this pixel shader's draws (hex).");
 SBX_SETTING_BOOL(native_renderer_log_glow, false, "Logging", "Renderer",
@@ -146,7 +161,8 @@ SBX_SETTING_STRING(native_renderer_dump, "", "Renderer", "Debugging",
 SBX_SETTING_STRING(render_frame_dump, "", "Logging", "Renderer",
                    "Folder for Dump this frame. Empty: frame_dumps next to sbx.exe.");
 // The SDK's (it also drives the SDK's hidden window); ours follows it.
-REXCVAR_DECLARE(bool, fullscreen);
+SBX_SETTING_DECLARE(bool, fullscreen);  // renderer/window.cpp
+SBX_SETTING_DECLARE(bool, log_tick_replay);  // renderer/kept_frame.cpp
 
 // Read by the passes or the shaders as they're made (Renderer::Reload).
 SBX_SETTING_DECLARE(int32_t, width);                 // renderer/window.cpp
@@ -165,6 +181,8 @@ SBX_SETTING_DECLARE(std::string, shadow_quality);        // renderer/passes.cpp
 SBX_SETTING_DECLARE(std::string, reflection_quality);    // renderer/passes.cpp
 SBX_SETTING_DECLARE(std::string, projected_texture_quality);  // renderer/passes.cpp
 SBX_SETTING_DECLARE(std::string, mirror_quality);        // renderer/passes.cpp
+SBX_SETTING_DECLARE(bool, vblank_pacing);                 // subtick/frame_pacer.cpp
+SBX_SETTING_DECLARE(int32_t, max_fps);                    // subtick/frame_pacer.cpp
 
 namespace renderer {
 namespace {
@@ -211,6 +229,10 @@ class Renderer {
     passes_.DrawMovie(BeginFrame(), base, device, planes);
   }
   void EndFrame();
+  // Tick replay's frames between ticks (Renderer_NextBetweenTicks,
+  // Renderer_DrawBetweenTicks).
+  bool NextBetweenTicks(Clock::time_point& at);
+  void DrawBetweenTicks();
   // Any thread, as the game closes.
   void SaveCaches() {
     std::lock_guard lock(reload_mutex_);
@@ -254,6 +276,8 @@ class Renderer {
   ReloadKey loaded_;
   std::mutex reload_mutex_;
   SDL_Window* window_ = nullptr;
+  uint64_t display_checked_frames_ = 0;
+  float logged_refresh_ = 0.0f;
   gpu::Api api_ = gpu::Api::kVulkan;
   std::unique_ptr<Presenter> presenter_;
   uint32_t frame_index_ = 0;
@@ -295,6 +319,97 @@ class Renderer {
   int64_t texture_ns_ = 0, texture_ns_max_ = 0, mark_ns_ = 0;
   Clock::time_point start_ = Clock::now(), last_log_ = Clock::now();
   Clock::time_point last_present_ = Clock::now();
+  Clock::time_point frame_started_ = Clock::now();
+  // This frame's time blocked in the presenter (BeginFrame's wait for a frame
+  // in flight, EndFrame's image and present): the display's or the GPU's
+  // pace, not the frame's own work.
+  Clock::duration frame_wait_{};
+  // The display's refresh period when presenting waits for it (vsync double
+  // or triple), zero otherwise.
+  Clock::duration present_period_{};
+  // F3's render thread times: this frame's wait in BeginFrame (a frame in
+  // flight: the GPU), and the sums averaged every half second (ms a frame).
+  Clock::duration begin_wait_{};
+  struct RenderSums {
+    uint64_t frames = 0;
+    Clock::duration work{}, gpu_wait{}, present{};
+    Clock::time_point since{};
+  } render_sums_;
+  float render_ms_ = 0.0f, gpu_wait_ms_ = 0.0f, present_ms_ = 0.0f;
+  // F3's render timings (frame_timings.h): GPU stamps per frame in flight,
+  // the slot read at this frame's start, and the half-second averages.
+  timings::GpuTimer gpu_timer_;
+  bool gpu_read_ = false;
+  // --log_hitches; whether this frame's GPU stamps are recorded.
+  HitchLog hitch_log_;
+  bool gpu_timed_ = false;
+  double gpu_section_ms_[timings::kSectionCount] = {};
+  double gpu_total_ms_ = 0;
+  timings::Sums timing_sums_;
+  timings::Shown timings_shown_;
+
+  // Tick replay: the tick frame the frames between ticks are drawn from,
+  // shown at w0 at the tick's point a0.
+  struct BetweenTicks {
+    bool armed = false;
+    std::shared_ptr<const subtick::TickListInfo> info;
+    ListCamera camera;  // the tick frame's
+    float a0 = 0.0f;
+    Clock::time_point w0;
+    // The tick frame's start (frames between are placed from it) and how
+    // late after its tick was due it started: the next list comes that late
+    // after the next tick.
+    Clock::time_point start0;
+    Clock::duration list_delay{};
+    // A frame between ticks: its work (with vsync double or triple, not the
+    // wait for the display), smoothed.
+    Clock::duration cost{};
+    float amount_drawn = 0.0f;  // the last frame between ticks' point
+    uint32_t drawn = 0;          // frames between drawn from this tick frame
+    float planned = 0.0f;        // the next one's point (presenting waits)
+  } between_;
+  // Opt-in (--log_tick_replay): why frames between ticks weren't drawn.
+  struct BetweenStats {
+    uint64_t tick_frames = 0, armed = 0, drawn = 0, past_tick = 0, next_list = 0, paused = 0,
+             blocked_at_draw = 0;
+    std::map<std::string, uint64_t> not_armed;
+    Clock::time_point since = Clock::now();
+    // Each frame's time from its start to its present, the part blocked in
+    // the presenter and the worst.
+    struct Times {
+      uint64_t frames = 0;
+      Clock::duration total{}, wait{}, most{};
+      void Add(Clock::duration t, Clock::duration w) {
+        frames++;
+        total += t;
+        wait += w;
+        most = std::max(most, t);
+      }
+    };
+    Times tick_times, between_times;
+    // A tick's list: its kick to the frame's start (later when the render
+    // thread was busy with a frame between ticks).
+    uint64_t kicks = 0;
+    Clock::duration kick_to_start{}, kick_to_start_most{};
+  } between_stats_;
+  void LogBetweenStats();
+  bool drawing_between_ = false;
+  // A lost GPU device: the last frames for its log line, the renderer made
+  // again (up to kLossReloads times a session).
+  struct LostDevice {
+    struct Frame {
+      bool between = false;
+      float amount = 0.0f;
+      uint32_t draws = 0;
+    };
+    std::array<Frame, 8> recent{};
+    uint32_t next = 0;
+    bool reload = false;
+    uint32_t reloads = 0;
+  } lost_;
+  static constexpr uint32_t kLossReloads = 3;
+  void NoteDeviceLost();
+  ListCamera BlendedCamera(float amount) const;
 };
 
 Renderer::ReloadKey Renderer::CurrentReloadKey() {
@@ -303,7 +418,7 @@ Renderer::ReloadKey Renderer::CurrentReloadKey() {
   key.validation = SBX_GET(native_renderer_validation);
   key.width = SBX_GET(width);
   key.height = SBX_GET(height);
-  key.fullscreen = REXCVAR_GET(fullscreen);
+  key.fullscreen = SBX_GET(fullscreen);
   key.display = SBX_GET(display);
   key.span = SBX_GET(span_displays);
   key.bezel = SBX_GET(bezel_width);
@@ -371,6 +486,14 @@ bool Renderer::Start(bool resized) {
   overlay::SetMaxSamples(presenter_->device()->caps().max_samples);
   // F3/F4 overlay; the renderer runs without it if it can't start.
   presenter_->InitOverlay();
+  // F3's GPU timings, where the device has timestamps: the frame's last
+  // stamp after the presenter's overlay and copy.
+  gpu_timer_.Init(presenter_->device(), kFramesInFlight);
+  presenter_->set_frame_end(
+      [](void* user, gpu::CommandList* list) {
+        static_cast<Renderer*>(user)->gpu_timer_.EndFrame(list);
+      },
+      this);
   return true;
 }
 
@@ -387,8 +510,12 @@ void Renderer::Reload() {
   const auto start = Clock::now();
   FinishWindowHandover(true);
   presenter_->WaitIdle();
+  between_.armed = false;  // the kept frame goes with the passes
+  between_.info = nullptr;
   const std::vector<TextureCache::ResolveSeed> seeds = passes_.TakeResolveSeeds();
   passes_.Shutdown();
+  gpu_timer_.Shutdown();
+  timings::g_gpu = nullptr;
   // The presenter takes the device, and with it what the passes made.
   presenter_.reset();
   if (resize) {
@@ -447,10 +574,10 @@ void Renderer::Reload() {
       SBX_LOG_ERROR("renderer: no back end started; the renderer stops");
       std::abort();
     }
-    overlay::Notify(fmt::format("{} didn't start: on {}", gpu::ApiName(wanted.api),
+    overlay::Notify(std::format("{} didn't start: on {}", gpu::ApiName(wanted.api),
                                 gpu::ApiName(other)));
   } else {
-    overlay::Notify(fmt::format("Renderer: {}", gpu::ApiName(api_)));
+    overlay::Notify(std::format("Renderer: {}", gpu::ApiName(api_)));
   }
   if (old_window) {
     retiring_window_ = old_window;
@@ -474,16 +601,33 @@ void Renderer::OnCommand(uint32_t id, uint32_t arg1) {
 
 gpu::CommandList* Renderer::BeginFrame() {
   if (!recording_) {
+    frame_started_ = Clock::now();
     frame_list_ = presenter_->BeginFrame(frame_index_, SBX_GET(native_renderer_serialize));
+    frame_wait_ = Clock::now() - frame_started_;
+    begin_wait_ = frame_wait_;
+    // F3's render timings: the slot's last GPU times (its fence is waited
+    // on), and this frame's stamps and zones while they're shown (or for
+    // the hitch log).
+    const bool timed = overlay::TimingsShown() || HitchLog::On();
+    std::fill(std::begin(gpu_section_ms_), std::end(gpu_section_ms_), 0.0);
+    gpu_total_ms_ = 0;
+    gpu_read_ = gpu_timer_.available() &&
+                gpu_timer_.BeginFrame(frame_list_, frame_index_, timed, gpu_section_ms_,
+                                      gpu_total_ms_);
+    gpu_timed_ = gpu_timer_.recording();
+    timings::g_gpu = gpu_timed_ ? &gpu_timer_ : nullptr;
+    hitch_log_.OnGpuTimes(frame_index_, gpu_read_, gpu_section_ms_, gpu_total_ms_);
+    timings::g_cpu.on = timed;
     passes_.BeginFrame(frame_index_);
-    // The overlay's "Dump this frame": this frame alone, into its own folder.
-    if (!dumping_ && overlay::TakeFrameDumpRequest()) {
+    // The overlay's "Dump this frame": this frame alone, into its own folder
+    // (a list's: not one between ticks).
+    if (!dumping_ && !drawing_between_ && overlay::TakeFrameDumpRequest()) {
       std::filesystem::path root = FrameDumpRoot();
       if (!root.empty()) {
         std::error_code error;
         std::filesystem::path folder;
         for (uint32_t n = 1; n < 10000; n++) {
-          folder = root / fmt::format("frame_{:03}", n);
+          folder = root / std::format("frame_{:03}", n);
           if (!std::filesystem::exists(folder, error)) {
             break;
           }
@@ -503,7 +647,7 @@ gpu::CommandList* Renderer::BeginFrame() {
     }
     // A dump starts 10 s into a race, or when asked for.
     const std::string& dump_root = SBX_GET(native_renderer_dump);
-    if (!dump_root.empty() && !dumping_) {
+    if (!dump_root.empty() && !dumping_ && !drawing_between_) {
       std::error_code error;
       bool asked = std::filesystem::remove(dump_root + "/now", error);
       // With dump_every: every that many seconds of a race.
@@ -516,7 +660,7 @@ gpu::CommandList* Renderer::BeginFrame() {
         dumping_ = true;
         dump_step_ = 0;
         dump_steps_.clear();
-        dump_directory_ = fmt::format("{}/{}", dump_root, dumps_++);
+        dump_directory_ = std::format("{}/{}", dump_root, dumps_++);
         std::filesystem::create_directories(dump_directory_, error);
         SBX_LOG_INFO("renderer: dumping into {}", dump_directory_);
       }
@@ -525,17 +669,18 @@ gpu::CommandList* Renderer::BeginFrame() {
     const std::string& cycle_root = SBX_GET(native_renderer_cycle);
     if (!cycle_root.empty()) {
       std::error_code error;
-      if (cycle_steps_.empty() && std::filesystem::remove(cycle_root + "/now", error)) {
+      if (cycle_steps_.empty() && !drawing_between_ &&
+          std::filesystem::remove(cycle_root + "/now", error)) {
         cycle_steps_.push_back({"none", 0});
         for (uint64_t hash : passes_.main_view_pixel_shaders()) {
-          cycle_steps_.push_back({fmt::format("skip_ps_{:016X}", hash), hash});
+          cycle_steps_.push_back({std::format("skip_ps_{:016X}", hash), hash});
         }
         cycle_steps_.push_back({"skip_no_pixel_shader", Passes::kSkipNoPixelShader});
         cycle_steps_.push_back({"none_again", 0});
         cycle_step_ = 0;
         cycle_step_start_ = Clock::now();
         cycle_captured_ = false;
-        cycle_directory_ = fmt::format("{}/{}", cycle_root, cycles_++);
+        cycle_directory_ = std::format("{}/{}", cycle_root, cycles_++);
         std::filesystem::create_directories(cycle_directory_, error);
         SBX_LOG_INFO("renderer: cycling {} steps into {}", cycle_steps_.size(),
                      cycle_directory_);
@@ -613,6 +758,8 @@ gpu::CommandList* Renderer::BeginFrame() {
     passes_.set_log_shader_lookups(SBX_GET(native_renderer_log_shader_lookups));
     passes_.set_cache_shader_lookups(SBX_GET(native_renderer_cache_shader_lookups));
     passes_.set_reuse_texture_sets(SBX_GET(native_renderer_reuse_texture_sets));
+    passes_.set_keep_texture_sets(SBX_GET(native_renderer_keep_texture_sets));
+    passes_.set_dedupe_constants(SBX_GET(native_renderer_dedupe_constants));
     passes_.set_log_glow(SBX_GET(native_renderer_log_glow));
     passes_.set_cache_index_ranges(SBX_GET(native_renderer_cache_index_ranges));
     passes_.set_verify_mirror(SBX_GET(native_renderer_verify_mirror));
@@ -694,11 +841,78 @@ void Renderer::EndFrame() {
                  dump_step_ == 0 && (dump_frame_only_ || SBX_GET(native_renderer_dump_every) <= 0))
       : cycle_capture
           ? passes_.EndFrame(list, SBX_GET(native_renderer_show_resolve), true,
-                             fmt::format("{:02}_{}", cycle_step_, cycle_steps_[cycle_step_].name),
+                             std::format("{:02}_{}", cycle_step_, cycle_steps_[cycle_step_].name),
                              false)
           : passes_.EndFrame(list, SBX_GET(native_renderer_show_resolve), false);
   // --display_angle: drawn again for the turned displays, at the window's size.
-  shown_extent = passes_.ApplyDisplayAngle(list, shown_extent, presenter_->extent());
+  {
+    timings::GpuScope timed(list, timings::kOutput);
+    shown_extent = passes_.ApplyDisplayAngle(list, shown_extent, presenter_->extent());
+  }
+
+  // Tick replay: a tick's list kept for the frames between ticks.
+  if (!drawing_between_) {
+    between_.armed = false;
+    between_.info = nullptr;
+    std::shared_ptr<const subtick::TickListInfo> info = subtick::TickTags_Replaying();
+    const char* not_armed = nullptr;
+    if (!info) {
+      not_armed = "no tick data with the list";
+    } else if (!info->between_ticks) {
+      not_armed = "a list without frames between ticks";
+    } else if (!Renderer_ReplayingLogicList()) {
+      not_armed = "not a tick's list";
+    } else if (dump || cycle_capture) {
+      not_armed = "a dump";
+    } else {
+      not_armed = passes_.KeptBlocker();
+    }
+    if (subtick::TickReplay_Mode() == subtick::TickReplayMode::kOn &&
+        Renderer_ReplayingLogicList()) {
+      between_stats_.tick_frames++;
+      if (not_armed) {
+        between_stats_.not_armed[not_armed]++;
+      }
+    }
+    if (!not_armed) {
+      between_.armed = true;
+      between_.info = std::move(info);
+      between_.camera = Renderer_ReplayingCamera();
+      between_.a0 = between_.info->amount;
+      between_.start0 = frame_started_;
+      between_.drawn = 0;
+      // The tick this list came with was due a period before the next one.
+      const subtick::FramePacer& pacer = subtick::GetFramePacer();
+      const Clock::duration period = pacer.TickPeriodNow();
+      Clock::duration delay = frame_started_ - (pacer.NextTickDue() - period);
+      if (delay < Clock::duration::zero() || delay >= period) {
+        delay = Clock::duration::zero();  // the next tick already came, or none known
+      }
+      between_.list_delay = delay;
+      between_stats_.armed++;
+      const Clock::time_point kick = pacer.LastKick();
+      if (kick.time_since_epoch().count() != 0 && kick <= frame_started_ &&
+          frame_started_ - kick < period) {
+        between_stats_.kicks++;
+        between_stats_.kick_to_start += frame_started_ - kick;
+        between_stats_.kick_to_start_most =
+            std::max(between_stats_.kick_to_start_most, frame_started_ - kick);
+      }
+    }
+    if (SBX_GET(log_tick_replay) &&
+        subtick::TickReplay_Mode() != subtick::TickReplayMode::kOff) {
+      LogBetweenStats();
+    }
+  }
+
+  // F3's render timings: this frame's zones and counts, the GPU's from the
+  // slot read at its start (the hitch log's copy first: they're cleared).
+  timings::CpuZones hitch_cpu;
+  if (HitchLog::On()) {
+    hitch_cpu = timings::g_cpu;
+  }
+  timing_sums_.AddFrame(timings::g_cpu, gpu_read_, gpu_section_ms_, gpu_total_ms_);
+  timing_sums_.Take(timings_shown_);
 
   // For the overlay: this frame's time and work.
   overlay::FrameInfo overlay_frame;
@@ -711,6 +925,41 @@ void Renderer::EndFrame() {
   overlay_frame.api = gpu::ApiName(api_);
   overlay_frame.adapter = presenter_->device()->caps().adapter_name;
   overlay_frame.vsync = VSyncName(VSyncMode());
+  overlay_frame.render_ms = render_ms_;
+  overlay_frame.gpu_wait_ms = gpu_wait_ms_;
+  overlay_frame.present_ms = present_ms_;
+  overlay_frame.timings = timings_shown_;
+  {
+    const subtick::FramePacer::PassTimes main = subtick::GetFramePacer().LatestPassTimes();
+    overlay_frame.tick_ms = main.tick_ms;
+    overlay_frame.tick_draw_ms = main.tick_draw_ms;
+    overlay_frame.ticks = main.ticks;
+    overlay_frame.between_ms = main.between_ms;
+    overlay_frame.between_draw_ms = main.between_draw_ms;
+    overlay_frame.between = main.between;
+    overlay_frame.main_wait_ms = main.wait_ms;
+  }
+  // --max_fps=-1 paces at the display's refresh rate (checked now and then:
+  // the window can move to another display).
+  if (window_ && display_checked_frames_++ % 120 == 0) {
+    const VSync vsync = VSyncMode();
+    const float refresh = RefreshRate(window_);
+    if (refresh != logged_refresh_) {
+      logged_refresh_ = refresh;
+      SBX_LOG_INFO("renderer: the display refreshes at {:.3f} Hz (vsync {})", refresh,
+                   VSyncName(vsync));
+    }
+    const bool waits = vsync == VSync::kDouble || vsync == VSync::kTriple;
+    // Vsync fast at the display's rate: frames on its refreshes, timed by
+    // the vblank clock.
+    const bool vblank = vsync == VSync::kFast && SBX_GET(vblank_pacing) && SBX_GET(max_fps) < 0;
+    subtick::GetFramePacer().SetDisplay(refresh, waits, vblank);
+    vblank_clock::Follow(window_, refresh, vblank);
+    present_period_ = waits && refresh > 0.0f
+                          ? std::chrono::duration_cast<Clock::duration>(
+                                std::chrono::duration<double>(1.0 / refresh))
+                          : Clock::duration::zero();
+  }
   overlay_frame.shader_id_view = int(SBX_GET(shader_id_view));
   for (const Passes::ShaderIdEntry& entry : passes_.shader_id_legend()) {
     overlay::ShaderId& id = overlay_frame.shader_ids.emplace_back();
@@ -719,13 +968,82 @@ void Renderer::EndFrame() {
     id.pixel_shader = entry.pixel_shader;
     id.vertex_shader = entry.vertex_shader;
     id.draws = entry.draws;
+    id.material = entry.material;
+    id.origin = entry.origin;
   }
   overlay::OnFrame(overlay_frame);
 
   // Shown in the window, with the overlay; texture uploads go first.
   gpu::CommandList* uploads = passes_.EndUploads();
   recording_ = false;
-  if (presenter_->EndFrame(frame_index_, passes_.shown(), shown_extent, uploads, overlay_frame)) {
+  const Clock::time_point present_start = Clock::now();
+  if (timings::g_gpu) {
+    timings::g_gpu->Push(list, timings::kPresent);  // to the presenter's last stamp
+  }
+  const bool presented =
+      presenter_->EndFrame(frame_index_, passes_.shown(), shown_extent, uploads, overlay_frame);
+  timings::g_gpu = nullptr;
+  HitchLog::Frame hitch_frame;
+  {
+    const Clock::time_point frame_end = Clock::now();
+    hitch_frame.end = frame_end;
+    if (presented && !drawing_between_) {
+      subtick::GetFramePacer().OnPresented(frame_end);
+    }
+    frame_wait_ += frame_end - present_start;
+    // F3: the frame's own work (its first command to the present, less the
+    // wait for a frame in flight), that wait, and the present.
+    RenderSums& r = render_sums_;
+    r.frames++;
+    r.work += std::max(Clock::duration::zero(), present_start - frame_started_ - begin_wait_);
+    r.gpu_wait += begin_wait_;
+    r.present += frame_end - present_start;
+    if (r.since == Clock::time_point{}) {
+      r = {};
+      r.since = frame_end;
+    } else if (frame_end - r.since >= std::chrono::milliseconds(500)) {
+      auto each = [&](Clock::duration sum) {
+        return float(std::chrono::duration<double, std::milli>(sum).count() / double(r.frames));
+      };
+      render_ms_ = each(r.work);
+      gpu_wait_ms_ = each(r.gpu_wait);
+      present_ms_ = each(r.present);
+      r = {};
+      r.since = frame_end;
+    }
+    if (subtick::TickReplay_Mode() == subtick::TickReplayMode::kOn) {
+      if (drawing_between_) {
+        between_stats_.between_times.Add(frame_end - frame_started_, frame_wait_);
+      } else if (Renderer_ReplayingLogicList()) {
+        between_stats_.tick_times.Add(frame_end - frame_started_, frame_wait_);
+      }
+    }
+  }
+  if (!drawing_between_) {
+    // The tick frame's constants proven moving now it's shown: no cost in
+    // the tick frame or in the frames between drawn from it.
+    KeptPatches_AnalyzeTick();
+  }
+  {
+    LostDevice::Frame& f = lost_.recent[lost_.next++ % lost_.recent.size()];
+    f.between = drawing_between_;
+    f.amount = drawing_between_ ? between_.amount_drawn : 0.0f;
+    f.draws = frame_draws;
+  }
+  if (presenter_->device_lost() && !lost_.reload) {
+    NoteDeviceLost();
+  }
+  if (between_.armed && !drawing_between_) {
+    between_.w0 = Clock::now();  // the tick frame shown
+  }
+  hitch_frame.start = frame_started_;
+  hitch_frame.gpu_wait = begin_wait_;
+  hitch_frame.present_start = present_start;
+  hitch_frame.draws = frame_draws;
+  hitch_frame.presented = presented;
+  hitch_frame.tick_list = !drawing_between_ && Renderer_ReplayingLogicList();
+  hitch_log_.OnFrame(hitch_frame, hitch_cpu, g_frame_costs, frame_index_, gpu_timed_);
+  if (presented) {
     frames_presented_++;
     handover_presents_ += 19;
     // Hitches the per-second fps hides, with their frame_costs.h costs.
@@ -773,14 +1091,14 @@ void Renderer::EndFrame() {
     presenter_->WaitIdle();
     passes_.WriteDump(dump_directory_);
     if (dump_frame_only_) {
-      overlay::Notify(fmt::format("Frame dumped to {}", dump_directory_));
+      overlay::Notify(std::format("Frame dumped to {}", dump_directory_));
     }
     if (dump_step_ == 0 && !dump_frame_only_ && SBX_GET(native_renderer_dump_every) <= 0) {
       // Each pixel shader the main view was drawn with, left out; then all
       // textures from memory, and all resolve destinations, hidden.
       using Hide = TextureCache::Hide;
       for (uint64_t hash : passes_.main_view_pixel_shaders()) {
-        dump_steps_.push_back({fmt::format("skip_ps_{:016X}", hash), Hide::kNone, 0, hash});
+        dump_steps_.push_back({std::format("skip_ps_{:016X}", hash), Hide::kNone, 0, hash});
       }
       dump_steps_.push_back({"hide_memory", Hide::kMemory, 0, 0});
       dump_steps_.push_back({"hide_resolved", Hide::kResolved, 0, 0});
@@ -800,9 +1118,202 @@ void Renderer::EndFrame() {
   LogStats();
   // A setting the passes or the back end take at the start changed: they're
   // made again (no dump or cycle mid-way).
-  if (!dumping_ && cycle_steps_.empty() && CurrentReloadKey() != loaded_) {
+  if (!dumping_ && cycle_steps_.empty() &&
+      (CurrentReloadKey() != loaded_ || (lost_.reload && !drawing_between_))) {
+    lost_.reload = false;
     Reload();
   }
+}
+
+ListCamera Renderer::BlendedCamera(float amount) const {
+  ListCamera camera = between_.camera;
+  const subtick::TickListInfo& info = *between_.info;
+  auto blend = [&](const subtick::TickCamera& ends, bool valid, float* view, float* projection,
+                   float* view_projection) {
+    if (!valid || !ends.valid) {
+      return;
+    }
+    // From the camera the tick frame drew with, as the kept draws move.
+    Mat4 v, p, vp;
+    const Mat4 vp0 = tick_math::Load(view_projection);
+    tick_math::BlendCameraFrom(ends, info.amount, tick_math::Load(view),
+                               tick_math::Load(projection), amount, v, p, vp, &vp0);
+    std::copy(v.m, v.m + 16, view);
+    std::copy(p.m, p.m + 16, projection);
+    std::copy(vp.m, vp.m + 16, view_projection);
+  };
+  blend(info.main, camera.valid, camera.view, camera.projection, camera.view_projection);
+  blend(info.mirror, camera.mirror_valid, camera.mirror_view, camera.mirror_projection,
+        camera.mirror_view_projection);
+  return camera;
+}
+
+bool Renderer::NextBetweenTicks(Clock::time_point& at) {
+  if (!between_.armed || !between_.info || dumping_ || !cycle_steps_.empty()) {
+    return false;
+  }
+  const subtick::FramePacer& pacer = subtick::GetFramePacer();
+  const Clock::duration tick = pacer.TickPeriodNow();
+  if (pacer.PausedNow() || tick <= Clock::duration::zero()) {
+    between_.armed = false;
+    between_stats_.paused++;
+    return false;
+  }
+  Clock::time_point next;
+  float a;
+  if (present_period_ > Clock::duration::zero()) {
+    // Presenting waits for the display (vsync double or triple): each frame
+    // is shown a refresh after the last, so the k-th frame between is shown
+    // k refreshes after the tick frame, at that point. As many as the tick
+    // has whole refreshes for, less the tick frame's; more would queue up
+    // and hold the next tick frame back.
+    const float refreshes = std::chrono::duration<float>(tick).count() /
+                            std::chrono::duration<float>(present_period_).count();
+    const uint32_t most = uint32_t(std::max(1.0f, std::floor(refreshes + 0.02f))) - 1;
+    next = Clock::now();
+    a = between_.a0 + float(between_.drawn + 1) / refreshes;
+    if (between_.drawn >= most) {
+      a = 1.0f;
+    }
+  } else {
+    // The next --max_fps slot (now with none). The tick's point from when
+    // the tick frame started, the same measure as the next tick frame's (it
+    // starts as late after its tick).
+    next = std::max(frame_started_ + pacer.FramePeriod(), Clock::now());
+    a = between_.a0 + std::chrono::duration<float>(next - between_.start0).count() /
+                          std::chrono::duration<float>(tick).count();
+  }
+  if (a >= 1.0f) {
+    between_.armed = false;
+    between_stats_.past_tick++;
+    return false;
+  }
+  // Done before the next list comes: a list is handed over as late after its
+  // tick as this one was. The estimate eases down while no frame is drawn,
+  // so one slow frame doesn't stop them for good.
+  if (next + between_.cost >= pacer.NextTickDue() + between_.list_delay) {
+    between_stats_.next_list++;
+    between_.cost -= between_.cost / 8;
+    return false;
+  }
+  between_.planned = a;
+  at = next;
+  return true;
+}
+
+void Renderer::DrawBetweenTicks() {
+  if (!between_.armed || !between_.info) {
+    return;
+  }
+  if (!passes_.CanDrawKept()) {
+    between_.armed = false;
+    between_stats_.blocked_at_draw++;
+    return;
+  }
+  const Clock::time_point start = Clock::now();
+  const Clock::duration tick = subtick::GetFramePacer().TickPeriodNow();
+  const bool display_paced = present_period_ > Clock::duration::zero();
+  const float a =
+      display_paced
+          ? std::min(1.0f, between_.planned)
+          : std::min(1.0f, between_.a0 +
+                               std::chrono::duration<float>(start - between_.start0).count() /
+                                   std::chrono::duration<float>(tick).count());
+  between_stats_.drawn++;
+  between_.drawn++;
+  between_.amount_drawn = a;
+  Renderer_SetReplayingBetweenTicks(BlendedCamera(a));
+  drawing_between_ = true;
+  passes_.set_drawing_kept(true);
+  passes_.DrawKept(BeginFrame(), base_, a);
+  EndFrame();
+  passes_.set_drawing_kept(false);
+  drawing_between_ = false;
+  // With vsync double or triple the frame's wait for the display isn't its
+  // cost: the tick frame would wait for that refresh anyway.
+  const Clock::duration wall = Clock::now() - start;
+  const Clock::duration cost =
+      display_paced ? std::max(Clock::duration::zero(), wall - frame_wait_) : wall;
+  between_.cost = between_.cost == Clock::duration::zero() ? cost : (between_.cost * 3 + cost) / 4;
+}
+
+// The GPU device lost (a GPU fault or a hang the driver reset): logged once
+// with the frames before it; tick replay off for the session if it was
+// drawing between ticks; the renderer made again.
+void Renderer::NoteDeviceLost() {
+  std::string frames;
+  for (uint32_t i = 0; i < lost_.recent.size(); i++) {
+    const LostDevice::Frame& f = lost_.recent[(lost_.next + i) % lost_.recent.size()];
+    frames += f.between ? std::format("between ticks at {:.2f}; ", f.amount)
+                        : std::format("{} draws; ", f.draws);
+  }
+  const subtick::TickReplayMode mode = subtick::TickReplay_Mode();
+  SBX_LOG_ERROR("renderer: the GPU device was lost; tick replay {}; the last frames, oldest "
+                "first: {}{}",
+                mode == subtick::TickReplayMode::kOn      ? "on"
+                : mode == subtick::TickReplayMode::kCheck ? "check"
+                                                          : "off",
+                frames,
+                SBX_GET(native_renderer_validation)
+                    ? ""
+                    : "(--native_renderer_validation shows the GPU call at fault)");
+  bool between = false;
+  for (const LostDevice::Frame& f : lost_.recent) {
+    between = between || f.between;
+  }
+  if (mode == subtick::TickReplayMode::kOn && between) {
+    subtick::TickReplay_DisableForSession("the GPU device was lost after frames between ticks");
+  }
+  if (lost_.reloads < kLossReloads) {
+    lost_.reloads++;
+    lost_.reload = true;
+    SBX_LOG_ERROR("renderer: making the renderer again after the lost device ({} of {})",
+                  lost_.reloads, kLossReloads);
+  }
+}
+
+void Renderer::LogBetweenStats() {
+  BetweenStats& s = between_stats_;
+  const Clock::time_point now = Clock::now();
+  if (now - s.since < std::chrono::seconds(5)) {
+    return;
+  }
+  std::string not_armed;
+  for (const auto& [reason, count] : s.not_armed) {
+    not_armed += std::format("{}{} {}", not_armed.empty() ? "" : ", ", count, reason);
+  }
+  SBX_LOG_INFO(
+      "tick replay: drawing: {} tick frames, {} with frames between armed{}{}; {} frames between "
+      "drawn; stopped: {} past the tick, {} before the next list (cost {:.1f} ms, list "
+      "{:.1f} ms after its tick), {} paused, {} blocked at the draw",
+      s.tick_frames, s.armed, not_armed.empty() ? "" : "; not armed: ", not_armed, s.drawn,
+      s.past_tick, s.next_list,
+      std::chrono::duration<double, std::milli>(between_.cost).count(),
+      std::chrono::duration<double, std::milli>(between_.list_delay).count(), s.paused,
+      s.blocked_at_draw);
+  auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+  auto each = [&](Clock::duration d, uint64_t n) { return n ? ms(d) / double(n) : 0.0; };
+  const subtick::FramePacer::MainStats m = subtick::GetFramePacer().TakeMainStats();
+  double check_ms = 0.0, check_most = 0.0;
+  passes_.TakeKeptCheckTime(check_ms, check_most);
+  SBX_LOG_INFO(
+      "tick replay: timing{}: tick frames {:.1f} ms each ({:.1f} waiting in the present), worst "
+      "{:.1f}; frames between {:.1f} ms ({:.1f} waiting, {:.2f} the self-test and checks), worst "
+      "{:.1f} (checks {:.2f}); a tick's list started "
+      "{:.1f} ms after its kick (worst {:.1f}); main thread: {} ticks, {} released late by {:.1f} "
+      "ms (worst {:.1f}), the tick's logic {:.1f} ms (worst {:.1f}), then {:.1f} ms waiting for "
+      "the last frame (worst {:.1f})",
+      present_period_ > Clock::duration::zero() ? " (frames a refresh apart)" : "",
+      each(s.tick_times.total, s.tick_times.frames), each(s.tick_times.wait, s.tick_times.frames),
+      ms(s.tick_times.most), each(s.between_times.total, s.between_times.frames),
+      each(s.between_times.wait, s.between_times.frames),
+      s.between_times.frames ? check_ms / double(s.between_times.frames) : 0.0,
+      ms(s.between_times.most), check_most,
+      each(s.kick_to_start, s.kicks), ms(s.kick_to_start_most), m.ticks, m.late,
+      each(m.late_sum, m.late), ms(m.late_most), each(m.logic_sum, m.ticks), ms(m.logic_most),
+      each(m.wait_sum, m.ticks), ms(m.wait_most));
+  s = BetweenStats{};
+  s.since = now;
 }
 
 void Renderer::FinishWindowHandover(bool now) {
@@ -854,6 +1365,21 @@ void Renderer::LogStats() {
                   view.mirrored_bytes / 1048576.0 / frames,
                   view.mirror_skipped_bytes / 1048576.0 / frames, view.pipelines,
                   view.shaders_translated, view.shaders_failed, view.shaders_from_disk);
+  if (SBX_GET(log_shader_ports)) {
+    std::vector<std::pair<uint64_t, uint64_t>> top(view.without_port.begin(),
+                                                    view.without_port.end());
+    std::sort(top.begin(), top.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::string names;
+    for (size_t i = 0; i < std::min<size_t>(top.size(), 8); i++) {
+      names += std::format(" {:016X} {:.1f};", top[i].first, double(top[i].second) / frames);
+    }
+    SBX_LOG_INFO("renderer: shader ports: per frame vertex {:.1f} ported, {:.1f} translated; "
+                 "pixel {:.1f} ported, {:.1f} translated; {} shaders without a port{}{}",
+                 double(view.shader_ports[0]) / frames, double(view.shader_ports[1]) / frames,
+                 double(view.shader_ports[2]) / frames, double(view.shader_ports[3]) / frames,
+                 top.size(), top.empty() ? "" : ", most drawn (draws a frame):", names);
+  }
   if (view.failed) {
     static constexpr const char* kFailedDrawReasons[] = {
         "no target", "no vertex shader", "shader translation", "no index buffer",
@@ -862,7 +1388,7 @@ void Renderer::LogStats() {
     std::string reasons;
     for (size_t i = 0; i < view.failed_by.size(); i++) {
       if (view.failed_by[i]) {
-        reasons += fmt::format(" {} {:.1f};", kFailedDrawReasons[i],
+        reasons += std::format(" {} {:.1f};", kFailedDrawReasons[i],
                                double(view.failed_by[i]) / frames);
       }
     }
@@ -884,7 +1410,7 @@ void Renderer::LogStats() {
     SBX_LOG_INFO("renderer: mirror check: of {} ranges not copied and checked, {} "
                  "differed from guest memory ({:.1f} MB){}",
                  view.mirror_checked, view.mirror_stale, view.mirror_stale_bytes / 1048576.0,
-                 view.mirror_stale ? fmt::format(", e.g. {} {:08X} ({} bytes)",
+                 view.mirror_stale ? std::format(", e.g. {} {:08X} ({} bytes)",
                                                 view.mirror_stale_sample_index ? "index" : "vertex",
                                                 view.mirror_stale_sample_address,
                                                 view.mirror_stale_sample_size)
@@ -1166,6 +1692,28 @@ void Renderer_EndFrame() {
   }
   if (Renderer* active = GetRenderer()) {
     active->EndFrame();
+  }
+}
+
+namespace {
+std::atomic<bool> g_between_ticks_loop{false};
+}  // namespace
+
+void Renderer_SetBetweenTicksLoop(bool running) {
+  g_between_ticks_loop.store(running, std::memory_order_release);
+}
+
+bool Renderer_BetweenTicksLoop() {
+  return g_between_ticks_loop.load(std::memory_order_acquire);
+}
+
+bool Renderer_NextBetweenTicks(std::chrono::steady_clock::time_point& at) {
+  return g_renderer && g_renderer->NextBetweenTicks(at);
+}
+
+void Renderer_DrawBetweenTicks() {
+  if (g_renderer) {
+    g_renderer->DrawBetweenTicks();
   }
 }
 

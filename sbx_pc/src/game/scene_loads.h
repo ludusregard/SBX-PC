@@ -563,5 +563,11 @@ bool TrafficCarBindTextures(Guest& g, TrafficCarObject* car);
 void TrafficCarApplyPalette(Guest& g, TrafficCarObject* car);
 int32_t XprFindByName(XPR* xpr, const char* name);
 void ScenePoolsCreateA(Guest& g, ScenePoolSet* set, const CarSceneRecord* record);
+PoolNodeList* ScenePoolSetList(ScenePoolSet* set, uint32_t pool);
+// ScenePools::ClaimA (sub_820C40D8), GetA (sub_820C4230) and SetUp (sub_820C4148).
+int32_t ScenePoolSetClaim(ScenePoolSet* set, uint32_t pool);
+PoolNode* ScenePoolSetObject(ScenePoolSet* set, uint32_t pool, int32_t index);
+PoolNode* ScenePoolSetSetUp(Guest& g, ScenePoolSet* set, uint32_t pool, int32_t index,
+                            uint32_t record);
 
 }  // namespace game

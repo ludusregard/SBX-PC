@@ -32,10 +32,11 @@
 
 #include "audio/music/library.h"
 #include "audio/music/track.h"
+#include "base/launch.h"
 #include "base/settings.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
 
-#include <rex/logging.h>
 #include "base/log.h"
 
 #include <algorithm>
@@ -195,7 +196,7 @@ std::unique_ptr<audio::music::Track> Open(const audio::music::Choice& choice) {
   std::string error;
   auto track = audio::music::Track::Open(choice.path, &error);
   if (!track) {
-    REXLOG_ERROR("custom_music: {} {}; the game's music plays", choice.name, error);
+    SBX_LOG_ERROR("custom_music: {} {}; the game's music plays", choice.name, error);
     return nullptr;
   }
   track->SetRegion(choice.loop_in, choice.loop_out);
@@ -244,21 +245,21 @@ uint32_t Choose(uint8_t* base, uint32_t from, const std::string& bank) {
     category = audio::music::SameName(bank, "bgm_tmp_14") ? "RACE_WIN" : "RACE_LOSE";
   }
   if (!category) {
-    SBX_REXLOG_INFO_IF(custom_music_log,
-                       "custom_music: {} (from {:08X}): not a category; the game's", bank, from);
+    SBX_LOG_INFO_IF(custom_music_log,
+                    "custom_music: {} (from {:08X}): not a category; the game's", bank, from);
     return 0;
   }
   if (!SBX_GET(custom_music)) {
-    SBX_REXLOG_INFO_IF(custom_music_log,
-                       "custom_music: {} (from {:08X}, {}): off; the game's", bank, from, category);
+    SBX_LOG_INFO_IF(custom_music_log,
+                    "custom_music: {} (from {:08X}, {}): off; the game's", bank, from, category);
     return 0;
   }
   if (std::strcmp(category, kMenuBank) == 0) {
     g_menu_bank = true;
-    SBX_REXLOG_INFO_IF(custom_music_log,
-                       "custom_music: {} (from {:08X}): the menu bank; each of its songs rolls as it "
-                       "starts",
-                       bank, from);
+    SBX_LOG_INFO_IF(custom_music_log,
+                    "custom_music: {} (from {:08X}): the menu bank; each of its songs rolls as it "
+                    "starts",
+                    bank, from);
     return 0;
   }
   const double chance = g_library.Chance(category, SBX_GET(new_music_roll));
@@ -270,29 +271,29 @@ uint32_t Choose(uint8_t* base, uint32_t from, const std::string& bank) {
   if (chance > 0 && roll < chance) {
     choice = g_library.Pick(category, g_random, nullptr, Played(category));
   } else if (g_library.GameWeight(category, bank) > 0) {
-    SBX_REXLOG_INFO_IF(custom_music_log,
-                       "custom_music: {} (from {:08X}, {}): the game's ({})", bank, from, category,
-                       rolled);
+    SBX_LOG_INFO_IF(custom_music_log,
+                    "custom_music: {} (from {:08X}, {}): the game's ({})", bank, from, category,
+                    rolled);
     return 0;
   } else {
     // The game's pick is blocked: another song of the folder.
     auto other = g_library.PickSubstitute(category, bank, g_random, Played(category));
     if (!other) {
-      SBX_REXLOG_INFO_IF(custom_music_log,
-                         "custom_music: {} (from {:08X}, {}): blocked, but nothing else can play; "
-                         "it plays",
-                         bank, from, category);
+      SBX_LOG_INFO_IF(custom_music_log,
+                      "custom_music: {} (from {:08X}, {}): blocked, but nothing else can play; "
+                      "it plays",
+                      bank, from, category);
       return 0;
     }
     if (!other->custom) {
       const uint32_t address = BankNameAddress(base, other->game);
       if (!address) {
-        REXLOG_ERROR("custom_music: {} isn't in Bgm::Load's list; {} plays", other->game, bank);
+        SBX_LOG_ERROR("custom_music: {} isn't in Bgm::Load's list; {} plays", other->game, bank);
         return 0;
       }
-      SBX_REXLOG_INFO_IF(custom_music_log,
-                         "custom_music: {} (from {:08X}, {}): blocked; the game's {} instead", bank,
-                         from, category, other->game);
+      SBX_LOG_INFO_IF(custom_music_log,
+                      "custom_music: {} (from {:08X}, {}): blocked; the game's {} instead", bank,
+                      from, category, other->game);
       return address;
     }
     choice = std::move(other->custom);
@@ -305,9 +306,9 @@ uint32_t Choose(uint8_t* base, uint32_t from, const std::string& bank) {
   if (!g_pending) {
     return 0;
   }
-  SBX_REXLOG_INFO_IF(custom_music_log,
-                     "custom_music: {} (from {:08X}, {}): {} instead ({})", bank, from, category,
-                     choice->name, rolled);
+  SBX_LOG_INFO_IF(custom_music_log,
+                  "custom_music: {} (from {:08X}, {}): {} instead ({})", bank, from, category,
+                  choice->name, rolled);
   g_current = std::move(choice);
   g_category = category;
   return 0;
@@ -323,10 +324,10 @@ std::unique_ptr<audio::music::Track> RollMenuSong(uint32_t input, const uint8_t*
   uint32_t crc = 0;
   const int song = MenuSong(data, size, &crc);
   if (song < 0) {
-    SBX_REXLOG_INFO_IF(custom_music_log,
-                       "custom_music: a stereo sound in the menu bank ({:08X}, {} bytes, CRC {:08X}) "
-                       "isn't one of its four songs; the game's",
-                       input, size, crc);
+    SBX_LOG_INFO_IF(custom_music_log,
+                    "custom_music: a stereo sound in the menu bank ({:08X}, {} bytes, CRC {:08X}) "
+                    "isn't one of its four songs; the game's",
+                    input, size, crc);
     return nullptr;
   }
   const char* category = kMenuSongs[song].category;
@@ -339,17 +340,17 @@ std::unique_ptr<audio::music::Track> RollMenuSong(uint32_t input, const uint8_t*
   if (chance > 0 && roll < chance) {
     choice = g_library.Pick(category, g_random, nullptr, Played(category));
   } else if (g_library.GameWeight(category, "BGM_SYSTEM") > 0) {
-    SBX_REXLOG_INFO_IF(custom_music_log,
-                       "custom_music: menu song {} ({}): the game's ({})", song, category, rolled);
+    SBX_LOG_INFO_IF(custom_music_log,
+                    "custom_music: menu song {} ({}): the game's ({})", song, category, rolled);
     return nullptr;
   } else {
     // Blocked: one of the folder's tracks (no other game song can play here).
     auto other = g_library.PickSubstitute(category, "BGM_SYSTEM", g_random, Played(category));
     if (!other || !other->custom) {
-      SBX_REXLOG_INFO_IF(custom_music_log,
-                         "custom_music: menu song {} ({}): blocked, but the folder has no tracks; it "
-                         "plays",
-                         song, category);
+      SBX_LOG_INFO_IF(custom_music_log,
+                      "custom_music: menu song {} ({}): blocked, but the folder has no tracks; it "
+                      "plays",
+                      song, category);
       return nullptr;
     }
     choice = std::move(other->custom);
@@ -362,9 +363,9 @@ std::unique_ptr<audio::music::Track> RollMenuSong(uint32_t input, const uint8_t*
   if (!track) {
     return nullptr;
   }
-  SBX_REXLOG_INFO_IF(custom_music_log,
-                     "custom_music: menu song {} ({}): {} instead ({})", song, category, choice->name,
-                     rolled);
+  SBX_LOG_INFO_IF(custom_music_log,
+                  "custom_music: menu song {} ({}): {} instead ({})", song, category, choice->name,
+                  rolled);
   g_current = std::move(choice);
   g_category = category;
   g_input = input;
@@ -377,21 +378,21 @@ namespace custom_music {
 
 void SetGameDataRoot(const std::filesystem::path& root) {
   if (!SBX_GET(custom_music)) {
-    REXLOG_INFO("custom_music: off (--custom_music=false)");
+    SBX_LOG_INFO("custom_music: off (--custom_music=false)");
     return;
   }
   std::lock_guard lock(g_mutex);
-  g_library.Scan(root / "ADDON_DATA" / "CUSTOM_MUSIC", kCategories,
+  g_library.Scan(sbx::launch::LayerParent(root, "ADDON_DATA") / "ADDON_DATA" / "CUSTOM_MUSIC", kCategories,
                  [](audio::music::Library::Level level, const std::string& message) {
                    switch (level) {
                      case audio::music::Library::Level::kInfo:
-                       REXLOG_INFO("custom_music: {}", message);
+                       SBX_LOG_INFO("custom_music: {}", message);
                        break;
                      case audio::music::Library::Level::kWarning:
-                       REXLOG_WARN("custom_music: {}", message);
+                       SBX_LOG_WARN("custom_music: {}", message);
                        break;
                      case audio::music::Library::Level::kError:
-                       REXLOG_ERROR("custom_music: {}", message);
+                       SBX_LOG_ERROR("custom_music: {}", message);
                        break;
                    }
                  },
@@ -423,12 +424,12 @@ std::unique_ptr<audio::music::Track> TakeTrack(uint32_t input, const uint8_t* da
         // The same music started again: the same track, from the start.
         track = Open(*g_current);
         if (track && Logging()) {
-          REXLOG_INFO("custom_music: {} restarted", name);
+          SBX_LOG_INFO("custom_music: {} restarted", name);
         }
       } else {
         if (Logging()) {
-          REXLOG_INFO("custom_music: another stereo sound ({:08X}) while {} plays; the game's",
-                      input, name);
+          SBX_LOG_INFO("custom_music: another stereo sound ({:08X}) while {} plays; the game's",
+                       input, name);
         }
         return nullptr;
       }
@@ -438,13 +439,13 @@ std::unique_ptr<audio::music::Track> TakeTrack(uint32_t input, const uint8_t* da
     return nullptr;
   }
   if (!track->Begin(sample_rate, channels, ahead)) {
-    REXLOG_ERROR("custom_music: {} can't be decoded to {} Hz, {} channel(s); the game's music "
-                 "plays",
-                 name, sample_rate, channels);
+    SBX_LOG_ERROR("custom_music: {} can't be decoded to {} Hz, {} channel(s); the game's music "
+                  "plays",
+                  name, sample_rate, channels);
     return nullptr;
   }
   if (Logging()) {
-    REXLOG_INFO("custom_music: {} starts ({} Hz, {} channel(s))", name, sample_rate, channels);
+    SBX_LOG_INFO("custom_music: {} starts ({} Hz, {} channel(s))", name, sample_rate, channels);
   }
   return track;
 }
@@ -470,13 +471,13 @@ std::unique_ptr<audio::music::Track> NextTrack(uint32_t sample_rate, uint32_t ch
       return nullptr;
     }
     name = choice->name;
-    REXLOG_INFO("custom_music: {} ({}): {} ended; {} next", g_category,
-                SBX_GET(custom_music_playlist) ? "playlist" : "shuffle", g_current->name, name);
+    SBX_LOG_INFO("custom_music: {} ({}): {} ended; {} next", g_category,
+                 SBX_GET(custom_music_playlist) ? "playlist" : "shuffle", g_current->name, name);
     g_current = std::move(choice);
   }
   if (!track->Begin(sample_rate, channels, ahead)) {
-    REXLOG_ERROR("custom_music: {} can't be decoded to {} Hz, {} channel(s); looping instead",
-                 name, sample_rate, channels);
+    SBX_LOG_ERROR("custom_music: {} can't be decoded to {} Hz, {} channel(s); looping instead",
+                  name, sample_rate, channels);
     return nullptr;
   }
   return track;
@@ -499,5 +500,5 @@ extern "C" REX_FUNC(sub_82106540) {
   if (other) {
     ctx.r4.u64 = other;
   }
-  __imp__sub_82106540(ctx, base);
+  hooks::NativeGameModes_BgmLoad(ctx, base);
 }

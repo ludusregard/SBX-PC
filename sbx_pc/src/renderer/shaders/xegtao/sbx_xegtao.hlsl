@@ -1,6 +1,6 @@
 // Entry points for Intel's XeGTAO (XeGTAO.h and XeGTAO.hlsli unmodified, MIT;
 // see README.md), replacing the sample's vaGTAO.hlsl. Compiled by
-// ../compile_xegtao.py; used by passes.cpp (ApplyXeGTAO).
+// ../compile_xegtao.py; used by passes_ao.cpp (ApplyXeGTAO).
 //
 // All kernels share one descriptor set layout (set 0), one binding each:
 //   1 the view's depth (R32G32F; .r is the depth as drawn)

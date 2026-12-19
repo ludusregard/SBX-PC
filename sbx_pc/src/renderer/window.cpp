@@ -7,9 +7,10 @@
 
 #include "base/log.h"
 #include "base/settings.h"
+#include "input/hotkeys.h"
+#include "hooks/patch_loader.h"
+#include "hooks/toc_xml.h"
 
-#include <fmt/format.h>
-#include <rex/cvar.h>
 
 #include <algorithm>
 #include <atomic>
@@ -17,11 +18,13 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <format>
 
 SBX_SETTING_INT(width, 0, "Graphics", "Window", "0: 1280, or from height at 16:9.");
 SBX_SETTING_INT(height, 0, "Graphics", "Window", "0: 720, or from width at 16:9.");
@@ -38,9 +41,15 @@ SBX_SETTING_INT(bezel_width, 0, "Graphics", "Window/Displays",
 SBX_SETTING_INT(display_angle, 0, "Graphics", "Window/Displays",
                 "Spanning: degrees each side display turns toward you. Experimental.");
 // The SDK's; ours follows it.
-REXCVAR_DECLARE(bool, fullscreen);
+// The name and place ReXGlue's cvar had; base/log_sdk.cpp hands it on to the SDK.
+SBX_SETTING_BOOL(fullscreen, true, "Graphics", "Window", "Start the window in fullscreen mode");
+SBX_SETTING_BOOL(exclusive_fullscreen, false, "Graphics", "Window",
+                 "Fullscreen sets the display's mode (--width/--height if set) instead of a "
+                 "borderless window.");
 
 namespace renderer {
+
+void SetFullscreenMode(SDL_Window* window, SDL_DisplayID id);  // below
 
 gpu::Extent2D WindowSize() {
   int32_t width = SBX_GET(width), height = SBX_GET(height);
@@ -152,7 +161,7 @@ std::vector<std::string> DisplayNames() {
   std::lock_guard lock(g_displays_mutex);
   std::vector<std::string> names;
   for (const Display& d : g_displays) {
-    names.push_back(fmt::format("{} ({}x{})", d.name.empty() ? "Display" : d.name,
+    names.push_back(std::format("{} ({}x{})", d.name.empty() ? "Display" : d.name,
                                 std::lround(d.bounds.w * d.density),
                                 std::lround(d.bounds.h * d.density)));
   }
@@ -315,7 +324,7 @@ FrameShape ComputeFrameShape(gpu::Extent2D pixels) {
   bool sized = SBX_GET(width) > 0 || SBX_GET(height) > 0;
   const SpanLayout span = CurrentSpan();
   gpu::Extent2D size = span.Spanning()                                                ? span.Virtual()
-                       : (REXCVAR_GET(fullscreen) && sized) || !pixels.width || !pixels.height
+                       : (SBX_GET(fullscreen) && sized) || !pixels.width || !pixels.height
                            ? WindowSize()
                            : pixels;
   g_shaped_bezel = span.Spanning() ? span.bezel : 0;
@@ -381,7 +390,61 @@ void NoteDisplay(SDL_Window* window, gpu::Extent2D* out) {
 }
 SDL_WindowID g_window_id = 0;
 
+// The window's icon: the game's title image, which the launcher writes from
+// the player's disc at install (ACHIEVEMENTS/<build>/title.png; SBX's first).
+// None when it isn't there: the program carries no icon of its own.
+void SetTitleIcon(SDL_Window* window) {
+  const std::filesystem::path root = patch_loader::GameDataRoot();
+  if (root.empty()) {
+    return;
+  }
+  std::vector<std::filesystem::path> folders;
+  if (std::filesystem::path sbx = toc_xml::Resolve(root, "ACHIEVEMENTS/SBX"); !sbx.empty()) {
+    folders.push_back(sbx);
+  }
+  std::error_code ec;
+  if (std::filesystem::path all = toc_xml::Resolve(root, "ACHIEVEMENTS"); !all.empty()) {
+    for (const auto& entry : std::filesystem::directory_iterator(all, ec)) {
+      if (entry.is_directory(ec)) {
+        folders.push_back(entry.path());
+      }
+    }
+  }
+  for (const std::filesystem::path& folder : folders) {
+    const std::filesystem::path file = toc_xml::FileIn(folder, "title.png");
+    if (file.empty()) {
+      continue;
+    }
+    const std::u8string name = file.u8string();
+    SDL_Surface* icon = SDL_LoadPNG(reinterpret_cast<const char*>(name.c_str()));
+    if (icon == nullptr) {
+      SBX_LOG_WARN("window: can't read the title image {}: {}", file.string(), SDL_GetError());
+      return;
+    }
+    SDL_SetWindowIcon(window, icon);
+    SDL_DestroySurface(icon);
+    return;
+  }
+}
+
 bool SDLCALL WatchWindowEvents(void*, SDL_Event* event) {
+  if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
+      event->key.windowID == g_window_id) {
+    switch (input::WindowHotkey(event->key)) {
+      case input::Hotkey::kFullscreen:
+        // The renderer reloads for it at the end of its frame.
+        SBX_SETTING(fullscreen).Set(!SBX_GET(fullscreen));
+        return true;
+      case input::Hotkey::kQuit: {
+        SDL_Event quit{};  // as closing the window
+        quit.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&quit);
+        return true;
+      }
+      case input::Hotkey::kNone:
+        break;
+    }
+  }
   if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
       event->window.windowID == g_window_id) {
     g_window_resized = true;
@@ -504,16 +567,22 @@ void SDLCALL MakeWindow(void* data) {
   const bool placed = SBX_GET(span_displays) || SBX_GET(display) != 0;
   SDL_WindowFlags flags = setup->flags | SDL_WINDOW_RESIZABLE |
                           SDL_WINDOW_HIGH_PIXEL_DENSITY |
-                          (REXCVAR_GET(fullscreen) && !placed ? SDL_WINDOW_FULLSCREEN : 0);
+                          (SBX_GET(fullscreen) && !placed ? SDL_WINDOW_FULLSCREEN : 0);
   setup->window =
       SDL_CreateWindow("SBX PC", int(size.width), int(size.height), flags);
   if (!setup->window) {
-    return finish(fmt::format("SDL_CreateWindow: {}", SDL_GetError()));
+    return finish(std::format("SDL_CreateWindow: {}", SDL_GetError()));
+  }
+  SetTitleIcon(setup->window);
+  if (SBX_GET(fullscreen) && !placed && SBX_GET(exclusive_fullscreen)) {
+    SetFullscreenMode(setup->window, 0);
+    SDL_SetWindowFullscreen(setup->window, true);
+    SDL_SyncWindow(setup->window);
   }
   NoteDisplay(setup->window, &setup->display);
   // --width/--height are pixels; SDL sizes in scaled desktop units.
   if (float density = SDL_GetWindowPixelDensity(setup->window);
-      density > 0.0f && density != 1.0f && !REXCVAR_GET(fullscreen)) {
+      density > 0.0f && density != 1.0f && !SBX_GET(fullscreen)) {
     SDL_SetWindowSize(setup->window, int(std::lround(size.width / density)),
                       int(std::lround(size.height / density)));
     SDL_SyncWindow(setup->window);
@@ -579,8 +648,30 @@ bool RunOnMainThread(std::function<void()> work, bool wait) {
   return true;
 }
 
+// --exclusive_fullscreen: the mode fullscreen takes (null: borderless at the
+// desktop's). The closest to --width/--height if set, else the desktop's.
+void SetFullscreenMode(SDL_Window* window, SDL_DisplayID id) {
+  const SDL_DisplayMode* mode = nullptr;
+  SDL_DisplayMode closest{};
+  if (SBX_GET(exclusive_fullscreen)) {
+    if (!id) {
+      id = SDL_GetDisplayForWindow(window);
+    }
+    if ((SBX_GET(width) > 0 || SBX_GET(height) > 0) &&
+        SDL_GetClosestFullscreenDisplayMode(id, int(WindowSize().width),
+                                            int(WindowSize().height), 0.0f, true, &closest)) {
+      mode = &closest;
+    } else {
+      mode = SDL_GetDesktopDisplayMode(id);
+    }
+  }
+  if (!SDL_SetWindowFullscreenMode(window, mode)) {
+    SBX_LOG_WARN("renderer: --exclusive_fullscreen: {}", SDL_GetError());
+  }
+}
+
 void ApplyWindowSize(SDL_Window* window) {
-  if (!window || REXCVAR_GET(fullscreen)) {
+  if (!window || SBX_GET(fullscreen)) {
     return;
   }
   const gpu::Extent2D size = WindowSize();
@@ -638,7 +729,10 @@ void PlaceWindow(SDL_Window* window, bool moved) {
                           SDL_WINDOWPOS_CENTERED_DISPLAY(id));
     SDL_SyncWindow(window);
   }
-  SDL_SetWindowFullscreen(window, REXCVAR_GET(fullscreen));
+  if (SBX_GET(fullscreen)) {
+    SetFullscreenMode(window, id);
+  }
+  SDL_SetWindowFullscreen(window, SBX_GET(fullscreen));
   SDL_SyncWindow(window);
   NoteDisplay(window, nullptr);
   ApplyWindowSize(window);
@@ -653,7 +747,7 @@ gpu::Extent2D TargetPixels() {
     return span.pixels;
   }
   const gpu::Extent2D display{g_display_width.load(), g_display_height.load()};
-  if (REXCVAR_GET(fullscreen)) {
+  if (SBX_GET(fullscreen)) {
     // The chosen display's (the window moves there), else the window's.
     std::lock_guard lock(g_displays_mutex);
     if (const int chosen = ChosenIndex(g_displays, g_primary); chosen >= 0) {
@@ -684,10 +778,23 @@ bool CreateWindowOnMainThread(WindowSetup& setup_in) {
   SDL_Event wake{};
   wake.type = wakeup_event;
   SDL_PushEvent(&wake);
-  if (future.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-    SBX_LOG_ERROR("renderer: the main thread didn't create the window");
-    return false;
+  // Making the window also starts the graphics API and the upscalers' DLLs
+  // (on_created), which can take a while on a first start: waited for up to
+  // two minutes, with a note every 10 seconds.
+  const auto asked = std::chrono::steady_clock::now();
+  int waited = 0;
+  while (future.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    waited += 10;
+    if (waited >= 120) {
+      SBX_LOG_ERROR("renderer: the main thread didn't create the window in {} s", waited);
+      return false;
+    }
+    SBX_LOG_WARN("renderer: still waiting for the main thread to create the window ({} s)", waited);
   }
+  SBX_LOG_INFO("renderer: the window took {} ms to make",
+               std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - asked)
+                   .count());
   if (!setup->error.empty()) {
     SBX_LOG_ERROR("renderer: {}", setup->error);
     return false;
@@ -697,7 +804,7 @@ bool CreateWindowOnMainThread(WindowSetup& setup_in) {
   setup_in.density = setup->density;
   SBX_LOG_INFO("renderer: window {}x{}{}, screen {}x{}, pixel density {}",
                WindowSize().width, WindowSize().height,
-               REXCVAR_GET(fullscreen) ? " (fullscreen)" : "", setup->display.width,
+               SBX_GET(fullscreen) ? " (fullscreen)" : "", setup->display.width,
                setup->display.height, setup->density);
   return true;
 }

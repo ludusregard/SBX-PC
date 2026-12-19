@@ -1,4 +1,4 @@
-// What SBX's CORTAO passes share (--ao_method=cortao, passes.cpp ApplyXeGTAO): they
+// What SBX's CORTAO passes share (--ao_method=cortao, passes_ao.cpp ApplyXeGTAO): they
 // run on XeGTAO's inputs, so its view depth, normals, history and apply stay
 // as they are.
 //   - Depth: XeGTAO's view depth MIP 0 (view z), handed to CORTAO's prepass

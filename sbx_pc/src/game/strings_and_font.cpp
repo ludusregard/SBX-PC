@@ -2,8 +2,14 @@
 // font: set-up, load, layout, glyph vertices and Font::DrawPass. The rotation
 // of turned text, the shader compiler and vswprintf stay recompiled.
 
+#include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/data_file.h"
+#include "game/model.h"
+#include "game/render_services.h"
 #include "game/strings.h"
+#include "game/units.h"
+#include "hooks/native_calls.h"
 
 #include <bit>
 #include <climits>
@@ -16,6 +22,8 @@ SBX_SETTING_BOOL(native_strings_and_font, true, "Overrides", "Menus and UI",
                  "String table and font.");
 
 namespace {
+using game::FontIsLoaded;
+using game::TheFont;
 
 using game::Font;
 using game::FontChannels;
@@ -46,6 +54,8 @@ constexpr uint32_t kTextStringFiles = 0x8001;
 constexpr uint32_t kFontPageAssets = 0x82007BF4;
 // Font::OnPageLoaded, the archive's per-page callback.
 constexpr uint32_t kFontOnPageLoaded = 0x82109280;
+constexpr uint32_t kStringFileAssets = 0x82007D68;  // The string files' asset ids.
+constexpr uint32_t kStringsOnLoaded = 0x8210A980;
 // The four pixel shaders' HLSL C strings.
 constexpr uint32_t kFontShaderTexts = 0x825F32C4;
 
@@ -56,28 +66,18 @@ constexpr double kTurnsPerDegree = 1.0 / 360.0;
 
 bool On() { return SBX_GET(native_strings_and_font); }
 
-Font* TheFont() { return At<Font>(*At<u32_be>(game::kFont)); }
 StringTable* TheTable() { return At<StringTable>(*At<u32_be>(game::kStringTable)); }
 
 // --- Float steps as the game's code makes them ---
 
-// fmadds and its kin.
+// a * b + c, rounded once.
 float FusedMultiplyAdd(float a, float b, float c) {
   return float(std::fma(double(a), double(b), double(c)));
 }
 
-// fctiwz: saturates; NaN gives INT32_MIN.
-int32_t TruncateToInt(double value) {
-  if (std::isnan(value) || value <= -2147483649.0) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
+using base::TruncateToInt32;
 
-// fctidz, of which the game keeps the low 16 bits.
+// The low 16 bits of a 64-bit truncation toward zero, held at the type's ends; 0 for a NaN.
 uint16_t TruncateToHalfword(double value) {
   constexpr double kTwoTo63 = 9223372036854775808.0;
   if (std::isnan(value) || value < -kTwoTo63) {
@@ -107,20 +107,6 @@ void StringsInit(Guest& g) {
   table->file_mask = 0;
 }
 
-// Font::IsLoaded
-bool FontIsLoaded(Font* font) {
-  int asked = 0;
-  for (int i = 0; i < Font::kPages; i++) {
-    if ((font->page_mask & (1u << i)) == 0) {
-      continue;
-    }
-    asked++;
-    if (font->pages[i]->loaded == 0) {
-      return false;
-    }
-  }
-  return asked != 0;
-}
 
 // Strings::IsLoaded: also needs the font loaded.
 bool TableIsLoaded(StringTable* table) {
@@ -155,37 +141,48 @@ std::u16string GroupedDigits(int32_t magnitude) {
   return text;
 }
 
-// Strings::FormatGrouped: a negative value puts the whole output after a
-// '-' via "-%s" (so INT32_MIN gives "--2147483648"). Returns false, writing
-// nothing, where the original's 256-unit buffer would overrun or "-%s" would
-// stop at a 0xFFFF unit; the caller runs the original then.
-bool StringsFormatGrouped(int32_t value, u16_be* out) {
+uint32_t Swprintf(Guest& g, uint32_t buffer, uint32_t format, uint32_t args);
+
+// Strings::FormatGrouped: the digits are added to the end of `out`. A
+// negative value then puts the whole output after a '-': "-%s" is printed
+// into a buffer on the original's frame and copied back (so INT32_MIN gives
+// "--2147483648"; the print stops at a 0xFFFF unit, and a long output runs
+// past the buffer as in the game).
+void StringsFormatGrouped(Guest& g, int32_t value, uint32_t out) {
+  constexpr uint32_t kNegativeFormat = 0x82007E24;  // UTF-16 "-%s"
+  constexpr uint32_t kFrameBytes = 640;
+  constexpr uint32_t kArgument = 32;  // swprintf's va_list, in this frame's parameter area.
+  constexpr uint32_t kBuffer = 96;
   const bool negative = value < 0;
   const int32_t magnitude = negative ? int32_t(0u - uint32_t(value)) : value;
   const std::u16string digits = GroupedDigits(magnitude);
 
-  size_t length = 0;
-  bool has_ffff = false;
-  while (out[length] != 0) {
-    has_ffff |= out[length] == 0xFFFF;
-    length++;
-  }
-  if (negative && (has_ffff || length + digits.size() > 254)) {
-    return false;
-  }
-
-  if (negative) {
-    for (size_t i = length; i > 0; i--) {
-      out[i] = out[i - 1];
-    }
-    out[0] = u'-';
-    length++;
+  uint32_t end = out;
+  while (*At<u16_be>(end) != 0) {
+    end += 2;
   }
   for (char16_t c : digits) {
-    out[length++] = uint16_t(c);
+    *At<u16_be>(end) = uint16_t(c);
+    end += 2;
   }
-  out[length] = 0;
-  return true;
+  *At<u16_be>(end) = 0;
+  if (!negative) {
+    return;
+  }
+
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  const uint32_t buffer = frame.Local(kBuffer);
+  *At<guest::be<uint64_t>>(frame.Local(kArgument)) = out;
+  Swprintf(g, buffer, kNegativeFormat, frame.Local(kArgument));
+  // wcscpy, a unit at a time (the buffer may have run over `out`).
+  uint32_t to = out;
+  for (uint32_t from = buffer;; from += 2, to += 2) {
+    const uint16_t c = *At<u16_be>(from);
+    *At<u16_be>(to) = c;
+    if (c == 0) {
+      break;
+    }
+  }
 }
 
 // --- A string with its arguments ---
@@ -254,7 +251,9 @@ uint32_t StringsGet(Guest& g, StringTable* table, uint32_t id) {
   const int32_t index = int32_t(id & 0xFFFF);
   for (int i = 0; i < StringTable::kFiles; i++) {
     if (index < first_ids[i + 1]) {
-      return g.Call(sub_82292170, table->files[i], index - first_ids[i], 0u);  // DataFile::GetEntry
+      // Unit tags ({speed:300} and the like) resolve per the units setting.
+      return units::Resolve(g, uint32_t(index),
+                            AddressOf(At<game::DataFile>(table->files[i])->Entry(index - first_ids[i], false)));
     }
   }
   return AddressOf(table);
@@ -307,16 +306,12 @@ uint32_t FormatString(Guest& g, uint32_t table, uint32_t out, uint32_t id, uint3
     } else if (c == kGroupedInt) {
       const uint32_t slot = NextSlot(args);
       ClearNumberText(number);
-      const int32_t value = At<IntSlot>(slot)->value;
-      if (!StringsFormatGrouped(value, At<u16_be>(number))) {
-        g.Call(__imp__sub_8210A7B0, table, value, number);  // Strings::FormatGrouped
-      }
+      StringsFormatGrouped(g, At<IntSlot>(slot)->value, number);
       Append(At<u16_be>(out), At<u16_be>(number));
     } else if (c == kFontNumber && font_numbers) {
       const uint32_t slot = NextSlot(args);
       ClearNumberText(number);
-      g.Call(sub_82108B90, *At<u32_be>(game::kFont), number,
-             uint32_t(At<IntSlot>(slot)->value));  // Font::FormatNumber
+      game::FontFromMultibyte(g, number, uint32_t(At<IntSlot>(slot)->value));
       Append(At<u16_be>(out), At<u16_be>(number));
     } else {
       const u16_be character[2] = {c, 0};
@@ -329,8 +324,6 @@ uint32_t FormatString(Guest& g, uint32_t table, uint32_t out, uint32_t id, uint3
 
 // --- Font::Font and its shaders ---
 
-constexpr uint32_t kVideo = 0x8265CD68;      // Holds the video output's owner.
-constexpr uint32_t kRenderApp = 0x826AA880;  // Holds the render manager.
 
 constexpr uint32_t kFontVertexSource = 0x825F32C0;
 constexpr uint32_t kFontVertexElements = 0x825F3280;
@@ -361,9 +354,9 @@ uint32_t CompileShader(Guest& g, CompileFrame* frame, uint32_t source, uint32_t 
   frame->errors_out = AddressOf(&frame->errors);
   g.Call(sub_822B3678, source, length, 0u, 0u, kShaderEntry, profile, flags,
          &frame->shader);  // D3DXCompileShader
-  const uint32_t code = g.CallVirtual(At<u32_be>(frame->shader), 3);  // Buffer::GetPointer
+  const uint32_t code = g.CallVirtual(At<u32_be>(frame->shader), game::GpuBufferSlots::kPointer);
   const uint32_t shader = g.Call(create, code);
-  g.CallVirtual(At<u32_be>(frame->shader), 2);  // Buffer::Release
+  g.CallVirtual(At<u32_be>(frame->shader), game::GpuBufferSlots::kRelease);
   return shader;
 }
 
@@ -392,12 +385,12 @@ void FontCreateShaders(Guest& g, Font* font) {
 // Font::Font
 void FontConstruct(Guest& g, Font* font) {
   guest::StackFrame stack(g.ctx, 128);  // The original's, the lock's word at +88.
-  void* owner = At<void>(g.CallVirtual(At<void>(*At<u32_be>(kVideo)), 7));
-  font->video_output = g.CallVirtual(owner, 3);
-  void* renderer = At<void>(g.CallVirtual(At<void>(*At<u32_be>(kRenderApp)), 8));
-  font->command_list = g.CallVirtual(renderer, 1);
-  renderer = At<void>(g.CallVirtual(At<void>(*At<u32_be>(kRenderApp)), 8));
-  font->render_queue = g.CallVirtual(renderer, 2);
+  void* owner = At<void>(g.CallVirtual(At<void>(*At<u32_be>(game::kDisplay)), game::DisplaySlots::kVideoOutput));
+  font->video_output = g.CallVirtual(owner, game::VideoOutputSlots::kSettings);
+  void* renderer = At<void>(g.CallVirtual(At<void>(*At<u32_be>(game::kRenderManager)), game::RenderManagerSlots::kScene));
+  font->command_list = g.CallVirtual(renderer, game::RenderSceneSlots::kCommandList);
+  renderer = At<void>(g.CallVirtual(At<void>(*At<u32_be>(game::kRenderManager)), game::RenderManagerSlots::kScene));
+  font->render_queue = g.CallVirtual(renderer, game::RenderSceneSlots::kRenderQueue);
 
   u32_be* lock = At<u32_be>(stack.Local(88));
   *lock = g.Call(sub_82573468, uint32_t(font->video_output));  // Device::Lock
@@ -466,7 +459,7 @@ void FontSetParams(Font* font, TextStyle* style) {
   auto start = [](int32_t position, int32_t origin, float scale) {
     const double moved = -std::fma(double(scale) - 1.0, double(float(origin)),
                                    -double(float(position)));
-    return float(TruncateToInt(moved));
+    return float(TruncateToInt32(moved));
   };
   font->start_x = start(style->x, style->scale_origin_x, style->scale_x);
   font->start_y = start(style->y, style->scale_origin_y, style->scale_y);
@@ -548,7 +541,7 @@ float FontTextWidth(Font* font, TextStyle* style, const u16_be* text) {
 // the line's width.
 float FontLineX(Font* font, const u16_be* line) {
   const float line_width = FontLineWidth(font, line);
-  const float width = float(TruncateToInt(line_width));
+  const float width = float(TruncateToInt32(line_width));
   const TextStyle* style = font->style;
   const float box_width = float(int32_t(style->box_width));
   switch (uint32_t(style->horizontal_align)) {
@@ -556,11 +549,11 @@ float FontLineX(Font* font, const u16_be* line) {
       return font->start_x;
     case TextStyle::kAlignCenter: {
       const float middle = FusedMultiplyAdd(box_width * style->scale_x, 0.5f, font->start_x);
-      return float(TruncateToInt(FusedMultiplyAdd(-width, 0.5f, middle)));
+      return float(TruncateToInt32(FusedMultiplyAdd(-width, 0.5f, middle)));
     }
     case TextStyle::kAlignEnd: {
       const float right = FusedMultiplyAdd(box_width, style->scale_x, font->start_x);
-      return float(TruncateToInt(right - width));
+      return float(TruncateToInt32(right - width));
     }
     case TextStyle::kJustify: {
       const uint16_t glyphs = FontLineGlyphs(line);
@@ -699,10 +692,25 @@ bool FontClipGlyph(Font* font, GlyphVertex* vertices) {
   return true;
 }
 
-// Font::AddGlyph: returns false, writing nothing, for a zero-width cell or a
-// sheet narrower than a cell, where the original's divisions trap; the
-// caller runs the original then.
-bool FontAddGlyph(Guest& g, Font* font, uint16_t c, uint32_t color, double x, double y) {
+// Font::RotateVertex: the vertex's position through the font's transform, as a point
+// (w 1). The point sits at +80 of the original's 112-byte frame.
+void RotateVertex(Guest& g, Font* font, GlyphVertex* vertex) {
+  guest::StackFrame frame(g.ctx, 112);
+  game::Vector* point = At<game::Vector>(frame.Local(80));
+  point->x = vertex->x;
+  point->y = vertex->y;
+  point->z = vertex->z;
+  point->w = 1.0f;
+  g.Call(sub_820AB518, point, &font->transform, point);  // Vector::Transform
+  vertex->x = point->x;
+  vertex->y = point->y;
+  vertex->z = point->z;
+}
+
+// Font::AddGlyph. A zero-width cell or a sheet narrower than a cell leaves no
+// columns; the original's divisions by that trap only to log and give 0, so
+// the glyph's cell is taken as a column of row 0.
+void FontAddGlyph(Guest& g, Font* font, uint16_t c, uint32_t color, double x, double y) {
   const FontPage* page = font->page;
   const game::GlyphTableHeader* header = page->header;
   const Glyph* glyph = page->GlyphFor(c);
@@ -711,12 +719,10 @@ bool FontAddGlyph(Guest& g, Font* font, uint16_t c, uint32_t color, double x, do
   const uint32_t cell_height = header->cell_height;
   const uint32_t texture_width = page->texture_width;
   const uint32_t texture_height = page->texture_height;
-  if (cell_width == 0 || uint16_t(texture_width / cell_width) == 0) {
-    return false;
-  }
-  const uint32_t columns = uint16_t(texture_width / cell_width);
-  const uint32_t column = glyph->cell % columns;
-  const uint32_t row = glyph->cell / columns;
+  const uint32_t columns = cell_width != 0 ? uint16_t(texture_width / cell_width) : 0;
+  const uint32_t cell = glyph->cell;
+  const uint32_t column = columns != 0 ? cell % columns : cell;
+  const uint32_t row = columns != 0 ? cell / columns : 0;
 
   const float width = (style->glyph_scale_x * style->scale_x) * float(cell_width);
   const float height = (style->glyph_scale_y * style->scale_y) * float(cell_height);
@@ -740,22 +746,24 @@ bool FontAddGlyph(Guest& g, Font* font, uint16_t c, uint32_t color, double x, do
   }
 
   const float turns = float(double(float(style->rotation)) * kTurnsPerDegree);
-  if (turns != float(TruncateToInt(turns))) {
+  if (turns != float(TruncateToInt32(turns))) {
     for (int i = 0; i < 6; i++) {
-      g.Call(sub_82109088, font, &vertices[i]);  // Font::RotateVertex
+      RotateVertex(g, font, &vertices[i]);
     }
   } else if (!FontClipGlyph(font, vertices)) {
     channels->glyph_counts[channel] -= 1;
-    return true;
+    return;
   }
   channels->write_pointers[channel] += 6 * uint32_t(sizeof(GlyphVertex));
-  return true;
 }
 
 // Font::BuildVertices: 0xFFD6 restores the style's color, 0xFFF6-0xFFFF pick
 // the font's ten colors; alpha stays the style's. Page breaks are walked
 // through too.
+void FontSetUpRotation(Guest& g, Font* font);
+
 void FontBuildVertices(Guest& g, Font* font, const u16_be* text) {
+  guest::StackFrame frame(g.ctx, 208);  // The original's, so SetUpRotation's matrices sit as they did.
   uint32_t length = 0;
   while (text[length] != 0) {
     length++;
@@ -783,8 +791,8 @@ void FontBuildVertices(Guest& g, Font* font, const u16_be* text) {
   start_line(text, 0);
 
   const float turns = float(double(float(font->style->rotation)) * kTurnsPerDegree);
-  if (turns != float(TruncateToInt(turns))) {
-    g.Call(sub_82109910, font);  // Font::SetUpRotation
+  if (turns != float(TruncateToInt32(turns))) {
+    FontSetUpRotation(g, font);
   }
 
   uint16_t line = 0;
@@ -807,11 +815,7 @@ void FontBuildVertices(Guest& g, Font* font, const u16_be* text) {
       continue;
     }
     if (c != ' ') {
-      if (!FontAddGlyph(g, font, c, color, x, y)) {
-        g.ctx.f1.f64 = x;
-        g.ctx.f2.f64 = y;
-        g.Call(__imp__sub_82109680, font, 0u, 0u, uint32_t(c), color);  // Font::AddGlyph
-      }
+      FontAddGlyph(g, font, c, color, x, y);
       style = font->style;
       if (style->second_pass != 0) {
         game::FontPoint* point =
@@ -825,24 +829,98 @@ void FontBuildVertices(Guest& g, Font* font, const u16_be* text) {
   }
 }
 
+// Font::SetUpRotation's frame: the matrices it builds and hands the matrix
+// library.
+struct RotationFrame {
+  uint8_t linkage[80];
+  game::Matrix identity;
+  uint8_t unknown_144[16];
+  game::Matrix to_pivot;  // Then to the pivot and turned.
+  game::Matrix turn;      // Then back from the pivot.
+  uint8_t unknown_288[64];
+};
+GUEST_SIZE(RotationFrame, 352);
+GUEST_OFFSET(RotationFrame, identity, 80);
+GUEST_OFFSET(RotationFrame, to_pivot, 160);
+GUEST_OFFSET(RotationFrame, turn, 224);
+
+using game::Identity;
+
+// Font::SetUpRotation: the transform turns the text by the style's rotation
+// about its scale origin (x + scale_origin_x, y + scale_origin_y).
+void FontSetUpRotation(Guest& g, Font* font) {
+  constexpr float kDegreesToRadians = 0.017453292f;  // 0x82002920
+  guest::StackFrame stack(g.ctx, uint32_t(sizeof(RotationFrame)));
+  RotationFrame* frame = At<RotationFrame>(stack.Local(0));
+  const TextStyle* style = font->style;
+  const float angle = style->rotation * kDegreesToRadians;
+  const uint32_t pivot_x = uint32_t(int32_t(style->x)) + uint32_t(int32_t(style->scale_origin_x));
+  const uint32_t pivot_y = uint32_t(int32_t(style->y)) + uint32_t(int32_t(style->scale_origin_y));
+
+  frame->identity = Identity();
+  g.Call(sub_8258CB90, &font->transform, &frame->identity, 64u);  // memcpy
+
+  frame->to_pivot = Identity();
+  frame->to_pivot.position.x = float(int32_t(0u - pivot_x));
+  frame->to_pivot.position.y = float(int32_t(0u - pivot_y));
+  frame->to_pivot.position.z = 0.0f;
+  g.ctx.f1.f64 = angle;
+  g.Call(sub_820A3088, &frame->turn);                                // Matrix::RotateZ
+  g.Call(sub_8209BE70, &frame->to_pivot, &frame->to_pivot, &frame->turn);  // Matrix::Multiply
+
+  frame->turn = Identity();
+  frame->turn.position.x = float(int32_t(pivot_x));
+  frame->turn.position.y = float(int32_t(pivot_y));
+  frame->turn.position.z = 0.0f;
+  g.Call(sub_8209BE70, &font->transform, &frame->to_pivot, &frame->turn);  // Matrix::Multiply
+}
+
+// Font::LayOutPositioned: the second pass, in the second color. Each drawn
+// character goes where the first pass put it (second_pass_points); line x and
+// y are worked out only for what justify sets.
+void FontLayOutPositioned(Guest& g, Font* font, const u16_be* text) {
+  guest::StackFrame frame(g.ctx, 144);  // The original's, so SetUpRotation's matrices sit as they did.
+  uint32_t length = 0;
+  while (text[length] != 0) {
+    length++;
+  }
+  uint16_t line_count = 1;
+  for (const u16_be* c = text; *c != 0 && *c != game::kPageBreak; c++) {
+    if (*c == '\n') {
+      line_count++;
+    }
+  }
+
+  const TextStyle* style = font->style;
+  const uint32_t alpha = uint8_t(TruncateToHalfword(style->second_alpha * 255.0f));
+  const uint32_t color = alpha << 24 | uint32_t(style->second_red) << 16 |
+                         uint32_t(style->second_green) << 8 | uint32_t(style->second_blue);
+
+  FontLineX(font, text);
+  FontLineY(font, line_count, 0);
+
+  const float turns = float(double(float(font->style->rotation)) * kTurnsPerDegree);
+  if (turns != float(TruncateToInt32(turns))) {
+    FontSetUpRotation(g, font);
+  }
+
+  for (uint32_t i = 0; i < length; i++) {
+    const uint16_t c = text[i];
+    if (c == ' ' || c == '\n' || game::IsColorCode(c)) {
+      continue;
+    }
+    const game::FontPoint* point =
+        Element<game::FontPoint>(AddressOf(font->second_pass_points), i);
+    const double x = point->x;
+    const double y = point->y;
+    FontAddGlyph(g, font, c, color, x, y);
+  }
+}
+
 // --- The draw's commands ---
 
-// A command's first 16-byte slot: its id and how many payload slots follow.
-struct Command {
-  u32_be id;
-  u32_be count;
-  u32_be unknown_8;
-  uint8_t unknown_12[4];
-};
-GUEST_SIZE(Command, 16);
 
 // Payload slots of the commands the font records.
-struct ChunkStart {  // The draw's first slot (handed to the render queue).
-  uint8_t unknown_0[2];
-  u16_be unknown_2;  // 5.
-  u32_be unknown_4;
-  uint8_t unknown_8[8];
-};
 struct TextureValue {
   u32_be sampler;
   u32_be texture;
@@ -852,12 +930,6 @@ struct StateValue {
   u32_be state;
   u32_be value;
   uint8_t unknown_8[8];
-};
-struct SamplerStateValue {
-  u32_be sampler;
-  u32_be state;
-  u32_be value;
-  uint8_t unknown_12[4];
 };
 struct ScissorValue {
   u16_be left;
@@ -870,20 +942,10 @@ struct ObjectValue {  // A vertex declaration or shader.
   u32_be object;
   uint8_t unknown_4[12];
 };
-struct DrawValue {
-  u32_be primitive;
-  u16_be vertex_count;
-  u16_be stride;
-  u32_be vertices;
-  uint8_t unknown_12[4];
-};
-GUEST_SIZE(ChunkStart, 16);
 GUEST_SIZE(TextureValue, 16);
 GUEST_SIZE(StateValue, 16);
-GUEST_SIZE(SamplerStateValue, 16);
 GUEST_SIZE(ScissorValue, 16);
 GUEST_SIZE(ObjectValue, 16);
-GUEST_SIZE(DrawValue, 16);
 
 constexpr uint32_t kSetRenderState = 1;
 constexpr uint32_t kSetSamplerState = 2;
@@ -923,10 +985,10 @@ class Recorder {
     return At<T>(g_.Call(sub_82572638, list_, 1u));  // CommandList::AllocateSlots
   }
   void Begin(uint32_t id, uint32_t count) {
-    Command* command = Slot<Command>();
-    command->id = id;
+    game::Command* command = Slot<game::Command>();
+    command->command = id;
     command->count = count;
-    command->unknown_8 = 0;
+    command->argument = 0;
   }
   void RenderState(uint32_t state, uint32_t value) {
     StateValue* slot = Slot<StateValue>();
@@ -934,7 +996,7 @@ class Recorder {
     slot->value = value;
   }
   void SamplerState(uint32_t state, uint32_t value) {
-    SamplerStateValue* slot = Slot<SamplerStateValue>();
+    game::SamplerStateItem* slot = Slot<game::SamplerStateItem>();
     slot->sampler = 0;
     slot->state = state;
     slot->value = value;
@@ -956,6 +1018,7 @@ void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
   if (text == 0) {
     return;
   }
+  guest::StackFrame frame(g.ctx, 192);  // The original's, so the layouts' matrices sit as they did.
   FontChannels* channels = At<FontChannels>(game::kFontChannels);
   for (u32_be& count : channels->glyph_counts) {
     count = 0;
@@ -968,10 +1031,10 @@ void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
   g.Call(sub_82572568, list);  // CommandList::OpenChunk
   Recorder record(g, list);
 
-  ChunkStart* start = record.Slot<ChunkStart>();
+  game::CommandChunkHeader* start = record.Slot<game::CommandChunkHeader>();
   channels->first_slot = AddressOf(start);
-  start->unknown_2 = 5;
-  start->unknown_4 = 0;
+  start->kind = 5;
+  start->link = 0;
 
   record.Begin(kSetTexture, 1);
   TextureValue* texture = record.Slot<TextureValue>();
@@ -1019,7 +1082,7 @@ void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
   }
 
   if (pass != 0) {
-    g.Call(sub_82109EB0, font, text);  // Font::LayOutPositioned
+    FontLayOutPositioned(g, font, At<u16_be>(text));
   } else {
     FontBuildVertices(g, font, At<u16_be>(text));
   }
@@ -1032,9 +1095,9 @@ void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
     }
     record.Object(kSetPixelShader, font->pixel_shaders[i]);
     record.Begin(kDrawPrimitiveUp, 1);
-    DrawValue* draw = record.Slot<DrawValue>();
-    draw->primitive = kTriangleList;
-    draw->vertex_count = uint16_t(vertex_count);
+    game::InlineDrawItem* draw = record.Slot<game::InlineDrawItem>();
+    draw->type = kTriangleList;
+    draw->count = uint16_t(vertex_count);
     draw->stride = uint16_t(sizeof(GlyphVertex));
     draw->vertices = channels->vertices[i];
   }
@@ -1047,7 +1110,7 @@ void FontDrawPass(Guest& g, Font* font, uint32_t text, uint32_t pass) {
   if (channels->first_slot != 0) {
     const uint32_t first = channels->first_slot;
     g.ctx.f1.f64 = pass != 0 ? kSecondPassDepth : 0.0f;
-    g.CallVirtual(At<u32_be>(queue), 4, first,
+    g.CallVirtual(At<u32_be>(queue), game::RenderQueueSlots::kSubmit, first,
                   uint32_t(int32_t(font->style->layer) + 1));  // RenderQueue::Add
   }
   channels->first_slot = 0;
@@ -1083,6 +1146,31 @@ void SetFontShaderSources() {
 }  // namespace
 
 namespace game {
+
+// Font::FromMultibyte: 8-bit (Shift-JIS) text to the font's 16-bit characters. A lead
+// byte (129 to 159, 224 to 254) takes the next byte with it, even a terminator; '\n'
+// stays as it is, the rest go through the character conversion.
+uint32_t FontFromMultibyte(Guest& g, uint32_t out, uint32_t text) {
+  u16_be* characters = At<u16_be>(out);
+  const uint8_t* in = At<uint8_t>(text);
+  uint32_t count = 0;
+  while (*in != 0) {
+    uint32_t code = *in;
+    if ((code > 128 && code <= 159) || (code > 223 && code <= 254)) {
+      in++;
+      code = code << 8 | *in;
+    }
+    if (code == '\n') {
+      characters[count] = '\n';
+    } else {
+      characters[count] = uint16_t(g.Call(sub_82581DD0, code));  // mbtowc's table
+    }
+    in++;
+    count++;
+  }
+  characters[count] = 0;
+  return out;
+}
 
 uint32_t PageCount(const u16_be* text) {
   uint32_t count = 0;
@@ -1131,10 +1219,65 @@ void ReleaseXpr(Guest& g, u32_be* slot) {
   if (xpr == 0) {
     return;
   }
-  g.Call(sub_8257CA60, xpr);  // XPR::~XPR
+  game::XprFree(g, At<XPR>(xpr));  // XPR::~XPR
   g.Call(sub_8258C868, xpr);  // operator delete
   *slot = 0;
 }
+
+// Text::Init: once at boot.
+void TextInit(Guest& g) {
+  FontInit(g);
+  StringsInit(g);
+}
+
+// Strings::Load: the files in `mask` asked for (each use counted); a file
+// not in memory yet is read into new memory, its loaded flag set by the
+// archive's callback.
+void StringsLoad(Guest& g, StringTable* table, uint32_t mask) {
+  table->file_mask = table->file_mask | mask;
+  for (int i = 0; i < StringTable::kFiles; i++) {
+    if ((mask & (1u << i)) == 0) {
+      continue;
+    }
+    table->use_counts[i] += 1;
+    if (table->files[i] != 0) {
+      continue;
+    }
+    table->loaded[i] = 0;
+    const uint32_t asset = At<u32_be>(kStringFileAssets)[i];
+    const uint32_t size = g.Call(sub_820A0860, asset);  // Archive::GetSize
+    const uint32_t file = g.Call(sub_82292DD8, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
+    table->files[i] = file;
+    g.Call(sub_8209DF80, At<u32_be>(kStringFileAssets)[i], file, kStringsOnLoaded, &table->loaded[i],
+           0u, 0u);
+  }
+}
+
+// Text::Load
+void TextLoad(Guest& g) {
+  FontLoad(g, TheFont(), kTextFontPages);
+  StringsLoad(g, TheTable(), kTextStringFiles);
+}
+
+Font* TheFont() { return At<Font>(*At<u32_be>(game::kFont)); }
+
+// Font::IsLoaded
+bool FontIsLoaded(Font* font) {
+  int asked = 0;
+  for (int i = 0; i < Font::kPages; i++) {
+    if ((font->page_mask & (1u << i)) == 0) {
+      continue;
+    }
+    asked++;
+    if (font->pages[i]->loaded == 0) {
+      return false;
+    }
+  }
+  return asked != 0;
+}
+
+// Text::IsLoaded
+bool TextIsLoaded() { return TableIsLoaded(TheTable()) && FontIsLoaded(TheFont()); }
 
 }  // namespace game
 
@@ -1158,6 +1301,12 @@ extern "C" REX_FUNC(sub_8210A990) {
 extern "C" REX_FUNC(sub_8210A980) {
   SBX_STRINGS_FALLBACK(sub_8210A980)
   *At<u32_be>(ctx.r6.u32) = 1;
+}
+
+// Strings::Load: r4 a file mask.
+extern "C" REX_FUNC(sub_8210AA00) {
+  SBX_STRINGS_FALLBACK(sub_8210AA00)
+  game::StringsLoad(g, At<StringTable>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Strings::Release: r4 is a file mask.
@@ -1196,7 +1345,7 @@ extern "C" REX_FUNC(sub_8210A898) {
 // Text::IsLoaded
 extern "C" REX_FUNC(sub_8220FA18) {
   SBX_STRINGS_FALLBACK(sub_8220FA18)
-  ctx.r3.u64 = TableIsLoaded(TheTable()) && FontIsLoaded(TheFont());
+  ctx.r3.u64 = game::TextIsLoaded() ? 1 : 0;
 }
 
 // Strings::Get
@@ -1209,10 +1358,7 @@ extern "C" REX_FUNC(sub_8210A930) {
 extern "C" REX_FUNC(sub_8210A7B0) {
   SBX_STRINGS_FALLBACK(sub_8210A7B0)
   const uint32_t out = ctx.r5.u32;
-  if (!StringsFormatGrouped(ctx.r4.s32, At<u16_be>(out))) {
-    __imp__sub_8210A7B0(ctx, base);
-    return;
-  }
+  StringsFormatGrouped(g, ctx.r4.s32, out);
   ctx.r3.u64 = out;
 }
 
@@ -1274,18 +1420,16 @@ extern "C" REX_FUNC(sub_8210A718) {
 
 // --- Text: the font and the table together ---
 
-// Text::Init: once at boot.
+// Text::Init
 extern "C" REX_FUNC(sub_8210AEF8) {
   SBX_STRINGS_FALLBACK(sub_8210AEF8)
-  FontInit(g);
-  StringsInit(g);
+  game::TextInit(g);
 }
 
 // Text::Load
 extern "C" REX_FUNC(sub_8210AF20) {
   SBX_STRINGS_FALLBACK(sub_8210AF20)
-  FontLoad(g, TheFont(), kTextFontPages);
-  g.Call(sub_8210AA00, TheTable(), kTextStringFiles);  // Strings::Load
+  game::TextLoad(g);
 }
 
 // Text::Draw
@@ -1403,10 +1547,7 @@ extern "C" REX_FUNC(sub_82108DB0) {
 extern "C" REX_FUNC(sub_82109680) {
   SBX_STRINGS_FALLBACK(sub_82109680)
   ctx.fpscr.disableFlushMode();
-  if (!FontAddGlyph(g, At<Font>(ctx.r3.u32), uint16_t(ctx.r6.u32), ctx.r7.u32, ctx.f1.f64,
-                    ctx.f2.f64)) {
-    __imp__sub_82109680(ctx, base);
-  }
+  FontAddGlyph(g, At<Font>(ctx.r3.u32), uint16_t(ctx.r6.u32), ctx.r7.u32, ctx.f1.f64, ctx.f2.f64);
 }
 
 // Font::DrawPass
@@ -1414,6 +1555,21 @@ extern "C" REX_FUNC(sub_8210A020) {
   SBX_STRINGS_FALLBACK(sub_8210A020)
   ctx.fpscr.disableFlushMode();
   FontDrawPass(g, At<Font>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+}
+
+// Font::SetUpRotation
+extern "C" REX_FUNC(sub_82109910) {
+  SBX_STRINGS_FALLBACK(sub_82109910)
+  ctx.fpscr.disableFlushMode();
+  FontSetUpRotation(g, At<Font>(ctx.r3.u32));
+}
+
+// Font::LayOutPositioned: returns 0.
+extern "C" REX_FUNC(sub_82109EB0) {
+  SBX_STRINGS_FALLBACK(sub_82109EB0)
+  ctx.fpscr.disableFlushMode();
+  FontLayOutPositioned(g, At<Font>(ctx.r3.u32), At<u16_be>(ctx.r4.u32));
+  ctx.r3.u64 = 0;
 }
 
 // Font::BuildVertices
@@ -1428,4 +1584,61 @@ extern "C" REX_FUNC(sub_82109BD0) {
 extern "C" REX_FUNC(sub_82108980) {
   SBX_STRINGS_FALLBACK(sub_82108980)
   game::ReleaseXpr(g, At<u32_be>(ctx.r3.u32));
+}
+
+// Font::RotateVertex
+extern "C" REX_FUNC(sub_82109088) {
+  SBX_STRINGS_FALLBACK(sub_82109088)
+  RotateVertex(g, At<Font>(ctx.r3.u32), At<GlyphVertex>(ctx.r4.u32));
+}
+
+// Font::FromMultibyte: r4 out, r5 the text (r3, the font, unused).
+extern "C" REX_FUNC(sub_82108B90) {
+  SBX_STRINGS_FALLBACK(sub_82108B90)
+  ctx.r3.u64 = game::FontFromMultibyte(g, ctx.r4.u32, ctx.r5.u32);
+}
+
+// --- Font::LoadSheet (wrapped: src/hooks/font.cpp) ---
+
+namespace {
+
+// Font::LoadSheet (Font::OnPageLoaded, sub_82109280, the archive's callback
+// for a font page): the container's entry 0 is the glyph table (its header,
+// then the glyphs), entry 1 the sheet's XPR, made into a new XPR whose
+// texture 1 is the page's sheet; its size from the texture's level 0.
+void FontLoadSheet(Guest& g, game::DataFile* container, FontPage* page) {
+  constexpr uint32_t kDescription = 80;  // The texture's level description.
+  constexpr uint32_t kDescriptionWidth = 24;
+  constexpr uint32_t kDescriptionHeight = 28;
+  constexpr uint32_t kSheetTexture = 1;
+  guest::StackFrame frame(g.ctx, 144);
+  const uint32_t table = AddressOf(container->Entry(0, false));
+  page->header.address = table;
+  page->glyphs.address = table + uint32_t(sizeof(game::GlyphTableHeader));
+  game::XPR* xpr = At<game::XPR>(g.Call(sub_8258C000, uint32_t(sizeof(game::XPR))));  // operator new
+  if (xpr != nullptr) {
+    game::XprConstruct(xpr);
+  }
+  page->xpr = AddressOf(xpr);
+  const uint32_t sheet = AddressOf(container->Entry(1, false));
+  g.Call(sub_8257C880, uint32_t(page->xpr), sheet);  // XPR::Create (wrapped)
+  page->texture = game::XprGetTexture(At<game::XPR>(page->xpr), kSheetTexture);
+  const uint32_t description = frame.Local(kDescription);
+  g.Call(sub_822A3160, uint32_t(page->texture), 0u, description);  // Texture::GetLevelDesc
+  page->texture_width = *At<u32_be>(description + kDescriptionWidth);
+  page->texture_height = *At<u32_be>(description + kDescriptionHeight);
+  page->loaded = 1;
+}
+
+}  // namespace
+
+// Font::LoadSheet: r4 the page's container, r6 the page. Called from the
+// font hook's wrapper, which applies an SBXF sheet after it.
+void hooks::NativeStringsAndFont_LoadSheet(PPCContext& ctx, uint8_t* base) {
+  if (!On()) {
+    __imp__sub_82109280(ctx, base);
+    return;
+  }
+  Guest g(ctx, base);
+  FontLoadSheet(g, At<game::DataFile>(ctx.r4.u32), At<FontPage>(ctx.r6.u32));
 }

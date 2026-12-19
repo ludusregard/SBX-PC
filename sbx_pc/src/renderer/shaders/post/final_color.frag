@@ -4,7 +4,7 @@
 //   USE_GAMMA      per-channel exponents GAMMA.xyz
 //   CARIBRATE.y    contrast around 0.5
 //   CARIBRATE.z    desaturation toward luminance
-// With SBX's tone mapping (sbx_sprite_mode 5, passes.cpp) nothing is clamped
+// With SBX's tone mapping (sbx_sprite_mode 5, passes*.cpp) nothing is clamped
 // to 1: tone_mapping.frag rolls the highlights off after.
 #include "common.glsl"
 

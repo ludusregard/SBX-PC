@@ -12,8 +12,8 @@
 #include "hooks/native_calls.h"
 
 #include "guest.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
 
 #include <format>
 #include <string>
@@ -42,7 +42,7 @@ extern "C" REX_FUNC(sub_8221FC48) {
   int32_t after = SBX_GET(attract_after_s) * kTicksPerSecond;
   uint32_t title = guest::LoadU32(base, kTitleScreenPointer);
   int32_t before = title ? int32_t(guest::LoadU32(base, title + kIdleTicksOffset)) : 0;
-  __imp__sub_8221FC48(ctx, base);
+  hooks::NativeFrontEnd_TitleScreenUpdate(ctx, base);
   if (!title || guest::LoadU32(base, kTitleScreenPointer) != title) {
     return;
   }
@@ -69,11 +69,11 @@ extern "C" REX_FUNC(sub_82098DF0) {
       }
     }
     if (now != last) {
-      REXLOG_INFO("boot modes:{}", now);
+      SBX_LOG_INFO("boot modes:{}", now);
       last = now;
     }
   }
-  __imp__sub_82098DF0(ctx, base);
+  hooks::NativeFramework_SceneUpdate(ctx, base);
 }
 
 // StateTable::Handle (sub_82106410): r3 a handler set, r4 the message (id at
@@ -94,8 +94,8 @@ extern "C" REX_FUNC(sub_82106410) {
   hooks::NativeGameModes_Handle(ctx, base);
   uint32_t after = guest::LoadU32(base, set + 9604);
   if (log && after != before) {
-    REXLOG_INFO("boot modes: handler set {:08X} state {} -> {} on message {}", set, before,
-                after, message);
+    SBX_LOG_INFO("boot modes: handler set {:08X} state {} -> {} on message {}", set, before,
+                 after, message);
   }
   if (autosave) {
     hooks::Autosave_OnDispatch(ctx, base, set, message, before);
@@ -108,8 +108,8 @@ extern "C" REX_FUNC(sub_82106410) {
 extern "C" REX_FUNC(sub_82107D80) {
   REX_FUNC_PROLOGUE();
   if (SBX_GET(log_boot_modes)) {
-    REXLOG_INFO("boot modes: movie wait, this {:08X} +9608 {}", ctx.r3.u32,
-                guest::LoadU32(base, ctx.r3.u32 + 9608));
+    SBX_LOG_INFO("boot modes: movie wait, this {:08X} +9608 {}", ctx.r3.u32,
+                 guest::LoadU32(base, ctx.r3.u32 + 9608));
   }
   hooks::NativeBootMode_WaitForMovie(ctx, base);
 }

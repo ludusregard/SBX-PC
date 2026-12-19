@@ -117,9 +117,9 @@ GUEST_OFFSET(RequestSlot, destination, 88);
 // functions; only the count is read here.
 struct GuestSemaphore {
   u32_be handle;  // The kernel's (-1 none): closed by its destructor.
-  uint8_t unknown_4[28];
+  uint8_t lock[28];  // A critical section around the count.
   i32_be count;
-  uint8_t unknown_36[4];
+  u32_be unknown_36;  // 1 from Init.
 };
 GUEST_SIZE(GuestSemaphore, 40);
 
@@ -189,5 +189,19 @@ bool ReadOriginal(uint32_t id, std::vector<uint8_t>& out, std::string& error);
 // Called at Archive::Init: the native loader serves `id` from these bytes
 // when its TOC entry is a loose file. Only with --native_archive.
 void ServeFromHost(uint32_t id, std::shared_ptr<const std::vector<uint8_t>> bytes);
+
+// Held by a caller of Archive::Load from the call until it has written what
+// the request's callback reads (the serial, a loading state). The game writes
+// those after the call; a load from memory or a fast drive can finish first,
+// and then the callback finds no request and the load never ends. While any
+// hold is taken, the native loader keeps finished requests' callbacks back.
+// Holds nest; keep them short and never wait for a load inside one.
+class ArchiveCallbackHold {
+ public:
+  ArchiveCallbackHold();
+  ~ArchiveCallbackHold();
+  ArchiveCallbackHold(const ArchiveCallbackHold&) = delete;
+  ArchiveCallbackHold& operator=(const ArchiveCallbackHold&) = delete;
+};
 
 }  // namespace game

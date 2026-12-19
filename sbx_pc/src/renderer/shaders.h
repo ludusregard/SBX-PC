@@ -1,5 +1,5 @@
-// Xenos microcode to SPIR-V: a game shader's GLSL port, else the SDK's
-// translator. Cached by MicrocodeHash.
+// The game's shader microcode to SPIR-V: its GLSL port (else, until ReXGlue
+// is cut, the SDK's translator). Cached by MicrocodeHash.
 
 #pragma once
 
@@ -10,10 +10,85 @@
 #include <vector>
 
 #include "renderer/gpu/gpu.h"
+#include "renderer/gpu_defs.h"
 
 namespace renderer {
 
 enum class ShaderStage { kVertex, kPixel };
+
+// The constants every draw passes the shaders besides the game's (the
+// ports' interface, tools/shader_port/xe_interface.glsl, in the layout the
+// SDK's translator gave it). The renderer sets the first fields; the rest
+// are the layout's.
+struct ShaderSystemConstants {
+  uint32_t flags;  // ShaderFlags
+  uint32_t vertex_index_load_address;
+  guest_gpu::Endian vertex_index_endian;
+  uint32_t line_loop_closing_index;
+  int32_t vertex_base_index;
+  uint32_t vertex_index_reset;
+  uint32_t compute_memexport_vertex_count;
+  float user_clip_planes[6][4];
+
+  float ndc_scale[3];
+  float point_vertex_diameter_min;  // SBX: the sprite mode (docs/shaders.md)
+
+  float ndc_offset[3];
+  float point_vertex_diameter_max;  // SBX: the sprite glow
+
+  // SBX: a ported course's fog: red and green, blue and its start, 1 / its
+  // depth as a float's bits (passes*.cpp; materials/course_fog.glsl).
+  float point_constant_diameter[2];
+  float point_screen_diameter_to_ndc_radius[2];
+  uint32_t textures_resolution_scaled;
+
+  // Each texture fetch constant's post-swizzle signs, a byte each.
+  uint32_t texture_swizzled_signs[8];
+  uint32_t texture_swizzles[16];
+
+  float alpha_test_reference;
+  uint32_t alpha_to_mask;  // SBX: past what distance a fog hides, a float's bits
+  uint32_t edram_32bpp_tile_pitch_dwords_scaled;
+  uint32_t edram_depth_base_dwords_scaled;
+
+  // Each render target's 2^exponent bias, as a float.
+  float color_exp_bias[4];
+
+  float edram_poly_offset_front_scale;
+  float edram_poly_offset_back_scale;
+  float edram_poly_offset_front_offset;
+  float edram_poly_offset_back_offset;
+
+  uint32_t edram_stencil_front[2];
+  uint32_t edram_stencil_back[2];
+
+  uint32_t edram_rt_base_dwords_scaled[4];
+  uint32_t edram_rt_format_flags[4];
+  uint32_t edram_rt_blend_factors_ops[4];
+  uint32_t edram_rt_keep_mask[4][2];
+  float edram_rt_clamp[4][4];
+  float edram_blend_constant[4];
+
+  uint32_t vertex_index_min;
+  uint32_t vertex_index_max;
+  float tessellation_factor_range_min;
+  float tessellation_factor_range_max;
+};
+
+// ShaderSystemConstants::flags. Bits 30 and 31 are SBX's own (passes*.cpp).
+enum ShaderFlags : uint32_t {
+  kShaderFlagComputeOrPrimitiveVertexIndexLoad = 1u << 1,
+  kShaderFlagXYDividedByW = 1u << 8,
+  kShaderFlagZDividedByW = 1u << 9,
+  kShaderFlagWNotReciprocal = 1u << 10,
+  kShaderFlagPrimitivePolygonal = 1u << 11,
+  kShaderFlagPrimitiveLine = 1u << 12,
+  // The alpha test's function: three bits (less, equal, greater) from here.
+  kShaderFlagAlphaPassIfLessShift = 16,
+  kShaderFlagConvertColor0ToGamma = 1u << 19,
+  // The first bit the layout leaves free.
+  kShaderFlagFirstFree = 30,
+};
 
 struct ShaderTexture {
   uint32_t fetch_constant;
@@ -47,7 +122,14 @@ struct TranslatedShader {
   // Fetch constant and stride in words.
   std::vector<std::pair<uint32_t, uint32_t>> vertex_strides;
   uint32_t writes_color_targets = 0;  // a bit per target
+  // A pixel shader with XE_NO_ALPHA_TEST (specialization constant 902,
+  // shaders/game/xe_interface.glsl): its alpha test can be specialized out.
+  bool alpha_test_constant = false;
   gpu::Shader* module = nullptr;  // created by the renderer
+  // The renderer's draws: its texture binding layout, and the last frame
+  // its pixel shader was noted drawing into the main view (passes).
+  mutable gpu::BindingLayout* texture_layout = nullptr;
+  mutable uint64_t main_view_frame = 0;
 };
 
 struct ShaderFeatures {

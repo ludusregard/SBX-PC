@@ -1,16 +1,24 @@
 // Track sets, skeletons and the primitive drawer (--native_model_animation).
 // The primitive drawer's shaders are compiled by the game's compiler; the
 // renderer draws its own ports for them (shaders/boot/). Curve key
-// interpolation is still recompiled.
+// interpolation is native too.
 
 #include "game/model_animation.h"
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/model.h"
+#include "game/render_services.h"
+#include "game/vector_unit.h"
+
+#include <cmath>
 
 SBX_SETTING_BOOL(native_model_animation, true, "Overrides", "Scene", "Model animation.");
 
 namespace {
+using game::SkeletonBaseConstruct;
+using game::SkeletonFreeNodeValues;
+using game::SkeletonBaseDestruct;
 
 using game::AnimationChannel;
 using game::AnimationKey;
@@ -21,6 +29,7 @@ using game::TrackSetReleaseArray;
 using game::NodeState;
 using game::PrimitiveDrawer;
 using game::Skeleton;
+using game::SkeletonBase;
 using game::SkeletonCursor;
 using game::SkeletonNodeEntry;
 using game::TrackValue16;
@@ -33,6 +42,7 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 using guest::i32_be;
+using guest::f32_be;
 using guest::u32_be;
 
 // sub_82586FC0's record; a physical pad's +168 and +180.
@@ -94,6 +104,40 @@ void DeleteCountedArray(Guest& g, uint32_t values) {
 
 // --- Track sets ---
 
+// The +384 set's tracks (352 bytes each). Track -1's start is the section's.
+game::AnimationTrack208* TrackSet208Track(TrackSet* set, int32_t index) {
+  if (!set->HasSection()) {
+    return nullptr;
+  }
+  return Element<game::AnimationTrack208>(set->tracks.address, uint32_t(index));
+}
+
+float TrackSet208StartTime(TrackSet* set, int32_t track) {
+  if (!set->HasSection()) {
+    return 0.0f;
+  }
+  return track == -1 ? float(set->section->start_time) : float(TrackSet208Track(set, track)->start_time);
+}
+
+// TrackSet208::SetupTrack (sub_82587020): the track's rows and words into its value.
+void TrackSet208SetupTrack(TrackSet* set, int32_t index) {
+  if (!set->HasSection()) {
+    return;
+  }
+  TrackValue208* value = Element<TrackValue208>(set->values, uint32_t(index));
+  const game::AnimationTrack208* track = TrackSet208Track(set, index);
+  for (int i = 0; i < 7; i++) {
+    value->rows[4 + i] = track->rows[i];
+  }
+  for (int i = 0; i < 4; i++) {
+    value->unknown_176[i].raw = track->unknown_176[i].raw;
+  }
+  value->unknown_192.raw = track->unknown_212.raw;
+  value->unknown_200 = uint32_t(track->unknown_216);
+}
+
+
+
 void TrackSetClear(TrackSet* set) {
   set->section = nullptr;
   set->track_count = nullptr;
@@ -127,11 +171,61 @@ float TrackSetEndTime(TrackSet* set, int32_t track) {
   return track == -1 ? float(set->section->end_time) : float(set->Track(track).end_time);
 }
 
-// Curve::Sample (still recompiled).
-float SampleCurve(Guest& g, TrackSet* set, AnimationChannel* channel, float time) {
-  g.ctx.f1.f64 = double(time);
-  g.Call(sub_82587678, set, channel->keys, uint32_t(channel->key_count));  // Curve::Sample
-  return float(g.ctx.f1.f64);
+// Key::Interpolate (sub_8258BE78): the curve's value at `time` between the
+// key and the next: a line (flag 2), a step (flag 8, the key's value), else
+// a Hermite curve from the key's out tangent and the next key's in tangent.
+float KeyInterpolate(Guest& g, const AnimationKey* key, const AnimationKey* next, double time) {
+  g.ctx.fpscr.disableFlushMode();
+  constexpr uint32_t kLinear = 2;
+  constexpr uint32_t kStep = 8;
+  const uint32_t flags = key->flags;
+  if ((flags & kLinear) != 0) {
+    const float slope = float(float(next->value) - float(key->value)) / float(float(next->time) - float(key->time));
+    return float(std::fma(double(slope), double(float(time - double(float(key->time)))), double(float(key->value))));
+  }
+  if ((flags & kStep) != 0) {
+    return key->value;
+  }
+  const float elapsed = float(time - double(float(key->time)));
+  const float span = float(next->time) - float(key->time);
+  const float rise = float(key->value) - float(next->value);
+  const float u = elapsed / span;
+  const float u1 = u - 1.0f;
+  const float in_term = float(next->in_tangent) * u;
+  const float shape = float(std::fma(double(u1), 2.0, -1.0));
+  const float tangents = float(std::fma(double(float(key->out_tangent)), double(u1), double(in_term)));
+  const float weight = u1 * elapsed;
+  const float rise_term = float(float(rise * shape) * u) * u;
+  return float(std::fma(double(tangents), double(weight), double(rise_term))) + float(key->value);
+}
+
+// Curve::Sample (sub_82587678): the value at `time` from keys sorted by
+// time; past the last key its value; on a key its value; between two keys
+// Key::Interpolate (recompiled), which leaves the value in f1.
+double CurveSample(Guest& g, uint32_t keys, int32_t count, double time) {
+  auto key = [&](int32_t index) { return Element<AnimationKey>(keys, index); };
+  if (count <= 1) {
+    return float(key(0)->value);
+  }
+  const AnimationKey* last = key(count - 1);
+  if (!(time < double(float(last->time)))) {
+    return float(last->value);
+  }
+  int32_t next = 1;
+  if (!(time < double(float(key(next)->time)))) {
+    do {
+      next++;
+    } while (time >= double(float(key(next)->time)));
+  }
+  if (time == double(float(key(next)->time))) {
+    return float(key(next)->value);
+  }
+  return KeyInterpolate(g, key(next - 1), key(next), time);
+}
+
+float SampleCurve(Guest& g, TrackSet* /*set*/, AnimationChannel* channel, float time) {
+  return float(CurveSample(g, AddressOf(channel->keys), int32_t(uint32_t(channel->key_count)),
+                           double(time)));
 }
 
 // The +304 set: starts from (0, 0, 1).
@@ -223,39 +317,8 @@ void SkeletonCursorView(SkeletonCursor* cursor, uint32_t section) {
   cursor->unknown_16 = 0;
 }
 
-void SkeletonBaseConstruct(Guest& g, Skeleton* skeleton) {
-  skeleton->vtable = Skeleton::kBaseVtable;
-  skeleton->matrix.right.w = 1.0f;
-  skeleton->matrix.up.w = 1.0f;
-  skeleton->matrix.forward.w = 1.0f;
-  skeleton->matrix.position.w = 1.0f;
-  g.Call(sub_82587918, &skeleton->node_file);  // Clears the view's first word.
-  skeleton->matrix = game::Matrix{{1.0f, 0.0f, 0.0f, 0.0f},
-                                  {0.0f, 1.0f, 0.0f, 0.0f},
-                                  {0.0f, 0.0f, 1.0f, 0.0f},
-                                  {0.0f, 0.0f, 0.0f, 1.0f}};
-  skeleton->cursors = nullptr;
-  skeleton->own_matrices = 0;
-  skeleton->node_states = nullptr;
-  skeleton->bone_states = nullptr;
-  skeleton->bone_matrices = nullptr;
-  skeleton->matrices = 0;
-  skeleton->unknown_152 = 0;
-  skeleton->root_index = 0;
-  skeleton->instance_count = 0;
-}
 
-void SkeletonBaseDestruct(Guest& g, Skeleton* skeleton) {
-  skeleton->vtable = Skeleton::kBaseVtable;
-  SkeletonBaseFree(g, skeleton);
-}
 
-void SkeletonFreeNodeValues(Guest& g, Skeleton* skeleton) {
-  if (skeleton->node_values.address != 0) {
-    DeleteArray(g, skeleton->node_values.address);
-  }
-  skeleton->node_values = nullptr;
-}
 
 // Searches from the cursor's key pair, wrapping to the first. Clamps to the
 // first and last keys.
@@ -286,9 +349,7 @@ float CursorCurveSample(Guest& g, uint32_t keys, i32_be* cursor, int32_t count, 
       next = key(1);
     }
   }
-  g.ctx.f1.f64 = double(time);
-  g.Call(sub_8258BE78, previous, next);  // Key::Interpolate
-  return float(g.ctx.f1.f64);
+  return KeyInterpolate(g, previous, next, double(time));
 }
 
 // --- Primitive drawer ---
@@ -316,8 +377,8 @@ GUEST_OFFSET(PrimitiveInitFrame, constants_out, 92);
 GUEST_OFFSET(PrimitiveInitFrame, buffers, 96);
 
 // D3DX buffer vtable slots 3 and 2.
-uint32_t BufferPointer(Guest& g, uint32_t buffer) { return g.CallVirtual(At<u32_be>(buffer), 3); }
-void ReleaseBuffer(Guest& g, uint32_t buffer) { g.CallVirtual(At<u32_be>(buffer), 2); }
+uint32_t BufferPointer(Guest& g, uint32_t buffer) { return g.CallVirtual(At<u32_be>(buffer), game::GpuBufferSlots::kPointer); }
+void ReleaseBuffer(Guest& g, uint32_t buffer) { g.CallVirtual(At<u32_be>(buffer), game::GpuBufferSlots::kRelease); }
 
 // Compiles with the game's D3DXCompileShader. The vertex and pixel loops
 // use the two frame words the other way round.
@@ -334,7 +395,7 @@ void CompilePrimitiveShader(Guest& g, PrimitiveInitFrame* frame, PrimitiveShader
     ReleaseBuffer(g, *errors_out);
   }
   if (*shader_out == 0) {
-    return;  // Never written (see Init): the original would call through it.
+    return;  // A failed compile on a 0 frame word: the original would call through 0.
   }
   const uint32_t code = BufferPointer(g, *shader_out);
   entry->shader = g.Call(create, code);
@@ -343,18 +404,16 @@ void CompilePrimitiveShader(Guest& g, PrimitiveInitFrame* frame, PrimitiveShader
 
 // PrimitiveDrawer::Init: vtable slot 0, once at boot.
 void PrimitiveDrawerInit(Guest& g, PrimitiveDrawer* drawer) {
+  guest::StackFrame stack(g.ctx, kPrimitiveInitFrame);
+  PrimitiveInitFrame* frame = At<PrimitiveInitFrame>(stack.Local(0));
   u32_be* declaration = At<u32_be>(drawer->declaration);
   *declaration = g.Call(sub_822A5F28, kPrimitiveElements);  // CreateVertexDeclaration
   if (*declaration == 0) {
     g.Call(sub_82293CB8, kDeclarationError);  // OutputDebugStringA
   }
-  guest::StackFrame stack(g.ctx, kPrimitiveInitFrame);
-  PrimitiveInitFrame* frame = At<PrimitiveInitFrame>(stack.Local(0));
-  // The out words are cleared first: the compiler only writes them, and a
-  // failed compile that left one unwritten would have handed the original
-  // whatever was on its stack.
-  frame->buffers[0] = 0;
-  frame->buffers[1] = 0;
+  // The out words are the frame's: the compiler only writes them, and a
+  // failed compile that leaves one unwritten hands on what the stack held,
+  // as in the original.
   for (int i = 0; i < kPrimitiveVertexShaderCount; i++) {
     CompilePrimitiveShader(g, frame, Element<PrimitiveShader>(kPrimitiveVertexShaders, i),
                            kVertexProfile, &frame->buffers[1], &frame->buffers[0],
@@ -394,6 +453,23 @@ void PrimitiveDrawerDraw(Guest& g, PrimitiveDrawer* drawer, uint32_t device, uin
 }  // namespace
 
 namespace game {
+
+// TrackSet::ApplyMaterial (sub_82586878): the components the channels wrote
+// into `out`; the fourth as 1 minus its value.
+void TrackSetApplyMaterial(TrackSet* set, guest::f32_be* out, uint32_t index) {
+  if (!set->HasSection()) {
+    return;
+  }
+  const TrackValue32* value = Element<TrackValue32>(set->values, index);
+  for (int i = 0; i < 3; i++) {
+    if (value->written & (1u << i)) {
+      out[i].raw = value->floats[i].raw;
+    }
+  }
+  if (value->written & 8u) {
+    out[3] = 1.0f - float(value->floats[3]);
+  }
+}
 
 void TrackSetConstruct(TrackSet* set) {
   TrackSetClear(set);
@@ -485,9 +561,8 @@ void TrackSetSetup208(Guest& g, TrackSet* set, uint32_t section) {
   }
   set->values = values;
   for (int32_t i = 0; i < int32_t(count) && set->values != 0; i++) {
-    g.Call(sub_8258BDC8, set, -1);  // TrackSet208::StartTime
-    Element<TrackValue208>(set->values, i)->time = float(g.ctx.f1.f64);
-    g.Call(sub_82587020, set, i);  // TrackSet208::SetupTrack
+    Element<TrackValue208>(set->values, i)->time = TrackSet208StartTime(set, -1);
+    TrackSet208SetupTrack(set, i);
   }
 }
 
@@ -508,7 +583,7 @@ void SkeletonCursorClear(SkeletonCursor* cursor) {
 }
 
 // Frees what SkeletonBase::SetUp made.
-void SkeletonBaseFree(Guest& g, Skeleton* skeleton) {
+void SkeletonBaseFree(Guest& g, SkeletonBase* skeleton) {
   if (skeleton->cursors.address != 0) {
     DeleteArray(g, skeleton->cursors.address);
   }
@@ -579,6 +654,174 @@ void SkeletonApplyAnimation(Guest& g, Skeleton* skeleton) {
       channel = channel->Next();
     }
   }
+}
+
+// Skeleton::UpdateMatrices
+void SkeletonUpdateMatrices(Guest& g, Skeleton* skeleton) {
+  if (skeleton->node_values.address != 0) {
+    game::SkeletonUpdateNodeMatrices(g, skeleton);
+  }
+}
+
+void SkeletonBaseDestruct(Guest& g, SkeletonBase* skeleton) {
+  skeleton->vtable = SkeletonBase::kVtable;
+  SkeletonBaseFree(g, skeleton);
+}
+
+void SkeletonFreeNodeValues(Guest& g, Skeleton* skeleton) {
+  if (skeleton->node_values.address != 0) {
+    DeleteArray(g, skeleton->node_values.address);
+  }
+  skeleton->node_values = nullptr;
+}
+
+void SkeletonBaseConstruct(Guest& g, SkeletonBase* skeleton) {
+  skeleton->vtable = SkeletonBase::kVtable;
+  skeleton->matrix.right.w = 1.0f;
+  skeleton->matrix.up.w = 1.0f;
+  skeleton->matrix.forward.w = 1.0f;
+  skeleton->matrix.position.w = 1.0f;
+  g.Call(sub_82587918, &skeleton->node_file);  // Clears the view's first word.
+  skeleton->matrix = game::Matrix{{1.0f, 0.0f, 0.0f, 0.0f},
+                                  {0.0f, 1.0f, 0.0f, 0.0f},
+                                  {0.0f, 0.0f, 1.0f, 0.0f},
+                                  {0.0f, 0.0f, 0.0f, 1.0f}};
+  skeleton->cursors = nullptr;
+  skeleton->own_matrices = 0;
+  skeleton->node_states = nullptr;
+  skeleton->bone_states = nullptr;
+  skeleton->bone_matrices = nullptr;
+  skeleton->matrices = 0;
+  skeleton->stepped = 0;
+  skeleton->root_index = 0;
+  skeleton->instance_count = 0;
+}
+
+
+// --- Vector tests ---
+
+// sub_8257F7E8: the axis (0 x, 1 y, 2 z) of the vector's largest magnitude;
+// ties go to the later axis.
+uint32_t LargestAxis(const Vector* v) {
+  const float x = std::fabs(float(v->x));
+  const float y = std::fabs(float(v->y));
+  if (x > y) {
+    return x > std::fabs(float(v->z)) ? 0 : 2;
+  }
+  return y > std::fabs(float(v->z)) ? 1 : 2;
+}
+
+// sub_8257F830: whether the two directions are parallel (either way): the
+// dot of the normalized vectors (the vector unit's) within `tolerance` of 1
+// in magnitude.
+bool Parallel(guest::Guest& g, const Vector* a, const Vector* b, double tolerance) {
+  vu::VectorFloats(g);
+  const vu::Vec unit_b = vu::Normalize(vu::Load(*b));
+  const vu::Vec unit_a = vu::Normalize(vu::Load(*a));
+  const float dot = vu::X(vu::Dot3(unit_a, unit_b));
+  vu::ScalarFloats(g);
+  const float magnitude = std::fabs(dot);
+  if (magnitude > 1.0f) {
+    return !(double(magnitude - 1.0f) > tolerance);
+  }
+  return !(double(1.0f - magnitude) > tolerance);
+}
+
+
+// --- Quaternions ---
+
+namespace {
+
+constexpr float kShortAxis = 1e-5f;  // 0x82002A20: shorter axes count as none.
+
+using game::vu::Cross;
+
+float MultiplyAdd(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
+
+// x^2 + y^2 + z^2 with the scalar unit's fused steps, y's first.
+float LengthSquaredYXZ(const Vector& v) {
+  return MultiplyAdd(v.z, v.z, MultiplyAdd(v.x, v.x, v.y * v.y));
+}
+
+// The vector unit loads and stores 16-byte aligned.
+Vector* AlignedVector(const Vector* v) { return At<Vector>(AddressOf(v) & ~0xFu); }
+
+}  // namespace
+
+// sub_8257FDB0: the rotation by `angle` radians about the axis (normalized
+// first) as a quaternion (x, y, z, w); no rotation for an axis of no length.
+Vector* QuaternionAroundAxis(Guest& g, Vector* out, const Vector* axis, double angle) {
+  vu::ScalarFloats(g);
+  if (!(LengthSquaredYXZ(*axis) > kShortAxis)) {
+    out->x = 0.0f;
+    out->y = 0.0f;
+    out->z = 0.0f;
+    out->w = 1.0f;
+    return out;
+  }
+  const float half = float(angle * double(0.5f));
+  float sine, cosine;
+  SinCos(double(half), &sine, &cosine);
+  vu::VectorFloats(g);
+  Vector unit;
+  vu::Store(unit, vu::Normalize(vu::Load(*AlignedVector(axis))));
+  const vu::Vec axis_and_one = vu::Make(unit.x, unit.y, unit.z, 1.0f);
+  vu::Store(*AlignedVector(out), vu::Multiply(axis_and_one, vu::Make(sine, sine, sine, cosine)));
+  return out;
+}
+
+// sub_8257FEB0: the shortest rotation turning direction `from` onto `to`
+// as a quaternion: about from x to by the angle between them. Opposite
+// directions turn about an axis square to `from`; no rotation when either
+// has no length.
+Vector* QuaternionBetween(Guest& g, Vector* out, const Vector* from, const Vector* to) {
+  constexpr uint32_t kFrameBytes = 176;
+  constexpr uint32_t kAxisOffset = 80;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  vu::ScalarFloats(g);
+  out->x = 0.0f;
+  out->y = 0.0f;
+  out->z = 0.0f;
+  out->w = 1.0f;
+  const float from_length = float(std::sqrt(double(LengthSquaredYXZ(*from))));
+  const float to_length = float(std::sqrt(double(LengthSquaredYXZ(*to))));
+  const float lengths = from_length * to_length;
+  if (!(std::fabs(lengths) > kShortAxis)) {
+    return out;
+  }
+  vu::VectorFloats(g);
+  const float dot = vu::X(vu::Dot3(vu::Load(*AlignedVector(from)), vu::Load(*AlignedVector(to))));
+  vu::ScalarFloats(g);
+  const float cosine = dot / lengths;
+  float clamped = cosine;
+  if (cosine < -1.0f) {
+    clamped = -1.0f;
+  } else if (cosine > 1.0f) {
+    clamped = 1.0f;
+  }
+  const float angle = float(crt::ArcCos(g, double(clamped)));
+  Vector* axis = At<Vector>(frame.Local(kAxisOffset));
+  vu::VectorFloats(g);
+  vu::Store(*axis, Cross(vu::Load(*AlignedVector(from)), vu::Load(*AlignedVector(to))));
+  vu::ScalarFloats(g);
+  if (cosine < 0.0f) {
+    const float axis_length = float(std::sqrt(double(MultiplyAdd(axis->x, axis->x,
+                                                                 MultiplyAdd(axis->y, axis->y, axis->z * axis->z)))));
+    if (axis_length < kShortAxis) {
+      // Opposite: any axis square to `from`, its largest element swapped with the next.
+      const uint32_t largest = LargestAxis(from);
+      const uint32_t next = (largest + 1) % 3;
+      const uint32_t last = (largest + 2) % 3;
+      const f32_be* from_elements = &from->x;
+      f32_be* axis_elements = &axis->x;
+      const float next_value = from_elements[next];
+      const float largest_value = from_elements[largest];
+      axis_elements[largest] = -next_value;
+      axis_elements[next] = largest_value;
+      axis_elements[last] = 0.0f;
+    }
+  }
+  return QuaternionAroundAxis(g, out, axis, double(angle));
 }
 
 }  // namespace game
@@ -681,6 +924,27 @@ extern "C" REX_FUNC(sub_825867D8) {
 
 // Model::Animate (sub_8257A460): not an override, since subtick's wrapper in
 // subtick/per_frame_logic.cpp owns the address and calls this.
+// r3 the vector.
+extern "C" REX_FUNC(sub_8257F7E8) {
+  SBX_ANIMATION_FALLBACK(sub_8257F7E8)
+  (void)g;
+  ctx.r3.u64 = game::LargestAxis(At<game::Vector>(ctx.r3.u32));
+}
+
+// r3 and r4 the vectors, f1 the tolerance.
+extern "C" REX_FUNC(sub_8257F830) {
+  SBX_ANIMATION_FALLBACK(sub_8257F830)
+  ctx.r3.u64 = game::Parallel(g, At<game::Vector>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32), ctx.f1.f64)
+                   ? 1
+                   : 0;
+}
+
+// Key::Interpolate: r3 the key, r4 the next, f1 the time; the value in f1.
+extern "C" REX_FUNC(sub_8258BE78) {
+  SBX_ANIMATION_FALLBACK(sub_8258BE78)
+  ctx.f1.f64 = double(KeyInterpolate(g, At<AnimationKey>(ctx.r3.u32), At<AnimationKey>(ctx.r4.u32), ctx.f1.f64));
+}
+
 namespace hooks {
 void NativeModelAnimation_Animate(PPCContext& ctx, uint8_t* base);
 }
@@ -699,7 +963,7 @@ void hooks::NativeModelAnimation_Animate(PPCContext& ctx, uint8_t* base) {
 // SkeletonBase::SkeletonBase
 extern "C" REX_FUNC(sub_8257F918) {
   SBX_ANIMATION_FALLBACK(sub_8257F918)
-  Skeleton* skeleton = At<Skeleton>(ctx.r3.u32);
+  SkeletonBase* skeleton = At<SkeletonBase>(ctx.r3.u32);
   SkeletonBaseConstruct(g, skeleton);
   ctx.r3.u64 = AddressOf(skeleton);
 }
@@ -718,7 +982,31 @@ extern "C" REX_FUNC(sub_8257F180) {
 
 extern "C" REX_FUNC(sub_82580088) {
   SBX_ANIMATION_FALLBACK(sub_82580088)
-  SkeletonBaseDestruct(g, At<Skeleton>(ctx.r3.u32));
+  SkeletonBaseDestruct(g, At<SkeletonBase>(ctx.r3.u32));
+}
+
+// Skeleton's and SkeletonBase's deleting destructors (vtable slot 0): r4 the
+// flags (1 frees it).
+extern "C" REX_FUNC(sub_8257F398) {
+  SBX_ANIMATION_FALLBACK(sub_8257F398)
+  Skeleton* skeleton = At<Skeleton>(ctx.r3.u32);
+  const uint32_t flags = ctx.r4.u32;
+  game::SkeletonDestruct(g, skeleton);
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, skeleton);  // operator delete
+  }
+  ctx.r3.u64 = AddressOf(skeleton);
+}
+
+extern "C" REX_FUNC(sub_82580D00) {
+  SBX_ANIMATION_FALLBACK(sub_82580D00)
+  SkeletonBase* skeleton = At<SkeletonBase>(ctx.r3.u32);
+  const uint32_t flags = ctx.r4.u32;
+  SkeletonBaseDestruct(g, skeleton);
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, skeleton);  // operator delete
+  }
+  ctx.r3.u64 = AddressOf(skeleton);
 }
 
 // SkeletonBase::Free
@@ -760,10 +1048,7 @@ extern "C" REX_FUNC(sub_8257F038) {
 // Skeleton::UpdateMatrices
 extern "C" REX_FUNC(sub_8257F058) {
   SBX_ANIMATION_FALLBACK(sub_8257F058)
-  Skeleton* skeleton = At<Skeleton>(ctx.r3.u32);
-  if (skeleton->node_values.address != 0) {
-    game::SkeletonUpdateNodeMatrices(g, skeleton);
-  }
+  game::SkeletonUpdateMatrices(g, At<Skeleton>(ctx.r3.u32));
 }
 
 // Skeleton::ApplyAnimation
@@ -821,4 +1106,157 @@ extern "C" REX_FUNC(sub_82586FC0) {
   record->unknown_0 = 0.0f;
   record->unknown_4[0] = 0;
   record->unknown_4[1] = 0;
+}
+
+// --- The primitive drawer's other virtuals (vtable 0x8206EFB4) ---
+
+namespace {
+
+// Slot 1: the declaration and the shaders released (left in place).
+void PrimitiveDrawerRelease(Guest& g, PrimitiveDrawer* drawer) {
+  if (const uint32_t declaration = *At<u32_be>(drawer->declaration)) {
+    g.Call(sub_822A3DB8, declaration);  // Resource::Release
+  }
+  for (int i = 0; i < kPrimitiveVertexShaderCount; i++) {
+    if (const uint32_t shader = Element<PrimitiveShader>(kPrimitiveVertexShaders, i)->shader) {
+      g.Call(sub_822A3DB8, shader);
+    }
+  }
+  for (int i = 0; i < kPrimitivePixelShaderCount; i++) {
+    if (const uint32_t shader = Element<PrimitiveShader>(kPrimitivePixelShaders, i)->shader) {
+      g.Call(sub_822A3DB8, shader);
+    }
+  }
+}
+
+// Slot 4: indexed vertices (24 bytes each) and 16-bit indices (format 1)
+// or 32-bit ones, copied into the device's buffers. Begin's out words are
+// on the original's frame.
+void PrimitiveDrawerDrawIndexed(Guest& g, PrimitiveDrawer* drawer, uint32_t device, uint32_t type,
+                                uint32_t vertices, uint32_t vertex_count, uint32_t indices,
+                                uint32_t index_count, uint32_t index_format) {
+  constexpr uint32_t kIndex16Format = 1;
+  constexpr uint32_t kIndex32Format = 6;
+  g.Call(sub_822A5F08, device, *At<u32_be>(drawer->declaration));  // SetVertexDeclaration
+  guest::StackFrame frame(g.ctx, 176);
+  const uint32_t vertex_to = frame.Local(96);
+  const uint32_t index_to = frame.Local(100);
+  *At<u32_be>(vertex_to) = 0;
+  *At<u32_be>(index_to) = 0;
+  const bool short_indices = int32_t(index_format) == 1;
+  *At<u32_be>(frame.Local(84)) = vertex_to;  // The ninth argument, on the stack.
+  const uint32_t failed = g.Call(sub_825A35F0, device, type, 0u, vertex_count, index_count,
+                                 short_indices ? kIndex16Format : kIndex32Format,
+                                 kPrimitiveVertexBytes, index_to);  // BeginIndexedVertices
+  if (failed != 0) {
+    return;
+  }
+  g.Call(sub_8258CB90, uint32_t(*At<u32_be>(vertex_to)), vertices,
+         vertex_count * kPrimitiveVertexBytes);  // memcpy (wrapped)
+  g.Call(sub_8258CB90, uint32_t(*At<u32_be>(index_to)), indices,
+         (short_indices ? 2 : 4) * index_count);
+  g.Call(sub_825A3AE0, device);  // EndVertices
+}
+
+// DebugPrintf (sub_82586A00): formatted into a 4,112-byte buffer on its
+// frame (vsprintf) and printed. The variable arguments are spilled into the
+// caller's frame, as the original does.
+void DebugPrintf(Guest& g, uint32_t format) {
+  PPCContext& ctx = g.ctx;
+  const PPCRegister* registers[] = {&ctx.r4, &ctx.r5, &ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
+  for (int i = 0; i < 7; i++) {
+    *At<guest::be<uint64_t>>(ctx.r1.u32 + 24 + 8 * i) = registers[i]->u64;
+  }
+  const uint32_t arguments = ctx.r1.u32 + 24;
+  guest::StackFrame frame(ctx, 4208);
+  const uint32_t text = frame.Local(96);
+  *At<u32_be>(frame.Local(80)) = arguments;
+  g.Call(sub_8258C930, text, format, arguments);  // vsprintf
+  g.Call(sub_82293CB8, text);                     // OutputDebugStringA
+}
+
+}  // namespace
+
+// PrimitiveDrawer::~PrimitiveDrawer: its 4-byte block freed.
+extern "C" REX_FUNC(sub_82586AA8) {
+  SBX_ANIMATION_FALLBACK(sub_82586AA8)
+  PrimitiveDrawer* drawer = At<PrimitiveDrawer>(ctx.r3.u32);
+  drawer->vtable = PrimitiveDrawer::kVtable;
+  g.Call(sub_8258C868, uint32_t(drawer->declaration));  // operator delete
+}
+
+// Slot 5, the deleting destructor: r4 the flags.
+extern "C" REX_FUNC(sub_82586AC0) {
+  SBX_ANIMATION_FALLBACK(sub_82586AC0)
+  PrimitiveDrawer* drawer = At<PrimitiveDrawer>(ctx.r3.u32);
+  const uint32_t flags = ctx.r4.u32;
+  drawer->vtable = PrimitiveDrawer::kVtable;
+  g.Call(sub_8258C868, uint32_t(drawer->declaration));  // operator delete
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, drawer);
+  }
+  ctx.r3.u64 = AddressOf(drawer);
+}
+
+// PrimitiveDrawer::Release (slot 1)
+extern "C" REX_FUNC(sub_82586CF8) {
+  SBX_ANIMATION_FALLBACK(sub_82586CF8)
+  PrimitiveDrawerRelease(g, At<PrimitiveDrawer>(ctx.r3.u32));
+}
+
+// PrimitiveDrawer::DrawIndexed (slot 4): r4 the device, r5 the type, r6 the
+// vertices, r7 their count, r8 the indices, r9 their count, r10 the format.
+extern "C" REX_FUNC(sub_82586EF8) {
+  SBX_ANIMATION_FALLBACK(sub_82586EF8)
+  PrimitiveDrawerDrawIndexed(g, At<PrimitiveDrawer>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                             ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32);
+}
+
+extern "C" REX_FUNC(sub_82586A00) {
+  SBX_ANIMATION_FALLBACK(sub_82586A00)
+  DebugPrintf(g, ctx.r3.u32);
+}
+
+// Curve::Sample: r4 the keys, r5 their count, f1 the time; f1 back.
+extern "C" REX_FUNC(sub_82587678) {
+  SBX_ANIMATION_FALLBACK(sub_82587678)
+  ctx.f1.f64 = CurveSample(g, ctx.r4.u32, ctx.r5.s32, ctx.f1.f64);
+}
+
+// TrackSet::ApplyMaterial: r4 the four floats, r5 the track.
+extern "C" REX_FUNC(sub_82586878) {
+  SBX_ANIMATION_FALLBACK(sub_82586878)
+  game::TrackSetApplyMaterial(At<TrackSet>(ctx.r3.u32), At<f32_be>(ctx.r4.u32), ctx.r5.u32);
+}
+
+// TrackSet208::StartTime: r4 the track or -1; f1 back.
+extern "C" REX_FUNC(sub_8258BDC8) {
+  SBX_ANIMATION_FALLBACK(sub_8258BDC8)
+  ctx.f1.f64 = double(TrackSet208StartTime(At<TrackSet>(ctx.r3.u32), ctx.r4.s32));
+}
+
+// TrackSet208::Track: r4 the track; 0 without a section.
+extern "C" REX_FUNC(sub_8258BE08) {
+  SBX_ANIMATION_FALLBACK(sub_8258BE08)
+  ctx.r3.u64 = AddressOf(TrackSet208Track(At<TrackSet>(ctx.r3.u32), ctx.r4.s32));
+}
+
+// TrackSet208::SetupTrack: r4 the track.
+extern "C" REX_FUNC(sub_82587020) {
+  SBX_ANIMATION_FALLBACK(sub_82587020)
+  TrackSet208SetupTrack(At<TrackSet>(ctx.r3.u32), ctx.r4.s32);
+}
+
+// Quaternion::FromAxisAngle: r3 out, r4 the axis, f1 the angle; r3 out.
+extern "C" REX_FUNC(sub_8257FDB0) {
+  SBX_ANIMATION_FALLBACK(sub_8257FDB0)
+  ctx.r3.u64 = AddressOf(game::QuaternionAroundAxis(g, At<game::Vector>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32),
+                                                       ctx.f1.f64));
+}
+
+// Quaternion::Between: r3 out, r4 from, r5 to; r3 out.
+extern "C" REX_FUNC(sub_8257FEB0) {
+  SBX_ANIMATION_FALLBACK(sub_8257FEB0)
+  ctx.r3.u64 = AddressOf(game::QuaternionBetween(g, At<game::Vector>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32),
+                                                  At<game::Vector>(ctx.r5.u32)));
 }

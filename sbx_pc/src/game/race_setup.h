@@ -555,11 +555,22 @@ void FromBuild(guest::Guest& g, Car* car, const CarBuild* build);
 void SetDecalScaleX(Decal* decal, float scale);
 // Stages::SetWord4 (sub_820FFBD8): stage -1 is the one being built.
 void StagesSetWord4(Stages* stages, uint32_t value, int32_t stage);
+// Stages::AddRacer (sub_820FFC08)
+void StagesAddRacer(Stages* stages, int32_t racer, uint32_t word, int32_t stage);
 // CourseRoutes::Get (sub_821000A0): `index` 0 to 22.
 CourseRouteEntry CourseRouteOf(int32_t index);
 // Race::SetUpRival (sub_82112F00): `course` 48 is by the rival's location.
 // Without `make_records` the existing records are found (flagged 0x800).
 int32_t SetUpRival(guest::Guest& g, int32_t course, int32_t id, bool make_records);
+// Stages::Clear (sub_82101A50): keeps camera_flags.
+void ClearStages(guest::Guest& g, Stages* stages);
+// RunningMean::Add (sub_821017E8), Time::Pack (sub_82101850) and
+// RaceEntry::Reset (sub_821020F0).
+void RunningMeanAdd(guest::Guest& g, RunningMean* mean, double value, int32_t weight);
+uint32_t PackTime(int32_t ms);
+void ResetEntry(guest::Guest& g, RaceEntry* entry);
+// Car::Clear (sub_820CD590)
+void ClearCar(guest::Guest& g, Car* car);
 // Race::SetUp (sub_82115F18): a career race; `rival` -1 for none.
 void SetUp(guest::Guest& g, SaveData* save, int32_t rival);
 
@@ -610,5 +621,13 @@ GUEST_OFFSET(RaceData, camera_flags, 446052);
 GUEST_OFFSET(RaceData, entries, 446056);
 GUEST_OFFSET(RaceData, play_mode, 827888);
 GUEST_OFFSET(RaceData, unknown_827876, 827876);
+
+uint32_t RaceDataConstruct(guest::Guest& g, game::RaceData* data);  // sub_82102340
+void RaceEntriesAdd(guest::Guest& g, RaceEntries* entries, uint32_t from);
+RaceEntry* RaceEntriesAt(RaceEntries* entries, int32_t index);
+void RaceEntryAddPart(RaceEntry* entry, uint32_t a, uint32_t b);
+game::StagePair* StagePairAt(Stage* stage, int32_t n);
+bool StagesHasNext(const Stages* stages);
+void StagesCopy(guest::Guest& g, Stage* out, Stages* stages, int32_t index);  // sub_820FFED8
 
 }  // namespace game

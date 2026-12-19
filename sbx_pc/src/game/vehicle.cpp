@@ -7,7 +7,14 @@
 // unit's steps as simde operations under flush to zero), so replays play
 // back the same.
 
+#include "base/float_convert.h"
+#include "game/ai_drivers.h"
 #include "game/math.h"
+#include "game/physics.h"
+#include "game/std_types.h"
+#include "game/track_collision.h"
+#include "game/track_route.h"
+#include "game/vector_unit.h"
 #include "game/vehicle.h"
 
 #include "base/settings.h"
@@ -21,13 +28,20 @@
 SBX_SETTING_BOOL(native_vehicle, true, "Overrides", "Cars", "");
 
 namespace {
+using game::VehicleRemoveFromWorld;
+using game::LinkTrackPositions;
+using game::VehiclesDestroy;
+using game::VehiclesCreate;
 
 using game::Car;
 using game::CarInput;
 using game::Matrix;
 using game::RoutePosition;
 using game::Vector;
+using game::vu::VectorMode;
 using game::Vehicle;
+using game::Shape;
+using game::VehicleDynamics;
 using game::VehicleTrackState;
 using game::Vehicles;
 using game::track_route::Place;
@@ -36,6 +50,7 @@ using guest::At;
 using guest::Element;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
 using guest::i32_be;
 using guest::u32_be;
 
@@ -87,7 +102,7 @@ constexpr float kOilFloor = 0.7f;
 // after every call.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// fmadds and fnmsubs, rounded once. Elsewhere never write a product and a
+// a * b + c and c - a * b, each rounded once. Elsewhere never write a product and a
 // sum in one expression: the compiler may fuse them, and each of the game's
 // steps rounds on its own.
 float MulAdd(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
@@ -99,38 +114,21 @@ float NegMulSub(float a, float b, float c) {
 // Through a double, as the game does.
 float ToFloat(int64_t value) { return float(double(value)); }
 
-// Guest stack space for temporaries handed to recompiled callees, laid out
-// as the original's frame (locals from +80).
-template <typename T>
-class GuestFrame {
- public:
-  GuestFrame(Guest& g, uint32_t size) : frame_(g.ctx, size), locals_(At<T>(frame_.Local(80))) {
-    static_assert(sizeof(T) <= 0x10000);
-  }
-  T* operator->() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
-
 // --- Recompiled functions
 
-void ConstructDynamics(Guest& g, game::VehicleDynamics* d) { g.Call(sub_820B4160, d); }
-void DestroyDynamics(Guest& g, game::VehicleDynamics* d) { g.Call(sub_820B0D58, d); }
-void RefreshFromBody(Guest& g, game::VehicleDynamics* d) { g.Call(sub_820B6180, d); }
-void ConstructCarData(Guest& g, game::CarData* data) { g.Call(sub_820AEE68, data); }
+void ConstructDynamics(Guest& g, game::VehicleDynamics* d) { (game::VehicleConstruct(g, d)); }
+void DestroyDynamics(Guest& g, game::VehicleDynamics* d) { game::DestroyVehiclePhysics(g, d); }
+void ConstructCarData(Guest& g, game::CarData* data) { (game::CarDataConstruct(g, data)); }
 const Vector* BodyPosition(Guest& g, game::RigidBody* body) {
   return At<Vector>(g.Call(sub_82249148, body));
 }
-void UpdateRoutePosition(Guest& g, RoutePosition* position) { g.Call(sub_820F8350, position); }
+void UpdateRoutePosition(Guest& g, RoutePosition* position) { game::RoutePositionUpdate(g, position); }
 void RemoveFromCollisionWorld(Guest& g, game::CollisionObject* object) {
-  g.Call(sub_820B92D8, object);
+  game::CollisionWorldRemoveObject(g, object);
 }
-// The C runtime's array destructor, last first.
 template <typename T, size_t N>
 void DestroyArray(Guest& g, T (&array)[N], uint32_t destructor) {
-  g.Call(sub_820900C0, array, uint32_t(sizeof(T)), uint32_t(N), destructor);
+  game::ArrayDestroy(g, array, uint32_t(sizeof(T)), int32_t(N), destructor);
 }
 constexpr uint32_t kRoutePositionDestructor = 0x821611F0;
 void Memcpy(Guest& g, void* to, const void* from, uint32_t size) {
@@ -138,7 +136,8 @@ void Memcpy(Guest& g, void* to, const void* from, uint32_t size) {
 }
 // The route's point of a slice: 0 its center, 1 and 2 its edges (x, y, z).
 void SlicePoint(Guest& g, Vector* out, uint32_t which, const Place& place) {
-  g.Call(sub_820F9648, out, which, int32_t(int16_t(place.section)), int32_t(int16_t(place.slice)));
+  game::track_route::SlicePoint(g, reinterpret_cast<game::track_route::Point3*>(out), which,
+                                uint16_t(place.section), int16_t(place.slice));
 }
 
 // The vector library (out, then the inputs).
@@ -192,58 +191,11 @@ double Cos(Guest& g, double angle) {
 
 // --- The vector unit (flush to zero)
 
-class VectorMode {
- public:
-  explicit VectorMode(Guest& g) : g_(g) { g_.ctx.fpscr.enableFlushModeUnconditional(); }
-  ~VectorMode() { g_.ctx.fpscr.disableFlushModeUnconditional(); }
-  VectorMode(const VectorMode&) = delete;
-  VectorMode& operator=(const VectorMode&) = delete;
-
- private:
-  Guest& g_;
-};
-
 // x in the last lane, as the recompiled code holds it.
 simde__m128 Lanes(const Vector& v) { return simde_mm_set_ps(v.x, v.y, v.z, v.w); }
-Vector FromLanes(simde__m128 lanes) {
-  alignas(16) float f[4];
-  simde_mm_store_ps(f, lanes);
-  return Vector{f[3], f[2], f[1], f[0]};
-}
-simde__m128 Splat(float value) { return simde_mm_set1_ps(value); }
-// vmsum3fp, in every lane.
-simde__m128 Dot3(simde__m128 a, simde__m128 b) { return simde_mm_dp_ps(a, b, 0xEF); }
-// vnmsubfp: a multiply, a subtract, the sign flipped.
-simde__m128 NegMulSub(simde__m128 a, simde__m128 b, simde__m128 c) {
-  return simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(a, b), c),
-                         simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));
-}
-// vmaddfp: a multiply, then an add.
-simde__m128 MulAdd(simde__m128 a, simde__m128 b, simde__m128 c) {
-  return simde_mm_add_ps(simde_mm_mul_ps(a, b), c);
-}
-simde__m128 YZX(simde__m128 v) {
-  return simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(v), 0x78));
-}
-simde__m128 ZXY(simde__m128 v) {
-  return simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(v), 0x9C));
-}
-// -(a.YZX * b.ZXY - a.ZXY * b.YZX).
-simde__m128 CrossLanes(simde__m128 a, simde__m128 b) {
-  return NegMulSub(YZX(a), ZXY(b), simde_mm_mul_ps(ZXY(a), YZX(b)));
-}
-// A reciprocal square root estimate and one Newton step; a zero vector
-// gives 0.0 in every lane.
-simde__m128 NormalizedLanes(simde__m128 v) {
-  const simde__m128 length_squared = Dot3(v, v);
-  const simde__m128 estimate =
-      simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(length_squared));
-  const simde__m128 error = NegMulSub(simde_mm_mul_ps(length_squared, Splat(kHalf)),
-                                      simde_mm_mul_ps(estimate, estimate), Splat(kHalf));
-  const simde__m128 scaled = simde_mm_mul_ps(v, MulAdd(estimate, error, estimate));
-  const simde__m128 zero = simde_mm_cmpeq_ps(length_squared, simde_mm_setzero_ps());
-  return simde_mm_or_ps(simde_mm_andnot_ps(zero, scaled), simde_mm_and_ps(zero, length_squared));
-}
+using game::vu::FromLanes;
+using game::vu::Cross;
+using game::vu::Normalize;
 
 }  // namespace
 
@@ -266,9 +218,9 @@ void RoutePositionStep(Guest& g, Place* place, int32_t slices, int16_t branch_ki
   };
   GuestFrame<Locals> t(g, 112);
   t->branch_kind = int32_t(branch_kind);
-  const uint32_t masks = g.Call(sub_8213BDF8, &t->branch_kind);  // AiPath::BranchMasksFor
+  const uint32_t masks = game::BranchMasksFor(*(&t->branch_kind));  // AiPath::BranchMasksFor
   place->slice = int16_t(uint16_t(int16_t(place->slice)) + uint16_t(slices));
-  g.Call(sub_820F9EC8, track_route::kRoute, place, masks);  // TrackRoute::Normalize
+  track_route::Normalize(At<track_route::Route>(track_route::kRoute), place, At<u32_be>(masks));
 }
 
 }  // namespace game
@@ -318,30 +270,7 @@ void UpdateRoutePositions(Guest& g, Vehicle* vehicle) {
   }
 }
 
-// Each wheel's route position also goes to the collision box's placed copy
-// (its slot 20).
-void LinkTrackPositions(Guest& g, Vehicle* vehicle) {
-  game::CollisionObject* object = vehicle->dynamics.collision_object;
-  void* box = At<void>(g.Call(sub_820BAC88, &object->shape));  // CollisionShape::Current
-  vehicle->dynamics.route_position = AddressOf(&vehicle->route_position);
-  for (uint32_t i = 0; i < Vehicle::kWheels; i++) {
-    RoutePosition* position = &vehicle->wheel_route_positions[i];
-    vehicle->dynamics.wheels[i].ground_handle = AddressOf(position);
-    g.CallVirtual(box, 20, i, position);
-  }
-}
 
-void RemoveFromWorld(Guest& g, Vehicle* vehicle) {
-  vehicle->in_world = 0;
-  if (game::CollisionObject* object = vehicle->dynamics.collision_object) {
-    RemoveFromCollisionWorld(g, object);
-    vehicle->dynamics.collision_object = nullptr;
-  }
-  if (void* other = At<void>(vehicle->dynamics.other_object)) {
-    g.CallVirtual(other, 0, 1u);  // Deleting destructor.
-  }
-  vehicle->dynamics.other_object = 0;
-}
 
 void DestroyAll(Guest& g, Vehicles* all) {
   for (int i = Vehicles::kCount - 1; i >= 0; i--) {
@@ -351,25 +280,7 @@ void DestroyAll(Guest& g, Vehicles* all) {
   }
 }
 
-// Each vehicle is constructed, then the block cleared, as the game does.
-void CreateVehicles(Guest& g) {
-  Vehicles* all = At<Vehicles>(g.Call(sub_8258C000, uint32_t(sizeof(Vehicles))));  // operator new
-  if (all != nullptr) {
-    for (Vehicle& vehicle : all->vehicles) {
-      Construct(g, &vehicle);
-    }
-  }
-  *At<u32_be>(game::kVehicles) = AddressOf(all);
-  g.Call(sub_8258C950, all, 0u, uint32_t(sizeof(Vehicles)));  // memset
-}
 
-void DestroyVehicles(Guest& g) {
-  if (Vehicles* all = At<Vehicles>(*At<u32_be>(game::kVehicles))) {
-    DestroyAll(g, all);
-    g.Call(sub_8258C868, all);  // operator delete
-  }
-  *At<u32_be>(game::kVehicles) = 0;
-}
 
 // --- The power curve
 
@@ -379,29 +290,37 @@ constexpr float kPowerFactor = 0.00014247585f;   // 0x82003360: torque times rpm
 constexpr float kLowestPeakRpm = 800.0f;         // 0x82003364
 constexpr float kLeastPoint = 0.01f;             // 0x820021EC
 
-// fctiwz: saturating, a NaN gives the lowest value.
-int32_t TruncateToInt32(double x) {
-  if (std::isnan(x)) {
-    return INT32_MIN;
-  }
-  if (x >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return simde_mm_cvttsd_si32(simde_mm_load_sd(&x));
-}
-
 // A negative point reaches the words before the curve, as the game does.
 const f32_be* TorqueOfPoint(const game::PowerCurve* curve, int32_t point) {
   return At<f32_be>(AddressOf(curve->points) + uint32_t(point) * 16 + 4);
 }
 
+// PowerCurve::ShiftPeak's table of the remapped rpm axis: the game's leaf
+// keeps it below the stack pointer (from -528), 16 bytes a point.
+struct RemappedPoint {
+  f32_be rpm;
+  f32_be torque;
+  uint8_t unknown_8[8];
+};
+GUEST_SIZE(RemappedPoint, 16);
+
 // PowerCurve::ShiftPeak: moves the torque peak by `shift` steps of 100 rpm and
-// remaps the rpm axis around it. At most 32 points; the adapter runs the
-// original past that.
-void PowerCurveShiftPeak(game::PowerCurve* curve, int32_t shift) {
-  struct RemappedPoint {
-    float rpm;
-    float torque;
+// remaps the rpm axis around it. Nothing is checked, as in the game: past 32
+// points the table runs over the stack above the pointer and the points and
+// shifted points run on through the curve (the shifted points over its peak
+// and count, which the loops read again).
+void PowerCurveShiftPeak(Guest& g, game::PowerCurve* curve, int32_t shift) {
+  // The table starts 528 bytes below the stack pointer: reserved here as a
+  // frame of that size (the leaf calls nothing).
+  constexpr uint32_t kTableBelowStack = 528;
+  guest::StackFrame below(g.ctx, kTableBelowStack);
+  const uint32_t table = below.Local(0);
+  auto remapped = [&](int32_t i) { return Element<RemappedPoint>(table, uint32_t(i)); };
+  auto point = [&](int32_t i) {
+    return Element<game::PowerCurvePoint>(AddressOf(curve->points), uint32_t(i));
+  };
+  auto shifted = [&](int32_t i) {
+    return Element<game::PowerCurvePoint>(AddressOf(curve->shifted), uint32_t(i));
   };
   const int32_t peak = curve->peak;
   float peak_rpm = MulAdd(ToFloat(int32_t(uint32_t(peak) + 1)), kCurveStep, ToFloat(shift) * kPeakShiftStep);
@@ -418,7 +337,6 @@ void PowerCurveShiftPeak(game::PowerCurve* curve, int32_t shift) {
 
   // The rpm axis remapped about the new peak.
   const int32_t count = curve->point_count;
-  RemappedPoint remapped[game::PowerCurve::kPoints];
   for (int32_t i = 0; i < count; i++) {
     float rpm;
     if (i < peak) {
@@ -430,40 +348,50 @@ void PowerCurveShiftPeak(game::PowerCurve* curve, int32_t shift) {
     } else {
       rpm = to_peak;
     }
-    remapped[i].rpm = rpm + kCurveStep;
-    remapped[i].torque = curve->points[i].torque;
+    RemappedPoint* entry = remapped(i);
+    entry->rpm = rpm;
+    const float stored = entry->rpm;
+    const float torque = point(i)->torque;
+    entry->rpm = stored + kCurveStep;
+    entry->torque = torque;
   }
 
   // Each point's torque at its rpm along the remapped axis.
-  for (int32_t j = 0; j < count; j++) {
-    const float rpm = curve->points[j].rpm;
-    float torque = curve->points[j].torque;
-    const int32_t points = curve->point_count;
-    for (int32_t k = 1; k < points; k++) {
-      const RemappedPoint& low = remapped[k - 1];
-      const RemappedPoint& high = remapped[k];
+  if (count <= 0) {
+    return;
+  }
+  int32_t j = 0;
+  do {
+    const float rpm = point(j)->rpm;
+    float torque = point(j)->torque;
+    for (int32_t k = 1; k < curve->point_count; k++) {
+      const RemappedPoint& low = *remapped(k - 1);
+      const RemappedPoint& high = *remapped(k);
       if (!(low.rpm > rpm) && rpm < high.rpm) {
         const float along = (rpm - low.rpm) / (high.rpm - low.rpm);
         torque = MulAdd(along, high.torque - low.torque, low.torque);
         break;
       }
     }
-    game::PowerCurvePoint& shifted = curve->shifted[j];
-    shifted.torque = torque;
-    shifted.rpm = rpm;
-    const float power = torque * rpm * kPowerFactor;
-    shifted.power = power;
+    game::PowerCurvePoint* to = shifted(j);
+    const float product = torque * rpm;
+    to->torque = torque;
+    to->rpm = rpm;
+    const float power = product * kPowerFactor;
+    to->power = power;
     if (curve->most_power < power) {
       curve->most_power = power;
-      curve->most_power_rpm = shifted.rpm;
+      curve->most_power_rpm = to->rpm;
     }
-  }
+    j++;
+  } while (j < curve->point_count);
 }
 
 // PowerCurve::Build: a point every 400 rpm. Points below 0.01 are carried on
 // from the two before. The engine's numbers (Build) have the scale after the
 // points, an engine stage's (FromEngineStage) before them.
-void PowerCurveBuildFrom(game::PowerCurve* curve, const f32_be* torque_curve, const f32_be& scale) {
+void PowerCurveBuildFrom(Guest& g, game::PowerCurve* curve, const f32_be* torque_curve,
+                         const f32_be& scale) {
   constexpr float kTwo = 2.0f;  // 0x820021A8
   constexpr int32_t kMostShift = 20;
   for (int i = 0; i < game::PowerCurve::kPoints; i++) {
@@ -500,25 +428,25 @@ void PowerCurveBuildFrom(game::PowerCurve* curve, const f32_be* torque_curve, co
     }
   }
   const game::PowerCurvePoint& peak = *Element<game::PowerCurvePoint>(AddressOf(curve->points), uint32_t(int32_t(curve->peak)));
-  curve->shift_down_most = TruncateToInt32(double((curve->lowest_rpm - peak.rpm) * kLeastPoint));
-  curve->shift_up_most = TruncateToInt32(double((curve->rev_limit - peak.rpm) * kLeastPoint));
+  curve->shift_down_most = base::TruncateToInt32(double((curve->lowest_rpm - peak.rpm) * kLeastPoint));
+  curve->shift_up_most = base::TruncateToInt32(double((curve->rev_limit - peak.rpm) * kLeastPoint));
   if (curve->shift_down_most < -kMostShift) {
     curve->shift_down_most = -kMostShift;
   }
   if (curve->shift_up_most > kMostShift) {
     curve->shift_up_most = kMostShift;
   }
-  PowerCurveShiftPeak(curve, 0);
+  PowerCurveShiftPeak(g, curve, 0);
 }
 
-void PowerCurveBuild(game::PowerCurve* curve, const f32_be* torque_curve) {
-  PowerCurveBuildFrom(curve, torque_curve, torque_curve[game::PowerCurve::kPoints]);
+void PowerCurveBuild(Guest& g, game::PowerCurve* curve, const f32_be* torque_curve) {
+  PowerCurveBuildFrom(g, curve, torque_curve, torque_curve[game::PowerCurve::kPoints]);
 }
 
 // PowerCurve::FromEngineStage
-void PowerCurveFromEngineStage(game::PowerCurve* curve, const game::EngineStage* stage) {
+void PowerCurveFromEngineStage(Guest& g, game::PowerCurve* curve, const game::EngineStage* stage) {
   curve->rev_limit = stage->rev_limit;
-  PowerCurveBuildFrom(curve, stage->torque_curve, stage->torque);
+  PowerCurveBuildFrom(g, curve, stage->torque_curve, stage->torque);
 }
 
 // --- Tire grip on the surfaces
@@ -632,7 +560,7 @@ float VehicleSlipWheelValue(Guest& g, Vehicle* vehicle, double speed) {
 void PowerCurveFromEngine(Guest& g, game::PowerCurve* curve, const f32_be* engine) {
   curve->rev_limit = engine[3];
   Scalar(g);
-  PowerCurveBuild(curve, &engine[6]);
+  PowerCurveBuild(g, curve, &engine[6]);
 }
 
 // At the start of a race.
@@ -656,7 +584,7 @@ void ResetStatus(Guest& g, VehicleTrackState* status, Vehicle* vehicle) {
   status->slice = 0xFFFF;
   status->power = kOne;
   PowerCurveFromEngine(g, &t->curve, vehicle->car_data.drivetrain);
-  PowerCurveShiftPeak(&t->curve, 0);
+  PowerCurveShiftPeak(g, &t->curve, 0);
   status->peak_torque = t->curve.peak_torque;
 }
 
@@ -664,19 +592,34 @@ void ResetStatus(Guest& g, VehicleTrackState* status, Vehicle* vehicle) {
 
 namespace game {
 
+// CameraCurve::Load (sub_820BFB20)
+void CameraCurveLoad(Guest& g, CameraCurve* curve, uint32_t index, uint32_t word) {
+  g.ctx.fpscr.disableFlushMode();
+  ::LoadCameraCurve(curve, index, word);
+}
+
 void PowerCurveFromStage(Guest& g, PowerCurve* curve, const EngineStage* stage) {
   g.ctx.fpscr.disableFlushMode();
-  ::PowerCurveFromEngineStage(curve, stage);
+  ::PowerCurveFromEngineStage(g, curve, stage);
 }
 
 void PowerCurveShift(Guest& g, PowerCurve* curve, int32_t shift) {
   g.ctx.fpscr.disableFlushMode();
-  ::PowerCurveShiftPeak(curve, shift);
+  ::PowerCurveShiftPeak(g, curve, shift);
 }
 
 // --- The input
 
 namespace {
+
+// Vehicle::RequestShiftUp, RequestShiftDown: a manual gearbox's shift, taken by the
+// next gearbox update.
+void RequestShiftUp(VehicleDynamics* d) { d->shift_up_request = 1; }
+void RequestShiftDown(VehicleDynamics* d) { d->shift_down_request = 1; }
+
+// Vehicle::HoldGear: an automatic gearbox doesn't change gear in the next gearbox
+// update (+2286; cleared there).
+void HoldGear(VehicleDynamics* d) { d->unknown_2286 = 1; }
 
 // A setting below -10 wraps to a huge value, as in the game.
 float Feel(int8_t setting) { return ToFloat(int64_t(uint32_t(int32_t(setting) + 10))); }
@@ -698,6 +641,76 @@ float PedalRate(int8_t setting, float step) {
   return MulAdd(Feel(setting) * kFeelStep, kHalf, kOne) * step;
 }
 
+// Vehicle::SteerWheel: a steering wheel's input, as the pad's Vehicle::SteerTowards
+// without the digital full lock. The move toward the target is limited by speed; the
+// return rate applies when steering back toward the body's slip.
+void SteerWheel(Guest& g, VehicleDynamics& d, float target, float step, float sensitivity) {
+  constexpr float kSpeedOffset = 1.3f;
+  Scalar(g);
+  const game::CarData& car = *d.car_data;
+  d.steering_by_speed = 1;
+  const float rate = car.steering_rate * step;
+  const float return_rate = car.steering_return_rate * step;
+  float speed = std::fabs(float(d.speed)) - kSpeedOffset;
+  if (!(speed >= kZero)) {
+    speed = kZero;
+  }
+  const float slip = (d.wheels[1].side_slip + d.wheels[0].side_slip) * kHalf;
+  const float load = (d.wheels[1].load + d.wheels[0].load) * kHalf;
+  const float by_speed = kOne / (car.steering_speed * sensitivity / (car.steering_speed + speed));
+  float max_move = by_speed * rate;
+  const float max_return = by_speed * return_rate;
+
+  game::SteerRecordFill(d.steer_record, car.axles[0], load, kOne, car.axles[0].grip_factor);
+  const float feedback = game::SteerRecordCurve(g, d.steer_record, slip);
+  Scalar(g);
+  d.steering_feedback = feedback;
+
+  const float toward_slip = d.steering - d.slip_term;
+  const float current = d.steering_input;
+  float move = target - current;
+  if (!(move <= kZero)) {
+    if (!(toward_slip <= kZero)) {
+      max_move = max_return;
+    }
+    if (!(move <= max_move)) {
+      move = max_move;
+    }
+  } else {
+    if (!(toward_slip >= kZero)) {
+      max_move = max_return;
+    }
+    if (!(move >= -max_move)) {
+      move = -max_move;
+    }
+  }
+  float steering = current + move;
+  if (steering < kMinusOne) {
+    steering = kMinusOne;
+  } else if (!(steering <= kOne)) {
+    steering = kOne;
+  }
+  d.steering_input = steering;
+}
+
+// The value a held pedal ramps to this step: up to 1.0.
+float RampedPedal(float value, float rate, float step) {
+  const float ramped = MulAdd(rate, step, value);
+  return ramped <= kOne ? ramped : kOne;
+}
+
+// Vehicle::RampBrake: up while held (at the handbrake's rate), off at once on release.
+void RampBrake(VehicleDynamics& d, bool held, float step) {
+  d.brake = held ? RampedPedal(d.brake, d.car_data->handbrake_rate, step) : kZero;
+}
+
+// Vehicle::RampThrottle: as the brake (at the reverse throttle's rate), and off in reverse.
+void RampThrottle(VehicleDynamics& d, bool held, float step) {
+  d.throttle = held && d.gear >= 0
+                   ? RampedPedal(d.throttle, d.car_data->reverse_throttle_rate, step)
+                   : kZero;
+}
+
 void Steer(Guest& g, Vehicle* vehicle, const CarInput* input, float step) {
   const uint32_t kind = uint32_t(int32_t(input->kind));
   if (kind == CarInput::kPad) {
@@ -711,28 +724,20 @@ void Steer(Guest& g, Vehicle* vehicle, const CarInput* input, float step) {
     } else {
       steering = ToFloat(input->steering) * kInputScale;
     }
-    g.ctx.f1.f64 = double(steering);
-    g.ctx.f2.f64 = double(step);
-    g.ctx.f3.f64 = double(rate);
-    g.Call(sub_820B5E70, vehicle, uint32_t(full_left), uint32_t(full_right));  // Vehicle::SteerTowards
+    game::VehicleSteerTowards(g, vehicle->dynamics, steering, step, rate, full_left, full_right);
   } else if (kind == CarInput::kWheel) {
-    g.ctx.f1.f64 = double(ToFloat(input->steering) * kInputScale);
-    g.ctx.f2.f64 = double(step);
-    g.ctx.f3.f64 = double(SteeringRate(input->steering_feel));
-    g.Call(sub_820B6008, vehicle);  // Vehicle::SteerWheel
+    SteerWheel(g, vehicle->dynamics, ToFloat(input->steering) * kInputScale, step,
+               SteeringRate(input->steering_feel));
   } else if (kind == CarInput::kAiDriver) {
-    g.ctx.f1.f64 = double(ToFloat(input->steering) * kInputScale);
-    g.ctx.f2.f64 = double(step);
-    g.Call(sub_820B3BA8, vehicle);  // Vehicle::SetSteering
+    game::VehicleSetSteering(g, vehicle->dynamics, ToFloat(input->steering) * kInputScale);
   }
   Scalar(g);
 }
 
 void Pedal(Guest& g, Vehicle* vehicle, bool ramped, int16_t value, int8_t setting, float step,
-           PPCFunc* ramp, PPCFunc* set) {
+           void (*ramp)(VehicleDynamics&, bool, float), PPCFunc* set) {
   if (ramped) {
-    g.ctx.f1.f64 = double(PedalRate(setting, step));
-    g.Call(ramp, vehicle, uint32_t(uint16_t(value) == 32767));
+    ramp(vehicle->dynamics, uint16_t(value) == 32767, PedalRate(setting, step));
   } else {
     g.ctx.f1.f64 = double(PedalCurve(value, setting));
     g.Call(set, vehicle);
@@ -749,31 +754,31 @@ void VehicleApplyInput(Guest& g, Vehicle* vehicle, CarInput* input) {
   Steer(g, vehicle, input, step);
 
   Pedal(g, vehicle, input->flags & CarInput::kRampedBrake, input->brake, input->brake_feel, step,
-        sub_820B02C8, sub_820B3CA0);  // Vehicle::RampBrake, SetBrake
+        RampBrake, sub_820B3CA0);  // Vehicle::SetBrake
   Pedal(g, vehicle, input->flags & CarInput::kRampedThrottle, input->throttle,
-        input->throttle_feel, step, sub_820B0310, sub_820B3D00);  // RampThrottle, SetThrottle
+        input->throttle_feel, step, RampThrottle, sub_820B3D00);  // Vehicle::SetThrottle
 
   if (input->flags & CarInput::kRampedHandbrake) {
-    g.ctx.f1.f64 = double(step * kTwo);
-    g.Call(sub_820B03A8, vehicle, uint32_t(uint16_t(input->handbrake) == 32767));  // RampHandbrake
+    game::VehicleRampHandbrake(&vehicle->dynamics, uint16_t(input->handbrake) == 32767,
+                               double(step * kTwo));
   } else {
     g.ctx.f1.f64 = double(ToFloat(input->handbrake));
     g.Call(sub_820B3CD0, vehicle);  // Vehicle::SetHandbrake
   }
   Scalar(g);
 
-  g.ctx.f1.f64 = double(step);
-  g.Call(sub_820B0360, vehicle, uint32_t((input->flags & CarInput::kReverse) != 0));  // RampReverseThrottle
+  game::VehicleRampReverseThrottle(&vehicle->dynamics, (input->flags & CarInput::kReverse) != 0,
+                                   double(step));
   Scalar(g);
 
   if (vehicle->dynamics.automatic) {
     if (input->flags & CarInput::kShift2000) {
-      g.Call(sub_820AFFA0, vehicle);
+      HoldGear(&vehicle->dynamics);
     }
   } else if (input->flags & CarInput::kShiftUp) {
-    g.Call(sub_820AFF80, vehicle);  // Vehicle::RequestShiftUp
+    RequestShiftUp(&vehicle->dynamics);
   } else if (input->flags & CarInput::kShiftDown) {
-    g.Call(sub_820AFF90, vehicle);  // Vehicle::RequestShiftDown
+    RequestShiftDown(&vehicle->dynamics);
   }
 
   if (input->flags & CarInput::kNitrous) {
@@ -874,9 +879,7 @@ void UpdateEngineHeat(Guest& g, VehicleTrackState* status, Vehicle* vehicle, Car
   const float rpm = vehicle->dynamics.rpm;
   const float revs = NegMulSub(rpm, rpm, rpm) + rpm;
   const float rev_factor = std::sqrt(revs * kRpmScale);
-  g.ctx.f1.f64 = double(rpm);
-  g.Call(sub_820AFFB0, vehicle);  // Vehicle::EngineTorque at the rpm
-  const double torque = g.ctx.f1.f64;
+  const double torque = double(game::VehicleEngineTorque(vehicle->dynamics, rpm));
   Scalar(g);
   const float cooling = kPowerHeat - status->oil_temperature;
   const float share = std::sqrt(float(torque / double(float(status->peak_torque))));
@@ -940,6 +943,51 @@ void VehicleTick(Guest& g, Vehicle* vehicle, uint32_t racer, Car* car, bool coun
   VehicleStatusUpdate(g, status, vehicle, car, count_distance);
 }
 
+// Each vehicle is constructed, then the block cleared, as the game does.
+void VehiclesCreate(Guest& g) {
+  Vehicles* all = At<Vehicles>(g.Call(sub_8258C000, uint32_t(sizeof(Vehicles))));  // operator new
+  if (all != nullptr) {
+    for (Vehicle& vehicle : all->vehicles) {
+      Construct(g, &vehicle);
+    }
+  }
+  *At<u32_be>(game::kVehicles) = AddressOf(all);
+  g.Call(sub_8258C950, all, 0u, uint32_t(sizeof(Vehicles)));  // memset
+}
+
+void VehiclesDestroy(Guest& g) {
+  if (Vehicles* all = At<Vehicles>(*At<u32_be>(game::kVehicles))) {
+    DestroyAll(g, all);
+    g.Call(sub_8258C868, all);  // operator delete
+  }
+  *At<u32_be>(game::kVehicles) = 0;
+}
+
+// Each wheel's route position also goes to the collision box's placed copy
+// (its slot 20).
+void LinkTrackPositions(Guest& g, Vehicle* vehicle) {
+  game::CollisionObject* object = vehicle->dynamics.collision_object;
+  void* box = game::CollisionShapeCurrent(g, &object->shape);
+  vehicle->dynamics.route_position = AddressOf(&vehicle->route_position);
+  for (uint32_t i = 0; i < Vehicle::kWheels; i++) {
+    RoutePosition* position = &vehicle->wheel_route_positions[i];
+    vehicle->dynamics.wheels[i].ground_handle = AddressOf(position);
+    g.CallVirtual(box, game::kShapeSetTrackPosition, i, position);
+  }
+}
+
+void VehicleRemoveFromWorld(Guest& g, Vehicle* vehicle) {
+  vehicle->owner_flags = 0;
+  if (game::CollisionObject* object = vehicle->dynamics.collision_object) {
+    RemoveFromCollisionWorld(g, object);
+    vehicle->dynamics.collision_object = nullptr;
+  }
+  if (void* other = At<void>(vehicle->dynamics.other_object)) {
+    g.CallVirtual(other, guest::kDeletingDestructorSlot, 1);
+  }
+  vehicle->dynamics.other_object = 0;
+}
+
 }  // namespace game
 
 // --- Placing on the route
@@ -992,17 +1040,44 @@ void RoadFrame(Guest& g, PlaceLocals* t, bool along) {
   }
   VectorMode mode(g);
   const simde__m128 f = Lanes(forward);
-  const simde__m128 up = CrossLanes(Lanes(across), f);
-  const simde__m128 third = CrossLanes(f, up);
-  t->forward_row = FromLanes(NormalizedLanes(f));
-  t->up_row = FromLanes(NormalizedLanes(up));
-  t->third_row = FromLanes(NormalizedLanes(third));
+  const simde__m128 up = Cross(Lanes(across), f);
+  const simde__m128 third = Cross(f, up);
+  t->forward_row = FromLanes(Normalize(f));
+  t->up_row = FromLanes(Normalize(up));
+  t->third_row = FromLanes(Normalize(third));
 }
 
-// Vehicle::PlaceOnRoute: an offset across the road isn't supported here; the
-// caller runs the original for it.
-void PlaceOnRoute(Guest& g, Vehicle* vehicle, const Place* at, double speed_kmh, int32_t lane,
-                  bool along) {
+// The point `distance` meters back from the route's last slice (sub_820FA7D8):
+// a slice back for each 500 m, then along the line from that slice's point
+// `which` (as SlicePoint) toward the one before it by what is left. Only x, y
+// and z are written.
+void RoutePointAlong(Guest& g, Vector* out, uint32_t which, double distance) {
+  constexpr float kSliceSpan = 500.0f;
+  namespace route = game::track_route;
+  const auto* track = At<route::Route>(route::kRoute);
+  int32_t index = int32_t(track->slice_total) - 1;
+  double left = distance;
+  while (left > double(kSliceSpan)) {
+    left = double(float(left - double(kSliceSpan)));
+    index--;
+  }
+  Vector here{0.0f, 0.0f, 0.0f, kOne};
+  Vector before{0.0f, 0.0f, 0.0f, kOne};
+  Vector toward;
+  SlicePoint(g, &here, which, route::FromIndex(index));
+  SlicePoint(g, &before, which, route::FromIndex(index - 1));
+  route::UnitToward(g, &toward, *reinterpret_cast<const route::Point3*>(&before),
+                    *reinterpret_cast<const route::Point3*>(&here));
+  Scalar(g);
+  out->x = here.x + float(double(toward.x) * left);
+  out->y = here.y + float(double(toward.y) * left);
+  out->z = here.z + float(double(toward.z) * left);
+}
+
+// Vehicle::PlaceOnRoute: `distance` nonzero places the car that far back from
+// the route's end (RoutePointAlong) in place of at `at`'s slice.
+void PlaceOnRoute(Guest& g, Vehicle* vehicle, const Place* at, double speed_kmh, double distance,
+                  int32_t lane, bool along) {
   GuestFrame<PlaceLocals> t(g, 560);
   game::RigidBody* body = vehicle->dynamics.body;
   t->place = *at;
@@ -1012,37 +1087,49 @@ void PlaceOnRoute(Guest& g, Vehicle* vehicle, const Place* at, double speed_kmh,
   RoutePositionStep(g, &t->on, 1, -1);
   vehicle->route_position.section = uint16_t(int16_t(at->section));
   vehicle->route_position.slice = uint16_t(int16_t(at->slice));
-  g.Call(sub_820F8458, &vehicle->route_position);  // TrackPosition::Init
+  game::RoutePositionInit(g, &vehicle->route_position);
+  if (distance != 0.0) {
+    RoutePointAlong(g, &vehicle->route_position.point, 3, distance);
+  }
 
   Scalar(g);
   t->back_point.w = kOne;
   t->on_point.w = kOne;
   t->edge_1.w = kOne;
   t->edge_2.w = kOne;
-  SlicePoint(g, &t->back_point, 0, t->back);
-  SlicePoint(g, &t->on_point, 0, t->on);
-  SlicePoint(g, &t->edge_1, 1, t->place);
-  SlicePoint(g, &t->edge_2, 2, t->place);
+  if (distance == 0.0) {
+    SlicePoint(g, &t->back_point, 0, t->back);
+    SlicePoint(g, &t->on_point, 0, t->on);
+    SlicePoint(g, &t->edge_1, 1, t->place);
+    SlicePoint(g, &t->edge_2, 2, t->place);
+  } else {
+    constexpr float kHalfLength = 2.5f;  // The back and front points, either side.
+    RoutePointAlong(g, &t->back_point, 3, double(float(distance + double(kHalfLength))));
+    RoutePointAlong(g, &t->on_point, 3, double(float(distance - double(kHalfLength))));
+    RoutePointAlong(g, &t->edge_1, 1, distance);
+    RoutePointAlong(g, &t->edge_2, 2, distance);
+  }
   RoadFrame(g, t.operator->(), along);
 
   game::MatrixFromRows(&t->orientation, &t->forward_row, &t->up_row, &t->third_row,
                        At<Vector>(kOrientationRow));
   g.Call(sub_82291518, &t->rotation, &t->orientation);  // Quaternion::FromMatrix
-  g.Call(sub_820B7088, body, &t->rotation);             // RigidBody::SetRotation
-  g.Call(sub_820B12B0, vehicle);                        // Vehicle::SyncFromBody
-  g.Call(sub_820B7838, vehicle->dynamics.collision_object.get());  // CollisionObject::ResetTransform
+  game::RigidBodySetOrientation(g, body, &t->rotation);             // RigidBody::SetRotation
+  game::SyncVehicleFromBody(g, &vehicle->dynamics);
+  game::CollisionObjectResetTransform(g, vehicle->dynamics.collision_object.get());
 
   Scalar(g);
   t->forward = Vector{t->forward_row.x, t->forward_row.y, t->forward_row.z, kOne};
   Vector* v = Scaled(g, &t->side, Scaled(g, &t->forward_row, &t->forward, speed_kmh),
                      double(kMetersPerKm));
   Scaled(g, &t->velocity, v, double(kPerHour));
-  g.Call(sub_820B70D8, body, &t->velocity);  // RigidBody::SetVelocity
+  game::RigidBodySetVelocity(g, body, &t->velocity);
 
   Scalar(g);
   t->position.w = kZero;
   if (lane >= 0) {
-    g.Call(sub_820F8548, game::track_route::kRoute, &t->position, &t->back, lane);  // TrackRoute::LanePoint
+    game::track_route::LanePoint(g, At<game::track_route::Route>(game::track_route::kRoute),
+                                 &t->position, &t->back, lane);
   } else {
     const auto* route = At<game::track_route::Route>(game::track_route::kRoute);
     const game::track_route::Point3& center = route->SliceAt(t->back).center;
@@ -1056,9 +1143,9 @@ void PlaceOnRoute(Guest& g, Vehicle* vehicle, const Place* at, double speed_kmh,
   t->body_position.w = kZero;
   t->body_position.y = t->position.y + kPlacingHeight;
   t->body_position.z = t->position.z;
-  g.Call(sub_820B65A8, body, &t->body_position);  // RigidBody::SetPosition
-  g.Call(sub_820B12B0, vehicle);                  // Vehicle::SyncFromBody
-  g.Call(sub_820B7838, vehicle->dynamics.collision_object.get());
+  game::RigidBodySetPosition(g, body, &t->body_position);
+  game::SyncVehicleFromBody(g, &vehicle->dynamics);
+  game::CollisionObjectResetTransform(g, vehicle->dynamics.collision_object.get());
 
   for (RoutePosition& wheel : vehicle->wheel_route_positions) {
     Memcpy(g, &t->copy, &vehicle->route_position, uint32_t(sizeof(RoutePosition)));
@@ -1066,7 +1153,7 @@ void PlaceOnRoute(Guest& g, Vehicle* vehicle, const Place* at, double speed_kmh,
   }
   Scalar(g);
   t->no_spin = Vector{kZero, kZero, kZero, kZero};
-  g.Call(sub_820B73A0, body, &t->no_spin);  // RigidBody::SetAngularVelocity
+  game::RigidBodySetAngularVelocity(g, body, &t->no_spin);
 }
 
 }  // namespace
@@ -1075,33 +1162,47 @@ void PlaceOnRoute(Guest& g, Vehicle* vehicle, const Place* at, double speed_kmh,
 
 namespace {
 
+// Shape::SetGroups: the vehicle's box gets the car's collision groups (+112).
+void ShapeSetGroups(Shape* shape, uint32_t groups) { shape->unknown_112 = groups; }
+
 // By the car's nitrous level.
 constexpr int kNitrousLevels = 7;
 constexpr int32_t kNitrousAmounts[kNitrousLevels] = {0, 300, 360, 420, 480, 540, 600};
 constexpr float kNitrousFactors[kNitrousLevels] = {1.0f, 1.5f, 1.55f, 1.6f, 1.65f, 1.7f, 1.75f};
+
+// The original builds both tables on its frame (+96 and +128) and indexes
+// them by the level unchecked: a level past them reads the frame's other
+// words, as it does.
+struct NitrousTables {
+  guest::i32_be amounts[kNitrousLevels];
+  uint8_t unknown_28[4];
+  f32_be factors[kNitrousLevels];
+};
+GUEST_OFFSET(NitrousTables, factors, 32);
 constexpr float kSettingStep = 0.1f;  // The car's byte +76 to the vehicle's value 2388.
 
 // A reset keeps the body.
 void SetUpForCar(Guest& g, Vehicle* vehicle, Car* car, bool reset) {
+  guest::StackFrame frame(g.ctx, 224);  // The original's, for the nitrous tables.
   game::VehicleDynamics& d = vehicle->dynamics;
   const game::SpecBlock2* sheet = &car->setup.block2;
   vehicle->contact_flags = 0;
   vehicle->car = car;
-  vehicle->in_world = car->unknown_3888;
-  g.Call(sub_820C2608, &vehicle->car_data, car);  // Vehicle::SetupFromCar
+  vehicle->owner_flags = car->unknown_3888;
+  game::SetUpCarData(g, &vehicle->car_data, car);  // Vehicle::SetupFromCar
   ResetStatus(g, &vehicle->track_state, vehicle);
   if (reset) {
-    g.Call(sub_820B59A0, vehicle, &vehicle->car_data, 7u);  // Vehicle::ResetPhysics
+    game::ResetVehiclePhysics(g, &vehicle->dynamics, &vehicle->car_data, 7u);
   } else {
-    g.Call(sub_820B5508, vehicle, &vehicle->car_data, 1u, 7u);  // Vehicle::SetUpPhysics
+    game::SetUpVehiclePhysics(g, &vehicle->dynamics, &vehicle->car_data, 1, 7u);
   }
   LinkTrackPositions(g, vehicle);
   d.has_surfaces = 1;
 
   const int8_t value = int8_t(car->settings.levels[4]);
   Scalar(g);
-  g.ctx.f1.f64 = value == 0 ? double(kZero) : double(ToFloat(value) * kSettingStep);
-  g.Call(sub_820B3AB8, vehicle, uint32_t(value != 0));  // Vehicle::SetValue2388
+  game::VehicleSetValue2388(&d, value == 0 ? double(kZero) : double(ToFloat(value) * kSettingStep),
+                            uint8_t(value != 0));
   d.abs = int8_t(car->settings.levels[5]) != 0 ? 1 : 0;
 
   int32_t kind = 6;
@@ -1128,19 +1229,21 @@ void SetUpForCar(Guest& g, Vehicle* vehicle, Car* car, bool reset) {
   d.unknown_2384 = 0;
 
   Scalar(g);
-  const int32_t level = car->setup.nitrous_level;
-  d.nitrous_factor = kNitrousFactors[level];
-  d.nitrous_left = ToFloat(kNitrousAmounts[level]);
+  NitrousTables* tables = At<NitrousTables>(frame.Local(96));
+  for (int i = 0; i < kNitrousLevels; i++) {
+    tables->amounts[i] = kNitrousAmounts[i];
+    tables->factors[i] = kNitrousFactors[i];
+  }
+  const uint32_t at = uint32_t(car->setup.nitrous_level) * 4;
+  d.nitrous_factor = *At<f32_be>(AddressOf(tables->factors) + at);
+  d.nitrous_left = ToFloat(int32_t(*At<guest::i32_be>(AddressOf(tables->amounts) + at)));
   if (uint32_t box = d.other_object) {
     const uint32_t flags = car->unknown_3888;
     const uint32_t groups = (flags & 0x4) ? 2 : (flags >> 1) & 1;
-    g.Call(sub_820B9838, box, groups);  // Set collision groups.
+    ShapeSetGroups(At<game::Shape>(box), groups);
   }
 }
 
-bool NitrousLevelKnown(const Car* car) {
-  return car->setup.nitrous_level >= 0 && car->setup.nitrous_level < kNitrousLevels;
-}
 
 }  // namespace
 
@@ -1153,62 +1256,82 @@ constexpr int kNearestSlots = 7;
 int32_t RacerCount(Guest& g) { return game::RaceRacerCount(); }
 Vehicle* RacerVehicle(Guest& g, int32_t racer) { return At<Vehicle>(g.Call(sub_8216E420, racer)); }
 
+// The original's frame. The table has seven slots and the found list eight,
+// but with more racers both run on over the slots after them (the found list,
+// then the vectors and the caller's frame), as the original's do.
+struct NearestEntry {
+  f32_be distance;
+  guest::i32_be racer;
+};
+GUEST_SIZE(NearestEntry, 8);
+
 struct NearestLocals {
   Vector point;               // +80 (w 0.0)
-  uint8_t unknown_96[96];
+  NearestEntry table[kNearestSlots];  // +96
+  uint8_t unknown_152[8];
+  guest::i32_be found[8];     // +160
   Vector to_body;             // +192
   Vector to_body_2;           // +208
 };
+GUEST_OFFSET(NearestLocals, table, 16);
+GUEST_OFFSET(NearestLocals, found, 80);
+GUEST_OFFSET(NearestLocals, to_body, 112);
+
+NearestEntry* TableEntry(NearestLocals* t, int32_t i) {
+  return At<NearestEntry>(AddressOf(t->table) + uint32_t(i) * uint32_t(sizeof(NearestEntry)));
+}
+guest::i32_be* FoundRacer(NearestLocals* t, int32_t i) {
+  return At<guest::i32_be>(AddressOf(t->found) + uint32_t(i) * 4u);
+}
 
 // Human cars have in-world flags 0x1 or 0x80. As the game does, the table is
 // sorted over the racers' count, not the cars found, so with fewer human cars
-// than racers the unused (0.0, racer 0) pairs come first. Past seven racers
-// the caller runs the original.
+// than racers the unused (0.0, racer 0) pairs come first.
 Vehicle* NearestHumanVehicle(Guest& g, const Vector* point, int32_t n) {
-  const int32_t count = RacerCount(g);
-  struct Entry {
-    float distance;
-    int32_t racer;
-  };
-  Entry table[kNearestSlots];
-  for (Entry& entry : table) {
-    entry = {kZero, 0};
-  }
   GuestFrame<NearestLocals> t(g, 304);
+  const int32_t count = RacerCount(g);
+  for (int32_t i = 0; i < kNearestSlots; i++) {
+    t->table[i].distance = kZero;
+    t->table[i].racer = 0;
+  }
   Scalar(g);
   t->point.w = kZero;
   t->point.z = point->z;
   t->point.x = point->x;
   t->point.y = point->y;
 
-  int32_t found[kNearestSlots];
   int32_t found_count = 0;
   for (int32_t racer = 0; racer < count; racer++) {
-    const uint32_t flags = RacerVehicle(g, racer)->in_world;
+    const uint32_t flags = RacerVehicle(g, racer)->owner_flags;
     if ((flags & 0x1) || (flags & 0x80)) {
-      found[found_count++] = racer;
+      *FoundRacer(t.operator->(), found_count++) = racer;
     }
   }
   for (int32_t k = 0; k < found_count; k++) {
-    Vehicle* vehicle = RacerVehicle(g, found[k]);
+    const int32_t racer = *FoundRacer(t.operator->(), k);
+    Vehicle* vehicle = RacerVehicle(g, racer);
     const Vector* position = BodyPosition(g, vehicle->dynamics.body);
     Scalar(g);
     game::vec::Difference(t->to_body_2, t->point, *position);
     position = BodyPosition(g, vehicle->dynamics.body);  // Read again, as the original.
     Scalar(g);
     game::vec::Difference(t->to_body, t->point, *position);
-    table[k] = {game::vec::Dot(t->to_body, t->to_body_2), found[k]};
+    NearestEntry* entry = TableEntry(t.operator->(), k);
+    entry->distance = game::vec::Dot(t->to_body, t->to_body_2);
+    entry->racer = racer;
   }
   for (int32_t i = 1; i <= found_count; i++) {
-    Entry* nearest = &table[i - 1];
+    NearestEntry* first = TableEntry(t.operator->(), i - 1);
+    NearestEntry* nearest = first;
     for (int32_t j = i; j < count; j++) {
-      if (nearest->distance > table[j].distance) {  // Ties and NaNs keep the one so far.
-        nearest = &table[j];
+      NearestEntry* entry = TableEntry(t.operator->(), j);
+      if (nearest->distance > entry->distance) {  // Ties and NaNs keep the one so far.
+        nearest = entry;
       }
     }
-    std::swap(table[i - 1], *nearest);
+    std::swap(*first, *nearest);  // Bit for bit, as the original's word copies.
   }
-  return RacerVehicle(g, table[n].racer);
+  return RacerVehicle(g, TableEntry(t.operator->(), n)->racer);
 }
 
 }  // namespace
@@ -1226,7 +1349,7 @@ Vehicle* NearestHumanVehicle(Guest& g, const Vector* point, int32_t n) {
 // Vehicle::Refresh
 extern "C" REX_FUNC(sub_820BFF50) {
   SBX_VEHICLE_FALLBACK(sub_820BFF50)
-  RefreshFromBody(g, &At<Vehicle>(ctx.r3.u32)->dynamics);
+  game::VehicleRefreshFromBody(g, &At<Vehicle>(ctx.r3.u32)->dynamics);
 }
 
 // Vehicles::DestroyAll
@@ -1258,7 +1381,7 @@ extern "C" REX_FUNC(sub_820C1B98) {
 // Vehicle::RemoveFromWorld
 extern "C" REX_FUNC(sub_820C1F00) {
   SBX_VEHICLE_FALLBACK(sub_820C1F00)
-  RemoveFromWorld(g, At<Vehicle>(ctx.r3.u32));
+  VehicleRemoveFromWorld(g, At<Vehicle>(ctx.r3.u32));
 }
 
 // Matrix::FromRows
@@ -1315,79 +1438,66 @@ extern "C" REX_FUNC(sub_820C1B28) {
 // Vehicles::Create and Destroy
 extern "C" REX_FUNC(sub_820C39E0) {
   SBX_VEHICLE_FALLBACK(sub_820C39E0)
-  CreateVehicles(g);
+  VehiclesCreate(g);
 }
 
 extern "C" REX_FUNC(sub_820C3988) {
   SBX_VEHICLE_FALLBACK(sub_820C3988)
-  DestroyVehicles(g);
+  VehiclesDestroy(g);
 }
 
-// Vehicle::PlaceOnRoute: f2 is an offset across the road; with one (never in
-// play) the original runs.
+// Route::PointAlong (RoutePointAlong): r3 the point out, r4 which slice point,
+// f1 the distance back from the route's end.
+extern "C" REX_FUNC(sub_820FA7D8) {
+  SBX_VEHICLE_FALLBACK(sub_820FA7D8)
+  RoutePointAlong(g, At<Vector>(ctx.r3.u32), ctx.r4.u32, ctx.f1.f64);
+}
+
+// Vehicle::PlaceOnRoute: r4 the place, f1 the speed (km/h), f2 the distance
+// back from the route's end (0.0: at the place), r6 the lane, r7 along.
 extern "C" REX_FUNC(sub_820C3418) {
   SBX_VEHICLE_FALLBACK(sub_820C3418)
-  if (!(ctx.f2.f64 == 0.0)) {
-    __imp__sub_820C3418(ctx, base);
-    return;
-  }
-  PlaceOnRoute(g, At<Vehicle>(ctx.r3.u32), At<Place>(ctx.r4.u32), ctx.f1.f64, ctx.r6.s32,
-               ctx.r7.u32 != 0);
+  PlaceOnRoute(g, At<Vehicle>(ctx.r3.u32), At<Place>(ctx.r4.u32), ctx.f1.f64, ctx.f2.f64,
+               ctx.r6.s32, ctx.r7.u32 != 0);
 }
 
-// Racers::NearestHumanVehicle
+// Racers::NearestHumanVehicle. The original saves the caller's r23-r31 and its
+// return address at the top of its frame, where the sort reads them as table
+// entries past 16 racers: they're stored there as it does.
 extern "C" REX_FUNC(sub_820C2068) {
   SBX_VEHICLE_FALLBACK(sub_820C2068)
-  const int32_t n = ctx.r4.s32;
-  const uint32_t point = ctx.r3.u32;
-  const int32_t count = At<game::RaceRacers>(*At<u32_be>(game::kRaceRacers))->count;
-  if (count > kNearestSlots || n < 0 || n >= kNearestSlots) {
-    __imp__sub_820C2068(ctx, base);
-    return;
+  const PPCRegister* saved[] = {&ctx.r23, &ctx.r24, &ctx.r25, &ctx.r26, &ctx.r27,
+                                &ctx.r28, &ctx.r29, &ctx.r30, &ctx.r31};
+  for (uint32_t i = 0; i < 9; i++) {
+    *At<guest::be<uint64_t>>(ctx.r1.u32 - 80 + 8 * i) = saved[i]->u64;
   }
-  ctx.r3.u64 = AddressOf(NearestHumanVehicle(g, At<Vector>(point), n));
+  *At<u32_be>(ctx.r1.u32 - 8) = uint32_t(ctx.lr);
+  ctx.r3.u64 = AddressOf(NearestHumanVehicle(g, At<Vector>(ctx.r3.u32), ctx.r4.s32));
 }
 
-// Vehicle::SetUp and ResetForCar: a nitrous level past the table (never in
-// play) runs the original.
+// Vehicle::SetUp and ResetForCar
 extern "C" REX_FUNC(sub_820C2F70) {
   SBX_VEHICLE_FALLBACK(sub_820C2F70)
-  Car* car = At<Car>(ctx.r4.u32);
-  if (!NitrousLevelKnown(car)) {
-    __imp__sub_820C2F70(ctx, base);
-    return;
-  }
-  SetUpForCar(g, At<Vehicle>(ctx.r3.u32), car, false);
+  SetUpForCar(g, At<Vehicle>(ctx.r3.u32), At<Car>(ctx.r4.u32), false);
 }
 
 extern "C" REX_FUNC(sub_820C31D0) {
   SBX_VEHICLE_FALLBACK(sub_820C31D0)
-  Car* car = At<Car>(ctx.r4.u32);
-  if (!NitrousLevelKnown(car)) {
-    __imp__sub_820C31D0(ctx, base);
-    return;
-  }
-  SetUpForCar(g, At<Vehicle>(ctx.r3.u32), car, true);
+  SetUpForCar(g, At<Vehicle>(ctx.r3.u32), At<Car>(ctx.r4.u32), true);
 }
 
-// PowerCurve::ShiftPeak: r3 is left as is; four callers return it. Past 32
-// points the original runs, writing past its table.
+// PowerCurve::ShiftPeak: r3 is left as is; four callers return it.
 extern "C" REX_FUNC(sub_820CDF98) {
   SBX_VEHICLE_FALLBACK(sub_820CDF98)
-  game::PowerCurve* curve = At<game::PowerCurve>(ctx.r3.u32);
-  if (int32_t(curve->point_count) > game::PowerCurve::kPoints) {
-    __imp__sub_820CDF98(ctx, base);
-    return;
-  }
   ctx.fpscr.disableFlushMode();
-  PowerCurveShiftPeak(curve, ctx.r4.s32);
+  PowerCurveShiftPeak(g, At<game::PowerCurve>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // PowerCurve::Build: r4 the torque curve's 33 numbers.
 extern "C" REX_FUNC(sub_820CE1F0) {
   SBX_VEHICLE_FALLBACK(sub_820CE1F0)
   ctx.fpscr.disableFlushMode();
-  PowerCurveBuild(At<game::PowerCurve>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
+  PowerCurveBuild(g, At<game::PowerCurve>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
 }
 
 // PowerCurve::FromEngineStage, and Build from an engine stage (scale at +24,
@@ -1395,14 +1505,14 @@ extern "C" REX_FUNC(sub_820CE1F0) {
 extern "C" REX_FUNC(sub_820CE5B0) {
   SBX_VEHICLE_FALLBACK(sub_820CE5B0)
   ctx.fpscr.disableFlushMode();
-  PowerCurveFromEngineStage(At<game::PowerCurve>(ctx.r3.u32), At<game::EngineStage>(ctx.r4.u32));
+  PowerCurveFromEngineStage(g, At<game::PowerCurve>(ctx.r3.u32), At<game::EngineStage>(ctx.r4.u32));
 }
 
 extern "C" REX_FUNC(sub_820CE3C0) {
   SBX_VEHICLE_FALLBACK(sub_820CE3C0)
   ctx.fpscr.disableFlushMode();
   const game::EngineStage* stage = At<game::EngineStage>(ctx.r4.u32);
-  PowerCurveBuildFrom(At<game::PowerCurve>(ctx.r3.u32), stage->torque_curve, stage->torque);
+  PowerCurveBuildFrom(g, At<game::PowerCurve>(ctx.r3.u32), stage->torque_curve, stage->torque);
 }
 
 // Vehicle::SetUpSurfaceGrip
@@ -1424,4 +1534,46 @@ extern "C" REX_FUNC(sub_820CE598) {
   SBX_VEHICLE_FALLBACK(sub_820CE598)
   ctx.fpscr.disableFlushMode();
   PowerCurveFromEngine(g, At<game::PowerCurve>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
+}
+
+// Vehicle::RequestShiftUp, RequestShiftDown, HoldGear
+extern "C" REX_FUNC(sub_820AFF80) {
+  SBX_VEHICLE_FALLBACK(sub_820AFF80)
+  game::RequestShiftUp(At<VehicleDynamics>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820AFF90) {
+  SBX_VEHICLE_FALLBACK(sub_820AFF90)
+  game::RequestShiftDown(At<VehicleDynamics>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820AFFA0) {
+  SBX_VEHICLE_FALLBACK(sub_820AFFA0)
+  game::HoldGear(At<VehicleDynamics>(ctx.r3.u32));
+}
+
+// Vehicle::RampBrake, RampThrottle: r4 held (its low byte), f1 the step.
+extern "C" REX_FUNC(sub_820B02C8) {
+  SBX_VEHICLE_FALLBACK(sub_820B02C8)
+  ctx.fpscr.disableFlushMode();
+  game::RampBrake(*At<VehicleDynamics>(ctx.r3.u32), uint8_t(ctx.r4.u32) != 0, float(ctx.f1.f64));
+}
+
+extern "C" REX_FUNC(sub_820B0310) {
+  SBX_VEHICLE_FALLBACK(sub_820B0310)
+  ctx.fpscr.disableFlushMode();
+  game::RampThrottle(*At<VehicleDynamics>(ctx.r3.u32), uint8_t(ctx.r4.u32) != 0, float(ctx.f1.f64));
+}
+
+// Vehicle::SteerWheel: f1 the target, f2 the step, f3 the sensitivity.
+extern "C" REX_FUNC(sub_820B6008) {
+  SBX_VEHICLE_FALLBACK(sub_820B6008)
+  game::SteerWheel(g, *At<VehicleDynamics>(ctx.r3.u32), float(ctx.f1.f64), float(ctx.f2.f64),
+                   float(ctx.f3.f64));
+}
+
+// Shape::SetGroups
+extern "C" REX_FUNC(sub_820B9838) {
+  SBX_VEHICLE_FALLBACK(sub_820B9838)
+  ShapeSetGroups(At<Shape>(ctx.r3.u32), ctx.r4.u32);
 }

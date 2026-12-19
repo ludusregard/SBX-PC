@@ -6,6 +6,8 @@
 
 #include "base/log.h"
 #include "base/settings.h"
+#include "base/settings_scope.h"
+#include "base/text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,22 +15,22 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <span>
 #include <system_error>
 
 namespace settings_file {
 namespace {
 
 std::filesystem::path g_path;
+std::filesystem::path g_profile_path;
 
-std::string_view Trim(std::string_view text) {
-  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-    text.remove_suffix(1);
-  }
-  return text;
+// Kept in the profile's file. Not ours (the SDK's cvars): the PC's.
+bool InProfile(std::string_view name) {
+  const sbx::SettingBase* setting = sbx::settings::Find(name);
+  return setting && sbx::settings::ProfileScoped(setting->group(), setting->subgroup(), name);
 }
+
+using base::Trim;
 
 bool IsKeyChar(char c) {
   return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
@@ -106,11 +108,16 @@ std::string KeyLineText(const std::string& indent, const Entry& entry,
   return line;
 }
 
+const char* kNewProfileHeader[] = {
+    "# Shutoko Battle X settings of this profile, read over the PC's at every start.",
+    "# Written by the Save button in the F4 menu and by the launcher.",
+};
+
 const char* kNewFileHeader[] = {
     "# Shutoko Battle X settings, loaded at every start.",
     "# Written by the Save button in the F4 menu; safe to edit by hand while the",
     "# game is closed. One setting per line: name = value (strings in quotes).",
-    "# Launch options (--name=value) and REX_<NAME> variables win over this file.",
+    "# Launch options (--name=value) and SBX_<NAME> variables win over this file.",
 };
 
 }  // namespace
@@ -121,6 +128,14 @@ void SetPath(const std::filesystem::path& path) {
 
 const std::filesystem::path& Path() {
   return g_path;
+}
+
+void SetProfilePath(const std::filesystem::path& path) {
+  g_profile_path = path;
+}
+
+const std::filesystem::path& ProfilePath() {
+  return g_profile_path;
 }
 
 bool ReadTOMLValue(std::string_view text, std::string& out) {
@@ -205,11 +220,13 @@ bool ReadTOMLValue(std::string_view text, std::string& out) {
   return true;
 }
 
-int Load() {
-  if (g_path.empty()) {
+namespace {
+
+int LoadFile(const std::filesystem::path& path, bool profile) {
+  if (path.empty()) {
     return 0;
   }
-  std::ifstream file(g_path, std::ios::binary);
+  std::ifstream file(path, std::ios::binary);
   if (!file) {
     return 0;  // no file yet: every setting at its default
   }
@@ -230,38 +247,46 @@ int Load() {
     }
     sbx::SettingBase* setting = sbx::settings::Find(key->name);
     if (!setting) {
-      continue;  // one of ReXGlue's cvars, or an old name: the SDK's to read
+      continue;  // one of ReXGlue's cvars or an old name
+    }
+    if (profile && !InProfile(key->name)) {
+      SBX_LOG_WARN("settings: {} line {}: {} is the PC's setting, not the profile's; ignored",
+                   path.filename().string(), number, key->name);
+      continue;
     }
     std::string value;
     if (!ReadTOMLValue(key->value, value) ||
         !setting->SetText(value, sbx::SettingSource::kConfig)) {
       SBX_LOG_WARN("settings: {} line {}: {} = {} isn't a valid value; kept {}",
-                   g_path.filename().string(), number, key->name, key->value,
+                   path.filename().string(), number, key->name, key->value,
                    setting->ValueText());
       continue;
     }
     loaded++;
   }
-  SBX_LOG_INFO("settings: read {} setting(s) from {}", loaded, g_path.filename().string());
+  SBX_LOG_INFO("settings: read {} setting(s) from {}", loaded, path.string());
   return loaded;
 }
 
-std::string TOMLValue(rex::cvar::FlagType type, std::string_view value) {
-  using rex::cvar::FlagType;
+}  // namespace
+
+int Load() {
+  return LoadFile(g_path, false) + LoadFile(g_profile_path, true);
+}
+
+std::string TOMLValue(sbx::SettingType type, std::string_view value) {
   switch (type) {
-    case FlagType::Boolean:
+    case sbx::SettingType::kBool:
       return value == "true" || value == "1" ? "true" : "false";
-    case FlagType::Int32:
-    case FlagType::Int64:
-    case FlagType::Uint32:
-    case FlagType::Uint64:
+    case sbx::SettingType::kInt:
       if (!value.empty() &&
           std::all_of(value.begin() + (value.front() == '-' ? 1 : 0), value.end(),
                       [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
         return std::string(value);
       }
       return "0";
-    case FlagType::Double: {
+    case sbx::SettingType::kFloat:
+    case sbx::SettingType::kDouble: {
       std::string number(value);
       if (number.empty()) {
         return "0.0";
@@ -272,61 +297,48 @@ std::string TOMLValue(rex::cvar::FlagType type, std::string_view value) {
       }
       return number;
     }
-    default: {
-      std::string text = "\"";
-      for (char c : value) {
-        switch (c) {
-          case '"':
-            text += "\\\"";
-            break;
-          case '\\':
-            text += "\\\\";
-            break;
-          case '\n':
-            text += "\\n";
-            break;
-          case '\r':
-            text += "\\r";
-            break;
-          case '\t':
-            text += "\\t";
-            break;
-          default:
-            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
-              char escaped[8];
-              std::snprintf(escaped, sizeof(escaped), "\\u%04X", unsigned(c));
-              text += escaped;
-            } else {
-              text += c;
-            }
-            break;
-        }
-      }
-      text += '"';
-      return text;
-    }
-  }
-}
-
-std::string TOMLValue(sbx::SettingType type, std::string_view value) {
-  using rex::cvar::FlagType;
-  switch (type) {
-    case sbx::SettingType::kBool:
-      return TOMLValue(FlagType::Boolean, value);
-    case sbx::SettingType::kInt:
-      return TOMLValue(FlagType::Int32, value);
-    case sbx::SettingType::kFloat:
-    case sbx::SettingType::kDouble:
-      return TOMLValue(FlagType::Double, value);
     case sbx::SettingType::kString:
       break;
   }
-  return TOMLValue(FlagType::String, value);
+  // A string, quoted and escaped.
+  std::string text = "\"";
+  for (char c : value) {
+    switch (c) {
+      case '"':
+        text += "\\\"";
+        break;
+      case '\\':
+        text += "\\\\";
+        break;
+      case '\n':
+        text += "\\n";
+        break;
+      case '\r':
+        text += "\\r";
+        break;
+      case '\t':
+        text += "\\t";
+        break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
+          char escaped[8];
+          std::snprintf(escaped, sizeof(escaped), "\\u%04X", unsigned(c));
+          text += escaped;
+        } else {
+          text += c;
+        }
+        break;
+    }
+  }
+  text += '"';
+  return text;
 }
 
-bool Save(const std::vector<Entry>& entries, std::string& error) {
-  error.clear();
-  if (g_path.empty()) {
+namespace {
+
+bool SaveFile(const std::filesystem::path& path, const std::vector<Entry>& entries,
+              std::span<const char* const> new_header, std::string& error) {
+  if (path.empty()) {
     error = "no settings file path";
     return false;
   }
@@ -335,7 +347,7 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
   std::vector<std::string> lines;
   bool existed = false;
   {
-    std::ifstream file(g_path, std::ios::binary);
+    std::ifstream file(path, std::ios::binary);
     if (file) {
       existed = true;
       std::string line;
@@ -408,7 +420,7 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
 
   std::vector<std::string> added;
   if (!existed) {
-    added.assign(std::begin(kNewFileHeader), std::end(kNewFileHeader));
+    added.assign(new_header.begin(), new_header.end());
   }
   for (const auto& [section, section_entries] : sections) {
     const std::string* previous = !added.empty()   ? &added.back()
@@ -427,7 +439,7 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
   }
   lines.insert(lines.begin() + std::ptrdiff_t(first_table), added.begin(), added.end());
 
-  std::filesystem::path temporary = g_path;
+  std::filesystem::path temporary = path;
   temporary += ".tmp";
   {
     std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
@@ -445,21 +457,40 @@ bool Save(const std::vector<Entry>& entries, std::string& error) {
     }
   }
   std::error_code code;
-  std::filesystem::rename(temporary, g_path, code);
+  std::filesystem::rename(temporary, path, code);
   if (code) {
     // Some file systems won't replace in a rename: copy over it instead.
     std::error_code copy_code;
-    std::filesystem::copy_file(temporary, g_path,
+    std::filesystem::copy_file(temporary, path,
                                std::filesystem::copy_options::overwrite_existing, copy_code);
     std::filesystem::remove(temporary, code);
     if (copy_code) {
-      error = "couldn't replace " + g_path.filename().string() + ": " + copy_code.message();
+      error = "couldn't replace " + path.filename().string() + ": " + copy_code.message();
       return false;
     }
   }
-  SBX_LOG_INFO("settings: saved {} setting(s) to {}", entries.size(),
-               g_path.filename().string());
+  SBX_LOG_INFO("settings: saved {} setting(s) to {}", entries.size(), path.string());
   return true;
+}
+
+}  // namespace
+
+bool Save(const std::vector<Entry>& entries, std::string& error) {
+  error.clear();
+  std::vector<Entry> pc, profile;
+  for (const Entry& entry : entries) {
+    if (!g_profile_path.empty() && InProfile(entry.name)) {
+      // Written even at its default, or the PC's value would show through.
+      profile.push_back(entry);
+      profile.back().is_default = false;
+    } else {
+      pc.push_back(entry);
+    }
+  }
+  if (!profile.empty() && !SaveFile(g_profile_path, profile, kNewProfileHeader, error)) {
+    return false;
+  }
+  return (pc.empty() && !profile.empty()) || SaveFile(g_path, pc, kNewFileHeader, error);
 }
 
 }  // namespace settings_file

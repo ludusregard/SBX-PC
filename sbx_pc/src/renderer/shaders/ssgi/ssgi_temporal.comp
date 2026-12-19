@@ -1,9 +1,11 @@
 #version 450
-// --ssgi (passes.cpp, TraceSsgi): the half-size bounce blended into a history,
+// --ssgi (passes_ao.cpp, TraceSsgi): the half-size bounce blended into a history,
 // reprojected with the motion vectors and dropped where the view-space
-// depth (alpha) changed, clipped to the 3x3 neighborhood's range.
+// depth (alpha) isn't the one this point had last frame, clipped to the 3x3
+// neighborhood's range.
 //   binding 0: this frame's bounce (rgba16f: light, view z)
-//   binding 1: the motion (UV now minus UV last frame), full size
+//   binding 1: the motion (.rg UV now minus UV last frame; .b last frame's
+//     view distance over this frame's), full size
 //   binding 2: last frame's history (rgba16f: light, view z)
 //   binding 3: this frame's history, written
 
@@ -37,10 +39,13 @@ void main() {
   vec2 uv = (vec2(position) + 0.5) / vec2(size);
   vec4 result = now;
   if (constants.has_history != 0 && now.a > 0.0) {
-    vec2 last_uv = uv - textureLod(velocity, uv, 0.0).rg;
+    vec3 motion = textureLod(velocity, uv, 0.0).rgb;
+    vec2 last_uv = uv - motion.rg;
     if (all(greaterThanEqual(last_uv, vec2(0.0))) && all(lessThanEqual(last_uv, vec2(1.0)))) {
       vec4 last = textureLod(history, last_uv, 0.0);
-      if (abs(last.a - now.a) < 0.1 * now.a) {
+      // Last frame's view distance of this point (motion.b: then over now).
+      float expected = now.a * motion.b;
+      if (abs(last.a - expected) < 0.1 * expected) {
         // Widened: the bounce is noisy, a tight clip would keep the noise.
         vec3 spread = (high - low) * 0.5;
         vec3 kept = clamp(last.rgb, low - spread, high + spread);

@@ -1,4 +1,5 @@
 #include "audio/xma_packets.h"
+#include "base/byte_order.h"
 
 #include <algorithm>
 
@@ -6,19 +7,17 @@ namespace audio::xma {
 
 namespace {
 
-uint32_t LoadBe32(const uint8_t* p) {
-  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
-}
+using base::LoadBE32;
 
 // The 15-bit frame length at `bit` from the packet's start.
 uint32_t FrameLength(const uint8_t* packet, uint32_t bit) {
-  return (LoadBe32(packet + (bit >> 3)) << (bit & 7)) >> 17;
+  return (LoadBE32(packet + (bit >> 3)) << (bit & 7)) >> 17;
 }
 
 }  // namespace
 
 PacketHeader ReadPacketHeader(const uint8_t* packet) {
-  const uint32_t word = LoadBe32(packet);
+  const uint32_t word = LoadBE32(packet);
   const uint32_t offset = (word >> 11) & 0x7FFF;
   return {word >> 26, offset + 32, offset != 0x7FFF, word & 0xFF};
 }
@@ -103,7 +102,7 @@ uint32_t BitOffsetOfSample(const uint8_t* data, uint32_t size, uint32_t stream, 
   uint32_t at = stream * uint32_t(kPacketSize);
   uint32_t frames = 0;
   while (at < size) {
-    const uint32_t word = LoadBe32(data + at);
+    const uint32_t word = LoadBE32(data + at);
     const uint32_t count = word >> 26;
     if (target < frames + count) {
       uint32_t bit = ((word >> 11) & 0x7FFF) + 32;

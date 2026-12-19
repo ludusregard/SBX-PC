@@ -10,6 +10,7 @@
 // under shader state (+16) bit 31.
 
 #include "renderer/draw_packets.h"
+#include "hooks/native_calls.h"
 #include "guest.h"
 #include "renderer/renderer.h"
 #include "renderer/state.h"
@@ -24,8 +25,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <format>
 
-#include <fmt/format.h>
 
 SBX_SETTING_BOOL(native_renderer_check_draw_writes, false, "Renderer", "Validation",
                  "Device fields the library's draw changes.");
@@ -109,7 +110,7 @@ void LogCheck() {
     HelperStats& s = c.helpers[i];
     std::string changed;
     for (auto& [offset, count] : s.changed) {
-      changed += fmt::format(" +{}={}", offset, count);
+      changed += std::format(" +{}={}", offset, count);
     }
     SBX_LOG_INFO("renderer: draw writes: {}: {} calls ({} ending a segment, not "
                  "compared); device fields changed:{}",
@@ -121,14 +122,18 @@ void LogCheck() {
 }  // namespace
 }  // namespace renderer
 
+// The packet writers run only under the library's draws and register send
+// (with --native_device off or --device_compare on).
 #define NATIVE_CHECKED_HELPER(address, helper, mark)                                      \
   extern "C" REX_FUNC(sub_##address) {                                                    \
     REX_FUNC_PROLOGUE();                                                                  \
     mark;                                                                                 \
     if (!renderer::Checking()) {                                                            \
+      /* reach: unused with native_device (only from __imp__sub_825A31A0, __imp__sub_825A35F0, __imp__sub_825A3B00, __imp__sub_825A3ED0, sub_822AB8A0) */ \
       __imp__sub_##address(ctx, base);                                                    \
       return;                                                                             \
     }                                                                                     \
+    /* reach: unused with native_device (only from __imp__sub_825A31A0, __imp__sub_825A35F0, __imp__sub_825A3B00, __imp__sub_825A3ED0, sub_822AB8A0) */ \
     renderer::Checked(helper, base, ctx.r3.u32, [&] { __imp__sub_##address(ctx, base); }); \
   }
 
@@ -145,11 +150,13 @@ NATIVE_CHECKED_HELPER(822AACB0, renderer::kFetchConstants,
 extern "C" REX_FUNC(sub_8229C8D8) {
   REX_FUNC_PROLOGUE();
   renderer::t_segment_ends++;
-  __imp__sub_8229C8D8(ctx, base);
+  hooks::NativeDeviceLink_EndSegment(ctx, base);
 }
 
 // DrawIndexedVertices (sub_825A3ED0, wrapped in replay_hooks.cpp): r3
 // device, r4 primitive type, r5 base vertex, r6 start index, r7 index count.
+// Only with --native_device off (draw_hooks.cpp).
+// reach: unused with native_device
 void renderer::DrawPackets_IndexedDraw(PPCContext& ctx, uint8_t* base) {
   uint32_t device = ctx.r3.u32;
   bool predicated = guest::LoadU8(base, device + kDeviceTilingFlags) & 0x2;

@@ -1,10 +1,15 @@
 // Native race world and race manager (--native_race_world): world load and
 // unload, racer vehicles, opponent and traffic streaming, start placement.
 
+#include "base/float_convert.h"
+#include "game/ai_drivers.h"
+#include "game/data_tables.h"
+#include "game/input.h"
 #include "game/math.h"
 #include "game/race_world.h"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -12,14 +17,25 @@
 #include "base/settings.h"
 #include "game/game_modes.h"
 #include "game/race_event.h"
+#include "game/race_screens.h"
 #include "game/race_states.h"
 #include "game/save_data.h"
+#include "game/track_collision.h"
 #include "game/track_route.h"
 #include "game/vehicle.h"
 
 SBX_SETTING_BOOL(native_race_world, true, "Overrides", "Race", "Race world and racer manager.");
 
 namespace {
+using game::RaceManagerResetWorld;
+using game::RaceManagerResetVehicles;
+using game::RaceManagerRefresh;
+using game::RaceStartPlace;
+using game::RaceStartPlaceRolling;
+using game::RaceManagerListRacers;
+using game::RaceWorldInit;
+using game::SaveDataFirstUnsetFlag;
+using game::RaceManagerEntryOfRecord;
 
 namespace route = game::track_route;
 
@@ -52,6 +68,7 @@ constexpr uint32_t kPausedTickResult = 400;
 
 
 bool BranchesMeet(uint8_t from, uint8_t to);
+bool MeetsBranch1(uint8_t to);
 int32_t Neighbors(Guest& g, RaceRacers* manager, const i32_be* index);
 void PlaceStarts(Guest& g, RaceEvent* event, int32_t start_kind, route::Place start);
 void StreamOpponents(Guest& g, RaceRacers& manager, const RaceRacer& around, float give,
@@ -78,15 +95,6 @@ void ForEachRacerVehicle(F f) {
 
 // --- Save data ---
 
-// SaveData::FirstUnsetFlag: first clear bit of 0-5, or 6.
-int32_t FirstUnsetFlag(const SaveData& save) {
-  for (int32_t bit = 0; bit < 6; bit++) {
-    if ((save.bits_6092 >> bit & 1) == 0) {
-      return bit;
-    }
-  }
-  return 6;
-}
 
 game::SavedCar& SelectedCar(SaveData& save) { return save.garage.Selected(); }
 
@@ -103,38 +111,7 @@ void AddDistance(Guest& g, SaveData& save, double distance) {
 
 // --- Race manager ---
 
-// RaceManager::EntryOfRecord
-RaceRacer* EntryOfRecord(int32_t record) {
-  RaceRacers* manager = game::TheRaceManager();
-  if (manager == nullptr) {
-    return nullptr;
-  }
-  for (int32_t i = 0; i < manager->entry_count; i++) {
-    if (manager->entries[i].record == record) {
-      return &manager->entries[i];
-    }
-  }
-  return nullptr;
-}
 
-// RaceManager::ResetWorld
-void ResetWorld(Guest& g, RaceRacers& manager) {
-  for (int i = 0; i < game::kRaceVehicles; i++) {
-    u32_be& slot = game::RaceManagerVehicleSlot(manager, i);
-    if (int32_t(slot) > 0) {
-      g.Call(sub_820C1F00, game::VehicleGet(i));  // Vehicle::RemoveFromWorld
-      slot = 0;
-    }
-    guest::StackFrame frame(g.ctx, 128);
-    const uint32_t index = frame.Local(80);
-    *At<u32_be>(index) = uint32_t(i);
-    const uint32_t driver = g.Call(sub_82138158, index);  // AiDriver::Of
-    g.Call(sub_82139548, driver);                         // AiDriver::Reset
-  }
-  g.Call(sub_820FEC48, *At<u32_be>(kTrackCollision));  // TrackCollision::ResetWorld
-  *At<f32_be>(kTrafficClock) = 0.0f;
-  manager.traffic_ticks = 0;
-}
 
 // RaceManager::TickVehicles
 void TickVehicles(Guest& g) {
@@ -150,7 +127,7 @@ void TickVehicles(Guest& g) {
 // RaceManager::RefreshVehicles
 void RefreshVehicles(Guest& g) {
   ForEachRacerVehicle([&](RaceRacer*, Vehicle* vehicle) {
-    g.Call(sub_820BFF50, vehicle);  // Vehicle::Refresh
+    game::VehicleRefreshFromBody(g, &vehicle->dynamics);
   });
 }
 
@@ -161,8 +138,8 @@ void ReleaseRacers() {
 
 // Shared by RaceWorld::Abort and Unload.
 void FreeWorld(Guest& g) {
-  g.Call(sub_820C3988);  // Vehicles::Destroy
-  g.Call(sub_82139D58);  // AiDrivers::Destroy
+  game::VehiclesDestroy(g);  // Vehicles::Destroy
+  game::AiDriversDestroy(g);  // AiDrivers::Destroy
 }
 
 void FreeManager(Guest& g) {
@@ -174,12 +151,12 @@ void FreeManager(Guest& g) {
 void Unload(Guest& g) {
   RaceData* race = TheRaceData();
   if (race->play_mode == kDistancePlayMode && (race->race_mode == 2 || race->race_mode == 3)) {
-    SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
+    SaveData* save = game::SaveDataOf(0);
     const float trip = game::VehicleGet(0)->track_state.trip;
     AddDistance(g, *save, double(trip));
   }
   FreeWorld(g);
-  g.Call(sub_820FF100, *At<u32_be>(kTrackCollision));  // TrackCollision::Unload
+  game::TrackCollisionUnload(g, *At<u32_be>(kTrackCollision));
   FreeManager(g);
 }
 
@@ -197,7 +174,7 @@ bool StepToMainRoad(Guest& g, route::Place* place, int16_t slices, int16_t branc
   guest::StackFrame frame(g.ctx, 112);
   const uint32_t kind = frame.Local(80);
   *At<i32_be>(kind) = branch_kind;
-  const u32_be* masks = At<u32_be>(g.Call(sub_8213BDF8, kind));  // AiPath::BranchMasksFor
+  const u32_be* masks = At<u32_be>(game::BranchMasksFor(*At<i32_be>(kind)));  // AiPath::BranchMasksFor
   place->slice = int16_t(place->slice + slices);
   route::ToMainRoad(TheRoute(), place, true);  // Keeps the slice.
   return route::Normalize(TheRoute(), place, masks);
@@ -217,7 +194,7 @@ void ReleaseForStage() {
   }
   for (int32_t i = 0; i < int32_t(uint32_t(stage.unknown_76)); i++) {
     const game::StagePair* pair = guest::Element<game::StagePair>(guest::AddressOf(stage.pairs), uint32_t(i));
-    RaceRacer* entry = EntryOfRecord(pair->unknown_0);
+    RaceRacer* entry = RaceManagerEntryOfRecord(pair->unknown_0);
     game::VehicleGet(entry->vehicle)->dynamics.unknown_2384 = 1;
   }
 }
@@ -234,7 +211,7 @@ void KeepItemCarPosition(Guest& g) {
     const game::RacerRecord& record = racers.records[racer->record];
     Vehicle* vehicle = game::VehicleGet(racer->vehicle);
     const uint32_t at = g.Call(sub_82249148, vehicle->dynamics.body);  // RigidBody::Position
-    g.Call(sub_82291B20, position, at);                                 // Vec4::Copy
+    *position = *At<Vector>(at);                                 // Vec4::Copy
     if (record.car.unknown_3888 & kHasItem) {
       f32_be* kept = At<f32_be>(kItemCarPosition);
       kept[0] = position->x;
@@ -304,7 +281,7 @@ struct StreamWindows {
   float near_outer;
 };
 
-// fmadds.
+// a * b + c, rounded once.
 float MultiplyAdd(float a, float b, float c) {
   return float(std::fma(double(a), double(b), double(c)));
 }
@@ -348,8 +325,8 @@ StreamWindows WindowsFor(float speed) {
   return w;
 }
 
-// RaceManager::StreamNear: streams around the first human, or nothing without one.
-RaceRacer* StreamNear(Guest& g, RaceRacers* manager) {
+// Streams around the first human, or nothing without one.
+RaceRacer* StreamAroundHuman(Guest& g, RaceRacers* manager) {
   RaceRacer* human = FirstHuman(manager);
   if (human == nullptr) {
     return nullptr;
@@ -360,9 +337,17 @@ RaceRacer* StreamNear(Guest& g, RaceRacers* manager) {
   return human;
 }
 
+// RaceManager::StreamNear. The stream functions reserve the originals' frames
+// so their callees' frames (and the inputs built there) sit where the game's do.
+void StreamNear(Guest& g, RaceRacers* manager) {
+  guest::StackFrame frame(g.ctx, 160);
+  StreamAroundHuman(g, manager);
+}
+
 // RaceManager::StreamCruise
 void StreamCruise(Guest& g, RaceRacers* manager) {
-  RaceRacer* human = StreamNear(g, manager);
+  guest::StackFrame frame(g.ctx, 160);
+  RaceRacer* human = StreamAroundHuman(g, manager);
   if (human != nullptr) {
     MoveUnseen(g, *manager, *human);
   }
@@ -370,6 +355,7 @@ void StreamCruise(Guest& g, RaceRacers* manager) {
 
 // RaceManager::StreamTwoPlayers: around the leader, windows sized by the faster car.
 void StreamTwoPlayers(Guest& g, RaceRacers* manager) {
+  guest::StackFrame frame(g.ctx, 128);
   constexpr uint32_t kCompareFlags = 0x20 | 0x40;
   RaceRacer* leader = &manager->entries[0];
   RaceRacer* other = &manager->entries[1];
@@ -444,9 +430,295 @@ void ClearPlayerItems(Guest& g, uint8_t side) {
     const uint32_t flags = racers.records[i].car.unknown_3888;
     const bool player = either ? (flags & (kFirstPlayer | kSecondPlayer)) != 0 : (flags & mask) == mask;
     if (player) {
-      const RaceRacer* entry = EntryOfRecord(i);
+      const RaceRacer* entry = RaceManagerEntryOfRecord(i);
       progress->Result(entry->record).unknown_784 = 0;
     }
+  }
+}
+
+// --- The linked race's car states (StageStep) ---
+
+// The state the peer sent last (online code fills these): its race time in
+// milliseconds (-1 none yet), its CarInput, item word, rotation and position.
+constexpr uint32_t kLinkReceivedTime = 0x826B5D74;
+constexpr uint32_t kLinkReceivedInput = 0x826B5FC4;
+constexpr uint32_t kLinkReceivedItems = 0x826B6104;
+constexpr uint32_t kLinkReceivedRotation = 0x826B5E7C;
+constexpr uint32_t kLinkReceivedPosition = 0x826B5E94;
+// The user table's first u64 (online: this PC's race state counter,
+// tick_sync.h), and from +144 a u64 per signed-in user.
+constexpr uint32_t kUserTable = 0x826B7130;
+constexpr uint32_t kUserCounters = 0x826B71C0;
+constexpr uint32_t kSignedInUsers = 0x826B7414;  // A bit per user.
+constexpr uint32_t kPeerCar = 0x400;  // Record flag: the peer's car in a linked race.
+constexpr uint32_t kLocalPlayer = 0x4;  // Record flag: this PC's player (sends no state).
+constexpr uint8_t kRaceStateMessage = 12;
+
+// The race state message (type 12), sent once a tick from the frame of
+// StageStep: built from the last racer that is neither the peer's car nor
+// flag 0x4, else what the frame held. Big-endian, unaligned.
+#pragma pack(push, 1)
+struct RaceStateMessage {
+  uint8_t unknown_0[2];  // Never written here (the size, by the online code).
+  uint8_t type;
+  guest::be<uint64_t> sender;    // kUserTable's u64.
+  guest::be<uint64_t> receiver;  // kUserCounters' u64 of the first signed-in user.
+  u32_be time;                   // Race time in milliseconds.
+  uint8_t input[20];             // The car's CarInput.
+  u32_be items;
+  f32_be rotation[4];
+  f32_be position[3];
+};
+#pragma pack(pop)
+GUEST_SIZE(RaceStateMessage, 75);
+GUEST_OFFSET(RaceStateMessage, sender, 3);
+GUEST_OFFSET(RaceStateMessage, receiver, 11);
+GUEST_OFFSET(RaceStateMessage, input, 23);
+GUEST_OFFSET(RaceStateMessage, position, 63);
+
+// StageStep's 1,808-byte frame: the records it builds and hands on stay at
+// the original's offsets, their unwritten words as the stack held them (the
+// message goes out whole, and a state with an old time can be applied).
+constexpr uint32_t kStageStepFrame = 1808;
+constexpr uint32_t kRotationAt = 96;   // Vector: the body's rotation
+constexpr uint32_t kPositionAt = 112;  // Vector: the body's position
+constexpr uint32_t kOldestAt = 148;    // The full history's oldest slot (can be read unset)
+constexpr uint32_t kReceivedAt = 176;  // LinkCarState
+constexpr uint32_t kChosenAt = 256;    // LinkCarState
+constexpr uint32_t kMessageAt = 368;   // RaceStateMessage
+
+using base::QuietNaN;
+
+// A race time word (RaceTime::FromTicks) in milliseconds.
+uint32_t RaceTimeMilliseconds(uint32_t time) {
+  const uint32_t minutes = (time >> 16) & 0x7FFF;
+  const uint32_t seconds = (time >> 10) & 0x3F;
+  const uint32_t milliseconds = ((minutes * 60 + seconds) * 1000 + (time & 0x3FF));
+  return (time & 0x80000000u) != 0 ? 0u - milliseconds : milliseconds;
+}
+
+game::RaceProgress* Progress() { return At<game::RaceProgress>(*At<u32_be>(game::kRaceProgress)); }
+
+uint32_t RaceClock() {
+  return game::RaceTimeFromTicks(int32_t(uint32_t(Progress()->entry.clock_ticks)));
+}
+
+void Memcpy(Guest& g, void* to, uint32_t from, uint32_t bytes) {
+  g.Call(sub_8258CB90, to, from, bytes);  // memcpy (wrapped)
+}
+
+game::CarInput* InputOf(const RaceRacer& racer) {
+  return At<game::CarInput>(*guest::Element<u32_be>(game::kCarInputs, racer.vehicle & 0xFF));
+}
+
+// Keeps the state the peer sent last in the history, unless it's older than
+// the one applied or already kept.
+void KeepReceivedState(Guest& g, game::RaceWorldMachine* world, guest::StackFrame& frame) {
+  uint32_t time = *At<u32_be>(kLinkReceivedTime);
+  const uint32_t applied = world->link_applied.time;
+  if ((applied != 0xFFFFFFFFu && time <= applied) || time == world->link_last_time) {
+    return;
+  }
+  game::LinkCarState* received = At<game::LinkCarState>(frame.Local(kReceivedAt));
+  received->time = time;
+  Memcpy(g, received->input, kLinkReceivedInput, 20);
+  received->items = *At<u32_be>(kLinkReceivedItems);
+  const f32_be* rotation = At<f32_be>(kLinkReceivedRotation);
+  for (int i = 0; i < 4; i++) {
+    received->rotation[i] = QuietNaN(rotation[i]);
+  }
+  const f32_be* position = At<f32_be>(kLinkReceivedPosition);
+  for (int i = 0; i < 3; i++) {
+    received->position[i] = QuietNaN(position[i]);
+  }
+  // The first empty slot; the oldest one is overwritten only past 30 kept.
+  u32_be& oldest = *At<u32_be>(frame.Local(kOldestAt));
+  uint32_t oldest_time = 0xFFFFFFFFu;
+  for (int i = 0; i < game::RaceWorldMachine::kLinkHistory; i++) {
+    game::LinkCarState& slot = world->link_history[i];
+    if (slot.time == 0xFFFFFFFFu) {
+      Memcpy(g, &slot, guest::AddressOf(received), 72);
+      world->link_history_count += 1;
+      time = *At<u32_be>(kLinkReceivedTime);
+      break;
+    }
+    if (slot.time < oldest_time) {
+      oldest_time = slot.time;
+      oldest = uint32_t(i);
+    }
+  }
+  if (world->link_history_count - 1 == 30) {
+    Memcpy(g, &world->link_history[uint32_t(oldest)], guest::AddressOf(received), 72);
+    time = *At<u32_be>(kLinkReceivedTime);
+  }
+  world->link_last_time = time;
+}
+
+// The state for the race clock `now` into the frame's chosen record: the one
+// kept at that time, else the latest before it if newer than the applied one.
+// True with one chosen; the chosen record's time is -1 otherwise (its other
+// words as the frame held them).
+bool ChooseState(Guest& g, game::RaceWorldMachine* world, guest::StackFrame& frame, uint32_t now) {
+  game::LinkCarState* chosen = At<game::LinkCarState>(frame.Local(kChosenAt));
+  chosen->time = 0xFFFFFFFFu;
+  for (game::LinkCarState& slot : world->link_history) {
+    if (slot.time == now) {
+      Memcpy(g, chosen, guest::AddressOf(&slot), 72);
+      if (chosen->time != 0xFFFFFFFFu) {
+        return true;
+      }
+      break;
+    }
+  }
+  game::LinkCarState* latest = At<game::LinkCarState>(frame.Local(kReceivedAt));
+  uint32_t latest_time = 0;
+  bool found = false;
+  latest->time = 0;
+  for (game::LinkCarState& slot : world->link_history) {
+    const uint32_t time = slot.time;
+    if (time != 0xFFFFFFFFu && time < now && latest_time < time) {
+      Memcpy(g, latest, guest::AddressOf(&slot), 72);
+      found = true;
+      latest_time = latest->time;
+    }
+  }
+  if (!found) {
+    return false;
+  }
+  const uint32_t applied = world->link_applied.time;
+  if (applied != 0xFFFFFFFFu && latest_time <= applied) {
+    return false;
+  }
+  Memcpy(g, chosen, guest::AddressOf(latest), 72);
+  return latest_time != 0xFFFFFFFFu;
+}
+
+// The peer's car: the state the peer sent kept, the one for this tick
+// chosen; while one has been applied its input is set every tick, and its
+// body and items when one was chosen now; then the history up to it dropped.
+void StepPeerCar(Guest& g, game::RaceWorldMachine* world, guest::StackFrame& frame,
+                 int32_t index, const RaceRacer& racer, Vehicle* vehicle) {
+  if ((TheRaceData()->camera_flags & kItemFlag) == 0) {
+    // Not linked: no state.
+    *At<u32_be>(kLinkReceivedTime) = 0xFFFFFFFFu;
+    world->link_applied.time = 0xFFFFFFFFu;
+    for (game::LinkCarState& slot : world->link_history) {
+      slot.time = 0xFFFFFFFFu;
+    }
+    world->link_last_time = 0xFFFFFFFFu;
+    world->link_history_count = 0;
+    return;
+  }
+  if (*At<i32_be>(kLinkReceivedTime) == -1) {
+    return;
+  }
+  const uint32_t clock = RaceClock();
+  KeepReceivedState(g, world, frame);
+  if (ChooseState(g, world, frame, RaceTimeMilliseconds(clock))) {
+    Memcpy(g, &world->link_applied, frame.Local(kChosenAt), 72);
+  }
+
+  if (world->link_applied.time != 0xFFFFFFFFu) {
+    *InputOf(*game::TheRaceManager()->racers[index]) =
+        *reinterpret_cast<const game::CarInput*>(world->link_applied.input);
+    const game::LinkCarState* chosen = At<game::LinkCarState>(frame.Local(kChosenAt));
+    if (chosen->time != 0xFFFFFFFFu) {
+      Vector* position = At<Vector>(frame.Local(kPositionAt));
+      position->x = QuietNaN(chosen->position[0]);
+      position->y = QuietNaN(chosen->position[1]);
+      position->z = QuietNaN(chosen->position[2]);
+      position->w = 1.0f;
+      game::RaceProgress* progress = Progress();
+      game::RigidBodySetPosition(g, vehicle->dynamics.body, position);
+      game::SyncVehicleFromBody(g, &vehicle->dynamics);
+      game::CollisionObjectResetTransform(g, vehicle->dynamics.collision_object);
+      Vector* rotation = At<Vector>(frame.Local(kRotationAt));
+      rotation->x = QuietNaN(chosen->rotation[0]);
+      rotation->y = QuietNaN(chosen->rotation[1]);
+      rotation->z = QuietNaN(chosen->rotation[2]);
+      rotation->w = QuietNaN(chosen->rotation[3]);
+      game::RigidBodySetOrientation(g, vehicle->dynamics.body, rotation);
+      game::SyncVehicleFromBody(g, &vehicle->dynamics);
+      game::CollisionObjectResetTransform(g, vehicle->dynamics.collision_object);
+      progress->Result(racer.record).unknown_784 = chosen->items;
+    }
+  }
+
+  if (world->link_history_count != 0 && world->link_applied.time != 0xFFFFFFFFu) {
+    for (game::LinkCarState& slot : world->link_history) {
+      if (slot.time <= world->link_applied.time) {
+        slot.time = 0xFFFFFFFFu;
+        world->link_history_count -= 1;
+      }
+    }
+  }
+}
+
+// A car of this PC's (not flag 0x4): the race state message rebuilt from it
+// for the first signed-in user, if any.
+void BuildStateMessage(Guest& g, guest::StackFrame& frame, int32_t index, const RaceRacer& racer,
+                       uint32_t flags) {
+  if ((flags & kLocalPlayer) != 0) {
+    return;
+  }
+  const uint32_t users = *At<u32_be>(kSignedInUsers);
+  int32_t user = 0;
+  while (user < 4 && (users & (1u << user)) == 0) {
+    user++;
+  }
+  if (user == 4) {
+    return;
+  }
+  RaceStateMessage* message = At<RaceStateMessage>(frame.Local(kMessageAt));
+  const Vector* position = At<Vector>(frame.Local(kPositionAt));
+  const Vector* rotation = At<Vector>(frame.Local(kRotationAt));
+  game::RaceProgress* progress = Progress();
+  message->position[0] = QuietNaN(position->x);
+  message->position[1] = QuietNaN(position->y);
+  message->position[2] = QuietNaN(position->z);
+  message->sender = *At<guest::be<uint64_t>>(kUserTable);
+  message->receiver = *guest::Element<guest::be<uint64_t>>(kUserCounters, uint32_t(user));
+  message->rotation[0] = QuietNaN(rotation->x);
+  message->rotation[1] = QuietNaN(rotation->y);
+  message->rotation[2] = QuietNaN(rotation->z);
+  message->rotation[3] = QuietNaN(rotation->w);
+  message->items = progress->Result(racer.record).unknown_784;
+  Memcpy(g, message->input, guest::AddressOf(InputOf(*game::TheRaceManager()->racers[index])), 20);
+  message->time = RaceTimeMilliseconds(
+      game::RaceTimeFromTicks(int32_t(uint32_t(progress->entry.clock_ticks))));
+}
+
+// RaceWorld::StageStep (sub_82172268): a linked race's step, once a tick.
+// The peer's car (record flag 0x400) takes the states the peer sends, in
+// race time; each other car not flagged 0x4 rebuilds the race state
+// message, and the message goes to each linked peer (the default peer
+// without the link list).
+void StageStep(Guest& g, game::RaceWorldMachine* world) {
+  guest::StackFrame frame(g.ctx, kStageStepFrame);
+  At<RaceStateMessage>(frame.Local(kMessageAt))->type = kRaceStateMessage;
+  for (int32_t i = 0; i < game::TheRaceManager()->count; i++) {
+    const RaceRacer& racer = *game::TheRaceManager()->racers[i];
+    const RacerRecord& record = TheRaceData()->racers.records[racer.record];
+    Vehicle* vehicle = game::VehicleGet(racer.vehicle);
+    *At<Vector>(frame.Local(kPositionAt)) = vehicle->dynamics.body->position;
+    *At<Vector>(frame.Local(kRotationAt)) = vehicle->dynamics.body->rotation;
+    const uint32_t flags = record.car.unknown_3888;
+    if ((flags & kPeerCar) != 0) {
+      StepPeerCar(g, world, frame, i, racer, vehicle);
+    } else {
+      BuildStateMessage(g, frame, i, racer, flags);
+    }
+  }
+  const uint32_t message = frame.Local(kMessageAt);
+  if (*At<u32_be>(kLinkWord) == 0) {
+    const uint32_t connection = At<game::LinkPeer>(game::kLinkPeerDefault)->connection;
+    g.Call(sub_821492C0, message, connection);  // Net::Send
+    return;
+  }
+  // Read again after each send; the game's iterator checks only log.
+  game::LinkPeers* peers = At<game::LinkPeers>(game::kLinkPeers);
+  for (uint32_t peer = peers->begin; peer != peers->end; peer += sizeof(game::LinkPeer)) {
+    g.Call(sub_821492C0, message, At<game::LinkPeer>(peer)->connection);  // Net::Send
   }
 }
 
@@ -457,17 +729,20 @@ void Tick(Guest& g, game::RaceWorldMachine* world) {
     if ((TheRaceData()->camera_flags & kItemFlag) != 0 && side != 255) {
       ClearPlayerItems(g, side);
     } else {
-      g.Call(sub_82172268, world);  // RaceWorld::StageStep
+      StageStep(g, world);
     }
   }
   Stream(g, game::TheRaceManager());
-  g.Call(sub_82138058);  // AiDrivers::UpdateAll
+  game::AiDriversUpdateAll(g);
   TickVehicles(g);
-  g.Call(sub_820FF1A0, *At<u32_be>(kTrackCollision));  // TrackCollision::Tick
+  game::TrackCollisionTick(g);
   RefreshVehicles(g);
 }
 
 // --- Neighbors ---
+
+// Branch 1 meets branches 3 to 5, 11 and 12.
+bool MeetsBranch1(uint8_t to) { return (to >= 3 && to <= 5) || to == 11 || to == 12; }
 
 // RaceManager::BranchesMeet: whether two branches count as one road.
 bool BranchesMeet(uint8_t from, uint8_t to) {
@@ -479,7 +754,7 @@ bool BranchesMeet(uint8_t from, uint8_t to) {
     case 11: case 12: case 13: case 14: case 29:
       return true;
     case 1:
-      return (to >= 3 && to <= 5) || to == 11 || to == 12;
+      return MeetsBranch1(to);
     case 2:
       return to == 3 || to == 4 || to == 6 || to == 11 || to == 12;
     case 3:
@@ -545,17 +820,6 @@ constexpr int32_t kModeGroups[] = {0, 0, 1, 1, 2, 3};
 constexpr float kBackMeters = -40.0f;
 constexpr float kSpacingMeters = 2000.0f;
 
-// fctiwz: toward zero, saturated (NaN as the lowest).
-int32_t Truncate(double value) {
-  if (std::isnan(value) || value <= double(INT32_MIN)) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
-
 // RaceEvent::PlaceEntry
 void PlaceEntry(const route::Route* route, RaceEvent* event, int16_t list_index,
                 route::Place* place, int16_t step, const u32_be* masks) {
@@ -571,7 +835,7 @@ const u32_be* GroupMasks(Guest& g, int32_t group) {
   guest::StackFrame frame(g.ctx, 96);
   i32_be* kind = At<i32_be>(frame.Local(80));
   *kind = group;
-  return At<u32_be>(g.Call(sub_8213BDF8, kind));  // AiPath::BranchMasksFor
+  return At<u32_be>(game::BranchMasksFor(*kind));  // AiPath::BranchMasksFor
 }
 
 EventGroup& Group(RaceEvent* event, int32_t group) {
@@ -667,15 +931,15 @@ void PlaceGroupDefault(Guest& g, RaceEvent* event, uint16_t step, int32_t index)
 void PlaceStarts(Guest& g, RaceEvent* event, int32_t start_kind, route::Place start) {
   const route::Route* route = TheRoute();
   const route::File* file = route->file;
-  const SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
-  const int32_t flags_set = FirstUnsetFlag(*save);
+  const SaveData* save = game::SaveDataOf(0);
+  const int32_t flags_set = SaveDataFirstUnsetFlag(*save);
   g.ctx.fpscr.disableFlushMode();
   const float slice_length = file->slice_length;
   const float back = kBackMeters / slice_length;
   const float apart = kSpacingMeters / slice_length;
   route::Place place = start;
-  place.slice = int16_t(uint16_t(place.slice) - uint16_t(Truncate(double(back))));
-  const uint16_t step = uint16_t(Truncate(double(apart)));
+  place.slice = int16_t(uint16_t(place.slice) - uint16_t(base::TruncateToInt32(double(back))));
+  const uint16_t step = uint16_t(base::TruncateToInt32(double(apart)));
   route::ToMainRoad(route, &place, true);
   int32_t mode = -1;
   int32_t own_group = -1;
@@ -796,34 +1060,39 @@ void SetUpVehicle(Guest& g, RaceRacers& manager, uint32_t vehicle, game::Car* ca
   }
 }
 
-// CarInput::Clear on a copy; the two bytes it leaves come from the
-// original's stack, 0 here.
-void ClearInput(uint32_t vehicle) {
-  game::CarInput* input = At<game::CarInput>(*guest::Element<u32_be>(game::kCarInputs, vehicle & 0xFF));
-  game::CarInput cleared;
-  std::memset(&cleared, 0, sizeof(cleared));
-  *input = cleared;
+// CarInput::Clear on the caller's frame at `record`, then copied whole into
+// the vehicle's input, as the original: the two bytes the clear leaves (+18,
+// +19) are the frame's.
+void ClearInput(uint32_t vehicle, uint32_t record) {
+  game::CarInput* cleared = At<game::CarInput>(record);
+  game::CarInputClear(cleared);
+  *At<game::CarInput>(*guest::Element<u32_be>(game::kCarInputs, vehicle & 0xFF)) = *cleared;
 }
 
-// AiDriver::Setup is called through its address: it takes guest word addresses.
-void SetUpDriver(Guest& g, RaceRacer& entry, const i32_be* item) {
-  guest::StackFrame frame(g.ctx, 96);
-  const uint32_t hold = frame.Local(80);
+// AiDriver::Setup reads its item and hold words through the addresses the
+// original hands it (the caller writes them).
+void SetUpDriverFrom(Guest& g, RaceRacer& entry, const i32_be* item, uint32_t hold) {
+  game::AiDriverSetup(g, *(&entry.vehicle), int32_t(*item),
+                      *At<u32_be>(hold) != 0);  // AiDriver::Setup
+}
+
+// A racer's driver takes its record's item; `hold` is the caller's frame word.
+void SetUpDriver(Guest& g, RaceRacer& entry, const i32_be* item, uint32_t hold) {
   *At<u32_be>(hold) = kRecordDriver;
-  g.Call(sub_8216EEA0, &entry.vehicle, item, hold);  // AiDriver::Setup
+  SetUpDriverFrom(g, entry, item, hold);
 }
 
-void SetUpTrafficDriver(Guest& g, RaceRacer& entry) {
-  guest::StackFrame frame(g.ctx, 96);
-  const uint32_t item = frame.Local(80), hold = frame.Local(84);
+// Traffic drivers take no item; both words are the caller's frame words.
+void SetUpTrafficDriver(Guest& g, RaceRacer& entry, uint32_t item, uint32_t hold) {
   *At<i32_be>(item) = -1;
   *At<u32_be>(hold) = kRecordDriver;
-  g.Call(sub_8216EEA0, &entry.vehicle, item, hold);  // AiDriver::Setup
+  SetUpDriverFrom(g, entry, At<i32_be>(item), hold);
 }
 
-// One physics step after placing.
-void StartVehicle(Guest& g, uint32_t handle, Vehicle* vehicle) {
-  ClearInput(handle);
+// One physics step after placing; the input is cleared at `input` in the
+// caller's frame.
+void StartVehicle(Guest& g, uint32_t handle, Vehicle* vehicle, uint32_t input) {
+  ClearInput(handle, input);
   game::VehicleSpeedAndPlace(g, reinterpret_cast<game::VehicleSpeedRecord*>(&vehicle->track_state),
                              vehicle);
   g.ctx.f1.f64 = double(float(*At<f32_be>(kTickLength)));
@@ -844,13 +1113,13 @@ void TakeVehicle(Guest& g, RaceRacers& manager, RaceRacer& entry) {
     return;
   }
   entry.flags = entry.flags & ~Flags::kActive;
-  g.Call(sub_820C1F00, game::VehicleGet(entry.vehicle));  // Vehicle::RemoveFromWorld
+  game::VehicleRemoveFromWorld(g, game::VehicleGet(entry.vehicle));
   SetSlot(manager, entry.vehicle, 0);
   entry.vehicle = kNoVehicle;
 }
 
 void TakeTraffic(Guest& g, RaceRacers& manager, RaceRacer& entry) {
-  g.Call(sub_820C1F00, game::VehicleGet(entry.vehicle));  // Vehicle::RemoveFromWorld
+  game::VehicleRemoveFromWorld(g, game::VehicleGet(entry.vehicle));
   entry.flags = 0;
   SetSlot(manager, entry.vehicle, 0);
   entry.vehicle = kNoVehicle;
@@ -878,8 +1147,10 @@ RaceRacer* TrafficEntry(RaceRacers& manager, int k) {
 constexpr int kTrafficEntries = RaceRacers::kEntries - RaceRacers::kRecordEntries;
 
 // RaceManager::GiveVehicle: stage racers start at their record's start and
-// speed (held at speed 0). Returns whether one was free.
+// speed (held at speed 0). Returns whether one was free. Its 176-byte frame
+// holds the place (+80) and the cleared input (+96).
 bool GiveVehicle(Guest& g, RaceRacers& manager, RaceRacer& entry) {
+  guest::StackFrame frame(g.ctx, 176);
   const int32_t free = FreeVehicle(manager);
   if (free < 0) {
     return false;
@@ -901,46 +1172,15 @@ bool GiveVehicle(Guest& g, RaceRacers& manager, RaceRacer& entry) {
     place = entry.place;
     speed = kPlacingSpeed;
   }
-  guest::StackFrame frame(g.ctx, 96);
   route::Place* at = At<route::Place>(frame.Local(80));
   *at = place;
   PlaceVehicle(g, vehicle, at, speed, 0);
-  StartVehicle(g, handle, vehicle);
+  StartVehicle(g, handle, vehicle, frame.Local(96));
   entry.flags = entry.flags | Flags::kReset | Flags::kActive;
   SetSlot(manager, handle, 1);
   return true;
 }
 
-// RaceManager::ResetVehicles
-void ResetVehicles(Guest& g, RaceRacers& manager, bool mark_reset) {
-  manager.count = 0;
-  manager.opponents_with_vehicle = 0;
-  manager.traffic_with_vehicle = 0;
-  auto reset = [&](RaceRacer& entry) {
-    SetUpVehicle(g, manager, entry.vehicle, &RecordOf(entry.record).car);
-    if (mark_reset) {
-      entry.flags = entry.flags | Flags::kReset;
-    }
-    SetSlot(manager, entry.vehicle, 1);
-    ClearInput(entry.vehicle);
-    SetUpDriver(g, entry, &RecordOf(entry.record).unknown_3912);
-  };
-  for (int32_t i = 0; i < manager.entry_count; i++) {
-    RaceRacer& entry = manager.entries[i];
-    if (HasVehicle(entry)) {
-      reset(entry);
-      ListOpponent(manager, &entry);
-    }
-  }
-  for (int k = 0; k < kTrafficEntries; k++) {
-    RaceRacer& entry = *TrafficEntry(manager, k);
-    if (HasVehicle(entry)) {
-      reset(entry);
-      ListTraffic(manager, &entry);
-    }
-  }
-  manager.traffic_ticks = 0;
-}
 
 // --- Sorting entries by distance ---
 
@@ -968,9 +1208,14 @@ float GroundDistance(Guest& g, const Vector& point, const Vector& from) {
   return VecNormalize(g, d);
 }
 
-// Guest stack SortedList: its nodes link by guest address.
+// Guest stack SortedList: its nodes link by guest address. It sits in the
+// original's frame (`size` bytes) at `offset`.
 struct SortedFrame {
-  explicit SortedFrame(Guest& g) : frame(g.ctx, 1712), list(At<SortedList>(frame.Local(80))) { list->Clear(); }
+  SortedFrame(Guest& g, uint32_t size, uint32_t offset)
+      : frame(g.ctx, size), list(At<SortedList>(frame.Local(offset))) {
+    list->Clear();
+  }
+  uint32_t Local(uint32_t offset) const { return frame.Local(offset); }
   guest::StackFrame frame;
   SortedList* list;
 };
@@ -1039,9 +1284,10 @@ void ListTrafficInUse(RaceRacers& manager) {
 constexpr int32_t kMostOpponents = 4;
 
 // Up to four: nearer than `give` get one, up to `keep` keep theirs, the rest
-// lose it. Returns false when no vehicle was free.
+// lose it. Returns false when no vehicle was free. A new vehicle's input is
+// cleared at `input` and its driver's hold word is `hold` (the caller's frame).
 bool GiveByDistance(Guest& g, RaceRacers& manager, const SortedList& list, float give, float keep,
-                    bool stop_when_full) {
+                    bool stop_when_full, uint32_t input, uint32_t hold) {
   for (const SortedList::Node* node = list.smallest; node != nullptr; node = node->larger) {
     RaceRacer& entry = *At<RaceRacer>(node->value);
     const float key = node->key;
@@ -1058,13 +1304,11 @@ bool GiveByDistance(Guest& g, RaceRacers& manager, const SortedList& list, float
         if (stop_when_full) {
           return false;
         }
-        constexpr uint32_t kNoVehicleText = 0x820098FC;
-        g.Call(sub_821611F0, 500u, 220u, 0u, kNoVehicleText);  // Compiled-out print.
         continue;
       }
       ListOpponent(manager, &entry);
-      ClearInput(entry.vehicle);
-      SetUpDriver(g, entry, &RecordOf(entry.record).unknown_3912);
+      ClearInput(entry.vehicle, input);
+      SetUpDriver(g, entry, &RecordOf(entry.record).unknown_3912, hold);
     } else if (key > keep) {
       TakeVehicle(g, manager, entry);
     } else if (HasVehicle(entry)) {
@@ -1092,63 +1336,19 @@ route::Place VehiclePlace(const RaceRacer& entry) {
   return place;
 }
 
-// RaceManager::ListRacers: without a human the game reads address 20; we skip.
-void ListRacers(Guest& g, RaceRacers& manager) {
-  RaceRacer* human = FirstHumanEntry(manager);
-  if (human == nullptr) {
-    return;
-  }
-  const route::Place place = VehiclePlace(*human);
-  manager.count = 0;
-  manager.opponents_with_vehicle = 0;
-  SortedFrame sorted(g);
-  SortEntries(g, manager, *sorted.list, place, false);
-  ForEachSorted(*sorted.list, [&](RaceRacer& entry, float, int32_t) {
-    if (HasVehicle(entry)) {
-      ListOpponent(manager, &entry);
-    }
-  });
-  ListTrafficInUse(manager);
-}
 
-// RaceManager::Refresh: without a human the game reads address 20; we skip.
-void Refresh(Guest& g, RaceRacers& manager) {
-  constexpr float kGive = 330.0f;  // 0x820098AC
-  constexpr float kKeep = 380.0f;  // 0x820098B0
-  constexpr uint32_t kNoTraffic = 0x4000;
-  RaceRacer* human = FirstHumanEntry(manager);
-  if (human == nullptr) {
-    return;
-  }
-  const route::Place place = VehiclePlace(*human);
-  manager.count = 0;
-  manager.opponents_with_vehicle = 0;
-  manager.traffic_with_vehicle = 0;
-  SortedFrame sorted(g);
-  SortEntries(g, manager, *sorted.list, place, true);
-  TakePastFourth(g, manager, *sorted.list);
-  GiveByDistance(g, manager, *sorted.list, kGive, kKeep, true);
-  if (TheRaceData()->camera_flags & kNoTraffic) {
-    for (int k = 0; k < kTrafficEntries; k++) {
-      RaceRacer& entry = *TrafficEntry(manager, k);
-      if (entry.flags != 0 && HasVehicle(entry)) {
-        TakeTraffic(g, manager, entry);
-      }
-    }
-  } else {
-    ListTrafficInUse(manager);
-  }
-}
 
 // RaceManager::StreamOpponents: `around` must have a vehicle.
 void StreamOpponents(Guest& g, RaceRacers& manager, const RaceRacer& around, float give,
                      float keep) {
+  // The original's 1920-byte frame: the list at +176, a new input at +144,
+  // the driver's hold word at +80.
+  SortedFrame sorted(g, 1920, 176);
   const route::Place place = VehiclePlace(around);
   manager.opponents_with_vehicle = 0;
-  SortedFrame sorted(g);
   SortEntries(g, manager, *sorted.list, place, true);
   TakePastFourth(g, manager, *sorted.list);
-  GiveByDistance(g, manager, *sorted.list, give, keep, false);
+  GiveByDistance(g, manager, *sorted.list, give, keep, false, sorted.Local(144), sorted.Local(80));
 }
 
 // --- Traffic ---
@@ -1193,23 +1393,14 @@ constexpr uint32_t kTrafficAheadRaceFlag = 0x1000;
 constexpr uint32_t kTrafficTicks = 90;  // Between two new traffic cars.
 constexpr float kTrafficClearance = 20.0f;  // 0x82002520, from every racer
 
-// fctiwz: toward zero, saturated (NaN as the lowest).
-int32_t TruncateWord(float value) {
-  const double v = double(value);
-  if (!(v > -2147483649.0)) {
-    return INT32_MIN;
-  }
-  if (v >= 2147483648.0) {
-    return INT32_MAX;
-  }
-  return int32_t(v);
-}
-
 // RaceManager::StreamTraffic: `second` is the other player in a two-player
 // race. New traffic spawns behind the leader when it drives the wrong way or
 // is slower than 70 km/h / 1.5.
 void StreamTraffic(Guest& g, RaceRacers& manager, const RaceRacer& leader, float near, float drop,
                    const RaceRacer* second) {
+  // The original's 464-byte frame: a new car's place at +88, its input at
+  // +224, its driver's item and hold words at +80 and +84.
+  guest::StackFrame frame(g.ctx, 464);
   Vehicle* lead = game::VehicleGet(leader.vehicle);
   const route::Place lead_place = VehiclePlace(leader);
   route::Place other_place = lead_place;
@@ -1275,8 +1466,7 @@ void StreamTraffic(Guest& g, RaceRacers& manager, const RaceRacer& leader, float
   RaceRacer& entry = *TrafficEntry(manager, k);
   // The original's neighbor search for a place ahead can never run (it needs
   // fewer than zero listed cars with 0x800), so it's left out.
-  guest::StackFrame frame(g.ctx, 96);
-  route::Place* place = At<route::Place>(frame.Local(80));
+  route::Place* place = At<route::Place>(frame.Local(88));
   *place = lead_place;
   float step;
   bool behind;
@@ -1297,7 +1487,7 @@ void StreamTraffic(Guest& g, RaceRacers& manager, const RaceRacer& leader, float
     }
     step = near / slice_length;
   }
-  const int32_t slices = TruncateWord(behind ? kDistanceStart - step : step);
+  const int32_t slices = base::TruncateToInt32(behind ? kDistanceStart - step : step);
   StepToMainRoad(g, place, int16_t(slices), -1);
   Vector at = SliceCenter(g, *place);
   at.y = kFirstKey;
@@ -1318,8 +1508,8 @@ void StreamTraffic(Guest& g, RaceRacers& manager, const RaceRacer& leader, float
   SetUpVehicle(g, manager, entry.vehicle, &RecordOf(entry.record).car);
   SetSlot(manager, entry.vehicle, 1);
   PlaceVehicle(g, car, place, kPlacingSpeed, lane);
-  StartVehicle(g, entry.vehicle, car);
-  SetUpTrafficDriver(g, entry);
+  StartVehicle(g, entry.vehicle, car, frame.Local(224));
+  SetUpTrafficDriver(g, entry, frame.Local(80), frame.Local(84));
   ListTraffic(manager, &entry);
 }
 
@@ -1331,7 +1521,7 @@ constexpr int8_t kBranchKind2 = 2, kBranchKind3 = 3;  // item location = AiPath 
 constexpr float kJumpDistanceSquared = 6250000.0f;  // 0x82009910, 2,500 m
 
 int8_t ItemBranchKind(Guest& g, int32_t item) {
-  return At<game::ItemRecord>(g.Call(sub_821172E0, item))->location;  // DataTables::Item
+  return game::DataItem(item)->location;  // DataTables::Item
 }
 
 // RaceManager::JumpSections: moves an unseen kind 2/3 driver onto its branch,
@@ -1559,6 +1749,11 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
   constexpr float kTrafficBack = 15.0f;     // 0x820029A8
   constexpr int32_t kTrafficOffset = 15;
   constexpr uint32_t kMostTraffic = 3;
+  // The original's 2000-byte frame: the start-places word at +84, the sorted
+  // list at +208, an opponent's input at +144 and hold word at +84; for
+  // traffic the place ahead at +84, each car's place at +80, its input at
+  // +176, the driver's item and hold words at +96 and +88.
+  guest::StackFrame frame(g.ctx, 2000);
   const float slice_length = TheRoute()->file->slice_length;
   BuildNeighbors(g, manager);
   const int32_t record_count = int32_t(uint32_t(racers.unknown_444768[0]));
@@ -1574,13 +1769,14 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
   }
   RaceData* race = TheRaceData();
   if (race->play_mode == 1 && race->race_mode == 2 && game::race_event::Current() != nullptr) {
-    SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
-    PlaceStarts(g, game::race_event::Current(), int32_t(uint32_t(save->unknown_6108)),
-                player->start);
+    SaveData* save = game::SaveDataOf(0);
+    i32_be* starts = At<i32_be>(frame.Local(84));
+    *starts = int32_t(uint32_t(save->unknown_6108));
+    PlaceStarts(g, game::race_event::Current(), *starts, player->start);
   }
   bool to_main_road = false;
   if (race->play_mode == 1) {
-    SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
+    SaveData* save = game::SaveDataOf(0);
     to_main_road = int32_t(save->day) == 1;
   }
   int32_t stage_step = 1;       // Stage racers: slices behind on the route...
@@ -1639,7 +1835,8 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
   // First vehicles: the human, then by distance.
   const route::Place start = player->start;
   const uint8_t branch = BranchOf(start);
-  SortedFrame sorted(g);
+  SortedList* sorted = At<SortedList>(frame.Local(208));
+  sorted->Clear();
   for (int32_t i = 0; i < manager.entry_count; i++) {
     RaceRacer& entry = manager.entries[i];
     if (entry.flags & Flags::kRestart) {
@@ -1652,10 +1849,10 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
       }
       key = GroundDistance(g, SliceCenter(g, entry.place), SliceCenter(g, start));
     }
-    SortedListInsert(g, *sorted.list, AddressOf(&entry), double(key));
+    SortedListInsert(g, *sorted, AddressOf(&entry), double(key));
   }
   manager.opponents_with_vehicle = 0;
-  for (const SortedList::Node* node = sorted.list->smallest; node != nullptr; node = node->larger) {
+  for (const SortedList::Node* node = sorted->smallest; node != nullptr; node = node->larger) {
     RaceRacer& entry = *At<RaceRacer>(node->value);
     if (uint32_t(int32_t(manager.opponents_with_vehicle)) >= uint32_t(kMostOpponents) ||
         !(float(node->key) < kGive)) {
@@ -1666,8 +1863,8 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
     entry.vehicle = uint32_t(int32_t(manager.count));
     manager.racers[manager.count] = &entry;
     SetSlot(manager, uint32_t(int32_t(manager.count)), 1);
-    ClearInput(entry.vehicle);
-    SetUpDriver(g, entry, &RecordOf(entry.record).unknown_3912);
+    ClearInput(entry.vehicle, frame.Local(144));
+    SetUpDriver(g, entry, &RecordOf(entry.record).unknown_3912, frame.Local(84));
     manager.opponents_with_vehicle = manager.opponents_with_vehicle + 1;
     manager.count = manager.count + 1;
   }
@@ -1679,14 +1876,23 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
   }
   g.ctx.fpscr.disableFlushMode();
   const float per_slice = 1.0f / slice_length;
-  const int32_t back = TruncateWord(
+  const int32_t back = base::TruncateToInt32(
       float(std::fma(double(per_slice), double(kTrafficSpread), -double(kTrafficBack))));
-  const int32_t spacing = TruncateWord((kTrafficSpread / float(traffic + 1)) * per_slice);
-  guest::StackFrame frame(g.ctx, 96);
-  route::Place* ahead = At<route::Place>(frame.Local(80));
-  route::Place* place = At<route::Place>(frame.Local(84));
+  const int32_t spacing = base::TruncateToInt32((kTrafficSpread / float(traffic + 1)) * per_slice);
+  // The frame words the original converts through (+96 the count as a
+  // doubleword, +80 and +88 the two truncations).
+  *At<i32_be>(frame.Local(96)) = 0;
+  *At<i32_be>(frame.Local(100)) = traffic + 1;
+  *At<i32_be>(frame.Local(80)) = back;
+  *At<i32_be>(frame.Local(88)) = spacing;
+  route::Place* ahead = At<route::Place>(frame.Local(84));
+  route::Place* place = At<route::Place>(frame.Local(80));
   *ahead = start;
   StepToMainRoad(g, ahead, int16_t(back), -1);
+  // Every traffic driver takes no item and the record's hold (written once).
+  const uint32_t item = frame.Local(96), hold = frame.Local(88);
+  *At<u32_be>(hold) = kRecordDriver;
+  *At<i32_be>(item) = -1;
   const uint32_t seed_step = race->unknown_827864[2];
   const int32_t half = spacing / 2;
   const int32_t quarter = spacing / 4;
@@ -1710,8 +1916,8 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
     SetSlot(manager, entry.vehicle, 1);
     manager.count = manager.count + 1;
     manager.traffic_with_vehicle = manager.traffic_with_vehicle + 1;
-    ClearInput(entry.vehicle);
-    SetUpTrafficDriver(g, entry);
+    ClearInput(entry.vehicle, frame.Local(176));
+    SetUpDriverFrom(g, entry, At<i32_be>(item), hold);
     entry.place = *place;
     offset += -2 * spacing;
     seed += seed_step;
@@ -1723,19 +1929,22 @@ void AddRacers(Guest& g, RaceRacers& manager, game::Racers& racers) {
 void OnLoaded(Guest& g) {
   constexpr uint32_t kStageHeld = 0x2000, kLoaded = 0x200;
   constexpr int kSettleTicks = 30;
+  // The original's frame: the place at +80, each settle tick's driven input
+  // built at +128 and copied through +96.
+  guest::StackFrame frame(g.ctx, 352);
   RaceData* race = TheRaceData();
   const uint32_t stage_type = race->stages.StageAt(-1).unknown_0;
   const bool held = race->stages.IsType2Or3(-1) || (race->play_mode == 6 && stage_type != 1);
   if (held) {
     race->camera_flags = race->camera_flags | kStageHeld;
   }
-  g.Call(sub_820C39E0);  // Vehicles::Create
+  game::VehiclesCreate(g);  // Vehicles::Create
   for (uint32_t i = 0; i < uint32_t(game::kRaceVehicles); i++) {
     Vehicle* vehicle = game::VehicleGet(i);
     g.Call(sub_820C2F70, vehicle, &race->racers.records[0].car);  // Vehicle::SetUp
-    g.Call(sub_820C1F00, vehicle);                                // Vehicle::RemoveFromWorld
+    game::VehicleRemoveFromWorld(g, vehicle);
   }
-  g.Call(sub_82139C80);  // AiDrivers::Create
+  game::AiDriversCreate(g);  // AiDrivers::Create
   CreateManager(g);
   RaceRacers* manager = game::TheRaceManager();
   if (manager == nullptr) {
@@ -1753,31 +1962,30 @@ void OnLoaded(Guest& g) {
     const bool in_stage = race->stages.HasRacer(entry->record, -1);
     vehicle->dynamics.unknown_2384 = held && in_stage ? 1 : 0;
     const int32_t lane = race->race_mode == 0 || race->race_mode == 1 ? -1 : i % 2;
-    guest::StackFrame frame(g.ctx, 96);
     route::Place* place = At<route::Place>(frame.Local(80));
     *place = route::ClampPlace(manager->racers[i]->place);
     PlaceVehicle(g, vehicle, place, record.start_speed, lane);
   }
   for (int tick = 0; tick < kSettleTicks; tick++) {
-    g.Call(sub_82138058);  // AiDrivers::UpdateAll
+    game::AiDriversUpdateAll(g);
     for (int32_t i = 0; i < manager->count; i++) {
       const RaceRacer* entry = manager->racers[i];
       Vehicle* vehicle = game::VehicleGet(entry->vehicle);
-      // Built on the stack (bytes the clear leaves are 0 here), then copied.
-      guest::StackFrame frame(g.ctx, 112);
-      game::CarInput* driven = At<game::CarInput>(frame.Local(80));
-      std::memset(driven, 0, sizeof(*driven));
-      g.Call(sub_8215D5C8, driven, entry->vehicle, 1u);  // AiDriver::DriveCar
-      *At<game::CarInput>(*guest::Element<u32_be>(game::kCarInputs, entry->vehicle & 0xFF)) = *driven;
+      // The bytes the clear leaves (+18, +19) are the frame's, as the original.
+      game::CarInput* driven = At<game::CarInput>(frame.Local(128));
+      game::AiDriverDriveCar(g, driven, entry->vehicle, 1);
+      game::CarInput* copy = At<game::CarInput>(frame.Local(96));
+      *copy = *driven;
+      *At<game::CarInput>(*guest::Element<u32_be>(game::kCarInputs, entry->vehicle & 0xFF)) = *copy;
       game::VehicleTick(g, vehicle, entry->vehicle, nullptr, true);
     }
-    g.Call(sub_820FF1A0, *At<u32_be>(kTrackCollision));  // TrackCollision::Tick
+    game::TrackCollisionTick(g);
   }
   for (int32_t i = 0; i < manager->count; i++) {
     const RaceRacer* entry = manager->racers[i];
     game::VehicleGet(entry->vehicle)->track_state.trip = RecordOf(entry->record).unknown_3920;
   }
-  ListRacers(g, *manager);
+  RaceManagerListRacers(g, *manager);
   race->camera_flags = race->camera_flags | kLoaded;
   KeepItemCarPosition(g);
 }
@@ -1788,7 +1996,7 @@ RaceRacer* PlayerEntry() {
   game::Racers& racers = TheRaceData()->racers;
   for (int32_t i = 0; i < int32_t(uint32_t(racers.unknown_444768[0])); i++) {
     if (racers.records[i].car.unknown_3888 & 0x1) {
-      return EntryOfRecord(i);
+      return RaceManagerEntryOfRecord(i);
     }
   }
   return nullptr;
@@ -1796,148 +2004,30 @@ RaceRacer* PlayerEntry() {
 
 // Drives and ticks the racers `settles` accepts.
 template <typename F>
-void SettleTicks(Guest& g, int ticks, F settles) {
+void SettleTicks(Guest& g, int ticks, uint32_t driven_address, uint32_t copy_address, F settles) {
   for (int tick = 0; tick < ticks; tick++) {
-    g.Call(sub_82138058);  // AiDrivers::UpdateAll
+    game::AiDriversUpdateAll(g);
     for (int32_t i = 0; i < game::RaceRacerCount(); i++) {
       RaceRacer& entry = *game::TheRaceManager()->racers[i];
       Vehicle* vehicle = game::VehicleGet(entry.vehicle);
       if (!settles(entry)) {
         continue;
       }
-      // Built on the stack (bytes the clear leaves are 0 here), then copied.
-      guest::StackFrame frame(g.ctx, 112);
-      game::CarInput* driven = At<game::CarInput>(frame.Local(80));
-      std::memset(driven, 0, sizeof(*driven));
-      g.Call(sub_8215D5C8, driven, entry.vehicle, 1u);  // AiDriver::DriveCar
-      *At<game::CarInput>(*guest::Element<u32_be>(game::kCarInputs, entry.vehicle & 0xFF)) = *driven;
+      // Built in the caller's frame and copied through it, as the original:
+      // the bytes the clear leaves (+18, +19) are the frame's.
+      game::CarInput* driven = At<game::CarInput>(driven_address);
+      game::AiDriverDriveCar(g, driven, entry.vehicle, 1);
+      game::CarInput* copy = At<game::CarInput>(copy_address);
+      *copy = *driven;
+      *At<game::CarInput>(*guest::Element<u32_be>(game::kCarInputs, entry.vehicle & 0xFF)) = *copy;
       game::VehicleTick(g, vehicle, entry.vehicle, nullptr, true);
       entry.place = VehiclePlace(entry);
     }
-    g.Call(sub_820FF1A0, *At<u32_be>(kTrackCollision));  // TrackCollision::Tick
+    game::TrackCollisionTick(g);
   }
 }
 
-// RaceStart::Place: standing start. Race mode 8 is a linked race: each car
-// starts at the link's place, still.
-void PlaceStart(Guest& g, game::RaceStates* states, bool settle, bool main_road) {
-  constexpr int32_t kLinkedRaceMode = 8;
-  constexpr uint32_t kLinkHalfwords = 0x826B65DA;  // linked start section, slice
-  RaceData* race = TheRaceData();
-  route::Place player_place;
-  player_place.section = -1;
-  player_place.slice = -1;
-  if (const RaceRacer* player = PlayerEntry()) {
-    player_place = player->place;
-  }
-  bool back_on_main_road = main_road;
-  if (!back_on_main_road && race->play_mode == 1) {
-    SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
-    back_on_main_road = int32_t(save->day) == 1;
-  }
-  int32_t placed = 0;
-  int32_t ahead = 1;
-  int32_t back = -1;
-  for (int32_t i = 0; i < game::RaceRacerCount(); i++) {
-    RaceRacer& entry = *game::TheRaceManager()->racers[i];
-    Vehicle* vehicle = game::VehicleGet(entry.vehicle);
-    RacerRecord& record = RecordOf(entry.record);
-    if (!race->stages.HasRacer(entry.record, -1)) {
-      continue;
-    }
-    const uint32_t stage_type = race->stages.StageAt(-1).unknown_0;
-    const bool linked = race->race_mode == kLinkedRaceMode;
-    vehicle->dynamics.unknown_2384 = race->stages.IsType2Or3(-1) || linked ? 1 : 0;
-    int32_t lane = placed % 2;
-    guest::StackFrame frame(g.ctx, 96);
-    route::Place* place = At<route::Place>(frame.Local(80));
-    if (linked) {
-      if (*At<u32_be>(kLinkWord) != 0) {
-        *place = route::Unpack(states->progress->unknown_7244);
-      } else {
-        place->section = int16_t(uint16_t(At<guest::u16_be>(kLinkHalfwords)[0]));
-        place->slice = int16_t(uint16_t(At<guest::u16_be>(kLinkHalfwords)[1]));
-      }
-      route::ToMainRoad(TheRoute(), place, true);
-      const int32_t lanes = TheRoute()->SliceAt(*place).lanes & 0xF;
-      if (lane >= lanes) {
-        lane = lanes - 1;
-        game::RoutePositionStep(g, place, -1, -1);
-      }
-      PlaceVehicle(g, vehicle, place, 0.0f, lane);
-      record.start = *place;
-      placed++;
-      continue;
-    }
-    *place = player_place;
-    if ((record.car.unknown_3888 & 0x1) == 0) {
-      const int32_t item = record.unknown_3912;
-      const int16_t kind = int16_t(item >= 0 ? ItemBranchKind(g, item) : -1);
-      const bool along = race->stages.IsType2Or3(-1) || stage_type == 3 || stage_type == 1;
-      if (back_on_main_road && !race->stages.IsType2Or3(-1)) {
-        StepToMainRoad(g, place, int16_t(back), kind);
-      } else if (along) {
-        game::RoutePositionStep(g, place, int16_t(ahead), kind);
-      } else {
-        StepToMainRoad(g, place, int16_t(ahead), kind);
-      }
-      ahead++;
-      back--;
-    }
-    PlaceVehicle(g, vehicle, place, record.start_speed, lane);
-    placed++;
-  }
-  if (!settle) {
-    return;
-  }
-  const uint32_t stage_type = race->stages.StageAt(-1).unknown_0;
-  const int ticks = race->play_mode == 6 && stage_type != 1 ? 300 : 30;
-  SettleTicks(g, ticks, [&](const RaceRacer& entry) { return race->stages.HasRacer(entry.record, -1); });
-}
 
-// RaceStart::PlaceRolling: item cars (all AI on day 1 or held stages) roll
-// from the player's place.
-void PlaceRolling(Guest& g, game::RaceStates* states, bool settle) {
-  constexpr float kRollingSpeed = 70.0f;  // 0x82009734
-  PlaceStart(g, states, false, false);
-  RaceData* race = TheRaceData();
-  const RaceRacer* player = PlayerEntry();
-  if (player == nullptr) {
-    return;  // The game reads address 8.
-  }
-  bool all = false;
-  if (race->play_mode == 1) {
-    SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
-    all = int32_t(save->day) == 1 || race->stages.IsType2Or3(-1);
-  }
-  int32_t placed = 0;
-  int32_t ahead = 10;
-  int32_t back = -10;
-  for (int32_t i = 0; i < game::RaceRacerCount(); i++) {
-    RaceRacer& entry = *game::TheRaceManager()->racers[i];
-    Vehicle* vehicle = game::VehicleGet(entry.vehicle);
-    RacerRecord& record = RecordOf(entry.record);
-    if (!race->stages.HasRacer(entry.record, -1)) {
-      continue;
-    }
-    vehicle->dynamics.unknown_2384 = 0;
-    if ((record.car.unknown_3888 & 0x1) != 0 || ((entry.flags & Flags::kItem) == 0 && !all)) {
-      continue;
-    }
-    entry.place = player->place;
-    StepToMainRoad(g, &entry.place, int16_t(all ? ahead : back), -1);
-    PlaceVehicle(g, vehicle, &entry.place, kRollingSpeed, placed % 2);
-    placed++;
-    ahead += 2;
-    back -= 2;
-  }
-  if (!settle) {
-    return;
-  }
-  SettleTicks(g, 30, [&](const RaceRacer& entry) {
-    return (entry.flags & Flags::kItem) != 0 && race->stages.HasRacer(entry.record, -1);
-  });
-}
 
 // --- State machine ---
 
@@ -1965,22 +2055,17 @@ constexpr game::Transition kWorldRules[] = {
     {24, 49, 0, 37},           {37, 0, kNothing, 0},     {37, 50, kUnload, 35},
 };
 
-// RaceWorld::Init
-void InitWorld(game::RaceWorldMachine* world) {
-  world->machine.state = 1;
-  world->ticking = 0;
-  RaceData* race = TheRaceData();
-  if (race->play_mode == 6 && int32_t(uint32_t(race->stages.StageAt(-1).unknown_76)) >= 2) {
-    world->ticking = 1;
-  }
-  game::AddTransitions(&world->machine, AddressOf(world), kWorldRules);
-}
 
 }  // namespace
 
 // --- Sorted list ---
 
 namespace game {
+
+bool RoutePositionStepToMainRoad(Guest& g, route::Place* place, int16_t slices,
+                                 int16_t branch_kind) {
+  return ::StepToMainRoad(g, place, slices, branch_kind);
+}
 
 void SortedListInsert(guest::Guest& g, SortedList& list, uint32_t value, double key) {
   using Node = SortedList::Node;
@@ -2045,6 +2130,275 @@ void SortedListInsert(guest::Guest& g, SortedList& list, uint32_t value, double 
   list.cursor = &node;
 }
 
+// RaceManager::EntryOfRecord
+RaceRacer* RaceManagerEntryOfRecord(int32_t record) {
+  RaceRacers* manager = game::TheRaceManager();
+  if (manager == nullptr) {
+    return nullptr;
+  }
+  for (int32_t i = 0; i < manager->entry_count; i++) {
+    if (manager->entries[i].record == record) {
+      return &manager->entries[i];
+    }
+  }
+  return nullptr;
+}
+
+// SaveData::FirstUnsetFlag: first clear bit of 0-5, or 6.
+int32_t SaveDataFirstUnsetFlag(const SaveData& save) {
+  for (int32_t bit = 0; bit < 6; bit++) {
+    if ((save.bits_6092 >> bit & 1) == 0) {
+      return bit;
+    }
+  }
+  return 6;
+}
+
+// RaceWorld::Init
+void RaceWorldInit(guest::Guest& g, game::RaceWorldMachine* world) {
+  static constexpr game::FunctorSlots kSlots[] = {
+      {420, 612}, {164, 1124}, {356, 676}, {1444, 548}, {228, 740}, {484, 1252}, {292, 804},
+      {1572, 1060}, {100, 868}, {132, 1188}, {1348, 932}, {1412, 580}, {1476, 644}, {196, 708},
+      {260, 772}, {1540, 836}, {1604, 900}, {324, 964}, {388, 1028}, {1380, 1092}, {1508, 1156},
+      {1316, 1220}, {452, 1284}, {516, 996}};
+  world->machine.state = 1;
+  world->ticking = 0;
+  RaceData* race = TheRaceData();
+  if (race->play_mode == 6 && int32_t(uint32_t(race->stages.StageAt(-1).unknown_76)) >= 2) {
+    world->ticking = 1;
+  }
+  game::AddTransitionsOnFrame(g, &world->machine, AddressOf(world), kWorldRules, kSlots, 1696);
+}
+
+// RaceManager::ListRacers: without a human the game reads address 20; we skip.
+void RaceManagerListRacers(Guest& g, RaceRacers& manager) {
+  RaceRacer* human = FirstHumanEntry(manager);
+  if (human == nullptr) {
+    return;
+  }
+  SortedFrame sorted(g, 1872, 144);  // the original's frame and list
+  const route::Place place = VehiclePlace(*human);
+  manager.count = 0;
+  manager.opponents_with_vehicle = 0;
+  SortEntries(g, manager, *sorted.list, place, false);
+  ForEachSorted(*sorted.list, [&](RaceRacer& entry, float, int32_t) {
+    if (HasVehicle(entry)) {
+      ListOpponent(manager, &entry);
+    }
+  });
+  ListTrafficInUse(manager);
+}
+
+// RaceStart::PlaceRolling: item cars (all AI on day 1 or held stages) roll
+// from the player's place.
+void RaceStartPlaceRolling(Guest& g, game::RaceStates* states, bool settle) {
+  constexpr float kRollingSpeed = 70.0f;  // 0x82009734
+  // The original's frame: the settle ticks' input at +112, copied through +80.
+  guest::StackFrame frame(g.ctx, 272);
+  RaceStartPlace(g, states, false, false);
+  RaceData* race = TheRaceData();
+  const RaceRacer* player = PlayerEntry();
+  if (player == nullptr) {
+    return;  // The game reads address 8.
+  }
+  bool all = false;
+  if (race->play_mode == 1) {
+    SaveData* save = game::SaveDataOf(0);
+    all = int32_t(save->day) == 1 || race->stages.IsType2Or3(-1);
+  }
+  int32_t placed = 0;
+  int32_t ahead = 10;
+  int32_t back = -10;
+  for (int32_t i = 0; i < game::RaceRacerCount(); i++) {
+    RaceRacer& entry = *game::TheRaceManager()->racers[i];
+    Vehicle* vehicle = game::VehicleGet(entry.vehicle);
+    RacerRecord& record = RecordOf(entry.record);
+    if (!race->stages.HasRacer(entry.record, -1)) {
+      continue;
+    }
+    vehicle->dynamics.unknown_2384 = 0;
+    if ((record.car.unknown_3888 & 0x1) != 0 || ((entry.flags & Flags::kItem) == 0 && !all)) {
+      continue;
+    }
+    entry.place = player->place;
+    StepToMainRoad(g, &entry.place, int16_t(all ? ahead : back), -1);
+    PlaceVehicle(g, vehicle, &entry.place, kRollingSpeed, placed % 2);
+    placed++;
+    ahead += 2;
+    back -= 2;
+  }
+  if (!settle) {
+    return;
+  }
+  SettleTicks(g, 30, frame.Local(112), frame.Local(80), [&](const RaceRacer& entry) {
+    return (entry.flags & Flags::kItem) != 0 && race->stages.HasRacer(entry.record, -1);
+  });
+}
+
+// RaceStart::Place: standing start. Race mode 8 is a linked race: each car
+// starts at the link's place, still.
+void RaceStartPlace(Guest& g, game::RaceStates* states, bool settle, bool main_road) {
+  constexpr int32_t kLinkedRaceMode = 8;
+  // The original's frame: the place at +80, the settle ticks' input at +128,
+  // copied through +96.
+  guest::StackFrame frame(g.ctx, 400);
+  constexpr uint32_t kLinkHalfwords = 0x826B65DA;  // linked start section, slice
+  RaceData* race = TheRaceData();
+  route::Place player_place;
+  player_place.section = -1;
+  player_place.slice = -1;
+  if (const RaceRacer* player = PlayerEntry()) {
+    player_place = player->place;
+  }
+  bool back_on_main_road = main_road;
+  if (!back_on_main_road && race->play_mode == 1) {
+    SaveData* save = game::SaveDataOf(0);
+    back_on_main_road = int32_t(save->day) == 1;
+  }
+  int32_t placed = 0;
+  int32_t ahead = 1;
+  int32_t back = -1;
+  for (int32_t i = 0; i < game::RaceRacerCount(); i++) {
+    RaceRacer& entry = *game::TheRaceManager()->racers[i];
+    Vehicle* vehicle = game::VehicleGet(entry.vehicle);
+    RacerRecord& record = RecordOf(entry.record);
+    if (!race->stages.HasRacer(entry.record, -1)) {
+      continue;
+    }
+    const uint32_t stage_type = race->stages.StageAt(-1).unknown_0;
+    const bool linked = race->race_mode == kLinkedRaceMode;
+    vehicle->dynamics.unknown_2384 = race->stages.IsType2Or3(-1) || linked ? 1 : 0;
+    int32_t lane = placed % 2;
+    route::Place* place = At<route::Place>(frame.Local(80));
+    if (linked) {
+      if (*At<u32_be>(kLinkWord) != 0) {
+        *place = route::Unpack(states->progress->unknown_7244);
+      } else {
+        place->section = int16_t(uint16_t(At<guest::u16_be>(kLinkHalfwords)[0]));
+        place->slice = int16_t(uint16_t(At<guest::u16_be>(kLinkHalfwords)[1]));
+      }
+      route::ToMainRoad(TheRoute(), place, true);
+      const int32_t lanes = TheRoute()->SliceAt(*place).lanes & 0xF;
+      if (lane >= lanes) {
+        lane = lanes - 1;
+        game::RoutePositionStep(g, place, -1, -1);
+      }
+      PlaceVehicle(g, vehicle, place, 0.0f, lane);
+      record.start = *place;
+      placed++;
+      continue;
+    }
+    *place = player_place;
+    if ((record.car.unknown_3888 & 0x1) == 0) {
+      const int32_t item = record.unknown_3912;
+      const int16_t kind = int16_t(item >= 0 ? ItemBranchKind(g, item) : -1);
+      const bool along = race->stages.IsType2Or3(-1) || stage_type == 3 || stage_type == 1;
+      if (back_on_main_road && !race->stages.IsType2Or3(-1)) {
+        StepToMainRoad(g, place, int16_t(back), kind);
+      } else if (along) {
+        game::RoutePositionStep(g, place, int16_t(ahead), kind);
+      } else {
+        StepToMainRoad(g, place, int16_t(ahead), kind);
+      }
+      ahead++;
+      back--;
+    }
+    PlaceVehicle(g, vehicle, place, record.start_speed, lane);
+    placed++;
+  }
+  if (!settle) {
+    return;
+  }
+  const uint32_t stage_type = race->stages.StageAt(-1).unknown_0;
+  const int ticks = race->play_mode == 6 && stage_type != 1 ? 300 : 30;
+  SettleTicks(g, ticks, frame.Local(128), frame.Local(96),
+              [&](const RaceRacer& entry) { return race->stages.HasRacer(entry.record, -1); });
+}
+
+// RaceManager::Refresh: without a human the game reads address 20; we skip.
+void RaceManagerRefresh(Guest& g, RaceRacers& manager) {
+  constexpr float kGive = 330.0f;  // 0x820098AC
+  constexpr float kKeep = 380.0f;  // 0x820098B0
+  constexpr uint32_t kNoTraffic = 0x4000;
+  RaceRacer* human = FirstHumanEntry(manager);
+  if (human == nullptr) {
+    return;
+  }
+  // The original's 1904-byte frame: the list at +176, a new input at +144,
+  // the driver's hold word at +80.
+  SortedFrame sorted(g, 1904, 176);
+  const route::Place place = VehiclePlace(*human);
+  manager.count = 0;
+  manager.opponents_with_vehicle = 0;
+  manager.traffic_with_vehicle = 0;
+  SortEntries(g, manager, *sorted.list, place, true);
+  TakePastFourth(g, manager, *sorted.list);
+  GiveByDistance(g, manager, *sorted.list, kGive, kKeep, true, sorted.Local(144), sorted.Local(80));
+  if (TheRaceData()->camera_flags & kNoTraffic) {
+    for (int k = 0; k < kTrafficEntries; k++) {
+      RaceRacer& entry = *TrafficEntry(manager, k);
+      if (entry.flags != 0 && HasVehicle(entry)) {
+        TakeTraffic(g, manager, entry);
+      }
+    }
+  } else {
+    ListTrafficInUse(manager);
+  }
+}
+
+// RaceManager::ResetVehicles
+// Its 224-byte frame: the driver's hold word at +80, the cleared input at +96
+// (opponents) or +128 (traffic).
+void RaceManagerResetVehicles(Guest& g, RaceRacers& manager, bool mark_reset) {
+  guest::StackFrame frame(g.ctx, 224);
+  manager.count = 0;
+  manager.opponents_with_vehicle = 0;
+  manager.traffic_with_vehicle = 0;
+  auto reset = [&](RaceRacer& entry, uint32_t input) {
+    SetUpVehicle(g, manager, entry.vehicle, &RecordOf(entry.record).car);
+    if (mark_reset) {
+      entry.flags = entry.flags | Flags::kReset;
+    }
+    SetSlot(manager, entry.vehicle, 1);
+    ClearInput(entry.vehicle, input);
+    SetUpDriver(g, entry, &RecordOf(entry.record).unknown_3912, frame.Local(80));
+  };
+  for (int32_t i = 0; i < manager.entry_count; i++) {
+    RaceRacer& entry = manager.entries[i];
+    if (HasVehicle(entry)) {
+      reset(entry, frame.Local(96));
+      ListOpponent(manager, &entry);
+    }
+  }
+  for (int k = 0; k < kTrafficEntries; k++) {
+    RaceRacer& entry = *TrafficEntry(manager, k);
+    if (HasVehicle(entry)) {
+      reset(entry, frame.Local(128));
+      ListTraffic(manager, &entry);
+    }
+  }
+  manager.traffic_ticks = 0;
+}
+
+// RaceManager::ResetWorld
+void RaceManagerResetWorld(Guest& g, RaceRacers& manager) {
+  for (int i = 0; i < game::kRaceVehicles; i++) {
+    u32_be& slot = game::RaceManagerVehicleSlot(manager, i);
+    if (int32_t(slot) > 0) {
+      game::VehicleRemoveFromWorld(g, game::VehicleGet(i));
+      slot = 0;
+    }
+    // AiDriver::Of takes the index by address.
+    guest::StackFrame frame(g.ctx, 128);
+    const uint32_t index = frame.Local(80);
+    *At<u32_be>(index) = uint32_t(i);
+    game::AiDriverReset(At<game::AiDriver>(AddressOf(game::AiDriverOf(*At<i32_be>(index)))));
+  }
+  game::TrackCollisionResetWorld(g);
+  *At<f32_be>(kTrafficClock) = 0.0f;
+  manager.traffic_ticks = 0;
+}
+
 }  // namespace game
 
 #define SBX_RACE_WORLD_FALLBACK(name)   \
@@ -2104,6 +2458,15 @@ extern "C" REX_FUNC(sub_82170E50) {
 extern "C" REX_FUNC(sub_8216E708) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E708)
   ctx.r3.u64 = BranchesMeet(uint8_t(ctx.r3.u32), uint8_t(ctx.r4.u32)) ? 1 : 0;
+}
+
+// BranchesMeet's branch 1 case, reached only from its jump table: r11 the
+// other branch. Answers 1 in r3 when they meet, else leaves BranchesMeet's 0.
+extern "C" REX_FUNC(sub_8216E75C) {
+  SBX_RACE_WORLD_FALLBACK(sub_8216E75C)
+  if (MeetsBranch1(uint8_t(ctx.r11.u32))) {
+    ctx.r3.u64 = 1;
+  }
 }
 
 // RaceManager::Neighbors: r3 manager, r4 &entry index.
@@ -2194,7 +2557,7 @@ extern "C" REX_FUNC(sub_8216E948) {
 // SaveData::FirstUnsetFlag: r3 save data.
 extern "C" REX_FUNC(sub_82112120) {
   SBX_RACE_WORLD_FALLBACK(sub_82112120)
-  ctx.r3.s64 = FirstUnsetFlag(*At<SaveData>(ctx.r3.u32));
+  ctx.r3.s64 = SaveDataFirstUnsetFlag(*At<SaveData>(ctx.r3.u32));
 }
 
 // SaveData::AddDistance: r3 save data, f1 new distance (r4 unread).
@@ -2213,19 +2576,19 @@ extern "C" REX_FUNC(sub_8216EDC0) {
 // RaceWorld::OnLoad (r3 unread).
 extern "C" REX_FUNC(sub_8216E3F8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E3F8)
-  g.Call(sub_820FF4B8, *At<u32_be>(kTrackCollision));  // TrackCollision::Load
+  game::TrackCollisionLoad(g);
 }
 
 // RaceManager::EntryOfRecord: r3 record index.
 extern "C" REX_FUNC(sub_8216E450) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E450)
-  ctx.r3.u64 = guest::AddressOf(EntryOfRecord(ctx.r3.s32));
+  ctx.r3.u64 = guest::AddressOf(RaceManagerEntryOfRecord(ctx.r3.s32));
 }
 
 // RaceManager::ResetWorld: r3 manager.
 extern "C" REX_FUNC(sub_8216E510) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E510)
-  ResetWorld(g, *At<RaceRacers>(ctx.r3.u32));
+  RaceManagerResetWorld(g, *At<RaceRacers>(ctx.r3.u32));
 }
 
 // RaceWorld::Unload, Abort (r3 machine), Release.
@@ -2261,6 +2624,18 @@ extern "C" REX_FUNC(sub_821721F8) {
   Stream(g, At<RaceRacers>(ctx.r3.u32));
 }
 
+// RaceWorld::StageStep: r3 the world.
+extern "C" REX_FUNC(sub_82172268) {
+  SBX_RACE_WORLD_FALLBACK(sub_82172268)
+  StageStep(g, At<game::RaceWorldMachine>(ctx.r3.u32));
+}
+
+// One of Stream's StreamNear cases, reached only from its jump table: r3 manager.
+extern "C" REX_FUNC(sub_8217223C) {
+  SBX_RACE_WORLD_FALLBACK(sub_8217223C)
+  StreamNear(g, At<RaceRacers>(ctx.r3.u32));
+}
+
 // Empty race world transition handler.
 extern "C" REX_FUNC(sub_82172260) {
   SBX_RACE_WORLD_FALLBACK(sub_82172260)
@@ -2275,18 +2650,18 @@ extern "C" REX_FUNC(sub_8216E590) {
 // RaceManager::ResetVehicles: r3 manager, r4 mark reset.
 extern "C" REX_FUNC(sub_8216F5D8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F5D8)
-  ResetVehicles(g, *At<RaceRacers>(ctx.r3.u32), ctx.r4.u32 != 0);
+  RaceManagerResetVehicles(g, *At<RaceRacers>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // RaceManager::ListRacers, Refresh: r3 manager.
 extern "C" REX_FUNC(sub_8216FD10) {
   SBX_RACE_WORLD_FALLBACK(sub_8216FD10)
-  ListRacers(g, *At<RaceRacers>(ctx.r3.u32));
+  RaceManagerListRacers(g, *At<RaceRacers>(ctx.r3.u32));
 }
 
 extern "C" REX_FUNC(sub_8216F838) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F838)
-  Refresh(g, *At<RaceRacers>(ctx.r3.u32));
+  RaceManagerRefresh(g, *At<RaceRacers>(ctx.r3.u32));
 }
 
 // RaceManager::StreamOpponents: r3 manager, r4 entry, f1 give, f2 keep.
@@ -2352,17 +2727,26 @@ extern "C" REX_FUNC(sub_82171950) {
 // RaceStart::Place: r3 race states, r4 settle, r5 main road.
 extern "C" REX_FUNC(sub_82163CC8) {
   SBX_RACE_WORLD_FALLBACK(sub_82163CC8)
-  PlaceStart(g, At<game::RaceStates>(ctx.r3.u32), ctx.r4.u32 != 0, ctx.r5.u32 != 0);
+  RaceStartPlace(g, At<game::RaceStates>(ctx.r3.u32), ctx.r4.u32 != 0, ctx.r5.u32 != 0);
 }
 
 // RaceStart::PlaceRolling: r3 race states, r4 settle.
 extern "C" REX_FUNC(sub_82164188) {
   SBX_RACE_WORLD_FALLBACK(sub_82164188)
-  PlaceRolling(g, At<game::RaceStates>(ctx.r3.u32), ctx.r4.u32 != 0);
+  RaceStartPlaceRolling(g, At<game::RaceStates>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // RaceWorld::Init: r3 machine.
 extern "C" REX_FUNC(sub_82172BE8) {
   SBX_RACE_WORLD_FALLBACK(sub_82172BE8)
-  InitWorld(At<game::RaceWorldMachine>(ctx.r3.u32));
+  RaceWorldInit(g, At<game::RaceWorldMachine>(ctx.r3.u32));
+}
+
+// MemberFunctor::Call (sub_8216F0F8): slot 0 of the member functors' vtable
+// (0x820116F0, HandlerVtables::kMember; also in the table at 0x820028D8): the
+// function on the object, r4 on passed as they came.
+extern "C" REX_FUNC(sub_8216F0F8) {
+  SBX_RACE_WORLD_FALLBACK(sub_8216F0F8)
+  const game::MessageFunctor* functor = At<game::MessageFunctor>(ctx.r3.u32);
+  g.CallAddress(functor->target, uint32_t(functor->object));
 }

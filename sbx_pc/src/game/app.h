@@ -337,6 +337,8 @@ void HandlerMapForEach(guest::Guest& g, HandlerMapIterator first, HandlerNode* l
 // HandlerMap::Insert
 HandlerMapInsertResult HandlerMapInsert(guest::Guest& g, HandlerMap* map, uint32_t key,
                                         uint32_t delegate);
+// HandlerMap::~HandlerMap: every node and the head freed.
+void HandlerMapDestroy(guest::Guest& g, HandlerMap* map);
 // Releases the removed handler's delegate.
 void HandlerMapRemove(guest::Guest& g, HandlerMap* map, uint32_t key);
 void RequestsPushBack(guest::Guest& g, RequestVector* requests, const Request& request);

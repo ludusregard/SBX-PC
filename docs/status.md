@@ -6,6 +6,8 @@ plan changes.
 
 ## Working
 
+- Vinyl sheet in BC7 at `sheet_resolution` (1x/2x/4x) with `--native_vinyl_sheet` (off until checked in play).
+
 - Windows and Linux builds: `build.bat`/`build.sh`, `run.bat`/`run.sh`
   ([build_run.md](build_run.md)). Codegen is clean: 15,962 functions, no
   unresolved branches or calls ([codegen.md](codegen.md)).
@@ -34,6 +36,11 @@ plan changes.
   "Post effects").
 - Debug camera with the game paused: F6 or Graphics > Debugging
   ([renderer.md](renderer.md), "Debug camera").
+- System dialogs in the overlay (the game's message boxes, the disc error,
+  online play being off), answered with the pad, keyboard or mouse; the
+  achievements' pop-ups (`--achievement_popups`) and F4's Achievements tab,
+  unlocks kept where ReXGlue kept them ([native-code.md](native-code.md),
+  "The system's answers (own-main audit)").
 - Anti-aliasing: one of MSAA (`--msaa`: original, 2x, 4x, 8x, 16x), CMAA2
   (`--cmaa2_threshold`), FXAA, DLAA, FSR Native AA or XeSS Native AA
   (`--anti_aliasing`); or a render scale of 25-200% through DLSS, FSR or
@@ -62,8 +69,14 @@ plan changes.
   [native-code-rules.md](native-code-rules.md)).
 - Subtick: frames between the game's 30 Hz ticks, `--subtick` (on),
   `--max_fps`, `--subtick_input` ([functions.md](functions.md), "Subtick").
+- Hitch log: a line for each long frame with what it did, `--log_hitches`
+  (off), `--hitch_factor`, `--hitch_ms` ([renderer.md](renderer.md), "Hitch
+  log").
 - Online play on a LAN or over the internet through EOS, `online_backend`
   (`off`, `lan`, `eos`; restart) ([online.md](online.md)).
+- The game's own sockets with online off as the Xbox's (system link),
+  `online_socket_fixes` (off; untested in a race) ([online.md](online.md),
+  "Sockets with online off").
 - Languages: `--language` picks one of the languages `ADDON.xml` names,
   with its fonts ([modding-plan.md](modding-plan.md), "Languages").
 - Autosave at the garage top, `--autosave` (off), `--log_autosave`
@@ -94,6 +107,24 @@ plan changes.
   exit").
 - A menu bitmap showing an old frame ([renderer.md](renderer.md),
   "Resolve destinations").
+- Loads that never finish (a black screen entering a race, a car that never
+  shows on the stand): a load could end before its caller marked it as
+  loading ([game_data.md](game_data.md), "How the game loads an entry").
+- The rival list's stand shows the rival cars' vinyls and stickers
+  (`--rival_list_decals`, on): their decals are reloaded once the model has
+  loaded; the original never draws them ([menus.md](menus.md), "The rival
+  list's stand").
+- A NaN render queue key no longer hangs the frame (it sorts last; logged
+  once), and a semaphore released past its limit is logged once
+  ([functions.md](functions.md), `RenderQueue::Render`;
+  [native-code.md](native-code.md), `sbx_kernel_sync`).
+- Uneven motion with vsync fast at the display's rate: frames start on the
+  display's refreshes, `--vblank_pacing` (on; Windows)
+  ([renderer.md](renderer.md), "Frame pacing").
+- Hitches entering the menus and races from the texture library: its
+  redraws are read from disk on a worker as the game loads their textures,
+  `--prefetch_redraws` (on) ([game_data.md](game_data.md), "Texture
+  library").
 
 ## Not done yet
 
@@ -130,7 +161,8 @@ plan changes.
   isn't 1280x720 ([shaders.md](shaders.md), "Menu texture filtering").
 - Not yet tested in game: the texture library
   ([game_data.md](game_data.md), "Texture library").
-- Wheel spin steps once a tick ([functions.md](functions.md), "Subtick").
+- Not yet tested in game: wheel spin, steering and suspension between
+  ticks (`--subtick_wheels`, [functions.md](functions.md), "Subtick").
 - `--camera_fov` limited to racing: it changes the replay and cinematic
   cameras too ([functions.md](functions.md), "Subtick").
 - A CI build.

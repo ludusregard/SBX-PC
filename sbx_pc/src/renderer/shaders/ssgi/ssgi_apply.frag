@@ -1,5 +1,5 @@
 #version 450
-// --ssgi (passes.cpp, ApplySsgi): the bounce added to the 3D view after the
+// --ssgi (passes_ao.cpp, ApplySsgi): the bounce added to the 3D view after the
 // AO, colored by the surface (its own light's hue stands in for its albedo,
 // which the game doesn't keep). The pipeline adds (one + one).
 // --ao_debug=5 (DrawXeGTAODebug): what it adds, drawn over the frame: its

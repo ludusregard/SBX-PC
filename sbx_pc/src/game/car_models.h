@@ -90,7 +90,7 @@ GUEST_SIZE(TGAReader, 84);
 
 using guest::Guest;
 
-struct PolledWheels;
+struct SceneWheels;
 
 // The plate's choices: the record's part order, 11 words passed by value.
 struct PlateWords {
@@ -124,6 +124,9 @@ void CarModelReloadDecals(Guest& g, CarModel* model);
 void CarModelMakePlate(Guest& g, u32_be* header_a, u32_be* data_a, u32_be* header_b,
                        u32_be* data_b, const PlateWords& words);
 void CockpitSetVinylTextures(Guest& g, CockpitObject* cockpit);
-void SceneWheelsSetUp(Guest& g, PolledWheels* wheels, uint32_t setup);
+void SceneWheelsSetUp(Guest& g, SceneWheels* wheels, uint32_t setup);
+uint32_t TextureFree(guest::Guest& g, u32_be* header, u32_be* data);
+void TgaCreateImage(guest::Guest& g, TGAHeader* header_out, uint32_t size, uint32_t file,
+                    u32_be* pixels_out);
 
 }  // namespace game

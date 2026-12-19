@@ -7,7 +7,7 @@ on top.
 Back-ends (`online_backend` in `sbx.toml`):
 
 - `eos` (default): internet play through Epic Online Services. Needs a
-  build with the EOS SDK and `eos/config.ini` next to `sbx.exe` (below);
+  build with the EOS SDK and `eos/config.ini` next to `sbx_pc.exe` (below);
   without them SBX logs why and falls back to `lan`.
 - `lan`: matches on the local network, found by broadcast (like System
   Link), or by asking hosts directly by IP. Nothing to sign up for.
@@ -21,7 +21,7 @@ On both PCs, in `sbx.toml`:
 
 ```toml
 online_backend = "lan"
-online_name = "YourName"   # optional: 15 characters at most
+# the name online: the launcher profile's (15 characters at most)
 ```
 
 One PC hosts a match from the game's online menu; the other searches. Both
@@ -39,10 +39,10 @@ On both PCs, in `sbx.toml`:
 
 ```toml
 online_backend = "eos"
-online_name = "YourName"   # optional: 15 characters at most
+# the name online: the launcher profile's (15 characters at most)
 ```
 
-and `eos/config.ini` next to `sbx.exe` (the release build includes it; it
+and `eos/config.ini` next to `sbx_pc.exe` (the release build includes it; it
 is never in Git):
 
 ```ini
@@ -80,7 +80,7 @@ for 2 (signed in to Live); ReXGlue always answers 1 (signed in locally), and
 `XUserCheckPrivilege` refuses local profiles, so the menus never opened.
 With a back-end on, SBX answers as signed in to Live, grants the
 privileges, and gives each PC its own XUID (made from its host name and
-online name) and gamertag (`online_name`, else the PC's user name).
+online name) and gamertag (the launcher profile's name, else the PC's user name).
 
 **Sessions.** ReXGlue answers every session message with "success" and
 fills nothing in, so a search never found anyone. SBX lets each of the
@@ -117,6 +117,25 @@ back-end carries their traffic:
 
 A peer's address is the `ina` of its XNADDR (`XNetXnAddrToInAddr`); sends to
 this PC (the game sends to itself at 127.0.0.1) loop back locally.
+
+**Sockets with online off.** With `online_backend = "off"` and
+`sbx_system_offline` on, the game's socket calls go to plain sockets of
+this PC (`offline_answers.cpp` over `host_net.cpp`), answered as ReXGlue
+answered them, quirks included: sendto sends to the port and address
+byte-swapped, recvfrom gives the sender's port byte-swapped, the Xbox's
+ioctl codes (FIONBIO, FIONREAD) fail on Linux (the sockets stay blocking)
+and FIONREAD's count comes back byte-swapped on Windows, select passes the
+game's count (0) on, so on Linux every socket comes back ready, and every
+failure reports error 31. So system link with online off never worked.
+`online_socket_fixes = true` (F4 Online > General, default off) answers
+them as the Xbox's Winsock: the game's sockaddr (big-endian, port and
+address in network order) goes out and comes back as it is, FIONBIO and
+FIONREAD are mapped to this PC's with the argument read and written
+big-endian (other commands fail with WSAEINVAL), select's count is worked
+out from the sockets (Winsock ignores it), and a failed call sets this PC's
+error as Winsock's (would-block and a connection on its way as 10035).
+`sbx_pc/tests/online/socket_fixes_test.cpp` checks both ways over loopback
+(the build line is at its top).
 
 **The pump.** A background thread runs the back-end every 10 ms, besides
 every call the game makes: EOS needs ticking for its connections
@@ -170,7 +189,7 @@ whose state word is at `0x826B6574`).
 | 12 | 75 | VDP | race state, 30/s each way (also in the lobby) |
 | 2 | 252 | VDP to itself | host, after a match or a dropped joiner |
 
-A working start (host Neo): joiner ready (16) at T, host start (4) at
+A working start (PC B hosts): joiner ready (16) at T, host start (4) at
 T+3.2 s, joiner loading 0.7 s later, host 21 at T+7.3 s, joiner 21 at
 T+7.4 s, race. Two failed starts (start 1.1 s and 1.7 s after ready): the
 start arrived on the joiner, which never loaded or sent 21. Under
@@ -193,15 +212,15 @@ What the 2026-11-23 logs showed:
   The next try works. `online_log_packets` now also logs sockets (made,
   bound, closed, port in use) and the menu page with each net state, to
   see what the hosted session leaves behind.
-- With Neo as the joiner on John's sessions the start (4) arrives and his
-  state goes 4102 -> 4103, but his game stays in the menu (no loading at
-  all) and never sends 21. As the joiner, Neo also sends his car data (13,
-  14, 15) only about 2 s after getting John's, where John sends his at
+- With PC B as the joiner on PC A's sessions the start (4) arrives and its
+  state goes 4102 -> 4103, but its game stays in the menu (no loading at
+  all) and never sends 21. As the joiner, PC B also sends its car data (13,
+  14, 15) only about 2 s after getting PC A's, where PC A sends its at
   once. Only that direction fails, so it looks like a difference between
-  the two PCs' game data (John's car, course or mod packs that Neo's
+  the two PCs' game data (car, course or mod packs that PC B's
   install doesn't have) rather than the link. **Found:** it was the frame
-  rate. Neo ran uncapped (`max_fps = 0`, ~720 fps in the menus); with
-  `max_fps = 90` he joined first try. Online play now holds the menus at
+  rate. PC B ran uncapped (`max_fps = 0`, ~720 fps in the menus); with
+  `max_fps = 90` it joined first try. Online play now holds the menus at
   30 Hz (`subtick::GameMessages_HoldMenusAt30Hz`) from the start (4102)
   until the race ends (4104). Not yet confirmed uncapped.
 - The time-attack leaderboards hang (log 020: XUserReadStats, then
@@ -268,9 +287,9 @@ Still answered by ReXGlue: `WSAStartup` (`sub_82442B78`), the other
 session messages (join, leave, end, write stats), the XLiveBase service
 messages (app `0xFC`: logon ID, presence, friends, invites) and voice.
 
-**Name and region.** `online_name` is read at every call, so a change in F4
-shows the next time the game asks for it; the XUID stays the one made at the
-first call. The lobby's flags come from the profile's gamercard region
+**Name and region.** The name is the launcher profile's (its folder's name),
+else the PC's user name (`online_name` was replaced by it); the XUID is made
+at the first call. The lobby's flags come from the profile's gamercard region
 (XPROFILE_GAMERCARD_REGION, `0x10040005`): the net layer reads 26 profile
 settings (`sub_821479C8`, ids at `0x82008DE0`) and keeps the region as the
 local player's (`sub_8214C8D0`: `0x826B6D50`, the player's +316). SBX

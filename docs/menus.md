@@ -300,6 +300,19 @@ starts closing on its close message; message 3 in state 8 runs its
 Message ids are per dispatcher: other contexts (title, races, the map) reuse
 the same numbers for other things.
 
+### The rival list's stand
+
+`BuildScreen::PutOnStand` (`sub_8219BC10`, `game/rival_list.cpp`) clears
+the screen's `car_shown` and asks `GarageStage::ReloadModel`
+(`sub_8217D768`) for the entry's car. The screen's update
+(`sub_8219F8A0`, `game/car_makers.cpp`) calls `ReloadModel` each frame
+until it swaps in the new model, then sets the build on the stand at once
+(`GarageStage::SetCar`). The new model is still loading then, so
+`SceneModel::ReloadDecals` (`sub_820D9A10`) returns without doing anything
+and the rivals' vinyls and stickers are never drawn; the original does the
+same. With `--rival_list_decals` (on) the update reloads the decals once
+the model is ready (`SceneModel::ready`), once per car put on the stand.
+
 So **message 6 is "back to the garage top"**: every shop or garage
 sub-menu posts it when it has closed, and `sub_8218D6E0` reopens the top's
 list. Which menu just closed is the last open message the garage

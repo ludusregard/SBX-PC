@@ -5,16 +5,20 @@
 // returns its path. Only existing ids can be replaced. See docs/game_data.md.
 
 #include "hooks/patch_loader.h"
+#include "base/launch.h"
 #include "base/log.h"
 #include "base/settings.h"
+#include "base/system_language.h"
+#include "base/text.h"
+#include "hooks/kd3_test.h"
 #include "hooks/native_calls.h"
 
 #include "game/archive.h"
 #include "guest.h"
 #include "hooks/texture_library.h"
 #include "hooks/toc_xml.h"
+#include "game/units.h"
 
-#include <rex/logging.h>
 
 #include <algorithm>
 #include <cctype>
@@ -39,7 +43,8 @@ SBX_SETTING_BOOL(enable_mods_patches, true, "Game", "Patches",
                  sbx::kRestart);
 SBX_SETTING_BOOL(log_patch_loads, false, "Logging", "Mods", "Patched and language files loaded.");
 SBX_SETTING_STRING(language, "", "Game", "Language",
-                   "Language code from ADDON_DATA/ADDON.xml. Empty: EN if present, else JP.", sbx::kRestart);
+                   "Language code from ADDON_DATA/ADDON.xml. Empty: the system's (JP on a Japanese "
+                   "system, else EN if present, else JP). One for every profile.", sbx::kRestart);
 // The SDF fonts need the native font shader.
 SBX_SETTING_DECLARE(bool, native_shaders);
 
@@ -73,12 +78,7 @@ std::mutex g_languages_mutex;
 std::vector<patch_loader::Language> g_languages;
 std::string g_active_language;
 
-std::string Upper(std::string text) {
-  for (char& c : text) {
-    c = char(std::toupper(static_cast<unsigned char>(c)));
-  }
-  return text;
-}
+using base::Upper;
 
 // The file's name if it's printable ASCII (the guest path is a C string).
 std::optional<std::string> AsciiName(const std::filesystem::path& file) {
@@ -142,7 +142,7 @@ std::vector<Found> ScanFolder(const std::filesystem::path& dir, const std::strin
   for (const auto& file : FilesIn(dir)) {
     auto name = AsciiName(file);
     if (!name) {
-      REXLOG_WARN("patch_loader: skipped a file in {}: not an ASCII name", label);
+      SBX_LOG_WARN("patch_loader: skipped a file in {}: not an ASCII name", label);
       continue;
     }
     if (Upper(file.extension().string()) == ".XML" || Upper(file.extension().string()) == ".DDS") {
@@ -150,20 +150,20 @@ std::vector<Found> ScanFolder(const std::filesystem::path& dir, const std::strin
     }
     auto id = ParseId(*name, crs, any);
     if (!id) {
-      REXLOG_WARN("patch_loader: skipped {}/{}: not an archive id", label, *name);
+      SBX_LOG_WARN("patch_loader: skipped {}/{}: not an archive id", label, *name);
       continue;
     }
     std::error_code ec;
     uint64_t size = std::filesystem::file_size(file, ec);
     if (ec || size > UINT32_MAX) {
-      REXLOG_WARN("patch_loader: skipped {}/{}: can't read its size", label, *name);
+      SBX_LOG_WARN("patch_loader: skipped {}/{}: can't read its size", label, *name);
       continue;
     }
     auto same = std::find_if(found.begin(), found.end(),
                              [&](const Found& f) { return f.id == *id; });
     if (same != found.end()) {
-      REXLOG_WARN("patch_loader: skipped {}/{}: id {} is already given by {}", label, *name, *id,
-                  same->path);
+      SBX_LOG_WARN("patch_loader: skipped {}/{}: id {} is already given by {}", label, *name, *id,
+                   same->path);
       continue;
     }
     found.push_back({*id, uint32_t(size), guest_dir + "\\" + *name});
@@ -197,7 +197,7 @@ std::vector<TreeFile> FilesUnder(const std::filesystem::path& dir, const std::st
     if (it->is_directory(ec)) {
       if (!name || dot || (it.depth() == 0 && Upper(*name) == "MOVIE")) {
         if (!name) {
-          REXLOG_WARN("patch_loader: skipped a folder in {}: not an ASCII name", label);
+          SBX_LOG_WARN("patch_loader: skipped a folder in {}: not an ASCII name", label);
         }
         it.disable_recursion_pending();
       }
@@ -207,7 +207,7 @@ std::vector<TreeFile> FilesUnder(const std::filesystem::path& dir, const std::st
       continue;
     }
     if (!name) {
-      REXLOG_WARN("patch_loader: skipped a file in {}: not an ASCII name", label);
+      SBX_LOG_WARN("patch_loader: skipped a file in {}: not an ASCII name", label);
       continue;
     }
     std::string relative;
@@ -273,8 +273,8 @@ std::vector<TocEntry> ReadToc(const std::filesystem::path& dir, const std::strin
   const std::filesystem::path master = toc_xml::FileIn(dir, folder + ".xml");
   if (master.empty()) {
     if (!toc_xml::FileIn(dir, "TOC.xml").empty()) {
-      REXLOG_WARN("patch_loader: {}/TOC.xml isn't read any more: its lines go in {}.xml", label,
-                  folder);
+      SBX_LOG_WARN("patch_loader: {}/TOC.xml isn't read any more: its lines go in {}.xml", label,
+                   folder);
     }
     return entries;
   }
@@ -283,7 +283,7 @@ std::vector<TocEntry> ReadToc(const std::filesystem::path& dir, const std::strin
     const std::string shown = label + "/" + toc.lexically_relative(dir).generic_string();
     const std::string text = toc_xml::Read(toc);
     if (text.find("<TOC") == std::string::npos) {
-      REXLOG_WARN("patch_loader: {} has no <TOC> element; ignored", shown);
+      SBX_LOG_WARN("patch_loader: {} has no <TOC> element; ignored", shown);
       continue;
     }
     std::string prefix;
@@ -298,8 +298,8 @@ std::vector<TocEntry> ReadToc(const std::filesystem::path& dir, const std::strin
       auto id = ParseId(id_text, crs);
       auto relative = TocPath(path_text);
       if (!id || !relative) {
-        REXLOG_WARN("patch_loader: {}: skipped <File Id=\"{}\" Path=\"{}\">: {}", shown, id_text,
-                    path_text, !id ? "not an archive id" : "not a path in the folder");
+        SBX_LOG_WARN("patch_loader: {}: skipped <File Id=\"{}\" Path=\"{}\">: {}", shown, id_text,
+                     path_text, !id ? "not an archive id" : "not a path in the folder");
         continue;
       }
       entries.push_back({*id, prefix + *relative});
@@ -318,14 +318,14 @@ std::vector<Found> ScanPatchFolder(const std::filesystem::path& dir, const std::
     std::error_code ec;
     uint64_t size = std::filesystem::file_size(file, ec);
     if (ec || size > UINT32_MAX) {
-      REXLOG_WARN("patch_loader: skipped {}/{}: can't read its size", label, Shown(relative));
+      SBX_LOG_WARN("patch_loader: skipped {}/{}: can't read its size", label, Shown(relative));
       return;
     }
     auto same =
         std::find_if(found.begin(), found.end(), [&](const Found& f) { return f.id == id; });
     if (same != found.end()) {
-      REXLOG_WARN("patch_loader: skipped {}/{}: id {} is already given by {}", label,
-                  Shown(relative), id, same->path);
+      SBX_LOG_WARN("patch_loader: skipped {}/{}: id {} is already given by {}", label,
+                   Shown(relative), id, same->path);
       return;
     }
     found.push_back({id, uint32_t(size), guest_dir + "\\" + relative});
@@ -341,8 +341,8 @@ std::vector<Found> ScanPatchFolder(const std::filesystem::path& dir, const std::
     }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) {
-      REXLOG_WARN("patch_loader: {}'s TOCs: id {}: {} not found", label, entry.id,
-                  Shown(entry.relative));
+      SBX_LOG_WARN("patch_loader: {}'s TOCs: id {}: {} not found", label, entry.id,
+                   Shown(entry.relative));
       continue;
     }
     listed.insert(Upper(entry.relative));
@@ -358,8 +358,8 @@ std::vector<Found> ScanPatchFolder(const std::filesystem::path& dir, const std::
     }
     auto id = ParseId(*AsciiName(f.file), crs);
     if (!id) {
-      REXLOG_WARN("patch_loader: skipped {}/{}: not an archive id, and not in a TOC", label,
-                  Shown(f.relative));
+      SBX_LOG_WARN("patch_loader: skipped {}/{}: not an archive id, and not in a TOC", label,
+                   Shown(f.relative));
       continue;
     }
     size_t before = found.size();
@@ -367,15 +367,15 @@ std::vector<Found> ScanPatchFolder(const std::filesystem::path& dir, const std::
     named += found.size() - before;
   }
   if (!found.empty()) {
-    REXLOG_INFO("patch_loader: {}: {} files ({} by their TOCs, {} by their names)", label,
-                found.size(), found.size() - named, named);
+    SBX_LOG_INFO("patch_loader: {}: {} files ({} by their TOCs, {} by their names)", label,
+                 found.size(), found.size() - named, named);
   }
   return found;
 }
 
 void ScanPatchData(std::vector<Found>& found, bool crs, texture_library::Source& source) {
   const std::string folder = crs ? "BUILD_CRS" : "BUILD";
-  auto dir = g_game_data_root / "PATCH_DATA" / "BUILD" / "TXR" / folder;
+  auto dir = sbx::launch::LayerParent(g_game_data_root, "PATCH_DATA") / "PATCH_DATA" / "BUILD" / "TXR" / folder;
   source.root = dir;
   source.label = "PATCH_DATA/BUILD/TXR/" + folder;
   for (Found& f : ScanPatchFolder(dir, "PATCH_DATA\\BUILD\\TXR\\" + folder, folder, source.label,
@@ -404,8 +404,12 @@ std::vector<AddonFont> g_addon_fonts;
 
 // Reads ADDON_DATA/ADDON.xml (format in docs/game_data.md). Only what it
 // names is read. False without an ADDON.xml.
+std::filesystem::path AddonRoot() {
+  return toc_xml::Resolve(sbx::launch::LayerParent(g_game_data_root, "ADDON_DATA"), "ADDON_DATA");
+}
+
 bool ReadAddon(std::vector<AddonLanguage>& languages, std::vector<AddonFont>& fonts) {
-  const std::filesystem::path root = toc_xml::Resolve(g_game_data_root, "ADDON_DATA");
+  const std::filesystem::path root = AddonRoot();
   std::error_code ec;
   if (root.empty() || !std::filesystem::is_directory(root, ec)) {
     return false;
@@ -413,8 +417,8 @@ bool ReadAddon(std::vector<AddonLanguage>& languages, std::vector<AddonFont>& fo
   const std::filesystem::path master = toc_xml::FileIn(root, "ADDON.xml");
   if (master.empty()) {
     if (!toc_xml::Resolve(root, "LANGUAGE").empty()) {
-      REXLOG_WARN("patch_loader: ADDON_DATA has no ADDON.xml naming its languages and fonts; "
-                  "languages off");
+      SBX_LOG_WARN("patch_loader: ADDON_DATA has no ADDON.xml naming its languages and fonts; "
+                   "languages off");
     }
     return false;
   }
@@ -425,8 +429,8 @@ bool ReadAddon(std::vector<AddonLanguage>& languages, std::vector<AddonFont>& fo
     if (!path.empty()) {
       f.dir = toc_xml::Resolve(root, path);
       if (f.dir.empty() || !std::filesystem::is_directory(f.dir, ec)) {
-        REXLOG_WARN("patch_loader: ADDON.xml: {}: Path \"{}\" isn't a folder in ADDON_DATA", what,
-                    path);
+        SBX_LOG_WARN("patch_loader: ADDON.xml: {}: Path \"{}\" isn't a folder in ADDON_DATA", what,
+                     path);
         f.dir.clear();
       } else {
         f.label = "ADDON_DATA/" + f.dir.lexically_relative(root).generic_string();
@@ -440,8 +444,8 @@ bool ReadAddon(std::vector<AddonLanguage>& languages, std::vector<AddonFont>& fo
       const std::string toc_path = toc_xml::Attribute(toc.head, "Path");
       const std::filesystem::path file = toc_xml::FileIn(root, toc_path);
       if (file.empty()) {
-        REXLOG_WARN("patch_loader: ADDON.xml: {}: <Toc Path=\"{}\"> isn't a file in ADDON_DATA",
-                    what, toc_path);
+        SBX_LOG_WARN("patch_loader: ADDON.xml: {}: <Toc Path=\"{}\"> isn't a file in ADDON_DATA",
+                     what, toc_path);
         continue;
       }
       for (std::filesystem::path& t : toc_xml::Tree(root, file, "ADDON_DATA")) {
@@ -454,7 +458,7 @@ bool ReadAddon(std::vector<AddonLanguage>& languages, std::vector<AddonFont>& fo
     AddonLanguage language;
     language.info.code = Upper(toc_xml::Attribute(e.head, "Code"));
     if (language.info.code.empty()) {
-      REXLOG_WARN("patch_loader: ADDON.xml: a <Language> without a Code; skipped");
+      SBX_LOG_WARN("patch_loader: ADDON.xml: a <Language> without a Code; skipped");
       continue;
     }
     language.info.name = toc_xml::Attribute(e.head, "Name");
@@ -472,7 +476,7 @@ bool ReadAddon(std::vector<AddonLanguage>& languages, std::vector<AddonFont>& fo
     AddonFont font;
     font.script = Upper(toc_xml::Attribute(e.head, "Script"));
     if (font.script.empty()) {
-      REXLOG_WARN("patch_loader: ADDON.xml: a <Font> without a Script; skipped");
+      SBX_LOG_WARN("patch_loader: ADDON.xml: a <Font> without a Script; skipped");
       continue;
     }
     font.folder = folder_of(e, "font " + font.script);
@@ -536,20 +540,20 @@ void ApplyLanguages(std::vector<Found>& found) {
     g_languages = languages;
   }
   if (language_ids.empty() && font_ids.empty()) {
-    REXLOG_INFO("patch_loader: ADDON.xml's languages and fonts hold no archive files; "
-                "languages off");
+    SBX_LOG_INFO("patch_loader: ADDON.xml's languages and fonts hold no archive files; "
+                 "languages off");
     return;
   }
 
   auto has = [&](const std::string& code) { return language_files.count(Upper(code)) != 0; };
   std::string wanted = Upper(SBX_GET(language));
   if (!wanted.empty() && !has(wanted) && wanted != "JP") {
-    REXLOG_WARN("patch_loader: --language={}: ADDON.xml has no such language; choosing one",
-                wanted);
+    SBX_LOG_WARN("patch_loader: --language={}: ADDON.xml has no such language; choosing one",
+                 wanted);
     wanted.clear();
   }
   if (wanted.empty()) {
-    wanted = has("EN") ? "EN" : "JP";
+    wanted = sbx::SystemLanguage() == "JP" || !has("EN") ? "JP" : "EN";
   }
   patch_loader::Language chosen;
   chosen.code = wanted;
@@ -564,6 +568,7 @@ void ApplyLanguages(std::vector<Found>& found) {
     std::lock_guard lock(g_languages_mutex);
     g_active_language = chosen.code;
   }
+  units::SetLanguage(AddonRoot(), chosen.code);
 
   std::set<uint32_t> all_ids = language_ids;
   all_ids.insert(font_ids.begin(), font_ids.end());
@@ -572,10 +577,10 @@ void ApplyLanguages(std::vector<Found>& found) {
                                if (!all_ids.count(f.id)) {
                                  return false;
                                }
-                               SBX_REXLOG_INFO_IF(log_patch_loads,
-                                                  "patch_loader: id {}: {} ignored (a language id; "
-                                                  "the language folders serve it)",
-                                                  f.id, f.path);
+                               SBX_LOG_INFO_IF(log_patch_loads,
+                                               "patch_loader: id {}: {} ignored (a language id; "
+                                               "the language folders serve it)",
+                                               f.id, f.path);
                                return true;
                              }),
               found.end());
@@ -591,7 +596,7 @@ void ApplyLanguages(std::vector<Found>& found) {
   // SDF, then SD; in each, the script's folder, then DEFAULT.
   const bool sdf = SBX_GET(native_shaders);
   if (!sdf) {
-    REXLOG_INFO("patch_loader: the SDF fonts need native_shaders; using the SD fonts");
+    SBX_LOG_INFO("patch_loader: the SDF fonts need native_shaders; using the SD fonts");
   }
   const std::string first = sdf ? "SDF" : "SD";
   const std::vector<std::string> qualities =
@@ -627,18 +632,19 @@ void ApplyLanguages(std::vector<Found>& found) {
       found.push_back(*pick);
       font_count++;
     } else {
-      REXLOG_INFO("patch_loader: font id {}: none for script {}; the disc's", id, chosen.script);
+      SBX_LOG_INFO("patch_loader: font id {}: none for script {}; the disc's", id, chosen.script);
     }
   }
-  REXLOG_INFO("patch_loader: language {} ({}), font {} ({} first): {} text files, {} fonts; "
-              "{} language ids in all, the rest from the disc",
-              chosen.code, chosen.name, chosen.script, first, text_count, font_count,
-              all_ids.size());
+  SBX_LOG_INFO("patch_loader: language {} ({}), font {} ({} first): {} text files, {} fonts; "
+               "{} language ids in all, the rest from the disc",
+               chosen.code, chosen.name, chosen.script, first, text_count, font_count,
+               all_ids.size());
 }
 
+// A Found's path. PATCH_DATA and ADDON_DATA can be beside the data root.
 std::filesystem::path OnDisk(std::string path) {
   std::replace(path.begin(), path.end(), '\\', '/');
-  return g_game_data_root / path;
+  return sbx::launch::LayerParent(g_game_data_root, path.substr(0, path.find('/'))) / path;
 }
 
 // Each texture library id is prepared on the file it's served from. One with
@@ -660,16 +666,16 @@ void PrepareTextureLibrary(PPCContext& ctx, uint8_t* base, std::vector<Found>& f
       bytes.assign(std::istreambuf_iterator<char>(in), {});
       label = Shown(own->path);
       if (!in && !in.eof()) {
-        REXLOG_WARN("patch_loader: id {}: can't read {}; its texture library lines aren't used",
-                    id, label);
+        SBX_LOG_WARN("patch_loader: id {}: can't read {}; its texture library lines aren't used",
+                     id, label);
         continue;
       }
     } else {
       std::string error;
       if (!game::ReadOriginal(id, bytes, error)) {
-        REXLOG_WARN("patch_loader: id {}: the .DAT's can't be read ({}); its texture library "
-                    "lines aren't used",
-                    id, error);
+        SBX_LOG_WARN("patch_loader: id {}: the .DAT's can't be read ({}); its texture library "
+                     "lines aren't used",
+                     id, error);
         continue;
       }
       label = "the .DAT's";
@@ -682,8 +688,8 @@ void PrepareTextureLibrary(PPCContext& ctx, uint8_t* base, std::vector<Found>& f
     std::snprintf(name, sizeof(name), "ADDON_DATA\\TEXTURE_LIBRARY\\%08u.xpr", id);
     Found served{id, uint32_t(made.size()), name};
     game::ServeFromHost(id, std::make_shared<const std::vector<uint8_t>>(std::move(made)));
-    REXLOG_INFO("patch_loader: id {}: {} with its added textures ({} bytes), from memory", id,
-                label, served.size);
+    SBX_LOG_INFO("patch_loader: id {}: {} with its added textures ({} bytes), from memory", id,
+                 label, served.size);
     if (own != files.end()) {
       *own = std::move(served);
     } else {
@@ -699,6 +705,16 @@ namespace patch_loader {
 void SetGameDataRoot(const std::filesystem::path& root) { g_game_data_root = root; }
 
 std::filesystem::path GameDataRoot() { return g_game_data_root; }
+
+std::filesystem::path FileOf(uint32_t id) {
+  const auto it = g_overrides.find(id);
+  if (it == g_overrides.end()) {
+    return {};
+  }
+  const std::filesystem::path file = OnDisk(it->second.path);
+  std::error_code ec;
+  return std::filesystem::is_regular_file(file, ec) ? file : std::filesystem::path{};
+}
 
 std::vector<Language> Languages() {
   std::lock_guard lock(g_languages_mutex);
@@ -736,6 +752,13 @@ extern "C" REX_FUNC(sub_8209E348) {
     {
       std::lock_guard lock(g_languages_mutex);
       code = g_active_language;
+    }
+    // With units = imperial, the language's unit pictures first (docs/modding.md).
+    const std::filesystem::path addon = AddonRoot();
+    const std::filesystem::path imperial = units::ImperialTextures(addon, code);
+    if (!imperial.empty()) {
+      sources.push_back({imperial.parent_path(), "ADDON_DATA/LANGUAGE/" + code + "/UNITS/IMPERIAL",
+                         toc_xml::Tree(addon, imperial, "ADDON_DATA")});
     }
     for (const AddonLanguage& l : g_addon_languages) {
       if (l.info.code == code) {
@@ -781,7 +804,7 @@ extern "C" REX_FUNC(sub_8209E348) {
   uint32_t strings = ctx.r3.u32;
   ctx.r3.u64 = result;
   if (strings == 0) {
-    REXLOG_ERROR("patch_loader: couldn't allocate {} bytes for the paths; no overrides", total);
+    SBX_LOG_ERROR("patch_loader: couldn't allocate {} bytes for the paths; no overrides", total);
     return;
   }
 
@@ -801,19 +824,23 @@ extern "C" REX_FUNC(sub_8209E348) {
     guest::StoreU32(base, entry + 4, o.size);  // Stored size.
     guest::StoreU32(base, entry + 8, 0);       // Decompressed size: stored as is.
 
-    SBX_REXLOG_INFO_IF(log_patch_loads,
-                       "patch_loader: id {} from {} ({} bytes; was {} stored, {} unpacked)", o.id,
-                       o.path, o.size, stored, unpacked);
+    SBX_LOG_INFO_IF(log_patch_loads,
+                    "patch_loader: id {} from {} ({} bytes; was {} stored, {} unpacked)", o.id,
+                    o.path, o.size, stored, unpacked);
     g_overrides.emplace(o.id, o);
   }
 }
 
 // Archive::FindLooseFile (sub_8209D9F8): an override's path first, else the game's.
 extern "C" REX_FUNC(sub_8209D9F8) {
+  if (const uint32_t path = kd3_test::LoosePath(ctx.r3.u32); path != 0) {  // temporary: F4's KD3 tab
+    ctx.r3.u64 = path;
+    return;
+  }
   auto it = g_overrides.find(ctx.r3.u32);
   if (it != g_overrides.end()) {
-    SBX_REXLOG_INFO_IF(log_patch_loads,
-                       "patch_loader: loading id {} from {}", it->first, it->second.path);
+    SBX_LOG_INFO_IF(log_patch_loads,
+                    "patch_loader: loading id {} from {}", it->first, it->second.path);
     ctx.r3.u64 = it->second.guest_path;
     return;
   }
@@ -822,5 +849,5 @@ extern "C" REX_FUNC(sub_8209D9F8) {
     ctx.r3.u64 = game::FindLooseFile(ctx.r3.u32);
     return;
   }
-  __imp__sub_8209D9F8(ctx, base);
+  __imp__sub_8209D9F8(ctx, base);  // reach: unused with native_archive
 }

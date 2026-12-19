@@ -2,6 +2,7 @@
 // once at boot into one block, byte-swapped by the load callbacks and read
 // by the getters; and Car::Refresh with Tire::InchUp.
 
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/archive.h"
 #include "game/car_spec.h"
@@ -15,6 +16,7 @@ SBX_SETTING_BOOL(native_car_specs, true, "Overrides", "Cars",
                  "Car parameter tables and Car::Refresh.");
 
 namespace {
+using game::ParamsGetWheel;
 
 using game::AeroPart;
 using game::AeroPart36;
@@ -66,11 +68,11 @@ struct SpecWords {
 
 // --- Swaps ---
 //
-// The originals swap each word through a float register, which keeps the
-// bits on the 360. The recompiled round trip quiets a signaling NaN, so with
-// the flag off such a word differs from the 360's; swapping bytes here
-// matches the 360. The originals leave an address in r3; all callers are
-// here, so these return nothing.
+// The originals move each word as a float, which keeps the bits on the 360.
+// The recompiled round trip makes a signaling NaN quiet, so with the flag off
+// such a word differs from the 360's; swapping bytes here matches the 360.
+// The originals leave an address in r3; all callers are here, so these return
+// nothing.
 
 // CarSpec::SwapVector (sub_820C94F0)
 void SwapVector(SpecVector& v) {
@@ -250,13 +252,6 @@ uint32_t Load(Guest& g, uint32_t id, uint32_t to, uint32_t callback, uint32_t co
 
 CarSpec* GetCarSpec(uint32_t id) { return Element<CarSpec>(Params()->specs, id); }
 
-// n counts from 1.
-SpecWheel* GetWheel(int32_t n) {
-  if (n < 1) {
-    return nullptr;
-  }
-  return Element<SpecWheel>(Params()->wheels, uint32_t(n) - 1);
-}
 
 Tire* GetTire(CarSpec* spec, int32_t type, uint32_t grade, bool rear) {
   const uint32_t index = type == 0 ? 0 : uint32_t(type) * 5 + grade - 5;
@@ -282,7 +277,7 @@ void Memcpy(Guest& g, void* to, uint32_t from, uint32_t size) {
 struct AeroGetter {
   int table;
   bool wide;           // AeroPart36 (tables 81 and 82).
-  bool positive_only;  // Get77 tests level > 0 (ble), the others level != 0.
+  bool positive_only;  // Get77 tests level > 0, the others level != 0.
 };
 constexpr AeroGetter kGet74{0, false, false}, kGet75{1, false, false}, kGet76{2, false, false},
     kGet77{3, false, true}, kGet78{4, false, false}, kGet79{5, false, false},
@@ -324,17 +319,6 @@ void GetAeroPart(Guest& g, const AeroGetter& getter, AeroPart& out,
 // Fused multiply-add as the generated code does it: double, rounded once.
 float Fma(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 
-// fctiwz: NaN and values below the range give INT_MIN, above it INT_MAX.
-int32_t Truncate(double value) {
-  if (std::isnan(value) || value <= double(INT32_MIN)) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
-
 // Meters, from the rim in inches and the width in meters.
 float RadiusOf(float rim_diameter, float width, float aspect_ratio) {
   return Fma(width * aspect_ratio, 2000.0f, rim_diameter * 25.4f) * 0.0005f;
@@ -360,7 +344,7 @@ void InchUp(Tire& tire, int32_t inches) {
   tire.rim_diameter = new_rim;
   const float new_width = Fma(float(inches), 0.05f, 1.0f) * width;
   const float old_factor = GripFactor(old_radius, width);
-  const int32_t width_mm = Truncate(new_width * 1000.0f);
+  const int32_t width_mm = base::TruncateToInt32(new_width * 1000.0f);
   const float sidewalls = Fma(radius, 2.0f, -(new_rim * 0.0254f));
   const float grip_per_factor = grip / (old_factor * 0.5f * 1.05f);
 
@@ -372,7 +356,7 @@ void InchUp(Tire& tire, int32_t inches) {
   if (!(rounded_width < 0.175f)) {
     rim_width -= 0.5;
   }
-  const int32_t half_inches = Truncate(float(rim_width) * 2.0f);
+  const int32_t half_inches = base::TruncateToInt32(float(rim_width) * 2.0f);
   tire.rim_width = float(int32_t(uint32_t(half_inches) * 5) / 10);
 
   const float new_radius = RadiusOf(new_rim, rounded_width, float(tire.aspect_ratio));
@@ -421,7 +405,7 @@ void CopyAeroParts(Guest& g, CarSetup& car, const uint32_t parts[CarParams::kPar
 
 // 0 is the spec's stock wheel.
 uint32_t WheelOf(int32_t n, CarSpec* spec) {
-  return n == 0 ? AddressOf(&spec->stock_wheel) : AddressOf(GetWheel(n));
+  return n == 0 ? AddressOf(&spec->stock_wheel) : AddressOf(ParamsGetWheel(n));
 }
 
 }  // namespace
@@ -548,6 +532,18 @@ CarSpec* game::CarSpecOf(uint32_t id) { return GetCarSpec(id); }
 
 // --- Set-up and loads (from BootData::Load) ---
 
+namespace game {
+
+// n counts from 1.
+SpecWheel* ParamsGetWheel(int32_t n) {
+  if (n < 1) {
+    return nullptr;
+  }
+  return Element<SpecWheel>(Params()->wheels, uint32_t(n) - 1);
+}
+
+}  // namespace game
+
 extern "C" REX_FUNC(sub_820C9700) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9700)
   game::InitCarParams(g);
@@ -564,7 +560,7 @@ extern "C" REX_FUNC(sub_820C9B30) {
 }
 
 // --- Load callbacks: r6 = the parameter object. Flush-to-zero is turned
-// off, as the originals' lfs leave it.
+// off, as the originals' float loads leave it.
 
 // Table 72
 extern "C" REX_FUNC(sub_820CBFE8) {
@@ -675,7 +671,7 @@ extern "C" REX_FUNC(sub_820C9C38) {
 // Params::GetWheel: 0 below 1.
 extern "C" REX_FUNC(sub_820C9C50) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9C50)
-  ctx.r3.u64 = AddressOf(GetWheel(ctx.r3.s32));
+  ctx.r3.u64 = AddressOf(ParamsGetWheel(ctx.r3.s32));
 }
 
 // Params::FirstWheelOfModel

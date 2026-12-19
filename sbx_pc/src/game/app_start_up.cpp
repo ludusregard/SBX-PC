@@ -1,19 +1,50 @@
 // Native app start-up and shut-down (--native_app_start_up): App::App,
 // App::StartUp, the shut-down, and the scene target.
 //
-// Still recompiled: Billboards::Init (passes D3DXCompileShader arguments on
-// the stack), CreateVertexDeclaration and the XHV voice engine (Xbox library
-// code), and CameraPasses::ShutDown (sub_8209FCC0: as compiled it releases
-// pass 0's surfaces forever and never returns; the app never shuts down in
-// play).
+// Billboards::Init is here too (its compile arguments on its frame as the
+// original's). Still recompiled: CreateVertexDeclaration and the XHV voice
+// engine (Xbox library code). CameraPasses::ShutDown (sub_8209FCC0), as compiled, releases pass 0's
+// surfaces forever and never returns; the app never shuts down in play.
+
+#include <cstring>
 
 #include "base/settings.h"
+#include "game/movie_player.h"
 #include "game/app.h"
+#include "game/car_spec.h"
+#include "game/command_list.h"
 #include "game/input.h"
+#include "game/mode_tick.h"
+#include "game/model.h"
+#include "game/race_camera.h"
+#include "game/render_services.h"
+#include "game/save_data.h"
+#include "game/save_interface.h"
 
 SBX_SETTING_BOOL(native_app_start_up, true, "Overrides", "Runtime", "App start-up and shut-down.");
 
 namespace {
+
+// Surface::EdramTiles (sub_8209AE88): the GPU tile memory a render target of
+// the size takes, in 5,120-byte tiles: width padded to 80 pixels, height to
+// 16 rows (each doubled by multisampling: height at 2x, width too at 4x), 4
+// bytes a pixel or 8 for formats 21, 32 and 37.
+uint32_t EdramTiles(uint32_t width, uint32_t height, uint32_t format, int32_t multisample) {
+  constexpr uint32_t kTileBytes = 5120;
+  const uint32_t kind = format & 63;
+  if (multisample >= 1) {
+    height <<= 1;
+  }
+  if (multisample == 2) {
+    width <<= 1;
+  }
+  const uint32_t padded_width = (width + 79) / 80 * 80;
+  const uint32_t padded_height = (height + 15) & ~15u;
+  const uint32_t pixel_bytes = kind == 21 || kind == 32 || kind == 37 ? 8 : 4;
+  return padded_height * padded_width * pixel_bytes / kTileBytes;
+}
+using game::SceneTarget;
+using game::SurfaceParameters;
 
 using game::app::App;
 using game::app::Delegate;
@@ -26,7 +57,6 @@ using guest::u32_be;
 
 constexpr uint32_t kAppInterface84 = 0x8265CD64;
 constexpr uint32_t kReadErrorApp = 0x825F032C;
-constexpr uint32_t kRenderApp = 0x826AA880;
 constexpr uint32_t kWords8110 = 0x8280F118;  // Two words.
 
 constexpr uint32_t kAppCameraEntryVtable = 0x82002538;
@@ -49,7 +79,7 @@ uint32_t OperatorNew(Guest& g, uint32_t bytes) { return g.Call(sub_8258C000, byt
 
 void SetAppInterface84(uint32_t app) { *At<u32_be>(kAppInterface84) = app; }
 void SetReadErrorApp(uint32_t app) { *At<u32_be>(kReadErrorApp) = app; }
-void SetRenderApp(uint32_t app) { *At<u32_be>(kRenderApp) = app; }
+void SetRenderApp(uint32_t app) { *At<u32_be>(game::kRenderManager) = app; }
 void ClearWords8110() {
   At<u32_be>(kWords8110)[0] = 0;
   At<u32_be>(kWords8110)[1] = 0;
@@ -92,41 +122,16 @@ void LargestTile(Tiling* tiling, Size* largest) {
   }
 }
 
-// The scene's render target: 1024 x 576 surfaces, tile-sized surfaces and a
-// 1280 x 720 texture.
-struct SceneTarget {
-  u32_be color;       // In the depth surface's EDRAM tiles.
-  u32_be depth;
-  u32_be tile_color;  // In the tile depth surface's tiles.
-  u32_be tile_depth;
-  u32_be width;
-  u32_be height;
-  u32_be texture;
-  u32_be mode;  // Set by Modes::SetSceneTargetMode.
-};
-GUEST_SIZE(SceneTarget, 32);
-
-constexpr uint32_t kVideoOutput = 0x8265CD68;
-constexpr uint32_t kSceneTarget = 0x8265CD6C;
-
 constexpr uint32_t kDepthFormat = 0x1A2201BF;
 constexpr uint32_t kColorFormat = 0x1A220197;
 constexpr uint32_t kTextureFormat = 0x182801B6;
 
 // The device, through the video output.
 uint32_t Device(Guest& g) {
-  constexpr uint32_t kVideoSlot = 7;
-  constexpr uint32_t kDeviceSlot = 3;
-  const uint32_t video = g.CallVirtual(At<void>(*At<u32_be>(kVideoOutput)), kVideoSlot);
-  return g.CallVirtual(At<void>(video), kDeviceSlot);
+  const uint32_t video = g.CallVirtual(At<void>(*At<u32_be>(game::kDisplay)), game::DisplaySlots::kVideoOutput);
+  return g.CallVirtual(At<void>(video), game::VideoOutputSlots::kSettings);
 }
 
-// CreateSurface's parameter block.
-struct SurfaceParameters {
-  u32_be base;
-  u32_be unknown_4;
-  u32_be unknown_8;
-};
 
 void ConstructSceneTarget(Guest& g, SceneTarget* target) {
   guest::StackFrame frame(g.ctx, 192);
@@ -144,8 +149,7 @@ void ConstructSceneTarget(Guest& g, SceneTarget* target) {
   *tiled = {0, 0, 0};
   target->depth = g.Call(sub_822A3410, uint32_t(target->width), uint32_t(target->height),
                                  kDepthFormat, 1u, plain);  // Device::CreateSurface
-  tiled->base = g.Call(sub_8209AE88, uint32_t(target->width), uint32_t(target->height),
-                       kTextureFormat, 1u);  // Surface::EdramTiles
+  tiled->edram_tile = EdramTiles(target->width, target->height, kTextureFormat, 1);
   tiled->unknown_4 = 0;
   target->color = g.Call(sub_822A3410, uint32_t(target->width), uint32_t(target->height),
                            kColorFormat, 1u, tiled);
@@ -173,7 +177,7 @@ void ConstructSceneTarget(Guest& g, SceneTarget* target) {
   height = (height + 31) & ~31u;
   width = (width + 31) & ~31u;
   target->tile_depth = g.Call(sub_822A3410, width, height, kDepthFormat, multisample, plain);
-  tiled->base = g.Call(sub_8209AE88, width, height, kDepthFormat, multisample);
+  tiled->edram_tile = EdramTiles(width, height, kDepthFormat, int32_t(multisample));
   tiled->unknown_4 = 0;
   target->tile_color = g.Call(sub_822A3410, width, height, kColorFormat, multisample, tiled);
   const uint32_t device = Device(g);
@@ -182,12 +186,12 @@ void ConstructSceneTarget(Guest& g, SceneTarget* target) {
 
 // SceneTarget::Create: interface is the app's +16 interface.
 void CreateSceneTarget(Guest& g, uint32_t interface) {
-  *At<u32_be>(kVideoOutput) = interface;
+  *At<u32_be>(game::kDisplay) = interface;
   SceneTarget* target = At<SceneTarget>(OperatorNew(g, sizeof(SceneTarget)));
   if (target != nullptr) {
     ConstructSceneTarget(g, target);
   }
-  *At<u32_be>(kSceneTarget) = AddressOf(target);
+  *At<u32_be>(game::kSceneTarget) = AddressOf(target);
 }
 
 // SceneTarget::~SceneTarget (sub_8209B3E0)
@@ -208,13 +212,13 @@ void DestroySceneTarget(Guest& g, SceneTarget* target) {
 // destructor asks it for the device, so the game reads through guest
 // address 0 here. The app never shuts down in play.
 void ShutDownSceneTarget(Guest& g) {
-  *At<u32_be>(kVideoOutput) = 0;
-  SceneTarget* target = At<SceneTarget>(*At<u32_be>(kSceneTarget));
+  *At<u32_be>(game::kDisplay) = 0;
+  SceneTarget* target = At<SceneTarget>(*At<u32_be>(game::kSceneTarget));
   if (target != nullptr) {
     DestroySceneTarget(g, target);
     g.Call(sub_8258C868, AddressOf(target));  // operator delete
   }
-  *At<u32_be>(kSceneTarget) = 0;
+  *At<u32_be>(game::kSceneTarget) = 0;
 }
 
 // The app
@@ -248,12 +252,30 @@ void ReleaseGraphicsObjects(Guest& g) {
   }
 }
 
+// ActionMapper::Unbind: takes the mapper's listener off the input manager. The
+// manager's slot takes the player's index by address: a word of the original's
+// frame, by player.
+void UnbindActionMapper(Guest& g, game::ActionMapper* mapper) {
+  constexpr uint32_t kManagerRemoveListenerSlot = 4;
+  static constexpr uint32_t kPlayerWord[4] = {92, 88, 84, 80};
+  guest::StackFrame frame(g.ctx, 128);
+  if (mapper->bound == 0) {
+    return;
+  }
+  const uint32_t player = mapper->player;
+  if (player <= 3) {
+    const uint32_t word = frame.Local(kPlayerWord[player]);
+    *At<u32_be>(word) = player;
+    g.CallVirtual(At<void>(mapper->input), kManagerRemoveListenerSlot, word, &mapper->listener);
+  }
+  mapper->bound = 0;
+}
+
 // ClientList::UnbindAll (sub_8210B0C8): returns 1.
 uint32_t UnbindActionMappers(Guest& g, uint32_t clients) {
   constexpr uint32_t kMapperType = 2;
-  for (uint32_t i = 0; i < g.Call(sub_82581F80, clients, kMapperType, 0u); i++) {  // ClientList::Count
-    const uint32_t mapper = g.Call(sub_82581F30, kMapperType, i);  // ClientList::Find
-    g.Call(sub_8210B4B0, mapper);  // ActionMapper::Unbind
+  for (uint32_t i = 0; i < (game::ClientListCount(At<game::ClientList>(clients), kMapperType, 0 != 0)); i++) {  // ClientList::Count
+    UnbindActionMapper(g, At<game::ActionMapper>(AddressOf(game::ClientListFind(kMapperType, i))));
   }
   return 1;
 }
@@ -303,6 +325,63 @@ void ShutDownNetwork(Guest& g) {
 }
 
 // App::StartUp: interface is App::Services.
+// The billboards' shaders and their globals.
+constexpr uint32_t kBillboardsBuilt = 0x82694D78;  // Flipped by each Init.
+constexpr uint32_t kBillboardsWord = 0x82694D7C;
+constexpr uint32_t kBillboardVertexShader = 0x82694D80;
+constexpr uint32_t kBillboardPixelShader = 0x82694D84;
+constexpr uint32_t kBillboardDeclaration = 0x82694D88;
+constexpr uint32_t kBillboardFloat = 0x8265CD70;
+constexpr uint32_t kBillboardVertexSource = 0x825F0A3C;  // Holds the source text (writable).
+constexpr uint32_t kBillboardPixelSource = 0x825F0A48;
+constexpr uint32_t kBillboardElements = 0x825F0A4C;  // The vertex declaration's elements.
+constexpr uint32_t kShaderEntry = 0x82001BC4;        // "main"
+constexpr uint32_t kVertexProfile = 0x82001BCC;      // "vs_3_0"
+constexpr uint32_t kPixelProfile = 0x82001BBC;       // "ps_3_0"
+
+// Billboards::Init (sub_8209BFA8): the billboards' vertex and pixel shaders
+// compiled from their sources and created on the device (locked around
+// each creation), then their vertex declaration.
+void BillboardsInit(Guest& g) {
+  guest::StackFrame frame(g.ctx, 160);
+  u32_be* built = At<u32_be>(kBillboardsBuilt);
+  *At<u32_be>(kBillboardsWord) = 0;
+  *built = *built == 0 ? 1u : 0u;
+  // One shader: compiled (the shader buffer at `buffer_at`, the errors at
+  // `errors_at`, D3DXCompileShader's last two arguments the frame's +84 and
+  // +92), then created by `create` into `out`.
+  auto build = [&](uint32_t source_holder, uint32_t profile, uint32_t buffer_at, uint32_t errors_at,
+                   uint32_t lock_at, Guest::Function* create, uint32_t out) {
+    const uint32_t source = *At<u32_be>(source_holder);
+    const uint32_t length = uint32_t(std::strlen(At<char>(source)));
+    *At<u32_be>(frame.Local(92)) = 0;
+    *At<u32_be>(frame.Local(84)) = frame.Local(errors_at);
+    const int32_t result = int32_t(g.Call(sub_822B3678, source, length, 0u, 0u, kShaderEntry,
+                                          profile, 0u, frame.Local(buffer_at)));  // D3DXCompileShader
+    const uint32_t errors = *At<u32_be>(frame.Local(errors_at));
+    if (result < 0 && errors != 0) {
+      g.CallVirtual(At<void>(errors), game::GpuBufferSlots::kRelease);
+    }
+    u32_be* lock = At<u32_be>(frame.Local(lock_at));
+    *lock = g.Call(sub_82573468, Device(g));  // Device::Lock
+    void* buffer = At<void>(*At<u32_be>(frame.Local(buffer_at)));
+    const uint32_t code = g.CallVirtual(buffer, game::GpuBufferSlots::kPointer);
+    *At<u32_be>(out) = g.Call(create, code);
+    g.Call(sub_825734A8, Device(g), lock);  // Device::Unlock
+    g.CallVirtual(At<void>(*At<u32_be>(frame.Local(buffer_at))), game::GpuBufferSlots::kRelease);
+  };
+  build(kBillboardVertexSource, kVertexProfile, 96, 104, 108, sub_822A7388,
+        kBillboardVertexShader);  // Device::CreateVertexShader
+  build(kBillboardPixelSource, kPixelProfile, 100, 112, 116, sub_822A7250,
+        kBillboardPixelShader);  // Device::CreatePixelShader
+  u32_be* lock = At<u32_be>(frame.Local(116));
+  *lock = g.Call(sub_82573468, Device(g));  // Device::Lock
+  *At<u32_be>(kBillboardDeclaration) =
+      g.Call(sub_822A5F28, kBillboardElements);  // Device::CreateVertexDeclaration
+  g.Call(sub_825734A8, Device(g), lock);  // Device::Unlock
+  *At<guest::f32_be>(kBillboardFloat) = 0.0f;
+}
+
 void StartUp(Guest& g, uint32_t interface) {
   using game::app::AppServicesSlot;
   constexpr uint32_t kArchiveBytes = 0xC80000;
@@ -316,38 +395,112 @@ void StartUp(Guest& g, uint32_t interface) {
   CreateSceneTarget(g, interface);
   g.Call(sub_8209E348, g.CallVirtual(app, AppServicesSlot::kWorkerPool),
          kArchiveBytes);  // Archive::Init
-  g.Call(sub_8209F568, interface, 1u);  // ActionMappers::Init
-  g.Call(sub_8209FAB0);                 // CameraPasses::Init
-  g.Call(sub_8209CF08);                 // ScreenFades::Init
+  game::ActionMappersInit(g, interface, 1);
+  game::CameraPassesInit(g);
+  game::TheScreenFades() = game::ScreenFades{};  // ScreenFades::Init
   g.Call(sub_820A4588, interface);      // Movies::Set
-  g.Call(sub_8209BFA8);                 // Billboards::Init
+  BillboardsInit(g);
   g.Call(sub_82110180, g.CallVirtual(app, AppServicesSlot::kSoundManager));  // SoundGlobals::Init
-  g.Call(sub_820A01A0, interface);      // SaveInterface::Init
+  game::SaveInterfaceInit(g, interface);
   g.Call(sub_8214C7F8, interface);      // The network manager's set-up
-  g.Call(sub_8210AEF8);
+  game::TextInit(g);
   ClearWords8110();
-  g.Call(sub_8209F718);
+  game::PlayersResetControllers();
   g.Call(sub_8209D850);
   g.Call(sub_822927E0, memory_status);
 }
 
+// CameraPass::Release: the pass's surfaces.
+void ReleaseCameraPass(Guest& g, game::CameraPass* pass) {
+  g.Call(sub_820A0F98, pass);  // CameraPass::ReleaseSurfaces
+}
+
+// CameraPasses::ShutDown: as compiled, it releases pass 0's surfaces over and over and
+// never returns.
+[[noreturn]] void ShutDownCameraPasses(Guest& g) {
+  for (;;) {
+    ReleaseCameraPass(g, At<game::CameraPass>(game::kCameraPasses));
+  }
+}
+
 // App::ShutDownServices
 void ShutDownServices(Guest& g) {
-  g.Call(sub_821611F0);
-  g.Call(sub_821611F0);
   ShutDownNetwork(g);
-  g.Call(sub_820A01F0);  // SaveInterface::Clear
+  game::SaveInterfaceClear();
   g.Call(sub_821102B0);
   ReleaseGraphicsObjects(g);
   g.Call(sub_820A45C0);
-  g.Call(sub_821611F0);
-  g.Call(sub_8209FCC0);  // CameraPasses::ShutDown (recompiled: it never returns)
+  ShutDownCameraPasses(g);
   ShutDownActionMappers(g);
   g.Call(sub_8209D4D0);
   ShutDownSceneTarget(g);
   SetRenderApp(0);
   SetAppInterface84(0);
   SetReadErrorApp(0);
+}
+
+// App::ShutDown
+void ShutDownApp(Guest& g) {
+  game::UnloadBootData(g);  // BootData::Unload
+  ShutDownServices(g);
+}
+
+// The app's owned objects: each released through a virtual call (r4 1: free it), then
+// its slot cleared.
+constexpr uint32_t kCameraReleaseSlot = 48;
+constexpr uint32_t kMovieReleaseSlot = 11;
+
+// App::ReleaseCamera
+void ReleaseCamera(Guest& g, u32_be* camera) {
+  if (*camera != 0) {
+    g.CallVirtual(At<void>(*camera), kCameraReleaseSlot, 1u);
+    *camera = 0;
+  }
+}
+
+// App::ReleaseMovie
+void ReleaseMovie(Guest& g, u32_be* movie) {
+  if (*movie != 0) {
+    g.CallVirtual(At<void>(*movie), kMovieReleaseSlot, 1u);
+    *movie = 0;
+  }
+}
+
+template <typename T>
+void FreeVector(Guest& g, game::app::Vector<T>* vector) {
+  if (vector->first != nullptr) {
+    g.Call(sub_8258C868, vector->first);  // operator delete
+  }
+  vector->first = nullptr;
+  vector->last = nullptr;
+  vector->end = nullptr;
+}
+
+// The base classes' vtables (+0, then the interfaces +4 to +20) the destructor leaves.
+constexpr uint32_t kAppBaseVtables[6] = {0x82000AC0, 0x82000AC0, 0x82000A68,
+                                         0x82000A7C, 0x82000DC0, 0x82000D90};
+
+// App::~App: shuts the app down, then releases what it owns.
+void DestroyApp(Guest& g, App* app) {
+  app->vtable = kAppVtables[0];
+  for (int i = 0; i < 5; i++) {
+    app->interfaces[i] = kAppVtables[i + 1];
+  }
+  ShutDownApp(g);
+  g.Call(sub_82090410, &app->sound_manager);  // Deletes it (slot 0) and clears the slot.
+  ReleaseCamera(g, &app->camera);
+  ReleaseMovie(g, &app->movie);
+  g.Call(sub_82090410, &app->states);
+  FreeVector(g, &app->requests);
+  FreeVector(g, &app->messages);
+  game::app::HandlerMapDestroy(g, &app->listeners);
+  game::app::HandlerMapDestroy(g, &app->always_handlers);
+  game::app::HandlerMapDestroy(g, &app->toggled_handlers);
+  game::app::HandlerMapDestroy(g, &app->handlers);
+  app->vtable = kAppBaseVtables[0];
+  for (int i = 0; i < 5; i++) {
+    app->interfaces[i] = kAppBaseVtables[i + 1];
+  }
 }
 
 }  // namespace
@@ -401,12 +554,16 @@ void game::app::ConstructApp(Guest& g, App* app, uint32_t set_up_address) {
   camera_set_up[0] = app->Interface();
   camera_set_up[1] = AddressOf(&app->interfaces[0]);
   const uint32_t camera = OperatorNew(g, kCameraBytes);
-  app->camera = camera != 0 ? g.Call(sub_820A8B00, camera, camera_set_up) : 0;
+  if (camera != 0) {
+    game::ConstructAppCamera(g, At<game::AppCamera>(camera),
+                             reinterpret_cast<const game::AppCameraSetUp*>(camera_set_up));
+  }
+  app->camera = camera;
 
   movie_set_up[0] = app->Interface();
   movie_set_up[1] = AddressOf(&app->interfaces[1]);
   const uint32_t movie = OperatorNew(g, kMovieBytes);
-  app->movie = movie != 0 ? g.Call(sub_820AE970, movie, movie_set_up) : 0;
+  app->movie = movie != 0 ? game::MovieConstruct(g, movie, movie_set_up) : 0;
 
   *key = 3;
   app->sound_manager = g.Call(sub_82119D08, &app->interfaces[2], kSoundBanks, key);
@@ -443,8 +600,78 @@ extern "C" REX_FUNC(sub_82106800) {
 
 extern "C" REX_FUNC(sub_821068A0) {
   SBX_START_UP_FALLBACK(sub_821068A0)
-  g.Call(sub_82106858);  // BootData::Unload
-  ShutDownServices(g);
+  ShutDownApp(g);
+}
+
+// App::~App and its deleting destructor (r4 bit 0: free it). Return r3.
+extern "C" REX_FUNC(sub_82094808) {
+  SBX_START_UP_FALLBACK(sub_82094808)
+  DestroyApp(g, At<App>(ctx.r3.u32));
+}
+
+namespace {
+uint32_t DeleteApp(Guest& g, uint32_t app, uint32_t flags) {
+  DestroyApp(g, At<App>(app));
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, app);  // operator delete
+  }
+  return app;
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_82094E08) {
+  SBX_START_UP_FALLBACK(sub_82094E08)
+  ctx.r3.u64 = DeleteApp(g, ctx.r3.u32, ctx.r4.u32);
+}
+
+// The deleting destructor's thunks from the interfaces at +4, +12, +16 and
+// +20.
+extern "C" REX_FUNC(sub_82094AE8) {
+  SBX_START_UP_FALLBACK(sub_82094AE8)
+  ctx.r3.u64 = DeleteApp(g, ctx.r3.u32 - 4, ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_82094AA0) {
+  SBX_START_UP_FALLBACK(sub_82094AA0)
+  ctx.r3.u64 = DeleteApp(g, ctx.r3.u32 - 12, ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_82094AA8) {
+  SBX_START_UP_FALLBACK(sub_82094AA8)
+  ctx.r3.u64 = DeleteApp(g, ctx.r3.u32 - 16, ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_82094AB0) {
+  SBX_START_UP_FALLBACK(sub_82094AB0)
+  ctx.r3.u64 = DeleteApp(g, ctx.r3.u32 - 20, ctx.r4.u32);
+}
+
+// App::ReleaseCamera, App::ReleaseMovie: r3 the slot.
+extern "C" REX_FUNC(sub_82093950) {
+  SBX_START_UP_FALLBACK(sub_82093950)
+  ReleaseCamera(g, At<u32_be>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820939A0) {
+  SBX_START_UP_FALLBACK(sub_820939A0)
+  ReleaseMovie(g, At<u32_be>(ctx.r3.u32));
+}
+
+// ActionMapper::Unbind
+extern "C" REX_FUNC(sub_8210B4B0) {
+  SBX_START_UP_FALLBACK(sub_8210B4B0)
+  UnbindActionMapper(g, At<game::ActionMapper>(ctx.r3.u32));
+}
+
+// CameraPasses::ShutDown (never returns), CameraPass::Release: r3 the pass.
+extern "C" REX_FUNC(sub_8209FCC0) {
+  SBX_START_UP_FALLBACK(sub_8209FCC0)
+  ShutDownCameraPasses(g);
+}
+
+extern "C" REX_FUNC(sub_820A3158) {
+  SBX_START_UP_FALLBACK(sub_820A3158)
+  ReleaseCameraPass(g, At<game::CameraPass>(ctx.r3.u32));
 }
 
 // Tiling::LargestTile
@@ -465,7 +692,7 @@ extern "C" REX_FUNC(sub_8209B190) {
 extern "C" REX_FUNC(sub_8209B498) {
   SBX_START_UP_FALLBACK(sub_8209B498)
   CreateSceneTarget(g, ctx.r3.u32);
-  ctx.r3.u64 = *At<u32_be>(kSceneTarget);  // The target, as the original leaves r3.
+  ctx.r3.u64 = *At<u32_be>(game::kSceneTarget);  // The target, as the original leaves r3.
 }
 
 // The app's interface getters: tail calls to a slot of a framework interface
@@ -494,6 +721,72 @@ extern "C" REX_FUNC(sub_82094968) {
 extern "C" REX_FUNC(sub_82094980) {
   SBX_START_UP_FALLBACK(sub_82094980)
   TailCallSlot(g, ctx.r3.u32, 16, 4);
+}
+
+// The +8 interface's slot 2: the framework input's slot 5; slot 1 of the
+// +12 and +16 interfaces' (their thunks) the framework input's slot 4.
+extern "C" REX_FUNC(sub_82094998) {
+  SBX_START_UP_FALLBACK(sub_82094998)
+  TailCallSlot(g, ctx.r3.u32, 16, 5);
+}
+
+extern "C" REX_FUNC(sub_82094AD0) {
+  SBX_START_UP_FALLBACK(sub_82094AD0)
+  TailCallSlot(g, ctx.r3.u32 - 4, 16, 5);
+}
+
+extern "C" REX_FUNC(sub_82094AE0) {
+  SBX_START_UP_FALLBACK(sub_82094AE0)
+  TailCallSlot(g, ctx.r3.u32 - 8, 16, 5);
+}
+
+extern "C" REX_FUNC(sub_82094AF0) {
+  SBX_START_UP_FALLBACK(sub_82094AF0)
+  TailCallSlot(g, ctx.r3.u32 - 4, 16, 4);
+}
+
+extern "C" REX_FUNC(sub_82094A98) {
+  SBX_START_UP_FALLBACK(sub_82094A98)
+  TailCallSlot(g, ctx.r3.u32 - 8, 16, 4);
+}
+
+// App::Interface (slot 1, and its thunk from +12): the app's interface, 0 for
+// no app.
+namespace {
+uint32_t AppInterface(uint32_t app) { return app != 0 ? app + App::kInterfaceOffset : 0; }
+}  // namespace
+
+extern "C" REX_FUNC(sub_82094A10) {
+  SBX_START_UP_FALLBACK(sub_82094A10)
+  ctx.r3.u64 = AppInterface(ctx.r3.u32);
+}
+
+extern "C" REX_FUNC(sub_82094AC0) {
+  SBX_START_UP_FALLBACK(sub_82094AC0)
+  ctx.r3.u64 = AppInterface(ctx.r3.u32 - 12);
+}
+
+// The services interface's slot 10: the app's camera.
+extern "C" REX_FUNC(sub_82094A28) {
+  SBX_START_UP_FALLBACK(sub_82094A28)
+  ctx.r3.u64 = App::FromServices(ctx.r3.u32)->camera;
+}
+
+// The services interface's slot 1 (and another class's): 9.
+extern "C" REX_FUNC(sub_82094A40) {
+  SBX_START_UP_FALLBACK(sub_82094A40)
+  ctx.r3.u64 = 9;
+}
+
+// The services interface's slot 13: the input manager (the +4 interface's
+// slot 2) given r4 through its slot 1.
+extern "C" REX_FUNC(sub_82094A48) {
+  SBX_START_UP_FALLBACK(sub_82094A48)
+  constexpr uint32_t kInputManagerSlot = 2;
+  constexpr uint32_t kInputSlot = 1;
+  const uint32_t value = ctx.r4.u32;
+  const uint32_t input = g.CallVirtual(At<void>(ctx.r3.u32 - 12), kInputManagerSlot);
+  g.CallVirtual(At<void>(input), kInputSlot, value);
 }
 
 // Thunks: `this` adjusted back to the getter's interface.
@@ -622,4 +915,388 @@ extern "C" REX_FUNC(sub_82094A30) {  // Sub82094A30: the word at +112
 extern "C" REX_FUNC(sub_82094A38) {  // Sub82094A38: the word at +108
   SBX_START_UP_FALLBACK(sub_82094A38)
   ctx.r3.u64 = At<AppObject>(ctx.r3.u32)->unknown_108;
+}
+
+// ActionMapper::Unbind, for the mapper's destructor (action_mappers.cpp).
+void game::ActionMapperUnbind(Guest& g, game::ActionMapper* mapper) {
+  UnbindActionMapper(g, mapper);
+}
+
+// --- The read error screen ---
+
+namespace {
+
+// The thread that draws the read error screen (vtable 0x82001020; slot 0 its
+// deleting destructor, slot 1 its loop). One instance, in data.
+constexpr uint32_t kReadErrorScreen = 0x825F0328;
+struct ReadErrorScreen {
+  u32_be vtable;
+  u32_be services;  // Slot 7 gives the renderer.
+};
+GUEST_SIZE(ReadErrorScreen, 8);
+
+// ReportReadError (sub_8209AD48): starts the error screen's thread and shows
+// the disc error (the game ends there); it doesn't come back.
+void ReportReadError(Guest& g) {
+  constexpr uint32_t kFirstWord = 80;
+  constexpr uint32_t kSecondWord = 84;
+  constexpr uint32_t kThread = 96;
+  guest::StackFrame frame(g.ctx, 128);
+  const uint32_t thread = frame.Local(kThread);
+  g.Call(sub_82573A18, thread);  // Thread::Thread
+  *At<u32_be>(frame.Local(kFirstWord)) = 0;
+  *At<u32_be>(frame.Local(kSecondWord)) = 0;
+  g.Call(sub_82573AA8, thread, kReadErrorScreen, frame.Local(kSecondWord),
+         frame.Local(kFirstWord));  // Thread::Start
+  g.Call(sub_82292D50, 0u);  // XShowDirtyDiscErrorUI: doesn't return
+}
+
+// The error screen's loop (slot 1, sub_8209ADD8): clears the screen to black
+// and presents it, forever.
+void RunReadErrorScreen(Guest& g, const ReadErrorScreen* screen) {
+  constexpr uint32_t kGetRendererSlot = 7;
+  constexpr uint32_t kGetDisplaySlot = 3;
+  constexpr uint32_t kDevice = 80;
+  constexpr uint32_t kClearAll = 63;
+  constexpr int32_t kBlack = int32_t(0xFF000000u);
+  guest::StackFrame frame(g.ctx, 112);
+  const uint32_t renderer = g.CallVirtual(At<void>(screen->services), kGetRendererSlot);
+  const uint32_t display = g.CallVirtual(At<void>(renderer), kGetDisplaySlot);
+  const uint32_t device = g.Call(sub_82573468, display);  // The display's device
+  *At<u32_be>(frame.Local(kDevice)) = device;
+  g.Call(sub_822A00E0, device, 1u);
+  for (;;) {
+    g.ctx.f1.f64 = 0.0;  // [0x82000A24]
+    g.Call(sub_8229DB38, uint32_t(*At<u32_be>(frame.Local(kDevice))), 0u, 0u, kClearAll, kBlack,
+           0u, 0u, 0u);  // Clear
+    g.Call(sub_82573538, display);
+    g.Call(sub_8229DD58, uint32_t(*At<u32_be>(frame.Local(kDevice))));
+    const uint32_t surface = g.Call(sub_82573040, display);
+    g.Call(sub_8229DEC8, uint32_t(*At<u32_be>(frame.Local(kDevice))), surface, 0u);
+    g.Call(sub_82573058, display);
+  }
+}
+
+}  // namespace
+
+extern "C" REX_FUNC(sub_8209AD48) {
+  SBX_START_UP_FALLBACK(sub_8209AD48)
+  ReportReadError(g);
+}
+
+// The error screen's deleting destructor (slot 0, also the thread owner
+// base's at 0x82000ECC): r4 the flags.
+extern "C" REX_FUNC(sub_8209AD88) {
+  SBX_START_UP_FALLBACK(sub_8209AD88)
+  const uint32_t object = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  guest::StackFrame frame(g.ctx, 112);
+  g.Call(sub_82574130, object);  // The thread owner base's destructor.
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, object);  // operator delete
+  }
+  ctx.r3.u64 = object;
+}
+
+extern "C" REX_FUNC(sub_8209ADD8) {
+  SBX_START_UP_FALLBACK(sub_8209ADD8)
+  RunReadErrorScreen(g, At<ReadErrorScreen>(ctx.r3.u32));
+}
+
+// Surface::EdramTiles: r3 width, r4 height, r5 the format, r6 the
+// multisample mode.
+extern "C" REX_FUNC(sub_8209AE88) {
+  SBX_START_UP_FALLBACK(sub_8209AE88)
+  ctx.r3.u64 = EdramTiles(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, int32_t(ctx.r6.u32));
+}
+
+// --- The scene target's recorder (kept at 0x8265CD6C) ---
+
+namespace {
+
+// Its two sets: a final word and the surface bound to the four targets.
+struct TargetRecorder {
+  u32_be final_word;
+  u32_be surface;
+  u32_be tile_final_word;
+  u32_be tile_surface;
+};
+GUEST_SIZE(TargetRecorder, 16);
+
+// SceneTarget::RecordTargets (sub_8209AF68) and RecordTileTargets
+// (sub_8209B060): on the command list, command 23 (4), the surface for
+// targets 0 to 3, command 24 (1), then the final word (each read as it's
+// written).
+void RecordTargets(Guest& g, uint32_t commands, const u32_be* surface, const u32_be* final_word) {
+  constexpr uint32_t kBeginTargets = 23;
+  constexpr uint32_t kEndTargets = 24;
+  constexpr uint32_t kTargetCount = 4;
+  guest::StackFrame frame(g.ctx, 128);
+  auto reserve = [&]() { return At<u32_be>(g.Call(sub_82572638, commands, 1u)); };
+  u32_be* begin = reserve();
+  begin[0] = kBeginTargets;
+  begin[1] = kTargetCount;
+  begin[2] = 0;
+  for (uint32_t target = 0; target < kTargetCount; target++) {
+    u32_be* record = reserve();
+    record[0] = target;
+    record[1] = *surface;
+  }
+  u32_be* end = reserve();
+  end[1] = 1;
+  end[0] = kEndTargets;
+  end[2] = 0;
+  u32_be* last = reserve();
+  *last = *final_word;
+}
+
+}  // namespace
+
+// r3 the recorder, r4 the command list.
+extern "C" REX_FUNC(sub_8209AF68) {
+  SBX_START_UP_FALLBACK(sub_8209AF68)
+  const TargetRecorder* recorder = At<TargetRecorder>(ctx.r3.u32);
+  RecordTargets(g, ctx.r4.u32, &recorder->surface, &recorder->final_word);
+}
+
+extern "C" REX_FUNC(sub_8209B060) {
+  SBX_START_UP_FALLBACK(sub_8209B060)
+  const TargetRecorder* recorder = At<TargetRecorder>(ctx.r3.u32);
+  RecordTargets(g, ctx.r4.u32, &recorder->tile_surface, &recorder->tile_final_word);
+}
+
+// --- The scene target's passes ---
+
+namespace {
+
+using game::CommandChunkHeader;
+using game::CommandList;
+using game::TexturedRect;
+
+// SceneTarget::RecordPasses' frame: the three screen rectangles it hands
+// TexturedRect::Record (their +76 never written: the stack's word).
+constexpr uint32_t kPassesFrameBytes = 656;
+constexpr uint32_t kTileRect = 96;
+constexpr uint32_t kResolveRect = 224;
+constexpr uint32_t kScreenRect = 352;
+
+// The passes each scene target mode records.
+constexpr uint32_t kPassFrame = 0x1;         // A clear of the full frame.
+constexpr uint32_t kPassTexture = 0x2;       // The frame resolved to the texture and drawn back.
+constexpr uint32_t kPassTargets = 0x4;       // The bound targets cleared (with kPassTexture's draw).
+constexpr uint32_t kPassTiled = 0x8;         // The tiled targets and the texture drawn.
+
+uint32_t PassesFor(uint32_t mode) {
+  switch (mode) {
+    case 0:
+      return kPassFrame | kPassTexture | kPassTargets;
+    case 1:
+      return kPassTargets;
+    case 3:
+      return kPassFrame;
+    case 4:
+      return kPassTiled;
+    default:
+      return 0;
+  }
+}
+
+constexpr uint32_t kResolveColorFormat = 0x18280186;
+constexpr uint32_t kResolveDepthFormat = 0x1A220197;
+
+game::Command* TakeCommand(Guest& g, CommandList* list, uint32_t command, uint32_t count) {
+  auto* slot = At<game::Command>(game::CommandListTake(g, list, 1));
+  slot->count = count;
+  slot->command = command;
+  slot->argument = 0;
+  return slot;
+}
+
+// Command 40: its first two words only.
+void TakeCommand40(Guest& g, CommandList* list) {
+  auto* slot = At<game::Command>(game::CommandListTake(g, list, 1));
+  slot->command = 40;
+  slot->count = 0;
+}
+
+CommandChunkHeader* TakeHeader(Guest& g, CommandList* list) {
+  auto* header = At<CommandChunkHeader>(game::CommandListTake(g, list, 1));
+  header->kind = 5;
+  header->link = 0;
+  return header;
+}
+
+// Command 29 (1) and a slot of 143 alone (the rest left as they are).
+void TakeState143(Guest& g, CommandList* list) {
+  TakeCommand(g, list, 29, 1);
+  *At<u32_be>(game::CommandListTake(g, list, 1)) = 143;
+}
+
+// Command 26 and its clear: black, depth 0, flags 49.
+void TakeClear(Guest& g, CommandList* list) {
+  TakeCommand(g, list, 26, 1);
+  auto* clear = At<game::ClearItem>(game::CommandListTakeBytes(g, list, sizeof(game::ClearItem), false));
+  clear->z = 0.0f;
+  clear->flags = 49;
+  clear->color = 0xFF000000u;
+  clear->stencil = 0;
+  clear->rect_count = 0;
+  clear->unknown_0 = 0;
+}
+
+// Command 25 and a resolve into the target's texture (`mode` 2 or 3).
+game::ResolveItem* TakeResolve(Guest& g, CommandList* list, const SceneTarget* target, uint32_t mode) {
+  TakeCommand(g, list, 25, 1);
+  auto* resolve = At<game::ResolveItem>(game::CommandListTakeResolve(g, list, false));
+  resolve->flags = mode;
+  resolve->resolve_flags = 0;
+  resolve->clear_z = 0.0f;
+  resolve->level = 0;
+  resolve->slice = 0;
+  resolve->unknown_52 = 0;
+  resolve->texture = target->texture;
+  resolve->clear_color[0] = 0;
+  resolve->clear_color[1] = 0;
+  resolve->clear_color[2] = 0;
+  resolve->clear_color[3] = 255;
+  resolve->color_format = kResolveColorFormat;
+  resolve->target_index = 0;
+  resolve->depth_format = kResolveDepthFormat;
+  return resolve;
+}
+
+// The chunk to the render queue at `key` (depth 0).
+void SubmitPass(Guest& g, CommandChunkHeader* header, uint32_t key) {
+  void* manager = At<void>(*At<u32_be>(game::kRenderManager));
+  const uint32_t scene = g.CallVirtual(manager, game::RenderManagerSlots::kScene);
+  const uint32_t queue = g.CallVirtual(At<void>(scene), game::RenderSceneSlots::kRenderQueue);
+  g.ctx.f1.f64 = 0.0;
+  g.CallVirtual(At<void>(queue), game::RenderQueueSlots::kSubmit, header, key);
+}
+
+// The scene target's texture drawn as a screen rectangle of `width` by
+// `height` (texture corners 0 to `extent`) at `key`, built at the frame's `at`.
+void DrawTexture(Guest& g, const guest::StackFrame& frame, uint32_t at, const SceneTarget* target,
+                 int32_t width, int32_t height, float extent, uint32_t key) {
+  TexturedRect* rect = At<TexturedRect>(frame.Local(at));
+  rect->transform.right = game::Vector{1.0f, 0.0f, 0.0f, 0.0f};
+  rect->transform.up = game::Vector{0.0f, 1.0f, 0.0f, 0.0f};
+  rect->transform.forward = game::Vector{0.0f, 0.0f, 1.0f, 0.0f};
+  rect->transform.position = game::Vector{0.0f, 0.0f, 0.0f, 1.0f};
+  rect->kind = 0;
+  rect->unknown_68 = 0;
+  rect->unknown_72 = 2;
+  rect->left = 0;
+  rect->top = 0;
+  rect->width = width;
+  rect->height = height;
+  rect->u0 = 0.0f;
+  rect->v0 = 0.0f;
+  rect->u1 = extent;
+  rect->v1 = extent;
+  rect->texture = target->texture;
+  rect->blended = 0;
+  g.Call(sub_8217A280, rect, 0u, key);  // TexturedRect::Record
+}
+
+}  // namespace
+
+namespace game {
+
+// SceneTarget::RecordPasses (sub_8209B4F0): by the target's mode, the
+// frame's passes on the command list, each its own chunk to the render queue:
+// the tiled targets (mode 4: the tiling, a black clear, then the texture
+// drawn at 594), the frame clear (`frame_key`), the bound targets (with a
+// resolve to the texture first and the texture drawn at 1024 x 576 for mode
+// 0; `targets_key`), and the texture resolved and drawn back full screen at
+// 0.8 of its size (`texture_key`).
+void SceneTargetRecordPasses(Guest& g, SceneTarget* target, CommandList* list, uint32_t targets_key,
+                             uint32_t texture_key, uint32_t frame_key) {
+  guest::StackFrame frame(g.ctx, kPassesFrameBytes);
+  const TargetRecorder* recorder = At<TargetRecorder>(AddressOf(target));
+  const uint32_t commands = AddressOf(list);
+  const uint32_t passes = PassesFor(target->mode);
+  if ((passes & kPassTiled) != 0) {
+    CommandListOpenChunk(g, list);
+    CommandChunkHeader* targets = TakeHeader(g, list);
+    RecordTargets(g, commands, &recorder->tile_surface, &recorder->tile_final_word);
+    TakeCommand(g, list, 32, 1);
+    u32_be* tiles = At<u32_be>(CommandListTake(g, list, 1));
+    const uint32_t block = *At<u32_be>(kTiling);
+    tiles[0] = 0;
+    tiles[1] = At<Tiling>(block)->tile_count;
+    tiles[2] = AddressOf(At<Tiling>(block)->tiles);
+    TakeClear(g, list);
+    TakeCommand(g, list, 36, 0);
+    CommandChunkHeader* draw = TakeHeader(g, list);
+    TakeCommand(g, list, 33, 1);
+    u32_be* texture = At<u32_be>(CommandListTake(g, list, 1));
+    texture[0] = 771;
+    texture[1] = target->texture;
+    TakeState143(g, list);
+    TakeCommand(g, list, 36, 0);
+    CommandListCloseChunk(list);
+    SubmitPass(g, targets, 108);
+    SubmitPass(g, draw, 594);
+    DrawTexture(g, frame, kTileRect, target, 1280, 720, 1.0f, 594);
+  }
+  if ((passes & kPassFrame) != 0) {
+    CommandListOpenChunk(g, list);
+    CommandChunkHeader* header = TakeHeader(g, list);
+    TakeState143(g, list);
+    TakeClear(g, list);
+    TakeCommand(g, list, 36, 0);
+    CommandListCloseChunk(list);
+    SubmitPass(g, header, frame_key);
+  }
+  if ((passes & (kPassTexture | kPassTargets)) != 0) {
+    CommandListOpenChunk(g, list);
+    CommandChunkHeader* header = TakeHeader(g, list);
+    const bool texture = (passes & kPassTexture) != 0;
+    if (texture) {
+      TakeResolve(g, list, target, 2);
+    }
+    RecordTargets(g, commands, &recorder->surface, &recorder->final_word);
+    TakeClear(g, list);
+    TakeCommand(g, list, 1, 1);
+    TakeCommand40(g, list);
+    TakeCommand(g, list, 36, 0);
+    CommandListCloseChunk(list);
+    SubmitPass(g, header, targets_key);
+    if (texture) {
+      DrawTexture(g, frame, kResolveRect, target, 1024, 576, 1.0f, targets_key);
+    }
+  }
+  if ((passes & kPassTargets) != 0) {
+    CommandListOpenChunk(g, list);
+    CommandChunkHeader* header = TakeHeader(g, list);
+    game::ResolveItem* resolve = TakeResolve(g, list, target, 3);
+    resolve->source_rect.left = 0;
+    resolve->source_rect.right = 1024;
+    resolve->source_rect.top = 0;
+    resolve->source_rect.bottom = 576;
+    TakeState143(g, list);
+    TakeCommand(g, list, 1, 1);
+    TakeCommand40(g, list);
+    TakeCommand(g, list, 36, 0);
+    CommandListCloseChunk(list);
+    SubmitPass(g, header, texture_key);
+    DrawTexture(g, frame, kScreenRect, target, 1280, 720, 0.8f, texture_key);
+  }
+}
+
+}  // namespace game
+
+// SceneTarget::RecordPasses: r3 the target, r4 the command list, r5 to r7
+// the targets', texture's and frame's sort keys.
+extern "C" REX_FUNC(sub_8209B4F0) {
+  SBX_START_UP_FALLBACK(sub_8209B4F0)
+  game::SceneTargetRecordPasses(g, At<SceneTarget>(ctx.r3.u32), At<game::CommandList>(ctx.r4.u32),
+                                ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
+}
+
+// Billboards::Init
+extern "C" REX_FUNC(sub_8209BFA8) {
+  SBX_START_UP_FALLBACK(sub_8209BFA8)
+  BillboardsInit(g);
 }

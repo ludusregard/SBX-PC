@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Import Tuner Challenge's BUILD archive, read with Shutokou Battle X's ids.
+     For an SBX id in [First, Last], the entry is ITC's index id + Offset.
+     ITC has two entries SBX doesn't (Extra); nothing in SBX asks for them.
+     Built from the disc images by content hash: 7,330 of SBX's 7,970 entries are
+     byte-identical at the mapped index; the other 640 are ITC's own versions
+     (localized screens, text, font, movies, sound banks, and small car-part
+     changes). Every SBX id with data has data at its mapped ITC index. -->
+<TocMap Archive="BUILD" Disc="itc" SbxEntries="23009" ItcEntries="23011">
+  <Range First="0" Last="104" Offset="0"/>
+  <Range First="105" Last="22821" Offset="1"/>
+  <Range First="22822" Last="23008" Offset="2"/>
+  <Extra Index="105"/>
+  <Extra Index="22823"/>
+</TocMap>

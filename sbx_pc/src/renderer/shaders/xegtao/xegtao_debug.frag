@@ -1,5 +1,5 @@
 #version 450
-// --ao_debug (passes.cpp, DrawXeGTAODebug): one of XeGTAO's buffers,
+// --ao_debug (passes_ao.cpp, DrawXeGTAODebug): one of XeGTAO's buffers,
 // stretched over the frame.
 //   1: the AO, as applied (white: no occlusion)
 //   2: the view-space normals made from depth, as normal * 0.5 + 0.5

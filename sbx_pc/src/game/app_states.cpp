@@ -2,12 +2,14 @@
 // app's requests, and AppStates (a tree of state layers).
 //
 // The std::for_each functors are called by guest address, as the game calls
-// them. Still recompiled: pop and replace (never seen in play) and the step
-// and teardown walks.
+// them.
 
 #include "base/settings.h"
+#include "game/movie_player.h"
 #include "game/app.h"
 #include "game/game_modes.h"
+#include "game/input.h"
+#include "game/std_types.h"
 
 SBX_SETTING_BOOL(native_app_states, true, "Overrides", "Runtime", "App update and state stack.");
 
@@ -52,11 +54,18 @@ uint32_t TopState(StateLayer* layer) { return layer->states.head->next->value; }
 
 // OpList::AllocateNodes
 OpNode* AllocateOpNodes(Guest& g, uint32_t count) {
-  return At<OpNode>(OperatorNew(g, count * uint32_t(sizeof(OpNode))));
+  return At<OpNode>(game::AllocateArray(g, count, uint32_t(sizeof(OpNode))));
 }
 
-bool AllocationFits(uint32_t count, uint32_t bytes) {
-  return count == 0 || 0xFFFFFFFFu / count >= bytes;
+// OpList::IncSize: a queue that would pass the largest size raises the length
+// error first, then grows anyway.
+void IncreaseOpCount(Guest& g, OpList* list, uint32_t count) {
+  constexpr uint32_t kListTooLong = 0x82000D3C;  // "list<T> too long"
+  guest::StackFrame frame(g.ctx, 176);
+  if (OpList::kMaxSize - list->size < count) {
+    game::RaiseLogicError(g, frame, kListTooLong);
+  }
+  list->size += count;
 }
 
 // OpList::BuyNode
@@ -101,22 +110,30 @@ void ConstructStateLayer(Guest& g, StateLayer* layer, uint32_t owner) {
   layer->vtable = StateLayer::kVtable;
   layer->state_vtable = StateLayer::kStateVtable;
   layer->owner = owner;
-  g.Call(sub_82099420, &layer->children);  // PtrList::PtrList
-  g.Call(sub_82099420, &layer->states);
+  game::PtrListConstruct(g, &layer->children);
+  game::PtrListConstruct(g, &layer->states);
   ConstructOpList(g, &layer->ops);
 }
 
-// StateLayer::Push (slot 3): queued.
-void PushState(Guest& g, StateLayer* layer, uint32_t state) {
+// StateLayer's queued operations (slot 2 AddLayer, slot 3 Push, slot 4
+// Replace, slot 5 Pop): the op built on the original's frame, added at the
+// queue's end.
+void QueueOp(Guest& g, StateLayer* layer, uint32_t type, uint32_t state) {
+  guest::StackFrame frame(g.ctx, 128);
   OpList* ops = &layer->ops;
   OpNode* head = ops->head;
-  StateOp op;
-  op.type = StateOp::kPush;
-  op.state = state;
-  OpNode* node = BuyOpNode(g, head, head->previous, op);
-  ops->size += 1;  // OpList::IncSize (the adapter leaves a queue too long to the original)
+  StateOp* op = At<StateOp>(frame.Local(80));
+  op->type = type;
+  op->state = state;
+  OpNode* node = BuyOpNode(g, head, head->previous, *op);
+  IncreaseOpCount(g, ops, 1);
   head->previous = node;
   node->previous->next = node;
+}
+
+// StateLayer::Push (slot 3)
+void PushState(Guest& g, StateLayer* layer, uint32_t state) {
+  QueueOp(g, layer, StateOp::kPush, state);
 }
 
 // StateLayer::StateLayer(state)
@@ -134,6 +151,7 @@ void ForEachChild(Guest& g, StateLayer* layer, uint32_t functor) {
 }
 
 constexpr uint32_t kToggleOnChild = 0x820ACC90;
+constexpr uint32_t kStepChild = 0x820ACC98;
 constexpr uint32_t kToggleOffChild = 0x820ACCB8;
 constexpr uint32_t kUpdateChild = 0x820ACCD8;
 constexpr uint32_t kUpdateToggledChild = 0x820ACD40;
@@ -158,6 +176,58 @@ void UpdateChild(Guest& g, StateLayer* layer, StateLayer* child, uint32_t slot) 
   CallState(g, AsState(child), StateSlot::kTick, layer);
 }
 
+// The step functor.
+void StepChild(Guest& g, StateLayer* layer, StateLayer* child) {
+  CallState(g, AsState(child), StateSlot::kStep, layer);
+}
+
+// The tear-down functors: each state, then each child layer, leaves and is
+// deleted.
+void ExitState(Guest& g, StateLayer* layer, uint32_t state) {
+  CallState(g, state, StateSlot::kOnExit, layer);
+  if (state != 0) {
+    g.CallVirtual(At<void>(state), guest::kDeletingDestructorSlot, 1u);
+  }
+}
+
+void ExitChild(Guest& g, StateLayer* layer, uint32_t child) {
+  CallState(g, child + 4, StateSlot::kOnExit, layer);  // The child as a state.
+  if (child != 0) {
+    g.CallVirtual(At<void>(child), guest::kDeletingDestructorSlot, 1u);
+  }
+}
+
+// List::Clear on the child list (the same code as ClearOpList's).
+void ClearPtrList(Guest& g, PtrList* list) {
+  PtrListNode* node = list->head->next;
+  list->head->next = list->head;
+  list->head->previous = list->head;
+  list->size = 0;
+  while (node != list->head.get()) {
+    PtrListNode* next = node->next;
+    g.Call(sub_8258C868, node);  // operator delete
+    node = next;
+  }
+}
+
+// StateLayer::TearDown: every state leaves (first to last), then every child
+// layer (last to first); the children's list is emptied, the states' nodes
+// stay.
+void TearDownLayer(Guest& g, StateLayer* layer) {
+  if (layer->states.size != 0) {
+    PtrListNode* states_head = layer->states.head;
+    for (PtrListNode* node = states_head->next; node != states_head; node = node->next) {
+      ExitState(g, layer, node->value);
+    }
+  }
+  PtrListNode* head = layer->children.head;
+  PtrListNode* first = head->next;
+  for (PtrListNode* at = head; at != first; at = at->previous) {
+    ExitChild(g, layer, at->previous->value);
+  }
+  ClearPtrList(g, &layer->children);
+}
+
 bool IsLayerEmpty(StateLayer* layer) {
   return layer->states.size == 0 && layer->children.size == 0;
 }
@@ -172,8 +242,33 @@ uint32_t AddChild(Guest& g, StateLayer* layer, uint32_t child) {
   return g.Call(sub_82099AE0, children, end, frame.Local(80));  // PtrList::Insert
 }
 
-// Pop and replace go to the recompiled sub_820ADAE8.
+// Pop and Replace: the top state is erased from the stack, leaves and is
+// deleted (through the slot at frame +80, as the original holds it).
+void PopTopState(Guest& g, StateLayer* layer, const guest::StackFrame& frame) {
+  PtrList* states = &layer->states;
+  const uint32_t state = TopState(layer);
+  u32_be* held = At<u32_be>(frame.Local(80));
+  *held = state;
+  game::PtrListIterator* where = At<game::PtrListIterator>(frame.Local(88));
+  where->list = states;
+  where->node = states->head->next;
+  const uint64_t word = uint64_t(AddressOf(states)) << 32 | states->head->next.address;
+  g.Call(sub_82118970, where, states, word);  // PtrList::Erase, its result over the iterator
+  CallState(g, state, StateSlot::kOnExit, layer);
+  g.Call(sub_82090410, held);  // Deleted through its virtual 0, the slot cleared
+}
+
+// Push and Replace: the new state on top, then it enters.
+void PushFrontState(Guest& g, StateLayer* layer, uint32_t state) {
+  game::PtrListInsert(g, &layer->states, layer->states.head->next, state);
+  CallState(g, state, StateSlot::kOnEnter, layer);
+}
+
+// StateLayer::ApplyOp: carries out a queued operation. The original's checks
+// that the stack isn't empty when it reads the top only log (a trap), so they
+// aren't kept.
 void ApplyOp(Guest& g, StateLayer* layer, const StateOp& op) {
+  guest::StackFrame frame(g.ctx, 128);
   switch (op.type) {
     case StateOp::kAddLayer: {
       StateLayer* child = At<StateLayer>(OperatorNew(g, sizeof(StateLayer)));
@@ -183,24 +278,24 @@ void ApplyOp(Guest& g, StateLayer* layer, const StateOp& op) {
       AddChild(g, layer, AddressOf(child));
       break;
     }
-    case StateOp::kPush: {
+    case StateOp::kPush:
       if (layer->states.size != 0) {
         CallState(g, TopState(layer), StateSlot::kOnCovered, layer);
       }
-      guest::StackFrame frame(g.ctx, 128);
-      *At<u32_be>(frame.Local(80)) = op.state;
-      PtrList* states = &layer->states;
-      const uint64_t front = uint64_t(AddressOf(states)) << 32 | states->head->next.address;
-      g.Call(sub_82099AE0, states, front, frame.Local(80));  // PtrList::Insert
-      CallState(g, op.state, StateSlot::kOnEnter, layer);
+      PushFrontState(g, layer, op.state);
       break;
-    }
     case StateOp::kPop:
-    case StateOp::kReplace: {
-      const uint64_t word = uint64_t(op.type) << 32 | op.state;
-      g.Call(__imp__sub_820ADAE8, layer, word);
+      PopTopState(g, layer, frame);
+      // As the original tests it: the state below is told only when none is
+      // left, and then it is the list's head that is read.
+      if (layer->states.size == 0) {
+        CallState(g, TopState(layer), StateSlot::kOnUncovered, layer);
+      }
       break;
-    }
+    case StateOp::kReplace:
+      PopTopState(g, layer, frame);
+      PushFrontState(g, layer, op.state);
+      break;
     default:
       break;
   }
@@ -249,16 +344,16 @@ void OnMessage(Guest& g, AppStates* states, uint32_t interface, uint32_t message
       ToggleLayer(g, root, StateSlot::kToggleOn, kToggleOnChild);
       break;
     case AppMessage::kStep:
-      g.Call(sub_820AD438, root);  // StateLayer::OnStep
+      ToggleLayer(g, root, StateSlot::kStep, kStepChild);  // StateLayer::OnStep
       break;
     case AppMessage::kToggleOff:
       ToggleLayer(g, root, StateSlot::kToggleOff, kToggleOffChild);
       break;
     case AppMessage::kTearDown:
-      g.Call(sub_820AD758, root);  // StateLayer::TearDown
+      TearDownLayer(g, root);
       break;
     case AppMessage::kShutDown: {
-      g.Call(sub_820AD758, root);
+      TearDownLayer(g, root);
       guest::StackFrame frame(g.ctx, 112);
       u32_be* keys = At<u32_be>(frame.Local(80));
       void* app = At<void>(interface);
@@ -412,18 +507,18 @@ void UpdateApp(Guest& g, App* app) {
 
   *word = kStartButton;
   if (app->toggled) {
-    if ((g.Call(sub_82572A48, processor, word) & 0xFF) != 0) {  // Pressed
+    if (((game::InputProcessorAnyPressed(At<game::InputProcessor>(processor), *word)) & 0xFF) != 0) {  // Pressed
       *word = AppMessage::kToggleOff;
       g.CallVirtual(interface, AppInterfaceSlot::kSendMessage, word);
       app->toggled = 0;
     }
     *word = kBackButton;
-    if ((g.Call(sub_82572A78, processor, word) & 0xFF) != 0) {  // Pressed or repeating
+    if (((game::ProcessorPressedOrRepeat(At<game::InputProcessor>(processor), *word)) & 0xFF) != 0) {  // Pressed or repeating
       *word = AppMessage::kStep;
       g.CallVirtual(interface, AppInterfaceSlot::kSendMessage, word);
       app->step = 1;
     }
-  } else if ((g.Call(sub_82572A48, processor, word) & 0xFF) != 0) {
+  } else if (((game::InputProcessorAnyPressed(At<game::InputProcessor>(processor), *word)) & 0xFF) != 0) {
     *word = AppMessage::kToggleOn;
     g.CallVirtual(interface, AppInterfaceSlot::kSendMessage, word);
     app->toggled = 1;
@@ -463,6 +558,17 @@ void QueueAdd(Guest& g, App* app, uint32_t type, const u32_be* key, Delegate* de
   request.key = *key;
   request.delegate.address = g.CallVirtual(delegate, Delegate::kCloneSlot);
   game::app::RequestsPushBack(g, &app->requests, request);
+}
+
+// The app's removals (interface slots 5 to 8): queued as requests 1, 3, 5,
+// 7. The request's delegate word is the original's stack word, never
+// written.
+void QueueRemove(Guest& g, App* app, uint32_t type, const u32_be* key) {
+  guest::StackFrame frame(g.ctx, 112);
+  Request* request = At<Request>(frame.Local(80));
+  request->key = *key;
+  request->type = type;
+  game::app::RequestsPushBack(g, &app->requests, *request);
 }
 
 // App::Start (interface slot 9): Modes is the first state.
@@ -625,12 +731,53 @@ extern "C" REX_FUNC(sub_82095038) {
   QueueAdd(g, App::FromInterface(ctx.r3.u32), 6, At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
 
+// App::RemoveTickHandler and the others: r4 the key's address.
+extern "C" REX_FUNC(sub_82094EB8) {
+  SBX_APP_STATES_FALLBACK(sub_82094EB8)
+  QueueRemove(g, App::FromInterface(ctx.r3.u32), 1, At<u32_be>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_82094F58) {
+  SBX_APP_STATES_FALLBACK(sub_82094F58)
+  QueueRemove(g, App::FromInterface(ctx.r3.u32), 3, At<u32_be>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_82094FF8) {
+  SBX_APP_STATES_FALLBACK(sub_82094FF8)
+  QueueRemove(g, App::FromInterface(ctx.r3.u32), 5, At<u32_be>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_82095098) {
+  SBX_APP_STATES_FALLBACK(sub_82095098)
+  QueueRemove(g, App::FromInterface(ctx.r3.u32), 7, At<u32_be>(ctx.r4.u32));
+}
+
 // The state layers
 
 // The children's functors.
 extern "C" REX_FUNC(sub_820ACCB8) {
   SBX_APP_STATES_FALLBACK(sub_820ACCB8)
   ToggleOffChild(g, At<StateLayer>(ctx.r3.u32), At<StateLayer>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820ACC90) {
+  SBX_APP_STATES_FALLBACK(sub_820ACC90)
+  ToggleLayer(g, At<StateLayer>(ctx.r4.u32), StateSlot::kToggleOn, kToggleOnChild);
+}
+
+extern "C" REX_FUNC(sub_820ACC98) {
+  SBX_APP_STATES_FALLBACK(sub_820ACC98)
+  StepChild(g, At<StateLayer>(ctx.r3.u32), At<StateLayer>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820ACE20) {
+  SBX_APP_STATES_FALLBACK(sub_820ACE20)
+  ExitState(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820ACDD8) {
+  SBX_APP_STATES_FALLBACK(sub_820ACDD8)
+  ExitChild(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
 }
 
 extern "C" REX_FUNC(sub_820ACCD8) {
@@ -650,14 +797,9 @@ extern "C" REX_FUNC(sub_820ACDA8) {
   ctx.r3.u64 = IsLayerEmpty(At<StateLayer>(ctx.r3.u32 - 4)) ? 1 : 0;
 }
 
-// OpList::AllocateNodes: an overflowing count throws in the original.
+// OpList::AllocateNodes
 extern "C" REX_FUNC(sub_820ACE68) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || !AllocationFits(ctx.r3.u32, sizeof(OpNode))) {
-    __imp__sub_820ACE68(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
+  SBX_APP_STATES_FALLBACK(sub_820ACE68)
   ctx.r3.u64 = AddressOf(AllocateOpNodes(g, ctx.r3.u32));
 }
 
@@ -702,6 +844,33 @@ extern "C" REX_FUNC(sub_820AD2C8) {
   ctx.r3.u64 = result;
 }
 
+// PtrList's std::for_each over reverse iterators (r4-r5 the first, r6-r7 the
+// last: 12 bytes each, the node in r5's and r7's high words); r8-r9 the
+// functor by value, copied whole into r3's.
+extern "C" REX_FUNC(sub_820AD690) {
+  SBX_APP_STATES_FALLBACK(sub_820AD690)
+  const uint32_t result = ctx.r3.u32;
+  const MemberFunctor functor = FunctorFrom(ctx.r8, ctx.r9);
+  PtrListNode* last = At<PtrListNode>(uint32_t(ctx.r7.u64 >> 32));
+  for (PtrListNode* at = At<PtrListNode>(uint32_t(ctx.r5.u64 >> 32)); at != last;
+       at = at->previous) {
+    g.CallAddress(functor.function, functor.This(), uint32_t(at->previous->value));
+  }
+  *At<MemberFunctor>(result) = functor;
+  ctx.r3.u64 = result;
+}
+
+// StateLayer::OnStep and TearDown
+extern "C" REX_FUNC(sub_820AD438) {
+  SBX_APP_STATES_FALLBACK(sub_820AD438)
+  ToggleLayer(g, At<StateLayer>(ctx.r3.u32), StateSlot::kStep, kStepChild);
+}
+
+extern "C" REX_FUNC(sub_820AD758) {
+  SBX_APP_STATES_FALLBACK(sub_820AD758)
+  TearDownLayer(g, At<StateLayer>(ctx.r3.u32));
+}
+
 // StateLayer::OnToggleOn and OnToggleOff
 extern "C" REX_FUNC(sub_820AD368) {
   SBX_APP_STATES_FALLBACK(sub_820AD368)
@@ -713,15 +882,10 @@ extern "C" REX_FUNC(sub_820AD508) {
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32), StateSlot::kToggleOff, kToggleOffChild);
 }
 
-// OpList::IncSize: an overflow throws in the original.
+// OpList::IncSize: r4 how many.
 extern "C" REX_FUNC(sub_820AD5F0) {
-  REX_FUNC_PROLOGUE();
-  OpList* list = guest::At<OpList>(ctx.r3.u32);
-  if (!On() || OpList::kMaxSize - list->size < ctx.r4.u32) {
-    __imp__sub_820AD5F0(ctx, base);
-    return;
-  }
-  list->size += ctx.r4.u32;
+  SBX_APP_STATES_FALLBACK(sub_820AD5F0)
+  IncreaseOpCount(g, At<OpList>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // StateLayer::AddChild
@@ -730,15 +894,10 @@ extern "C" REX_FUNC(sub_820AD890) {
   ctx.r3.u64 = AddChild(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// StateLayer::Push: an overflow throws in the original.
+// StateLayer::Push
 extern "C" REX_FUNC(sub_820AD958) {
-  REX_FUNC_PROLOGUE();
-  StateLayer* layer = guest::At<StateLayer>(ctx.r3.u32);
-  if (!On() || layer->ops.size >= OpList::kMaxSize) {
-    __imp__sub_820AD958(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
+  SBX_APP_STATES_FALLBACK(sub_820AD958)
+  StateLayer* layer = At<StateLayer>(ctx.r3.u32);
   PushState(g, layer, ctx.r4.u32);
   ctx.r3.u64 = AddressOf(&layer->ops);  // As OpList::IncSize leaves it.
 }
@@ -785,6 +944,16 @@ extern "C" REX_FUNC(sub_820ADA60) {
 }
 
 // The layer's state interface thunks: r3 the layer + 4.
+extern "C" REX_FUNC(sub_820AD888) {  // StateLayer_state_slot_2
+  SBX_APP_STATES_FALLBACK(sub_820AD888)
+  TearDownLayer(g, At<StateLayer>(ctx.r3.u32 - 4));
+}
+
+extern "C" REX_FUNC(sub_820AD5E0) {  // StateLayer_state_slot_4
+  SBX_APP_STATES_FALLBACK(sub_820AD5E0)
+  ToggleLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kStep, kStepChild);
+}
+
 extern "C" REX_FUNC(sub_820AD5E8) {  // StateLayer_state_slot_5
   SBX_APP_STATES_FALLBACK(sub_820AD5E8)
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kToggleOff, kToggleOffChild);
@@ -859,4 +1028,169 @@ extern "C" REX_FUNC(sub_820AE230) {
 extern "C" REX_FUNC(sub_820AE380) {
   SBX_APP_STATES_FALLBACK(sub_820AE380)
   ctx.r3.u64 = CreateAppStates(g, ctx.r3.u32);
+}
+
+// --- Teardown, the queued pop and replace, and the state count ---
+
+namespace {
+
+constexpr uint32_t kStateBaseVtable = 0x82002854;  // A state's base.
+
+// A PtrList cleared and its head freed (the head pointer left 0, the size as
+// the clear leaves it).
+void FreePtrList(Guest& g, PtrList* list) {
+  ClearOpList(g, reinterpret_cast<OpList*>(list));  // The same walk over the same nodes' links.
+  g.Call(sub_8258C868, list->head.address);  // operator delete
+  list->head = nullptr;
+}
+
+// StateLayer::~StateLayer: its op queue, states and children lists freed (not
+// the states or children themselves).
+void DestroyStateLayer(Guest& g, StateLayer* layer) {
+  constexpr uint32_t kBaseVtable = 0x82000A28;
+  layer->vtable = StateLayer::kVtable;
+  layer->state_vtable = StateLayer::kStateVtable;
+  ClearOpList(g, &layer->ops);
+  g.Call(sub_8258C868, layer->ops.head.address);  // operator delete
+  layer->ops.head = nullptr;
+  FreePtrList(g, &layer->states);
+  FreePtrList(g, &layer->children);
+  layer->state_vtable = kStateBaseVtable;
+  layer->vtable = kBaseVtable;
+}
+
+uint32_t DeleteStateLayer(Guest& g, StateLayer* layer, uint32_t flags) {
+  DestroyStateLayer(g, layer);
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, layer);  // operator delete
+  }
+  return AddressOf(layer);
+}
+
+// StateLayer::OnCovered and OnUncovered (state slots 6 and 7): forwarded to
+// the first state only while the stack is empty, as the original tests it
+// (with no state there it reads the list's head).
+void ForwardToFirstState(Guest& g, StateLayer* layer, uint32_t slot) {
+  if (layer->states.size != 0) {
+    return;
+  }
+  CallState(g, layer->states.head->next->value, slot, layer);
+}
+
+// StateLayer::CountStates: its states and its children's, all the way down.
+uint32_t CountStates(StateLayer* layer) {
+  uint32_t count = layer->states.size;
+  PtrListNode* head = layer->children.head;
+  for (PtrListNode* node = head->next; node != head; node = node->next) {
+    count += CountStates(At<StateLayer>(node->value));
+  }
+  return count;
+}
+
+// AppStates::~AppStates: deletes the root layer.
+void DestroyAppStates(Guest& g, AppStates* states) {
+  constexpr uint32_t kBaseVtable = 0x82000A7C;
+  states->vtable = AppStates::kVtable;
+  g.Call(sub_82090410, &states->root);  // Through its virtual 0, then cleared.
+  states->vtable = kBaseVtable;
+}
+
+}  // namespace
+
+// StateLayer::~StateLayer, its deleting destructor (slot 0) and the state
+// interface's thunk.
+extern "C" REX_FUNC(sub_820AD018) {
+  SBX_APP_STATES_FALLBACK(sub_820AD018)
+  DestroyStateLayer(g, At<StateLayer>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820AD1D8) {
+  SBX_APP_STATES_FALLBACK(sub_820AD1D8)
+  ctx.r3.u64 = DeleteStateLayer(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820AD010) {
+  SBX_APP_STATES_FALLBACK(sub_820AD010)
+  ctx.r3.u64 = DeleteStateLayer(g, At<StateLayer>(ctx.r3.u32 - 4), ctx.r4.u32);
+}
+
+// A state's base deleting destructor.
+extern "C" REX_FUNC(sub_820ACC48) {
+  SBX_APP_STATES_FALLBACK(sub_820ACC48)
+  const uint32_t state = ctx.r3.u32;
+  *At<u32_be>(state) = kStateBaseVtable;
+  if ((ctx.r4.u32 & 1) != 0) {
+    g.Call(sub_8258C868, state);  // operator delete
+  }
+  ctx.r3.u64 = state;
+}
+
+// StateLayer::AddLayer (slot 2), Replace (slot 4) and Pop (slot 5): queued.
+#define SBX_APP_STATES_QUEUE_OP(name, type, state)  \
+  extern "C" REX_FUNC(name) {                       \
+    SBX_APP_STATES_FALLBACK(name)                   \
+    StateLayer* layer = At<StateLayer>(ctx.r3.u32); \
+    QueueOp(g, layer, type, state);                 \
+    ctx.r3.u64 = AddressOf(&layer->ops);            \
+  }
+
+SBX_APP_STATES_QUEUE_OP(sub_820ADA08, StateOp::kAddLayer, ctx.r4.u32)
+SBX_APP_STATES_QUEUE_OP(sub_820AD9B0, StateOp::kReplace, ctx.r4.u32)
+SBX_APP_STATES_QUEUE_OP(sub_820AD8F8, StateOp::kPop, 0u)
+
+#undef SBX_APP_STATES_QUEUE_OP
+
+// StateLayer::OnToggleOn as a state (state slot 3).
+extern "C" REX_FUNC(sub_820AD5D8) {
+  SBX_APP_STATES_FALLBACK(sub_820AD5D8)
+  ToggleLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kToggleOn, kToggleOnChild);
+}
+
+// StateLayer::OnCovered and OnUncovered (state slots 6 and 7): r3 the layer + 4.
+extern "C" REX_FUNC(sub_820AD138) {
+  SBX_APP_STATES_FALLBACK(sub_820AD138)
+  ForwardToFirstState(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kOnCovered);
+}
+
+extern "C" REX_FUNC(sub_820AD188) {
+  SBX_APP_STATES_FALLBACK(sub_820AD188)
+  ForwardToFirstState(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kOnUncovered);
+}
+
+// StateLayer::CountStates, and AppStates' (slot 2) from its root.
+extern "C" REX_FUNC(sub_820AD0B0) {
+  SBX_APP_STATES_FALLBACK(sub_820AD0B0)
+  ctx.r3.u64 = CountStates(At<StateLayer>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820AE020) {
+  SBX_APP_STATES_FALLBACK(sub_820AE020)
+  ctx.r3.u64 = CountStates(At<AppStates>(ctx.r3.u32)->root);
+}
+
+// AppStates::~AppStates and its deleting destructor (slot 0).
+extern "C" REX_FUNC(sub_820AE138) {
+  SBX_APP_STATES_FALLBACK(sub_820AE138)
+  DestroyAppStates(g, At<AppStates>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820AE180) {
+  SBX_APP_STATES_FALLBACK(sub_820AE180)
+  const uint32_t states = ctx.r3.u32;
+  DestroyAppStates(g, At<AppStates>(states));
+  if ((ctx.r4.u32 & 1) != 0) {
+    g.Call(sub_8258C868, states);  // operator delete
+  }
+  ctx.r3.u64 = states;
+}
+
+// The movie's deleting destructor in slot 0 of the vtable at 0x82002914.
+extern "C" REX_FUNC(sub_820AEAA8) {
+  SBX_APP_STATES_FALLBACK(sub_820AEAA8)
+  const uint32_t object = ctx.r3.u32;
+  game::MovieDestruct(g, object);
+  if ((ctx.r4.u32 & 1) != 0) {
+    g.Call(sub_8258C868, object);  // operator delete
+  }
+  ctx.r3.u64 = object;
 }

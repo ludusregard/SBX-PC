@@ -8,11 +8,13 @@
 // XNCALLER argument added inside. See docs/online.md.
 
 #include "online/host_net.h"
+#include "online/offline_answers.h"
 #include "online/online.h"
 #include "online/tick_sync.h"
 
 #include "base/settings.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
 
 #include <algorithm>
 #include <chrono>
@@ -37,7 +39,6 @@ constexpr int32_t kConnectionReset = 10054;  // WSAECONNRESET
 constexpr int32_t kNotConnected = 10057;     // WSAENOTCONN
 constexpr int32_t kSockStream = 1;
 constexpr int32_t kSockDatagram = 2;
-constexpr uint32_t kFionbio = 0x8004667E;
 constexpr uint32_t kFionread = 0x4004667F;
 constexpr uint32_t kMaxFdSet = 64;
 constexpr size_t kMaxQueue = 512;
@@ -266,17 +267,24 @@ int AcceptedStreamCount() {
 
 using namespace sbx::online;
 
-// Runs `answer` with the online lock held and the link pumped.
-#define SBX_ONLINE_SOCKET_CALL(name, answer)       \
-  extern "C" REX_FUNC(name) {                      \
-    REX_FUNC_PROLOGUE();                           \
-    if (!Enabled()) {                              \
-      __imp__##name(ctx, base);                    \
-      return;                                      \
-    }                                              \
-    std::lock_guard hold(Lock());                  \
-    Pump();                                        \
-    ctx.r3.s64 = int64_t(answer(ctx, base));       \
+// Runs `answer` with the online lock held and the link pumped; with online
+// off, the system's `offline` answer (offline_answers.h) with
+// --sbx_system_offline, else the recompiled original.
+#define SBX_ONLINE_SOCKET_CALL_OFFLINE(name, answer, offline) \
+  extern "C" REX_FUNC(name) {                                 \
+    REX_FUNC_PROLOGUE();                                      \
+    if (!Enabled()) {                                         \
+      if (!SBX_GET(sbx_system_offline)) {                     \
+        __imp__##name(ctx, base);                             \
+        return;                                               \
+      }                                                       \
+      guest::Guest g(ctx, base);                              \
+      ctx.r3.u64 = offline(g);                                \
+      return;                                                 \
+    }                                                         \
+    std::lock_guard hold(Lock());                             \
+    Pump();                                                   \
+    ctx.r3.s64 = int64_t(answer(ctx, base));                  \
   }
 
 namespace {
@@ -321,7 +329,7 @@ int64_t IoctlSocket(PPCContext& ctx, uint8_t* base) {
   if (ctx.r4.u32 == kFionread && ctx.r5.u32) {
     guest::StoreU32(base, ctx.r5.u32, s->queue.empty() ? 0 : uint32_t(s->queue.front().data.size()));
   }
-  // FIONBIO: our sockets never block.
+  // FIONBIO (0x8004667E): our sockets never block.
   return 0;
 }
 
@@ -494,31 +502,83 @@ int64_t GetTitleXnAddr(PPCContext& ctx, uint8_t* base) {
 
 int64_t GetLastError(PPCContext&, uint8_t*) { return g_last_error; }
 
+// The system's answers with online off.
+uint32_t OfflineFdIsSet(guest::Guest& g) {
+  return offline::SocketSetHas(g.ctx.r3.u32, guest::At<offline::SocketSet>(g.ctx.r4.u32));
+}
+uint32_t OfflineXnAddrToInAddr(guest::Guest&) { return offline::NetworkAddressToIp(); }
+uint32_t OfflineXnAddrToMachineId(guest::Guest&) { return offline::NetworkAddressToMachineId(); }
+uint32_t OfflineGetTitleXnAddr(guest::Guest& g) {
+  return offline::GetTitleNetworkAddress(guest::At<offline::NetworkAddress>(g.ctx.r3.u32));
+}
+uint32_t OfflineGetLastError(guest::Guest& g) { return offline::SocketError(g); }
+
+// The game's own sockets with online off: plain sockets of this PC.
+uint32_t OfflineSocket(guest::Guest& g) {
+  return offline::OpenSocket(g, g.ctx.r3.u32, g.ctx.r4.u32, g.ctx.r5.u32);
+}
+uint32_t OfflineCloseSocket(guest::Guest& g) { return offline::CloseSocket(g, g.ctx.r3.u32); }
+uint32_t OfflineIoctlSocket(guest::Guest& g) {
+  return offline::ControlSocket(g, g.ctx.r3.u32, g.ctx.r4.u32, guest::At<uint8_t>(g.ctx.r5.u32));
+}
+uint32_t OfflineBind(guest::Guest& g) {
+  return offline::BindSocket(g, g.ctx.r3.u32, guest::At<offline::SocketAddress>(g.ctx.r4.u32),
+                             g.ctx.r5.u32);
+}
+uint32_t OfflineConnect(guest::Guest& g) {
+  return offline::ConnectSocket(g, g.ctx.r3.u32, guest::At<offline::SocketAddress>(g.ctx.r4.u32),
+                                g.ctx.r5.u32);
+}
+uint32_t OfflineListen(guest::Guest& g) {
+  return offline::ListenSocket(g, g.ctx.r3.u32, g.ctx.r4.s32);
+}
+uint32_t OfflineAccept(guest::Guest& g) {
+  return offline::AcceptSocket(g, g.ctx.r3.u32, guest::At<offline::SocketAddress>(g.ctx.r4.u32),
+                               guest::At<guest::u32_be>(g.ctx.r5.u32));
+}
+// select returns a signed count (sign-extended into r3).
+int32_t OfflineSelect(guest::Guest& g) {
+  return offline::SelectSockets(g.ctx.r3.s32, guest::At<offline::SocketSet>(g.ctx.r4.u32),
+                                guest::At<offline::SocketSet>(g.ctx.r5.u32),
+                                guest::At<offline::SocketSet>(g.ctx.r6.u32),
+                                guest::At<guest::i32_be>(g.ctx.r7.u32));
+}
+uint32_t OfflineRecvFrom(guest::Guest& g) {
+  return offline::ReceiveFrom(g, g.ctx.r3.u32, guest::At<uint8_t>(g.ctx.r4.u32), g.ctx.r5.u32,
+                              g.ctx.r6.u32, guest::At<offline::SocketAddress>(g.ctx.r7.u32),
+                              guest::At<guest::u32_be>(g.ctx.r8.u32));
+}
+uint32_t OfflineSendTo(guest::Guest& g) {
+  return offline::SendTo(g, g.ctx.r3.u32, guest::At<uint8_t>(g.ctx.r4.u32), g.ctx.r5.u32,
+                         g.ctx.r6.u32, guest::At<offline::SocketAddress>(g.ctx.r7.u32),
+                         g.ctx.r8.u32);
+}
+
 }  // namespace
 
-SBX_ONLINE_SOCKET_CALL(sub_82442B88, Socket)
-SBX_ONLINE_SOCKET_CALL(sub_82442BA0, CloseSocket)
-SBX_ONLINE_SOCKET_CALL(sub_82442BB0, IoctlSocket)
-SBX_ONLINE_SOCKET_CALL(sub_82442BC8, Bind)
-SBX_ONLINE_SOCKET_CALL(sub_82442BE0, Connect)
-SBX_ONLINE_SOCKET_CALL(sub_82442BF8, Listen)
-SBX_ONLINE_SOCKET_CALL(sub_82442C08, Accept)
-SBX_ONLINE_SOCKET_CALL(sub_82442C20, Select)
-SBX_ONLINE_SOCKET_CALL(sub_82442C40, RecvFrom)
-SBX_ONLINE_SOCKET_CALL(sub_82442C60, SendTo)
-SBX_ONLINE_SOCKET_CALL(sub_82442C80, GetLastError)
-SBX_ONLINE_SOCKET_CALL(sub_82442C88, FdIsSet)
-SBX_ONLINE_SOCKET_CALL(sub_82442C90, XnAddrToInAddr)
-SBX_ONLINE_SOCKET_CALL(sub_82442CA8, XnAddrToMachineId)
-SBX_ONLINE_SOCKET_CALL(sub_82442CB8, GetTitleXnAddr)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442B88, Socket, OfflineSocket)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BA0, CloseSocket, OfflineCloseSocket)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BB0, IoctlSocket, OfflineIoctlSocket)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BC8, Bind, OfflineBind)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BE0, Connect, OfflineConnect)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BF8, Listen, OfflineListen)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C08, Accept, OfflineAccept)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C20, Select, OfflineSelect)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C40, RecvFrom, OfflineRecvFrom)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C60, SendTo, OfflineSendTo)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C80, GetLastError, OfflineGetLastError)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C88, FdIsSet, OfflineFdIsSet)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C90, XnAddrToInAddr, OfflineXnAddrToInAddr)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442CA8, XnAddrToMachineId, OfflineXnAddrToMachineId)
+SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442CB8, GetTitleXnAddr, OfflineGetTitleXnAddr)
 
 // NetState::Set (sub_82149B80): lobby, connecting, race start 4102 from a
 // type 4 message... The menu page is the first word of the object at
-// [0x8280F168].
+// [0x8280F168]. The state's own work is game/network.cpp's.
 extern "C" REX_FUNC(sub_82149B80) {
   REX_FUNC_PROLOGUE();
   if (!Enabled()) {
-    __imp__sub_82149B80(ctx, base);
+    hooks::NativeNetwork_SetState(ctx, base);
     return;
   }
   constexpr uint32_t kNetState = 0x826B6574;
@@ -526,7 +586,7 @@ extern "C" REX_FUNC(sub_82149B80) {
   const uint32_t before = guest::LoadU32(base, kNetState);
   const uint32_t wanted = ctx.r3.u32;
   const uint32_t caller = uint32_t(ctx.lr);
-  __imp__sub_82149B80(ctx, base);
+  hooks::NativeNetwork_SetState(ctx, base);
   const uint32_t after = guest::LoadU32(base, kNetState);
   std::lock_guard hold(Lock());
   OnNetState(after);

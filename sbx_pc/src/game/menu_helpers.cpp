@@ -12,7 +12,7 @@ SBX_SETTING_BOOL(native_menu_helpers, true, "Overrides", "Menus and UI", "Menu c
 
 namespace {
 
-using game::MapperEntry;
+using game::ActionMapperEntry;
 using game::MenuCursor;
 using guest::At;
 using guest::Guest;
@@ -27,19 +27,19 @@ constexpr uint32_t kFiredSlot = 12;    // Pressed, or repeating while held.
 // frame and return address (guest_call.h).
 constexpr uint32_t kUpdateFrame = 128, kPressedFrame = 96;
 
-MapperEntry* PlayerMapper(const MenuCursor* cursor) {
+ActionMapperEntry* PlayerMapper(const MenuCursor* cursor) {
   const uint32_t index = *guest::Element<u32_be>(game::kPlayerEntryIndex, cursor->player);
-  return guest::Element<MapperEntry>(game::kMapperEntries, index);
+  return guest::Element<ActionMapperEntry>(game::kMapperEntries, index);
 }
 
 // False while the mapper is blocked.
 bool Ask(Guest& g, const MenuCursor* cursor, uint32_t slot, uint32_t action, uint32_t frame,
          uint32_t return_address) {
-  MapperEntry* entry = PlayerMapper(cursor);
-  if (entry->blocked == 1) {
+  ActionMapperEntry* entry = PlayerMapper(cursor);
+  if (entry->disabled == 1) {
     return false;
   }
-  void* mapper = At<void>(entry->mapper);
+  void* mapper = entry->mapper.get();
   guest_call::InFrame(g.ctx, g.base, frame, return_address,
                       [&](uint32_t) { g.CallVirtual(mapper, slot, action); });
   return (g.ctx.r3.u32 & 0xFF) != 0;
@@ -133,6 +133,36 @@ bool Pressed(Guest& g, const MenuCursor* cursor, uint32_t action) {
 }
 
 }  // namespace
+
+void game::ResetCursor(MenuCursor* cursor, int32_t last_row, int32_t wraps) {
+  cursor->first_row = 0;
+  cursor->last_row = last_row;
+  cursor->wraps = wraps;
+  cursor->row = 0;
+  cursor->previous_row = 0;
+  cursor->moved = 0;
+  cursor->wrapped = 0;
+  cursor->unknown_48 = 0;
+  cursor->unknown_52 = 0;
+  cursor->side = 0;
+  cursor->player = 0;
+  cursor->up_down_locked = 0;
+  cursor->left_right_step_rows = 0;
+  cursor->shoulders_step_rows = 0;
+}
+
+ActionMapperEntry* game::PlayerMapper() {
+  return guest::Element<ActionMapperEntry>(kMapperEntries, *At<u32_be>(kPlayerEntryIndex));
+}
+
+bool game::MapperReads(Guest& g, const ActionMapperEntry* entry, uint32_t slot, uint32_t action) {
+  return entry->disabled != 1 && (g.CallVirtual(entry->mapper.get(), slot, action) & 0xFF) != 0;
+}
+
+int32_t game::MenuCursorUpdate(Guest& g, MenuCursor* cursor) { return Update(g, cursor); }
+bool game::MenuCursorPressed(Guest& g, const MenuCursor* cursor, uint32_t action) {
+  return Pressed(g, cursor, action);
+}
 
 // MenuCursor::Update
 extern "C" REX_FUNC(sub_82184468) {

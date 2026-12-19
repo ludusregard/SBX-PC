@@ -1,6 +1,6 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
-// --ssgi (passes.cpp, TraceSsgi): one bounce of diffuse light, at half size.
+// --ssgi (passes_ao.cpp, TraceSsgi): one bounce of diffuse light, at half size.
 // Each pixel (one of each 2x2, moving each frame) sends cosine-weighted rays
 // over its normal and marches them through the AO's view-space depth; the
 // first surface a ray passes behind gives its light (the view before the AO,

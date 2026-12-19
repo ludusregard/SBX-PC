@@ -7,12 +7,15 @@
 #include "base/settings.h"
 #include "renderer/state.h"
 
-#include <rex/graphics/xenos.h>
+#include "renderer/gpu_defs.h"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -20,6 +23,7 @@
 #include <set>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,10 +31,12 @@
 // Read once, like hooks/patch_loader.cpp, whose TOCs name the redraws.
 SBX_SETTING_DECLARE(bool, enable_mods_patches);
 SBX_SETTING_DECLARE(bool, log_texture_library);  // hooks/texture_library.cpp
+SBX_SETTING_BOOL(prefetch_redraws, true, "Renderer", "Caching",
+                 "The texture library's redraws read from disk on a worker thread as the game "
+                 "loads their textures (off: on the render thread, when first drawn).");
 
 namespace renderer::replaced {
 
-namespace xenos = rex::graphics::xenos;
 
 namespace {
 
@@ -44,6 +50,22 @@ std::atomic<uint64_t> g_generation{0};
 std::set<uint32_t> g_mismatch_logged;
 std::vector<uint32_t> g_new_pages;  // for TakeRegistered
 std::set<uint32_t> g_moved_logged;
+
+// Read ahead (--prefetch_redraws): DDS files waiting for the worker, the
+// ones it's reading, and those read and held until a texture takes them
+// (at most kHeldBytes, each for kHeldTime).
+using ImageKey = std::pair<std::filesystem::path, uint64_t>;
+std::deque<std::shared_ptr<const Entry>> g_prefetch;
+std::set<ImageKey> g_reading;
+std::condition_variable g_read_done;
+struct HeldImage {
+  std::shared_ptr<const Image> image;
+  std::chrono::steady_clock::time_point at;
+};
+std::map<ImageKey, HeldImage> g_held;
+uint64_t g_held_bytes = 0;
+constexpr uint64_t kHeldBytes = 768ull << 20;
+constexpr std::chrono::seconds kHeldTime{60};
 
 // How far from its registered page a texture is looked for. 0: only there
 // (the physical page; hooks/texture_library.cpp PhysicalPage). Kept in case
@@ -166,6 +188,130 @@ void LayOutLevels(Image& image) {
   }
 }
 
+// The DDS's levels; null with `error` set if it can't be read.
+std::shared_ptr<const Image> ReadImage(const Entry& entry, std::string& error) {
+  auto image = std::make_shared<Image>();
+  std::vector<uint8_t> bytes(size_t(entry.size));
+  std::ifstream in(entry.file, std::ios::binary);
+  in.seekg(std::streamoff(entry.offset));
+  in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()));
+  size_t data_start = 0;
+  if (!in) {
+    error = "can't read it";
+  } else if (ParseHeader(bytes.data(), bytes.size(), *image, data_start, error)) {
+    LayOutLevels(*image);
+    size_t end = data_start + image->level_offsets.back() + image->level_sizes.back();
+    if (end > bytes.size()) {
+      error = "its levels run past its size";
+    } else {
+      image->data.assign(bytes.begin() + ptrdiff_t(data_start), bytes.begin() + ptrdiff_t(end));
+    }
+  }
+  if (image->data.empty()) {
+    return nullptr;
+  }
+  return image;
+}
+
+// Under g_mutex: a read's result kept (or its failure noted), logged.
+void Keep(const Entry& entry, const ImageKey& key, const std::shared_ptr<const Image>& image,
+          const std::string& error, bool ahead) {
+  if (!image) {
+    g_failed.insert(key);
+    SBX_LOG_WARN("texture library: {} in {} (at {}): {}; the game's texture is drawn", entry.name,
+                 entry.file.string(), entry.offset, error);
+    return;
+  }
+  SBX_LOG_INFO_IF(log_texture_library,
+                  "texture library: {} read {}from {}: {}x{}, {} levels, {:.1f} MB (the game's "
+                  "{}x{})",
+                  entry.name, ahead ? "ahead " : "", entry.file.filename().string(),
+                  image->width, image->height, image->levels, image->data.size() / 1048576.0,
+                  entry.width, entry.height);
+  g_images[key] = image;
+}
+
+// Under g_mutex: held images past their time, then the oldest over the cap.
+void TrimHeld() {
+  const auto now = std::chrono::steady_clock::now();
+  for (auto it = g_held.begin(); it != g_held.end();) {
+    if (now - it->second.at > kHeldTime) {
+      g_held_bytes -= it->second.image->data.size();
+      it = g_held.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  while (g_held_bytes > kHeldBytes && !g_held.empty()) {
+    auto oldest = std::min_element(g_held.begin(), g_held.end(), [](const auto& a, const auto& b) {
+      return a.second.at < b.second.at;
+    });
+    g_held_bytes -= oldest->second.image->data.size();
+    g_held.erase(oldest);
+  }
+}
+
+// One worker reading the registered redraws ahead, started with the first
+// registration and joined at exit.
+class Prefetcher {
+ public:
+  void Start() {
+    std::call_once(started_, [this] { thread_ = std::thread([this] { Loop(); }); });
+  }
+  void Wake() { wake_.notify_one(); }
+  ~Prefetcher() {
+    {
+      std::lock_guard lock(g_mutex);
+      stop_ = true;
+      g_prefetch.clear();
+    }
+    wake_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+ private:
+  void Loop() {
+    std::unique_lock lock(g_mutex);
+    while (true) {
+      wake_.wait(lock, [this] { return stop_ || !g_prefetch.empty(); });
+      if (stop_) {
+        return;
+      }
+      std::shared_ptr<const Entry> entry = std::move(g_prefetch.front());
+      g_prefetch.pop_front();
+      const ImageKey key{entry->file, entry->offset};
+      auto it = g_images.find(key);
+      if ((it != g_images.end() && !it->second.expired()) || g_failed.count(key) ||
+          g_reading.count(key)) {
+        continue;
+      }
+      g_reading.insert(key);
+      lock.unlock();
+      std::string error;
+      std::shared_ptr<const Image> image = ReadImage(*entry, error);
+      lock.lock();
+      g_reading.erase(key);
+      Keep(*entry, key, image, error, true);
+      if (image) {
+        HeldImage& held = g_held[key];
+        g_held_bytes += image->data.size() - (held.image ? held.image->data.size() : 0);
+        held = {image, std::chrono::steady_clock::now()};
+        TrimHeld();
+      }
+      g_read_done.notify_all();
+    }
+  }
+  std::once_flag started_;
+  std::thread thread_;
+  std::condition_variable wake_;
+  bool stop_ = false;
+};
+
+// After the globals it uses, so it stops before they go.
+Prefetcher g_prefetcher;
+
 }  // namespace
 
 bool Enabled() {
@@ -197,6 +343,42 @@ namespace {
 std::shared_mutex g_effect_mutex;
 std::set<uint32_t> g_effect_pages;
 std::atomic<bool> g_has_effect_pages{false};
+// Bumped with each change, under the lock: a reader's copy is stale then.
+std::atomic<uint64_t> g_effect_generation{1};
+
+// A thread's copy of the effect pages, open-addressed (pages are 20 bits,
+// so ~0u is free): looked up per texture per draw without the lock.
+struct EffectPageCopy {
+  static constexpr uint32_t kEmpty = ~0u;
+  uint64_t generation = 0;
+  std::vector<uint32_t> table;
+  static size_t Slot(uint32_t page) { return size_t(page * 0x9E3779B1u); }
+  void Fill(const std::set<uint32_t>& pages) {
+    size_t size = 16;
+    while (size < pages.size() * 2) {
+      size *= 2;
+    }
+    table.assign(size, kEmpty);
+    for (uint32_t page : pages) {
+      size_t i = Slot(page) & (size - 1);
+      while (table[i] != kEmpty) {
+        i = (i + 1) & (size - 1);
+      }
+      table[i] = page;
+    }
+  }
+  bool Has(uint32_t page) const {
+    const size_t mask = table.size() - 1;
+    for (size_t i = Slot(page) & mask;; i = (i + 1) & mask) {
+      if (table[i] == page) {
+        return true;
+      }
+      if (table[i] == kEmpty) {
+        return false;
+      }
+    }
+  }
+};
 }  // namespace
 
 void SetEffectPage(uint32_t page, bool effect) {
@@ -207,14 +389,21 @@ void SetEffectPage(uint32_t page, bool effect) {
     g_effect_pages.erase(page);
   }
   g_has_effect_pages.store(!g_effect_pages.empty(), std::memory_order_relaxed);
+  g_effect_generation.fetch_add(1, std::memory_order_release);
 }
 
 bool IsEffectPage(uint32_t page) {
   if (!g_has_effect_pages.load(std::memory_order_relaxed)) {
     return false;
   }
-  std::shared_lock lock(g_effect_mutex);
-  return g_effect_pages.count(page) != 0;
+  // The calling thread's copy (the render thread's), made again after a change.
+  thread_local EffectPageCopy copy;
+  if (g_effect_generation.load(std::memory_order_acquire) != copy.generation) {
+    std::shared_lock lock(g_effect_mutex);
+    copy.Fill(g_effect_pages);
+    copy.generation = g_effect_generation.load(std::memory_order_relaxed);
+  }
+  return copy.Has(page);
 }
 
 bool ReadHeader(const std::filesystem::path& file, uint64_t offset, uint64_t size,
@@ -245,10 +434,10 @@ bool ReadHeader(const std::filesystem::path& file, uint64_t offset, uint64_t siz
 
 bool GameTexture(const uint32_t fetch_words[6], uint32_t& page, uint32_t& format, uint32_t& width,
              uint32_t& height) {
-  xenos::xe_gpu_texture_fetch_t fetch;
+  guest_gpu::TextureFetch fetch;
   std::memcpy(&fetch, fetch_words, sizeof(fetch));
-  if (fetch.type != xenos::FetchConstantType::kTexture ||
-      fetch.dimension != xenos::DataDimension::k2DOrStacked || fetch.stacked) {
+  if (fetch.type != guest_gpu::FetchConstantType::kTexture ||
+      fetch.dimension != guest_gpu::DataDimension::k2DOrStacked || fetch.stacked) {
     return false;
   }
   page = fetch.base_address & 0x1FFFF;
@@ -272,12 +461,22 @@ void Register(Entry entry) {
     g_has_distance_fields.store(true, std::memory_order_relaxed);
   }
   auto shared = std::make_shared<const Entry>(std::move(entry));
+  // Read ahead now that the game has loaded the texture: its first draw
+  // then finds the DDS in memory.
+  const bool prefetch = SBX_GET(prefetch_redraws) && Enabled() && !shared->file.empty();
   {
     std::lock_guard lock(g_mutex);
+    if (prefetch) {
+      g_prefetch.push_back(shared);
+    }
     g_entries[page] = std::move(shared);
     g_new_pages.push_back(page);
   }
   g_generation.fetch_add(1, std::memory_order_relaxed);
+  if (prefetch) {
+    g_prefetcher.Start();
+    g_prefetcher.Wake();
+  }
 }
 
 std::shared_ptr<const Entry> Match(uint8_t* base, const uint32_t fetch[6]) {
@@ -334,11 +533,18 @@ std::shared_ptr<const Entry> Match(uint8_t* base, const uint32_t fetch[6]) {
 }
 
 std::shared_ptr<const Image> Load(const Entry& entry) {
-  auto key = std::make_pair(entry.file, entry.offset);
+  const ImageKey key{entry.file, entry.offset};
   {
-    std::lock_guard lock(g_mutex);
+    std::unique_lock lock(g_mutex);
+    // Being read ahead: waited for rather than read twice.
+    g_read_done.wait(lock, [&] { return !g_reading.count(key); });
     if (auto it = g_images.find(key); it != g_images.end()) {
       if (auto image = it->second.lock()) {
+        // The texture holds it from here.
+        if (auto held = g_held.find(key); held != g_held.end()) {
+          g_held_bytes -= held->second.image->data.size();
+          g_held.erase(held);
+        }
         return image;
       }
     }
@@ -346,36 +552,10 @@ std::shared_ptr<const Image> Load(const Entry& entry) {
       return nullptr;
     }
   }
-  auto image = std::make_shared<Image>();
   std::string error;
-  std::vector<uint8_t> bytes(size_t(entry.size));
-  std::ifstream in(entry.file, std::ios::binary);
-  in.seekg(std::streamoff(entry.offset));
-  in.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()));
-  size_t data_start = 0;
-  if (!in) {
-    error = "can't read it";
-  } else if (ParseHeader(bytes.data(), bytes.size(), *image, data_start, error)) {
-    LayOutLevels(*image);
-    size_t end = data_start + image->level_offsets.back() + image->level_sizes.back();
-    if (end > bytes.size()) {
-      error = "its levels run past its size";
-    } else {
-      image->data.assign(bytes.begin() + ptrdiff_t(data_start), bytes.begin() + ptrdiff_t(end));
-    }
-  }
+  std::shared_ptr<const Image> image = ReadImage(entry, error);
   std::lock_guard lock(g_mutex);
-  if (image->data.empty()) {
-    g_failed.insert(key);
-    SBX_LOG_WARN("texture library: {} in {} (at {}): {}; the game's texture is drawn", entry.name,
-                 entry.file.string(), entry.offset, error);
-    return nullptr;
-  }
-  SBX_LOG_INFO_IF(log_texture_library,
-                  "texture library: {} read from {}: {}x{}, {} levels, {:.1f} MB (the game's {}x{})",
-                  entry.name, entry.file.filename().string(), image->width, image->height,
-                  image->levels, image->data.size() / 1048576.0, entry.width, entry.height);
-  g_images[key] = image;
+  Keep(entry, key, image, error, false);
   return image;
 }
 

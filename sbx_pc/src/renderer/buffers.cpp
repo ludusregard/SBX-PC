@@ -11,6 +11,7 @@
 #include "subtick/game_messages.h"
 
 #include "guest.h"
+#include "hooks/native_calls.h"
 #include "renderer/renderer.h"
 #include "renderer/state.h"
 
@@ -28,8 +29,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <format>
 
-#include <fmt/format.h>
 
 SBX_SETTING_BOOL(native_renderer_log_buffers, false, "Logging", "Renderer",
                  "Vertex and index buffers draws bind.");
@@ -190,7 +191,7 @@ void Seen(uint8_t* base, uint32_t object, bool index, uint32_t stream, uint32_t 
                    "{:08X} size {}{}",
                    seconds, index ? "index" : "vertex", object, now.type, now.address, now.size,
                    index ? std::string()
-                        : fmt::format(" (stream {}, offset {}, stride {})", stream, offset,
+                        : std::format(" (stream {}, offset {}, stride {})", stream, offset,
                                       stride));
     }
     return;
@@ -213,7 +214,7 @@ void Seen(uint8_t* base, uint32_t object, bool index, uint32_t stream, uint32_t 
 std::string Callers(const std::map<uint32_t, uint64_t>& callers) {
   std::string text;
   for (auto& [caller, count] : callers) {
-    text += fmt::format(" {:08X}={}", caller, count);
+    text += std::format(" {:08X}={}", caller, count);
   }
   return text.empty() ? " none" : text;
 }
@@ -308,7 +309,7 @@ uint32_t g_write_lines = 200;
 Clock::time_point g_last_write_log = Clock::now();
 
 std::string ThreadName(uint16_t thread) {
-  return thread ? fmt::format("thread {}", thread) : std::string("main");
+  return thread ? std::format("thread {}", thread) : std::string("main");
 }
 
 void LogWriteSummary() {
@@ -621,7 +622,7 @@ extern "C" REX_FUNC(sub_8258CB90) {
   }
   bool log_write = size && destination >= 0xA0000000u && Buffers_LogPhysicalWrites();
   bool same = log_write && !std::memcmp(base + destination, base + source, size);
-  __imp__sub_8258CB90(ctx, base);
+  hooks::NativeLibrary_Memcpy(ctx, base);
   if (log_write) {
     LoggedWrite write;
     write.start = GpuPhysicalAddress(destination);

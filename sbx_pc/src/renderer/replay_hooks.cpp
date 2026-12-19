@@ -1,8 +1,10 @@
 // The render command handlers (the table at 0x8264EB40), wrapped to pass
-// each command to the renderer.
+// each command to the renderer. The handlers themselves are
+// game/render_commands.cpp's (--native_device; the recompiled ones with it off).
 
-#include "renderer/draw_packets.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
+#include "renderer/device.h"
 #include "renderer/renderer.h"
 #include "renderer/state.h"
 
@@ -17,7 +19,7 @@ SBX_SETTING_DECLARE(bool, native_renderer_log_details);  // renderer/renderer.cp
 
 // Ids 0, 36 and 37 aren't wrapped: they're a two-instruction stub that
 // isn't a function of its own.
-#define REPLAY_COUNTED_HANDLER(address, id)                                         \
+#define REPLAY_COUNTED_HANDLER(address, id, name)                                       \
   extern "C" REX_FUNC(sub_##address) {                                              \
     REX_FUNC_PROLOGUE();                                                            \
     uint32_t payload = ctx.r3.u32, arg1 = ctx.r4.u32, arg2 = ctx.r5.u32;           \
@@ -25,7 +27,7 @@ SBX_SETTING_DECLARE(bool, native_renderer_log_details);  // renderer/renderer.cp
     uint32_t outer_command = renderer::g_current_command;                             \
     renderer::g_current_command = id;                                                 \
     renderer::g_command_serial++;                                                     \
-    __imp__sub_##address(ctx, base);                                                \
+    hooks::NativeDevice_##name(ctx, base);                                          \
     renderer::g_current_command = outer_command;                                      \
     renderer::Renderer_AfterCommand(base, id, payload, arg1, arg2);                   \
   }
@@ -54,7 +56,7 @@ extern "C" REX_FUNC(sub_822AB028) {
   renderer::g_last_patch[0] = object;
   renderer::g_last_patch[1] = declaration;
   renderer::g_last_patch[2] = declaration ? guest::LoadU32(base, declaration + 48) : 0;
-  __imp__sub_822AB028(ctx, base);
+  hooks::NativeDeviceDraws_PatchVertexShader(ctx, base);
   if (copy) {
     renderer::LoadedVertexShader& loaded = renderer::g_loaded_vertex_shader;
     loaded.object = object;
@@ -92,7 +94,7 @@ extern "C" REX_FUNC(sub_825A31A0) {
   REX_FUNC_PROLOGUE();
   uint32_t type = ctx.r4.u32, count = ctx.r5.u32, stride = ctx.r6.u32;
   uint32_t caller = uint32_t(ctx.lr);
-  __imp__sub_825A31A0(ctx, base);
+  hooks::NativeDeviceDraws_BeginVertices(ctx, base);
   g_pending_inline = {ctx.r3.u32 != 0, type, count, stride, ctx.r3.u32, caller};
 }
 
@@ -109,43 +111,43 @@ extern "C" REX_FUNC(sub_825A3AE0) {
                  command);
     }
   }
-  __imp__sub_825A3AE0(ctx, base);
+  hooks::NativeDeviceDraws_EndVertices(ctx, base);
 }
 
-REPLAY_COUNTED_HANDLER(82575740, 1)
-REPLAY_COUNTED_HANDLER(825757A0, 2)
-REPLAY_COUNTED_HANDLER(82575800, 3)
-REPLAY_COUNTED_HANDLER(82575850, 4)
-REPLAY_COUNTED_HANDLER(82574608, 5)
-REPLAY_COUNTED_HANDLER(82574630, 6)
-REPLAY_COUNTED_HANDLER(825758A0, 7)
-REPLAY_COUNTED_HANDLER(82575A58, 8)
-REPLAY_COUNTED_HANDLER(82575AA8, 9)
-REPLAY_COUNTED_HANDLER(82575AF8, 10)
-REPLAY_COUNTED_HANDLER(82575B48, 11)
-REPLAY_COUNTED_HANDLER(82575BA0, 12)
-REPLAY_COUNTED_HANDLER(82574668, 13)  // also 14: one handler
-REPLAY_COUNTED_HANDLER(82575BF0, 15)
-REPLAY_COUNTED_HANDLER(82575C98, 16)
-REPLAY_COUNTED_HANDLER(82575D50, 17)
-REPLAY_COUNTED_HANDLER(82575DC8, 18)
-REPLAY_COUNTED_HANDLER(82575E48, 19)
-REPLAY_COUNTED_HANDLER(82575EC0, 20)
-REPLAY_COUNTED_HANDLER(825746E0, 21)
-REPLAY_COUNTED_HANDLER(82577018, 22)
-REPLAY_COUNTED_HANDLER(82575F10, 23)
-REPLAY_COUNTED_HANDLER(82575F60, 24)
-REPLAY_COUNTED_HANDLER(82575FB0, 25)
-REPLAY_COUNTED_HANDLER(82576108, 26)
-REPLAY_COUNTED_HANDLER(82576180, 27)
-REPLAY_COUNTED_HANDLER(825746F0, 28)
-REPLAY_COUNTED_HANDLER(82576250, 29)
-REPLAY_COUNTED_HANDLER(82576348, 30)
-REPLAY_COUNTED_HANDLER(825763C8, 31)
-REPLAY_COUNTED_HANDLER(82576450, 32)
-REPLAY_COUNTED_HANDLER(825764D0, 33)
-REPLAY_COUNTED_HANDLER(82576550, 34)
-REPLAY_COUNTED_HANDLER(825765B8, 35)
+REPLAY_COUNTED_HANDLER(82575740, 1, SetRenderStates)
+REPLAY_COUNTED_HANDLER(825757A0, 2, SetSamplerStates)
+REPLAY_COUNTED_HANDLER(82575800, 3, SetBlendControls)
+REPLAY_COUNTED_HANDLER(82575850, 4, SetTextures)
+REPLAY_COUNTED_HANDLER(82574608, 5, SetDrawerVertices)
+REPLAY_COUNTED_HANDLER(82574630, 6, SetDrawerIndices)
+REPLAY_COUNTED_HANDLER(825758A0, 7, SetShaderConstants)
+REPLAY_COUNTED_HANDLER(82575A58, 8, SetVertexShaders)
+REPLAY_COUNTED_HANDLER(82575AA8, 9, SetPixelShaders)
+REPLAY_COUNTED_HANDLER(82575AF8, 10, SetVertexDeclarations)
+REPLAY_COUNTED_HANDLER(82575B48, 11, SetStreamSources)
+REPLAY_COUNTED_HANDLER(82575BA0, 12, SetIndexBuffers)
+REPLAY_COUNTED_HANDLER(82574668, 13, SetUpDrawer)  // also 14: one handler
+REPLAY_COUNTED_HANDLER(82575BF0, 15, DrawerDraw)
+REPLAY_COUNTED_HANDLER(82575C98, 16, DrawerDrawIndexed)
+REPLAY_COUNTED_HANDLER(82575D50, 17, DrawVertices)
+REPLAY_COUNTED_HANDLER(82575DC8, 18, DrawIndexedVertices)
+REPLAY_COUNTED_HANDLER(82575E48, 19, DrawPrimitivesUp)
+REPLAY_COUNTED_HANDLER(82575EC0, 20, ReleaseResources)
+REPLAY_COUNTED_HANDLER(825746E0, 21, Skip)
+REPLAY_COUNTED_HANDLER(82577018, 22, ReleaseObjects)
+REPLAY_COUNTED_HANDLER(82575F10, 23, SetRenderTargets)
+REPLAY_COUNTED_HANDLER(82575F60, 24, SetDepthStencils)
+REPLAY_COUNTED_HANDLER(82575FB0, 25, Resolve)
+REPLAY_COUNTED_HANDLER(82576108, 26, Clear)
+REPLAY_COUNTED_HANDLER(82576180, 27, DrawIndexedPrimitivesUp)
+REPLAY_COUNTED_HANDLER(825746F0, 28, RunCallbacks)
+REPLAY_COUNTED_HANDLER(82576250, 29, RestoreTargets)
+REPLAY_COUNTED_HANDLER(82576348, 30, SetViewports)
+REPLAY_COUNTED_HANDLER(825763C8, 31, SetScissorRects)
+REPLAY_COUNTED_HANDLER(82576450, 32, BeginTiling)
+REPLAY_COUNTED_HANDLER(825764D0, 33, EndTiling)
+REPLAY_COUNTED_HANDLER(82576550, 34, SaveTargets)
+REPLAY_COUNTED_HANDLER(825765B8, 35, RestoreSaved)
 
 
 // The chain walker (sub_82574AA8) also has items of single commands, a
@@ -158,7 +160,7 @@ extern "C" REX_FUNC(sub_82575148) {
   REX_FUNC_PROLOGUE();
   uint32_t outer_command = renderer::g_current_command;
   renderer::g_current_command = 15;
-  __imp__sub_82575148(ctx, base);
+  hooks::NativeRenderQueue_DrawerDrawVertices(ctx, base);
   renderer::g_current_command = outer_command;
 }
 
@@ -174,30 +176,30 @@ extern "C" REX_FUNC(sub_82573538) {
   uint32_t device = guest::LoadU32(base, video_output + 140);
   hooks::IntroMovie_Draw(base, device);
   renderer::Renderer_FrontBufferResolve(base, device, front_buffer);
-  __imp__sub_82573538(ctx, base);
+  hooks::NativePlatformObjects_ResolveFrontBuffer(ctx, base);
+  renderer::device::EndFrame();
 }
 
-// Logged when called outside the commands known to make them (18, 17, 27,
-// 25).
-#define LOG_OUTSIDE_WRAPPER(address, what, expected)                                  \
+// Logged when called outside the commands known to make them (17, 27).
+#define LOG_OUTSIDE_WRAPPER(address, what, expected, native)                          \
   extern "C" REX_FUNC(sub_##address) {                                                \
     REX_FUNC_PROLOGUE();                                                              \
     if (renderer::g_current_command != (expected)) {                                    \
       LogOutside(what, 0x##address, uint32_t(ctx.lr), renderer::g_current_command);     \
     }                                                                                 \
-    __imp__sub_##address(ctx, base);                                                  \
+    hooks::native(ctx, base);                                                         \
   }
-LOG_OUTSIDE_WRAPPER(825A3B00, "DrawVertices", 17)
-LOG_OUTSIDE_WRAPPER(825A35F0, "BeginIndexedVertices", 27)
+LOG_OUTSIDE_WRAPPER(825A3B00, "DrawVertices", 17, NativeDeviceDraws_DrawVertices)
+LOG_OUTSIDE_WRAPPER(825A35F0, "BeginIndexedVertices", 27, NativeDeviceDraws_BeginIndexedVertices)
 
-// DrawIndexedVertices: in exclusive mode without its packets (see
-// draw_packets.cpp).
+// DrawIndexedVertices: the device's (draw_hooks.cpp); with the flag off, in
+// exclusive mode without its packets (see draw_packets.cpp).
 extern "C" REX_FUNC(sub_825A3ED0) {
   REX_FUNC_PROLOGUE();
   if (renderer::g_current_command != 18) {
     LogOutside("DrawIndexedVertices", 0x825A3ED0, uint32_t(ctx.lr), renderer::g_current_command);
   }
-  renderer::DrawPackets_IndexedDraw(ctx, base);
+  hooks::NativeDeviceDraws_DrawIndexedVertices(ctx, base);
 }
 
 // The library's Resolve (r3 device, r4 flags, r5 source rect, r6
@@ -221,5 +223,5 @@ extern "C" REX_FUNC(sub_822AC858) {
   } else if (command != 25) {
     LogOutside("Resolve", 0x822AC858, uint32_t(ctx.lr), command);
   }
-  __imp__sub_822AC858(ctx, base);
+  hooks::NativeDeviceResolves_Resolve(ctx, base);
 }

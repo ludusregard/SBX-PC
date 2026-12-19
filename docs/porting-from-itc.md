@@ -344,7 +344,7 @@ this table is provenance only.
 | Action mappers once a tick (`--input_mappers_by_tick`, the pause menu's repeat) | `src/subtick/input.cpp` |
 | `hooks/title_screen.cpp` (`--skip_cutscenes`, `--attract_after_s`, `--log_boot_modes`) | `src/hooks/title_screen.cpp`. SBX's `--skip_cutscenes` skips every game movie in its own player (`src/movies/movie.cpp`) instead of ITC's early `Movie::IsFinished` and fast boot; `--log_boot_modes` also logs each handler set's state changes |
 | `hooks/create_file.cpp` (`--log_file_opens`) | `src/hooks/create_file.cpp` |
-| `hooks/voice.cpp` (voice chat's 10 ms worker skipped) | `src/hooks/voice.cpp`, always on |
+| `hooks/voice.cpp` (voice chat's 10 ms worker skipped) | `src/game/voice.cpp` (`native_voice`: with the null voice engine the worker is never made) |
 | `game/lights.cpp` (`--native_nearest_lights`, 13% of ITC's main thread) | `native_nearest_lights` |
 | `hooks/shader_compiles.cpp`, `graphics/compiled_shaders.h` (the game's HLSL compiler, ~640 functions, out of play) | `src/graphics/compiled_shaders.h`: the same 12 sources, at SBX's addresses, captured once (the hook is in git history) and ported to GLSL (`shaders/boot/`); the compiler itself runs recompiled |
 | `--glow`, `--motion_blur` | `--bloom` as game state (`src/hooks/post_effects.cpp`); `--motion_blur` |

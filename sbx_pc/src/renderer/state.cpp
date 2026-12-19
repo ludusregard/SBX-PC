@@ -132,7 +132,7 @@ void MarkFetchConstantsDirty(uint64_t mask) {
   g_pending_blocks |= uint32_t(mask != 0) << kFetchBlock;
 }
 
-void ReadRegisters(uint8_t* base, uint32_t device, rex::graphics::RegisterFile& regs) {
+void ReadRegisters(uint8_t* base, uint32_t device, guest_gpu::RegisterFile& regs) {
   // Each bit of the device's masks: a register, a fetch constant (6 words),
   // or the bool and loop constants.
   for (size_t m = 0; m < 3; m++) {
@@ -166,7 +166,7 @@ void ReadRegisters(uint8_t* base, uint32_t device, rex::graphics::RegisterFile& 
   }
 }
 
-void ReadRegisters(uint8_t* base, uint32_t device, rex::graphics::RegisterFile& regs,
+void ReadRegisters(uint8_t* base, uint32_t device, guest_gpu::RegisterFile& regs,
                    RegisterReadStats& stats) {
   // The words as last read (from regs, not touching the shadow).
   uint32_t old[512];
@@ -198,6 +198,14 @@ void ReadRegisters(uint8_t* base, uint32_t device, rex::graphics::RegisterFile& 
     }
   }
   stats.calls_changed += any;
+}
+
+void ReadRegisterNumbers(std::vector<uint32_t>& out) {
+  for (const ShadowBlock& block : kBlocks) {
+    for (uint32_t i = 0; i < block.units * block.words_per_unit; i++) {
+      out.push_back(block.first_register + i);
+    }
+  }
 }
 
 }  // namespace renderer

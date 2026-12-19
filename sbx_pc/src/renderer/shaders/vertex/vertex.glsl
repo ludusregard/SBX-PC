@@ -6,7 +6,7 @@
 #define fetch_attribute(n, used) fetch_attribute_(n, used)
 #define fetch_attribute_(n, used)                                                         \
   xe_vfetch(XE_VF##n##_CONSTANT, XE_VF##n##_OFFSET, XE_VF##n##_STRIDE, XE_VF##n##_FORMAT, \
-            XE_VF##n##_FLAGS, XE_VF##n##_EXP_ADJUST, vertex_index, used)
+            XE_VF##n##_FLAGS, XE_VF##n##_EXP_ADJUST, XE_VF##n##_SWIZZLE, vertex_index, used)
 // Stride in words.
 #define XE_VF_CONSTANT_OF(n) XE_VF_CONSTANT_OF_(n)
 #define XE_VF_CONSTANT_OF_(n) XE_VF##n##_CONSTANT

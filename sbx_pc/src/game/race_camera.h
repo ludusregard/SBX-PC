@@ -9,6 +9,7 @@
 #include "game/game_modes.h"
 #include "game/guest_types.h"
 #include "game/math.h"
+#include "game/render_services.h"
 
 namespace game {
 
@@ -175,7 +176,13 @@ struct AppCameraCamera {
   Vector position;  // Copied.
   Vector unknown_448[2];  // Target, copied.
   Vector unknown_480[3];  // w 1.
-  uint8_t unknown_528[32];
+  f32_be unknown_528;  // 45 (Reset)
+  f32_be unknown_532;  // 10 (Reset)
+  f32_be unknown_536;
+  u32_be unknown_540;
+  u32_be unknown_544;
+  f32_be unknown_548;  // 10 (Reset)
+  uint8_t unknown_552[8];
   Vector unknown_560[4];  // w 1.
   Vector unknown_624[3];  // (0, 0, 0, 1)
   f32_be unknown_672;  // 45
@@ -184,7 +191,13 @@ struct AppCameraCamera {
   f32_be unknown_684;  // 0
   f32_be unknown_688;  // 30
   f32_be unknown_692;  // 200
-  uint8_t unknown_696[108];
+  f32_be unknown_696;
+  uint8_t unknown_700[20];
+  f32_be unknown_720[3];
+  f32_be unknown_732;
+  u32_be unknown_736;
+  uint8_t unknown_740[60];
+  u32_be unknown_800;  // Virtuals 12 and 13 set and get it.
   f32_be unknown_804;  // -89
   f32_be unknown_808;  // 89
   f32_be unknown_812;  // -45
@@ -192,6 +205,10 @@ struct AppCameraCamera {
   uint8_t unknown_820[12];
 };
 GUEST_SIZE(AppCameraCamera, 832);
+GUEST_OFFSET(AppCameraCamera, eye, 400);
+GUEST_OFFSET(AppCameraCamera, unknown_528, 528);
+GUEST_OFFSET(AppCameraCamera, unknown_672, 672);
+GUEST_OFFSET(AppCameraCamera, unknown_800, 800);
 GUEST_OFFSET(AppCameraCamera, eye, 400);
 GUEST_OFFSET(AppCameraCamera, unknown_560, 560);
 GUEST_OFFSET(AppCameraCamera, unknown_672, 672);
@@ -204,16 +221,23 @@ struct AppCamera {
   u32_be vtable_8;   // 0x82002660
   u32_be vtable_12;  // 0x82002654
   u32_be services;   // App +4.
-  uint8_t unknown_20[8];
+  u32_be controller;  // Set by virtual 41; drives the camera (its virtuals 1 and 8).
+  uint8_t unknown_24[4];
   ptr<AppCameraCamera> camera;
   u32_be list;  // An AppCameraList.
   uint8_t unknown_36[12];
   Vector unknown_48[2];  // w 1.
-  uint8_t unknown_80[16];
+  f32_be unknown_80;  // Virtuals 21 and 5 (flag 4).
+  f32_be unknown_84;  // Virtuals 22 and 6 (flag 8).
+  uint8_t unknown_88[8];
   Vector unknown_96[8];  // w 1.
-  uint8_t unknown_224[16];
+  f32_be unknown_224;  // Virtual 25.
+  f32_be unknown_228;  // Virtual 26.
+  uint8_t unknown_232[8];
   Vector unknown_240[4];  // w 1.
-  uint8_t unknown_304[12];
+  f32_be unknown_304;  // Virtual 28.
+  f32_be unknown_308;  // Virtual 29.
+  uint8_t unknown_312[4];
   u32_be unknown_316;  // 0
   u32_be unknown_320;  // 0
   u32_be unknown_324;  // 1
@@ -235,6 +259,8 @@ struct AppCameraSetUp {
   u32_be services;  // App +4.
 };
 GUEST_SIZE(AppCameraSetUp, 8);
+// AppCamera::AppCamera (sub_820A8B00)
+void ConstructAppCamera(guest::Guest& g, AppCamera* app_camera, const AppCameraSetUp* set_up);
 
 // Vtable 0x82002738; virtual 1 is Add.
 struct AppCameraList {
@@ -257,75 +283,39 @@ GUEST_SIZE(DeviceSurface, 48);
 
 // --- Display and render manager ---
 
-// [kDisplay]'s virtual 7, then that's virtual 3, gives the display settings.
-constexpr uint32_t kDisplay = 0x8265CD68;
+// The video output (vtable 0x820698D8, video_output.cpp): the GPU device, its
+// present parameters, the two front buffers and the screen's size.
 struct DisplaySettings {
-  uint8_t unknown_0[296];
+  u32_be vtable;
+  uint8_t unknown_4[12];
+  uint8_t present_parameters[124];  // video_output.cpp's PresentParameters.
+  u32_be device;
+  uint8_t unknown_144[8];
+  uint8_t video_mode[48];  // The console's video mode (XGetVideoMode).
+  uint8_t unknown_200[8];
+  i32_be safe_left;  // The title-safe area (90% of the screen).
+  i32_be safe_top;
+  i32_be safe_width;
+  i32_be safe_height;
+  uint8_t device_lock[40];  // A semaphore taken around the device's use.
+  uint8_t clear_color[4];
+  u32_be front_buffer;  // The front buffer presented next (0 or 1).
+  u32_be front_buffers[2];  // Textures.
+  uint8_t unknown_280[12];
+  uint8_t unknown_292;
+  uint8_t unknown_293[3];
   i32_be width;
   i32_be height;
+  u32_be aspect;  // Set from SetUpDisplay's mode: 0, 1 to 3.
 };
+GUEST_OFFSET(DisplaySettings, present_parameters, 16);
+GUEST_OFFSET(DisplaySettings, device, 140);
+GUEST_OFFSET(DisplaySettings, video_mode, 152);
+GUEST_OFFSET(DisplaySettings, safe_left, 208);
+GUEST_OFFSET(DisplaySettings, device_lock, 224);
+GUEST_OFFSET(DisplaySettings, front_buffer, 268);
 GUEST_OFFSET(DisplaySettings, width, 296);
-
-// Virtual 8 is the scene, whose virtual 1 is the command list and 2 the
-// render queue (virtual 4 queues a chunk with a sort key).
-constexpr uint32_t kRenderManager = 0x826AA880;
-
-struct CommandSlot {
-  u32_be words[4];
-};
-GUEST_SIZE(CommandSlot, 16);
-
-struct CommandChunkHeader {
-  uint8_t unknown_0[2];
-  guest::u16_be kind;  // 5.
-  u32_be unknown_4;
-  uint8_t unknown_8[8];
-};
-GUEST_SIZE(CommandChunkHeader, 16);
-
-struct Command {
-  u32_be command;
-  u32_be count;
-  u32_be argument;
-  uint8_t unknown_12[4];
-};
-GUEST_SIZE(Command, 16);
-
-// Command 26's item.
-struct ClearItem {
-  u32_be unknown_0;
-  u32_be unknown_4;
-  u32_be flags;  // 48 or 49.
-  uint8_t unknown_12[256];
-  u32_be color;
-  f32_be depth;
-  u32_be unknown_276;
-};
-GUEST_SIZE(ClearItem, 280);
-GUEST_OFFSET(ClearItem, color, 268);
-
-// Command 25's item (CommandList::AllocateResolve).
-struct ResolveItem {
-  u32_be unknown_0;  // 2.
-  u32_be mode;       // 768, 516, 4 or 0.
-  uint8_t unknown_8[16];
-  u32_be texture;  // Render target it resolves into.
-  uint8_t unknown_28[8];
-  u32_be unknown_36;
-  u32_be face;  // Cube map face.
-  uint8_t unknown_44[3];
-  uint8_t unknown_47;  // 255.
-  f32_be unknown_48;
-  u32_be unknown_52;
-  u32_be color_format;
-  u32_be unknown_60;
-  u32_be depth_format;
-  uint8_t unknown_68[12];
-};
-GUEST_SIZE(ResolveItem, 80);
-GUEST_OFFSET(ResolveItem, texture, 24);
-GUEST_OFFSET(ResolveItem, unknown_48, 48);
-GUEST_OFFSET(ResolveItem, depth_format, 64);
+GUEST_OFFSET(DisplaySettings, aspect, 304);
 
 // Command 30's slot.
 struct ViewportCommandItem {
@@ -357,6 +347,9 @@ struct CarSceneItem {
 GUEST_OFFSET(CarSceneItem, kind, 16);
 GUEST_OFFSET(CarSceneItem, type, 32);
 GUEST_OFFSET(CarSceneItem, model_block, 48);
+struct CarScene;
+// ScenePools::FindModel (sub_820C5B28): the scene's nth model of a type, or null.
+CarSceneItem* CarSceneFindModel(CarScene* scene, uint32_t type, int32_t nth);
 
 // Car space: x forward, y up, z about -0.38 for right-hand drive, +0.33 for
 // the left-hand-drive ECLI and the rivals built on it.
@@ -373,11 +366,35 @@ constexpr uint32_t kCockpitPointCount = 45;
 namespace camera_modes {
 
 // CameraDirector::InitStates (sub_82157950), in game/camera_modes.cpp.
-void InitDirectorStates(RaceModeMember* director);
+void InitDirectorStates(guest::Guest& g, RaceModeMember* director);
 // ScriptedCamera::Start (sub_82154C58, Cutscene::Cutscene). Returns the camera.
 uint32_t ScriptedCameraStart(guest::Guest& g, Member56896* scripted, uint32_t viewport,
                              uint32_t car);
 
 }  // namespace camera_modes
+
+void CameraPassesInit(guest::Guest& g);  // sub_8209FAB0
+uint32_t CockpitCameraStart(guest::Guest& g, CockpitCameraObject* cockpit, Viewport* viewport, uint32_t car);  // sub_82152A28
+void CameraPassEnable(CameraPass* pass);
+void CommandListRecordClear(guest::Guest& g, uint32_t key, uint32_t flags, uint32_t color, uint32_t depth);
+uint32_t CameraPassesRenderTarget(uint32_t id);
+void RaceCameraSetMode(guest::Guest& g, RaceModeMember* member, uint32_t mode);
+void ViewportLookAt(guest::Guest& g, Viewport* viewport, const Vector* eye, const Vector* target);
+void ViewportSet(guest::Guest& g, Viewport* viewport, const Vector* eye, const Vector* target, const Vector* up, const Vector* center);
+void ViewportUpdateEntries(guest::Guest& g, Viewport* viewport);
+void ViewportsInit(guest::Guest& g);
+void ViewportsRelease(guest::Guest& g);
+void PassSetZoom(guest::Guest& g, CameraPass* pass, double zoom);
+void ViewportSetZoom(guest::Guest& g, Viewport* viewport, double zoom);
+void ViewportSetNearClip(float value);
+void ViewportSetRoll(Viewport* viewport, float angle);
+
+void CameraPassSetFromViewport(guest::Guest& g, CameraPass* pass, uint32_t player, uint32_t view_index);  // sub_820AA460
+// The graphics library's camera (camera_projection.cpp).
+void CameraSetFieldOfView(guest::Guest& g, CameraPass* camera, double degrees);  // sub_82578A80
+// The projection from the field of view, aspect and planes, by address (sub_82578AF0).
+void CameraBuildProjection(guest::Guest& g, CameraPass* camera, const guest::f32_be* field_of_view,
+                           const guest::f32_be* aspect, const guest::f32_be* far_plane,
+                           const guest::f32_be* near_plane);
 
 }  // namespace game

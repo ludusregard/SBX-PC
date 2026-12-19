@@ -1,20 +1,30 @@
 // The garage stand's car (--native_stand_models): the setters the tuning
-// screens change it through, the second wheels' steps and the stage's
-// scene model.
+// screens change it through, the second wheels' steps, the stage's scene
+// model, its animations and its step (the lights, the car's pose, the draws).
 
+#include "base/float_convert.h"
+#include "game/scene.h"
 #include "game/stand_models.h"
 
 #include "base/settings.h"
+#include "game/car_makers.h"
+#include "game/c_runtime.h"
 #include "game/car_spec.h"
+#include "game/front_end_movies.h"
+#include "game/load_poll.h"
+#include "game/matrix_math.h"
 #include "game/physics.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
+#include "game/vector_unit.h"
+#include "hooks/native_calls.h"
 #include "hooks/unlock_cut_cars.h"
 
 #include <algorithm>
 #include <bit>
 #include <climits>
 #include <cmath>
+#include <cstring>
 
 SBX_SETTING_BOOL(native_stand_models, true, "Overrides", "Cars", "Garage stand car.");
 
@@ -27,12 +37,13 @@ using game::GarageStageHolder;
 using game::GaugeChoice;
 using game::InteriorRecord;
 using game::PartsPoints;
-using game::PolledInterior;
-using game::PolledWheels;
+using game::SceneInterior;
+using game::SceneWheels;
 using game::RecordLayer;
 using game::SceneModel;
 using game::SceneModelRecord;
 using game::StandScreens;
+using game::TuningScreen;
 using game::Vector;
 using game::Wheels;
 using game::WheelsRecord;
@@ -53,16 +64,6 @@ constexpr float kOne = 1.0f;            // 0x82000A20
 constexpr float kLightsOnValue = 0.0f;  // 0x82000A24
 constexpr float kFlipScale = -1.0f;     // 0x82001BD8
 
-// The tuning screen, as far as the stand's steps read it.
-struct TuningScreen {
-  uint8_t unknown_0[18904];
-  ptr<game::SaveData> save;
-  uint8_t unknown_18908[6336];
-  i32_be second_wheels_step;  // 1: add the second wheels; 2: paint them.
-};
-GUEST_OFFSET(TuningScreen, save, 18904);
-GUEST_OFFSET(TuningScreen, second_wheels_step, 25244);
-
 GarageStageHolder* CurrentHolder() {
   return At<StandScreens>(*At<u32_be>(game::kStandScreens))->holder;
 }
@@ -70,8 +71,7 @@ GarageStageHolder* CurrentHolder() {
 // ScenePools::GetB
 SceneModel* StageModel(Guest& g, GarageStageHolder* holder) {
   const uint32_t scene = *At<u32_be>(kCarScene);
-  return At<SceneModel>(g.Call(sub_820C59D8, scene, kStageModelPool,
-                               uint32_t(holder->stage->model_index)));
+  return At<SceneModel>((AddressOf(game::CarScenePoolObject(At<CarScene>(scene), kStageModelPool, uint32_t(holder->stage->model_index)))));
 }
 
 // SceneModel::ApplyRecord: 0 while the model is still loading.
@@ -102,22 +102,21 @@ GUEST_SIZE(MakeModelFrame, 4384);
 
 // GarageStage::MakeModel
 //
-// The record's constructor and reset leave a few bytes unwritten, and the
-// original left stack garbage in the cockpit record's interior variant
-// (+20). Nothing reads it before SceneModel::Build or ApplyRecord fills it
-// in. The record is cleared first here, so those bytes are 0.
+// The record's constructor and reset leave a few bytes unwritten (among
+// them the cockpit record's interior variant, +20): they hold what the frame
+// held and are copied as the original copies them. Nothing reads the variant
+// before SceneModel::Build or ApplyRecord fills it in.
 void MakeModel(Guest& g, GarageStageHolder* holder, uint32_t block, uint32_t draw_word) {
+  guest::StackFrame frame(g.ctx, uint32_t(sizeof(MakeModelFrame)));
   const uint32_t scene = *At<u32_be>(kCarScene);
   if (holder->stage->has_model != 0) {
     return;
   }
-  guest::StackFrame frame(g.ctx, uint32_t(sizeof(MakeModelFrame)));
   SceneModelRecord* record = &At<MakeModelFrame>(frame.Local(0))->record;
-  *record = SceneModelRecord{};
   game::SceneModelRecordInit(*record);
   game::SceneModelRecordReset(*record);
   record->car.unknown_0 = int32_t(block);
-  holder->stage->model_index = g.Call(sub_820C5868, scene, kStageModelPool, 0u);  // ScenePools::ClaimB
+  holder->stage->model_index = (game::CarScenePoolClaim(At<CarScene>(scene), kStageModelPool));  // ScenePools::ClaimB
   SceneModel* model = At<SceneModel>(game::ScenePoolsSetUpB(
       g, At<CarScene>(scene), kStageModelPool, holder->stage->model_index, AddressOf(record)));
   model->unknown_4296 = draw_word;
@@ -218,7 +217,7 @@ uint32_t SetCarWord(Guest& g, GarageStageHolder* holder, int index, uint32_t wor
 
 // SceneInterior::SetRecord: also copies into the first set's interior.
 // Returns the second memcpy's result.
-uint32_t SceneInteriorSetRecord(Guest& g, PolledInterior* interior, const InteriorRecord* record) {
+uint32_t SceneInteriorSetRecord(Guest& g, SceneInterior* interior, const InteriorRecord* record) {
   const uint32_t bytes = uint32_t(sizeof(InteriorRecord));
   g.Call(sub_8258CB90, &interior->record, record, bytes);  // memcpy
   return g.Call(sub_8258CB90, &interior->interior->record, record, bytes);  // memcpy
@@ -346,7 +345,7 @@ uint32_t ClearLightKit(Guest& g, GarageStageHolder* holder, int32_t group) {
 // --- The wheels ---
 
 // Wheels::SetRecord: returns memcpy's result.
-uint32_t WheelsSetRecord(Guest& g, PolledWheels* wheels) {
+uint32_t WheelsSetRecord(Guest& g, SceneWheels* wheels) {
   return game::WheelsSetRecord(g, wheels->wheels, AddressOf(&wheels->record));
 }
 
@@ -357,7 +356,7 @@ uint32_t WheelsSetTireTextures(Guest& g, Wheels* models) {
 }
 
 // SceneWheels::SetTireGrades
-uint32_t SceneWheelsSetTireGrades(Guest& g, PolledWheels* wheels, uint32_t front,
+uint32_t SceneWheelsSetTireGrades(Guest& g, SceneWheels* wheels, uint32_t front,
                                   uint32_t rear) {
   wheels->record.unknown_4[2] = front;
   wheels->record.unknown_28 = rear;
@@ -392,12 +391,12 @@ void TuningScreenSetTireGrade(Guest& g, int32_t which, uint32_t choice) {
 }
 
 // SceneWheels::SetWord68 and SetCaliperTexture
-uint32_t SceneWheelsSetWord68(Guest& g, PolledWheels* wheels, uint32_t word) {
+uint32_t SceneWheelsSetWord68(Guest& g, SceneWheels* wheels, uint32_t word) {
   wheels->record.unknown_68[0] = word;
   return WheelsSetRecord(g, wheels);
 }
 
-uint32_t SceneWheelsSetCaliperTexture(Guest& g, PolledWheels* wheels, uint32_t texture) {
+uint32_t SceneWheelsSetCaliperTexture(Guest& g, SceneWheels* wheels, uint32_t texture) {
   wheels->record.caliper_texture = texture;
   WheelsSetRecord(g, wheels);
   return game::WheelsSetCaliperTexture(g, wheels->wheels);
@@ -413,7 +412,7 @@ uint32_t SetWheelExtras(Guest& g, GarageStageHolder* holder, uint32_t word, uint
 }
 
 // SceneWheels::SetSizes
-void SceneWheelsSetSizes(Guest& g, PolledWheels* wheels, uint32_t a, uint32_t b,
+void SceneWheelsSetSizes(Guest& g, SceneWheels* wheels, uint32_t a, uint32_t b,
                          const game::Record12& front, const game::Record12& rear) {
   wheels->record.unknown_68[2] = b;
   wheels->record.unknown_68[1] = a;
@@ -426,7 +425,7 @@ void SceneWheelsSetSizes(Guest& g, PolledWheels* wheels, uint32_t a, uint32_t b,
 void FitAxles(Guest& g, GarageStageHolder* holder, uint32_t car) {
   guest::StackFrame frame(g.ctx, 1968);
   CarData* data = At<CarData>(frame.Local(80));
-  g.Call(sub_820AEE68, data);       // CarData::CarData
+  game::CarDataConstruct(g, data);
   g.Call(sub_820CD368, car, data);  // Car::SetupVehicle
   GarageStage* stage = holder->stage;
   Vector& front = stage->axle_positions[0];
@@ -467,7 +466,7 @@ uint32_t SetAeroSet(Guest& g, GarageStageHolder* holder, uint32_t set, uint32_t 
     model->record.parts.unknown_0[6] = 0;
     return ApplyRecord(g, model);
   }
-  auto* save = At<game::SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
+  auto* save = game::SaveDataOf(0);
   const uint32_t car_id = SelectedCarId(save);
   const uint32_t level = set + 1;
   uint32_t kit_flags = 0;
@@ -514,17 +513,6 @@ constexpr int8_t kWheelModels[kLastWheel + 1] = {
     54, 55, 56, 56, 57, 58, 59, 59, 60, 61, 61, 61, 62, 62, 62, 63, 63, 63,
 };
 
-// fctiwz: toward zero, held at the ends; a NaN gives the smallest.
-int32_t TruncateToInt(float value) {
-  if (std::isnan(value) || value < -2147483648.0f) {
-    return INT32_MIN;
-  }
-  if (value >= 2147483648.0f) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
-
 float FloatBits(uint32_t bits) { return std::bit_cast<float>(bits); }
 
 void SetWheelColor(Vector& color, uint16_t hue, uint8_t saturation, uint8_t value) {
@@ -548,30 +536,44 @@ void SetSideWheel(const game::SpecWheel& wheel, int32_t model, Vector* colors,
 
 // Probably rim, width in mm and profile in percent.
 void SetSideTire(const game::Tire& tire, game::Record12& size) {
-  size.unknown_0 = TruncateToInt(float(tire.rim_diameter));
+  size.unknown_0 = base::TruncateToInt32(float(tire.rim_diameter));
   size.unknown_4 = float(tire.width) * kWidthScale;
   size.unknown_8 = float(tire.aspect_ratio) * kHundred;
 }
 
+// GarageStage::SetWheel's table, built on its frame from +96: each wheel
+// number's 16-byte entry, the model its third word (kWheelModels).
+struct WheelTableEntry {
+  uint8_t unknown_0[8];
+  i32_be model;
+  uint8_t unknown_12[4];
+};
+GUEST_SIZE(WheelTableEntry, 16);
+
 // GarageStage::SetWheel: number 0 is the stock wheel. `which` 1 front, 0
-// both, anything else rear. A negative number (never passed) runs the
-// original, which reads below its table.
+// both, anything else rear. A negative number (never passed) takes its model
+// from the frame below the table, which the game leaves unwritten, and has no
+// wheel: the game reads it through address 0, as here.
 void SetWheel(Guest& g, GarageStageHolder* holder, int32_t number, int32_t which, game::Car* car) {
-  if (number < 0) {
-    g.Call(__imp__sub_8217BC20, holder, number, which, car);
-    return;
-  }
+  constexpr uint32_t kFrameBytes = 3120;
+  constexpr uint32_t kTableAt = 96;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
   g.ctx.fpscr.disableFlushMode();  // Float math as the recompiled code's.
   SceneModel* model = StageModel(g, holder);
-  auto* save = At<game::SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
+  auto* save = game::SaveDataOf(0);
   const uint32_t car_id = SelectedCarId(save);
-  auto* spec = At<game::CarSpec>(g.Call(sub_820C9C38, car_id));  // Params::GetCarSpec
+  auto* spec = game::CarSpecOf(car_id);  // Params::GetCarSpec
   number = std::min(number, kLastWheel);
   const game::SpecWheel* wheel = &spec->stock_wheel;
   if (number != 0) {
-    wheel = At<game::SpecWheel>(g.Call(sub_820C9C50, number));  // Params::GetWheel
+    wheel = game::ParamsGetWheel(number);
+    if (wheel == nullptr) {
+      wheel = reinterpret_cast<const game::SpecWheel*>(guest::Host(0));
+    }
   }
-  const int32_t wheel_model = kWheelModels[number];
+  const int32_t wheel_model =
+      number >= 0 ? kWheelModels[number]
+                  : int32_t(guest::Element<WheelTableEntry>(frame.Local(kTableAt), uint32_t(number))->model);
   WheelsRecord& wheels = model->record.wheels;
   Vector* colors = model->record.car.unknown_16;
   const bool front = which == 0 || which == 1;
@@ -594,10 +596,10 @@ void PreviewWheel(Guest& g, TuningScreen* screen, int32_t number, int32_t which)
   game::SavedCar& entry = screen->save->garage.Selected();
   guest::StackFrame frame(g.ctx, 4016);
   game::Car* car = At<game::Car>(frame.Local(80));
-  g.Call(sub_820CD378, car);                                       // Car::Init
+  game::race_setup::InitCar(g, car);                                       // Car::Init
   g.Call(sub_8258CB90, car, entry.car, uint32_t(sizeof(entry.car)));  // memcpy
   car->unknown_3888 |= 1;
-  g.Call(sub_820C47A8, car);  // Car::Refresh
+  game::RefreshCar(g, *car);  // Car::Refresh
   SetWheel(g, CurrentHolder(), number, which, car);
 }
 
@@ -641,6 +643,862 @@ Vector VectorOf(uint64_t first, uint64_t second) {
 }
 
 }  // namespace
+
+// --- The stage's draw word, light kit and load ---
+
+namespace {
+
+SceneModel* PoolModel(uint32_t index) {
+  const uint32_t scene = *At<u32_be>(kCarScene);
+  return At<SceneModel>(AddressOf(game::CarScenePoolObject(At<CarScene>(scene), kStageModelPool, index)));
+}
+
+}  // namespace
+
+namespace game {
+
+// GarageStage::SetDrawWord (sub_82176B90): the stage's and its model's.
+void GarageStageSetDrawWord(Guest& g, GarageStageHolder* holder, uint32_t word) {
+  SceneModel* model = StageModel(g, holder);
+  holder->stage->draw_word = word;
+  model->unknown_4296 = word;
+}
+
+// GarageStage::SetLightKit (sub_821776C8): one of the model's three light
+// colors (`which` 3: the second and third, and the first) set to `value` and
+// a color, and for 0 to 3 its kit texture picked (kits 0 to 7 in the game's
+// order); the kit applied.
+void GarageStageSetLightKit(Guest& g, GarageStageHolder* holder, int32_t which, uint32_t value,
+                            uint32_t kit, float red, float green, float blue) {
+  static constexpr uint32_t kKitTextures[] = {0, 4, 3, 5, 2, 7, 1, 6};
+  SceneModel* model = StageModel(g, holder);
+  Pool4Record& lights = model->record.pool4;
+  const auto set = [&](int color) {
+    lights.colors[color].unknown_0 = value;
+    lights.colors[color].rgb[0] = red;
+    lights.colors[color].rgb[1] = green;
+    lights.colors[color].rgb[2] = blue;
+  };
+  if (which >= 0 && which <= 3) {
+    if (which == 1 || which == 3) {
+      set(1);
+    }
+    if (which == 2 || which == 3) {
+      set(2);
+    }
+    if (which == 0 || which == 3) {
+      set(0);
+    }
+    lights.texture = kKitTextures[kit];
+  }
+  SceneModelApplyLightKit(g, model);
+}
+
+// GarageStage::IsBusy (sub_82177C30): the model still loading, or a model
+// block waiting to load.
+bool GarageStageIsBusy(Guest& g, GarageStageHolder* holder) {
+  SceneModel* model = StageModel(g, holder);
+  if (SceneModelPollLoad(g, model) == 0) {
+    return true;
+  }
+  return holder->stage->next_model_block != -1;
+}
+
+}  // namespace game
+
+// --- The stand's animations ---
+
+namespace {
+
+using game::GarageAnim;
+using game::GarageAnims;
+using game::GaragePose;
+
+constexpr float kTurnStep = std::bit_cast<float>(0x3C0EFA35u);  // 0x82009DE8: pi / 360
+constexpr float kPi = std::bit_cast<float>(0x40490FDBu);         // 0x82002200
+constexpr float kMinusPi = std::bit_cast<float>(0xC0490FDBu);    // 0x8200299C
+constexpr float kZero = 0.0f;                                    // 0x82000A24
+constexpr float kFullTurn = 360.0f;                              // 0x82002204
+constexpr float kLidPasses = 60.0f;                              // 0x82000F0C
+constexpr float kCameraPasses = 20.0f;                           // 0x82002520
+constexpr float kFoldFirstScale = 0.25f;   // 0x82002940
+constexpr float kFoldSecondScale = 0.75f;  // 0x82002934
+
+constexpr uint32_t kSoundOpen = 12;
+constexpr uint32_t kSoundClose = 13;
+constexpr uint32_t kSoundLid = 15;
+
+// Each car's opening limits (48 bytes a car, by the car's id; writable).
+struct CarOpenings {
+  f32_be lid;
+  uint8_t unknown_4[16];
+  f32_be door;
+  uint8_t unknown_24[12];
+  f32_be fold_first;   // A folding door's first stage.
+  f32_be fold_second;  // And its second.
+  uint8_t unknown_44[4];
+};
+GUEST_OFFSET(CarOpenings, door, 20);
+GUEST_OFFSET(CarOpenings, fold_first, 36);
+GUEST_SIZE(CarOpenings, 48);
+constexpr uint32_t kCarOpenings = 0x82625DF0;
+
+const CarOpenings& OpeningsOf(int32_t car) {
+  return *guest::Element<CarOpenings>(kCarOpenings, uint32_t(car));
+}
+
+// The car an animation's model shows (its record's first word).
+int32_t AnimCar(const GarageAnim* anim) { return PoolModel(anim->model_index)->record.car.unknown_0; }
+
+GaragePose* PoseOf(const GarageAnim* anim) { return At<GaragePose>(anim->target); }
+
+void PlaySound(Guest& g, uint32_t sound) { game::PlayMenuSound(g, sound); }
+
+// An angle stepped and kept within -pi and pi (past an end to the other; NaN
+// kept, as the branches read).
+float WrapAngle(float angle) {
+  if (angle < kMinusPi) {
+    return kPi;
+  }
+  if (angle > kPi) {
+    return kMinusPi;
+  }
+  return angle;
+}
+
+// A value raised toward `most`: below 0 to 0, past `most` (or NaN) to `most`.
+float RaiseWithin(float value, float most) {
+  if (value < kZero) {
+    return kZero;
+  }
+  return value <= most ? value : most;
+}
+
+// A value lowered toward 0: below 0 to 0, past `most` to `most` (NaN kept).
+float LowerWithin(float value, float most) {
+  if (value < kZero) {
+    return kZero;
+  }
+  return value > most ? most : value;
+}
+
+}  // namespace
+
+namespace game {
+
+// GarageStage::StepAngles (sub_82177CD8): the stand's commands 9 to 13 on the
+// pose's angles: 9 and 10 turn y one step up or down, 11 and 12 z; 13 puts
+// x, y and z back to 0.
+void GarageStepAngles(GaragePose* pose, int32_t command) {
+  Vector& angles = pose->angles;
+  switch (command) {
+    case 9:
+      angles.y = WrapAngle(float(angles.y) + kTurnStep);
+      break;
+    case 10:
+      angles.y = WrapAngle(float(angles.y) - kTurnStep);
+      break;
+    case 11:
+      angles.z = WrapAngle(float(angles.z) + kTurnStep);
+      break;
+    case 12:
+      angles.z = WrapAngle(float(angles.z) - kTurnStep);
+      break;
+    case 13:
+      angles.x = kZero;
+      angles.z = kZero;
+      angles.y = kZero;
+      break;
+    default:
+      break;
+  }
+}
+
+// GarageAnims::Turn (sub_82177DC8): the pose's angles.y a step down; unless
+// kept, done once it reaches 0.
+bool GarageAnimTurn(GarageAnim* anim) {
+  Vector& angles = PoseOf(anim)->angles;
+  const float y = WrapAngle(float(angles.y) - kTurnStep);
+  angles.y = y;
+  if (anim->keep != 0 || y != kZero) {
+    return false;
+  }
+  anim->done = 1;
+  return true;
+}
+
+// GarageAnims::OpenLid (sub_82177E40): the bonnet a step open (the car's
+// most over the animation's passes), the sound on its first step; done
+// once fully open.
+bool GarageAnimOpenLid(Guest& g, GarageAnim* anim) {
+  const float most = OpeningsOf(AnimCar(anim)).lid;
+  GaragePose* pose = PoseOf(anim);
+  const float step = most / float(anim->passes);
+  const float lid = RaiseWithin(float(pose->lid) + step, most);
+  pose->lid = lid;
+  if (!(lid > step)) {
+    PlaySound(g, kSoundLid);
+  }
+  if (!(float(pose->lid) < most)) {
+    anim->done = 1;
+    pose->lid = most;
+    return true;
+  }
+  return false;
+}
+
+// GarageAnims::CloseLid (sub_82177EF8): a step shut; done, with the sound,
+// once shut.
+bool GarageAnimCloseLid(Guest& g, GarageAnim* anim) {
+  const float most = OpeningsOf(AnimCar(anim)).lid;
+  GaragePose* pose = PoseOf(anim);
+  const float lid = LowerWithin(float(pose->lid) - most / float(anim->passes), most);
+  pose->lid = lid;
+  if (lid > kZero) {
+    return false;
+  }
+  anim->done = 1;
+  pose->lid = kZero;
+  PlaySound(g, kSoundLid);
+  return true;
+}
+
+// GarageAnims::OpenDoor (sub_82177FB0): a hinged door a step open.
+bool GarageAnimOpenDoor(Guest& g, GarageAnim* anim, int32_t car) {
+  GaragePose* pose = PoseOf(anim);
+  const float most = OpeningsOf(car).door;
+  const float step = most / float(anim->passes);
+  const float door = RaiseWithin(step + float(pose->doors.y), most);
+  pose->doors.y = door;
+  pose->doors.z = kZero;
+  if (!(float(pose->doors.y) > step)) {
+    PlaySound(g, kSoundOpen);
+  }
+  if (!(float(pose->doors.y) < most)) {
+    anim->done = 1;
+    pose->doors.y = most;
+    return true;
+  }
+  return false;
+}
+
+// GarageAnims::CloseDoor (sub_82178058): a hinged door a step shut.
+bool GarageAnimCloseDoor(Guest& g, GarageAnim* anim, int32_t car) {
+  GaragePose* pose = PoseOf(anim);
+  const float most = OpeningsOf(car).door;
+  const float door = LowerWithin(float(pose->doors.y) - most / float(anim->passes), most);
+  pose->doors.y = door;
+  pose->doors.z = kZero;
+  if (float(pose->doors.y) > kZero) {
+    return false;
+  }
+  anim->done = 1;
+  pose->doors.y = kZero;
+  PlaySound(g, kSoundClose);
+  return true;
+}
+
+// GarageAnims::OpenFoldingDoor (sub_821780F8): the first stage a step open
+// (over a quarter of the passes); once it's fully open the second stage
+// opens too (over three quarters).
+bool GarageAnimOpenFoldingDoor(Guest& g, GarageAnim* anim, int32_t car) {
+  GaragePose* pose = PoseOf(anim);
+  const float first_most = OpeningsOf(car).fold_first;
+  const float second_most = OpeningsOf(car).fold_second;
+  const float step = first_most / (float(anim->passes) * kFoldFirstScale);
+  const float door = RaiseWithin(float(pose->doors.y) + step, first_most);
+  pose->doors.y = door;
+  if (!(door > step)) {
+    PlaySound(g, kSoundOpen);
+  }
+  if (!(float(pose->doors.y) < first_most)) {
+    pose->doors.y = first_most;
+    pose->doors_folding = 1;
+  }
+  if (pose->doors_folding == 0) {
+    return false;
+  }
+  const float second = RaiseWithin(
+      float(pose->doors.z) + second_most / (float(anim->passes) * kFoldSecondScale), second_most);
+  pose->doors.z = second;
+  if (second < second_most) {
+    return false;
+  }
+  pose->doors.z = second_most;
+  anim->done = 1;
+  return true;
+}
+
+// GarageAnims::CloseFoldingDoor (sub_82178220): the second stage a step
+// shut; the first stage only once the second is shut.
+bool GarageAnimCloseFoldingDoor(Guest& g, GarageAnim* anim, int32_t car) {
+  GaragePose* pose = PoseOf(anim);
+  const float passes = anim->passes;
+  const float second_most = OpeningsOf(car).fold_second;
+  const float first_most = OpeningsOf(car).fold_first;
+  const float second_step = second_most / (passes * kFoldSecondScale);
+  float first_step = kZero;
+  if (pose->doors_folding == 0) {
+    first_step = first_most / (passes * kFoldFirstScale);
+  }
+  const float first = LowerWithin(float(pose->doors.y) - first_step, first_most);
+  const float second_moved = float(pose->doors.z) - second_step;
+  pose->doors.y = first;
+  const float second = RaiseWithin(second_moved, second_most);
+  pose->doors.z = second;
+  if (!(second > kZero)) {
+    pose->doors.z = kZero;
+    pose->doors_folding = 0;
+  }
+  if (first > kZero) {
+    return false;
+  }
+  pose->doors.y = kZero;
+  anim->done = 1;
+  PlaySound(g, kSoundClose);
+  return true;
+}
+
+// GarageAnims::OpenDoors and CloseDoors (sub_82179708, sub_82179790): by the
+// car's door kind (its record's +3684): 0 hinged, 1 folding, others none.
+bool GarageAnimDoors(Guest& g, GarageAnim* anim, bool open) {
+  const SceneModel* model = PoolModel(anim->model_index);
+  const uint32_t kind = model->record.car.unknown_3676[2];
+  const int32_t car = model->record.car.unknown_0;
+  if (kind == 0) {
+    return open ? GarageAnimOpenDoor(g, anim, car) : GarageAnimCloseDoor(g, anim, car);
+  }
+  if (kind == 1) {
+    return open ? GarageAnimOpenFoldingDoor(g, anim, car)
+                : GarageAnimCloseFoldingDoor(g, anim, car);
+  }
+  return false;
+}
+
+// GarageAnims::Add (sub_8217D8C8): kind 1 keeps only the first animation
+// that isn't a turn. Otherwise an animation of the same kind already
+// running is left; one of the opposite kind (open lid and close lid, open
+// and close doors) is turned round in its place (its model and step kept);
+// else it's added (kind 6's step: from the camera's yaw to a full turn).
+// The list's slots are written with memcpy, as the original writes them.
+void GarageAnimsAdd(Guest& g, GarageAnims* anims, int32_t kind, uint32_t target,
+                    uint32_t model_index, uint32_t keep, float passes) {
+  constexpr uint32_t kFrameBytes = 656;
+  constexpr uint32_t kAnimBytes = sizeof(GarageAnim);
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  const uint32_t count = anims->count;
+  if (kind == GarageAnim::kKeepOne) {
+    uint32_t first = count;
+    for (uint32_t i = count; i > 0; i--) {
+      anims->count = i - 1;
+      if (anims->anims[i - 1].kind != GarageAnim::kTurn) {
+        first = i - 1;
+      }
+    }
+    anims->count = 0;
+    if (first != count) {
+      anims->count = 1;
+      g.Call(sub_8258CB90, &anims->anims[0], &anims->anims[first], kAnimBytes);  // memcpy
+    }
+    return;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    if (anims->anims[i].kind == kind) {
+      return;
+    }
+  }
+  for (uint32_t i = 0; i < uint32_t(anims->count); i++) {
+    GarageAnim& anim = anims->anims[i];
+    const int32_t running = anim.kind;
+    const bool opposite = (running == GarageAnim::kOpenLid && kind == GarageAnim::kCloseLid) ||
+                          (running == GarageAnim::kCloseLid && kind == GarageAnim::kOpenLid) ||
+                          (running == GarageAnim::kOpenDoors && kind == GarageAnim::kCloseDoors) ||
+                          (running == GarageAnim::kCloseDoors && kind == GarageAnim::kOpenDoors);
+    if (opposite) {
+      anim.passes = passes;
+      anim.kind = kind;
+      anim.target = target;
+      anim.keep = keep;
+      anim.done = 0;
+      return;
+    }
+  }
+  GarageAnim* added = At<GarageAnim>(frame.Local(80));
+  added->passes = passes;
+  added->kind = kind;
+  added->target = target;
+  added->keep = keep;
+  added->done = 0;
+  added->step = kZero;
+  added->model_index = model_index;
+  if (kind == GarageAnim::kCameraTurn) {
+    added->step = (kFullTurn - float(At<GarageCamera>(target)->yaw)) / passes;
+  }
+  anims->count = count + 1;
+  g.Call(sub_8258CB90, &anims->anims[count], added, kAnimBytes);  // memcpy
+}
+
+// GarageStage::Command (sub_8217DFF0): the stand's commands: 0 turn back
+// (kept), 1 keep one animation then turn back, 2 to 5 the lid and the doors
+// (60 passes), 6 and 7 the camera's turns (20 passes; 8 both, the list
+// cleared first), 9 to 13 the angles, 14 to 64 the camera presets.
+void GarageStageCommand(Guest& g, GarageStageHolder* holder, int32_t command) {
+  GarageStage* stage = holder->stage;
+  GarageAnims* anims = &stage->anims;
+  const auto add = [&](int32_t kind, uint32_t target, uint32_t keep, float passes) {
+    GarageStage* s = holder->stage;
+    GarageAnimsAdd(g, &s->anims, kind, target, s->model_index, keep, passes);
+  };
+  const auto pose = [&] { return AddressOf(&holder->stage->pose); };
+  const auto camera = [&] { return AddressOf(&holder->stage->camera); };
+  switch (command) {
+    case 0:
+      add(GarageAnim::kTurn, pose(), 1, kLidPasses);
+      break;
+    case 1:
+      add(GarageAnim::kKeepOne, 0, 1, kLidPasses);
+      add(GarageAnim::kKeepOne, pose(), 0, kLidPasses);
+      break;
+    case 2:
+    case 3:
+    case 4:
+    case 5:
+      add(command, pose(), 0, kLidPasses);
+      break;
+    case 6:
+      add(GarageAnim::kCameraTurn, camera(), 0, kCameraPasses);
+      break;
+    case 7:
+      add(GarageAnim::kCameraTurn7, camera(), 0, kCameraPasses);
+      break;
+    case 8:
+      for (uint32_t n = anims->count; n != 0; n = anims->count) {
+        anims->count = n - 1;
+      }
+      anims->count = 0;
+      add(GarageAnim::kCameraTurn, camera(), 0, kCameraPasses);
+      add(GarageAnim::kCameraTurn7, pose(), 0, kCameraPasses);
+      break;
+    default:
+      if (command >= 9 && command <= 13) {
+        GarageStepAngles(&holder->stage->pose, command);
+      } else if (command >= 14 && command <= 64) {
+        GarageStage* s = holder->stage;
+        g.Call(sub_8217B198, &s->anims, command - 14, s, uint32_t(s->model_index));  // GarageStage::SetCameraPreset
+      }
+      break;
+  }
+}
+
+}  // namespace game
+
+// --- GarageStage::Step: the animations, the lights, the car's pose and the draws ---
+
+namespace {
+
+using game::GarageLights;
+using game::Matrix;
+
+constexpr float kHalf = 0.5f;                     // 0x82001BDC
+constexpr float kDegreesToRadians = 0.0174532924f;  // 0x82002920
+constexpr float kConeFalloff = std::bit_cast<float>(0x3F860A92u);  // 0x82009DF4: pi / 3
+
+// The stand's 11 lights, six vectors each: lights 0 to 2 directional, 3 to 6
+// spot lights (their cone angles, degrees across, in the fifth vector).
+constexpr int kDirectionalLights = 3;
+constexpr int kFirstSpotLight = 3;
+constexpr int kSpotLights = 4;
+constexpr int kSpotSlots = 8;
+constexpr uint32_t kAmbientColor = 0x8264EA60;
+// The scene's light tables (models.cpp's names): the directional lights'
+// second to fourth vectors, three slots each; the spot lights' eight slots.
+constexpr uint32_t kDirectionalTables[3] = {0x8296DDB0, 0x8296DDE0, 0x8296DE10};
+constexpr uint32_t kSpotPositions = 0x8296DE40;
+constexpr uint32_t kSpotShapes = 0x8296DEC0;
+constexpr uint32_t kSpotDiffuse = 0x8296DF40;
+constexpr uint32_t kSpotAmbient = 0x8296DFC0;
+constexpr uint32_t kSpotDirections = 0x8296E040;
+constexpr uint32_t kSpotCones = 0x8296E0C0;
+
+// Set while the floor's reflection is drawn: cull modes 2 and 6 swap (models.cpp).
+constexpr uint32_t kSwapCullModes = 0x826B4DE0;
+
+Vector& LightPart(GarageLights* lights, int light, int part) {
+  return *reinterpret_cast<Vector*>(lights->colors[light * 6 + part]);
+}
+
+Vector* TableSlot(uint32_t table, int slot) { return guest::Element<Vector>(table, uint32_t(slot)); }
+
+void ScalarFloats(Guest& g) { game::vu::ScalarFloats(g); }
+
+const Matrix kIdentity{{1.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 1.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 1.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 1.0f}};
+
+void Memcpy(Guest& g, void* to, const void* from, uint32_t bytes) {
+  g.Call(sub_8258CB90, to, from, bytes);  // memcpy (wrapped)
+}
+
+// GarageStage::PoseCar's frame (784 bytes), at the original's offsets: what
+// memcpy and Matrix::FromScaleRotationTranslation are handed sits there, and
+// the matrices the native matrix steps take by guest address.
+struct PoseCarFrame {
+  uint8_t linkage[80];
+  Matrix identity;   // Copied into the model's matrices.
+  Vector mirror_angles;
+  Vector mirror_position;
+  Vector mirror_scale;
+  Matrix turn;       // Each rotation in turn.
+  Matrix lift;       // Up by the axles' mid height; then the identity for the tilt.
+  Matrix identity_2;  // Copied into the wheel mounts.
+  Matrix identity_3;
+  Matrix wheel_offset;  // The car's turn about z, then a wheel's place.
+  Vector angles;     // The pose's angles.
+  Matrix rotation;
+  Matrix tilt;
+  uint8_t unknown_656[128];
+};
+GUEST_OFFSET(PoseCarFrame, identity, 80);
+GUEST_OFFSET(PoseCarFrame, mirror_angles, 144);
+GUEST_OFFSET(PoseCarFrame, turn, 192);
+GUEST_OFFSET(PoseCarFrame, lift, 256);
+GUEST_OFFSET(PoseCarFrame, identity_2, 320);
+GUEST_OFFSET(PoseCarFrame, identity_3, 384);
+GUEST_OFFSET(PoseCarFrame, wheel_offset, 448);
+GUEST_OFFSET(PoseCarFrame, angles, 512);
+GUEST_OFFSET(PoseCarFrame, rotation, 528);
+GUEST_OFFSET(PoseCarFrame, tilt, 592);
+GUEST_SIZE(PoseCarFrame, 784);
+
+}  // namespace
+
+namespace game {
+
+// GarageAnims::Step (sub_8217B008): each animation a pass (turn, lid, doors;
+// the camera's kinds are run elsewhere). When one finished, the list is
+// rebuilt without the finished ones, in order: taken from its end onto the
+// frame, then put back from there. Returns whether one finished.
+bool GarageAnimsStep(Guest& g, GarageAnims* anims) {
+  constexpr uint32_t kFrameBytes = 624;
+  constexpr uint32_t kAnimBytes = sizeof(GarageAnim);
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  const uint32_t list = AddressOf(anims->anims);
+  bool finished = false;
+  for (uint32_t i = 0; i < uint32_t(anims->count); i++) {
+    GarageAnim* anim = guest::Element<GarageAnim>(list, i);
+    ScalarFloats(g);
+    bool done = false;
+    switch (int32_t(anim->kind)) {
+      case GarageAnim::kTurn:
+        done = GarageAnimTurn(anim);
+        break;
+      case GarageAnim::kOpenLid:
+        done = GarageAnimOpenLid(g, anim);
+        break;
+      case GarageAnim::kCloseLid:
+        done = GarageAnimCloseLid(g, anim);
+        break;
+      case GarageAnim::kOpenDoors:
+        done = GarageAnimDoors(g, anim, true);
+        break;
+      case GarageAnim::kCloseDoors:
+        done = GarageAnimDoors(g, anim, false);
+        break;
+      default:
+        break;
+    }
+    if (done) {
+      finished = true;
+    }
+  }
+  if (!finished) {
+    return false;
+  }
+  GarageAnim* taken = At<GarageAnim>(frame.Local(80));
+  const uint32_t kept_list = frame.Local(112);
+  uint32_t kept = 0;
+  while (uint32_t(anims->count) != 0) {
+    const uint32_t index = uint32_t(anims->count) - 1;
+    anims->count = index;
+    GarageAnim* anim = guest::Element<GarageAnim>(list, index);
+    Memcpy(g, taken, anim, kAnimBytes);
+    if (taken->done == 0) {
+      Memcpy(g, guest::Element<GarageAnim>(kept_list, kept), anim, kAnimBytes);
+      kept++;
+    }
+  }
+  anims->count = 0;
+  while (kept != 0) {
+    kept--;
+    const uint32_t count = anims->count;
+    anims->count = count + 1;
+    Memcpy(g, guest::Element<GarageAnim>(list, count), guest::Element<GarageAnim>(kept_list, kept),
+           kAnimBytes);
+  }
+  return true;
+}
+
+// GarageStage::UpdatePlates (sub_82179038): once the model is loaded, its
+// plates shown or hidden to match the stage's word (1 shown) when they
+// differ (the parts' points' +2640: the front plate shown).
+void GarageStageUpdatePlates(Guest& g, GarageStageHolder* holder) {
+  SceneModel* model = StageModel(g, holder);
+  if (GarageStageIsBusy(g, holder)) {
+    return;
+  }
+  game::SceneParts* parts = model->parts;
+  const uint32_t plates = holder->stage->plates;
+  if (plates == uint32_t(parts->points.unknown_2640)) {
+    return;
+  }
+  if (plates == 1) {
+    g.Call(sub_820DEF48, &parts->points);  // Plates::Show
+  } else {
+    g.Call(sub_820DEF58, &parts->points);  // Plates::Hide
+  }
+}
+
+// GarageLights::Apply (sub_82179A70): the stand's lights into the scene's
+// light tables. The ambient color; the directional lights' second to fourth
+// vectors (the second's y negated when mirrored); the spot lights' eight
+// slots of the third and fourth vectors cleared, then each spot light's
+// position (its first vector), its direction (from its second vector, which
+// it points at, to the first, normalized; both y negated when mirrored), its
+// third, fourth and sixth vectors and its cone: the cosines of its outer and
+// inner half angles, 1 / their difference and pi / 3.
+void GarageLightsApply(Guest& g, GarageLights* lights, bool mirrored) {
+  std::memcpy(At<uint8_t>(kAmbientColor), lights->ambient, sizeof(lights->ambient));
+  ScalarFloats(g);
+  for (int light = 0; light < kDirectionalLights; light++) {
+    Vector direction = LightPart(lights, light, 1);
+    if (mirrored) {
+      direction.y = float(direction.y) * kFlipScale;
+    }
+    *TableSlot(kDirectionalTables[0], light) = direction;
+    *TableSlot(kDirectionalTables[1], light) = LightPart(lights, light, 2);
+    *TableSlot(kDirectionalTables[2], light) = LightPart(lights, light, 3);
+  }
+  const Vector zero = {kZero, kZero, kZero, kZero};
+  for (int slot = 0; slot < kSpotSlots; slot++) {
+    *TableSlot(kSpotDiffuse, slot) = zero;
+    *TableSlot(kSpotAmbient, slot) = zero;
+  }
+  for (int spot = 0; spot < kSpotLights; spot++) {
+    const int light = kFirstSpotLight + spot;
+    const Vector& cone = LightPart(lights, light, 4);
+    ScalarFloats(g);
+    // The game takes each cosine twice: outer, inner, inner, outer.
+    const float outer = float(crt::Cos(g, double(float(float(cone.x) * kHalf) * kDegreesToRadians)));
+    const float inner = float(crt::Cos(g, double(float(float(cone.y) * kHalf) * kDegreesToRadians)));
+    const double inner_again = crt::Cos(g, double(float(float(cone.y) * kHalf) * kDegreesToRadians));
+    const double outer_again = crt::Cos(g, double(float(float(cone.x) * kHalf) * kDegreesToRadians));
+    ScalarFloats(g);
+    const Vector& position = LightPart(lights, light, 0);
+    const Vector& target = LightPart(lights, light, 1);
+    const Vector cone_record = {float(outer_again), float(inner_again), kOne / (outer - inner),
+                                kConeFalloff};
+    const float to_x = float(target.x) - float(position.x);
+    const float to_y = float(target.y) - float(position.y);
+    const float to_z = float(target.z) - float(position.z);
+    const Vector away = {to_x * kFlipScale, to_y * kFlipScale, to_z * kFlipScale, kOne};
+    Vector light_position = position;
+    vu::VectorFloats(g);
+    Vector direction;
+    vu::Store(direction, vu::Normalize(vu::Load(away)));
+    ScalarFloats(g);
+    if (mirrored) {
+      light_position.y = float(light_position.y) * kFlipScale;
+      direction.y = float(direction.y) * kFlipScale;
+    }
+    *TableSlot(kSpotPositions, spot) = light_position;
+    *TableSlot(kSpotDirections, spot) = direction;
+    *TableSlot(kSpotDiffuse, spot) = LightPart(lights, light, 2);
+    *TableSlot(kSpotAmbient, spot) = LightPart(lights, light, 3);
+    *TableSlot(kSpotCones, spot) = cone_record;
+    *TableSlot(kSpotShapes, spot) = LightPart(lights, light, 5);
+  }
+}
+
+// GarageStage::PoseCar (sub_8217A9D0): the stage's model posed on the stand
+// (marked posed, +5020). Its matrix: up by the axles' mid height (stage
+// +6144, worked out here, as is the pitch +6148 from the height difference
+// over the wheelbase), then turned about z by the pitch and about y by the
+// pose's angle. Each wheel's spin matrix turned by its axle's angles (x, then
+// y; the second side's the other way) and its mount at its place (half the
+// wheelbase ahead or behind, its side's height less the mid height, the
+// axle's half track out) under the pitch. `mirror` is set to the floor's
+// reflection: a scale of 1, -1, 1.
+void GarageStagePoseCar(Guest& g, GarageStageHolder* holder, SceneModel* model, Matrix* mirror) {
+  guest::StackFrame stack(g.ctx, uint32_t(sizeof(PoseCarFrame)));
+  PoseCarFrame* f = At<PoseCarFrame>(stack.Local(0));
+  model->unknown_5020 = 1;
+  f->identity = kIdentity;
+  Memcpy(g, &model->transform, &f->identity, sizeof(Matrix));
+  f->identity = kIdentity;
+  Memcpy(g, mirror, &f->identity, sizeof(Matrix));
+  ScalarFloats(g);
+  {
+    GarageStage* stage = holder->stage;
+    stage->mid_height_pitch[0] =
+        (float(stage->height_differences[1]) + float(stage->height_differences[0])) * kHalf;
+  }
+  {
+    GarageStage* stage = holder->stage;
+    const float rise = float(stage->height_differences[0]) - float(stage->height_differences[1]);
+    stage->mid_height_pitch[1] = float(crt::ArcTan2(g, double(rise), double(float(stage->dimensions[0]))));
+  }
+  GarageStage* stage = holder->stage;
+  f->angles = stage->pose.angles;
+  const float mid_height = stage->mid_height_pitch[0];
+  const float pitch = stage->mid_height_pitch[1];
+
+  f->identity = kIdentity;
+  f->lift = f->identity;
+  f->lift.position.x = kZero;
+  f->lift.position.y = mid_height;
+  f->lift.position.z = kZero;
+  MatrixMultiply(g, &model->transform, &f->lift, &model->transform);
+  f->identity = kIdentity;
+  f->rotation = f->identity;
+  ScalarFloats(g);
+  MatrixRotationZ(&f->wheel_offset, double(pitch));
+  MatrixMultiply(g, &f->rotation, &f->rotation, &f->wheel_offset);
+  ScalarFloats(g);
+  MatrixRotationY(&f->wheel_offset, double(float(f->angles.y)));
+  MatrixMultiply(g, &f->rotation, &f->rotation, &f->wheel_offset);
+  MatrixMultiply(g, &model->transform, &f->rotation, &model->transform);
+  // The original inverts the matrix into `turn` here; the result is
+  // overwritten before it's read.
+
+  for (int axle = 0; axle < 2; axle++) {
+    for (int side = 0; side < 2; side++) {
+      const int wheel = axle * 2 + side;
+      Matrix* spin = &model->wheel_spins[wheel];
+      Matrix* mount = &model->wheel_mounts[wheel];
+      f->identity = kIdentity;
+      Memcpy(g, spin, &f->identity, sizeof(Matrix));
+      f->identity_2 = kIdentity;
+      Memcpy(g, mount, &f->identity_2, sizeof(Matrix));
+      // The axle's angles: x then y, the second side's the other way.
+      const float turn_x = holder->stage->axle_angles[axle];
+      ScalarFloats(g);
+      MatrixRotationX(&f->turn, side == 0 ? double(turn_x) : -double(turn_x));
+      MatrixMultiply(g, spin, spin, &f->turn);
+      const float turn_y = holder->stage->axle_values_212[axle];
+      ScalarFloats(g);
+      MatrixRotationY(&f->turn, side == 0 ? -double(turn_y) : double(turn_y));
+      MatrixMultiply(g, spin, spin, &f->turn);
+
+      ScalarFloats(g);
+      GarageStage* s = holder->stage;
+      const float half_wheelbase = float(s->dimensions[0]) * kHalf;
+      const float x = axle == 0 ? half_wheelbase : -half_wheelbase;
+      const float track = s->axle_positions[axle].z;
+      const float z = side == 0 ? -track : track;
+      // The height by side, as the original indexes it.
+      const float y = float(s->axle_heights[side]) - float(s->mid_height_pitch[0]);
+      f->identity_3 = kIdentity;
+      f->wheel_offset = f->identity_3;
+      f->lift = kIdentity;
+      f->tilt = f->lift;
+      ScalarFloats(g);
+      MatrixRotationZ(&f->turn, -double(float(s->mid_height_pitch[1])));
+      MatrixMultiply(g, &f->tilt, &f->tilt, &f->turn);
+      f->wheel_offset.position.x = x;
+      f->wheel_offset.position.y = y;
+      f->wheel_offset.position.z = z;
+      MatrixMultiply(g, mount, mount, &f->wheel_offset);
+      MatrixMultiply(g, mount, mount, &f->tilt);
+    }
+  }
+
+  ScalarFloats(g);
+  f->mirror_angles = Vector{kZero, kZero, kZero, kZero};
+  f->mirror_position = Vector{kZero, kZero, kZero, kZero};
+  f->mirror_scale = Vector{kOne, kFlipScale, kOne, kZero};
+  g.Call(sub_820EF4D0, mirror, &f->mirror_angles, &f->mirror_position,
+         &f->mirror_scale);  // Matrix::FromScaleRotationTranslation
+}
+
+// GarageStage::Step (sub_8217DD48), once a tick while the stage's camera
+// shows: a held camera preset taken; with `turn` the car turned a step; the
+// animations and the camera stepped; the light kit set dark when dark; the
+// plates matched; the model given the stage's draw word and its pose's lid
+// and doors. Then the lights applied, the car posed and drawn: with the
+// floor's reflection on (stage +6052), first mirrored (cull modes swapped,
+// the interior word 0) with the stage's floor drawn at the car's matrix,
+// then posed again for the car itself (the interior word 1).
+void GarageStageStep(Guest& g, GarageStageHolder* holder, bool turn) {
+  constexpr uint32_t kFrameBytes = 256;
+  constexpr uint32_t kMirrorOffset = 80;
+  constexpr uint32_t kFloorWorldOffset = 144;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  // Subtick's wrapper also passes a holder without a stage; the original then
+  // reads its camera word from low guest memory (0 there).
+  if (holder->stage == nullptr || holder->stage->camera.shown == 0) {
+    return;
+  }
+  {
+    GarageStage* stage = holder->stage;
+    const int32_t preset = stage->pending_camera_preset;
+    if (preset != -1) {
+      g.Call(sub_8217B198, &stage->anims, preset, stage,
+             uint32_t(stage->model_index));  // GarageStage::SetCameraPreset
+    }
+  }
+  if (turn) {
+    ScalarFloats(g);
+    Vector& angles = holder->stage->pose.angles;
+    angles.y = WrapAngle(float(angles.y) - kTurnStep);
+  }
+  GarageAnimsStep(g, &holder->stage->anims);
+  g.Call(sub_82179EE8, &holder->stage->camera);  // GarageCamera::Update
+  if (holder->stage->dark != 0) {
+    ScalarFloats(g);
+    GarageStageSetLightKit(g, holder, 3, 0, 0, kZero, kZero, kZero);
+  }
+  GarageStageUpdatePlates(g, holder);
+
+  CarScene* scene = At<CarScene>(*At<u32_be>(kCarScene));
+  SceneModel* model = At<SceneModel>(
+      AddressOf(CarScenePoolObject(scene, kStageModelPool, uint32_t(holder->stage->model_index))));
+  model->unknown_4296 = holder->stage->draw_word;
+  ScalarFloats(g);
+  model->lid = float(holder->stage->pose.lid);
+  model->doors = holder->stage->pose.doors;
+  model->unknown_4960 = holder->stage->pose.doors;
+  Matrix* mirror = At<Matrix>(frame.Local(kMirrorOffset));
+  mirror->right.w = kOne;
+  mirror->up.w = kOne;
+  mirror->forward.w = kOne;
+  mirror->position.w = kOne;
+  GarageLights* lights = &holder->stage->lights;
+  u32_be* swap_cull_modes = At<u32_be>(kSwapCullModes);
+  if (holder->stage->reflection != 0) {
+    GarageLightsApply(g, lights, false);
+    GarageStagePoseCar(g, holder, model, mirror);
+    *swap_cull_modes = *swap_cull_modes == 0 ? 1u : 0u;
+    g.Call(sub_820C8708, scene, 0u);  // CarScene::SetInteriorWord
+    g.Call(sub_820C93A8);             // CarScene::Update (wrapped)
+    g.Call(sub_820C5BA0, scene, mirror);  // CarScene::DrawObjects (wrapped), mirrored
+    const uint32_t floor_world = frame.Local(kFloorWorldOffset);
+    Memcpy(g, At<Matrix>(floor_world), &model->transform, sizeof(Matrix));
+    g.Call(sub_820C8238, scene, floor_world, uint32_t(model->unknown_4296));  // CarScene::DrawStage
+    GarageLightsApply(g, &holder->stage->lights, false);
+    GarageStagePoseCar(g, holder, model, mirror);
+    *swap_cull_modes = *swap_cull_modes == 0 ? 1u : 0u;
+    g.Call(sub_820C8708, scene, 1u);  // CarScene::SetInteriorWord
+  } else {
+    GarageLightsApply(g, lights, false);
+    GarageStagePoseCar(g, holder, model, mirror);
+    g.Call(sub_820C93A8);  // CarScene::Update (wrapped)
+  }
+  g.Call(sub_820C5BA0, scene, 0u);  // CarScene::DrawObjects (wrapped)
+}
+
+}  // namespace game
+
 
 #define SBX_STAND_MODELS_FALLBACK(name) \
   REX_FUNC_PROLOGUE();                  \
@@ -746,7 +1604,7 @@ extern "C" REX_FUNC(sub_82177A68) {
 // SceneInterior::SetRecord: r3 the interior, r4 the record.
 extern "C" REX_FUNC(sub_820E34A8) {
   SBX_STAND_MODELS_FALLBACK(sub_820E34A8)
-  ctx.r3.u64 = SceneInteriorSetRecord(g, At<PolledInterior>(ctx.r3.u32),
+  ctx.r3.u64 = SceneInteriorSetRecord(g, At<SceneInterior>(ctx.r3.u32),
                                       At<InteriorRecord>(ctx.r4.u32));
 }
 
@@ -865,7 +1723,7 @@ extern "C" REX_FUNC(sub_820D8BE0) {
 // and rear grades.
 extern "C" REX_FUNC(sub_820E7058) {
   SBX_STAND_MODELS_FALLBACK(sub_820E7058)
-  ctx.r3.u64 = SceneWheelsSetTireGrades(g, At<PolledWheels>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+  ctx.r3.u64 = SceneWheelsSetTireGrades(g, At<SceneWheels>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // GarageStage::SetTireGrade: r4 which tires, r5 the grade.
@@ -884,13 +1742,13 @@ extern "C" REX_FUNC(sub_821CAF70) {
 // SceneWheels::SetWord68: r4 the word.
 extern "C" REX_FUNC(sub_820E6FF8) {
   SBX_STAND_MODELS_FALLBACK(sub_820E6FF8)
-  ctx.r3.u64 = SceneWheelsSetWord68(g, At<PolledWheels>(ctx.r3.u32), ctx.r4.u32);
+  ctx.r3.u64 = SceneWheelsSetWord68(g, At<SceneWheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SceneWheels::SetCaliperTexture: r4 the texture.
 extern "C" REX_FUNC(sub_820E7010) {
   SBX_STAND_MODELS_FALLBACK(sub_820E7010)
-  ctx.r3.u64 = SceneWheelsSetCaliperTexture(g, At<PolledWheels>(ctx.r3.u32), ctx.r4.u32);
+  ctx.r3.u64 = SceneWheelsSetCaliperTexture(g, At<SceneWheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // GarageStage::SetWheelExtras: r4 the word, r5 the caliper texture.
@@ -906,7 +1764,7 @@ extern "C" REX_FUNC(sub_820E6F68) {
   SBX_STAND_MODELS_FALLBACK(sub_820E6F68)
   const game::Record12 front = SizeOf(ctx.r6.u64, ctx.r7.u64);
   const game::Record12 rear = SizeOf(ctx.r8.u64, ctx.r9.u64);
-  SceneWheelsSetSizes(g, At<PolledWheels>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, front, rear);
+  SceneWheelsSetSizes(g, At<SceneWheels>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, front, rear);
 }
 
 // GarageStage::FitAxles: r4 the car.
@@ -957,4 +1815,97 @@ extern "C" REX_FUNC(sub_8217BC20) {
 extern "C" REX_FUNC(sub_821DDE78) {
   SBX_STAND_MODELS_FALLBACK(sub_821DDE78)
   PreviewWheel(g, At<TuningScreen>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
+}
+
+// GarageStage::SetDrawWord: r3 the holder, r4 the word.
+extern "C" REX_FUNC(sub_82176B90) {
+  SBX_STAND_MODELS_FALLBACK(sub_82176B90)
+  game::GarageStageSetDrawWord(g, HolderArg(ctx), ctx.r4.u32);
+}
+
+// GarageStage::SetLightKit: r4 which color, r5 its word, r6 the kit, f1 to
+// f3 the color.
+extern "C" REX_FUNC(sub_821776C8) {
+  SBX_STAND_MODELS_FALLBACK(sub_821776C8)
+  game::GarageStageSetLightKit(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32, ctx.r6.u32,
+                               float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f3.f64));
+}
+
+// GarageStage::IsBusy
+extern "C" REX_FUNC(sub_82177C30) {
+  SBX_STAND_MODELS_FALLBACK(sub_82177C30)
+  ctx.r3.u64 = game::GarageStageIsBusy(g, HolderArg(ctx)) ? 1 : 0;
+}
+
+// GarageStage::Command: r4 the command.
+extern "C" REX_FUNC(sub_8217DFF0) {
+  SBX_STAND_MODELS_FALLBACK(sub_8217DFF0)
+  game::GarageStageCommand(g, HolderArg(ctx), ctx.r4.s32);
+}
+
+// GarageStage::StepAngles: r3 the animations (unused), r4 the command, r5
+// the pose.
+extern "C" REX_FUNC(sub_82177CD8) {
+  SBX_STAND_MODELS_FALLBACK(sub_82177CD8)
+  game::GarageStepAngles(At<GaragePose>(ctx.r5.u32), ctx.r4.s32);
+}
+
+// GarageAnims::Add: r3 the list, r4 the kind, r5 the target, r6 the model,
+// r7 keep, f1 the passes.
+extern "C" REX_FUNC(sub_8217D8C8) {
+  SBX_STAND_MODELS_FALLBACK(sub_8217D8C8)
+  game::GarageAnimsAdd(g, At<GarageAnims>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32, ctx.r6.u32,
+                       ctx.r7.u32, float(ctx.f1.f64));
+}
+
+// The animations' passes: r3 the list (unused), r4 the animation, r5 the
+// car (the doors' own); r3 done.
+#define SBX_GARAGE_ANIM(name, call)                   \
+  extern "C" REX_FUNC(name) {                         \
+    SBX_STAND_MODELS_FALLBACK(name)                   \
+    GarageAnim* anim = At<GarageAnim>(ctx.r4.u32);    \
+    ctx.r3.u64 = (call) ? 1 : 0;                      \
+  }
+SBX_GARAGE_ANIM(sub_82177DC8, game::GarageAnimTurn(anim))
+SBX_GARAGE_ANIM(sub_82177E40, game::GarageAnimOpenLid(g, anim))
+SBX_GARAGE_ANIM(sub_82177EF8, game::GarageAnimCloseLid(g, anim))
+SBX_GARAGE_ANIM(sub_82177FB0, game::GarageAnimOpenDoor(g, anim, ctx.r5.s32))
+SBX_GARAGE_ANIM(sub_82178058, game::GarageAnimCloseDoor(g, anim, ctx.r5.s32))
+SBX_GARAGE_ANIM(sub_821780F8, game::GarageAnimOpenFoldingDoor(g, anim, ctx.r5.s32))
+SBX_GARAGE_ANIM(sub_82178220, game::GarageAnimCloseFoldingDoor(g, anim, ctx.r5.s32))
+SBX_GARAGE_ANIM(sub_82179708, game::GarageAnimDoors(g, anim, true))
+SBX_GARAGE_ANIM(sub_82179790, game::GarageAnimDoors(g, anim, false))
+#undef SBX_GARAGE_ANIM
+
+// GarageAnims::Step: r3 the list. Returns whether one finished.
+extern "C" REX_FUNC(sub_8217B008) {
+  SBX_STAND_MODELS_FALLBACK(sub_8217B008)
+  ctx.r3.u64 = game::GarageAnimsStep(g, At<GarageAnims>(ctx.r3.u32)) ? 1 : 0;
+}
+
+// GarageStage::UpdatePlates: r3 the holder.
+extern "C" REX_FUNC(sub_82179038) {
+  SBX_STAND_MODELS_FALLBACK(sub_82179038)
+  game::GarageStageUpdatePlates(g, HolderArg(ctx));
+}
+
+// GarageLights::Apply: r3 the lights, r4 nonzero mirrored.
+extern "C" REX_FUNC(sub_82179A70) {
+  SBX_STAND_MODELS_FALLBACK(sub_82179A70)
+  game::GarageLightsApply(g, At<game::GarageLights>(ctx.r3.u32), ctx.r4.u32 != 0);
+}
+
+// GarageStage::PoseCar: r3 the holder, r4 the model's draw_flags (+4288), r5
+// the mirror matrix out (r6, 1 or 2 from Step, isn't read).
+extern "C" REX_FUNC(sub_8217A9D0) {
+  SBX_STAND_MODELS_FALLBACK(sub_8217A9D0)
+  const uint32_t model = ctx.r4.u32 - uint32_t(offsetof(SceneModel, draw_flags));
+  game::GarageStagePoseCar(g, HolderArg(ctx), At<SceneModel>(model), At<game::Matrix>(ctx.r5.u32));
+}
+
+// GarageStage::Step's original work, for subtick/per_frame_logic.cpp's
+// wrapper: r3 the holder, r5 nonzero turns the car a step.
+void hooks::NativeStandModels_GarageStageStep(PPCContext& ctx, uint8_t* base) {
+  SBX_STAND_MODELS_FALLBACK(sub_8217DD48)
+  game::GarageStageStep(g, HolderArg(ctx), ctx.r5.u32 != 0);
 }

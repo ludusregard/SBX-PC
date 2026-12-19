@@ -7,6 +7,7 @@
 #include "base/settings.h"
 #include "game/math.h"
 #include "game/physics.h"
+#include "game/vehicle.h"
 
 #include <cmath>
 
@@ -20,10 +21,9 @@ using game::Vector;
 using guest::At;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
 
-// Off while CollisionPair::Solve runs the recompiled solver (InRecompiledSolve),
-// so the stack the original reads is the game's.
-bool On() { return !game::InRecompiledSolve() && SBX_GET(native_car_physics); }
+bool On() { return SBX_GET(native_car_physics); }
 
 constexpr float kNoCap = 3.4028234663852886e+38f;  // Speed and spin caps after a reset.
 constexpr float kGravity = -9.8f;                  // m/s^2
@@ -34,25 +34,11 @@ constexpr uint32_t kIdentityQuaternion = 0x82628100;
 // Flush-to-zero off, as the original sets it before each scalar float step.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// Guest stack space for the vector library's temporaries, from +80 of a frame
-// of the original's size.
-template <typename T, uint32_t kFrameSize>
-class GuestFrame {
-  static_assert(80 + sizeof(T) <= kFrameSize);
-
- public:
-  explicit GuestFrame(Guest& g) : frame_(g.ctx, kFrameSize), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
-
 // --- Vector library: each returns the vector it wrote (r3) ---
 
 const Vector* Copy(Guest& g, Vector* to, const Vector* from) {
-  const Vector* result = At<Vector>(g.Call(sub_82291B20, to, from));
+  *to = *from;  // Vector::Copy
+  const Vector* result = to;
   Scalar(g);
   return result;
 }
@@ -114,7 +100,7 @@ double Sqrt(Guest& g, double v) {
 }
 
 void SetIdentity(Guest& g, Matrix* matrix) {
-  g.Call(sub_82291120, matrix);
+  game::MatrixSetIdentity(matrix);
   Scalar(g);
 }
 void SetTranslation(Guest& g, Matrix* matrix, const Vector* v) {
@@ -132,7 +118,7 @@ const Vector* InverseRotate(Guest& g, Vector* out, const Matrix* matrix, const V
   return result;
 }
 void Multiply(Guest& g, Matrix* out, const Matrix* a, const Matrix* b) {
-  g.Call(sub_822913C8, out, a, b);
+  g.Call(sub_82290FD8, out, b, a);  // Matrix::Multiply, reversed
   Scalar(g);
 }
 void FromQuaternion(Guest& g, Matrix* matrix, const Vector* rotation) {
@@ -153,37 +139,36 @@ const Vector* QuaternionMultiply(Guest& g, Vector* out, const Vector* a, const V
 
 // Rigid body accessors and setters in other files.
 const Vector* PointVelocity(Guest& g, Vector* out, RigidBody* body, const Vector* point) {
-  const Vector* result = At<Vector>(g.Call(sub_820B6760, out, body, point));
+  const Vector* result = game::RigidBodyPointVelocity(g, out, body, point);
   Scalar(g);
   return result;
 }
 void SetMass(Guest& g, RigidBody* body, double mass) {
-  g.ctx.f1.f64 = mass;
-  g.Call(sub_820B6530, body);
+  game::RigidBodySetMass(g, body, double(mass));
   Scalar(g);
 }
 void SetGravity(Guest& g, RigidBody* body, const Vector* gravity) {
-  g.Call(sub_820B64D8, body, gravity);
+  game::RigidBodySetGravity(g, body, gravity);
   Scalar(g);
 }
 void SetCenterOfMass(Guest& g, RigidBody* body, const Vector* offset) {
-  g.Call(sub_820B6670, body, offset);
+  game::RigidBodySetCenterOfMass(g, body, offset);
   Scalar(g);
 }
 void SetVelocity(Guest& g, RigidBody* body, const Vector* velocity) {
-  g.Call(sub_820B70D8, body, velocity);
+  game::RigidBodySetVelocity(g, body, velocity);
   Scalar(g);
 }
 void SetInertia(Guest& g, RigidBody* body, const Vector* inertia) {
-  g.Call(sub_820B7120, body, inertia);
+  game::RigidBodySetInertia(g, body, inertia);
   Scalar(g);
 }
 void SetOrientation(Guest& g, RigidBody* body, const Vector* rotation) {
-  g.Call(sub_820B7088, body, rotation);
+  game::RigidBodySetOrientation(g, body, const_cast<Vector*>(rotation));
   Scalar(g);
 }
 
-// Rounded once from the double result, as the game's fnmsubs.
+// 1 - a * b, rounded once from the double result.
 float OneMinus(double a, double b) { return -float(std::fma(a, b, -1.0)); }
 
 bool IsFixed(const RigidBody* body) { return body->fixed != 0; }
@@ -405,14 +390,9 @@ const Vector* game::RigidBodyFrictionImpulse(Guest& g, Vector* out, RigidBody* b
   return out;
 }
 
-// With a fixed body the original reads its angular term from stack memory it
-// never wrote, so that case stays recompiled.
-bool game::RigidBodyContactImpulseWithIsNative(const RigidBody* a, const RigidBody* b) {
-  return a->fixed != 1 && b->fixed != 1;
-}
-
-// RigidBody::ContactImpulseWith: 0.0 when the bodies are parting. Neither body
-// may be fixed.
+// RigidBody::ContactImpulseWith: 0.0 when the bodies are parting. A fixed
+// body's angular term is never written: the sum reads what its frame slot
+// held, as the original does.
 float game::RigidBodyContactImpulseWith(Guest& g, RigidBody* a, const Vector* point,
                                         const Vector* normal, RigidBody* b) {
   struct Locals {
@@ -435,16 +415,20 @@ float game::RigidBodyContactImpulseWith(Guest& g, RigidBody* a, const Vector* po
   }
   // Each body's ((r x n) I^-1) x r.
   t->angular_a.w = 0.0f;
-  Difference(g, &t->r, point, &a->unknown_16);
-  Copy(g, &t->angular_a, Cross(g, &t->crossed, &t->r, normal));
-  Copy(g, &t->angular_a, Rotate(g, &t->crossed, &a->world_inverse_inertia, &t->angular_a));
-  Copy(g, &t->angular_a, Cross(g, &t->crossed, &t->angular_a, &t->r));
+  if (a->fixed != 1) {
+    Difference(g, &t->r, point, &a->unknown_16);
+    Copy(g, &t->angular_a, Cross(g, &t->crossed, &t->r, normal));
+    Copy(g, &t->angular_a, Rotate(g, &t->crossed, &a->world_inverse_inertia, &t->angular_a));
+    Copy(g, &t->angular_a, Cross(g, &t->crossed, &t->angular_a, &t->r));
+  }
   t->angular_b.w = 0.0f;
-  Difference(g, &t->r, point, &b->unknown_16);
-  Copy(g, &t->angular_b, Cross(g, &t->crossed, &t->r, normal));
-  Rotate(g, &t->turned, &b->world_inverse_inertia, &t->angular_b);
-  Copy(g, &t->angular_b, &t->turned);
-  Copy(g, &t->angular_b, Cross(g, &t->crossed, &t->angular_b, &t->r));
+  if (b->fixed != 1) {
+    Difference(g, &t->r, point, &b->unknown_16);
+    Copy(g, &t->angular_b, Cross(g, &t->crossed, &t->r, normal));
+    Rotate(g, &t->turned, &b->world_inverse_inertia, &t->angular_b);
+    Copy(g, &t->angular_b, &t->turned);
+    Copy(g, &t->angular_b, Cross(g, &t->crossed, &t->angular_b, &t->r));
+  }
 
   Add(g, &t->angular_a, &t->angular_b);
   const double angular = Dot(g, &t->angular_a, normal);
@@ -636,10 +620,6 @@ extern "C" REX_FUNC(sub_820B7168) {
   SBX_RIGID_BODY_FALLBACK(sub_820B7168)
   RigidBody* a = At<RigidBody>(ctx.r3.u32);
   RigidBody* b = At<RigidBody>(ctx.r6.u32);
-  if (!game::RigidBodyContactImpulseWithIsNative(a, b)) {
-    __imp__sub_820B7168(ctx, base);
-    return;
-  }
   ctx.f1.f64 = double(game::RigidBodyContactImpulseWith(g, a, At<Vector>(ctx.r4.u32),
                                                         At<Vector>(ctx.r5.u32), b));
 }

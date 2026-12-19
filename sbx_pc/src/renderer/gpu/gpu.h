@@ -467,6 +467,22 @@ class Pipeline {
   bool compute_ = false;
 };
 
+// ---- GPU timing ----
+
+// Timestamp slots: command lists write the GPU's clock into them, and the
+// device reads them once the lists' submission is done.
+class TimestampPool {
+ public:
+  virtual ~TimestampPool() = default;
+  uint32_t count() const { return count_; }
+  // Nanoseconds per tick.
+  double period_ns() const { return period_ns_; }
+
+ protected:
+  uint32_t count_ = 0;
+  double period_ns_ = 0;
+};
+
 // ---- Commands ----
 
 enum class LoadOp : uint32_t { kLoad, kClear, kDontCare };
@@ -529,6 +545,10 @@ struct TextureCopy {
 struct TextureBlit {
   TextureSubresource src, dst;
   Offset3D src_offsets[2], dst_offsets[2];
+};
+
+struct BufferCopy {
+  uint64_t src_offset = 0, dst_offset = 0, size = 0;
 };
 
 struct ClearRange {
@@ -596,7 +616,18 @@ class CommandList {
   virtual void ClearDepthStencilTexture(Texture* texture, Layout layout, float depth,
                                         uint32_t stencil, const ClearRange& range) = 0;
   virtual void UpdateBuffer(Buffer* buffer, uint64_t offset, uint64_t size, const void* data) = 0;
+  // Buffer to buffer (kBufferCopySource to kBufferCopyDest). Later reads
+  // need a barrier from kAccessTransferWrite (D3D12: the destination is left
+  // in its common state, for the next list to promote).
+  virtual void CopyBuffer(Buffer* src, Buffer* dst, std::span<const BufferCopy> regions) = 0;
   virtual void FillBuffer(Buffer* buffer, uint64_t offset, uint64_t size, uint32_t value) = 0;
+
+  // GPU timing. Reset before the slots are written in a list (not inside
+  // BeginRendering); a slot gets the time the GPU finished everything before
+  // it; Resolve after the list's last write (D3D12 copies them out then).
+  virtual void ResetTimestamps(TimestampPool* pool, uint32_t first, uint32_t count) {}
+  virtual void WriteTimestamp(TimestampPool* pool, uint32_t index) {}
+  virtual void ResolveTimestamps(TimestampPool* pool, uint32_t first, uint32_t count) {}
 
   // Work recorded straight into the API's list by another library (the
   // upscalers' SDKs). BeginNative records the barriers asked for so far and
@@ -696,6 +727,18 @@ class Device {
   virtual void ResetCommandList(CommandList* commands) = 0;
   void Destroy(CommandList* commands) { Untrack(commands), DoDestroy(commands); }
 
+  // `count` timestamp slots; null where the device or its queue can't time.
+  TimestampPool* CreateTimestampPool(uint32_t count) {
+    return Track(DoCreateTimestampPool(count), Kind::kTimestampPool);
+  }
+  void Destroy(TimestampPool* pool) { Untrack(pool), DoDestroy(pool); }
+  // Slots [first, first + count) in ticks, once the lists that wrote them
+  // are done (and resolved them). False if any isn't there.
+  virtual bool ReadTimestamps(TimestampPool* pool, uint32_t first, uint32_t count,
+                              uint64_t* ticks) {
+    return false;
+  }
+
   // Recorded, submitted and waited for at once (start-up uploads).
   virtual CommandList* BeginImmediate() = 0;
   virtual void SubmitImmediate(CommandList* commands) = 0;
@@ -719,6 +762,7 @@ class Device {
           case Kind::kPipelineLayout: DoDestroy(static_cast<PipelineLayout*>(object)); break;
           case Kind::kBindingLayout: DoDestroy(static_cast<BindingLayout*>(object)); break;
           case Kind::kBindingPool: DoDestroy(static_cast<BindingPool*>(object)); break;
+          case Kind::kTimestampPool: DoDestroy(static_cast<TimestampPool*>(object)); break;
           case Kind::kView: DoDestroy(static_cast<TextureView*>(object)); break;
           case Kind::kSampler: DoDestroy(static_cast<Sampler*>(object)); break;
           case Kind::kShader: DoDestroy(static_cast<Shader*>(object)); break;
@@ -745,6 +789,8 @@ class Device {
   virtual Pipeline* DoCreateComputePipeline(const ComputePipelineDesc& desc) = 0;
   virtual BindingPool* DoCreateBindingPool(const BindingPoolDesc& desc) = 0;
   virtual CommandList* DoCreateCommandList() = 0;
+  virtual TimestampPool* DoCreateTimestampPool(uint32_t count) { return nullptr; }
+  virtual void DoDestroy(TimestampPool* pool) { delete pool; }
   virtual void DoDestroy(Buffer* buffer) = 0;
   virtual void DoDestroy(Texture* texture) = 0;
   virtual void DoDestroy(TextureView* view) = 0;
@@ -765,6 +811,7 @@ class Device {
     kPipelineLayout,
     kBindingLayout,
     kBindingPool,
+    kTimestampPool,
     kView,
     kSampler,
     kShader,

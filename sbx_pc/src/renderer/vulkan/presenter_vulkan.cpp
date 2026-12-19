@@ -15,7 +15,6 @@
 #include "base/settings.h"
 
 #include <SDL3/SDL_vulkan.h>
-#include <fmt/format.h>
 
 #include <algorithm>
 #include <array>
@@ -24,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <format>
 
 SBX_SETTING_DECLARE(bool, hdr);  // renderer/renderer.cpp
 
@@ -81,6 +81,7 @@ class VulkanPresenter final : public Presenter {
   bool EndFrame(uint32_t frame, gpu::Texture* shown, gpu::Extent2D shown_extent,
                 gpu::CommandList* uploads, const overlay::FrameInfo& overlay_frame) override;
   void WaitIdle() override { vk::vkQueueWaitIdle(queue_); }
+  bool device_lost() const override { return device_lost_; }
 
  private:
   bool CreateDevice();
@@ -91,6 +92,8 @@ class VulkanPresenter final : public Presenter {
   void UpdateHdrMetadata();
 
   bool validation_ = false;
+  bool device_lost_ = false;
+  uint64_t lost_submits_ = 0;
   SDL_Window* window_ = nullptr;
   VkInstance instance_ = VK_NULL_HANDLE;
   PFN_vkGetInstanceProcAddr get_instance_proc_addr_ = nullptr;
@@ -136,7 +139,7 @@ std::string VulkanPresenter::OnWindowCreated(SDL_Window* window) {
   auto get_instance_proc_addr =
       reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
   if (!get_instance_proc_addr || !vk::LoadGlobal(get_instance_proc_addr)) {
-    return finish(fmt::format("no Vulkan loader: {}", SDL_GetError()));
+    return finish(std::format("no Vulkan loader: {}", SDL_GetError()));
   }
   get_instance_proc_addr_ = get_instance_proc_addr;
   Uint32 extension_count = 0;
@@ -183,13 +186,13 @@ std::string VulkanPresenter::OnWindowCreated(SDL_Window* window) {
     result = vk::vkCreateInstance(&info, nullptr, &instance_);
   }
   if (result != VK_SUCCESS) {
-    return finish(fmt::format("vkCreateInstance: {}", int(result)));
+    return finish(std::format("vkCreateInstance: {}", int(result)));
   }
   if (!vk::LoadInstance(instance_)) {
     return finish("missing instance functions");
   }
   if (!SDL_Vulkan_CreateSurface(window, instance_, nullptr, &surface_)) {
-    return finish(fmt::format("SDL_Vulkan_CreateSurface: {}", SDL_GetError()));
+    return finish(std::format("SDL_Vulkan_CreateSurface: {}", SDL_GetError()));
   }
   return {};
 }
@@ -723,6 +726,7 @@ bool VulkanPresenter::EndFrame(uint32_t index, gpu::Texture* shown, gpu::Extent2
                                &barrier);
     }
   }
+  FrameEnding(&frame.list);
   vk::vkEndCommandBuffer(commands);
 
   vk::vkResetFences(device_, 1, &frame.done);
@@ -744,7 +748,16 @@ bool VulkanPresenter::EndFrame(uint32_t index, gpu::Texture* shown, gpu::Extent2
   command_buffers[submit.commandBufferCount++] = commands;
   submit.pCommandBuffers = command_buffers;
   if (VkResult result = vk::vkQueueSubmit(queue_, 1, &submit, frame.done); result != VK_SUCCESS) {
-    SBX_LOG_ERROR("renderer: vkQueueSubmit: {}", int(result));
+    // The device lost: logged once (the renderer makes it again), not every frame.
+    if (result == VK_ERROR_DEVICE_LOST) {
+      if (!device_lost_) {
+        SBX_LOG_ERROR("renderer: the GPU device was lost (vkQueueSubmit: VK_ERROR_DEVICE_LOST)");
+      }
+      device_lost_ = true;
+      lost_submits_++;
+    } else {
+      SBX_LOG_ERROR("renderer: vkQueueSubmit: {}", int(result));
+    }
   }
   if (acquired) {
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -754,6 +767,9 @@ bool VulkanPresenter::EndFrame(uint32_t index, gpu::Texture* shown, gpu::Extent2
     present.pSwapchains = &swapchain_;
     present.pImageIndices = &image_index;
     VkResult result = vk::vkQueuePresentKHR(queue_, &present);
+    if (result == VK_ERROR_DEVICE_LOST) {
+      device_lost_ = true;
+    }
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
       swapchain_stale_ = true;
     }

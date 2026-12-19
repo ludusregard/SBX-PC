@@ -4,13 +4,23 @@
 /assets/*
 !/assets/PATCH_DATA/
 !/assets/ADDON_DATA/
+# The launcher's ITC install tables (address and id maps, not game data).
+!/assets/REMAP/
 # Packs hosted on mod mirrors, not in git: the BC7 car textures and the
 # re-encoded movies (the language movies are in the essential pack).
 /assets/PATCH_DATA/BUILD/TXR/BUILD/CARS/*/TEXTURES/
 /assets/PATCH_DATA/TXR/MOVIE/
 /assets/ADDON_DATA/LANGUAGE/*/MOVIE/
+# Courses made from the player's own copy of another game (sbxr port-course).
+/assets/PATCH_DATA/BUILD/TXR/BUILD_CRS/KD3_*/
+/assets/ADDON_DATA/kd3_*/
+# Engine sounds made from the player's own disc (sbxr vehicle-audio).
+/assets/ADDON_DATA/VEHICLE_AUDIO/
 # Not ready to ship yet (the HD character portraits need more work).
 /assets/PATCH_DATA/BUILD/TXR/BUILD/UI/TEXTURES/
+
+# A self-referencing link some tool left in the repo root.
+/sbx
 
 # Build output
 /sbx_pc/out/
@@ -31,6 +41,8 @@
 .vs/
 .vscode/
 __pycache__/
+*.orig
+*.rej
 rexglue-sdk
 
 # Microsoft Excel temporary/lock files

@@ -139,11 +139,12 @@ struct InputSetUp {
   u32_be unknown_4;
 };
 
-// A handler as the message dispatcher takes it, on the stack.
+// A handler: a member functor as the message dispatcher and the state
+// machines (HandlerVtables::kMember) call it.
 struct MessageFunctor {
   u32_be vtable;
   u32_be object;
-  u32_be target;
+  u32_be target;  // The function called on the object.
 };
 GUEST_SIZE(MessageFunctor, 12);
 
@@ -283,6 +284,23 @@ GUEST_OFFSET(ActionMapper, bound, 2884);
 GUEST_OFFSET(ActionMapper, player, 2888);
 GUEST_SIZE(ActionMapper, 2896);
 
+// Its vtable slots (r4 an action's id).
+struct ActionMapperSlots {
+  static constexpr uint32_t kReset = 1;
+  static constexpr uint32_t kSetThreshold = 2;
+  static constexpr uint32_t kSetRepeatObject = 3;
+  static constexpr uint32_t kSetRepeat = 4;
+  static constexpr uint32_t kAnalogValue = 5;  // The action's value through its curve (f1).
+  static constexpr uint32_t kSetCurveObject = 6;
+  static constexpr uint32_t kSetCurve = 7;
+  static constexpr uint32_t kHeld = 8;
+  static constexpr uint32_t kPressed = 10;  // Pressed this tick.
+  static constexpr uint32_t kReleased = 11;
+  static constexpr uint32_t kFired = 12;  // Pressed, or repeating while held.
+  static constexpr uint32_t kRawMaximum = 13;
+  static constexpr uint32_t kAnalogRaw = 14;
+};
+
 // One entry per controller.
 struct ActionMapperEntry {
   ptr<ActionMapper> mapper;
@@ -341,5 +359,24 @@ bool InputProcessorAnyPressed(const InputProcessor* processor, uint32_t mask);
 // RacerControl::DriveByAi (sub_8215D8B8): stop nonzero holds the car, unless
 // the race holds the records.
 void RacerDriveByAi(guest::Guest& g, uint32_t vehicle, uint32_t stop);
+uint32_t InputProcessorConstruct(InputProcessor* processor);  // sub_825729F8
+void CarInputsDestroy(guest::Guest& g);  // sub_82102488
+void AiDriverSetup(guest::Guest& g, uint32_t racer, int32_t item, bool hold);
+uint32_t ClientListCount(ClientList* list, uint32_t type, bool add);
+ClientNode* ClientListFind(uint32_t type, uint32_t n);
+// ActionMappers::Init (sub_8209F568)
+void ActionMappersInit(guest::Guest& g, uint32_t owner, uint32_t index);
+InputManager* InputCreate(guest::Guest& g, const InputSetUp* setup);
+bool ProcessorPressedOrRepeat(const InputProcessor* processor, uint32_t mask);
+// InputProcessor::~InputProcessor (sub_82572A38)
+void InputProcessorDestroy(guest::Guest& g, InputProcessor* processor);
+
+// --- game/app_start_up.cpp ---
+
+// sub_82577928: the 16-byte entry four past `*index` in `table`, copied to `out`.
+void CopyTableEntry(Vector* out, const Vector* table, const guest::i32_be* index);
+
+// ActionMapper::Unbind (sub_8210B4B0)
+void ActionMapperUnbind(guest::Guest& g, ActionMapper* mapper);
 
 }  // namespace game

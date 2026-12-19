@@ -2,6 +2,7 @@
 // its transition table.
 
 #include "base/settings.h"
+#include "game/ai_drivers.h"
 #include "game/input.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
@@ -88,7 +89,7 @@ constexpr Transition kTransitions[] = {
 }  // namespace
 
 // RaceFlow::Init
-void Init(RaceFlow* flow) {
+void Init(Guest& g, RaceFlow* flow) {
   flow->machine.state = RaceState::kStart;
   flow->step = 0;
   if (At<RaceData>(*At<u32_be>(kRaceDataPointer))->play_mode == game::RaceData::kPlaySystemLink) {
@@ -98,13 +99,23 @@ void Init(RaceFlow* flow) {
     flow->first_player = 0;
     flow->second_player = 1;
   }
-  AddTransitions(&flow->machine, guest::AddressOf(flow), kTransitions);
+  static constexpr game::FunctorSlots kSlots[] = {
+      {356, 1476}, {2372, 708}, {2436, 2180}, {2500, 772}, {2564, 1540}, {164, 836}, {2628, 1924},
+      {484, 900}, {2692, 1604}, {2756, 964}, {228, 2116}, {2820, 1028}, {2884, 1668}, {2948, 1092},
+      {3012, 1988}, {3076, 1156}, {3140, 612}, {420, 1220}, {3204, 2244}, {292, 1284},
+      {3268, 1796}, {3332, 1348}, {3396, 2052}, {548, 1412}, {3460, 1860}, {100, 644}, {2916, 676},
+      {132, 740}, {2404, 804}, {3428, 868}, {196, 932}, {2468, 996}, {260, 1060}, {2980, 1124},
+      {2532, 1188}, {3236, 1252}, {2596, 1316}, {3044, 1380}, {2660, 1444}, {3364, 1508},
+      {2724, 1572}, {3108, 1636}, {324, 1700}, {2788, 1764}, {388, 1828}, {3300, 1892},
+      {2852, 1956}, {3172, 2020}, {2340, 2084}, {2308, 2148}, {452, 2212}, {516, 2276},
+      {580, 1732}};
+  AddTransitionsOnFrame(g, &flow->machine, guest::AddressOf(flow), kTransitions, kSlots, 3600);
 }
 
 // CarInputs::ClearAll
 void ClearCarInputs(Guest& g) {
   for (int car = 0; car < Vehicles::kCount; car++) {
-    g.Call(sub_820C9488, uint32_t(*guest::Element<u32_be>(kCarInputs, uint32_t(car))));  // CarInput::Clear
+    game::ClearCarInput(At<CarInput>((uint32_t(*guest::Element<u32_be>(kCarInputs, uint32_t(car))))));  // CarInput::Clear
   }
 }
 
@@ -116,6 +127,7 @@ void OnAbort(Guest& g, RaceFlow* flow) {
 
 // RaceFlow::AiUnlessFlagged
 void DriveRacersByAi(Guest& g) {
+  guest::StackFrame frame(g.ctx, 128);  // The original's, so DriveByAi's frame sits as it did.
   for (int32_t i = 0; i < game::RaceRacerCount(); i++) {
     const RaceRacers* manager = At<RaceRacers>(*At<u32_be>(kRaceRacers));
     const uint32_t vehicle = manager->racers[i]->vehicle;
@@ -163,5 +175,5 @@ extern "C" REX_FUNC(sub_8215DB80) {
 // RaceFlow::Init: r3 the flow.
 extern "C" REX_FUNC(sub_8215E9A8) {
   SBX_RACE_FLOW_FALLBACK(sub_8215E9A8)
-  game::race_flow::Init(guest::At<game::RaceFlow>(ctx.r3.u32));
+  game::race_flow::Init(g, guest::At<game::RaceFlow>(ctx.r3.u32));
 }

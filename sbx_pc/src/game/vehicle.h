@@ -160,7 +160,7 @@ struct Vehicle {
   ptr<Car> car;  // The racer's car it was set up from.
   SurfaceGrip front_grip[9];  // By surface (Vehicle::SetUpSurfaceGrip).
   SurfaceGrip rear_grip[9];
-  u32_be in_world;  // Cleared when it's taken out of the collision world.
+  u32_be owner_flags;  // Who drives it: 0x1 this console's player, 0x80 the second (or the other console's), 0x8 traffic, 0x100 hidden; 0 out of the collision world.
   u32_be contact_flags;  // This tick's contacts (kTouched..., kLanded; TrackCollision::Tick).
   uint8_t unknown_6156[4];
   VehicleTrackState track_state;  // Kept by the replay's snapshots.
@@ -176,7 +176,7 @@ GUEST_OFFSET(Vehicle, wheel_route_positions, 5328);
 GUEST_OFFSET(Vehicle, car, 5712);
 GUEST_OFFSET(Vehicle, front_grip, 5716);
 GUEST_OFFSET(Vehicle, rear_grip, 5932);
-GUEST_OFFSET(Vehicle, in_world, 6148);
+GUEST_OFFSET(Vehicle, owner_flags, 6148);
 GUEST_OFFSET(Vehicle, track_state, 6160);
 
 struct PowerCurvePoint {
@@ -235,6 +235,8 @@ struct CameraCurve {
 };
 GUEST_SIZE(CameraCurve, 724);
 constexpr uint32_t kCameraCurves = 0x825F0E98;
+// CameraCurve::Load (sub_820BFB20): curve `index` of kCameraCurves.
+void CameraCurveLoad(guest::Guest& g, CameraCurve* curve, uint32_t index, uint32_t word);
 
 // Vehicles::Create
 struct Vehicles {
@@ -251,6 +253,11 @@ void RigidBodySetCenterOfMass(guest::Guest& g, RigidBody* body, const Vector* of
 float RigidBodyMaxSpeed(const RigidBody* body);
 Vector* RigidBodyPointVelocity(guest::Guest& g, Vector* out, const RigidBody* body,
                                const Vector* point);
+// RigidBody::AddForce (sub_820B67F8), AddTorque (sub_820B6800) and
+// SetCenterOfMassPosition (sub_820B7050).
+void RigidBodyAddForce(guest::Guest& g, RigidBody* body, const Vector* force);
+void RigidBodyAddTorque(guest::Guest& g, RigidBody* body, const Vector* torque);
+void RigidBodySetCenterOfMassPosition(guest::Guest& g, RigidBody* body, const Vector* position);
 void RigidBodyAddForceAt(guest::Guest& g, RigidBody* body, const Vector* force,
                          const Vector* point);
 uint32_t RigidBodyAddTorqueAt(guest::Guest& g, RigidBody* body, const Vector* force,
@@ -267,6 +274,7 @@ CollisionObject* ContactOtherObject(const Contact* contact);
 Contact* ContactNext(const Contact* contact, uint32_t groups);
 Vehicle* VehicleGet(uint32_t index);
 float VehicleDistancePerFrame(guest::Guest& g, const Vehicle* vehicle);
+float VehicleSpeedKmh(const Vehicle* vehicle);  // Vehicle::GetSpeedKmh, sub_820BFF60
 double VehicleWheelSlipSpeed(guest::Guest& g, VehicleDynamics* vehicle, uint32_t wheel, uint32_t frame_size);
 float VehicleWheelSlip(guest::Guest& g, VehicleDynamics* vehicle, uint32_t wheel, double threshold);
 RoutePosition* VehicleWheelRoutePosition(Vehicle* vehicle, uint32_t wheel);
@@ -290,5 +298,9 @@ void VehicleTick(guest::Guest& g, Vehicle* vehicle, uint32_t racer, Car* car, bo
 // PowerCurve::ShiftPeak (sub_820CDF98): `shift` is in 100 rpm steps.
 void PowerCurveFromStage(guest::Guest& g, PowerCurve* curve, const EngineStage* stage);
 void PowerCurveShift(guest::Guest& g, PowerCurve* curve, int32_t shift);
+void VehiclesCreate(guest::Guest& g);
+void VehiclesDestroy(guest::Guest& g);
+void LinkTrackPositions(guest::Guest& g, Vehicle* vehicle);
+void VehicleRemoveFromWorld(guest::Guest& g, Vehicle* vehicle);
 
 }  // namespace game

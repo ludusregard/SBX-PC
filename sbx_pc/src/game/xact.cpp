@@ -15,6 +15,37 @@ using guest::i16_be;
 using guest::u16_be;
 using guest::u32_be;
 
+// The wave entry the game reads directly (its getters at the end).
+struct XACTWaveEntry {
+  u32_be unknown_0;
+  uint8_t unknown_4[20];
+  u32_be play_length;
+  u32_be loop_start;
+  u32_be loop_length;
+};
+
+// The objects the shared getter at the end reads (XACT's and the game's
+// framework interface): the word at +88.
+struct WordAt88Object {
+  uint8_t unknown_0[88];
+  u32_be word;
+};
+GUEST_OFFSET(WordAt88Object, word, 88);
+
+bool On() { return SBX_GET(native_xact); }
+
+}  // namespace
+
+// XACT's own objects and helpers run only inside XACT, whose engine isn't
+// made with the cue runtime on (xact_runtime.cpp); tools/derex/reach.py checks
+// that nothing else reaches them. The game's getters XACT shares (at the end)
+// are live.
+// reach: unused with native_audio_runtime (only from
+// sub_825A74F0, sub_825A88C0, sub_825A75F0, sub_825A83A8, sub_825AC9E8, sub_825ACD00,
+// sub_825B16D8, sub_825B2478, sub_825B4318, sub_825B8E70, sub_825BAC80, sub_825B1708,
+// sub_825B5E98, sub_825AA498, sub_825AB208, sub_825ACBA0, sub_825AD9B8, sub_825BD8F8)
+namespace {
+
 // A vtable and a ring link (to itself while alone).
 struct EventNode {
   u32_be vtable;
@@ -154,16 +185,6 @@ struct XACTTrackInstance {
 };
 GUEST_OFFSET(XACTTrackInstance, event, 48);
 
-struct XACTWaveEntry {
-  u32_be unknown_0;
-  uint8_t unknown_4[20];
-  u32_be play_length;
-  u32_be loop_start;
-  u32_be loop_length;
-};
-
-bool On() { return SBX_GET(native_xact); }
-
 void ConstructSettingsBase(XACTGlobalSettings* settings, uint32_t owner) {
   settings->owner = owner;
   settings->vtable = 0x82072658;
@@ -204,6 +225,7 @@ extern "C" REX_FUNC(sub_82587918) {  // XACTWaveEntry::XACTWaveEntry
   At<XACTWaveEntry>(ctx.r3.u32)->unknown_0 = 0;
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825A74F0) {  // XACTVariable::XACTVariable
   SBX_XACT_FALLBACK(sub_825A74F0)
   XACTVariable* variable = At<XACTVariable>(ctx.r3.u32);
@@ -219,11 +241,13 @@ extern "C" REX_FUNC(sub_825A74F0) {  // XACTVariable::XACTVariable
   variable->unknown_244 = -1;
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825A88C0) {  // XACTGlobalSettingsBase::XACTGlobalSettingsBase
   SBX_XACT_FALLBACK(sub_825A88C0)
   ConstructSettingsBase(At<XACTGlobalSettings>(ctx.r3.u32), ctx.r4.u32);
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825A75F0) {  // XACTGlobalSettings::XACTGlobalSettings
   SBX_XACT_FALLBACK(sub_825A75F0)
   XACTGlobalSettings* settings = At<XACTGlobalSettings>(ctx.r3.u32);
@@ -234,6 +258,7 @@ extern "C" REX_FUNC(sub_825A75F0) {  // XACTGlobalSettings::XACTGlobalSettings
   }
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825A83A8) {  // XACTNodePool::XACTNodePool
   SBX_XACT_FALLBACK(sub_825A83A8)
   XACTNodePool* pool = At<XACTNodePool>(ctx.r3.u32);
@@ -243,6 +268,7 @@ extern "C" REX_FUNC(sub_825A83A8) {  // XACTNodePool::XACTNodePool
   }
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825AC9E8) {  // XACTSoundBankBase::XACTSoundBankBase
   SBX_XACT_FALLBACK(sub_825AC9E8)
   XACTSoundBank* bank = At<XACTSoundBank>(ctx.r3.u32);
@@ -258,6 +284,7 @@ extern "C" REX_FUNC(sub_825AC9E8) {  // XACTSoundBankBase::XACTSoundBankBase
   }
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825ACD00) {  // XACTSoundBank::XACTSoundBank
   SBX_XACT_FALLBACK(sub_825ACD00)
   XACTSoundBank* bank = At<XACTSoundBank>(ctx.r3.u32);
@@ -272,6 +299,7 @@ extern "C" REX_FUNC(sub_825ACD00) {  // XACTSoundBank::XACTSoundBank
   ctx.r3.u64 = AddressOf(bank);
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825B16D8) {  // XACTFader::XACTFader
   SBX_XACT_FALLBACK(sub_825B16D8)
   XACTFader* fader = At<XACTFader>(ctx.r3.u32);
@@ -283,11 +311,13 @@ extern "C" REX_FUNC(sub_825B16D8) {  // XACTFader::XACTFader
   fader->unknown_12[1] = 0;
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825B2478) {  // XACTWaveBankRoot::XACTWaveBankRoot
   SBX_XACT_FALLBACK(sub_825B2478)
   ConstructWaveBankRoot(At<XACTWaveBank>(ctx.r3.u32), ctx.r4.u32);
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825B4318) {  // XACTWaveBankBase::XACTWaveBankBase
   SBX_XACT_FALLBACK(sub_825B4318)
   XACTWaveBank* bank = At<XACTWaveBank>(ctx.r3.u32);
@@ -298,6 +328,7 @@ extern "C" REX_FUNC(sub_825B4318) {  // XACTWaveBankBase::XACTWaveBankBase
   ctx.r3.u64 = AddressOf(bank);
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825B8E70) {  // XACTInMemoryWave::XACTInMemoryWave
   SBX_XACT_FALLBACK(sub_825B8E70)
   XACTInMemoryWave* wave = At<XACTInMemoryWave>(ctx.r3.u32);
@@ -313,6 +344,7 @@ extern "C" REX_FUNC(sub_825B8E70) {  // XACTInMemoryWave::XACTInMemoryWave
 }
 
 // XACTTrackInstance::XACTTrackInstance
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825BAC80) {
   SBX_XACT_FALLBACK(sub_825BAC80)
   XACTTrackInstance* instance = At<XACTTrackInstance>(ctx.r3.u32);
@@ -331,17 +363,20 @@ extern "C" REX_FUNC(sub_825BAC80) {
   instance->unknown_60 = 0;
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825B1708) {  // XACTFader::~XACTFader
   SBX_XACT_FALLBACK(sub_825B1708)
   At<XACTFader>(ctx.r3.u32)->vtable = 0x82072E44;
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825B5E98) {  // XACTEvent::~XACTEvent
   SBX_XACT_FALLBACK(sub_825B5E98)
   At<EventNode>(ctx.r3.u32)->vtable = kEventVtable;
 }
 
 // XACTCue::DetachSound
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825AA498) {
   SBX_XACT_FALLBACK(sub_825AA498)
   XACTCue* cue = At<XACTCue>(ctx.r3.u32);
@@ -350,6 +385,7 @@ extern "C" REX_FUNC(sub_825AA498) {
 }
 
 // XACTCue::MakeInstanceVariable: returns S_OK.
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825AB208) {
   SBX_XACT_FALLBACK(sub_825AB208)
   g.Call(sub_825AB0F8, ctx.r3.u32, 0u, 0u, 1u);
@@ -357,11 +393,13 @@ extern "C" REX_FUNC(sub_825AB208) {
 }
 
 // XACTSoundBank::AddListener and XACTWaveBank::AddListener
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825ACBA0) {
   SBX_XACT_FALLBACK(sub_825ACBA0)
   g.Call(sub_825AEA28, &At<XACTSoundBank>(ctx.r3.u32)->engine);
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825AD9B8) {
   SBX_XACT_FALLBACK(sub_825AD9B8)
   g.Call(sub_825AEA28, &At<XACTWaveBank>(ctx.r3.u32)->engine);
@@ -387,7 +425,15 @@ extern "C" REX_FUNC(sub_8242B820) {  // MenuList::GetPreviousSelection (shared):
   ctx.r3.u64 = At<u32_be>(ctx.r3.u32)[5];
 }
 
+// reach: unused with native_audio_runtime
 extern "C" REX_FUNC(sub_825BD8F8) {  // XACTPlayWaveEvent::GetLoopCount
   SBX_XACT_FALLBACK(sub_825BD8F8)
   ctx.r3.u64 = At<uint8_t>(ctx.r3.u32)[52];
+}
+
+// The word at +88: a getter XACT shares with the game (slot 10 of the
+// framework's interface at 0x82000B00).
+extern "C" REX_FUNC(sub_825BD008) {
+  SBX_XACT_FALLBACK(sub_825BD008)
+  ctx.r3.u64 = At<WordAt88Object>(ctx.r3.u32)->word;
 }

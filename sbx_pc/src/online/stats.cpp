@@ -1,16 +1,18 @@
 // The game's Live stats reads and arbitration, answered with empty but
 // well-formed results. Signed in to Live, the game asks for its time-attack
 // rankings when it opens a lobby (sub_82149B80 -> sub_82147E38), on the
-// ranking screens and for ranked matches. ReXGlue answers with success and
-// writes nothing; the game never checks, sizes a buffer from stack garbage,
-// and reads a view through a null pointer at guest 0x8.
+// ranking screens and for ranked matches. The system answers with success and
+// writes nothing (offline_answers.h); the game never checks, sizes a buffer
+// from stack garbage, and reads a view through a null pointer at guest 0x8.
 //
 // TODO: real leaderboards over EOS stats.
 
+#include "online/offline_answers.h"
 #include "online/online.h"
 
 #include "guest.h"
 #include "hooks/guest_call.h"
+#include "hooks/native_calls.h"
 
 #include <algorithm>
 #include <map>
@@ -99,23 +101,24 @@ void CreateStatsEnumerator(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace
 
-#define SBX_ONLINE_OFF_PASSTHROUGH(name) \
-  if (!Enabled()) {                      \
-    __imp__##name(ctx, base);            \
-    return;                              \
+// With online off, the system's answer alone.
+#define SBX_ONLINE_OFF_ANSWER(answer) \
+  if (!Enabled()) {                   \
+    offline::answer(ctx, base);       \
+    return;                           \
   }
 
 // XUserCreateStatsEnumeratorByRank
 extern "C" REX_FUNC(sub_82292BE8) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292BE8);
+  SBX_ONLINE_OFF_ANSWER(AnswerCreateStatsEnumerator);
   CreateStatsEnumerator(ctx, base);
 }
 
 // XUserCreateStatsEnumeratorByXuid
 extern "C" REX_FUNC(sub_82292C48) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292C48);
+  SBX_ONLINE_OFF_ANSWER(AnswerCreateStatsEnumeratorByXuid);
   CreateStatsEnumerator(ctx, base);
 }
 
@@ -123,7 +126,7 @@ extern "C" REX_FUNC(sub_82292C48) {
 extern "C" REX_FUNC(sub_82293778) {
   REX_FUNC_PROLOGUE();
   if (!Enabled() || (ctx.r3.u32 & 0xFFFF0000) != kFirstHandle) {
-    __imp__sub_82293778(ctx, base);
+    hooks::NativeFiles_Enumerate(ctx, base);
     return;
   }
   std::lock_guard hold(Lock());
@@ -160,7 +163,7 @@ extern "C" REX_FUNC(sub_82293778) {
 // its own defaults when both are 0.
 extern "C" REX_FUNC(sub_82292B00) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_82292B00);
+  SBX_ONLINE_OFF_ANSWER(AnswerReadStats);
   const uint32_t xuid_count = std::min<uint32_t>(ctx.r4.u32, 64);
   const uint32_t xuids = ctx.r5.u32;
   const uint32_t spec_count = std::min<uint32_t>(ctx.r6.u32, kMaxSpecs);
@@ -169,7 +172,7 @@ extern "C" REX_FUNC(sub_82292B00) {
   const uint32_t results = ctx.r9.u32;
   const uint32_t room = size_address ? guest::LoadU32(base, size_address) : 0;
   const uint32_t caller = uint32_t(ctx.lr);
-  __imp__sub_82292B00(ctx, base);
+  offline::AnswerReadStats(ctx, base);
   const uint32_t result = ctx.r3.u32;
   if ((result != 0 && result != 997) || !results || !specs) return;
 
@@ -231,10 +234,10 @@ extern "C" REX_FUNC(sub_82292B00) {
 // overlapped): this PC as the only registrant.
 extern "C" REX_FUNC(sub_8255C208) {
   REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_PASSTHROUGH(sub_8255C208);
+  SBX_ONLINE_OFF_ANSWER(AnswerRegisterArbitration);
   const uint32_t size_address = ctx.r6.u32;
   const uint32_t results = ctx.r7.u32;
-  __imp__sub_8255C208(ctx, base);
+  offline::AnswerRegisterArbitration(ctx, base);
   const uint32_t result = ctx.r3.u32;
   if ((result != 0 && result != 997) || !results || !size_address ||
       guest::LoadU32(base, size_address) < 40) {

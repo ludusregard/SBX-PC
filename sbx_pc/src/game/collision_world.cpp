@@ -12,6 +12,7 @@
 #include "game/math.h"
 #include "game/physics.h"
 #include "game/track_collision.h"
+#include "game/vehicle.h"
 
 #include <cmath>
 
@@ -31,12 +32,11 @@ using guest::AddressOf;
 using guest::At;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
 using guest::ptr;
 using guest::u32_be;
 
-// Off while CollisionPair::Solve runs the recompiled solver (InRecompiledSolve),
-// so the stack the original reads stays the game's.
-bool On() { return !game::InRecompiledSolve() && SBX_GET(native_car_physics); }
+bool On() { return SBX_GET(native_car_physics); }
 
 // Writable globals.
 constexpr uint32_t kWorld = 0x826B2A68;       // CollisionWorld*.
@@ -82,21 +82,6 @@ constexpr uint32_t kArrayCount = 16;
 // Flush-to-zero off for scalar float steps.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// Guest stack temporaries from +80 of a frame of the original's size.
-template <typename T, uint32_t kFrameSize>
-class GuestFrame {
-  static_assert(80 + sizeof(T) <= kFrameSize);
-
- public:
-  explicit GuestFrame(Guest& g) : frame_(g.ctx, kFrameSize), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-  T* get() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
-
 // Read from the global each time, as the original does.
 CollisionWorld* World() { return *At<ptr<CollisionWorld>>(kWorld); }
 f32_be& Clock() { return *At<f32_be>(kClock); }
@@ -105,7 +90,8 @@ f32_be& LastStep() { return *At<f32_be>(kStep); }
 // --- Vector library and recompiled helpers
 
 const Vector* Copy(Guest& g, Vector* to, const Vector* from) {
-  const Vector* result = At<Vector>(g.Call(sub_82291B20, to, from));
+  *to = *from;  // Vector::Copy
+  const Vector* result = to;
   Scalar(g);
   return result;
 }
@@ -194,19 +180,20 @@ float Speed(Guest& g, RigidBody* body) {
   return speed;
 }
 void AddForce(Guest& g, RigidBody* body, const Vector* force) {
-  g.Call(sub_820B67F8, body, force);
+  game::RigidBodyAddForce(g, body, force);
   Scalar(g);
 }
 void AddTorque(Guest& g, RigidBody* body, const Vector* torque) {
-  g.Call(sub_820B6800, body, torque);
+  game::RigidBodyAddTorque(g, body, torque);
   Scalar(g);
 }
 void AddTorqueAt(Guest& g, RigidBody* body, const Vector* force, const Vector* point) {
-  g.Call(sub_820B6878, body, force, point);
+  (game::RigidBodyAddTorqueAt(g, body, force,
+                                          point));
   Scalar(g);
 }
 void SetCenterOfMassPosition(Guest& g, RigidBody* body, const Vector* position) {
-  g.Call(sub_820B7050, body, position);
+  game::RigidBodySetCenterOfMassPosition(g, body, position);
   Scalar(g);
 }
 float ShapeFriction(Guest& g, game::Shape* shape) {
@@ -215,25 +202,25 @@ float ShapeFriction(Guest& g, game::Shape* shape) {
   return float(g.ctx.f1.f64);
 }
 void Link(Guest& g, CollisionObject* object, ptr<CollisionObject>* list) {
-  g.Call(sub_820B7A90, object, list);
+  game::CollisionObjectLink(object, list);
 }
 void Unlink(Guest& g, CollisionObject* object, ptr<CollisionObject>* list) {
-  g.Call(sub_820B7AB8, object, list);
+  game::CollisionObjectUnlink(object, list);
 }
 uint32_t PairListHead(Guest& g, CollisionObject* object) {
-  return g.Call(sub_820B7B58, object);  // CollisionObject::Word264
+  return object->unknown_264;  // CollisionObject::Word264
 }
 void SetPairListHead(Guest& g, CollisionObject* object, CollisionPair* pair) {
-  g.Call(sub_820B7B60, object, pair);  // CollisionObject::SetWord264
+  object->unknown_264 = AddressOf(pair);  // CollisionObject::SetWord264
 }
-Contact* NewContact(Guest& g) { return At<Contact>(g.Call(sub_820B88E0)); }
-CollisionHit* QueryHits(Guest& g) { return At<CollisionHit>(g.Call(sub_820B8B38)); }
-CollisionHit* MergedHits(Guest& g) { return At<CollisionHit>(g.Call(sub_820B8B48)); }
+Contact* NewContact(Guest& g) { return game::CollisionWorldNewContact(); }
+CollisionHit* QueryHits(Guest& g) { return At<CollisionHit>(game::TheCollisionWorld()->hits.address); }
+CollisionHit* MergedHits(Guest& g) { return At<CollisionHit>(game::TheCollisionWorld()->merged_hits.address); }
 void CopyHit(Guest& g, CollisionHit* to, const CollisionHit* from) {
-  g.Call(sub_820B7C10, to, from);  // CollisionRecord::Copy
+  *to = *from;  // CollisionRecord::Copy
 }
 game::Shape* CurrentShape(Guest& g, game::CollisionShape* record) {
-  return At<game::Shape>(g.Call(sub_822B8A90, record));  // CollisionShape::Current
+  return At<game::Shape>(*At<u32_be>(AddressOf(record) + 8));  // CollisionShape::Current
 }
 
 // Collision surface values by surface bits.
@@ -599,14 +586,14 @@ uint32_t game::CollisionObjectDeletingDestructor(Guest& g, CollisionObject* obje
     const uint32_t block = AddressOf(object) - kArrayCount;
     const int32_t count = int32_t(uint32_t(*At<u32_be>(block)));
     for (int32_t i = count - 1; i >= 0; i--) {
-      g.Call(sub_820B79E0, &object[i]);  // CollisionObject::~CollisionObject
+      game::CollisionObjectDestruct(g, &object[i]);  // CollisionObject::~CollisionObject
     }
     if (flags & 1) {
       DeleteArray(g, block);
     }
     return block;
   }
-  g.Call(sub_820B79E0, object);
+  game::CollisionObjectDestruct(g, object);
   if (flags & 1) {
     Delete(g, AddressOf(object));
   }
@@ -643,7 +630,7 @@ void game::CollisionWorldReset(Guest& g) {
   world->active_count = 0;
   world->pair_count = 0;
   world->contacts_used = 0;
-  g.Call(sub_820BC398);  // CollisionWorld::ResetSurfaces
+  game::CollisionSurfacesReset();
 }
 
 // CollisionWorld::Destroy
@@ -651,7 +638,7 @@ void game::CollisionWorldDestroy(Guest& g) {
   if (CollisionObject* objects = World()->objects) {
     const uint32_t count = *At<u32_be>(AddressOf(objects) - kArrayCount);
     if (count != 0) {
-      g.CallVirtual(objects, 0, 3u);  // Deleting destructor: array, free.
+      g.CallVirtual(objects, guest::kDeletingDestructorSlot, 3);
     } else {
       DeleteArray(g, AddressOf(objects) - kArrayCount);
     }
@@ -694,22 +681,27 @@ void ClearContactWs(Contact* contacts, int32_t count) {
 }  // namespace
 
 // CollisionWorld::Create: query hits are twice the capacity (raw, then
-// merged). Doesn't handle a caller's buffer (never in play).
-void game::CollisionWorldCreate(Guest& g, uint32_t objects, uint32_t pairs, uint32_t contacts) {
-  *At<u32_be>(kWorld) = New(g, sizeof(CollisionWorld));
-  World()->buffer = 0;
+// merged). With a caller's buffer (never in play) the world and every block
+// start at the buffer itself, the objects 16 bytes in, each over the others
+// as the original lays them.
+void game::CollisionWorldCreate(Guest& g, uint32_t objects, uint32_t pairs, uint32_t contacts,
+                                uint32_t buffer) {
+  const uint32_t world = buffer != 0 ? buffer : New(g, sizeof(CollisionWorld));
+  *At<u32_be>(kWorld) = world;
+  At<CollisionWorld>(world)->buffer = buffer;
   World()->updating = 0;
   World()->query_capacity = kQueryHits;
   World()->object_count = objects;
 
   const uint32_t count = World()->object_count;
-  const uint32_t block = NewRecords(g, count, sizeof(CollisionObject), 0xCCCCCC, true);
+  const uint32_t block =
+      buffer != 0 ? buffer : NewRecords(g, count, sizeof(CollisionObject), 0xCCCCCC, true);
   CollisionObject* array = nullptr;
   if (block != 0) {
     *At<u32_be>(block) = count;
     array = At<CollisionObject>(block + kArrayCount);
     for (int32_t i = 0; i < int32_t(count); i++) {
-      g.Call(sub_820B7988, &array[i]);  // CollisionObject::CollisionObject
+      game::ConstructCollisionObject(&array[i]);
     }
   }
   World()->objects = array;
@@ -718,12 +710,14 @@ void game::CollisionWorldCreate(Guest& g, uint32_t objects, uint32_t pairs, uint
   World()->active_count = 0;
 
   World()->pair_capacity = pairs;
-  World()->pairs.address = NewRecords(g, World()->pair_capacity, sizeof(CollisionPair), 0x7FFFFFF,
-                                      false);
+  World()->pairs.address =
+      buffer != 0 ? buffer
+                  : NewRecords(g, World()->pair_capacity, sizeof(CollisionPair), 0x7FFFFFF, false);
   World()->pair_count = 0;
 
   const uint32_t hit_count = World()->query_capacity * 2;
-  const uint32_t hits = NewRecords(g, hit_count, sizeof(CollisionHit), 0x3333333, false);
+  const uint32_t hits =
+      buffer != 0 ? buffer : NewRecords(g, hit_count, sizeof(CollisionHit), 0x3333333, false);
   if (hits != 0) {
     ClearHitWs(At<CollisionHit>(hits), int32_t(hit_count));
   }
@@ -732,14 +726,15 @@ void game::CollisionWorldCreate(Guest& g, uint32_t objects, uint32_t pairs, uint
 
   World()->contact_capacity = contacts;
   const uint32_t contact_count = World()->contact_capacity;
-  const uint32_t pool = NewRecords(g, contact_count, sizeof(Contact), 0x3333333, false);
+  const uint32_t pool =
+      buffer != 0 ? buffer : NewRecords(g, contact_count, sizeof(Contact), 0x3333333, false);
   if (pool != 0) {
     ClearContactWs(At<Contact>(pool), int32_t(contact_count));
   }
   World()->contacts.address = pool;
   World()->contacts_used = 0;
   World()->step = kWorldStep;
-  g.Call(sub_820BC398);  // CollisionWorld::ResetSurfaces
+  game::CollisionSurfacesReset();
   *At<u32_be>(kWallQuery) = kNoQuery;
   *At<u32_be>(kGroundQuery) = kDefaultGroundQuery;
   World()->callback = kDefaultCallback;
@@ -767,10 +762,10 @@ void game::CollisionWorldSetQueryCapacity(Guest& g, uint32_t n) {
 
 // CollisionWorld::Setup: the world for a race.
 void game::CollisionWorldSetup(Guest& g) {
-  CollisionWorldCreate(g, kObjects, kPairs, kContacts);
-  g.Call(sub_820B8600, kTrackWallHits);    // Collision::SetGlobal78
-  g.Call(sub_820B8610, kTrackGroundHits);  // Collision::SetGlobal7C
-  g.Call(sub_820B8620, kTrackCallback);    // CollisionWorld::SetCallback
+  CollisionWorldCreate(g, kObjects, kPairs, kContacts, 0);
+  *At<u32_be>(0x826B2A58) = kTrackWallHits;    // Collision::SetGlobal78
+  *At<u32_be>(0x826B2A5C) = kTrackGroundHits;  // Collision::SetGlobal7C
+  game::TheCollisionWorld()->callback = kTrackCallback;    // CollisionWorld::SetCallback
   CollisionWorldSetQueryCapacity(g, kQueryHits);
   constexpr uint32_t kA = 0x02000000, kB = 0x01000000, kC = 0x04000000;
   SetSurfaceValue(g, sub_820BC1F0, kA, 0.0f);  // SetC
@@ -1298,14 +1293,11 @@ extern "C" REX_FUNC(sub_820B8AB8) {
                    : 0;
 }
 
-// CollisionWorld::Create: r6 a buffer (0 in play); with one the original runs.
+// CollisionWorld::Create: r3 the objects, r4 the pairs, r5 the contacts, r6 a
+// buffer (0 in play).
 extern "C" REX_FUNC(sub_820B8BC0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8BC0)
-  if (ctx.r6.u32 != 0) {
-    __imp__sub_820B8BC0(ctx, base);
-    return;
-  }
-  game::CollisionWorldCreate(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+  game::CollisionWorldCreate(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // CollisionWorld::SetQueryCapacity
@@ -1320,14 +1312,10 @@ extern "C" REX_FUNC(sub_820B9340) {
   game::CollisionWorldAddPairs(g, At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// CollisionWorld::AddObject: with no free object (never in play) the
-// original runs.
+// CollisionWorld::AddObject. With no free object left the original reads
+// through a null pointer and faults; so does this.
 extern "C" REX_FUNC(sub_820B9400) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B9400)
-  if (World()->free == nullptr) {
-    __imp__sub_820B9400(ctx, base);
-    return;
-  }
   ctx.r3.u64 = AddressOf(game::CollisionWorldAddObject(g, At<RigidBody>(ctx.r3.u32),
                                                        At<game::Shape>(ctx.r4.u32), ctx.r5.u32));
 }

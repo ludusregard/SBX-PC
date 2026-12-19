@@ -6,10 +6,13 @@
 // never write them (the original copies two stack bytes into the car's record
 // and the replay), and nothing reads them.
 
+#include <cmath>
 #include <cstdint>
 
 #include "base/settings.h"
 #include "game/ai_drivers.h"
+#include "game/data_tables.h"
+#include "game/game_modes.h"
 #include "game/input.h"
 #include "game/race_camera.h"
 #include "game/race_setup.h"
@@ -20,8 +23,11 @@
 
 SBX_SETTING_BOOL(native_racer_controllers, true, "Overrides", "Race",
                  "Racer controllers and replay recording.");
+SBX_SETTING_BOOL(brake_to_reverse, false, "Game", "ITC",
+                 "Brake held at a stop engages reverse; throttle while backing up brakes.");
 
 namespace {
+using game::AiDriverSetup;
 
 using game::ActionMapperEntry;
 using game::CarInput;
@@ -53,7 +59,7 @@ constexpr uint32_t kSplitScreenMode = 6;  // RaceData::play_mode
 constexpr uint32_t kReplaying = 0x40;
 constexpr uint32_t kReplayEnded = 0x20000;
 
-// Vehicle::in_world player bits.
+// Vehicle::owner_flags player bits.
 constexpr uint32_t kFirstPlayersCar = 0x1;
 constexpr uint32_t kSecondPlayersCar = 0x80;
 
@@ -93,24 +99,17 @@ game::Vehicle* VehicleOf(Guest& g, uint32_t racer) {
   return game::VehicleGet(racer);
 }
 
-void Post(MessageDispatcher* dispatcher, uint32_t id) {
-  dispatcher->queued = dispatcher->queued + 1;
-  const uint32_t slot = (dispatcher->read + dispatcher->queued - 1) % MessageDispatcher::kQueue;
-  Message& message = dispatcher->queue[slot];
-  message.id = id;
-  message.arguments[0] = 0;
-  message.arguments[1] = 0;
-}
+using game::QueueMessage;
 
 // The current stage's first word, via a stack copy.
 uint32_t StageWord(Guest& g, guest::StackFrame& frame) {
-  const uint32_t copy = g.Call(sub_820FFED8, frame.Local(80), &Race()->stages,
-                               kCurrentStage);  // Stages::Copy
-  return At<Stage>(copy)->unknown_0;
+  Stage* copy = At<Stage>(frame.Local(80));
+  game::StagesCopy(g, copy, &Race()->stages, kCurrentStage);
+  return copy->unknown_0;
 }
 
 bool StageIsType2Or3(Guest& g) {
-  return g.Call(sub_820FFD80, &Race()->stages, kCurrentStage) != 0;  // Stages::IsType2Or3
+  return Race()->stages.IsType2Or3(kCurrentStage);
 }
 
 // --- Car input records ---
@@ -120,7 +119,7 @@ void CreateInputs(Guest& g) {
   auto* records = At<u32_be>(game::kCarInputs);
   for (int i = 0; i < kCarInputCount; i++) {
     records[i] = g.Call(sub_8258C000, kCarInputBytes);  // operator new
-    g.Call(sub_820C9488, records[i]);                   // CarInput::Clear
+    game::ClearCarInput(At<CarInput>(records[i]));                   // CarInput::Clear
   }
 }
 
@@ -345,9 +344,9 @@ int32_t Look(int32_t answer) {
 void PostPause(CarInput* record, uint32_t player, MessageDispatcher* dispatcher) {
   record->flags = record->flags | 0x1000;
   if (player == 1) {
-    Post(dispatcher, kSecondPlayerPauseMessage);
+    QueueMessage(dispatcher, kSecondPlayerPauseMessage);
   }
-  Post(dispatcher, kPauseMessage);
+  QueueMessage(dispatcher, kPauseMessage);
 }
 
 // ControlMap::buttons indices.
@@ -379,27 +378,53 @@ constexpr uint32_t kDigitalHandbrake = 0x80000000, kAnalogHandbrake = 0x40000000
 constexpr uint32_t kAnalogSteering = 0x01000000;
 constexpr uint32_t kThrottleOn = 0x4, kBrakeOn = 0x8, kHandbrakeOn = 0x8000;
 
+// --brake_to_reverse: below 1 km/h, the brake held without throttle backs up
+// (the reverse flag, no brake). Backing up (gear -1), the brake keeps backing
+// up and throttle above 1 km/h is full brake. Only the record's values change,
+// so replays and online play see what the car did.
+void BrakeToReverse(Guest& g, CarInput* record, uint32_t racer) {
+  const game::Vehicle* vehicle = VehicleOf(g, racer);
+  const float kmh = std::fabs(game::VehicleSpeedKmh(vehicle));
+  const bool braking = int16_t(record->brake) != 0;
+  const bool throttle = int16_t(record->throttle) != 0;
+  const auto reverse = [record] {
+    record->flags = (record->flags | CarInput::kReverse) & ~kBrakeOn;
+    record->brake = 0;
+  };
+  if (vehicle->dynamics.gear == -1) {
+    if (throttle && kmh >= 1.0f) {
+      record->flags = (record->flags | kBrakeOn) & ~kThrottleOn;
+      record->brake = int16_t(kFull);
+      record->throttle = 0;
+    } else if (braking) {
+      reverse();
+    }
+  } else if (braking && !throttle && kmh < 1.0f) {
+    reverse();
+  }
+}
+
 // PlayerControl::ReadPad: a disconnected or held pad reads nothing and asks
 // for a pause. Returns whether it paused.
 uint32_t ReadPad(Guest& g, CarInput* record, uint32_t racer, uint32_t player,
                  MessageDispatcher* dispatcher, uint32_t may_pause) {
   guest::StackFrame frame(g.ctx, 288);
   ActionMapperEntry* entry = EntryOf(player);
-  SaveData* save = At<SaveData>(g.Call(sub_82105790, 0));  // SaveData::Of
+  SaveData* save = game::SaveDataOf(0);
   const uint8_t* feel = &save->options.feels[0][0] + 3 * player;
-  save = At<SaveData>(g.Call(sub_82105790, 0));
+  save = game::SaveDataOf(0);
   const ControlMap* map = &save->options.maps[0] + 2 * player;
   uint32_t paused = 0;
   Answer answer;
   Answer button;
   answer.word = 0;
   button.word = 0;
-  g.Call(sub_820C9488, record);  // CarInput::Clear
+  game::ClearCarInput(record);  // CarInput::Clear
   bool check_pad = true;
   if (Race()->play_mode == kSplitScreenMode) {
-    const uint32_t copy = g.Call(sub_820FFED8, frame.Local(96), &Race()->stages,
-                                 kCurrentStage);  // Stages::Copy
-    check_pad = At<Stage>(copy)->unknown_0 == 1;
+    Stage* copy = At<Stage>(frame.Local(96));
+    game::StagesCopy(g, copy, &Race()->stages, kCurrentStage);
+    check_pad = copy->unknown_0 == 1;
   }
   if (check_pad) {
     const u32_be* holds = At<u32_be>(game::kPadReadHolds);
@@ -463,6 +488,9 @@ uint32_t ReadPad(Guest& g, CarInput* record, uint32_t racer, uint32_t player,
       record->flags = record->flags | flag.flag;
     }
   }
+  if (SBX_GET(brake_to_reverse)) {
+    BrakeToReverse(g, record, racer);
+  }
   control(kMapPause, kPressed, &button);
   if (int32_t(button.word) != 0 && may_pause != 0) {
     PostPause(record, player, dispatcher);
@@ -470,8 +498,8 @@ uint32_t ReadPad(Guest& g, CarInput* record, uint32_t racer, uint32_t player,
   }
   // AiDriver::Of takes the racer by address.
   *At<u32_be>(frame.Local(88)) = racer;
-  const uint32_t driver = g.Call(sub_82138158, frame.Local(88));  // AiDriver::Of
-  g.Call(sub_821383D8, driver);                                    // AiDriver::FollowPlayer
+  const uint32_t driver = AddressOf(game::AiDriverOf(*At<guest::i32_be>(frame.Local(88))));
+  game::AiDriverUpdateIdle(g, At<game::AiDriver>(driver));  // AiDriver::FollowPlayer
   return paused;
 }
 
@@ -498,48 +526,61 @@ CarInput* RecordOf(uint32_t vehicle) {
 
 bool RecordsHeld() { return (Race()->camera_flags & kRecordsHeld) != 0; }
 
-// RacerControl::DriveByAi
+// RacerControl::DriveByAi. The record is built in the original's 160-byte
+// frame (+112), copied to +80 and from there to the car's record: the two
+// bytes the AI's clear leaves (+18) are the frame's.
 void DriveByAi(Guest& g, uint32_t vehicle, uint32_t stop) {
+  guest::StackFrame frame(g.ctx, 160);
   if (RecordsHeld()) {
     return;
   }
-  CarInput input{};
-  game::AiDriverDriveCar(g, &input, int32_t(vehicle), int32_t(stop));
-  *RecordOf(vehicle) = input;
+  CarInput* built = At<CarInput>(frame.Local(112));
+  game::AiDriverDriveCar(g, built, int32_t(vehicle), int32_t(stop));
+  CarInput* input = At<CarInput>(frame.Local(80));
+  *input = *built;
+  *RecordOf(vehicle) = *input;
 }
 
 void DriveByAi(Guest& g, uint32_t vehicle, bool hold) { DriveByAi(g, vehicle, hold ? 1u : 0u); }
 
 // RacerControl::DriveByAiWithPad: AI plus the player's button 5 and look stick.
+// On the original's 192-byte frame: the record built at +128 and copied to
+// +96 (its two bytes at +18 the frame's), the answers at +80 and +84. Control
+// 0 or > 30 leaves an answer unwritten, and it's read as the frame holds it.
 void DriveByAiWithPad(Guest& g, uint32_t vehicle, uint32_t stop, uint32_t player) {
+  guest::StackFrame frame(g.ctx, 192);
   if (RecordsHeld()) {
     return;
   }
-  CarInput input{};
-  game::AiDriverDriveCar(g, &input, int32_t(vehicle), int32_t(stop));
-  const SaveData* save = At<SaveData>(g.Call(sub_82105790, 0));  // SaveData::Of
+  CarInput* built = At<CarInput>(frame.Local(128));
+  game::AiDriverDriveCar(g, built, int32_t(vehicle), int32_t(stop));
+  CarInput* input = At<CarInput>(frame.Local(96));
+  *input = *built;
+  const SaveData* save = game::SaveDataOf(0);
   const ControlMap* map = &save->options.maps[0] + 2 * player;
-  // Control 0 or > 30 leaves the answer unwritten: 0 here; the original's
-  // are stack garbage, but the default maps have neither.
-  Answer button;
-  Answer look;
-  button.word = 0;
-  look.word = 0;
-  Control(g, player, map->buttons[kMapButton5], kPressed, &button);
-  uint32_t flags = input.flags;
-  if (int32_t(button.word) != 0) {
+  Answer* button = At<Answer>(frame.Local(80));
+  Answer* look = At<Answer>(frame.Local(84));
+  Control(g, player, map->buttons[kMapButton5], kPressed, button);
+  uint32_t flags = input->flags;
+  if (int32_t(button->word) != 0) {
     flags |= kButton5Flag;
   }
-  const bool answered = Control(g, player, map->buttons[kMapLook], kAnalogRaw, &look);
-  input.flags = flags | (answered ? CarInput::kDigitalSteering : kAnalogSteering);
-  input.look = int16_t(Look(int32_t(look.word)));
-  *RecordOf(vehicle) = input;
+  const bool answered = Control(g, player, map->buttons[kMapLook], kAnalogRaw, look);
+  input->flags = flags | (answered ? CarInput::kDigitalSteering : kAnalogSteering);
+  input->look = int16_t(Look(int32_t(look->word)));
+  *RecordOf(vehicle) = *input;
 }
 
 // PlayerControl::Update: a replay replaces the pad record but keeps its look
-// and kPadFlagsKept. Returns ReadPad's answer, 0 when held or cleared.
+// and kPadFlagsKept. Returns ReadPad's answer, 0 when held or cleared. The
+// record is the original's 192-byte frame's (+80): copied in only for the
+// career's first player, and the clears leave its two bytes at +18 as the
+// frame held them.
 uint32_t PlayerControlUpdate(Guest& g, uint32_t record, uint32_t vehicle, uint32_t player,
                              uint32_t dispatcher, uint32_t may_pause) {
+  guest::StackFrame frame(g.ctx, 192);
+  const uint32_t local = frame.Local(80);
+  CarInput& input = *At<CarInput>(local);
   game::Vehicle* car_vehicle = game::VehicleGet(int32_t(vehicle));
   const game::Car& car = Race()->racers.records[record].car;
   if (RecordsHeld()) {
@@ -552,7 +593,6 @@ uint32_t PlayerControlUpdate(Guest& g, uint32_t record, uint32_t vehicle, uint32
     return Race()->play_mode == kCareerPlay && (Race()->camera_flags & kReplayFlag) == 0 &&
            player == 0;
   };
-  CarInput input{};
   bool was_held = false;
   if (career_first_player()) {
     input = *RecordOf(vehicle);
@@ -563,13 +603,9 @@ uint32_t PlayerControlUpdate(Guest& g, uint32_t record, uint32_t vehicle, uint32
     *RecordOf(vehicle) = input;
     return 0;
   }
-  // ReadPad fills a guest record; subtick's wrapper sits on that call.
-  guest::StackFrame frame(g.ctx, 192);
-  const uint32_t local = frame.Local(80);
-  *At<CarInput>(local) = input;
+  // Subtick's wrapper sits on ReadPad.
   const uint32_t answer = g.Call(sub_8215DBF8, local, vehicle, player, dispatcher,
                                  may_pause);  // PlayerControl::ReadPad
-  input = *At<CarInput>(local);
   const uint32_t flags = Race()->camera_flags;
   if ((flags & kReplaying) != 0) {
     const uint32_t kept = input.flags & kPadFlagsKept;
@@ -589,12 +625,14 @@ uint32_t PlayerControlUpdate(Guest& g, uint32_t record, uint32_t vehicle, uint32
   return answer;
 }
 
-// RaceFlow::ClearAllRecords
-uint32_t ClearAllRecords() {
-  CarInput input{};
-  game::CarInputClear(&input);
+// RaceFlow::ClearAllRecords. The cleared record is the original's 144-byte
+// frame's (+80); the two bytes the clear leaves (+18) are copied as it holds them.
+uint32_t ClearAllRecords(Guest& g) {
+  guest::StackFrame frame(g.ctx, 144);
+  CarInput* input = At<CarInput>(frame.Local(80));
+  game::CarInputClear(input);
   for (int i = 0; i < game::RaceRacerCount(); i++) {
-    *RecordOf(RacerAt(i)->vehicle) = input;
+    *RecordOf(RacerAt(i)->vehicle) = *input;
   }
   return 1;
 }
@@ -624,6 +662,7 @@ bool OnSetUp(Guest& g, RaceFlow* flow) {
 
 // RaceFlow::HoldAll
 uint32_t HoldAll(Guest& g) {
+  guest::StackFrame frame(g.ctx, 112);  // The original's, so DriveByAi's frame sits as it did.
   for (int i = 0; i < RacerCount(g); i++) {
     DriveByAi(g, RacerAt(i)->vehicle, true);
   }
@@ -632,9 +671,10 @@ uint32_t HoldAll(Guest& g) {
 
 // RaceFlow::AllByAi: player cars still read the look stick and button 5.
 uint32_t AllByAi(Guest& g, RaceFlow* flow, uint32_t argument) {
+  guest::StackFrame frame(g.ctx, 144);  // The original's, so its callees' frames sit as they did.
   for (int i = 0; i < RacerCount(g); i++) {
     const uint32_t racer = RacerAt(i)->vehicle;
-    const uint32_t cars = VehicleOf(g, racer)->in_world;
+    const uint32_t cars = VehicleOf(g, racer)->owner_flags;
     if ((cars & (kFirstPlayersCar | kSecondPlayersCar)) != 0) {
       const uint32_t player = (cars & kFirstPlayersCar) != 0 ? flow->first_player : flow->second_player;
       DriveByAiWithPad(g, racer, 1u, player);
@@ -650,17 +690,18 @@ uint32_t OnState16(Guest& g, RaceFlow* flow, uint32_t argument) {
   guest::StackFrame frame(g.ctx, 208);
   const uint32_t stage_word = StageWord(g, frame);
   if (StageIsType2Or3(g) || (Race()->play_mode == kSplitScreenMode && stage_word != 1)) {
-    return ClearAllRecords();
+    return ClearAllRecords(g);
   }
   return HoldAll(g);
 }
 
 // RaceFlow::OnState34: returns the last racer count read.
 uint32_t OnState34(Guest& g) {
+  guest::StackFrame frame(g.ctx, 128);  // The original's, so DriveByAi's frame sits as it did.
   int count = RacerCount(g);
   for (int i = 0; i < count; i++) {
     const uint32_t racer = RacerAt(i)->vehicle;
-    const bool hold = (VehicleOf(g, racer)->in_world & kFirstPlayersCar) == 0;
+    const bool hold = (VehicleOf(g, racer)->owner_flags & kFirstPlayersCar) == 0;
     DriveByAi(g, racer, hold);
     count = RacerCount(g);
   }
@@ -670,10 +711,11 @@ uint32_t OnState34(Guest& g) {
 // RaceFlow::PlayersAndHeldAi, PlayersAndAi: the second player may pause only
 // when the first didn't.
 uint32_t PlayersAndAi(Guest& g, RaceFlow* flow, uint32_t dispatcher, bool ai_may_race) {
+  guest::StackFrame frame(g.ctx, 144);  // The original's, so its callees' frames sit as they did.
   uint32_t first_paused = 0;
   for (int i = 0; i < RacerCount(g); i++) {
     RaceRacer* racer = RacerAt(i);
-    const uint32_t cars = VehicleOf(g, racer->vehicle)->in_world;
+    const uint32_t cars = VehicleOf(g, racer->vehicle)->owner_flags;
     racer = RacerAt(i);
     if ((cars & kFirstPlayersCar) != 0) {
       first_paused = PlayerUpdate(g, racer, flow->first_player, dispatcher, true);
@@ -693,8 +735,9 @@ uint32_t PlayersAndAi(Guest& g, RaceFlow* flow, uint32_t dispatcher, bool ai_may
 
 // RaceFlow::PlayersAndAiNoPause
 uint32_t PlayersAndAiNoPause(Guest& g, RaceFlow* flow, uint32_t dispatcher) {
+  guest::StackFrame frame(g.ctx, 144);  // The original's, so its callees' frames sit as they did.
   for (int i = 0; i < RacerCount(g); i++) {
-    const uint32_t cars = VehicleOf(g, RacerAt(i)->vehicle)->in_world;
+    const uint32_t cars = VehicleOf(g, RacerAt(i)->vehicle)->owner_flags;
     RaceRacer* racer = RacerAt(i);
     if ((cars & kFirstPlayersCar) != 0) {
       PlayerUpdate(g, racer, flow->first_player, dispatcher, false);
@@ -731,26 +774,12 @@ uint32_t OnState23(Guest& g, RaceFlow* flow, MessageDispatcher* dispatcher) {
   if ((race->camera_flags & kReplayEnded) != 0) {
     race->camera_flags = race->camera_flags & ~kReplayEnded;
     if ((Race()->camera_flags & kReplaying) != 0) {
-      Post(dispatcher, kRaceEndMessage);
+      QueueMessage(dispatcher, kRaceEndMessage);
     }
   }
   return result;
 }
 
-// AiDriver::Setup: the guest callees take their values by address.
-void AiDriverSetup(Guest& g, uint32_t racer, int32_t item, bool hold) {
-  guest::StackFrame frame(g.ctx, 128);
-  *At<u32_be>(frame.Local(80)) = racer;
-  const uint32_t driver = g.Call(sub_82138158, frame.Local(80));  // AiDriver::Of
-  g.Call(sub_82139548, driver);                                    // AiDriver::Reset
-  const uint32_t profile = item >= 0 ? g.Call(sub_821172E0, item) : 0;  // DataTables::Item
-  g.Call(sub_821377D8, driver, profile);  // AiDriver::SetParams
-  if (hold) {
-    game::AiDriverResetControl(At<game::AiDriver>(driver));
-  } else {
-    g.Call(sub_821387D0, driver);  // AiDriver::StartRace
-  }
-}
 
 }  // namespace
 
@@ -780,6 +809,32 @@ void hooks::NativeRacerControllers_ReadPad(PPCContext& ctx, uint8_t* base) {
 
 // --- Car input records ---
 
+namespace game {
+
+// CarInputs::Destroy
+void CarInputsDestroy(Guest& g) {
+  for (int i = 0; i < kCarInputCount; i++) {
+    g.Call(sub_8258C868, At<u32_be>(game::kCarInputs)[i]);  // operator delete
+  }
+}
+
+// AiDriver::Setup: the guest callees take their values by address.
+void AiDriverSetup(Guest& g, uint32_t racer, int32_t item, bool hold) {
+  guest::StackFrame frame(g.ctx, 128);
+  *At<u32_be>(frame.Local(80)) = racer;
+  const uint32_t driver = (AddressOf(game::AiDriverOf(*At<i32_be>((frame.Local(80))))));  // AiDriver::Of
+  game::AiDriverReset(At<game::AiDriver>(driver));
+  const uint32_t profile = item >= 0 ? (AddressOf(game::DataItem(item))) : 0;  // DataTables::Item
+  game::AiDriverSetParams(At<game::AiDriver>(driver), profile);
+  if (hold) {
+    game::AiDriverResetControl(At<game::AiDriver>(driver));
+  } else {
+    game::AiDriverStartRace(At<game::AiDriver>(driver));
+  }
+}
+
+}  // namespace game
+
 // CarInputs::Create
 extern "C" REX_FUNC(sub_821023E0) {
   SBX_CONTROLLERS_FALLBACK(sub_821023E0)
@@ -789,9 +844,7 @@ extern "C" REX_FUNC(sub_821023E0) {
 // CarInputs::Destroy
 extern "C" REX_FUNC(sub_82102488) {
   SBX_CONTROLLERS_FALLBACK(sub_82102488)
-  for (int i = 0; i < kCarInputCount; i++) {
-    g.Call(sub_8258C868, At<u32_be>(game::kCarInputs)[i]);  // operator delete
-  }
+  game::CarInputsDestroy(g);
 }
 
 // InputRecording::HasRoom: r3 player. Append: r3 record, r4 player.
@@ -860,7 +913,7 @@ extern "C" REX_FUNC(sub_8215E390) {
 // RaceFlow::ClearAllRecords (r3, r4 unread).
 extern "C" REX_FUNC(sub_8215D540) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D540)
-  ctx.r3.u64 = ClearAllRecords();
+  ctx.r3.u64 = ClearAllRecords(g);
 }
 
 // --- Race flow steps ---
@@ -874,7 +927,7 @@ extern "C" REX_FUNC(sub_8215D678) {
 // RaceFlow::OnEnd
 extern "C" REX_FUNC(sub_8215D538) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D538)
-  g.Call(sub_82102488, ctx.r3.u32);  // CarInputs::Destroy
+  game::CarInputsDestroy(g);
 }
 
 // RaceFlow::HoldAll

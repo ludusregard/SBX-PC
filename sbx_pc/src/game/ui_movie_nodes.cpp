@@ -1,6 +1,7 @@
 // UI movie nodes, textures, texts, animation lists and unloading
 // (--native_ui_movies, defined in ui_movies.cpp). Nothing is kept between calls.
 
+#include "game/render_services.h"
 #include "game/ui_movie_nodes.h"
 
 #include "base/settings.h"
@@ -16,6 +17,7 @@ SBX_SETTING_DECLARE(bool, native_ui_movies);
 
 namespace game {
 namespace {
+using game::UiMovieFindNode;
 
 using guest::AddressOf;
 using guest::At;
@@ -25,7 +27,6 @@ using guest::Guest;
 bool On() { return SBX_GET(native_ui_movies); }
 
 // Guest addresses (writable data).
-constexpr uint32_t kRenderApp = 0x826AA880;   // Holds the render manager.
 constexpr uint32_t kNoMovie = 0x826B59BC;     // UiMovies::Find's answer for a key not there.
 constexpr uint32_t kNoText = 0x826B59B8;      // TextMap::Find's answer for an id not there.
 constexpr uint32_t kScreenFlag = 0x826B5990;  // Cleared first by UiMovies::Reset.
@@ -37,11 +38,6 @@ constexpr uint32_t kScreenWords[] = {0x826B5984, 0x826B598C, 0x826B5988, 0x826B5
 constexpr uint32_t kColors = 0x820083A0;     // SetNodeColor's colors: 12 bytes each.
 constexpr uint32_t kEmptyText = 0x820083C4;  // An empty string.
 constexpr float kNoTime = -1.0f;             // 0x82001BD8: an animation that isn't running.
-
-// The render manager's slots UiMovies::Reset calls.
-constexpr uint32_t kRenderManagerSlot = 8;
-constexpr uint32_t kCommandListSlot = 1;
-constexpr uint32_t kRendererSlot = 2;
 
 // The deleting destructor's flags: an array, and freed.
 constexpr uint32_t kDeleteArray = 2;
@@ -66,22 +62,8 @@ MovieNode* FindIn(MovieGroup* scene, int32_t sub_scene, int32_t index) {
   return Child(scene, uint32_t(index));
 }
 
-// UiMovie::FindNode (sub_8211A748): a node of the live scene.
-MovieNode* FindNode(UiMovie* movie, int32_t sub_scene, int32_t index) {
-  return FindIn(movie->live, sub_scene, index);
-}
-
 u32_be* PictureTexture(UiMovie* movie, MoviePicture* picture) {
   return Texture(movie, picture->TextureEntryAt(picture->texture_entry)->index);
-}
-
-Matrix Identity() {
-  Matrix m;
-  m.right = {1.0f, 0.0f, 0.0f, 0.0f};
-  m.up = {0.0f, 1.0f, 0.0f, 0.0f};
-  m.forward = {0.0f, 0.0f, 1.0f, 0.0f};
-  m.position = {0.0f, 0.0f, 0.0f, 1.0f};
-  return m;
 }
 
 // ---- Nodes
@@ -254,11 +236,11 @@ void ReservePairs(Guest& g, MoviePairs* pairs, uint32_t capacity) {
 void ResetMovies(Guest& g) {
   *At<u32_be>(kScreenFlag) = 0;
   const uint32_t command_list = g.CallVirtual(
-      At<u32_be>(g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderApp)), kRenderManagerSlot)),
-      kCommandListSlot);
+      At<u32_be>(g.CallVirtual(At<u32_be>(*At<u32_be>(game::kRenderManager)), game::RenderManagerSlots::kScene)),
+      game::RenderSceneSlots::kCommandList);
   const uint32_t renderer = g.CallVirtual(
-      At<u32_be>(g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderApp)), kRenderManagerSlot)),
-      kRendererSlot);
+      At<u32_be>(g.CallVirtual(At<u32_be>(*At<u32_be>(game::kRenderManager)), game::RenderManagerSlots::kScene)),
+      game::RenderSceneSlots::kRenderQueue);
   SetMovieRenderer(renderer, command_list);
   MoviePairs* table = At<MoviePairs>(kUiMovieTable);
   for (uint32_t i = 0; i < table->count; i++) {
@@ -542,29 +524,41 @@ void Unload(Guest& g, UiMovie* movie) {
   FreeTexts(g, movie);
 }
 
+// UiMovie::AssignLayers' buckets of children, on its frame.
+struct LayerBucket {
+  u32_be nodes[kBucketNodes];
+  u32_be count;
+};
+GUEST_SIZE(LayerBucket, 260);
+
 // UiMovie::AssignLayers: children bucketed by layer offset (at most 63),
-// last child first. A negative offset or a 65th child in a bucket falls back
-// to the recompiled function, which writes past its stack buckets as the game does.
+// last child first. The buckets sit on the original's frame and aren't
+// checked: a negative offset or a 65th child in a bucket writes outside them
+// (the 65th over its bucket's count), as in the game.
 void AssignLayers(Guest& g, UiMovie* movie, MovieGroup* scene, MovieGroup* group, uint32_t layer,
                   bool by_bucket) {
-  struct Bucket {
-    MovieNode* nodes[kBucketNodes];
-    uint32_t count = 0;
+  constexpr uint32_t kFrameBytes = 16800;
+  constexpr uint32_t kBucketsAt = 80;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  const uint32_t buckets = frame.Local(kBucketsAt);
+  auto bucket_at = [&](int32_t offset) {
+    return guest::Element<LayerBucket>(buckets, uint32_t(offset));
   };
-  Bucket buckets[kLayerBuckets];
+  for (int k = 0; k < kLayerBuckets; k++) {
+    bucket_at(k)->count = 0;
+  }
   for (int32_t i = group->first_child + group->child_count - 1; i >= group->first_child; i--) {
     MovieNode* child = Child(scene, uint32_t(i));
-    const int32_t offset = std::min(int32_t(child->layer), kLayerBuckets - 1);
-    if (offset < 0 || buckets[offset].count == kBucketNodes) {
-      g.Call(__imp__sub_8211BEE0, movie, scene, group, layer, uint32_t(by_bucket));
-      return;
-    }
-    Bucket& bucket = buckets[offset];
-    bucket.nodes[bucket.count++] = child;
+    LayerBucket* bucket = bucket_at(std::min(int32_t(child->layer), kLayerBuckets - 1));
+    const uint32_t count = bucket->count;
+    bucket->count = count + 1;
+    *guest::Element<u32_be>(AddressOf(bucket->nodes), count) = AddressOf(child);
   }
   for (int k = 0; k < kLayerBuckets; k++) {
-    for (uint32_t j = 0; j < buckets[k].count; j++) {
-      MovieNode* node = buckets[k].nodes[j];
+    LayerBucket* bucket = bucket_at(k);
+    const uint32_t count = bucket->count;
+    for (uint32_t j = 0; j < count; j++) {
+      MovieNode* node = At<MovieNode>(*guest::Element<u32_be>(AddressOf(bucket->nodes), j));
       if (by_bucket) {
         layer = uint32_t(k);
       }
@@ -612,6 +606,19 @@ AnimationSlot* InsertSlot(AnimationList* list, const AnimationSlot* slot, uint32
   return to;
 }
 
+// UiMovie::FindNode (sub_8211A748): a node of the live scene.
+MovieNode* UiMovieFindNode(UiMovie* movie, int32_t sub_scene, int32_t index) {
+  return FindIn(movie->live, sub_scene, index);
+}
+
+// UiMovie::SwapTexture: returns the old texture.
+uint32_t UiMovieSwapTexture(UiMovie* movie, uint32_t index, uint32_t texture) {
+  u32_be* slot = Texture(movie, index);
+  const uint32_t old = *slot;
+  *slot = texture;
+  return old;
+}
+
 }  // namespace game
 
 using namespace game;
@@ -648,14 +655,14 @@ extern "C" REX_FUNC(sub_8211A3B0) {
 // UiMovie::FindNode
 extern "C" REX_FUNC(sub_8211A748) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A748)
-  ctx.r3.u64 = AddressOf(FindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32));
+  ctx.r3.u64 = AddressOf(UiMovieFindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32));
 }
 
 // UiMovie::SetNodeColor
 extern "C" REX_FUNC(sub_8211A788) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A788)
   const uint32_t color = ctx.r6.u32;
-  MovieNode* node = FindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
+  MovieNode* node = UiMovieFindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
   SetColor(node, color);
   ctx.r3.u64 = AddressOf(node);
 }
@@ -682,7 +689,7 @@ extern "C" REX_FUNC(sub_8211A890) {
 extern "C" REX_FUNC(sub_8211A8D8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211A8D8)
   const uint32_t entry = ctx.r6.u32;
-  MovieNode* node = FindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
+  MovieNode* node = UiMovieFindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
   SetTextureEntry(node, entry);
   ctx.r3.u64 = AddressOf(node);
 }
@@ -722,7 +729,7 @@ extern "C" REX_FUNC(sub_8211AC78) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AC78)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
   const uint32_t texture = ctx.r6.u32;
-  MoviePicture* picture = reinterpret_cast<MoviePicture*>(FindNode(movie, ctx.r4.s32, ctx.r5.s32));
+  MoviePicture* picture = reinterpret_cast<MoviePicture*>(UiMovieFindNode(movie, ctx.r4.s32, ctx.r5.s32));
   const uint32_t old = *PictureTexture(movie, picture);
   *PictureTexture(movie, picture) = texture;
   ctx.r3.u64 = old;
@@ -732,17 +739,14 @@ extern "C" REX_FUNC(sub_8211AC78) {
 extern "C" REX_FUNC(sub_8211ACF8) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211ACF8)
   UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  MoviePicture* picture = reinterpret_cast<MoviePicture*>(FindNode(movie, ctx.r4.s32, ctx.r5.s32));
+  MoviePicture* picture = reinterpret_cast<MoviePicture*>(UiMovieFindNode(movie, ctx.r4.s32, ctx.r5.s32));
   ctx.r3.u64 = uint32_t(*PictureTexture(movie, picture));
 }
 
 // UiMovie::SwapTexture: returns the old texture.
 extern "C" REX_FUNC(sub_8211AD60) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AD60)
-  u32_be* slot = Texture(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
-  const uint32_t old = *slot;
-  *slot = ctx.r5.u32;
-  ctx.r3.u64 = old;
+  ctx.r3.u64 = UiMovieSwapTexture(At<UiMovie>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // UiMovie::ResetPose
@@ -756,14 +760,14 @@ extern "C" REX_FUNC(sub_8211AD78) {
 // UiMovie::ShowNode and HideNode
 extern "C" REX_FUNC(sub_8211ADD0) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211ADD0)
-  MovieNode* node = FindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
+  MovieNode* node = UiMovieFindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
   node->visible = 1;
   ctx.r3.u64 = AddressOf(node);
 }
 
 extern "C" REX_FUNC(sub_8211AE18) {
   SBX_UI_MOVIE_NODES_FALLBACK(sub_8211AE18)
-  MovieNode* node = FindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
+  MovieNode* node = UiMovieFindNode(At<UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
   node->visible = 0;
   ctx.r3.u64 = AddressOf(node);
 }

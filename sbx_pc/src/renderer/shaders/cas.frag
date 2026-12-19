@@ -1,6 +1,6 @@
 #version 450
 // AMD FidelityFX CAS (--cas_sharpness), sharpen only, on the 3D view after the
-// tone mapping (passes.cpp, ApplyFinalPasses), so the HUD isn't sharpened.
+// tone mapping (passes_post.cpp, ApplyFinalPasses), so the HUD isn't sharpened.
 // `source` is a copy of the frame's 3D view; the result goes back where it
 // came from (origin), alpha kept. The CAS headers are AMD's (cas/, MIT).
 

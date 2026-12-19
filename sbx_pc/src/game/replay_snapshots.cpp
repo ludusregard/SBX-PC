@@ -3,10 +3,12 @@
 // either way (types in game/replay_snapshots.h). The original's memcpys stay
 // guest calls.
 
+#include "game/physics.h"
 #include "game/replay_snapshots.h"
 
 #include "base/settings.h"
 #include "game/race_world.h"
+#include "game/vehicle.h"
 
 #include <cstring>
 
@@ -14,6 +16,9 @@ SBX_SETTING_BOOL(native_replay_snapshots, true, "Overrides", "Race",
                  "Race snapshots and replay saves.");
 
 namespace {
+using game::RaceReplaySaveStart;
+using game::RaceReplaySaveEnd;
+using game::RaceReplayRestoreSnapshot;
 
 using game::BodyState;
 using game::CollisionObject;
@@ -57,7 +62,7 @@ void Memcpy(Guest& g, T& to, const T& from) {
 template <typename To, typename From>
 void TransferTrack(Guest& g, To& to, const From& from, RoutePosition* to_routes[5],
                    const RoutePosition* from_routes[5]) {
-  to.in_world = from.in_world;
+  to.owner_flags = from.owner_flags;
   to.contact_flags = from.contact_flags;
   Memcpy(g, to.track_state, from.track_state);
   for (int i = 0; i < 5; i++) {
@@ -217,11 +222,11 @@ void CopyTrack(Guest& g, TrackSnapshot& to, const TrackSnapshot& from) {
 // --- Collision object (Member4080) ---
 
 void CopyVector(Guest& g, Vector& to, const Vector& from) {
-  g.Call(sub_82291B20, &to, &from);  // Vec4::Copy
+  *(&to) = *(&from);  // Vec4::Copy
 }
 
 void CopyMatrix(Guest& g, Matrix& to, const Matrix& from) {
-  g.Call(sub_820AFA60, &to, &from);  // Matrix::CopyRows
+  *(&to) = *(&from);  // Matrix::CopyRows
 }
 
 Part464& PlacedPart(const guest::ptr<game::Shape>& shape) { return *At<Part464>(shape.address); }
@@ -326,7 +331,7 @@ void SaveSnapshot(Guest& g, RaceSnapshot& snapshot) {
   snapshot.unknown_2852 = 0;
   for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
     Vehicle* vehicle = game::VehicleGet(i);
-    if (vehicle->in_world != 0) {
+    if (vehicle->owner_flags != 0) {
       SaveRecord(g, snapshot.records[i], *vehicle);
     }
   }
@@ -350,8 +355,8 @@ void DestroySnapshot(Guest& g, RaceSnapshot& snapshot) {
   constexpr uint32_t kEmptyDestructor = 0x821611F0;
   for (int i = RaceSnapshot::kVehicles - 1; i >= 0; i--) {
     RoutePosition* wheels = &snapshot.records[i].track.routes[1];
-    g.Call(sub_820900C0, wheels, uint32_t(sizeof(RoutePosition)), uint32_t(Vehicle::kWheels),
-           kEmptyDestructor);  // array destructor iterator
+    game::ArrayDestroy(g, wheels, uint32_t(sizeof(RoutePosition)), int32_t(Vehicle::kWheels),
+                       kEmptyDestructor);
   }
 }
 
@@ -371,14 +376,14 @@ void RewindRecordings() {
 }
 
 void ResettleVehicle(Guest& g, Vehicle& vehicle) {
-  g.Call(sub_820C1B28, &vehicle);  // Vehicle::LinkTrackPositions
-  g.Call(sub_820B7838, vehicle.dynamics.collision_object.address);  // CollisionObject::ResetTransform
+  game::LinkTrackPositions(g, &vehicle);  // Vehicle::LinkTrackPositions
+  game::CollisionObjectResetTransform(g, At<CollisionObject>(vehicle.dynamics.collision_object.address));
 }
 
 // For RaceReplay::RestoreEnd. Skips a player's car (probably) that touched nothing.
 void PlaceRestoredVehicle(Guest& g, Vehicle& vehicle) {
   constexpr uint32_t kPlayersCars = 0x81;
-  if ((vehicle.in_world & kPlayersCars) != 0 && vehicle.contact_flags == 0) {
+  if ((vehicle.owner_flags & kPlayersCars) != 0 && vehicle.contact_flags == 0) {
     return;
   }
   g.ctx.fpscr.disableFlushMode();
@@ -391,64 +396,7 @@ void PlaceRestoredVehicle(Guest& g, Vehicle& vehicle) {
   g.Call(sub_820C3418, &vehicle, identity + 4, 0u, right_side, 1u);  // Vehicle::PlaceOnRoute
 }
 
-// RaceReplay::RestoreStart, RestoreEnd
-void RestoreSnapshot(Guest& g, RaceSnapshot InputRecordings::*which, bool place_on_route) {
-  RewindRecordings();
-  g.Call(sub_8216E510, Manager());  // RaceManager::ResetWorld
-  RaceRacers& manager = *Manager();
-  const RaceSnapshot& snapshot = Recordings().*which;
-  for (int i = 0; i < RaceRacers::kEntries; i++) {
-    Memcpy(g, manager.entries[i], snapshot.entries[i]);
-  }
-  for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
-    VehicleSlot(manager, i) = snapshot.vehicle_slots[i];
-  }
-  manager.count = snapshot.racer_count;
-  manager.entry_count = snapshot.entry_count;
-  manager.opponents_with_vehicle = snapshot.opponents_with_vehicle;
-  manager.traffic_with_vehicle = snapshot.traffic_with_vehicle;
-  manager.traffic_allowed = snapshot.traffic_allowed;
-  manager.traffic_ticks = snapshot.traffic_ticks;
-  g.Call(sub_8216F5D8, Manager(), 1u);  // RaceManager::ResetVehicles
-  for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
-    const Record5232& record = (Recordings().*which).records[i];
-    if (record.track.in_world == 0) {
-      continue;
-    }
-    Vehicle& vehicle = *game::VehicleGet(i);
-    RestoreRecord(g, (Recordings().*which).records[i], vehicle);
-    if (place_on_route) {
-      PlaceRestoredVehicle(g, vehicle);
-    }
-    ResettleVehicle(g, vehicle);
-  }
-  g.Call(sub_8216FD10, Manager());  // RaceManager::ListRacers
-  Recordings().unknown_2238992 = 1;  // restored
-}
 
-// RaceReplay::SaveStart: saves block A, then resets the world to it as the
-// replay will start.
-void SaveStart(Guest& g) {
-  RewindRecordings();
-  for (Record5232& record : Recordings().start.records) {
-    record.track.in_world = 0;
-  }
-  for (Record5232& record : Recordings().end.records) {
-    record.track.in_world = 0;
-  }
-  SaveSnapshot(g, Recordings().start);
-  g.Call(sub_8216E510, Manager());      // RaceManager::ResetWorld
-  g.Call(sub_8216F5D8, Manager(), 0u);  // RaceManager::ResetVehicles
-  for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
-    if (Recordings().start.records[i].track.in_world == 0) {
-      continue;
-    }
-    Vehicle& vehicle = *game::VehicleGet(i);
-    RestoreRecord(g, Recordings().start.records[i], vehicle);
-    ResettleVehicle(g, vehicle);
-  }
-  g.Call(sub_8216FD10, Manager());  // RaceManager::ListRacers
-}
 
 // InputRecordings::~InputRecordings
 void DestroyRecordings(Guest& g, InputRecordings& recordings, bool free) {
@@ -459,13 +407,6 @@ void DestroyRecordings(Guest& g, InputRecordings& recordings, bool free) {
   }
 }
 
-// RaceReplay::SaveEnd: block B.
-void SaveEnd(Guest& g) {
-  for (Record5232& record : Recordings().end.records) {
-    record.track.in_world = 0;
-  }
-  SaveSnapshot(g, Recordings().end);
-}
 
 }  // namespace
 
@@ -528,6 +469,96 @@ void KeepReplay(Guest& g, Replay& replay, RaceData& race, const InputRecordings&
     }
   }
   replay.unknown_215372 = 0;
+}
+
+// InputRecordings::Destroy: leaves the pointer as it is.
+void InputRecordingsDestroy(Guest& g) {
+  const uint32_t address = *At<u32_be>(game::kInputRecordings);
+  if (address != 0) {
+    DestroyRecordings(g, *At<InputRecordings>(address), true);
+  }
+}
+
+// Replay::Destroy: leaves the pointer as it is.
+void ReplayDestroy(Guest& g) {
+  const uint32_t address = *At<u32_be>(game::kReplay);
+  if (address != 0) {
+    DestroySnapshot(g, At<game::Replay>(address)->snapshot);
+    g.Call(sub_8258C868, address);  // operator delete
+  }
+}
+
+// RaceReplay::RestoreStart, RestoreEnd
+void RaceReplayRestoreSnapshot(Guest& g, RaceSnapshot InputRecordings::*which, bool place_on_route) {
+  // The originals' frames (RestoreStart 144, RestoreEnd 160): RaceManager::
+  // ResetVehicles builds the cleared inputs below them.
+  guest::StackFrame frame(g.ctx, place_on_route ? 160 : 144);
+  RewindRecordings();
+  game::RaceManagerResetWorld(g, *Manager());
+  RaceRacers& manager = *Manager();
+  const RaceSnapshot& snapshot = Recordings().*which;
+  for (int i = 0; i < RaceRacers::kEntries; i++) {
+    Memcpy(g, manager.entries[i], snapshot.entries[i]);
+  }
+  for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
+    VehicleSlot(manager, i) = snapshot.vehicle_slots[i];
+  }
+  manager.count = snapshot.racer_count;
+  manager.entry_count = snapshot.entry_count;
+  manager.opponents_with_vehicle = snapshot.opponents_with_vehicle;
+  manager.traffic_with_vehicle = snapshot.traffic_with_vehicle;
+  manager.traffic_allowed = snapshot.traffic_allowed;
+  manager.traffic_ticks = snapshot.traffic_ticks;
+  game::RaceManagerResetVehicles(g, *Manager(), true);
+  for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
+    const Record5232& record = (Recordings().*which).records[i];
+    if (record.track.owner_flags == 0) {
+      continue;
+    }
+    Vehicle& vehicle = *game::VehicleGet(i);
+    RestoreRecord(g, (Recordings().*which).records[i], vehicle);
+    if (place_on_route) {
+      PlaceRestoredVehicle(g, vehicle);
+    }
+    ResettleVehicle(g, vehicle);
+  }
+  game::RaceManagerListRacers(g, *Manager());
+  Recordings().unknown_2238992 = 1;  // restored
+}
+
+// RaceReplay::SaveEnd: block B.
+void RaceReplaySaveEnd(Guest& g) {
+  for (Record5232& record : Recordings().end.records) {
+    record.track.owner_flags = 0;
+  }
+  SaveSnapshot(g, Recordings().end);
+}
+
+// RaceReplay::SaveStart: saves block A, then resets the world to it as the
+// replay will start.
+void RaceReplaySaveStart(Guest& g) {
+  // The original's frame: RaceManager::ResetVehicles builds the cleared
+  // inputs below it.
+  guest::StackFrame frame(g.ctx, 144);
+  RewindRecordings();
+  for (Record5232& record : Recordings().start.records) {
+    record.track.owner_flags = 0;
+  }
+  for (Record5232& record : Recordings().end.records) {
+    record.track.owner_flags = 0;
+  }
+  SaveSnapshot(g, Recordings().start);
+  game::RaceManagerResetWorld(g, *Manager());
+  game::RaceManagerResetVehicles(g, *Manager(), false);
+  for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
+    if (Recordings().start.records[i].track.owner_flags == 0) {
+      continue;
+    }
+    Vehicle& vehicle = *game::VehicleGet(i);
+    RestoreRecord(g, Recordings().start.records[i], vehicle);
+    ResettleVehicle(g, vehicle);
+  }
+  game::RaceManagerListRacers(g, *Manager());
 }
 
 }  // namespace game
@@ -682,22 +713,22 @@ extern "C" REX_FUNC(sub_821050D8) {
 // RaceReplay::SaveStart, SaveEnd, RestoreStart, RestoreEnd
 extern "C" REX_FUNC(sub_82104EB0) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104EB0)
-  SaveStart(g);
+  RaceReplaySaveStart(g);
 }
 
 extern "C" REX_FUNC(sub_82104FD8) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104FD8)
-  SaveEnd(g);
+  RaceReplaySaveEnd(g);
 }
 
 extern "C" REX_FUNC(sub_82104868) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104868)
-  RestoreSnapshot(g, &InputRecordings::start, false);
+  RaceReplayRestoreSnapshot(g, &InputRecordings::start, false);
 }
 
 extern "C" REX_FUNC(sub_82104A08) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104A08)
-  RestoreSnapshot(g, &InputRecordings::end, true);
+  RaceReplayRestoreSnapshot(g, &InputRecordings::end, true);
 }
 
 // InputRecordings::~InputRecordings: r4 bit 0 frees. Returns r3.
@@ -708,21 +739,19 @@ extern "C" REX_FUNC(sub_82104E50) {
   ctx.r3.u64 = address;
 }
 
-// InputRecordings::Destroy: leaves the pointer as it is.
+// InputRecordings::Destroy
 extern "C" REX_FUNC(sub_82105070) {
   SBX_SNAPSHOTS_FALLBACK(sub_82105070)
-  const uint32_t address = *At<u32_be>(game::kInputRecordings);
-  if (address != 0) {
-    DestroyRecordings(g, *At<InputRecordings>(address), true);
-  }
+  game::InputRecordingsDestroy(g);
 }
 
-// Replay::Destroy: leaves the pointer as it is.
+// An empty function (no caller found).
+extern "C" REX_FUNC(sub_82105088) {
+  SBX_SNAPSHOTS_FALLBACK(sub_82105088)
+}
+
+// Replay::Destroy
 extern "C" REX_FUNC(sub_82105090) {
   SBX_SNAPSHOTS_FALLBACK(sub_82105090)
-  const uint32_t address = *At<u32_be>(game::kReplay);
-  if (address != 0) {
-    DestroySnapshot(g, At<game::Replay>(address)->snapshot);
-    g.Call(sub_8258C868, address);  // operator delete
-  }
+  game::ReplayDestroy(g);
 }

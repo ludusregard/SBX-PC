@@ -1,7 +1,7 @@
 // Scene models: the car scene's pools set up, each model's set-up, build and re-apply from
 // its record, record defaults and copies, SceneModel::Update, and the first set's part loads.
 //
-// Record floats are copied as be<float> fields so their bits stay as lfs/stfs keep them.
+// Record floats are copied as be<float> fields so their bits are kept.
 // memcpy (sub_8258CB90) and the first set's pools (ScenePools::ClaimA, GetA, SetUp) are
 // called as guest functions.
 
@@ -11,6 +11,7 @@
 #include "game/accessories.h"
 #include "game/car_models.h"
 #include "game/scene.h"
+#include "game/vehicle.h"
 #include "hooks/unlock_cut_cars.h"
 
 #include <optional>
@@ -18,6 +19,7 @@
 SBX_SETTING_BOOL(native_scene_models, true, "Overrides", "Scene", "Scene models.");
 
 namespace {
+using game::SetCarModel;
 
 using game::Accessories;
 using game::AccessoryEntry;
@@ -32,12 +34,12 @@ using game::InteriorObject;
 using game::InteriorRecord;
 using game::Matrix;
 using game::PartsRecord;
-using game::PolledCockpit;
-using game::PolledInterior;
-using game::PolledLights;
-using game::PolledParts;
-using game::PolledTraffic;
-using game::PolledWheels;
+using game::SceneCockpit;
+using game::SceneInterior;
+using game::SceneLights;
+using game::SceneParts;
+using game::SceneTraffic;
+using game::SceneWheels;
 using game::Pool4Object;
 using game::Pool4Record;
 using game::Record12;
@@ -312,7 +314,7 @@ void Update(Guest& g, SceneModel* model) {
   anchor->position = model->car_model->model->accessory_node;
   g.Call(sub_8209BE70, anchor, anchor, &model->transform);  // Matrix::Multiply
   g.Call(sub_820EF288, accessory, anchor);                  // Accessory::SetAnchor
-  g.Call(sub_820EF0C0, accessory, 0u);                      // Accessory::Step
+  game::StepSkeleton(g, &At<game::Accessory>(accessory)->skeleton, 0);                      // Accessory::Step
 }
 
 // --- Car scene pools ---
@@ -338,20 +340,23 @@ constexpr int32_t kBlock5 = 5;  // Model block whose interior has choice 1 on.
 uint32_t FirstSet() { return *At<u32_be>(kFirstSet); }
 
 // ScenePools::ClaimA, GetA and SetUp: the first set.
-uint32_t ClaimA(Guest& g, uint32_t set, uint32_t pool) { return g.Call(sub_820C40D8, set, pool, 0u); }
+uint32_t ClaimA(Guest& g, uint32_t set, uint32_t pool) {
+  return uint32_t(game::ScenePoolSetClaim(At<game::ScenePoolSet>(set), pool));
+}
 uint32_t GetA(Guest& g, uint32_t set, uint32_t pool, uint32_t index) {
-  return g.Call(sub_820C4230, set, pool, index);
+  return AddressOf(game::ScenePoolSetObject(At<game::ScenePoolSet>(set), pool, int32_t(index)));
 }
 uint32_t SetUpA(Guest& g, uint32_t set, uint32_t pool, uint32_t index, const void* record) {
-  return g.Call(sub_820C4148, set, pool, index, record);
+  return AddressOf(game::ScenePoolSetSetUp(g, At<game::ScenePoolSet>(set), pool, int32_t(index),
+                                           AddressOf(record)));
 }
 
 // ScenePools::ClaimB, GetB and ReleaseB: the car scene.
 uint32_t ClaimB(Guest& g, CarScene* scene, uint32_t pool) {
-  return g.Call(sub_820C5868, scene, pool, 0u);
+  return (game::CarScenePoolClaim(scene, pool));
 }
 uint32_t GetB(Guest& g, CarScene* scene, uint32_t pool, uint32_t index) {
-  return g.Call(sub_820C59D8, scene, pool, index);
+  return (AddressOf(game::CarScenePoolObject(scene, pool, index)));
 }
 void ReleaseB(Guest& g, CarScene* scene, uint32_t pool, uint32_t object) {
   g.Call(sub_820C5A40, scene, pool, uint32_t(At<ScenePoolObjectHeader>(object)->index));
@@ -363,19 +368,14 @@ void ShareCarModel(uint32_t object, const SceneCarModel* owner) {
   At<ScenePoolObjectHead>(object)->car_model = owner->model;
 }
 
-// SetCarModel
-void SetCarModel(CarSceneObjectHead* object, uint32_t car_model) {
-  object->car_model.address = car_model;
-}
-
 // SceneParts::Link
-void LinkParts(PolledParts* parts, uint32_t car_model) {
+void LinkParts(SceneParts* parts, uint32_t car_model) {
   parts->car_model.address = car_model;
   parts->skeleton = AddressOf(parts->car_model->model->loads.model.skeleton);
 }
 
 // SceneInterior::Link
-void LinkInterior(PolledInterior* interior, uint32_t car_model) {
+void LinkInterior(SceneInterior* interior, uint32_t car_model) {
   interior->car_model.address = car_model;
   CarModel* model = interior->car_model->model;
   interior->skeleton = AddressOf(model->loads.model.skeleton);
@@ -393,7 +393,7 @@ uint32_t SetUpCarModel(Guest& g, SceneCarModel* object, const SceneCarRecord* re
 }
 
 // SceneParts::SetUp (pool 1)
-uint32_t SetUpParts(Guest& g, PolledParts* parts, const PartsRecord* record) {
+uint32_t SetUpParts(Guest& g, SceneParts* parts, const PartsRecord* record) {
   const uint32_t set = FirstSet();
   Memcpy(g, &parts->record, record, uint32_t(sizeof(PartsRecord)));
   const uint32_t index = ClaimA(g, set, kPartsPool);
@@ -405,7 +405,7 @@ uint32_t SetUpParts(Guest& g, PolledParts* parts, const PartsRecord* record) {
 }
 
 // SceneInterior::SetUp (pool 3)
-uint32_t SetUpInterior(Guest& g, PolledInterior* interior, const InteriorRecord* record) {
+uint32_t SetUpInterior(Guest& g, SceneInterior* interior, const InteriorRecord* record) {
   const uint32_t set = FirstSet();
   interior->scene.address = *At<u32_be>(kCarScene);
   Memcpy(g, &interior->record, record, uint32_t(sizeof(InteriorRecord)));
@@ -421,7 +421,7 @@ uint32_t SetUpInterior(Guest& g, PolledInterior* interior, const InteriorRecord*
 }
 
 // ScenePool4::SetUp (pool 4, the lights)
-uint32_t SetUpPool4(Guest& g, PolledLights* lights, const Pool4Record* record) {
+uint32_t SetUpPool4(Guest& g, SceneLights* lights, const Pool4Record* record) {
   const uint32_t set = FirstSet();
   Memcpy(g, &lights->record, record, uint32_t(sizeof(Pool4Record)));
   const uint32_t index = ClaimA(g, set, kPool4);
@@ -433,7 +433,7 @@ uint32_t SetUpPool4(Guest& g, PolledLights* lights, const Pool4Record* record) {
 }
 
 // SceneTraffic::SetUp (pool 6): set up from the caller's record, not the copy.
-uint32_t SetUpTraffic(Guest& g, PolledTraffic* traffic, const SceneCarRecord* record) {
+uint32_t SetUpTraffic(Guest& g, SceneTraffic* traffic, const SceneCarRecord* record) {
   const uint32_t set = FirstSet();
   traffic->scene.address = *At<u32_be>(kCarScene);
   Memcpy(g, &traffic->record, record, uint32_t(sizeof(SceneCarRecord)));
@@ -444,7 +444,7 @@ uint32_t SetUpTraffic(Guest& g, PolledTraffic* traffic, const SceneCarRecord* re
 
 // SceneCockpit::SetUp (pool 2): also sets up the cockpit's own interior (pool 3), bound to
 // the cockpit body's skeleton and texture providers instead of the model's.
-uint32_t SetUpCockpit(Guest& g, PolledCockpit* cockpit, const CockpitRecord* record) {
+uint32_t SetUpCockpit(Guest& g, SceneCockpit* cockpit, const CockpitRecord* record) {
   const uint32_t set = FirstSet();
   cockpit->scene.address = *At<u32_be>(kCarScene);
   Memcpy(g, &cockpit->record, record, uint32_t(sizeof(CockpitRecord)));
@@ -455,8 +455,8 @@ uint32_t SetUpCockpit(Guest& g, PolledCockpit* cockpit, const CockpitRecord* rec
   SetUpA(g, set, kCockpitPool, index, &cockpit->record);
 
   const uint32_t interior_index = ClaimB(g, cockpit->scene, kInteriorPool);
-  PolledInterior* interior =
-      At<PolledInterior>(GetB(g, cockpit->scene, kInteriorPool, interior_index));
+  SceneInterior* interior =
+      At<SceneInterior>(GetB(g, cockpit->scene, kInteriorPool, interior_index));
   cockpit->interior = interior;
   interior->in_cockpit = 1;
   interior->cockpit_points = 1;  // InteriorPoints::SetCockpit
@@ -471,7 +471,7 @@ void SetUp(Guest& g, SceneModel* model, const SceneModelRecord* from);
 // ScenePools::SetUpB: returns the object, or 0 when it isn't in use.
 uint32_t SetUpB(Guest& g, CarScene* scene, uint32_t pool, uint32_t index, const void* record) {
   game::PoolNodeList* list = guest::Element<game::PoolNodeList>(AddressOf(scene->pools), pool);
-  const uint32_t object = g.Call(sub_82579570, list, index);  // List::At
+  const uint32_t object = AddressOf(game::ListAt(list, index));
   if (object == 0 ||
       At<ScenePoolObjectHeader>(object)->state != ScenePoolObjectHeader::kInUse) {
     return 0;
@@ -482,22 +482,22 @@ uint32_t SetUpB(Guest& g, CarScene* scene, uint32_t pool, uint32_t index, const 
       SetUpCarModel(g, At<SceneCarModel>(object), At<SceneCarRecord>(from));
       break;
     case kPartsPool:
-      SetUpParts(g, At<PolledParts>(object), At<PartsRecord>(from));
+      SetUpParts(g, At<SceneParts>(object), At<PartsRecord>(from));
       break;
     case kInteriorPool:
-      SetUpInterior(g, At<PolledInterior>(object), At<InteriorRecord>(from));
+      SetUpInterior(g, At<SceneInterior>(object), At<InteriorRecord>(from));
       break;
     case kCockpitPool:
-      SetUpCockpit(g, At<PolledCockpit>(object), At<CockpitRecord>(from));
+      SetUpCockpit(g, At<SceneCockpit>(object), At<CockpitRecord>(from));
       break;
     case kPool4:
-      SetUpPool4(g, At<PolledLights>(object), At<Pool4Record>(from));
+      SetUpPool4(g, At<SceneLights>(object), At<Pool4Record>(from));
       break;
     case kWheelsPool:
-      game::SceneWheelsSetUp(g, At<PolledWheels>(object), from);
+      game::SceneWheelsSetUp(g, At<SceneWheels>(object), from);
       break;
     case kTrafficPool:
-      SetUpTraffic(g, At<PolledTraffic>(object), At<SceneCarRecord>(from));
+      SetUpTraffic(g, At<SceneTraffic>(object), At<SceneCarRecord>(from));
       break;
     case kSceneModelPool:
       SetUp(g, At<SceneModel>(object), At<SceneModelRecord>(from));
@@ -549,9 +549,9 @@ uint32_t MakePart(Guest& g, SceneModel* model, uint32_t pool, Link link, const v
   return field;
 }
 
-void LinkPartsAt(uint32_t parts, uint32_t car_model) { LinkParts(At<PolledParts>(parts), car_model); }
+void LinkPartsAt(uint32_t parts, uint32_t car_model) { LinkParts(At<SceneParts>(parts), car_model); }
 void LinkInteriorAt(uint32_t interior, uint32_t car_model) {
-  LinkInterior(At<PolledInterior>(interior), car_model);
+  LinkInterior(At<SceneInterior>(interior), car_model);
 }
 void SetCarModelAt(uint32_t object, uint32_t car_model) {
   SetCarModel(At<CarSceneObjectHead>(object), car_model);
@@ -594,7 +594,7 @@ void SetCarModelRecord(Guest& g, CarModel* model, const SceneCarRecord* record) 
 }
 
 // SceneParts::Apply: skipped in the race's scene (set b).
-void ApplyParts(Guest& g, PolledParts* parts, const PartsRecord* record) {
+void ApplyParts(Guest& g, SceneParts* parts, const PartsRecord* record) {
   if (parts->scene->model_set == 1) {
     return;
   }
@@ -603,14 +603,14 @@ void ApplyParts(Guest& g, PolledParts* parts, const PartsRecord* record) {
 }
 
 // SceneInterior::Apply
-void ApplyInterior(Guest& g, PolledInterior* interior, const InteriorRecord* record) {
+void ApplyInterior(Guest& g, SceneInterior* interior, const InteriorRecord* record) {
   Memcpy(g, &interior->record, record, uint32_t(sizeof(InteriorRecord)));
   Memcpy(g, &interior->interior->record, record, uint32_t(sizeof(InteriorRecord)));
   const int32_t index = interior->record.unknown_100;
   if (index != 0) {
     // Part model `index` is 1 to 4.
     const CarScene* scene = interior->scene;
-    interior->group_9488.unknown_8 = AddressOf(guest::Element<game::PartModel>(
+    interior->points.group_9488.unknown_8 = AddressOf(guest::Element<game::PartModel>(
         AddressOf(scene->assets.parts_1184), uint32_t(index - 1)));
   }
   for (const u32_be& part : interior->part_models) {
@@ -888,7 +888,7 @@ void OnPartLoaded(Guest& g, CarParts* parts, uint32_t request, int count) {
     if (uint32_t(slot.unknown_4) != request) {
       continue;
     }
-    g.Call(sub_8257C238, &parts->loads.parts[i], slot.block, 0u);  // Model::Load
+    game::ModelLoad(g, &parts->loads.parts[i].model, slot.block, 0);
     game::LoadSlotReleaseBuffer(g, &slot);
     slot.state = kSlotLoaded;
     return;
@@ -900,7 +900,7 @@ void OnPool4Loaded(Guest& g, Pool4Object* object, uint32_t request, uint32_t dat
   if (uint32_t(object->slot.unknown_4) != request) {
     return;
   }
-  g.Call(sub_8257C238, &object->model, data, 0u);  // Model::Load
+  game::ModelLoad(g, &object->model.model, data, 0);
   game::LoadSlotReleaseBuffer(g, &object->slot);
   object->slot.state = kSlotLoaded;
 }
@@ -942,12 +942,11 @@ bool AddSecondWheels(Guest& g, SceneModel* model) {
 }
 
 // The interior whose points (+160) a function is given.
-PolledInterior* InteriorOfPoints(uint32_t points) {
-  return At<PolledInterior>(points - uint32_t(offsetof(PolledInterior, points)));
+SceneInterior* InteriorOfPoints(uint32_t points) {
+  return At<SceneInterior>(points - uint32_t(offsetof(SceneInterior, points)));
 }
 
 }  // namespace
-
 
 namespace game {
 
@@ -985,9 +984,17 @@ uint32_t ScenePoolsSetUpB(Guest& g, CarScene* scene, uint32_t pool, uint32_t ind
 uint32_t SceneModelApplyRecord(Guest& g, SceneModel* model) { return ApplyRecord(g, model); }
 
 void SceneModelReloadDecals(Guest& g, SceneModel* model) { ReloadDecals(g, model); }
+void SceneModelRecordCopy(Guest& g, SceneModelRecord& to, const SceneModelRecord& from) {
+  ::CopySceneModelRecord(g, to, from);
+}
 
 uint32_t SceneModelAddSecondWheels(Guest& g, SceneModel* model) {
   return AddSecondWheels(g, model) ? 1 : 0;
+}
+
+// SetCarModel
+void SetCarModel(CarSceneObjectHead* object, uint32_t car_model) {
+  object->car_model.address = car_model;
 }
 
 }  // namespace game
@@ -1021,7 +1028,7 @@ extern "C" REX_FUNC(sub_82173DA0) {
 // SceneWheels::SetRecord: r3 the wheels, r4 a traffic car's record.
 extern "C" REX_FUNC(sub_820E6F60) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E6F60)
-  At<PolledWheels>(ctx.r3.u32)->traffic_record = ctx.r4.u32;
+  At<SceneWheels>(ctx.r3.u32)->traffic_record = ctx.r4.u32;
 }
 
 // SetCarModel: r3 a second-set object, r4 the car model.
@@ -1033,19 +1040,19 @@ extern "C" REX_FUNC(sub_820DC710) {
 // SceneParts::Link: r3 the parts, r4 the car model.
 extern "C" REX_FUNC(sub_820DEF70) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DEF70)
-  LinkParts(At<PolledParts>(ctx.r3.u32), ctx.r4.u32);
+  LinkParts(At<SceneParts>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SceneParts::SetRecord: r3 the parts, r4 the scene model's record.
 extern "C" REX_FUNC(sub_820DEF88) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DEF88)
-  At<PolledParts>(ctx.r3.u32)->model_record = ctx.r4.u32;
+  At<SceneParts>(ctx.r3.u32)->model_record = ctx.r4.u32;
 }
 
 // SceneInterior::Link: r3 the interior, r4 the car model.
 extern "C" REX_FUNC(sub_820E3398) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E3398)
-  LinkInterior(At<PolledInterior>(ctx.r3.u32), ctx.r4.u32);
+  LinkInterior(At<SceneInterior>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // InteriorPoints::SetCockpit: r3 an interior's points, r4 the flag.
@@ -1154,13 +1161,13 @@ extern "C" REX_FUNC(sub_820D9E48) {
 // SceneParts::Apply: r3 the parts, r4 the parts record.
 extern "C" REX_FUNC(sub_820E0458) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E0458)
-  ApplyParts(g, At<PolledParts>(ctx.r3.u32), At<PartsRecord>(ctx.r4.u32));
+  ApplyParts(g, At<SceneParts>(ctx.r3.u32), At<PartsRecord>(ctx.r4.u32));
 }
 
 // SceneInterior::Apply: r3 the interior, r4 the interior record.
 extern "C" REX_FUNC(sub_820E3E20) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E3E20)
-  ApplyInterior(g, At<PolledInterior>(ctx.r3.u32), At<InteriorRecord>(ctx.r4.u32));
+  ApplyInterior(g, At<SceneInterior>(ctx.r3.u32), At<InteriorRecord>(ctx.r4.u32));
 }
 
 // SceneModel::ReloadDecals: r3 the scene model.
@@ -1190,27 +1197,27 @@ extern "C" REX_FUNC(sub_820DB488) {
 
 extern "C" REX_FUNC(sub_820DEF98) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DEF98)
-  ctx.r3.u64 = SetUpParts(g, At<PolledParts>(ctx.r3.u32), At<PartsRecord>(ctx.r4.u32));
+  ctx.r3.u64 = SetUpParts(g, At<SceneParts>(ctx.r3.u32), At<PartsRecord>(ctx.r4.u32));
 }
 
 extern "C" REX_FUNC(sub_820DBAF0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DBAF0)
-  ctx.r3.u64 = SetUpCockpit(g, At<PolledCockpit>(ctx.r3.u32), At<CockpitRecord>(ctx.r4.u32));
+  ctx.r3.u64 = SetUpCockpit(g, At<SceneCockpit>(ctx.r3.u32), At<CockpitRecord>(ctx.r4.u32));
 }
 
 extern "C" REX_FUNC(sub_820E33B8) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E33B8)
-  ctx.r3.u64 = SetUpInterior(g, At<PolledInterior>(ctx.r3.u32), At<InteriorRecord>(ctx.r4.u32));
+  ctx.r3.u64 = SetUpInterior(g, At<SceneInterior>(ctx.r3.u32), At<InteriorRecord>(ctx.r4.u32));
 }
 
 extern "C" REX_FUNC(sub_820DC718) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DC718)
-  ctx.r3.u64 = SetUpPool4(g, At<PolledLights>(ctx.r3.u32), At<Pool4Record>(ctx.r4.u32));
+  ctx.r3.u64 = SetUpPool4(g, At<SceneLights>(ctx.r3.u32), At<Pool4Record>(ctx.r4.u32));
 }
 
 extern "C" REX_FUNC(sub_820E5588) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E5588)
-  ctx.r3.u64 = SetUpTraffic(g, At<PolledTraffic>(ctx.r3.u32), At<SceneCarRecord>(ctx.r4.u32));
+  ctx.r3.u64 = SetUpTraffic(g, At<SceneTraffic>(ctx.r3.u32), At<SceneCarRecord>(ctx.r4.u32));
 }
 
 // SceneModel::SetUp: r3 the scene model, r4 its record.

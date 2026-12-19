@@ -38,6 +38,6 @@ extern "C" REX_FUNC(sub_820AE840) {
   if (SBX_GET(play_movies_with_ffmpeg)) {
     mv::RenderFrame(base, ctx.r3.u32);
   } else {
-    __imp__sub_820AE840(ctx, base);
+    __imp__sub_820AE840(ctx, base);  // reach: unused with play_movies_with_ffmpeg
   }
 }

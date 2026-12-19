@@ -46,6 +46,7 @@ constexpr uint32_t kSaveController = 0x826AA884;
 constexpr uint32_t kSaveNameFormat = 0x82011BAC;  // Read-only strings.
 constexpr uint32_t kSaveNameText = 0x82011BDC;
 constexpr uint32_t kSavePath = 0x82011B98;          // "TXR360:\TXR_DATA_1" (read-only)
+constexpr uint32_t kBlankDisplayName = 0x82011BF0;  // UTF-16 " " (read-only)
 constexpr uint32_t kGameDataFileName = 0x82628040;  // Writable.
 constexpr uint32_t kSaveBytes = 129200;
 
@@ -83,6 +84,17 @@ constexpr uint32_t kSlotArrayDeleteFlags = 3;  // For the vector deleting destru
 uint32_t SlotState(Guest& g, uint32_t slot) {
   const uint32_t state = g.CallVirtual(Devices(g), SaveDevices::kStateSlot, slot);
   return state <= SaveSlot::kDeleting ? state : 0;
+}
+
+// SaveInterface::Failure (sub_820A02E0): anything past the known failures is 0.
+uint32_t SlotFailure(Guest& g, uint32_t slot) {
+  const uint32_t failure = g.CallVirtual(Devices(g), SaveDevices::kFailureSlot, slot);
+  return failure <= SaveSlot::kDeleteFailed ? failure : 0;
+}
+
+// SaveInterface::AcknowledgeFailure (sub_820A0398)
+uint32_t AcknowledgeFailure(Guest& g, uint32_t slot) {
+  return g.CallVirtual(Devices(g), SaveDevices::kAcknowledgeFailureSlot, slot);
 }
 
 // SaveInterface::Save (sub_820A0678): thumbnail_size goes on the stack at +84
@@ -153,6 +165,147 @@ int32_t WaitFile(Guest& g, SaveSlot* slot, int32_t error, int32_t disk_full_erro
   return last_error == SaveSlot::kDiskFull ? disk_full_error : error;
 }
 
+// --- The slot's device selector, enumeration, item check and delete ---
+// (Xbox Live/XAM content calls: XShowDeviceSelectorUI, XContentCreateEnumerator,
+// XEnumerate, XContentCreate, XContentClose, XContentDelete,
+// XContentGetDeviceData, XGetOverlappedResult; the game's thunks stay.)
+
+constexpr uint32_t kSaveContentType = 1;
+constexpr uint32_t kContentDataBytes = 308;
+constexpr uint32_t kNoMoreFiles = 1627;
+
+void ClearOverlapped(Guest& g, uint8_t* overlapped) {
+  g.Call(sub_8258C950, overlapped, 0u, 28u);  // memset
+}
+
+// SaveSlot::ShowDeviceSelector (sub_820A4B80): 1 when the selector is up,
+// -13 otherwise. The 8-byte bytes-wanted argument is the frame's +80 (0).
+int32_t ShowDeviceSelector(Guest& g, SaveDevices* devices, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 96);
+  *At<u32_be>(frame.Local(80)) = 0;
+  std::memset(slot->selector_overlapped, 0, sizeof(slot->selector_overlapped));
+  *At<u32_be>(frame.Local(84)) = 0;
+  slot->device = 0;
+  const uint64_t bytes_wanted = *At<guest::be<uint64_t>>(frame.Local(80));
+  const uint32_t result = g.Call(sub_82292D20, uint32_t(slot->user), kSaveContentType,
+                                 uint32_t(devices->selector_flags), bytes_wanted, &slot->device,
+                                 slot->selector_overlapped);  // XShowDeviceSelectorUI
+  return result == SaveSlot::kIoIncomplete ? 1 : -13;
+}
+
+// SaveSlot::WaitDeviceSelector (state 4, sub_820A4AE0): once the selector is
+// done the slot is ready with the device's free bytes (0 when cancelled).
+uint32_t WaitDeviceSelector(Guest& g, SaveSlot* slot) {
+  constexpr uint32_t kDeviceData = 80;
+  constexpr uint32_t kFreeBytes = 96;  // In the device data.
+  guest::StackFrame frame(g.ctx, 192);
+  // The overlapped record's first word: its status.
+  if (*reinterpret_cast<const u32_be*>(slot->selector_overlapped) == SaveSlot::kIoIncomplete) {
+    return SaveSlot::kSelectingDevice;
+  }
+  const uint32_t result = g.Call(sub_822936E0, slot->selector_overlapped, 0u, 0u);
+  uint64_t free_bytes = 0;
+  if (result == 0) {
+    slot->requests[SaveSlot::kDeviceRequest] = 0;
+    slot->requests[SaveSlot::kEnumerateRequest] = 1;
+    g.Call(sub_82293658, uint32_t(slot->device), frame.Local(kDeviceData));  // XContentGetDeviceData
+    free_bytes = *At<guest::be<uint64_t>>(frame.Local(kFreeBytes));
+  } else if (result == SaveSlot::kIoPending) {
+    return SaveSlot::kSelectingDevice;
+  } else {
+    slot->requests[SaveSlot::kDeviceRequest] = 0;
+  }
+  slot->free_bytes = free_bytes;
+  return SaveSlot::kReady;
+}
+
+// SaveSlot::Enumerate (sub_820A4BF0): starts listing the device's saves; 1
+// started, -2 no device, -4 failed.
+int32_t EnumerateSaves(Guest& g, SaveDevices* devices, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 128);
+  if (slot->device == 0) {
+    return -2;
+  }
+  if (g.Call(sub_82293650, uint32_t(slot->user), uint32_t(slot->device), kSaveContentType, 0u,
+             uint32_t(devices->enumerate_count), &slot->enumerate_bytes,
+             &slot->enumerate_handle) != 0) {  // XContentCreateEnumerator
+    return -4;
+  }
+  if (slot->enumerate_bytes != devices->enumerate_count * kContentDataBytes) {
+    return -4;
+  }
+  ClearOverlapped(g, slot->enumerate_overlapped);
+  const uint32_t result = g.Call(sub_82293778, uint32_t(slot->enumerate_handle), uint32_t(slot->saves),
+                                 uint32_t(slot->enumerate_bytes), 0u,
+                                 slot->enumerate_overlapped);  // XEnumerate
+  return result == SaveSlot::kIoIncomplete ? 1 : -4;
+}
+
+// SaveSlot::WaitEnumerate (sub_820A4CA8): 1 done (the count kept; none when
+// there were no saves), 0 pending, -6 failed. The enumerator is closed once
+// it's done.
+int32_t WaitEnumerate(Guest& g, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 112);
+  const uint32_t result =
+      g.Call(sub_822936E0, slot->enumerate_overlapped, &slot->enumerate_found, 0u);
+  if (result == 0 || result == kNoMoreFiles) {
+    slot->save_count = result == 0 ? uint32_t(slot->enumerate_found) : 0u;
+    g.Call(sub_82292860, uint32_t(slot->enumerate_handle));  // CloseHandle
+    return 1;
+  }
+  if (result == SaveSlot::kIoPending) {
+    return 0;
+  }
+  g.Call(sub_82292860, uint32_t(slot->enumerate_handle));
+  return -6;
+}
+
+// SaveSlot::OpenItem (sub_820A4D38): opens save `item` under the root name;
+// 1 started, -2 no device, -5 failed.
+int32_t OpenItem(Guest& g, SaveDevices* devices, SaveSlot* slot, uint32_t item) {
+  constexpr uint32_t kOpenExisting = 3;
+  guest::StackFrame frame(g.ctx, 128);
+  if (slot->device == 0) {
+    return -2;
+  }
+  ClearOverlapped(g, slot->open_overlapped);
+  const uint32_t result = g.Call(sub_82293610, uint32_t(slot->user), devices->root_name,
+                                 slot->saves + item * kContentDataBytes, kOpenExisting, 0u, 0u,
+                                 slot->open_overlapped);  // XContentCreate
+  return result == SaveSlot::kIoIncomplete ? 1 : -5;
+}
+
+// SaveSlot::WaitOpenItem (sub_820A4DB8): once open, it's closed again; 1
+// done, 0 pending, -7 failed.
+int32_t WaitOpenItem(Guest& g, SaveDevices* devices, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 112);
+  const uint32_t result = g.Call(sub_822936E0, slot->open_overlapped, 0u, 0u);
+  if (result == 0) {
+    g.Call(sub_82293638, devices->root_name, slot->open_overlapped);  // XContentClose
+    return 1;
+  }
+  return result == SaveSlot::kIoPending ? 0 : -7;
+}
+
+// SaveSlot::Delete (sub_820A5400): deletes the save named by the request
+// (its content data built from the slot's file and display names); 1
+// started, -2 no device, -12 failed.
+int32_t DeleteSave(Guest& g, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 112);
+  if (slot->device == 0) {
+    return -2;
+  }
+  ClearOverlapped(g, slot->content_overlapped);
+  g.Call(sub_8258C950, &slot->content_device, 0u, kContentDataBytes);  // memset
+  std::strcpy(slot->content_file_name, slot->file_name);
+  g.Call(sub_82293790, slot->content_display_name, slot->display_name);  // Wide string copy
+  slot->content_device = slot->device;
+  slot->content_type = kSaveContentType;
+  const uint32_t result = g.Call(sub_82293630, uint32_t(slot->user), &slot->content_device,
+                                 slot->content_overlapped);  // XContentDelete
+  return result == SaveSlot::kIoIncomplete ? 1 : -12;
+}
+
 // SaveSlot::WaitClose (sub_820A5290): 1 done, 0 pending, -8 failed.
 // sub_82292860 is CloseHandle.
 int32_t WaitClose(Guest& g, SaveSlot* slot) {
@@ -177,15 +330,12 @@ uint32_t WaitForUser(const SaveSlot* slot) {
   return slot->user >= 0 && slot->user <= 3 ? SaveSlot::kReady : SaveSlot::kNoUser;
 }
 
-// SaveSlot::ShowDeviceSelector (sub_820A4B80)
-bool ShowDeviceSelector(Guest& g, SaveDevices* devices, SaveSlot* slot) {
-  return int32_t(g.Call(sub_820A4B80, devices, slot)) == 1;
-}
 
 // SaveSlot::WaitForDevice (state 1)
 uint32_t WaitForDevice(Guest& g, SaveDevices* devices, SaveSlot* slot) {
   if (slot->requests[SaveSlot::kDeviceRequest] != 0) {
-    return ShowDeviceSelector(g, devices, slot) ? SaveSlot::kSelectingDevice : SaveSlot::kNoDevice;
+    return ShowDeviceSelector(g, devices, slot) == 1 ? SaveSlot::kSelectingDevice
+                                                     : SaveSlot::kNoDevice;
   }
   return slot->device != 0 ? SaveSlot::kReady : SaveSlot::kNoDevice;
 }
@@ -235,7 +385,7 @@ uint32_t Ready(Guest& g, SaveDevices* devices, SaveSlot* slot) {
 // SaveSlot::EnumerateStep (state 5): a failed enumeration counts no saves.
 uint32_t EnumerateStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
   if (slot->enumerate_step == 1) {
-    const int32_t result = int32_t(g.Call(sub_820A4BF0, devices, slot));  // SaveSlot::Enumerate
+    const int32_t result = EnumerateSaves(g, devices, slot);
     if (result == 1) {
       slot->enumerate_step = 2;
     } else if (result == -2) {
@@ -246,7 +396,7 @@ uint32_t EnumerateStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
       slot->enumerate_step = 2;
     }
   } else if (slot->enumerate_step == 2) {
-    const int32_t result = int32_t(g.Call(sub_820A4CA8, devices, slot));  // SaveSlot::WaitEnumerate
+    const int32_t result = WaitEnumerate(g, slot);
     if (result == 1) {
       slot->enumerate_step = 0;
       slot->check_step = 1;
@@ -288,8 +438,7 @@ uint32_t CheckStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
       break;
     case 2: {
       if (slot->check_item < slot->save_count) {
-        const int32_t result =
-            int32_t(g.Call(sub_820A4D38, devices, slot, slot->check_item));  // SaveSlot::OpenItem
+        const int32_t result = OpenItem(g, devices, slot, slot->check_item);
         if (result == 1) {
           slot->check_step = 3;
           break;
@@ -304,8 +453,7 @@ uint32_t CheckStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
       return SaveSlot::kReady;
     }
     case 3: {
-      // SaveSlot::WaitOpenItem
-      const int32_t result = int32_t(g.Call(sub_820A4DB8, devices, slot));
+      const int32_t result = WaitOpenItem(g, devices, slot);
       if (result == 1) {
         SaveFlag(slot, slot->check_item) = 0;
         slot->check_step = 4;
@@ -325,13 +473,280 @@ uint32_t CheckStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
   return SaveSlot::kChecking;
 }
 
+// --- The slot's save and load ---
+
+// The save file's content (the slot's content data from its file and display
+// names) created or opened: `mode` 1 creates it, others open it (3 first
+// checks the device has room for the content's size). 1 started, -2 no
+// device, -10 no room, -5 failed. (SaveSlot::Create, sub_820A4E78; Xbox Live:
+// XContentCreate.)
+int32_t CreateContent(Guest& g, SaveDevices* devices, SaveSlot* slot, uint32_t mode) {
+  constexpr uint32_t kCreateAlways = 2;
+  constexpr uint32_t kOpenExisting = 3;
+  guest::StackFrame frame(g.ctx, 208);
+  const uint32_t disposition = mode == 1 ? kCreateAlways : kOpenExisting;
+  if (slot->device == 0) {
+    return -2;
+  }
+  if (mode == 3) {
+    const uint64_t needed = [&] {
+      g.Call(sub_82293660, uint32_t(devices->unknown_60), uint32_t(devices->unknown_64));  // XContentCalculateSize
+      return g.ctx.r3.u64;
+    }();
+    g.Call(sub_82293658, uint32_t(slot->device), frame.Local(80));  // XContentGetDeviceData
+    const uint64_t free_bytes = *At<guest::be<uint64_t>>(frame.Local(96));
+    if (free_bytes < needed) {
+      return -10;
+    }
+  }
+  ClearOverlapped(g, slot->content_overlapped);
+  g.Call(sub_8258C950, &slot->content_device, 0u, kContentDataBytes);  // memset
+  std::strcpy(slot->content_file_name, slot->file_name);
+  g.Call(sub_82293790, slot->content_display_name, slot->display_name);  // Wide string copy
+  slot->content_device = slot->device;
+  slot->content_type = kSaveContentType;
+  const uint32_t result = g.Call(sub_82293610, uint32_t(slot->user), devices->root_name,
+                                 &slot->content_device, disposition, 0u, 0u,
+                                 slot->content_overlapped);  // XContentCreate
+  return result == SaveSlot::kIoIncomplete ? 1 : -5;
+}
+
+// Once the content is ready, the save file opened at the slot's path and the
+// read or write started (SaveSlot::WriteFile, sub_820A4F88, and ReadFile,
+// sub_820A5118): 1 started, 0 pending, -99 no event, -3 no file, -7 failed.
+int32_t StartFile(Guest& g, SaveSlot* slot, bool write) {
+  constexpr uint32_t kGenericWrite = 0x40000000;
+  constexpr uint32_t kGenericRead = 0x80000000;
+  constexpr uint32_t kShareRead = 1;
+  constexpr uint32_t kCreateAlways = 2;
+  constexpr uint32_t kOpenExisting = 3;
+  constexpr uint32_t kOverlappedNormal = 0x40000080;  // FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL
+  guest::StackFrame frame(g.ctx, 96);
+  const uint32_t result = g.Call(sub_822936E0, slot->content_overlapped, 0u, 0u);  // XGetOverlappedResult
+  if (result == SaveSlot::kIoPending) {
+    return 0;
+  }
+  if (result != 0) {
+    slot->file_event = 0;
+    slot->file_handle = -1;
+    return -7;
+  }
+  slot->file_event = g.Call(sub_822938C0, 0u, 0u, 0u, 0u);  // CreateEvent
+  if (slot->file_event == 0) {
+    return -99;
+  }
+  slot->file_handle = int32_t(g.Call(sub_82292F48, slot->path, write ? kGenericWrite : kGenericRead,
+                                     write ? 0u : kShareRead, 0u,
+                                     write ? kCreateAlways : kOpenExisting, kOverlappedNormal,
+                                     0u));  // CreateFile (wrapped)
+  if (slot->file_handle == -1) {
+    return -3;
+  }
+  std::memset(slot->file_overlapped, 0, sizeof(slot->file_overlapped));
+  *reinterpret_cast<u32_be*>(&slot->file_overlapped[16]) = uint32_t(slot->file_event);
+  if (write) {
+    g.Call(sub_82293798, uint32_t(slot->file_handle), uint32_t(slot->data), uint32_t(slot->data_size),
+           &slot->file_bytes, slot->file_overlapped);  // WriteFile
+  } else {
+    g.Call(sub_82293A10, uint32_t(slot->file_handle), uint32_t(slot->data), uint32_t(slot->data_size),
+           &slot->file_bytes, slot->file_overlapped);  // ReadFile
+  }
+  return 1;
+}
+
+// SaveSlot::SetThumbnail (sub_820A5330): 1 started, -2 no device, -9
+// failed. (Xbox Live: XContentSetThumbnail.)
+int32_t SetThumbnail(Guest& g, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 112);
+  if (slot->device == 0) {
+    return -2;
+  }
+  ClearOverlapped(g, slot->content_overlapped);
+  const uint32_t result = g.Call(sub_82293640, uint32_t(slot->user), &slot->content_device,
+                                 uint32_t(slot->thumbnail), uint32_t(slot->thumbnail_size),
+                                 slot->content_overlapped);  // XContentSetThumbnail
+  return result == SaveSlot::kIoIncomplete ? 1 : -9;
+}
+
+// The slot's failure words a save or load leaves (+952 while it runs: 1 a
+// failed step, 2 the device full).
+constexpr uint32_t kSaveFailed = 2;
+constexpr uint32_t kSaveDiskFull = 3;
+constexpr uint32_t kLoadFailed = 4;
+
+// SaveSlot::SaveStep (state 7, sub_820A5E10): create, write, close, then the
+// thumbnail; a finished save asks for a new enumeration.
+uint32_t SaveStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 112);
+  if (!ClaimDevices(devices, slot)) {
+    return SaveSlot::kSaving;
+  }
+  auto stop = [&](uint32_t failure) {
+    slot->operation_step = 0;
+    if (failure != 0) {
+      slot->failure = failure;
+    }
+    devices->owner = 0;
+    return failure != 0 ? uint32_t(SaveSlot::kFailed) : uint32_t(SaveSlot::kReady);
+  };
+  // The save's end: a new enumeration asked; failed by the failure word.
+  auto finish = [&]() {
+    slot->requests[SaveSlot::kEnumerateRequest] = 1;
+    const uint32_t failed = slot->delete_failed;
+    if (failed == 0) {
+      slot->operation_step = 0;
+      devices->owner = 0;
+      return uint32_t(SaveSlot::kReady);
+    }
+    return stop(failed == 1 ? kSaveFailed : kSaveDiskFull);
+  };
+  switch (uint32_t(slot->operation_step)) {
+    case 1: {
+      const int32_t result = CreateContent(g, devices, slot, 1);
+      slot->delete_failed = 0;
+      if (result == 1) {
+        slot->operation_step = 2;
+      } else if (result == -2) {
+        return stop(0);
+      } else if (result == -5 || result == -99) {
+        return stop(kSaveFailed);
+      } else if (result == -10) {
+        return stop(kSaveDiskFull);
+      }
+      break;
+    }
+    case 2: {
+      const int32_t result = StartFile(g, slot, true);
+      if (result == 1) {
+        slot->operation_step = 3;
+      } else if (result == -3 || result == -7 || result == -99) {
+        slot->delete_failed = 1;
+        slot->operation_step = 5;
+      }
+      break;
+    }
+    case 3: {
+      const int32_t result = WaitFile(g, slot, -9, -10);  // SaveSlot::WaitWrite
+      if (result == 1) {
+        slot->operation_step = 5;
+      } else if (result == -9 || result == -10) {
+        slot->delete_failed = result == -9 ? 1u : 2u;
+        slot->operation_step = 5;
+      }
+      break;
+    }
+    case 5:
+      g.Call(sub_82293638, devices->root_name, slot->content_overlapped);  // XContentClose
+      slot->operation_step = 6;
+      break;
+    case 6: {
+      const int32_t result = WaitClose(g, slot);
+      if (result == 0) {
+        break;
+      }
+      if (result != 1 && slot->delete_failed == 0) {
+        slot->delete_failed = 1;
+      }
+      if (slot->delete_failed == 0 && slot->thumbnail != 0) {
+        slot->operation_step = 7;
+        break;
+      }
+      slot->operation_step = 0;
+      return finish();
+    }
+    case 7:
+      if (SetThumbnail(g, slot) == 1) {
+        slot->operation_step = 8;
+        break;
+      }
+      return stop(kSaveFailed);
+    case 8: {
+      const int32_t result = WaitContent(g, slot->content_overlapped, -9);  // SaveSlot::WaitThumbnail
+      if (result == 0) {
+        break;
+      }
+      if (result != 1 && slot->delete_failed == 0) {
+        slot->delete_failed = 1;
+      }
+      slot->operation_step = 0;
+      return finish();
+    }
+  }
+  return SaveSlot::kSaving;
+}
+
+// SaveSlot::LoadStep (state 8, sub_820A6090): open, read, close.
+uint32_t LoadStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
+  guest::StackFrame frame(g.ctx, 112);
+  if (!ClaimDevices(devices, slot)) {
+    return SaveSlot::kLoading;
+  }
+  auto stop = [&](uint32_t failure) {
+    slot->operation_step = 0;
+    if (failure != 0) {
+      slot->failure = failure;
+    }
+    devices->owner = 0;
+    return failure != 0 ? uint32_t(SaveSlot::kFailed) : uint32_t(SaveSlot::kReady);
+  };
+  switch (uint32_t(slot->operation_step)) {
+    case 1: {
+      const int32_t result = CreateContent(g, devices, slot, 0);
+      slot->delete_failed = 0;
+      if (result == 1) {
+        slot->operation_step = 2;
+      } else if (result == -2) {
+        return stop(0);
+      } else if (result == -5 || result == -99) {
+        return stop(kLoadFailed);
+      }
+      break;
+    }
+    case 2: {
+      const int32_t result = StartFile(g, slot, false);
+      if (result == 1) {
+        slot->operation_step = 4;
+      } else if (result == -3 || result == -7 || result == -99) {
+        slot->operation_step = 5;
+        slot->delete_failed = 1;
+      }
+      break;
+    }
+    case 4: {
+      const int32_t result = WaitFile(g, slot, -11, -11);  // SaveSlot::WaitRead
+      if (result == 1) {
+        slot->operation_step = 5;
+      } else if (result == -11) {
+        slot->operation_step = 5;
+        slot->delete_failed = 1;
+      }
+      break;
+    }
+    case 5:
+      g.Call(sub_82293638, devices->root_name, slot->content_overlapped);  // XContentClose
+      slot->operation_step = 6;
+      break;
+    case 6: {
+      const int32_t result = WaitClose(g, slot);
+      if (result != 1 && result == -8 && slot->delete_failed == 0) {
+        slot->delete_failed = 1;
+      }
+      if (result == 0) {
+        break;
+      }
+      return stop(slot->delete_failed != 0 ? kLoadFailed : 0);
+    }
+  }
+  return SaveSlot::kLoading;
+}
+
 // SaveSlot::DeleteStep (state 9)
 uint32_t DeleteStep(Guest& g, SaveDevices* devices, SaveSlot* slot) {
   if (!ClaimDevices(devices, slot)) {
     return SaveSlot::kDeleting;
   }
   if (slot->operation_step == 9) {
-    const int32_t result = int32_t(g.Call(sub_820A5400, devices, slot));  // SaveSlot::Delete
+    const int32_t result = DeleteSave(g, slot);
     slot->delete_failed = 0;
     if (result == 1) {
       slot->operation_step = 10;
@@ -387,7 +802,7 @@ void ResetSlotArray(Guest& g, u32_be& slots) {
   }
   SlotArrayHeader* header = At<SlotArrayHeader>(slots - uint32_t(sizeof(SlotArrayHeader)));
   if (header->count != 0) {
-    g.CallVirtual(At<SaveSlot>(slots), 0, kSlotArrayDeleteFlags);
+    g.CallVirtual(At<SaveSlot>(slots), guest::kDeletingDestructorSlot, kSlotArrayDeleteFlags);
   } else {
     g.Call(sub_8258C940, header);  // operator delete[]
   }
@@ -594,6 +1009,26 @@ uint32_t CheckReplayRoom(Guest& g, uint32_t player) {
   return free_bytes >= needed ? kRoom : kNoRoom;
 }
 
+// GameData::Check (sub_8228D038): 1 when the player's device holds the game
+// data, else whether a new one would fit (kRoom, kNoRoom); kNoDevice or
+// kBusy as Replays::CheckRoom.
+uint32_t CheckGameData(Guest& g, uint32_t player) {
+  const uint32_t slot = PlayerSlot(g, player);
+  const int32_t count = int32_t(SaveCount(g, slot));
+  if (const uint32_t answer = CheckSlot(g, slot, SlotState(g, slot))) {
+    return answer;
+  }
+  const uint32_t free_bytes = FreeBytes(g, slot);
+  const uint32_t needed = g.Call(sub_82293660, kSaveBytes, 0u);  // In content blocks.
+  const char* name = At<char>(kGameDataFileName);
+  for (int32_t i = 0; i < count; i++) {
+    if (std::strcmp(SaveAt(g, slot, uint32_t(i))->file_name, name) == 0) {
+      return 1;
+    }
+  }
+  return free_bytes >= needed ? kRoom : kNoRoom;
+}
+
 // Replays::Count (sub_8228D688): player 0's saves named "rep...".
 uint32_t CountReplays(Guest& g, u32_be& count) {
   count = 0;
@@ -682,8 +1117,11 @@ GUEST_OFFSET(ReadEntryFrame, number, 180);
 GUEST_SIZE(ReadEntryFrame, 240);
 
 // Replays::ReadEntry (sub_8228D4C8): player 0's save `index` into a record and
-// list entry when it's a replay.
+// list entry when it's a replay. Numbers a short name leaves unread are the
+// frame's, read as the original reads them.
 uint32_t ReadReplayEntry(Guest& g, uint32_t index, ReplayRecord* record, ReplayEntry* entry) {
+  guest::StackFrame stack(g.ctx, uint32_t(sizeof(ReadEntryFrame)));
+  ReadEntryFrame* frame = At<ReadEntryFrame>(stack.Local(0));
   const uint32_t state = SlotState(g, PlayerSlot(g, 0));
   if (state == SaveSlot::kFailed) {
     return kNoDevice;
@@ -694,14 +1132,6 @@ uint32_t ReadReplayEntry(Guest& g, uint32_t index, ReplayRecord* record, ReplayE
   ContentData* save = SaveAt(g, PlayerSlot(g, 0), index);
   if (!IsReplayName(save->file_name)) {
     return kNotReplay;
-  }
-  guest::StackFrame stack(g.ctx, uint32_t(sizeof(ReadEntryFrame)));
-  ReadEntryFrame* frame = At<ReadEntryFrame>(stack.Local(0));
-  // Numbers a short name leaves unread are 0 here; the original's are stack leftovers.
-  for (i32_be* number : {&frame->minutes, &frame->seconds, &frame->thousandths, &frame->year,
-                         &frame->month, &frame->day, &frame->hour, &frame->minute, &frame->mode,
-                         &frame->number, &frame->unknown_24, &frame->unknown_32}) {
-    *number = 0;
   }
   i32_be* on_stack[7] = {&frame->minute,  &frame->mode,    &frame->unknown_24, &frame->unknown_32,
                          &frame->minutes, &frame->seconds, &frame->thousandths};
@@ -951,6 +1381,19 @@ void game::DestroySaveBuffers(Guest& g) {
   }                                       \
   Guest g(ctx, base);
 
+namespace game {
+
+// SaveInterface::Init
+void SaveInterfaceInit(Guest& g, uint32_t app) {
+  *At<u32_be>(kAppServices) = app;
+  g.CallVirtual(Devices(g), SaveDevices::kSetRootNameSlot, kRootName);
+}
+
+// SaveInterface::Clear
+void SaveInterfaceClear() { *At<u32_be>(kAppServices) = 0; }
+
+}  // namespace game
+
 // App::SaveDevices and App::Users: App::framework_input's slots 10 and 9.
 extern "C" REX_FUNC(sub_820949C8) {
   SBX_SAVE_INTERFACE_FALLBACK(sub_820949C8)
@@ -1092,17 +1535,16 @@ extern "C" REX_FUNC(sub_82473DE8) {
   ctx.r3.u64 = uint32_t(At<Users>(ctx.r3.u32)->count);
 }
 
-// SaveInterface::Init: r3 the app's services interface. r3 as the set leaves it.
+// SaveInterface::Init
 extern "C" REX_FUNC(sub_820A01A0) {
   SBX_SAVE_INTERFACE_FALLBACK(sub_820A01A0)
-  *At<u32_be>(kAppServices) = ctx.r3.u32;
-  g.CallVirtual(Devices(g), SaveDevices::kSetRootNameSlot, kRootName);
+  game::SaveInterfaceInit(g, ctx.r3.u32);
 }
 
 // SaveInterface::Clear
 extern "C" REX_FUNC(sub_820A01F0) {
   SBX_SAVE_INTERFACE_FALLBACK(sub_820A01F0)
-  *At<u32_be>(kAppServices) = 0;
+  game::SaveInterfaceClear();
 }
 
 extern "C" REX_FUNC(sub_820A0200) {
@@ -1113,16 +1555,13 @@ extern "C" REX_FUNC(sub_820A0200) {
 // SaveInterface::Failure
 extern "C" REX_FUNC(sub_820A02E0) {
   SBX_SAVE_INTERFACE_FALLBACK(sub_820A02E0)
-  const uint32_t slot = ctx.r3.u32;
-  const uint32_t failure = g.CallVirtual(Devices(g), SaveDevices::kFailureSlot, slot);
-  ctx.r3.u64 = failure <= SaveSlot::kDeleteFailed ? failure : 0;
+  ctx.r3.u64 = SlotFailure(g, ctx.r3.u32);
 }
 
 // SaveInterface::AcknowledgeFailure
 extern "C" REX_FUNC(sub_820A0398) {
   SBX_SAVE_INTERFACE_FALLBACK(sub_820A0398)
-  const uint32_t slot = ctx.r3.u32;
-  g.CallVirtual(Devices(g), SaveDevices::kAcknowledgeFailureSlot, slot);
+  AcknowledgeFailure(g, ctx.r3.u32);
 }
 
 // SaveInterface::SaveFlag
@@ -1220,6 +1659,8 @@ SBX_SLOT_HANDLER(820A5B00, Ready(g, devices, slot))            // state 3
 SBX_SLOT_HANDLER(820A5BE8, EnumerateStep(g, devices, slot))    // state 5
 SBX_SLOT_HANDLER(820A5CB0, CheckStep(g, devices, slot))        // state 6
 SBX_SLOT_HANDLER(820A6238, DeleteStep(g, devices, slot))       // state 9
+SBX_SLOT_HANDLER(820A5E10, SaveStep(g, devices, slot))         // state 7
+SBX_SLOT_HANDLER(820A6090, LoadStep(g, devices, slot))         // state 8
 
 #undef SBX_SLOT_HANDLER
 
@@ -1237,6 +1678,15 @@ SBX_SLOT_WAIT(820A53B0, WaitContent(g, slot->content_overlapped, -9))   // WaitT
 SBX_SLOT_WAIT(820A5088, WaitFile(g, slot, -9, -10))                     // WaitWrite
 SBX_SLOT_WAIT(820A5218, WaitFile(g, slot, -11, -11))                    // WaitRead
 SBX_SLOT_WAIT(820A5290, WaitClose(g, slot))                             // WaitClose
+SBX_SLOT_WAIT(820A4F88, StartFile(g, slot, true))                       // WriteFile
+SBX_SLOT_WAIT(820A5118, StartFile(g, slot, false))                      // ReadFile
+SBX_SLOT_WAIT(820A5330, SetThumbnail(g, slot))                          // SetThumbnail
+
+// SaveSlot::Create: r3 the devices, r4 the slot, r5 the mode.
+extern "C" REX_FUNC(sub_820A4E78) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A4E78)
+  ctx.r3.s64 = CreateContent(g, At<SaveDevices>(ctx.r3.u32), At<SaveSlot>(ctx.r4.u32), ctx.r5.u32);
+}
 
 #undef SBX_SLOT_WAIT
 
@@ -1311,6 +1761,11 @@ extern "C" REX_FUNC(sub_8228CBB8) {
 extern "C" REX_FUNC(sub_8228D138) {
   SBX_SAVE_INTERFACE_FALLBACK(sub_8228D138)
   ctx.r3.u64 = game::FindGameData(g, ctx.r3.u32);
+}
+
+extern "C" REX_FUNC(sub_8228D038) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_8228D038)
+  ctx.r3.u64 = CheckGameData(g, ctx.r3.u32);
 }
 
 extern "C" REX_FUNC(sub_8228D428) {
@@ -1413,13 +1868,101 @@ void hooks::NativeSaveInterface_Write(PPCContext& ctx, uint8_t* base) {
   LocalTime* time = &locals->time;
   guest::u16_be* name = locals->name;
   g.Call(sub_8258C950, name, 0u, uint32_t(sizeof(locals->name)));  // memset
-  UpdatePlayTime(*At<game::SaveData>(g.Call(sub_82105790, 0u)));  // GameData::Get
+  UpdatePlayTime(*game::SaveDataOf(0));  // GameData::Get
   g.Call(sub_82294300, time);  // Local time.
   g.Call(sub_8210A5C0, name, kSaveNameFormat, kSaveNameText, uint32_t(time->year),
          uint32_t(time->month), uint32_t(time->day), uint32_t(time->hour),
          uint32_t(time->minute));  // swprintf
-  const uint32_t save = g.Call(sub_82105790, 0u);  // GameData::Get
+  const uint32_t save = guest::AddressOf(game::SaveDataOf(0));  // GameData::Get
   const uint32_t slot = uint32_t(SlotOfController(g, *At<u32_be>(kSaveController)));
   RequestSave(g, slot, name, At<char>(kGameDataFileName), At<char>(kSavePath), save, kSaveBytes,
               0, 0);
+}
+
+// The save layer's per-player calls, each on the player's save slot. Called
+// from autosave's traces (autosave.cpp), which log their results.
+
+// SaveGame::Finish (sub_8228CD98): asks the player's slot to pick its device
+// again (SaveInterface::RequestDevice).
+uint32_t PlayerRequestDevice(Guest& g, uint32_t player) {
+  const uint32_t slot = PlayerSlot(g, player);
+  return AskDevices(g, SaveDevices::kRequestDeviceSlot, slot);
+}
+
+// SaveGame::Read (sub_8228CFA8): clears the game data buffer and asks the
+// player's slot to load the save into it.
+uint32_t ReadGameData(Guest& g, uint32_t player) {
+  const uint32_t slot = PlayerSlot(g, player);
+  g.Call(sub_8258C950, uint32_t(Buffers()->game_data), 0u, kSaveBytes);  // memset
+  return AskDevices(g, SaveDevices::kRequestLoadSlot, slot, kBlankDisplayName, kGameDataFileName,
+                    kSavePath, uint32_t(Buffers()->game_data), kSaveBytes);
+}
+
+#define SBX_SAVE_GAME_CALL(name, address, call)                \
+  void hooks::NativeSaveInterface_##name(PPCContext& ctx, uint8_t* base) { \
+    if (!On()) {                                                \
+      __imp__sub_##address(ctx, base);                          \
+      return;                                                   \
+    }                                                           \
+    Guest g(ctx, base);                                         \
+    const uint32_t player = ctx.r3.u32;                         \
+    ctx.r3.u64 = call;                                          \
+  }
+
+SBX_SAVE_GAME_CALL(Finish, 8228CD98, PlayerRequestDevice(g, player))
+SBX_SAVE_GAME_CALL(DeviceState, 8228CDD0, SlotState(g, PlayerSlot(g, player)))
+SBX_SAVE_GAME_CALL(Status, 8228CE08, SlotFailure(g, PlayerSlot(g, player)))
+SBX_SAVE_GAME_CALL(Pump, 8228CE40, AcknowledgeFailure(g, PlayerSlot(g, player)))
+SBX_SAVE_GAME_CALL(Read, 8228CFA8, ReadGameData(g, player))
+
+#undef SBX_SAVE_GAME_CALL
+
+// The slot's device selector, enumeration, item check and delete: r3 the
+// devices, r4 the slot (r5 the save for OpenItem). Each returns its status.
+extern "C" REX_FUNC(sub_820A4B80) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A4B80)
+  ctx.r3.u64 = uint64_t(int64_t(ShowDeviceSelector(g, At<SaveDevices>(ctx.r3.u32), At<SaveSlot>(ctx.r4.u32))));
+}
+
+extern "C" REX_FUNC(sub_820A4AE0) {  // State 4's handler
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A4AE0)
+  ctx.r3.u64 = WaitDeviceSelector(g, At<SaveSlot>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820A4BF0) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A4BF0)
+  ctx.r3.u64 = uint64_t(int64_t(EnumerateSaves(g, At<SaveDevices>(ctx.r3.u32), At<SaveSlot>(ctx.r4.u32))));
+}
+
+extern "C" REX_FUNC(sub_820A4CA8) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A4CA8)
+  ctx.r3.u64 = uint64_t(int64_t(WaitEnumerate(g, At<SaveSlot>(ctx.r4.u32))));
+}
+
+extern "C" REX_FUNC(sub_820A4D38) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A4D38)
+  ctx.r3.u64 = uint64_t(int64_t(
+      OpenItem(g, At<SaveDevices>(ctx.r3.u32), At<SaveSlot>(ctx.r4.u32), ctx.r5.u32)));
+}
+
+extern "C" REX_FUNC(sub_820A4DB8) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A4DB8)
+  ctx.r3.u64 = uint64_t(int64_t(WaitOpenItem(g, At<SaveDevices>(ctx.r3.u32), At<SaveSlot>(ctx.r4.u32))));
+}
+
+extern "C" REX_FUNC(sub_820A5400) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A5400)
+  ctx.r3.u64 = uint64_t(int64_t(DeleteSave(g, At<SaveSlot>(ctx.r4.u32))));
+}
+
+// The r4th slot's save creator check (Xbox Live/XAM: XContentGetCreator):
+// r5 the content data; the result words on the frame (+80, +88).
+extern "C" REX_FUNC(sub_820A57C8) {
+  SBX_SAVE_INTERFACE_FALLBACK(sub_820A57C8)
+  SaveDevices* devices = At<SaveDevices>(ctx.r3.u32);
+  const uint32_t index = ctx.r4.u32;
+  const uint32_t content = ctx.r5.u32;
+  guest::StackFrame frame(g.ctx, 112);
+  ctx.r3.u64 = g.Call(sub_82293648, uint32_t(devices->Slot(index)->user), content, frame.Local(80),
+                      frame.Local(88), 0u);
 }

@@ -67,6 +67,8 @@ is the full index.
 - `docs/itc_to_sbx_functions.tsv`: ITC-Recomp to SBX function matches
   (data for `port_addrs.py`, not a doc).
 - `assets/ADDON_DATA/README.md`: what goes in `ADDON_DATA/`.
+- `docs/launcher.md`: the launcher: installing from a disc, profiles, the
+  settings tabs, its command line and tests. Check before changing it.
 - `sbx_pc/tools/README.md`: the tools in `sbx_pc/tools/`.
 - The data tools (car specs workbook, cut car wheels, the font upscaler,
   the Blender add-on and its format code, `blender_plugin/sbx_formats/`)

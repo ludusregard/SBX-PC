@@ -71,6 +71,13 @@ class VulkanBindingPool final : public BindingPool {
   VkDescriptorPool pool = VK_NULL_HANDLE;
 };
 
+class VulkanTimestampPool final : public TimestampPool {
+ public:
+  VkQueryPool pool = VK_NULL_HANDLE;
+  uint64_t mask = ~0ull;  // the queue's valid timestamp bits
+  friend class VulkanDevice;
+};
+
 // A BindingSet* is the VkDescriptorSet.
 inline VkDescriptorSet ToVk(BindingSet* set) {
   return reinterpret_cast<VkDescriptorSet>(set);
@@ -148,7 +155,10 @@ class VulkanCommandList final : public CommandList {
   void ClearDepthStencilTexture(Texture* texture, Layout layout, float depth, uint32_t stencil,
                                 const ClearRange& range) override;
   void UpdateBuffer(Buffer* buffer, uint64_t offset, uint64_t size, const void* data) override;
+  void CopyBuffer(Buffer* src, Buffer* dst, std::span<const BufferCopy> regions) override;
   void FillBuffer(Buffer* buffer, uint64_t offset, uint64_t size, uint32_t value) override;
+  void ResetTimestamps(TimestampPool* pool, uint32_t first, uint32_t count) override;
+  void WriteTimestamp(TimestampPool* pool, uint32_t index) override;
   void* BeginNative() override { return commands_; }
   void EndNative() override {}  // nothing bound is kept here
 
@@ -209,12 +219,20 @@ class VulkanDevice final : public Device {
   void SubmitImmediate(CommandList* commands) override;
   void WaitIdle() override;
 
+  TimestampPool* DoCreateTimestampPool(uint32_t count) override;
+  void DoDestroy(TimestampPool* pool) override;
+  bool ReadTimestamps(TimestampPool* pool, uint32_t first, uint32_t count,
+                      uint64_t* ticks) override;
+
  private:
   uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags wanted) const;
 
   DeviceContext context_;
   VkPhysicalDeviceMemoryProperties memory_properties_{};
   VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+  // GPU timing: ns per tick (0: none) and the queue's valid bits.
+  double timestamp_period_ = 0;
+  uint32_t timestamp_bits_ = 0;
   std::mutex immediate_mutex_;
   VkCommandPool immediate_pool_ = VK_NULL_HANDLE;
   VulkanCommandList immediate_;

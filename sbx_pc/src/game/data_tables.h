@@ -131,5 +131,6 @@ inline ItemRecord* DataItem(int32_t id) {
 // block made, then the twelve tables loaded into it.
 void InitDataTables(guest::Guest& g);
 void LoadDataTables(guest::Guest& g);
+DataTables* TheDataTables();
 
 }  // namespace game

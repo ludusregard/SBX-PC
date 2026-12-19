@@ -9,7 +9,9 @@
 #include "game/race_camera.h"
 #include "game/race_scene.h"
 #include "game/race_setup.h"
+#include "game/scene.h"
 #include "game/scene_models.h"
+#include "game/vector_unit.h"
 #include "game/vehicle.h"
 
 
@@ -30,30 +32,7 @@ constexpr uint32_t kLightRows2 = 0x8296DE10;     // 3 vectors.
 // The projectors read x, y, z as the eye position.
 constexpr uint32_t kEyePosition = 0x8264EA60;
 
-// Scales all four lanes by 1 / the xyz length, with one Newton step; zero
-// length gives zeros. Mirrors the VMX sequence bit for bit. Needs flush to
-// zero on.
-Vector Normalized(const Vector& v) {
-  const simde__m128 value = simde_mm_set_ps(v.x, v.y, v.z, v.w);
-  const simde__m128 half = simde_mm_mul_ps(simde_mm_cvtepi32_ps(simde_mm_set1_epi32(1)),
-                                           simde_mm_castsi128_ps(simde_mm_set1_epi32(0x3F000000)));
-  const simde__m128 length_squared = simde_mm_dp_ps(value, value, 0xEF);  // vmsum3fp
-  simde__m128 inverse = simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(length_squared));  // vrsqrtefp
-  const simde__m128 half_length = simde_mm_mul_ps(length_squared, half);
-  const simde__m128 squared = simde_mm_mul_ps(inverse, inverse);
-  const simde__m128 step = simde_mm_xor_ps(
-      simde_mm_sub_ps(simde_mm_mul_ps(half_length, squared), half),
-      simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));  // vnmsubfp
-  inverse = simde_mm_add_ps(simde_mm_mul_ps(inverse, step), inverse);  // vmaddfp
-  const simde__m128 scaled = simde_mm_mul_ps(value, inverse);
-  const simde__m128i zero = simde_mm_castps_si128(simde_mm_cmpeq_ps(length_squared, simde_mm_setzero_ps()));
-  const simde__m128i picked = simde_mm_or_si128(
-      simde_mm_andnot_si128(zero, simde_mm_castps_si128(scaled)),
-      simde_mm_and_si128(zero, simde_mm_castps_si128(length_squared)));  // vsel
-  float lanes[4];
-  simde_mm_storeu_ps(lanes, simde_mm_castsi128_ps(picked));
-  return Vector{lanes[3], lanes[2], lanes[1], lanes[0]};
-}
+using game::vu::Normalized;
 
 // --- Car models ---
 
@@ -70,7 +49,7 @@ constexpr float kSpinFaster = 31.4159279f;       // 0x820096D4: 10 pi.
 // RaceRacer::flags.
 constexpr uint32_t kVariedPlate = 0x2;   // Its plate from its numbers (VaryCar).
 constexpr uint32_t kRemakeModel = 0x200;
-// Player bits in Vehicle::in_world.
+// Player bits in Vehicle::owner_flags.
 constexpr uint32_t kFirstPlayer = 0x1, kSecondPlayer = 0x80;
 constexpr uint32_t kControlsTraffic = 0x8, kControlsHidden = 0x100;
 // SceneModel::draw_flags.
@@ -152,7 +131,7 @@ bool RemakeCarModel(Guest& g, CarScene* pools, RaceSceneCar* scene_car, Car* car
     g.Call(sub_820C5A40, pools, kModelPool, int32_t(scene_car->pool_slot));  // ScenePools::ReleaseB
     scene_car->pool_slot = -1;
   }
-  scene_car->pool_slot = int32_t(g.Call(sub_820C5868, pools, kModelPool, 0u));  // ScenePools::ClaimB
+  scene_car->pool_slot = int32_t(game::CarScenePoolClaim(pools, kModelPool));  // ScenePools::ClaimB
   g.Call(sub_82159880, &scene_car->record, car, paint);  // SceneModelRecord::FromCar
   model = At<SceneModel>(ScenePoolsSetUpB(g, pools, kModelPool, uint32_t(int32_t(scene_car->pool_slot)),
                                           AddressOf(&scene_car->record)));
@@ -181,7 +160,7 @@ struct ModelView {
 ModelView ViewOf(Guest& g, const Vehicle* vehicle) {
   ModelView view;
   const Viewports* viewports = At<Viewports>(*At<u32_be>(kViewports));
-  const uint32_t players = vehicle->in_world;
+  const uint32_t players = vehicle->owner_flags;
   if (viewports->split_screen != 0 || (players & (kFirstPlayer | kSecondPlayer)) == 0) {
     return view;
   }
@@ -192,7 +171,7 @@ ModelView ViewOf(Guest& g, const Vehicle* vehicle) {
   };
   guest::StackFrame stack(g.ctx, (uint32_t(sizeof(StageFrame)) + 15) & ~15u);
   StageFrame* frame = At<StageFrame>(stack.Local(0));
-  g.Call(sub_820FFED8, &frame->stage, &data->stages, -1);  // Stages::Copy (the current stage)
+  game::StagesCopy(g, &frame->stage, &data->stages, -1);
   const uint32_t play_mode = data->play_mode;
   if (play_mode == kPlayModeShared && frame->stage.unknown_0 != 1) {
     // Shared screen: only the followed player's car.
@@ -210,7 +189,7 @@ ModelView ViewOf(Guest& g, const Vehicle* vehicle) {
   view.cockpit = viewport->mode == kCockpitCamera;
   view.hood = viewport->mode == kHoodCamera;
   if (play_mode == kPlayModeSplitScreen) {
-    const RaceEntry* entry = At<RaceEntry>(g.Call(sub_820FFFA8, &data->entries, -1));  // RaceEntries::At (the last)
+    const RaceEntry* entry = game::RaceEntriesAt(&data->entries, -1);  // RaceEntries::At (the last)
     const uint32_t side = entry->unknown_3924;
     if ((side == 1 && (players & kFirstPlayer) == 0) || (side == 2 && (players & kSecondPlayer) == 0)) {
       view = ModelView{};

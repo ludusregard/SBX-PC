@@ -18,6 +18,7 @@ layout(constant_id = 102) const uint XE_VF0_STRIDE = 0u;
 layout(constant_id = 103) const uint XE_VF0_FORMAT = 0u;
 layout(constant_id = 104) const uint XE_VF0_FLAGS = 0u;
 layout(constant_id = 105) const int XE_VF0_EXP_ADJUST = 0;
+layout(constant_id = 106) const uint XE_VF0_SWIZZLE = 0x688u;
 // Vertex fetch 1 (instruction 4): defaults until the renderer patches them.
 layout(constant_id = 110) const uint XE_VF1_CONSTANT = 95u;
 layout(constant_id = 111) const int XE_VF1_OFFSET = 0;
@@ -25,6 +26,7 @@ layout(constant_id = 112) const uint XE_VF1_STRIDE = 0u;
 layout(constant_id = 113) const uint XE_VF1_FORMAT = 0u;
 layout(constant_id = 114) const uint XE_VF1_FLAGS = 0u;
 layout(constant_id = 115) const int XE_VF1_EXP_ADJUST = 0;
+layout(constant_id = 116) const uint XE_VF1_SWIZZLE = 0x688u;
 // Rectangle list: runs for three corners and makes the fourth.
 layout(constant_id = 2) const bool XE_RECTANGLE_LIST = false;
 
@@ -55,8 +57,8 @@ void xe_shader(float vertex_index) {
   precise vec4 r2 = vec4(0.0);
   bool p = false;
   do {
-    r2 = xe_vfetch(XE_VF0_CONSTANT, XE_VF0_OFFSET, XE_VF0_STRIDE, XE_VF0_FORMAT, XE_VF0_FLAGS, XE_VF0_EXP_ADJUST, r0.x, 15u);
-    r0.xy = xe_vfetch(XE_VF1_CONSTANT, XE_VF1_OFFSET, XE_VF1_STRIDE, XE_VF1_FORMAT, XE_VF1_FLAGS, XE_VF1_EXP_ADJUST, r0.x, 3u).xy;
+    r2 = xe_vfetch(XE_VF0_CONSTANT, XE_VF0_OFFSET, XE_VF0_STRIDE, XE_VF0_FORMAT, XE_VF0_FLAGS, XE_VF0_EXP_ADJUST, XE_VF0_SWIZZLE, r0.x, 15u);
+    r0.xy = xe_vfetch(XE_VF1_CONSTANT, XE_VF1_OFFSET, XE_VF1_STRIDE, XE_VF1_FORMAT, XE_VF1_FLAGS, XE_VF1_EXP_ADJUST, XE_VF1_SWIZZLE, r0.x, 3u).xy;
     r1 = xe_mul(r2.yyyy, matWVPVS_1.wzyx);
     r1 = xe_mul(r2.xxxx, matWVPVS_0.xzwy) + r1.wyxz;
     r1 = xe_mul(r2.zzzz, matWVPVS_2.yzxw) + r1.wyxz;

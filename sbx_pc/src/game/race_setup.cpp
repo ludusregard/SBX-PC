@@ -2,6 +2,8 @@
 // routes and start positions, the race data reset, the course routes table,
 // and Race::SetUp / SetUpRival.
 
+#include "base/float_convert.h"
+#include "game/physics.h"
 #include "game/race_setup.h"
 
 #include <climits>
@@ -47,17 +49,6 @@ RaceData* Data() { return At<RaceData>(*At<u32_be>(kRaceDataPointer)); }
 Stages* StagesOf(RaceData* data) { return &data->stages; }
 
 constexpr float kOne = 1.0f;  // 0x82000A20
-
-// fctiwz: NaN gives the lowest value; saturates.
-int32_t TruncateToInt32(double x) {
-  if (std::isnan(x) || x <= double(INT32_MIN)) {
-    return INT32_MIN;
-  }
-  if (x >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(x);
-}
 
 void ResetDecal(Decal& decal) {
   decal.scale[0] = 1.0f;
@@ -328,7 +319,7 @@ void SetModel(Guest& g, Car* car, uint32_t car_id) {
   if (b1.drive_type != 0 && b1.drive_type != 1) {
     settings.levels[20] = 1;
     const float rear = ((kOne - b1.front_torque_share) * kRatioScale) * kLevelScale * kHundredth;
-    settings.levels[21] = uint8_t(TruncateToInt32(double(rear)));
+    settings.levels[21] = uint8_t(base::TruncateToInt32(double(rear)));
   } else {
     settings.levels[20] = 0;
   }
@@ -680,14 +671,13 @@ void SetStart(Guest& g, Racers* racers, int32_t route, int32_t stage_type) {
   constexpr float kStartSpeed = 70.0f;
   constexpr uint32_t kTrafficFlag = 0x4;
   constexpr uint32_t kFirstPlayer = 0x1, kSecondPlayer = 0x80, kStartsMoving = 0x2;
+  // Made on the original's 4096-byte frame (+80), then copied in; the bytes
+  // the inits leave are the frame's.
+  guest::StackFrame frame(g.ctx, 4096);
   const track_route::Place start = StartPosition(g, route);
   u32_be& count = racers->unknown_444768[0];
   if (racers->unknown_444768[2] != 0) {
-    // Made on the stack, then copied in. Bytes the original leaves as stack
-    // garbage are 0.
-    guest::StackFrame frame(g.ctx, 4096);
     RacerRecord* made = At<RacerRecord>(frame.Local(80));
-    std::memset(made, 0, sizeof(RacerRecord));
     for (uint32_t i = 0; i < kTrafficCars; i++) {
       InitRecord(g, made);
       SetModel(g, &made->car, kFirstTrafficModel + i);
@@ -718,7 +708,7 @@ void PlaceRacers(Guest& g) {
   RaceData* data = Data();
   Stages* stages = StagesOf(data);
   if (data->race_mode == 0 || data->race_mode == 4) {
-    const SaveData* save = At<SaveData>(g.Call(sub_82105790, 0u));  // SaveData::Of
+    const SaveData* save = game::SaveDataOf(0);
     const CourseKey key = {data->course, data->racers.unknown_444768[2] == 0 ? 1 : 0};
     Memcpy(g, AddressOf(&stages->course), AddressOf(CourseRecordOf(save->course_records, key)),
            sizeof(stages->course));
@@ -938,9 +928,8 @@ constexpr int16_t kDayRouteBits[7][2] = {{10, 6}, {8, 2}, {5, 9}, {7, 11}, {0, 3
 // Day 1.
 constexpr uint32_t kRollingStartModel = 11;
 
-// Words the original leaves as stack garbage are 0.
+// Built in the caller's frame: the words the init leaves are the frame's.
 void MakeItemRecord(Guest& g, RacerRecord* record, const ItemRecord* item, uint32_t flags) {
-  std::memset(record, 0, sizeof(RacerRecord));
   InitRecord(g, record);
   record->unknown_3912 = int32_t(item->id);
   record->unknown_3924 = uint32_t(int32_t(item->sort_key));
@@ -960,7 +949,7 @@ int32_t SetUpRival(Guest& g, int32_t course, int32_t id, bool make_records) {
   RaceData* data = Data();
   Racers* racers = &data->racers;
   Stages* stages = StagesOf(data);
-  guest::StackFrame frame(g.ctx, 4096);
+  guest::StackFrame frame(g.ctx, 4112);  // The original's; the record at +80.
   RacerRecord* made = At<RacerRecord>(frame.Local(80));
   auto rival_index = [&](int32_t rival, uint32_t flags) {
     if (make_records) {
@@ -1074,6 +1063,10 @@ int32_t SetUpRival(Guest& g, int32_t course, int32_t id, bool make_records) {
 }
 
 void SetUp(Guest& g, SaveData* save, int32_t rival) {
+  // The original's 11984-byte frame: the player's car at +7952 (Racers::Add
+  // also copies the 8 bytes after it), the rolling start's record at +80, the
+  // event's records at +4016. The bytes their inits leave are the frame's.
+  guest::StackFrame frame(g.ctx, 11984);
   save->unknown_6112 = kCourseByLocation;
   ResetRaceData(g);
   const int32_t random = int32_t(g.Call(sub_82290FA8));  // rand
@@ -1086,11 +1079,7 @@ void SetUp(Guest& g, SaveData* save, int32_t rival) {
   Stages* stages = StagesOf(data);
 
   {
-    // Racers::Add also copies the 8 bytes after the car: 0 here, stack
-    // garbage in the original.
-    guest::StackFrame frame(g.ctx, 4096);
-    Car* car = At<Car>(frame.Local(80));
-    std::memset(car, 0, sizeof(Car) + 8);
+    Car* car = At<Car>(frame.Local(7952));
     InitCar(g, car);
     game::SavedCar& saved = save->garage.Selected();
     Memcpy(g, AddressOf(car), AddressOf(saved.car), game::SavedCar::kCarBytes);
@@ -1106,9 +1095,7 @@ void SetUp(Guest& g, SaveData* save, int32_t rival) {
   if (save->day == 1) {
     // The rolling start.
     StagesAddRacer(stages, 0, 2, -1);
-    guest::StackFrame frame(g.ctx, 4096);
     RacerRecord* made = At<RacerRecord>(frame.Local(80));
-    std::memset(made, 0, sizeof(RacerRecord));
     InitRecord(g, made);
     SetModel(g, &made->car, kRollingStartModel);
     Car& car = made->car;
@@ -1138,8 +1125,7 @@ void SetUp(Guest& g, SaveData* save, int32_t rival) {
     data->camera_flags |= 0x8;
     const game::RaceEvent* event = game::race_event::Current();
     const int32_t count = int16_t(game::race_event::Count());
-    guest::StackFrame frame(g.ctx, 4096);
-    RacerRecord* made = At<RacerRecord>(frame.Local(80));
+    RacerRecord* made = At<RacerRecord>(frame.Local(4016));
     for (int32_t i = 0; i < count; i++) {
       const game::RaceEventEntry* entry = guest::Element<game::RaceEventEntry>(event->list.address, uint32_t(i));
       MakeItemRecord(g, made, game::DataItem(entry->item_id), kStartsMoving);
@@ -1201,6 +1187,19 @@ namespace rs = game::race_setup;
     return;                           \
   }                                   \
   Guest g(ctx, base);
+
+namespace game {
+
+// RaceData::RaceData
+uint32_t RaceDataConstruct(Guest& g, game::RaceData* data) {
+  for (game::RaceEntry& entry : data->entries.entries) {
+    game::ArrayConstruct(g, entry.parts, uint32_t(sizeof(game::RaceEntryPart)), 4,
+                         rs::kRaceEntryPartConstructor);
+  }
+  return guest::AddressOf(data);
+}
+
+}  // namespace game
 
 // Car::ResetDecals40: r3 the car +288.
 extern "C" REX_FUNC(sub_820CC248) {
@@ -1288,7 +1287,7 @@ extern "C" REX_FUNC(sub_820CD368) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD368)
   const uint32_t car = ctx.r3.u32;
   const uint32_t vehicle = ctx.r4.u32;
-  g.Call(sub_820C2608, vehicle, car);  // Vehicle::SetupFromCar
+  game::SetUpCarData(g, At<game::CarData>(vehicle), At<game::Car>(car));  // Vehicle::SetupFromCar
 }
 
 // Car::Clear, Car::Init
@@ -1407,6 +1406,20 @@ extern "C" REX_FUNC(sub_82101A50) {
   rs::ClearStages(g, At<Stages>(ctx.r3.u32));
 }
 
+// Stages::Next: on to the next stage (true), or past the last the stages
+// reset (false). unknown_800 is the count, unknown_804 the current one.
+extern "C" REX_FUNC(sub_82101A90) {
+  SBX_RACE_SETUP_FALLBACK(sub_82101A90)
+  Stages* stages = At<Stages>(ctx.r3.u32);
+  if (int32_t(stages->unknown_804) < int32_t(stages->unknown_800) - 1) {
+    stages->unknown_804 = stages->unknown_804 + 1;
+    ctx.r3.u64 = 1;
+    return;
+  }
+  rs::ResetStages(g, stages);
+  ctx.r3.u64 = 0;
+}
+
 // Route::Reset, Route::Set
 extern "C" REX_FUNC(sub_82101B18) {
   SBX_RACE_SETUP_FALLBACK(sub_82101B18)
@@ -1497,22 +1510,40 @@ extern "C" REX_FUNC(sub_82102330) {
 // RaceData::RaceData
 extern "C" REX_FUNC(sub_82102340) {
   SBX_RACE_SETUP_FALLBACK(sub_82102340)
-  game::RaceData* data = At<game::RaceData>(ctx.r3.u32);
-  for (game::RaceEntry& entry : data->entries.entries) {
-    g.Call(sub_82091278, entry.parts, uint32_t(sizeof(game::RaceEntryPart)), 4u,
-           rs::kRaceEntryPartConstructor);  // vector constructor iterator
-  }
-  ctx.r3.u64 = guest::AddressOf(data);
+  ctx.r3.u64 = game::RaceDataConstruct(g, At<game::RaceData>(ctx.r3.u32));
 }
 
-// CourseRoutes::Get: an index past the table runs the original, which then
-// copies from its stack.
+// CourseRoutes::Get: r3 the entry out, r4 the index. Returns r3. The game
+// builds the whole table on its frame (+80) and copies the entry out with
+// memcpy, unchecked: here only the asked entry is built in its place. An index
+// past the table copies what the frame holds there: the back chain, its spill
+// of the out address (+4312), the caller's r14-r31 and return address it saves
+// at the frame's top, the index it stores in the caller's frame, the stack
+// around them. Those are stored as it does.
 extern "C" REX_FUNC(sub_821000A0) {
   SBX_RACE_SETUP_FALLBACK(sub_821000A0)
+  constexpr uint32_t kFrameBytes = 4480;
+  constexpr uint32_t kTableAt = 80;
+  constexpr uint32_t kOutSpill = 4312;
+  constexpr uint32_t kIndexSpill = 28;  // In the caller's frame.
+  const uint32_t out = ctx.r3.u32;
   const int32_t index = ctx.r4.s32;
-  if (index < 0 || index >= game::kCourseRouteCount) {
-    __imp__sub_821000A0(ctx, base);
-    return;
+  const uint32_t caller = ctx.r1.u32;
+  const PPCRegister* saved[] = {&ctx.r14, &ctx.r15, &ctx.r16, &ctx.r17, &ctx.r18, &ctx.r19,
+                                &ctx.r20, &ctx.r21, &ctx.r22, &ctx.r23, &ctx.r24, &ctx.r25,
+                                &ctx.r26, &ctx.r27, &ctx.r28, &ctx.r29, &ctx.r30, &ctx.r31};
+  for (uint32_t i = 0; i < 18; i++) {
+    *At<guest::be<uint64_t>>(caller - 152 + 8 * i) = saved[i]->u64;
   }
-  *At<game::CourseRouteEntry>(ctx.r3.u32) = rs::CourseRouteOf(index);
+  *At<guest::u32_be>(caller - 8) = uint32_t(ctx.lr);
+  guest::StackFrame frame(ctx, kFrameBytes);
+  *At<guest::u32_be>(frame.Local(0)) = caller;
+  *At<guest::u32_be>(caller + kIndexSpill) = ctx.r4.u32;
+  *At<guest::be<uint64_t>>(frame.Local(kOutSpill)) = ctx.r3.u64;
+  const uint32_t entry = frame.Local(kTableAt) + uint32_t(index) * uint32_t(sizeof(game::CourseRouteEntry));
+  if (index >= 0 && index < game::kCourseRouteCount) {
+    *At<game::CourseRouteEntry>(entry) = rs::CourseRouteOf(index);
+  }
+  g.Call(sub_8258CB90, out, entry, uint32_t(sizeof(game::CourseRouteEntry)));  // memcpy
+  ctx.r3.u64 = out;
 }

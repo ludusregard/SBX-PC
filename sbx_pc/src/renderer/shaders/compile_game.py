@@ -63,6 +63,8 @@ def header(info, source, defines):
     # counter (as the translator packs them).
     packed = list(range(256)) if info["relative_constants"] else info["float_constants"]
     lines.append("#define XE_FLOAT_CONSTANTS %d" % max(len(packed), 1))
+    if source.startswith("materials/course"):
+        lines.append("#define SBX_COURSE_FOG")  # course_surface.glsl, course_fog
     lines.append('#include "xe_interface.glsl"')
     textures = {}  # fetch constant -> sampler name
     aliases = []  # other sampler names for the same fetch constant
@@ -124,6 +126,7 @@ def header(info, source, defines):
             lines.append("layout(constant_id = %d) const uint XE_VF%d_FORMAT = 0u;" % (base + 3, n))
             lines.append("layout(constant_id = %d) const uint XE_VF%d_FLAGS = 0u;" % (base + 4, n))
             lines.append("layout(constant_id = %d) const int XE_VF%d_EXP_ADJUST = 0;" % (base + 5, n))
+            lines.append("layout(constant_id = %d) const uint XE_VF%d_SWIZZLE = 0x688u;" % (base + 6, n))
         lines.append("layout(constant_id = 2) const bool XE_RECTANGLE_LIST = false;")
     for d in defines:
         lines.append("#define %s" % d.replace("=", " ", 1))

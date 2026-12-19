@@ -3,10 +3,9 @@
 // in place, SwapWord included) and the lookups. The archive's loads stay
 // recompiled.
 //
-// The swaps: the originals swap each word through a float register (lfs,
-// stfs to the stack, the bytes stored reversed). Here the bytes are
-// swapped, as the 360 does it: the recompiled round trip through a double
-// sets the quiet bit of a word that reads as a signaling NaN.
+// The swaps: the originals move each word as a float. Here the bytes are
+// swapped, so a word that reads as a signaling NaN keeps its bits (the
+// recompiled round trip through a double makes it quiet).
 
 #include "base/settings.h"
 #include "game/archive.h"
@@ -17,6 +16,7 @@ SBX_SETTING_BOOL(native_data_tables, true, "Overrides", "Data and Saves",
                  "Data tables loaded at boot.");
 
 namespace {
+using game::TheDataTables;
 
 using game::AssetSize;
 using game::DataEntry20;
@@ -46,7 +46,6 @@ constexpr uint32_t kAsset84 = 84;
 constexpr uint32_t kAsset95 = 95;
 constexpr uint32_t kAsset96 = 96;
 
-DataTables* Tables() { return At<DataTables>(*At<u32_be>(kTables)); }
 
 uint32_t TableId(int k) { return At<u32_be>(kTableIds)[k]; }
 
@@ -81,7 +80,7 @@ void SwapTable(uint32_t table, IsEnd is_end) {
       break;
     }
   }
-  Tables()->loads_pending -= 1;
+  TheDataTables()->loads_pending -= 1;
 }
 
 uint32_t Toc(Guest& g, uint32_t id) { return g.Call(sub_8209D988, id); }
@@ -103,47 +102,47 @@ void game::InitDataTables(Guest& g) {
   const uint32_t object = g.Call(sub_8258C000, uint32_t(sizeof(DataTables)));  // operator new
   *At<u32_be>(kTables) = object;
   At<DataTables>(object)->block = 0;
-  Tables()->loads_pending = 0;
-  Tables()->item_count = 0;
-  if (Tables()->block != 0) {
+  TheDataTables()->loads_pending = 0;
+  TheDataTables()->item_count = 0;
+  if (TheDataTables()->block != 0) {
     return;
   }
   // The table `size` bytes into the block, or 0 while there's no block
   // (`at` the table before it, 0 then too).
-  auto after = [](uint32_t at, uint32_t size) { return at != 0 ? Tables()->block + size : 0; };
+  auto after = [](uint32_t at, uint32_t size) { return at != 0 ? TheDataTables()->block + size : 0; };
   uint32_t total = 0;
   for (;;) {
     if (total != 0) {
-      Tables()->block = g.Call(sub_8258C0C0, total);  // operator new[]
+      TheDataTables()->block = g.Call(sub_8258C0C0, total);  // operator new[]
     }
-    uint32_t table = Tables()->block;
-    Tables()->loads_pending = 0;
-    Tables()->loads_pending += 1;
-    Tables()->items = table;
+    uint32_t table = TheDataTables()->block;
+    TheDataTables()->loads_pending = 0;
+    TheDataTables()->loads_pending += 1;
+    TheDataTables()->items = table;
     uint32_t size = AssetSize(Toc(g, kItemsAsset), kItemsAsset);
     table = after(table, size);
 
-    Tables()->loads_pending += 1;
-    Tables()->table_84 = table;
+    TheDataTables()->loads_pending += 1;
+    TheDataTables()->table_84 = table;
     size += AssetSize(Toc(g, kAsset84), kAsset84);
     table = after(table, size);
 
     for (int k = 0; k < 8; k++) {
-      Tables()->loads_pending += 1;
-      Tables()->tables_56[k] = table;
+      TheDataTables()->loads_pending += 1;
+      TheDataTables()->tables_56[k] = table;
       size += g.Call(sub_820A0860, TableId(k));  // Archive::AssetSize
       table = after(table, size);
     }
 
-    Tables()->loads_pending += 1;
-    Tables()->table_20 = table;
+    TheDataTables()->loads_pending += 1;
+    TheDataTables()->table_20 = table;
     size += AssetSize(Toc(g, kAsset95), kAsset95);
     table = after(table, size);
 
-    Tables()->loads_pending += 1;
-    Tables()->table_40 = table;
+    TheDataTables()->loads_pending += 1;
+    TheDataTables()->table_40 = table;
     total = AssetSize(Toc(g, kAsset96), kAsset96) + size;
-    if (Tables()->block != 0) {
+    if (TheDataTables()->block != 0) {
       break;
     }
   }
@@ -152,18 +151,18 @@ void game::InitDataTables(Guest& g) {
 // DataTables::Load: the twelve loads into the tables Init set, each serial
 // kept.
 void game::LoadDataTables(Guest& g) {
-  DataTables* tables = Tables();
-  Tables()->serial = Load(g, kItemsAsset, tables->items, kOnItemsLoaded, AddressOf(tables));
-  tables = Tables();
-  Tables()->serial = Load(g, kAsset84, tables->table_84, kOnLoaded84, AddressOf(tables));
+  DataTables* tables = TheDataTables();
+  TheDataTables()->serial = Load(g, kItemsAsset, tables->items, kOnItemsLoaded, AddressOf(tables));
+  tables = TheDataTables();
+  TheDataTables()->serial = Load(g, kAsset84, tables->table_84, kOnLoaded84, AddressOf(tables));
   for (int k = 0; k < 8; k++) {
-    const uint32_t table = Tables()->tables_56[k];
-    Tables()->serial = Load(g, TableId(k), table, kOn56Loaded, table);
+    const uint32_t table = TheDataTables()->tables_56[k];
+    TheDataTables()->serial = Load(g, TableId(k), table, kOn56Loaded, table);
   }
-  uint32_t table = Tables()->table_20;
-  Tables()->serial = Load(g, kAsset95, table, kOn20Loaded, table);
-  table = Tables()->table_40;
-  Tables()->serial = Load(g, kAsset96, table, kOn40Loaded, table);
+  uint32_t table = TheDataTables()->table_20;
+  TheDataTables()->serial = Load(g, kAsset95, table, kOn20Loaded, table);
+  table = TheDataTables()->table_40;
+  TheDataTables()->serial = Load(g, kAsset96, table, kOn40Loaded, table);
 }
 
 #define SBX_DATA_TABLES_FALLBACK(name)     \
@@ -173,6 +172,12 @@ void game::LoadDataTables(Guest& g) {
     return;                                \
   }                                        \
   Guest g(ctx, base);
+
+namespace game {
+
+DataTables* TheDataTables() { return At<DataTables>(*At<u32_be>(kTables)); }
+
+}  // namespace game
 
 // SwapWord: r3 = a word, its four bytes reversed in place (the entries'
 // swaps' step; the plain C++ of those swaps does it inline).
@@ -208,7 +213,7 @@ extern "C" REX_FUNC(sub_82117240) {
 // Asset 84: nothing to swap.
 extern "C" REX_FUNC(sub_82117228) {
   SBX_DATA_TABLES_FALLBACK(sub_82117228)
-  Tables()->loads_pending -= 1;
+  TheDataTables()->loads_pending -= 1;
 }
 
 // The eight 56-byte tables, asset 95's 20-byte table and asset 96's 40-byte
@@ -249,7 +254,7 @@ extern "C" REX_FUNC(sub_82112A30) {
 // DataTables::IsLoading: 1 while loads are pending.
 extern "C" REX_FUNC(sub_821172C0) {
   SBX_DATA_TABLES_FALLBACK(sub_821172C0)
-  ctx.r3.u64 = Tables()->loads_pending != 0 ? 1 : 0;
+  ctx.r3.u64 = TheDataTables()->loads_pending != 0 ? 1 : 0;
 }
 
 // DataTables::Item: r3 the item; its record.
@@ -261,13 +266,13 @@ extern "C" REX_FUNC(sub_821172E0) {
 // ItemRecords::Item: r4 the item (r3 not read).
 extern "C" REX_FUNC(sub_82116F10) {
   SBX_DATA_TABLES_FALLBACK(sub_82116F10)
-  ctx.r3.u64 = AddressOf(Element<ItemRecord>(Tables()->items, ctx.r4.u32));
+  ctx.r3.u64 = AddressOf(Element<ItemRecord>(TheDataTables()->items, ctx.r4.u32));
 }
 
 // DataTables::Entry56: r3 the table (0 to 7), r4 the entry.
 extern "C" REX_FUNC(sub_821172F8) {
   SBX_DATA_TABLES_FALLBACK(sub_821172F8)
-  const uint32_t table = *Element<u32_be>(AddressOf(Tables()->tables_56), ctx.r3.u32);
+  const uint32_t table = *Element<u32_be>(AddressOf(TheDataTables()->tables_56), ctx.r3.u32);
   ctx.r3.u64 = AddressOf(Element<DataEntry56>(table, ctx.r4.u32));
 }
 
@@ -278,7 +283,7 @@ extern "C" REX_FUNC(sub_82117318) {
   const int32_t key_8 = ctx.r3.s32;
   const int32_t key_0 = ctx.r4.s32;
   int64_t found = -1;
-  const uint32_t table = Tables()->table_20;
+  const uint32_t table = TheDataTables()->table_20;
   for (int32_t i = 0;; i++) {
     const DataEntry20* entry = Element<DataEntry20>(table, uint32_t(i));
     if (entry->key_0 == -1) {
@@ -295,10 +300,10 @@ extern "C" REX_FUNC(sub_82117318) {
 // DataTables::Entry20 and Entry40: r3 the entry.
 extern "C" REX_FUNC(sub_82117378) {
   SBX_DATA_TABLES_FALLBACK(sub_82117378)
-  ctx.r3.u64 = AddressOf(Element<DataEntry20>(Tables()->table_20, ctx.r3.u32));
+  ctx.r3.u64 = AddressOf(Element<DataEntry20>(TheDataTables()->table_20, ctx.r3.u32));
 }
 
 extern "C" REX_FUNC(sub_82117390) {
   SBX_DATA_TABLES_FALLBACK(sub_82117390)
-  ctx.r3.u64 = AddressOf(Element<DataEntry40>(Tables()->table_40, ctx.r3.u32));
+  ctx.r3.u64 = AddressOf(Element<DataEntry40>(TheDataTables()->table_40, ctx.r3.u32));
 }

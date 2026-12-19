@@ -8,18 +8,26 @@
 
 #include "guest.h"
 #include "renderer/debug_camera.h"
+#include "subtick/tick_tags.h"
 
 namespace subtick {
 
-// A car's world matrix (car+16) as it was before it was blended, to put back.
+// A car's world matrix (car+16) and wheel matrices (car+80) as they were
+// before they were blended, to put back. Each part is put back only if it
+// still holds the blend.
 struct CarTransformRestore {
-  uint32_t address = 0;
+  static constexpr int kWheelFloats = 128;  // 4 mounts, then 4 spins
+  uint32_t address = 0;  // the world matrix's; 0 if nothing was written
+  bool body = false;
+  bool wheels = false;
   float saved[16] = {};
-  float written[16] = {};  // the blend; put back only if the matrix still holds it
+  float written[16] = {};
+  float wheels_saved[kWheelFloats] = {};
+  float wheels_written[kWheelFloats] = {};
 };
 
 // Logic pass, from Car::DrawUpdate (car = r3 + 4288): records this tick's
-// pose, once per car per tick.
+// pose (and wheels, --subtick_wheels), once per car per tick.
 void CarTransforms_Record(uint8_t* base, uint32_t car);
 
 // Before Race::DrawStep, every pass in a race: blends each recorded car
@@ -29,8 +37,8 @@ std::vector<CarTransformRestore> CarTransforms_BlendAll(uint8_t* base);
 // After Race::DrawStep, unless the game has written the matrix since.
 void CarTransforms_RestoreAll(uint8_t* base, const std::vector<CarTransformRestore>& restores);
 
-// Around Car::DrawUpdate: on a logic pass the game sets the matrix during the
-// draw, so the blend is written here. address is 0 if nothing was written.
+// Around Car::DrawUpdate: on a logic pass the game sets the matrices during
+// the draw, so the blend is written here. address is 0 if nothing was written.
 CarTransformRestore CarTransforms_DrawBegin(uint8_t* base, uint32_t car);
 void CarTransforms_DrawEnd(uint8_t* base, const CarTransformRestore& restore);
 
@@ -90,5 +98,13 @@ void CarTransforms_DebugCameraBeforeUpdate(uint8_t* base, uint32_t address);
 void CarTransforms_DebugCameraAfterUpdate(uint8_t* base, uint32_t address);
 // A cut for the renderer's history (CarTransforms_CameraCutSerial).
 void CarTransforms_ViewCut();
+
+// Tick replay (subtick/tick_tags.h). The frame's progress through the tick.
+float CarTransforms_Progress();
+// The cars recorded this tick with their two poses.
+void CarTransforms_TickCars(std::vector<TickCar>& out);
+// The camera pass at the blend's two ends: rebuilt from each end's values and
+// put back (the same camera at both ends when it isn't blended). Main thread.
+bool CarTransforms_CameraEnds(PPCContext& ctx, uint8_t* base, uint32_t address, TickCamera& out);
 
 }  // namespace subtick

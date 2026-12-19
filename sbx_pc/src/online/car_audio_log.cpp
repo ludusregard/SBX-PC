@@ -14,6 +14,7 @@
 #include "online/online.h"
 
 #include "guest.h"
+#include "hooks/native_calls.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -58,6 +59,6 @@ extern "C" REX_FUNC(sub_8210FFA0) {
   }
 
   if (remote) guest::StoreU32(base, car + 6148, flags & ~kNetworkPlayer);
-  __imp__sub_8210FFA0(ctx, base);
+  hooks::NativeCarSounds_Update(ctx, base);
   if (remote) guest::StoreU32(base, car + 6148, flags);
 }

@@ -20,7 +20,8 @@ class Dxc {
   ~Dxc();
   // Returns false, with the error logged, if DXC can't be loaded.
   bool Init();
-  // `profile` is e.g. "ps_6_0". Returns false with `error` set on failure.
+  // `profile` is e.g. "ps_6_0". Any thread. Returns false with `error` set on
+  // failure.
   bool Compile(const std::string& source, const std::string& profile,
                std::span<const d3d::Define> defines, std::vector<uint8_t>& dxil,
                std::string& error, const char* entry = "main");

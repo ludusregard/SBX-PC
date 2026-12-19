@@ -6,8 +6,7 @@
 // conversions saturate. The scalar unit runs without flush to zero: each adapter sets
 // that mode, and so does each call back from recompiled code (the vector library turns
 // it on). Vector, matrix and quaternion math, the C runtime's math and the ground
-// query stay recompiled. With four-wheel drive's mode 2 the recompiled step runs
-// (see Vehicle::UpdateTorqueSplit).
+// query stay recompiled.
 
 #include <bit>
 #include <climits>
@@ -16,6 +15,7 @@
 
 #include <simde/x86/sse2.h>
 
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/math.h"
 #include "game/physics.h"
@@ -48,6 +48,9 @@ using guest::At;
 using guest::Element;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
+using game::SteerRecordCurve;
+using game::SteerRecordFill;
 
 bool On() { return SBX_GET(native_car_physics); }
 
@@ -56,7 +59,7 @@ bool On() { return SBX_GET(native_car_physics); }
 // No flush to zero; set on entry and after each call into recompiled code.
 void ScalarMode(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// fmadds, fmsubs, fnmsubs: rounded once.
+// a * b + c, a * b - c and c - a * b, each rounded once.
 float MulAdd(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 float MulSub(float a, float b, float c) { return float(std::fma(double(a), double(b), -double(c))); }
 float NegMulSub(float a, float b, float c) { return -MulSub(a, b, c); }
@@ -70,29 +73,8 @@ float TimesMinusOne(float x) {
   return -x;
 }
 
-// fctiwz, fctidz: NaN gives the lowest value; the result saturates.
-int32_t TruncateToInt32(double x) {
-  if (std::isnan(x)) {
-    return INT32_MIN;
-  }
-  if (x >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return simde_mm_cvttsd_si32(simde_mm_load_sd(&x));
-}
-int64_t TruncateToInt64(double x) {
-  if (std::isnan(x)) {
-    return INT64_MIN;
-  }
-  if (x > double(LLONG_MAX)) {
-    return LLONG_MAX;
-  }
-  return simde_mm_cvttsd_si64(simde_mm_load_sd(&x));
-}
-
 // --- Recompiled callees that return a float ---
 
-// fsqrts
 float Sqrt(Guest& g, float x) {
   ScalarMode(g);
   return game::vec::Sqrt(double(x));
@@ -131,9 +113,9 @@ void BeginStep(Guest& g, VehicleDynamics& d, float step_length) {
   d.step_length = step_length;
   d.step_rate = rate;
   for (Vector& forces : d.wheel_forces) {
-    g.Call(sub_82291B20, &forces, game::kZeroVector);  // Vec4::Copy
+    *(&forces) = *At<Vector>(game::kZeroVector);  // Vec4::Copy
   }
-  g.Call(sub_82291B20, &d.body_forces, game::kZeroVector);  // Vec4::Copy
+  *(&d.body_forces) = *At<Vector>(game::kZeroVector);  // Vec4::Copy
   ScalarMode(g);
   d.unknown_2448 = kZero;
   d.unknown_2452 = kZero;
@@ -175,7 +157,7 @@ void TurnWheels(VehicleDynamics& d) {
       turn = MulSub(turn, kTurnSlowingNegative, kMaxTurn);
     }
     float angle = wheel.angle + turn;
-    const float turns = float(TruncateToInt32(double(angle * kOneOverTwoPi)));
+    const float turns = float(base::TruncateToInt32(double(angle * kOneOverTwoPi)));
     angle = NegMulSub(turns, kTwoPi, angle);
     wheel.angle = angle;
     if (angle > kPi) {
@@ -198,7 +180,7 @@ float EngineTorque(const VehicleDynamics& d, float rpm) {
   constexpr float kCurvePoints = 32.0f;
   const float position = rpm * kCurvePoints;
   // Wraps when the truncated position is 0.
-  const uint32_t below = uint32_t(TruncateToInt64(double(position))) - 1;
+  const uint32_t below = uint32_t(base::TruncateToInt64(double(position))) - 1;
   float torque;
   if (below == 32) {
     torque = car.torque;
@@ -270,6 +252,10 @@ float SuspensionSpring(VehicleDynamics& d, int w, float compression, float& spee
   return (speed - start_speed) * (kMinusOne / d.step_length) * axle.suspension.effective_mass;
 }
 
+}  // namespace
+
+namespace game {
+
 // SteerRecord::Fill: the front tires' self-aligning numbers for the steering.
 void SteerRecordFill(SteerRecord& record, const CarAxle& front, float load_in, float scale,
                      float factor) {
@@ -299,6 +285,10 @@ void SteerRecordFill(SteerRecord& record, const CarAxle& front, float load_in, f
   record.ratio_b = value / (scaled_load * kRatioScale);
   record.ratio_c = peak / value;
 }
+
+}  // namespace game
+
+namespace {
 
 }  // namespace
 
@@ -383,19 +373,6 @@ void AddTo(Guest& g, Vector* v, const Vector* offset) {
   game::vec::AddTo(*v, *offset);  // Vec3::AddTo
 }
 
-// Guest-frame temporaries: the vector library takes them by address.
-template <typename T>
-class GuestTemporaries {
- public:
-  explicit GuestTemporaries(Guest& g)
-      : frame_(g.ctx, (80 + uint32_t(sizeof(T)) + 15) & ~15u), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
-
 // Vehicle::AccumulateTireForces (each substep)
 void AccumulateTireForces(Guest& g, VehicleDynamics& d) {
   struct Temporaries {
@@ -404,7 +381,7 @@ void AccumulateTireForces(Guest& g, VehicleDynamics& d) {
     Vector forward;
     Vector both;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   for (int w = 0; w < 4; w++) {
     Wheel& wheel = d.wheels[w];
     const float long_force = wheel.long_force;
@@ -1068,6 +1045,10 @@ double Tan(Guest& g, double x) {
   return g.ctx.f1.f64;
 }
 
+}  // namespace
+
+namespace game {
+
 // SteerRecord::Curve: self-aligning torque at a slip angle, a cubic up to the peak.
 float SteerRecordCurve(Guest& g, const SteerRecord& record, float angle) {
   constexpr float kHalfPi = 1.5707964f;
@@ -1098,6 +1079,10 @@ float SteerRecordCurve(Guest& g, const SteerRecord& record, float angle) {
   }
   return curve;
 }
+
+}  // namespace game
+
+namespace {
 
 }  // namespace
 
@@ -1137,9 +1122,38 @@ namespace {
 
 // --- The torque split and the tires' grip ---
 
-// Vehicle::UpdateTorqueSplit: four-wheel drive mode 3 splits by axle load, 4 and 5 by
-// the rear's share. Mode 2 is left to the recompiled function: its callee reads a
-// register it never sets.
+// Vehicle::AxleTableShare: the car's axle table (CarData +184, from kAxleTables) as a
+// curve of 16 points over 0 to 1. The input is scaled by the table's first number over
+// the car's mass and capped at 1; the point below it is interpolated toward the next,
+// the last taken as it is, and the result scaled by the table's second number. A
+// negative or NaN input gives a point number past the table, read as the original does.
+float AxleTableShare(const VehicleDynamics& d, float input) {
+  constexpr float kLastPoint = 15.0f;
+  const CarData& car = Numbers(d);
+  float x = car.axle_table_184 / d.total_mass * input;
+  if (x > kOne) {
+    x = kOne;
+  }
+  x = x * kLastPoint;
+  const uint32_t point = uint32_t(base::TruncateToInt64(double(x)));
+  float value;
+  if (point == 15) {
+    value = car.axle_table_192[15];
+  } else {
+    // By guest address, unchecked (address 0 included, as the game reads it).
+    const uint32_t points = AddressOf(car.axle_table_192);
+    const uint32_t next = point + 1;
+    const float upper = *reinterpret_cast<const f32_be*>(guest::Host(points + next * 4u));
+    const float lower = *reinterpret_cast<const f32_be*>(guest::Host(points + point * 4u));
+    const float fraction = x - float(double(point));
+    value = MulAdd(lower, kOne - fraction, upper * fraction);
+  }
+  return car.axle_table_188 * value;
+}
+
+// Vehicle::UpdateTorqueSplit: four-wheel drive mode 2 (the Skyline GT-Rs and the
+// Imprezas) moves torque to the front by the axles' spin difference through the axle
+// table, at most half; mode 3 splits by axle load, 4 and 5 by the rear's share.
 void UpdateTorqueSplit(VehicleDynamics& d) {
   const CarData& car = Numbers(d);
   const float share = car.front_torque_share;
@@ -1150,7 +1164,27 @@ void UpdateTorqueSplit(VehicleDynamics& d) {
     return;
   }
   const uint32_t mode = d.drive_type;
-  if (mode == 3) {
+  if (mode == 2) {
+    float front = share;
+    float rear = rest;
+    if (d.gear > 0) {
+      const float rear_spin = d.wheels[3].spin + d.wheels[2].spin;
+      const float front_spin = d.wheels[1].spin + d.wheels[0].spin;
+      const float spin_difference = std::fabs(rear_spin - front_spin);
+      const float moved =
+          AxleTableShare(d, std::fabs(float(d.unknown_80))) * (spin_difference * kHalf);
+      front = moved + front;
+      rear = rear - moved;
+      if (front > kHalf) {
+        front = kHalf;
+      }
+      if (rear < kHalf) {
+        rear = kHalf;
+      }
+    }
+    d.axles[0].torque_share = front;
+    d.axles[1].torque_share = rear;
+  } else if (mode == 3) {
     float front = d.wheels[1].load + d.wheels[0].load;
     float rear = d.wheels[3].load + d.wheels[2].load;
     if (rear + front == kZero) {
@@ -1252,7 +1286,7 @@ void SuspensionTorques(Guest& g, VehicleDynamics& d) {
     Vector along_normal;
     Vector force_up;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   for (int w = 0; w < 4; w++) {
     Wheel& wheel = d.wheels[w];
     if (wheel.on_ground == 0) {
@@ -1289,7 +1323,7 @@ void UpdateWheelSuspension(Guest& g, VehicleDynamics& d, int w) {
   struct Temporaries {
     Vector velocity;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   Wheel& wheel = d.wheels[w];
   const CarAxle& data = *d.wheel_axle_data[w];
   const float compression = -wheel.ground_distance;
@@ -1339,7 +1373,7 @@ void UpdateSuspension(Guest& g, VehicleDynamics& d) {
   struct Temporaries {
     Vector force;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   for (int w = 0; w < 4; w++) {
     Scaled(g, &t->force, &d.ground_up, d.wheels[w].suspension_force);
     AddTo(g, &d.wheel_forces[w], &t->force);
@@ -1663,7 +1697,7 @@ void Shift(Guest& g, VehicleDynamics& d, bool manual) {
         *Element<f32_be>(AddressOf(car.shift_rates), from) = kOne / time;
       }
     }
-    g.Call(sub_820B3B28, &d);  // Vehicle::SetGearValues
+    game::VehicleSetGearValues(&d);
     ScalarMode(g);
     d.shifted = 1;
     d.shifted_copy = 1;
@@ -1702,16 +1736,15 @@ void ShiftGears(Guest& g, VehicleDynamics& d) {
 
 }  // namespace
 
-// Vehicle::UpdateTorqueSplit: mode 2 runs the recompiled function, since its callee
-// (sub_820B0228) reads f10 as its caller leaves it.
+// Vehicle::AxleTableShare: f1 the input (a float).
+extern "C" REX_FUNC(sub_820B0228) {
+  SBX_VEHICLE_STEP_FALLBACK(sub_820B0228)
+  ctx.f1.f64 = double(AxleTableShare(Vehicle(ctx), float(ctx.f1.f64)));
+}
+
+// Vehicle::UpdateTorqueSplit
 extern "C" REX_FUNC(sub_820B1FF8) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || At<VehicleDynamics>(ctx.r3.u32)->drive_type == 2) {
-    __imp__sub_820B1FF8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ScalarMode(g);
+  SBX_VEHICLE_STEP_FALLBACK(sub_820B1FF8)
   UpdateTorqueSplit(Vehicle(ctx));
 }
 
@@ -1762,7 +1795,7 @@ namespace {
 // --- The ground, the wheels' axes, the steering, the rest and the forces ---
 
 void Copy(Guest& g, Vector* to, const Vector* from) {
-  g.Call(sub_82291B20, to, from);  // Vec4::Copy
+  *to = *from;  // Vec4::Copy
   ScalarMode(g);
 }
 double Length(Guest& g, const Vector* v) {
@@ -1790,7 +1823,7 @@ Vector* InverseRotate(Guest& g, Vector* out, const Matrix* matrix, const Vector*
   return result;
 }
 void SetIdentity(Guest& g, Matrix* matrix) {
-  g.Call(sub_82291120, matrix);  // Matrix::SetIdentity
+  game::MatrixSetIdentity(matrix);
   ScalarMode(g);
 }
 void QuaternionFromMatrix(Guest& g, Vector* out, const Matrix* matrix) {
@@ -1809,38 +1842,37 @@ double Atan2(Guest& g, double y, double x) {
   ScalarMode(g);
   return g.ctx.f1.f64;
 }
-// Each rounded to float; r3 isn't read.
-void SinCos(Guest& g, float angle, f32_be* sine, f32_be* cosine) {
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_820B0CF8, 0u, sine, cosine);  // SinCos
+// SinCos (sub_820B0CF8): the C runtime's sine and cosine, each rounded to
+// float. The original's frame is kept: the runtime's math works below its
+// caller's stack.
+void SinCos(Guest& g, double angle, f32_be* sine, f32_be* cosine) {
+  guest::StackFrame frame(g.ctx, 112);
+  g.ctx.f1.f64 = angle;
+  g.Call(sub_8258E140);  // sin
   ScalarMode(g);
+  *sine = float(g.ctx.f1.f64);
+  g.ctx.f1.f64 = angle;
+  g.Call(sub_8258E218);  // cos
+  ScalarMode(g);
+  *cosine = float(g.ctx.f1.f64);
 }
 
+// The callback takes r3 the result, r4 the point and r5 the track position
+// (the original loads them before CollisionWorld::Callback).
 void GroundBelow(Guest& g, GroundResult* result, const Vector* point, uint32_t track_position) {
-  g.Call(sub_820B8630, result, point, track_position);  // CollisionWorld::Callback
+  g.ctx.r3.u64 = AddressOf(result);
+  g.ctx.r4.u64 = AddressOf(point);
+  g.ctx.r5.u64 = track_position;
+  game::CollisionWorldCallback(g);
   ScalarMode(g);
 }
 
 // car_physics.cpp
 float SurfaceOffset(Guest& g, VehicleDynamics& d, int wheel) {
-  g.Call(sub_820B03F0, &d, wheel);  // Vehicle::SurfaceValue
+  const float value = game::VehicleSurfaceValue(&d, uint32_t(wheel));
   ScalarMode(g);
-  return float(g.ctx.f1.f64);
+  return value;
 }
-
-// The original's stack frame layout, temporaries from +80.
-template <typename T, uint32_t kFrameSize>
-class GuestFrame {
-  static_assert(80 + sizeof(T) <= kFrameSize);
-
- public:
-  explicit GuestFrame(Guest& g) : frame_(g.ctx, kFrameSize), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
 
 Vector WithW(const Vector& v, float w) { return Vector{v.x, v.y, v.z, w}; }
 
@@ -2103,6 +2135,12 @@ void UpdateSteering(Guest& g, VehicleDynamics& d) {
   d.steering_yaw_rate = d.ground_velocity.x / Numbers(d).wheelbase * steering;
 }
 
+// RigidBody::AngularMomentum, SetAngularMomentum
+Vector* AngularMomentum(RigidBody* body) { return &body->unknown_400; }
+void SetAngularMomentum(RigidBody* body, const Vector* momentum) {
+  body->unknown_400 = *momentum;
+}
+
 // Vehicle::UpdateAtRest: a slow car with no throttle is held by a weak track or wall
 // contact on the ground side of its center. Held, only the fall is kept.
 void UpdateAtRest(Guest& g, VehicleDynamics& d) {
@@ -2160,13 +2198,13 @@ void UpdateAtRest(Guest& g, VehicleDynamics& d) {
   t->offset = body->velocity;
   t->offset.x = kZero;
   t->offset.z = kZero;
-  g.Call(sub_820B70D8, body, &t->offset);  // RigidBody::SetVelocity
+  game::RigidBodySetVelocity(g, body, &t->offset);
   ScalarMode(g);
   t->momentum = body->unknown_400;
   t->momentum.x = kZero;
   t->momentum.y = kZero;
   t->momentum.z = kZero;
-  g.Call(sub_820B67D8, body, &t->momentum);  // RigidBody::SetAngularMomentum
+  SetAngularMomentum(body, &t->momentum);
   ScalarMode(g);
   t->spin = body->angular_velocity;
   t->spin.x = kZero;
@@ -2222,9 +2260,9 @@ void Unflip(Guest& g, VehicleDynamics& d) {
   t->center.y = t->center.y - t->ground.depth;
   game::RigidBodySetCenterOfMass(g, body, &Numbers(d).center_of_mass);
   ScalarMode(g);
-  g.Call(sub_820B7050, body, &t->center);  // RigidBody::SetCenterOfMassPosition
+  game::RigidBodySetCenterOfMassPosition(g, body, &t->center);
   ScalarMode(g);
-  g.Call(sub_820B7088, body, &t->rotation);  // RigidBody::SetOrientation
+  game::RigidBodySetOrientation(g, body, &t->rotation);
   ScalarMode(g);
   d.airborne_center = 0;
 }
@@ -2407,15 +2445,9 @@ void PhysicsStep(Guest& g, VehicleDynamics& d, float step_length) {
 
 }  // namespace
 
-// Vehicle::PhysicsStep: four-wheel drive mode 2 runs the recompiled step.
+// Vehicle::PhysicsStep
 extern "C" REX_FUNC(sub_820B6330) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || At<VehicleDynamics>(ctx.r3.u32)->drive_type == 2) {
-    __imp__sub_820B6330(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ScalarMode(g);
+  SBX_VEHICLE_STEP_FALLBACK(sub_820B6330)
   PhysicsStep(g, Vehicle(ctx), float(ctx.f1.f64));
 }
 
@@ -2438,6 +2470,12 @@ void MatrixMultiplyTranslation(Guest& g, Matrix* out, const Matrix* a, const Vec
 
 void VehicleProbeGround(Guest& g, VehicleDynamics& d) { ProbeGround(g, d); }
 void VehicleUpdateWheelAxes(Guest& g, VehicleDynamics& d) { UpdateWheelAxes(g, d); }
+float VehicleEngineTorque(const VehicleDynamics& d, float rpm) { return ::EngineTorque(d, rpm); }
+void VehicleSetSteering(Guest& g, VehicleDynamics& d, float input) { ::SetSteering(g, d, input); }
+float VehicleSteerTowards(Guest& g, VehicleDynamics& d, float target, float step,
+                          float sensitivity, bool full_left, bool full_right) {
+  return ::SteerTowards(g, d, target, step, sensitivity, full_left, full_right);
+}
 
 }  // namespace game
 
@@ -2467,6 +2505,17 @@ extern "C" REX_FUNC(sub_820B17A0) {
 extern "C" REX_FUNC(sub_820B26A0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B26A0)
   UpdateAtRest(g, Vehicle(ctx));
+}
+
+// RigidBody::SetAngularMomentum, AngularMomentum
+extern "C" REX_FUNC(sub_820B67D8) {
+  SBX_VEHICLE_STEP_FALLBACK(sub_820B67D8)
+  SetAngularMomentum(At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820B67E0) {
+  SBX_VEHICLE_STEP_FALLBACK(sub_820B67E0)
+  ctx.r3.u64 = AddressOf(AngularMomentum(At<RigidBody>(ctx.r3.u32)));
 }
 
 extern "C" REX_FUNC(sub_820B2B58) {
@@ -2774,7 +2823,7 @@ void UpdateAero(Guest& g, VehicleDynamics& d) {
     Vector drag;
     Vector forward;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   const CarData& car = Numbers(d);
   const float forward_speed = d.ground_velocity.x;
   const float forward_squared = forward_speed * forward_speed;
@@ -2859,7 +2908,7 @@ void UpdateTireForces(Guest& g, VehicleDynamics& d) {
     Vector velocity;
     Vector point_velocity;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   const CarData& car = Numbers(d);
   const float engine_share = (kOne - d.clutch) * d.unknown_2320 * kHalf;
   const uint32_t mode = d.drive_type;
@@ -2961,4 +3010,10 @@ void UpdateTireForces(Guest& g, VehicleDynamics& d) {
 extern "C" REX_FUNC(sub_820B3E18) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3E18)
   UpdateTireForces(g, Vehicle(ctx));
+}
+
+// SinCos: f1 the angle, r4 and r5 where the sine and cosine go (r3 not read).
+extern "C" REX_FUNC(sub_820B0CF8) {
+  SBX_VEHICLE_STEP_FALLBACK(sub_820B0CF8)
+  SinCos(g, ctx.f1.f64, At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
 }

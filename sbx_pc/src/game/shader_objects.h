@@ -34,10 +34,21 @@ struct VertexShaderHeader {
 };
 
 struct VertexShaderInfo {
-  uint8_t unknown_0[24];
+  u32_be program_control;  // GPU register 0x2180's bits (with the pixel shader's)
+  u32_be context_misc;     // register 0x2181's bits
+  uint8_t unknown_8[8];
+  // Bits 0-18 must match the pixel shader's, else the outputs are remapped
+  // to its inputs: 0-4 a register count, 5-9 the output count, 18 set: never
+  // remapped.
+  u32_be interpolators;
+  u32_be unknown_20;
   u32_be fetch_offset;  // In words, after 10.
   u32_be fetch_count;
+  // The fetch words follow, then a word per output, then the outputs' lists
+  // of export instructions.
 };
+GUEST_SIZE(VertexShaderInfo, 32);
+GUEST_OFFSET(VertexShaderInfo, interpolators, 16);
 
 struct FetchConstant {
   u32_be words[3];
@@ -51,7 +62,10 @@ struct VertexShader {
   uint8_t unknown_8[12];
   u32_be unknown_20;
   i32_be unknown_24;
-  uint8_t unknown_28[20];
+  u32_be unknown_28;
+  // The stream strides (as the device's, a byte a stream) the code was
+  // patched for.
+  uint8_t patched_strides[16];
   u32_be code;
   uint8_t unknown_52[8];
   u32_be fetch_count;
@@ -61,6 +75,7 @@ struct VertexShader {
   // The file's header follows.
 };
 GUEST_SIZE(VertexShader, 592);
+GUEST_OFFSET(VertexShader, patched_strides, 32);
 GUEST_OFFSET(VertexShader, code, 48);
 GUEST_OFFSET(VertexShader, fetch_count, 60);
 GUEST_OFFSET(VertexShader, fetches, 68);

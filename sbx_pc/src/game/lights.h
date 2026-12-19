@@ -12,34 +12,52 @@ using guest::f32_be;
 using guest::ptr;
 using guest::u32_be;
 
-// A light's position, then 16 bytes the nearest-lights list copies.
+// A light's position, then its color (floats, 0-255), which the
+// nearest-lights list copies.
 struct LightHead {
   f32_be x, y, z;
   uint8_t unknown_12[4];
-  uint8_t unknown_16[16];
+  f32_be red, green, blue, alpha;
 };
+GUEST_OFFSET(LightHead, red, 16);
 GUEST_SIZE(LightHead, 32);
 
+// A course light (the billboards draw each as a quad of its size).
 struct CourseLight {
   LightHead head;
-  uint8_t unknown_32[16];
+  f32_be width, height;
+  uint8_t unknown_40[8];
 };
+GUEST_OFFSET(CourseLight, width, 32);
 GUEST_SIZE(CourseLight, 48);
 
-// One entry of an area's light set. Its lights are scanned `scans` times.
+// A group of an area's lights, its lights after it (the next group after them).
 struct LightGroup {
-  u32_be scans;
-  uint8_t unknown_4[56];
+  // How its lights are drawn (LightGroups::Draw).
+  static constexpr uint32_t kAlpha1024 = 0x200;
+  static constexpr uint32_t kAlpha64 = 0x10;  // Else 32.
+  static constexpr uint32_t kBlend2 = 0x40;   // Else 4.
+
+  u32_be flags;
+  u32_be texture;  // A texture id in the texture table.
+  uint8_t unknown_8[36];
   u32_be light_count;
-  uint8_t unknown_64[12];
-  CourseLight lights[1];  // The first of `light_count`.
+  uint8_t unknown_48[12];
 
   CourseLight* Light(uint32_t index) {
-    return guest::Element<CourseLight>(guest::AddressOf(lights), index);
+    return guest::Element<CourseLight>(guest::AddressOf(this) + uint32_t(sizeof(LightGroup)), index);
   }
 };
-GUEST_OFFSET(LightGroup, light_count, 60);
-GUEST_OFFSET(LightGroup, lights, 76);
+GUEST_OFFSET(LightGroup, light_count, 44);
+GUEST_SIZE(LightGroup, 60);
+
+// An entry of an area's light set: a count, then the groups.
+struct LightGroups {
+  u32_be count;
+  uint8_t unknown_4[12];
+  LightGroup first;
+};
+GUEST_OFFSET(LightGroups, first, 16);
 
 struct VisibleArea {
   uint8_t unknown_0[12];

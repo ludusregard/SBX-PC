@@ -5,6 +5,10 @@
 // (31-38, 40-60, 63) read the garage's selected car in the front end, else
 // mostly the first racer's car.
 
+#include "base/float_convert.h"
+#include "base/integer_ops.h"
+#include "game/ai_drivers.h"
+#include "game/data_tables.h"
 #include "game/race_event.h"
 
 #include <cmath>
@@ -13,6 +17,8 @@
 #include "base/settings.h"
 #include "game/car_spec.h"
 #include "game/race_setup.h"
+#include "game/race_world.h"
+#include "game/save_data.h"
 #include "game/track_route.h"
 #include "game/vehicle.h"
 
@@ -49,34 +55,17 @@ constexpr uint32_t kMemCommit = 0x1000;
 constexpr uint32_t kPageReadWrite = 4;
 constexpr uint32_t kMemRelease = 0x8000;
 
-SaveData* Save(Guest& g) { return At<SaveData>(g.Call(sub_82105790, 0u)); }  // SaveData::Of
+SaveData* Save(Guest& g) { return game::SaveDataOf(0); }
 
 ItemRecord* Item(Guest& g, int32_t id) {
-  return At<ItemRecord>(g.Call(sub_821172E0, id));  // DataTables::Item
+  return game::DataItem(id);  // DataTables::Item
 }
 
 int16_t LocationGroup(int32_t location) {
   return *At<i16_be>(kLocationGroups + uint32_t(location) * 2);
 }
 
-// Integer division as the 360 does it: divide by 0 gives 0.
-int32_t Divide(int32_t a, int32_t b) {
-  if (b == 0 || (a == INT32_MIN && b == -1)) {
-    return 0;
-  }
-  return a / b;
-}
-
-// fctiwz: NaN and values below the range give INT_MIN, above it INT_MAX.
-int32_t Truncate(double value) {
-  if (std::isnan(value) || value <= double(INT32_MIN)) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
+using base::TruncateToInt32;
 
 // The game's 32-bit shift: 32..63 gives 0, then sign-extended to 64 bits.
 uint64_t CategoryBit32(int32_t category) {
@@ -143,7 +132,7 @@ void PutBehind(Guest& g, Place* racer, const Place* place) {
   racer->slice = place->slice;
   g.ctx.fpscr.disableFlushMode();
   const float behind = kBehindMeters / float(route->file->slice_length);
-  racer->slice = int16_t(uint16_t(racer->slice) - uint16_t(Truncate(double(behind))));
+  racer->slice = int16_t(uint16_t(racer->slice) - uint16_t(TruncateToInt32(double(behind))));
   track_route::Normalize(route, racer, nullptr);
 }
 
@@ -178,7 +167,7 @@ int32_t DayDivisible(Guest& g, const EventCondition* c) {
     return c->answer;
   }
   for (const i32_be& arg : c->args) {
-    if (arg >= 0 && day - Divide(day, arg) * arg != 0) {
+    if (arg >= 0 && day - base::Divide(day, arg) * arg != 0) {
       return 0;
     }
   }
@@ -308,12 +297,12 @@ int32_t RacedCount(Guest& g, const EventCondition* c) {
 int32_t Truncated5984AtLeast(Guest& g, const EventCondition* c) {
   SaveData* save = Save(g);
   g.ctx.fpscr.disableFlushMode();
-  return AtLeastEach(c, Truncate(double(float(save->stats.unknown_5984)))) ? 1 : 0;
+  return AtLeastEach(c, TruncateToInt32(double(float(save->stats.unknown_5984)))) ? 1 : 0;
 }
 
 // Kind 16: best time in whole seconds.
 int32_t BestTimeAtLeast(Guest& g, const EventCondition* c) {
-  const uint32_t time = g.Call(sub_821018B0, uint32_t(Save(g)->stats.unknown_5996));  // RaceTime::FromTicks
+  const uint32_t time = game::RaceTimeFromTicks(uint32_t(Save(g)->stats.unknown_5996));
   const int32_t minutes = int32_t(time >> 16 & 0x7FFF);
   const int32_t seconds = int32_t(time >> 10 & 63);
   return AtLeastEach(c, minutes * 60 + seconds) ? 1 : 0;
@@ -759,7 +748,7 @@ int32_t SameModelAtLeast(Guest& g, const EventCondition* c) {
 // stretches of one of the event's pairs.
 int32_t SectionRivalReady(Guest& g, const EventCondition*) {
   SaveData* save = Save(g);
-  const int16_t best = int16_t(g.Call(sub_821104B0, save->stats.day_block));  // DayBlock::BestStreak
+  const int16_t best = int16_t(uint16_t(save->stats.day_block.best_streak));
   if (best < 3) {
     return 0;
   }
@@ -853,7 +842,7 @@ int32_t Met(Guest& g, const EventCondition* c, const i16_be* level) {
       break;
     case 65: result = SectionRivalReady(g, c); break;
     case 66:
-      result = int8_t(Save(g)->options.unknown_28[0]) <= 0 ? 1 : 0;
+      result = int8_t(Save(g)->options.music_volume) <= 0 ? 1 : 0;
       break;
     default: return 0;  // 67.
   }
@@ -999,7 +988,7 @@ bool ItemBeaten(Guest& g, const ItemResult* results, int32_t id) {
 
 // Items::Available
 int32_t ItemAvailable(Guest& g, uint32_t id) {
-  const ItemRecord* item = At<ItemRecord>(g.Call(sub_821172E0, id));  // DataTables::Item
+  const ItemRecord* item = game::DataItem(id);  // DataTables::Item
   if (item->unlock.listed == 2) {
     return 0;
   }
@@ -1090,7 +1079,7 @@ uint32_t GroupItem(Guest& g, const RaceEvent* event, const i32_be* location, con
       id = group.entries[i].item_id;
     }
   }
-  return g.Call(sub_821172E0, id);  // DataTables::Item
+  return AddressOf(game::DataItem(id));  // DataTables::Item
 }
 
 // RaceEvent::SectionRival: places the first open section-rival item behind
@@ -1140,8 +1129,8 @@ int32_t PlaceUnlocked(Guest& g, RaceEvent* event, const Place* place, const i32_
     const float per_meter = 1.0f / float(route->file->slice_length);
     const float back = per_meter * kFirstBackMeters;
     const float apart = per_meter * kSpacingMeters;
-    next.slice = int16_t(uint16_t(next.slice) - uint16_t(Truncate(double(back))));
-    spacing = uint16_t(Truncate(double(apart)));
+    next.slice = int16_t(uint16_t(next.slice) - uint16_t(TruncateToInt32(double(back))));
+    spacing = uint16_t(TruncateToInt32(double(apart)));
     track_route::ToMainRoad(route, &next, true);
   }
   for (int k = 0; k < event->count; k++) {
@@ -1163,7 +1152,7 @@ int32_t PlaceUnlocked(Guest& g, RaceEvent* event, const Place* place, const i32_
       guest::StackFrame frame(g.ctx, 112);
       i32_be* location = At<i32_be>(frame.Local(88));
       *location = item->location;
-      const uint32_t masks = g.Call(sub_8213BDF8, location);
+      const uint32_t masks = game::BranchMasksFor(*location);
       next.slice = int16_t(uint16_t(next.slice) + spacing);
       *racer_place = next;
       track_route::Normalize(route, racer_place, At<u32_be>(masks));
@@ -1262,10 +1251,10 @@ void PromoteFlagged(Guest& g, EventGroup* group, const RaceEventEntry* list) {
 }
 
 // Order: kind (higher first), then sort key, then id.
-struct SortKey {
+struct ItemSortKey {
   int16_t kind, sort_key, id;
 };
-bool GoesBefore(const SortKey& current, const ItemRecord* other, int16_t other_id) {
+bool GoesBefore(const ItemSortKey& current, const ItemRecord* other, int16_t other_id) {
   if (current.kind > other->kind) {
     return false;
   }
@@ -1300,7 +1289,7 @@ void SortOpen(Guest& g, EventGroup* group) {
   }
   for (int i = 0; i < unbeaten; i++) {
     const ItemRecord* item = Item(g, group->entries[i].item_id);
-    SortKey first{item->kind, item->sort_key, int16_t(group->entries[i].item_id)};
+    ItemSortKey first{item->kind, item->sort_key, int16_t(group->entries[i].item_id)};
     for (int j = i + 1; j < unbeaten; j++) {
       const int16_t other_id = group->entries[j].item_id;
       const ItemRecord* other = Item(g, other_id);
@@ -1446,7 +1435,7 @@ void TrimPools(Guest& g, EventPools* pools, const i16_be* cap) {
   for (int i = 0; i < sorted; i++) {
     i16_be& id = pools->open.ids[i];
     const ItemRecord* item = Item(g, id);
-    SortKey first{item->kind, item->sort_key, int16_t(id)};
+    ItemSortKey first{item->kind, item->sort_key, int16_t(id)};
     for (int j = i + 1; j < pools->open.count; j++) {
       const int16_t other_id = pools->open.ids[j];
       const ItemRecord* other = Item(g, other_id);
@@ -1464,7 +1453,7 @@ void TrimPools(Guest& g, EventPools* pools, const i16_be* cap) {
     if (won > 1) {
       for (int k = 0; k < shuffled; k++) {
         const int32_t r = int32_t(g.Call(sub_82290FA8));  // rand
-        const int32_t pick = r - Divide(r, won) * won;
+        const int32_t pick = r - base::Divide(r, won) * won;
         if (k != pick) {
           const int16_t a = pools->won.ids[k];
           const int16_t b = pools->won.ids[pick];
@@ -1528,7 +1517,7 @@ bool Init(Guest& g, RaceEvent* event, const i32_be* mode, const i32_be* location
           i32_be* first_owned) {
   SaveData* save = Save(g);
   ItemResult* results = save->item_results;
-  const uint32_t level = g.Call(sub_82112120);
+  const uint32_t level = game::SaveDataFirstUnsetFlag(*save);
   const int32_t modes = *At<i32_be>(kModeMasks + uint32_t(int32_t(*mode)) * 4);
   int32_t max_level;
   if (level < 2) {
@@ -1634,7 +1623,7 @@ void Destroy(Guest& g) {
 
 // RaceEvent::Make: fails while the data tables are loading.
 bool Make(Guest& g, const i32_be* mode, const i32_be* location, i32_be* first_owned) {
-  if (g.Call(sub_821172C0) != 0) {  // DataTables::Loading
+  if ((game::TheDataTables()->loads_pending != 0) != 0) {  // DataTables::Loading
     return false;
   }
   u32_be* pointer = At<u32_be>(kRaceEvent);

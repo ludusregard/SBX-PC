@@ -7,13 +7,20 @@
 #include "renderer/disk_cache.h"
 
 #include "base/log.h"
+#include "base/settings.h"
 
 #include "base/hash.h"
 
-#include <fmt/format.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <format>
+#include <memory>
+
+SBX_SETTING_BOOL(native_renderer_d3d12_dynamic_depth_bias, true, "Renderer", "Caching",
+                 "D3D12: depth bias set per draw where the GPU allows, not one pipeline per "
+                 "bias value.");
 
 namespace renderer::gpu::d3d12 {
 namespace {
@@ -35,6 +42,16 @@ struct FeatureOptions13 {
 };
 constexpr D3D12_BLEND kBlendAlphaFactor = D3D12_BLEND(20);
 constexpr D3D12_BLEND kBlendInvAlphaFactor = D3D12_BLEND(21);
+// D3D12_FEATURE_D3D12_OPTIONS16 (Agility SDK 1.608): depth bias set on the
+// command list (ID3D12GraphicsCommandList9::RSSetDepthBias) for pipelines
+// made with D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.
+constexpr D3D12_FEATURE kFeatureOptions16 = D3D12_FEATURE(45);
+struct FeatureOptions16 {
+  BOOL dynamic_depth_bias = FALSE;
+  BOOL gpu_upload_heap = FALSE;
+};
+// D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.
+constexpr UINT kPipelineDynamicDepthBias = 0x4;
 
 // Scaled BlitTexture and the presenter: one triangle over the target region.
 // Root constants are the source's UV origin and size.
@@ -355,6 +372,11 @@ bool D3D12Device::Init(IDXGIFactory4* factory, bool debug_layer) {
   if (SUCCEEDED(device_->CheckFeatureSupport(kFeatureOptions13, &options13, sizeof(options13)))) {
     alpha_blend_factor_ = options13.alpha_blend_factor;
   }
+  FeatureOptions16 options16;
+  if (SBX_GET(native_renderer_d3d12_dynamic_depth_bias) &&
+      SUCCEEDED(device_->CheckFeatureSupport(kFeatureOptions16, &options16, sizeof(options16)))) {
+    dynamic_depth_bias_ = options16.dynamic_depth_bias;
+  }
 
   caps_.api = Api::kD3D12;
   caps_.max_storage_buffer_range = 1ull << 31;
@@ -395,6 +417,12 @@ bool D3D12Device::Init(IDXGIFactory4* factory, bool debug_layer) {
   if (!immediate_->Init() || !InitBlit()) {
     return false;
   }
+  if (dynamic_depth_bias_ && !immediate_->has_list9()) {
+    dynamic_depth_bias_ = false;  // the feature without the list's method
+  }
+  SBX_LOG_INFO("renderer: D3D12: depth bias {}",
+               dynamic_depth_bias_ ? "set per draw (dynamic)"
+                                   : "in the pipelines (one per bias value)");
   return true;
 }
 
@@ -505,7 +533,7 @@ Buffer* D3D12Device::DoCreateBuffer(const BufferDesc& desc) {
   if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, state,
                                               nullptr, IID_PPV_ARGS(&buffer->resource)))) {
     SBX_LOG_ERROR("renderer: D3D12: buffer of {} bytes{}: can't be made", desc.size,
-                  desc.name ? fmt::format(" ({})", desc.name) : "");
+                  desc.name ? std::format(" ({})", desc.name) : "");
     delete buffer;
     return nullptr;
   }
@@ -725,7 +753,7 @@ Shader* D3D12Device::DoCreateShader(uint32_t stage, const uint32_t* spirv, size_
   shader->stage_ = stage;
   shader->spirv.assign(spirv, spirv + words);
   shader->hash = base::Hash64(spirv, words * 4) ^ (uint64_t(stage) << 56);
-  shader->name = name ? name : fmt::format("{:016X}", shader->hash);
+  shader->name = name ? name : std::format("{:016X}", shader->hash);
   return shader;
 }
 
@@ -877,6 +905,7 @@ void D3D12Device::LogMessages() {
   if (!info_queue_) {
     return;
   }
+  std::lock_guard lock(messages_mutex_);  // pipelines are made on several threads
   const UINT64 count = info_queue_->GetNumStoredMessages();
   for (UINT64 i = 0; i < count; i++) {
     SIZE_T size = 0;
@@ -912,23 +941,65 @@ bool D3D12Device::CompileDxil(D3D12Shader& shader, std::span<const Specializatio
   // The disk cache's key: the SPIR-V, the values, the compiler, and this
   // translation's version (raise it when shader_cross.cpp changes output).
   constexpr uint32_t kTranslationVersion = 7;
-  std::string key_text = fmt::format("{:016X} {} {} v{}", shader.hash, profile, dxc_->version(),
+  std::string key_text = std::format("{:016X} {} {} v{}", shader.hash, profile, dxc_->version(),
                                      kTranslationVersion);
   for (const d3d::Define& define : defines) {
-    key_text += fmt::format(" {}={}", define.name, define.value);
+    key_text += std::format(" {}={}", define.name, define.value);
   }
   if (linked_vertex) {
-    key_text += fmt::format(" linked {:016X}", linked_vertex->hash);
+    key_text += std::format(" linked {:016X}", linked_vertex->hash);
     for (const Specialization& s : vertex_specializations) {
-      key_text += fmt::format(" {}={}", s.id, s.value);
+      key_text += std::format(" {}={}", s.id, s.value);
     }
   }
   const uint64_t key = base::Hash64(key_text.data(), key_text.size());
+  // One compile per key at a time (the warm-up's workers share shaders):
+  // a second asker waits for the first's DXIL, and only the first writes
+  // the cache file.
+  std::shared_ptr<DxilJob> job;
+  bool first = false;
+  {
+    std::lock_guard lock(dxil_jobs_mutex_);
+    std::shared_ptr<DxilJob>& slot = dxil_jobs_[key];
+    if (!slot) {
+      slot = std::make_shared<DxilJob>();
+      first = true;
+    }
+    job = slot;
+  }
+  if (!first) {
+    std::unique_lock lock(job->mutex);
+    job->done_cv.wait(lock, [&] { return job->done; });
+    if (job->ok) {
+      dxil = job->dxil;
+    }
+    return job->ok;
+  }
+  const bool ok = LoadOrCompileDxil(shader, profile, defines, key, dxil, linked_vertex);
+  {
+    std::lock_guard lock(job->mutex);
+    job->done = true;
+    job->ok = ok;
+    if (ok) {
+      job->dxil = dxil;
+    }
+  }
+  job->done_cv.notify_all();
+  {
+    std::lock_guard lock(dxil_jobs_mutex_);
+    dxil_jobs_.erase(key);
+  }
+  return ok;
+}
+
+bool D3D12Device::LoadOrCompileDxil(D3D12Shader& shader, const std::string& profile,
+                                    const std::vector<d3d::Define>& defines, uint64_t key,
+                                    std::vector<uint8_t>& dxil, D3D12Shader* linked_vertex) {
   std::filesystem::path path;
   if (std::filesystem::path folder = DiskCacheDirectory(); !folder.empty()) {
     std::error_code error;
     std::filesystem::create_directories(folder / "dxil", error);
-    path = folder / "dxil" / fmt::format("{:016X}.dxil", key);
+    path = folder / "dxil" / std::format("{:016X}.dxil", key);
     if (std::FILE* file = OpenFile(path, "rb")) {
       std::fseek(file, 0, SEEK_END);
       const long size = std::ftell(file);
@@ -1149,6 +1220,7 @@ Pipeline* D3D12Device::DoCreateGraphicsPipeline(const GraphicsPipelineDesc& desc
       break;
   }
   pipeline->depth_bias = desc.depth_bias;
+  pipeline->dynamic_bias = desc.depth_bias && dynamic_depth_bias_;
   pipeline->primitive_restart =
       desc.primitive_restart && (desc.topology == Topology::kTriangleStrip ||
                                  desc.topology == Topology::kLineStrip);
@@ -1163,7 +1235,8 @@ Pipeline* D3D12Device::DoCreateGraphicsPipeline(const GraphicsPipelineDesc& desc
 ID3D12PipelineState* D3D12Device::GraphicsState(D3D12Pipeline& pipeline, const float bias[3],
                                                 uint32_t cut) {
   float constant = 0, clamp = 0, slope = 0;
-  if (pipeline.depth_bias) {
+  // Dynamic bias: the command list sets it (BindGraphicsState).
+  if (pipeline.depth_bias && !pipeline.dynamic_bias) {
     constant = bias[0];
     clamp = bias[1];
     slope = bias[2];
@@ -1171,9 +1244,19 @@ ID3D12PipelineState* D3D12Device::GraphicsState(D3D12Pipeline& pipeline, const f
   if (!pipeline.primitive_restart) {
     cut = 0;
   }
-  for (const D3D12Pipeline::Variant& variant : pipeline.variants) {
+  // The last variant first: draws in a row mostly use the same one.
+  if (!pipeline.variants.empty()) {
+    const D3D12Pipeline::Variant& last = pipeline.variants[pipeline.last_variant];
+    if (last.constant == constant && last.clamp == clamp && last.slope == slope &&
+        last.cut == cut) {
+      return last.state.Get();
+    }
+  }
+  for (size_t i = 0; i < pipeline.variants.size(); i++) {
+    const D3D12Pipeline::Variant& variant = pipeline.variants[i];
     if (variant.constant == constant && variant.clamp == clamp && variant.slope == slope &&
         variant.cut == cut) {
+      pipeline.last_variant = uint32_t(i);
       return variant.state.Get();
     }
   }
@@ -1184,9 +1267,27 @@ ID3D12PipelineState* D3D12Device::GraphicsState(D3D12Pipeline& pipeline, const f
   desc.IBStripCutValue = cut == 0xFFFF       ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF
                          : cut == 0xFFFFFFFF ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF
                                              : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+  if (pipeline.dynamic_bias) {
+    desc.Flags = D3D12_PIPELINE_STATE_FLAGS(UINT(desc.Flags) | kPipelineDynamicDepthBias);
+  }
   ComPtr<ID3D12PipelineState> state;
-  if (HRESULT result = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&state));
-      FAILED(result)) {
+  HRESULT result = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&state));
+  if (FAILED(result) && pipeline.dynamic_bias && pipeline.variants.empty()) {
+    // Refused with the flag: this pipeline bakes its bias in (the first
+    // variant is made on the thread that makes the pipeline, before any draw).
+    SBX_LOG_WARN("renderer: D3D12: pipeline {}: dynamic depth bias refused ({:08X}); baked in",
+                 pipeline.name, uint32_t(result));
+    pipeline.dynamic_bias = false;
+    constant = bias[0];
+    clamp = bias[1];
+    slope = bias[2];
+    desc.Flags = pipeline.graphics.Flags;
+    desc.RasterizerState.DepthBias = INT(std::lround(constant));
+    desc.RasterizerState.DepthBiasClamp = clamp;
+    desc.RasterizerState.SlopeScaledDepthBias = slope;
+    result = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&state));
+  }
+  if (FAILED(result)) {
     SBX_LOG_ERROR("renderer: D3D12: pipeline {}: can't be made ({:08X}){}", pipeline.name,
                   uint32_t(result),
                   info_queue_ ? "" : " (native_renderer_validation shows why)");
@@ -1196,6 +1297,7 @@ ID3D12PipelineState* D3D12Device::GraphicsState(D3D12Pipeline& pipeline, const f
   if (pipeline.variants.size() == 16) {
     SBX_LOG_WARN("renderer: D3D12: pipeline {}: 16 depth biases so far", pipeline.name);
   }
+  pipeline.last_variant = uint32_t(pipeline.variants.size());
   pipeline.variants.push_back({constant, clamp, slope, cut, state});
   return state.Get();
 }
@@ -1571,6 +1673,50 @@ void D3D12Device::WaitFor(uint64_t value) {
     WaitForSingleObject(fence_event_, INFINITE);
   }
   CollectGarbage();
+}
+
+TimestampPool* D3D12Device::DoCreateTimestampPool(uint32_t count) {
+  UINT64 frequency = 0;
+  if (count == 0 || FAILED(queue_->GetTimestampFrequency(&frequency)) || frequency == 0) {
+    return nullptr;
+  }
+  auto pool = std::make_unique<D3D12TimestampPool>();
+  D3D12_QUERY_HEAP_DESC heap{};
+  heap.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+  heap.Count = count;
+  D3D12_RESOURCE_DESC resource{};
+  resource.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  resource.Width = std::max<uint64_t>((uint64_t(count) * 8 + 255) & ~uint64_t(255), 256);
+  resource.Height = resource.DepthOrArraySize = resource.MipLevels = 1;
+  resource.SampleDesc.Count = 1;
+  resource.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  const D3D12_HEAP_PROPERTIES readback = HeapProperties(D3D12_HEAP_TYPE_READBACK);
+  void* mapped = nullptr;
+  if (FAILED(device_->CreateQueryHeap(&heap, IID_PPV_ARGS(&pool->heap))) ||
+      FAILED(device_->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &resource,
+                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&pool->readback))) ||
+      FAILED(pool->readback->Map(0, nullptr, &mapped))) {
+    return nullptr;
+  }
+  pool->mapped = static_cast<const uint64_t*>(mapped);
+  pool->count_ = count;
+  pool->period_ns_ = 1e9 / double(frequency);
+  return pool.release();
+}
+
+void D3D12Device::DoDestroy(TimestampPool* pool) {
+  delete static_cast<D3D12TimestampPool*>(pool);
+}
+
+bool D3D12Device::ReadTimestamps(TimestampPool* pool, uint32_t first, uint32_t count,
+                                 uint64_t* ticks) {
+  auto* p = static_cast<D3D12TimestampPool*>(pool);
+  if (!p || !p->mapped || count == 0 || first + count > p->count()) {
+    return false;
+  }
+  std::memcpy(ticks, p->mapped + first, count * sizeof(uint64_t));
+  return true;
 }
 
 void D3D12Device::WaitIdle() {

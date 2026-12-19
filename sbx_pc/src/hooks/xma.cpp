@@ -15,11 +15,8 @@
 #include "audio/xma_packets.h"
 #include "audio/xma_stream.h"
 #include "hooks/custom_music.h"
-
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
+#include "base/log.h"
+#include "game/memory.h"
 
 #include <algorithm>
 #include <cstring>
@@ -56,10 +53,6 @@ struct Object {
 
 std::mutex g_objects_mutex;
 std::unordered_map<uint32_t, std::shared_ptr<Object>> g_objects;
-
-rex::memory::Memory* Memory() {
-  return rex::system::kernel_state()->memory();
-}
 
 std::shared_ptr<Object> Find(uint32_t handle) {
   std::lock_guard lock(g_objects_mutex);
@@ -113,7 +106,7 @@ void FreeBuffer(StreamState& s) {
   s.stream.End();
   s.custom.reset();
   if (s.staging) {
-    Memory()->SystemHeapFree(s.staging);
+    game::memory::FreeSystemBlock(s.staging);
     s.staging = 0;
   }
   s.input = 0;
@@ -142,9 +135,9 @@ bool Start(uint8_t* base, StreamState& s, uint32_t data, uint32_t size) {
   const uint8_t* host = REX_RAW_ADDR(data);
   s.staging_samples = std::max(s.ring_samples, 1u);
   const uint32_t bytes = s.staging_samples * s.channels * 2;
-  s.staging = Memory()->SystemHeapAlloc(bytes);
+  s.staging = game::memory::AllocateSystemBlock(bytes);
   if (!s.staging) {
-    REXLOG_ERROR("xma: no system heap for {} bytes", bytes);
+    SBX_LOG_ERROR("xma: no system heap for {} bytes", bytes);
     return false;
   }
   if (s.channels == 2) {
@@ -156,8 +149,8 @@ bool Start(uint8_t* base, StreamState& s, uint32_t data, uint32_t size) {
     }
   }
   if (!s.stream.Begin(host, size, s.channels, s.sample_rate)) {
-    REXLOG_ERROR("xma: couldn't start the decoder ({} channels, {} Hz)", s.channels,
-                 s.sample_rate);
+    SBX_LOG_ERROR("xma: couldn't start the decoder ({} channels, {} Hz)", s.channels,
+                  s.sample_rate);
     FreeBuffer(s);
     return false;
   }
@@ -189,13 +182,13 @@ void OnStream(PPCContext& ctx, uint32_t none, F f) {
   auto object = Find(ctx.r3.u32);
   const uint32_t index = ctx.r4.u32;
   if (!object) {
-    REXLOG_ERROR("xma: unknown object {:08X} (from {:08X})", ctx.r3.u32, uint32_t(ctx.lr));
+    SBX_LOG_ERROR("xma: unknown object {:08X} (from {:08X})", ctx.r3.u32, uint32_t(ctx.lr));
     ctx.r3.u64 = none;
     return;
   }
   std::lock_guard lock(object->mutex);
   if (index >= object->streams.size()) {
-    REXLOG_ERROR("xma: no stream {} in {:08X}", index, ctx.r3.u32);
+    SBX_LOG_ERROR("xma: no stream {} in {:08X}", index, ctx.r3.u32);
     ctx.r3.u64 = none;
     return;
   }
@@ -221,7 +214,7 @@ extern "C" REX_FUNC(sub_82445690) {
     s->channels = guest::LoadU8(base, d + 8);
     object->streams.push_back(std::move(s));
   }
-  const uint32_t handle = Memory()->SystemHeapAlloc(16);
+  const uint32_t handle = game::memory::AllocateSystemBlock(16);
   if (!handle) {
     ctx.r3.u64 = 0x8007000E;
     return;
@@ -252,7 +245,7 @@ extern "C" REX_FUNC(sub_824458C0) {
     for (auto& s : object->streams) {
       Reset(*s);
     }
-    Memory()->SystemHeapFree(handle);
+    game::memory::FreeSystemBlock(handle);
   }
   ctx.r3.u64 = 0;
 }
@@ -294,7 +287,7 @@ extern "C" REX_FUNC(sub_82445998) {
     if (s.pending) {
       return kBothInUse;
     }
-    REXLOG_WARN("xma: a second sound ({:08X}) given while {:08X} plays", data, s.input);
+    SBX_LOG_WARN("xma: a second sound ({:08X}) given while {:08X} plays", data, s.input);
     s.pending = data;
     s.pending_size = size;
     return 0;
@@ -392,7 +385,7 @@ extern "C" REX_FUNC(sub_82445F80) {
     if (s.custom) {
       s.custom->SetLoopCount(count);
       if (custom_music::Logging()) {
-        REXLOG_INFO("custom_music: loop count {} from the game", count);
+        SBX_LOG_INFO("custom_music: loop count {} from the game", count);
       }
       return 0;
     }
@@ -457,8 +450,8 @@ extern "C" REX_FUNC(sub_82446018) {
   static bool logged = false;
   if (!logged) {
     logged = true;
-    REXLOG_WARN("xma: sub_82446018 (the input position) called from {:08X}; answered 0",
-                uint32_t(ctx.lr));
+    SBX_LOG_WARN("xma: sub_82446018 (the input position) called from {:08X}; answered 0",
+                 uint32_t(ctx.lr));
   }
   for (uint32_t i = 0; i < 3; i++) {
     guest::StoreU32(base, ctx.r5.u32 + 4 * i, 0);

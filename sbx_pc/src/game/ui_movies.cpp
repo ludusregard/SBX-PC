@@ -7,6 +7,7 @@
 // memory back.
 
 #include "game/ui_movies.h"
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/ui_movie_text.h"
 #include "hooks/native_calls.h"
@@ -73,7 +74,7 @@ void ConstructMovie(Guest& g, UiMovie* movie) {
 // UiMovie::DestroyNamedAnimations
 void DestroyNamedAnimations(Guest& g, NamedAnimation* named) {
   for (int i = UiMovie::kNamedAnimations - 1; i >= 0; i--) {
-    g.Call(sub_820913F0, &named[i], 1u, 0u);
+    game::StringTidy(g, &named[i].name, true, 0);
   }
 }
 
@@ -233,10 +234,10 @@ uint32_t UpdateMovie(Guest& g, UiMovie* movie, bool draw_only) {
   return going;
 }
 
-// Rounds as the originals' fmuls, fadds, fsubs and fmadds do.
+// Each step's result rounded to float.
 double Single(double value) { return double(float(value)); }
 
-// A NaN counts as at the end, as the original's ble has it.
+// A NaN counts as at the end.
 bool AtStepEnd(double t) {
   const double one = 1.0;
   const double distance = t > one ? Single(t - one) : Single(one - t);
@@ -330,34 +331,21 @@ void ApplyTrack(Guest& g, MovieNode* node, const MovieTrack* track, const MovieT
     const double scaled = Single(to_value * t);
     const double blended = Single(std::fma(from_value, Single(one - t), scaled));
     if (is_signed) {
-      // fctiwz: toward zero, held at the largest word; a NaN gives the
-      // smallest.
-      value = std::isnan(blended)          ? 0x80000000u
-              : blended >= double(INT_MAX) ? uint32_t(INT_MAX)
-              : blended <= double(INT_MIN) ? 0x80000000u
-                                           : uint32_t(int32_t(blended));
+      value = uint32_t(base::TruncateToInt32(blended));
     } else {
-      // fctidz, its low word kept.
-      constexpr double kTwoTo63 = 9223372036854775808.0;
-      const int64_t wide = std::isnan(blended)                             ? INT64_MIN
-                           : blended > kTwoTo63                            ? LLONG_MAX
-                           : (blended >= kTwoTo63 || blended < -kTwoTo63) ? INT64_MIN
-                                                                           : int64_t(blended);
-      value = uint32_t(wide);
+      value = uint32_t(base::TruncateToInt64(blended));
     }
   } else if (blend == 2) {
     if (is_signed) {
       value = uint32_t(CubicInteger(g, from, to, t));
     } else {
-      g.ctx.f1.f64 = t;
-      value = g.Call(sub_82585438, from, to);  // The unsigned cubic.
+      value = CubicUnsigned(g, from, to, t);
     }
   } else if (blend == 3) {
     if (is_signed) {
       value = uint32_t(EaseInteger(g, from, to, t));
     } else {
-      g.ctx.f1.f64 = t;
-      value = g.Call(sub_825851A0, from, to);  // The unsigned ease.
+      value = EaseUnsigned(g, from, to, t);
     }
   }
   u32_be* out = At<u32_be>(target);
@@ -366,6 +354,12 @@ void ApplyTrack(Guest& g, MovieNode* node, const MovieTrack* track, const MovieT
 }
 
 }  // namespace
+// UiMovie::UiMovie
+uint32_t UiMovieConstruct(Guest& g, uint32_t movie) {
+  ConstructMovie(g, At<UiMovie>(movie));
+  return movie;
+}
+
 }  // namespace game
 
 using namespace game;
@@ -387,9 +381,7 @@ extern "C" REX_FUNC(sub_8211D378) {
 // UiMovie::UiMovie
 extern "C" REX_FUNC(sub_8211E380) {
   SBX_UI_MOVIES_FALLBACK(sub_8211E380)
-  const uint32_t movie = ctx.r3.u32;
-  ConstructMovie(g, At<UiMovie>(movie));
-  ctx.r3.u64 = movie;
+  ctx.r3.u64 = game::UiMovieConstruct(g, ctx.r3.u32);
 }
 
 // Animation::NodeTrack

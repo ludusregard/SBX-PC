@@ -109,4 +109,12 @@ void InitMachine(guest::Guest& g, RaceSceneMachine* machine);
 
 }  // namespace race_scene
 
+namespace race_update {
+
+// Car::TickUpdate (sub_8215A788) and RaceLights::Update (sub_8215B000)
+void TickUpdate(guest::Guest& g, SceneCars* cars);
+void UpdateLights(guest::Guest& g, const RaceLights* lights);
+
+}  // namespace race_update
+
 }  // namespace game

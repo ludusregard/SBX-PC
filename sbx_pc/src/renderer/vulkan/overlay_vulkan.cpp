@@ -54,7 +54,8 @@ bool Init(const InitInfo& info) {
   init.Device = info.device;
   init.QueueFamily = info.queue_family;
   init.Queue = info.queue;
-  init.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE;
+  // One set per texture: the font atlas and every achievement picture.
+  init.DescriptorPoolSize = 256;
   // Its vertex buffers rotate over ImageCount frames: keep it above our
   // frames in flight, whatever the swapchain holds.
   init.MinImageCount = 2;

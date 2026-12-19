@@ -1,5 +1,9 @@
 // Texture compression: the blitter's constructor and the image codec's
 // destructor. The encoders stay recompiled.
+//
+// Both run only inside the texture library's compressor (XGCompressSurface),
+// which the game calls only for the vinyl sheet, compressed on the host with
+// --native_vinyl_sheet. reach: file unused with native_vinyl_sheet
 
 #include "base/settings.h"
 #include "game/guest_types.h"

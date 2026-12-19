@@ -11,9 +11,12 @@
 
 #include "hooks/intro_movie.h"
 
+#include "base/launch.h"
 #include "base/log.h"
 #include "base/settings.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
+#include "input/pads.h"
 #include "movies/movie.h"
 #include "movies/player.h"
 #include "renderer/renderer.h"
@@ -71,10 +74,19 @@ bool Logging() {
 }
 
 uint16_t ReadButtons() {
+  uint16_t held = 0;
+  if (input::Enabled()) {
+    for (uint32_t user = 0; user < kUsers; user++) {
+      input::State state;
+      if (input::GetState(user, 0, &state) == input::kSuccess) {
+        held |= uint16_t(state.gamepad.buttons & kSkipButtons);
+      }
+    }
+    return held;
+  }
   if (!g_input) {
     return 0;
   }
-  uint16_t held = 0;
   for (uint32_t user = 0; user < kUsers; user++) {
     rex::input::X_INPUT_STATE state{};
     if (g_input->GetState(user, &state) == 0) {  // X_ERROR_SUCCESS
@@ -97,7 +109,7 @@ std::filesystem::path FindIntro() {
     return s;
   };
   std::error_code error;
-  std::filesystem::path at = g_data_root;
+  std::filesystem::path at = sbx::launch::LayerParent(g_data_root, "PATCH_DATA");
   for (const char* part : {"PATCH_DATA", "TXR", "MOVIE"}) {
     std::filesystem::path next;
     for (const auto& entry : std::filesystem::directory_iterator(at, error)) {
@@ -162,7 +174,8 @@ namespace hooks {
 
 void IntroMovie_Setup(const std::filesystem::path& data_root, rex::system::IInputSystem* input) {
   g_data_root = data_root;
-  // The SDK's default input system (rex::input::CreateDefaultInputSystem).
+  // The SDK's default input system (rex::input::CreateDefaultInputSystem);
+  // none with --sbx_input, whose input is read directly.
   g_input = static_cast<rex::input::InputSystem*>(input);
 }
 
@@ -246,7 +259,7 @@ bool IntroMovie_HoldsGameAudio() {
 extern "C" REX_FUNC(sub_8221EC18) {
   REX_FUNC_PROLOGUE();
   if (!SBX_GET(skip_splash)) {
-    __imp__sub_8221EC18(ctx, base);
+    hooks::NativeFrontEnd_SplashRun(ctx, base);
     return;
   }
   static bool logged = false;

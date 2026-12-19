@@ -14,6 +14,7 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -148,6 +149,9 @@ class D3D12Pipeline final : public Pipeline {
   std::vector<uint8_t> vs, ps, gs;  // the DXIL graphics points into (gs: wide lines)
   D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
   bool depth_bias = false, primitive_restart = false;
+  // Depth bias set on the command list (D3D12Device::dynamic_depth_bias):
+  // the variants differ only by the strip cut.
+  bool dynamic_bias = false;
   // The color blend reads only the constant's alpha, on a device without
   // D3D12_BLEND_ALPHA_FACTOR: the blend factor is set as (a, a, a, a).
   bool alpha_constant = false;
@@ -157,8 +161,17 @@ class D3D12Pipeline final : public Pipeline {
     ComPtr<ID3D12PipelineState> state;
   };
   std::vector<Variant> variants;
+  uint32_t last_variant = 0;  // GraphicsState's last answer
   ComPtr<ID3D12PipelineState> state;  // compute, or graphics without variants
   std::string name;
+  friend class D3D12Device;
+};
+
+class D3D12TimestampPool final : public TimestampPool {
+ public:
+  ComPtr<ID3D12QueryHeap> heap;
+  ComPtr<ID3D12Resource> readback;  // ResolveTimestamps' copies, mapped
+  const uint64_t* mapped = nullptr;
   friend class D3D12Device;
 };
 
@@ -198,6 +211,8 @@ class D3D12CommandList final : public CommandList {
   explicit D3D12CommandList(D3D12Device* device) : device_(device) {}
   bool Init();
   ID3D12GraphicsCommandList* list() const { return list_.Get(); }
+  // ID3D12GraphicsCommandList9 (RSSetDepthBias) is there.
+  bool has_list9() const { return list9_ != nullptr; }
   // The GPU is done with what was recorded: the allocator, upload memory
   // and descriptors can be used again; readbacks are copied out.
   void Recycle();
@@ -241,9 +256,12 @@ class D3D12CommandList final : public CommandList {
   void ClearDepthStencilTexture(Texture* texture, Layout layout, float depth, uint32_t stencil,
                                 const ClearRange& range) override;
   void UpdateBuffer(Buffer* buffer, uint64_t offset, uint64_t size, const void* data) override;
+  void CopyBuffer(Buffer* src, Buffer* dst, std::span<const BufferCopy> regions) override;
   void FillBuffer(Buffer* buffer, uint64_t offset, uint64_t size, uint32_t value) override;
   void* BeginNative() override;
   void EndNative() override;
+  void WriteTimestamp(TimestampPool* pool, uint32_t index) override;
+  void ResolveTimestamps(TimestampPool* pool, uint32_t first, uint32_t count) override;
 
   // Readback copies to finish once the GPU is done (Recycle).
   struct Readback {
@@ -292,9 +310,15 @@ class D3D12CommandList final : public CommandList {
   ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
   ComPtr<ID3D12GraphicsCommandList1> list1_;  // ResolveSubresourceRegion
+  ComPtr<IUnknown> list9_;  // ID3D12GraphicsCommandList9: RSSetDepthBias (SetDynamicDepthBias)
+  void SetDynamicDepthBias(float constant, float clamp, float slope);
   bool open_ = false;
   std::vector<D3D12_RESOURCE_BARRIER> barriers_;
-  std::unordered_map<D3D12Buffer*, D3D12_RESOURCE_STATES> buffer_states_;
+  struct BufferState {
+    D3D12_RESOURCE_STATES state;
+    bool promoted_read;  // reached from COMMON by reads only: more reads add up
+  };
+  std::unordered_map<D3D12Buffer*, BufferState> buffer_states_;
 
   // Bound state, applied again when the root signature changes.
   struct Bound {
@@ -312,6 +336,10 @@ class D3D12CommandList final : public CommandList {
   D3D12_RECT scissor_{};
   ID3D12PipelineState* applied_state_ = nullptr;
   float bias_[3] = {};
+  // What RSSetDepthBias last got; invalid after Begin, EndNative and a
+  // pipeline state change.
+  float applied_bias_[3] = {};
+  bool bias_applied_ = false;
   // SetBlendConstants' values and what OMSetBlendFactor last got (per
   // pipeline: D3D12Pipeline::alpha_constant).
   float blend_[4] = {};
@@ -381,6 +409,11 @@ class D3D12Device final : public Device {
   void SubmitImmediate(CommandList* commands) override;
   void WaitIdle() override;
 
+  TimestampPool* DoCreateTimestampPool(uint32_t count) override;
+  void DoDestroy(TimestampPool* pool) override;
+  bool ReadTimestamps(TimestampPool* pool, uint32_t first, uint32_t count,
+                      uint64_t* ticks) override;
+
   // One ExecuteCommandLists per list, so buffers start each in COMMON.
   // Returns the fence value that marks them done.
   uint64_t Submit(std::span<CommandList* const> lists);
@@ -406,6 +439,7 @@ class D3D12Device final : public Device {
   ID3D12PipelineState* BlitState(DXGI_FORMAT format);
   ID3D12RootSignature* blit_root() const { return blit_root_.Get(); }
   bool unaligned_block_textures() const { return unaligned_block_textures_; }
+  bool dynamic_depth_bias() const { return dynamic_depth_bias_; }
 
  private:
   // `linked_vertex`: for a pixel shader, the vertex shader whose outputs
@@ -413,6 +447,11 @@ class D3D12Device final : public Device {
   bool CompileDxil(D3D12Shader& shader, std::span<const Specialization> specializations,
                    std::vector<uint8_t>& dxil, D3D12Shader* linked_vertex = nullptr,
                    std::span<const Specialization> vertex_specializations = {});
+  // CompileDxil's work for a key no other thread is on: the disk cache, or
+  // DXC (writing the cache).
+  bool LoadOrCompileDxil(D3D12Shader& shader, const std::string& profile,
+                         const std::vector<d3d::Define>& defines, uint64_t key,
+                         std::vector<uint8_t>& dxil, D3D12Shader* linked_vertex);
   void LogMessages();
   bool CheckLayout(const D3D12Shader& shader, const D3D12PipelineLayout& layout);
   void CollectGarbage();
@@ -421,6 +460,16 @@ class D3D12Device final : public Device {
   ComPtr<IDXGIAdapter1> adapter_;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12InfoQueue> info_queue_;  // with the debug layer
+  std::mutex messages_mutex_;           // LogMessages
+  // CompileDxil's keys being compiled, and the DXIL once done.
+  struct DxilJob {
+    std::mutex mutex;
+    std::condition_variable done_cv;
+    bool done = false, ok = false;
+    std::vector<uint8_t> dxil;
+  };
+  std::mutex dxil_jobs_mutex_;
+  std::unordered_map<uint64_t, std::shared_ptr<DxilJob>> dxil_jobs_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE fence_event_ = nullptr;
@@ -442,6 +491,7 @@ class D3D12Device final : public Device {
   std::unique_ptr<Dxc> dxc_;
   bool unaligned_block_textures_ = false;
   bool alpha_blend_factor_ = false;  // D3D12_BLEND_ALPHA_FACTOR (options 13)
+  bool dynamic_depth_bias_ = false;  // options 16, and the list's RSSetDepthBias
 
   std::mutex immediate_mutex_;
   std::unique_ptr<D3D12CommandList> immediate_;

@@ -30,8 +30,8 @@ std::recursive_mutex& Lock();
 // hosted session's advertisement.
 void Pump();
 
-// online_name, else this PC's user name, cut to a gamertag's 15 characters;
-// read at every call since the gamercard can change it mid-game. The XUID
+// The profile's name (the launcher's profile folder), else this PC's user
+// name, cut to a gamertag's 15 characters. The XUID
 // (online-style, 0x0009...) hashes the first name used and the host name,
 // so two PCs never share one.
 std::string LocalName();

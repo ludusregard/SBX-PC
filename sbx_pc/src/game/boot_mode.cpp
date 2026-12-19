@@ -4,6 +4,7 @@
 
 #include "base/settings.h"
 #include "game/game_modes.h"
+#include "game/mode_tick.h"
 #include "game/race_camera.h"
 #include "hooks/native_calls.h"
 
@@ -55,7 +56,7 @@ void StartMovie(Guest& g) {
   g.Call(sub_820A45D0, uint32_t(movies->movies[movies->index]));  // Movies::Play
   const uint32_t screen = Global(kBootFadeScreen);
   movies->index = movies->index + 1;
-  g.Call(sub_8209D158, screen, 0u, 0u, 0u, 0u);  // ScreenFades::FadeIn
+  game::ScreenFadesFadeIn(screen, 0, 0, 0, 0);
 }
 
 // Boot::EndMovie (state 1, message 1)
@@ -80,7 +81,7 @@ void WaitForMovie(Guest& g, BootMachine* machine, game::MessageDispatcher* dispa
     end = true;
   }
   if (end) {
-    g.Call(sub_8209D1E8, 1u, 0u, 0u, 0u, 0u);  // ScreenFades::FadeOut
+    game::ScreenFadesFadeOut(1, 0, 0, 0, 0);
     game::QueueMessage(dispatcher, kMessageMovieDone);
   }
   if (int32_t(g.Call(sub_820A4678)) == 1 && int32_t(machine->movie_started) == 0) {
@@ -106,14 +107,17 @@ constexpr game::Transition kBootTransitions[] = {
 };
 
 // BootMachine::Init: leaves the state as it was.
-void InitBootMachine(BootMachine* machine) {
-  game::AddTransitions(&machine->machine, AddressOf(machine), kBootTransitions);
+void InitBootMachine(Guest& g, BootMachine* machine) {
+  static constexpr game::FunctorSlots kSlots[] = {
+      {164, 196}, {132, 228}, {100, 260}};
+  game::AddTransitionsOnFrame(g, &machine->machine, AddressOf(machine), kBootTransitions, kSlots, 336);
   machine->movie_started = 0;
 }
 
 // BootMode::Init (slot 0)
 void InitBootMode(Guest& g, BootMode* mode) {
-  InitBootMachine(&mode->machine);
+  guest::StackFrame frame(g.ctx, 112);  // The original's, so BootMachine::Init's sits where its did.
+  InitBootMachine(g, &mode->machine);
   game::AddMessageHandler(mode->mode.dispatcher(), &mode->machine.machine);
   game::SetNextModeDelegate(&mode->mode);
   Global(kModeAsked) = kNoModeAsked;
@@ -175,6 +179,10 @@ void game::ConstructScreenMachine(Guest& g, ScreenMachine* machine) {
   }                                    \
   Guest g(ctx, base);
 
+namespace game {
+
+}  // namespace game
+
 // ScreenMachine::ScreenMachine
 extern "C" REX_FUNC(sub_82107480) {
   SBX_BOOT_MODE_FALLBACK(sub_82107480)
@@ -186,7 +194,7 @@ extern "C" REX_FUNC(sub_82107480) {
 // BootMachine::Init
 extern "C" REX_FUNC(sub_82107EF8) {
   SBX_BOOT_MODE_FALLBACK(sub_82107EF8)
-  InitBootMachine(At<BootMachine>(ctx.r3.u32));
+  InitBootMachine(g, At<BootMachine>(ctx.r3.u32));
 }
 
 // The boot machine's handlers.

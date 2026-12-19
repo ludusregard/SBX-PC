@@ -17,7 +17,7 @@ using guest::u32_be;
 
 // A vehicle's track state.
 struct TrackSnapshot {
-  u32_be in_world;
+  u32_be owner_flags;
   u32_be contact_flags;
   uint8_t unknown_8[8];
   VehicleTrackState track_state;
@@ -385,7 +385,7 @@ GUEST_SIZE(Member4080, 1152);
 
 // One vehicle in a race snapshot (Record5232::Record5232).
 struct Record5232 {
-  TrackSnapshot track;  // in_world 0: vehicle not in use.
+  TrackSnapshot track;  // owner_flags 0: vehicle not in use.
   BodyState body;
   uint8_t unknown_1124[12];
   union {
@@ -516,9 +516,19 @@ GUEST_OFFSET(Replay, records, 218240);
 GUEST_SIZE(Replay, 1334880);
 constexpr uint32_t kReplay = 0x826B5830;  // -> Replay
 
+// Replay::SetUpRace (sub_82105398, replay_theater.cpp): the race data built
+// from the kept replay unless it was made already; true when set up.
+bool ReplaySetUpRace(guest::Guest& g, Replay* replay, RaceData* race, InputRecordings* recordings);
+
 // Replay::Keep (sub_821050D8): save may be null; `previous_stage` keeps the
 // stage before the current one.
 void KeepReplay(guest::Guest& g, Replay& replay, RaceData& race, const InputRecordings& recordings,
                 const SaveData* save, bool previous_stage);
+
+void InputRecordingsDestroy(guest::Guest& g);  // sub_82105070
+void ReplayDestroy(guest::Guest& g);  // sub_82105090
+void RaceReplayRestoreSnapshot(guest::Guest& g, RaceSnapshot InputRecordings::*which, bool place_on_route);
+void RaceReplaySaveEnd(guest::Guest& g);
+void RaceReplaySaveStart(guest::Guest& g);
 
 }  // namespace game

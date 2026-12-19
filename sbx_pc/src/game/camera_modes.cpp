@@ -11,31 +11,56 @@
 
 #include "game/camera_modes.h"
 
+#include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/archive.h"
 #include "game/camera_cuts.h"
+#include "game/vector_unit.h"
 #include "hooks/native_calls.h"
+#include "game/course_scenery.h"
 #include "game/game_modes.h"
+#include "game/input.h"
+#include "game/location_screen.h"
+#include "game/mode_tick.h"
+#include "game/physics.h"
 #include "game/race_camera.h"
 #include "game/race_hud.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
+#include "game/scene.h"
 #include "game/scene_models.h"
 #include "game/car_makers.h"
 #include "game/car_spec.h"
 #include "game/data_tables.h"
 #include "game/track_route.h"
 #include "game/track_zones.h"
+#include "game/vehicle.h"
+#include "subtick/game_messages.h"
+#include "game/ui_movie_nodes.h"
+#include "game/ui_movie_text.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <random>
 #include <unordered_map>
 
+SBX_SETTING_BOOL(replay_filters, false, "Game", "ITC",
+                 "Replays and the attract race: each TV camera shot takes a random look "
+                 "(none, black and white, bright or sepia).");
+SBX_SETTING_BOOL(speed_camera_shake, false, "Game", "ITC",
+                 "The chase camera shakes a little above 150 km/h, strongest at 250.");
 SBX_SETTING_BOOL(native_camera_modes, true, "Overrides", "Race",
                  "Race camera modes, TV and scripted cameras, garage cameras.");
 
 namespace {
+using game::TvCameraTrack;
+using game::CameraTargetTrack;
+using game::ScriptedPreviousCamera;
+using game::ScriptedNextCamera;
+using game::TheCameraAnimations;
 
 namespace track_route = game::track_route;
 using game::AnimChannel;
@@ -90,7 +115,6 @@ void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 constexpr float kOne = 1.0f;                // 0x82000A20
 constexpr float kZero = 0.0f;               // 0x82000A24
 constexpr float kMinusOne = -1.0f;          // 0x82001BD8
-constexpr float kHermiteTwo = 2.0f;         // 0x820021A8
 constexpr float kHermiteThree = 3.0f;       // 0x820021A4
 constexpr float kPathValueScale = 12.5f;    // 0x820027EC: path key value units.
 constexpr float kNearClip = 0.75f;          // 0x82002934
@@ -122,15 +146,10 @@ constexpr uint32_t kBlendTime = kAnimGlobalZero;
 constexpr uint32_t kBlendLength = kAnimGlobalFloat;
 constexpr uint32_t kBlendAnimation = kAnimGlobalC;
 
-// [0x826AA884] picks a pad slot at 0x826AA860; kind 1 has no buttons.
+// [0x826AA884] picks an ActionMapperEntry at 0x826AA860; a disabled one has no buttons.
 constexpr uint32_t kPads = 0x826AA860;
 constexpr uint32_t kPadIndex = 0x826AA884;
 constexpr uint32_t kPadNoButtons = 1;
-struct PadSlot {
-  u32_be device;
-  u32_be kind;
-};
-GUEST_SIZE(PadSlot, 8);
 constexpr uint32_t kPadButtonSlot = 12;    // Device vtable slot: button down (a byte).
 constexpr uint32_t kButtonNextCamera = 164;
 constexpr uint32_t kButtonPreviousCamera = 163;
@@ -182,7 +201,6 @@ constexpr uint32_t kMemRelease = 0x8000;
 
 Viewports* GetViewports() { return At<Viewports>(*At<u32_be>(game::kViewports)); }
 RaceData* GetRaceData() { return At<RaceData>(*At<u32_be>(game::kRaceData)); }
-CameraAnimations* Animations() { return At<CameraAnimations>(game::kCameraAnimations); }
 // A camera with no car reads guest memory at 0 as the game does, so this
 // never returns a host null pointer.
 game::Vehicle* VehicleAt(uint32_t address) {
@@ -264,48 +282,6 @@ void MatrixFromQuat(Guest& g, Matrix* out, const Vector& q) {
   out->forward.z = kOne - (yy + xx);
 }
 
-// CameraTarget::Track (sub_82151358)
-void TargetTrack(Guest& g, game::CameraTarget* target, game::Vehicle* vehicle) {
-  if (vehicle == nullptr) {
-    return;
-  }
-  target->last_position = target->position;
-  target->last_center = target->center;
-  g.Call(sub_820A0E18, &target->last_rotation, &target->rotation);  // Matrix::Copy
-  target->last_turn = target->turn;
-  game::RigidBody* body = vehicle->dynamics.body;
-  const Matrix body_matrix = *At<Matrix>(g.Call(sub_820B67D0, body));  // RigidBody::Matrix
-  Scalar(g);
-  target->position.x = body_matrix.position.x;
-  target->position.y = body_matrix.position.y;
-  target->position.z = body_matrix.position.z;
-  target->position.w = kOne;
-  // Rear wheel mount points, read through the guest Vec4::Copy.
-  constexpr uint32_t kFrameBytes = 256;
-  guest::StackFrame frame(g.ctx, kFrameBytes);
-  Vector* copy = At<Vector>(frame.Local(80));
-  copy->w = kZero;
-  float sum_x = kZero, sum_y = kZero, sum_z = kZero;
-  for (int wheel = 2; wheel < 4; wheel++) {
-    g.Call(sub_82291B20, copy, &vehicle->dynamics.wheels[wheel].mount_point);  // Vec4::Copy
-    Scalar(g);
-    sum_x = sum_x + copy->x;
-    sum_y = sum_y + copy->y;
-    sum_z = sum_z + copy->z;
-  }
-  target->center.w = kOne;
-  target->center.x = sum_x * kHalf;
-  target->center.y = sum_y * kHalf;
-  target->center.z = sum_z * kHalf;
-  const Vector turn = *At<Vector>(g.Call(sub_820B6710, vehicle->dynamics.body));  // RigidBody::Field80
-  Scalar(g);
-  target->turn = turn;
-  StoreIdentity(AddressOf(&target->rotation));
-  MatrixFromQuat(g, &target->rotation, target->turn);
-  const uint32_t position = g.Call(sub_820BFFA0, vehicle);  // Vehicle::Identity
-  g.Call(sub_820C1F70, &target->route_position, position);   // RoutePosition::Copy
-}
-
 // CameraAnim::Matrix (sub_8214EC00): turns after a quarter turn about y, then
 // the position.
 void AnimObjectMatrix(Guest& g, const AnimObject* object, Matrix* out, uint32_t frame_index) {
@@ -331,16 +307,16 @@ void AnimObjectMatrix(Guest& g, const AnimObject* object, Matrix* out, uint32_t 
   }
   StoreIdentity(AddressOf(step));
   *turns = *step;
-  auto turn = [&](PPCFunc* rotate, float radians) {
-    g.ctx.f1.f64 = double(radians);
-    g.Call(rotate, step);
+  auto turn = [&](void (*rotate)(Matrix*, double), float radians) {
+    Scalar(g);
+    rotate(step, double(radians));
     g.Call(sub_8209BE70, turns, turns, step);  // Matrix::Multiply
     Scalar(g);
   };
-  turn(sub_820A68E8, kQuarterTurn);                     // Matrix::RotateY
-  turn(sub_820A6818, -turn_x * kDegreesToRadians);      // Matrix::RotateX
-  turn(sub_820A68E8, -turn_y * kDegreesToRadians);      // Matrix::RotateY
-  turn(sub_820A3088, -turn_z * kDegreesToRadians);      // Matrix::RotateZ
+  turn(game::MatrixRotationY, kQuarterTurn);
+  turn(game::MatrixRotationX, -turn_x * kDegreesToRadians);
+  turn(game::MatrixRotationY, -turn_y * kDegreesToRadians);
+  turn(game::MatrixRotationZ, -turn_z * kDegreesToRadians);
   g.Call(sub_8209BE70, out, out, turns);  // Matrix::Multiply
   Scalar(g);
   out->position.x = x;
@@ -419,10 +395,10 @@ void HermiteBasis(f32_be out[2], const HermitePoint& from, const HermitePoint& t
   // In the original's order of operations.
   const float t2 = float(t * t);
   const float t3 = float(double(t2) * t);
-  const float arrive = float(double(float(double(NegMulSub(t, kHermiteTwo, kHermiteThree)) * t)) * t);
+  const float arrive = float(double(float(double(NegMulSub(t, kTwo, kHermiteThree)) * t)) * t);
   const float three_t2 = t2 * kHermiteThree;
-  const float leave_tangent = float(double(NegMulSub(t2, kHermiteTwo, t3)) + t);
-  const float leave = MulSub(t3, kHermiteTwo, three_t2) + kOne;
+  const float leave_tangent = float(double(NegMulSub(t2, kTwo, t3)) + t);
+  const float leave = MulSub(t3, kTwo, three_t2) + kOne;
   const float arrive_tangent = t3 - t2;
 
   float x = from.tangent[0] * leave_tangent;
@@ -438,9 +414,26 @@ void HermiteBasis(f32_be out[2], const HermitePoint& from, const HermitePoint& t
   out[1] = y;
 }
 
-// Curve::Evaluate (sub_820AC018): t is 0..1 over the end key's time. Past
-// the end key the game returns an unwritten stack word: 0 here.
-float CurveEvaluate(const CurveKey* curve, double t) {
+// Curve::Evaluate's 144-byte frame: the cubic's two points and its answer.
+struct CurveEvaluateFrame {
+  uint8_t linkage[80];
+  f32_be out[2];
+  uint8_t unknown_88[8];
+  HermitePoint leave;
+  HermitePoint arrive;
+  uint8_t unknown_128[16];
+};
+GUEST_OFFSET(CurveEvaluateFrame, out, 80);
+GUEST_OFFSET(CurveEvaluateFrame, leave, 96);
+GUEST_OFFSET(CurveEvaluateFrame, arrive, 112);
+GUEST_SIZE(CurveEvaluateFrame, 144);
+
+// Curve::Evaluate (sub_820AC018): t is 0..1 over the end key's time. A key
+// of no known kind (the end key) gives the frame's answer word as it is: a
+// stack word the original doesn't write on that path.
+float CurveEvaluate(Guest& g, const CurveKey* curve, double t) {
+  guest::StackFrame stack(g.ctx, uint32_t(sizeof(CurveEvaluateFrame)));
+  CurveEvaluateFrame* frame = At<CurveEvaluateFrame>(stack.Local(0));
   const CurveKey* end = curve + 1;
   while (end->kind != CurveKey::kEnd) {
     end++;
@@ -461,23 +454,23 @@ float CurveEvaluate(const CurveKey* curve, double t) {
     return MulAdd(kOne - along, from->leave_value, to->value * along);
   }
   if (kind != CurveKey::kCubic) {
-    return kZero;
+    return frame->out[0];
   }
   const float span = to->time - from->time;
-  const HermitePoint leave{{from->time, from->leave_value}, {span, from->tangent_out * span}};
-  const HermitePoint arrive{{to->time, to->value}, {span, to->tangent_in * span}};
-  f32_be out[2];
-  HermiteBasis(out, leave, arrive, double((time - from->time) / span));
-  return out[1];
+  frame->leave = HermitePoint{{from->time, from->leave_value}, {span, from->tangent_out * span}};
+  frame->arrive = HermitePoint{{to->time, to->value}, {span, to->tangent_in * span}};
+  HermiteBasis(frame->out, frame->leave, frame->arrive, double((time - from->time) / span));
+  return frame->out[1];
 }
 
 // Key::Value (sub_820AC130)
 float PathValueAt(Guest& g, const PathValue& value, double t) {
+  guest::StackFrame frame(g.ctx, 96);  // Key::Value's, so Curve::Evaluate's frame sits as it did.
   float result;
   if (value.kind == PathValue::kConstant) {
     result = value.Constant();
   } else if (value.kind == PathValue::kCurve) {
-    result = CurveEvaluate(At<CurveKey>(value.value), t);
+    result = CurveEvaluate(g, At<CurveKey>(value.value), t);
   } else {
     result = kZero;
   }
@@ -502,6 +495,8 @@ void PathLoad(Guest& g, Buffer28* buffer, uint32_t asset) {
   buffer->unknown_24 = kBufferAsked;
   const uint32_t size = AssetSize(g, asset);
   buffer->block = VirtualAlloc(g, size);
+  // The loading state is set after the call; OnLoaded sets loaded.
+  game::ArchiveCallbackHold hold;
   buffer->unknown_16 = int32_t(ArchiveLoad(g, asset, buffer->block, kCameraPathOnLoaded,
                                        AddressOf(buffer)));
   buffer->unknown_24 = kBufferLoading;
@@ -517,7 +512,7 @@ void PathRequest(Guest& g, Buffer28* buffer, int32_t zone) {
   }
   const uint32_t asset = At<game::TvZoneRecord>(*guest::Element<u32_be>(game::kTvZones, uint32_t(zone)))->path_asset;
   g.Call(sub_821506B8, buffer);  // Buffer28::Free
-  g.Call(sub_82150CA0, buffer);  // Buffer28::Reset
+  game::Buffer28Reset(g, buffer);  // Buffer28::Reset
   buffer->unknown_12 = zone;
   PathLoad(g, buffer, asset);
 }
@@ -584,7 +579,7 @@ int32_t RangeCameraAt(Guest& g, RouteRange* range, uint32_t place) {
   const uint32_t state = range->state;
   range->state = RouteRange::kNotOnIt;
   int32_t slice = -1;
-  if (g.Call(sub_820FE580, range, place) == RouteRange::kOnIt) {  // RouteRange::Test
+  if ((game::RouteRangeTest(range, *At<game::RoutePoint>(place))) == RouteRange::kOnIt) {  // RouteRange::Test
     slice = *At<i32_be>(kSlicesCounted);
   }
   range->state = state;
@@ -613,7 +608,7 @@ void ObjectFree(Guest& g, AnimObject* object) {
 
 // CameraAnims::Find (sub_8214E970)
 CameraAnimation* FindAnimation(uint32_t asset) {
-  CameraAnimations* all = Animations();
+  CameraAnimations* all = TheCameraAnimations();
   for (uint32_t i = 0; i < all->count; i++) {
     if (all->animations[i].asset == asset) {
       return &all->animations[i];
@@ -783,7 +778,7 @@ void FreeAllAnimations(Guest& g) {
   constexpr uint32_t kFrameBytes = 384;
   guest::StackFrame frame(g.ctx, kFrameBytes);
   const uint32_t copy_address = frame.Local(80);
-  CameraAnimations* all = Animations();
+  CameraAnimations* all = TheCameraAnimations();
   for (uint32_t count = all->count; count != 0; count = all->count) {
     count -= 1;
     all->count = count;
@@ -839,65 +834,54 @@ uint32_t ParseObject(Guest& g, const AnimObject* file_object) {
   return AddressOf(object);
 }
 
+// CameraAnims::OnLoaded's 672-byte frame: the record it adds, and the
+// objects' list with its count, built apart and copied into the record.
+struct AnimationLoadFrame {
+  uint8_t linkage[80];
+  CameraAnimation animation;
+  uint8_t unknown_344[8];
+  game::ptr<AnimObject> objects[CameraAnimation::kObjects];
+  u32_be object_count;
+  uint8_t unknown_612[60];
+};
+GUEST_OFFSET(AnimationLoadFrame, animation, 80);
+GUEST_OFFSET(AnimationLoadFrame, objects, 352);
+GUEST_OFFSET(AnimationLoadFrame, object_count, 608);
+GUEST_SIZE(AnimationLoadFrame, 672);
+
 // CameraAnims::OnLoaded (0x8214EEF8): archive callback for CameraAnims::Load.
+// The list's slots past the count are the frame's, copied unwritten as the
+// original copies them; readers stop at the count.
 void AnimationOnLoaded(Guest& g, uint32_t data, uint32_t record) {
-  // Slots past the count are 0 here, stack garbage in the original; readers
-  // stop at the count.
-  CameraAnimation animation{};
-  animation.asset = *At<u32_be>(record);
+  guest::StackFrame stack(g.ctx, uint32_t(sizeof(AnimationLoadFrame)));
+  AnimationLoadFrame* frame = At<AnimationLoadFrame>(stack.Local(0));
+  frame->animation.asset = 0;
+  frame->animation.object_count = 0;
+  const uint32_t asset = *At<u32_be>(record);
   uint32_t address = data;
   uint32_t count = 0;
   for (;;) {
     const AnimObject* object = At<AnimObject>(address);
-    animation.objects[count] = At<AnimObject>(ParseObject(g, object));
+    frame->objects[count] = At<AnimObject>(ParseObject(g, object));
     count += 1;
+    frame->object_count = count;
     // Too many objects are cut here; the original writes past its frame.
     if (object->kind == AnimObject::kEnd || count == uint32_t(CameraAnimation::kObjects)) {
       break;
     }
     address += object->unknown_8 + object->header_size;
   }
-  animation.object_count = count;
-  CameraAnimations* all = Animations();
+  frame->animation.asset = asset;
+  // The objects and the count after them, as one copy.
+  Memcpy(g, AddressOf(&frame->animation.objects), AddressOf(&frame->objects),
+         uint32_t(sizeof(frame->objects) + sizeof(frame->object_count)));
+  CameraAnimations* all = TheCameraAnimations();
   const uint32_t index = all->count;
   all->count = index + 1;
-  all->animations[index] = animation;
+  Memcpy(g, AddressOf(&all->animations[index]), AddressOf(&frame->animation),
+         uint32_t(sizeof(CameraAnimation)));
   VirtualFree(g, record);
   VirtualFree(g, data);
-}
-
-// TvCamera::Track (sub_82154918): while another view shows. Once one listed
-// zone is held, no more are requested, as the game does.
-void TvTrack(Guest& g, game::Member13360* tv, uint32_t place) {
-  constexpr uint32_t kFrameBytes = 496;
-  guest::StackFrame frame(g.ctx, kFrameBytes);
-  ZoneList& zones = *At<ZoneList>(frame.Local(96));
-  zones.Reset();
-  for (uint32_t i = 0; i < tv->zone_count; i++) {
-    if (g.Call(sub_820FE700, &tv->ranges[i], place) != 0) {  // RouteRange::Update
-      zones.Insert(i32_be(int32_t(i)), uint32_t(int32_t(zones.count)));  // List40::Insert
-    }
-  }
-  bool held = false;
-  const uint32_t listed = uint32_t(int32_t(zones.count));
-  for (uint32_t n = 0; n < listed; n++) {
-    const uint32_t zone = *zones.ItemAtPosition(n);
-    for (const Buffer28& buffer : tv->buffers) {
-      if (uint32_t(int32_t(buffer.unknown_12)) == zone) {
-        held = true;
-        break;
-      }
-    }
-    if (held) {
-      continue;
-    }
-    for (Buffer28& buffer : tv->buffers) {
-      if (buffer.unknown_24 == kBufferEmpty || buffer.unknown_24 == kBufferLoaded) {
-        PathRequest(g, &buffer, int32_t(zone));
-        break;
-      }
-    }
-  }
 }
 
 void PathEvaluate(Guest& g, const PathKey* key, game::ViewportView* view, RouteRange* range,
@@ -940,6 +924,81 @@ struct TvShown {
 };
 std::unordered_map<uint32_t, TvShown> g_tv_shown;
 
+// --replay_filters: each TV camera shot (replays and the attract race) takes
+// a random look on the race's color filter (effect 2): none, black and white,
+// a bright one or sepia. Visual only: a host generator, not the game's rand,
+// so replays and races play the same. Look 0 puts the course's own values
+// back (RaceScene::SetEffectParams set them).
+constexpr uint32_t kRaceColorFilter = 2;      // PostEffects index (one view)
+constexpr uint32_t kFilterColor = 8080;       // ColorFilter: color (3 floats)
+constexpr uint32_t kFilterSettings = 8112;    // settings 0 and 1
+struct FilterLook {
+  float setting0, red, green, blue, setting1;
+};
+constexpr FilterLook kFilterLooks[4] = {
+    {0.0f, 1.0f, 1.0f, 1.0f, 0.0f},        // none (the course's own values instead)
+    {0.45f, 1.0f, 1.0f, 1.0f, 1.0f},       // black and white
+    {0.975f, 1.5f, 1.5f, 1.5f, 0.0f},      // bright
+    {-0.15f, 1.3f, 0.645f, 0.5f, 0.5f},    // sepia
+};
+struct FilterSaved {
+  uint32_t filter = 0;  // the effect the values were taken from
+  float color[3] = {};
+  float settings[2] = {};
+  bool changed = false;  // a look other than the course's is on
+};
+FilterSaved g_filter_saved;
+
+void SetFilterValues(uint32_t filter, const float color[3], float setting0, float setting1) {
+  f32_be* c = At<f32_be>(filter + kFilterColor);
+  f32_be* st = At<f32_be>(filter + kFilterSettings);
+  c[0] = color[0];
+  c[1] = color[1];
+  c[2] = color[2];
+  st[0] = setting0;
+  st[1] = setting1;
+}
+
+// At a TV camera shot (`new_shot`) or each step: the look kept or picked.
+void StepReplayFilter(Guest& g, bool new_shot) {
+  const uint32_t filter = g.Call(sub_821325C0, kRaceColorFilter);  // PostEffects::Get
+  if (filter == 0) {
+    g_filter_saved = {};
+    return;
+  }
+  FilterSaved& saved = g_filter_saved;
+  if (saved.filter != filter) {
+    saved = {};
+    saved.filter = filter;
+    const f32_be* c = At<f32_be>(filter + kFilterColor);
+    const f32_be* st = At<f32_be>(filter + kFilterSettings);
+    for (int i = 0; i < 3; i++) {
+      saved.color[i] = c[i];
+    }
+    saved.settings[0] = st[0];
+    saved.settings[1] = st[1];
+  }
+  const bool on = SBX_GET(replay_filters);
+  if (!on || !new_shot) {
+    if (!on && saved.changed) {
+      SetFilterValues(filter, saved.color, saved.settings[0], saved.settings[1]);
+      saved.changed = false;
+    }
+    return;
+  }
+  static std::minstd_rand random{std::random_device{}()};
+  const uint32_t look = uint32_t(random() % 4);
+  if (look == 0) {
+    SetFilterValues(filter, saved.color, saved.settings[0], saved.settings[1]);
+    saved.changed = false;
+    return;
+  }
+  const FilterLook& l = kFilterLooks[look];
+  const float color[3] = {l.red, l.green, l.blue};
+  SetFilterValues(filter, color, l.setting0, l.setting1);
+  saved.changed = true;
+}
+
 // TvCamera::Step (sub_821542E0): each tick. On a slice change, the path just
 // past this one gives the viewport's next eye; with none, the zones beyond
 // the section's links are requested.
@@ -959,7 +1018,7 @@ void TvStep(Guest& g, game::Member13360* tv) {
   guest::StackFrame stack(g.ctx, (uint32_t(sizeof(Frame)) + 15) & ~15u);
   Frame* frame = At<Frame>(stack.Local(0));
   game::CameraTarget* target = &tv->object.target;
-  TargetTrack(g, target, At<game::Vehicle>(tv->object.car));
+  CameraTargetTrack(g, target, At<game::Vehicle>(tv->object.car));
   frame->place.section = int16_t(target->route_position.section);
   frame->place.slice = int16_t(target->route_position.slice);
   const uint32_t place = AddressOf(&frame->place);
@@ -970,7 +1029,7 @@ void TvStep(Guest& g, game::Member13360* tv) {
   ZoneList& zones = frame->zones;
   zones.Reset();
   for (uint32_t i = 0; i < tv->zone_count; i++) {
-    if (g.Call(sub_820FE700, &tv->ranges[i], place) != 0) {  // RouteRange::Update
+    if ((game::RouteRangeUpdate(&tv->ranges[i], *At<game::RoutePoint>(place))) != 0) {  // RouteRange::Update
       zones.Insert(i32_be(int32_t(i)), uint32_t(int32_t(zones.count)));
     }
   }
@@ -1023,22 +1082,21 @@ void TvStep(Guest& g, game::Member13360* tv) {
     t = kOne;
   }
   TvShown& shown = g_tv_shown[AddressOf(tv)];
-  if (shown.path != 0 && (shown.zone != zone || shown.path != AddressOf(path))) {
+  const bool new_shot = shown.zone != zone || shown.path != AddressOf(path);
+  if (shown.path != 0 && new_shot) {
     game::NoteCameraCut(game::CameraCut::kTvCamera);
   }
+  StepReplayFilter(g, new_shot);
   shown.zone = zone;
   shown.path = AddressOf(path);
   PathEvaluate(g, At<PathKey>(path->keys), &tv->view, range, &frame->anchor, double(t));
 
   Viewport* viewport = At<Viewport>(tv->object.viewport);
-  g.ctx.f1.f64 = double(float(tv->view.fov));
-  g.Call(sub_820AAE48, viewport);  // Viewport::SetZoom
+  game::ViewportSetZoom(g, viewport, float(tv->view.fov));
   Scalar(g);
   viewport = At<Viewport>(tv->object.viewport);
-  g.ctx.f1.f64 = double((viewport->unknown_1868 / viewport->unknown_1864) * tv->view.fov);
-  g.Call(sub_820AA320, viewport);  // Viewport::SetNearClip
-  g.ctx.f1.f64 = double(float(tv->view.roll));
-  g.Call(sub_820AA288, At<Viewport>(tv->object.viewport));  // Viewport::SetRoll
+  game::ViewportSetNearClip((viewport->unknown_1868 / viewport->unknown_1864) * tv->view.fov);
+  game::ViewportSetRoll(At<Viewport>(tv->object.viewport), float(tv->view.roll));
   Scalar(g);
   At<Viewport>(tv->object.viewport)->eye = tv->view.eye;
   At<Viewport>(tv->object.viewport)->target = tv->view.target;
@@ -1075,7 +1133,7 @@ void TvStep(Guest& g, game::Member13360* tv) {
     }
     int32_t beyond = -1;
     for (uint32_t i = 0; i < tv->zone_count; i++) {
-      if (g.Call(sub_820FE580, &tv->ranges[i], &frame->link_place) == RouteRange::kOnIt) {  // RouteRange::Test
+      if ((game::RouteRangeTest(&tv->ranges[i], *(&frame->link_place))) == RouteRange::kOnIt) {  // RouteRange::Test
         beyond = int32_t(i);
         break;
       }
@@ -1118,22 +1176,20 @@ void InsertCopied(Guest& g, FixedList<N, T>* list, uint32_t item, uint32_t posit
 
 // CameraDirector::Start (sub_82150840)
 void DirectorStart(Guest& g, RaceModeMember* director) {
-  g.Call(sub_820AB310);  // Viewports::Init
+  game::ViewportsInit(g);  // Viewports::Init
   Viewports* viewports = GetViewports();
   Viewport* first = viewports->players[0];
   Viewport* second = viewports->players[1];
   for (Viewport* viewport : {first, second}) {
-    g.Call(sub_820AADF8, viewport);  // Viewport::Update
-    g.ctx.f1.f64 = double(kNearClip);
-    g.Call(sub_820AA320, viewport);  // Viewport::SetNearClip
-    g.ctx.f1.f64 = double(kOne);
-    g.Call(sub_820AAE48, viewport);  // Viewport::SetZoom
+    game::ViewportUpdateEntries(g, viewport);  // Viewport::Update
+    game::ViewportSetNearClip(kNearClip);
+    game::ViewportSetZoom(g, viewport, kOne);
     viewport->views[0].unknown_72 = kFarClip;
   }
   director->followed_racer = 0;
   director->chase_camera.view_angle = kChaseStartAngle;
   director->followed_controller = 0;
-  g.Call(sub_8214E6E8);  // CameraAnims::Clear
+  game::TheCameraAnimations()->count = 0;  // CameraAnims::Clear
 }
 
 // CameraDirector::ToView4 (sub_82150908): the TV cameras.
@@ -1142,7 +1198,7 @@ void DirectorToTv(Guest& g, RaceModeMember* director) {
   viewports->players[0]->mode = kModeTv;
   if (GetViewports()->split_screen != 0) {
     GetViewports()->split_screen = 0;
-    const uint32_t entry = g.Call(sub_820FFFA8, &GetRaceData()->entries, -1);  // RaceEntries::At
+    const uint32_t entry = AddressOf(game::RaceEntriesAt(&GetRaceData()->entries, -1));
     const bool second = At<game::RaceEntry>(entry)->unknown_3924 == kSecondPlayerEntry;
     director->followed_racer = second ? 1 : 0;
     director->followed_controller = 0;
@@ -1181,7 +1237,7 @@ void DirectorToIntroIfCourse(RaceModeMember* director) {
 // starting view.
 void DirectorRelease(Guest& g, RaceModeMember* director) {
   FreeAllAnimations(g);
-  game::SaveData* save = At<game::SaveData>(g.Call(sub_82105790, 0));  // SaveData::Of
+  game::SaveData* save = game::SaveDataOf(0);
   const uint32_t play_mode = GetRaceData()->play_mode;
   if (play_mode == game::RaceData::kPlayCareer || play_mode == kPlayMode2 || play_mode == kPlayMode3) {
     uint32_t view = director->camera_mode;
@@ -1197,7 +1253,7 @@ void DirectorRelease(Guest& g, RaceModeMember* director) {
     }
     director->start_view = view;
   }
-  g.Call(sub_820AA3E8);  // Viewports::Release
+  game::ViewportsRelease(g);  // Viewports::Release
 }
 
 // --- Scripted camera pieces ---
@@ -1207,9 +1263,9 @@ void FadeCueStep(Guest& g, FadeCue* cue) {
   if (cue->start == cue->frame) {
     const int32_t length = cue->end - cue->start;
     if (cue->kind == FadeCue::kFadeIn) {
-      g.Call(sub_8209D158, length, cue->arguments[0], cue->arguments[1], cue->arguments[2], 0);
+      game::ScreenFadesFadeIn(length, cue->arguments[0], cue->arguments[1], cue->arguments[2], 0);
     } else if (cue->kind == FadeCue::kFadeOut) {
-      g.Call(sub_8209D1E8, length, cue->arguments[0], cue->arguments[1], cue->arguments[2], 0);
+      game::ScreenFadesFadeOut(length, cue->arguments[0], cue->arguments[1], cue->arguments[2], 0);
     }
   }
   if (cue->hold == 0 && cue->end > cue->frame) {
@@ -1285,6 +1341,8 @@ void XprHolderLoaded(Guest& g, XPRHolder* holder, uint32_t data) {
 
 // XPRHolder::LoadXpr (sub_8220F600)
 void LoadXprHolder(Guest& g, XPRHolder* holder, uint32_t asset) {
+  // The flags word is changed after the call too; OnLoaded sets its loaded bit.
+  game::ArchiveCallbackHold hold;
   holder->flags |= XPRHolder::kRequesting;
   g.Call(sub_8209DF80, asset, uint32_t(*At<u32_be>(kXprArchiveBuffer)), kXprOnLoaded, holder, 0u,
          0u);  // Archive::Load
@@ -1329,7 +1387,7 @@ uint32_t LogoMovie(Guest& g, RivalLogo* logo, uint32_t frame_bytes) {
   guest::StackFrame frame(g.ctx, frame_bytes);
   u32_be* key = At<u32_be>(frame.Local(80));
   *key = uint32_t(logo->movie_key);
-  return *At<u32_be>(g.Call(sub_8211B5C0, kMovieTable, key));
+  return *At<u32_be>(game::FindPair(At<game::MoviePairs>(kMovieTable), *key));
 }
 
 // RivalLogo::Play (sub_8220F838): logo 0 waits for its texture, the others
@@ -1338,7 +1396,7 @@ void RivalLogoPlay(Guest& g, RivalLogo* logo) {
   if ((logo->flags & RivalLogo::kOpening) == 0) {
     return;
   }
-  const bool movie_loaded = g.Call(sub_8211C068, uint32_t(logo->movie_key)) != 0;  // UiMovies::IsLoaded
+  const bool movie_loaded = (game::UiMoviesIsLoaded(uint32_t(logo->movie_key))) != 0;  // UiMovies::IsLoaded
   const bool ready = logo->which == 0 ? (logo->texture.flags & XPRHolder::kLoaded) != 0 : movie_loaded;
   if (!ready) {
     return;
@@ -1347,11 +1405,11 @@ void RivalLogoPlay(Guest& g, RivalLogo* logo) {
   if (logo->which == 0) {
     XPRHolder* holder = &logo->texture;
     for (int i = 0; i < 2; i++) {
-      holder->previous[i] = g.Call(sub_8211AD60, movie, uint32_t(holder->slots[i]),
-                                   &holder->textures[i]);  // UiMovie::SwapTexture
+      holder->previous[i] = game::UiMovieSwapTexture(At<game::UiMovie>(movie), holder->slots[i],
+                                                     guest::AddressOf(&holder->textures[i]));
     }
   }
-  g.Call(sub_8211DC88, movie, uint32_t(logo->name), 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+  game::UiMoviePlayNamed(g, At<game::UiMovie>(movie), int32_t(logo->name), 0, 0, 0, 0);
   logo->flags = (logo->flags & ~uint32_t(RivalLogo::kOpening)) | RivalLogo::kShown;
 }
 
@@ -1359,15 +1417,15 @@ void RivalLogoPlay(Guest& g, RivalLogo* logo) {
 void RivalLogoClose(Guest& g, RivalLogo* logo) {
   const uint32_t movie = LogoMovie(g, logo, 128);
   if ((logo->flags & RivalLogo::kShown) != 0) {
-    g.Call(sub_8211E1B8, movie);  // UiMovie::FinishAll
+    game::UiMovieFinishAll(g, At<game::UiMovie>(movie));  // UiMovie::FinishAll
     if (logo->which == 0) {
       XPRHolder* holder = &logo->texture;
       for (int i = 0; i < 2; i++) {
-        g.Call(sub_8211AD60, movie, uint32_t(holder->slots[i]), uint32_t(holder->previous[i]));
+        game::UiMovieSwapTexture(At<game::UiMovie>(movie), holder->slots[i], holder->previous[i]);
       }
       ReleaseXprHolder(g, holder);
     }
-    g.Call(sub_8211E418, uint32_t(logo->movie_key));  // UiMovies::Delete
+    game::UiMoviesDelete(g, uint32_t(logo->movie_key));  // UiMovies::Delete
   }
   logo->movie_key = 0;
   logo->which = -1;
@@ -1384,15 +1442,7 @@ float ZoomFromFov(Guest& g, double degrees, double width) {
   Scalar(g);
   const float radians = float(degrees * double(kHalf)) * kDegreesToRadians;
   const float turns = (radians + std::copysign(kPi, radians)) * kInverseTwoPi;
-  // fctiwz: toward zero, NaN as INT_MIN, saturated.
-  int32_t whole;
-  if (std::isnan(turns) || double(turns) < double(INT32_MIN)) {
-    whole = INT32_MIN;
-  } else if (double(turns) >= double(INT32_MAX)) {
-    whole = INT32_MAX;
-  } else {
-    whole = int32_t(turns);
-  }
+  const int32_t whole = base::TruncateToInt32(turns);
   const float wrapped = NegMulSub(double(float(double(whole))), kTwoPi, radians);
   const float tangent = float(Tan(g, double(wrapped)));
   return float(double(tangent) * width) * kHalf;
@@ -1537,7 +1587,7 @@ void IntroMakeShot(Guest& g, game::Entry20* shot, uint32_t viewport, uint32_t ca
   shot->phase = 0;
   // Spec block 2 +76 length, +80 height (millimeters), +88 another size.
   const game::SpecBlock2* spec =
-      At<game::SpecBlock2>(g.Call(sub_820C4360, vehicle->car));  // Car::GetSpecSheet
+      At<game::SpecBlock2>(vehicle->car != nullptr ? AddressOf(&vehicle->car->setup.block2) : 0);  // Car::GetSpecSheet
   Scalar(g);
   const double angle = *At<guest::be<double>>(kIntroAngle);
   const float height = float(double(uint32_t(spec->words_72[2]))) * kHalf;
@@ -1586,7 +1636,7 @@ void IntroConstruct(Guest& g, game::Member67760* intro, uint32_t viewport, uint3
   }
   RaceData* race = GetRaceData();
   game::Stages* stages = &race->stages;
-  g.Call(sub_820FFED8, stage, stages, uint32_t(stages->unknown_804));  // Stages::Copy
+  game::StagesCopy(g, stage, stages, int32_t(stages->unknown_804));
   uint32_t next = 0;  // The count, as the game keeps it in a register.
   for (int32_t i = 0; i < int32_t(stage->unknown_76); i++) {
     const int32_t number = stage->pairs[i].unknown_0;
@@ -1611,7 +1661,7 @@ void IntroConstruct(Guest& g, game::Member67760* intro, uint32_t viewport, uint3
     bool to_front = false;
     if (first && record->unknown_3912 >= 0) {
       const game::ItemRecord* item =
-          At<game::ItemRecord>(g.Call(sub_821172E0, int32_t(record->unknown_3912)));  // DataTables::Item
+          At<game::ItemRecord>((AddressOf(game::DataItem(int32_t(record->unknown_3912)))));  // DataTables::Item
       to_front = item->race_kind == 1 || item->race_kind == 3;
     }
     if (to_front) {
@@ -1647,7 +1697,7 @@ constexpr uint32_t kIntroDone = 0x1;  // RaceData::camera_flags.
 
 void IntroSwing(Guest& g, game::Member67760* intro) {
   game::Vehicle* vehicle = VehicleAt(intro->object.car);
-  const game::SpecBlock2* spec = At<game::SpecBlock2>(g.Call(sub_820C4360, vehicle->car));  // Car::GetSpecSheet
+  const game::SpecBlock2* spec = At<game::SpecBlock2>(vehicle->car != nullptr ? AddressOf(&vehicle->car->setup.block2) : 0);  // Car::GetSpecSheet
   Scalar(g);
   const float width = float(double(uint32_t(spec->words_72[3])));
   const int32_t elapsed = int32_t(intro->unknown_752 - *At<u32_be>(kIntroSwingStart));
@@ -1692,7 +1742,7 @@ void IntroSwing(Guest& g, game::Member67760* intro) {
 }
 
 void IntroUpdate(Guest& g, game::Member67760* intro) {
-  TargetTrack(g, &intro->object.target,
+  CameraTargetTrack(g, &intro->object.target,
               At<game::Vehicle>(intro->object.car));
   if (intro->list.count == 0) {
     GetRaceData()->camera_flags |= kIntroDone;
@@ -1728,13 +1778,9 @@ auto WithVectorMode(Guest& g, Fn fn) {
 }
 
 simde__m128 Lanes(const Vector& v) { return simde_mm_set_ps(v.x, v.y, v.z, v.w); }
-Vector FromLanes(simde__m128 lanes) {
-  alignas(16) float f[4];
-  simde_mm_store_ps(f, lanes);
-  return Vector{f[3], f[2], f[1], f[0]};
-}
+using game::vu::FromLanes;
 
-// The game's normalize: vmsum4fp / vmsum3fp, vrsqrtefp and one Newton step;
+// The game's normalize: the 1 / length estimate and one Newton step;
 // zero length stays zero. `dot`: 0xFF all four lanes, 0xEF x, y and z.
 simde__m128 NormalizedLanes(simde__m128 v, int dot) {
   const simde__m128 half = simde_mm_mul_ps(simde_mm_cvtepi32_ps(simde_mm_set1_epi32(1)),
@@ -1759,7 +1805,7 @@ void NormalizeInPlace(Guest& g, Vector* v, int dot) {
   *at = FromLanes(WithVectorMode(g, [&] { return NormalizedLanes(lanes, dot); }));
 }
 
-// vmsum3fp, read from lane 3 (x) as the game reads it.
+// The dot of x, y and z, read from lane 3 (x) as the game reads it.
 float Dot3(Guest& g, const Vector& a, const Vector& b) {
   return WithVectorMode(g, [&] {
     const simde__m128 dot = simde_mm_dp_ps(Lanes(a), Lanes(b), 0xEF);
@@ -1773,7 +1819,6 @@ float Dot3(Guest& g, const Vector& a, const Vector& b) {
 constexpr uint32_t kSplineBasis = 0x826B2A10;
 constexpr uint32_t kSplineBasisMade = 0x826B2A50;
 constexpr uint32_t kSplineBasisExit = 0x825C01A8;  // Does nothing.
-constexpr float kSplineHalf = 0.5f;  // 0x82001BDC: undoes the basis' 2.
 
 // Matrix::FromValues (sub_82090000) takes each value by address.
 constexpr uint32_t kValueMinusOne = 0x82001BD8;
@@ -1866,12 +1911,11 @@ void SplineKnots(const track_route::Route* route, track_route::Place place, Spli
 
 // Lanes as the game's permutes and products give them (w: -(aw bw - aw bw)).
 simde__m128 VectorCross(simde__m128 a, simde__m128 b) {
-  // vpermwi
   const simde__m128 a_yzx = simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(a), 0x9C));
   const simde__m128 a_zxy = simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(a), 0x78));
   const simde__m128 b_yzx = simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(b), 0x9C));
   const simde__m128 b_zxy = simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(b), 0x78));
-  // vnmsubfp: -(a.zxy b.yzx - a.yzx b.zxy).
+  // -(a.zxy b.yzx - a.yzx b.zxy).
   const simde__m128 first = simde_mm_mul_ps(a_yzx, b_zxy);
   return simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(a_zxy, b_yzx), first),
                          simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));
@@ -1923,9 +1967,10 @@ void SplinePoint(Guest& g, Vector* out, Matrix* frame_out, track_route::Place pl
   g.Call(sub_820AB518, &frame->powers, kSplineBasis, &frame->powers);  // Vec4::Transform
   g.Call(sub_820AB518, &frame->powers, &frame->centers, &frame->powers);
   Scalar(g);
-  out->x = frame->powers.x * kSplineHalf;
-  out->y = frame->powers.y * kSplineHalf;
-  out->z = frame->powers.z * kSplineHalf;
+  // kHalf undoes the basis' 2.
+  out->x = frame->powers.x * kHalf;
+  out->y = frame->powers.y * kHalf;
+  out->z = frame->powers.z * kHalf;
 
   // Chords P2 - P0 and P3 - P1 blended by t.
   const float keep = float(double(kOne) - t);
@@ -1961,32 +2006,23 @@ void SplinePoint(Guest& g, Vector* out, Matrix* frame_out, track_route::Place pl
   MatrixFromRows3(frame_out, right, up, forward);
 }
 
-// Display virtual 7 gives the mode, its virtual 3 the settings.
-constexpr uint32_t kDisplay = 0x8265CD68;
-struct DisplaySettings {
-  uint8_t unknown_0[296];
-  i32_be height;
-};
-GUEST_OFFSET(DisplaySettings, height, 296);
-
-int32_t ScreenHeight(Guest& g) {
-  void* display = At<uint8_t>(*At<u32_be>(kDisplay));
-  void* mode = At<uint8_t>(g.CallVirtual(display, 7));
-  return At<DisplaySettings>(g.CallVirtual(mode, 3))->height;
+// The screen's width, from the display settings through the video output:
+// the race cameras' lens is set from it (+296, not the height).
+int32_t ScreenWidth(Guest& g) {
+  void* display = At<uint8_t>(*At<u32_be>(game::kDisplay));
+  void* mode = At<uint8_t>(g.CallVirtual(display, game::DisplaySlots::kVideoOutput));
+  return At<game::DisplaySettings>(g.CallVirtual(mode, game::VideoOutputSlots::kSettings))->width;
 }
 
 // The race cameras' lens. Returns the zoom.
 constexpr float kBaseFov = 55.0f;  // 0x82009240
 float SetRaceLens(Guest& g, Viewport* viewport) {
-  const float height = float(double(ScreenHeight(g)));
-  const float zoom = ZoomFromFov(g, double(kBaseFov), double(height));
-  g.ctx.f1.f64 = double(zoom);
-  g.Call(sub_820AAE48, viewport);  // Viewport::SetZoom
+  const float width = float(double(ScreenWidth(g)));
+  const float zoom = ZoomFromFov(g, double(kBaseFov), double(width));
+  game::ViewportSetZoom(g, viewport, zoom);
   Scalar(g);
-  g.ctx.f1.f64 = double((viewport->unknown_1868 / viewport->unknown_1864) * zoom);
-  g.Call(sub_820AA320, viewport);  // Viewport::SetNearClip
-  g.ctx.f1.f64 = double(kZero);
-  g.Call(sub_820AA288, viewport);  // Viewport::SetRoll
+  game::ViewportSetNearClip((viewport->unknown_1868 / viewport->unknown_1864) * zoom);
+  game::ViewportSetRoll(viewport, kZero);
   Scalar(g);
   return zoom;
 }
@@ -2025,7 +2061,7 @@ void ChasePlace(Guest& g, game::GameObject384* chase, const Vector& eye, const V
     return;
   }
   game::CameraTarget* tracked = TargetOf(&chase->object);
-  TargetTrack(g, tracked, At<game::Vehicle>(chase->object.car));
+  CameraTargetTrack(g, tracked, At<game::Vehicle>(chase->object.car));
   NormalizeInPlace(g, &tracked->turn, 0xFF);
   tracked->last_turn = tracked->turn;
   viewport->target_offset = Vector{kZero, kZero, kZero, kOne};
@@ -2058,7 +2094,7 @@ void ChaseFollow(Guest& g, game::GameObject384* chase, float rate, float min_rat
     return;
   }
   game::CameraTarget* tracked = TargetOf(&chase->object);
-  TargetTrack(g, tracked, At<game::Vehicle>(chase->object.car));
+  CameraTargetTrack(g, tracked, At<game::Vehicle>(chase->object.car));
   SetRaceLens(g, At<Viewport>(chase->object.viewport));
   // How far the car turned since the last tick.
   *now = Vector{kOne, kZero, kZero, kOne};
@@ -2093,7 +2129,7 @@ void ChaseFollow(Guest& g, game::GameObject384* chase, float rate, float min_rat
   Vector* rotated = At<Vector>(frame.Local(80));
   QuatRotate(rotated, tracked->turn, *offset);
   *offset = *rotated;
-  g.Call(sub_820B0C50, place, &tracked->rotation, &tracked->center);  // Matrix::MultiplyTranslation
+  game::MatrixMultiplyTranslation(g, place, &tracked->rotation, &tracked->center);
   g.Call(sub_820AB518, moved, place, &At<Viewport>(chase->object.viewport)->alternate_target);
   Scalar(g);
   viewport = At<Viewport>(chase->object.viewport);
@@ -2101,7 +2137,7 @@ void ChaseFollow(Guest& g, game::GameObject384* chase, float rate, float min_rat
   viewport->eye.y = offset->y + moved->y;
   viewport->eye.z = offset->z + moved->z;
   At<Viewport>(chase->object.viewport)->eye.w = kOne;
-  g.Call(sub_820B0C50, place, &tracked->rotation, &tracked->center);
+  game::MatrixMultiplyTranslation(g, place, &tracked->rotation, &tracked->center);
   viewport = At<Viewport>(chase->object.viewport);
   g.Call(sub_820AB518, &viewport->target, place, &viewport->target_offset);
   Scalar(g);
@@ -2110,10 +2146,58 @@ void ChaseFollow(Guest& g, game::GameObject384* chase, float rate, float min_rat
   At<Viewport>(chase->object.viewport)->reflection_center = tracked->position;
 }
 
+// --speed_camera_shake: above 150 km/h the target moves by up to 0.0173 in
+// the view's right and up, each tick, scaled to full at 250 km/h. A host
+// generator (the game's rand stays as it is), per tick, so frames between
+// ticks blend it and replays play the same.
+void ChaseShake(game::GameObject384* chase) {
+  constexpr float kShakeFrom = 150.0f;    // km/h
+  constexpr float kShakePerKmh = 0.01f;   // full at 250 km/h
+  constexpr float kShakeStep = 0.000175f; // per random unit (0 to 99)
+  const game::Vehicle* vehicle = VehicleAt(chase->object.car);
+  if (vehicle == nullptr) {
+    return;
+  }
+  float amount = (std::fabs(game::VehicleSpeedKmh(vehicle)) - kShakeFrom) * kShakePerKmh;
+  if (!(amount > 0.0f)) {
+    return;
+  }
+  amount = std::min(amount, 1.0f);
+  static std::minstd_rand random{std::random_device{}()};
+  const float right_by = float(random() % 100) * kShakeStep * amount;
+  const float up_by = float(random() % 100) * kShakeStep * amount;
+  Viewport* viewport = At<Viewport>(chase->object.viewport);
+  const float dx = viewport->target.x - viewport->eye.x;
+  const float dy = viewport->target.y - viewport->eye.y;
+  const float dz = viewport->target.z - viewport->eye.z;
+  // right = dir x (0, 1, 0), up = right x dir, both normalized.
+  float rx = -dz, rz = dx;
+  const float rl = std::sqrt(rx * rx + rz * rz);
+  if (rl <= 0.0f) {
+    return;
+  }
+  rx /= rl;
+  rz /= rl;
+  float ux = -rz * dy, uy = rz * dx - rx * dz, uz = rx * dy;
+  const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+  if (ul <= 0.0f) {
+    return;
+  }
+  ux /= ul;
+  uy /= ul;
+  uz /= ul;
+  viewport->target.x = viewport->target.x + rx * right_by + ux * up_by;
+  viewport->target.y = viewport->target.y + uy * up_by;
+  viewport->target.z = viewport->target.z + rz * right_by + uz * up_by;
+}
+
 // ChaseCamera::Update (vtable slot 0, sub_821528E0): the reset button puts the
 // eye straight behind the car.
 void ChaseUpdate(Guest& g, game::GameObject384* chase) {
   ChaseFollow(g, chase, kChaseRate, kChaseMinRate);
+  if (SBX_GET(speed_camera_shake) && !subtick::GameMessages_IsRenderOnlyPass()) {
+    ChaseShake(chase);
+  }
   if (chase->reset_behind != 0) {
     game::NoteCameraCut(game::CameraCut::kChaseReset);
     constexpr uint32_t kFrameBytes = 112;
@@ -2146,7 +2230,7 @@ void ChaseConstruct(Guest& g, game::GameObject384* chase, uint32_t viewport, uin
   chase->unknown_352.w = kOne;
   chase->object.car = car;
   chase->object.viewport = viewport;
-  const game::SpecBlock2* spec = At<game::SpecBlock2>(g.Call(sub_820C4360, vehicle->car));  // Car::GetSpecSheet
+  const game::SpecBlock2* spec = At<game::SpecBlock2>(vehicle->car != nullptr ? AddressOf(&vehicle->car->setup.block2) : 0);  // Car::GetSpecSheet
   Scalar(g);
   const float degrees = *guest::Element<f32_be>(kChaseAngles, chase->view_angle);
   const float angle = degrees * kDegreesToRadians;
@@ -2171,7 +2255,7 @@ void ChaseConstruct(Guest& g, game::GameObject384* chase, uint32_t viewport, uin
   }
   SetRaceLens(g, At<Viewport>(chase->object.viewport));
   ChasePlace(g, chase, eye, target, *At<Vector>(kChaseUp), *At<Vector>(kChaseOtherTarget));
-  TargetTrack(g, TargetOf(&chase->object), At<game::Vehicle>(chase->object.car));
+  CameraTargetTrack(g, TargetOf(&chase->object), At<game::Vehicle>(chase->object.car));
   ChaseFollow(g, chase, kChaseRate, kChaseMinRate);
   chase->unknown_352 = At<Viewport>(chase->object.viewport)->eye;
 }
@@ -2219,7 +2303,7 @@ void HoodConstruct(Guest& g, game::GameObject1104* hood, uint32_t viewport, uint
   At<Viewport>(hood->object.viewport)->alternate_target_offset = *At<Vector>(kHoodStaticPoints[3].address);
   if (hood->object.car != 0) {
     game::Vehicle* car = VehicleAt(hood->object.car);
-    const game::SpecBlock2* spec = At<game::SpecBlock2>(g.Call(sub_820C4360, car->car));  // Car::GetSpecSheet
+    const game::SpecBlock2* spec = At<game::SpecBlock2>(car->car != nullptr ? AddressOf(&car->car->setup.block2) : 0);  // Car::GetSpecSheet
     Scalar(g);
     const uint32_t length = spec->words_72[1];
     const uint32_t height = spec->words_72[2];
@@ -2232,9 +2316,9 @@ void HoodConstruct(Guest& g, game::GameObject1104* hood, uint32_t viewport, uint
     view = At<Viewport>(hood->object.viewport);
     view->target_offset.y = float(double(uint32_t(spec->words_72[2]) >> 1)) * kMillimeters;
   }
-  g.Call(sub_820BFB20, hood->unknown_352, 0u, 30u);  // CameraCurve::Load
+  game::CameraCurveLoad(g, reinterpret_cast<game::CameraCurve*>(hood->unknown_352), 0, 30);
   game::CameraTarget* tracked = TargetOf(&hood->object);
-  TargetTrack(g, tracked, At<game::Vehicle>(hood->object.car));
+  CameraTargetTrack(g, tracked, At<game::Vehicle>(hood->object.car));
   hood->unknown_1088 = tracked->turn;
 }
 
@@ -2253,9 +2337,9 @@ void HoodUpdate(Guest& g, game::GameObject1104* hood) {
   moved->position.w = kOne;
   StoreIdentity(AddressOf(moved));
   game::CameraTarget* tracked = TargetOf(&hood->object);
-  TargetTrack(g, tracked, At<game::Vehicle>(hood->object.car));
+  CameraTargetTrack(g, tracked, At<game::Vehicle>(hood->object.car));
   SetRaceLens(g, At<Viewport>(hood->object.viewport));
-  g.Call(sub_820B0C50, moved, &tracked->rotation, &tracked->position);  // Matrix::MultiplyTranslation
+  game::MatrixMultiplyTranslation(g, moved, &tracked->rotation, &tracked->position);
   Viewport* view = At<Viewport>(hood->object.viewport);
   g.Call(sub_820AB518, &view->eye, moved, &view->eye_offset);  // Vec4::Transform
   view = At<Viewport>(hood->object.viewport);
@@ -2333,16 +2417,14 @@ void TvConstruct(Guest& g, game::Member13360* tv, uint32_t viewport, uint32_t ca
   chase->unknown_352.w = kOne;
   tv->object.car = car;
   tv->object.viewport = viewport;
-  const float height = float(double(ScreenHeight(g)));
-  const float zoom = ZoomFromFov(g, double(kBaseFov), double(height));
+  const float width = float(double(ScreenWidth(g)));
+  const float zoom = ZoomFromFov(g, double(kBaseFov), double(width));
   Viewport* view = At<Viewport>(tv->object.viewport);
-  g.ctx.f1.f64 = double(zoom);
-  g.Call(sub_820AAE48, view);  // Viewport::SetZoom
+  game::ViewportSetZoom(g, view, zoom);
   Scalar(g);
   view = At<Viewport>(tv->object.viewport);
-  g.ctx.f1.f64 = double((view->unknown_1868 / view->unknown_1864) * zoom);
-  g.Call(sub_820AA320, view);  // Viewport::SetNearClip
-  TargetTrack(g, TargetOf(&tv->object), At<game::Vehicle>(car));
+  game::ViewportSetNearClip((view->unknown_1868 / view->unknown_1864) * zoom);
+  CameraTargetTrack(g, TargetOf(&tv->object), At<game::Vehicle>(car));
   tv->unknown_448 = 0;
   chase->view_angle = kTvChaseAngle;
   ChaseConstruct(g, chase, viewport, car);
@@ -2359,11 +2441,11 @@ void TvConstruct(Guest& g, game::Member13360* tv, uint32_t viewport, uint32_t ca
     const uint32_t sections =
         At<game::track_route::Route>(game::track_route::kRoute)->file->sections.address;
     ends[1].slice = int16_t(RouteSection(sections, int32_t(record->last_section))->slice_count - 1);
-    g.Call(sub_820FDE20, range, ends);  // RouteRange::Init
+    game::RouteRangeInit(range, ends[0], ends[1]);  // RouteRange::Init
     for (const ZoneForks& forks : kZoneForks) {
       if (forks.zone == i) {
         for (int32_t section : forks.sections) {
-          g.Call(sub_820FE750, range, section);  // RouteRange::AddBranch
+          game::RouteRangeAddBranch(range, int32_t(section));  // RouteRange::AddBranch
         }
       }
     }
@@ -2726,19 +2808,21 @@ struct CutsceneRacer {
 // racer's item (else its item kind) picks the animation.
 uint32_t ScriptedStart(Guest& g, game::Member56896* scripted, uint32_t viewport, uint32_t car) {
   constexpr int kMostRacers = 4;
+  // The original's frame, reserved first so the callees' records sit as they
+  // did: the shot built at +784 keeps the frame's words where ScriptedShot::Init
+  // leaves them (its unused fade slots), and List16::Insert608 copies them.
+  guest::StackFrame frame(g.ctx, 1632);
   game::ConstructScriptedCamera(scripted);  // Member56896::Member56896
   scripted->object.car = car;
   scripted->object.viewport = viewport;
-  const float height = float(double(ScreenHeight(g)));
-  const float zoom = ZoomFromFov(g, double(kBaseFov), double(height));
+  const float width = float(double(ScreenWidth(g)));
+  const float zoom = ZoomFromFov(g, double(kBaseFov), double(width));
   Viewport* view = At<Viewport>(scripted->object.viewport);
-  g.ctx.f1.f64 = double(zoom);
-  g.Call(sub_820AAE48, view);  // Viewport::SetZoom
+  game::ViewportSetZoom(g, view, zoom);
   Scalar(g);
   view = At<Viewport>(scripted->object.viewport);
-  g.ctx.f1.f64 = double((view->unknown_1868 / view->unknown_1864) * zoom);
-  g.Call(sub_820AA320, view);  // Viewport::SetNearClip
-  TargetTrack(g, TargetOf(&scripted->object), At<game::Vehicle>(car));
+  game::ViewportSetNearClip((view->unknown_1868 / view->unknown_1864) * zoom);
+  CameraTargetTrack(g, TargetOf(&scripted->object), At<game::Vehicle>(car));
   scripted->animation = -1;
   scripted->shot_frame = 0;
   scripted->shot = 0;
@@ -2746,16 +2830,15 @@ uint32_t ScriptedStart(Guest& g, game::Member56896* scripted, uint32_t viewport,
   scripted->shots.Reset();
   scripted->pad_lock = 0;
   FreeAllAnimations(g);
-  Animations()->count = 0;  // CameraAnims::Clear
+  TheCameraAnimations()->count = 0;  // CameraAnims::Clear
 
   cutscene::CutsceneRacer racers[kMostRacers];
   int count = 0;
-  const uint32_t save = g.Call(sub_82105790, 0);  // SaveData::Of
+  const uint32_t save = AddressOf(game::SaveDataOf(0));
   g.Call(sub_82112188, save);  // Its answer isn't read.
-  guest::StackFrame frame(g.ctx, 1632);
   game::Stage* stage = At<game::Stage>(frame.Local(1392));
   game::Stages* stages = &GetRaceData()->stages;
-  g.Call(sub_820FFED8, stage, stages, uint32_t(stages->unknown_804));  // Stages::Copy
+  game::StagesCopy(g, stage, stages, int32_t(stages->unknown_804));
   for (int32_t i = 0; i < int32_t(stage->unknown_76); i++) {
     const int32_t number = stage->pairs[i].unknown_0;
     const game::RacerRecord* record = &GetRaceData()->racers.records[number];
@@ -2776,7 +2859,7 @@ uint32_t ScriptedStart(Guest& g, game::Member56896* scripted, uint32_t viewport,
     const int32_t item = record->unknown_3912;
     if (item >= 0) {
       const game::ItemRecord* data =
-          At<game::ItemRecord>(g.Call(sub_821172E0, item));  // DataTables::Item
+          game::DataItem(item);  // DataTables::Item
       racer.item_kind = data->kind;
       race_kind = data->race_kind;
     }
@@ -2806,8 +2889,8 @@ uint32_t ScriptedStart(Guest& g, game::Member56896* scripted, uint32_t viewport,
     return AddressOf(scripted);
   }
 
-  // Unused fade slots are 0 here, stack garbage in the original; the lists
-  // are read by their count.
+  // Unused fade slots hold what the frame held, as in the original; the
+  // lists are read by their count.
   const cutscene::CameraScript& script = cutscene::kScripts[animation];
   const uint32_t cue_address = frame.Local(80);
   game::ShotScript* shot_script = At<game::ShotScript>(frame.Local(112));
@@ -2831,7 +2914,6 @@ uint32_t ScriptedStart(Guest& g, game::Member56896* scripted, uint32_t viewport,
       InsertCopied(g, &shot_script->fades, cue_address,
                    uint32_t(int32_t(shot_script->fades.count)));  // List16::Insert32
     }
-    std::memset(shot, 0, sizeof(game::ScriptedShot));
     ShotInit(g, shot, shot_script);
     InsertCopied(g, &scripted->shots, AddressOf(shot),
                  uint32_t(int32_t(scripted->shots.count)));  // List16::Insert608
@@ -2874,8 +2956,8 @@ uint32_t ShotStep(Guest& g, game::ScriptedShot* shot, game::ViewportView* view) 
   Scalar(g);
   camera->target.z = camera->target.z * kMinusOne;
   camera->eye.z = camera->eye.z * kMinusOne;
-  g.Call(sub_820AB640, &camera->eye);     // Vec3::SwapXZ
-  g.Call(sub_820AB640, &camera->target);
+  game::Vec3SwapXZ(&camera->eye);
+  game::Vec3SwapXZ(&camera->target);
   g.Call(sub_820AB518, &view->eye, car, &camera->eye);  // Vec4::Transform
   g.Call(sub_820AB518, &view->target, car, &camera->target);
   Scalar(g);
@@ -2935,13 +3017,10 @@ bool ScriptedStep(Guest& g, game::Member56896* scripted) {
     return running;
   }
   Viewport* viewport = At<Viewport>(scripted->object.viewport);
-  g.ctx.f1.f64 = double(float(view->fov));
-  g.Call(sub_820AAE48, viewport);  // Viewport::SetZoom
+  game::ViewportSetZoom(g, viewport, float(view->fov));
   Scalar(g);
-  g.ctx.f1.f64 = double((viewport->unknown_1868 / viewport->unknown_1864) * view->fov);
-  g.Call(sub_820AA320, viewport);  // Viewport::SetNearClip
-  g.ctx.f1.f64 = double(float(view->roll));
-  g.Call(sub_820AA288, viewport);  // Viewport::SetRoll
+  game::ViewportSetNearClip((viewport->unknown_1868 / viewport->unknown_1864) * view->fov);
+  game::ViewportSetRoll(viewport, float(view->roll));
   Scalar(g);
   viewport->eye = view->eye;
   viewport->target = view->target;
@@ -2973,44 +3052,24 @@ void StepShotFades(game::ScriptedShot* shot, int32_t step) {
   }
 }
 
-void ScriptedNextCamera(game::Member56896* scripted) {
-  g_scripted_cut_pending[AddressOf(scripted)] = true;
-  game::ScriptedShot* shot = CurrentShot(scripted);
-  if (shot == nullptr) {
-    return;
-  }
-  shot->time += 1;
-  StepShotFades(shot, 1);
-}
-
-void ScriptedPreviousCamera(game::Member56896* scripted) {
-  g_scripted_cut_pending[AddressOf(scripted)] = true;
-  game::ScriptedShot* shot = CurrentShot(scripted);
-  if (shot == nullptr || shot->time <= 0) {
-    return;
-  }
-  shot->time -= 1;
-  StepShotFades(shot, -1);
-}
-
 // ScriptedCamera::OnPad (vtable slot 1, sub_82154230): calls through the
 // guest functions, as the game does.
 void ScriptedOnPad(Guest& g, game::Member56896* scripted) {
-  const PadSlot* pad = guest::Element<PadSlot>(kPads, *At<u32_be>(kPadIndex));
+  const game::ActionMapperEntry* pad = guest::Element<game::ActionMapperEntry>(kPads, *At<u32_be>(kPadIndex));
   scripted->pad_lock = 1;
   const uint32_t buttons[] = {kButtonNextCamera, kButtonPreviousCamera};
   for (uint32_t button : buttons) {
-    if (pad->kind == kPadNoButtons) {
+    if (pad->disabled == kPadNoButtons) {
       continue;
     }
-    void* device = At<uint8_t>(pad->device);
+    void* device = pad->mapper.get();
     if ((g.CallVirtual(device, kPadButtonSlot, button) & 0xFF) == 0) {
       continue;
     }
     if (button == kButtonNextCamera) {
-      g.Call(sub_82153BE0, scripted);  // ScriptedCamera::NextCamera
+      game::ScriptedNextCamera(scripted);  // ScriptedCamera::NextCamera
     } else {
-      g.Call(sub_82153CA8, scripted);  // ScriptedCamera::PreviousCamera
+      game::ScriptedPreviousCamera(scripted);  // ScriptedCamera::PreviousCamera
     }
     scripted->pad_lock = 0;
   }
@@ -3036,24 +3095,13 @@ void ScriptedUpdate(Guest& g, game::Member56896* scripted) {
 
 // --- TV camera route steps ---
 
-// fctiwz: NaN and too small give INT_MIN, too large INT_MAX.
-int32_t TruncateTowardZero(float value) {
-  if (std::isnan(value) || double(value) < double(INT32_MIN)) {
-    return INT32_MIN;
-  }
-  if (double(value) >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
-
 // Unscaled, unlike Key::Value.
 float RawPathValue(Guest& g, const PathValue& value, double t) {
   float result = kZero;
   if (value.kind == PathValue::kConstant) {
     result = value.Constant();
   } else if (value.kind == PathValue::kCurve) {
-    result = CurveEvaluate(At<CurveKey>(value.value), t);
+    result = CurveEvaluate(g, At<CurveKey>(value.value), t);
   }
   Scalar(g);
   return result;
@@ -3100,7 +3148,7 @@ bool BlendRouteOffset(Guest& g, const PathPoint& path, Vector* point, Vector* of
   }
   offset->w = kOne;
   PathVectorAt(g, path.route_offset, offset, t);
-  g.Call(sub_820AB640, offset);  // Vec3::SwapXZ
+  game::Vec3SwapXZ(offset);
   g.Call(sub_820AB518, offset, &anchor->rotation, offset);  // Vec4::Transform
   Scalar(g);
   offset->x = anchor->position.x + offset->x;
@@ -3119,9 +3167,9 @@ bool BlendSplinePoint(Guest& g, const PathPoint& path, Vector* point, PathEvalua
     return false;
   }
   PathVectorAt(g, path.unknown_56, &frame->direction, t);
-  g.Call(sub_820AB640, &frame->direction);  // Vec3::SwapXZ
+  game::Vec3SwapXZ(&frame->direction);
   const float distance = RawPathValue(g, path.unknown_88, t);
-  const int32_t slices = TruncateTowardZero(distance);
+  const int32_t slices = base::TruncateToInt32(distance);
   const game::RoutePoint at = RangeAdvance(range, slices);
   const float rest = distance - float(double(int64_t(slices)));
   RoutePoint(g, &frame->route_point, game::track_route::Pack(at), &frame->direction, double(rest));
@@ -3173,7 +3221,7 @@ void PathEvaluate(Guest& g, const PathKey* key, game::ViewportView* view, RouteR
   }
 }
 
-// vmsum3fp128, read from element 0 (lane 3) as the game does: the hardware
+// The dot of x, y and z, read from element 0 (lane 3) as the game does: the hardware
 // can leave a different NaN in lanes 0 and 1 than in 2 and 3.
 float RouteDot(Guest& g, float ax, float ay, float az, float bx, float by, float bz) {
   g.ctx.fpscr.enableFlushModeUnconditional();
@@ -3233,7 +3281,6 @@ float SliceFraction(Guest& g, const game::track_route::Place* place, const Vecto
 // --- Front end cameras ---
 
 // Draw state the front end views set (writable).
-constexpr uint32_t kRenderApp = 0x826AA880;
 constexpr uint32_t kCommandList = 0x8296DD78;
 constexpr uint32_t kDrawRenderer = 0x8296DD7C;
 constexpr uint32_t kDrawFloat = 0x8296DD54;
@@ -3249,13 +3296,10 @@ const Matrix kIdentity{{1.0f, 0.0f, 0.0f, 0.0f},
                        {0.0f, 0.0f, 0.0f, 1.0f}};
 
 void SetDrawTargets(Guest& g) {
-  constexpr uint32_t kSceneSlot = 8;
-  constexpr uint32_t kTargetSlot = 1;
-  constexpr uint32_t kRendererSlot = 2;
-  const uint32_t scene = g.CallVirtual(At<void>(*At<u32_be>(kRenderApp)), kSceneSlot);
-  const uint32_t renderer = g.CallVirtual(At<void>(scene), kRendererSlot);
-  const uint32_t scene_2 = g.CallVirtual(At<void>(*At<u32_be>(kRenderApp)), kSceneSlot);
-  const uint32_t commands = g.CallVirtual(At<void>(scene_2), kTargetSlot);
+  const uint32_t scene = g.CallVirtual(At<void>(*At<u32_be>(game::kRenderManager)), game::RenderManagerSlots::kScene);
+  const uint32_t renderer = g.CallVirtual(At<void>(scene), game::RenderSceneSlots::kRenderQueue);
+  const uint32_t scene_2 = g.CallVirtual(At<void>(*At<u32_be>(game::kRenderManager)), game::RenderManagerSlots::kScene);
+  const uint32_t commands = g.CallVirtual(At<void>(scene_2), game::RenderSceneSlots::kCommandList);
   *At<u32_be>(kCommandList) = commands;
   *At<u32_be>(kDrawRenderer) = renderer;
   *At<f32_be>(kDrawFloat) = 0.0f;
@@ -3297,12 +3341,9 @@ void GarageCameraUpdate(Guest& g, game::GarageCamera* camera) {
   frame->eye.z = cos_yaw * frame->eye.z;
   const float zoom = kZoomWidth / Trig(g, sub_8258E2F0, camera->field_of_view * kDegreesToRadians);  // tan
   camera->zoom = zoom;
-  g.ctx.f1.f64 = double(zoom);
-  g.Call(sub_820AAE48, viewport);  // Viewport::SetZoom
-  g.ctx.f1.f64 = double(kFrontEndNearClip);
-  g.Call(sub_820AA320, viewport);  // Viewport::SetNearClip
-  g.ctx.f1.f64 = double(float(camera->roll));
-  g.Call(sub_820AA288, viewport);  // Viewport::SetRoll
+  game::ViewportSetZoom(g, viewport, zoom);
+  game::ViewportSetNearClip(kFrontEndNearClip);
+  game::ViewportSetRoll(viewport, float(camera->roll));
   frame->identity = kIdentity;
   frame->placement = frame->identity;
   frame->placement.position.x = camera->position.x;
@@ -3310,9 +3351,9 @@ void GarageCameraUpdate(Guest& g, game::GarageCamera* camera) {
   frame->placement.position.z = camera->position.z;
   g.Call(sub_820AB518, &frame->eye, &frame->placement, &frame->eye);  // Vec4::Transform
   g.Call(sub_820AB518, &frame->target, &frame->placement, &frame->target);
-  g.Call(sub_820AAF20, viewport, &frame->eye, &frame->target);  // Viewport::LookAt
-  g.Call(sub_820AA460, kMainPass, 0u, 0u);  // CameraPass::SetFromViewport
-  g.Call(sub_820A0B50, kMainPass);          // CameraPass::Enable
+  game::ViewportLookAt(g, viewport, &frame->eye, &frame->target);  // Viewport::LookAt
+  game::CameraPassSetFromViewport(g, At<game::CameraPass>(kMainPass), 0, 0);
+  game::CameraPassEnable(At<game::CameraPass>(kMainPass));          // CameraPass::Enable
   *At<Vector>(kSceneEye) = frame->eye;
 }
 
@@ -3324,7 +3365,7 @@ struct GarageCameraPreset {
   f32_be field_of_view;  // Degrees.
   Vector turn;           // To the camera's +240 (its z the roll).
   Vector position;       // Where the camera orbits.
-  Vector stage_point;    // To GarageStage::preset_point.
+  Vector stage_point;    // To the stage's pose angles.
 };
 GUEST_OFFSET(GarageCameraPreset, turn, 16);
 GUEST_SIZE(GarageCameraPreset, 64);
@@ -3346,11 +3387,11 @@ void GarageSetCameraPreset(Guest& g, game::GarageStage* stage, int32_t preset,
     return;
   }
   const game::SceneModel* model =
-      At<game::SceneModel>(g.Call(sub_820C59D8, *At<u32_be>(kCarScene), kStagePool, scene_model));
+      At<game::SceneModel>((AddressOf(game::CarScenePoolObject(At<game::CarScene>(*At<u32_be>(kCarScene)), kStagePool, scene_model))));
   const uint32_t block = uint32_t(int32_t(model->record.car.unknown_0));  // The car's model block.
   const uint32_t loaded =
-      *guest::Element<u32_be>(stage->camera_preset_table, block * kPresetsPerBlock + uint32_t(preset));
-  const uint32_t address = loaded < stage->camera_preset_count ? uint32_t(stage->camera_presets[loaded]) : 0u;
+      *guest::Element<u32_be>(stage->camera.preset_table, block * kPresetsPerBlock + uint32_t(preset));
+  const uint32_t address = loaded < stage->camera.preset_count ? uint32_t(stage->camera.presets[loaded]) : 0u;
   const GarageCameraPreset* source = At<GarageCameraPreset>(address);
   camera->pitch = source->pitch;
   camera->distance = source->distance;
@@ -3358,13 +3399,55 @@ void GarageSetCameraPreset(Guest& g, game::GarageStage* stage, int32_t preset,
   camera->zoom = kZoomWidth / Trig(g, sub_8258E2F0, source->field_of_view * kDegreesToRadians);  // tan
   camera->position = source->position;
   std::memcpy(reinterpret_cast<uint8_t*>(camera) + kGarageCameraTurn, &source->turn, sizeof(Vector));
-  stage->preset_point = source->stage_point;
+  stage->pose.angles = source->stage_point;
   stage->pending_camera_preset = -1;
   game::NoteCameraCut(game::CameraCut::kGaragePreset);
 }
 
+// The TV cameras' fixed camera (Member13360's +448): its eye at +1072 and a
+// divisor for the zoom at +1088.
+struct TvFixedCamera {
+  uint8_t unknown_0[1072];
+  Vector eye;
+  f32_be zoom_divisor;
+};
+GUEST_OFFSET(TvFixedCamera, eye, 1072);
+GUEST_OFFSET(TvFixedCamera, zoom_divisor, 1088);
+
+// TvCameras::StepFixed (sub_82150D70): the fixed camera's view: no roll, its
+// zoom, its eye, looking at the car half a unit up; the viewport set from it
+// as TvCamera::Step sets it.
+void TvStepFixed(Guest& g, game::Member13360* tv) {
+  constexpr float kZoomScale = 32000.0f;  // 0x820027F0
+  constexpr float kLookUp = 0.5f;         // 0x82001BDC
+  const TvFixedCamera* fixed = At<TvFixedCamera>(tv->unknown_448);
+  Scalar(g);
+  tv->view.roll = kZero;
+  tv->view.fov = kZoomScale / float(fixed->zoom_divisor);
+  tv->view.eye = fixed->eye;
+  const game::CameraTarget* target = &tv->object.target;
+  const float y = float(target->position.y) + kLookUp;
+  tv->view.target.x = target->position.x;
+  tv->view.target.y = y;
+  tv->view.target.z = target->position.z;
+  tv->view.target.w = target->position.w;
+
+  Viewport* viewport = At<Viewport>(tv->object.viewport);
+  game::ViewportSetZoom(g, viewport, float(tv->view.fov));
+  Scalar(g);
+  viewport = At<Viewport>(tv->object.viewport);
+  game::ViewportSetNearClip((viewport->unknown_1868 / viewport->unknown_1864) * tv->view.fov);
+  game::ViewportSetRoll(At<Viewport>(tv->object.viewport), float(tv->view.roll));
+  Scalar(g);
+  At<Viewport>(tv->object.viewport)->eye = tv->view.eye;
+  At<Viewport>(tv->object.viewport)->target = tv->view.target;
+  viewport = At<Viewport>(tv->object.viewport);
+  viewport->up = viewport->up_offset;
+  At<Viewport>(tv->object.viewport)->reflection_center = target->position;
+}
+
 // CourseView::Draw (sub_82225DE0)
-void CourseViewDraw(Guest& g, game::CourseView* view) {
+void CourseViewDraw(Guest& g, game::LocationScreen* screen) {
   struct Frame {
     uint8_t linkage[80];
     Vector origin;
@@ -3377,20 +3460,16 @@ void CourseViewDraw(Guest& g, game::CourseView* view) {
   Viewport* viewport = GetViewports()->players[0];
   frame->up = {0.0f, 1.0f, 0.0f, 1.0f};
   frame->origin = {0.0f, 0.0f, 0.0f, 1.0f};
-  g.Call(sub_820A0B50, kMainPass);  // CameraPass::Enable
-  g.Call(sub_820AAE00, viewport, &view->eye, &view->target, &frame->up,
-         &frame->origin);  // Viewport::LookAtUp
-  g.ctx.f1.f64 = double(kFrontEndNearClip);
-  g.Call(sub_820AA320, viewport);  // Viewport::SetNearClip
+  game::CameraPassEnable(At<game::CameraPass>(kMainPass));  // CameraPass::Enable
+  game::ViewportSet(g, viewport, &screen->view.eye, &screen->view.target, &frame->up, &frame->origin);
+  game::ViewportSetNearClip(kFrontEndNearClip);
   viewport->views[0].unknown_72 = kCourseViewFar;
-  g.ctx.f1.f64 = double(float(view->roll));
-  g.Call(sub_820AA288, viewport);  // Viewport::SetRoll
-  g.ctx.f1.f64 = double(float(view->zoom));
-  g.Call(sub_820AAE48, viewport);  // Viewport::SetZoom
+  game::ViewportSetRoll(viewport, float(screen->view.roll));
+  game::ViewportSetZoom(g, viewport, float(screen->view.zoom));
   g.Call(sub_8209F998);
   g.Call(sub_8209F9F8);
-  g.Call(sub_820F4428, uint32_t(view->scenery));
-  g.Call(sub_820F5F48, uint32_t(view->scenery));  // Scenery::Draw (wrapped)
+  game::SceneryUpdate(g, At<game::SceneryManager>(uint32_t(screen->scenery)));
+  g.Call(sub_820F5F48, uint32_t(screen->scenery));  // Scenery::Draw (wrapped)
 }
 
 // --- CameraDirector::InitStates ---
@@ -3461,16 +3540,141 @@ uint32_t game::camera_modes::ScriptedCameraStart(Guest& g, Member56896* scripted
 }
 
 // CameraDirector::InitStates: handlers are member functions with adjustment 0.
-void game::camera_modes::InitDirectorStates(RaceModeMember* director) {
+void game::camera_modes::InitDirectorStates(Guest& g, RaceModeMember* director) {
+  static constexpr game::FunctorSlots kSlots[] = {
+      {580, 836}, {452, 1348}, {196, 900}, {1956, 1604}, {2212, 772}, {708, 1412}, {260, 1028},
+      {2020, 1732}, {2148, 1092}, {516, 1476}, {1892, 1156}, {324, 1668}, {644, 1220}, {388, 1540},
+      {100, 1284}, {132, 1796}, {1924, 804}, {1988, 868}, {164, 932}, {2052, 996}, {2116, 1060},
+      {2180, 1124}, {228, 1188}, {292, 1252}, {2244, 1316}, {2084, 1380}, {356, 1444},
+      {1860, 1508}, {420, 1572}, {484, 1636}, {548, 1700}, {612, 1764}, {676, 1828}, {740, 964}};
   director->machine.state = RaceState::kStart;
-  AddTransitions(&director->machine, AddressOf(director), director::kTransitions,
-                 HandlerVtables::kAdjusted);
+  AddTransitionsOnFrame(g, &director->machine, AddressOf(director), director::kTransitions, kSlots,
+                        std::size(director::kTransitions), 2368, HandlerVtables::kAdjusted);
   director->camera_mode = 0;
   director->saved_view = 0;
   director->start_view = 0;
 }
 
 // --- Overrides ---
+
+namespace game {
+
+CameraAnimations* TheCameraAnimations() { return At<CameraAnimations>(game::kCameraAnimations); }
+
+void ScriptedNextCamera(game::Member56896* scripted) {
+  g_scripted_cut_pending[AddressOf(scripted)] = true;
+  game::ScriptedShot* shot = CurrentShot(scripted);
+  if (shot == nullptr) {
+    return;
+  }
+  shot->time += 1;
+  StepShotFades(shot, 1);
+}
+
+void ScriptedPreviousCamera(game::Member56896* scripted) {
+  g_scripted_cut_pending[AddressOf(scripted)] = true;
+  game::ScriptedShot* shot = CurrentShot(scripted);
+  if (shot == nullptr || shot->time <= 0) {
+    return;
+  }
+  shot->time -= 1;
+  StepShotFades(shot, -1);
+}
+
+// CameraTarget::Track (sub_82151358)
+void CameraTargetTrack(Guest& g, game::CameraTarget* target, game::Vehicle* vehicle) {
+  if (vehicle == nullptr) {
+    return;
+  }
+  target->last_position = target->position;
+  target->last_center = target->center;
+  g.Call(sub_820A0E18, &target->last_rotation, &target->rotation);  // Matrix::Copy
+  target->last_turn = target->turn;
+  game::RigidBody* body = vehicle->dynamics.body;
+  const Matrix body_matrix = *At<Matrix>(g.Call(sub_820B67D0, body));  // RigidBody::Matrix
+  Scalar(g);
+  target->position.x = body_matrix.position.x;
+  target->position.y = body_matrix.position.y;
+  target->position.z = body_matrix.position.z;
+  target->position.w = kOne;
+  // Rear wheel mount points, read through the guest Vec4::Copy.
+  constexpr uint32_t kFrameBytes = 256;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  Vector* copy = At<Vector>(frame.Local(80));
+  copy->w = kZero;
+  float sum_x = kZero, sum_y = kZero, sum_z = kZero;
+  for (int wheel = 2; wheel < 4; wheel++) {
+    *copy = *(&vehicle->dynamics.wheels[wheel].mount_point);  // Vec4::Copy
+    Scalar(g);
+    sum_x = sum_x + copy->x;
+    sum_y = sum_y + copy->y;
+    sum_z = sum_z + copy->z;
+  }
+  target->center.w = kOne;
+  target->center.x = sum_x * kHalf;
+  target->center.y = sum_y * kHalf;
+  target->center.z = sum_z * kHalf;
+  const Vector turn = *At<Vector>(g.Call(sub_820B6710, vehicle->dynamics.body));  // RigidBody::Field80
+  Scalar(g);
+  target->turn = turn;
+  StoreIdentity(AddressOf(&target->rotation));
+  MatrixFromQuat(g, &target->rotation, target->turn);
+  const uint32_t position = g.Call(sub_820BFFA0, vehicle);  // Vehicle::Identity
+  (&target->route_position)->CopyFrom(*At<RoutePosition>(position));   // RoutePosition::Copy
+}
+
+// TvCamera::Track (sub_82154918): while another view shows. Once one listed
+// zone is held, no more are requested, as the game does.
+void TvCameraTrack(Guest& g, game::Member13360* tv, uint32_t place) {
+  constexpr uint32_t kFrameBytes = 496;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  ZoneList& zones = *At<ZoneList>(frame.Local(96));
+  zones.Reset();
+  for (uint32_t i = 0; i < tv->zone_count; i++) {
+    if ((game::RouteRangeUpdate(&tv->ranges[i], *At<RoutePoint>(place))) != 0) {  // RouteRange::Update
+      zones.Insert(i32_be(int32_t(i)), uint32_t(int32_t(zones.count)));  // List40::Insert
+    }
+  }
+  bool held = false;
+  const uint32_t listed = uint32_t(int32_t(zones.count));
+  for (uint32_t n = 0; n < listed; n++) {
+    const uint32_t zone = *zones.ItemAtPosition(n);
+    for (const Buffer28& buffer : tv->buffers) {
+      if (uint32_t(int32_t(buffer.unknown_12)) == zone) {
+        held = true;
+        break;
+      }
+    }
+    if (held) {
+      continue;
+    }
+    for (Buffer28& buffer : tv->buffers) {
+      if (buffer.unknown_24 == kBufferEmpty || buffer.unknown_24 == kBufferLoaded) {
+        PathRequest(g, &buffer, int32_t(zone));
+        break;
+      }
+    }
+  }
+}
+
+float CameraZoomFromFov(Guest& g, double degrees, double width) {
+  return ::ZoomFromFov(g, degrees, width);
+}
+
+void ChaseCameraStart(Guest& g, GameObject384* chase, uint32_t viewport, uint32_t car) {
+  ::ChaseConstruct(g, chase, viewport, car);
+}
+void HoodCameraStart(Guest& g, GameObject1104* hood, uint32_t viewport, uint32_t car) {
+  ::HoodConstruct(g, hood, viewport, car);
+}
+void IntroCameraStart(Guest& g, Member67760* intro, uint32_t viewport, uint32_t car) {
+  ::IntroConstruct(g, intro, viewport, car);
+}
+void TvCamerasStart(Guest& g, Member13360* tv, uint32_t viewport, uint32_t car) {
+  ::TvConstruct(g, tv, viewport, car);
+}
+
+}  // namespace game
 
 // CameraPath::FixTriple: r3 three values, r4 the curves.
 extern "C" REX_FUNC(sub_820ABE20) {
@@ -3514,7 +3718,7 @@ extern "C" REX_FUNC(sub_82291488) {
 extern "C" REX_FUNC(sub_820AC018) {
   SBX_CAMERA_MODES_FALLBACK(sub_820AC018)
   Scalar(g);
-  ctx.f1.f64 = double(CurveEvaluate(At<CurveKey>(ctx.r4.u32), ctx.f1.f64));
+  ctx.f1.f64 = double(CurveEvaluate(g, At<CurveKey>(ctx.r4.u32), ctx.f1.f64));
 }
 
 // Key::Value: r3 the value, f1 t. f1 the value.
@@ -3593,7 +3797,7 @@ extern "C" REX_FUNC(sub_8214E708) {
 // CameraAnims::Clear
 extern "C" REX_FUNC(sub_8214E6E8) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214E6E8)
-  Animations()->count = 0;
+  TheCameraAnimations()->count = 0;
 }
 
 // CameraAnims::Find: r3 the asset. r3 its objects, or 0.
@@ -3700,7 +3904,7 @@ extern "C" REX_FUNC(sub_8214EEF8) {
 // CameraDirector::InitStates: r3 the director.
 extern "C" REX_FUNC(sub_82157950) {
   SBX_CAMERA_MODES_FALLBACK(sub_82157950)
-  game::camera_modes::InitDirectorStates(At<RaceModeMember>(ctx.r3.u32));
+  game::camera_modes::InitDirectorStates(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::SetState3: r3 the director.
@@ -3775,7 +3979,7 @@ void hooks::NativeCameraModes_CourseViewDraw(PPCContext& ctx, uint8_t* base) {
     return;
   }
   Guest g(ctx, base);
-  CourseViewDraw(g, At<game::CourseView>(ctx.r3.u32));
+  CourseViewDraw(g, At<game::LocationScreen>(ctx.r3.u32));
 }
 
 // RivalLogo::Play and Close: r3 the logo.
@@ -3910,7 +4114,7 @@ extern "C" REX_FUNC(sub_82150BA0) {
 // CameraTarget::Track: r3 the camera's target, r4 the car (0 none).
 extern "C" REX_FUNC(sub_82151358) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151358)
-  TargetTrack(g, At<game::CameraTarget>(ctx.r3.u32), At<game::Vehicle>(ctx.r4.u32));
+  CameraTargetTrack(g, At<game::CameraTarget>(ctx.r3.u32), At<game::Vehicle>(ctx.r4.u32));
 }
 
 // CameraAnim::Matrix: r4 the object, r5 out, r6 the frame.
@@ -3934,7 +4138,7 @@ extern "C" REX_FUNC(sub_821542E0) {
 // TvCamera::Track: r3 the TV cameras, r4 &the place (the shown camera's).
 extern "C" REX_FUNC(sub_82154918) {
   SBX_CAMERA_MODES_FALLBACK(sub_82154918)
-  TvTrack(g, At<game::Member13360>(ctx.r3.u32), ctx.r4.u32);
+  TvCameraTrack(g, At<game::Member13360>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ScriptedShot::Step: r3 the shot, r4 the view out. r3 its flags.
@@ -4060,4 +4264,24 @@ extern "C" REX_FUNC(sub_82153BE0) {
 extern "C" REX_FUNC(sub_82153CA8) {
   SBX_CAMERA_MODES_FALLBACK(sub_82153CA8)
   ScriptedPreviousCamera(At<game::Member56896>(ctx.r3.u32));
+}
+
+// TvCameras::Update (slot 0): the chase camera inside runs (its slot 0),
+// then the trackside step, or the fixed camera's when +448 is set.
+extern "C" REX_FUNC(sub_82157380) {
+  SBX_CAMERA_MODES_FALLBACK(sub_82157380)
+  game::Member13360* tv = At<game::Member13360>(ctx.r3.u32);
+  guest::StackFrame frame(g.ctx, 96);  // The original's.
+  g.CallVirtual(&tv->unknown_43136, 0);
+  if (tv->unknown_448 != 0) {
+    TvStepFixed(g, tv);
+  } else {
+    TvStep(g, tv);
+  }
+}
+
+// TvCameras::StepFixed: r3 the TV cameras.
+extern "C" REX_FUNC(sub_82150D70) {
+  SBX_CAMERA_MODES_FALLBACK(sub_82150D70)
+  TvStepFixed(g, At<game::Member13360>(ctx.r3.u32));
 }

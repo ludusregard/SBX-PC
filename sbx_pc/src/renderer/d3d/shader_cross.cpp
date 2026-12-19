@@ -4,7 +4,6 @@
 
 #include <spirv_hlsl.hpp>
 
-#include <fmt/format.h>
 
 #include <bit>
 #include <cctype>
@@ -14,6 +13,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <format>
 
 namespace renderer::gpu::d3d {
 namespace {
@@ -339,9 +339,9 @@ std::string WideLineGeometryShader(const std::string& vertex, float width, const
     return {};
   }
   // The quad's half width in clip space per axis: width / 2 pixels.
-  const std::string half = fmt::format("float2({:.9g}, {:.9g})", width / target[0],
+  const std::string half = std::format("float2({:.9g}, {:.9g})", width / target[0],
                                        width / target[1]);
-  return vertex.substr(begin, end - begin) + fmt::format(R"(
+  return vertex.substr(begin, end - begin) + std::format(R"(
 
 [maxvertexcount(4)]
 void main(line SPIRV_Cross_Output v[2], inout TriangleStream<SPIRV_Cross_Output> quad)
@@ -371,7 +371,7 @@ void main(line SPIRV_Cross_Output v[2], inout TriangleStream<SPIRV_Cross_Output>
 
 std::string ShaderProfile(uint32_t stage, uint32_t shader_model) {
   const char* kind = (stage & kStageVertex) ? "vs" : (stage & kStagePixel) ? "ps" : "cs";
-  return fmt::format("{}_{}_{}", kind, shader_model / 10, shader_model % 10);
+  return std::format("{}_{}_{}", kind, shader_model / 10, shader_model % 10);
 }
 
 std::vector<Define> SpecializationDefines(const uint32_t* ids_and_values, size_t count,
@@ -407,11 +407,11 @@ std::vector<Define> SpecializationDefines(const uint32_t* ids_and_values, size_t
     std::string text;
     if (float_spec_ids.count(id)) {
       const float f = std::bit_cast<float>(value);
-      text = std::isfinite(f) ? fmt::format("{:.9g}", f) : fmt::format("asfloat({}u)", value);
+      text = std::isfinite(f) ? std::format("{:.9g}", f) : std::format("asfloat({}u)", value);
     } else {
-      text = fmt::format("{}", value);
+      text = std::format("{}", value);
     }
-    defines.push_back({fmt::format("SPIRV_CROSS_CONSTANT_ID_{}", id), text});
+    defines.push_back({std::format("SPIRV_CROSS_CONSTANT_ID_{}", id), text});
   }
   return defines;
 }

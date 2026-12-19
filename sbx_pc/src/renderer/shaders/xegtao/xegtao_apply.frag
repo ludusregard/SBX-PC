@@ -1,5 +1,5 @@
 #version 450
-// --ao (passes.cpp, ApplyXeGTAO): applies the AO to the 3D view, but not
+// --ao (passes_ao.cpp, ApplyXeGTAO): applies the AO to the 3D view, but not
 // to the light target's additive light (glow planes, emissive lights, flares):
 // color * ao + light * (1 - ao). The pipeline blends src + dst * src alpha,
 // so this outputs light * (1 - ao) with ao as alpha.

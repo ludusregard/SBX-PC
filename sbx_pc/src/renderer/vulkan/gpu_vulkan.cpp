@@ -567,12 +567,34 @@ void VulkanCommandList::UpdateBuffer(Buffer* buffer, uint64_t offset, uint64_t s
   vk::vkCmdUpdateBuffer(commands_, BufferOf(buffer), offset, size, data);
 }
 
+void VulkanCommandList::CopyBuffer(Buffer* src, Buffer* dst, std::span<const BufferCopy> regions) {
+  if (regions.empty()) {
+    return;
+  }
+  std::vector<VkBufferCopy> copies;
+  copies.reserve(regions.size());
+  for (const BufferCopy& region : regions) {
+    copies.push_back({region.src_offset, region.dst_offset, region.size});
+  }
+  vk::vkCmdCopyBuffer(commands_, BufferOf(src), BufferOf(dst), uint32_t(copies.size()),
+                      copies.data());
+}
+
 void VulkanCommandList::FillBuffer(Buffer* buffer, uint64_t offset, uint64_t size, uint32_t value) {
   vk::vkCmdFillBuffer(commands_, BufferOf(buffer), offset,
                       size == UINT64_MAX ? VK_WHOLE_SIZE : size, value);
 }
 
 // ---- The device ----
+
+void VulkanCommandList::ResetTimestamps(TimestampPool* pool, uint32_t first, uint32_t count) {
+  vk::vkCmdResetQueryPool(commands_, static_cast<VulkanTimestampPool*>(pool)->pool, first, count);
+}
+
+void VulkanCommandList::WriteTimestamp(TimestampPool* pool, uint32_t index) {
+  vk::vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                          static_cast<VulkanTimestampPool*>(pool)->pool, index);
+}
 
 VulkanDevice::VulkanDevice(const DeviceContext& context) : context_(context) {
   vk::vkGetPhysicalDeviceMemoryProperties(context.physical_device, &memory_properties_);
@@ -609,6 +631,16 @@ VulkanDevice::VulkanDevice(const DeviceContext& context) : context_(context) {
   pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   pool_info.queueFamilyIndex = context.queue_family;
   vk::vkCreateCommandPool(context.device, &pool_info, nullptr, &immediate_pool_);
+  // GPU timing, where the queue's family keeps timestamps.
+  uint32_t families = 0;
+  vk::vkGetPhysicalDeviceQueueFamilyProperties(context.physical_device, &families, nullptr);
+  std::vector<VkQueueFamilyProperties> family_properties(families);
+  vk::vkGetPhysicalDeviceQueueFamilyProperties(context.physical_device, &families,
+                                               family_properties.data());
+  if (context.queue_family < families && properties.limits.timestampPeriod > 0) {
+    timestamp_bits_ = family_properties[context.queue_family].timestampValidBits;
+    timestamp_period_ = timestamp_bits_ ? double(properties.limits.timestampPeriod) : 0.0;
+  }
 }
 
 VulkanDevice::~VulkanDevice() {
@@ -1220,6 +1252,49 @@ void VulkanDevice::SubmitImmediate(CommandList* list) {
   vk::vkResetCommandPool(context_.device, immediate_pool_, 0);
   immediate_.set(VK_NULL_HANDLE);
   immediate_mutex_.unlock();
+}
+
+TimestampPool* VulkanDevice::DoCreateTimestampPool(uint32_t count) {
+  if (timestamp_period_ <= 0 || count == 0) {
+    return nullptr;
+  }
+  VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+  info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  info.queryCount = count;
+  VkQueryPool pool = VK_NULL_HANDLE;
+  if (vk::vkCreateQueryPool(device(), &info, nullptr, &pool) != VK_SUCCESS) {
+    return nullptr;
+  }
+  auto* out = new VulkanTimestampPool;
+  out->pool = pool;
+  out->count_ = count;
+  out->period_ns_ = timestamp_period_;
+  out->mask = timestamp_bits_ >= 64 ? ~0ull : (1ull << timestamp_bits_) - 1;
+  return out;
+}
+
+void VulkanDevice::DoDestroy(TimestampPool* pool) {
+  if (auto* p = static_cast<VulkanTimestampPool*>(pool)) {
+    vk::vkDestroyQueryPool(device(), p->pool, nullptr);
+    delete p;
+  }
+}
+
+bool VulkanDevice::ReadTimestamps(TimestampPool* pool, uint32_t first, uint32_t count,
+                                  uint64_t* ticks) {
+  auto* p = static_cast<VulkanTimestampPool*>(pool);
+  if (!p || count == 0 || first + count > p->count()) {
+    return false;
+  }
+  // Not waited for: the caller reads after the lists' fence.
+  if (vk::vkGetQueryPoolResults(device(), p->pool, first, count, count * sizeof(uint64_t), ticks,
+                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+    return false;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    ticks[i] &= p->mask;
+  }
+  return true;
 }
 
 void VulkanDevice::WaitIdle() {

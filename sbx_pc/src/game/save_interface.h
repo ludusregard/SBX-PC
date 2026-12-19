@@ -46,19 +46,27 @@ struct SaveSlot {
   static constexpr uint32_t kDiskFull = 112;
 
   u32_be vtable;
-  uint8_t unknown_4[32];
+  uint8_t unknown_4[4];
+  uint8_t selector_overlapped[28];  // The device selector's.
   u32_be device;  // 0 for none.
   guest::be<uint64_t> free_bytes;
-  uint8_t unknown_48[32];
+  uint8_t enumerate_overlapped[28];
+  u32_be enumerate_handle;
   u32_be saves;       // ContentData array.
   u32_be save_flags;  // A word per save: 1 when it couldn't be opened.
-  uint8_t unknown_88[8];
+  u32_be enumerate_bytes;  // The enumeration's buffer size.
+  u32_be enumerate_found;  // Saves the enumeration returned.
   u32_be enumerate_step;  // 1 enumerate, 2 wait.
   uint8_t open_overlapped[28];  // The open of the save being checked.
   u32_be check_step;  // 1 set flags, 2 open, 3 wait for the open, 4 wait for the close.
   u32_be check_item;
   uint8_t content_overlapped[28];  // The content's close or delete.
-  uint8_t unknown_164[308];
+  // The content data (308 bytes) handed to the delete.
+  u32_be content_device;
+  u32_be content_type;
+  guest::u16_be content_display_name[128];
+  char content_file_name[42];
+  uint8_t unknown_470[2];
   uint8_t file_overlapped[20];
   u32_be file_event;   // 0 for none.
   i32_be file_handle;  // -1 for none.
@@ -88,6 +96,12 @@ GUEST_OFFSET(SaveSlot, enumerate_step, 96);
 GUEST_OFFSET(SaveSlot, open_overlapped, 100);
 GUEST_OFFSET(SaveSlot, check_step, 128);
 GUEST_OFFSET(SaveSlot, content_overlapped, 136);
+GUEST_OFFSET(SaveSlot, selector_overlapped, 8);
+GUEST_OFFSET(SaveSlot, enumerate_overlapped, 48);
+GUEST_OFFSET(SaveSlot, enumerate_handle, 76);
+GUEST_OFFSET(SaveSlot, enumerate_bytes, 88);
+GUEST_OFFSET(SaveSlot, content_device, 164);
+GUEST_OFFSET(SaveSlot, content_file_name, 428);
 GUEST_OFFSET(SaveSlot, file_overlapped, 472);
 GUEST_OFFSET(SaveSlot, file_event, 492);
 GUEST_OFFSET(SaveSlot, file_handle, 496);
@@ -103,20 +117,58 @@ GUEST_OFFSET(SaveSlot, save_count, 984);
 GUEST_OFFSET(SaveSlot, state, 988);
 GUEST_OFFSET(SaveSlot, failure, 992);
 
+// A user's record (Users::records).
 struct UserRecord {
-  uint8_t unknown_0[8];
+  // Sign-in state: 0 none, 1 local, 2 online (XUserGetSigninState's).
   u32_be signed_in;
-  uint8_t unknown_12[28];
+  uint8_t unknown_4[4];
+  guest::be<uint64_t> id;  // The user's id (an XUID).
+  char profile_name[16];
+  uint8_t online;  // Signed in online.
+  uint8_t unknown_33[7];
 };
 GUEST_SIZE(UserRecord, 40);
+GUEST_OFFSET(UserRecord, id, 8);
+GUEST_OFFSET(UserRecord, profile_name, 16);
+GUEST_OFFSET(UserRecord, online, 32);
 
-struct Users {
-  UserRecord records[5];
-  i32_be controllers[4];
-  u32_be count;
+// A user signed in online (Users::online_users).
+struct OnlineUser {
+  u32_be record;  // The user's UserRecord::signed_in.
+  i32_be user;
 };
+GUEST_SIZE(OnlineUser, 8);
+
+// The signed-in users (256 bytes, Users::Users sub_82099FE0; vtable
+// 0x82000F98: slot 1 the count, slot 2 a user's controller).
+struct Users {
+  static constexpr uint32_t kCountSlot = 1;
+  static constexpr uint32_t kSignedInSlot = 2;
+
+  u32_be vtable;
+  uint8_t unknown_4[4];
+  UserRecord records[4];
+  OnlineUser online_users[4];
+  i32_be controllers[4];  // The signed-in users, in order.
+  u32_be count;
+  u32_be online_count;
+  u32_be tick_key;      // Its run-loop tick handler's key.
+  u32_be listener_key;  // Its run-loop listener's key.
+  u32_be interface;        // The set-up's (the framework's).
+  u32_be no_listener;      // 1 when the notification listener couldn't be made.
+  u32_be listener;         // Sign-in and invite notifications.
+  u32_be sign_in_changed;  // Set by each sign-in change.
+  u32_be invite_accepted;  // Set by an accepted invite (Xbox Live: XN_LIVE_INVITE_ACCEPTED).
+  u32_be invite_user;      // The user who accepted it.
+};
+GUEST_SIZE(Users, 256);
+GUEST_OFFSET(Users, records, 8);
+GUEST_OFFSET(Users, online_users, 168);
 GUEST_OFFSET(Users, controllers, 200);
 GUEST_OFFSET(Users, count, 216);
+GUEST_OFFSET(Users, online_count, 220);
+GUEST_OFFSET(Users, listener, 240);
+GUEST_OFFSET(Users, invite_user, 252);
 
 // The app's save devices service. Its vtable slots are the save interface's
 // calls.
@@ -141,7 +193,7 @@ struct SaveDevices {
   u32_be vtable;
   u32_be tick_key;      // Key in the run loop's tick handlers.
   u32_be listener_key;  // Key in the run loop's listeners.
-  u32_be unknown_12;
+  u32_be unknown_12;  // The framework: its slot 1 gives the Users.
   char root_name[28];
   u32_be slots;  // SaveSlot array, with a SlotArrayHeader before it.
   i32_be slot_count;
@@ -201,11 +253,13 @@ GUEST_SIZE(LocalTime, 16);
 
 // An enumerated save (XCONTENT_DATA, 308 bytes).
 struct ContentData {
-  uint8_t unknown_0[8];
+  u32_be device_id;
+  u32_be content_type;  // 1 for saves.
   guest::u16_be display_name[128];
   char file_name[42];
   uint8_t unknown_306[2];
 };
+GUEST_OFFSET(ContentData, content_type, 4);
 GUEST_OFFSET(ContentData, file_name, 264);
 GUEST_SIZE(ContentData, 308);
 
@@ -268,5 +322,7 @@ uint32_t FindGameData(guest::Guest& g, uint32_t player);
 
 // SaveBuffers::Destroy (sub_8228CCE0)
 void DestroySaveBuffers(guest::Guest& g);
+void SaveInterfaceInit(guest::Guest& g, uint32_t app);  // sub_820A01A0
+void SaveInterfaceClear();  // sub_820A01F0
 
 }  // namespace game

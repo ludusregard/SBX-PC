@@ -32,7 +32,7 @@
     `dxil.dll` and `dxcapi.h`, extracted into `sbx_pc/thirdparty/dxc/`
     (git-ignored, like `eos_sdk`):
     https://github.com/microsoft/DirectXShaderCompiler/releases (v1.9.2607,
-    July 2026, or newer). The build copies the two DLLs next to `sbx.exe`.
+    July 2026, or newer). The build copies the two DLLs next to `sbx_pc.exe`.
   - SPIRV-Cross: the submodule at `sbx_pc/thirdparty/SPIRV-Cross`
     (`git submodule update --init sbx_pc/thirdparty/SPIRV-Cross`), tag
     `vulkan-sdk-1.4.350.1`.
@@ -58,9 +58,10 @@ From `sbx_pc/`:
 ```bat
 python tools\fix_symlink_stubs.py   rem after a fresh clone or a submodule update
 codegen.bat           rem configure, build rexglue, recompile the XEX, configure again
-build.bat             rem out\build\win-amd64-relwithdebinfo\sbx.exe, then the Linux build in WSL
-run.bat               rem the game, against ..\assets
-run.bat --log_level=debug   rem the same, with debug logging
+build.bat             rem out\build\win-amd64-relwithdebinfo\, the test install, then the Linux build in WSL
+run.bat               rem the launcher in the test install (set up from a disc image, then play)
+run.bat --log_level=debug   rem the same; options go to the launcher
+cleanup.bat           rem the repo's leftovers (Python caches, patch rejects, the runs' logs and settings); asks first
 py build_release.py   rem release\sbx-v<version>-*: Windows .zip, Linux .tar.gz, assets .zip
 ```
 
@@ -70,9 +71,19 @@ py build_release.py   rem release\sbx-v<version>-*: Windows .zip, Linux .tar.gz,
   every time, builds Windows, then Linux (see "Linux" below). The Linux half
   runs only if the Windows build succeeded; `SBX_NO_LINUX=1` skips it. It
   stops if there's no generated code yet (run `codegen.bat` first).
-- `run.bat` runs `out\build\<preset>\sbx.exe` (`SBX_PRESET` picks another
-  build) with `REX_GAME_DATA_ROOT` set to `..\assets`. Options given to it
-  win over `sbx.toml` for that run.
+- After the build, `build.bat` lays out the test install
+  `out\install\<preset>\` as the launcher expects it (`docs/launcher.md`,
+  "Layout"): `sbx.exe` at its root; `SBX\` with `sbx_pc.exe`, every DLL,
+  `eos\` and `game.xml`; `SBX\PATCH_DATA`, `SBX\ADDON_DATA` and
+  `SBX\ASSETS\REMAP` are junctions to the repo's `assets` folders, so edits
+  show without copying. Every build deletes the last runs' `sbx.toml`,
+  `logs\` and `frame_dumps\` there and in the build folder (the shader
+  caches stay). The disc install (`SBX\ASSETS`, `install.xml`) is kept;
+  `SBX_FRESH_INSTALL=1` deletes it too, to test setting up again.
+- `run.bat` opens the launcher there (`SBX_PRESET` picks another build;
+  options go to the launcher, e.g. `--verify`). The engine runs only from an
+  install: it's built with SBX's own `main()` (`SBX_OWN_MAIN`, "Settings"
+  below), which reads the installed image map, never `default.xex`.
 - The renderer is the one the `renderer_api` setting picks: Vulkan by
   default, or D3D12 (next start; `docs/renderer.md`).
 - The SDK is configured with `REXGLUE_USE_VULKAN=ON` and
@@ -95,8 +106,8 @@ From `sbx_pc/`, on Linux or in WSL:
 
 ```sh
 ./setup_linux.sh      # once (Ubuntu 24.04): clang 20, lld, CMake, Ninja, X11/Wayland/audio headers
-./build.sh            # out/build/linux-amd64-relwithdebinfo/sbx
-./run.sh              # the game, against ../assets
+./build.sh            # out/build/linux-amd64-relwithdebinfo/, then the test install
+./run.sh              # the launcher in the test install
 ```
 
 - `build.sh [preset]` takes the `linux-amd64-*` presets in
@@ -121,7 +132,13 @@ From `sbx_pc/`, on Linux or in WSL:
 - The compiler is the newest `clang-<version>` (20 or later) found, else a
   plain `clang` if it's 20 or later. clang 20 is what the SDK's Linux CI
   uses.
-- `run.sh` runs `out/build/<preset>/sbx` (`SBX_PRESET` picks another build).
+- `build.sh` lays out `out/install/<preset>/` as `build.bat` does, with
+  symbolic links in place of the junctions and the `.so` files beside
+  `sbx_pc`. `build.bat` hands `SBX_FRESH_INSTALL` on to it. On a drive that
+  ignores case (a Windows drive seen from WSL) the launcher `sbx` and the
+  folder `SBX` can't both exist, so there the test install goes in
+  `~/sbx_pc_install/<preset>/` instead (`run.sh` finds it).
+- `run.sh` opens the launcher there (`SBX_PRESET` picks another build).
 
 ## Logs
 
@@ -129,13 +146,16 @@ From `sbx_pc/`, on Linux or in WSL:
   `out/build.log`, `out/build_linux.log`. On a failure the scripts show the
   last lines and every "error" line, and `codegen.bat`/`build.bat` wait for
   a key (`SBX_NOPAUSE=1` skips that).
-- The game's logs go to `logs/` next to `sbx.exe`.
+- The game's logs go to `logs/` next to `sbx_pc.exe` (in the test install,
+  `SBX\logs\`). A writer thread writes them in batches (error lines at
+  once, so a crash's lines are in the file); `--log_async=false` writes and
+  flushes each line on the thread logging it.
 - The user runs the game: they play, quit, and say what they saw.
 
 ## Settings
 
-`sbx.toml` next to `sbx.exe`, flat `name = value` lines loaded at every
-start (before `REX_<NAME>` variables and the command line, which win over
+`sbx.toml` next to `sbx_pc.exe`, flat `name = value` lines loaded at every
+start (before `SBX_<NAME>` variables and the command line, which win over
 it). No `[sections]`: the SDK reads `[Input]` + `mnk_mode` as
 `Input_mnk_mode`.
 
@@ -144,37 +164,116 @@ it). No `[sections]`: the SDK reads `[Input]` + `mnk_mode` as
   "description"[, sbx::kRestart])` at file scope, declared elsewhere with
   `SBX_SETTING_DECLARE(type, name)`, read with `SBX_GET(name)`. The tab and
   group place it in F4. `sbx::kRestart` marks one that applies at the next
-  start; the rest apply at once.
+  start; the rest apply at once. `SBX_SETTING_REQUIRES(name, "file", "why")`
+  after the definition names a file under the game data it needs: without it
+  the setting is grayed out in F4 (and in the launcher, from the engine info's
+  `Requires`), the tooltip says why, and the code reading it treats it as off
+  (`SettingBase::available()`).
 - Our arguments are taken off the command line before ReXGlue sees it
-  (Linux `--wrap=main`, Windows a `.CRT$XCY` initializer). ReXGlue still
-  reads the same file for its own cvars (`fullscreen`, `log_level`,
-  `audio_mute`, the input binds) and defers our keys without a warning.
+  (Linux `--wrap=main`, Windows a `.CRT$XCY` initializer). The settings
+  ReXGlue had as cvars (`fullscreen`, `log_level`, `audio_mute`,
+  `audio_maxqframes`, the input binds) are SBX settings now, handed on to
+  the SDK's cvars of the same name while it's linked (`src/base/log_sdk.*`).
+- Environment variables: `SBX_<NAME>`; the old `REX_<NAME>` names are
+  still read, with a warning, for this release.
+- The cut's measures (`log_imports`, `log_originals`, `log_recompiled`)
+  need a build configured with `-DSBX_MEASURE=ON`.
+- The engine's sources compile with a precompiled header of standard
+  headers (`src/precompiled.h`, `-DSBX_PCH=OFF` without it). It holds
+  standard headers only, so each source still includes what it uses; the
+  container check (`check.py`) builds without it unless given `--pch`.
+- SBX's kernel imports (`--sbx_kernel_*`) are built unless
+  `-DSBX_KERNEL_IMPORTS=OFF`: if a build with them can't start (ReXGlue's
+  own answers not found by name), that option leaves the imports ReXGlue's.
+- `SBX_OWN_MAIN` (on, also set in `CMakePresets.json` so older build
+  folders follow) builds SBX's own `main()` (the cut's step 6: no ReXGlue
+  app, runtime or kernel made, no `default.xex` read; needs
+  `SBX_KERNEL_IMPORTS`, not with `SBX_MEASURE`). Install the game again with
+  this version's launcher first (the image map gained the thread-slot field);
+  an old install is refused. `-DSBX_OWN_MAIN=OFF` builds ReXGlue's app
+  instead, which needs `default.xex` in the assets.
 - F4's Save button writes the settings changed in the menu into the file,
   keeping its other lines and comments (`src/base/settings_file.cpp`).
   Restart-only settings changed in F4 are saved for the next start.
-- `run.bat` and `run.sh` make the file on their first run, with the
-  launcher defaults: `fullscreen = true`, `mnk_mode = true`,
-  `new_music_roll = 1` (`run.sh` also `skip_cutscenes = true`).
+- With the launcher's `--profile=<folder>` the profile's `sbx.toml` is read
+  over this one for the player's settings (controls, gameplay, camera,
+  music, online name and region; not the language; `src/base/settings_scope.h`),
+  F4 saves those there, and the saves and unlocks go in the profile's
+  `saves/` and `achievements/` (`src/base/paths.h`; `docs/launcher.md`,
+  "Profiles"). Without it (`run.bat`, `run.sh`)
+  everything is as above.
+- `run.bat`/`run.sh` make the test install's `SBX\sbx.toml` when it's
+  missing, which is after every build: `fullscreen = true`,
+  `mnk_mode = true`, `new_music_roll = 1` (`run.sh` also
+  `skip_cutscenes = true`), every override that's off by default turned on
+  (`native_*`, `sbx_*`) and `sbx_image_map = "on"`.
+
+### ITC (F4: Game / ITC)
+
+Optional behaviors from the sister game, each its own setting, all off:
+
+- `brake_to_reverse`: brake held below 1 km/h without throttle backs up;
+  backing up, throttle above 1 km/h brakes. Only the input record changes, so
+  replays and online play stay exact. The reverse button still works.
+- `disable_speed_cameras`: the free run's eight speed cameras (race mode 2,
+  RaceModeZones; set off above 200 or 250 km/h at their spots) don't start:
+  no red tint, no km/h-over entry in the race entry's factor list, and in the
+  replays' TV view no fixed shot of the spot. A camera already set off runs
+  to its end. Replays play the same either way (the cameras never change the
+  driving; the TV view's shot only pauses playback around it). Online races
+  aren't race mode 2, so they never had them. Needs `native_race_camera`.
+- `speed_camera_shake`: the chase camera's target moves by up to 0.0173 in
+  the view's right and up each tick, from 150 km/h, full at 250. A host
+  generator (the game's rand is untouched), per tick, so frames between
+  ticks blend it. Needs `native_camera_modes`.
+- `replay_filters`: in replays and the attract race each TV camera shot
+  takes a random look on the race's color filter (effect 2): none (the
+  course's own values), black and white, bright or sepia, with the sister
+  game's values. Visual only (a host generator). Needs `native_camera_modes`.
+- `units` (metric / imperial; metric by default): imperial shows mph,
+  miles, hp, lb-ft and lb: the race HUDs' speed and distance left, the
+  speed camera's "over" figure, the user info speeds and mileage, the specs
+  (dealer, garage, car list, spec sheet, power graph, tuning, the type 12
+  car pick), the tuning screen's gear top speeds, and the language's text
+  through unit tags (docs/game_data.md, "Unit tags"). Display only: replays
+  and online play are unchanged. The car cockpit's gauges (needles and
+  digital speed) stay km/h. The HUD's unit word is a picture, from the
+  language's `UNITS/IMPERIAL` TOC (read at start). `speedometer_mph`, the
+  old name, still works: on means imperial.
+
+`pc_hotkeys` (on: F11 or Alt+Enter fullscreen, Ctrl+Q quit, exact modifiers,
+not passed to the key binds) and `exclusive_fullscreen` (off: fullscreen sets
+the display's mode, the closest to `--width`/`--height` if set) are in
+Graphics / Window.
+
+Mouse capture: `mnk_mode` with `mnk_mouse` holds the pointer (relative mode)
+while the window has focus. It lets go while the F4 panels or a system
+dialog are open (the cursor shows and the keys and mouse read neutral for the
+game) and takes it back on the next read after they close.
 
 ## Releases
 
 `py build_release.py [preset]` (default `win-amd64-relwithdebinfo`) asks for
 a version and packages the program only, no game files, in
-`sbx_pc/release/`:
+`sbx_pc/release/`, in the launcher's layout (`docs/launcher.md`, "Layout"):
 
-- `sbx-v<version>-win-amd64.zip`: `sbx.exe` with the DLLs beside it, a
-  plain `run.bat`, a starting `sbx.toml` (`online_backend = "eos"`,
-  `online_log = true`, `online_name = ""`), and `eos/config.ini` when the
-  build has it (else a notice: online play falls back to LAN without the
-  EOS runtime, and `online_backend = eos` won't work without the config).
+- `sbx-v<version>-win-amd64.zip`: the launcher `sbx.exe` and `SDL3rd.dll`
+  at the root; `SBX/` with `sbx_pc.exe`, the DLLs, `game.xml`, a starting
+  `sbx.toml` (`online_backend = "eos"`, `online_log = true`), and `eos/config.ini` when the build has it (else a
+  notice: online play falls back to LAN without the EOS runtime, and
+  `online_backend = eos` won't work without the config).
 - `sbx-v<version>-linux-amd64.tar.gz`, when the matching Linux build
-  exists: `sbx`, its `.so` files and `run.sh` (a tar keeps the executable
-  bits). The Linux debug info is stripped in WSL (about 178 MB down to
-  53 MB); a failed strip leaves them unstripped.
-- `sbx-v<version>-assets.zip`: `PATCH_DATA/` and `ADDON_DATA/`.
+  exists: the same with `sbx` at the root and `sbx_pc` and its `.so` files
+  in `SBX/` (a tar keeps the executable bits). The Linux debug info is
+  stripped in WSL; a failed strip leaves them unstripped.
+- `sbx-v<version>-assets.zip`, to unpack over either: `SBX/PATCH_DATA/`,
+  `SBX/ADDON_DATA/` and `SBX/ASSETS/REMAP/` (without `REMAP` only SBX discs
+  install).
 
-Then it refreshes the Windows test install in `release_test/sbx/`, keeping
-its game files (`data`, `$systemupdate`, `default.xex`).
+Then it refreshes the Windows test install in `release_test/sbx/` with
+copies (not links), keeping its disc install (`SBX/ASSETS` but `REMAP`,
+`SBX/install.xml`); the first time, open `sbx.exe` there and install from a
+disc. The old flat layout's `assets/` folder there is left alone.
 
 ## Game data in the repo
 

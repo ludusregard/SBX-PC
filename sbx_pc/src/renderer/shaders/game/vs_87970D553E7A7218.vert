@@ -26,6 +26,7 @@ layout(constant_id = 102) const uint XE_VF0_STRIDE = 0u;
 layout(constant_id = 103) const uint XE_VF0_FORMAT = 0u;
 layout(constant_id = 104) const uint XE_VF0_FLAGS = 0u;
 layout(constant_id = 105) const int XE_VF0_EXP_ADJUST = 0;
+layout(constant_id = 106) const uint XE_VF0_SWIZZLE = 0x688u;
 // Vertex fetch 1 (instruction 6): defaults until the renderer patches them.
 layout(constant_id = 110) const uint XE_VF1_CONSTANT = 95u;
 layout(constant_id = 111) const int XE_VF1_OFFSET = 0;
@@ -33,6 +34,7 @@ layout(constant_id = 112) const uint XE_VF1_STRIDE = 0u;
 layout(constant_id = 113) const uint XE_VF1_FORMAT = 0u;
 layout(constant_id = 114) const uint XE_VF1_FLAGS = 0u;
 layout(constant_id = 115) const int XE_VF1_EXP_ADJUST = 0;
+layout(constant_id = 116) const uint XE_VF1_SWIZZLE = 0x688u;
 // Vertex fetch 2 (instruction 7): defaults until the renderer patches them.
 layout(constant_id = 120) const uint XE_VF2_CONSTANT = 95u;
 layout(constant_id = 121) const int XE_VF2_OFFSET = 0;
@@ -40,6 +42,7 @@ layout(constant_id = 122) const uint XE_VF2_STRIDE = 0u;
 layout(constant_id = 123) const uint XE_VF2_FORMAT = 0u;
 layout(constant_id = 124) const uint XE_VF2_FLAGS = 0u;
 layout(constant_id = 125) const int XE_VF2_EXP_ADJUST = 0;
+layout(constant_id = 126) const uint XE_VF2_SWIZZLE = 0x688u;
 // Vertex fetch 3 (instruction 8): defaults until the renderer patches them.
 layout(constant_id = 130) const uint XE_VF3_CONSTANT = 95u;
 layout(constant_id = 131) const int XE_VF3_OFFSET = 0;
@@ -47,6 +50,7 @@ layout(constant_id = 132) const uint XE_VF3_STRIDE = 0u;
 layout(constant_id = 133) const uint XE_VF3_FORMAT = 0u;
 layout(constant_id = 134) const uint XE_VF3_FLAGS = 0u;
 layout(constant_id = 135) const int XE_VF3_EXP_ADJUST = 0;
+layout(constant_id = 136) const uint XE_VF3_SWIZZLE = 0x688u;
 // Vertex fetch 4 (instruction 9): defaults until the renderer patches them.
 layout(constant_id = 140) const uint XE_VF4_CONSTANT = 95u;
 layout(constant_id = 141) const int XE_VF4_OFFSET = 0;
@@ -54,6 +58,7 @@ layout(constant_id = 142) const uint XE_VF4_STRIDE = 0u;
 layout(constant_id = 143) const uint XE_VF4_FORMAT = 0u;
 layout(constant_id = 144) const uint XE_VF4_FLAGS = 0u;
 layout(constant_id = 145) const int XE_VF4_EXP_ADJUST = 0;
+layout(constant_id = 146) const uint XE_VF4_SWIZZLE = 0x688u;
 // Vertex fetch 5 (instruction 10): defaults until the renderer patches them.
 layout(constant_id = 150) const uint XE_VF5_CONSTANT = 95u;
 layout(constant_id = 151) const int XE_VF5_OFFSET = 0;
@@ -61,6 +66,7 @@ layout(constant_id = 152) const uint XE_VF5_STRIDE = 0u;
 layout(constant_id = 153) const uint XE_VF5_FORMAT = 0u;
 layout(constant_id = 154) const uint XE_VF5_FLAGS = 0u;
 layout(constant_id = 155) const int XE_VF5_EXP_ADJUST = 0;
+layout(constant_id = 156) const uint XE_VF5_SWIZZLE = 0x688u;
 // Vertex fetch 6 (instruction 11): defaults until the renderer patches them.
 layout(constant_id = 160) const uint XE_VF6_CONSTANT = 95u;
 layout(constant_id = 161) const int XE_VF6_OFFSET = 0;
@@ -68,6 +74,7 @@ layout(constant_id = 162) const uint XE_VF6_STRIDE = 0u;
 layout(constant_id = 163) const uint XE_VF6_FORMAT = 0u;
 layout(constant_id = 164) const uint XE_VF6_FLAGS = 0u;
 layout(constant_id = 165) const int XE_VF6_EXP_ADJUST = 0;
+layout(constant_id = 166) const uint XE_VF6_SWIZZLE = 0x688u;
 // Rectangle list: runs for three corners and makes the fourth.
 layout(constant_id = 2) const bool XE_RECTANGLE_LIST = false;
 
@@ -105,13 +112,13 @@ void xe_shader(float vertex_index) {
   precise vec4 r9 = vec4(0.0);
   bool p = false;
   do {
-    r2 = xe_vfetch(XE_VF0_CONSTANT, XE_VF0_OFFSET, XE_VF0_STRIDE, XE_VF0_FORMAT, XE_VF0_FLAGS, XE_VF0_EXP_ADJUST, r0.x, 15u);
-    r9.xyz = xe_vfetch(XE_VF1_CONSTANT, XE_VF1_OFFSET, XE_VF1_STRIDE, XE_VF1_FORMAT, XE_VF1_FLAGS, XE_VF1_EXP_ADJUST, r0.x, 7u).xyz;
-    r6 = xe_vfetch(XE_VF2_CONSTANT, XE_VF2_OFFSET, XE_VF2_STRIDE, XE_VF2_FORMAT, XE_VF2_FLAGS, XE_VF2_EXP_ADJUST, r0.x, 15u);
-    r1 = xe_vfetch(XE_VF3_CONSTANT, XE_VF3_OFFSET, XE_VF3_STRIDE, XE_VF3_FORMAT, XE_VF3_FLAGS, XE_VF3_EXP_ADJUST, r0.x, 15u);
-    r4.xy = xe_vfetch(XE_VF4_CONSTANT, XE_VF4_OFFSET, XE_VF4_STRIDE, XE_VF4_FORMAT, XE_VF4_FLAGS, XE_VF4_EXP_ADJUST, r0.x, 3u).xy;
-    r3.zw = xe_vfetch(XE_VF5_CONSTANT, XE_VF5_OFFSET, XE_VF5_STRIDE, XE_VF5_FORMAT, XE_VF5_FLAGS, XE_VF5_EXP_ADJUST, r0.x, 3u).xy;
-    r3.xy = xe_vfetch(XE_VF6_CONSTANT, XE_VF6_OFFSET, XE_VF6_STRIDE, XE_VF6_FORMAT, XE_VF6_FLAGS, XE_VF6_EXP_ADJUST, r0.x, 3u).xy;
+    r2 = xe_vfetch(XE_VF0_CONSTANT, XE_VF0_OFFSET, XE_VF0_STRIDE, XE_VF0_FORMAT, XE_VF0_FLAGS, XE_VF0_EXP_ADJUST, XE_VF0_SWIZZLE, r0.x, 15u);
+    r9.xyz = xe_vfetch(XE_VF1_CONSTANT, XE_VF1_OFFSET, XE_VF1_STRIDE, XE_VF1_FORMAT, XE_VF1_FLAGS, XE_VF1_EXP_ADJUST, XE_VF1_SWIZZLE, r0.x, 7u).xyz;
+    r6 = xe_vfetch(XE_VF2_CONSTANT, XE_VF2_OFFSET, XE_VF2_STRIDE, XE_VF2_FORMAT, XE_VF2_FLAGS, XE_VF2_EXP_ADJUST, XE_VF2_SWIZZLE, r0.x, 15u);
+    r1 = xe_vfetch(XE_VF3_CONSTANT, XE_VF3_OFFSET, XE_VF3_STRIDE, XE_VF3_FORMAT, XE_VF3_FLAGS, XE_VF3_EXP_ADJUST, XE_VF3_SWIZZLE, r0.x, 15u);
+    r4.xy = xe_vfetch(XE_VF4_CONSTANT, XE_VF4_OFFSET, XE_VF4_STRIDE, XE_VF4_FORMAT, XE_VF4_FLAGS, XE_VF4_EXP_ADJUST, XE_VF4_SWIZZLE, r0.x, 3u).xy;
+    r3.zw = xe_vfetch(XE_VF5_CONSTANT, XE_VF5_OFFSET, XE_VF5_STRIDE, XE_VF5_FORMAT, XE_VF5_FLAGS, XE_VF5_EXP_ADJUST, XE_VF5_SWIZZLE, r0.x, 3u).xy;
+    r3.xy = xe_vfetch(XE_VF6_CONSTANT, XE_VF6_OFFSET, XE_VF6_STRIDE, XE_VF6_FORMAT, XE_VF6_FLAGS, XE_VF6_EXP_ADJUST, XE_VF6_SWIZZLE, r0.x, 3u).xy;
     r0 = xe_mul(r2.yyyy, matWVPVS_1.wzyx);
     r0 = xe_mul(r2.xxxx, matWVPVS_0.xzwy) + r0.wyxz;
     r0 = xe_mul(r2.zzzz, matWVPVS_2.yzxw) + r0.wyxz;

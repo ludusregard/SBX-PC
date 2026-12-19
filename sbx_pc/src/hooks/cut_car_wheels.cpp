@@ -5,8 +5,9 @@
 
 #include "base/settings.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
 
 SBX_SETTING_BOOL(cut_car_wheels, true, "Game", "Cars",
                  "Stock wheels and inch-ups for the cut cars.");
@@ -73,7 +74,7 @@ uint32_t ShopCarId(uint8_t* base, uint32_t menu) {
 // (20 inches minus the stock rim, at most 4; 0 for the cut cars).
 extern "C" REX_FUNC(sub_821ED5D8) {
   uint32_t menu = ctx.r3.u32;
-  __imp__sub_821ED5D8(ctx, base);
+  hooks::NativeTuningPages_MaxInchUp(ctx, base);
   if (!SBX_GET(cut_car_wheels) || ctx.r3.u32 != 0) {
     return;
   }
@@ -95,28 +96,28 @@ extern "C" REX_FUNC(sub_820D3620) {
     if (block == kEcliBlock || (IsSteelieBlock(block) && UseSteelies())) {
       guest::StoreU32(base, front, uint32_t(-1));
       guest::StoreU32(base, rear, uint32_t(-1));
-      REXLOG_INFO("cut_car_wheels: block {}: stock wheel", block);
+      SBX_LOG_INFO("cut_car_wheels: block {}: stock wheel", block);
       return;
     }
     if (IsSteelieBlock(block)) {
       ctx.r3.s64 = kBoss00Block;
-      __imp__sub_820D3620(ctx, base);
-      REXLOG_INFO("cut_car_wheels: block {}: the BOSS00's wheels (front {}, rear {})", block,
-                  int32_t(guest::LoadU32(base, front)), int32_t(guest::LoadU32(base, rear)));
+      hooks::NativeCarModels_BlockDefault(ctx, base);
+      SBX_LOG_INFO("cut_car_wheels: block {}: the BOSS00's wheels (front {}, rear {})", block,
+                   int32_t(guest::LoadU32(base, front)), int32_t(guest::LoadU32(base, rear)));
       return;
     }
   }
-  __imp__sub_820D3620(ctx, base);
+  hooks::NativeCarModels_BlockDefault(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_820D8860) {
   uint32_t car = ctx.r3.u32;
-  __imp__sub_820D8860(ctx, base);
+  hooks::NativeCarModels_PickSetA(ctx, base);
   UseLorryWheels(base, car, 1);
 }
 
 extern "C" REX_FUNC(sub_820D8900) {
   uint32_t car = ctx.r3.u32;
-  __imp__sub_820D8900(ctx, base);
+  hooks::NativeCarModels_PickSetB(ctx, base);
   UseLorryWheels(base, car, 2);
 }

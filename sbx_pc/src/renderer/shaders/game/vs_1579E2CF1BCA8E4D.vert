@@ -18,6 +18,7 @@ layout(constant_id = 102) const uint XE_VF0_STRIDE = 0u;
 layout(constant_id = 103) const uint XE_VF0_FORMAT = 0u;
 layout(constant_id = 104) const uint XE_VF0_FLAGS = 0u;
 layout(constant_id = 105) const int XE_VF0_EXP_ADJUST = 0;
+layout(constant_id = 106) const uint XE_VF0_SWIZZLE = 0x688u;
 // Rectangle list: runs for three corners and makes the fourth.
 layout(constant_id = 2) const bool XE_RECTANGLE_LIST = false;
 
@@ -47,7 +48,7 @@ void xe_shader(float vertex_index) {
   precise vec4 r1 = vec4(0.0);
   bool p = false;
   do {
-    r1 = xe_vfetch(XE_VF0_CONSTANT, XE_VF0_OFFSET, XE_VF0_STRIDE, XE_VF0_FORMAT, XE_VF0_FLAGS, XE_VF0_EXP_ADJUST, r0.x, 15u);
+    r1 = xe_vfetch(XE_VF0_CONSTANT, XE_VF0_OFFSET, XE_VF0_STRIDE, XE_VF0_FORMAT, XE_VF0_FLAGS, XE_VF0_EXP_ADJUST, XE_VF0_SWIZZLE, r0.x, 15u);
     r0 = xe_mul(r1.yyyy, matWVPVS_1.wzyx);
     r0 = xe_mul(r1.xxxx, matWVPVS_0.xzwy) + r0.wyxz;
     r0 = xe_mul(r1.zzzz, matWVPVS_2.yzxw) + r0.wyxz;

@@ -8,26 +8,17 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <format>
 #include <map>
 #include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
-#include <rex/graphics/pipeline/shader/spirv.h>
-#include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include "base/hash.h"
 #include "base/log.h"
 #include "base/settings.h"
-#include <rex/string/buffer.h>
+#include "renderer/microcode.h"
 
-// The SDK's translator reads this GPU setting; empty here, so translated
-// shaders aren't dumped.
-std::string& FLAGS_dump_shaders_storage_() {
-  static std::string dump_shaders;
-  return dump_shaders;
-}
-
-SBX_SETTING_DECLARE(bool, native_renderer_log_details);  // renderer/renderer.cpp
 SBX_SETTING_STRING(native_renderer_log_shader_ucode, "", "Logging", "Renderer",
                    "Logs this shader's microcode (hex).");
 SBX_SETTING_BOOL(
@@ -39,38 +30,60 @@ SBX_SETTING_INT(bloom_quality, 1, "Graphics", "Enhancements/Post-Process",
 SBX_SETTING_INT(dof_quality, 1, "Graphics", "Enhancements/Post-Process",
                 "Depth of field samples: 1 the game's, up to 8.");
 SBX_SETTING_DECLARE(std::string, shadow_quality);  // renderer/passes.cpp
+// reach: unused with native_shaders
 SBX_SETTING_STRING(native_shaders_off, "", "Overrides", "Other",
                    "Shaders (hex, comma-separated) to keep translating.");
+SBX_SETTING_BOOL(native_gpu_defs, true, "Overrides", "Other",
+                 "SBX's reading of shader microcode and of the draw's viewport, depth and color "
+                 "writes. Off: the SDK's, with a log line where SBX's differs.");
 
 namespace renderer {
 
-namespace graphics = rex::graphics;
-
 // The ports read the system constants at these offsets
-// (tools/shader_port/xe_interface.glsl); keep both in step with the SDK.
-using TranslatorSystemConstants = graphics::SpirvShaderTranslator::SystemConstants;
-static_assert(offsetof(TranslatorSystemConstants, flags) == 0);
-static_assert(offsetof(TranslatorSystemConstants, vertex_index_load_address) == 4);
-static_assert(offsetof(TranslatorSystemConstants, vertex_index_endian) == 8);
-static_assert(offsetof(TranslatorSystemConstants, line_loop_closing_index) == 12);
-static_assert(offsetof(TranslatorSystemConstants, vertex_base_index) == 16);
-static_assert(offsetof(TranslatorSystemConstants, ndc_scale) == 124);
-static_assert(offsetof(TranslatorSystemConstants, point_vertex_diameter_min) == 136);
-static_assert(offsetof(TranslatorSystemConstants, point_vertex_diameter_max) == 152);
-static_assert(offsetof(TranslatorSystemConstants, ndc_offset) == 140);
-static_assert(offsetof(TranslatorSystemConstants, texture_swizzled_signs) == 176);
-static_assert(offsetof(TranslatorSystemConstants, alpha_test_reference) == 272);
-static_assert(offsetof(TranslatorSystemConstants, color_exp_bias) == 288);
-static_assert(offsetof(TranslatorSystemConstants, vertex_index_min) == 496);
-static_assert(offsetof(TranslatorSystemConstants, vertex_index_max) == 500);
-static_assert(graphics::SpirvShaderTranslator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad == 1u << 1);
-static_assert(graphics::SpirvShaderTranslator::kSysFlag_XYDividedByW == 1u << 8);
-static_assert(graphics::SpirvShaderTranslator::kSysFlag_AlphaPassIfLess_Shift == 16);
-static_assert(graphics::SpirvShaderTranslator::kSysFlag_ConvertColor0ToGamma == 1u << 19);
+// (tools/shader_port/xe_interface.glsl); keep both in step.
+static_assert(offsetof(ShaderSystemConstants, flags) == 0);
+static_assert(offsetof(ShaderSystemConstants, vertex_index_load_address) == 4);
+static_assert(offsetof(ShaderSystemConstants, vertex_index_endian) == 8);
+static_assert(offsetof(ShaderSystemConstants, line_loop_closing_index) == 12);
+static_assert(offsetof(ShaderSystemConstants, vertex_base_index) == 16);
+static_assert(offsetof(ShaderSystemConstants, ndc_scale) == 124);
+static_assert(offsetof(ShaderSystemConstants, point_vertex_diameter_min) == 136);
+static_assert(offsetof(ShaderSystemConstants, point_vertex_diameter_max) == 152);
+static_assert(offsetof(ShaderSystemConstants, ndc_offset) == 140);
+static_assert(offsetof(ShaderSystemConstants, point_constant_diameter) == 156);
+static_assert(offsetof(ShaderSystemConstants, point_screen_diameter_to_ndc_radius) == 164);
+static_assert(offsetof(ShaderSystemConstants, textures_resolution_scaled) == 172);
+static_assert(offsetof(ShaderSystemConstants, texture_swizzled_signs) == 176);
+static_assert(offsetof(ShaderSystemConstants, alpha_test_reference) == 272);
+static_assert(offsetof(ShaderSystemConstants, alpha_to_mask) == 276);
+static_assert(offsetof(ShaderSystemConstants, color_exp_bias) == 288);
+static_assert(offsetof(ShaderSystemConstants, vertex_index_min) == 496);
+static_assert(offsetof(ShaderSystemConstants, vertex_index_max) == 500);
+static_assert(kShaderFlagComputeOrPrimitiveVertexIndexLoad == 1u << 1);
+static_assert(kShaderFlagXYDividedByW == 1u << 8);
+static_assert(kShaderFlagAlphaPassIfLessShift == 16);
+static_assert(kShaderFlagConvertColor0ToGamma == 1u << 19);
+
+// The SDK's translator and microcode analysis (renderer/sdk_gpu.cpp), for
+// microcode without a port and --native_gpu_defs off, until the cut.
+// reach: unused with native_shaders, native_gpu_defs
+struct SdkShaders;
+// reach: unused with native_shaders, native_gpu_defs
+SdkShaders* CreateSdkShaders(const ShaderFeatures& features);
+// reach: unused with native_shaders, native_gpu_defs
+void DestroySdkShaders(SdkShaders* shaders);
+// reach: unused with native_gpu_defs
+MicrocodeInfo SdkMicrocodeInfo(SdkShaders& shaders, ShaderStage stage, const uint8_t* ucode,
+                               uint32_t size_bytes, uint64_t hash);
+// reach: unused with native_shaders
+bool SdkTranslate(SdkShaders& shaders, ShaderStage stage, const uint8_t* ucode,
+                  uint32_t size_bytes, uint64_t hash, uint32_t num_reg,
+                  const ShaderCache::Interface& interface, TranslatedShader& result);
 
 namespace {
 
 // --native_shaders_off, parsed once.
+// reach: unused with native_shaders
 bool PortTurnedOff(uint64_t hash) {
   static const std::vector<uint64_t> off = [] {
     std::vector<uint64_t> hashes;
@@ -84,20 +97,6 @@ bool PortTurnedOff(uint64_t hash) {
     return hashes;
   }();
   return std::find(off.begin(), off.end(), hash) != off.end();
-}
-
-graphics::SpirvShaderTranslator::Features TranslatorFeatures(const ShaderFeatures& ours) {
-  // Only what our device enables; the rest is off (no memory export, no
-  // fragment shader interlock: render targets are ordinary attachments).
-  graphics::SpirvShaderTranslator::Features features(false);
-  features.spirv_version = spv::Spv_1_5;
-  features.max_storage_buffer_range = ours.max_storage_buffer_range;
-  features.full_draw_index_uint32 = true;
-  features.clip_distance = ours.clip_distance;
-  features.cull_distance = ours.cull_distance;
-  features.image_view_format_swizzle = true;
-  features.demote_to_helper_invocation = ours.demote_to_helper_invocation;
-  return features;
 }
 
 // Unordered keys: ordered maps of tuples cost ~3% of the render thread.
@@ -269,7 +268,7 @@ bool ReadTranslation(DiskReader& r, TranslatedShader& t) {
 
 struct ShaderCache::State {
   explicit State(const ShaderFeatures& features)
-      : features(features), translator(TranslatorFeatures(features), false, false, false) {
+      : features(features) {
     post_quality.motion_blur = uint32_t(std::clamp(int(SBX_GET(motion_blur_quality)), 1, 8));
     post_quality.bloom = uint32_t(std::clamp(int(SBX_GET(bloom_quality)), 1, 8));
     post_quality.dof = uint32_t(std::clamp(int(SBX_GET(dof_quality)), 1, 8));
@@ -279,8 +278,6 @@ struct ShaderCache::State {
   // Read as the cache is made: a shader made from its port is kept for the
   // cache's life (a renderer reload makes a new cache).
   PostQuality post_quality;
-  graphics::SpirvShaderTranslator translator;
-  rex::string::StringBuffer disassembly;
   bool ucode_logged = false;  // --native_renderer_log_shader_ucode
   // By stage, microcode hash, register count and interface.
   std::unordered_map<TranslationKey, std::unique_ptr<TranslatedShader>, TranslationKeyHash>
@@ -292,10 +289,16 @@ struct ShaderCache::State {
   std::unordered_map<TranslationKey, std::vector<uint8_t>, TranslationKeyHash> stored;
   std::FILE* disk = nullptr;
 
+  // The SDK's translator and analysis, made on first use.
+  // reach: unused with native_shaders, native_gpu_defs
+  SdkShaders* sdk = nullptr;
+
   ~State() {
     if (disk) {
       std::fclose(disk);
     }
+    // reach: unused with native_shaders, native_gpu_defs
+    DestroySdkShaders(sdk);
   }
 
   // The header: what translations depend on besides their keys.
@@ -320,42 +323,95 @@ struct ShaderCache::State {
       disk = nullptr;
     }
   }
-  std::unordered_map<std::pair<ShaderStage, uint64_t>, std::unique_ptr<graphics::SpirvShader>,
-                     ShaderKeyHash>
-      shaders;
+  // What each shader's microcode reads and writes, by stage and hash.
+  std::unordered_map<std::pair<ShaderStage, uint64_t>, MicrocodeInfo, ShaderKeyHash> infos;
 
   // Made on first use.
-  graphics::SpirvShader* Analyzed(ShaderStage stage, const uint8_t* ucode, uint32_t size_bytes,
-                                  uint64_t hash) {
-    auto& shader = shaders[{stage, hash}];
-    if (!shader) {
-      std::vector<uint32_t> words(size_bytes / 4);
-      std::memcpy(words.data(), ucode, words.size() * 4);
-      shader = std::make_unique<graphics::SpirvShader>(
-          stage == ShaderStage::kVertex ? graphics::xenos::ShaderType::kVertex
-                                        : graphics::xenos::ShaderType::kPixel,
-          hash, words.data(), words.size(), std::endian::big);
-      shader->AnalyzeUcode(disassembly);
-      // What resolution scaling changes in a translation: memory export (eM
-      // writes) and fetches scaled for scaled textures (unnormalized
-      // coordinates, getWeights, texel offsets).
-      const std::string& text = shader->ucode_disassembly();
-      auto count = [&](std::string_view what) {
-        size_t n = 0;
-        for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
-          n++;
-        }
-        return n;
-      };
-      SBX_LOG_INFO_IF(native_renderer_log_details,
-                      "renderer: analyzed {} shader {:016X}: memexport eM {:02X}, {} stream "
-                      "constants; fetches: {} unnormalized, {} getWeights, {} with offsets",
-                      stage == ShaderStage::kVertex ? "vertex" : "pixel", hash,
-                      shader->memexport_eM_written(), shader->memexport_stream_constants().size(),
-                      count("UnnormalizedTextureCoords=true"), count("getWeights"),
-                      count("OffsetX=") + count("OffsetY="));
+  const MicrocodeInfo& Info(ShaderStage stage, const uint8_t* ucode, uint32_t size_bytes,
+                            uint64_t hash) {
+    auto [it, made] = infos.try_emplace({stage, hash});
+    if (made) {
+      it->second = AnalyzeMicrocode(stage == ShaderStage::kPixel, ucode, size_bytes);
+      if (!SBX_GET(native_gpu_defs)) {
+        it->second = SdkInfo(stage, ucode, size_bytes, hash, it->second);
+      }
     }
-    return shader.get();
+    return it->second;
+  }
+
+  // reach: unused with native_shaders, native_gpu_defs
+  SdkShaders& Sdk() {
+    if (!sdk) {
+      sdk = CreateSdkShaders(features);
+    }
+    return *sdk;
+  }
+
+  // The SDK's analysis in the place of ours, logged where they differ.
+  // reach: unused with native_gpu_defs
+  MicrocodeInfo SdkInfo(ShaderStage stage, const uint8_t* ucode, uint32_t size_bytes,
+                        uint64_t hash, const MicrocodeInfo& ours) {
+    MicrocodeInfo theirs = SdkMicrocodeInfo(Sdk(), stage, ucode, size_bytes, hash);
+    if (theirs.float_constants != ours.float_constants ||
+        theirs.vertex_fetch_constants != ours.vertex_fetch_constants ||
+        theirs.vertex_strides != ours.vertex_strides ||
+        theirs.writes_interpolators != ours.writes_interpolators ||
+        theirs.writes_color_targets != ours.writes_color_targets ||
+        theirs.register_bound != ours.register_bound ||
+        theirs.registers_indexed != ours.registers_indexed) {
+      SBX_LOG_WARN("renderer: gpu_defs: {} shader {:016X}: SBX's microcode analysis differs "
+                   "from the SDK's (registers {}/{}, interpolators {:X}/{:X}, colors {:X}/{:X})",
+                   stage == ShaderStage::kVertex ? "vertex" : "pixel", hash, ours.register_bound,
+                   theirs.register_bound, ours.writes_interpolators, theirs.writes_interpolators,
+                   ours.writes_color_targets, theirs.writes_color_targets);
+    }
+    return theirs;
+  }
+
+  // Microcode without a port: the SDK's translator.
+  // reach: unused with native_shaders
+  TranslatedShader* Translate(const TranslationKey& key, ShaderStage stage, const uint8_t* ucode,
+                              uint32_t size_bytes, uint64_t hash, uint32_t num_reg,
+                              const Interface& interface, uint32_t& translated, uint32_t& failed,
+                              uint32_t& loaded) {
+    // From an earlier session (disk_cache.h).
+    if (auto it = stored.find(key); it != stored.end()) {
+      auto shader = std::make_unique<TranslatedShader>();
+      shader->stage = stage;
+      shader->hash = hash;
+      DiskReader r(it->second.data(), it->second.size());
+      bool read = ReadTranslation(r, *shader);
+      stored.erase(it);
+      if (read) {
+        loaded++;
+        auto& result = translations[key];
+        result = std::move(shader);
+        return result.get();
+      }
+      SBX_LOG_WARN("renderer: shader disk cache: bad record for {:016X}; translating", hash);
+    }
+    ScopedCost cost(g_frame_costs.shader_ns);
+    g_frame_costs.shaders++;
+    const char* stage_name = stage == ShaderStage::kVertex ? "vertex" : "pixel";
+    SBX_LOG_DEBUG("renderer: translating {} shader {:016X}, {} bytes, num_reg {}", stage_name,
+                  hash, size_bytes, num_reg);
+    auto& result = translations[key];
+    result = std::make_unique<TranslatedShader>();
+    result->stage = stage;
+    result->hash = hash;
+    if (!SdkTranslate(Sdk(), stage, ucode, size_bytes, hash, num_reg, interface, *result)) {
+      failed++;
+      result->spirv.clear();
+      return nullptr;
+    }
+    translated++;
+    DiskWriter record;
+    WriteTranslationKey(record, key);
+    WriteTranslation(record, *result);
+    Append(kDiskTranslation, record);
+    SBX_LOG_DEBUG("renderer: translated {} shader {:016X}: {} SPIR-V words", stage_name, hash,
+                  result->spirv.size());
+    return result.get();
   }
 };
 
@@ -449,8 +505,7 @@ ShaderCache::Interface ShaderCache::GetInterface(const uint8_t* vertex_ucode,
                                                  uint64_t pixel_hash,
                                                  uint32_t sq_program_cntl,
                                                  uint32_t sq_context_misc) {
-  // As the SDK's command processor: interpolators both use, minus the
-  // PsParamGen one.
+  // The interpolators both use, minus the PsParamGen one.
   Interface result;
   if (!pixel_ucode) {
     return result;
@@ -459,17 +514,18 @@ ShaderCache::Interface ShaderCache::GetInterface(const uint8_t* vertex_ucode,
   if (auto it = state_->interfaces.find(key); it != state_->interfaces.end()) {
     return it->second;
   }
-  graphics::SpirvShader* vertex =
-      state_->Analyzed(ShaderStage::kVertex, vertex_ucode, vertex_size_bytes, vertex_hash);
-  graphics::SpirvShader* pixel =
-      state_->Analyzed(ShaderStage::kPixel, pixel_ucode, pixel_size_bytes, pixel_hash);
-  graphics::reg::SQ_PROGRAM_CNTL program_cntl;
+  const MicrocodeInfo& vertex =
+      state_->Info(ShaderStage::kVertex, vertex_ucode, vertex_size_bytes, vertex_hash);
+  const MicrocodeInfo& pixel =
+      state_->Info(ShaderStage::kPixel, pixel_ucode, pixel_size_bytes, pixel_hash);
+  guest_gpu::ProgramControl program_cntl;
   program_cntl.value = sq_program_cntl;
-  graphics::reg::SQ_CONTEXT_MISC context_misc;
+  guest_gpu::ContextMisc context_misc;
   context_misc.value = sq_context_misc;
   uint32_t param_gen = UINT32_MAX;
-  result.interpolator_mask = vertex->writes_interpolators() &
-                             pixel->GetInterpolatorInputMask(program_cntl, context_misc, param_gen);
+  result.interpolator_mask =
+      vertex.writes_interpolators &
+      PixelShaderInterpolatorMask(pixel, program_cntl, context_misc, param_gen);
   result.param_gen_interpolator = param_gen;
   state_->interfaces[key] = result;
   DiskWriter record;
@@ -495,18 +551,27 @@ TranslatedShader* ShaderCache::Get(ShaderStage stage, const uint8_t* ucode, uint
       !logged.empty() && std::strtoull(logged.c_str(), nullptr, 16) == hash &&
       !state_->ucode_logged) {
     state_->ucode_logged = true;
-    SBX_LOG_INFO("renderer: shader {:016X}'s microcode:\n{}", hash,
-                 state_->Analyzed(stage, ucode, size_bytes, hash)->ucode_disassembly());
+    // The words as in memory, an instruction (three words) a line.
+    std::string words;
+    for (uint32_t i = 0; i + 4 <= size_bytes; i += 4) {
+      const uint32_t word = uint32_t(ucode[i]) << 24 | uint32_t(ucode[i + 1]) << 16 |
+                            uint32_t(ucode[i + 2]) << 8 | ucode[i + 3];
+      words += std::format("{:08X}{}", word, (i / 4) % 3 == 2 ? "\n" : " ");
+    }
+    SBX_LOG_INFO("renderer: shader {:016X}'s microcode:\n{}", hash, words);
   }
   // Ports aren't disk cached: fitting one is quick. Ported vertex shaders
   // need guest memory as one 512 MB buffer, and no port makes point sprite
   // coordinates.
   if (SBX_GET(native_shaders) && !interface.param_gen_point &&
       (stage == ShaderStage::kPixel ||
-       graphics::SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
-           state_->features.max_storage_buffer_range) == 0)) {
-    if (const GamePort* port = FindGamePort(stage, ucode, size_bytes, hash);
-        port && !PortTurnedOff(hash) && !PortTurnedOff(port->hash)) {
+       state_->features.max_storage_buffer_range >= 512u * 1024 * 1024)) {
+    const GamePort* port = FindGamePort(stage, ucode, size_bytes, hash);
+    // reach: unused with native_shaders
+    if (port && (PortTurnedOff(hash) || PortTurnedOff(port->hash))) {
+      port = nullptr;
+    }
+    if (port) {
       auto shader = std::make_unique<TranslatedShader>();
       shader->stage = stage;
       shader->hash = hash;
@@ -516,19 +581,12 @@ TranslatedShader* ShaderCache::Get(ShaderStage stage, const uint8_t* ucode, uint
                        interface.param_gen_interpolator,
                        stage == ShaderStage::kVertex && interface.rectangle_list, *shader,
                        post_quality)) {
-        // What the microcode reads, from its analysis.
-        graphics::SpirvShader* analyzed = state_->Analyzed(stage, ucode, size_bytes, hash);
-        const auto& constants = analyzed->constant_register_map();
-        for (uint32_t i = 0; i < 4; i++) {
-          shader->float_constants[i] = constants.float_bitmap[i];
-        }
-        for (uint32_t i = 0; i < 3; i++) {
-          shader->vertex_fetch_constants[i] = constants.vertex_fetch_bitmap[i];
-        }
-        for (const auto& binding : analyzed->vertex_bindings()) {
-          shader->vertex_strides.emplace_back(binding.fetch_constant, binding.stride_words);
-        }
-        shader->writes_color_targets = analyzed->writes_color_targets();
+        // What the microcode reads.
+        const MicrocodeInfo& info = state_->Info(stage, ucode, size_bytes, hash);
+        shader->float_constants = info.float_constants;
+        shader->vertex_fetch_constants = info.vertex_fetch_constants;
+        shader->vertex_strides = info.vertex_strides;
+        shader->writes_color_targets = info.writes_color_targets;
         ported_++;
         SBX_LOG_DEBUG("renderer: {} shader {:016X} from its port ({})",
                       stage == ShaderStage::kVertex ? "vertex" : "pixel", hash, port->found_in);
@@ -536,109 +594,27 @@ TranslatedShader* ShaderCache::Get(ShaderStage stage, const uint8_t* ucode, uint
         result = std::move(shader);
         return result.get();
       }
-      SBX_LOG_WARN("renderer: couldn't fit the port of shader {:016X}; translating", hash);
+      SBX_LOG_WARN("renderer: couldn't fit the port of shader {:016X}", hash);
     }
   }
-  // From an earlier session (disk_cache.h).
-  if (auto it = state_->stored.find(key); it != state_->stored.end()) {
-    auto shader = std::make_unique<TranslatedShader>();
-    shader->stage = stage;
-    shader->hash = hash;
-    DiskReader r(it->second.data(), it->second.size());
-    bool read = ReadTranslation(r, *shader);
-    state_->stored.erase(it);
-    if (read) {
-      from_disk_++;
-      auto& result = state_->translations[key];
-      result = std::move(shader);
-      return result.get();
-    }
-    SBX_LOG_WARN("renderer: shader disk cache: bad record for {:016X}; translating", hash);
+  // reach: unused with native_shaders
+  if (TranslatedShader* translated = state_->Translate(key, stage, ucode, size_bytes, hash, num_reg,
+                                                       interface, translated_, failed_,
+                                                       from_disk_)) {
+    return translated;
   }
-  ScopedCost cost(g_frame_costs.shader_ns);
-  g_frame_costs.shaders++;
-  const char* stage_name = stage == ShaderStage::kVertex ? "vertex" : "pixel";
-  SBX_LOG_DEBUG("renderer: translating {} shader {:016X}, {} bytes, num_reg {}",
-                stage_name, hash, size_bytes, num_reg);
-  auto& result = state_->translations[key];
-  result = std::make_unique<TranslatedShader>();
-  result->stage = stage;
-  result->hash = hash;
-
-  graphics::SpirvShader* shader = state_->Analyzed(stage, ucode, size_bytes, hash);
-  uint32_t registers = shader->GetDynamicAddressableRegisterCount(num_reg);
-  // As the SDK's pipeline cache sets it, minus centroid sampling and the
-  // depth modes for now.
-  graphics::SpirvShaderTranslator::Modification modification(
-      stage == ShaderStage::kVertex
-          ? state_->translator.GetDefaultVertexShaderModification(registers)
-          : state_->translator.GetDefaultPixelShaderModification(registers));
-  if (stage == ShaderStage::kVertex) {
-    modification.vertex.interpolator_mask = interface.interpolator_mask;
-    if (interface.rectangle_list) {
-      modification.vertex.host_vertex_shader_type =
-          graphics::Shader::HostVertexShaderType::kRectangleListAsTriangleStrip;
-    }
-  } else {
-    modification.pixel.interpolator_mask = interface.interpolator_mask;
-    if (interface.param_gen_interpolator < 16) {
-      modification.pixel.param_gen_enable = 1;
-      modification.pixel.param_gen_interpolator = interface.param_gen_interpolator;
-      modification.pixel.param_gen_point = interface.param_gen_point;
-    }
-  }
-  graphics::Shader::Translation* translation =
-      shader->GetOrCreateTranslation(modification.value);
-  if (!translation->is_translated() && !state_->translator.TranslateAnalyzedShader(*translation)) {
+  // No shader for this microcode (a mod's, say): its draws
+  // are skipped.
+  auto& entry = state_->translations[key];
+  if (!entry) {
+    entry = std::make_unique<TranslatedShader>();
+    entry->stage = stage;
+    entry->hash = hash;
     failed_++;
-    SBX_LOG_ERROR("renderer: couldn't translate {} shader {:016X}",
-                  stage == ShaderStage::kVertex ? "vertex" : "pixel", hash);
-    return nullptr;
+    SBX_LOG_WARN("renderer: no port for {} shader {:016X}; its draws are skipped",
+                 stage == ShaderStage::kVertex ? "vertex" : "pixel", hash);
   }
-  if (!translation->is_valid()) {
-    failed_++;
-    SBX_LOG_ERROR("renderer: {} shader {:016X} is invalid",
-                  stage == ShaderStage::kVertex ? "vertex" : "pixel", hash);
-    return nullptr;
-  }
-  const std::vector<uint8_t>& binary = translation->translated_binary();
-  result->spirv.resize(binary.size() / 4);
-  std::memcpy(result->spirv.data(), binary.data(), result->spirv.size() * 4);
-  const auto& constants = shader->constant_register_map();
-  for (uint32_t i = 0; i < 4; i++) {
-    result->float_constants[i] = constants.float_bitmap[i];
-  }
-  for (uint32_t i = 0; i < 3; i++) {
-    result->vertex_fetch_constants[i] = constants.vertex_fetch_bitmap[i];
-  }
-  // As the translator declares them: 1D and 2D as 2D arrays, 3D (or
-  // stacked) as 3D, cube as cube.
-  for (const auto& binding : shader->GetTextureBindingsAfterTranslation()) {
-    gpu::ViewType view_type = gpu::ViewType::k2DArray;
-    if (binding.dimension == graphics::xenos::FetchOpDimension::k3DOrStacked) {
-      view_type = gpu::ViewType::k3D;
-    } else if (binding.dimension == graphics::xenos::FetchOpDimension::kCube) {
-      view_type = gpu::ViewType::kCube;
-    }
-    result->textures.push_back({binding.fetch_constant, view_type, bool(binding.is_signed)});
-  }
-  for (const auto& binding : shader->GetSamplerBindingsAfterTranslation()) {
-    result->samplers.push_back({binding.fetch_constant, uint32_t(binding.mag_filter),
-                                uint32_t(binding.min_filter), uint32_t(binding.mip_filter),
-                                uint32_t(binding.aniso_filter)});
-  }
-  result->writes_color_targets = shader->writes_color_targets();
-  for (const auto& binding : shader->vertex_bindings()) {
-    result->vertex_strides.emplace_back(binding.fetch_constant, binding.stride_words);
-  }
-  translated_++;
-  DiskWriter record;
-  WriteTranslationKey(record, key);
-  WriteTranslation(record, *result);
-  state_->Append(kDiskTranslation, record);
-  SBX_LOG_DEBUG("renderer: translated {} shader {:016X}: {} SPIR-V words", stage_name, hash,
-              result->spirv.size());
-  return result.get();
+  return nullptr;
 }
 
 }  // namespace renderer

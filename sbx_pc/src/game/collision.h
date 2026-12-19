@@ -41,10 +41,17 @@ GUEST_OFFSET(Shape, unknown_112, 112);
 // Shape vtable slots used here.
 enum ShapeSlot : uint32_t {
   kShapeDelete = 0,          // r4 bit 0: free it.
+  kShapeSetSize = 1,         // f1: a sphere's radius, a box's half size.
+  kShapeSetCenter = 2,       // r4 the center.
+  kShapeMoveCenter = 3,      // r4 a ScaledPose.
   kShapeType = 4,            // 2 for a box.
   kShapeClone = 5,           // r4 memory for it, or 0 for new memory.
+  kShapeSetScaledFrom = 6,   // A box: r4 the other box, f1 the scale.
+  kShapeSegmentHits = 7,     // r4 the SegmentHit, r5 and r6 the segment's ends.
+  kShapeContains = 8,        // r4 the point.
   kShapePlace = 9,           // r4 a matrix, r5 the shape to place.
   kShapeTranslate = 10,      // r4 the offset.
+  kShapeCornerCount = 11,
   kShapeCorner = 12,         // r4 the corner; returns its address.
   kShapeFaceCount = 13,
   kShapeFace = 14,           // r4 the face; returns its address.
@@ -52,7 +59,10 @@ enum ShapeSlot : uint32_t {
   kShapeFaceDirection = 16,  // r4 an edge; the direction away from it.
   kShapeEdgeStart = 17,      // r4 an edge; its first corner.
   kShapeEdgeEnd = 18,        // r4 an edge; its second corner.
+  kShapeSetTrackPosition = 20,  // r4 the corner, r5 its track position.
+  kShapeTrackPosition = 21,     // r4 the corner; returns its track position.
   kShapeCopyCache = 22,      // r4 the box the cache comes from.
+  kShapeCacheCount = 19,     // The words CopyCache copies.
 };
 
 constexpr uint32_t kBoxType = 2;
@@ -134,13 +144,26 @@ struct QueryContact {
   Vector push_direction;  // Pushes the first box out.
   f32_be depth;
   f32_be time;            // 0.0 to 1.0 through the tick.
-  f32_be unknown_56;
+  f32_be sweep_time;  // When two spheres first touch in the tick (SpheresSeparatedAfterMove).
   uint8_t unknown_60[4];
 };
 GUEST_SIZE(QueryContact, 64);
 GUEST_OFFSET(QueryContact, push_direction, 32);
 GUEST_OFFSET(QueryContact, depth, 48);
 GUEST_OFFSET(QueryContact, time, 52);
+GUEST_OFFSET(QueryContact, sweep_time, 56);
+
+// Where a segment passes through a shape (slot 7, SegmentHits): the times
+// along it (0 at its start, 1 at its end) it enters and leaves, and for a box
+// the faces it crosses there (-1 for a sphere).
+struct SegmentHit {
+  guest::i32_be enter_face;
+  guest::i32_be leave_face;
+  f32_be enter;
+  f32_be leave;
+};
+GUEST_SIZE(SegmentHit, 16);
+GUEST_OFFSET(SegmentHit, enter, 8);
 
 // One box as the other box's unit box sees it (its faces at -1 and 1).
 struct BoxInBox {
@@ -212,6 +235,7 @@ void BoxSetCorners(guest::Guest& g, BoxShape* box, const Vector* low, const Vect
 void BoxPlace(guest::Guest& g, BoxShape* box, const Matrix* matrix, BoxShape* from);
 void BoxCopy(guest::Guest& g, BoxShape* to, const BoxShape* from);
 float BoxFaceDistance(guest::Guest& g, BoxShape* box, uint32_t face, const Vector* point);
+Vector* BoxLowerCorner(BoxShape* box, uint32_t axis);  // sub_820BA1C8
 
 void CollisionShapeSetUp(guest::Guest& g, CollisionShape* record, Shape* shape,
                          const Matrix* matrix, uint32_t memory);
@@ -223,9 +247,8 @@ void CollisionShapeUpdateBounds(CollisionShape* record);
 float CollisionPairNextCheckTime(guest::Guest& g, CollisionPair* pair);
 bool CollisionPairSolve(guest::Guest& g, CollisionPair* pair);
 
-// True while CollisionPair::Solve runs the recompiled solver (a fixed body
-// meeting an impulse): overrides it reaches then run the recompiled functions
-// too, so the stack it reads stays the game's.
-bool InRecompiledSolve();
+void CollisionShapeDestruct(guest::Guest& g, CollisionShape* record);  // sub_820BA8F8
+uint32_t CollisionShapePrevious(guest::Guest& g, CollisionShape* record);  // sub_820BAC48
+Shape* CollisionShapeCurrent(guest::Guest& g, CollisionShape* record);    // sub_820BAC88
 
 }  // namespace game

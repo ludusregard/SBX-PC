@@ -8,22 +8,42 @@
 // both call ours in place of the recompiled function.
 
 #include "game/course_scenery.h"
+#include "base/log.h"
 #include "base/settings.h"
+#include "game/course_options.h"
 #include "game/data_file.h"
+#include "game/model.h"
 #include "game/race_camera.h"
 #include "game/race_states.h"
+#include "game/render_services.h"
+#include "game/save_data.h"
 #include "game/scene_models.h"
+#include "game/vector_unit.h"
+#include "game/xapi.h"
 #include "hooks/native_calls.h"
+#include "subtick/game_messages.h"
+#include "subtick/tick_tags.h"
 
 #include <simde/x86/sse4.1.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
+SBX_SETTING_INT(draw_distance, 0, "Graphics", "Game",
+                "How far the course is drawn, in meters (100 to 5000). 0: as the game does, its 16 "
+                "nearest models (some 800 m of highway). Farther takes memory and frame rate. A "
+                "course with a distance of its own keeps it. Needs native_course_scenery.");
 SBX_SETTING_BOOL(native_course_scenery, true, "Overrides", "Scene",
                  "Course scenery: streaming, loads, update and draws.");
 
 namespace {
+using game::SceneryUpdate;
+using game::SceneryStartLoad;
+using game::ScenerySetup;
+using game::SceneryIsLoaded;
+using game::SceneryDestroy;
+using game::SceneryCreate;
 
 using game::Animation;
 using game::AnimationSet;
@@ -71,6 +91,7 @@ constexpr uint32_t kAreaLightsOnLoaded = 0x820F1AC0;
 constexpr uint32_t kAreaModelOnLoaded = 0x820F1B78;
 constexpr uint32_t kCourseSetOnLoaded = 0x820F2148;
 constexpr uint32_t kMakePoolObject = 0x820F24C8;
+constexpr uint32_t kOnPoolDataRead = 0x820FB8A0;
 
 // The manager's two pointers (Scenery::Init's and Scenery::Create's).
 constexpr uint32_t kSceneryGlobal = 0x826B51F4;
@@ -93,6 +114,8 @@ constexpr uint32_t kLoadAllQueueLimit = 480;
 constexpr uint32_t kStreamQueueLimit = 960;
 
 constexpr uint32_t kMaxModelsAtOnce = 16;
+// With a draw distance (--draw_distance, COURSE.xml): all SceneryArea::models has room for.
+constexpr uint32_t kMostModels = 64;
 
 SceneryManager* Manager() { return At<SceneryManager>(*At<u32_be>(kSceneryGlobal)); }
 
@@ -126,9 +149,13 @@ bool IsExpiring(const PoolObject* object) {
   return FlagsSet(object, PoolObject::kLoaded | PoolObject::kExpiring);
 }
 
-// Visible and expiring are exclusive, and only set once loaded.
+// Visible and expiring are exclusive, and only set once loaded. An unchanged
+// word isn't stored: the loader thread's MarkLoaded may change it meanwhile
+// (hiding an object that is still loading), and storing the old word back
+// would leave the object loading for good.
 void SetFlag(PoolObject* object, uint32_t bit, bool on) {
-  uint32_t flags = object->flags;
+  const uint32_t old_flags = object->flags;
+  uint32_t flags = old_flags;
   if (!on) {
     flags &= ~bit;
   } else {
@@ -137,7 +164,9 @@ void SetFlag(PoolObject* object, uint32_t bit, bool on) {
     }
     flags = (flags & ~uint32_t(PoolObject::kVisible | PoolObject::kExpiring)) | bit;
   }
-  object->flags = flags;
+  if (flags != old_flags) {
+    object->flags = flags;
+  }
 }
 void SetVisible(PoolObject* object, bool on) { SetFlag(object, PoolObject::kVisible, on); }
 void SetExpiring(PoolObject* object, bool on) { SetFlag(object, PoolObject::kExpiring, on); }
@@ -380,6 +409,70 @@ void FreePhysical(Guest& g, uint32_t block) {
   g.Call(sub_82294010, block);
 }
 
+// --- The draw distance ---
+
+// With a draw distance more models than the game's 16 are kept, a few more
+// at a time while there's memory to spare: they differ in size (up to 12 MB),
+// and what else a race needs isn't known ahead.
+struct DistanceState {
+  uint32_t kept = kMaxModelsAtOnce;
+  uint32_t updates = 0;
+  bool short_of_memory = false;
+  bool logged = false;
+};
+DistanceState g_distance;
+
+// In meters; 0 for the game's own rule.
+float DrawDistance() {
+  const float course = game::CourseDrawDistance();
+  const float distance = course > 0.0f ? course : float(SBX_GET(draw_distance));
+  return distance > 0.0f ? std::clamp(distance, 100.0f, 5000.0f) : 0.0f;
+}
+
+uint32_t KeptModels(const SceneryManager* manager, float draw_distance) {
+  return std::min(uint32_t(manager->model_counts[1]),
+                  draw_distance > 0.0f ? g_distance.kept : kMaxModelsAtOnce);
+}
+
+uint32_t FreePhysicalMegabytes(Guest& g) {
+  guest::StackFrame frame(g.ctx, 128);
+  game::MemoryStatus* status = At<game::MemoryStatus>(frame.Local(80));
+  g.Call(sub_822927E0, status);  // GlobalMemoryStatus
+  return status->available_physical >> 20;
+}
+
+// Each update, with the models listed and asked for: whether to keep more or
+// fewer from the next one on.
+void UpdateKeptModels(Guest& g, const SceneryManager* manager, float draw_distance, uint32_t listed,
+                      bool all_loaded) {
+  constexpr uint32_t kEvery = 4, kMore = 2, kFewer = 4;
+  constexpr uint32_t kSpare = 112, kLeast = 64;  // Megabytes free.
+  DistanceState& state = g_distance;
+  if (++state.updates % kEvery != 0) {
+    return;
+  }
+  const uint32_t most = manager->model_counts[1];
+  const bool wants_more = listed > state.kept && state.kept < most;
+  if (state.kept <= kMaxModelsAtOnce && !wants_more) {
+    return;
+  }
+  const uint32_t free = FreePhysicalMegabytes(g);
+  if (free < kLeast && state.kept > kMaxModelsAtOnce) {
+    state.kept = std::max(state.kept - std::min(state.kept, kFewer), kMaxModelsAtOnce);
+  } else if (wants_more && all_loaded && free >= kSpare) {
+    state.kept = std::min(state.kept + kMore, most);
+  }
+  const bool short_of_memory = wants_more && free < kSpare;
+  if (all_loaded && (!state.logged || short_of_memory != state.short_of_memory) &&
+      (!wants_more || short_of_memory)) {
+    state.logged = true;
+    state.short_of_memory = short_of_memory;
+    SBX_LOG_INFO("scenery: draw distance {} m: {} of {} models within it kept, {} MB free{}",
+                 draw_distance, std::min(listed, state.kept), listed, free,
+                 short_of_memory ? " (no memory for more)" : "");
+  }
+}
+
 // --- The lists ---
 
 // SceneryList::Clear.
@@ -478,13 +571,23 @@ bool ListLoadAll(Guest& g, SceneryManager* manager, SceneryList* list) {
 bool ListStream(Guest& g, SceneryManager* manager, SceneryList* list) {
   const uint32_t pool = list->pool;
   const uint32_t queued = QueueLength(g);
+  // The models' pool has more objects than are to be loaded at once.
+  uint32_t room = UINT32_MAX;
+  if (pool == kAreaModelPool) {
+    room = KeptModels(manager, DrawDistance());
+    for (const PoolObject* o = manager->pools.Pool(pool)->heads.used_list; o != nullptr && room != 0;
+         o = o->next) {
+      room--;
+    }
+  }
   for (uint32_t i = 0; i < list->count(); i++) {
     SceneryItem* item = list->ItemAt(i);
     const uint32_t key = guest::AddressOf(&item->area);
     int32_t index = Find(g, &manager->pools, pool, key);
-    if (index < 0 && queued < kStreamQueueLimit) {
+    if (index < 0 && queued < kStreamQueueLimit && room != 0) {
       index = Acquire(g, &manager->pools, pool, key);
       if (index >= 0) {
+        room--;
         LoadObject(g, &manager->pools, pool, uint32_t(index));
         manager->last_pool = int32_t(pool);
         manager->last_index = index;
@@ -596,7 +699,7 @@ void PoolSizes(Guest& g, u32_be area_counts[2], u32_be model_counts[2], u32_be s
     }
   }
   model_counts[0] = model_count;
-  model_counts[1] = model_count < kMaxModelsAtOnce ? model_count : kMaxModelsAtOnce;
+  model_counts[1] = std::min(model_count, kMostModels);  // The game's: 16 (KeptModels).
   sizes[4] = uint32_t(models);
 }
 
@@ -625,20 +728,6 @@ void InitManager(SceneryManager* manager) {
   manager->loading = 0;
 }
 
-// Scenery::Create
-void CreateManager(Guest& g) {
-  const uint32_t address = AllocPhysical(g, uint32_t(sizeof(SceneryManager)));
-  SceneryManager* manager = At<SceneryManager>(address);
-  *At<u32_be>(kCreatedManager) = address;
-  manager->unknown_200[0] = 192.0f;
-  manager->pass_mask = 0x38435;
-  manager->unknown_200[1] = 72.0f;
-  manager->unknown_200[2] = 256.0f;
-  manager->unknown_200[3] = 64.0f;
-  manager->visible_areas = 0;
-  game::XprListConstruct(g, &manager->textures, -1);
-  InitManager(manager);
-}
 
 void SetupList(Guest& g, SceneryList* list, uint32_t pool, uint32_t count) {
   list->done() = 0;
@@ -655,6 +744,7 @@ void SetupList(Guest& g, SceneryList* list, uint32_t pool, uint32_t count) {
 // Scenery::SetupPools: pool 4's data is the archive's shared load buffer
 // when that fits the largest model, else none.
 void SetupPools(Guest& g, SceneryManager* manager, uint32_t configuration) {
+  g_distance = {};
   *At<u32_be>(kPhysicalBytes) = 0;
   manager->pool0_block_size = 0;
   manager->pool0_block = 0;
@@ -748,22 +838,6 @@ void SetupPools(Guest& g, SceneryManager* manager, uint32_t configuration) {
   manager->loading = 0;
 }
 
-// Scenery::Setup: returns the visible-area records' block.
-uint32_t Setup(Guest& g, SceneryManager* manager, uint32_t configuration) {
-  SetupPools(g, manager, configuration);
-  const uint32_t areas = manager->area_counts[0];
-  const uint32_t models = manager->model_counts[0];
-  manager->visible_area_count = 0;
-  manager->visible_area_capacity = areas;
-  const uint32_t block = AllocPhysical(g, areas * uint32_t(sizeof(SceneryArea)));
-  manager->visible_areas = block;
-  for (uint32_t i = 0; i < manager->visible_area_capacity; i++) {
-    SceneryArea* area = manager->VisibleArea(i);
-    area->model_count = 0;
-    area->model_capacity = models;
-  }
-  return block;
-}
 
 int32_t AcquireAndLoad(Guest& g, SceneryManager* manager, uint32_t pool) {
   const int32_t index = Acquire(g, &manager->pools, pool, 0);
@@ -771,51 +845,7 @@ int32_t AcquireAndLoad(Guest& g, SceneryManager* manager, uint32_t pool) {
   return index;
 }
 
-// Scenery::StartLoad: in mode 0 both lists get every key for IsLoaded to
-// load.
-void StartLoad(Guest& g, SceneryManager* manager) {
-  int32_t index = AcquireAndLoad(g, manager, kCourseSetPool);
-  manager->course_set =
-      At<CourseSet>(PoolObjectAddress(&manager->pools, kCourseSetPool, uint32_t(index)));
-  manager->last_index = index;
-  manager->last_pool = int32_t(kCourseSetPool);
-  if (manager->config.mode == 0) {
-    ListClear(&manager->areas);
-    ListClear(&manager->models);
-    for (SceneryList* list : {&manager->areas, &manager->models}) {
-      for (uint32_t i = 0; i < list->key_count; i++) {
-        const SceneryKey* key = list->Key(i);
-        ListAdd(list, 0.0, key->area, key->model, 0);
-      }
-    }
-  }
-  if (manager->config.has_pool0 != 0) {
-    index = AcquireAndLoad(g, manager, 0);
-    manager->pool0_object = ObjectAt(&manager->pools, 0, uint32_t(index));
-    manager->last_pool = 0;
-    manager->last_index = index;
-  }
-  manager->loading = 1;
-}
 
-// Scenery::IsLoaded: also waits for the object last asked for.
-bool SceneryIsLoaded(Guest& g, SceneryManager* manager) {
-  if (manager->loading != 0) {
-    if (!ListLoadAll(g, manager, &manager->areas) || !ListLoadAll(g, manager, &manager->models)) {
-      return false;
-    }
-  }
-  if (manager->last_pool < 0 || manager->last_index < 0) {
-    return false;
-  }
-  PoolObject* object = ObjectAt(&manager->pools, uint32_t(int32_t(manager->last_pool)),
-                                uint32_t(int32_t(manager->last_index)));
-  if (object == nullptr || (InUse(object) && !IsLoaded(object))) {
-    return false;
-  }
-  manager->loading = 0;
-  return true;
-}
 
 void FreeIfSet(Guest& g, uint32_t block) {
   if (block != 0) {
@@ -852,12 +882,6 @@ void Unload(Guest& g, SceneryManager* manager) {
   UnloadPools(g, manager);
 }
 
-// Scenery::Destroy
-void Destroy(Guest& g) {
-  *At<u32_be>(kSceneryGlobal) = 0;
-  FreePhysical(g, *At<u32_be>(kCreatedManager));
-  *At<u32_be>(kCreatedManager) = 0;
-}
 
 // --- The course set ---
 
@@ -904,6 +928,7 @@ void ConstructCourseSet(Guest& g, CourseSet* set, uint32_t own_size, uint32_t da
 // object's data; the last one calls back CourseSet::OnLoaded.
 void LoadCourseSet(Guest& g, CourseSet* set) {
   const CourseSceneryRecord* course = Manager()->config.course;
+  game::LoadCourseOptions(course->set_file_2);
   ClearLoadFlags(&set->object);
   set->parts.area_file = 0;
   set->parts.animations = nullptr;
@@ -1164,6 +1189,14 @@ bool Inside(float x, float z, const game::Vector* corners) {
   return !(x < corners[0].x) && !(x > corners[2].x) && !(z < corners[0].z) && !(z > corners[2].z);
 }
 
+// From a place to the box itself (the game goes by its corners, which a long
+// model beside the camera can have far away).
+float BoxDistance(float x, float z, const game::Vector* corners) {
+  const float dx = std::max({float(corners[0].x) - x, x - float(corners[2].x), 0.0f});
+  const float dz = std::max({float(corners[0].z) - z, z - float(corners[2].z), 0.0f});
+  return std::sqrt(dx * dx + dz * dz);
+}
+
 float CornerDistance(const game::Vector& corner, float x, float z) {
   const float dx = corner.x - x;
   const float dz = corner.z - z;
@@ -1236,12 +1269,14 @@ void CollectAreas(Guest& g, SceneryManager* manager, uint32_t view, game::Viewpo
   }
 }
 
-// Scenery::CollectModels
+// Scenery::CollectModels. With a draw distance, the models within it.
 void CollectModels(Guest& g, SceneryManager* manager, uint32_t view, game::Viewport* viewport) {
   guest::StackFrame frame(g.ctx, 320);
   CornersFrame* f = At<CornersFrame>(frame.Local(0));
   ScalarFloats(g);
-  const float limit = viewport->views[0].unknown_72 + kModelMargin;
+  const float draw_distance = DrawDistance();
+  const float limit =
+      draw_distance > 0.0f ? draw_distance : viewport->views[0].unknown_72 + kModelMargin;
   SceneryList* areas = &manager->areas;
   for (uint32_t i = 0; i < areas->count(); i++) {
     const uint16_t area = areas->ItemAt(i)->area;
@@ -1261,6 +1296,9 @@ void CollectModels(Guest& g, SceneryManager* manager, uint32_t view, game::Viewp
           nearest = d;
         }
       }
+      if (draw_distance > 0.0f) {
+        nearest = BoxDistance(x, z, corners);
+      }
       if (limit < nearest) {
         continue;
       }
@@ -1279,7 +1317,7 @@ void CollectModels(Guest& g, SceneryManager* manager, uint32_t view, game::Viewp
 // large ones kept past the 6th (11th with two views) swap with the next
 // listed one that isn't large. Large is a model number from a per-area
 // threshold; every course has at most five areas.
-void LimitLargeModels(SceneryManager* manager) {
+void LimitLargeModels(SceneryManager* manager, uint32_t keep) {
   static constexpr uint32_t kLargeFrom[5] = {24, 11, 18, 9, 54};
   SceneryList* list = &manager->models;
   const uint32_t count = list->count();
@@ -1287,11 +1325,11 @@ void LimitLargeModels(SceneryManager* manager) {
   auto large = [](const SceneryItem* item) {
     return !(kLargeFrom[uint32_t(item->area)] > uint32_t(item->model));
   };
-  if (!(count > manager->model_counts[1]) || manager->model_counts[1] == 0) {
+  if (!(count > keep) || keep == 0) {
     return;
   }
   uint32_t larges = 0;
-  for (uint32_t i = 0; i < manager->model_counts[1]; i++) {
+  for (uint32_t i = 0; i < keep; i++) {
     if (!large(list->ItemAt(i))) {
       continue;
     }
@@ -1317,80 +1355,13 @@ void SortAndCut(SceneryList* list, uint32_t keep, SceneryManager* manager, bool 
   }
   ListSort(list, 0, int32_t(count - 1));
   if (limit_large) {
-    LimitLargeModels(manager);
+    LimitLargeModels(manager, keep);
   }
   if (list->count() > keep) {
     list->count() = keep;
   }
 }
 
-// Scenery::Update: visible models are limited to viewport 0's far distance.
-void Update(Guest& g, SceneryManager* manager) {
-  const float far = ViewportAt(0)->views[0].unknown_72;
-  for (int i = 0; i < kPassRecordCount; i++) {
-    const game::ScenePassRecord* record = guest::Element<game::ScenePassRecord>(kPassRecords, uint32_t(i));
-    game::CameraPass* pass = guest::Element<game::CameraPass>(game::kCameraPasses, uint32_t(int32_t(record->pass)));
-    if (pass->enabled != 0) {
-      g.Call(sub_820AA460, pass, record->player, record->view);  // CameraPass::FromViewport
-    }
-  }
-  ListClear(&manager->areas);
-  ListClear(&manager->models);
-  for (int32_t view = 0; view < manager->config.last_view + 1; view++) {
-    CollectAreas(g, manager, uint32_t(view), ViewportAt(uint32_t(view)));
-  }
-  SortAndCut(&manager->areas, manager->area_counts[1], manager, false);
-  for (int32_t view = 0; view < manager->config.last_view + 1; view++) {
-    CollectModels(g, manager, uint32_t(view), ViewportAt(uint32_t(view)));
-  }
-  SortAndCut(&manager->models, manager->model_counts[1], manager, true);
-
-  const bool all_at_once = manager->config.mode == 0;
-  if (all_at_once) {
-    ListLoadAll(g, manager, &manager->areas);
-    ListLoadAll(g, manager, &manager->models);
-  } else {
-    ListStream(g, manager, &manager->areas);
-    ListStream(g, manager, &manager->models);
-  }
-
-  ScalarFloats(g);
-  manager->visible_area_count = 0;
-  for (uint32_t i = 0; i < manager->areas.count(); i++) {
-    SceneryArea* visible = manager->VisibleArea(manager->visible_area_count);
-    SceneryItem* area = manager->areas.ItemAt(i);
-    PoolObject* lights = area->object;
-    if (lights == nullptr || !IsLoaded(lights) || area->mask == 0) {
-      continue;
-    }
-    visible->mask = area->mask;
-    visible->model_count = 0;
-    visible->lights = At<AreaLights>(guest::AddressOf(area->object.get()));
-    for (uint32_t j = 0, models = manager->models.count(); j < models; j++) {
-      SceneryItem* model = manager->models.ItemAt(j);
-      if (model->mask == 0) {
-        continue;
-      }
-      if (far < model->distance) {
-        break;
-      }
-      if (model->area != area->area || model->object == nullptr || !IsLoaded(model->object)) {
-        continue;
-      }
-      SetVisible(model->object, true);
-      visible->models[visible->model_count] = model->object.address;
-      visible->model_count += 1;
-    }
-    if (visible->model_count != 0) {
-      SetVisible(area->object, true);
-      manager->visible_area_count += 1;
-    }
-  }
-  if (!all_at_once) {
-    ListReleaseUnused(g, manager, &manager->areas);
-    ListReleaseUnused(g, manager, &manager->models);
-  }
-}
 
 // --- Scenery::DrawArea (each pass, each visible area) ---
 
@@ -1450,6 +1421,23 @@ void DrawAfterDepth(Guest& g, game::Model* model, DrawAreaFrame* f, int32_t kind
   }
 }
 
+// The shadows of a ported course's cutouts (SceneryDrawCutoutDepth), with the
+// textures where the main passes have them.
+void DrawCutoutShadows(Guest& g, SceneryManager* manager, SceneryModel* model, XPR* xpr,
+                       DrawAreaFrame* f) {
+  CourseSet* set = manager->course_set;
+  uint32_t slot = 1;
+  if (set->parts.animations.address != 0) {
+    g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, 1, &set->parts.xpr);  // TextureProvider::Set
+    slot = 2;
+  }
+  g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, slot, xpr);
+  model->model.texture_provider = &manager->textures;
+  for (int32_t shape = 0; shape < int32_t(uint32_t(model->model.shape_count)); shape++) {
+    game::SceneryDrawCutoutDepth(g, model, &f->view_projection, &f->world, uint32_t(shape));
+  }
+}
+
 // Scenery::DrawArea: the course set's XPR takes texture slot 1 while it has
 // animations, the model's own XPR the next.
 void DrawArea(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass, SceneryArea* area) {
@@ -1489,6 +1477,9 @@ void DrawArea(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass, Sc
         game::ModelDrawShapeDepth(g, &model->model, &f->view_projection, &f->world, uint32_t(shape),
                                   0, 1, 1);
       }
+      if (area_model->links.xpr != nullptr) {
+        DrawCutoutShadows(g, manager, model, area_model->links.xpr, f);
+      }
       continue;
     }
     const uint32_t animations = set->parts.animations.address;
@@ -1499,12 +1490,12 @@ void DrawArea(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass, Sc
     uint32_t slot = 1;
     game::SceneryModelResetDrawState(model);
     if (animations != 0) {
-      g.CallVirtual(&manager->textures, 4, 1u, &set->parts.xpr);  // TextureProvider::Set
+      g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, 1, &set->parts.xpr);  // TextureProvider::Set
       slot = 2;
     }
     model->animations = animations;
     if (area_model->links.xpr != nullptr) {
-      g.CallVirtual(&manager->textures, 4, slot, area_model->links.xpr);
+      g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, slot, area_model->links.xpr);
     }
     model->model.texture_provider = &manager->textures;
     const int32_t pass_kind = camera->type;
@@ -1554,16 +1545,11 @@ GUEST_OFFSET(DrawSetListsFrame, range_a, 176);
 GUEST_OFFSET(DrawSetListsFrame, view_projection, 192);
 GUEST_SIZE(DrawSetListsFrame, 384);
 
-void SetIdentity(game::Matrix& m) {
-  m.right = {1.0f, 0.0f, 0.0f, 0.0f};
-  m.up = {0.0f, 1.0f, 0.0f, 0.0f};
-  m.forward = {0.0f, 0.0f, 1.0f, 0.0f};
-  m.position = {0.0f, 0.0f, 0.0f, 1.0f};
-}
+using game::Identity;
 
 // Before each list.
 void ResetSetListsMatrices(Guest& g, DrawSetListsFrame* f, game::CameraPass* camera) {
-  SetIdentity(f->world);
+  f->world = Identity();
   Memcpy(g, guest::AddressOf(&f->view_projection), guest::AddressOf(&camera->view_projection),
          uint32_t(sizeof(game::Matrix)));
 }
@@ -1602,7 +1588,7 @@ void DrawSetLists(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass
     m->position.w = 1.0f;
   }
   const uint32_t animations = parts.animations.address;
-  g.CallVirtual(&manager->textures, 4, 1u, &parts.xpr);  // TextureProvider::Set
+  g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, 1, &parts.xpr);  // TextureProvider::Set
   *At<u32_be>(kDrawKey) = pass->key;
   *At<u32_be>(kDrawKey2) = pass->key_2;
   g.Call(sub_820A0E18, kSceneView, &camera->view);  // Matrix::Copy
@@ -1654,7 +1640,6 @@ void DrawSetLists(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass
 // --- Scenery::RecordHeadlightProjectors (each area drawn, each pass) ---
 
 constexpr uint32_t kCarScene = 0x826B2B24;      // Holds the car scene.
-constexpr uint32_t kRenderManager = 0x826AA880;  // Holds the render manager.
 // The headlights' eight slots in six arrays.
 constexpr uint32_t kLightPositions = 0x8296DE40;
 constexpr uint32_t kLightBeams = 0x8296DEC0;
@@ -1714,31 +1699,10 @@ void SetVector(game::Vector& v, float x, float y, float z, float w) {
   v.w = w;
 }
 
-// The original's vector normalize (vmsum3fp, vrsqrtefp, one Newton step;
-// 0 stays 0) with the generated code's operations and flush-to-zero on.
+// The vector unit's normalize, flush-to-zero turned on and left on; 0 stays 0.
 game::Vector NormalizeVector(Guest& g, const game::Vector& v) {
   g.ctx.fpscr.enableFlushModeUnconditional();
-  // Lanes as the recompiled code keeps a vector register: element 0 last.
-  alignas(16) float in[4] = {v.w, v.z, v.y, v.x};
-  const simde__m128 a = simde_mm_load_ps(in);
-  const simde__m128 dot = simde_mm_dp_ps(a, a, 0xEF);
-  const simde__m128 half = simde_mm_set1_ps(0.5f);
-  simde__m128 estimate = simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(dot));
-  const simde__m128 half_dot = simde_mm_mul_ps(dot, half);
-  const simde__m128 zero = simde_mm_cmpeq_ps(dot, simde_mm_setzero_ps());
-  const simde__m128 squared = simde_mm_mul_ps(estimate, estimate);
-  const simde__m128 step = simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(half_dot, squared), half),
-                                           simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));
-  estimate = simde_mm_add_ps(simde_mm_mul_ps(estimate, step), estimate);
-  const simde__m128 scaled = simde_mm_mul_ps(a, estimate);
-  const simde__m128i picked =
-      simde_mm_or_si128(simde_mm_andnot_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(scaled)),
-                        simde_mm_and_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(dot)));
-  alignas(16) float out[4];
-  simde_mm_store_ps(out, simde_mm_castsi128_ps(picked));
-  game::Vector r;
-  SetVector(r, out[3], out[2], out[1], out[0]);
-  return r;
+  return game::vu::Normalized(v);
 }
 
 void Transform(Guest& g, game::Vector* out, game::Matrix* m, game::Vector* v) {
@@ -1747,9 +1711,9 @@ void Transform(Guest& g, game::Vector* out, game::Matrix* m, game::Vector* v) {
 
 // The original fetches it before every command list call.
 uint32_t CommandList(Guest& g) {
-  const uint32_t manager = *At<u32_be>(kRenderManager);
-  const uint32_t device = g.CallVirtual(At<uint8_t>(manager), 8);
-  return g.CallVirtual(At<uint8_t>(device), 1);
+  const uint32_t manager = *At<u32_be>(game::kRenderManager);
+  const uint32_t device = g.CallVirtual(At<uint8_t>(manager), game::RenderManagerSlots::kScene);
+  return g.CallVirtual(At<uint8_t>(device), game::RenderSceneSlots::kCommandList);
 }
 
 struct CommandHeader5 {
@@ -1768,6 +1732,14 @@ struct EndCommand {
   u32_be unknown_8;
 };
 
+// A light slot for tick replay: carried by its car, so the frames between
+// ticks move it with the car in every draw that takes it.
+void NoteLightVector(const game::Vector& v, const game::Vector& light, bool point) {
+  const float value[4] = {v.x, v.y, v.z, v.w};
+  const float place[3] = {light.x, light.y, light.z};
+  subtick::TickTags_NoteLightVector(value, place, point);
+}
+
 void RecordProjector(Guest& g, HeadlightsFrame* f, game::CarSceneHeadlights* scene, int slot,
                      int32_t camera_pass) {
   ScalarFloats(g);
@@ -1779,11 +1751,21 @@ void RecordProjector(Guest& g, HeadlightsFrame* f, game::CarSceneHeadlights* sce
   f->target.y = f->position.y - f->direction.y;
   f->target.z = f->position.z - f->direction.z;
   f->target.w = 1.0f;
-  g.ctx.f1.f64 = double(float(scene->extra.w));
-  g.ctx.f2.f64 = 1.0;
-  g.ctx.f3.f64 = double(kProjectorNear);
-  g.ctx.f4.f64 = double(kProjectorFar);
-  g.Call(sub_8257CF28, &f->projector, &f->position, &f->target, &f->up);  // Projector::Build
+  game::ProjectorBuild(g, &f->projector, &f->position, &f->target, &f->up, double(float(scene->extra.w)), 1.0,
+                       double(kProjectorNear), double(kProjectorFar));
+  {
+    const game::Vector* rows[4] = {&f->projector.right, &f->projector.up, &f->projector.forward,
+                                   &f->projector.position};
+    float values[16];
+    for (int r = 0; r < 4; r++) {
+      values[4 * r] = rows[r]->x;
+      values[4 * r + 1] = rows[r]->y;
+      values[4 * r + 2] = rows[r]->z;
+      values[4 * r + 3] = rows[r]->w;
+    }
+    const float place[3] = {f->position.x, f->position.y, f->position.z};
+    subtick::TickTags_NoteLightProjector(values, place);
+  }
 
   g.Call(sub_82572568, CommandList(g));  // CommandList::OpenChunk
   CommandHeader5* header = At<CommandHeader5>(g.Call(sub_82572638, CommandList(g), 1u));  // CommandList::AllocateSlots
@@ -1802,12 +1784,92 @@ void RecordProjector(Guest& g, HeadlightsFrame* f, game::CarSceneHeadlights* sce
   end->command = 36;
   g.Call(sub_825725E8, CommandList(g));  // CommandList::CloseChunk
 
-  const uint32_t manager = *At<u32_be>(kRenderManager);
-  const uint32_t device = g.CallVirtual(At<uint8_t>(manager), 8);
-  const uint32_t queue = g.CallVirtual(At<uint8_t>(device), 2);
+  const uint32_t manager = *At<u32_be>(game::kRenderManager);
+  const uint32_t device = g.CallVirtual(At<uint8_t>(manager), game::RenderManagerSlots::kScene);
+  const uint32_t queue = g.CallVirtual(At<uint8_t>(device), game::RenderSceneSlots::kRenderQueue);
   g.ctx.f1.f64 = 0.0;
-  g.CallVirtual(At<uint8_t>(queue), 4, header,
+  g.CallVirtual(At<uint8_t>(queue), game::RenderQueueSlots::kSubmit, header,
                 camera_pass == kMirrorPass ? kProjectorKeyMirror : kProjectorKey);
+}
+
+// The last RecordHeadlightProjectors call with a player car: its main loop
+// pass and camera pass (PrewriteLightSlots repeats its slot order).
+uint64_t g_slots_pass = ~0ull;
+int32_t g_slots_camera_pass = 0;
+
+// The headlights' eight slots from each car model's pose, as `camera_pass`
+// orders them; with `record` the first five slots' projectors recorded and
+// the slots noted for tick replay.
+void WriteHeadlightSlots(Guest& g, HeadlightsFrame* f, int32_t camera_pass, bool record) {
+  game::CarSceneHeadlights* scene = At<game::CarSceneHeadlights>(*At<u32_be>(kCarScene));
+  ScalarFloats(g);
+  SetVector(f->direction, 0.0f, 0.0f, 0.0f, 0.0f);
+  SetVector(f->away, 0.0f, 0.0f, 0.0f, 0.0f);
+  for (int slot = 0; slot < kLightSlots; slot++) {
+    *Slot(kLightColors, slot) = f->direction;
+    *Slot(kLightColors2, slot) = f->away;
+  }
+  f->lamp_offset = scene->lamp_offset;
+  SetVector(f->up, 0.0f, 1.0f, 0.0f, 0.0f);
+  f->position.w = 1.0f;
+  f->beam.w = 1.0f;
+  const int32_t count = scene->model_count < kLightSlots ? int32_t(scene->model_count) : kLightSlots;
+  int next_slot = 0;
+  for (uint32_t i = 0; i < uint32_t(count); i++) {
+    const uint32_t list = guest::AddressOf(&At<game::CarSceneHeadlights>(*At<u32_be>(kCarScene))->models);
+    game::SceneModel* model = At<game::SceneModel>(g.Call(sub_82579570, list, i));  // List::At
+    if (model == nullptr || model->state != 3 || model->car_model == nullptr) {
+      continue;
+    }
+    const uint32_t kind = model->record.kind;
+    if (kind != 2 && kind != 1) {
+      continue;
+    }
+    g.Call(sub_820DA790, &f->car_beam, model);  // SceneModel::BeamDirection
+    int slot = next_slot++;
+    if (slot >= kLightSlots) {
+      break;
+    }
+    if (uint32_t(camera_pass) == uint32_t(kMirrorPass)) {
+      slot = slot == 0 ? 1 : slot == 1 ? 0 : slot;
+    }
+    Memcpy(g, guest::AddressOf(&f->transform), guest::AddressOf(&model->transform), 64);
+    Transform(g, &f->position, &f->transform, &f->lamp_offset);
+    SetVector(f->transform.position, 0.0f, 0.0f, 0.0f, 0.0f);  // Directions: no translation.
+    Transform(g, &f->beam, &f->transform, &f->car_beam);
+    Transform(g, &f->up, &f->transform, &f->up);
+    ScalarFloats(g);
+    SetVector(f->away, -f->beam.x, -f->beam.y, -f->beam.z, -f->beam.w);
+    f->extra = scene->extra;
+    f->direction = NormalizeVector(g, f->away);
+    f->beam_shape = *At<game::Vector>(g.Call(sub_820DA7D8, &f->out_400, model));  // the beam shape
+    const game::Vector* color = At<game::Vector>(g.Call(sub_820DA700, &f->out_416, model));
+    ScalarFloats(g);
+    f->color.w = 1.0f;
+    f->color.x = color->x * scene->color_scale.x;
+    f->color.y = scene->color_scale.y * color->y;
+    f->color.z = scene->color_scale.z * color->z;
+    const game::Vector* color_2 = At<game::Vector>(g.Call(sub_820DA700, &f->out_432, model));
+    ScalarFloats(g);
+    f->color_2.x = scene->color_scale_2.x * color_2->x;
+    f->color_2.y = scene->color_scale_2.y * color_2->y;
+    f->color_2.z = scene->color_scale_2.z * color_2->z;
+    f->color_2.w = 1.0f;
+    *Slot(kLightPositions, slot) = f->position;
+    *Slot(kLightColors, slot) = f->color;
+    *Slot(kLightDirections, slot) = f->direction;
+    *Slot(kLightColors2, slot) = f->color_2;
+    *Slot(kLightExtras, slot) = f->extra;
+    *Slot(kLightBeams, slot) = f->beam_shape;
+    if (!record) {
+      continue;
+    }
+    NoteLightVector(f->position, f->position, true);
+    NoteLightVector(f->direction, f->position, false);
+    if (slot < kProjectorSlots) {
+      RecordProjector(g, f, scene, slot, camera_pass);
+    }
+  }
 }
 
 // Scenery::RecordHeadlightProjectors: only the first five slots get a
@@ -1818,72 +1880,12 @@ void RecordHeadlightProjectors(Guest& g, game::SceneryDrawPass* pass) {
   game::CameraPass* camera =
       guest::Element<game::CameraPass>(game::kCameraPasses, uint32_t(int32_t(pass->camera_pass)));
   pass->camera = guest::AddressOf(camera);
-  g.Call(sub_820AA460, camera, pass->player, pass->viewport_view);  // CameraPass::FromViewport
+  game::CameraPassSetFromViewport(g, camera, pass->player, pass->viewport_view);
   if (game::VehicleGet(0) != nullptr) {
+    WriteHeadlightSlots(g, f, int32_t(pass->camera_pass), true);
+    g_slots_pass = subtick::GameMessages_PassNumber();
+    g_slots_camera_pass = int32_t(pass->camera_pass);
     game::CarSceneHeadlights* scene = At<game::CarSceneHeadlights>(*At<u32_be>(kCarScene));
-    ScalarFloats(g);
-    SetVector(f->direction, 0.0f, 0.0f, 0.0f, 0.0f);
-    SetVector(f->away, 0.0f, 0.0f, 0.0f, 0.0f);
-    for (int slot = 0; slot < kLightSlots; slot++) {
-      *Slot(kLightColors, slot) = f->direction;
-      *Slot(kLightColors2, slot) = f->away;
-    }
-    f->lamp_offset = scene->lamp_offset;
-    SetVector(f->up, 0.0f, 1.0f, 0.0f, 0.0f);
-    f->position.w = 1.0f;
-    f->beam.w = 1.0f;
-    const int32_t count = scene->model_count < kLightSlots ? int32_t(scene->model_count) : kLightSlots;
-    int next_slot = 0;
-    for (uint32_t i = 0; i < uint32_t(count); i++) {
-      const uint32_t list = guest::AddressOf(&At<game::CarSceneHeadlights>(*At<u32_be>(kCarScene))->models);
-      game::SceneModel* model = At<game::SceneModel>(g.Call(sub_82579570, list, i));  // List::At
-      if (model == nullptr || model->state != 3 || model->car_model == nullptr) {
-        continue;
-      }
-      const uint32_t kind = model->record.kind;
-      if (kind != 2 && kind != 1) {
-        continue;
-      }
-      g.Call(sub_820DA790, &f->car_beam, model);  // SceneModel::BeamDirection
-      int slot = next_slot++;
-      if (slot >= kLightSlots) {
-        break;
-      }
-      if (uint32_t(int32_t(pass->camera_pass)) == uint32_t(kMirrorPass)) {
-        slot = slot == 0 ? 1 : slot == 1 ? 0 : slot;
-      }
-      Memcpy(g, guest::AddressOf(&f->transform), guest::AddressOf(&model->transform), 64);
-      Transform(g, &f->position, &f->transform, &f->lamp_offset);
-      SetVector(f->transform.position, 0.0f, 0.0f, 0.0f, 0.0f);  // Directions: no translation.
-      Transform(g, &f->beam, &f->transform, &f->car_beam);
-      Transform(g, &f->up, &f->transform, &f->up);
-      ScalarFloats(g);
-      SetVector(f->away, -f->beam.x, -f->beam.y, -f->beam.z, -f->beam.w);
-      f->extra = scene->extra;
-      f->direction = NormalizeVector(g, f->away);
-      f->beam_shape = *At<game::Vector>(g.Call(sub_820DA7D8, &f->out_400, model));  // the beam shape
-      const game::Vector* color = At<game::Vector>(g.Call(sub_820DA700, &f->out_416, model));
-      ScalarFloats(g);
-      f->color.w = 1.0f;
-      f->color.x = color->x * scene->color_scale.x;
-      f->color.y = scene->color_scale.y * color->y;
-      f->color.z = scene->color_scale.z * color->z;
-      const game::Vector* color_2 = At<game::Vector>(g.Call(sub_820DA700, &f->out_432, model));
-      ScalarFloats(g);
-      f->color_2.x = scene->color_scale_2.x * color_2->x;
-      f->color_2.y = scene->color_scale_2.y * color_2->y;
-      f->color_2.z = scene->color_scale_2.z * color_2->z;
-      f->color_2.w = 1.0f;
-      *Slot(kLightPositions, slot) = f->position;
-      *Slot(kLightColors, slot) = f->color;
-      *Slot(kLightDirections, slot) = f->direction;
-      *Slot(kLightColors2, slot) = f->color_2;
-      *Slot(kLightExtras, slot) = f->extra;
-      *Slot(kLightBeams, slot) = f->beam_shape;
-      if (slot < kProjectorSlots) {
-        RecordProjector(g, f, scene, slot, pass->camera_pass);
-      }
-    }
     *At<game::Vector>(kSceneViewCenter) = scene->view_center;
   }
   *At<u32_be>(kDrawKey) = pass->key;
@@ -1915,7 +1917,6 @@ constexpr uint32_t kDrawSky = 0x10;
 constexpr uint32_t kDrawSetModels = 0x20;
 // RecordClear's arguments for the minimap's pass. Its color and depth are
 // camera pass 19's +564 and +572.
-constexpr uint32_t kClearCommand = 19;
 constexpr uint32_t kClearKey = 103;
 constexpr uint32_t kClearFlags = 49;
 constexpr uint32_t kClearColor = game::kCameraPasses + 11812;
@@ -1968,7 +1969,7 @@ void SetRowsW(game::Matrix& m, float w) {
 }
 
 void SetPassView(Guest& g, SceneryManager* manager, game::SceneryDrawPass& pass, game::CameraPass* camera) {
-  g.CallVirtual(&manager->textures, 4, 1u, &manager->course_set->parts.xpr);  // TextureProvider::Set
+  g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, 1, &manager->course_set->parts.xpr);  // TextureProvider::Set
   *At<u32_be>(kDrawKey) = pass.key;
   *At<u32_be>(kDrawKey2) = pass.key_2;
   g.Call(sub_820A0E18, kSceneView, &camera->view);  // Matrix::Copy
@@ -1988,7 +1989,7 @@ void DrawSky(Guest& g, SceneryManager* manager, SceneryDrawFrame* f) {
     game::Model* model = &set->parts.model;
     SetPass(f->pass, record);
     RecordHeadlightProjectors(g, &f->pass);
-    SetIdentity(f->identity);
+    f->identity = Identity();
     f->sky_world = f->identity;
     f->sky_world.position.x = camera->eye.x;
     f->sky_world.position.y = camera->eye.y;
@@ -2021,7 +2022,7 @@ void DrawSetModels(Guest& g, SceneryManager* manager, SceneryDrawFrame* f) {
     SetRowsW(f->set_view_projection, 1.0f);
     SetPass(f->pass, record);
     RecordHeadlightProjectors(g, &f->pass);
-    SetIdentity(f->identity);
+    f->identity = Identity();
     f->set_world = f->identity;
     g.Call(sub_820A0E18, &f->set_view_projection, &camera->view_projection);  // Matrix::Copy
     SetPassView(g, manager, f->pass, camera);
@@ -2064,7 +2065,7 @@ void DrawScenery(Guest& g, SceneryManager* manager) {
   guest::StackFrame frame(g.ctx, 640);
   SceneryDrawFrame* f = At<SceneryDrawFrame>(frame.Local(0));
   CourseSet* set = manager->course_set;
-  g.CallVirtual(&manager->textures, 2);  // TextureProvider::Reset
+  g.CallVirtual(&manager->textures, game::XPRList::kResetSlot);
   if ((~uint32_t(manager->pass_mask) & kNoTextureAnimations) != 0) {
     g.Call(sub_820F1038, set);  // TextureAnimations::Advance
     for (uint32_t a = 0; a < manager->visible_area_count; a++) {
@@ -2074,7 +2075,7 @@ void DrawScenery(Guest& g, SceneryManager* manager) {
       }
     }
   }
-  g.CallVirtual(&manager->textures, 4, 0u, &set->parts.xpr);  // TextureProvider::Set
+  g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, 0, &set->parts.xpr);  // TextureProvider::Set
   if ((manager->pass_mask & kDrawSky) != 0) {
     DrawSky(g, manager, f);
   }
@@ -2115,8 +2116,8 @@ void DrawScenery(Guest& g, SceneryManager* manager) {
   }
   const ScenePassRecord24* minimap = PassRecord(kMinimapPass, 0);
   if (CameraPassOf(minimap->camera_pass)->enabled != 0) {
-    g.Call(sub_8209FB30, kClearCommand, kClearKey, kClearFlags, *At<u32_be>(kClearColor),
-           *At<u32_be>(kClearDepth));  // RecordClear
+    game::CommandListRecordClear(g, kClearKey, kClearFlags, *At<u32_be>(kClearColor),
+                                 *At<u32_be>(kClearDepth));
     SetPass(f->pass, minimap);
     RecordHeadlightProjectors(g, &f->pass);
     g.Call(sub_820F5610, manager, &f->pass);  // Minimap::Draw
@@ -2147,6 +2148,210 @@ int32_t FindAnimationByTexture(AnimationSet* set, uint32_t texture) {
   Guest g(ctx, base);
 
 // --- Pool objects ---
+
+namespace game {
+
+void SceneryUnload(Guest& g, SceneryManager* manager) { ::Unload(g, manager); }
+
+// The race's cars draw (CarScene::DrawObjects) before Scenery::Draw writes
+// the headlights' slots, so their shaders took the last frame's slots: the
+// lights a frame behind the cars. Written again first, from this frame's
+// poses and in the last pass's order (the mirror's trades 0 and 1), only
+// after a pass whose scenery wrote them. Tick replay keeps its own handling.
+void SceneryPrewriteLightSlots(Guest& g) {
+  constexpr uint32_t kCarSceneTearingDown = 4;  // CarScene +0
+  if (!On() || subtick::TickReplay_Mode() != subtick::TickReplayMode::kOff ||
+      g_slots_pass + 1 != subtick::GameMessages_PassNumber() || VehicleGet(0) == nullptr) {
+    return;
+  }
+  const uint32_t scene = *At<u32_be>(kCarScene);
+  if (scene == 0 || *At<u32_be>(scene) == kCarSceneTearingDown) {
+    return;
+  }
+  guest::StackFrame frame(g.ctx, uint32_t(sizeof(HeadlightsFrame)));
+  WriteHeadlightSlots(g, At<HeadlightsFrame>(frame.Local(0)), g_slots_camera_pass, false);
+}
+
+// Scenery::Create
+void SceneryCreate(Guest& g) {
+  const uint32_t address = AllocPhysical(g, uint32_t(sizeof(SceneryManager)));
+  SceneryManager* manager = At<SceneryManager>(address);
+  *At<u32_be>(kCreatedManager) = address;
+  manager->unknown_200[0] = 192.0f;
+  manager->pass_mask = 0x38435;
+  manager->unknown_200[1] = 72.0f;
+  manager->unknown_200[2] = 256.0f;
+  manager->unknown_200[3] = 64.0f;
+  manager->visible_areas = 0;
+  game::XprListConstruct(g, &manager->textures, -1);
+  InitManager(manager);
+}
+
+// Scenery::Destroy
+void SceneryDestroy(Guest& g) {
+  *At<u32_be>(kSceneryGlobal) = 0;
+  FreePhysical(g, *At<u32_be>(kCreatedManager));
+  *At<u32_be>(kCreatedManager) = 0;
+}
+
+// Scenery::IsLoaded: also waits for the object last asked for.
+bool SceneryIsLoaded(Guest& g, SceneryManager* manager) {
+  if (manager->loading != 0) {
+    if (!ListLoadAll(g, manager, &manager->areas) || !ListLoadAll(g, manager, &manager->models)) {
+      return false;
+    }
+  }
+  if (manager->last_pool < 0 || manager->last_index < 0) {
+    return false;
+  }
+  PoolObject* object = ObjectAt(&manager->pools, uint32_t(int32_t(manager->last_pool)),
+                                uint32_t(int32_t(manager->last_index)));
+  if (object == nullptr || (InUse(object) && !IsLoaded(object))) {
+    return false;
+  }
+  manager->loading = 0;
+  return true;
+}
+
+// Scenery::Setup: returns the visible-area records' block.
+uint32_t ScenerySetup(Guest& g, SceneryManager* manager, uint32_t configuration) {
+  SetupPools(g, manager, configuration);
+  const uint32_t areas = manager->area_counts[0];
+  const uint32_t models = manager->model_counts[0];
+  manager->visible_area_count = 0;
+  manager->visible_area_capacity = areas;
+  const uint32_t block = AllocPhysical(g, areas * uint32_t(sizeof(SceneryArea)));
+  manager->visible_areas = block;
+  for (uint32_t i = 0; i < manager->visible_area_capacity; i++) {
+    SceneryArea* area = manager->VisibleArea(i);
+    area->model_count = 0;
+    area->model_capacity = models;
+  }
+  return block;
+}
+
+// Scenery::StartLoad: in mode 0 both lists get every key for IsLoaded to
+// load.
+void SceneryStartLoad(Guest& g, SceneryManager* manager) {
+  int32_t index = AcquireAndLoad(g, manager, kCourseSetPool);
+  manager->course_set =
+      At<CourseSet>(PoolObjectAddress(&manager->pools, kCourseSetPool, uint32_t(index)));
+  manager->last_index = index;
+  manager->last_pool = int32_t(kCourseSetPool);
+  if (manager->config.mode == 0) {
+    ListClear(&manager->areas);
+    ListClear(&manager->models);
+    for (SceneryList* list : {&manager->areas, &manager->models}) {
+      for (uint32_t i = 0; i < list->key_count; i++) {
+        const SceneryKey* key = list->Key(i);
+        ListAdd(list, 0.0, key->area, key->model, 0);
+      }
+    }
+  }
+  if (manager->config.has_pool0 != 0) {
+    index = AcquireAndLoad(g, manager, 0);
+    manager->pool0_object = ObjectAt(&manager->pools, 0, uint32_t(index));
+    manager->last_pool = 0;
+    manager->last_index = index;
+  }
+  manager->loading = 1;
+}
+
+// Scenery::Update: visible models are limited to viewport 0's far distance.
+void SceneryUpdate(Guest& g, SceneryManager* manager) {
+  game::ApplyCourseMapZoom();
+  const float far = ViewportAt(0)->views[0].unknown_72;
+  for (int i = 0; i < kPassRecordCount; i++) {
+    const game::ScenePassRecord* record = guest::Element<game::ScenePassRecord>(kPassRecords, uint32_t(i));
+    game::CameraPass* pass = guest::Element<game::CameraPass>(game::kCameraPasses, uint32_t(int32_t(record->pass)));
+    if (pass->enabled != 0) {
+      game::CameraPassSetFromViewport(g, pass, record->player, record->view);
+    }
+  }
+  ListClear(&manager->areas);
+  ListClear(&manager->models);
+  for (int32_t view = 0; view < manager->config.last_view + 1; view++) {
+    CollectAreas(g, manager, uint32_t(view), ViewportAt(uint32_t(view)));
+  }
+  SortAndCut(&manager->areas, manager->area_counts[1], manager, false);
+  for (int32_t view = 0; view < manager->config.last_view + 1; view++) {
+    CollectModels(g, manager, uint32_t(view), ViewportAt(uint32_t(view)));
+  }
+  const bool all_at_once = manager->config.mode == 0;
+  const float draw_distance = DrawDistance();
+  const uint32_t listed = manager->models.count();
+  // Which models are large is told by their numbers on the game's courses, to
+  // save memory: with a draw distance that's watched itself.
+  SortAndCut(&manager->models, KeptModels(manager, draw_distance), manager, !(draw_distance > 0.0f));
+  if (all_at_once) {
+    ListLoadAll(g, manager, &manager->areas);
+    ListLoadAll(g, manager, &manager->models);
+  } else {
+    ListStream(g, manager, &manager->areas);
+    const bool all_loaded = ListStream(g, manager, &manager->models);
+    if (draw_distance > 0.0f) {
+      UpdateKeptModels(g, manager, draw_distance, listed, all_loaded);
+    }
+  }
+
+  ScalarFloats(g);
+  manager->visible_area_count = 0;
+  for (uint32_t i = 0; i < manager->areas.count(); i++) {
+    SceneryArea* visible = manager->VisibleArea(manager->visible_area_count);
+    SceneryItem* area = manager->areas.ItemAt(i);
+    PoolObject* lights = area->object;
+    if (lights == nullptr || !IsLoaded(lights) || area->mask == 0) {
+      continue;
+    }
+    visible->mask = area->mask;
+    visible->model_count = 0;
+    visible->lights = At<AreaLights>(guest::AddressOf(area->object.get()));
+    for (uint32_t j = 0, models = manager->models.count(); j < models; j++) {
+      SceneryItem* model = manager->models.ItemAt(j);
+      if (model->mask == 0) {
+        continue;
+      }
+      if (far < model->distance) {
+        break;
+      }
+      if (model->area != area->area || model->object == nullptr || !IsLoaded(model->object)) {
+        continue;
+      }
+      SetVisible(model->object, true);
+      visible->models[visible->model_count] = model->object.address;
+      visible->model_count += 1;
+    }
+    if (visible->model_count != 0) {
+      SetVisible(area->object, true);
+      manager->visible_area_count += 1;
+    }
+  }
+  if (!all_at_once) {
+    ListReleaseUnused(g, manager, &manager->areas);
+    ListReleaseUnused(g, manager, &manager->models);
+  }
+}
+
+// PoolObject::Load: the archive's file 0 read after the data's used bytes
+// (the used count grows by its size, 64-aligned).
+void LoadPoolObject(Guest& g, PoolObject* object) {
+  const uint32_t size = AssetSize(g, 0);
+  const uint32_t destination = object->data.start + object->data.used;
+  object->data.used = object->data.used + AlignUp(size, kPoolAlignment);
+  ClearLoadFlags(object);
+  ArchiveLoad(g, 0, destination, kOnPoolDataRead, guest::AddressOf(object));
+}
+
+// Pool 0's object's Load: its data is the manager's pool 0 block.
+void LoadPool0Object(Guest& g, SceneryPoolObject* object) {
+  SceneryManager* manager = Manager();
+  ClearLoadFlags(&object->object);
+  object->unknown_56 = manager->pool0_block;
+  ArchiveLoad(g, *manager->config.pool0_asset, manager->pool0_block, kOnPoolDataRead,
+              guest::AddressOf(object));
+}
+
+}  // namespace game
 
 // PoolObject::Reset: r3 the object, returned.
 extern "C" REX_FUNC(sub_820FB8B8) {
@@ -2191,6 +2396,58 @@ extern "C" REX_FUNC(sub_820FB818) {
 extern "C" REX_FUNC(sub_820FB848) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB848)
   SetExpiring(At<PoolObject>(ctx.r3.u32), ctx.r4.u32 != 0);
+}
+
+// PoolObject::Load (vtable 0x82006820 slot 1): the archive's file 0 read
+// into the object's data after what it holds; ends in OnPoolDataRead.
+extern "C" REX_FUNC(sub_820FBA38) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820FBA38)
+  LoadPoolObject(g, At<PoolObject>(ctx.r3.u32));
+}
+
+// PoolObject::OnDataRead: the archive's callback, r6 the object.
+extern "C" REX_FUNC(sub_820FB8A0) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820FB8A0)
+  MarkLoaded(At<PoolObject>(ctx.r6.u32));
+}
+
+// Pool 0's object's Load (vtable 0x82006724 slot 1): the pool 0 asset read
+// into the manager's pool 0 block.
+extern "C" REX_FUNC(sub_820F0F28) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820F0F28)
+  LoadPool0Object(g, At<SceneryPoolObject>(ctx.r3.u32));
+}
+
+// Pool 1's object's Load (vtable 0x82006730 slot 1): nothing to read.
+extern "C" REX_FUNC(sub_820F0F90) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820F0F90)
+  PoolObject* object = At<PoolObject>(ctx.r3.u32);
+  ClearLoadFlags(object);
+  MarkLoaded(object);
+}
+
+// ItemResults::Ref: r3 the record to fill, r4 the save, r5 the item's id.
+// Returns the record.
+extern "C" REX_FUNC(sub_820F2988) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820F2988)
+  game::RaceOpponent* ref = At<game::RaceOpponent>(ctx.r3.u32);
+  // The save's item results, by guest address (an id past the array wraps
+  // as the original's does).
+  const uint32_t results = ctx.r4.u32 + uint32_t(offsetof(game::SaveData, item_results));
+  const int32_t id = int32_t(ctx.r5.u32);
+  ref->id = id;
+  ref->item = g.Call(sub_82116F10, results, id);  // ItemRecords::Item (r3 not read)
+  ref->record.address = results + uint32_t(id) * uint32_t(sizeof(game::ItemResult));
+  ctx.r3.u64 = guest::AddressOf(ref);
+}
+
+// Empty functions (no caller found).
+extern "C" REX_FUNC(sub_820F0F20) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820F0F20)
+}
+
+extern "C" REX_FUNC(sub_820F1048) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820F1048)
 }
 
 // PoolObject::ClearLoadFlags and MarkLoaded.
@@ -2374,7 +2631,7 @@ extern "C" REX_FUNC(sub_820F3398) {
 // Scenery::Update: r3 the manager.
 extern "C" REX_FUNC(sub_820F4428) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F4428)
-  Update(g, At<SceneryManager>(ctx.r3.u32));
+  SceneryUpdate(g, At<SceneryManager>(ctx.r3.u32));
 }
 
 // Scenery::CollectAreas and CollectModels: r3 the manager, r4 the view (its
@@ -2394,7 +2651,8 @@ extern "C" REX_FUNC(sub_820F31A0) {
 // Scenery::LimitLargeModels: r3 the manager.
 extern "C" REX_FUNC(sub_820F2A68) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2A68)
-  LimitLargeModels(At<SceneryManager>(ctx.r3.u32));
+  SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
+  LimitLargeModels(manager, KeptModels(manager, DrawDistance()));
 }
 
 // SceneryList::ReleaseUnused.
@@ -2450,7 +2708,7 @@ extern "C" REX_FUNC(sub_820F11F0) {
 // Scenery::Create. Its callers read the manager from [0x826B51FC].
 extern "C" REX_FUNC(sub_820F2E58) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2E58)
-  CreateManager(g);
+  SceneryCreate(g);
 }
 
 // Scenery::Setup: r3 the manager, r4 the configuration; returns the
@@ -2459,7 +2717,7 @@ extern "C" REX_FUNC(sub_820F2EF0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2EF0)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   const uint32_t configuration = ctx.r4.u32;
-  ctx.r3.u64 = Setup(g, manager, configuration);
+  ctx.r3.u64 = ScenerySetup(g, manager, configuration);
 }
 
 // Scenery::SetupPools: r3 the manager, r4 the configuration.
@@ -2472,7 +2730,7 @@ extern "C" REX_FUNC(sub_820F25B0) {
 // Scenery::StartLoad: r3 the manager.
 extern "C" REX_FUNC(sub_820F1C90) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1C90)
-  StartLoad(g, At<SceneryManager>(ctx.r3.u32));
+  SceneryStartLoad(g, At<SceneryManager>(ctx.r3.u32));
 }
 
 // Scenery::IsLoaded: r3 the manager; 1 once the course is in.
@@ -2495,7 +2753,7 @@ extern "C" REX_FUNC(sub_820F1BB0) {
 // Scenery::Destroy.
 extern "C" REX_FUNC(sub_820F29E0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F29E0)
-  Destroy(g);
+  SceneryDestroy(g);
 }
 
 // --- The course set: r3 the set ---

@@ -10,16 +10,19 @@
 //     <Car Id="SUPRA70" TwoTone="0"/>
 //   </Paint>
 
+#include "base/launch.h"
 #include "base/settings.h"
 #include "game/car_makers.h"
+#include "game/car_screens.h"
 #include "game/car_spec.h"
 #include "game/guest_types.h"
 #include "game/ui_movie_nodes.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
 #include "hooks/patch_loader.h"
 #include "hooks/toc_xml.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
 
 #include <algorithm>
 #include <cstring>
@@ -37,6 +40,7 @@ using game::CarSpec;
 using game::MovieGroup;
 using game::MovieNode;
 using game::Paint;
+using game::SwatchRecord;
 using guest::At;
 using guest::Guest;
 using guest::f32_be;
@@ -49,15 +53,6 @@ constexpr uint32_t kCarDealer = 0x826C7E9C;  // The car dealer's list (writable)
 // array of pointers at +1140, its count at +1192.
 constexpr uint32_t kSwatchRecords = 1140;
 constexpr uint32_t kSwatchCount = 1192;
-
-// A swatch record (32 bytes): the color as drawn, then the HSV it was made from.
-struct SwatchRecord {
-  i32_be red, green, blue;
-  uint8_t unknown_12[4];
-  f32_be hue, saturation, value;
-  uint8_t unknown_28[4];
-};
-GUEST_SIZE(SwatchRecord, 32);
 
 // The constants OpenColorSelect makes a record with.
 constexpr uint32_t kMetallicValueBump = 0x82002FD4;  // Added to a type 1 paint's value.
@@ -80,7 +75,7 @@ const std::map<std::string, bool>& Overrides() {
   static std::once_flag once;
   std::call_once(once, [] {
     const auto file = toc_xml::Resolve(
-        patch_loader::GameDataRoot() / "PATCH_DATA" / "BUILD" / "TXR" / "BUILD", "CARS/PAINT.xml");
+        sbx::launch::LayerParent(patch_loader::GameDataRoot(), "PATCH_DATA") / "PATCH_DATA" / "BUILD" / "TXR" / "BUILD", "CARS/PAINT.xml");
     if (file.empty()) {
       return;
     }
@@ -91,7 +86,7 @@ const std::map<std::string, bool>& Overrides() {
         overrides[id] = two_tone != "0";
       }
     }
-    REXLOG_INFO("two_tone_swatches: {} car(s) set in {}", overrides.size(), file.string());
+    SBX_LOG_INFO("two_tone_swatches: {} car(s) set in {}", overrides.size(), file.string());
   });
   return overrides;
 }
@@ -148,7 +143,7 @@ void SwatchColor(Guest& g, uint16_t type, uint16_t hue, uint8_t saturation, uint
 extern "C" REX_FUNC(sub_8217F160) {
   const uint32_t row = ctx.r3.u32;
   const uint32_t record_address = ctx.r4.u32;
-  __imp__sub_8217F160(ctx, base);
+  hooks::NativeCarScreens_SetSwatchColor(ctx, base);
   if (!On() || row == 0 || record_address == 0) {
     return;
   }

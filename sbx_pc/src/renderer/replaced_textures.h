@@ -74,7 +74,7 @@ std::shared_ptr<const Image> Load(const Entry& entry);
 std::vector<uint32_t> TakeRegistered();
 
 // mode | glow << 32. mode: 3 | spread in 1/256 px << 8. glow: strength in
-// 1/255 | radius in 1/256 px << 8. Same layout as the font's (passes.cpp).
+// 1/255 | radius in 1/256 px << 8. Same layout as the font's (passes*.cpp).
 // 0 for a plain entry.
 uint64_t SpriteWords(const Entry& entry);
 

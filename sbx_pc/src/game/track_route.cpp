@@ -1,10 +1,11 @@
 // The course's route (--native_track_route).
 //
 // The float math matches the guest code step for step: X360 replays depend on it.
-// Still recompiled: Follow's full search (sub_820FB190, never seen in play) and
-// the unit vector SlicePoint's far points use (sub_820F8E80).
+// Still recompiled: the unit vector SlicePoint's far points use (sub_820F8E80).
 
 #include "game/track_route.h"
+#include "base/integer_ops.h"
+#include "game/vector_unit.h"
 
 #include <cmath>
 #include <iterator>
@@ -44,23 +45,16 @@ constexpr int16_t kSpecialSections[] = {293, 230, 156, 20, 39, 77};
 // The guest code turns flush-to-zero off before each scalar float step.
 void ScalarFloats(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// fmadds: a * b + c rounded once.
+// a * b + c, rounded once.
 float MulAdd(float a, float b, float c) {
   return float(std::fma(double(a), double(b), double(c)));
 }
-// fnmsubs: -(a * b - c), rounded once.
+// -(a * b - c), rounded once.
 float NegMulSub(float a, float b, float c) {
   return -float(std::fma(double(a), double(b), -double(c)));
 }
 
-// As vmsum3fp computes it: flush-to-zero on, lanes summed in its order, w first.
-float SquaredLength(Guest& g, float x, float y, float z) {
-  g.ctx.fpscr.enableFlushModeUnconditional();
-  const simde__m128 v = simde_mm_set_ps(x, y, z, 1.0f);
-  const float squared = simde_mm_cvtss_f32(simde_mm_dp_ps(v, v, 0xEF));
-  g.ctx.fpscr.disableFlushModeUnconditional();
-  return squared;
-}
+using game::vu::SquaredLength;
 
 float Between(Guest& g, const Point3& a, const Point3& b) {
   ScalarFloats(g);
@@ -104,11 +98,6 @@ int32_t LinkDirection(int link) {
     return -1;
   }
   return 0;
-}
-
-// slw semantics: 0 from 32 on.
-uint32_t BranchBit(uint8_t branch) {
-  return (branch & 0x20) != 0 ? 0 : 1u << (branch & 0x1F);
 }
 
 bool SectionOnRoute(const Route* route, int16_t section) {
@@ -272,7 +261,7 @@ int32_t BranchesMatching(const Route* route, Branch* out, const Section* section
     if (kind == 2 || kind == 4) {
       continue;
     }
-    if ((BranchBit(to->branch) & mask) == 0) {
+    if ((base::Bit(to->branch) & mask) == 0) {
       continue;
     }
     out[count].section = link.section;
@@ -754,7 +743,7 @@ int32_t LaneAt(Guest& g, const Route* route, const Vector* point, const Place* p
   if (!(position < 1.0f)) {
     return lanes - 1;
   }
-  return int32_t(float(lanes) * position);  // Toward zero, as fctiwz.
+  return int32_t(float(lanes) * position);  // Toward zero.
 }
 
 // TrackRoute::LinkDistance: adds to *distance only when linked.
@@ -816,15 +805,38 @@ float Distance(Guest& g, const Route* route, const Place* from, const Place* to)
 
 namespace {
 
-// The unit vector from b to a (sub_820F8E80, still recompiled). a and b are
-// guest memory; the result goes to a stack frame.
+}  // namespace
+
+// Vector::Toward: the unit vector from b to a, the vector unit's way (its w the
+// 1 / length estimate; all 0 for a = b); returns the length. Flush to zero is left
+// on, as the original leaves it.
+float UnitToward(Guest& g, Vector* out, const Point3& a, const Point3& b) {
+  ScalarFloats(g);
+  const float x = a.x - b.x;
+  const float y = a.y - b.y;
+  const float z = a.z - b.z;
+  vu::VectorFloats(g);
+  const vu::Vec v = vu::Make(x, y, z, 1.0f);
+  const vu::Vec half = vu::Splat(0.5f);
+  const vu::Vec dot = vu::Dot3(v, v);
+  vu::Vec estimate = simde_mm_div_ps(vu::Splat(1.0f), simde_mm_sqrt_ps(dot));
+  const vu::Vec step =
+      vu::NegativeMultiplySubtract(vu::Multiply(dot, half), vu::Multiply(estimate, estimate), half);
+  estimate = vu::MultiplyAdd(estimate, step, estimate);
+  const vu::Vec zero = simde_mm_cmpeq_ps(dot, simde_mm_setzero_ps());
+  const vu::Vec unit = vu::Multiply(v, estimate);
+  const vu::Vec length = vu::Multiply(dot, estimate);
+  vu::Store(*out, simde_mm_or_ps(simde_mm_andnot_ps(zero, unit), simde_mm_and_ps(zero, dot)));
+  return vu::X(simde_mm_or_ps(simde_mm_andnot_ps(zero, length), simde_mm_and_ps(zero, dot)));
+}
+
+namespace {
+
 Point3 Toward(Guest& g, const Point3& a, const Point3& b) {
-  guest::StackFrame frame(g.ctx, 96);
-  const uint32_t out = frame.Local(80);
-  g.Call(sub_820F8E80, out, &a, &b);
-  const Vector* unit = At<Vector>(out);
+  Vector unit;
+  UnitToward(g, &unit, a, b);
   Point3 result;
-  SetPoint(&result, unit->x, unit->y, unit->z);
+  SetPoint(&result, unit.x, unit.y, unit.z);
   return result;
 }
 
@@ -1105,19 +1117,104 @@ bool OnSlice(Guest& g, const Route* route, const Vector* point, const Place* pla
 
 namespace {
 
-// Follow's full search (sub_820FB190, still recompiled; never seen in play):
-// linked sections first, then the previous section's, then all.
-Place FullSearch(Guest& g, const Route* route, const Place* place, const Vector* point,
-                 const Place* before) {
-  guest::StackFrame frame(g.ctx, 112);
-  Vector* point_copy = At<Vector>(frame.Local(80));
-  Place* found = At<Place>(frame.Local(96));
-  *point_copy = *point;
-  *found = *place;
-  g.Call(sub_820FB190, route, found, point_copy, uint16_t(place->section),
-         uint16_t(before->section));
-  return *found;
+constexpr float kFullSearchNone = 1000000.0f;  // 0x820067FC
+constexpr float kFullSearchNear = 62500.0f;    // 0x820067F4: 250 m, squared.
+
+// The search's best slice so far: the lowest OnSlice score.
+struct FullSearchBest {
+  Place place;
+  float score;
+};
+
+// Each slice of the section scored against the best.
+void ScoreSlices(Guest& g, const Route* route, const Vector* point, int16_t number, const Section* section,
+                 FullSearchBest& best) {
+  Place candidate;
+  candidate.section = number;
+  candidate.slice = 0;
+  for (int16_t slice = 0; slice < section->slice_count; slice = int16_t(slice + 1)) {
+    candidate.slice = slice;
+    f32_be score = best.score;
+    if (OnSlice(g, route, point, &candidate, &score) && float(score) < best.score) {
+      best.score = score;
+      best.place = candidate;
+    }
+  }
 }
+
+// Scores the slices of each linked section whose bounds hold the point.
+// With `follow_links` the links are read from the last section scored, not
+// `section` (as the original does for the previous section's links).
+void ScoreLinked(Guest& g, const Route* route, const Vector* point, const Section* section, bool follow_links,
+                 FullSearchBest& best) {
+  const Section* links_of = section;
+  for (int i = 0; i < Section::kLinks; i++) {
+    const int16_t number = (follow_links ? links_of : section)->links[i].section;
+    if (number == -1 || SectionOutcode(g, route, point, uint16_t(number)) != 0) {
+      continue;
+    }
+    const Section* linked = route->SectionAt(uint16_t(number));
+    links_of = linked;
+    ScoreSlices(g, route, point, number, linked, best);
+  }
+}
+
+bool Found(const FullSearchBest& best) { return uint16_t(best.place.section) != 0xFFFF; }
+
+}  // namespace
+
+// TrackRoute::FullSearch (Follow's last try): the slice nearest the point
+// (OnSlice's score) among the sections linked to `section`, then the
+// previous section and its links, each taken when within 250 m; then every
+// section of kind 48 on. Failing all, the place as it was (or the previous
+// section with its slice, or 0, 0).
+Place FullSearch(Guest& g, const Route* route, Place place, const Vector* point, int16_t section,
+                 int16_t before) {
+  FullSearchBest best;
+  best.place.section = -1;
+  best.place.slice = 0;
+  best.score = kFullSearchNone;
+  if (section != -1) {
+    ScoreLinked(g, route, point, route->SectionAt(uint16_t(section)), false, best);
+    if (best.score < kFullSearchNear && Found(best)) {
+      return best.place;
+    }
+  }
+  if (before != -1 && before != section) {
+    const Section* previous = route->SectionAt(uint16_t(before));
+    if (SectionOutcode(g, route, point, uint16_t(before)) == 0) {
+      ScoreSlices(g, route, point, before, previous, best);
+    }
+    ScoreLinked(g, route, point, previous, true, best);
+    if (best.score < kFullSearchNear && Found(best)) {
+      return best.place;
+    }
+  }
+  for (int16_t number = 0; number < int32_t(route->file->section_count); number = int16_t(number + 1)) {
+    const Section* candidate = route->SectionAt(uint16_t(number));
+    if (candidate->kind < 48 || SectionOutcode(g, route, point, uint16_t(number)) != 0) {
+      continue;
+    }
+    ScoreSlices(g, route, point, number, candidate, best);
+  }
+  if (Found(best)) {
+    return best.place;
+  }
+  if (uint16_t(place.section) != 0xFFFF && uint16_t(place.slice) != 0xFFFF) {
+    return place;
+  }
+  Place fallback;
+  if (before != -1 && uint16_t(place.slice) != 0xFFFF) {
+    fallback.section = before;
+    fallback.slice = place.slice;
+  } else {
+    fallback.section = 0;
+    fallback.slice = 0;
+  }
+  return fallback;
+}
+
+namespace {
 
 }  // namespace
 
@@ -1174,7 +1271,7 @@ void Follow(Guest& g, const Route* route, Place* place, const Vector* point,
     *place = best;
     return;
   }
-  const Place found = FullSearch(g, route, place, point, before);
+  const Place found = FullSearch(g, route, *place, point, place->section, before->section);
   if (found.section < 0 || found.slice < 0) {
     return;
   }
@@ -1471,4 +1568,20 @@ extern "C" REX_FUNC(sub_820FB560) {
 extern "C" REX_FUNC(sub_820FB768) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FB768)
   ctx.r3.s64 = route::LocateAt(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5));
+}
+
+// Vector::Toward: r3 out, r4 a, r5 b; the length in f1.
+extern "C" REX_FUNC(sub_820F8E80) {
+  SBX_TRACK_ROUTE_FALLBACK(sub_820F8E80)
+  ctx.f1.f64 = double(route::UnitToward(g, At<Vector>(ctx.r3.u32), *At<route::Point3>(ctx.r4.u32),
+                                        *At<route::Point3>(ctx.r5.u32)));
+}
+
+// TrackRoute::FullSearch: r3 the route, r4 the place (searched from and
+// written), r5 the point, r6 the section, r7 the previous section (halfwords).
+extern "C" REX_FUNC(sub_820FB190) {
+  SBX_TRACK_ROUTE_FALLBACK(sub_820FB190)
+  route::Place* place = At<route::Place>(ctx.r4.u32);
+  *place = route::FullSearch(g, RouteIn(ctx.r3), *place, At<Vector>(ctx.r5.u32), int16_t(ctx.r6.u32),
+                             int16_t(ctx.r7.u32));
 }

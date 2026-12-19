@@ -6,6 +6,8 @@
 #include <climits>
 #include <cmath>
 
+#include "base/float_convert.h"
+#include "base/integer_ops.h"
 #include "base/settings.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
@@ -15,6 +17,17 @@ SBX_SETTING_BOOL(native_ai_drivers, true, "Overrides", "Race", "");
 
 namespace game {
 namespace {
+using game::AiDriverOf;
+using game::AiDriversUpdateAll;
+using game::AiDriversStartRanked;
+using game::AiDriversStartGroup;
+using game::RaceTimeFromTicks;
+using game::AiDriversDestroy;
+using game::AiDriversCreate;
+using game::ClearCarInput;
+using game::AiDriversClearAll;
+using game::BranchMasksFor;
+using game::AiDriversAllSettled;
 
 namespace route = track_route;
 
@@ -39,7 +52,7 @@ constexpr uint32_t kReversing = 0x20;  // Stuck: backs up.
 
 // RaceRacer::flags.
 constexpr uint32_t kAiRacer = 0x10;
-// Vehicle::in_world bits: probably a player-driven car.
+// Vehicle::owner_flags bits: probably a player-driven car.
 constexpr uint32_t kPlayerCar = 0x81;
 
 constexpr float kPi = 3.14159274f;
@@ -54,7 +67,7 @@ void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 // Fused multiply-adds, rounded once from the double result.
 float MulAdd(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 float MulSub(float a, float b, float c) { return float(std::fma(double(a), double(b), -double(c))); }
-// fnmsubs: c - a * b.
+// c - a * b.
 float NegMulSub(float a, float b, float c) { return -MulSub(a, b, c); }
 
 // A NaN's sign flips too, as in the game.
@@ -62,20 +75,9 @@ float Magnitude(float x) { return x >= 0.0f ? x : -x; }
 
 float Sqrt(float x) { return float(std::sqrt(double(x))); }
 
-// fctiwz semantics.
-int32_t Truncate(float value) {
-  const double v = value;
-  if (std::isnan(v)) {
-    return INT32_MIN;
-  }
-  if (v >= double(INT_MAX)) {
-    return INT_MAX;
-  }
-  return simde_mm_cvttsd_si32(simde_mm_load_sd(&v));
-}
+using base::TruncateToInt32;
 
-// slw: 0 for n of 32 to 63.
-int32_t Bit(int32_t n) { return (n & 63) < 32 ? int32_t(1u << (n & 31)) : 0; }
+using base::Bit;
 
 int32_t Clamp(int32_t value, int32_t low, int32_t high) {
   return value < low ? low : value > high ? high : value;
@@ -94,7 +96,7 @@ int32_t RacerIndex(const RaceRacer* racer) { return int32_t(uint32_t(racer->vehi
 
 int32_t RacerCount(Guest& g) { return game::RaceRacerCount(); }
 
-uint32_t VehicleBits(const Vehicle* vehicle) { return vehicle->in_world; }
+uint32_t VehicleBits(const Vehicle* vehicle) { return vehicle->owner_flags; }
 
 // Read as a signed halfword.
 int32_t RacerMask(const AiDriver* driver) { return int16_t(uint16_t(driver->racers)); }
@@ -135,33 +137,9 @@ double Cos(Guest& g, float x) {
 
 // --- Race time -----------------------------------------------------------------
 
-// RaceTime::FromTicks: ticks (30 a second) packed as bit 31 sign, 15 bits
-// minutes, 6 seconds, 10 milliseconds.
-uint32_t RaceTimeFromTicks(int32_t ticks) {
-  const uint32_t sign = ticks < 0 ? 0x80000000u : 0;
-  uint32_t rest = ticks < 0 ? 0u - uint32_t(ticks) : uint32_t(ticks);
-  const uint32_t minutes = (rest / 1800) & 0x7FFF;
-  rest -= minutes * 1800;
-  const uint32_t seconds = (rest / 30) & 0x3F;
-  rest -= seconds * 30;
-  const uint32_t milliseconds = rest * 1000 / 30;
-  return sign | minutes << 16 | seconds << 10 | (milliseconds & 0x3FF);
-}
 
 // --- Set-ups and resets ----------------------------------------------------------
 
-void ClearCarInput(CarInput* input) {
-  input->throttle = 0;
-  input->brake = 0;
-  input->handbrake = 0;
-  input->steering = 0;
-  input->flags = 0;
-  input->kind = 0;
-  input->throttle_feel = 0;
-  input->brake_feel = 0;
-  input->steering_feel = 0;
-  input->look = 0;
-}
 
 void ClearOthers(AiDriver* driver) {
   driver->player_gap = 0.0f;
@@ -438,7 +416,6 @@ void ResetFollow(AiDriver* driver) {
   ClearCarState(driver);
 }
 
-AiDriver* DriverOf(int32_t index);
 
 // AiDriver::ResetOthers
 void ResetOthers(AiDriver* driver) {
@@ -447,7 +424,7 @@ void ResetOthers(AiDriver* driver) {
     if (i == driver->index) {
       continue;
     }
-    AiDriver* other = DriverOf(i);
+    AiDriver* other = AiDriverOf(i);
     ClearOther(other->others[driver->index]);
   }
 }
@@ -486,14 +463,6 @@ void InitDriver(AiDriver* driver) {
   driver->target_point.w = 1.0f;
 }
 
-// AiDriver::Of: no bounds check.
-AiDriver* DriverOf(int32_t index) {
-  const uint32_t table = DriverTable();
-  if (table == 0) {
-    return nullptr;
-  }
-  return guest::Element<AiDriver>(table, uint32_t(index));
-}
 
 // AiDriver::SetParams: the skill's source is the profile's +120.
 void SetParams(AiDriver* driver, uint32_t profile) {
@@ -660,7 +629,7 @@ void UpdateAgainstPlayer(Guest& g, AiDriver* driver) {
   }
   const uint32_t flags = driver->flags;
   if (flags & kReversing) {
-    const uint16_t left = uint16_t(driver->stuck_count - uint16_t(Truncate(speed)));
+    const uint16_t left = uint16_t(driver->stuck_count - uint16_t(TruncateToInt32(speed)));
     driver->stuck_count = left;
     if (int16_t(left) > 0) {
       return;
@@ -675,7 +644,7 @@ void UpdateAgainstPlayer(Guest& g, AiDriver* driver) {
     return;
   }
   if (speed < 15.0f) {
-    driver->stuck_count = uint16_t(stuck - uint16_t(Truncate(speed - 15.0f)));
+    driver->stuck_count = uint16_t(stuck - uint16_t(TruncateToInt32(speed - 15.0f)));
   }
 }
 
@@ -753,7 +722,7 @@ void UpdateOther(AiOther* other, const f32_be* gap, const f32_be* reach) {
       const float closing = other->closing;
       float ticks = -1.0f;
       if (closing * meet < 0.0f) {
-        const int32_t whole = Truncate(-(meet / closing));
+        const int32_t whole = TruncateToInt32(-(meet / closing));
         if (whole < 10000) {
           ticks = float(whole) * 0.7f;
         }
@@ -782,7 +751,7 @@ void MirrorOther(AiOther* to, const AiOther* from, const f32_be* speed) {
 
 // AiDriver::CompareWith
 void CompareWith(Guest& g, AiDriver* driver, int32_t index) {
-  AiDriver* other_driver = DriverOf(index);
+  AiDriver* other_driver = AiDriverOf(index);
   AiOther* other = &driver->others[index];
   if (other_driver->vehicle.address == 0) {
     other->gap = 200.0f;
@@ -829,7 +798,7 @@ bool KeepsGapFrom(const AiDriver* driver, int32_t index) {
   if (!(driver->others[index].gap > 0.0f)) {
     return true;
   }
-  const AiDriver* other = DriverOf(index);
+  const AiDriver* other = AiDriverOf(index);
   return uint32_t(other->state - 2) > 1;
 }
 
@@ -862,7 +831,7 @@ void PlanReaction(AiOther* other, const AiSkill* skill, const f32_be* scale, boo
         other->ticks = -1;
         return;
       }
-      other->ticks = int16_t(Truncate(meet * *scale));
+      other->ticks = int16_t(TruncateToInt32(meet * *scale));
       if (other->unknown_31 != 1) {
         return;
       }
@@ -909,13 +878,13 @@ void PlanReaction(AiOther* other, const AiSkill* skill, const f32_be* scale, boo
   }
   hold();
   const int32_t percent = Clamp(skill->values[6], 0, 100);
-  other->ticks = int16_t(Truncate((float(percent) + 100.0f) * meet * *scale * 0.01f));
+  other->ticks = int16_t(TruncateToInt32((float(percent) + 100.0f) * meet * *scale * 0.01f));
 }
 
 // AiDriver::ReactToOthers: racers planned within `ticks` path entries.
 void ReactToOthers(Guest& g, AiDriver* driver, const i32_be* ticks) {
   const route::File* file = Route()->file;
-  const AiSkill* skill = &DriverOf(driver->index)->skill;
+  const AiSkill* skill = &AiDriverOf(driver->index)->skill;
   const int32_t count = RacerCount(g);
   Scalar(g);
   f32_be scale = *At<f32_be>(kReactionScale) * 0.277777791f / file->slice_length * driver->speed;
@@ -936,7 +905,7 @@ void ReactToOthers(Guest& g, AiDriver* driver, const i32_be* ticks) {
           // Following it.
           if (other->gap < 0.0f) {
             other->reaction = 4;
-            other->ticks = int16_t(Truncate(-(other->gap / file->slice_length)));
+            other->ticks = int16_t(TruncateToInt32(-(other->gap / file->slice_length)));
           }
         } else if (driver->state == 3) {
           // Holding it off. The original tests gap < -10 && gap > 10 ([0x82002734],
@@ -944,7 +913,7 @@ void ReactToOthers(Guest& g, AiDriver* driver, const i32_be* ticks) {
           const float gap = other->gap;
           other->reaction = 1;
           if (gap < -10.0f && gap > 10.0f) {
-            other->ticks = int16_t(Truncate(std::fabs(gap) / file->slice_length));
+            other->ticks = int16_t(TruncateToInt32(std::fabs(gap) / file->slice_length));
           } else {
             other->ticks = 1;
           }
@@ -1142,7 +1111,7 @@ void MeasureOthers(Guest& g, AiPath* path, OtherOnPath* out) {
     if (index < 0) {
       continue;
     }
-    const AiDriver* other_driver = DriverOf(index);
+    const AiDriver* other_driver = AiDriverOf(index);
     out->across = 0.0f;
     out->distance = 0.0f;
     out->until = 0;
@@ -1183,7 +1152,7 @@ void MeasureOthers(Guest& g, AiPath* path, OtherOnPath* out) {
     if (gap > length) {
       across = other_driver->across;
     } else {
-      int32_t ahead = Truncate(-gap / length) + 1;
+      int32_t ahead = TruncateToInt32(-gap / length) + 1;
       if (ahead < 0) {
         ahead = 0;
       }
@@ -1406,37 +1375,6 @@ const RaceProgress* Progress() { return At<RaceProgress>(*At<u32_be>(kRaceProgre
 
 uint32_t CourseFlags() { return At<RaceData>(*At<u32_be>(kRaceDataPointer))->course_flags; }
 
-// AiPath::BranchMasksFor: the first list when none applies.
-uint32_t BranchMasksFor(int32_t kind) {
-  const uint32_t flags = CourseFlags();
-  if ((flags & kBranchFlags) == 0 || uint32_t(kind) > 9) {
-    return kBranchMaskLists;
-  }
-  const bool flag10 = (flags & 0x10) != 0;
-  switch (kind) {
-    case 1:
-    case 6:
-    case 7:
-      if (flags & (0x4 | 0x8)) {
-        return kBranchMaskLists + 16;
-      }
-      [[fallthrough]];
-    case 2:
-    case 8:
-      if (flag10) {
-        return kBranchMaskLists + 32;
-      }
-      [[fallthrough]];
-    case 3:
-    case 9:
-      if (flags & 0x20) {
-        return kBranchMaskLists + 48;
-      }
-      return kBranchMaskLists;
-    default:
-      return kBranchMaskLists;
-  }
-}
 
 // AiPath::RaceAllowsSides: modes 4, 7, 8, and 5 with wall_mode 1 or 3.
 bool RaceAllowsSides() {
@@ -1633,7 +1571,7 @@ const RaceEntryPart* ProgressResult(const AiDriver* driver) {
 // Skill trigger measures for kinds 4 to 7. SP is in percent of 12,000.
 int32_t RouteDistanceMeasure(const AiDriver* driver) {
   const RaceEntryPart* part = ProgressResult(driver);
-  return part != nullptr ? Truncate(part->route_distance) : 0;
+  return part != nullptr ? TruncateToInt32(part->route_distance) : 0;
 }
 
 float SpMeasure(const AiDriver* driver) {
@@ -1747,7 +1685,7 @@ bool SharesSections(const AiPath* path, const RouteCorner* corner) {
 
 // AiPath::WithinRoadAt: checked a car's diagonal ahead.
 bool WithinRoadAt(const AiPath* path, const f32_be* offset) {
-  const int32_t ahead = Truncate(path->driver->diagonal / SliceLength()) + 1;
+  const int32_t ahead = TruncateToInt32(path->driver->diagonal / SliceLength()) + 1;
   if (ahead >= path->count) {
     return false;
   }
@@ -2848,7 +2786,7 @@ void Extend(Guest& g, AiPath* path, const Vector* point) {
   const float most_slices = 200.0f / length;
   f32_be step = length * 0.00999999978f;
   const f32_be most_step = length * 0.100000001f;
-  int32_t limit = Truncate(most_slices);
+  int32_t limit = TruncateToInt32(most_slices);
   if (!(limit < kAiPathEntries)) {
     limit = kAiPathEntries;
   }
@@ -2942,7 +2880,7 @@ void UpdatePath(Guest& g, AiPath* path) {
   DropPassed(g, path, point);
   Extend(g, path, point);
   const int16_t count = path->count;
-  const uint16_t beyond = uint16_t(Truncate(-20.0f / file->slice_length));
+  const uint16_t beyond = uint16_t(TruncateToInt32(-20.0f / file->slice_length));
   const uint16_t plan = uint16_t(uint16_t(path->look_ahead) - beyond + 1);
   path->plan_count = int16_t(plan);
   if (int16_t(plan) > count) {
@@ -3201,7 +3139,7 @@ void UpdateState2(AiDriver* driver, f32_be* speed) {
   float limit;
   if (gap > 12.5f) {
     if (gap < 100.0f) {
-      limit = DriverOf(index)->speed * 0.9f;
+      limit = AiDriverOf(index)->speed * 0.9f;
       if (limit > 60.0f) {
         limit = 60.0f;
       }
@@ -3212,7 +3150,7 @@ void UpdateState2(AiDriver* driver, f32_be* speed) {
     if (!(gap < 0.0f)) {
       return;
     }
-    const AiDriver* target = DriverOf(index);
+    const AiDriver* target = AiDriverOf(index);
     gap = other.gap;
     if (!(gap > -12.5f)) {
       const float raise = gap > -25.0f ? target->speed * 1.2f : 500.0f;
@@ -3246,7 +3184,7 @@ void UpdateState3(AiDriver* driver, f32_be* speed) {
   const AiOther& other = driver->others[index];
   const float gap = other.gap;
   if (gap > 0.0f) {
-    const AiDriver* target = DriverOf(index);
+    const AiDriver* target = AiDriverOf(index);
     const float now = other.gap;
     float limit;
     if (now < 2.5f) {
@@ -3269,7 +3207,7 @@ void UpdateState3(AiDriver* driver, f32_be* speed) {
   if (gap < -100.0f) {
     raise = 500.0f;
   } else if (gap < -2.5f) {
-    raise = DriverOf(index)->speed * 1.2f;
+    raise = AiDriverOf(index)->speed * 1.2f;
   }
   if (raise > *speed) {
     *speed = raise;
@@ -3307,7 +3245,7 @@ void UpdateState5(AiDriver* driver, f32_be* speed) {
   if (!(driver->others[index].gap > -30.0f)) {
     return;
   }
-  const float limit = DriverOf(index)->speed * 0.7f;
+  const float limit = AiDriverOf(index)->speed * 0.7f;
   if (*speed > limit) {
     *speed = limit;
   }
@@ -3321,7 +3259,7 @@ void LimitBehindState6(AiDriver* driver, f32_be* speed) {
   if (target < 0) {
     return;
   }
-  const AiDriver* other = DriverOf(target);
+  const AiDriver* other = AiDriverOf(target);
   if (other->state != 6) {
     return;
   }
@@ -3845,7 +3783,7 @@ bool SteerToTarget(Guest& g, AiDriver* driver) {
     along = 0.0f;
   }
   const float distance = ahead + along;
-  int32_t slices = Truncate(distance / file->slice_length);
+  int32_t slices = TruncateToInt32(distance / file->slice_length);
   if (slices > 78) {
     slices = 78;
   }
@@ -3872,7 +3810,7 @@ bool SteerToTarget(Guest& g, AiDriver* driver) {
   return true;
 }
 
-int16_t InputValue(float value) { return int16_t(Truncate(value * 32767.0f)); }
+int16_t InputValue(float value) { return int16_t(TruncateToInt32(value * 32767.0f)); }
 
 // AiDriver::Drive: bit 0x04000000 is a car held by the race.
 void Drive(Guest& g, AiDriver* driver, CarInput* input) {
@@ -4038,7 +3976,7 @@ void DriveCar(Guest& g, CarInput* input, int32_t index, int32_t stop) {
   ClearCarInput(input);
   input->kind = int8_t(CarInput::kAiDriver);
   const i32_be stop_be = stop;
-  UpdateDriver(g, DriverOf(index), input, &stop_be);
+  UpdateDriver(g, AiDriverOf(index), input, &stop_be);
 }
 
 // --- State changes -------------------------------------------------------------------
@@ -4117,29 +4055,6 @@ AiDriver* RacerDriver(int32_t index) { return guest::Element<AiDriver>(DriverTab
 
 void CompareWith(Guest& g, AiDriver* driver, int32_t index);
 
-// AiDrivers::UpdateAll: each pair is compared by the lower index's driver.
-void UpdateAll(Guest& g) {
-  const int32_t count = RacerCount(g);
-  if (DriverTable() == 0 || count <= 0) {
-    return;
-  }
-  for (int32_t i = 0; i < count; i++) {
-    AiDriver* driver = RacerDriver(RacerIndex(RacerAt(i)));
-    g.CallAddress(driver->update, driver);
-    Scalar(g);
-  }
-  for (int32_t i = 0; i < count; i++) {
-    const int32_t a = RacerIndex(RacerAt(i));
-    for (int32_t j = i + 1; j < count; j++) {
-      const int32_t b = RacerIndex(RacerAt(j));
-      if (a < b) {
-        CompareWith(g, RacerDriver(a), b);
-      } else {
-        CompareWith(g, RacerDriver(b), a);
-      }
-    }
-  }
-}
 
 // AiDrivers::ResetAll
 void ResetAll(Guest& g) {
@@ -4165,22 +4080,39 @@ void ResetAll(Guest& g) {
   }
 }
 
-// AiDrivers::ClearAll
-void ClearAll(Guest& g) {
-  const int32_t count = RacerCount(g);
-  if (DriverTable() == 0 || count <= 0) {
-    return;
-  }
-  for (int32_t i = 0; i < count; i++) {
-    StopAndClear(RacerDriver(RacerIndex(RacerAt(i))));
-  }
-}
 
 bool IsSettled(AiDriver* driver);
 
+
+
+// AiDrivers::DestroyRings: the last driver first.
+void DestroyRings(Guest& g, uint32_t table) {
+  for (int i = kAiDriverCount - 1; i >= 0; i--) {
+    AiDriver* driver = guest::Element<AiDriver>(table, uint32_t(i));
+    game::ArrayDestroy(g, driver->path.entries, uint32_t(sizeof(AiPathEntry)), kAiPathEntries,
+                       kPathPointDestructor);
+  }
+}
+
+
+
+
+}  // namespace
+
+void AiDriverResetControl(AiDriver* driver) { ResetControl(driver); }
+void AiDriverReset(AiDriver* driver) { ResetDriver(driver); }
+void AiDriversResetAll(Guest& g) { ResetAll(g); }
+void AiDriverUpdateIdle(Guest& g, AiDriver* driver) { UpdateIdle(g, driver); }
+void AiDriverSetParams(AiDriver* driver, uint32_t profile) { SetParams(driver, profile); }
+void AiDriverStartRace(AiDriver* driver) { StartRace(driver); }
+void CarInputClear(CarInput* input) { ClearCarInput(input); }
+void AiDriverDriveCar(Guest& g, CarInput* input, int32_t index, int32_t stop) {
+  DriveCar(g, input, index, stop);
+}
+
 // AiDrivers::AllSettled: tests a copy of each driver, since IsSettled
 // changes its target.
-bool AllSettled(Guest& g) {
+bool AiDriversAllSettled(Guest& g) {
   const int32_t count = RacerCount(g);
   guest::StackFrame frame(g.ctx, 6288);
   const uint32_t copy = frame.Local(80);
@@ -4211,8 +4143,64 @@ bool AllSettled(Guest& g) {
   return slowest + 5.0f > 70.0f;
 }
 
+// AiPath::BranchMasksFor: the first list when none applies.
+uint32_t BranchMasksFor(int32_t kind) {
+  const uint32_t flags = CourseFlags();
+  if ((flags & kBranchFlags) == 0 || uint32_t(kind) > 9) {
+    return kBranchMaskLists;
+  }
+  const bool flag10 = (flags & 0x10) != 0;
+  switch (kind) {
+    case 1:
+    case 6:
+    case 7:
+      if (flags & (0x4 | 0x8)) {
+        return kBranchMaskLists + 16;
+      }
+      [[fallthrough]];
+    case 2:
+    case 8:
+      if (flag10) {
+        return kBranchMaskLists + 32;
+      }
+      [[fallthrough]];
+    case 3:
+    case 9:
+      if (flags & 0x20) {
+        return kBranchMaskLists + 48;
+      }
+      return kBranchMaskLists;
+    default:
+      return kBranchMaskLists;
+  }
+}
+
+// AiDrivers::ClearAll
+void AiDriversClearAll(Guest& g) {
+  const int32_t count = RacerCount(g);
+  if (DriverTable() == 0 || count <= 0) {
+    return;
+  }
+  for (int32_t i = 0; i < count; i++) {
+    StopAndClear(RacerDriver(RacerIndex(RacerAt(i))));
+  }
+}
+
+void ClearCarInput(CarInput* input) {
+  input->throttle = 0;
+  input->brake = 0;
+  input->handbrake = 0;
+  input->steering = 0;
+  input->flags = 0;
+  input->kind = 0;
+  input->throttle_feel = 0;
+  input->brake_feel = 0;
+  input->steering_feel = 0;
+  input->look = 0;
+}
+
 // AiDrivers::Create
-void CreateDrivers(Guest& g) {
+void AiDriversCreate(Guest& g) {
   const uint32_t table = g.Call(sub_8258C000, uint32_t(kAiDriverCount * sizeof(AiDriver)));  // operator new
   Scalar(g);
   if (table != 0) {
@@ -4239,17 +4227,8 @@ void CreateDrivers(Guest& g) {
   }
 }
 
-// AiDrivers::DestroyRings: the last driver first.
-void DestroyRings(Guest& g, uint32_t table) {
-  for (int i = kAiDriverCount - 1; i >= 0; i--) {
-    AiDriver* driver = guest::Element<AiDriver>(table, uint32_t(i));
-    g.Call(sub_820900C0, driver->path.entries, uint32_t(sizeof(AiPathEntry)), uint32_t(kAiPathEntries),
-           kPathPointDestructor);  // The vector destructor iterator.
-  }
-}
-
 // AiDrivers::Destroy
-void DestroyDrivers(Guest& g) {
+void AiDriversDestroy(Guest& g) {
   const uint32_t table = DriverTable();
   if (table != 0) {
     DestroyRings(g, table);
@@ -4258,8 +4237,21 @@ void DestroyDrivers(Guest& g) {
   *At<u32_be>(kAiDrivers) = 0u;
 }
 
+// RaceTime::FromTicks: ticks (30 a second) packed as bit 31 sign, 15 bits
+// minutes, 6 seconds, 10 milliseconds.
+uint32_t RaceTimeFromTicks(int32_t ticks) {
+  const uint32_t sign = ticks < 0 ? 0x80000000u : 0;
+  uint32_t rest = ticks < 0 ? 0u - uint32_t(ticks) : uint32_t(ticks);
+  const uint32_t minutes = (rest / 1800) & 0x7FFF;
+  rest -= minutes * 1800;
+  const uint32_t seconds = (rest / 30) & 0x3F;
+  rest -= seconds * 30;
+  const uint32_t milliseconds = rest * 1000 / 30;
+  return sign | minutes << 16 | seconds << 10 | (milliseconds & 0x3FF);
+}
+
 // AiDrivers::StartGroup
-void StartGroup(Guest& g) {
+void AiDriversStartGroup(Guest& g) {
   const int32_t count = RacerCount(g);
   i32_be mask = 0;
   i32_be kind = -1;
@@ -4305,7 +4297,7 @@ void StartGroup(Guest& g) {
 }
 
 // AiDrivers::StartRanked: a player's car ranks last.
-void StartRanked(Guest& g) {
+void AiDriversStartRanked(Guest& g) {
   const int32_t count = RacerCount(g);
   i32_be mask = 0;
   i32_be ranked = 0;
@@ -4369,12 +4361,37 @@ void StartRanked(Guest& g) {
   }
 }
 
-}  // namespace
+// AiDrivers::UpdateAll: each pair is compared by the lower index's driver.
+void AiDriversUpdateAll(Guest& g) {
+  const int32_t count = RacerCount(g);
+  if (DriverTable() == 0 || count <= 0) {
+    return;
+  }
+  for (int32_t i = 0; i < count; i++) {
+    AiDriver* driver = RacerDriver(RacerIndex(RacerAt(i)));
+    g.CallAddress(driver->update, driver);
+    Scalar(g);
+  }
+  for (int32_t i = 0; i < count; i++) {
+    const int32_t a = RacerIndex(RacerAt(i));
+    for (int32_t j = i + 1; j < count; j++) {
+      const int32_t b = RacerIndex(RacerAt(j));
+      if (a < b) {
+        CompareWith(g, RacerDriver(a), b);
+      } else {
+        CompareWith(g, RacerDriver(b), a);
+      }
+    }
+  }
+}
 
-void AiDriverResetControl(AiDriver* driver) { ResetControl(driver); }
-void CarInputClear(CarInput* input) { ClearCarInput(input); }
-void AiDriverDriveCar(Guest& g, CarInput* input, int32_t index, int32_t stop) {
-  DriveCar(g, input, index, stop);
+// AiDriver::Of: no bounds check.
+AiDriver* AiDriverOf(int32_t index) {
+  const uint32_t table = DriverTable();
+  if (table == 0) {
+    return nullptr;
+  }
+  return guest::Element<AiDriver>(table, uint32_t(index));
 }
 
 }  // namespace game
@@ -4543,13 +4560,13 @@ extern "C" REX_FUNC(sub_82137FF0) {
 // AiDrivers::UpdateAll.
 extern "C" REX_FUNC(sub_82138058) {
   SBX_AI_FALLBACK(sub_82138058)
-  UpdateAll(g);
+  AiDriversUpdateAll(g);
 }
 
 // AiDriver::Of
 extern "C" REX_FUNC(sub_82138158) {
   SBX_AI_FALLBACK(sub_82138158)
-  ctx.r3.u64 = AddressOf(DriverOf(*At<i32_be>(ctx.r3.u32)));
+  ctx.r3.u64 = AddressOf(AiDriverOf(*At<i32_be>(ctx.r3.u32)));
 }
 
 // AiDrivers::ResetAll.
@@ -4635,18 +4652,18 @@ extern "C" REX_FUNC(sub_821389F8) {
 // AiDrivers::StartGroup and StartRanked.
 extern "C" REX_FUNC(sub_82138AB0) {
   SBX_AI_FALLBACK(sub_82138AB0)
-  StartGroup(g);
+  AiDriversStartGroup(g);
 }
 
 extern "C" REX_FUNC(sub_82139350) {
   SBX_AI_FALLBACK(sub_82139350)
-  StartRanked(g);
+  AiDriversStartRanked(g);
 }
 
 // AiDrivers::ClearAll.
 extern "C" REX_FUNC(sub_82138BF0) {
   SBX_AI_FALLBACK(sub_82138BF0)
-  ClearAll(g);
+  AiDriversClearAll(g);
 }
 
 // AiDriver::UpdateStarting: a tick function.
@@ -4688,7 +4705,7 @@ extern "C" REX_FUNC(sub_82139770) {
 // AiDrivers::AllSettled
 extern "C" REX_FUNC(sub_82139898) {
   SBX_AI_FALLBACK(sub_82139898)
-  ctx.r3.u64 = AllSettled(g);
+  ctx.r3.u64 = AiDriversAllSettled(g);
 }
 
 // AiDriver::UpdateSteering
@@ -4706,13 +4723,13 @@ extern "C" REX_FUNC(sub_82139AF8) {
 // AiDrivers::Create.
 extern "C" REX_FUNC(sub_82139C80) {
   SBX_AI_FALLBACK(sub_82139C80)
-  CreateDrivers(g);
+  AiDriversCreate(g);
 }
 
 // AiDrivers::Destroy.
 extern "C" REX_FUNC(sub_82139D58) {
   SBX_AI_FALLBACK(sub_82139D58)
-  DestroyDrivers(g);
+  AiDriversDestroy(g);
 }
 
 // AiDriver::Update

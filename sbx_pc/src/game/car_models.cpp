@@ -2,27 +2,36 @@
 // sets, decals and release, vinyl sheet textures, interior, cockpit and wheel
 // loads, and the TGA reader for decals.
 //
-// Still recompiled: the vinyl drawing (Vinyl::DrawDecals, DrawDecal, the
-// software rasterizer, Vinyl::Compress).
+// Vinyl::Compress's encoder is the host's with --native_vinyl_sheet
+// (vinyl_sheet.cpp), which also draws each decal into the sheet's host copy
+// at sheet_resolution; else the texture library's.
 
 #include "game/car_models.h"
 
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/archive.h"
 #include "game/load_poll.h"
+#include "game/model.h"
 #include "game/model_animation.h"
 #include "game/scene.h"
 #include "game/scene_models.h"
+#include "game/vinyl_sheet.h"
+#include "hooks/native_calls.h"
 #include "hooks/parking_area_wheels.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <climits>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 SBX_SETTING_BOOL(native_car_models, true, "Overrides", "Cars", "Car model loads.");
 
 namespace {
+using game::TextureFree;
 
 using game::AssetRecord;
 using game::CarBodyLoads;
@@ -133,9 +142,13 @@ void ResetSlot(LoadSlot* slot) {
 
 constexpr uint32_t kSlotEmpty = 1, kSlotLoading = 2;
 
+// The load sites below write a slot's request and state after Archive::Load,
+// as the game does; each holds the callbacks until then (ArchiveCallbackHold).
+
 // LoadSlot::LoadShared: loads into the car scene's shared load buffer.
 uint32_t LoadShared(Guest& g, LoadSlot* slot, uint32_t id, uint32_t context,
                     uint32_t callback) {
+  game::ArchiveCallbackHold hold;
   const uint32_t buffer = SceneLoads().load_buffer;
   const uint32_t buffer_size = SceneLoads().load_buffer_size;
   slot->unknown_0 = id;
@@ -155,6 +168,7 @@ uint32_t LoadShared(Guest& g, LoadSlot* slot, uint32_t id, uint32_t context,
 // LoadSlot::Load: loads into pages allocated for it.
 uint32_t LoadAllocated(Guest& g, LoadSlot* slot, uint32_t id, uint32_t context,
                        uint32_t callback) {
+  game::ArchiveCallbackHold hold;
   slot->unknown_0 = id;
   const uint32_t size = AssetSize(g, id);
   slot->unknown_8 = size;
@@ -225,9 +239,13 @@ void CreateTexture(Guest& g, uint32_t format, uint32_t width, uint32_t height, u
     u32_be unknown_104;
     u32_be pitch;
   };
+  // Only the four words the original stores; the slots' high words are the
+  // frame's.
   StackArguments* arguments = At<StackArguments>(frame.Local(80));
-  *arguments = {};
+  arguments->base_address = 0;
   arguments->header = *header_out;
+  arguments->mip_address = 0;
+  arguments->pitch = 0;
   constexpr uint32_t kLevels = 1, kUsage = 2;
   const uint32_t size =
       g.Call(sub_82354A58, width, height, kLevels, kUsage, format, 0u, 0u, 0u);  // XGSetTextureHeader
@@ -237,23 +255,10 @@ void CreateTexture(Guest& g, uint32_t format, uint32_t width, uint32_t height, u
   g.Call(sub_82354B30, uint32_t(*header_out), uint32_t(*data_out));  // Resource::Relocate
 }
 
-// Texture::Free
-uint32_t FreeTexture(Guest& g, u32_be* header, u32_be* data) {
-  if (*header != 0) {
-    VirtualFree(g, *header);
-    *header = 0;
-  }
-  uint32_t result = 0;
-  if (*data != 0) {
-    result = g.Call(sub_82294010, uint32_t(*data));  // XPhysicalFree
-    *data = 0;
-  }
-  return result;
-}
-
 void CreateSheet(Guest& g, CarModel* model) {
   CreateTexture(g, kSheetFormat, Sheet().width, Sheet().height, &model->loads.sheet.header,
                 &model->loads.sheet.data);
+  game::vinyl_sheet::Forget(model->loads.sheet.data);  // a host copy left at its address
 }
 
 // --- The car model ---
@@ -285,8 +290,11 @@ void SetTeamEmblem(CarModel* model) {
 // Sticker groups in slot order; group n is the record's layers 6n to 6n+5.
 constexpr int kStickerGroups[8] = {3, 2, 4, 5, 8, 7, 6, 1};
 
-// CarModel::LoadDecals: stickers load last-first.
+// CarModel::LoadDecals: stickers load last-first. OnDecalLoaded waits for all
+// of them and sets the decals' state 3, so none may arrive before the state
+// is set to 2.
 void LoadDecals(Guest& g, CarModel* model) {
+  game::ArchiveCallbackHold hold;
   const uint32_t context = AddressOf(model);
   bool asked = false;
   for (int i = 0; i < CarBodyLoads::kLayers; i++) {
@@ -320,6 +328,7 @@ void LoadDecals(Guest& g, CarModel* model) {
 
 // CarModel::LoadSetA
 void LoadSetA(Guest& g, CarModel* model) {
+  game::ArchiveCallbackHold hold;
   const uint32_t context = AddressOf(model);
   LoadSlot& node = model->loads.model.node_slot;
   node.unknown_0 = uint32_t(model->record.unknown_0) * kSetAStride + kSetANodeFile;
@@ -345,6 +354,7 @@ void LoadSetA(Guest& g, CarModel* model) {
 
 // CarModel::LoadSetB: the body goes into the shared buffer, size unchecked.
 void LoadSetB(Guest& g, CarModel* model) {
+  game::ArchiveCallbackHold hold;
   const uint32_t context = AddressOf(model);
   LoadAllocated(g, &model->loads.model.node_slot,
                 uint32_t(model->record.unknown_0) * kSetBStride + kSetBNodeFile, context,
@@ -363,6 +373,8 @@ void LoadExterior(Guest& g, CarModel* model, uint32_t setup) {
   Memcpy(g, AddressOf(&model->record), setup, uint32_t(sizeof(model->record)));
   CreateSheet(g, model);
   SetTeamEmblem(model);
+  // The model and its decals queued as one, as the disc's timing had it.
+  game::ArchiveCallbackHold hold;
   const uint32_t set = model->first_set->model_set;
   if (set == 0) {
     LoadSetA(g, model);
@@ -416,7 +428,8 @@ void DrawPlateImage(Guest& g, CarModel* model, uint32_t frame, uint32_t second_h
   locals->image_pixels = 0;
   ClearHeader(&locals->image);
   ClearHeader(At<TGAHeader>(second_header));
-  g.Call(sub_820C4C60, *At<u32_be>(kCarScene), &locals->image, &locals->image_pixels);  // CarScene::PlateImage
+  game::CarSceneGetTga(g, *At<game::CarScene>(*At<u32_be>(kCarScene)), guest::AddressOf(&locals->image),
+                       &locals->image_pixels);
   const float one = *At<guest::f32_be>(0x82000A20);   // 1.0 (read-only)
   const float zero = *At<guest::f32_be>(0x82000A24);  // 0.0 (read-only)
   locals->scale_source = {one, one, one, one};
@@ -470,6 +483,17 @@ void ClearCorner(Guest& g, CarModel* model) {
     Memset(g, row, 0, size.corner_width * 4);
     row += size.width * 4;
   }
+  // The host copy's corner, at its scale.
+  const uint32_t height = size.height, corner_width = size.corner_width,
+                 corner_height = size.corner_height;
+  game::vinyl_sheet::QueueDraw(model->loads.sheet.data, [=](game::vinyl_sheet::Canvas& copy) {
+    const uint32_t k = copy.scale;
+    const uint32_t top = (height - corner_height) * k;
+    const uint32_t width = std::min(corner_width * k, copy.width);
+    for (uint32_t y = top; y < std::min(height * k, copy.height); y++) {
+      std::fill_n(&copy.pixels[size_t(y) * copy.width], width, 0u);
+    }
+  });
 }
 
 bool AnyDecalLoading(const CarModel* model) {
@@ -533,6 +557,7 @@ uint32_t OnDecalLoaded(Guest& g, CarModel* model, uint32_t request) {
 uint32_t LoadInteriorParts(Guest& g, InteriorObject* interior, int32_t base, int32_t stride,
                            int32_t offset) {
   const int32_t first = interior->head.car_model->record.unknown_0 * stride + base + offset;
+  game::ArchiveCallbackHold hold;
   uint32_t loading = 0;
   for (int i = 0; i < 6; i++) {
     loading = LoadShared(g, &interior->part_slots[i], uint32_t(first + i), AddressOf(interior),
@@ -578,6 +603,7 @@ uint32_t LoadCockpit(Guest& g, CockpitObject* cockpit, uint32_t setup) {
   Memcpy(g, AddressOf(&cockpit->record), setup, uint32_t(sizeof(cockpit->record)));
   const uint32_t context = AddressOf(cockpit);
   const uint32_t block = uint32_t(cockpit->head.car_model->record.unknown_0);
+  game::ArchiveCallbackHold hold;
   // When the node file is empty the original formats a message nothing reads.
   LoadAllocated(g, &cockpit->loads.model.node_slot, block * kSetCStride + kSetCNodeFile, context,
                 kOnCockpitLoaded);
@@ -611,6 +637,7 @@ uint32_t SetUpWheels(Guest& g, Wheels* wheels, uint32_t setup) {
     g.Call(sub_820D8900, wheels);  // Wheels::PickSetB
   }
   const uint32_t context = AddressOf(wheels);
+  game::ArchiveCallbackHold hold;
   uint32_t loading = 0;
   for (int end = 0; end < 2; end++) {
     const bool aftermarket = wheels->record.unknown_116[end] != 0;
@@ -682,12 +709,12 @@ void NodePointFrom(Guest& g, game::Vector* point, const game::Vector& position,
 // car model's frame.
 void NodeFileLoaded(Guest& g, CarModel* model, FileLoadedFrame* frame) {
   game::Skeleton* skeleton = At<game::Skeleton>(AddressOf(model->loads.model.skeleton));
-  g.Call(sub_8257F1D8, skeleton, uint32_t(model->loads.model.node_slot.block), 0u);  // Skeleton::Bind
-  g.Call(sub_8257F2A8, skeleton);  // Skeleton::ResetPose
-  g.Call(sub_8257F410, skeleton);  // Skeleton::LocalMatrices
-  g.Call(sub_8257F058, skeleton);  // Skeleton::UpdateMatrices
+  game::SkeletonBind(g, skeleton, (uint32_t(model->loads.model.node_slot.block)), 0u);  // Skeleton::Bind
+  game::SkeletonResetPose(g, skeleton);
+  game::SkeletonLocalMatrices(g, skeleton);
+  game::SkeletonUpdateMatrices(g, skeleton);
   model->loads.model.node_slot.state = 3;
-  const int32_t count = int32_t(g.Call(sub_8257F038, skeleton));  // Skeleton::NodeCount
+  const int32_t count = int32_t(game::SkeletonNodeCount(skeleton));
   struct Kept {
     uint32_t name;
     game::Matrix* matrix;
@@ -805,7 +832,7 @@ void FileLoaded(Guest& g, CarModel* model, uint32_t request, uint32_t buffer, bo
 // SceneWheels::SetUp: fills in the block's (or traffic car's) defaults and
 // writes them back to r4. Blocks 18 and up with both wheel numbers -1 get
 // fixed wheels; any wheel other than 190 gets aftermarket tires.
-void SetUpSceneWheels(Guest& g, game::PolledWheels* wheels, uint32_t setup) {
+void SetUpSceneWheels(Guest& g, game::SceneWheels* wheels, uint32_t setup) {
   constexpr uint32_t kFirstSet = 0x826B2B20;  // Holds the first pool set (writable).
   constexpr uint32_t kWheelDefaults = 0x82004490;
   constexpr uint32_t kTrafficRows = 45;
@@ -814,7 +841,14 @@ void SetUpSceneWheels(Guest& g, game::PolledWheels* wheels, uint32_t setup) {
   const uint32_t first = *At<u32_be>(kFirstSet);
   game::WheelsRecord& record = wheels->record;
   Memcpy(g, AddressOf(&record), setup, uint32_t(sizeof(record)));
-  auto block = [&] { return uint32_t(wheels->car_model->model->record.unknown_0); };
+  // The car's block. With no car model (traffic) the original reads it
+  // through address 0 all the same; so does this.
+  auto block = [&] {
+    const auto* car_model =
+        reinterpret_cast<const game::SceneCarModel*>(guest::Host(wheels->car_model.address));
+    const auto* model = reinterpret_cast<const game::CarModel*>(guest::Host(car_model->model.address));
+    return uint32_t(model->record.unknown_0);
+  };
   if (record.unknown_68[0] == 0) {
     const uint32_t row = record.unknown_0 == 3 ? *At<u32_be>(wheels->traffic_record) + kTrafficRows
                                                : block();
@@ -857,15 +891,16 @@ void SetUpSceneWheels(Guest& g, game::PolledWheels* wheels, uint32_t setup) {
   if (rear >= 0) {
     record.unknown_116[1] = rear != kStockWheel ? 1 : 0;
   }
-  const uint32_t entry = g.Call(sub_820C40D8, first, kWheelsPool, 0u);  // ScenePools::ClaimA
-  Wheels* object = At<Wheels>(g.Call(sub_820C4230, first, kWheelsPool, entry));  // ScenePools::GetA
+  game::ScenePoolSet* pools = At<game::ScenePoolSet>(first);
+  const int32_t entry = game::ScenePoolSetClaim(pools, kWheelsPool);
+  Wheels* object = At<Wheels>(guest::AddressOf(game::ScenePoolSetObject(pools, kWheelsPool, entry)));
   wheels->wheels = object;
   if (wheels->car_model != nullptr) {
     object->head.car_model = wheels->car_model->model;
   } else {
     object->traffic_record = wheels->traffic_record;
   }
-  g.Call(sub_820C4148, first, kWheelsPool, entry, &record);  // ScenePools::SetUp
+  game::ScenePoolSetSetUp(g, pools, kWheelsPool, entry, guest::AddressOf(&record));
 }
 
 // CarScene::SetUp: uses the archive's shared load buffer unless the record
@@ -894,7 +929,7 @@ void SetUpCarScene(Guest& g, CarScene* scene, const CarSceneRecord* record, uint
     scene->load_buffer = scene->own_buffer;
     scene->load_buffer_size = scene->own_buffer_size;
   }
-  g.Call(sub_820C88F8, scene);  // CarScene::LoadAssets
+  game::CarSceneLoadAssets(g, *scene);
 
   // Second-set pools: count, object size and constructor.
   struct Pool {
@@ -954,7 +989,7 @@ void ClearImage(TGAImage* image) {
 
 // TGAReader::TGAReader
 void InitReader(Guest& g, TGAReader* reader) {
-  g.Call(sub_820913F0, &reader->name, 0u, 0u);  // string::_Tidy
+  game::StringTidy(g, &reader->name, false, 0);
   ClearHeader(&reader->header);
   ClearImage(&reader->image);
   g.Call(sub_820918D0, &reader->name, kEmptyText, 0u);  // string::assign
@@ -981,10 +1016,38 @@ void ParseHeader(TGAHeader* header, const uint8_t* file) {
 constexpr uint32_t kTgaHeaderBytes = 18;
 constexpr uint32_t kTgaError = 4;
 
+// TGA::RepeatPixel: a run packet. Writes the one pixel at `from` `count`
+// times at `to`, then moves `from` past it and `to` past the run.
+void RepeatPixel(const TGAImage* image, uint32_t count, uint32_t& to, uint32_t& from) {
+  const uint32_t pixel_bytes = image->header->bits_per_pixel == 24 ? 3 : 4;
+  uint8_t* out = At<uint8_t>(to);
+  const uint8_t* pixel = At<uint8_t>(from);
+  for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t b = 0; b < pixel_bytes; b++) {
+      out[b] = pixel[b];
+    }
+    out += pixel_bytes;
+  }
+  from += pixel_bytes;
+  to += count * pixel_bytes;
+}
+
+// TGA::CopyPixels: a raw packet. Copies `count` pixels from `from` to `to`,
+// byte by byte, and moves both past them.
+void CopyPixels(const TGAImage* image, uint32_t count, uint32_t& to, uint32_t& from) {
+  const uint32_t pixel_bytes = image->header->bits_per_pixel == 24 ? 3 : 4;
+  const uint8_t* in = At<uint8_t>(from);
+  uint8_t* out = At<uint8_t>(to);
+  for (uint32_t i = 0; i < count * pixel_bytes; i++) {
+    out[i] = in[i];
+  }
+  to += count * pixel_bytes;
+  from += count * pixel_bytes;
+}
+
 // TGA::DecodeRle: stops at width * height - 1 pixels, as the game counts
 // them, so a 1-pixel image decodes nothing.
 void DecodeRle(TGAImage* image, uint32_t source) {
-  const uint32_t pixel_bytes = image->header->bits_per_pixel == 24 ? 3 : 4;
   uint32_t to = image->pixels;
   uint32_t from = source;
   uint32_t decoded = 0;
@@ -997,16 +1060,10 @@ void DecodeRle(TGAImage* image, uint32_t source) {
     from += 1;
     decoded += count;
     if (packet & 0x80) {
-      const uint8_t* pixel = At<uint8_t>(from);
-      for (uint32_t i = 0; i < count; i++) {
-        memcpy(At<uint8_t>(to + i * pixel_bytes), pixel, pixel_bytes);
-      }
-      from += pixel_bytes;
+      RepeatPixel(image, count, to, from);
     } else {
-      memcpy(At<uint8_t>(to), At<uint8_t>(from), count * pixel_bytes);
-      from += count * pixel_bytes;
+      CopyPixels(image, count, to, from);
     }
-    to += count * pixel_bytes;
   } while (decoded < image->height * image->width - 1);
 }
 
@@ -1087,7 +1144,7 @@ void FreeReader(Guest& g, TGAReader* reader) {
     reader->file = 0;
   }
   FreeImage(g, &reader->image);
-  g.Call(sub_820913F0, &reader->name, 1u, 0u);  // string::_Tidy
+  game::StringTidy(g, &reader->name, true, 0);
 }
 
 // TGA::CreateImage: the caller keeps the file.
@@ -1137,31 +1194,7 @@ void CopyRect(Guest& g, const PixelRect& to, const PixelRect& from, uint32_t wid
 
 // --- Vinyl sheet software rasterizer ---
 
-// fctiwz/fctidz as the recompiled code does them: truncation, with NaN and
-// out-of-range values saturating like the generated helpers.
-int32_t TruncateToInt32(double value) {
-  if (std::isnan(value) || !(value > -2147483649.0)) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT32_MAX)) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
-
-int64_t TruncateToInt64(double value) {
-  constexpr double kTwo63 = 9223372036854775808.0;
-  if (std::isnan(value)) {
-    return INT64_MIN;
-  }
-  if (value > kTwo63) {
-    return INT64_MAX;
-  }
-  if (value >= kTwo63 || value < -kTwo63) {
-    return INT64_MIN;
-  }
-  return int64_t(value);
-}
+using base::TruncateToInt32;
 
 // A 32-bit ARGB image; pitch in bytes.
 struct RasterImage {
@@ -1190,9 +1223,36 @@ uint32_t MixPixels(uint32_t a, uint32_t b, uint32_t weight) {
   return (alpha_green & 0xFF00FF00) | (red_blue & kRedBlue);
 }
 
+// What the rasterizer samples: a decal's pixels in guest memory (the game's
+// draws) ...
+struct GuestImage {
+  const RasterImage& image;
+  int32_t Width() const { return image.width; }
+  int32_t Height() const { return image.height; }
+  uint32_t Pixel(int32_t x, int32_t y) const {
+    return *At<u32_be>(uint32_t(image.pitch) * uint32_t(y) + image.pixels + uint32_t(x) * 4);
+  }
+};
+
+// ... or a host copy of them, ARGB words in rows (the sheet's host copy's
+// draws, after the game has freed its pixels). Outside it reads 0.
+struct HostImage {
+  const std::vector<uint32_t>& pixels;
+  int32_t width, height;
+  int32_t Width() const { return width; }
+  int32_t Height() const { return height; }
+  uint32_t Pixel(int32_t x, int32_t y) const {
+    if (x < 0 || y < 0 || x >= width || y >= height) {
+      return 0;
+    }
+    return pixels[size_t(y) * size_t(width) + size_t(x)];
+  }
+};
+
 // SoftRaster::SampleTexel: bilinear, in 256ths. A negative index clamps both
 // to 0, one past the end both to the last.
-uint32_t SampleTexel(const RasterImage& image, double u, double v) {
+template <typename Image>
+uint32_t SampleFrom(const Image& image, double u, double v) {
   constexpr float kWeights = 256.0f;  // 0x82001F84 (read-only)
   int32_t x0 = TruncateToInt32(u), y0 = TruncateToInt32(v);
   const float fx = float(u - double(float(double(x0))));
@@ -1200,35 +1260,71 @@ uint32_t SampleTexel(const RasterImage& image, double u, double v) {
   int32_t x1 = int32_t(uint32_t(x0) + 1), y1 = int32_t(uint32_t(y0) + 1);
   if (x0 < 0) {
     x0 = x1 = 0;
-  } else if (!(image.width > x1)) {
-    x0 = x1 = image.width - 1;
+  } else if (!(image.Width() > x1)) {
+    x0 = x1 = image.Width() - 1;
   }
   if (y0 < 0) {
     y0 = y1 = 0;
-  } else if (!(image.height > y1)) {
-    y0 = y1 = image.height - 1;
+  } else if (!(image.Height() > y1)) {
+    y0 = y1 = image.Height() - 1;
   }
-  const uint32_t wx = uint32_t(TruncateToInt64(double(fx * kWeights)));
-  const uint32_t wy = uint32_t(TruncateToInt64(double(fy * kWeights)));
-  const uint32_t row0 = uint32_t(image.pitch) * uint32_t(y0) + image.pixels;
-  const uint32_t row1 = uint32_t(image.pitch) * uint32_t(y1) + image.pixels;
-  auto pixel = [](uint32_t row, int32_t x) { return uint32_t(*At<u32_be>(row + uint32_t(x) * 4)); };
-  const uint32_t top = MixPixels(pixel(row0, x0), pixel(row0, x1), wx);
-  const uint32_t bottom = MixPixels(pixel(row1, x0), pixel(row1, x1), wx);
+  const uint32_t wx = uint32_t(base::TruncateToInt64(double(fx * kWeights)));
+  const uint32_t wy = uint32_t(base::TruncateToInt64(double(fy * kWeights)));
+  const uint32_t top = MixPixels(image.Pixel(x0, y0), image.Pixel(x1, y0), wx);
+  const uint32_t bottom = MixPixels(image.Pixel(x0, y1), image.Pixel(x1, y1), wx);
   return MixPixels(top, bottom, wy);
 }
 
+uint32_t SampleTexel(const RasterImage& image, double u, double v) {
+  return SampleFrom(GuestImage{image}, u, v);
+}
+
+// Where the rasterizer draws: the game's sheet (a region of it from
+// `canvas`, the region's pitch in bytes) ...
+struct GuestCanvas {
+  uint32_t canvas;
+  const RasterRegion& region;
+  int32_t Width() const { return region.width; }
+  int32_t Height() const { return region.height; }
+  u32_be* Pixel(int32_t x, int32_t y) const {
+    return At<u32_be>(uint32_t(region.pitch) * uint32_t(y) + canvas + uint32_t(x) * 4);
+  }
+};
+
+// ... or a region of the sheet's host copy (vinyl_sheet.h), `left`, `top`,
+// `width` and `height` in its pixels. Pixels outside the copy are skipped.
+struct HostCanvas {
+  game::vinyl_sheet::Canvas& copy;
+  int64_t left, top;
+  int32_t width, height;
+  int32_t Width() const { return width; }
+  int32_t Height() const { return height; }
+  uint32_t* Pixel(int32_t x, int32_t y) const {
+    const int64_t px = left + x, py = top + y;
+    if (px < 0 || py < 0 || px >= int64_t(copy.width) || py >= int64_t(copy.height)) {
+      return nullptr;
+    }
+    return &copy.pixels[size_t(py) * copy.width + size_t(px)];
+  }
+};
+
 // SoftRaster::BlendPixel: returns the texel.
-uint32_t BlendPixel(const RasterImage& image, uint32_t canvas, const RasterRegion& region,
-                    int32_t x, int32_t y, const guest::f32_be* texel) {
-  u32_be& target = *At<u32_be>(uint32_t(region.pitch) * uint32_t(y) + canvas + uint32_t(x) * 4);
-  const uint32_t below = target;
-  const uint32_t source = SampleTexel(image, double(float(texel[0])), double(float(texel[1])));
+template <typename Image, typename Canvas>
+uint32_t BlendInto(const Image& image, const Canvas& canvas, int32_t x, int32_t y,
+                   const guest::f32_be* texel) {
+  auto* target = canvas.Pixel(x, y);
+  const uint32_t below = target ? uint32_t(*target) : 0;
+  const uint32_t source = SampleFrom(image, double(float(texel[0])), double(float(texel[1])));
   const uint32_t alpha = source >> 24;
-  if (alpha != 0) {
-    target = MixPixels(below, source, alpha);
+  if (alpha != 0 && target) {
+    *target = MixPixels(below, source, alpha);
   }
   return source;
+}
+
+uint32_t BlendPixel(const RasterImage& image, uint32_t canvas, const RasterRegion& region,
+                    int32_t x, int32_t y, const guest::f32_be* texel) {
+  return BlendInto(GuestImage{image}, GuestCanvas{canvas, region}, x, y, texel);
 }
 
 struct DecalPoint {
@@ -1274,10 +1370,11 @@ struct RasterTexel {
 constexpr uint32_t kTexelCenters = 0x80000000;
 
 // SoftRaster::DrawSpan: xa and xb in either order; the right end is left out.
-void DrawSpan(uint32_t canvas, const RasterRegion& region, int32_t xa, int32_t xb, int32_t row,
-              const RasterTexel& texel_a, const RasterTexel& texel_b, const RasterImage& image,
-              uint32_t flags) {
-  if (row < 0 || !(region.height > row) || xa == xb) {
+template <typename Image, typename Canvas>
+void DrawSpanInto(const Canvas& canvas, int32_t xa, int32_t xb, int32_t row,
+                  const RasterTexel& texel_a, const RasterTexel& texel_b, const Image& image,
+                  uint32_t flags) {
+  if (row < 0 || !(canvas.Height() > row) || xa == xb) {
     return;
   }
   int32_t left = xa, right = xb;
@@ -1300,11 +1397,11 @@ void DrawSpan(uint32_t canvas, const RasterRegion& region, int32_t xa, int32_t x
     v0 = Along(v0, v1 - v0, t);
     left = 0;
   }
-  if (!(region.width > right)) {  // Clip right.
-    const float t = float(right - region.width) / float(right - left);
+  if (!(canvas.Width() > right)) {  // Clip right.
+    const float t = float(right - canvas.Width()) / float(right - left);
     u1 = Along(u1, u0 - u1, t);
     v1 = Along(v1, v0 - v1, t);
-    right = region.width;
+    right = canvas.Width();
   }
   if (!(left < right)) {
     return;
@@ -1316,11 +1413,18 @@ void DrawSpan(uint32_t canvas, const RasterRegion& region, int32_t xa, int32_t x
     guest::f32_be texel[2];
     texel[0] = Along(u0, du, t);
     texel[1] = Along(v0, dv, t);
-    BlendPixel(image, canvas, region, x, row, texel);
+    BlendInto(image, canvas, x, row, texel);
   }
 }
 
-// a x + b in one rounding, as the original's fmadds.
+void DrawSpan(uint32_t canvas, const RasterRegion& region, int32_t xa, int32_t xb, int32_t row,
+              const RasterTexel& texel_a, const RasterTexel& texel_b, const RasterImage& image,
+              uint32_t flags) {
+  DrawSpanInto(GuestCanvas{canvas, region}, xa, xb, row, texel_a, texel_b, GuestImage{image},
+               flags);
+}
+
+// a x + b in one rounding.
 float FusedAlong(float a, float x, float b) {
   return float(std::fma(double(a), double(x), double(b)));
 }
@@ -1335,8 +1439,9 @@ struct RasterVertex {
 // Each row's ends are the edges at the row's top (i / n); their texels are
 // taken at the row's middle ((i + 0.5) / n) and corrected to the end pixels'
 // centers.
-void DrawTriangle(uint32_t canvas, const RasterRegion& region, const RasterVertex* positions,
-                  const RasterTexel* texels, const RasterImage& image, uint32_t flags) {
+template <typename Image, typename Canvas>
+void DrawTriangleInto(const Canvas& canvas, const RasterVertex* positions,
+                      const RasterTexel* texels, const Image& image, uint32_t flags) {
   constexpr float kHalf = 0.5f;  // 0x82001BDC (read-only)
   int top = 0, mid = 1, bottom = 2;
   if (!(positions[0].y <= positions[1].y)) {
@@ -1395,7 +1500,7 @@ void DrawTriangle(uint32_t canvas, const RasterRegion& region, const RasterVerte
     texel_a.v = Along(va, vb - va, ka);
     texel_b.u = Along(ub, ua - ub, kb);
     texel_b.v = Along(vb, va - vb, kb);
-    DrawSpan(canvas, region, xa, xb, row, texel_a, texel_b, image, span_flags);
+    DrawSpanInto(canvas, xa, xb, row, texel_a, texel_b, image, span_flags);
   };
 
   if (row_top < row_mid) {
@@ -1416,6 +1521,12 @@ void DrawTriangle(uint32_t canvas, const RasterRegion& region, const RasterVerte
   }
 }
 
+void DrawTriangle(uint32_t canvas, const RasterRegion& region, const RasterVertex* positions,
+                  const RasterTexel* texels, const RasterImage& image, uint32_t flags) {
+  DrawTriangleInto(GuestCanvas{canvas, region}, positions, texels, GuestImage{image}, flags);
+}
+
+
 // The sheet's regions (writable); region 9 is the whole sheet.
 struct DecalRegion {
   i32_be left, top, right, bottom;
@@ -1423,6 +1534,30 @@ struct DecalRegion {
 GUEST_SIZE(DecalRegion, 16);
 constexpr uint32_t kDecalRegions = 0x825F2A00;
 constexpr uint32_t kDecalRegionCount = 10;
+
+// The decal's triangles again into the sheet's host copy, at its scale: the
+// region and the corners scaled (exactly: the scale is a power of 2), the
+// texels as they are, so each pixel samples the decal at its own center.
+// Runs on vinyl_sheet.cpp's thread.
+void DrawScaled(game::vinyl_sheet::Canvas& copy, const DecalRegion& region,
+                const RasterVertex* corners, const RasterTexel* texels, const HostImage& image) {
+  const int64_t k = copy.scale;
+  // The region's sides as the game's 32-bit sums give them, scaled.
+  auto side = [&](int32_t from, int32_t to) {
+    const int64_t pixels = int64_t(int32_t(uint32_t(to) - uint32_t(from))) * k;
+    return int32_t(std::clamp<int64_t>(pixels, INT32_MIN, INT32_MAX));
+  };
+  const HostCanvas canvas{copy, int64_t(region.left) * k, int64_t(region.top) * k,
+                          side(region.left, region.right), side(region.top, region.bottom)};
+  RasterVertex scaled[4] = {};
+  for (int i = 0; i < 4; i++) {
+    scaled[i].x = float(corners[i].x) * float(k);
+    scaled[i].y = float(corners[i].y) * float(k);
+  }
+  for (int i = 0; i < 2; i++) {
+    DrawTriangleInto(canvas, &scaled[i], &texels[i], image, 0);
+  }
+}
 
 // A decal's stack arguments in its caller's frame.
 struct DrawDecalArguments {
@@ -1438,12 +1573,21 @@ GUEST_OFFSET(DrawDecalArguments, sheet, 132);
 
 // Vinyl::DrawDecal: a quad turned about the decal's center into one of the
 // sheet's regions, drawn as two triangles; mirrored swaps the texels' left
-// and right.
+// and right. The region's rectangle is copied to the original's frame (+80);
+// a region past 9 copies none, and the rectangle is what that spot held (the
+// last decal's rectangle when there was one).
 void DrawDecal(Guest& g, uint32_t region_index, bool mirrored, const TGAHeader& header,
                const DecalPoint& place, double angle, const DrawDecalArguments& arguments) {
   constexpr float kHalf = 0.5f;  // 0x82001BDC (read-only)
+  constexpr uint32_t kFrameBytes = 400;
+  constexpr uint32_t kRegionAt = 80;
   const float zero = *At<guest::f32_be>(0x82000A24);  // 0.0 (read-only)
-  const DecalRegion region = *guest::Element<DecalRegion>(kDecalRegions, region_index);
+  guest::StackFrame stack(g.ctx, kFrameBytes);
+  DecalRegion* rectangle = At<DecalRegion>(stack.Local(kRegionAt));
+  if (region_index < kDecalRegionCount) {
+    *rectangle = *guest::Element<DecalRegion>(kDecalRegions, region_index);
+  }
+  const DecalRegion region = *rectangle;
   const int32_t width = uint16_t(header.width), height = uint16_t(header.height);
   const int32_t region_width = region.right - region.left;
   const int32_t region_height = region.bottom - region.top;
@@ -1490,8 +1634,27 @@ void DrawDecal(Guest& g, uint32_t region_index, bool mirrored, const TGAHeader& 
   image.pixels = arguments.pixels;
   const uint32_t canvas =
       sheet_pitch * uint32_t(region.top) + uint32_t(region.left) * 4 + arguments.sheet;
+  // The sheet's host copy (started from the sheet before this decal): the
+  // same decal, drawn on vinyl_sheet.cpp's thread from a copy of its pixels.
+  const bool copying =
+      game::vinyl_sheet::StartCopy(arguments.sheet, Sheet().width, Sheet().height);
   for (int k = 0; k < 2; k++) {
     DrawTriangle(canvas, target, &corners[k], &texels[k], image, 0);
+  }
+  if (copying) {
+    std::vector<uint32_t> pixels(size_t(std::max(width, 0)) * size_t(std::max(height, 0)));
+    const u32_be* from = At<u32_be>(image.pixels);
+    for (size_t i = 0; from && i < pixels.size(); i++) {
+      pixels[i] = from[i];
+    }
+    std::array<RasterVertex, 4> at;
+    std::array<RasterTexel, 4> from_texels;
+    std::copy_n(corners, 4, at.begin());
+    std::copy_n(texels, 4, from_texels.begin());
+    game::vinyl_sheet::QueueDraw(
+        arguments.sheet, [=, pixels = std::move(pixels)](game::vinyl_sheet::Canvas& copy) {
+          DrawScaled(copy, region, at.data(), from_texels.data(), HostImage{pixels, width, height});
+        });
   }
   // The header's destructor does nothing.
 }
@@ -1507,23 +1670,6 @@ void DrawSheetDecal(Guest& g, const TGAHeader& image, const game::Vector& offset
   DrawDecal(g, kSheetRegion, false, image, place, double(zero), *At<DrawDecalArguments>(frame));
 }
 
-// Whether every arrived decal's region is known: a region past 9 leaves
-// DrawDecal's rectangle unset in the original.
-bool DecalRegionsKnown(const CarModel* model) {
-  for (int k = 0; k < CarBodyLoads::kLayers; k++) {
-    if (model->loads.layers[k].load.state > 2 && k < 3 &&
-        uint32_t(model->record.layers[0].kind) >= kDecalRegionCount) {
-      return false;
-    }
-  }
-  for (int j = 0; j < CarBodyLoads::kStickers; j++) {
-    const game::RecordLayer& record = model->record.layers[6 * kStickerGroups[j / 6] + j % 6];
-    if (model->loads.stickers[j].load.state > 2 && uint32_t(record.kind) >= kDecalRegionCount) {
-      return false;
-    }
-  }
-  return true;
-}
 
 // Vinyl::DrawDecals' frame: Vinyl::DrawDecal's stack arguments, the decoded
 // decal's pixels and TGA header.
@@ -1629,12 +1775,8 @@ void DrawDecals(Guest& g, CarModel* model) {
   }
 }
 
-// Vinyl::DrawDecals wrapper: a decal region past 9 runs the original.
+// Vinyl::DrawDecals wrapper.
 void VinylDrawDecals(Guest& g, CarModel* model) {
-  if (!DecalRegionsKnown(model)) {
-    g.Call(__imp__sub_820D3D18, model);
-    return;
-  }
   g.ctx.fpscr.disableFlushMode();  // Float math as the recompiled code's.
   DrawDecals(g, model);
 }
@@ -1675,7 +1817,8 @@ GUEST_OFFSET(CompressFrame, desc, 144);
 GUEST_SIZE(CompressFrame, 272);
 
 // Vinyl::Compress: compresses the sheet to DXT5 and replaces it. Returns
-// Texture::Free's r3.
+// Texture::Free's r3. With --native_vinyl_sheet the host compresses it and
+// hands the renderer its BC7 (vinyl_sheet.h).
 uint32_t CompressSheet(Guest& g, uint32_t width, uint32_t height, u32_be* header_at,
                        u32_be* data_at) {
   constexpr uint32_t kDxt5 = 0x1A200054;
@@ -1696,21 +1839,31 @@ uint32_t CompressSheet(Guest& g, uint32_t width, uint32_t height, u32_be* header
   g.Call(sub_822A3538, surface, &frame->desc);  // Surface::GetDesc
   frame->sheet_desc = {};
   g.Call(sub_822A3538, sheet, &frame->sheet_desc);
-  frame->unknown_80 = 0;
-  frame->source_format = kSheetFormat;
-  frame->unknown_88 = 0;
-  frame->source_rect = 0;
-  frame->unknown_96 = 0;
-  frame->flags = 1;
-  g.ctx.f1.f64 = double(*At<guest::f32_be>(0x82000A24));  // 0.0 (read-only)
-  g.Call(sub_82354BF8, uint32_t(frame->locked.bits), uint32_t(frame->locked.pitch),
-         uint32_t(frame->desc.width), uint32_t(frame->desc.height), kDxt5, 0u,
-         uint32_t(frame->sheet.bits), uint32_t(frame->sheet.pitch));  // XGCompressSurface
+  const uint32_t desc_width = frame->desc.width, desc_height = frame->desc.height;
+  if (game::vinyl_sheet::On() && game::vinyl_sheet::CanCompress(desc_width, desc_height)) {
+    // On the host (vinyl_sheet.cpp): the stack argument words aren't written.
+    game::vinyl_sheet::Compress(uint32_t(*data_at), uint32_t(frame->sheet.bits),
+                                uint32_t(frame->sheet.pitch), desc_width, desc_height,
+                                uint32_t(frame->locked.bits), uint32_t(frame->locked.pitch), kDxt5);
+  } else {
+    // XGCompressSurface's stack arguments: only the three words the original
+    // stores (the slots' high words are the frame's). The game's sheet is
+    // always 1024 x 1024 (0x825F2520, never written), so with
+    // --native_vinyl_sheet the host always compresses it.
+    frame->source_format = kSheetFormat;
+    frame->source_rect = 0;
+    frame->flags = 1;
+    g.ctx.f1.f64 = double(*At<guest::f32_be>(0x82000A24));  // 0.0 (read-only)
+    // reach: unused with native_vinyl_sheet
+    g.Call(sub_82354BF8, uint32_t(frame->locked.bits), uint32_t(frame->locked.pitch),
+           desc_width, desc_height, kDxt5, 0u, uint32_t(frame->sheet.bits),
+           uint32_t(frame->sheet.pitch));  // XGCompressSurface
+  }
   g.Call(sub_822A19E0, surface);  // Surface::UnlockRect
   g.Call(sub_822A19E0, sheet);
   g.Call(sub_822A3DB8, surface);  // Resource::Release
   g.Call(sub_822A3DB8, sheet);
-  const uint32_t result = FreeTexture(g, header_at, data_at);
+  const uint32_t result = TextureFree(g, header_at, data_at);
   *header_at = texture;
   *data_at = frame->data;
   return result;
@@ -1890,12 +2043,17 @@ void MakePlate(Guest& g, u32_be* header_a, u32_be* data_a, u32_be* header_b, u32
 void SetCockpitVinylTextures(Guest& g, CockpitObject* cockpit) {
   for (game::PartModel& part : cockpit->loads.parts) {
     const CarModel* model = cockpit->head.car_model;
-    g.Call(sub_820CE7B8, &part, uint32_t(model->loads.sheet.header),
-           uint32_t(model->loads.sheet.header_b));
+    game::ModelSetVinylTextures(&part, uint32_t(model->loads.sheet.header), uint32_t(model->loads.sheet.header_b));
   }
 }
 
 }  // namespace
+
+// TGA::CreateImage (sub_820ECC58)
+void game::TgaCreateImage(Guest& g, TGAHeader* header_out, uint32_t size, uint32_t file,
+                          u32_be* pixels_out) {
+  CreateImage(g, header_out, size, file, pixels_out);
+}
 
 // --- Used by other files ---
 
@@ -1934,14 +2092,24 @@ void CockpitSetVinylTextures(Guest& g, CockpitObject* cockpit) {
   SetCockpitVinylTextures(g, cockpit);
 }
 
-// SceneWheels::SetUp: a record with its own caliper texture (+68) and no car
-// model runs the original, which reads the block through address 0.
-void SceneWheelsSetUp(Guest& g, PolledWheels* wheels, uint32_t setup) {
-  if (At<WheelsRecord>(setup)->unknown_68[0] != 0 && wheels->car_model == nullptr) {
-    g.Call(__imp__sub_820E6CA8, wheels, setup);
-    return;
-  }
+// SceneWheels::SetUp
+void SceneWheelsSetUp(Guest& g, SceneWheels* wheels, uint32_t setup) {
   SetUpSceneWheels(g, wheels, setup);
+}
+
+// Texture::Free
+uint32_t TextureFree(Guest& g, u32_be* header, u32_be* data) {
+  vinyl_sheet::Forget(*data);  // a vinyl sheet's host copy and host texture
+  if (*header != 0) {
+    VirtualFree(g, *header);
+    *header = 0;
+  }
+  uint32_t result = 0;
+  if (*data != 0) {
+    result = g.Call(sub_82294010, uint32_t(*data));  // XPhysicalFree
+    *data = 0;
+  }
+  return result;
 }
 
 }  // namespace game
@@ -2075,7 +2243,7 @@ extern "C" REX_FUNC(sub_820ECB40) {
 // Texture::Free: r3-r4 point at the header and data addresses.
 extern "C" REX_FUNC(sub_820ECC00) {
   SBX_CAR_MODELS_FALLBACK(sub_820ECC00)
-  ctx.r3.u64 = FreeTexture(g, At<u32_be>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
+  ctx.r3.u64 = TextureFree(g, At<u32_be>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
 // --- Interior, cockpit and wheels ---
@@ -2139,7 +2307,7 @@ extern "C" REX_FUNC(sub_820E6CA8) {
     __imp__sub_820E6CA8(ctx, base);
     return;
   }
-  game::SceneWheelsSetUp(g, At<game::PolledWheels>(ctx.r3.u32), ctx.r4.u32);
+  game::SceneWheelsSetUp(g, At<game::SceneWheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CarScene::SetUp: r4 the set-up record, r5 a word kept at +4996.
@@ -2209,6 +2377,32 @@ extern "C" REX_FUNC(sub_820EEFD8) {
   ctx.r3.u64 = Decode(g, At<TGAImage>(ctx.r3.u32), ctx.r4.u32, At<TGAHeader>(ctx.r5.u32));
 }
 
+// TGA::RepeatPixel and CopyPixels: r4 the count, r5 and r6 the destination
+// and source pointers' words.
+extern "C" REX_FUNC(sub_820EEC18) {
+  SBX_CAR_MODELS_FALLBACK(sub_820EEC18)
+  const uint32_t to_before = *At<u32_be>(ctx.r5.u32);
+  const uint32_t from_before = *At<u32_be>(ctx.r6.u32);
+  uint32_t to = to_before;
+  uint32_t from = from_before;
+  RepeatPixel(At<TGAImage>(ctx.r3.u32), ctx.r4.u32, to, from);
+  // The words are read again after the copy, as the original does.
+  *At<u32_be>(ctx.r6.u32) = *At<u32_be>(ctx.r6.u32) + (from - from_before);
+  *At<u32_be>(ctx.r5.u32) = *At<u32_be>(ctx.r5.u32) + (to - to_before);
+}
+
+extern "C" REX_FUNC(sub_820EECC8) {
+  SBX_CAR_MODELS_FALLBACK(sub_820EECC8)
+  const uint32_t to_before = *At<u32_be>(ctx.r5.u32);
+  const uint32_t from_before = *At<u32_be>(ctx.r6.u32);
+  uint32_t to = to_before;
+  uint32_t from = from_before;
+  CopyPixels(At<TGAImage>(ctx.r3.u32), ctx.r4.u32, to, from);
+  // The words are read again after the copy, as the original does.
+  *At<u32_be>(ctx.r6.u32) = *At<u32_be>(ctx.r6.u32) + (from - from_before);
+  *At<u32_be>(ctx.r5.u32) = *At<u32_be>(ctx.r5.u32) + (to - to_before);
+}
+
 // TGA::DecodeRle: r4 the packets. Returns 0.
 extern "C" REX_FUNC(sub_820EEF28) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEF28)
@@ -2271,16 +2465,10 @@ extern "C" REX_FUNC(sub_820EDF38) {
                *At<RasterImage>(ctx.r7.u32), ctx.r8.u32);
 }
 
-// Vinyl::DrawDecal: r3 region (past 9 runs the original), r4 mirrored, r5-r7
-// TGA header by value, r8 offset, f1 angle; stack arguments in
-// DrawDecalArguments.
+// Vinyl::DrawDecal: r3 region, r4 mirrored, r5-r7 TGA header by value, r8
+// offset, f1 angle; stack arguments in DrawDecalArguments.
 extern "C" REX_FUNC(sub_820EE4A8) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || ctx.r3.u32 >= kDecalRegionCount) {
-    __imp__sub_820EE4A8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
+  SBX_CAR_MODELS_FALLBACK(sub_820EE4A8)
   ctx.fpscr.disableFlushMode();
   TGAHeader header;
   auto* words = reinterpret_cast<be<uint64_t>*>(&header);
@@ -2299,7 +2487,7 @@ extern "C" REX_FUNC(sub_820D3D18) {
   REX_FUNC_PROLOGUE();
   Guest g(ctx, base);  // First: it sets where guest memory is.
   CarModel* model = At<CarModel>(ctx.r3.u32);
-  if (!On() || !DecalRegionsKnown(model)) {
+  if (!On()) {
     __imp__sub_820D3D18(ctx, base);
     return;
   }
@@ -2354,4 +2542,136 @@ extern "C" REX_FUNC(sub_820ED268) {
   PixelRect to{ctx.r3.u32, high(ctx.r4), ctx.r4.u32, high(ctx.r6)};
   PixelRect from{ctx.r8.u32, high(ctx.r9), ctx.r9.u32, *At<u32_be>(ctx.r1.u32 + 96)};
   CopyRect(g, to, from, high(ctx.r5), ctx.r5.s32);
+}
+
+// sub_820D3998's split-off case: 178.
+extern "C" REX_FUNC(sub_820D39CC) {
+  SBX_CAR_MODELS_FALLBACK(sub_820D39CC)
+  ctx.r3.u64 = 178;
+}
+
+// sub_820D3620's split-off case (the 640-wide one): r4 and r5 get
+// (640 - 586) / 3 - 36.
+extern "C" REX_FUNC(sub_820D365C) {
+  SBX_CAR_MODELS_FALLBACK(sub_820D365C)
+  constexpr int32_t kOffset = (640 - 586) / 3 - 36;
+  *At<guest::i32_be>(ctx.r4.u32) = kOffset;
+  *At<guest::i32_be>(ctx.r5.u32) = kOffset;
+}
+
+// --- The wheels' default and part picks (wrapped: src/hooks/cut_car_wheels.cpp) ---
+
+namespace {
+
+// Wheels::BlockDefault (sub_820D3620): the front and rear wheel numbers of a
+// model block's fixed wheels, from each block's wheel part (the game's switch
+// over blocks 18 to 44; any other block gets part -1).
+void WheelsBlockDefault(int32_t block, i32_be* front, i32_be* rear) {
+  constexpr int32_t kFirstBlock = 18;
+  constexpr int16_t kBlockParts[27][2] = {
+      {640, 640}, {694, 694}, {694, 694}, {694, 694}, {694, 694}, {748, 748}, {742, 742},
+      {733, 733}, {820, 820}, {769, 769}, {877, 877}, {754, 754}, {766, 766}, {742, 742},
+      {814, 814}, {811, 811}, {706, 706}, {640, 640}, {739, 739}, {862, 862}, {778, 727},
+      {832, 832}, {883, 883}, {718, 718}, {706, 706}, {850, 850}, {853, 853},
+  };
+  int32_t front_part = -1;
+  int32_t rear_part = -1;
+  if (uint32_t(block - kFirstBlock) < 27) {
+    front_part = kBlockParts[block - kFirstBlock][0];
+    rear_part = kBlockParts[block - kFirstBlock][1];
+  }
+  // A wheel's part is 694 + 3 * (wheel + 36) in the parts' numbering.
+  *front = (front_part - 586) / 3 - 36;
+  *rear = (rear_part - 586) / 3 - 36;
+}
+
+// The car's model block (its car model's record).
+int32_t WheelsBlock(Wheels* wheels) { return wheels->head.car_model->record.unknown_0; }
+
+// Wheels::PickSetA (sub_820D8860): each end's wheel texture (slot 1952's
+// asset) and set a's wheel part (587 + 3i, slot 976's asset) from its wheel
+// number; a stock wheel (-1) is the model block's own up to block 19, else
+// wheel 0 (AD00).
+void WheelsPickSetA(Wheels* wheels) {
+  const int32_t block = WheelsBlock(wheels);
+  const int32_t numbers[2] = {wheels->record.unknown_16.unknown_0,
+                              wheels->record.unknown_32.unknown_0};
+  for (int end = 0; end < 2; end++) {
+    u32_be& part = wheels->loads.slots_976[end].unknown_0;
+    u32_be& texture = wheels->loads.slots_1952[end].unknown_0;
+    if (numbers[end] != -1) {
+      part = numbers[end] * 3 + 695;
+      texture = numbers[end] * 3 + 694;
+    } else if (block <= 19) {
+      part = block * 3 + 587;
+      texture = block * 3 + 586;
+    } else {
+      part = 695;
+      texture = 694;
+    }
+  }
+}
+
+// Wheels::PickSetB (sub_820D8900): the same with set b's wheel part (588 +
+// 3i). A traffic car (kind 3) takes wheel 20 plus its traffic record's first
+// word at both ends.
+void WheelsPickSetB(Wheels* wheels) {
+  constexpr uint32_t kTrafficKind = 3;
+  if (wheels->record.unknown_0 == kTrafficKind) {
+    const int32_t wheel = int32_t(*At<u32_be>(wheels->traffic_record)) + 20;
+    for (int end = 0; end < 2; end++) {
+      wheels->loads.slots_976[end].unknown_0 = (wheel + 196) * 3;
+      wheels->loads.slots_1952[end].unknown_0 = wheel * 3 + 586;
+    }
+    return;
+  }
+  const int32_t block = WheelsBlock(wheels);
+  const int32_t numbers[2] = {wheels->record.unknown_16.unknown_0,
+                              wheels->record.unknown_32.unknown_0};
+  for (int end = 0; end < 2; end++) {
+    u32_be& part = wheels->loads.slots_976[end].unknown_0;
+    u32_be& texture = wheels->loads.slots_1952[end].unknown_0;
+    if (numbers[end] != -1) {
+      part = (numbers[end] + 232) * 3;
+      texture = numbers[end] * 3 + 694;
+    } else if (block <= 19) {
+      part = (block + 196) * 3;
+      texture = block * 3 + 586;
+    } else {
+      part = 696;
+      texture = 694;
+    }
+  }
+}
+
+}  // namespace
+
+// Wheels::BlockDefault (r3 the block, r4 and r5 the front and rear wheel
+// numbers' addresses), Wheels::PickSetA and PickSetB (r3 the wheels). Called
+// from the cut car wheels' wrappers.
+void hooks::NativeCarModels_BlockDefault(PPCContext& ctx, uint8_t* base) {
+  if (!On()) {
+    __imp__sub_820D3620(ctx, base);
+    return;
+  }
+  Guest g(ctx, base);
+  WheelsBlockDefault(ctx.r3.s32, At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
+}
+
+void hooks::NativeCarModels_PickSetA(PPCContext& ctx, uint8_t* base) {
+  if (!On()) {
+    __imp__sub_820D8860(ctx, base);
+    return;
+  }
+  Guest g(ctx, base);
+  WheelsPickSetA(At<Wheels>(ctx.r3.u32));
+}
+
+void hooks::NativeCarModels_PickSetB(PPCContext& ctx, uint8_t* base) {
+  if (!On()) {
+    __imp__sub_820D8900(ctx, base);
+    return;
+  }
+  Guest g(ctx, base);
+  WheelsPickSetB(At<Wheels>(ctx.r3.u32));
 }

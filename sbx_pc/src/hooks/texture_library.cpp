@@ -5,14 +5,17 @@
 
 #include "hooks/texture_library.h"
 
+#include "base/byte_order.h"
 #include "base/hash.h"
 #include "base/log.h"
 #include "base/settings.h"
+#include "base/text.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
 #include "hooks/toc_xml.h"
+#include "renderer/material_names.h"
 #include "renderer/replaced_textures.h"
 
-#include <rex/logging.h>
 
 #include <algorithm>
 #include <cctype>
@@ -30,6 +33,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <format>
 
 SBX_SETTING_BOOL(log_texture_library, false, "Logging", "Mods",
                  "Texture library redraws and pack counts.");
@@ -52,9 +56,7 @@ constexpr uint32_t kXprHeader = 0, kXprRecords = 16, kXprRecordCount = 20;
 constexpr uint32_t kMaxRecords = 4096;
 constexpr uint32_t kDxt1 = 0x12;
 
-uint32_t LoadBE32(const uint8_t* p) {
-  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
-}
+using base::LoadBE32;
 
 uint32_t LoadLE32(const uint8_t* p) {
   uint32_t v;
@@ -68,12 +70,7 @@ float LoadLEFloat(const uint8_t* p) {
   return v;
 }
 
-std::string Upper(std::string text) {
-  for (char& c : text) {
-    c = char(std::toupper(static_cast<unsigned char>(c)));
-  }
-  return text;
-}
+using base::Upper;
 
 // A content hash as a TOC writes it: 16 hex digits.
 std::optional<uint64_t> ParseHash(const std::string& text) {
@@ -133,12 +130,7 @@ uint32_t NextPowerOfTwo(uint32_t v) {
   return p;
 }
 
-void StoreBE32(uint8_t* p, uint32_t v) {
-  p[0] = uint8_t(v >> 24);
-  p[1] = uint8_t(v >> 16);
-  p[2] = uint8_t(v >> 8);
-  p[3] = uint8_t(v);
-}
+using base::StoreBE32;
 
 uint32_t Align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
@@ -214,7 +206,7 @@ std::optional<size_t> AddRedraw(const std::filesystem::path& path, const std::st
   std::string error;
   if (ec || !renderer::replaced::ReadHeader(path, 0, r.size, r.width, r.height, r.levels,
                                             error)) {
-    REXLOG_WARN("texture library: {}: {}; skipped", shown, ec ? ec.message() : error);
+    SBX_LOG_WARN("texture library: {}: {}; skipped", shown, ec ? ec.message() : error);
     return std::nullopt;
   }
   // SDF parameters from the header's reserved words, else defaults under an SDF folder.
@@ -227,8 +219,8 @@ std::optional<size_t> AddRedraw(const std::filesystem::path& path, const std::st
     r.glow_strength = LoadLEFloat(header + 40);
     r.glow_radius = LoadLEFloat(header + 44);
     if (!(r.spread > 0.0f) || !(r.spread < 4096.0f)) {
-      REXLOG_WARN("texture library: {}: spread {} isn't usable; {} used", shown, r.spread,
-                  kDefaultSpread);
+      SBX_LOG_WARN("texture library: {}: spread {} isn't usable; {} used", shown, r.spread,
+                   kDefaultSpread);
       r.spread = kDefaultSpread;
     }
     if (!(r.glow_strength >= 0.0f) || !(r.glow_radius >= 0.0f)) {
@@ -278,7 +270,7 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
     lines++;
     const std::string file = toc_xml::Attribute(head, "File");
     if (file.empty()) {
-      REXLOG_WARN("texture library: {}: {}: a Bitmap without a File; skipped", label, where);
+      SBX_LOG_WARN("texture library: {}: {}: a Bitmap without a File; skipped", label, where);
       skipped++;
       return std::nullopt;
     }
@@ -306,8 +298,8 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
       const auto hash = ParseHash(toc_xml::Attribute(line.head, "Hash"));
       if (!hash) {
         lines++;
-        REXLOG_WARN("texture library: {}: a ByHash Bitmap without a 16-digit Hash; skipped",
-                    label);
+        SBX_LOG_WARN("texture library: {}: a ByHash Bitmap without a 16-digit Hash; skipped",
+                     label);
         skipped++;
         continue;
       }
@@ -316,14 +308,14 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
         auto n = ParseNumber(text_id);
         if (!n) {
           lines++;
-          REXLOG_WARN("texture library: {}: Hash {:016X}: Id {} isn't a number; skipped", label,
-                      *hash, text_id);
+          SBX_LOG_WARN("texture library: {}: Hash {:016X}: Id {} isn't a number; skipped", label,
+                       *hash, text_id);
           skipped++;
           continue;
         }
         id = *n;
       }
-      auto r = redraw_of(line.head, fmt::format("Hash {:016X}", *hash));
+      auto r = redraw_of(line.head, std::format("Hash {:016X}", *hash));
       if (!r) {
         continue;
       }
@@ -344,8 +336,8 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
       const std::string pack_text = toc_xml::Attribute(xpr.head, "Pack");
       const auto pack = pack_text.empty() ? std::optional<uint32_t>(0) : ParseNumber(pack_text);
       if (!id || !pack) {
-        REXLOG_WARN("texture library: {}: an Xpr without a numeric Id (or Pack); skipped",
-                    label);
+        SBX_LOG_WARN("texture library: {}: an Xpr without a numeric Id (or Pack); skipped",
+                     label);
         skipped++;
         continue;
       }
@@ -353,12 +345,12 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
         const auto index = ParseNumber(toc_xml::Attribute(line.head, "Index"));
         if (!index || *index >= kMaxRecords) {
           lines++;
-          REXLOG_WARN("texture library: {}: id {}: a Bitmap without an Index below {}; skipped",
-                      label, *id, kMaxRecords);
+          SBX_LOG_WARN("texture library: {}: id {}: a Bitmap without an Index below {}; skipped",
+                       label, *id, kMaxRecords);
           skipped++;
           continue;
         }
-        auto r = redraw_of(line.head, fmt::format("id {} texture {}", *id, *index));
+        auto r = redraw_of(line.head, std::format("id {} texture {}", *id, *index));
         if (!r) {
           continue;
         }
@@ -370,8 +362,8 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
     }
   }
   if (lines) {
-    REXLOG_INFO("texture library: {}: {} lines, {} of their files there, {} used", label, lines,
-                lines - missing, used);
+    SBX_LOG_INFO("texture library: {}: {} lines, {} of their files there, {} used", label, lines,
+                 lines - missing, used);
   }
 }
 
@@ -392,8 +384,8 @@ void LogUnnamed(const std::filesystem::path& root, const std::string& label) {
     }
   }
   if (unnamed) {
-    REXLOG_WARN("texture library: {}: {} DDS files no TOC line names (not used; {} first)",
-                label, unnamed, first);
+    SBX_LOG_WARN("texture library: {}: {} DDS files no TOC line names (not used; {} first)",
+                 label, unnamed, first);
   }
 }
 
@@ -630,9 +622,10 @@ bool CreatedTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t inde
 // Every texture in id 71: the particles.
 constexpr char kEffectTextureName[] = "TSPEFFECT";
 
-// Marks effect textures for the renderer's AO. Others are unmarked in case
-// they reuse an effect texture's memory.
-void MarkEffectTextures(uint8_t* base, uint32_t object, uint32_t file) {
+// Gives the renderer each texture's name (--shader_id_view), and marks effect
+// textures for its AO. Others are unmarked in case they reuse an effect
+// texture's memory.
+void NoteTextures(uint8_t* base, uint32_t object, uint32_t file) {
   const uint32_t count = guest::LoadU32(base, object + kXprRecordCount);
   std::string name;
   uint32_t fetch[6];
@@ -642,6 +635,10 @@ void MarkEffectTextures(uint8_t* base, uint32_t object, uint32_t file) {
     }
     const uint32_t page = texture_library::PhysicalPage(fetch[1] & 0xFFFFF000);
     renderer::replaced::SetEffectPage(page, name == kEffectTextureName);
+    uint32_t fetch_page, format, width, height;
+    if (renderer::replaced::GameTexture(fetch, fetch_page, format, width, height)) {
+      renderer::material_names::Register(page, format, width, height, name);
+    }
   }
 }
 
@@ -655,14 +652,14 @@ bool RegisterTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t ind
   if (!CreatedTexture(base, object, file, index, name, fetch) ||
       !renderer::replaced::GameTexture(fetch, entry.page, entry.guest_format, entry.width,
                                        entry.height)) {
-    REXLOG_WARN("texture library: {}: texture {} isn't a 2D texture after XPR::Create; {} "
-                "not used",
-                how, index, redraw.label);
+    SBX_LOG_WARN("texture library: {}: texture {} isn't a 2D texture after XPR::Create; {} "
+                 "not used",
+                 how, index, redraw.label);
     return false;
   }
   if (game_width && (entry.width != game_width || entry.height != game_height)) {
-    REXLOG_WARN("texture library: {}: {} is {}x{}, {}x{} when prepared; skipped", how, name,
-                entry.width, entry.height, game_width, game_height);
+    SBX_LOG_WARN("texture library: {}: {} is {}x{}, {}x{} when prepared; skipped", how, name,
+                 entry.width, entry.height, game_width, game_height);
     return false;
   }
   // The header holds the data's virtual address: the GPU's page is the
@@ -688,11 +685,11 @@ bool RegisterTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t ind
     const bool same_shape =
         uint64_t(redraw.width) * height * 100 >= uint64_t(width) * redraw.height * 99 &&
         uint64_t(width) * redraw.height * 100 >= uint64_t(redraw.width) * height * 99;
-    SBX_REXLOG_INFO_IF(log_texture_library,
-                       "texture library: {} ({}x{} at {:08X}, {}) drawn from {} ({}x{}{}){}", name,
-                       width, height, page << 12, how, redraw.label, redraw.width, redraw.height,
-                       redraw.spread > 0.0f ? ", a distance field" : "",
-                       same_shape ? "" : "; not the same shape, so it's stretched");
+    SBX_LOG_INFO_IF(log_texture_library,
+                    "texture library: {} ({}x{} at {:08X}, {}) drawn from {} ({}x{}{}){}", name,
+                    width, height, page << 12, how, redraw.label, redraw.width, redraw.height,
+                    redraw.spread > 0.0f ? ", a distance field" : "",
+                    same_shape ? "" : "; not the same shape, so it's stretched");
   }
   return true;
 }
@@ -806,10 +803,10 @@ void Scan(const std::vector<Source>& sources) {
   for (const auto& [key, lines] : g_by_id) {
     by_id += lines.size();
   }
-  REXLOG_INFO("texture library: {} redraws ({} distance fields), {} hashes, {} textures by id "
-              "in {} packs; {} lines skipped{}",
-              g_redraws.size(), fields, g_by_hash.size(), by_id, g_by_id.size(), skipped,
-              sdf_allowed ? "" : " (distance fields need native_shaders)");
+  SBX_LOG_INFO("texture library: {} redraws ({} distance fields), {} hashes, {} textures by id "
+               "in {} packs; {} lines skipped{}",
+               g_redraws.size(), fields, g_by_hash.size(), by_id, g_by_id.size(), skipped,
+               sdf_allowed ? "" : " (distance fields need native_shaders)");
 }
 
 std::vector<uint32_t> Ids() {
@@ -830,8 +827,8 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
   for (auto it = g_by_id.lower_bound({id, 0}); it != g_by_id.end() && it->first.first == id;
        ++it) {
     if (it->first.second >= offsets.size()) {
-      REXLOG_WARN("texture library: id {} ({}) has {} XPR2s; the lines for pack {} aren't used",
-                  id, base_label, offsets.size(), it->first.second);
+      SBX_LOG_WARN("texture library: id {} ({}) has {} XPR2s; the lines for pack {} aren't used",
+                   id, base_label, offsets.size(), it->first.second);
     }
   }
   for (uint32_t pack = 0; pack < offsets.size(); pack++) {
@@ -863,8 +860,8 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
         }
         Record record = ReadRecord(file, x, index);
         if (!TextureSize(file, x, record, t.game_width, t.game_height)) {
-          REXLOG_WARN("texture library: {}: record {} ({}) isn't a texture; {} not used", label,
-                      index, record.name, r.label);
+          SBX_LOG_WARN("texture library: {}: record {} ({}) isn't a texture; {} not used", label,
+                       index, record.name, r.label);
           continue;
         }
         t.name = record.name;
@@ -875,13 +872,13 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
     if (!added.empty()) {
       const size_t wanted = last + 1 - x.count;
       if (!can_add) {
-        REXLOG_WARN("texture library: {}: {} added textures need --native_archive; none added "
-                    "(a number past the pack's {} gives texture 0)",
-                    label, wanted, x.count);
+        SBX_LOG_WARN("texture library: {}: {} added textures need --native_archive; none added "
+                     "(a number past the pack's {} gives texture 0)",
+                     label, wanted, x.count);
       } else if (!AtTheEnd(file, x)) {
-        REXLOG_WARN("texture library: {}: the pack isn't at the end of its file, so it can't "
-                    "grow; {} added textures not added",
-                    label, wanted);
+        SBX_LOG_WARN("texture library: {}: the pack isn't at the end of its file, so it can't "
+                     "grow; {} added textures not added",
+                     label, wanted);
       } else {
         std::vector<Listed> made;
         std::vector<uint32_t> repeated;
@@ -896,9 +893,9 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
           for (uint32_t i : repeated) {
             numbers += (numbers.empty() ? "" : ", ") + std::to_string(i);
           }
-          REXLOG_WARN("texture library: {}: textures {} have no line: the pack's last texture "
-                      "again",
-                      label, numbers);
+          SBX_LOG_WARN("texture library: {}: textures {} have no line: the pack's last texture "
+                       "again",
+                       label, numbers);
         }
       }
     }
@@ -909,17 +906,17 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
     }
     const uint64_t hash = base::Hash64(&file[x.offset], 12 + size_t(x.header_size));
     if (auto it = g_packs.find(hash); it != g_packs.end()) {
-      REXLOG_WARN("texture library: {}'s pack has the same header as {}'s; {}'s lines are used",
-                  label, it->second.label, it->second.label);
+      SBX_LOG_WARN("texture library: {}'s pack has the same header as {}'s; {}'s lines are used",
+                   label, it->second.label, it->second.label);
       continue;
     }
     Pack& p = g_packs[hash];
     p.id = id;
     p.label = label;
     if (!listed.empty()) {
-      SBX_REXLOG_INFO_IF(log_texture_library,
-                         "texture library: {} ({}): {} textures replaced, {} added", label, base_label,
-                         replaced_count, listed.size() - replaced_count);
+      SBX_LOG_INFO_IF(log_texture_library,
+                      "texture library: {} ({}): {} textures replaced, {} added", label, base_label,
+                      replaced_count, listed.size() - replaced_count);
     }
     p.textures = std::move(listed);
   }
@@ -962,9 +959,9 @@ extern "C" REX_FUNC(sub_8257C880) {
       }
     }
   }
-  __imp__sub_8257C880(ctx, base);
+  hooks::NativeModels_XprCreate(ctx, base);
   if (file && guest::LoadU32(base, file) == kXpr2Magic) {
-    MarkEffectTextures(base, object, file);
+    NoteTextures(base, object, file);
   }
   if (!pack && hashed.empty()) {
     return;
@@ -997,7 +994,7 @@ extern "C" REX_FUNC(sub_8257C880) {
     }
     if (line) {
       RegisterTexture(base, object, file, h.record, line->redraw, 0, 0,
-                      fmt::format("hash {:016X}{}", h.hash,
+                      std::format("hash {:016X}{}", h.hash,
                                   line->id == kAnyId ? "" : " in id " + std::to_string(line->id)));
     }
   }

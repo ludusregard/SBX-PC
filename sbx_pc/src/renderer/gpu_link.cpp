@@ -5,6 +5,7 @@
 // is never registered; Interrupt() calls the callback block itself.
 
 #include "guest.h"
+#include "hooks/native_calls.h"
 #include "renderer/renderer.h"
 #include "renderer/state.h"
 
@@ -18,8 +19,8 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <format>
 
-#include <fmt/format.h>
 
 SBX_SETTING_DECLARE(bool, native_renderer_log_stats);    // renderer/renderer.cpp
 SBX_SETTING_BOOL(native_renderer_log_gpu, false, "Logging", "Renderer",
@@ -116,7 +117,7 @@ uint32_t ReadPhysical(uint8_t* base, uint32_t physical) {
 std::string Words(uint8_t* base, uint32_t address, uint32_t count) {
   std::string out;
   for (uint32_t i = 0; i < count && i < 8; i++) {
-    out += fmt::format("{}{:08X}", i ? " " : "", ReadPhysical(base, address + 4 * i));
+    out += std::format("{}{:08X}", i ? " " : "", ReadPhysical(base, address + 4 * i));
   }
   return out;
 }
@@ -147,7 +148,7 @@ void WalkBuffer(uint8_t* base, uint32_t address, uint32_t size, int depth, std::
           s.registers[reg]++;
           s.register_values[reg] = ReadPhysical(base, address + 4 * (i + 1 + k));
           if (trace) {
-            *trace += fmt::format(" [reg {:04X}={:08X}]", reg, s.register_values[reg]);
+            *trace += std::format(" [reg {:04X}={:08X}]", reg, s.register_values[reg]);
           }
         }
       }
@@ -173,7 +174,7 @@ void WalkBuffer(uint8_t* base, uint32_t address, uint32_t size, int depth, std::
         g_rare |= opcode != 0x58 && opcode != 0x3C && opcode != 0x46 && opcode != 0x64;
         s.opcode_samples[opcode] = Words(base, payload, count);
         if (trace) {
-          *trace += fmt::format(" [{} {}]", OpcodeName(opcode), Words(base, payload, count));
+          *trace += std::format(" [{} {}]", OpcodeName(opcode), Words(base, payload, count));
         }
       }
       if ((opcode == 0x3F || opcode == 0x37) && depth < 4) {
@@ -190,7 +191,7 @@ std::string ProgressBlock(uint8_t* base, uint32_t device) {
   if (!block) {
     return "no progress block";
   }
-  return fmt::format("block {:08X}: +0 {:08X} +4 {:08X} +8 {:08X} +60 {:08X}; command position "
+  return std::format("block {:08X}: +0 {:08X} +4 {:08X} +8 {:08X} +60 {:08X}; command position "
                      "{:08X}, primary write {:08X}, pending kicks {}, vblanks {}",
                      block, guest::LoadU32(base, block), guest::LoadU32(base, block + 4),
                      guest::LoadU32(base, block + 8), guest::LoadU32(base, block + 60),
@@ -204,7 +205,7 @@ void LogStats(uint8_t* base, uint32_t device) {
   Stats& s = g_stats;
   std::string opcodes;
   for (auto& [opcode, count] : s.opcodes) {
-    opcodes += fmt::format(" {}({:02X})={}", OpcodeName(opcode), opcode, count);
+    opcodes += std::format(" {}({:02X})={}", OpcodeName(opcode), opcode, count);
   }
   SBX_LOG_INFO("renderer: gpu: {} kicks ({} by the other path), {} buffers, {} words "
                "({} unreadable); type-3 packets:{}",
@@ -214,7 +215,7 @@ void LogStats(uint8_t* base, uint32_t device) {
   }
   std::string registers;
   for (auto& [reg, count] : s.registers) {
-    registers += fmt::format(" {:04X}={} (last {:08X})", reg, count, s.register_values[reg]);
+    registers += std::format(" {:04X}={} (last {:08X})", reg, count, s.register_values[reg]);
   }
   SBX_LOG_INFO("renderer: gpu: register writes below 0x2000:{}", registers);
   SBX_LOG_INFO("renderer: gpu: {}", ProgressBlock(base, device));
@@ -473,7 +474,7 @@ void LogEffects() {
   Effects& e = g_effects;
   std::string unhandled;
   for (auto& [opcode, count] : e.unhandled) {
-    unhandled += fmt::format(" {}({:02X})={}", OpcodeName(opcode & 0xFF), opcode, count);
+    unhandled += std::format(" {}({:02X})={}", OpcodeName(opcode & 0xFF), opcode, count);
   }
   SBX_LOG_INFO_IF(native_renderer_log_stats,
                   "renderer: exclusive: {} kicks ({} words) made by us: {} fences, {} scratch "
@@ -521,7 +522,7 @@ std::string RecentKicks() {
   const uint32_t count = std::min<uint32_t>(g_next_kick, g_recent_kicks.size());
   for (uint32_t i = 0; i < count; i++) {
     const KickRecord& k = g_recent_kicks[(g_next_kick - count + i) % g_recent_kicks.size()];
-    out += fmt::format(" [{:08X} {} words, lr {:08X}, cpu {}, +4 after {:08X}]", k.address,
+    out += std::format(" [{:08X} {} words, lr {:08X}, cpu {}, +4 after {:08X}]", k.address,
                        k.size, k.lr, k.cpu, k.progress);
   }
   return out;
@@ -541,7 +542,7 @@ std::string TailWords(uint8_t* base, uint32_t address, uint32_t size, uint32_t c
     return "unreadable";
   }
   for (uint32_t i = size > count ? size - count : 0; i < size; i++) {
-    out += fmt::format("{}{:08X}", out.empty() ? "" : " ", ReadPhysical(base, address + 4 * i));
+    out += std::format("{}{:08X}", out.empty() ? "" : " ", ReadPhysical(base, address + 4 * i));
   }
   return out;
 }
@@ -563,7 +564,7 @@ void LogRingWait(uint8_t* base, const RingWait& w, double seconds) {
   for (uint32_t i = 0; i < count; i++) {
     const auto& write =
         e.progress_writes[(e.next_progress_write - count + i) % e.progress_writes.size()];
-    writes += fmt::format(" [{:08X} by packet {:08X} at {:08X}]", write.value, write.header,
+    writes += std::format(" [{:08X} by packet {:08X} at {:08X}]", write.value, write.header,
                           write.packet);
   }
   SBX_LOG_ERROR("renderer: gpu: ring wait: the latest progress (+4) writes:{}", writes);
@@ -586,7 +587,7 @@ extern "C" REX_FUNC(sub_8229B600) {
     return;
   }
   g_ring_wait = {true, false, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr), Clock::now()};
-  __imp__sub_8229B600(ctx, base);
+  hooks::NativeDeviceLink_RingWait(ctx, base);
   if (g_ring_wait.logged) {
     const double seconds =
         std::chrono::duration<double>(Clock::now() - g_ring_wait.start).count();
@@ -600,7 +601,7 @@ extern "C" REX_FUNC(sub_8229B600) {
 extern "C" REX_FUNC(sub_8229B2A0) {
   REX_FUNC_PROLOGUE();
   using namespace renderer;
-  __imp__sub_8229B2A0(ctx, base);
+  hooks::NativeDeviceLink_PollWait(ctx, base);
   RingWait& w = g_ring_wait;
   if (w.active && !w.logged) {
     const double seconds = std::chrono::duration<double>(Clock::now() - w.start).count();
@@ -640,7 +641,7 @@ extern "C" REX_FUNC(sub_8229BDA8) {
       for (uint32_t i = 0; i < count; i++) {
         uint32_t size = guest::LoadU32(base, pairs + 8 * i);
         uint32_t address = guest::LoadU32(base, pairs + 8 * i + 4);
-        trace += fmt::format(" buffer {:08X} {} words:", address, size);
+        trace += std::format(" buffer {:08X} {} words:", address, size);
         WalkBuffer(base, address, size, 0, &trace);
       }
       g_trace_kicks -= g_trace_kicks != 0;
@@ -660,7 +661,7 @@ extern "C" REX_FUNC(sub_8229BDA8) {
       g_tiling_logs--;
       std::string buffers;
       for (uint32_t i = 0; i < count; i++) {
-        buffers += fmt::format(" {:08X} ({} words)", guest::LoadU32(base, pairs + 8 * i + 4),
+        buffers += std::format(" {:08X} ({} words)", guest::LoadU32(base, pairs + 8 * i + 4),
                                guest::LoadU32(base, pairs + 8 * i));
       }
       SBX_LOG_INFO("renderer: tiling: kick on cpu {} (lr {:08X}):{}", cpu,
@@ -701,7 +702,7 @@ extern "C" REX_FUNC(sub_822B1888) {
                  "r5 {:08X}, lr {:08X}",
                  renderer::Cpu(ctx, base), ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
   }
-  __imp__sub_822B1888(ctx, base);
+  hooks::NativeDeviceLink_KickTiling(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_822B1748) {
@@ -710,7 +711,7 @@ extern "C" REX_FUNC(sub_822B1748) {
     SBX_LOG_INFO("renderer: tiling: callback 822B1748({:08X}) on cpu {}", ctx.r3.u32,
                  renderer::Cpu(ctx, base));
   }
-  __imp__sub_822B1748(ctx, base);
+  hooks::NativeDeviceLink_WakeTilingWorker(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_822B1450) {
@@ -725,7 +726,7 @@ extern "C" REX_FUNC(sub_822B1450) {
                  state ? guest::LoadU32(base, state + 4) : 0,
                  state ? guest::LoadU32(base, state + 396) : 0);
   }
-  __imp__sub_822B1450(ctx, base);
+  hooks::NativeDeviceLink_RunTilingJob(ctx, base);
   if (log) {
     SBX_LOG_INFO("renderer: tiling: worker job done on cpu {}: state +4 {:08X} +396 {:08X}",
                  renderer::Cpu(ctx, base), state ? guest::LoadU32(base, state + 4) : 0,

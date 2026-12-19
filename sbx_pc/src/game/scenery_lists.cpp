@@ -2,7 +2,10 @@
 // (--native_scenery_lists). Recorder::RecordObject is here for subtick's
 // wrapper; the draws call it through its address so the wrapper runs.
 
+#include <algorithm>
+
 #include "base/settings.h"
+#include "game/command_list.h"
 #include "game/course_scenery.h"
 #include "game/data_file.h"
 #include "game/math.h"
@@ -10,15 +13,20 @@
 #include "game/race_camera.h"
 #include "game/race_setup.h"
 #include "game/shader_objects.h"
+#include "game/vector_unit.h"
 #include "hooks/native_calls.h"
 
 SBX_SETTING_BOOL(native_scenery_lists, true, "Overrides", "Scene",
                  "Scenery model lists and draws.");
 
 namespace {
+using game::RecordShapeDepth;
+using game::RecordSceneLights;
 
 using game::Animation;
+using game::AnimationFrame;
 using game::AnimationSet;
+using game::CommandChunkHeader;
 using game::Material;
 using game::MaterialCount;
 using game::Mesh;
@@ -26,8 +34,10 @@ using game::Model;
 using game::ModelList;
 using game::PointList;
 using game::RaceData;
+using game::SamplerStateItem;
 using game::SceneryDrawPass;
 using game::SceneryModel;
+using game::StreamItem;
 using game::Vector;
 using game::VertexWeights;
 using game::XPRList;
@@ -45,13 +55,6 @@ struct PointBuffer {
   uint8_t unknown_0[256];  // Four groups of four 16-byte points.
 };
 GUEST_SIZE(PointBuffer, 256);
-
-// A texture animation's frame, handed to the texture provider.
-struct AnimationFrame {
-  u32_be unknown_0;
-  u32_be texture;
-};
-GUEST_SIZE(AnimationFrame, 8);
 
 constexpr uint32_t kRaceData = 0x826B580C;  // Holds the race data's address.
 
@@ -93,13 +96,7 @@ GUEST_SIZE(ProjectorRecord, 368);
 // The command list the scene's draws are recorded on, and a command's
 // first slot.
 constexpr uint32_t kCommandList = 0x8296DD78;  // Holds the list's address.
-struct CommandHeader {
-  u32_be command;
-  u32_be count;
-  u32_be argument;
-  uint8_t unknown_12[4];
-};
-GUEST_SIZE(CommandHeader, 16);
+using CommandHeader = game::Command;  // render_services.h
 
 struct StateWords {
   u32_be state;
@@ -165,7 +162,7 @@ int32_t CourseLayout(Guest& g) {
   const int32_t course = race->course;
   const uint32_t flags = race->course_flags;
   const int32_t mode = race->race_mode;
-  const int32_t stage_type = int32_t(g.Call(sub_820FFD38, &race->stages, -1));  // Stages::Type
+  const int32_t stage_type = int32_t(race->stages.StageAt(-1).unknown_0);  // Stages::Type
 
   if (mode == 8) {
     static constexpr int32_t kLayouts[8] = {16, 17, 18, 19, 23, 23, 22, 23};
@@ -204,28 +201,6 @@ void RecordProjectors(ProjectorRecord* record) {
   }
 }
 
-// Recorder::RecordSceneLights: returns the command's first slot.
-uint32_t RecordSceneLights(Guest& g) {
-  auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
-  g.Call(sub_82572568, list());  // CommandList::OpenChunk
-  const uint32_t header_slot = g.Call(sub_82572638, list(), 1u);  // CommandList::AllocateSlots
-  CommandHeader* header = At<CommandHeader>(header_slot);
-  header->command = kSetPixelConstants;
-  header->count = 63;
-  header->argument = kSceneLightRegisters;
-  SceneLightConstants* constants =
-      At<SceneLightConstants>(g.Call(sub_82572638, list(), 63u));  // CommandList::AllocateSlots
-  g.Call(sub_820A0E18, &constants->view, kSceneView);  // Matrix::Copy
-  constants->eye = *At<Vector>(kSceneEye);
-  RecordDirections(g, &constants->directions);
-  RecordProjectors(&constants->projectors);
-  CommandHeader* end = At<CommandHeader>(g.Call(sub_82572638, list(), 1u));  // CommandList::AllocateSlots
-  end->count = 0;
-  end->command = kEndCommands;
-  end->argument = 0;
-  g.Call(sub_825725E8, list());  // CommandList::CloseChunk
-  return header_slot;
-}
 
 // --- Model::IsShapeVisible ---
 
@@ -236,8 +211,7 @@ constexpr float kViewEdge = 1.01f;  // 0x82002B70, and -1.01 at 0x82069BA4.
 constexpr uint32_t kVisibilityFrame = 192;
 constexpr uint32_t kVisibilityProduct = 96;
 
-// vmsum4fp128 as the recompiled code makes it (the same dp_ps, so the
-// sum's order matches).
+// The vector unit's dot of four (dp_ps, so the sum's order matches).
 float Dot4(const float a[4], const float b[4]) {
   float out[4];
   simde_mm_storeu_ps(out, simde_mm_dp_ps(simde_mm_loadu_ps(a), simde_mm_loadu_ps(b), 0xFF));
@@ -312,11 +286,7 @@ constexpr uint32_t kDepthShapeKey = 0x8296DD5C;  // Model::DrawShapeDepth's.
 
 // Recorder::RecordObject's command. The draws sort by
 // world_view_projection.position.z.
-struct ObjectCommand {
-  CommandHeader header;
-  game::Matrix world_view_projection;
-};
-GUEST_OFFSET(ObjectCommand, world_view_projection, 16);
+using ObjectCommand = game::RecordedObject;  // render_services.h
 
 // Recorder::RecordObject's payload: vertex constants c0-c8.
 struct ObjectConstants {
@@ -332,7 +302,7 @@ constexpr uint32_t kVertexConstantsC0 = 0x00010009;  // Nine vertex constants fr
 uint32_t RecordObject(Guest& g, uint32_t view_projection, uint32_t world) {
   g.ctx.fpscr.disableFlushMode();
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
-  g.Call(sub_82572568, list());  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(list()));
   CommandHeader* header = At<CommandHeader>(g.Call(sub_82572638, list(), 1u));  // CommandList::AllocateSlots
   header->command = kSetPixelConstants;
   header->count = 9;
@@ -346,24 +316,17 @@ uint32_t RecordObject(Guest& g, uint32_t view_projection, uint32_t world) {
   end->count = 0;
   end->command = kEndCommands;
   end->argument = 0;
-  g.Call(sub_825725E8, list());  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(list()));
   return AddressOf(header);
 }
 
-// A render queue entry slot: a kind and the chunk it draws.
-struct QueueSlot {
-  uint8_t unknown_0[2];
-  u16_be kind;
-  u32_be chunk;
-  uint8_t unknown_8[8];
-};
-GUEST_SIZE(QueueSlot, 16);
+// A render queue entry: its slots (render_services.h), each a kind and the chunk it draws.
 struct QueueEntry {
-  QueueSlot constants;
-  QueueSlot draw;
+  CommandChunkHeader constants;
+  CommandChunkHeader draw;
 };
-constexpr uint16_t kQueueConstants = 3;
-constexpr uint16_t kQueueDraw = 4;
+constexpr uint16_t kQueueConstants = CommandChunkHeader::kConstants;
+constexpr uint16_t kQueueDraw = CommandChunkHeader::kDraw;
 
 // --- PointList::Draw ---
 
@@ -465,13 +428,6 @@ CommandHeader* SceneCommand(Guest& g, uint32_t id, uint32_t count) {
   return command;
 }
 
-struct StreamWords {
-  u32_be stream;
-  u32_be buffer;
-  u32_be offset;
-  u32_be stride;
-};
-GUEST_SIZE(StreamWords, 16);
 struct IndicesWords {
   uint8_t unknown_0[4];
   u32_be buffer;
@@ -480,87 +436,6 @@ struct IndicesWords {
 };
 GUEST_SIZE(IndicesWords, 16);
 
-// Model::RecordShapeDepth: no shaders or textures, probably the shadows'
-// depth. `mask` 0 passes all materials. Returns the chunk's first slot, or
-// 0 when the group has no materials.
-uint32_t RecordShapeDepth(Guest& g, Model* model, uint32_t shape, uint32_t group, uint32_t mask,
-                          uint32_t with_alpha) {
-  Mesh* mesh = model->MeshAt(shape);
-  game::MaterialList* materials = mesh->materials;
-  if (materials->group_counts[group != 0 ? 1 : 0] == 0) {
-    return 0;
-  }
-  const uint32_t stream =
-      mesh->skinned == 1 ? uint32_t(mesh->skin_stream_1) : AddressOf(&mesh->streams[1]);
-  auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
-  g.Call(sub_82572568, list());  // CommandList::OpenChunk
-
-  CommandHeader* first = SceneCommand(g, kSetVertexDeclaration, 1);
-  u32_be* declaration = SceneSlot<u32_be>(g);
-  *declaration = DepthDeclaration(mesh->stream_type_1);
-
-  SceneCommand(g, kSetStreamSource, 1);
-  StreamWords* source = SceneSlot<StreamWords>(g);
-  source->stream = 1;
-  source->buffer = stream;
-  source->offset = 0;
-  source->stride = mesh->stream_stride_1;
-
-  CommandHeader* constant = SceneSlot<CommandHeader>(g);
-  constant->command = kSetPixelConstants;
-  constant->count = 1;
-  constant->argument = kPixelConstantC43;
-  *SceneSlot<Vector>(g) = *At<Vector>(kDepthPixelConstant);
-
-  if (mesh->skinned == 1) {
-    const VertexWeights* weights = mesh->weights;
-    if (weights->index_buffer != 0) {
-      SceneCommand(g, kSetIndices, 1);
-      IndicesWords* indices = SceneSlot<IndicesWords>(g);
-      indices->unknown_8 = 1;
-      indices->buffer = weights->index_buffer;
-    }
-  }
-
-  // Group 1's materials follow group 0's.
-  materials = model->MeshAt(shape)->materials;
-  const uint32_t first_material =
-      AddressOf(materials->materials) +
-      (group != 0 ? uint32_t(materials->group_counts[0]) * uint32_t(sizeof(Material)) : 0);
-  uint32_t index = 0;
-  while (int32_t(index) < int32_t(MaterialCount(model, shape, int32_t(group)))) {
-    const Material* material = guest::Element<Material>(first_material, index);
-    index++;
-    if (mask != 0 && (material->pass_mask & mask) == 0) {
-      continue;
-    }
-    if (material->has_alpha != 0 && uint8_t(with_alpha) == 0) {
-      continue;
-    }
-    SceneCommand(g, kSetRenderState, 2);
-    StateWords* state = SceneSlot<StateWords>(g);
-    state->state = kRenderState100;
-    state->value = material->render_state_100;
-    state = SceneSlot<StateWords>(g);
-    state->state = kRenderStateCull;
-    state->value = material->cull_mode;
-    SceneCommand(g, kSetMaterialIndices, 1);
-    *SceneSlot<u32_be>(g) = AddressOf(&material->index_buffer);
-    SceneCommand(g, kDrawIndexed, 1);
-    DrawWords* draw = SceneSlot<DrawWords>(g);
-    draw->word_0 = material->draw_word_0;
-    draw->unknown_4 = 0;
-    draw->unknown_6 = 0;
-    draw->word_8 = material->draw_word_8;
-  }
-
-  CommandHeader* end = SceneSlot<CommandHeader>(g);
-  end->count = 0;
-  end->argument = 0;
-  end->command = kEndCommands;
-  g.Call(sub_825725E8, list());  // CommandList::CloseChunk
-  return AddressOf(first);
-}
 
 // --- SceneryModel::DrawShape and Model::DrawShape ---
 
@@ -569,9 +444,9 @@ constexpr uint32_t kGroup1Key = 0x8296DD60;     // The rest, farthest first.
 constexpr uint32_t kShapeDepthKey = 0x8296DD68;  // The shapes' depth pass.
 
 struct LitQueueEntry {
-  QueueSlot constants;
-  QueueSlot lights;
-  QueueSlot draw;
+  CommandChunkHeader constants;
+  CommandChunkHeader lights;
+  CommandChunkHeader draw;
 };
 GUEST_SIZE(LitQueueEntry, 48);
 
@@ -610,7 +485,7 @@ uint32_t RecordShape(Guest& g, const ShapeDraw& draw, Model* model, uint32_t sha
 
 void QueueAdd(Guest& g, uint32_t entry, uint32_t key, float depth) {
   g.ctx.f1.f64 = depth;
-  g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderQueue)), 4, entry,
+  g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderQueue)), game::RenderQueueSlots::kSubmit, entry,
                 uint32_t(*At<u32_be>(key)));  // RenderQueue::Add
 }
 
@@ -626,11 +501,11 @@ void DrawShape(Guest& g, const ShapeDraw& draw, Model* model, game::Matrix* view
     return;
   }
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
-  g.Call(sub_82572568, list());  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(list()));
   LitQueueEntry* entries[2];
   entries[0] = At<LitQueueEntry>(g.Call(sub_82572638, list(), 3u));  // CommandList::AllocateSlots
   entries[1] = At<LitQueueEntry>(g.Call(sub_82572638, list(), 3u));  // CommandList::AllocateSlots
-  g.Call(sub_825725E8, list());  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(list()));
 
   uint32_t object;
   {
@@ -646,11 +521,11 @@ void DrawShape(Guest& g, const ShapeDraw& draw, Model* model, game::Matrix* view
     }
     LitQueueEntry* entry = entries[group];
     entry->constants.kind = kQueueConstants;
-    entry->constants.chunk = object;
+    entry->constants.link = object;
     entry->lights.kind = kQueueConstants;
-    entry->lights.chunk = lights;
+    entry->lights.link = lights;
     entry->draw.kind = kQueueDraw;
-    entry->draw.chunk = RecordShape(g, draw, model, shape, group);
+    entry->draw.link = RecordShape(g, draw, model, shape, group);
     if (group == 0) {
       QueueAdd(g, AddressOf(entry), kGroup0Key, -depth());
     } else {
@@ -661,16 +536,16 @@ void DrawShape(Guest& g, const ShapeDraw& draw, Model* model, game::Matrix* view
   if (int32_t(depth_pass) == 0) {
     return;
   }
-  g.Call(sub_82572568, list());  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(list()));
   QueueEntry* entry = At<QueueEntry>(g.Call(sub_82572638, list(), 2u));  // CommandList::AllocateSlots
-  g.Call(sub_825725E8, list());  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(list()));
   if (!GroupHasMaterials(draw, model, shape, 0)) {
     return;
   }
   entry->constants.kind = kQueueConstants;
-  entry->constants.chunk = object;
+  entry->constants.link = object;
   entry->draw.kind = kQueueDraw;
-  entry->draw.chunk = RecordShapeDepth(g, model, shape, 0, 0, 0);
+  entry->draw.link = RecordShapeDepth(g, model, shape, 0, 0, 0);
   QueueAdd(g, AddressOf(entry), kShapeDepthKey, -depth());
 }
 
@@ -681,30 +556,7 @@ constexpr uint32_t kModelDrawShapeReturn = 0x8257C4B8;
 
 // --- SceneLights::RecordDirections ---
 
-// Scales all four lanes by 1 / length(xyz); zero length gives zeros.
-// Follows the recompiled vector steps lane for lane so the result is bit
-// exact.
-Vector Normalized(const Vector& v) {
-  const simde__m128 value = simde_mm_set_ps(v.x, v.y, v.z, v.w);
-  const simde__m128 half = simde_mm_mul_ps(simde_mm_cvtepi32_ps(simde_mm_set1_epi32(1)),
-                                           simde_mm_castsi128_ps(simde_mm_set1_epi32(0x3F000000)));
-  const simde__m128 length_squared = simde_mm_dp_ps(value, value, 0xEF);  // vmsum3fp
-  simde__m128 inverse = simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(length_squared));  // vrsqrtefp
-  const simde__m128 half_length = simde_mm_mul_ps(length_squared, half);
-  const simde__m128 squared = simde_mm_mul_ps(inverse, inverse);
-  const simde__m128 step = simde_mm_xor_ps(
-      simde_mm_sub_ps(simde_mm_mul_ps(half_length, squared), half),
-      simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));  // vnmsubfp
-  inverse = simde_mm_add_ps(simde_mm_mul_ps(inverse, step), inverse);  // vmaddfp
-  const simde__m128 scaled = simde_mm_mul_ps(value, inverse);
-  const simde__m128i zero = simde_mm_castps_si128(simde_mm_cmpeq_ps(length_squared, simde_mm_setzero_ps()));
-  const simde__m128i picked = simde_mm_or_si128(
-      simde_mm_andnot_si128(zero, simde_mm_castps_si128(scaled)),
-      simde_mm_and_si128(zero, simde_mm_castps_si128(length_squared)));  // vsel
-  float lanes[4];
-  simde_mm_storeu_ps(lanes, simde_mm_castsi128_ps(picked));
-  return Vector{lanes[3], lanes[2], lanes[1], lanes[0]};
-}
+using game::vu::Normalized;
 
 // SceneLights::RecordDirections
 void RecordDirections(Guest& g, DirectionConstants* out) {
@@ -758,14 +610,6 @@ struct TextureWords {
 };
 GUEST_SIZE(TextureWords, 16);
 
-struct SamplerStateWords {
-  u32_be sampler;
-  u32_be state;
-  u32_be value;
-  uint8_t unknown_12[4];
-};
-GUEST_SIZE(SamplerStateWords, 16);
-
 constexpr uint32_t kSetSamplerState = 2;
 constexpr uint32_t kSetVertexShader = 8;
 constexpr uint32_t kSetPixelShader = 9;
@@ -781,7 +625,7 @@ constexpr uint32_t kDefaultPixelConstant = 0x8264EA90;
 constexpr uint32_t kEnvironmentStage = 6;
 
 void SamplerWords(Guest& g, uint32_t sampler, uint32_t state, uint32_t value) {
-  SamplerStateWords* slot = SceneSlot<SamplerStateWords>(g);
+  SamplerStateItem* slot = SceneSlot<SamplerStateItem>(g);
   slot->sampler = sampler;
   slot->state = state;
   slot->value = value;
@@ -814,7 +658,7 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
     stream_1 = mesh->skin_stream_1;
     stream_2 = mesh->skin_stream_2;
   }
-  g.Call(sub_82572568, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));
   CommandHeader* header = SceneCommand(g, kSetVertexDeclaration, 1);
   frame->header = AddressOf(header);
   u32_be* declaration = SceneSlot<u32_be>(g);
@@ -825,18 +669,18 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
   const bool two_streams =
       mesh->stream_type_1 == 9 || mesh->stream_type_1 == 10 || mesh->stream_type_2 == 6;
   SceneCommand(g, kSetStreamSource, two_streams ? 2 : 3);
-  StreamWords* source = SceneSlot<StreamWords>(g);
+  StreamItem* source = SceneSlot<StreamItem>(g);
   source->stream = 0;
   source->buffer = AddressOf(&mesh->streams[0]);
   source->offset = 0;
   source->stride = mesh->stream_stride_0;
-  source = SceneSlot<StreamWords>(g);
+  source = SceneSlot<StreamItem>(g);
   source->stream = 1;
   source->buffer = stream_1;
   source->offset = 0;
   source->stride = mesh->stream_stride_1;
   if (!two_streams) {
-    source = SceneSlot<StreamWords>(g);
+    source = SceneSlot<StreamItem>(g);
     source->stream = 2;
     source->buffer = stream_2;
     source->offset = 0;
@@ -844,11 +688,11 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
   }
   if (mesh->skinned == 1) {
     const VertexWeights* weights = mesh->weights;
-    if (weights->index_buffer != 0) {
+    if (weights->skin_job != 0) {
       SceneCommand(g, kSetIndices, 1);
       IndicesWords* indices = SceneSlot<IndicesWords>(g);
       indices->unknown_8 = 1;
-      indices->buffer = weights->index_buffer;
+      indices->buffer = weights->skin_job;
     }
   }
   SceneCommand(g, kSetSamplerState, 4);
@@ -957,12 +801,12 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
             const AnimationFrame* current = CurrentFrame(At<AnimationSet>(scenery->animations), id);
             look_up = current != nullptr;
             if (current != nullptr) {
-              xpr = current->unknown_0;
+              xpr = current->xpr;
               id = current->texture;
             }
           }
           if (look_up) {
-            texture = g.CallVirtual(model->texture_provider.get(), 5, xpr, id);  // TextureProvider::Texture
+            texture = g.CallVirtual(model->texture_provider.get(), game::XPRList::kTextureSlot, xpr, id);  // TextureProvider::Texture
           }
           SetTexture(g, uint32_t(t), texture);
         }
@@ -980,14 +824,14 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
       }
       // The environment textures.
       if (material->flags & 0x2) {
-        const uint32_t texture = g.CallVirtual(model->texture_provider.get(), 6,
+        const uint32_t texture = g.CallVirtual(model->texture_provider.get(), game::XPRList::kTexture2Slot,
                                                uint32_t(material->environment_xpr),
                                                uint32_t(material->environment_texture));
         SceneCommand(g, kSetTextures, 1);
         SetTexture(g, kEnvironmentStage, texture);
       }
       if (material->flags & 0x4) {
-        const uint32_t texture = g.CallVirtual(model->texture_provider.get(), 5,
+        const uint32_t texture = g.CallVirtual(model->texture_provider.get(), game::XPRList::kTextureSlot,
                                                uint32_t(material->environment_xpr),
                                                uint32_t(material->environment_texture));
         SceneCommand(g, kSetTextures, 1);
@@ -1043,7 +887,7 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
     SamplerWords(g, sampler, 20, 1);
   }
   SceneCommand(g, kEndCommands, 0);
-  g.Call(sub_825725E8, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));
   return frame->header;
 }
 
@@ -1063,15 +907,28 @@ AnimationFrame* CurrentFrame(AnimationSet* set, uint32_t index) {
   return guest::Element<AnimationFrame>(first, uint32_t(frame));
 }
 
-// TextureProvider::Set: false past the list's size or room, where the
-// original grows the list.
-bool TextureListSet(XPRList* list, uint32_t slot, uint32_t texture) {
-  const game::PointerVector& items = list->items;
-  if (items.first == 0 || slot >= items.Capacity() || slot >= items.Size()) {
-    return false;
+// TextureProvider::Set. A slot past the list's room reserves room (for one
+// slot: the game's power-of-two loop starts at 1 and only moves for slot 0,
+// where it runs out to 0) and prints "XPR LIST RESERVE !!!"; a slot past the
+// list's size then raises the vector's range error. The slot is written
+// either way, unchecked.
+void TextureListSet(Guest& g, XPRList* list, uint32_t slot, uint32_t texture) {
+  constexpr uint32_t kWhereFormat = 0x82068E1C;    // "%s(%d):"
+  constexpr uint32_t kSourceFile = 0x82069ADC;     // ".\Src\XLRes\XLRes_Tex.cpp"
+  constexpr uint32_t kSourceLine = 153;
+  constexpr uint32_t kReserveMessage = 0x82069AC4;  // "XPR LIST RESERVE !!!\n"
+  guest::StackFrame frame(g.ctx, 112);  // The original's: the range error's records sit below it.
+  game::PointerVector& items = list->items;
+  if (items.first == 0 || slot >= items.Capacity()) {
+    const uint32_t room = slot >= 1 ? 1 : 0;
+    g.Call(sub_82579E70, &items, room);  // PointerVector::reserve
+    g.Call(sub_82586A00, kWhereFormat, kSourceFile, kSourceLine);  // The debug print
+    g.Call(sub_82586A00, kReserveMessage);
+  }
+  if (items.first == 0 || slot >= items.Size()) {
+    g.Call(sub_82579AD8);  // std::_Xran
   }
   *guest::Element<u32_be>(items.first, slot) = texture;
-  return true;
 }
 
 }  // namespace
@@ -1091,7 +948,7 @@ void ModelListLoad(Guest& g, ModelList* list, DataFile* container) {
       ModelConstruct(g, &model->model);
       model->model.vtable = SceneryModel::kVtable;
     }
-    const uint32_t entry = g.Call(sub_82292170, container, i, 0u);  // DataFile::GetEntry
+    const uint32_t entry = AddressOf(container->Entry(i, false));
     ModelLoad(g, &model->model, entry, 0);
     list->models.Insert(AddressOf(model), uint32_t(int32_t(list->models.count)));
   }
@@ -1116,7 +973,7 @@ void ModelListRelease(Guest& g, ModelList* list) {
     SceneryModel* model = At<SceneryModel>(*list->models.ItemAtPosition(uint32_t(i)));
     ModelRelease(g, &model->model);
     if (model != nullptr) {
-      g.CallVirtual(model, 0, 1u);  // The deleting destructor
+      g.CallVirtual(model, guest::kDeletingDestructorSlot, 1);
     }
   }
 }
@@ -1141,7 +998,7 @@ bool ModelListIsCEntryOn(Guest& g, uint32_t entry) {
   if (play_mode == 3) {
     return entry == kStageEntry;
   }
-  if (play_mode == 4 && g.Call(sub_820FFD38, &race->stages, -1) == 0) {  // Stages::Type
+  if (play_mode == 4 && race->stages.StageAt(-1).unknown_0 == 0) {  // Stages::Type
     return entry == kStageEntry;
   }
   const int32_t layout = CourseLayout(g);
@@ -1203,20 +1060,20 @@ void ModelDrawShapeDepth(Guest& g, Model* model, Matrix* view_projection, Matrix
     object = g.Call(sub_8257ACD0, model, view_projection, world);  // Recorder::RecordObject (wrapped)
   }
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
-  g.Call(sub_82572568, list());  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(list()));
   QueueEntry* entry = At<QueueEntry>(g.Call(sub_82572638, list(), 2u));  // CommandList::AllocateSlots
-  g.Call(sub_825725E8, list());  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(list()));
 
   const uint32_t group_index = group != 0 ? 1 : 0;
   if (model->MeshAt(shape)->materials->group_counts[group_index] == 0) {
     return;
   }
-  entry->constants.chunk = object;
+  entry->constants.link = object;
   entry->constants.kind = kQueueConstants;
   entry->draw.kind = kQueueDraw;
-  entry->draw.chunk = RecordShapeDepth(g, model, shape, group_index, mask, with_alpha);
+  entry->draw.link = RecordShapeDepth(g, model, shape, group_index, mask, with_alpha);
   g.ctx.f1.f64 = -At<ObjectCommand>(object)->world_view_projection.position.z;
-  g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderQueue)), 4, entry,
+  g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderQueue)), game::RenderQueueSlots::kSubmit, entry,
                 uint32_t(*At<u32_be>(kDepthShapeKey)));  // RenderQueue::Add
 }
 
@@ -1285,6 +1142,256 @@ void SetBillboardPass(SceneryDrawPass* pass, uint32_t word_0, uint32_t word_4) {
   pass->billboard[1] = word_4;
 }
 
+// Recorder::RecordSceneLights: returns the command's first slot.
+uint32_t RecordSceneLights(Guest& g) {
+  auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
+  game::CommandListOpenChunk(g, At<game::CommandList>(list()));
+  const uint32_t header_slot = g.Call(sub_82572638, list(), 1u);  // CommandList::AllocateSlots
+  CommandHeader* header = At<CommandHeader>(header_slot);
+  header->command = kSetPixelConstants;
+  header->count = 63;
+  header->argument = kSceneLightRegisters;
+  SceneLightConstants* constants =
+      At<SceneLightConstants>(g.Call(sub_82572638, list(), 63u));  // CommandList::AllocateSlots
+  g.Call(sub_820A0E18, &constants->view, kSceneView);  // Matrix::Copy
+  constants->eye = *At<Vector>(kSceneEye);
+  RecordDirections(g, &constants->directions);
+  RecordProjectors(&constants->projectors);
+  CommandHeader* end = At<CommandHeader>(g.Call(sub_82572638, list(), 1u));  // CommandList::AllocateSlots
+  end->count = 0;
+  end->command = kEndCommands;
+  end->argument = 0;
+  game::CommandListCloseChunk(At<game::CommandList>(list()));
+  return header_slot;
+}
+
+// Model::RecordShapeDepth: no shaders or textures, probably the shadows'
+// depth. `mask` 0 passes all materials. Returns the chunk's first slot, or
+// 0 when the group has no materials.
+uint32_t RecordShapeDepth(Guest& g, Model* model, uint32_t shape, uint32_t group, uint32_t mask,
+                          uint32_t with_alpha) {
+  Mesh* mesh = model->MeshAt(shape);
+  game::MaterialList* materials = mesh->materials;
+  if (materials->group_counts[group != 0 ? 1 : 0] == 0) {
+    return 0;
+  }
+  const uint32_t stream =
+      mesh->skinned == 1 ? uint32_t(mesh->skin_stream_1) : AddressOf(&mesh->streams[1]);
+  auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
+  game::CommandListOpenChunk(g, At<game::CommandList>(list()));
+
+  CommandHeader* first = SceneCommand(g, kSetVertexDeclaration, 1);
+  u32_be* declaration = SceneSlot<u32_be>(g);
+  *declaration = DepthDeclaration(mesh->stream_type_1);
+
+  SceneCommand(g, kSetStreamSource, 1);
+  StreamItem* source = SceneSlot<StreamItem>(g);
+  source->stream = 1;
+  source->buffer = stream;
+  source->offset = 0;
+  source->stride = mesh->stream_stride_1;
+
+  CommandHeader* constant = SceneSlot<CommandHeader>(g);
+  constant->command = kSetPixelConstants;
+  constant->count = 1;
+  constant->argument = kPixelConstantC43;
+  *SceneSlot<Vector>(g) = *At<Vector>(kDepthPixelConstant);
+
+  if (mesh->skinned == 1) {
+    const VertexWeights* weights = mesh->weights;
+    if (weights->skin_job != 0) {
+      SceneCommand(g, kSetIndices, 1);
+      IndicesWords* indices = SceneSlot<IndicesWords>(g);
+      indices->unknown_8 = 1;
+      indices->buffer = weights->skin_job;
+    }
+  }
+
+  // Group 1's materials follow group 0's.
+  materials = model->MeshAt(shape)->materials;
+  const uint32_t first_material =
+      AddressOf(materials->materials) +
+      (group != 0 ? uint32_t(materials->group_counts[0]) * uint32_t(sizeof(Material)) : 0);
+  uint32_t index = 0;
+  while (int32_t(index) < int32_t(MaterialCount(model, shape, int32_t(group)))) {
+    const Material* material = guest::Element<Material>(first_material, index);
+    index++;
+    if (mask != 0 && (material->pass_mask & mask) == 0) {
+      continue;
+    }
+    if (material->has_alpha != 0 && uint8_t(with_alpha) == 0) {
+      continue;
+    }
+    SceneCommand(g, kSetRenderState, 2);
+    StateWords* state = SceneSlot<StateWords>(g);
+    state->state = kRenderState100;
+    state->value = material->render_state_100;
+    state = SceneSlot<StateWords>(g);
+    state->state = kRenderStateCull;
+    state->value = material->cull_mode;
+    SceneCommand(g, kSetMaterialIndices, 1);
+    *SceneSlot<u32_be>(g) = AddressOf(&material->index_buffer);
+    SceneCommand(g, kDrawIndexed, 1);
+    DrawWords* draw = SceneSlot<DrawWords>(g);
+    draw->word_0 = material->draw_word_0;
+    draw->unknown_4 = 0;
+    draw->unknown_6 = 0;
+    draw->word_8 = material->draw_word_8;
+  }
+
+  CommandHeader* end = SceneSlot<CommandHeader>(g);
+  end->count = 0;
+  end->argument = 0;
+  end->command = kEndCommands;
+  game::CommandListCloseChunk(At<game::CommandList>(list()));
+  return AddressOf(first);
+}
+
+// Ours, for ported courses (docs/courses.md, "Shadows of cutouts"): a shape's
+// materials with pass_mask 0x4 into the shadow pass that's on, with their
+// texture and alpha test, so leaves and fences cast their own shape and not
+// their plane's. The game's own materials don't have the bit: its shadow pass
+// has no textures, and its trees cast nothing.
+void SceneryDrawCutoutDepth(Guest& g, SceneryModel* scenery, Matrix* view_projection,
+                            Matrix* world, uint32_t shape) {
+  constexpr uint32_t kCutoutShadow = 0x4;
+  constexpr uint32_t kTexturedPair = 2000;  // One texture and the vertex color.
+  constexpr uint32_t kAlphaReference = 64;  // As the main pass.
+  g.ctx.fpscr.disableFlushMode();
+  Model* model = &scenery->model;
+  if (model->header == 0 || model->texture_provider == nullptr) {
+    return;
+  }
+  Mesh* mesh = model->MeshAt(shape);
+  const game::MaterialList* materials = mesh->materials;
+  auto wanted = [](const Material& m) {
+    return (m.pass_mask & kCutoutShadow) != 0 && m.has_alpha != 0 && m.texture_count != 0;
+  };
+  const Material* first = materials->materials;
+  const Material* last = first + uint32_t(materials->group_counts[0]);
+  if (mesh->skinned == 1 || std::none_of(first, last, wanted) ||
+      !IsShapeVisible(g, model, view_projection, world, shape)) {
+    return;
+  }
+  uint32_t object;
+  {
+    guest::ReturnAddress from(g, 0x8257C6B4);  // As ModelDrawShapeDepth.
+    object = g.Call(sub_8257ACD0, model, view_projection, world);  // Recorder::RecordObject (wrapped)
+  }
+  CommandList* list = At<CommandList>(*At<u32_be>(kCommandList));
+  CommandListOpenChunk(g, list);
+  QueueEntry* entry = At<QueueEntry>(g.Call(sub_82572638, AddressOf(list), 2u));  // CommandList::AllocateSlots
+  CommandListCloseChunk(list);
+
+  CommandListOpenChunk(g, list);
+  CommandHeader* header = SceneCommand(g, kSetVertexDeclaration, 1);
+  u32_be* declaration = SceneSlot<u32_be>(g);
+  *declaration = VertexDeclaration(g, int32_t(uint32_t(mesh->stream_type_0)),
+                                  int32_t(uint32_t(mesh->stream_type_1)),
+                                  int32_t(uint32_t(mesh->stream_type_2)));
+  SceneCommand(g, kSetStreamSource, 3);
+  const uint32_t strides[3] = {mesh->stream_stride_0, mesh->stream_stride_1, mesh->stream_stride_2};
+  for (uint32_t k = 0; k < 3; k++) {
+    StreamItem* source = SceneSlot<StreamItem>(g);
+    source->stream = k;
+    source->buffer = AddressOf(&mesh->streams[k]);
+    source->offset = 0;
+    source->stride = strides[k];
+  }
+  SceneCommand(g, kSetVertexShader, 1);
+  *SceneSlot<u32_be>(g) = SharedVertexShader(kTexturedPair);
+  SceneCommand(g, kSetPixelShader, 1);
+  *SceneSlot<u32_be>(g) = SharedPixelShader(kTexturedPair);
+  for (const Material* m = first; m != last; m++) {
+    if (!wanted(*m)) {
+      continue;
+    }
+    // Vertex c9-c13: no texture offsets, the material's color.
+    SceneCommand(g, kSetPixelConstants, 5)->argument = kVertexConstantsC9;
+    for (int k = 0; k < 4; k++) {
+      *SceneSlot<Vector>(g) = Vector{0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    *SceneSlot<Vector>(g) = m->vertex_color;
+    SceneCommand(g, kSetRenderState, 3);
+    auto state = [&g](uint32_t number, uint32_t value) {
+      StateWords* words = SceneSlot<StateWords>(g);
+      words->state = number;
+      words->value = value;
+    };
+    state(96, 1);  // The alpha test.
+    state(kRenderState100, kAlphaReference);
+    state(kRenderStateCull, m->cull_mode);
+    SceneCommand(g, kSetTextures, 1);
+    SetTexture(g, 0,
+               g.CallVirtual(model->texture_provider.get(), XPRList::kTextureSlot,
+                             uint32_t(m->texture_xprs[0]), uint32_t(m->texture_ids[0])));  // TextureProvider::Texture
+    SceneCommand(g, kSetSamplerState, 2);
+    SamplerWords(g, 0, 0, m->sampler_state_0[0]);
+    SamplerWords(g, 0, 4, m->sampler_state_4[0]);
+    SceneCommand(g, kSetMaterialIndices, 1);
+    *SceneSlot<u32_be>(g) = AddressOf(&m->index_buffer);
+    SceneCommand(g, kDrawIndexed, 1);
+    DrawWords* draw = SceneSlot<DrawWords>(g);
+    draw->word_0 = m->draw_word_0;
+    draw->unknown_4 = 0;
+    draw->unknown_6 = 0;
+    draw->word_8 = m->draw_word_8;
+  }
+  // The pass's own back: alpha's least, the depth's vertex shader, no pixel
+  // shader. (The depth's draws set their own culling.)
+  SceneCommand(g, kSetRenderState, 1);
+  StateWords* reference = SceneSlot<StateWords>(g);
+  reference->state = kRenderState100;
+  reference->value = 0;
+  SceneCommand(g, kSetVertexShader, 1);
+  *SceneSlot<u32_be>(g) = SharedVertexShader(0);
+  SceneCommand(g, kSetPixelShader, 1);
+  *SceneSlot<u32_be>(g) = 0;
+  SceneCommand(g, kEndCommands, 0);
+  CommandListCloseChunk(list);
+
+  entry->constants.link = object;
+  entry->constants.kind = kQueueConstants;
+  entry->draw.kind = kQueueDraw;
+  entry->draw.link = AddressOf(header);
+  g.ctx.f1.f64 = -At<ObjectCommand>(object)->world_view_projection.position.z;
+  g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderQueue)), RenderQueueSlots::kSubmit, entry,
+                uint32_t(*At<u32_be>(kDepthShapeKey)));  // RenderQueue::Add
+}
+
+// FramePasses::RecordPrimitiveReset: a chunk that puts the primitive
+// states back (the commands' words as the original writes them), handed to
+// the render queue first (depth 0, key 0).
+void RecordPrimitiveReset(Guest& g) {
+  CommandList* list = At<CommandList>(*At<u32_be>(kCommandList));
+  CommandListOpenChunk(g, list);
+  auto take = [&g] {
+    return reinterpret_cast<u32_be*>(guest::Host(
+        CommandListTake(g, At<CommandList>(*At<u32_be>(kCommandList)), 1)));
+  };
+  u32_be* header_words = take();
+  const uint32_t header = AddressOf(header_words);
+  reinterpret_cast<CommandChunkHeader*>(header_words)->kind = 5;
+  header_words[1] = 0;
+  u32_be* words = take();
+  words[2] = 0;
+  words[1] = 2;
+  words[0] = 1;
+  words = take();
+  words[1] = 1;
+  words[0] = 332;
+  words = take();
+  words[0] = 336;
+  words[1] = 0xFFFF;
+  words = take();
+  words[1] = 0;
+  words[2] = 0;
+  words[0] = kEndCommands;
+  CommandListCloseChunk(At<CommandList>(*At<u32_be>(kCommandList)));
+  g.ctx.f1.f64 = 0.0;
+  g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderQueue)), RenderQueueSlots::kSubmit, header, 0u);
+}
+
 }  // namespace game
 
 #define SBX_SCENERY_LISTS_FALLBACK(name)   \
@@ -1351,12 +1458,10 @@ extern "C" REX_FUNC(sub_82145410) {
 }
 
 // TextureProvider::Set (vtable slot 4): r3 the list, r4 the slot, r5 the
-// texture. A slot past the list's size runs the original, which grows it.
+// texture.
 extern "C" REX_FUNC(sub_8257A018) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257A018)
-  if (!TextureListSet(At<XPRList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32)) {
-    __imp__sub_8257A018(ctx, base);
-  }
+  TextureListSet(g, At<XPRList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // VertexDeclarations::ForDepth: r3 the stream type.
@@ -1473,4 +1578,10 @@ void hooks::NativeSceneryLists_RecordObject(PPCContext& ctx, uint8_t* base) {
   }
   Guest g(ctx, base);
   ctx.r3.u64 = RecordObject(g, ctx.r4.u32, ctx.r5.u32);
+}
+
+// FramePasses::RecordPrimitiveReset
+extern "C" REX_FUNC(sub_8256F510) {
+  SBX_SCENERY_LISTS_FALLBACK(sub_8256F510)
+  game::RecordPrimitiveReset(g);
 }

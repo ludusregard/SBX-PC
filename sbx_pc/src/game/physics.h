@@ -1061,7 +1061,6 @@ float RigidBodyContactImpulse(guest::Guest& g, RigidBody* body, const Vector* po
 const Vector* RigidBodyFrictionImpulse(guest::Guest& g, Vector* out, RigidBody* body,
                                        const Vector* point, const Vector* normal, double friction,
                                        double normal_impulse);
-bool RigidBodyContactImpulseWithIsNative(const RigidBody* a, const RigidBody* b);
 float RigidBodyContactImpulseWith(guest::Guest& g, RigidBody* a, const Vector* point,
                                   const Vector* normal, RigidBody* b);
 void RigidBodyApplyImpulses(guest::Guest& g, RigidBody* body, double step);
@@ -1082,7 +1081,8 @@ void CollisionObjectCollide(guest::Guest& g, CollisionObject* object);
 uint32_t CollisionObjectDeletingDestructor(guest::Guest& g, CollisionObject* object,
                                            uint32_t flags);
 
-void CollisionWorldCreate(guest::Guest& g, uint32_t objects, uint32_t pairs, uint32_t contacts);
+void CollisionWorldCreate(guest::Guest& g, uint32_t objects, uint32_t pairs, uint32_t contacts,
+                          uint32_t buffer);
 void CollisionWorldSetQueryCapacity(guest::Guest& g, uint32_t n);
 void CollisionWorldSetup(guest::Guest& g);
 void CollisionWorldReset(guest::Guest& g);
@@ -1119,6 +1119,20 @@ void SyncVehicleFromBody(guest::Guest& g, VehicleDynamics* d);
 // game/vehicle_step.cpp
 void VehicleProbeGround(guest::Guest& g, VehicleDynamics& d);
 void VehicleUpdateWheelAxes(guest::Guest& g, VehicleDynamics& d);
+// Vehicle::EngineTorque (sub_820AFFB0), SetSteering (sub_820B3BA8) and
+// SteerTowards (sub_820B5E70).
+float VehicleEngineTorque(const VehicleDynamics& d, float rpm);
+void VehicleSetSteering(guest::Guest& g, VehicleDynamics& d, float input);
+float VehicleSteerTowards(guest::Guest& g, VehicleDynamics& d, float target, float step,
+                          float sensitivity, bool full_left, bool full_right);
+// Vehicle::RampReverseThrottle (sub_820B0360) and RampHandbrake (sub_820B03A8).
+void VehicleRampReverseThrottle(VehicleDynamics* d, bool held, double step);
+void VehicleRampHandbrake(VehicleDynamics* d, bool held, double step);
+// Vehicle::SetValue2388 (sub_820B3AB8) and RigidBody::SetVelocity (sub_820B70D8).
+void VehicleSetValue2388(VehicleDynamics* d, double value, uint8_t flag);
+void RigidBodySetVelocity(guest::Guest& g, RigidBody* body, const Vector* velocity);
+void RigidBodySetInertia(guest::Guest& g, RigidBody* body, const Vector* inertia);  // sub_820B7120
+float VehicleSurfaceValue(VehicleDynamics* d, uint32_t wheel);  // sub_820B03F0
 // Matrix::MultiplyTranslation
 void MatrixMultiplyTranslation(guest::Guest& g, Matrix* out, const Matrix* a, const Vector* v);
 void SetUpVehicleGearing(guest::Guest& g, VehicleDynamics* d);
@@ -1128,5 +1142,22 @@ void SetUpVehiclePhysics(guest::Guest& g, VehicleDynamics* d, CarData* data, uin
                          uint32_t groups);
 void ResetVehiclePhysics(guest::Guest& g, VehicleDynamics* d, CarData* data, uint32_t groups);
 void DestroyVehiclePhysics(guest::Guest& g, VehicleDynamics* d);
+void VehicleSetGearValues(VehicleDynamics* d);  // sub_820B3B28
+uint32_t CarDataConstruct(guest::Guest& g, CarData* data);  // sub_820AEE68
+uint32_t VehicleConstruct(guest::Guest& g, VehicleDynamics* d);  // sub_820B4160
+void VehicleRefreshFromBody(guest::Guest& g, VehicleDynamics* d);  // sub_820B6180
+void RigidBodySetOrientation(guest::Guest& g, RigidBody* body, Vector* rotation);  // sub_820B7088
+void CollisionObjectDestruct(guest::Guest& g, CollisionObject* object);  // sub_820B79E0
+void ConstructCollisionObject(CollisionObject* object);
+void SetCarDataDefaults(CarData* data);
+
+void CollisionSurfacesReset();  // sub_820BC280
+
+// vehicle_step.cpp
+// SteerRecord::Fill (sub_820B0550): the front tires' self-aligning numbers.
+void SteerRecordFill(SteerRecord& record, const CarAxle& front, float load_in, float scale,
+                     float factor);
+// SteerRecord::Curve (sub_820B3D30): self-aligning torque at a slip angle.
+float SteerRecordCurve(guest::Guest& g, const SteerRecord& record, float angle);
 
 }  // namespace game

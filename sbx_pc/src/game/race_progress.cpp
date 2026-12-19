@@ -1,6 +1,8 @@
 // Race progress (--native_race_states): the per-racer checks the race tick
 // runs (route, time, laps, hits, finish, SP, item, rank) and their set-up.
 
+#include "base/float_convert.h"
+#include "game/ai_drivers.h"
 #include "game/race_states.h"
 
 #include "base/settings.h"
@@ -8,6 +10,7 @@
 #include "game/physics.h"
 #include "game/race_world.h"
 #include "game/track_route.h"
+#include "game/vector_unit.h"
 #include "game/vehicle.h"
 
 #include <bit>
@@ -64,48 +67,12 @@ RaceData* TheRaceData() { return At<RaceData>(*At<u32_be>(kRaceData)); }
 // The game's scalar float math runs with flush-to-zero off.
 void ScalarFloats(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// fmadds: rounded once.
+// a * b + c, rounded once.
 float MulAdd(float a, float b, float c) {
   return float(std::fma(double(a), double(b), double(c)));
 }
 
-// fctiwz and fctidz as the recompiled code makes them.
-int32_t TruncateToInt(double value) {
-  if (std::isnan(value)) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT_MAX)) {
-    return INT_MAX;
-  }
-  return simde_mm_cvttsd_si32(simde_mm_set_sd(value));
-}
-int64_t TruncateToInt64(double value) {
-  if (std::isnan(value)) {
-    return INT64_MIN;
-  }
-  if (value > double(LLONG_MAX)) {
-    return LLONG_MAX;
-  }
-  return simde_mm_cvttsd_si64(simde_mm_set_sd(value));
-}
-
-// A float the recompiled code loads and stores again unchanged: on the PC
-// its signaling NaN comes back quiet.
-float Reloaded(float value) {
-  if (std::isnan(value)) {
-    return std::bit_cast<float>(std::bit_cast<uint32_t>(value) | 0x00400000u);
-  }
-  return value;
-}
-
-// vmsum3fp: flush-to-zero on, lanes in its order.
-float SquaredLength(Guest& g, float x, float y, float z) {
-  g.ctx.fpscr.enableFlushModeUnconditional();
-  const simde__m128 v = simde_mm_set_ps(x, y, z, 1.0f);
-  const float squared = simde_mm_cvtss_f32(simde_mm_dp_ps(v, v, 0xEF));
-  g.ctx.fpscr.disableFlushModeUnconditional();
-  return squared;
-}
+using game::vu::SquaredLength;
 
 float CenterDistance(Guest& g, const track_route::Point3& from, const track_route::Point3& to) {
   const float dx = from.x - to.x;
@@ -116,7 +83,7 @@ float CenterDistance(Guest& g, const track_route::Point3& from, const track_rout
 
 // Time::Pack
 uint32_t PackTime(Guest& g, int32_t milliseconds) {
-  return g.Call(sub_82101850, milliseconds);
+  return race_setup::PackTime(milliseconds);
 }
 
 int32_t Racers(const RaceProgress* progress) { return int32_t(progress->entry.unknown_0); }
@@ -306,7 +273,7 @@ RaceProgress* CreateProgress(Guest& g) {
 
 // RaceProgress::Reset
 void ResetProgress(Guest& g, RaceProgress* progress) {
-  g.Call(sub_821020F0, &progress->entry);  // RaceEntry::Reset
+  race_setup::ResetEntry(g, &progress->entry);
   for (ProgressEntry& slot : progress->entries) {
     slot.car_hit_hold = 0;
     slot.track_hit_hold = 0;
@@ -367,7 +334,7 @@ void ReleaseRacers(Guest& g, RaceProgress* progress) {
     racer->flags &= ~RacerFlags::kOut;
     racer->flags &= ~RacerFlags::kItem;
   }
-  g.Call(sub_8216F838, *At<u32_be>(kRaceRacers));  // RaceManager::Refresh
+  game::RaceManagerRefresh(g, *At<RaceRacers>(*At<u32_be>(kRaceRacers)));  // RaceManager::Refresh
 }
 
 // RaceProgress::TickFraction: takes off the part of the tick past the line.
@@ -380,7 +347,7 @@ void TickFraction(Guest& g, RaceProgress* progress, int32_t racer, uint32_t* tim
     return;
   }
   const float past = (kOne - along / per_tick) * float(*At<f32_be>(kTickSeconds));
-  const int32_t milliseconds = TruncateToInt(past * kMilliseconds);
+  const int32_t milliseconds = base::TruncateToInt32(past * kMilliseconds);
   *time = PackTime(g, TimeMilliseconds(*time) - milliseconds);
 }
 
@@ -398,10 +365,10 @@ RaceCheck FollowRoute(Guest& g, RaceProgress* progress, int32_t racer) {
   if (vehicle->dynamics.nitrous_on != 0) {
     result.nitrous_ticks += 1;
   }
-  g.ctx.f1.f64 = SpeedKmh(g, vehicle);
-  g.Call(sub_821017E8, &result.unknown_792, 0u, 1u);  // RunningMean::Add
+  race_setup::RunningMeanAdd(g, reinterpret_cast<RunningMean*>(&result.unknown_792),
+                             SpeedKmh(g, vehicle), 1);
   ScalarFloats(g);
-  double top = Reloaded(result.top_speed);
+  double top = base::QuietNaN(result.top_speed);
   if (result.top_speed < SpeedKmh(g, vehicle)) {
     top = SpeedKmh(g, vehicle);
   }
@@ -521,7 +488,7 @@ RaceCheck CountTime(Guest& g, RaceProgress* progress, int32_t racer) {
   const uint32_t parts = AddressOf(progress) + uint32_t(offsetof(RaceProgress, entry.parts));
   RaceEntryPart* result = guest::Element<RaceEntryPart>(parts, uint32_t(racer));
   result->time_count += 1;
-  result->time = g.Call(sub_821018B0, uint32_t(result->time_count));  // RaceTime::FromTicks
+  result->time = (game::RaceTimeFromTicks(uint32_t(result->time_count)));
   return {};
 }
 
@@ -615,7 +582,7 @@ RaceCheck CheckFinish(Guest& g, RaceProgress* progress, int32_t racer) {
   uint32_t time = result.time;
   TickFraction(g, progress, racer, &time);
   result.time = time;
-  return {1, (vehicle->in_world & 0x1) ? 1u : 2u};
+  return {1, (vehicle->owner_flags & 0x1) ? 1u : 2u};
 }
 
 // RaceProgress::Damage: battle hit SP loss. A CPU car only loses SP above a
@@ -623,7 +590,7 @@ RaceCheck CheckFinish(Guest& g, RaceProgress* progress, int32_t racer) {
 RaceCheck Damage(Guest& g, RaceProgress* progress, int32_t racer) {
   Vehicle* vehicle = RacerVehicle(progress->entries[racer]);
   RaceEntryPart& result = progress->Result(racer);
-  if ((vehicle->in_world & 0x81) == 0 &&
+  if ((vehicle->owner_flags & 0x81) == 0 &&
       int32_t(uint32_t(result.unknown_788) * 25u) / 100 > int32_t(result.unknown_784)) {
     return {};
   }
@@ -633,17 +600,17 @@ RaceCheck Damage(Guest& g, RaceProgress* progress, int32_t racer) {
     ScalarFloats(g);
     if (ContactObject(contact) != nullptr) {
       if (int32_t(result.unknown_784) > 3000) {
-        damage = uint32_t(TruncateToInt64(progress->car_damage * kCarHitDamage));
+        damage = uint32_t(base::TruncateToInt64(progress->car_damage * kCarHitDamage));
       }
     } else {
-      damage = uint32_t(TruncateToInt64(progress->track_damage * kTrackHitDamage));
+      damage = uint32_t(base::TruncateToInt64(progress->track_damage * kTrackHitDamage));
     }
     float cost = float(double(uint64_t(damage)));
     const float strength = contact->strength;
     if (cost < cost * strength * kKilometers) {
       cost = cost * contact->strength * kKilometers;
     }
-    damage = uint32_t(TruncateToInt64(cost));
+    damage = uint32_t(base::TruncateToInt64(cost));
   }
   uint32_t lost = damage << 1;
   if (lost > kMostHitDamage) {
@@ -677,8 +644,8 @@ RaceCheck DrainSp(Guest& g, RaceProgress* progress) {
       if (!(from < to)) {
         continue;
       }
-      const uint32_t mine = car->in_world;
-      const uint32_t theirs = other->in_world;
+      const uint32_t mine = car->owner_flags;
+      const uint32_t theirs = other->owner_flags;
       const bool rivals = ((mine & 0x1) && (theirs & 0x2)) || ((mine & 0x80) && (theirs & 0x1)) ||
                           ((mine & 0x1) && (theirs & 0x80)) || ((mine & 0x2) && (theirs & 0x1));
       if (!rivals) {
@@ -691,7 +658,7 @@ RaceCheck DrainSp(Guest& g, RaceProgress* progress) {
       if (!(gap > kDrainGapLeast)) {
         continue;
       }
-      const int32_t base = TruncateToInt(MulAdd((gap - kDrainGapLeast) * kDrainPerMeter, kDrainScale,
+      const int32_t base = base::TruncateToInt32(MulAdd((gap - kDrainGapLeast) * kDrainPerMeter, kDrainScale,
                                                 kDrainBase));
       int32_t scaled;
       switch (uint32_t(slot.unknown_528)) {
@@ -740,7 +707,7 @@ RaceCheck CheckItem(Guest& g, RaceProgress* progress) {
   }
   for (int32_t k = 0; k < Racers(progress); k++) {
     const Vehicle* vehicle = RacerVehicle(progress->entries[k]);
-    if ((vehicle->in_world & 0x2) == 0) {
+    if ((vehicle->owner_flags & 0x2) == 0) {
       continue;
     }
     const RaceEntryPart& result = progress->Result(k);
@@ -750,7 +717,7 @@ RaceCheck CheckItem(Guest& g, RaceProgress* progress) {
     if (item == -1) {
       continue;
     }
-    const ItemRecord* data = At<ItemRecord>(g.Call(sub_821172E0, item));  // DataTables::Item
+    const ItemRecord* data = game::DataItem(item);  // DataTables::Item
     if (data->race_kind != 1) {
       continue;
     }
@@ -1130,6 +1097,12 @@ extern "C" REX_FUNC(sub_820FF5A8) {
 extern "C" REX_FUNC(sub_821600F8) {
   SBX_RACE_PROGRESS_FALLBACK(sub_821600F8)
   ctx.r3.u64 = rs::TimeSub(g, *At<u32_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
+}
+
+// Time::Greater: [r3] > [r4].
+extern "C" REX_FUNC(sub_820FF7D0) {
+  SBX_RACE_PROGRESS_FALLBACK(sub_820FF7D0)
+  ctx.r3.u64 = rs::TimeGreater(*At<u32_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Time::Clamp: 0 to 99:59.999, the words at 0x820068BC and 0x820068C0.

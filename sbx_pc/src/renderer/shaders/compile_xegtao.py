@@ -79,7 +79,7 @@ def patch(text):
         '                    weight1 *= (lpfloat)saturate( dot( sampleDelta1, (float3)viewspaceNormal ) / consts.Padding0 - 1.0 );\n'
         '                }\n\n') + anchor)
     # Screen-space radius cap, as CORTAO's (maxScreenspaceRadiusHeightRatio
-    # 0.3, passes.cpp RunCortao): close up, the radius shrinks so it never
+    # 0.3, passes_ao.cpp RunCortao): close up, the radius shrinks so it never
     # covers more than 0.3 of the view's height on screen. Without it, in the
     # cockpit view the radius spans most of the screen and the pillars, roof
     # and steering wheel darken the whole dashboard.

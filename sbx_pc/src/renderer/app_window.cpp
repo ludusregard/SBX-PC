@@ -2,6 +2,9 @@
 #include "renderer/renderer.h"
 
 #include "base/log.h"
+#ifdef SBX_OWN_MAIN
+#include "app/app.h"
+#endif
 #include <rex/ui/window_listener.h>
 #include <rex/ui/window_sdl.h>
 #include <rex/ui/windowed_app_context_sdl.h>
@@ -51,6 +54,10 @@ void AppWindow_SetSdkWindow(rex::ui::Window* window) {
 }
 
 void AppWindow_AdoptOurWindow(SDL_Window* window) {
+#ifdef SBX_OWN_MAIN
+  // No SDK window: SBX's main() takes the close itself (app/main.cpp).
+  SDL_SetWindowTitle(window, app::WindowTitle().c_str());
+#endif
   if (!g_sdk_window) {
     return;
   }

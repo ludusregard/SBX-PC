@@ -5,6 +5,9 @@
 // guest callees.
 
 #include "base/settings.h"
+#include "game/matrix_math.h"
+#include "game/material_passes.h"
+#include "game/model.h"
 #include "game/scene_loads.h"
 
 #include "game/accessories.h"
@@ -13,15 +16,16 @@
 #include "game/model_animation.h"
 #include "game/scene_models.h"
 #include "game/scene_points.h"
+#include "game/vehicle.h"
+#include "base/log.h"
 
-#include <fmt/format.h>
-#include <rex/logging.h>
 
 #include <cstring>
 #include <iterator>
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <format>
 
 SBX_SETTING_BOOL(native_scene_loaders, true, "Overrides", "Scene",
                  "Scene pool objects and load checks.");
@@ -29,6 +33,7 @@ SBX_SETTING_BOOL(log_scene_loaders, false, "Logging", "Debugging",
                  "Each distinct scene loader call.");
 
 namespace {
+using game::FindPointByNode;
 
 using game::Accessories;
 using game::AccessoryEntry;
@@ -84,13 +89,13 @@ class CallLog {
         hash = (hash ^ base_[r3_ + i]) * 0x100000001B3ull;
       }
     }
-    std::string line = fmt::format("{} {} r3={:08X} r4={:08X} r5={:08X} r6={:08X} -> {:08X} {:016X}",
+    std::string line = std::format("{} {} r3={:08X} r4={:08X} r5={:08X} r6={:08X} -> {:08X} {:016X}",
                                    depth_, name_, r3_, r4_, r5_, r6_, ctx_.r3.u32, hash);
     static std::mutex mutex;
     static std::unordered_set<std::string> seen;
     std::lock_guard lock(mutex);
     if (seen.size() < 200000 && seen.insert(line).second) {
-      REXLOG_INFO("scene_loaders: {}", line);
+      SBX_LOG_INFO("scene_loaders: {}", line);
     }
   }
 
@@ -124,23 +129,29 @@ constexpr uint32_t kPageReadWrite = 4;
 
 constexpr uint32_t kArrived = LoadSlot::kArrived;
 
-void ConstructSkeleton(Guest& g, uint8_t* skeleton) { g.Call(sub_8257EEF0, skeleton); }
-void DestroySkeleton(Guest& g, uint8_t* skeleton) { g.Call(sub_8257F180, skeleton); }
-void ConstructXPR(Guest& g, XPR* xpr) { g.Call(sub_8257C780, xpr); }
-void DestroyXPR(Guest& g, XPR* xpr) { g.Call(sub_8257CA60, xpr); }
-void ConstructList(Guest& g, XPRList* list) { g.Call(sub_8257A150, list, -1); }  // Reserved size: 64.
-void DestroyList(Guest& g, XPRList* list) { g.Call(sub_82579948, list); }
-void ConstructPart(Guest& g, PartModel* part) { g.Call(sub_820CE6E8, part); }
-void DestroyPart(Guest& g, PartModel* part) { g.Call(sub_820CE750, part); }
-void ReleaseModel(Guest& g, PartModel* part) { g.Call(sub_8257A270, part); }  // Model::Release
-void ClearPart(Guest& g, PartModel* part) { g.Call(sub_820CE788, part); }      // PartModel::Clear
+void ConstructSkeleton(Guest& g, uint8_t* skeleton) {
+  game::SkeletonConstruct(g, reinterpret_cast<game::Skeleton*>(skeleton));
+}
+void DestroySkeleton(Guest& g, uint8_t* skeleton) {
+  game::SkeletonDestruct(g, reinterpret_cast<game::Skeleton*>(skeleton));
+}
+void ConstructXPR(Guest& g, XPR* xpr) { game::XprConstruct(xpr); }
+void DestroyXPR(Guest& g, XPR* xpr) { game::XprFree(g, xpr); }
+void ConstructList(Guest& g, XPRList* list) { game::XprListConstruct(g, list, -1); }  // Reserved size: 64.
+void DestroyList(Guest& g, XPRList* list) { game::XprListDestruct(g, list); }
+void ConstructPart(Guest& g, PartModel* part) { (game::PartModelConstruct(g, part)); }
+void DestroyPart(Guest& g, PartModel* part) { game::PartModelDestruct(g, part); }
+void ReleaseModel(Guest& g, PartModel* part) { game::ModelRelease(g, &part->model); }
+void ClearPart(Guest& g, PartModel* part) { game::ClearPartModel(part); }      // PartModel::Clear
 void ResetSlot(LoadSlot* slot) { game::LoadSlotReset(slot); }
 void FreeSlot(Guest& g, LoadSlot* slot) { game::LoadSlotReleaseBuffer(g, slot); }
 
-void XprRelease(Guest& g, XPR* xpr) { g.Call(sub_8257C9C0, xpr); }
-void FreeNodeValues(Guest& g, uint8_t* skeleton) { g.Call(sub_8257EF38, skeleton); }
+void XprRelease(Guest& g, XPR* xpr) { game::XprFree(g, xpr); }
+void FreeNodeValues(Guest& g, uint8_t* skeleton) {
+  game::SkeletonFreeNodeValues(g, reinterpret_cast<game::Skeleton*>(skeleton));
+}
 // Texture provider reset (vtable slot 2).
-void ResetProvider(Guest& g, XPRList* list) { g.CallVirtual(list, 2); }
+void ResetProvider(Guest& g, XPRList* list) { g.CallVirtual(list, game::XPRList::kResetSlot); }
 void OperatorDelete(Guest& g, uint32_t object) { g.Call(sub_8258C868, object); }
 uint32_t AllocPages(Guest& g, uint32_t size) {
   return g.Call(sub_82292DD8, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
@@ -308,8 +319,8 @@ void ReleasePool4Object(Guest& g, Pool4Object* object) {
   ResetPool4Object(g, object);
 }
 
-// XPR::Count: word 5, or 0 without a header (word 4).
-uint32_t XprCount(const XPR* xpr) { return xpr->words[4] == 0 ? 0 : uint32_t(xpr->words[5]); }
+// XPR::Count: the record count, or 0 without records.
+uint32_t XprCount(const XPR* xpr) { return xpr->records == 0 ? 0 : uint32_t(xpr->record_count); }
 
 }  // namespace
 
@@ -698,15 +709,15 @@ void PartWalkMaterials(Guest& g, PartModel* part) {
   if (part == nullptr) {
     return;
   }
-  const int32_t shapes = int32_t(uint32_t(part->model.unknown_404[2]));
+  const int32_t shapes = int32_t(uint32_t(part->model.shape_count));
   for (int32_t shape = 0; shape < shapes; shape++) {
-    const int32_t first = int32_t(g.Call(sub_8257A3D8, part, shape, 0));  // Model::MaterialCount
-    const int32_t second = int32_t(g.Call(sub_8257A3D8, part, shape, 1));
+    const int32_t first = int32_t(game::MaterialCount(&part->model, shape, 0));
+    const int32_t second = int32_t(game::MaterialCount(&part->model, shape, 1));
     for (int32_t m = 0; m < first; m++) {
-      g.Call(sub_8257A420, part, shape, m, 0);  // Model::Material
+      game::ModelMaterial(&part->model, shape, m, 0);
     }
     for (int32_t m = 0; m < second; m++) {
-      g.Call(sub_8257A420, part, shape, m, 1);
+      game::ModelMaterial(&part->model, shape, m, 1);
     }
   }
 }
@@ -715,7 +726,7 @@ void PartWalkMaterials(Guest& g, PartModel* part) {
 void ApplyPalettes(Guest& g, LoadSlot* slots, PartModel* parts, int count) {
   for (int i = 0; i < count; i++) {
     if (Arrived(slots[i])) {
-      g.Call(sub_820D2AF0, &parts[i]);
+      game::PartModelApplyPalette(g, &parts[i]);
     }
   }
 }
@@ -728,8 +739,7 @@ PartPaint PaintArguments(PPCContext& ctx) {
 void SetPaints(Guest& g, LoadSlot* slots, PartModel* parts, int count, const PartPaint& p) {
   for (int i = 0; i < count; i++) {
     if (Arrived(slots[i])) {
-      g.Call(sub_820D0AF0, &parts[i], p.words[0], p.words[1], p.words[2], p.words[3], p.words[4],
-             p.words[5]);
+      game::PartModelSetPaint(g, &parts[i], p.words, false);
     }
   }
 }
@@ -817,11 +827,11 @@ void ReleaseInterior(Guest& g, InteriorObject* interior) {
   const uint32_t set = interior->first_set->model_set;
   if (set == 0) {
     for (uint32_t i = 0; i < 3; i++) {
-      g.Call(sub_820F0920, AccessoriesSet(), i);  // Accessories::Release
+      game::AccessoriesRelease(g, At<game::Accessories>(AccessoriesSet()), i);
     }
   } else if (set == 1) {
     const int32_t accessory = interior->record.accessory;
-    g.Call(sub_820F0920, AccessoriesSet(), accessory);
+    game::AccessoriesRelease(g, At<game::Accessories>(AccessoriesSet()), accessory);
   }
   interior->in_cockpit = 0;
 }
@@ -995,10 +1005,46 @@ void InteriorPartLoaded(Guest& g, InteriorObject* interior, uint32_t request) {
     if (uint32_t(int32_t(slot.unknown_4)) != request) {
       continue;
     }
-    g.Call(sub_8257C238, &interior->parts[i], slot.block, 0u);  // Model::Load
+    game::ModelLoad(g, &interior->parts[i].model, slot.block, 0);
     FreeSlot(g, &slot);
     slot.state = kArrived;
     return;
+  }
+}
+
+// Wheels::OnPartLoaded: the arrived file of whichever of the wheels' loads
+// asked for it (each end's tire, wheel part, XPR, caliper). Models and the XPR
+// are made from `buffer` (the request's file), the slot's block released.
+void WheelsPartLoaded(Guest& g, Wheels* wheels, uint32_t request, uint32_t buffer) {
+  guest::StackFrame frame(g.ctx, 128);  // The original's, so the callees' frames sit where they did.
+  WheelsLoads& loads = wheels->loads;
+  auto matches = [&](const LoadSlot& slot) { return uint32_t(int32_t(slot.unknown_4)) == request; };
+  for (int end = 0; end < 2; end++) {
+    if (matches(loads.slots_0[end])) {
+      game::ModelLoad(g, &loads.parts_48[end].model, buffer, 0);
+      FreeSlot(g, &loads.slots_0[end]);
+      loads.slots_0[end].state = kArrived;
+      return;
+    }
+    if (matches(loads.slots_976[end])) {
+      game::ModelLoad(g, &loads.parts_1024[end].model, buffer, 0);
+      FreeSlot(g, &loads.slots_976[end]);
+      loads.slots_976[end].state = kArrived;
+      return;
+    }
+    if (matches(loads.slots_1952[end])) {
+      g.Call(sub_8257C880, &loads.xprs[end], buffer);  // XPR::Create (wrapped)
+      g.CallVirtual(&loads.lists[end], game::XPRList::kSetSlot, 0, &loads.xprs[end]);
+      FreeSlot(g, &loads.slots_1952[end]);
+      loads.slots_1952[end].state = kArrived;
+      return;
+    }
+    if (matches(loads.slots_2088[end])) {
+      game::ModelLoad(g, &loads.parts_2144[end].model, buffer, 0);
+      FreeSlot(g, &loads.slots_2088[end]);
+      loads.slots_2088[end].state = kArrived;
+      return;
+    }
   }
 }
 
@@ -1067,72 +1113,11 @@ GUEST_OFFSET(FindPointFrame, turned, 144);
 GUEST_OFFSET(FindPointFrame, turn, 208);
 GUEST_SIZE(FindPointFrame, 368);
 
-void SetIdentity(Matrix& m) {
-  m.right = {1.0f, 0.0f, 0.0f, 0.0f};
-  m.up = {0.0f, 1.0f, 0.0f, 0.0f};
-  m.forward = {0.0f, 0.0f, 1.0f, 0.0f};
-  m.position = {0.0f, 0.0f, 0.0f, 1.0f};
-}
+using game::Identity;
 
 bool NameMatches(const char* a, const char* b);
 int32_t FindByName(XPR* xpr, const char* name);
 
-// ModelPoint::Find: the node's matrix, position scaled by 0.1, turned a quarter about y.
-// +144 gets the position, +80 the inverse.
-bool FindPointByNode(Guest& g, game::PointRecord* record, game::PartModel* model) {
-  guest::StackFrame frame(g.ctx, 368);
-  FindPointFrame* f = At<FindPointFrame>(frame.Local(0));
-  Matrix* matrix = At<Matrix>(guest::AddressOf(&record->points[0]));
-  record->unknown_228 = -1;
-  record->unknown_0 = 0;
-  record->unknown_8 = 0;
-  record->unknown_4 = 0;
-  SetIdentity(f->scratch);
-  g.Call(sub_8258CB90, matrix, &f->scratch, uint32_t(sizeof(Matrix)));  // memcpy
-  if (model->model.unknown_404[1] == 0) {
-    return false;  // No skeleton.
-  }
-  SetIdentity(f->scratch);
-  f->turned = f->scratch;
-  g.ctx.f1.f64 = double(-1.57079637f);  // The float at 0x82002A2C: -pi/2.
-  g.Call(sub_820A68E8, &f->turn);                         // Matrix::RotateY
-  g.Call(sub_8209BE70, &f->turned, &f->turned, &f->turn);  // Matrix::Multiply
-
-  game::Skeleton* skeleton = At<game::Skeleton>(guest::AddressOf(model->model.skeleton));
-  g.Call(sub_8257F2A8, skeleton);
-  g.Call(sub_8257F410, skeleton);
-  g.Call(sub_8257F058, skeleton);  // Skeleton::UpdateMatrices
-  const int32_t count = int32_t(g.Call(sub_8257F038, skeleton));  // Skeleton::NodeCount
-  int32_t node = 0;
-  for (; node < count; node++) {
-    const char* name = reinterpret_cast<const char*>(skeleton->Node(uint32_t(node)));
-    if (NameMatches(name, record->node)) {
-      break;
-    }
-  }
-  if (node >= count) {
-    return false;
-  }
-
-  record->unknown_4 = guest::AddressOf(model);
-  record->unknown_0 = guest::AddressOf(skeleton);
-  g.Call(sub_820A0E18, matrix, skeleton->MatrixAt(uint32_t(node)));  // Matrix::Copy
-  f->scratch.right.w = 1.0f;
-  f->scratch.up.w = 1.0f;
-  f->scratch.forward.w = 1.0f;
-  f->scratch.position.w = 1.0f;
-  g.ctx.fpscr.disableFlushMode();  // Float math as the recompiled code's.
-  const float scale = 0.1f;  // The float at 0x82001F94.
-  matrix->position.x = matrix->position.x * scale;
-  matrix->position.y = matrix->position.y * scale;
-  matrix->position.z = matrix->position.z * scale;
-  g.Call(sub_8209BE70, &f->scratch, matrix, &f->turned);  // Matrix::Multiply
-  g.Call(sub_820A0E18, matrix, &f->scratch);              // Matrix::Copy
-  record->points[8] = record->points[3];
-  g.Call(sub_820A9AD8, &record->points[4], matrix);  // Matrix::Inverse
-  record->unknown_224 = node;
-  return true;
-}
 
 // --- Cockpit and traffic car file callbacks ---
 
@@ -1148,7 +1133,7 @@ GUEST_OFFSET(AnchorFrame, turned, 144);
 constexpr char kAccessoryNode[] = "acce_null";  // 0x82004FBC
 
 void PartArrived(Guest& g, LoadSlot* slot, PartModel* part) {
-  g.Call(sub_8257C238, part, slot->block, 0u);  // Model::Load
+  game::ModelLoad(g, &part->model, slot->block, 0);
   FreeSlot(g, slot);
   slot->state = kArrived;
 }
@@ -1156,23 +1141,23 @@ void PartArrived(Guest& g, LoadSlot* slot, PartModel* part) {
 // Sets the XPR in its provider's slot 0 (vtable slot 4).
 void XprArrived(Guest& g, LoadSlot* slot, XPR* xpr, XPRList* provider, uint32_t buffer) {
   g.Call(sub_8257C880, xpr, buffer);  // XPR::Create
-  g.CallVirtual(provider, 4, 0u, xpr);
+  g.CallVirtual(provider, game::XPRList::kSetSlot, 0, xpr);
   slot->state = kArrived;
 }
 
 uint32_t NodesArrived(Guest& g, LoadSlot* slot, uint8_t* skeleton_bytes) {
   game::Skeleton* skeleton = At<game::Skeleton>(guest::AddressOf(skeleton_bytes));
-  g.Call(sub_8257F1D8, skeleton, slot->block, 0u);  // Skeleton::Bind
-  g.Call(sub_8257F2A8, skeleton);
-  g.Call(sub_8257F410, skeleton);
-  g.Call(sub_8257F058, skeleton);  // Skeleton::UpdateMatrices
+  game::SkeletonBind(g, skeleton, slot->block, 0u);  // Skeleton::Bind
+  game::SkeletonResetPose(g, skeleton);
+  game::SkeletonLocalMatrices(g, skeleton);
+  game::SkeletonUpdateMatrices(g, skeleton);
   slot->state = kArrived;
   return guest::AddressOf(skeleton);
 }
 
 // The last node named kAccessoryNode wins.
 uint32_t AccessoryMatrix(Guest& g, game::Skeleton* skeleton, uint32_t found) {
-  const int32_t count = int32_t(g.Call(sub_8257F038, skeleton));  // Skeleton::NodeCount
+  const int32_t count = int32_t(game::SkeletonNodeCount(skeleton));
   for (int32_t i = 0; i < count; i++) {
     const char* name = reinterpret_cast<const char*>(skeleton->Node(uint32_t(i)));
     if (std::strcmp(kAccessoryNode, name) == 0) {
@@ -1184,7 +1169,7 @@ uint32_t AccessoryMatrix(Guest& g, game::Skeleton* skeleton, uint32_t found) {
 
 // The node's position scaled by 0.1, turned a quarter about y.
 void PlaceAnchor(Guest& g, AnchorFrame* f, uint32_t node_matrix, Vector* anchor) {
-  SetIdentity(f->turn);
+  f->turn = Identity();
   f->turned = f->turn;
   g.ctx.f1.f64 = double(-1.57079637f);                     // The float at 0x82002A2C.
   g.Call(sub_820A68E8, &f->turn);                          // Matrix::RotateY
@@ -1261,17 +1246,17 @@ void TrafficFileLoaded(Guest& g, TrafficCarObject* car, uint32_t request) {
   }
   const uint32_t file = loads.head.node_slot.block;
   g.Call(sub_8257C880, &loads.xprs[0], EntryOf(file, 0));  // XPR::Create
-  g.CallVirtual(&loads.lists[0], 4, 0u, &loads.xprs[0]);
+  g.CallVirtual(&loads.lists[0], game::XPRList::kSetSlot, 0, &loads.xprs[0]);
   game::CarModelMakePlate(g, &car->plate.header, &car->plate.data, &car->plate.header_b,
                           &car->plate.data_b, game::PlateWords::Of(car->record.part_order));
   car->body_texture = FindByName(&loads.xprs[0], f->texture_name);
 
   game::Skeleton* skeleton = At<game::Skeleton>(guest::AddressOf(loads.skeleton));
-  g.Call(sub_8257F1D8, skeleton, EntryOf(file, 1), 0u);  // Skeleton::Bind
-  g.Call(sub_8257F2A8, skeleton);
-  g.Call(sub_8257F410, skeleton);
-  g.Call(sub_8257F058, skeleton);  // Skeleton::UpdateMatrices
-  const int32_t count = int32_t(g.Call(sub_8257F038, skeleton));  // Skeleton::NodeCount
+  game::SkeletonBind(g, skeleton, (EntryOf(file, 1)), 0u);  // Skeleton::Bind
+  game::SkeletonResetPose(g, skeleton);
+  game::SkeletonLocalMatrices(g, skeleton);
+  game::SkeletonUpdateMatrices(g, skeleton);
+  const int32_t count = int32_t(game::SkeletonNodeCount(skeleton));
   for (int32_t i = 0; i < count; i++) {
     const char* node = reinterpret_cast<const char*>(skeleton->Node(uint32_t(i)));
     for (int t = 0; t < 4; t++) {
@@ -1281,7 +1266,7 @@ void TrafficFileLoaded(Guest& g, TrafficCarObject* car, uint32_t request) {
     }
   }
 
-  SetIdentity(f->turn);
+  f->turn = Identity();
   f->turned = f->turn;
   g.ctx.f1.f64 = double(-1.57079637f);                     // The float at 0x82002A2C.
   g.Call(sub_820A68E8, &f->turn);                          // Matrix::RotateY
@@ -1303,7 +1288,7 @@ void TrafficFileLoaded(Guest& g, TrafficCarObject* car, uint32_t request) {
     v.w = 0.0f;
   }
   for (int i = 0; i < 6; i++) {
-    g.Call(sub_8257C238, &loads.parts[i], EntryOf(file, 2 + uint32_t(i)), 0u);  // Model::Load
+    game::ModelLoad(g, &loads.parts[i].model, EntryOf(file, 2 + uint32_t(i)), 0);
   }
   FreeSlot(g, &loads.head.node_slot);
   loads.head.node_slot.state = kArrived;
@@ -1362,7 +1347,7 @@ bool BindCockpitTextures(Guest& g, CockpitObject* cockpit) {
     cockpit->texture = GetTexture(g, &loads.model.xprs[0], record);
   }
   for (PartModel& part : loads.parts) {
-    part.model.unknown_48 = guest::AddressOf(&loads.model.texture_providers[0]);
+    part.model.texture_provider.address = guest::AddressOf(&loads.model.texture_providers[0]);
     if (block < kBlocksWithInteriorTexture) {
       part.unknown_452[0] = GetTexture(g, &loads.model.xprs[0], record);
     }
@@ -1379,8 +1364,8 @@ bool BindTrafficTextures(Guest& g, TrafficCarObject* car) {
     return false;
   }
   for (PartModel& part : loads.parts) {
-    part.model.unknown_48 = guest::AddressOf(&loads.lists[0]);
-    g.Call(sub_820CE7B8, &part, loads.head.sheet.header, 0u);  // Model::SetVinylTextures
+    part.model.texture_provider.address = guest::AddressOf(&loads.lists[0]);
+    game::ModelSetVinylTextures(&part, loads.head.sheet.header, 0);
     const int32_t variant = int32_t(uint32_t(car->record.unknown_160[0]));
     if (!(variant > 0) || car->body_texture == -1) {
       continue;
@@ -1420,13 +1405,13 @@ bool NameMatches(const char* a, const char* b) {
 
 // XPR::RecordName: 0 past the count.
 uint32_t RecordName(XPR* xpr, uint32_t index) {
-  if (index >= xpr->words[5]) {
+  if (index >= xpr->record_count) {
     return 0;
   }
-  return guest::Element<game::XprResource>(xpr->words[4], index)->name.address;
+  return guest::Element<game::XprResource>(xpr->records, index)->name.address;
 }
 
-uint32_t RecordCount(XPR* xpr) { return xpr->words[4] == 0 ? 0 : uint32_t(xpr->words[5]); }
+uint32_t RecordCount(XPR* xpr) { return xpr->records == 0 ? 0 : uint32_t(xpr->record_count); }
 
 // XPR::FindByName: -1 for none.
 int32_t FindByName(XPR* xpr, const char* name) {
@@ -1506,6 +1491,70 @@ void ScenePoolsCreateA(Guest& g, ScenePoolSet* set, const CarSceneRecord* record
   CreatePools(g, set, record);
 }
 
+// ScenePools::MakeA: the set is kept at [0x826B2B20].
+void ScenePoolsMakeA(Guest& g) {
+  const uint32_t set = AllocPages(g, uint32_t(sizeof(ScenePoolSet)));
+  *At<guest::u32_be>(kFirstSet) = set;
+  At<ScenePoolSet>(set)->unknown_4 = 0;
+}
+
+// ModelPoint::Find: the node's matrix, position scaled by 0.1, turned a quarter about y.
+// +144 gets the position, +80 the inverse.
+bool FindPointByNode(Guest& g, game::PointRecord* record, game::PartModel* model) {
+  guest::StackFrame frame(g.ctx, 368);
+  FindPointFrame* f = At<FindPointFrame>(frame.Local(0));
+  Matrix* matrix = At<Matrix>(guest::AddressOf(&record->points[0]));
+  record->unknown_228 = -1;
+  record->unknown_0 = 0;
+  record->unknown_8 = 0;
+  record->unknown_4 = 0;
+  f->scratch = Identity();
+  g.Call(sub_8258CB90, matrix, &f->scratch, uint32_t(sizeof(Matrix)));  // memcpy
+  if (model->model.header_count_1 == 0) {
+    return false;  // No skeleton.
+  }
+  f->scratch = Identity();
+  f->turned = f->scratch;
+  g.ctx.f1.f64 = double(-1.57079637f);  // The float at 0x82002A2C: -pi/2.
+  g.Call(sub_820A68E8, &f->turn);                         // Matrix::RotateY
+  g.Call(sub_8209BE70, &f->turned, &f->turned, &f->turn);  // Matrix::Multiply
+
+  game::Skeleton* skeleton = At<game::Skeleton>(guest::AddressOf(model->model.skeleton));
+  game::SkeletonResetPose(g, skeleton);
+  game::SkeletonLocalMatrices(g, skeleton);
+  game::SkeletonUpdateMatrices(g, skeleton);
+  const int32_t count = int32_t(game::SkeletonNodeCount(skeleton));
+  int32_t node = 0;
+  for (; node < count; node++) {
+    const char* name = reinterpret_cast<const char*>(skeleton->Node(uint32_t(node)));
+    if (NameMatches(name, record->node)) {
+      break;
+    }
+  }
+  if (node >= count) {
+    return false;
+  }
+
+  record->unknown_4 = guest::AddressOf(model);
+  record->unknown_0 = guest::AddressOf(skeleton);
+  g.Call(sub_820A0E18, matrix, skeleton->MatrixAt(uint32_t(node)));  // Matrix::Copy
+  f->scratch.right.w = 1.0f;
+  f->scratch.up.w = 1.0f;
+  f->scratch.forward.w = 1.0f;
+  f->scratch.position.w = 1.0f;
+  g.ctx.fpscr.disableFlushMode();  // Float math as the recompiled code's.
+  const float scale = 0.1f;  // The float at 0x82001F94.
+  matrix->position.x = matrix->position.x * scale;
+  matrix->position.y = matrix->position.y * scale;
+  matrix->position.z = matrix->position.z * scale;
+  game::MatrixMultiply(g, &f->scratch, matrix, &f->turned);
+  game::MatrixCopy(g, matrix, &f->scratch);
+  record->points[8] = record->points[3];
+  game::MatrixInverse(g, guest::At<game::Matrix>(guest::AddressOf(&record->points[4])), matrix);
+  record->unknown_224 = node;
+  return true;
+}
+
 }  // namespace game
 
 // PoolNode::PoolNode: r3 the node, r4 its list. Returns the node.
@@ -1527,12 +1576,10 @@ extern "C" REX_FUNC(sub_820D0710) {
   *At<guest::u32_be>(where) = AllocPages(g, size);
 }
 
-// ScenePools::MakeA: the set is kept at [0x826B2B20].
+// ScenePools::MakeA
 extern "C" REX_FUNC(sub_820C3A50) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820C3A50)
-  const uint32_t set = AllocPages(g, uint32_t(sizeof(ScenePoolSet)));
-  *At<guest::u32_be>(kFirstSet) = set;
-  At<ScenePoolSet>(set)->unknown_4 = 0;
+  game::ScenePoolsMakeA(g);
 }
 
 // ScenePools::CreateA: r3 the first set, r4 the car scene's record.
@@ -1547,7 +1594,7 @@ extern "C" REX_FUNC(sub_820C4298) {
   ScenePoolSet* set = At<ScenePoolSet>(ctx.r3.u32);
   const uint32_t pool = ctx.r4.u32, index = ctx.r5.u32;
   PoolNodeList* list = guest::Element<PoolNodeList>(guest::AddressOf(set->lists), pool);
-  const uint32_t object = g.Call(sub_82579570, list, index);  // List::At
+  const uint32_t object = guest::AddressOf(game::ListAt(list, int32_t(index)));
   static PPCFunc* const releases[] = {sub_820D41A8, sub_820D69B0, sub_820D5EE0, sub_820D72A8,
                                       sub_820D66D0, sub_820D8B30, sub_820D7840};
   ctx.r3.u64 = object;
@@ -1660,6 +1707,13 @@ extern "C" REX_FUNC(sub_820D37F8) {
 extern "C" REX_FUNC(sub_820D7228) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820D7228)
   InteriorPartLoaded(g, At<InteriorObject>(ctx.r6.u32), ctx.r3.u32);
+}
+
+// Wheels::OnPartLoaded: r3 the request, r4 its buffer, r6 the wheels.
+extern "C" REX_FUNC(sub_820D89E8) {
+  SBX_SCENE_LOADERS_FALLBACK(sub_820D89E8)
+  const uint32_t request = ctx.r3.u32, buffer = ctx.r4.u32;
+  WheelsPartLoaded(g, At<Wheels>(ctx.r6.u32), request, buffer);
 }
 
 // CarModel::SelectedTexture: r3 the car model.
@@ -1802,4 +1856,106 @@ extern "C" REX_FUNC(sub_820D79E8) {
 extern "C" REX_FUNC(sub_820CE5C0) {
   SBX_SCENE_LOADERS_FALLBACK(sub_820CE5C0)
   ctx.r3.u64 = NameMatches(At<char>(ctx.r3.u32), At<char>(ctx.r4.u32)) ? 1 : 0;
+}
+
+// PoolObject's deleting destructor: as a pool node.
+extern "C" REX_FUNC(sub_820D37A0) {
+  SBX_SCENE_LOADERS_FALLBACK(sub_820D37A0)
+  const uint32_t object = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  *At<guest::u32_be>(object) = kPoolObjectVtable;
+  DestroyNode(At<PoolNode>(object));
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, object);  // operator delete
+  }
+  ctx.r3.u64 = object;
+}
+
+// sub_820D69F8's split-off case: r5 back in r3.
+extern "C" REX_FUNC(sub_820D6A28) {
+  SBX_SCENE_LOADERS_FALLBACK(sub_820D6A28)
+  ctx.r3.u64 = ctx.r5.u64;
+}
+
+// --- The paint palette ---
+
+namespace {
+
+// PaintPalette's entries (0x826B4DF0, 16 of 64 bytes; PartModel::ApplyPalette
+// reads them): three colors as hue, saturation, value and 1, then three
+// floats (the material's +80). The last word of each is left as it is.
+struct PaintPaletteEntry {
+  game::Vector colors[3];
+  guest::f32_be floats[3];
+  uint8_t unknown_60[4];
+};
+GUEST_SIZE(PaintPaletteEntry, 64);
+
+constexpr uint32_t kPaintPalette = 0x826B4DF0;
+constexpr uint32_t kCarSceneHolder = 0x826B2B24;  // Holds the car scene.
+
+struct PaintPaletteValues {
+  float colors[3][4];
+  float floats[3];
+};
+
+// The game's values (from its read-only data), by entry.
+constexpr PaintPaletteValues kPaintPaletteValues[16] = {
+    {{{1.0f, 0.016667f, 0.0f, 1.0f}, {1.0f, 0.016667f, 0.0f, 1.0f}, {0.2f, 0.160133f, 0.16f, 1.0f}}, {0.5f, 0.5f, 0.5f}},
+    {{{0.0f, 0.0f, 0.5f, 1.0f}, {0.0f, 0.0f, 0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {2.0f, 1.0f, 0.49668f}},
+    {{{1.0f, 0.01667f, 0.0f, 1.0f}, {1.0f, 0.01667f, 0.0f, 1.0f}, {0.2f, 0.160133f, 0.16f, 1.0f}}, {0.3f, 0.5f, 0.5f}},
+    {{{0.0f, 0.0f, 0.921875f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {0.0f, 0.0f, 0.703125f}},
+    {{{0.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {0.0f, 0.578125f, 0.640625f}},
+    {{{0.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.1f, 1.0f}, {0.2f, 0.160133f, 0.16f, 1.0f}}, {22.3f, 3.0f, 1.0f}},
+    {{{0.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {0.0f, 0.0f, 0.8f}},
+    {{{1.0f, 0.016667f, 0.0f, 1.0f}, {1.0f, 0.016667f, 0.0f, 1.0f}, {0.2f, 0.160133f, 0.16f, 1.0f}}, {0.3f, 0.5f, 0.5f}},
+    {{{1.0f, 0.016667f, 0.0f, 1.0f}, {1.0f, 0.016667f, 0.0f, 1.0f}, {0.2f, 0.160133f, 0.16f, 1.0f}}, {0.3f, 0.5f, 0.5f}},
+    {{{0.0f, 0.0f, 0.1f, 1.0f}, {0.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {100.0f, 0.0f, 0.8f}},
+    {{{0.0f, 0.0f, 0.375f, 1.0f}, {0.0f, 0.0f, 0.546875f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {24.0f, 0.578125f, 0.8f}},
+    {{{0.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.05098f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {2.0f, 3.0f, 0.49558f}},
+    {{{0.0f, 0.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.05098f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {54.0f, 0.25f, 0.49558f}},
+    {{{105.00004f, 0.09375f, 0.671875f, 1.0f}, {115.0f, 0.125f, 0.25f, 1.0f}, {0.199987f, 0.160133f, 0.16f, 1.0f}}, {18.0f, 20.0f, 0.8f}},
+    {{{0.0f, 0.0f, 0.828125f, 1.0f}, {0.0f, 0.0f, 0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}, {10.0f, 0.90625f, 0.503125f}},
+    {{{1.0f, 0.01667f, 0.0f, 1.0f}, {1.0f, 0.01667f, 0.0f, 1.0f}, {0.2f, 0.160133f, 0.16f, 1.0f}}, {0.3f, 0.5f, 0.5f}},
+};
+
+}  // namespace
+
+namespace game {
+
+// PaintPalette::Init (sub_820D1F78): with a car scene, the palette's 16
+// entries set; in a race (model set nonzero) entries 11 and 13 have a
+// smaller second float and entry 14 a larger third.
+void PaintPaletteInit() {
+  const uint32_t scene = *At<u32_be>(kCarSceneHolder);
+  if (scene == 0) {
+    return;
+  }
+  for (int i = 0; i < 16; i++) {
+    PaintPaletteEntry& entry = guest::Element<PaintPaletteEntry>(kPaintPalette, uint32_t(i))[0];
+    const PaintPaletteValues& values = kPaintPaletteValues[i];
+    for (int c = 0; c < 3; c++) {
+      entry.colors[c] = Vector{values.colors[c][0], values.colors[c][1], values.colors[c][2],
+                               values.colors[c][3]};
+    }
+    for (int f = 0; f < 3; f++) {
+      entry.floats[f] = values.floats[f];
+    }
+  }
+  const bool race = At<CarScene>(scene)->model_set != 0;
+  if (race) {
+    PaintPaletteEntry* entries = At<PaintPaletteEntry>(kPaintPalette);
+    entries[11].floats[1] = 1.2f;
+    entries[13].floats[1] = 7.0f;
+    entries[14].floats[2] = 0.6f;
+  }
+}
+
+}  // namespace game
+
+// PaintPalette::Init
+extern "C" REX_FUNC(sub_820D1F78) {
+  SBX_SCENE_LOADERS_FALLBACK(sub_820D1F78)
+  (void)g;
+  game::PaintPaletteInit();
 }

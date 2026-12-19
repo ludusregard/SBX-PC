@@ -18,7 +18,6 @@
 #include "hooks/native_calls.h"
 #include "subtick/game_messages.h"
 
-#include <rex/logging.h>
 
 #include <algorithm>
 #include <chrono>

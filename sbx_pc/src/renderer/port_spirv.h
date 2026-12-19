@@ -25,4 +25,7 @@ struct PortSpecialization {
 std::vector<uint32_t> SpecializePort(const uint32_t* spirv, size_t word_count,
                                      const PortSpecialization& specialization);
 
+// Whether the SPIR-V has a specialization constant with this SpecId.
+bool HasSpecId(const std::vector<uint32_t>& spirv, uint32_t spec_id);
+
 }  // namespace renderer

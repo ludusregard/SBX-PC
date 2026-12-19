@@ -29,7 +29,7 @@
 #include "renderer/overlay.h"
 #endif
 
-#include <rex/logging.h>
+#include "base/log.h"
 
 #include <chrono>
 #include <cstdio>
@@ -47,7 +47,7 @@ constexpr uint32_t kStateOffset = 9604;
 constexpr uint32_t kActive = 5;
 constexpr uint32_t kDormant = 9;
 // StateTable's "no entry" (returned by sub_82106380).
-constexpr uint32_t kNoEntry = 0x82695848;
+constexpr uint32_t kNoEntry = 0x826B5848;
 // Message 6: back to the garage top.
 constexpr uint32_t kBackToTop = 6;
 
@@ -102,13 +102,13 @@ void MarkPending(const char* reason) {
     return;
   }
   if (g_phase == Phase::kSaving) {
-    REXLOG_INFO("autosave: {}: a save is already running; not saving again", reason);
+    SBX_LOG_INFO("autosave: {}: a save is already running; not saving again", reason);
     return;
   }
   g_phase = Phase::kPending;
   g_reason = reason;
   g_phase_start = Clock::now();
-  REXLOG_INFO("autosave: back at the garage top {}; saving", reason);
+  SBX_LOG_INFO("autosave: back at the garage top {}; saving", reason);
 }
 
 // Follows the save as the game's save / load menu does: Write with the device
@@ -129,21 +129,21 @@ void Step(PPCContext& ctx, uint8_t* base) {
   if (g_phase == Phase::kPending) {
     const uint32_t device = SAVE_CALL(sub_8228CDD0);
     if (device == 1) {
-      REXLOG_WARN("autosave: not saved: no save device (sub_8228CDD0 answered 1)");
+      SBX_LOG_WARN("autosave: not saved: no save device (sub_8228CDD0 answered 1)");
       Notify("Autosave skipped: no save device");
       g_phase = Phase::kIdle;
       return;
     }
     if (device != kDeviceIdle) {
       if (now - g_phase_start > kBusyTimeout) {
-        REXLOG_WARN("autosave: not saved: the save device stayed busy (state {})", device);
+        SBX_LOG_WARN("autosave: not saved: the save device stayed busy (state {})", device);
         g_phase = Phase::kIdle;
       } else if (log) {
-        REXLOG_INFO("autosave: waiting: device state {}", device);
+        SBX_LOG_INFO("autosave: waiting: device state {}", device);
       }
       return;
     }
-    REXLOG_INFO("autosave: saving ({})", g_reason);
+    SBX_LOG_INFO("autosave: saving ({})", g_reason);
     g_in_autosave = true;
     sub_8228CEE8(ctx, base);  // SaveGame::Write
     g_in_autosave = false;
@@ -160,7 +160,7 @@ void Step(PPCContext& ctx, uint8_t* base) {
   const uint32_t device = SAVE_CALL(sub_8228CDD0);
   if (device != g_last_device) {
     if (log) {
-      REXLOG_INFO("autosave: device state {} after {} ms", device, elapsed());
+      SBX_LOG_INFO("autosave: device state {} after {} ms", device, elapsed());
     }
     g_last_device = device;
   }
@@ -168,15 +168,15 @@ void Step(PPCContext& ctx, uint8_t* base) {
     g_left_idle = true;
   } else if (g_left_idle) {
     g_phase = Phase::kIdle;
-    REXLOG_INFO("autosave: saved ({}, {} ms)", g_reason, elapsed());
+    SBX_LOG_INFO("autosave: saved ({}, {} ms)", g_reason, elapsed());
     Notify("Saved");
     return;
   }
   if (device == 1 || now - g_phase_start > kSaveTimeout) {
     g_phase = Phase::kIdle;
-    REXLOG_WARN("autosave: the save didn't finish (device state {}); the game may not be "
-                "saved",
-                device);
+    SBX_LOG_WARN("autosave: the save didn't finish (device state {}); the game may not be "
+                 "saved",
+                 device);
     Notify("Autosave failed");
   }
 }
@@ -199,7 +199,7 @@ namespace hooks {
 
 void Autosave_OnGarageTopLoadStep(uint32_t garage_top) {
   if (garage_top != g_garage_top && SBX_GET(log_autosave)) {
-    REXLOG_INFO("autosave: the garage top is {:08X}", garage_top);
+    SBX_LOG_INFO("autosave: the garage top is {:08X}", garage_top);
   }
   g_garage_top = garage_top;
   g_garage_seen = true;
@@ -228,8 +228,8 @@ void Autosave_OnDispatch(PPCContext& ctx, uint8_t* base, uint32_t object, uint32
   const bool top = object != 0 && object == g_garage_top;
 
   if (log && ((found && id > 1) || before != after)) {
-    REXLOG_INFO("autosave: {:08X}{} message {} in state {} -> {}{}", object,
-                top ? " (garage top)" : "", id, before, after, found ? "" : " (no entry)");
+    SBX_LOG_INFO("autosave: {:08X}{} message {} in state {} -> {}{}", object,
+                 top ? " (garage top)" : "", id, before, after, found ? "" : " (no entry)");
   }
   if (found && before == kDormant && MenuName(id)) {
     g_last_menu = id;
@@ -259,26 +259,26 @@ void Trace(TraceKey& last, const char* name, uint32_t lr, uint32_t result) {
     return;
   }
   last = {lr, result};
-  REXLOG_INFO("autosave trace: {} from {:08X} ({}) -> {}", name, lr,
-              g_in_autosave ? "autosave" : "game", result);
+  SBX_LOG_INFO("autosave trace: {} from {:08X} ({}) -> {}", name, lr,
+               g_in_autosave ? "autosave" : "game", result);
 }
 
 }  // namespace
 
-#define SBX_TRACE_SAVE_CALL(name, label)                \
+#define SBX_TRACE_SAVE_CALL(name, label, native)         \
   extern "C" REX_FUNC(name) {                          \
     REX_FUNC_PROLOGUE();                               \
     static TraceKey last;                              \
     const uint32_t lr = uint32_t(ctx.lr);              \
-    __imp__##name(ctx, base);                          \
+    hooks::native(ctx, base);                          \
     Trace(last, label, lr, ctx.r3.u32);                \
   }
 
-SBX_TRACE_SAVE_CALL(sub_8228CDD0, "device state (sub_8228CDD0)")
-SBX_TRACE_SAVE_CALL(sub_8228CE08, "SaveGame::Status (sub_8228CE08)")
-SBX_TRACE_SAVE_CALL(sub_8228CE40, "save pump (sub_8228CE40)")
-SBX_TRACE_SAVE_CALL(sub_8228CD98, "SaveGame::Finish (sub_8228CD98)")
-SBX_TRACE_SAVE_CALL(sub_8228CFA8, "SaveGame::Read (sub_8228CFA8)")
+SBX_TRACE_SAVE_CALL(sub_8228CDD0, "SaveGame::SlotState (sub_8228CDD0)", NativeSaveInterface_DeviceState)
+SBX_TRACE_SAVE_CALL(sub_8228CE08, "SaveGame::Failure (sub_8228CE08)", NativeSaveInterface_Status)
+SBX_TRACE_SAVE_CALL(sub_8228CE40, "SaveGame::AcknowledgeFailure (sub_8228CE40)", NativeSaveInterface_Pump)
+SBX_TRACE_SAVE_CALL(sub_8228CD98, "SaveGame::RequestDevice (sub_8228CD98)", NativeSaveInterface_Finish)
+SBX_TRACE_SAVE_CALL(sub_8228CFA8, "SaveGame::Read (sub_8228CFA8)", NativeSaveInterface_Read)
 
 // SaveGame::Write (sub_8228CEE8): also logs the device state before it.
 extern "C" REX_FUNC(sub_8228CEE8) {
@@ -287,9 +287,9 @@ extern "C" REX_FUNC(sub_8228CEE8) {
     const uint32_t lr = uint32_t(ctx.lr);
     const uint64_t r3 = ctx.r3.u64;
     ctx.r3.u64 = 0;
-    __imp__sub_8228CDD0(ctx, base);
-    REXLOG_INFO("autosave trace: SaveGame::Write from {:08X} ({}), device state {}", lr,
-                g_in_autosave ? "autosave" : "game", ctx.r3.u32);
+    hooks::NativeSaveInterface_DeviceState(ctx, base);
+    SBX_LOG_INFO("autosave trace: SaveGame::Write from {:08X} ({}), device state {}", lr,
+                 g_in_autosave ? "autosave" : "game", ctx.r3.u32);
     ctx.r3.u64 = r3;
     ctx.lr = lr;
   }

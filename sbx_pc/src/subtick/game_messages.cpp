@@ -6,14 +6,14 @@
 #include "hooks/autosave.h"
 #include "hooks/native_calls.h"
 #include "subtick/car_transforms.h"
+#include "subtick/frame_pacer.h"
 #include "subtick/per_frame_logic.h"
 
 #ifdef SBX_RENDERER
 #include "renderer/textures.h"
 #endif
 
-#include <fmt/format.h>
-#include <rex/logging.h>
+#include "base/log.h"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <format>
 
 SBX_SETTING_DECLARE(bool, subtick);
 // The redraw_rival_logo setting is commented out in per_frame_logic.cpp;
@@ -109,10 +110,10 @@ void LogHandlersIfChanged() {
     std::string update, draw;
     for (auto [message, target] : g_pass_handlers) {
       std::string& list = message == kDraw ? draw : update;
-      list += fmt::format(" {:08X}", target);
+      list += std::format(" {:08X}", target);
     }
-    REXLOG_INFO("message handlers (pass {}): Update:{}; Draw:{}", g_passes,
-                update.empty() ? " none" : update, draw.empty() ? " none" : draw);
+    SBX_LOG_INFO("message handlers (pass {}): Update:{}; Draw:{}", g_passes,
+                 update.empty() ? " none" : update, draw.empty() ? " none" : draw);
     g_logged_handlers = g_pass_handlers;
   }
   g_pass_handlers.clear();
@@ -199,9 +200,9 @@ void DispatchMenuRenderOnly(PPCContext& ctx, uint8_t* base, uint32_t dispatcher)
     PerFrameLogic_RedrawMenuUiMovies(ctx, base);
     const int32_t posted = int32_t(guest::LoadU32(base, dispatcher + kQueueCountOffset) - count);
     if (posted != 0 && SBX_GET(log_message_handlers)) {
-      REXLOG_INFO("message handlers (pass {}): the menus' redraw changed the queue by {} "
-                  "message(s); put back",
-                  g_passes, posted);
+      SBX_LOG_INFO("message handlers (pass {}): the menus' redraw changed the queue by {} "
+                   "message(s); put back",
+                   g_passes, posted);
     }
     std::memcpy(base + dispatcher + kQueueOffset, queue.data(), kQueueBytes);
   }
@@ -252,11 +253,11 @@ void NoteMenuWaits(uint8_t* base) {
   }
   if (waiting != g_menu_waiting && SBX_GET(log_message_handlers)) {
     if (waiting) {
-      REXLOG_INFO("message handlers (pass {}): handler {:08X} waits in state {} for message 3; "
-                  "the menus run at 30 Hz until it comes",
-                  g_passes, waiting_object, waiting_state);
+      SBX_LOG_INFO("message handlers (pass {}): handler {:08X} waits in state {} for message 3; "
+                   "the menus run at 30 Hz until it comes",
+                   g_passes, waiting_object, waiting_state);
     } else {
-      REXLOG_INFO("message handlers (pass {}): no handler waits for message 3", g_passes);
+      SBX_LOG_INFO("message handlers (pass {}): no handler waits for message 3", g_passes);
     }
   }
   g_menu_waiting = waiting;
@@ -290,7 +291,14 @@ void DispatchMessages(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
     }
     const bool outer = g_delivering;  // a dispatch from inside a handler
     g_delivering = outer || main_thread;
+    // F3's draw step time: the main thread's outermost Draw messages.
+    const bool timed = main_thread && !outer && guest::LoadU32(base, message) == kDraw;
+    const FramePacer::Clock::time_point start =
+        timed ? FramePacer::Clock::now() : FramePacer::Clock::time_point{};
     Deliver(ctx, base, dispatcher, message);
+    if (timed) {
+      GetFramePacer().AddDrawTime(FramePacer::Clock::now() - start);
+    }
     g_delivering = outer;
   }
 }
@@ -404,13 +412,13 @@ extern "C" REX_FUNC(sub_82098E68) {
                         ? guest::LoadU32(base, vtable + 5 * 4)
                         : 0;
     if (mode != last_mode || draw != last_draw) {
-      REXLOG_INFO("message handlers: scene {:08X} mode {:08X} (vtable {:08X}), its draw {:08X}",
-                  scene, mode, vtable, draw);
+      SBX_LOG_INFO("message handlers: scene {:08X} mode {:08X} (vtable {:08X}), its draw {:08X}",
+                   scene, mode, vtable, draw);
       last_mode = mode;
       last_draw = draw;
     }
   }
-  __imp__sub_82098E68(ctx, base);
+  hooks::NativeFramework_SceneDraw(ctx, base);
 }
 
 // Race::DrawStep (sub_82159540): noted to tell races from menus.
@@ -424,7 +432,7 @@ extern "C" REX_FUNC(sub_82159540) {
   subtick::PerFrameLogic_RecordRaceOverlays(ctx, base);
   auto restores = subtick::CarTransforms_BlendAll(base);
   subtick::CarTransforms_DrawStepBegin();
-  __imp__sub_82159540(ctx, base);
+  hooks::NativeRaceScene_DrawStep(ctx, base);
   subtick::CarTransforms_DrawStepEnd();
   subtick::CarTransforms_RestoreAll(base, restores);
 }

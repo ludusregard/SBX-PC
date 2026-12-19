@@ -10,7 +10,7 @@
 //   COURSE_MODEL        course family, not unlit (whose color is all light)
 #include "common.glsl"
 
-// passes.cpp's ShaderFamily, read from the SPIR-V.
+// passes_state.h's ShaderFamily, read from the SPIR-V.
 #ifdef COURSE_MODEL
 layout(constant_id = 901) const int SBX_FAMILY = 3;
 #else

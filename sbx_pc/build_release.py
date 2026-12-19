@@ -40,6 +40,25 @@ SOURCE_ASSETS = ROOT.parent / "assets"
 
 PATCH_DATA = SOURCE_ASSETS / "PATCH_DATA"
 ADDON_DATA = SOURCE_ASSETS / "ADDON_DATA"
+REMAP = SOURCE_ASSETS / "REMAP"
+
+# The launcher's text, one file per language (docs/launcher.md, "Languages").
+LAUNCHER_TEXT = ROOT / "data" / "LAUNCHER"
+
+# The table schema the engine ships with (addresses and layouts, no game data).
+TABLES_XML = ROOT / "data" / "TABLES.xml"
+
+# The launcher layout (docs/launcher.md, "Layout"): the launcher at the root,
+# the game folder SBX beside it with the engine, its settings and content.
+GAME_FOLDER = "SBX"
+
+GAME_XML = """<?xml version="1.0" encoding="utf-8"?>
+<!-- A game folder for the launcher: the engine it starts and the content it reads. -->
+<Game Id="sbx" Name="Shutokou Battle X" Engine="sbx_pc.exe" Content="ASSETS" Schema="1">
+  <Disc Id="sbx"/>
+  <Disc Id="itc"/>
+</Game>
+"""
 
 RELEASE_DIR = ROOT / "release"
 
@@ -62,16 +81,10 @@ LINUX_TAR = (
     RELEASE_DIR / f"sbx-v{VERSION}-linux-amd64.tar.gz"
 )
 
-# Existing test deployment.
+# The Windows test install: the release as a player unpacks it. Its disc
+# install (SBX/ASSETS but REMAP, SBX/install.xml) stays between runs.
 TEST_DIR = ROOT / "release_test" / "sbx"
-TEST_ASSETS = TEST_DIR / "assets"
-
-# These existing game files/directories must never be deleted.
-PRESERVED_ITEMS = {
-    "data",
-    "$systemupdate",
-    "default.xex",
-}
+TEST_GAME = TEST_DIR / GAME_FOLDER
 
 
 # ------------------------------------------------------------
@@ -116,6 +129,13 @@ def copy_tree_contents(
             shutil.copy2(item, target)
 
 
+def copy_file(source: Path, destination: Path) -> None:
+    if source.is_symlink():
+        raise RuntimeError(f"Refusing to copy symlink: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+
+
 # The sbx.toml a release starts with (the F4 menu's Save keeps adding to it).
 RELEASE_SETTINGS = """# Shutoko Battle X settings, loaded at every start.
 # Written by the Save button in the F4 menu; safe to edit by hand while the
@@ -125,19 +145,23 @@ RELEASE_SETTINGS = """# Shutoko Battle X settings, loaded at every start.
 # Online / General
 online_backend = "eos"
 online_log = true
-online_name = ""
 """
 
 
-def write_release_settings(release_dir: Path) -> None:
-    """Write the release's starting sbx.toml."""
-    with (release_dir / "sbx.toml").open("w", encoding="utf-8", newline="\n") as file:
+def write_game_folder_files(game_dir: Path) -> None:
+    """Write the game folder's manifest and starting sbx.toml, and copy TABLES.xml."""
+    with (game_dir / "game.xml").open("w", encoding="utf-8", newline="\n") as file:
+        file.write(GAME_XML)
+
+    copy_file(TABLES_XML, game_dir / "TABLES.xml")
+
+    with (game_dir / "sbx.toml").open("w", encoding="utf-8", newline="\n") as file:
         file.write(RELEASE_SETTINGS)
 
-    print("Wrote sbx.toml (online_backend = eos).")
+    print("Wrote game.xml and sbx.toml (online_backend = eos), copied TABLES.xml.")
 
 
-def copy_eos_config(build_dir: Path, release_dir: Path) -> None:
+def copy_eos_config(build_dir: Path, game_dir: Path) -> None:
     """Copy eos/config.ini (EOS credentials, git-ignored) if the build has it."""
     runtimes = list(build_dir.glob("EOSSDK-*.dll")) + list(
         build_dir.glob("libEOSSDK-*.so")
@@ -155,36 +179,20 @@ def copy_eos_config(build_dir: Path, release_dir: Path) -> None:
         print("No eos/config.ini beside the build: online_backend = eos won't work.")
         return
 
-    (release_dir / "eos").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(config, release_dir / "eos" / "config.ini")
+    copy_file(config, game_dir / "eos" / "config.ini")
     print("Copied eos/config.ini.")
 
 
-def create_run_bat(destination: Path) -> None:
-    content = r"""@echo off
-
-rem Set the working directory to the folder containing this script.
-cd /d "%~dp0"
-set "ARGS=--game_data_root assets"
-rem Launch SBX with the default arguments and any additional arguments supplied.
-rem Example: "run.bat --fullscreen=false --width=2560 --height=1440 --new_music_roll=0.5"
-sbx.exe %ARGS% %*
-"""
-
-    launcher = destination / "run.bat"
-    launcher.write_text(content, encoding="utf-8")
-    print(f"Created: {launcher}")
-
-
 def validate_inputs() -> None:
-    """Check required build, source asset, and test deployment paths."""
+    """Check the build's files and the source assets."""
     required_paths = [
+        BUILD / "sbx_pc.exe",
         BUILD / "sbx.exe",
+        BUILD / "SDL3rd.dll",
         PATCH_DATA,
         ADDON_DATA,
-        TEST_ASSETS / "default.xex",
-        TEST_ASSETS / "DATA",
-        TEST_ASSETS / "$SystemUpdate",
+        TABLES_XML,
+        LAUNCHER_TEXT,
     ]
 
     missing = [
@@ -198,29 +206,16 @@ def validate_inputs() -> None:
             f"Required paths are missing:\n{details}"
         )
 
-    if not (BUILD / "sbx.exe").is_file():
-        raise FileNotFoundError(
-            f"Executable is not a file: {BUILD / 'sbx.exe'}"
-        )
+    for name in ("sbx_pc.exe", "sbx.exe", "SDL3rd.dll"):
+        if not (BUILD / name).is_file():
+            raise FileNotFoundError(f"Not a file: {BUILD / name}")
 
-    if not PATCH_DATA.is_dir():
-        raise NotADirectoryError(PATCH_DATA)
+    for folder in (PATCH_DATA, ADDON_DATA):
+        if not folder.is_dir():
+            raise NotADirectoryError(folder)
 
-    if not ADDON_DATA.is_dir():
-        raise NotADirectoryError(ADDON_DATA)
-
-    if not (TEST_ASSETS / "default.xex").is_file():
-        raise FileNotFoundError(
-            TEST_ASSETS / "default.xex"
-        )
-
-    if not (TEST_ASSETS / "DATA").is_dir():
-        raise NotADirectoryError(TEST_ASSETS / "DATA")
-
-    if not (TEST_ASSETS / "$SystemUpdate").is_dir():
-        raise NotADirectoryError(
-            TEST_ASSETS / "$SystemUpdate"
-        )
+    if not REMAP.is_dir():
+        print(f"No {REMAP}: the release can't install from Import Tuner Challenge.")
 
 
 # ------------------------------------------------------------
@@ -232,41 +227,26 @@ def package_windows() -> None:
     print("\nPackaging Windows release...")
 
     remove_path(WIN_DIR)
-    WIN_DIR.mkdir(parents=True, exist_ok=True)
+    game_dir = WIN_DIR / GAME_FOLDER
+    game_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy the executable.
-    shutil.copy2(
-        BUILD / "sbx.exe",
-        WIN_DIR / "sbx.exe",
-    )
+    # The launcher at the root, with the SDL it opens its window with.
+    copy_file(BUILD / "sbx.exe", WIN_DIR / "sbx.exe")
+    copy_file(BUILD / "SDL3rd.dll", WIN_DIR / "SDL3rd.dll")
+    copy_tree_contents(LAUNCHER_TEXT, WIN_DIR / "LAUNCHER")
 
-    # Copy DLL dependencies located beside the built executable.
+    # The engine with every DLL beside it, in the game folder.
+    copy_file(BUILD / "sbx_pc.exe", game_dir / "sbx_pc.exe")
+
     dlls = sorted(BUILD.glob("*.dll"))
 
     for dll in dlls:
-        if dll.is_symlink():
-            raise RuntimeError(
-                f"Refusing to copy symlink: {dll}"
-            )
+        copy_file(dll, game_dir / dll.name)
 
-        shutil.copy2(dll, WIN_DIR / dll.name)
+    print(f"Copied the launcher, the engine and {len(dlls)} DLL(s).")
 
-    print(f"Copied executable and {len(dlls)} DLL(s).")
-
-    copy_eos_config(BUILD, WIN_DIR)
-    write_release_settings(WIN_DIR)
-
-    # Keep the existing generated launcher, if present.
-    optional_launcher = BUILD / "run_sbx.bat"
-
-    if optional_launcher.is_file():
-        shutil.copy2(
-            optional_launcher,
-            WIN_DIR / optional_launcher.name,
-        )
-
-    # Generate our simple editable launcher before creating the ZIP.
-    create_run_bat(WIN_DIR)
+    copy_eos_config(BUILD, game_dir)
+    write_game_folder_files(game_dir)
 
     # Replace the ZIP for this version.
     remove_path(WIN_ZIP)
@@ -296,20 +276,6 @@ def package_windows() -> None:
 # Linux release package
 # ------------------------------------------------------------
 
-def create_run_sh(destination: Path) -> None:
-    content = """#!/bin/sh
-# Launch SBX from the folder containing this script, with any options given.
-# Example: ./run.sh --fullscreen=false --width=2560 --height=1440 --new_music_roll=0.5
-cd "$(dirname "$0")"
-exec ./sbx "$@"
-"""
-
-    launcher = destination / "run.sh"
-    # Linux line endings, whatever this script runs on.
-    launcher.write_text(content, encoding="utf-8", newline="\n")
-    print(f"Created: {launcher}")
-
-
 def strip_debug_info(files: list[Path]) -> None:
     """
     Strip the debug info from the Linux binaries in WSL, which the
@@ -324,9 +290,11 @@ def strip_debug_info(files: list[Path]) -> None:
         if wsl is None:
             print("WSL not found: Linux binaries left unstripped.")
             return
+        root = files[0].parent
         command = [
-            wsl, "--cd", str(files[0].parent), "-e",
-            "strip", "--strip-debug", *[f.name for f in files],
+            wsl, "--cd", str(root), "-e",
+            "strip", "--strip-debug",
+            *[f.relative_to(root).as_posix() for f in files],
         ]
     else:
         command = ["strip", "--strip-debug", *[str(f) for f in files]]
@@ -346,42 +314,43 @@ def package_linux() -> bool:
     """
     print("\nPackaging Linux release...")
 
-    if not (LINUX_BUILD / "sbx").is_file():
-        print(f"No Linux build at {LINUX_BUILD / 'sbx'}: skipped.")
+    if not (LINUX_BUILD / "sbx_pc").is_file():
+        print(f"No Linux build at {LINUX_BUILD / 'sbx_pc'}: skipped.")
         print("build.bat builds it in WSL.")
         return False
 
+    if not (LINUX_BUILD / "sbx").is_file():
+        print(f"No launcher at {LINUX_BUILD / 'sbx'}: skipped.")
+        return False
+
     remove_path(LINUX_DIR)
-    LINUX_DIR.mkdir(parents=True, exist_ok=True)
+    game_dir = LINUX_DIR / GAME_FOLDER
+    game_dir.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(LINUX_BUILD / "sbx", LINUX_DIR / "sbx")
+    # The launcher at the root; the engine and the shared libraries it loads
+    # from its own folder ($ORIGIN) in the game folder.
+    copy_file(LINUX_BUILD / "sbx", LINUX_DIR / "sbx")
+    copy_tree_contents(LAUNCHER_TEXT, LINUX_DIR / "LAUNCHER")
+    copy_file(LINUX_BUILD / "sbx_pc", game_dir / "sbx_pc")
 
-    # The shared libraries sbx loads from its own folder ($ORIGIN).
-    libraries = sorted(LINUX_BUILD.glob("*.so"))
+    libraries = sorted(LINUX_BUILD.glob("*.so")) + sorted(LINUX_BUILD.glob("*.so.*"))
 
     for library in libraries:
-        if library.is_symlink():
-            raise RuntimeError(
-                f"Refusing to copy symlink: {library}"
-            )
+        copy_file(library, game_dir / library.name)
 
-        shutil.copy2(library, LINUX_DIR / library.name)
+    print(f"Copied the launcher, the engine and {len(libraries)} shared library(s).")
 
-    print(f"Copied executable and {len(libraries)} shared library(s).")
-
-    copy_eos_config(LINUX_BUILD, LINUX_DIR)
-    write_release_settings(LINUX_DIR)
+    copy_eos_config(LINUX_BUILD, game_dir)
+    write_game_folder_files(game_dir)
 
     strip_debug_info(
-        [LINUX_DIR / "sbx"]
-        + [LINUX_DIR / library.name for library in libraries]
+        [LINUX_DIR / "sbx", game_dir / "sbx_pc"]
+        + [game_dir / library.name for library in libraries]
     )
-
-    create_run_sh(LINUX_DIR)
 
     remove_path(LINUX_TAR)
 
-    executables = {"sbx", "run.sh"}
+    executables = {"sbx", "sbx_pc"}
 
     with tarfile.open(LINUX_TAR, mode="w:gz", compresslevel=9) as archive:
         for item in sorted(LINUX_DIR.rglob("*")):
@@ -398,7 +367,7 @@ def package_linux() -> bool:
                 arcname=item.relative_to(LINUX_DIR).as_posix(),
             )
             executable = (
-                item.name in executables or item.suffix == ".so"
+                item.name in executables or ".so" in item.suffixes
             )
             info.mode = 0o755 if executable else 0o644
             info.uid = info.gid = 0
@@ -415,12 +384,20 @@ def package_linux() -> bool:
 # Assets ZIP
 # ------------------------------------------------------------
 
+# Our content, where it goes in the game folder (unpacked over a release).
+CONTENT = [
+    (PATCH_DATA, f"{GAME_FOLDER}/PATCH_DATA"),
+    (ADDON_DATA, f"{GAME_FOLDER}/ADDON_DATA"),
+    (REMAP, f"{GAME_FOLDER}/ASSETS/REMAP"),
+]
+
+
 def add_assets_to_zip(
     archive: zipfile.ZipFile,
     source: Path,
     archive_folder: str,
 ) -> None:
-    """Add files under assets/<archive_folder>/ to the ZIP."""
+    """Add the files under source to the ZIP under archive_folder."""
     for item in sorted(source.rglob("*")):
         if item.is_symlink():
             raise RuntimeError(
@@ -430,17 +407,13 @@ def add_assets_to_zip(
         if not item.is_file():
             continue
 
-        relative = item.relative_to(source)
+        relative = item.relative_to(source).as_posix()
 
-        archive_name = (
-            Path("assets") / archive_folder / relative
-        ).as_posix()
-
-        archive.write(item, archive_name)
+        archive.write(item, f"{archive_folder}/{relative}")
 
 
 def package_assets() -> None:
-    """Create the versioned assets ZIP."""
+    """Create the versioned assets ZIP, laid out to unpack over a release."""
     print("\nPackaging assets...")
 
     remove_path(ASSETS_ZIP)
@@ -451,104 +424,69 @@ def package_assets() -> None:
         compression=zipfile.ZIP_DEFLATED,
         compresslevel=9,
     ) as archive:
-        add_assets_to_zip(
-            archive,
-            PATCH_DATA,
-            "PATCH_DATA",
-        )
-
-        add_assets_to_zip(
-            archive,
-            ADDON_DATA,
-            "ADDON_DATA",
-        )
+        for source, folder in CONTENT:
+            # REMAP holds the launcher's ITC install tables (itc_build_map.xml,
+            # itc_image_map.tsv); without it only SBX discs install.
+            if source.is_dir():
+                add_assets_to_zip(archive, source, folder)
 
     print(f"Created: {ASSETS_ZIP}")
-
-
-# ------------------------------------------------------------
-# Test deployment cleanup
-# ------------------------------------------------------------
-
-def clean_test_directory() -> None:
-    """
-    Clean the existing test deployment while preserving:
-      assets/DATA/
-      assets/$SystemUpdate/
-      assets/default.xex
-
-    The contents of DATA and $SystemUpdate are not modified.
-    """
-    print("\nCleaning test deployment...")
-
-    if not TEST_DIR.is_dir():
-        raise NotADirectoryError(TEST_DIR)
-
-    if not TEST_ASSETS.is_dir():
-        raise NotADirectoryError(TEST_ASSETS)
-
-    # Remove everything in the deployment root except assets/.
-    for item in TEST_DIR.iterdir():
-        if item.name.lower() == "assets":
-            continue
-
-        print(f"Removing: {item}")
-        remove_path(item)
-
-    # Remove everything inside assets except the three preserved items.
-    for item in TEST_ASSETS.iterdir():
-        if item.name.lower() in PRESERVED_ITEMS:
-            print(f"Preserving: {item}")
-            continue
-
-        print(f"Removing: {item}")
-        remove_path(item)
-
-    # Verify that the preserved game data still exists.
-    assert (TEST_ASSETS / "default.xex").is_file()
-    assert (TEST_ASSETS / "DATA").is_dir()
-    assert (TEST_ASSETS / "$SystemUpdate").is_dir()
 
 
 # ------------------------------------------------------------
 # Test deployment
 # ------------------------------------------------------------
 
+def clean_test_directory() -> None:
+    """
+    Remove what a release puts in the test install, keeping its disc
+    install: SBX/ASSETS (all but REMAP) and SBX/install.xml. Anything
+    else (the old flat layout's assets/, for one) is left alone.
+    """
+    print("\nCleaning test deployment...")
+
+    TEST_GAME.mkdir(parents=True, exist_ok=True)
+
+    for name in ("sbx.exe", "SDL3rd.dll", "LAUNCHER"):
+        path = TEST_DIR / name
+        if path.exists():
+            print(f"Removing: {path}")
+            remove_path(path)
+
+    for item in TEST_GAME.iterdir():
+        if item.name in ("ASSETS", "install.xml"):
+            continue
+
+        print(f"Removing: {item}")
+        remove_path(item)
+
+    remove_path(TEST_GAME / "ASSETS" / "REMAP")
+
+    if (TEST_DIR / "assets").exists():
+        print(
+            f"Note: {TEST_DIR / 'assets'} is the old layout's game data; the "
+            "launcher doesn't use it (install from a disc instead)."
+        )
+
+
 def deploy_test_build() -> None:
-    """Deploy the release files and source assets to release_test/sbx."""
+    """Deploy the Windows release and our content to release_test/sbx."""
     print("\nDeploying test build...")
 
-    TEST_DIR.mkdir(parents=True, exist_ok=True)
-    TEST_ASSETS.mkdir(parents=True, exist_ok=True)
+    TEST_GAME.mkdir(parents=True, exist_ok=True)
 
-    # Copy the packaged executable, DLLs, launchers, settings and eos/.
-    for item in sorted(WIN_DIR.iterdir()):
-        if item.is_symlink():
-            raise RuntimeError(
-                f"Refusing to deploy symlink: {item}"
-            )
+    copy_file(WIN_DIR / "sbx.exe", TEST_DIR / "sbx.exe")
+    copy_file(WIN_DIR / "SDL3rd.dll", TEST_DIR / "SDL3rd.dll")
+    copy_tree_contents(WIN_DIR / "LAUNCHER", TEST_DIR / "LAUNCHER")
+    copy_tree_contents(WIN_DIR / GAME_FOLDER, TEST_GAME)
 
-        if item.is_file():
-            shutil.copy2(item, TEST_DIR / item.name)
+    # Copies, not links: the test install is what a player unpacks.
+    for source, folder in CONTENT:
+        if source.is_dir():
+            copy_tree_contents(source, TEST_DIR / folder)
 
-        elif item.is_dir():
-            copy_tree_contents(item, TEST_DIR / item.name)
-
-    copy_tree_contents(
-        PATCH_DATA,
-        TEST_ASSETS / "PATCH_DATA",
-    )
-
-    # Copy ADDON_DATA normally.
-    copy_tree_contents(
-        ADDON_DATA,
-        TEST_ASSETS / "ADDON_DATA",
-    )
-
-    # Ensure the preserved game files/directories still exist.
-    assert (TEST_ASSETS / "default.xex").is_file()
-    assert (TEST_ASSETS / "DATA").is_dir()
-    assert (TEST_ASSETS / "$SystemUpdate").is_dir()
+    if not (TEST_GAME / "install.xml").is_file():
+        print("No disc install yet: open sbx.exe and install from a disc.")
 
     print(f"Test deployment ready: {TEST_DIR}")
 
@@ -584,7 +522,7 @@ def main() -> int:
         print("Linux:         skipped (no Linux build)")
     print(f"Assets ZIP:    {ASSETS_ZIP}")
     print(f"Test build:    {TEST_DIR}")
-    print(f"Launcher:      {TEST_DIR / 'run.bat'}")
+    print(f"Launcher:      {TEST_DIR / 'sbx.exe'}")
 
     return 0
 

@@ -11,11 +11,13 @@
 #include "debug/frame_state_diff.h"
 #include "guest.h"
 #include "hooks/intro_movie.h"
+#include "hooks/native_calls.h"
 #include "online/tick_sync.h"
 #include "subtick/car_transforms.h"
 #include "subtick/frame_pacer.h"
 #include "subtick/game_messages.h"
 #include "subtick/input.h"
+#include "subtick/tick_tags.h"
 
 #ifdef SBX_RENDERER
 #include "renderer/debug_camera.h"
@@ -23,13 +25,12 @@
 #include "renderer/renderer.h"
 #endif
 
-#include <fmt/format.h>
-#include <rex/logging.h>
 
 #include <cmath>
 #include <cstring>
 #include <set>
 #include <string>
+#include <format>
 
 SBX_SETTING_DECLARE(bool, log_camera_cuts);
 SBX_SETTING_DECLARE(bool, reset_effects_on_camera_cut);
@@ -57,6 +58,8 @@ constexpr uint32_t kCameraPasses = 21;
 // The camera pass the last list was drawn with (0: none), for the debug
 // camera.
 uint32_t g_frame_camera_pass = 0;
+// The rear-view mirror's camera pass the last list was drawn with (0: none).
+uint32_t g_frame_mirror_pass = 0;
 
 renderer::ListCamera CaptureListCamera(uint8_t* base) {
   renderer::ListCamera camera;
@@ -66,6 +69,7 @@ renderer::ListCamera CaptureListCamera(uint8_t* base) {
   }
   const uint32_t pass = camera.in_race ? kMainCamera : subtick::CarTransforms_MenuSceneCamera();
   g_frame_camera_pass = pass;
+  g_frame_mirror_pass = 0;
   if (pass == 0) {
     return camera;
   }
@@ -99,7 +103,7 @@ renderer::ListCamera CaptureListCamera(uint8_t* base) {
         continue;
       }
       const float aspect = std::fabs(projection[5] / projection[0]);
-      candidates += fmt::format(" {} (aspect {:.2f}, P00 {:.3f})", index, aspect, projection[0]);
+      candidates += std::format(" {} (aspect {:.2f}, P00 {:.3f})", index, aspect, projection[0]);
       if (!camera.mirror_valid && std::fabs(aspect - 4.0f) < 0.05f) {
         camera.mirror_valid = true;
         std::memcpy(camera.mirror_projection, projection, sizeof(projection));
@@ -111,18 +115,44 @@ renderer::ListCamera CaptureListCamera(uint8_t* base) {
         };
         read_pass(kCameraView, camera.mirror_view);
         read_pass(kCameraViewProjection, camera.mirror_view_projection);
+        g_frame_mirror_pass = address;
         candidates += " <- mirror";
       }
     }
     if (logged_sets.size() < 8 && logged_sets.insert(candidates).second) {
-      SBX_REXLOG_INFO_IF(log_camera_cuts,
-                         "race camera passes with a perspective projection:{}",
-                         candidates.empty() ? std::string(" none") : candidates);
+      SBX_LOG_INFO_IF(log_camera_cuts,
+                      "race camera passes with a perspective projection:{}",
+                      candidates.empty() ? std::string(" none") : candidates);
     }
   }
   return camera;
 }
 #endif
+
+// Tick replay draws the frames between this pass's tick and the next from
+// its list: the pass was picked as a tick with no render-only passes after.
+bool g_pass_between_ticks = false;
+// Tick replay: the wait for the next tick happens after the next frame's
+// kick (FramePacer_AfterFrameKick) instead of at the pass's end, so the list
+// just recorded is drawn at once rather than a tick later.
+bool g_tick_wait_after_kick = false;
+
+void ReleaseTick(subtick::FramePacer& pacer) {
+  pacer.WaitForNextTick();
+  pacer.OnTickReleased();
+  pacer.OnFrameStarted();
+}
+
+// Whether tick replay draws the frames between ticks (the render thread's
+// own loop is running): the main loop then runs ticks only.
+bool DrawsBetweenTicks() {
+#ifdef SBX_RENDERER
+  return subtick::TickReplay_Mode() == subtick::TickReplayMode::kOn &&
+         renderer::Renderer_BetweenTicksLoop();
+#else
+  return false;
+#endif
+}
 
 #ifdef SBX_RENDERER
 // The debug camera (renderer/debug_camera.h) at a pass's start: a toggle
@@ -161,6 +191,12 @@ void DebugCameraPass(uint8_t* base) {
 void PaceNextPass(PPCContext& ctx, uint8_t* base) {
   subtick::CarTransforms_EndFrame(base);
   subtick::FramePacer& pacer = subtick::GetFramePacer();
+  if (g_tick_wait_after_kick) {
+    // No kick since the last pass asked (the frame driver didn't run): the
+    // tick it skipped is waited for here.
+    g_tick_wait_after_kick = false;
+    ReleaseTick(pacer);
+  }
   bool finished_logic_pass = !subtick::GameMessages_IsRenderOnlyPass();
   subtick::GameMessages_OnPassFinished(base);
   if (finished_logic_pass) {
@@ -171,6 +207,7 @@ void PaceNextPass(PPCContext& ctx, uint8_t* base) {
   DebugCameraPass(base);
 #endif
   bool render_only;
+  bool between_ticks = false;
   if (pacer.paused()) {
     // The debug camera: frames only, no ticks.
     pacer.WaitForPausedFrame();
@@ -181,6 +218,13 @@ void PaceNextPass(PPCContext& ctx, uint8_t* base) {
     pacer.WaitForNextTick();
     pacer.OnTickReleased();
     render_only = true;
+  } else if ((subtick::GameMessages_InRace() || subtick::GameMessages_MenusSettled()) &&
+             DrawsBetweenTicks()) {
+    // Tick replay: ticks only; the render thread draws the frames between.
+    // The tick is waited for after the next frame's kick.
+    g_tick_wait_after_kick = true;
+    render_only = false;
+    between_ticks = true;
   } else if (subtick::GameMessages_InRace()) {
     render_only = pacer.WaitForNextFrame();  // false once the next tick is due
   } else if (subtick::GameMessages_MenusSettled()) {
@@ -189,10 +233,13 @@ void PaceNextPass(PPCContext& ctx, uint8_t* base) {
     pacer.WaitForNextTick();
     render_only = false;
   }
-  if (!render_only) {
-    pacer.OnTickReleased();
+  if (!g_tick_wait_after_kick) {
+    if (!render_only) {
+      pacer.OnTickReleased();
+    }
+    pacer.OnFrameStarted();
   }
-  pacer.OnFrameStarted();
+  g_pass_between_ticks = between_ticks;
   subtick::GameMessages_SetRenderOnlyPass(render_only);
   debug::FrameStateDiff_OnPassStart(base, render_only, subtick::GameMessages_InRace());
   if (render_only && !pacer.paused()) {
@@ -202,15 +249,36 @@ void PaceNextPass(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace
 
+void subtick::FramePacer_AfterFrameKick() {
+  GetFramePacer().OnFrameKicked();
+  if (!g_tick_wait_after_kick) {
+    return;
+  }
+  g_tick_wait_after_kick = false;
+  ReleaseTick(GetFramePacer());
+}
+
 // Renderer::WaitForFrame (sub_82092E60): r3 = renderer, main thread. The
 // pass's command list is handed over first.
 extern "C" REX_FUNC(sub_82092E60) {
   REX_FUNC_PROLOGUE();
 #ifdef SBX_RENDERER
-  renderer::Renderer_OnListHandedOver(!subtick::GameMessages_IsRenderOnlyPass(),
-                                    CaptureListCamera(base));
+  {
+    // While the debug camera holds the game (no ticks), tick replay takes
+    // each pass's list as a tick's: kept and drawn as it is, one path.
+    const bool logic_pass =
+        !subtick::GameMessages_IsRenderOnlyPass() ||
+        (subtick::GetFramePacer().paused() &&
+         subtick::TickReplay_Mode() == subtick::TickReplayMode::kOn);
+    const renderer::ListCamera camera = CaptureListCamera(base);
+    // Tick replay's tags and the blend's ends (null when off).
+    std::shared_ptr<const subtick::TickListInfo> info = subtick::TickTags_TakeList(
+        ctx, base, logic_pass, camera.in_race, g_frame_camera_pass, g_frame_mirror_pass,
+        g_pass_between_ticks && !subtick::GameMessages_IsRenderOnlyPass());
+    renderer::Renderer_OnListHandedOver(logic_pass, camera, std::move(info));
+  }
 #endif
-  __imp__sub_82092E60(ctx, base);
+  hooks::NativeFramework_WaitForFrame(ctx, base);
   if (!SBX_GET(subtick)) {
 #ifdef SBX_RENDERER
     subtick::GameMessages_OnPassFinished(base);  // tells when a race ends
@@ -247,7 +315,7 @@ extern "C" REX_FUNC(sub_82092E60) {
 extern "C" REX_FUNC(sub_82091FB0) {
   REX_FUNC_PROLOGUE();
   renderer::Renderer_OnReplayStart();
-  __imp__sub_82091FB0(ctx, base);
+  hooks::NativeFramework_DrawFrame(ctx, base);
   renderer::Renderer_EndFrame();
 }
 #endif

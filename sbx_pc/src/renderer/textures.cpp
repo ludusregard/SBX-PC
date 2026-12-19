@@ -3,6 +3,7 @@
 
 #include "renderer/buffers.h"
 #include "renderer/gpu_memory.h"
+#include "renderer/host_textures.h"
 #include "renderer/replaced_textures.h"
 #include "renderer/state.h"
 
@@ -19,8 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <fmt/format.h>
-#include <rex/graphics/xenos.h>
+#include "renderer/gpu_defs.h"
 #include "base/hash.h"
 #include "base/log.h"
 #include "base/settings.h"
@@ -28,6 +28,7 @@
 #include <emmintrin.h>
 #if defined(__SSSE3__)
 #include <tmmintrin.h>
+#include <format>
 #endif
 
 SBX_SETTING_DECLARE(bool, native_renderer_log_details);  // renderer/renderer.cpp
@@ -46,7 +47,6 @@ namespace {
 std::atomic<uint64_t> g_races_left{0};
 }  // namespace
 
-namespace xenos = rex::graphics::xenos;
 
 namespace {
 
@@ -81,8 +81,8 @@ struct Format {
 
 // The formats this game's textures use, and some neighbors. Packed formats
 // store X in the lowest bits, as Vulkan's PACK formats named from A down to R do.
-bool GetFormat(xenos::TextureFormat guest, Format& out) {
-  using F = xenos::TextureFormat;
+bool GetFormat(guest_gpu::TextureFormat guest, Format& out) {
+  using F = guest_gpu::TextureFormat;
   switch (guest) {
     case F::k_8:
       out = {gpu::Format::kR8Unorm, 1, 1, 1, 1};
@@ -148,8 +148,8 @@ bool GetFormat(xenos::TextureFormat guest, Format& out) {
   }
 }
 
-xenos::xe_gpu_texture_fetch_t ToFetch(const uint32_t words[6]) {
-  xenos::xe_gpu_texture_fetch_t fetch;
+guest_gpu::TextureFetch ToFetch(const uint32_t words[6]) {
+  guest_gpu::TextureFetch fetch;
   std::memcpy(&fetch, words, sizeof(fetch));
   return fetch;
 }
@@ -166,13 +166,13 @@ struct Layout {
   bool cube;
 };
 
-bool GetLayout(const xenos::xe_gpu_texture_fetch_t& fetch, Layout& out) {
+bool GetLayout(const guest_gpu::TextureFetch& fetch, Layout& out) {
   switch (fetch.dimension) {
-    case xenos::DataDimension::k2DOrStacked:
+    case guest_gpu::DataDimension::k2DOrStacked:
       out.layers = fetch.stacked ? fetch.size_2d.stack_depth + 1 : 1;
       out.cube = false;
       break;
-    case xenos::DataDimension::kCube:
+    case guest_gpu::DataDimension::kCube:
       out.layers = 6;
       out.cube = true;
       break;
@@ -307,19 +307,19 @@ uint32_t LevelEnd(const Layout& layout, const Format& format, uint32_t level) {
          (p.x + width_blocks) * format.bytes_per_block;
 }
 
-void SwapEndian(uint8_t* data, size_t size, xenos::Endian endian) {
+void SwapEndian(uint8_t* data, size_t size, guest_gpu::Endian endian) {
   size_t i = 0;
 #if defined(__SSSE3__)
   // 16 bytes a shuffle; the scalar loops below finish the tail.
   __m128i shuffle;
   switch (endian) {
-    case xenos::Endian::k8in16:
+    case guest_gpu::Endian::k8in16:
       shuffle = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
       break;
-    case xenos::Endian::k8in32:
+    case guest_gpu::Endian::k8in32:
       shuffle = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
       break;
-    case xenos::Endian::k16in32:
+    case guest_gpu::Endian::k16in32:
       shuffle = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
       break;
     default:
@@ -331,18 +331,18 @@ void SwapEndian(uint8_t* data, size_t size, xenos::Endian endian) {
   }
 #endif
   switch (endian) {
-    case xenos::Endian::k8in16:
+    case guest_gpu::Endian::k8in16:
       for (; i + 2 <= size; i += 2) {
         std::swap(data[i], data[i + 1]);
       }
       break;
-    case xenos::Endian::k8in32:
+    case guest_gpu::Endian::k8in32:
       for (; i + 4 <= size; i += 4) {
         std::swap(data[i], data[i + 3]);
         std::swap(data[i + 1], data[i + 2]);
       }
       break;
-    case xenos::Endian::k16in32:
+    case guest_gpu::Endian::k16in32:
       for (; i + 4 <= size; i += 4) {
         std::swap(data[i], data[i + 2]);
         std::swap(data[i + 1], data[i + 3]);
@@ -391,8 +391,8 @@ uint32_t OutBytesPerBlock(const Format& f) {
 // One level of one layer of a texture from guest memory, untiled,
 // byte-swapped and converted into the host format's blocks, rows packed:
 // width_blocks x height_blocks x OutBytesPerBlock bytes at `out`.
-void ReadSubresource(const uint8_t* base, const Layout& l, const Format& f, xenos::Endian endian,
-                     uint32_t level, uint32_t layer, uint8_t* out) {
+void ReadSubresource(const uint8_t* base, const Layout& l, const Format& f,
+                     guest_gpu::Endian endian, uint32_t level, uint32_t layer, uint8_t* out) {
   uint32_t out_bytes_per_block = OutBytesPerBlock(f);
   uint32_t bytes_per_block_log2 = std::countr_zero(f.bytes_per_block);
   Placement p = Place(l, f, level);
@@ -549,7 +549,7 @@ struct TextureCache::State {
     uint32_t fetch_words[6] = {};  // a resolve destination's (ResolveSeeds)
     Layout layout{};
     Format format{};
-    xenos::Endian endian = xenos::Endian::kNone;
+    guest_gpu::Endian endian = guest_gpu::Endian::kNone;
     gpu::Texture* image = nullptr;
     uint64_t memory_size = 0;
     // With --log_gpu_memory: the second (State::now_s) it was last looked up
@@ -650,7 +650,9 @@ struct TextureCache::State {
   // Drops a loaded texture so it's made again with or without its redraw.
   void Forget(Texture& t);
   uint64_t replacement_generation = 0;
+  uint64_t host_generation = 0;  // host_textures::Generation()
   void DestroyRetired();
+  uint64_t views_destroyed = 0;  // DestroyRetired's destroys (TextureCache::views_destroyed)
 
   // --log_gpu_memory: seconds since start, and what new textures
   // overlapped, logged every 5 s.
@@ -680,7 +682,7 @@ struct TextureCache::State {
 std::string WriteCallers(const std::map<uint32_t, uint64_t>& callers) {
   std::string text;
   for (auto& [caller, count] : callers) {
-    text += fmt::format(" {:08X}={}", caller, count);
+    text += std::format(" {:08X}={}", caller, count);
   }
   return text.empty() ? " none" : text;
 }
@@ -721,7 +723,7 @@ void TextureCache::State::LogFirstLoad(const Texture& t) {
     SBX_LOG_INFO("renderer: texture writes: {:08X} ({}x{}, {} bytes) first loaded with "
                  "{} bytes written by memcpy{}",
                  address, t.layout.width, t.layout.height, size, bytes,
-                 bytes ? fmt::format(" (first from {:08X})", first_caller) : std::string());
+                 bytes ? std::format(" (first from {:08X})", first_caller) : std::string());
   }
 }
 
@@ -731,7 +733,7 @@ void TextureCache::State::LogUnrecordedChange(uint8_t* base, const Texture& t) {
   uint32_t address = t.layout.base_address ? t.layout.base_address : t.layout.mip_address;
   auto& [count, text] = writes.unrecorded_by[address];
   if (!count++) {
-    text = fmt::format("{}x{} format {} levels {}-{}", t.layout.width, t.layout.height,
+    text = std::format("{}x{} format {} levels {}-{}", t.layout.width, t.layout.height,
                        gpu::FormatName(t.format.format), t.layout.min_level, t.layout.max_level);
   }
   auto [start, range_size] = t.ranges[0].second ? t.ranges[0] : t.ranges[1];
@@ -786,9 +788,10 @@ bool TextureCache::State::CreateTexture(Texture& t) {
   desc.layers = l.layers;
   desc.usage = t.resolved
                    ? gpu::kTextureSampled | gpu::kTextureColorTarget | gpu::kTextureCopySource |
-                         gpu::kTextureCopyDest  // the glow history put back (passes.cpp)
+                         gpu::kTextureCopyDest  // the glow history put back (passes*.cpp)
                    : gpu::kTextureSampled | gpu::kTextureCopyDest;
   t.image = device->CreateTexture(desc);
+  g_frame_costs.texture_creates++;
   if (!t.image) {
     SBX_LOG_ERROR("renderer: texture {}x{} format {}: can't be made", l.width, l.height,
                   gpu::FormatName(t.format.format));
@@ -1018,6 +1021,22 @@ bool SameReplacement(const std::shared_ptr<const replaced::Entry>& a,
          a->offset == b->offset;
 }
 
+// A redraw for the fetch constant: a host texture (host_textures.h), else
+// the texture library's.
+std::shared_ptr<const replaced::Entry> MatchRedraw(uint8_t* base, const uint32_t fetch[6]) {
+  if (auto entry = host_textures::Match(base, fetch)) {
+    return entry;
+  }
+  return replaced::Match(base, fetch);
+}
+
+std::shared_ptr<const replaced::Image> LoadRedraw(const replaced::Entry& entry) {
+  if (auto image = host_textures::ImageOf(entry)) {
+    return image;
+  }
+  return replaced::Load(entry);
+}
+
 }  // namespace
 
 TextureCache::TextureCache() : state_(std::make_unique<State>()) {}
@@ -1056,6 +1075,12 @@ void TextureCache::BeginFrame(uint32_t frame_index) {
     s.LogWriteSummary();
   }
   s.DestroyRetired();
+  // Tick replay's frames between ticks draw the tick's textures: the game's
+  // writes since (the next tick's, maybe half done) wait for the next tick
+  // frame.
+  if (hold_writes_) {
+    return;
+  }
   s.log_memory = SBX_GET(log_gpu_memory);
   if (s.log_memory) {
     s.now_s = uint32_t(std::chrono::duration_cast<std::chrono::seconds>(
@@ -1104,6 +1129,25 @@ void TextureCache::BeginFrame(uint32_t frame_index) {
                       "texture library: the texture at {:08X} ({}x{}) was made before its game texture was "
                       "registered; made again",
                       page << 12, t->layout.width, t->layout.height);
+      s.Forget(*t);
+      generation_++;
+    }
+  }
+  // Host textures made or dropped: kept answers may be stale, and textures
+  // made at their pages are made again.
+  if (uint64_t g = host_textures::Generation(); g != s.host_generation) {
+    s.host_generation = g;
+    generation_++;
+    sampler_generation_++;
+  }
+  for (uint32_t page : host_textures::TakeChanged()) {
+    std::vector<State::Texture*> found;
+    for (auto& [key, t] : s.textures) {
+      if (t.layout.base_address >> 12 == page) {
+        found.push_back(&t);
+      }
+    }
+    for (State::Texture* t : found) {
       s.Forget(*t);
       generation_++;
     }
@@ -1159,7 +1203,7 @@ void TextureCache::State::LogAges() {
   }
   std::string ages;
   for (size_t i = 0; i < 5; i++) {
-    ages += fmt::format("{}{} {} ({:.1f} MB)", i ? ", " : "", kNames[i], counts[i],
+    ages += std::format("{}{} {} ({:.1f} MB)", i ? ", " : "", kNames[i], counts[i],
                         bytes[i] / 1048576.0);
   }
   SBX_LOG_INFO("renderer: textures by time since drawn: {}; new {}, {} overlapping "
@@ -1303,6 +1347,7 @@ void TextureCache::State::DestroyRetired() {
     return frame_number >= r.frame_number + frames.size();
   });
   for (Retired& r : std::span(retired.begin(), due)) {
+    views_destroyed += r.views.size();
     for (gpu::TextureView* view : r.views) {
       device->Destroy(view);
     }
@@ -1311,6 +1356,10 @@ void TextureCache::State::DestroyRetired() {
     gpu_memory::Freed(r.kind, r.memory_size);
   }
   retired.erase(retired.begin(), due);
+}
+
+uint64_t TextureCache::views_destroyed() const {
+  return state_->views_destroyed;
 }
 
 TextureCache::GenerationEvents TextureCache::TakeGenerationEvents() {
@@ -1436,8 +1485,8 @@ gpu::TextureView* TextureCache::LookUpView(uint8_t* base, const uint32_t fetch_w
                                            gpu::ViewType view_type, bool& cacheable) {
   State& s = *state_;
   cacheable = false;
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
-  if (fetch.type != xenos::FetchConstantType::kTexture) {
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
+  if (fetch.type != guest_gpu::FetchConstantType::kTexture) {
     s.stats.unsupported++;
     return nullptr;
   }
@@ -1470,9 +1519,10 @@ gpu::TextureView* TextureCache::LookUpView(uint8_t* base, const uint32_t fetch_w
   TextureKey key = KeyOf(fetch_words);
   auto it = s.textures.find(key);
   // Memory written: made again if that changes whether a redraw applies; a
-  // redraw that still applies needs no reload.
-  if (it != s.textures.end() && it->second.changed) {
-    auto entry = replaced::Match(base, fetch_words);
+  // redraw that still applies needs no reload. Not in a frame between ticks:
+  // it draws what the tick drew.
+  if (it != s.textures.end() && it->second.changed && !hold_writes_) {
+    auto entry = MatchRedraw(base, fetch_words);
     if (!SameReplacement(entry, it->second.replacement)) {
       s.Forget(it->second);
       generation_++;
@@ -1491,8 +1541,13 @@ gpu::TextureView* TextureCache::LookUpView(uint8_t* base, const uint32_t fetch_w
       return nullptr;
     }
     t.endian = fetch.endianness;
-    if (auto entry = replaced::Match(base, fetch_words)) {
-      auto image = replaced::Load(*entry);
+    if (auto entry = MatchRedraw(base, fetch_words)) {
+      std::shared_ptr<const replaced::Image> image;
+      {
+        ScopedCost cost(g_frame_costs.redraw_ns);
+        g_frame_costs.redraws++;
+        image = LoadRedraw(*entry);
+      }
       uint64_t needed = 0;
       for (size_t size : image ? image->level_sizes : std::vector<size_t>{}) {
         needed += Align(uint32_t(size), 16);
@@ -1507,8 +1562,8 @@ gpu::TextureView* TextureCache::LookUpView(uint8_t* base, const uint32_t fetch_w
       if (image) {
         t.replacement = std::move(entry);
         t.replacement_image = std::move(image);
-        t.swap_red_blue = fetch.format == xenos::TextureFormat::k_8_8_8_8 ||
-                          fetch.format == xenos::TextureFormat::k_8_8_8_8_AS_16_16_16_16;
+        t.swap_red_blue = fetch.format == guest_gpu::TextureFormat::k_8_8_8_8 ||
+                          fetch.format == guest_gpu::TextureFormat::k_8_8_8_8_AS_16_16_16_16;
       }
     }
     if (!s.CreateTexture(t)) {
@@ -1576,14 +1631,17 @@ gpu::TextureView* TextureCache::LookUpView(uint8_t* base, const uint32_t fetch_w
     if (log_writes) {
       s.LogFirstLoad(t);
     }
-  } else if (t.changed) {
+  } else if (t.changed && !hold_writes_) {
+    // Not in a frame between ticks: a reload the tick put off (staging
+    // full) would read the guest's memory as it is now, maybe the next
+    // tick's writes; it keeps the old contents as the tick drew them.
     uint64_t hash = verify_every_frame_ ? s.Hash(base, t) : 0;
     if (s.Upload(base, t)) {  // else the old contents until it fits
       t.changed = false;
       t.hash = hash;
       t.verified_frame = s.frame_number;
     }
-  } else if (verify_every_frame_ && t.verified_frame != s.frame_number) {
+  } else if (verify_every_frame_ && !hold_writes_ && t.verified_frame != s.frame_number) {
     t.verified_frame = s.frame_number;
     if (uint64_t hash = s.Hash(base, t); hash != t.hash) {
       s.stats.unrecorded++;
@@ -1641,7 +1699,7 @@ gpu::TextureView* TextureCache::State::GetSwizzledView(Texture& t, uint32_t swiz
 bool TextureCache::GetResolveDestination(const uint32_t fetch_words[6], Scale2 scale,
                                          ResolveDestination& out) {
   State& s = *state_;
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   uint32_t page = fetch.base_address & 0x1FFFF;
   uint32_t width = fetch.size_2d.width + 1, height = fetch.size_2d.height + 1;
   uint64_t key = State::ResolveKey(page, scale);
@@ -1662,8 +1720,8 @@ bool TextureCache::GetResolveDestination(const uint32_t fetch_words[6], Scale2 s
     t.resolved = true;
     std::copy(fetch_words, fetch_words + 6, t.fetch_words);
     t.guest_format = uint32_t(fetch.format);
-    if (fetch.format == xenos::TextureFormat::k_24_8 ||
-        fetch.format == xenos::TextureFormat::k_24_8_FLOAT) {
+    if (fetch.format == guest_gpu::TextureFormat::k_24_8 ||
+        fetch.format == guest_gpu::TextureFormat::k_24_8_FLOAT) {
       t.format = {gpu::Format::kR32Float, 1, 1, 4, 1};  // depth, as the translator samples it
     } else if (!GetFormat(fetch.format, t.format) || t.format.block_width != 1 ||
                t.format.conversion != Conversion::kNone) {
@@ -1684,8 +1742,8 @@ bool TextureCache::GetResolveDestination(const uint32_t fetch_words[6], Scale2 s
         "renderer: resolve destination at {:08X}: format {} {}x{} (host format {}, "
         "{}x{}, scale {})",
         page << 12, t.guest_format, width, height, gpu::FormatName(t.format.format), t.host_width,
-        t.host_height, scale.x == scale.y ? fmt::format("{}", scale.x)
-                                          : fmt::format("{}x{}", scale.x, scale.y));
+        t.host_height, scale.x == scale.y ? std::format("{}", scale.x)
+                                          : std::format("{}x{}", scale.x, scale.y));
     size_t held = s.resolved.size();
     s.RetireMovedResolveDestinations(t);
     if (s.resolved.size() != held) {
@@ -1724,7 +1782,7 @@ uint64_t TextureCache::mismatched_total() const {
 bool TextureCache::DecodeGuest(uint8_t* base, const uint32_t fetch_words[6],
                                std::vector<uint8_t>& out, gpu::Format& format, uint32_t& width,
                                uint32_t& height) {
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   Layout l;
   Format f;
   if (!GetLayout(fetch, l) || !l.base_address || !GetFormat(fetch.format, f) ||
@@ -1755,21 +1813,21 @@ bool TextureCache::DecodeGuest(uint8_t* base, const uint32_t fetch_words[6],
 
 bool TextureCache::IsResolved(const uint32_t fetch_words[6]) const {
   const State& s = *state_;
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   auto r = s.current.find(fetch.base_address & 0x1FFFF);
   return r != s.current.end() && r->second->loaded;
 }
 
 bool TextureCache::ResolvedWide(const uint32_t fetch_words[6]) const {
   const State& s = *state_;
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   auto r = s.current.find(fetch.base_address & 0x1FFFF);
   return r != s.current.end() && r->second->loaded && r->second->wide;
 }
 
 void TextureCache::SetResolvedWide(const uint32_t fetch_words[6], bool wide) {
   State& s = *state_;
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   if (auto r = s.current.find(fetch.base_address & 0x1FFFF); r != s.current.end()) {
     r->second->wide = wide;
   }
@@ -1777,7 +1835,7 @@ void TextureCache::SetResolvedWide(const uint32_t fetch_words[6], bool wide) {
 
 bool TextureCache::ReadGuest(const uint8_t* base, const uint32_t fetch_words[6],
                              GuestImage& out) {
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   Layout l;
   Format f;
   if (!GetLayout(fetch, l) || !GetFormat(fetch.format, f)) {
@@ -1833,7 +1891,7 @@ gpu::Sampler* TextureCache::GetSampler(const uint32_t fetch_words[6],
 gpu::Sampler* TextureCache::LookUpSampler(const uint32_t fetch_words[6],
                                           const SamplerOverrides& overrides) {
   State& s = *state_;
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   auto pick = [](uint32_t override_value, uint32_t from_fetch, uint32_t use_fetch) {
     return override_value == use_fetch ? from_fetch : override_value;
   };
@@ -1862,19 +1920,19 @@ gpu::Sampler* TextureCache::LookUpSampler(const uint32_t fetch_words[6],
   }
   // A redraw: its own levels (the game texture may have none, and the
   // redraw is minified more).
-  if (auto entry = replaced::Match(nullptr, fetch_words); entry && entry->levels > 1) {
+  if (auto entry = MatchRedraw(nullptr, fetch_words); entry && entry->levels > 1) {
     min_level = 0;
     max_level = entry->levels - 1;
-    if (mip == uint32_t(xenos::TextureFilter::kBaseMap)) {
+    if (mip == uint32_t(guest_gpu::TextureFilter::kBaseMap)) {
       mip = 1;  // linear between levels
     }
   }
-  if (mip == uint32_t(xenos::TextureFilter::kBaseMap) || base_level_only_) {
+  if (mip == uint32_t(guest_gpu::TextureFilter::kBaseMap) || base_level_only_) {
     max_level = min_level;
   }
   uint32_t clamp[3] = {uint32_t(fetch.clamp_x), uint32_t(fetch.clamp_y), uint32_t(fetch.clamp_z)};
-  if (fetch.dimension == xenos::DataDimension::kCube) {
-    clamp[0] = clamp[1] = clamp[2] = uint32_t(xenos::ClampMode::kClampToEdge);
+  if (fetch.dimension == guest_gpu::DataDimension::kCube) {
+    clamp[0] = clamp[1] = clamp[2] = uint32_t(guest_gpu::ClampMode::kClampToEdge);
   }
   uint32_t border = uint32_t(fetch.border_color);
   uint64_t key = uint64_t(mag & 1) | uint64_t(min & 1) << 1 | uint64_t(mip & 3) << 2 |
@@ -1887,16 +1945,16 @@ gpu::Sampler* TextureCache::LookUpSampler(const uint32_t fetch_words[6],
     return sampler;
   }
   auto address_mode = [&](uint32_t mode) {
-    switch (xenos::ClampMode(mode)) {
-      case xenos::ClampMode::kRepeat:
+    switch (guest_gpu::ClampMode(mode)) {
+      case guest_gpu::ClampMode::kRepeat:
         return gpu::AddressMode::kRepeat;
-      case xenos::ClampMode::kMirroredRepeat:
+      case guest_gpu::ClampMode::kMirroredRepeat:
         return gpu::AddressMode::kMirroredRepeat;
-      case xenos::ClampMode::kClampToBorder:
+      case guest_gpu::ClampMode::kClampToBorder:
         return gpu::AddressMode::kClampToBorder;
-      case xenos::ClampMode::kMirrorClampToEdge:
-      case xenos::ClampMode::kMirrorClampToHalfway:
-      case xenos::ClampMode::kMirrorClampToBorder:
+      case guest_gpu::ClampMode::kMirrorClampToEdge:
+      case guest_gpu::ClampMode::kMirrorClampToHalfway:
+      case guest_gpu::ClampMode::kMirrorClampToBorder:
         return s.device->caps().sampler_mirror_clamp_to_edge ? gpu::AddressMode::kMirrorClampToEdge
                                                              : gpu::AddressMode::kMirroredRepeat;
       default:
@@ -1904,7 +1962,7 @@ gpu::Sampler* TextureCache::LookUpSampler(const uint32_t fetch_words[6],
     }
   };
   gpu::SamplerDesc info;
-  bool anisotropic = aniso >= uint32_t(xenos::AnisoFilter::kMax_2_1);
+  bool anisotropic = aniso >= uint32_t(guest_gpu::AnisoFilter::kMax_2_1);
   info.mag = mag == 1 || anisotropic ? gpu::Filter::kLinear : gpu::Filter::kNearest;
   info.min = min == 1 || anisotropic ? gpu::Filter::kLinear : gpu::Filter::kNearest;
   info.mip = mip == 1 ? gpu::MipFilter::kLinear : gpu::MipFilter::kNearest;
@@ -1933,7 +1991,7 @@ uint8_t TextureCache::SwizzledSigns(const uint32_t fetch_words[6]) {
   // As the SDK's texture_util::SwizzleSigns: each result component's sign
   // after the swizzle; constant components take signed only if everything
   // else is signed.
-  xenos::xe_gpu_texture_fetch_t fetch = ToFetch(fetch_words);
+  guest_gpu::TextureFetch fetch = ToFetch(fetch_words);
   uint8_t signs = 0, constant_mask = 0;
   bool any_signed = false, any_not_signed = false;
   for (uint32_t i = 0; i < 4; i++) {
@@ -1944,7 +2002,7 @@ uint8_t TextureCache::SwizzledSigns(const uint32_t fetch_words[6]) {
     }
     uint32_t sign = (fetch.dword_0 >> (2 + 2 * select)) & 3;
     signs |= uint8_t(sign << (2 * i));
-    (sign == uint32_t(xenos::TextureSign::kSigned) ? any_signed : any_not_signed) = true;
+    (sign == uint32_t(guest_gpu::TextureSign::kSigned) ? any_signed : any_not_signed) = true;
   }
   uint32_t constants_sign = 0;
   if (constant_mask == 0b01010101) {
@@ -1955,6 +2013,10 @@ uint8_t TextureCache::SwizzledSigns(const uint32_t fetch_words[6]) {
     constants_sign = 1;
   }
   return uint8_t(signs | constants_sign * constant_mask);
+}
+
+gpu::CommandList* TextureCache::UploadCommands() {
+  return state_->Uploads();
 }
 
 gpu::CommandList* TextureCache::EndUploads() {

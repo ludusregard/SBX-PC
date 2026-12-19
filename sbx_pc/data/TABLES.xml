@@ -1,0 +1,180 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The tables mods edit in Shutokou Battle X's executable image: where each one is and how it's laid out.
+     Addresses and layouts only: no data from the game is in this file. The launcher dumps each table from the
+     player's own disc into ASSETS/TABLES/SBX/<Name>.xml at install (or later with its dump-tables command); the
+     engine reads those files back over the image at start-up (sbx_tables). Format: src/launcher/table_dump.h; the tables: docs/game_data.md,
+     "Tables in the executable". Picked from tools/derex/table_inventory.py's list. -->
+<Tables Schema="1" Endian="big">
+
+  <!-- Cars: by car number (45 cars, then the 16 traffic cars' rows) or by model block. -->
+  <Table Name="CarTires" Count="61" Stride="24"><Build Id="sbx" Address="82003ED8"/>
+    <Field Name="front_rim" Offset="0" Type="s32"/><Field Name="front_width" Offset="4" Type="f32"/>
+    <Field Name="front_aspect_ratio" Offset="8" Type="f32"/><Field Name="rear_rim" Offset="12" Type="s32"/>
+    <Field Name="rear_width" Offset="16" Type="f32"/><Field Name="rear_aspect_ratio" Offset="20" Type="f32"/>
+  </Table>
+  <Table Name="CarWheels" Count="61" Stride="44"><Build Id="sbx" Address="82004490"/>
+    <Field Name="rim" Offset="0" Type="s32"/><Field Name="unknown_4" Offset="4" Type="u32" Count="2"/>
+    <Field Name="caliper_texture" Offset="12" Type="u32"/><Field Name="unknown_16" Offset="16" Type="u32" Count="2"/>
+    <Field Name="unknown_24" Offset="24" Type="f32" Count="2"/><Field Name="unknown_32" Offset="32" Type="u32" Count="2"/>
+    <Field Name="aftermarket_tires" Offset="40" Type="u32"/>
+  </Table>
+  <!-- By model block: the speedometer's and tachometer's marks (Dial::TachometerAngles). -->
+  <Table Name="PaintRecords" Count="45" Stride="48"><Build Id="sbx" Address="82003660"/>
+    <Field Name="speed_ranges" Offset="0" Type="f32" Count="4"/><Field Name="speed_angles" Offset="16" Type="f32" Count="2"/>
+    <Field Name="revs_marks" Offset="24" Type="f32" Count="6"/>
+  </Table>
+  <!-- By model block: the cockpit view's eye and target (car space, x forward, y up). -->
+  <Table Name="CockpitPoints" Count="45" Stride="32"><Build Id="sbx" Address="82608D20"/>
+    <Field Name="eye" Offset="0" Type="f32" Count="4"/><Field Name="target" Offset="16" Type="f32" Count="4"/>
+  </Table>
+  <!-- Two rows per model block (blocks 0-17): the aero part levels a body kit sets, -1 keeps the car's own. -->
+  <Table Name="BodyKits" Count="36" Stride="24"><Build Id="sbx" Address="82009318"/>
+    <Field Name="part_0" Offset="0" Type="s32"/><Field Name="part_2" Offset="4" Type="s32"/>
+    <Field Name="part_3" Offset="8" Type="s32"/><Field Name="part_10" Offset="12" Type="s32"/>
+    <Field Name="part_5" Offset="16" Type="s32"/><Field Name="part_4" Offset="20" Type="s32"/>
+  </Table>
+  <Table Name="AeroSets" Count="36" Stride="24"><Build Id="sbx" Address="82009990"/>
+    <Field Name="parts" Offset="0" Type="s32" Count="6"/>
+  </Table>
+  <!-- Tire grip by tire type (4): two factor pairs (at grade 0 and 4) and a grip per surface (9). -->
+  <Table Name="TireGripFactorsA" Count="4" Stride="8"><Build Id="sbx" Address="825F1450"/>
+    <Field Name="grade_0" Offset="0" Type="f32"/><Field Name="grade_4" Offset="4" Type="f32"/>
+  </Table>
+  <Table Name="TireGripFactorsB" Count="4" Stride="8"><Build Id="sbx" Address="825F1510"/>
+    <Field Name="grade_0" Offset="0" Type="f32"/><Field Name="grade_4" Offset="4" Type="f32"/>
+  </Table>
+  <Table Name="SurfaceGrips" Count="4" Stride="36"><Build Id="sbx" Address="825F1530"/>
+    <Field Name="grip" Offset="0" Type="f32" Count="9"/>
+  </Table>
+  <Table Name="SurfaceGripScale" Count="1" Stride="4"><Build Id="sbx" Address="825F1438"/>
+    <Field Name="scale" Offset="0" Type="f32"/>
+  </Table>
+  <!-- CameraCurve::Load's four curves, 90 values each. -->
+  <Table Name="CameraCurves" Count="4" Stride="360"><Build Id="sbx" Address="825F0E98"/>
+    <Field Name="values" Offset="0" Type="f32" Count="90"/>
+  </Table>
+  <!-- The chase camera's angle in degrees, by view angle. -->
+  <Table Name="ChaseAngles" Count="5" Stride="4"><Build Id="sbx" Address="8200924C"/>
+    <Field Name="degrees" Offset="0" Type="f32"/>
+  </Table>
+
+  <!-- The race HUD's gauges (the main, split screen and alternative HUDs): curves of up to 11 points (x y),
+       and by car id the curve and the dial's picture per class. -->
+  <Table Name="TachCurves" Count="3" Stride="112"><Build Id="sbx" Address="8200CEB0"/>
+    <Field Name="points" Offset="0" Type="f32" Count="22"/><Field Name="max_x" Offset="88" Type="f32"/>
+    <Field Name="min_x" Offset="92" Type="f32"/><Field Name="input" Offset="96" Type="f32"/>
+    <Field Name="output" Offset="100" Type="f32"/><Field Name="unknown_104" Offset="104" Type="f32"/>
+    <Field Name="count" Offset="108" Type="s32"/>
+  </Table>
+  <Table Name="BoostCurve" Count="1" Stride="112"><Build Id="sbx" Address="8200D000"/>
+    <Field Name="points" Offset="0" Type="f32" Count="22"/><Field Name="max_x" Offset="88" Type="f32"/>
+    <Field Name="min_x" Offset="92" Type="f32"/><Field Name="input" Offset="96" Type="f32"/>
+    <Field Name="output" Offset="100" Type="f32"/><Field Name="unknown_104" Offset="104" Type="f32"/>
+    <Field Name="count" Offset="108" Type="s32"/>
+  </Table>
+  <Table Name="TachFaces" Count="72" Stride="16"><Build Id="sbx" Address="8200D070"/>
+    <Field Name="curve" Offset="0" Type="u32"/><Field Name="faces" Offset="4" Type="u32" Count="3"/>
+  </Table>
+  <Table Name="SplitTachCurves" Count="3" Stride="112"><Build Id="sbx" Address="8200F408"/>
+    <Field Name="points" Offset="0" Type="f32" Count="22"/><Field Name="max_x" Offset="88" Type="f32"/>
+    <Field Name="min_x" Offset="92" Type="f32"/><Field Name="input" Offset="96" Type="f32"/>
+    <Field Name="output" Offset="100" Type="f32"/><Field Name="unknown_104" Offset="104" Type="f32"/>
+    <Field Name="count" Offset="108" Type="s32"/>
+  </Table>
+  <Table Name="SplitTachFaces" Count="72" Stride="16"><Build Id="sbx" Address="8200F558"/>
+    <Field Name="curve" Offset="0" Type="u32"/><Field Name="faces" Offset="4" Type="u32" Count="3"/>
+  </Table>
+  <Table Name="AltTachCurves" Count="3" Stride="112"><Build Id="sbx" Address="8200F9E0"/>
+    <Field Name="points" Offset="0" Type="f32" Count="22"/><Field Name="max_x" Offset="88" Type="f32"/>
+    <Field Name="min_x" Offset="92" Type="f32"/><Field Name="input" Offset="96" Type="f32"/>
+    <Field Name="output" Offset="100" Type="f32"/><Field Name="unknown_104" Offset="104" Type="f32"/>
+    <Field Name="count" Offset="108" Type="s32"/>
+  </Table>
+  <Table Name="AltBoostCurve" Count="1" Stride="112"><Build Id="sbx" Address="8200FB30"/>
+    <Field Name="points" Offset="0" Type="f32" Count="22"/><Field Name="max_x" Offset="88" Type="f32"/>
+    <Field Name="min_x" Offset="92" Type="f32"/><Field Name="input" Offset="96" Type="f32"/>
+    <Field Name="output" Offset="100" Type="f32"/><Field Name="unknown_104" Offset="104" Type="f32"/>
+    <Field Name="count" Offset="108" Type="s32"/>
+  </Table>
+  <Table Name="AltTachFaces" Count="72" Stride="16"><Build Id="sbx" Address="8200FBA0"/>
+    <Field Name="curve" Offset="0" Type="u32"/><Field Name="faces" Offset="4" Type="u32" Count="3"/>
+  </Table>
+  <!-- The expressway sign: its two colors, and by zone (0-31) its three panels' pictures (-1 none). -->
+  <Table Name="SignColors" Count="2" Stride="12"><Build Id="sbx" Address="8200D4F0"/>
+    <Field Name="red" Offset="0" Type="s32"/><Field Name="green" Offset="4" Type="s32"/>
+    <Field Name="blue" Offset="8" Type="s32"/>
+  </Table>
+  <Table Name="SignPanels" Count="32" Stride="12"><Build Id="sbx" Address="8200D508"/>
+    <Field Name="pictures" Offset="0" Type="s32" Count="3"/>
+  </Table>
+  <!-- The race screens' 23 movies (BUILD asset ids). -->
+  <Table Name="RaceMovieAssets" Count="23" Stride="4"><Build Id="sbx" Address="8200CE10"/>
+    <Field Name="asset" Offset="0" Type="u32"/>
+  </Table>
+
+  <!-- The vinyl and sticker editors: layouts by car id and page (2 pages, and 8 sticker areas), the sticker
+       picker's groups, and the plate slots on the vinyl sheet. -->
+  <Table Name="PageLayouts" Count="46" Stride="16"><Build Id="sbx" Address="8200C288"/>
+    <Field Name="x" Offset="0" Type="s32"/><Field Name="y" Offset="4" Type="s32"/>
+    <Field Name="size_scale" Offset="8" Type="f32"/><Field Name="position_scale" Offset="12" Type="f32"/>
+  </Table>
+  <Table Name="AreaLayouts" Count="184" Stride="16"><Build Id="sbx" Address="8200B648"/>
+    <Field Name="x" Offset="0" Type="s32"/><Field Name="y" Offset="4" Type="s32"/>
+    <Field Name="size_scale" Offset="8" Type="f32"/><Field Name="position_scale" Offset="12" Type="f32"/>
+  </Table>
+  <Table Name="StickerGroups" Count="6" Stride="12"><Build Id="sbx" Address="8200B508"/>
+    <Field Name="first" Offset="0" Type="s32"/><Field Name="last" Offset="4" Type="s32"/>
+    <Field Name="count" Offset="8" Type="s32"/>
+  </Table>
+  <Table Name="PlateSlots" Count="11" Stride="16"><Build Id="sbx" Address="825F2AA0"/>
+    <Field Name="x" Offset="0" Type="s32"/><Field Name="y" Offset="4" Type="s32"/>
+    <Field Name="width" Offset="8" Type="s32"/><Field Name="height" Offset="12" Type="s32"/>
+  </Table>
+
+  <!-- Rivals: the logo records (movie, name, BUILD asset) and each rival's logo texture (BUILD asset id). -->
+  <Table Name="LogoRecords" Count="25" Stride="12"><Build Id="sbx" Address="8200CA28"/>
+    <Field Name="movie" Offset="0" Type="u32"/><Field Name="name" Offset="4" Type="u32"/>
+    <Field Name="asset" Offset="8" Type="u32"/>
+  </Table>
+  <Table Name="RivalLogoTextures" Count="46" Stride="4"><Build Id="sbx" Address="8200CB58"/>
+    <Field Name="asset" Offset="0" Type="u32"/>
+  </Table>
+
+  <!-- Courses: the course table (24 entries, place x 3 + variant: the header's and the record's addresses),
+       the headers and records it points at (course archive ids and counts, word by word), and the front end's
+       scenes (three BUILD ids and the scene number). -->
+  <Table Name="Courses" Count="24" Stride="8"><Build Id="sbx" Address="825F2E40"/>
+    <Field Name="header" Offset="0" Type="u32" Format="hex"/><Field Name="record" Offset="4" Type="u32" Format="hex"/>
+  </Table>
+  <Table Name="CourseRecords" Count="171" Stride="4"><Build Id="sbx" Address="825F2B94"/>
+    <Field Name="value" Offset="0" Type="u32"/>
+  </Table>
+  <Table Name="FrontEndScenes" Count="6" Stride="16"><Build Id="sbx" Address="82626478"/>
+    <Field Name="view" Offset="0" Type="u32"/><Field Name="blend" Offset="4" Type="u32"/>
+    <Field Name="object" Offset="8" Type="u32"/><Field Name="scenery_row" Offset="12" Type="u32"/>
+  </Table>
+
+  <!-- Menus: the options screen's categories by context (7, -1 ends) and the pause menu's items by kind (6, -1
+       ends). -->
+  <Table Name="OptionsCategories" Count="5" Stride="28"><Build Id="sbx" Address="8200A498"/>
+    <Field Name="categories" Offset="0" Type="s32" Count="7"/>
+  </Table>
+  <Table Name="PauseItems" Count="9" Stride="24"><Build Id="sbx" Address="8200C8A8"/>
+    <Field Name="items" Offset="0" Type="s32" Count="6"/>
+  </Table>
+
+  <!-- Text and data files: the string files' BUILD ids and each file's first string id (then the end), the
+       font pages' ids, and the eight 56-byte data tables' ids. -->
+  <Table Name="StringFileAssets" Count="17" Stride="4"><Build Id="sbx" Address="82007D68"/>
+    <Field Name="asset" Offset="0" Type="u32"/>
+  </Table>
+  <Table Name="StringIdBounds" Count="18" Stride="4"><Build Id="sbx" Address="82007DB0"/>
+    <Field Name="first_id" Offset="0" Type="s32"/>
+  </Table>
+  <Table Name="FontPageAssets" Count="4" Stride="4"><Build Id="sbx" Address="82007BF4"/>
+    <Field Name="asset" Offset="0" Type="u32"/>
+  </Table>
+  <Table Name="DataTableAssets" Count="8" Stride="4"><Build Id="sbx" Address="82606BEC"/>
+    <Field Name="asset" Offset="0" Type="u32"/>
+  </Table>
+</Tables>

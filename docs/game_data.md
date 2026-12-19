@@ -180,6 +180,19 @@ changing an entry in memory after `Archive::Init` changes what's loaded.
 Every caller passes 0 for its optional read size, so the TOC's size is
 always the one read.
 
+The callers write what the request's callback reads after `Archive::Load`
+returns: the serial the callback matches by and a loading state (the car
+model's slots and decals, accessory files, the tuning decal images, camera
+paths, the rival logo's XPR). On the 360's disc a load never finished
+that fast. With the native loader a file from memory, a loose file or a
+fast drive can, and then the callback finds no request or its state is
+overwritten, and the load never ends (a black screen entering a race, a car
+that never shows on the stand). Those callers take an
+`ArchiveCallbackHold` (`game/archive.h`) from the call until their writes
+are done; the loader keeps finished requests' callbacks back while one is
+held. The scenery's `SetVisible` and `SetExpiring` don't store an unchanged
+flags word, since the loader's `MarkLoaded` may change it meanwhile.
+
 Callers that pass a constant id: `sub_820CC048` loads 72-83 (the parameter
 tables below) and `sub_820C9700` sizes them; `sub_821173A8` loads 84, 94,
 95 and 96; `sub_821744D8` loads 22887 (`CAR_SE.XWB`); `sub_8217E1C0` loads
@@ -421,7 +434,7 @@ placeholder mesh (8 bytes) and route (75 bytes).
    objects: 0 and 1 (60 bytes; on only when the manager's +44 and +48
    are set, which races leave at 0), 2 the course set (3,824 bytes, one),
    3 the areas' lights (88 bytes) and 4 the areas' models (560 bytes; at
-   most 16 at a time when streamed, sized by `Scenery::PoolSizes`,
+   most 16 at a time when streamed (64 with `--draw_distance`), sized by `Scenery::PoolSizes`,
    `sub_820F1EC0`).
 4. `CourseSet::Load` (`sub_820F23B0`) loads set file 1 into a block of
    its own and set file 2 into the object; `CourseSet::Parse`
@@ -493,6 +506,44 @@ Control codes inside the strings (as 16-bit units unless noted):
 | `00 20 00 00 00` | End of a ticker reel (the scrolling garage text); required | `\\` |
 | `00 2E 00 00 00` | End of a character bio | `\.\` |
 | `30 00 30 00` | A number filled in at run time (times, stats) | `#\` |
+
+### Unit tags (SBX's own)
+
+Strings::Get (`game/strings_and_font.cpp`) passes every string through
+`game/units.cpp`, so a language pack's text can name units without fixing
+them. A tag is a `{...}` in the text; braces that aren't a tag stay as they
+are. Each resolves per the `units` setting (metric or imperial):
+
+| Tag | Metric | Imperial |
+|---|---|---|
+| `{u:speed}` `{u:dist}` `{u:power}` `{u:torque}` `{u:weight}` | km/h, km, PS, kgm, kg | mph, mi, hp, lb-ft, lb |
+| `{speed:300}` | 300 km/h | 186 mph |
+| `{dist:200}` | 200 km | 124.3 miles |
+| `{power:280}` `{torque:39.6}` `{weight:100}` | 280 PS, 39.6 kgm, 100 kg | 276 hp, 286.4 lb-ft, 220 lb |
+| `{dist:200\|124.3}` | 200 km | 124.3 miles (the figure after `\|`, written by hand) |
+| `{x:400 meters\|a quarter mile}` | 400 meters | a quarter mile (any text) |
+
+Imperial figures in text: distances to one decimal (12.4 miles); speed,
+power, torque and weight to whole numbers, or to one decimal when the
+metric figure has one (`{torque:39.6}`, `{torque:40.0}`). A figure written
+by hand (after `|`, or in `{x:}`) is shown as written: keep it to the same
+rule. The live readouts (HUD speed, spec sheets) have their own rounding.
+Full-width digits stay full-width, and in Japanese the unit follows the
+number with no space (distance: マイル). The `u:` words are the menus' unit labels (746, 748, 749,
+750, 755 and 1983's "OVER" in the EN pack); 747 cc, 756 mm and 757 rpm stay.
+
+A language whose text comes from the disc (Japanese) gets rules instead:
+`ADDON_DATA/LANGUAGE/<code>/UNITS/UNITS.xml` holds
+`<Replace Id="4197" Find="２００km" With="{dist:２００}"/>` lines, read with the
+language at start. With `units` = imperial, each rule replaces the first
+match of `Find` in string `Id` (global id), then the tags resolve; with
+metric they're skipped. `\n` in `Find` or `With` is a line break.
+
+Unit pictures: with `units` = imperial, the texture library reads
+`ADDON_DATA/LANGUAGE/<code>/UNITS/IMPERIAL/IMPERIAL.xml` (and the TOCs it
+names) ahead of the language's TOC ("Texture library"). It lists the
+redraws of the HUD's unit word (`race_ima_com_km` in packs 22604, 22618 and
+22623). The setting is read at start for these; the text follows it live.
 
 ## Font (BUILD 22656, confirmed from the code)
 
@@ -992,6 +1043,82 @@ one of them.
 | 95 | 20-byte entries (`DataTables::Find20` searches it). |
 | 96 | 40-byte entries. |
 
+## Tables in the executable
+
+Most of the game's data is in the archives, but some tables mods want are in
+the executable's image: car tables, the HUD's gauges, the editors' layouts,
+the course table, menu lists and asset id lists. SBX PC never ships their
+values. The launcher dumps them from the player's own disc into
+`ASSETS/TABLES/SBX/<Name>.xml` at install (`sbx --dump-tables` on an existing
+install, `docs/launcher.md`), and the engine writes the files' values back over
+the image before the game starts (`sbx_tables`, on by default). Every reader,
+native or recompiled, sees the files' values, so editing a file changes the
+game; unedited files change nothing.
+
+The layout is `sbx_pc/data/TABLES.xml` (shipped as `SBX/TABLES.xml`):
+addresses, row counts, strides and fields, never values. The file format is
+in `src/launcher/table_dump.h`. A dumped table is one `<Row>` per entry with a
+value per field (several, space-separated, for a field with a count):
+decimal, `0x` hex for fields marked `Format="hex"`, floats as the shortest
+text that reads back to the same float (a NaN as its bits in hex). A field a
+row leaves out keeps the image's value; a file with the wrong row count or a
+value that doesn't fit its type is logged and left out whole. Bytes between
+the named fields are never written. Rows can't be added: a table's size is
+fixed by the code that reads it.
+
+`sbx_pc/tools/derex/table_inventory.py` lists every image address native code
+reads (`tools/derex/table_inventory.tsv`: section, kind, C++ type, element
+size, count where the code shows it, files, and the TABLES.xml table holding
+it) and checks TABLES.xml (tables inside a section, no overlaps, fields inside
+the stride). Run it after native code names new data; a table is picked from
+it when it's data a mod would edit (not code pointers, vtables, runtime
+globals or engine constants).
+
+| Table | Address | Rows x bytes | What |
+|---|---|---|---|
+| `CarTires` | `0x82003ED8` | 61 x 24 | Stock tires by car number (45 cars, then 16 traffic rows): rim, width, aspect ratio, front and rear |
+| `CarWheels` | `0x82004490` | 61 x 44 | Stock wheels by car number: the rim size, caliper texture, aftermarket tires flag, the rest unnamed |
+| `PaintRecords` | `0x82003660` | 45 x 48 | By model block: the speedometer's ranges and angles, the tachometer's marks |
+| `CockpitPoints` | `0x82608D20` | 45 x 32 | By model block: the cockpit view's eye and target |
+| `BodyKits`, `AeroSets` | `0x82009318`, `0x82009990` | 36 x 24 | Two rows per model block 0-17: the aero part levels a body kit and an aero set give (-1 keeps the car's) |
+| `TireGripFactorsA`, `B` | `0x825F1450`, `0x825F1510` | 4 x 8 | By tire type: the grip factor at grades 0 and 4 |
+| `SurfaceGrips` | `0x825F1530` | 4 x 36 | By tire type: the grip on each of the 9 surfaces |
+| `SurfaceGripScale` | `0x825F1438` | 1 x 4 | The grips' scale |
+| `CameraCurves` | `0x825F0E98` | 4 x 360 | CameraCurve::Load's curves, 90 values each |
+| `ChaseAngles` | `0x8200924C` | 5 x 4 | The chase camera's angle (degrees) by view angle |
+| `TachCurves`, `BoostCurve` | `0x8200CEB0`, `0x8200D000` | 3, 1 x 112 | The HUD's gauge curves (`HudCurve`: 11 points, the x range, the point count) |
+| `TachFaces` | `0x8200D070` | 72 x 16 | By car id: the tachometer's curve and its dial picture per class |
+| `SplitTachCurves`, `SplitTachFaces` | `0x8200F408`, `0x8200F558` | 3 x 112, 72 x 16 | The same for the split screen HUD |
+| `AltTachCurves`, `AltBoostCurve`, `AltTachFaces` | `0x8200F9E0`, `0x8200FB30`, `0x8200FBA0` | 3, 1 x 112, 72 x 16 | The same for the other HUD |
+| `SignColors`, `SignPanels` | `0x8200D4F0`, `0x8200D508` | 2, 32 x 12 | The expressway sign's two colors, and by zone its three panels' pictures |
+| `RaceMovieAssets` | `0x8200CE10` | 23 x 4 | The race screens' movies (BUILD ids) |
+| `PageLayouts`, `AreaLayouts` | `0x8200C288`, `0x8200B648` | 46, 184 x 16 | The vinyl and sticker editors' layouts by car id and page (2) or sticker area (8) |
+| `StickerGroups` | `0x8200B508` | 6 x 12 | The sticker picker's groups: first, last, count |
+| `PlateSlots` | `0x825F2AA0` | 11 x 16 | The plate's slots on the vinyl sheet |
+| `LogoRecords`, `RivalLogoTextures` | `0x8200CA28`, `0x8200CB58` | 25 x 12, 46 x 4 | The rival logos: movie, name and BUILD id; each rival's logo texture |
+| `Courses` | `0x825F2E40` | 24 x 8 | The course table: header and record addresses (hex; "The course table" above) |
+| `CourseRecords` | `0x825F2B94` | 171 x 4 | The headers and records the course table points at, word by word (archive ids and counts) |
+| `FrontEndScenes` | `0x82626478` | 6 x 16 | The front end's scenes: three BUILD ids and the scene number |
+| `OptionsCategories` | `0x8200A498` | 5 x 28 | The options screen's categories by context (-1 ends) |
+| `PauseItems` | `0x8200C8A8` | 9 x 24 | The pause menu's items by kind (-1 ends) |
+| `StringFileAssets`, `StringIdBounds` | `0x82007D68`, `0x82007DB0` | 17, 18 x 4 | The string files' BUILD ids, and each file's first string id (then the end) |
+| `FontPageAssets` | `0x82007BF4` | 4 x 4 | The font pages' BUILD ids |
+| `DataTableAssets` | `0x82606BEC` | 8 x 4 | The eight 56-byte data tables' ids (84-96 above) |
+
+Not tables (left out): pointer lists to strings in the image (car and part
+node names, the music banks' names, the loose file paths: a string can't
+grow in place), vtables, runtime globals and constants the code reads.
+Strings would need a fixed-size text field type.
+
+Import Tuner Challenge: the image map and the tables are always SBX's layout
+(ITC's executable is translated at install), so the schema needs only SBX's
+addresses. ITC's own tables (for an ITC engine reading ITC's image) would need
+the same schema with ITC's addresses (`<Build Id="itc">`, from
+`tools/xex_tables/itc_map.py`'s address map), each table's row counts checked
+against ITC's code (its car and course counts differ), and the ITC-only values
+the install table corrects (`REMAP/itc_image_map.tsv`'s `fix` rows) kept in
+mind: a dump from ITC's image would hold ITC's values.
+
 ## Other formats
 
 | Format | Magic | Notes |
@@ -1181,7 +1308,11 @@ How it's drawn:
    the first 4 KiB of the texture's data. The header's address is the
    data's virtual address (0xFC8E8000 for 22591's first logo); the GPU
    reads 0xE0000000-view addresses as physical + 4 KiB (0x1C8E9000), so
-   that is the page registered.
+   that is the page registered. A worker thread then reads the redraw's
+   DDS ahead (`--prefetch_redraws`, on), so the first draw finds it in
+   memory instead of reading it on the render thread: held until a texture
+   takes it, at most 768 MB and 60 s; a draw that needs one being read
+   waits for it.
 3. The texture cache, making a texture whose fetch constant has a
    registered address, format and size, and whose memory still hashes as
    registered, reads the redraw (kept while a texture uses it; a texture
@@ -1361,6 +1492,12 @@ constant in the code, and the models sample it with 0-1 UVs. A larger
 sheet for HD decals would also need the pixel-based parts scaled: the
 quad size in `Vinyl::DrawDecal`, the region table, the 1024 x 1024 check
 in `Vinyl::DrawDecals` and the cleared corner (inferred).
+
+SBX does it on the host instead (`--native_vinyl_sheet`, off until checked in play): the game's sheet stays
+1024 x 1024 and its DXT5 is encoded on the host; each decal is also drawn into a host copy at
+`sheet_resolution` (1x, 2x, 4x: corners and regions scaled, UVs unchanged) and the renderer draws that copy as
+BC7 in place of the game's texture (`src/game/vinyl_sheet.cpp`, `src/renderer/host_textures.*`). The sheet is
+never saved or sent online: saves and the online car messages hold the decal records.
 
 ### Shaders (confirmed)
 
@@ -2124,6 +2261,21 @@ cars").
 Import Tuner Challenge's save is 129,400 bytes with 1,968-byte car blocks;
 the two convert into each other except for licence plates, which work
 differently.
+
+Where they are on the PC: the saves folder (with a profile its `saves/`,
+`docs/launcher.md` "Profiles"; without one ReXGlue's user data folder,
+`Documents/Shutokou Battle X` on Windows, `$XDG_DATA_HOME` or
+`~/.local/share` + `Shutokou Battle X` on Linux), in the content
+manager's layout so ReXGlue's saves keep loading (`src/game/content_packages.cpp`):
+`<profile id>/474507D1/00000001/<file name>/` holds the package's files,
+`<profile id>/474507D1/Headers/00000001/<file name>.header` its 328-byte
+record, `__thumbnail.png` in the package its picture; the one local
+profile's id is `B13EBABEBABEBABE`. The achievement unlocks are in the same
+folder, `achievements/474507D1.toml` (with a profile, the profile's
+`achievements/`) (ReXGlue's form: `[unlocked.<id>]`
+tables with a `filetime`, or its older `unlocked = [ids]` list, read too;
+`src/system/achievements.cpp`). A file an earlier SBX build wrote under the
+game data root (`assets/achievements/`) is taken in and left in place.
 
 ## Sources
 

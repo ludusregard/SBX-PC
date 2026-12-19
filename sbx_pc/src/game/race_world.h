@@ -46,5 +46,17 @@ GUEST_SIZE(SortedList, 1612);
 
 // SortedList::Insert (sub_8216E948)
 void SortedListInsert(guest::Guest& g, SortedList& list, uint32_t value, double key);
+RaceRacer* RaceManagerEntryOfRecord(int32_t record);
+int32_t SaveDataFirstUnsetFlag(const SaveData& save);
+void RaceWorldInit(guest::Guest& g, game::RaceWorldMachine* world);
+void RaceManagerListRacers(guest::Guest& g, RaceRacers& manager);
+void RaceStartPlaceRolling(guest::Guest& g, game::RaceStates* states, bool settle);
+void RaceStartPlace(guest::Guest& g, game::RaceStates* states, bool settle, bool main_road);
+void RaceManagerRefresh(guest::Guest& g, RaceRacers& manager);
+void RaceManagerResetVehicles(guest::Guest& g, RaceRacers& manager, bool mark_reset);
+void RaceManagerResetWorld(guest::Guest& g, RaceRacers& manager);
+// RoutePosition::StepToMainRoad (sub_8216EDC0)
+bool RoutePositionStepToMainRoad(guest::Guest& g, track_route::Place* place, int16_t slices,
+                                 int16_t branch_kind);
 
 }  // namespace game

@@ -5,9 +5,11 @@
 // its order. The C runtime, operator new/delete, the rigid body's and
 // collision object's set-ups and the step functions stay recompiled.
 //
-// The original reads the tuning tables unchecked: a level past a table reads
-// the stack. Vehicle::SetupFromCar's adapter hands such a car to the original.
+// The original builds its tuning tables on its stack frames and reads them
+// unchecked: a level past a table reads what the frames hold there. SetupFromCar,
+// ApplyTuning and ApplySettings keep those frames at the original's offsets.
 
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/physics.h"
 #include "game/race_setup.h"
@@ -45,33 +47,21 @@ using guest::AddressOf;
 using guest::At;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
+using guest::i32_be;
 using guest::u32_be;
+using u64_be = guest::be<uint64_t>;
 
 bool On() { return SBX_GET(native_car_physics); }
 
 // --- Helpers ---
 
-// fmadds, fmsubs and fnmsubs round once, from the double result.
+// a * b + c, a * b - c and c - a * b, each rounded once from the double result.
 float MulAdd(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 float MulSub(float a, float b, float c) { return float(std::fma(double(a), double(b), -double(c))); }
 float NegMulSub(float a, float b, float c) { return -MulSub(a, b, c); }
 
-// As fctiwz.
-int32_t Truncate(float value) {
-  const double v = double(value);
-  if (std::isnan(v)) {
-    return INT_MIN;
-  }
-  if (v >= double(INT_MAX)) {
-    return INT_MAX;
-  }
-  if (v <= double(INT_MIN)) {
-    return INT_MIN;
-  }
-  return int32_t(v);
-}
-
-// fmuls with a callee's double f1 result, rounded once.
+// A product with a callee's double result, rounded once.
 float Product(float a, double b) { return float(double(a) * b); }
 
 // A NaN is kept.
@@ -123,20 +113,6 @@ double Cos(Guest& g, float angle) { return CallF(g, sub_8258E218, double(angle))
 void VectorCopy(Guest& g, Vector* to, const Vector* from) {
   Call(g, sub_82291B20, to, from);  // Vec4::Copy
 }
-
-// Guest stack temporaries for recompiled callees, from +80.
-template <typename T>
-class GuestTemporaries {
- public:
-  explicit GuestTemporaries(Guest& g)
-      : frame_(g.ctx, (80 + uint32_t(sizeof(T)) + 15) & ~15u), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-  T* get() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
 
 VehicleDynamics& View(VehicleDynamics* d) { return *reinterpret_cast<VehicleDynamics*>(d); }
 
@@ -323,7 +299,7 @@ void Derive(Guest& g, CarData& data) {
   CarAxle& front = data.axles[0];
   CarAxle& rear = data.axles[1];
   CarWheelSetup* wheels = data.wheel_setups;
-  GuestTemporaries<DeriveTemporaries> t(g);
+  GuestFrame<DeriveTemporaries> t(g);
 
   const float front_camber = front.camber;
   const float rear_camber = rear.camber;
@@ -491,15 +467,92 @@ void Derive(Guest& g, CarData& data) {
   for (int i = 0; i < 9; i++) {
     data.shift_rates[i] = 1.0f / data.shift_times[i];
   }
-  Call(g, sub_821611F0, body);  // RigidBody::~RigidBody (empty)
+}
+
+// --- The original's frames ---
+
+// The original builds its tuning tables on its stack frames and indexes them by level
+// unchecked, so a level past a table reads whatever its frames hold there: the next
+// table, what the frame's prologue saved, SetupFromCar's frame above. SetupFromCar,
+// ApplyTuning and ApplySettings therefore keep the original's frames at its offsets,
+// with what it writes there and when.
+
+// What the original's frames save of SetupFromCar's caller, which only its adapter
+// knows: the values the caller keeps across calls (the save areas' 23rd to 31st words
+// and 14th to 31st doubles, as bits) and its return address. With native callers these
+// words stay as the stack holds them.
+struct SetupCaller {
+  uint64_t kept_words[9];
+  uint64_t kept_doubles[18];
+  uint32_t return_address;
+};
+
+// What ApplyTuning's and ApplySettings' prologues save of SetupFromCar: its 26th to 31st
+// words (the car data's gear ratios, the car, its spec block 2, rear tire and spec block
+// 1, the car data), its 29th double (0.0) and its caller's others.
+struct SetupKept {
+  const SetupCaller* caller;
+  uint64_t words[6];
+};
+constexpr uint64_t kZeroDouble = 0;  // 0.0's bits.
+
+// Where SetupFromCar's calls return (its prologue-saved return addresses).
+constexpr uint32_t kAfterApplyTuning = 0x820C2C64;
+constexpr uint32_t kAfterApplySettings = 0x820C2C74;
+
+// A table entry by level, unchecked, as the original's indexed load reads it (address 0
+// included).
+float Entry(const f32_be* table, int32_t level) {
+  const uint32_t address = AddressOf(table) + uint32_t(level) * 4u;
+  return *reinterpret_cast<const f32_be*>(guest::Host(address));
+}
+
+template <size_t N>
+void Fill(f32_be* slots, const float (&values)[N]) {
+  for (size_t i = 0; i < N; i++) {
+    slots[i] = values[i];
+  }
 }
 
 // --- Vehicle::ApplyTuning ---
 
-// Unchecked: TuningInTables checks a car first.
-float Level(const float* table, int32_t level) { return table[level]; }
+// ApplyTuning's frame (480 bytes). Each part writes its tables into the slots at +96,
+// +128, +160 and +208 just before it reads them, as the original does; the kit record
+// is copied over the slots at +208.
+struct ApplyTuningFrame {
+  u32_be back_chain;
+  uint8_t unknown_4[76];
+  u64_be conversion;  // An integer the original converts to float through memory.
+  uint8_t unknown_88[8];
+  union {
+    f32_be table_96[8];
+    i32_be stage_percentages[5];  // Written last; see ApplyTuning.
+  };
+  f32_be table_128[8];
+  f32_be table_160[10];
+  uint8_t unknown_200[8];
+  union {
+    f32_be table_208[10];
+    AeroPart36 kit;
+  };
+  uint8_t unknown_248[8];
+  u64_be kept_doubles[18];  // SetupFromCar's 14th to 31st.
+  u64_be kept_words[9];  // SetupFromCar's 23rd to 31st.
+  u32_be return_address;
+  uint8_t unknown_476[4];
+};
+GUEST_OFFSET(ApplyTuningFrame, conversion, 80);
+GUEST_OFFSET(ApplyTuningFrame, table_96, 96);
+GUEST_OFFSET(ApplyTuningFrame, table_128, 128);
+GUEST_OFFSET(ApplyTuningFrame, table_160, 160);
+GUEST_OFFSET(ApplyTuningFrame, table_208, 208);
+GUEST_OFFSET(ApplyTuningFrame, kit, 208);
+GUEST_OFFSET(ApplyTuningFrame, kept_doubles, 256);
+GUEST_OFFSET(ApplyTuningFrame, kept_words, 400);
+GUEST_OFFSET(ApplyTuningFrame, return_address, 472);
+GUEST_SIZE(ApplyTuningFrame, 480);
 
-// The parts' tables, by level (0 none).
+// The parts' tables, by level (0 none), from .rdata.
 constexpr float kTurboStages[10] = {1.0f, 1.05f, 1.05f, 1.1f, 1.1f, 1.15f, 1.15f, 1.2f, 1.2f, 1.25f};
 constexpr float kNaturalStages[10] = {1.0f, 1.05f, 1.05f, 1.1f, 1.1f, 1.1f, 1.15f, 1.15f, 1.3f, 1.4f};
 constexpr float kStageIdleRise[10] = {0, 0, 0, 100, 100, 100, 150, 150, 200, 200};
@@ -528,18 +581,6 @@ constexpr float kWeightMass[7] = {1.0f, 0.95f, 0.9f, 0.875f, 0.85f, 0.83f, 0.8f}
 constexpr float kWeightRideHeight[7] = {0.0f, -0.005f, -0.01f, -0.012f, -0.015f, -0.02f, -0.02f};
 constexpr float kDifferentialLocking[4] = {1.0f, 1.0f, 1.5f, 2.0f};
 
-// The original reads past the tables unchecked.
-bool TuningInTables(Car& car) {
-  const CarSetup& tuning = Tuning(car);
-  auto within = [](int32_t level, int32_t entries) { return level <= 0 || level < entries; };
-  return within(tuning.engine_stage, 10) && tuning.nitrous_level >= 0 &&
-         tuning.nitrous_level < 7 && within(tuning.computer_level, 7) &&
-         within(tuning.intake_level, 7) && within(tuning.transmission_level, 7) &&
-         within(tuning.drivetrain_level, 7) && within(tuning.suspension_level, 7) &&
-         within(tuning.brake_level, 7) && within(tuning.weight_level, 7) &&
-         within(tuning.differential_level, 4);
-}
-
 // The mass the parts add or take off at each axle.
 struct MassChange {
   float front = 0.0f;
@@ -559,10 +600,13 @@ void SplitMass(MassChange& mass, const CarData& data, float factor, float scale)
   mass.front = MulAdd((1.0f - share) * change * data.mass, scale, mass.front);
 }
 
-void TuneEngine(CarData& data, const SpecBlock2& spec2, int32_t stage, MassChange& mass) {
+void TuneEngine(ApplyTuningFrame& frame, CarData& data, const SpecBlock2& spec2, int32_t stage,
+                MassChange& mass) {
   if (stage <= 0) {
     return;
   }
+  Fill(frame.table_160, kNaturalStages);
+  Fill(frame.table_208, kTurboStages);
   float cylinders;
   switch (spec2.engine_type) {
     case 0: cylinders = 3.0f; break;
@@ -572,44 +616,57 @@ void TuneEngine(CarData& data, const SpecBlock2& spec2, int32_t stage, MassChang
     default: cylinders = 4.0f; break;
   }
   const bool turbo = spec2.turbo != 0;
-  const float stage_factor = turbo ? kTurboStages[stage] : kNaturalStages[stage];
+  const float stage_factor = Entry(turbo ? frame.table_208 : frame.table_160, stage);
   const float mass_scale = turbo ? 20.0f : 17.0f;
   const float cylinder_mass = data.displacement / cylinders * data.mass;
-  const float idle_rise = kStageIdleRise[stage];
-  data.engine_inertia = kStageInertia[stage] * data.engine_inertia;
+  Fill(frame.table_208, kStageIdleRise);
+  const float idle_rise = Entry(frame.table_208, stage);
+  Fill(frame.table_208, kStageInertia);
+  data.engine_inertia = Entry(frame.table_208, stage) * data.engine_inertia;
   mass.front = cylinder_mass * mass_scale * 0.00002f * (stage_factor - 1.0f);
   data.idle_rpm = idle_rise + data.idle_rpm;
 }
 
-void TuneComputer(CarData& data, bool turbo, int32_t level, float torque, MassChange& mass,
-                  float& curve_factor) {
+void TuneComputer(ApplyTuningFrame& frame, CarData& data, bool turbo, int32_t level, float torque,
+                  MassChange& mass, float& curve_factor) {
   if (level <= 0) {
     return;
   }
-  data.torque = torque * Level(turbo ? kComputerTurboTorque : kComputerNaturalTorque, level);
+  Fill(frame.table_128, kComputerNaturalTorque);
+  Fill(frame.table_96, kComputerTurboTorque);
+  Fill(frame.table_160, kComputerMass);
+  data.torque = torque * Entry(turbo ? frame.table_96 : frame.table_128, level);
   const float body_mass = data.mass;
-  mass.rear = MulAdd((Level(kComputerMass, level) - 1.0f) * body_mass, 0.04f, mass.rear);
+  frame.conversion = uint64_t(int64_t(level));
+  mass.rear = MulAdd((Entry(frame.table_160, level) - 1.0f) * body_mass, 0.04f, mass.rear);
   curve_factor = MulAdd(float(double(int64_t(level))), 0.05f, 1.0f);
 }
 
-void TuneIntake(CarData& data, bool turbo, int32_t level, MassChange& mass) {
+void TuneIntake(ApplyTuningFrame& frame, CarData& data, bool turbo, int32_t level,
+                MassChange& mass) {
   if (level <= 0) {
     return;
   }
+  Fill(frame.table_96, kIntakeNaturalTorque);
+  Fill(frame.table_160, kIntakeTurboTorque);
+  Fill(frame.table_208, kIntakeNaturalMass);
+  Fill(frame.table_128, kIntakeTurboMass);
   const float scale = turbo ? 4.5f : 3.0f;
-  const float torque = Level(turbo ? kIntakeTurboTorque : kIntakeNaturalTorque, level);
-  const float change = Level(turbo ? kIntakeTurboMass : kIntakeNaturalMass, level) - 1.0f;
+  const float torque = Entry(turbo ? frame.table_160 : frame.table_96, level);
+  const float change = Entry(turbo ? frame.table_128 : frame.table_208, level) - 1.0f;
   data.torque = data.torque * torque;
   mass.front = MulAdd(change * data.mass * scale, 0.01f, mass.front);
 }
 
-void TuneTransmission(CarData& data, int32_t level, MassChange& mass) {
+void TuneTransmission(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass) {
   if (level <= 0) {
     return;
   }
-  SplitMass(mass, data, Level(kTransmissionMass, level), 0.08f);
+  Fill(frame.table_208, kTransmissionMass);
+  Fill(frame.table_160, kShiftTimes);
+  SplitMass(mass, data, Entry(frame.table_208, level), 0.08f);
   for (int gear = 1; gear < 9; gear++) {
-    const float time = Level(kShiftTimes, level);
+    const float time = Entry(frame.table_160, level);
     data.shift_times[gear] = time;
     if (time < 0.1f) {
       data.shift_times[gear] = 0.1f;
@@ -617,43 +674,64 @@ void TuneTransmission(CarData& data, int32_t level, MassChange& mass) {
   }
 }
 
-void TuneDrivetrain(CarData& data, int32_t level, MassChange& mass) {
+void TuneDrivetrain(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass) {
   if (level <= 0) {
     return;
   }
-  const float rise = Level(kDrivetrainGearRise, level);
+  Fill(frame.table_208, kDrivetrainGearRise);
+  Fill(frame.table_160, kDrivetrainMass);
+  // The original writes these two entries of the next tables first.
+  frame.table_96[0] = kDrivetrainInertia[0];
+  frame.table_128[4] = kDrivetrainBraking[4];
+  const float rise = Entry(frame.table_208, level);
+  Fill(frame.table_96, kDrivetrainInertia);
+  Fill(frame.table_128, kDrivetrainBraking);
   for (f32_be& value : data.gear_table_1500) {
     value = rise + value;
   }
   const float share = ShareAhead(data);
-  const float change = Level(kDrivetrainMass, level) - 1.0f;
-  data.torque_factor = Level(kDrivetrainBraking, level) + data.torque_factor;
-  data.engine_inertia_2 = Level(kDrivetrainInertia, level) * data.engine_inertia_2;
+  const float change = Entry(frame.table_160, level) - 1.0f;
+  data.torque_factor = Entry(frame.table_128, level) + data.torque_factor;
+  data.engine_inertia_2 = Entry(frame.table_96, level) * data.engine_inertia_2;
   mass.rear = MulAdd(change * data.mass * share, 0.01f, mass.rear);
   mass.front = MulAdd((1.0f - share) * change * data.mass, 0.01f, mass.front);
 }
 
-void TuneSuspension(CarData& data, int32_t level, MassChange& mass) {
+// The springs take the factor from the table at +160, the anti-roll bars from the one
+// at +128 (the same numbers, but past the end they read different slots).
+void TuneSuspension(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass) {
   if (level <= 0) {
     return;
   }
-  const float change = data.mass * (Level(kSuspensionMass, level) - 1.0f);
-  const float stiffness = Level(kSuspensionStiffness, level);
-  data.front_spring = data.front_spring * stiffness;
-  data.front_anti_roll = data.front_anti_roll * stiffness;
-  data.rear_spring = stiffness * data.rear_spring;
-  data.rear_anti_roll = stiffness * data.rear_anti_roll;
+  Fill(frame.table_208, kSuspensionMass);
+  // The original writes both stiffness tables' last entries first.
+  frame.table_160[6] = kSuspensionStiffness[6];
+  frame.table_128[6] = kSuspensionStiffness[6];
+  const float change = data.mass * (Entry(frame.table_208, level) - 1.0f);
+  Fill(frame.table_160, kSuspensionStiffness);
+  const float springs = Entry(frame.table_160, level);
+  data.front_spring = data.front_spring * springs;
+  Fill(frame.table_128, kSuspensionStiffness);
+  const float anti_roll = Entry(frame.table_128, level);
+  data.front_anti_roll = data.front_anti_roll * anti_roll;
+  data.rear_spring = springs * data.rear_spring;
+  data.rear_anti_roll = anti_roll * data.rear_anti_roll;
   mass.front = MulAdd(change, 0.02f, mass.front);
   mass.rear = MulAdd(change, 0.02f, mass.rear);
 }
 
-void TuneBrakes(CarData& data, int32_t level) {
+void TuneBrakes(ApplyTuningFrame& frame, CarData& data, int32_t level) {
   if (level <= 0) {
     return;
   }
-  float heat_start = Level(kBrakeHeat, level) + data.brake_heat_start;
+  Fill(frame.table_208, kBrakeHeat);
+  // The original writes two of the strength table's entries first.
+  frame.table_160[5] = kBrakeStrength[5];
+  frame.table_160[0] = kBrakeStrength[0];
+  float heat_start = Entry(frame.table_208, level) + data.brake_heat_start;
   data.brake_heat_start = heat_start;
-  const float strength = Level(kBrakeStrength, level);
+  Fill(frame.table_160, kBrakeStrength);
+  const float strength = Entry(frame.table_160, level);
   const float inverse = 1.0f / strength;
   data.front_brake = strength * data.front_brake;
   data.rear_brake = data.rear_brake * strength;
@@ -664,21 +742,24 @@ void TuneBrakes(CarData& data, int32_t level) {
   } else if (data.brake_heat_limit < heat_start) {
     heat_start = data.brake_heat_limit;
   }
-  const float change = data.mass * (Level(kBrakeMass, level) - 1.0f);
+  Fill(frame.table_208, kBrakeMass);
+  const float change = data.mass * (Entry(frame.table_208, level) - 1.0f);
   data.brake_heat_start = heat_start;
   data.axles[0].wheel_mass = MulAdd(change, 0.04f, data.axles[0].wheel_mass);
   data.axles[1].wheel_mass = MulAdd(change, 0.04f, data.axles[1].wheel_mass);
 }
 
 // Both inch-ups go to the front's wheel mass, as the game has it.
-void TuneWheels(CarData& data, const CarSetup& tuning) {
+void TuneWheels(ApplyTuningFrame& frame, CarData& data, const CarSetup& tuning) {
   constexpr float kStockWheelMass = 3.0f;
   if (tuning.front_wheel != 0) {
     data.axles[0].wheel_mass = data.axles[0].wheel_mass - kStockWheelMass;
+    frame.conversion = uint64_t(int64_t(tuning.front_inch_up));
     data.axles[0].wheel_mass = float(double(int64_t(tuning.front_inch_up))) + data.axles[0].wheel_mass;
   }
   if (tuning.rear_wheel != 0) {
     data.axles[1].wheel_mass = data.axles[1].wheel_mass - kStockWheelMass;
+    frame.conversion = uint64_t(int64_t(tuning.rear_inch_up));
     data.axles[0].wheel_mass = float(double(int64_t(tuning.rear_inch_up))) + data.axles[0].wheel_mass;
   }
   for (CarAxle& axle : data.axles) {
@@ -686,17 +767,21 @@ void TuneWheels(CarData& data, const CarSetup& tuning) {
   }
 }
 
-void TuneWeight(CarData& data, int32_t level, MassChange& mass, float& ride_height_change) {
+void TuneWeight(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass,
+                float& ride_height_change) {
   if (level <= 0) {
     return;
   }
-  data.torque_factor = Level(kWeightBraking, level) + data.torque_factor;
+  Fill(frame.table_208, kWeightBraking);
+  data.torque_factor = Entry(frame.table_208, level) + data.torque_factor;
   if (data.torque_factor > 1.0f) {
     data.torque_factor = 1.0f;
   }
-  const float change = Level(kWeightMass, level) - 1.0f;
+  Fill(frame.table_208, kWeightMass);
+  const float change = Entry(frame.table_208, level) - 1.0f;
+  Fill(frame.table_208, kWeightRideHeight);
+  ride_height_change = Entry(frame.table_208, level);
   const float share = ShareAhead(data);
-  ride_height_change = Level(kWeightRideHeight, level);
   mass.rear = MulAdd(data.mass * share * change, 1.0f, mass.rear);
   mass.front = MulAdd((1.0f - share) * data.mass * change, 1.0f, mass.front);
 }
@@ -714,7 +799,8 @@ void AddAeroPart(CarData& data, const AeroPart& part, MassChange& mass, bool fir
 
 // Road cars only. Without a body kit, stock parts 0 to 5; with one, parts 3
 // and 4 as its flags say. Then the kit's record, which widens the tracks.
-void TuneAero(Guest& g, CarData& data, Car& car, const SpecBlock2& spec2, MassChange& mass) {
+void TuneAero(Guest& g, ApplyTuningFrame& frame, CarData& data, Car& car, const SpecBlock2& spec2,
+              MassChange& mass) {
   constexpr float kLiftScale = 1082.55103f;
   constexpr float kTrackScale = 0.002f;
   constexpr uint32_t kHasPart3 = 0x2;
@@ -725,29 +811,30 @@ void TuneAero(Guest& g, CarData& data, Car& car, const SpecBlock2& spec2, MassCh
   if (spec2.uses_car0_parts != 0) {
     return;
   }
-  GuestTemporaries<AeroPart36> kit(g);
+  // The kit's record, copied over the frame's last table.
+  AeroPart36& kit = frame.kit;
   const bool has_kit = tuning.aero_levels[10] != 0;
-  Call(g, sub_8258CB90, kit.get(), &tuning.body_kits[has_kit ? 1 : 0], 36);  // memcpy
+  Call(g, sub_8258CB90, &kit, &tuning.body_kits[has_kit ? 1 : 0], 36);  // memcpy
   const AeroPart* parts = tuning.aero_parts;
   if (!has_kit) {
     AddAeroPart(data, parts[0], mass, true);
     AddAeroPart(data, parts[1], mass, false);
     AddAeroPart(data, parts[2], mass, false);
   }
-  if (!has_kit || (kit->part.unknown_24 & kHasPart3) != 0) {
+  if (!has_kit || (kit.part.unknown_24 & kHasPart3) != 0) {
     if (tuning.aero_levels[3] == -1) {
       mass.rear = mass.rear - 5.0f;
     } else {
       AddAeroPart(data, parts[3], mass, false);
     }
   }
-  if (!has_kit || (kit->part.unknown_24 & kHasPart4) != 0) {
+  if (!has_kit || (kit.part.unknown_24 & kHasPart4) != 0) {
     AddAeroPart(data, parts[4], mass, false);
   }
   if (!has_kit) {
     AddAeroPart(data, parts[5], mass, false);
   }
-  const AeroPart& record = kit->part;
+  const AeroPart& record = kit.part;
   data.drag_front = record.scales[0] * data.drag_front;
   data.drag_side = data.drag_side * record.scales[1];
   mass.front = record.values[0] + mass.front;
@@ -755,9 +842,9 @@ void TuneAero(Guest& g, CarData& data, Car& car, const SpecBlock2& spec2, MassCh
   const float front_lift = NegMulSub(record.values[2], kLiftScale, data.front_lift);
   const float rear_lift = NegMulSub(record.values[3], kLiftScale, data.rear_lift);
   const float front_track =
-      MulAdd(std::bit_cast<float>(uint32_t(kit->unknown_28)), kTrackScale, data.front_track);
+      MulAdd(std::bit_cast<float>(uint32_t(kit.unknown_28)), kTrackScale, data.front_track);
   const float rear_track =
-      MulAdd(std::bit_cast<float>(uint32_t(kit->unknown_32)), kTrackScale, data.rear_track);
+      MulAdd(std::bit_cast<float>(uint32_t(kit.unknown_32)), kTrackScale, data.rear_track);
   data.front_lift = front_lift;
   data.rear_lift = rear_lift;
   data.front_track = front_track;
@@ -824,7 +911,27 @@ void RaiseTorqueCurve(CarData& data, float curve_factor) {
   }
 }
 
-void ApplyTuning(Guest& g, CarData& data, Car& car) {
+void ApplyTuning(Guest& g, CarData& data, Car& car, const SetupKept& kept) {
+  guest::StackFrame reserve(g.ctx, sizeof(ApplyTuningFrame));
+  ApplyTuningFrame& frame = *At<ApplyTuningFrame>(reserve.Local(0));
+  frame.back_chain = reserve.Local(sizeof(ApplyTuningFrame));
+  // What the original's prologue saves.
+  for (int i = 0; i < 6; i++) {
+    frame.kept_words[3 + i] = kept.words[i];
+  }
+  frame.kept_doubles[15] = kZeroDouble;
+  if (kept.caller != nullptr) {
+    for (int i = 0; i < 3; i++) {
+      frame.kept_words[i] = kept.caller->kept_words[i];
+    }
+    for (int i = 0; i < 15; i++) {
+      frame.kept_doubles[i] = kept.caller->kept_doubles[i];
+    }
+    frame.kept_doubles[16] = kept.caller->kept_doubles[16];
+    frame.kept_doubles[17] = kept.caller->kept_doubles[17];
+  }
+  frame.return_address = kAfterApplyTuning;
+
   CarSetup& tuning = Tuning(car);
   const SpecBlock2& spec2 = *SpecBlock2Of(g, car);
   const int32_t stage = int32_t(Call(g, sub_822B8A90, &car.setup));  // Object::WordAt8
@@ -834,20 +941,21 @@ void ApplyTuning(Guest& g, CarData& data, Car& car) {
   float ride_height_change = 0.0f;
   float curve_factor = 1.0f;
 
-  TuneEngine(data, spec2, stage, mass);
-  mass.rear = kExhaustMass[tuning.nitrous_level];
-  TuneComputer(data, turbo, tuning.computer_level, torque, mass, curve_factor);
-  TuneIntake(data, turbo, tuning.intake_level, mass);
-  TuneTransmission(data, tuning.transmission_level, mass);
-  TuneDrivetrain(data, tuning.drivetrain_level, mass);
-  TuneSuspension(data, tuning.suspension_level, mass);
-  TuneBrakes(data, tuning.brake_level);
-  TuneWheels(data, tuning);
+  TuneEngine(frame, data, spec2, stage, mass);
+  Fill(frame.table_96, kExhaustMass);
+  mass.rear = Entry(frame.table_96, tuning.nitrous_level);
+  TuneComputer(frame, data, turbo, tuning.computer_level, torque, mass, curve_factor);
+  TuneIntake(frame, data, turbo, tuning.intake_level, mass);
+  TuneTransmission(frame, data, tuning.transmission_level, mass);
+  TuneDrivetrain(frame, data, tuning.drivetrain_level, mass);
+  TuneSuspension(frame, data, tuning.suspension_level, mass);
+  TuneBrakes(frame, data, tuning.brake_level);
+  TuneWheels(frame, data, tuning);
   if (tuning.unknown_152 != 0) {
     mass.front = mass.front - 10.0f;
   }
-  TuneWeight(data, tuning.weight_level, mass, ride_height_change);
-  TuneAero(g, data, car, spec2, mass);
+  TuneWeight(frame, data, tuning.weight_level, mass, ride_height_change);
+  TuneAero(g, frame, data, car, spec2, mass);
   TuneTracks(g, data, car);
   MoveMass(data, mass, ride_height_change);
 
@@ -861,6 +969,17 @@ void ApplyTuning(Guest& g, CarData& data, Car& car) {
   }
   if (data.unknown_1832 > 1.0f) {
     data.unknown_1832 = 1.0f;
+  }
+  // A list the original fills and never uses: the engine stage as a percentage (at most
+  // 100) and four zeros. ApplySettings can read it with a differential level past its table.
+  frame.stage_percentages[0] = int32_t(uint32_t(stage) * 100u) / 10;
+  for (int i = 1; i < 5; i++) {
+    frame.stage_percentages[i] = 0;
+  }
+  for (i32_be& percentage : frame.stage_percentages) {
+    if (percentage > 100) {
+      percentage = 100;
+    }
   }
   RaiseTorqueCurve(data, curve_factor);
 }
@@ -902,8 +1021,43 @@ float RideHeightChange(const CarSettings& settings, int index, float lower, floa
   return 0.0f;
 }
 
+// ApplySettings' frame (192 bytes): the differential's locking table at +80, where its
+// integer conversions go too. Its words +4 to +79 and +96 to +103 are ApplyTuning's
+// leftovers (its saved doubles), read by a differential level past the table.
+struct ApplySettingsFrame {
+  u32_be back_chain;
+  uint8_t unknown_4[76];
+  f32_be differential_locking[4];
+  uint8_t unknown_96[8];
+  u64_be kept_doubles[3];  // SetupFromCar's 29th to 31st.
+  u64_be kept_words[7];  // SetupFromCar's 25th to 31st.
+  u32_be return_address;
+  uint8_t unknown_188[4];
+};
+GUEST_OFFSET(ApplySettingsFrame, differential_locking, 80);
+GUEST_OFFSET(ApplySettingsFrame, kept_doubles, 104);
+GUEST_OFFSET(ApplySettingsFrame, kept_words, 128);
+GUEST_OFFSET(ApplySettingsFrame, return_address, 184);
+GUEST_SIZE(ApplySettingsFrame, 192);
+
 // The settings screen's offsets.
-void ApplySettings(Guest& g, CarData& data, Car& car, const SpecBlock2& spec2) {
+void ApplySettings(Guest& g, CarData& data, Car& car, const SpecBlock2& spec2,
+                   const SetupKept& kept) {
+  guest::StackFrame reserve(g.ctx, sizeof(ApplySettingsFrame));
+  ApplySettingsFrame& frame = *At<ApplySettingsFrame>(reserve.Local(0));
+  frame.back_chain = reserve.Local(sizeof(ApplySettingsFrame));
+  // What the original's prologue saves.
+  for (int i = 0; i < 6; i++) {
+    frame.kept_words[1 + i] = kept.words[i];
+  }
+  frame.kept_doubles[0] = kZeroDouble;
+  if (kept.caller != nullptr) {
+    frame.kept_words[0] = kept.caller->kept_words[2];
+    frame.kept_doubles[1] = kept.caller->kept_doubles[16];
+    frame.kept_doubles[2] = kept.caller->kept_doubles[17];
+  }
+  frame.return_address = kAfterApplySettings;
+
   enum Setting {
     kDifferentialFront = 0,
     kDifferentialRear = 1,
@@ -1020,7 +1174,8 @@ void ApplySettings(Guest& g, CarData& data, Car& car, const SpecBlock2& spec2) {
     } else if (tuning.differential_type == 1) {
       accel = 0.5f;
     }
-    const float locking = kDifferentialLocking[tuning.differential_level] * 294.0f;
+    Fill(frame.differential_locking, kDifferentialLocking);
+    const float locking = Entry(frame.differential_locking, tuning.differential_level) * 294.0f;
     if (data.drive_type != 1) {
       front.lock_preload = offset(kDifferentialFront) * locking;
       front.lock_on_throttle = offset(kDifferentialFrontAccel) * 0.25f;
@@ -1151,7 +1306,8 @@ void CopyGearbox(CarData& data, const SpecBlock1& spec) {
   data.idle_rpm = spec.idle_rpm;
 }
 
-void CopyEngine(CarData& data, const EngineStage& engine, const SpecBlock2& spec2) {
+// Returns the curve's copy count as last converted (the original leaves it on its frame).
+int32_t CopyEngine(CarData& data, const EngineStage& engine, const SpecBlock2& spec2) {
   constexpr float kCurvePointRpm = 0.0025f;  // Points per rpm.
   data.max_rpm = engine.max_rpm;
   data.unknown_1276 = engine.unknown_1276;
@@ -1163,14 +1319,14 @@ void CopyEngine(CarData& data, const EngineStage& engine, const SpecBlock2& spec
   }
   // Copied again up to the rev limit; past 32 it runs on into the next
   // fields, as the game's does.
-  if (Truncate(data.rev_limit * kCurvePointRpm) > 0) {
+  if (base::TruncateToInt32(data.rev_limit * kCurvePointRpm) > 0) {
     const uint32_t from = AddressOf(engine.torque_curve);
     const uint32_t to = AddressOf(data.torque_curve);
     int32_t i = 0;
     do {
       *guest::Element<f32_be>(to, uint32_t(i)) = float(*guest::Element<f32_be>(from, uint32_t(i)));
       i++;
-    } while (i < Truncate(data.rev_limit * kCurvePointRpm));
+    } while (i < base::TruncateToInt32(data.rev_limit * kCurvePointRpm));
   }
   data.engine_inertia = engine.engine_inertia;
   data.torque_factor = engine.torque_factor;
@@ -1183,6 +1339,7 @@ void CopyEngine(CarData& data, const EngineStage& engine, const SpecBlock2& spec
   data.boost_torque_loss = engine.boost_torque_loss;
   data.blow_off = engine.blow_off != 0 ? 1 : 0;
   data.unknown_1608 = engine.unknown_1608;
+  return base::TruncateToInt32(data.rev_limit * kCurvePointRpm);
 }
 
 TireNumbers NumbersOf(const Tire& tire) {
@@ -1215,7 +1372,7 @@ float CamberShift(Guest& g, bool set, float spec_camber, float camber, const f32
   return MulAdd(float(Sin(g, camber * kDegreesToRadians)), radius, lean);
 }
 
-void PlaceAxles(Guest& g, CarData& data, Car& car, GuestTemporaries<Vector[2]>& mounts) {
+void PlaceAxles(Guest& g, CarData& data, Car& car, GuestFrame<Vector[2]>& mounts) {
   const CarSettings& settings = Settings(car);
   const CarSetup& tuning = Tuning(car);
   const SpecBlock1& spec = Block1(car);
@@ -1242,25 +1399,85 @@ void PlaceAxles(Guest& g, CarData& data, Car& car, GuestTemporaries<Vector[2]>& 
   VectorCopy(g, &rear.position, &rear_mount);
 }
 
-void SetupFromCar(Guest& g, CarData& data, Car& car) {
+// SetupFromCar's frame (368 bytes), as it stands when ApplyTuning and ApplySettings run
+// below it: the last integer conversions' words, the tires' numbers it hands
+// CarData::FillAxle, and what its prologue saved.
+struct SetupFromCarFrame {
+  u32_be back_chain;
+  uint8_t unknown_4[76];
+  u32_be curve_count;  // The torque curve's copy count, converted last.
+  u32_be displacement;  // The spec's displacement word, converted before it.
+  uint8_t unknown_88[40];
+  f32_be front_tire[17];  // TireNumbers' order.
+  uint8_t unknown_196[12];
+  f32_be rear_tire[17];
+  uint8_t unknown_276[12];
+  u64_be kept_doubles[3];  // The caller's 29th to 31st.
+  u64_be kept_words[6];  // The caller's 26th to 31st.
+  u32_be return_address;
+  uint8_t unknown_364[4];
+};
+GUEST_OFFSET(SetupFromCarFrame, curve_count, 80);
+GUEST_OFFSET(SetupFromCarFrame, front_tire, 128);
+GUEST_OFFSET(SetupFromCarFrame, rear_tire, 208);
+GUEST_OFFSET(SetupFromCarFrame, kept_doubles, 288);
+GUEST_OFFSET(SetupFromCarFrame, kept_words, 312);
+GUEST_OFFSET(SetupFromCarFrame, return_address, 360);
+GUEST_SIZE(SetupFromCarFrame, 368);
+
+// The tire's numbers as the original lays them on its frame for FillAxle.
+void PutTireNumbers(f32_be (&record)[17], const TireNumbers& tire) {
+  const float numbers[17] = {tire.grip_a,  tire.grip_b,     tire.tire_16,      tire.tire_20,
+                             tire.grip_c,  tire.grip_d,     tire.tire_32,      tire.tire_36,
+                             tire.radius,  tire.width,      tire.mass,         tire.tire_56,
+                             tire.tire_60, tire.grip_forward, tire.grip_lateral, tire.tire_72,
+                             tire.tire_76};
+  Fill(record, numbers);
+}
+
+// `caller` is what SetupFromCar's adapter knows of a recompiled caller (null from
+// native code).
+void SetupFromCar(Guest& g, CarData& data, Car& car, const SetupCaller* caller) {
   constexpr uint32_t kDetuned = 0x2;
+  guest::StackFrame reserve(g.ctx, sizeof(SetupFromCarFrame));
+  SetupFromCarFrame& frame = *At<SetupFromCarFrame>(reserve.Local(0));
+  frame.back_chain = reserve.Local(sizeof(SetupFromCarFrame));
+  if (caller != nullptr) {
+    for (int i = 0; i < 3; i++) {
+      frame.kept_doubles[i] = caller->kept_doubles[15 + i];
+    }
+    for (int i = 0; i < 6; i++) {
+      frame.kept_words[i] = caller->kept_words[3 + i];
+    }
+    frame.return_address = caller->return_address;
+  }
+
   const SpecBlock2& spec2 = *SpecBlock2Of(g, car);
   CopySpecNumbers(data, Block1(car));
   CopyGearbox(data, Block1(car));
-  CopyEngine(data, Engine(car), spec2);
+  frame.displacement = uint32_t(spec2.displacement);
+  frame.curve_count = uint32_t(CopyEngine(data, Engine(car), spec2));
 
-  FillAxle(data, NumbersOf(*reinterpret_cast<const Tire*>(&car.setup.front_tire)), true);
-  FillAxle(data, NumbersOf(*reinterpret_cast<const Tire*>(&car.setup.rear_tire)), false);
+  const TireNumbers front_tire = NumbersOf(*reinterpret_cast<const Tire*>(&car.setup.front_tire));
+  PutTireNumbers(frame.front_tire, front_tire);
+  FillAxle(data, front_tire, true);
+  const TireNumbers rear_tire = NumbersOf(*reinterpret_cast<const Tire*>(&car.setup.rear_tire));
+  PutTireNumbers(frame.rear_tire, rear_tire);
+  FillAxle(data, rear_tire, false);
   CopyAxleNumbers(data);
 
-  ApplyTuning(g, data, car);
-  ApplySettings(g, data, car, spec2);
+  const SetupKept kept = {caller,
+                          {AddressOf(&data.gear_ratios), AddressOf(&car), AddressOf(&spec2),
+                           AddressOf(&car.setup.rear_tire), AddressOf(&car.setup.block1),
+                           AddressOf(&data)}};
+  ApplyTuning(g, data, car, kept);
+  ApplySettings(g, data, car, spec2, kept);
   if ((car.unknown_3888 & kDetuned) != 0) {
     data.brake_heat_start = data.brake_heat_limit;
     data.center_of_mass_offset.y = data.center_of_mass_offset.y * 0.8f;
   }
 
-  GuestTemporaries<Vector[2]> mounts(g);
+  GuestFrame<Vector[2]> mounts(g);
   PlaceAxles(g, data, car, mounts);
 
   data.aero_1808 = data.aero_1704;
@@ -1444,7 +1661,7 @@ void Reset(Guest& g, VehicleDynamics& v) {
   v.unknown_2286 = 0;
 
   // Copied from the stack, as the game does.
-  GuestTemporaries<Matrix> identity(g);
+  GuestFrame<Matrix> identity(g);
   for (Matrix* matrix : {&v.matrix_3248, &v.matrix_3312}) {
     *identity.get() = Matrix{{1.0f, 0.0f, 0.0f, 0.0f},
                              {0.0f, 1.0f, 0.0f, 0.0f},
@@ -1502,7 +1719,7 @@ void SyncAxle(Guest& g, VehicleDynamics& v, SyncTemporaries* t, int axle) {
 }
 
 void SyncFromBody(Guest& g, VehicleDynamics& v) {
-  GuestTemporaries<SyncTemporaries> t(g);
+  GuestFrame<SyncTemporaries> t(g);
   RigidBody* body = v.body;
   for (int row = 0; row < 3; row++) {
     const Matrix& matrix = *At<Matrix>(Call(g, sub_820B67D0, body));  // RigidBody::Matrix
@@ -1648,7 +1865,7 @@ void SetUpBody(Guest& g, VehicleDynamics& v) {
   Call(g, sub_820B6670, v.body.get(), &v.car_data->center_of_mass);  // RigidBody::SetCenterOfMass
   Call(g, sub_820B6730, v.body.get(), kBodySpeedCap);  // RigidBody::SetFloat48
   CallF(g, sub_820B67F0, double(kSpinCap), v.body.get());  // RigidBody::SetSpinCap
-  GuestTemporaries<Vector> gravity(g);
+  GuestFrame<Vector> gravity(g);
   *gravity.get() = Vector{0.0f, kGravityY, 0.0f, 0.0f};
   Call(g, sub_820B64D8, v.body.get(), gravity.get());  // RigidBody::SetGravity
 }
@@ -1668,7 +1885,7 @@ void SetUpCollision(Guest& g, VehicleDynamics& v, uint32_t groups) {
   const uint32_t object = Call(g, sub_820B9400, v.body.get(), At<game::Shape>(v.other_object),
                                groups);  // CollisionWorld::AddObject
   v.collision_object = At<game::CollisionObject>(object);
-  GuestTemporaries<Vector> size(g);
+  GuestFrame<Vector> size(g);
   *size.get() = Vector{1.0f, 0.25f, 1.0f, 0.0f};
   Call(g, sub_820B7C08, object, size.get());  // CollisionObject::SetSize
   CallF(g, sub_820A88B0, double(kFriction), v.collision_object.get());  // CollisionObject::SetValue224
@@ -1719,7 +1936,7 @@ void SetUpPhysics(Guest& g, VehicleDynamics* d, CarData* data, uint8_t automatic
     }
     v.collision_object = nullptr;
     if (v.other_object != 0) {
-      g.CallVirtual(At<game::Shape>(v.other_object), 0, 1);  // Shape::DeletingDestructor
+      g.CallVirtual(At<game::Shape>(v.other_object), guest::kDeletingDestructorSlot, 1);
       Scalar(g);
       v.other_object = 0;
     }
@@ -1788,12 +2005,11 @@ void DestroyPhysics(Guest& g, VehicleDynamics& v) {
     v.collision_object = nullptr;
   }
   if (v.other_object != 0) {
-    g.CallVirtual(At<game::Shape>(v.other_object), 0, 1);  // Shape::DeletingDestructor
+    g.CallVirtual(At<game::Shape>(v.other_object), guest::kDeletingDestructorSlot, 1);
     Scalar(g);
     v.other_object = 0;
   }
   if (RigidBody* body = v.body) {
-    Call(g, sub_821611F0, body);  // RigidBody::~RigidBody (empty)
     Call(g, sub_8258C868, body);  // operator delete
     v.body = nullptr;
   }
@@ -1803,14 +2019,7 @@ void DestroyPhysics(Guest& g, VehicleDynamics& v) {
 
 // --- For other native code ---
 
-void game::SetUpCarData(Guest& g, CarData* data, Car* car) {
-  if (!TuningInTables(*car)) {
-    g.Call(__imp__sub_820C2608, data, car);  // Vehicle::SetupFromCar (the original)
-    Scalar(g);
-    return;
-  }
-  SetupFromCar(g, *data, *car);
-}
+void game::SetUpCarData(Guest& g, CarData* data, Car* car) { SetupFromCar(g, *data, *car, nullptr); }
 
 void game::ResetVehicle(Guest& g, VehicleDynamics* d) { Reset(g, View(d)); }
 void game::SyncVehicleFromBody(Guest& g, VehicleDynamics* d) { SyncFromBody(g, View(d)); }
@@ -1841,7 +2050,21 @@ void game::DestroyVehiclePhysics(Guest& g, VehicleDynamics* d) { DestroyPhysics(
 // Vehicle::SetupFromCar: r3 the car data, r4 the car.
 extern "C" REX_FUNC(sub_820C2608) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820C2608)
-  game::SetUpCarData(g, At<CarData>(ctx.r3.u32), At<Car>(ctx.r4.u32));
+  // What the original's frames save of the caller.
+  const PPCRegister* words[9] = {&ctx.r23, &ctx.r24, &ctx.r25, &ctx.r26, &ctx.r27,
+                                 &ctx.r28, &ctx.r29, &ctx.r30, &ctx.r31};
+  const PPCRegister* doubles[18] = {&ctx.f14, &ctx.f15, &ctx.f16, &ctx.f17, &ctx.f18, &ctx.f19,
+                                    &ctx.f20, &ctx.f21, &ctx.f22, &ctx.f23, &ctx.f24, &ctx.f25,
+                                    &ctx.f26, &ctx.f27, &ctx.f28, &ctx.f29, &ctx.f30, &ctx.f31};
+  SetupCaller caller;
+  for (int i = 0; i < 9; i++) {
+    caller.kept_words[i] = words[i]->u64;
+  }
+  for (int i = 0; i < 18; i++) {
+    caller.kept_doubles[i] = doubles[i]->u64;
+  }
+  caller.return_address = uint32_t(ctx.lr);
+  SetupFromCar(g, *At<CarData>(ctx.r3.u32), *At<Car>(ctx.r4.u32), &caller);
 }
 
 // Vehicle::Reset: r3 the vehicle's physics part.

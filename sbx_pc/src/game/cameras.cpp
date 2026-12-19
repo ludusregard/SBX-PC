@@ -11,11 +11,20 @@
 // Vector unit math uses the generated code's SIMD operations and flush-to-zero setting,
 // so every float matches.
 
+#include "base/float_convert.h"
+#include "game/memory.h"
 #include "game/race_camera.h"
+#include "game/matrix_math.h"
+#include "game/vector_ops.h"
 
 #include "game/app.h"
+#include "game/c_runtime.h"
+#include "game/course_options.h"
+#include "game/input.h"
+#include "game/render_services.h"
 
 #include "base/settings.h"
+#include "game/vector_unit.h"
 #include "hooks/native_calls.h"
 
 #include <simde/x86/sse4.1.h>
@@ -28,6 +37,17 @@ SBX_SETTING_BOOL(native_cameras, true, "Overrides", "Scene",
                  "Cameras, camera passes and viewports.");
 
 namespace {
+using game::SurfaceParameters;
+using game::ViewportSetZoom;
+using game::PassSetZoom;
+using game::ViewportsRelease;
+using game::ViewportsInit;
+using game::ViewportUpdateEntries;
+using game::ViewportSet;
+using game::ViewportLookAt;
+using game::CameraPassesRenderTarget;
+using game::CommandListRecordClear;
+using game::CameraPassEnable;
 
 using game::CameraPass;
 using game::CameraPassWords;
@@ -54,112 +74,46 @@ bool On() { return SBX_GET(native_cameras); }
 
 // --- Float modes and the game's float steps ---
 
-// The generated code runs scalar float math with flush-to-zero off and the
-// vector unit's with it on; ours does the same before each part.
-void ScalarFloats(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
-void VectorFloats(Guest& g) { g.ctx.fpscr.enableFlushMode(); }
+using game::vu::ScalarFloats;
+using game::vu::VectorFloats;
 
 constexpr float kPi = 3.14159274f;             // 0x40490FDB
 constexpr float kTwoPi = 6.28318548f;          // 0x82001F80
 constexpr float kInverseTwoPi = 0.159154937f;  // 0x82001F7C
 
-// fctiwz as the generated code does it: toward zero, NaN and too-small
-// values give INT_MIN, too-large INT_MAX.
-int32_t TruncateToInt(double value) {
-  if (std::isnan(value)) {
-    return INT32_MIN;
-  }
-  if (value >= double(INT_MAX)) {
-    return INT_MAX;
-  }
-  return simde_mm_cvttsd_si32(simde_mm_load_sd(&value));
-}
-
 // An angle brought into -pi..pi the camera class's way: the nearest whole
-// turn taken off (fnmsubs, rounded once).
+// turn taken off (fused, rounded once).
 float WrapAngle(float angle) {
   const float shifted = std::copysign(kPi, angle) + angle;
   const float turns = shifted * kInverseTwoPi;
-  const float whole_turns = float(double(TruncateToInt(double(turns))));
+  const float whole_turns = float(double(base::TruncateToInt32(double(turns))));
   return -float(std::fma(double(whole_turns), double(kTwoPi), -double(angle)));
 }
 
-// Integers as the game converts them (extended to 64 bits, then fcfid and
-// frsp): words taken as unsigned or signed.
+// Integers to float through double: words taken as unsigned or signed.
 float UnsignedToFloat(uint32_t value) { return float(double(int64_t(value))); }
 float SignedToFloat(int32_t value) { return float(double(int64_t(value))); }
 
 // --- The vector unit ---
 
-// A vector register as the generated code keeps it: lane 0 is the vector's
-// w, lane 3 its x.
-using Vec = simde__m128;
+using game::vu::Cross;
+using game::vu::Dot3;
+using game::vu::Load;
+using game::vu::Normalize;
+using game::vu::Store;
+using game::vu::Vec;
+using game::vu::X;
 
-Vec Load(const Vector& v) {
-  alignas(16) float lanes[4] = {v.w, v.z, v.y, v.x};
-  return simde_mm_load_ps(lanes);
-}
-
-void Store(Vector& to, Vec v) {
-  alignas(16) float lanes[4];
-  simde_mm_store_ps(lanes, v);
-  to.x = lanes[3];
-  to.y = lanes[2];
-  to.z = lanes[1];
-  to.w = lanes[0];
-}
-
-Vec Splat(float value) { return simde_mm_set1_ps(value); }
-Vec Multiply(Vec a, Vec b) { return simde_mm_mul_ps(a, b); }
-
-// vnmsubfp: c - a * b, as the generated code computes it (-(a * b - c)).
-Vec NegativeMultiplySubtract(Vec a, Vec b, Vec c) {
-  return simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(a, b), c),
-                         simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));
-}
-
-// vmsum3fp128 and vmsum4fp128: the dot of x, y, z (or all four) in every lane.
-Vec Dot3(Vec a, Vec b) { return simde_mm_dp_ps(a, b, 0xEF); }
+// The dot of all four in every lane.
 Vec Dot4(Vec a, Vec b) { return simde_mm_dp_ps(a, b, 0xFF); }
 
-// vmrghw and vmrglw: the high or low halves of a and b interleaved (a's
+// The high or low halves of a and b interleaved (a's
 // first).
 Vec MergeHigh(Vec a, Vec b) {
   return simde_mm_castsi128_ps(simde_mm_unpackhi_epi32(simde_mm_castps_si128(b), simde_mm_castps_si128(a)));
 }
 Vec MergeLow(Vec a, Vec b) {
   return simde_mm_castsi128_ps(simde_mm_unpacklo_epi32(simde_mm_castps_si128(b), simde_mm_castps_si128(a)));
-}
-
-// The lanes moved to (y, z, x, w) and (z, x, y, w), for cross products.
-Vec YZX(Vec v) { return simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(v), 0x9C)); }
-Vec ZXY(Vec v) { return simde_mm_castsi128_ps(simde_mm_shuffle_epi32(simde_mm_castps_si128(v), 0x78)); }
-
-// a x b (w as the lanes make it).
-Vec Cross(Vec a, Vec b) { return NegativeMultiplySubtract(ZXY(a), YZX(b), Multiply(YZX(a), ZXY(b))); }
-
-// Normalize the vector unit's way: the 1 / length estimate and one Newton step; length 0
-// gives its dot (all 0). All four lanes are scaled.
-Vec Normalize(Vec v) {
-  const Vec half = Splat(0.5f);
-  const Vec dot = Dot3(v, v);
-  Vec estimate = simde_mm_div_ps(Splat(1.0f), simde_mm_sqrt_ps(dot));
-  const Vec half_dot = Multiply(dot, half);
-  const Vec zero = simde_mm_cmpeq_ps(dot, simde_mm_setzero_ps());
-  const Vec squared = Multiply(estimate, estimate);
-  const Vec step = NegativeMultiplySubtract(half_dot, squared, half);
-  estimate = simde_mm_add_ps(Multiply(estimate, step), estimate);
-  const Vec scaled = Multiply(v, estimate);
-  return simde_mm_castsi128_ps(simde_mm_or_si128(
-      simde_mm_andnot_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(scaled)),
-      simde_mm_and_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(dot))));
-}
-
-// A dot product's value (every lane holds it).
-float DotValue(Vec v) {
-  alignas(16) float lanes[4];
-  simde_mm_store_ps(lanes, v);
-  return lanes[3];
 }
 
 void SetVector(Vector& v, float x, float y, float z, float w) {
@@ -175,34 +129,24 @@ Vector MakeVector(float x, float y, float z, float w) {
   return v;
 }
 
-void SetIdentity(Matrix& m) {
-  SetVector(m.right, 1, 0, 0, 0);
-  SetVector(m.up, 0, 1, 0, 0);
-  SetVector(m.forward, 0, 0, 1, 0);
-  SetVector(m.position, 0, 0, 0, 1);
-}
+using game::Identity;
 
 // --- The matrix math and the C runtime's (recompiled) ---
 
-void MatrixMultiply(Guest& g, Matrix* out, const Matrix* a, const Matrix* b) {
-  g.Call(sub_8209BE70, out, a, b);  // Matrix::Multiply
-}
-
-void MatrixCopy(Guest& g, Matrix* to, const Matrix* from) {
-  g.Call(sub_820A0E18, to, from);  // Matrix::Copy
-}
+using game::MatrixCopy;
+using game::MatrixMultiply;
 
 void RotationX(Guest& g, Matrix* out, float angle) {
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_820A6818, out);  // Matrix::RotationX
+  g.ctx.fpscr.disableFlushMode();
+  game::MatrixRotationX(out, double(angle));
 }
 void RotationY(Guest& g, Matrix* out, float angle) {
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_820A68E8, out);  // Matrix::RotationY
+  g.ctx.fpscr.disableFlushMode();
+  game::MatrixRotationY(out, double(angle));
 }
 void RotationZ(Guest& g, Matrix* out, float angle) {
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_820A3088, out);  // Matrix::RotateZ
+  g.ctx.fpscr.disableFlushMode();
+  game::MatrixRotationZ(out, double(angle));
 }
 
 double Tangent(Guest& g, double x) {
@@ -223,8 +167,8 @@ constexpr uint32_t kCameraVtable = 0x82001E98;
 
 void BuildProjection(Guest& g, CameraPass* camera) {
   // Camera::BuildProjection
-  g.Call(sub_82578AF0, camera, &camera->field_of_view, &camera->aspect, &camera->far_plane,
-         &camera->near_plane);
+  game::CameraBuildProjection(g, camera, &camera->field_of_view, &camera->aspect, &camera->far_plane,
+                              &camera->near_plane);
 }
 
 // Camera::SetViewportSize: the size is taken as unsigned.
@@ -280,7 +224,7 @@ void CameraUpdate(Guest& g, CameraPass* camera) {
   StackFrame frame(g.ctx, sizeof(CameraUpdateFrame));
   CameraUpdateFrame* f = At<CameraUpdateFrame>(frame.Local(0));
   ScalarFloats(g);
-  SetIdentity(f->view);
+  f->view = Identity();
   RotationY(g, &f->turn, -float(camera->angles.y));
   MatrixMultiply(g, &f->view, &f->view, &f->turn);
   ScalarFloats(g);
@@ -305,8 +249,10 @@ void CameraUpdate(Guest& g, CameraPass* camera) {
   BuildProjection(g, camera);
   MatrixMultiply(g, &camera->view_projection, &camera->view, &camera->projection);
   ScalarFloats(g);
-  g.ctx.f1.f64 = double(float(camera->field_of_view) * 0.5f);
-  g.Call(sub_820A0CA8, &f->half_angle_cosine, &f->half_angle_sine);  // the half angle's cosine and sine
+  float half_angle_sine, half_angle_cosine;
+  game::SinCos(double(float(camera->field_of_view) * 0.5f), &half_angle_sine, &half_angle_cosine);
+  f->half_angle_cosine = half_angle_cosine;
+  f->half_angle_sine = half_angle_sine;
   ScalarFloats(g);
   camera->view_scale = float(camera->height) * 0.5f / float(f->half_angle_cosine) * float(f->half_angle_sine);
 }
@@ -382,26 +328,20 @@ u32_be* RenderTargetWord(uint32_t id) {
   return &words->words[kRenderTargetWord[id] - 1];
 }
 
-// CameraPasses::RenderTarget
-uint32_t RenderTarget(uint32_t id) {
-  const u32_be* word = RenderTargetWord(id);
-  return word != nullptr ? uint32_t(*word) : 0;
-}
 
 void ReleaseResource(Guest& g, uint32_t resource) {
   g.Call(sub_822A3DB8, resource);  // Resource::Release
 }
 
-// The video output (the display's virtual 7, then 3).
+// The display settings, through the video output.
 DisplaySettings* VideoOutput(Guest& g) {
   const uint32_t display = *At<u32_be>(game::kDisplay);
-  const uint32_t mode = g.CallVirtual(At<uint8_t>(display), 7);
-  return At<DisplaySettings>(g.CallVirtual(At<uint8_t>(mode), 3));
+  const uint32_t mode = g.CallVirtual(At<uint8_t>(display), game::DisplaySlots::kVideoOutput);
+  return At<DisplaySettings>(g.CallVirtual(At<uint8_t>(mode), game::VideoOutputSlots::kSettings));
 }
 
 // CameraPass::Disable and Enable.
 void PassDisable(CameraPass* pass) { pass->enabled = 0; }
-void PassEnable(CameraPass* pass) { pass->enabled = 1; }
 
 // CameraPass::ReleaseSurfaces: types 3, 4 and 10-20 release their color and
 // depth surfaces (the screen's are the device's, the cube faces' pass 4's).
@@ -428,41 +368,40 @@ Viewports* GetViewports() { return At<Viewports>(*At<u32_be>(game::kViewports));
 void EnableForView() {
   if (GetViewports()->split_screen == 0) {
     for (int index : {0, 10, 11, 12, 19, 20}) {
-      PassEnable(Pass(index));
+      CameraPassEnable(Pass(index));
     }
     const int32_t mode = int32_t(uint32_t(GetViewports()->players[0]->mode));
     if (mode == 2 || mode == 1) {
-      PassEnable(Pass(3));
+      CameraPassEnable(Pass(3));
     }
   } else {
     for (int index : {1, 2, 13, 14, 15, 16, 17, 18, 20}) {
-      PassEnable(Pass(index));
+      CameraPassEnable(Pass(index));
     }
   }
   const int last = uint32_t(PassesMode(1)) == 1 ? 9 : 4;
   for (int index = 4; index <= last; index++) {
-    PassEnable(Pass(index));
+    CameraPassEnable(Pass(index));
   }
 }
 
 // --- The command list ---
 
-// The render manager's scene (its virtual 8).
+// The render manager's scene.
 uint8_t* RenderScene(Guest& g) {
   const uint32_t manager = *At<u32_be>(game::kRenderManager);
-  return At<uint8_t>(g.CallVirtual(At<uint8_t>(manager), 8));
+  return At<uint8_t>(g.CallVirtual(At<uint8_t>(manager), game::RenderManagerSlots::kScene));
 }
 
-// The scene's command list (its virtual 1).
-uint32_t CommandList(Guest& g) { return g.CallVirtual(RenderScene(g), 1); }
+// The scene's command list.
+uint32_t CommandList(Guest& g) { return g.CallVirtual(RenderScene(g), game::RenderSceneSlots::kCommandList); }
 
-// A chunk handed to the render queue (the scene's virtual 2, its virtual
-// 4) with a sort key.
+// A chunk handed to the render queue with a sort key.
 void Submit(Guest& g, const CommandChunkHeader* chunk, uint32_t key) {
-  const uint32_t queue = g.CallVirtual(RenderScene(g), 2);
+  const uint32_t queue = g.CallVirtual(RenderScene(g), game::RenderSceneSlots::kRenderQueue);
   ScalarFloats(g);
   g.ctx.f1.f64 = 0.0;
-  g.CallVirtual(At<uint8_t>(queue), 4, chunk, key);
+  g.CallVirtual(At<uint8_t>(queue), game::RenderQueueSlots::kSubmit, chunk, key);
 }
 
 // CommandList::OpenChunk, AllocateSlots, AllocateBytes and CloseChunk.
@@ -481,7 +420,7 @@ T* AllocateBytes(Guest& g, uint32_t list, uint32_t bytes) {
 CommandChunkHeader* AddHeader(Guest& g, uint32_t list) {
   CommandChunkHeader* header = AllocateSlot<CommandChunkHeader>(g, list);
   header->kind = 5;
-  header->unknown_4 = 0;
+  header->link = 0;
   return header;
 }
 
@@ -507,10 +446,10 @@ void AddClear(Guest& g, uint32_t list, uint32_t flags, uint32_t color, float dep
   ClearItem* clear = AllocateBytes<ClearItem>(g, list, sizeof(ClearItem));
   clear->flags = flags;
   clear->color = color;
-  clear->unknown_276 = 0;
-  clear->unknown_4 = 0;
+  clear->stencil = 0;
+  clear->rect_count = 0;
   clear->unknown_0 = 0;
-  clear->depth = depth;
+  clear->z = depth;
 }
 
 // The render targets (command 23), then the depth surface (command 24).
@@ -536,17 +475,6 @@ CommandChunkHeader* AddStateChunk(Guest& g, uint32_t list, uint32_t value) {
   return header;
 }
 
-// RecordClear: a clear with no targets.
-void RecordClear(Guest& g, uint32_t key, uint32_t flags, uint32_t color, uint32_t depth) {
-  const uint32_t list = CommandList(g);
-  OpenChunk(g, list);
-  CommandChunkHeader* header = AddHeader(g, list);
-  ScalarFloats(g);
-  AddClear(g, list, flags, color, UnsignedToFloat(depth));
-  AddEnd(g, list);
-  CloseChunk(g, list);
-  Submit(g, header, key);
-}
 
 // CameraPass::RecordViewport
 void PassRecordViewport(Guest& g, const CameraPass* pass, uint32_t key) {
@@ -595,11 +523,11 @@ void PassRecordBegin(Guest& g, CameraPass* pass) {
     ClearItem* clear = AllocateBytes<ClearItem>(g, list, sizeof(ClearItem));
     clear->flags = 49;
     clear->color = pass->clear_color;
-    clear->unknown_276 = 0;
-    clear->unknown_4 = 0;
+    clear->stencil = 0;
+    clear->rect_count = 0;
     clear->unknown_0 = 0;
     ScalarFloats(g);
-    clear->depth = UnsignedToFloat(pass->clear_depth);
+    clear->z = UnsignedToFloat(pass->clear_depth);
     AddEnd(g, list);
     CloseChunk(g, list);
     Submit(g, header, type == 3 ? 49 : type == 4 ? 55 : 103);
@@ -639,20 +567,20 @@ void PassRecordBegin(Guest& g, CameraPass* pass) {
 void AddResolve(Guest& g, uint32_t list, uint32_t mode, uint32_t id, uint32_t face) {
   AddCommand(g, list, 25, 1);
   ResolveItem* resolve = At<ResolveItem>(g.Call(sub_825727C8, list, 0u));  // CommandList::AllocateResolve
-  resolve->unknown_0 = 2;
-  resolve->mode = mode;
-  const uint32_t texture = RenderTarget(id);
-  resolve->unknown_36 = 0;
-  resolve->face = face;
+  resolve->flags = 2;
+  resolve->resolve_flags = mode;
+  const uint32_t texture = CameraPassesRenderTarget(id);
+  resolve->level = 0;
+  resolve->slice = face;
   resolve->unknown_52 = 0;
-  resolve->unknown_48 = 0.0f;
+  resolve->clear_z = 0.0f;
   resolve->texture = texture;
-  resolve->unknown_44[0] = 0;
-  resolve->unknown_44[1] = 0;
-  resolve->unknown_44[2] = 0;
-  resolve->unknown_47 = 255;
+  resolve->clear_color[0] = 0;
+  resolve->clear_color[1] = 0;
+  resolve->clear_color[2] = 0;
+  resolve->clear_color[3] = 255;
   resolve->color_format = 0x18280186;
-  resolve->unknown_60 = 0;
+  resolve->target_index = 0;
   resolve->depth_format = 0x1A220197;
 }
 
@@ -713,15 +641,6 @@ void PassesRecordEnds(Guest& g) {
 
 // --- A camera pass's matrices (each frame) ---
 
-// CameraPass::SetZoom: also sets the field of view from the zoom.
-void PassSetZoom(Guest& g, CameraPass* pass, double zoom) {
-  ScalarFloats(g);
-  pass->zoom = float(zoom);
-  const float half_height = SignedToFloat(pass->viewport_height) * 0.5f;
-  const float angle = float(ArcTangent(g, double(float(double(half_height) / zoom))));
-  ScalarFloats(g);
-  pass->field_of_view = WrapAngle(angle);
-}
 
 // CameraPass::Update's frame: the view at +128 for the recompiled matrix math.
 struct PassUpdateFrame {
@@ -776,9 +695,9 @@ void PassUpdate(Guest& g, CameraPass* pass) {
   SetVector(negated_eye, -float(pass->eye.x), -float(pass->eye.y), -float(pass->eye.z), -float(pass->eye.w));
   VectorFloats(g);
   const Vec eye = Load(negated_eye);
-  const float place_x = DotValue(Dot3(eye, side));
-  const float place_y = DotValue(Dot3(eye, up));
-  const float place_z = DotValue(Dot3(eye, forward));
+  const float place_x = X(Dot3(eye, side));
+  const float place_y = X(Dot3(eye, up));
+  const float place_z = X(Dot3(eye, forward));
 
   StackFrame frame(g.ctx, sizeof(PassUpdateFrame));
   PassUpdateFrame* f = At<PassUpdateFrame>(frame.Local(0));
@@ -845,7 +764,7 @@ void MakeRenderTarget(Guest& g, uint32_t id) {
   StackFrame frame(g.ctx, sizeof(DeviceFrame));
   DeviceFrame* f = At<DeviceFrame>(frame.Local(0));
   f->device = LockDevice(g);
-  const uint32_t old = RenderTarget(id);
+  const uint32_t old = CameraPassesRenderTarget(id);
   if (old != 0) {
     ReleaseResource(g, old);
   }
@@ -921,13 +840,6 @@ uint32_t CubeFaceSurface(Guest& g, uint32_t texture, uint32_t face) {
   return CubeMapSurface(g, texture, face, 0);
 }
 
-// Device::CreateSurface's parameters: where in EDRAM it goes.
-struct SurfaceParameters {
-  u32_be edram_tile;
-  i32_be unknown_4;
-  u32_be unknown_8;
-};
-GUEST_SIZE(SurfaceParameters, 12);
 
 // SetUpSurfaces' frame.
 struct SurfacesFrame {
@@ -970,7 +882,7 @@ void PassSetUpSurfaces(Guest& g, CameraPass* pass) {
     UnlockDevice(g, &f->device);
   } else if (type >= 5 && type <= 9) {
     if (uint32_t(PassesMode(1)) == 1) {
-      const uint32_t face = CubeFaceSurface(g, RenderTarget(1), uint32_t(type - 4));
+      const uint32_t face = CubeFaceSurface(g, CameraPassesRenderTarget(1), uint32_t(type - 4));
       // The first face is drawn with the reflection pass's own surfaces.
       color = type == 5 ? uint32_t(Pass(4)->color_surface) : face;
       depth = Pass(4)->depth_surface;
@@ -981,12 +893,12 @@ void PassSetUpSurfaces(Guest& g, CameraPass* pass) {
     if (type == 4) {
       const uint32_t mode = uint32_t(PassesMode(1));
       if (mode == 0) {
-        SurfaceLevel(g, RenderTarget(1));
+        SurfaceLevel(g, CameraPassesRenderTarget(1));
       } else if (mode == 1) {
-        CubeFaceSurface(g, RenderTarget(1), 0);
+        CubeFaceSurface(g, CameraPassesRenderTarget(1), 0);
       }
     } else {
-      SurfaceLevel(g, RenderTarget(id));
+      SurfaceLevel(g, CameraPassesRenderTarget(id));
     }
     f->device = LockDevice(g);
     // Multisampled for the mirror, the reflection and the overhead view.
@@ -1125,27 +1037,6 @@ void PassesInitPasses(Guest& g) {
 
 // --- The viewports ---
 
-// Viewport::SetZoom: the zoom of the views that follow the camera (0, 1,
-// 8-17, 19), the reflection's fixed one for a 256-pixel face (2-7), and the
-// overhead view's from its height (18).
-void ViewportSetZoom(Guest& g, Viewport* viewport, double zoom) {
-  ScalarFloats(g);
-  const float face_half = UnsignedToFloat(256) * 0.5f;
-  const float face_angle = float(ArcTangent(g, double(face_half)));
-  ScalarFloats(g);
-  const float camera_zoom = float(zoom);
-  viewport->views[0].fov = camera_zoom;
-  viewport->views[1].fov = camera_zoom;
-  const float face_zoom = face_angle * 0.636619747f;  // 2 / pi
-  for (int view = 2; view <= 7; view++) {
-    viewport->views[view].fov = face_zoom;
-  }
-  for (int view = 8; view <= 17; view++) {
-    viewport->views[view].fov = camera_zoom;
-  }
-  viewport->views[18].fov = 1.0f / float(viewport->overhead_height) * 32768.0f;
-  viewport->views[19].fov = camera_zoom;
-}
 
 // A view at `eye` looking one unit along an axis (0 x, 1 y, 2 z).
 void LookAlong(ViewportView& view, const Vector& eye, int axis, float step, const Vector& up) {
@@ -1158,103 +1049,8 @@ void LookAlong(ViewportView& view, const Vector& eye, int axis, float step, cons
   view.up = up;
 }
 
-// Viewport::UpdateEntries: view 0 the camera (the previous one kept as last_*), 1 the
-// mirror, 2-7 the reflection, 8-16 and 19 shadow and effect views down -z, 17 the
-// camera as written, 18 overhead.
-void ViewportUpdateEntries(Guest& g, Viewport* viewport) {
-  ViewportView* views = viewport->views;
-  viewport->last_eye = views[0].eye;
-  viewport->last_target = views[0].target;
-  viewport->last_up = views[0].up;
-  views[0].eye = viewport->eye;
-  views[0].target = viewport->target;
-  views[0].up = viewport->up;
 
-  // The mirror: back along the camera's direction (the alternate target's
-  // in the cockpit), its y fixed, normalized and turned around.
-  ScalarFloats(g);
-  const Vector& toward = viewport->mode == 1 ? viewport->alternate_target : viewport->target;
-  Vector& mirror_target = views[1].target;
-  mirror_target.x = float(toward.x) - float(viewport->eye.x);
-  mirror_target.y = float(toward.y) - float(viewport->eye.y);
-  mirror_target.z = float(toward.z) - float(viewport->eye.z);
-  mirror_target.y = 0.0599999987f;
-  VectorFloats(g);
-  Store(mirror_target, Normalize(Load(mirror_target)));
-  ScalarFloats(g);
-  mirror_target.x = float(mirror_target.x) * -1.0f;
-  mirror_target.y = float(mirror_target.y) * -1.0f;
-  mirror_target.z = float(mirror_target.z) * -1.0f;
-  mirror_target.x = float(mirror_target.x) + float(viewport->eye.x);
-  mirror_target.y = float(mirror_target.y) + float(viewport->eye.y);
-  mirror_target.z = float(mirror_target.z) + float(viewport->eye.z);
-  views[1].eye = viewport->eye;
-  views[1].up = viewport->up;
 
-  // The reflection's first face: in the 2D map's mode toward the camera's
-  // eye, in the cube's mode along +x.
-  const Vector& center = viewport->reflection_center;
-  const int32_t mode = PassesMode(1);
-  if (mode == 0) {
-    views[2].eye = center;
-    views[2].target = views[0].eye;
-    views[2].up.w = 1.0f;
-  } else if (mode == 1) {
-    views[2].eye = center;
-    views[2].target.x = float(views[2].eye.x) + 1.0f;
-    views[2].target.y = views[2].eye.y;
-    views[2].target.z = views[2].eye.z;
-    views[2].up.w = 0.0f;
-  }
-  if (mode == 0 || mode == 1) {
-    views[2].up.z = 0.0f;
-    views[2].up.y = 1.0f;
-    views[2].up.x = 0.0f;
-  }
-  // The cube's other faces: -x, +y, -y, +z, -z.
-  LookAlong(views[3], center, 0, -1.0f, MakeVector(0, 1, 0, 0));
-  LookAlong(views[4], center, 1, 1.0f, MakeVector(0, 0, -1, 0));
-  LookAlong(views[5], center, 1, -1.0f, MakeVector(0, 0, 1, 0));
-  LookAlong(views[6], center, 2, 1.0f, MakeVector(0, 1, 0, 0));
-  LookAlong(views[7], center, 2, -1.0f, MakeVector(0, 1, 0, 0));
-  for (int view = 8; view <= 16; view++) {
-    LookAlong(views[view], views[0].eye, 2, -1.0f, MakeVector(0, 1, 0, 1));
-  }
-  views[17].eye = viewport->eye;
-  views[17].target = viewport->target;
-  views[17].up = viewport->up;
-  // Overhead: above the reflection center at half the height, looking down.
-  const float height = float(viewport->overhead_height) * 0.5f;
-  views[18].eye.x = center.x;
-  views[18].eye.y = height;
-  views[18].eye.z = center.z;
-  views[18].eye.w = 1.0f;
-  views[18].target.x = center.x;
-  views[18].target.y = 0.0f;
-  views[18].target.z = center.z;
-  views[18].target.w = 1.0f;
-  SetVector(views[18].up, 0.0f, 0.0f, 1.0f, 1.0f);
-  LookAlong(views[19], views[0].eye, 2, -1.0f, MakeVector(0, 1, 0, 1));
-}
-
-// Viewport::Set
-void ViewportSet(Guest& g, Viewport* viewport, const Vector* eye, const Vector* target,
-                 const Vector* up, const Vector* center) {
-  viewport->eye = *eye;
-  viewport->target = *target;
-  viewport->up = *up;
-  viewport->reflection_center = *center;
-  ViewportUpdateEntries(g, viewport);
-}
-
-// Viewport::LookAt
-void ViewportLookAt(Guest& g, Viewport* viewport, const Vector* eye, const Vector* target) {
-  viewport->eye = *eye;
-  viewport->target = *target;
-  SetVector(viewport->up, 0.0f, 1.0f, 0.0f, 1.0f);
-  viewport->reflection_center = *target;
-  ViewportUpdateEntries(g, viewport);
-}
 
 // A vector made once: guard bit set, destructor registered with atexit.
 void MakeOnce(Guest& g, uint32_t bit, uint32_t vector, const Vector& value, uint32_t at_exit) {
@@ -1276,8 +1072,7 @@ void ViewportInit(Guest& g, Viewport* viewport) {
   const float zoom = SignedToFloat(width) * float(tangent) * 0.5f;
   ViewportSetZoom(g, viewport, double(zoom));
   ScalarFloats(g);
-  g.ctx.f1.f64 = 0.0;
-  g.Call(sub_820AA288, viewport);  // Viewport::SetRoll
+  game::ViewportSetRoll(viewport, float(0.0));  // Viewport::SetRoll
 
   CameraPass* main = Pass(0);
   main->near_plane = 1.0f;
@@ -1324,28 +1119,7 @@ void MemSet(Guest& g, uint32_t address, uint32_t size) {
   g.Call(sub_82293CF8, address, 0u, size);  // memset
 }
 
-// Viewports::Init
-void ViewportsInit(Guest& g) {
-  u32_be* holder = At<u32_be>(game::kViewports);
-  *holder = VirtualAlloc(g, sizeof(Viewports));
-  MemSet(g, *holder, sizeof(Viewports));
-  for (int player = 0; player < 2; player++) {
-    const uint32_t viewport = VirtualAlloc(g, sizeof(Viewport));
-    GetViewports()->players[player].address = viewport;
-    MemSet(g, GetViewports()->players[player].address, sizeof(Viewport));
-    ViewportInit(g, GetViewports()->players[player]);
-  }
-  GetViewports()->split_screen = 0;
-}
 
-// Viewports::Release
-void ViewportsRelease(Guest& g) {
-  for (int player = 0; player < 2; player++) {
-    VirtualFree(g, GetViewports()->players[player].address);
-  }
-  VirtualFree(g, *At<u32_be>(game::kViewports));
-  *At<u32_be>(game::kViewports) = 0;
-}
 
 // --- The app's camera (once, at boot) ---
 
@@ -1400,11 +1174,6 @@ struct WordIterator {
   uint32_t element;
 };
 WordIterator Unpack(uint64_t word) { return {uint32_t(word >> 32), uint32_t(word)}; }
-
-// WordVector::Erase's check: both iterators of one vector.
-bool ErasableRange(WordIterator first, WordIterator last) {
-  return first.vector != 0 && first.vector == last.vector;
-}
 
 // WordVector::Erase
 void WordVectorErase(Guest& g, game::WordVector* vector, WordIterator first, WordIterator last) {
@@ -1611,7 +1380,7 @@ void AppCameraConstruct(Guest& g, game::AppCamera* app_camera, const game::AppCa
   // The screen: the services' virtual 1, then that's virtual 3.
   const uint32_t services = set_up->services;
   const uint32_t video = g.CallVirtual(At<uint8_t>(services), 1);
-  const DisplaySettings* screen = At<DisplaySettings>(g.CallVirtual(At<uint8_t>(video), 3));
+  const DisplaySettings* screen = At<DisplaySettings>(g.CallVirtual(At<uint8_t>(video), game::VideoOutputSlots::kSettings));
   CameraPass* base_camera = At<CameraPass>(app_camera->camera.address);
   SetVector(base_camera->position, 0.0f, -10.0f, -10.0f, 1.0f);
   SetVector(At<CameraPass>(app_camera->camera.address)->angles, 0.0f, 0.0f, 0.0f, 1.0f);
@@ -1647,6 +1416,115 @@ void AppCameraConstruct(Guest& g, game::AppCamera* app_camera, const game::AppCa
 
 
 
+// --- The follow camera's smoothing and aim ---
+
+// a * b + c rounded once from double.
+float FusedMulAdd(float a, float b, float c) {
+  return float(std::fma(double(a), double(b), double(c)));
+}
+
+double ArcTangent2(Guest& g, double y, double x) {
+  g.ctx.f1.f64 = y;
+  g.ctx.f2.f64 = x;
+  g.Call(sub_8258E010);  // atan2
+  return g.ctx.f1.f64;
+}
+double Sine(Guest& g, double x) {
+  g.ctx.f1.f64 = x;
+  g.Call(sub_8258E140);  // sin
+  return g.ctx.f1.f64;
+}
+double Cosine(Guest& g, double x) {
+  g.ctx.f1.f64 = x;
+  g.Call(sub_8258E218);  // cos
+  return g.ctx.f1.f64;
+}
+
+}  // namespace
+
+namespace game {
+
+// CameraFollow::Step (sub_820A6698): `current` moved toward `target` along
+// their direction: by (the target's motion since `previous`, times `rate`,
+// along that direction) * `lead` + (`rest` - the gap) * `pull`, all times
+// `rate`; the gap held to `most`. A zero gap leaves `current`. Returns `out`.
+Vector* CameraFollowStep(Guest& g, Vector* out, const Vector* current, const Vector* target,
+                         const Vector* previous, float rate, float pull, float rest, float lead,
+                         float most) {
+  using namespace v4;
+  g.ctx.fpscr.disableFlushMode();
+  const float dy = target->y - current->y;
+  const float dz = target->z - current->z;
+  const float dx = target->x - current->x;
+  const Vec4 gap{dx, dy, dz, 1.0f};
+  const Vec4 motion{(target->x - previous->x) * rate, (target->y - previous->y) * rate,
+                    (target->z - previous->z) * rate, 1.0f};
+  float length = std::sqrt(FusedMulAdd(dx, dx, FusedMulAdd(dz, dz, dy * dy)));
+  if (!(length <= most)) {
+    length = most;
+  }
+  if (length == 0.0f) {
+    *out = *current;
+    return out;
+  }
+  const float spring = (rest - length) * pull;
+  out->w = 1.0f;
+  g.ctx.fpscr.enableFlushMode();
+  const float along_motion = Dot3(gap, motion);
+  const Vec4 direction = Normalize(gap);
+  g.ctx.fpscr.disableFlushMode();
+  const float speed = FusedMulAdd(along_motion / length, lead, spring) * rate;
+  out->y = current->y + direction.y * speed;
+  out->z = current->z + direction.z * speed;
+  out->x = current->x + direction.x * speed;
+  return out;
+}
+
+// CameraFollow::Aim (sub_820A9CB0): the yaw and pitch that look from `from`
+// to `to` (x the pitch, y the yaw, z 0, w 1). Returns `angles`.
+Vector* CameraFollowAim(Guest& g, Vector* angles, const Vector* from, const Vector* to) {
+  using namespace v4;
+  guest::StackFrame frame(g.ctx, 144);  // The runtime's math works below its caller.
+  g.ctx.fpscr.disableFlushMode();
+  const float dx = to->x - from->x;
+  const float dy = to->y - from->y;
+  const float dz = to->z - from->z;
+  g.ctx.fpscr.enableFlushMode();
+  const Vec4 direction = Normalize(Vec4{dx, dy, dz, 1.0f});
+  g.ctx.fpscr.disableFlushMode();
+  const float yaw = float(ArcTangent2(g, double(dx), double(dz)));
+  const float sine = float(Sine(g, double(yaw)));
+  const float cosine = float(Cosine(g, double(yaw)));
+  const float ahead = FusedMulAdd(cosine, direction.z, sine * direction.x);
+  const double pitch = ArcTangent2(g, -double(direction.y), double(ahead));
+  angles->y = yaw;
+  angles->w = 1.0f;
+  angles->z = 0.0f;
+  angles->x = float(pitch);
+  return angles;
+}
+
+}  // namespace game
+
+namespace {
+
+// AppCamera::Camera's follow update (sub_820AA040): its position follows the
+// eye and its aim point the target (each from where they were last), then
+// the angles look from one to the other.
+void FollowCameraUpdate(Guest& g, game::AppCameraCamera* camera) {
+  guest::StackFrame frame(g.ctx, 192);
+  auto* pass = reinterpret_cast<CameraPass*>(camera->camera);
+  Vector* step = At<Vector>(frame.Local(96));
+  pass->position = *game::CameraFollowStep(g, step, &pass->position, &camera->eye,
+                                           &camera->position, 0.09f, 1.5f, 0.0f, 30.0f, 200.0f);
+  camera->unknown_448[1] = *game::CameraFollowStep(g, step, &camera->unknown_448[1], &camera->target,
+                                                   &camera->unknown_448[0], 0.09f, 1.5f, 0.0f,
+                                                   50.0f, 50.0f);
+  game::CameraFollowAim(g, &pass->angles, &pass->position, &camera->unknown_448[1]);
+  camera->position = pass->position;
+  camera->unknown_448[0] = camera->unknown_448[1];
+}
+
 }  // namespace
 
 #define SBX_CAMERAS_FALLBACK(name) \
@@ -1657,9 +1535,15 @@ void AppCameraConstruct(Guest& g, game::AppCamera* app_camera, const game::AppCa
   }                                \
   Guest g(ctx, base);
 
+namespace game {
+
+// AppCamera::AppCamera
+void ConstructAppCamera(Guest& g, AppCamera* app_camera, const AppCameraSetUp* set_up) {
+  ::AppCameraConstruct(g, app_camera, set_up);
+}
+
 // CameraPasses::Init: the words are cleared except render target 12's.
-extern "C" REX_FUNC(sub_8209FAB0) {
-  SBX_CAMERAS_FALLBACK(sub_8209FAB0)
+void CameraPassesInit(Guest& g) {
   u32_be* words = &Words()->mode;
   for (int i = 0; i < 16; i++) {
     if (i != 1) {
@@ -1669,10 +1553,192 @@ extern "C" REX_FUNC(sub_8209FAB0) {
   PassesInitPasses(g);
 }
 
+void CameraPassEnable(CameraPass* pass) { pass->enabled = 1; }
+
+// CommandList::RecordClear: a clear with no targets.
+void CommandListRecordClear(Guest& g, uint32_t key, uint32_t flags, uint32_t color, uint32_t depth) {
+  const uint32_t list = CommandList(g);
+  OpenChunk(g, list);
+  CommandChunkHeader* header = AddHeader(g, list);
+  ScalarFloats(g);
+  AddClear(g, list, flags, color, UnsignedToFloat(depth));
+  AddEnd(g, list);
+  CloseChunk(g, list);
+  Submit(g, header, key);
+}
+
+// CameraPasses::RenderTarget
+uint32_t CameraPassesRenderTarget(uint32_t id) {
+  const u32_be* word = RenderTargetWord(id);
+  return word != nullptr ? uint32_t(*word) : 0;
+}
+
+// Viewport::LookAt
+void ViewportLookAt(Guest& g, Viewport* viewport, const Vector* eye, const Vector* target) {
+  viewport->eye = *eye;
+  viewport->target = *target;
+  SetVector(viewport->up, 0.0f, 1.0f, 0.0f, 1.0f);
+  viewport->reflection_center = *target;
+  ViewportUpdateEntries(g, viewport);
+}
+
+// Viewport::Set
+void ViewportSet(Guest& g, Viewport* viewport, const Vector* eye, const Vector* target,
+                 const Vector* up, const Vector* center) {
+  viewport->eye = *eye;
+  viewport->target = *target;
+  viewport->up = *up;
+  viewport->reflection_center = *center;
+  ViewportUpdateEntries(g, viewport);
+}
+
+// Viewport::UpdateEntries: view 0 the camera (the previous one kept as last_*), 1 the
+// mirror, 2-7 the reflection, 8-16 and 19 shadow and effect views down -z, 17 the
+// camera as written, 18 overhead.
+void ViewportUpdateEntries(Guest& g, Viewport* viewport) {
+  ViewportView* views = viewport->views;
+  viewport->last_eye = views[0].eye;
+  viewport->last_target = views[0].target;
+  viewport->last_up = views[0].up;
+  views[0].eye = viewport->eye;
+  views[0].target = viewport->target;
+  views[0].up = viewport->up;
+
+  // The mirror: back along the camera's direction (the alternate target's
+  // in the cockpit), its y fixed, normalized and turned around.
+  ScalarFloats(g);
+  const Vector& toward = viewport->mode == 1 ? viewport->alternate_target : viewport->target;
+  Vector& mirror_target = views[1].target;
+  mirror_target.x = float(toward.x) - float(viewport->eye.x);
+  mirror_target.y = float(toward.y) - float(viewport->eye.y);
+  mirror_target.z = float(toward.z) - float(viewport->eye.z);
+  mirror_target.y = 0.0599999987f;
+  VectorFloats(g);
+  Store(mirror_target, Normalize(Load(mirror_target)));
+  ScalarFloats(g);
+  mirror_target.x = float(mirror_target.x) * -1.0f;
+  mirror_target.y = float(mirror_target.y) * -1.0f;
+  mirror_target.z = float(mirror_target.z) * -1.0f;
+  mirror_target.x = float(mirror_target.x) + float(viewport->eye.x);
+  mirror_target.y = float(mirror_target.y) + float(viewport->eye.y);
+  mirror_target.z = float(mirror_target.z) + float(viewport->eye.z);
+  views[1].eye = viewport->eye;
+  views[1].up = viewport->up;
+
+  // The reflection's first face: in the 2D map's mode toward the camera's
+  // eye, in the cube's mode along +x.
+  const Vector& center = viewport->reflection_center;
+  const int32_t mode = PassesMode(1);
+  if (mode == 0) {
+    views[2].eye = center;
+    views[2].eye.y = float(views[2].eye.y) + CourseReflectionLift();
+    views[2].target = views[0].eye;
+    views[2].up.w = 1.0f;
+  } else if (mode == 1) {
+    views[2].eye = center;
+    views[2].target.x = float(views[2].eye.x) + 1.0f;
+    views[2].target.y = views[2].eye.y;
+    views[2].target.z = views[2].eye.z;
+    views[2].up.w = 0.0f;
+  }
+  if (mode == 0 || mode == 1) {
+    views[2].up.z = 0.0f;
+    views[2].up.y = 1.0f;
+    views[2].up.x = 0.0f;
+  }
+  // The cube's other faces: -x, +y, -y, +z, -z.
+  LookAlong(views[3], center, 0, -1.0f, MakeVector(0, 1, 0, 0));
+  LookAlong(views[4], center, 1, 1.0f, MakeVector(0, 0, -1, 0));
+  LookAlong(views[5], center, 1, -1.0f, MakeVector(0, 0, 1, 0));
+  LookAlong(views[6], center, 2, 1.0f, MakeVector(0, 1, 0, 0));
+  LookAlong(views[7], center, 2, -1.0f, MakeVector(0, 1, 0, 0));
+  for (int view = 8; view <= 16; view++) {
+    LookAlong(views[view], views[0].eye, 2, -1.0f, MakeVector(0, 1, 0, 1));
+  }
+  views[17].eye = viewport->eye;
+  views[17].target = viewport->target;
+  views[17].up = viewport->up;
+  // Overhead: above the reflection center at half the height, looking down.
+  const float height = float(viewport->overhead_height) * 0.5f;
+  views[18].eye.x = center.x;
+  views[18].eye.y = height;
+  views[18].eye.z = center.z;
+  views[18].eye.w = 1.0f;
+  views[18].target.x = center.x;
+  views[18].target.y = 0.0f;
+  views[18].target.z = center.z;
+  views[18].target.w = 1.0f;
+  SetVector(views[18].up, 0.0f, 0.0f, 1.0f, 1.0f);
+  LookAlong(views[19], views[0].eye, 2, -1.0f, MakeVector(0, 1, 0, 1));
+}
+
+// Viewports::Init
+void ViewportsInit(Guest& g) {
+  u32_be* holder = At<u32_be>(game::kViewports);
+  *holder = VirtualAlloc(g, sizeof(Viewports));
+  MemSet(g, *holder, sizeof(Viewports));
+  for (int player = 0; player < 2; player++) {
+    const uint32_t viewport = VirtualAlloc(g, sizeof(Viewport));
+    GetViewports()->players[player].address = viewport;
+    MemSet(g, GetViewports()->players[player].address, sizeof(Viewport));
+    ViewportInit(g, GetViewports()->players[player]);
+  }
+  GetViewports()->split_screen = 0;
+}
+
+// Viewports::Release
+void ViewportsRelease(Guest& g) {
+  for (int player = 0; player < 2; player++) {
+    VirtualFree(g, GetViewports()->players[player].address);
+  }
+  VirtualFree(g, *At<u32_be>(game::kViewports));
+  *At<u32_be>(game::kViewports) = 0;
+}
+
+// CameraPass::SetZoom: also sets the field of view from the zoom.
+void PassSetZoom(Guest& g, CameraPass* pass, double zoom) {
+  ScalarFloats(g);
+  pass->zoom = float(zoom);
+  const float half_height = SignedToFloat(pass->viewport_height) * 0.5f;
+  const float angle = float(ArcTangent(g, double(float(double(half_height) / zoom))));
+  ScalarFloats(g);
+  pass->field_of_view = WrapAngle(angle);
+}
+
+// Viewport::SetZoom: the zoom of the views that follow the camera (0, 1,
+// 8-17, 19), the reflection's fixed one for a 256-pixel face (2-7), and the
+// overhead view's from its height (18).
+void ViewportSetZoom(Guest& g, Viewport* viewport, double zoom) {
+  ScalarFloats(g);
+  const float face_half = UnsignedToFloat(256) * 0.5f;
+  const float face_angle = float(ArcTangent(g, double(face_half)));
+  ScalarFloats(g);
+  const float camera_zoom = float(zoom);
+  viewport->views[0].fov = camera_zoom;
+  viewport->views[1].fov = camera_zoom;
+  const float face_zoom = face_angle * 0.636619747f;  // 2 / pi
+  for (int view = 2; view <= 7; view++) {
+    viewport->views[view].fov = face_zoom;
+  }
+  for (int view = 8; view <= 17; view++) {
+    viewport->views[view].fov = camera_zoom;
+  }
+  viewport->views[18].fov = 1.0f / float(viewport->overhead_height) * 32768.0f;
+  viewport->views[19].fov = camera_zoom;
+}
+
+}  // namespace game
+
+// CameraPasses::Init
+extern "C" REX_FUNC(sub_8209FAB0) {
+  SBX_CAMERAS_FALLBACK(sub_8209FAB0)
+  game::CameraPassesInit(g);
+}
+
 // CameraPass::Enable: r3 the pass. Returns it.
 extern "C" REX_FUNC(sub_820A0B50) {
   SBX_CAMERAS_FALLBACK(sub_820A0B50)
-  PassEnable(At<CameraPass>(ctx.r3.u32));
+  CameraPassEnable(At<CameraPass>(ctx.r3.u32));
 }
 
 // Viewport::Update: r3 the viewport.
@@ -1696,13 +1762,13 @@ extern "C" REX_FUNC(sub_8209F830) {
 // CameraPasses::RenderTarget: r3 the id. Returns the texture.
 extern "C" REX_FUNC(sub_8209F8A0) {
   SBX_CAMERAS_FALLBACK(sub_8209F8A0)
-  ctx.r3.u64 = RenderTarget(ctx.r3.u32);
+  ctx.r3.u64 = CameraPassesRenderTarget(ctx.r3.u32);
 }
 
 // RecordClear: r4 the sort key, r5 the flags, r6 the color, r7 the depth.
 extern "C" REX_FUNC(sub_8209FB30) {
   SBX_CAMERAS_FALLBACK(sub_8209FB30)
-  RecordClear(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
+  CommandListRecordClear(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
 }
 
 // CameraPass::RecordViewport: r3 the pass, r4 the sort key.
@@ -1833,16 +1899,13 @@ extern "C" REX_FUNC(sub_820A8B00) {
 }
 
 // WordVector::Erase: r3 the iterator out, r4 the vector, r5 and r6 the
-// first and last iterators. Returns the out, set to the first. The
-// iterators' checks (a trap) are the original's.
+// first and last iterators. Returns the out, set to the first. The original's
+// check that both iterators are of one vector only logs (a trap), so it isn't
+// kept.
 extern "C" REX_FUNC(sub_820A8EF8) {
   SBX_CAMERAS_FALLBACK(sub_820A8EF8)
   const WordIterator first = Unpack(ctx.r5.u64);
   const WordIterator last = Unpack(ctx.r6.u64);
-  if (!ErasableRange(first, last)) {
-    __imp__sub_820A8EF8(ctx, base);
-    return;
-  }
   const uint32_t out = ctx.r3.u32;
   const uint64_t first_word = ctx.r5.u64;
   // The iterators kept in the caller's frame, as the original does.
@@ -1885,16 +1948,11 @@ extern "C" REX_FUNC(sub_822A3238) {
   ctx.r3.u64 = CubeMapSurface(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
-// WordVector::Clear: r3 the vector. Its first past its last (a trap) runs
-// the original.
+// WordVector::Clear: r3 the vector. The original's check of its first
+// against its last only logs (a trap), so it isn't kept.
 extern "C" REX_FUNC(sub_820A9110) {
   SBX_CAMERAS_FALLBACK(sub_820A9110)
-  game::WordVector* vector = At<game::WordVector>(ctx.r3.u32);
-  if (uint32_t(vector->first.address) > uint32_t(vector->last.address)) {
-    __imp__sub_820A9110(ctx, base);
-    return;
-  }
-  WordVectorClear(g, vector);
+  WordVectorClear(g, At<game::WordVector>(ctx.r3.u32));
 }
 
 // AppCameraList::AppCameraList: r3 the list. Returns it.
@@ -1971,4 +2029,1387 @@ void hooks::NativeCameras_PassUpdate(PPCContext& ctx, uint8_t* base) {
   }
   Guest g(ctx, base);
   PassUpdate(g, At<CameraPass>(ctx.r3.u32));
+}
+
+// --- The app camera's effects, its camera's accessors and its list ---
+
+namespace {
+
+constexpr uint32_t kCameraEffectBaseVtable = 0x82002480;
+constexpr uint32_t kCameraEffectFieldOfView = 0x8200251C;  // .rdata 45.0
+
+using game::memory::DeleteIfFlagged;
+
+// A camera effect (the app camera list's entries): its base.
+struct CameraEffect {
+  u32_be vtable;
+  u32_be source;  // SetSource's (the services' input manager) while the app camera runs it.
+  // The app camera (or its interface at +8 or +12) the effect reads its
+  // settings from: the constructor's argument (SetMode writes 0 or 1 here).
+  u32_be owner;
+  u32_be unknown_12;
+};
+GUEST_SIZE(CameraEffect, 16);
+
+// The effect with vtable 0x82002590 (sub_820A7670).
+struct CameraOrbitEffect {
+  static constexpr uint32_t kVtable = 0x82002590;
+
+  CameraEffect base;
+  Vector eye;        // (0, 0, 0, 1)
+  Vector target;     // (0, 0, 0, 1)
+  f32_be distance;   // 50: the eye's distance from the target, across the ground.
+  f32_be height;     // 20: the eye's height above the target.
+};
+GUEST_SIZE(CameraOrbitEffect, 56);
+
+// Its state block (20 bytes).
+struct CameraFlagState {
+  uint8_t starting;  // 1 until the first update takes the camera's heading.
+  uint8_t unknown_1[3];
+  f32_be goal;     // The heading it turns to.
+  f32_be heading;  // The heading now.
+  uint8_t done;    // Set once lined up, or after 60 updates.
+  uint8_t unknown_13[3];
+  f32_be updates;
+};
+GUEST_SIZE(CameraFlagState, 20);
+
+// The effect with vtable 0x820025E0 (sub_820A7AE0).
+struct CameraFlagEffect {
+  static constexpr uint32_t kVtable = 0x820025E0;
+
+  u32_be vtable;
+  u32_be source;
+  u32_be owner;  // The app camera's interface at +12.
+  guest::ptr<CameraFlagState> state;
+};
+GUEST_SIZE(CameraFlagEffect, 16);
+
+void ConstructOrbitEffect(CameraOrbitEffect* effect, uint32_t mode) {
+  effect->base.source = 0;
+  effect->base.vtable = CameraOrbitEffect::kVtable;
+  effect->base.owner = mode;
+  effect->eye = MakeVector(0, 0, 0, 1);
+  effect->target = MakeVector(0, 0, 0, 1);
+  effect->distance = 50.0f;  // [0x82002534]
+  effect->height = 20.0f;    // [0x82002520]
+}
+
+void ConstructFlagEffect(Guest& g, CameraFlagEffect* effect, uint32_t mode) {
+  effect->vtable = CameraFlagEffect::kVtable;
+  effect->source = 0;
+  CameraFlagState* state = At<CameraFlagState>(OperatorNew(g, uint32_t(sizeof(CameraFlagState))));
+  effect->owner = mode;
+  effect->state = state;
+  state->starting = 1;
+  effect->state->goal = 0.0f;
+  effect->state->heading = 0.0f;
+  effect->state->done = 0;
+  effect->state->updates = 0.0f;
+}
+
+void DestroyFlagEffect(Guest& g, CameraFlagEffect* effect) {
+  effect->vtable = CameraFlagEffect::kVtable;
+  g.Call(sub_8258C868, effect->state.address);  // operator delete
+  effect->vtable = kCameraEffectBaseVtable;
+}
+
+// The effect with vtable 0x820024D0 (kind 10, sub_820A7068): a state block of
+// a flag and two floats.
+struct CameraPairState {
+  uint8_t following;  // 1: each update sets the goal from the target's heading.
+  uint8_t unknown_1[3];
+  f32_be goal;     // 0: the heading it turns to.
+  f32_be heading;  // 0: the heading now.
+};
+GUEST_SIZE(CameraPairState, 12);
+
+struct CameraPairEffect {
+  static constexpr uint32_t kVtable = 0x820024D0;
+  static constexpr uint32_t kKind = 10;
+
+  u32_be vtable;
+  u32_be source;
+  u32_be owner;  // The app camera's interface at +8.
+  guest::ptr<CameraPairState> state;
+};
+GUEST_SIZE(CameraPairEffect, 16);
+
+void ConstructPairEffect(Guest& g, CameraPairEffect* effect, uint32_t mode) {
+  guest::StackFrame frame(g.ctx, 112);
+  effect->vtable = CameraPairEffect::kVtable;
+  effect->source = 0;
+  CameraPairState* state = At<CameraPairState>(OperatorNew(g, uint32_t(sizeof(CameraPairState))));
+  effect->owner = mode;
+  effect->state = state;
+  state->following = 1;
+  effect->state->goal = 0.0f;  // [0x82000A24]
+  effect->state->heading = 0.0f;
+}
+
+void DestroyPairEffect(Guest& g, CameraPairEffect* effect) {
+  guest::StackFrame frame(g.ctx, 96);
+  effect->vtable = CameraPairEffect::kVtable;
+  g.Call(sub_8258C868, effect->state.address);  // operator delete
+  effect->vtable = kCameraEffectBaseVtable;
+}
+
+// Camera::Reset (virtual 11): its vectors and settings back to the start.
+void ResetAppCameraCamera(game::AppCameraCamera* camera) {
+  camera->unknown_480[0] = MakeVector(0, 0, 0, 1);
+  camera->unknown_480[1] = MakeVector(0, 0, 0, 1);
+  camera->unknown_480[2] = MakeVector(0, 0, 20, 1);
+  camera->unknown_528 = 45.0f;
+  camera->unknown_532 = 10.0f;
+  camera->unknown_548 = 10.0f;
+  camera->unknown_624[0] = MakeVector(0, 0, -10, 1);
+  camera->unknown_624[1] = MakeVector(0, 0, -10, 1);
+  camera->unknown_624[2] = MakeVector(0, 0, 0, 1);
+}
+
+// The list's vector of effects.
+game::WordVector* ListVector(game::AppCameraList* list) { return At<game::WordVector>(list->vector); }
+
+int32_t WordCount(const game::WordVector* vector) {
+  if (vector->first.address == 0) {
+    return 0;
+  }
+  return int32_t(vector->last.address - vector->first.address) >> 2;
+}
+
+// WordVector's deleting destructor (sub_820A8F88).
+uint32_t DeleteWordVector(Guest& g, game::WordVector* vector, uint32_t flags) {
+  if (vector->first.address != 0) {
+    g.Call(sub_8258C868, vector->first.address);  // operator delete
+  }
+  vector->first.address = 0;
+  vector->last.address = 0;
+  vector->end.address = 0;
+  return DeleteIfFlagged(g, AddressOf(vector), flags);
+}
+
+// WordVector::Erase(where) (sub_820A8E98): the words after it moved down.
+void WordVectorEraseAt(Guest& g, game::WordVector* vector, uint32_t where) {
+  const int32_t count = int32_t(vector->last.address - (where + 4)) >> 2;
+  if (count > 0) {
+    const uint32_t bytes = uint32_t(count) << 2;
+    g.Call(sub_8258CAC8, where, bytes, where + 4, bytes);  // memmove_s(dest, size, src, count)
+  }
+  vector->last.address = vector->last.address - 4;
+}
+
+// The out of range error (sub_820A91E8): the exception built and dropped as
+// the original does.
+void SubscriptError(Guest& g) {
+  constexpr uint32_t kMessage = 0x820021CC;  // "invalid vector<T> subscript"
+  constexpr uint32_t kOutOfRangeVtable = 0x82000CF4;
+  guest::StackFrame frame(g.ctx, 160);
+  const uint32_t message = frame.Local(80);
+  const uint32_t error = frame.Local(112);
+  g.Call(sub_82091AD8, message, kMessage);  // String::String
+  g.Call(sub_82091A80, error, message);     // logic_error::logic_error
+  g.Call(sub_820912C8);                      // r3 as left
+  *At<u32_be>(error) = kOutOfRangeVtable;
+  g.Call(sub_820916C0, error);  // logic_error::~logic_error
+  game::StringTidy(g, At<game::String>(message), true, 0);
+}
+
+// WordVector::At (sub_820A9248): the word's address.
+uint32_t WordVectorAt(Guest& g, game::WordVector* vector, uint32_t index) {
+  guest::StackFrame frame(g.ctx, 112);  // The original's, so the error's frame sits as it did.
+  if (vector->first.address == 0 || uint32_t(WordCount(vector)) <= index) {
+    SubscriptError(g);
+  }
+  return vector->first.address + index * 4;
+}
+
+// AppCameraList::Last (virtual 3): the last effect, or 0.
+uint32_t ListLast(Guest& g, game::AppCameraList* list) {
+  guest::StackFrame frame(g.ctx, 96);  // The original's.
+  game::WordVector* vector = ListVector(list);
+  if (vector->first.address == 0 || WordCount(vector) == 0) {
+    return 0;
+  }
+  return *At<u32_be>(WordVectorAt(g, vector, uint32_t(WordCount(vector) - 1)));
+}
+
+// AppCameraList::PopBack (virtual 2): the last effect deleted and taken off.
+void ListPopBack(Guest& g, game::AppCameraList* list) {
+  game::WordVector* vector = ListVector(list);
+  if (vector->first.address == 0 || WordCount(vector) == 0) {
+    return;
+  }
+  const uint32_t last = vector->first.address + uint32_t(WordCount(vector)) * 4 - 4;
+  const uint32_t effect = *At<u32_be>(last);
+  if (effect != 0) {
+    g.CallVirtual(At<void>(effect), guest::kDeletingDestructorSlot, 1u);
+  }
+  WordVectorEraseAt(g, ListVector(list), last);
+}
+
+}  // namespace
+
+// Camera's deleting destructor (its virtual 4): the base's vtable, then freed
+// with r4 bit 0.
+extern "C" REX_FUNC(sub_8209FC78) {
+  SBX_CAMERAS_FALLBACK(sub_8209FC78)
+  const uint32_t camera = ctx.r3.u32;
+  *At<u32_be>(camera) = kCameraVtable;
+  ctx.r3.u64 = DeleteIfFlagged(g, camera, ctx.r4.u32);
+}
+
+// The camera effects' base deleting destructor (shared by the effects).
+extern "C" REX_FUNC(sub_820A75A8) {
+  SBX_CAMERAS_FALLBACK(sub_820A75A8)
+  const uint32_t effect = ctx.r3.u32;
+  At<CameraEffect>(effect)->vtable = kCameraEffectBaseVtable;
+  ctx.r3.u64 = DeleteIfFlagged(g, effect, ctx.r4.u32);
+}
+
+// CameraEffect::SetMode (0 or 1 only) and SetWord12.
+extern "C" REX_FUNC(sub_820A7588) {
+  SBX_CAMERAS_FALLBACK(sub_820A7588)
+  const uint32_t mode = ctx.r4.u32;
+  if (mode == 0 || mode == 1) {
+    At<CameraEffect>(ctx.r3.u32)->owner = mode;
+  }
+}
+
+extern "C" REX_FUNC(sub_820A75A0) {
+  SBX_CAMERAS_FALLBACK(sub_820A75A0)
+  At<CameraEffect>(ctx.r3.u32)->unknown_12 = ctx.r4.u32;
+}
+
+// AppCameraEntry's virtual 2: r4 the camera, its +272 and +288 set to
+// (0, 0, 0, 1).
+extern "C" REX_FUNC(sub_820A75F0) {
+  SBX_CAMERAS_FALLBACK(sub_820A75F0)
+  CameraPass* camera = At<CameraPass>(ctx.r4.u32);
+  camera->position = MakeVector(0, 0, 0, 1);
+  camera->angles = MakeVector(0, 0, 0, 1);
+}
+
+// The effects' field of view (virtual 2): r4's virtual 1 with 45 degrees.
+extern "C" REX_FUNC(sub_820A7650) {
+  SBX_CAMERAS_FALLBACK(sub_820A7650)
+  ScalarFloats(g);
+  ctx.f1.f64 = double(*At<guest::f32_be>(kCameraEffectFieldOfView));
+  g.CallVirtual(At<void>(ctx.r4.u32), 1);  // Camera::SetFieldOfView
+}
+
+// CameraOrbitEffect::CameraOrbitEffect and CameraFlagEffect::CameraFlagEffect:
+// r4 the mode. Return r3.
+extern "C" REX_FUNC(sub_820A7670) {
+  SBX_CAMERAS_FALLBACK(sub_820A7670)
+  ConstructOrbitEffect(At<CameraOrbitEffect>(ctx.r3.u32), ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A7AE0) {
+  SBX_CAMERAS_FALLBACK(sub_820A7AE0)
+  const uint32_t effect = ctx.r3.u32;
+  ConstructFlagEffect(g, At<CameraFlagEffect>(effect), ctx.r4.u32);
+  ctx.r3.u64 = effect;
+}
+
+// CameraPairEffect::CameraPairEffect: r4 the mode. Its kind (10), its
+// destructor and deleting destructor.
+extern "C" REX_FUNC(sub_820A7068) {
+  SBX_CAMERAS_FALLBACK(sub_820A7068)
+  const uint32_t effect = ctx.r3.u32;
+  ConstructPairEffect(g, At<CameraPairEffect>(effect), ctx.r4.u32);
+  ctx.r3.u64 = effect;
+}
+
+extern "C" REX_FUNC(sub_820A70E8) {
+  SBX_CAMERAS_FALLBACK(sub_820A70E8)
+  ctx.r3.u64 = CameraPairEffect::kKind;
+}
+
+extern "C" REX_FUNC(sub_820A70F0) {
+  SBX_CAMERAS_FALLBACK(sub_820A70F0)
+  DestroyPairEffect(g, At<CameraPairEffect>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820A7148) {
+  SBX_CAMERAS_FALLBACK(sub_820A7148)
+  const uint32_t effect = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  guest::StackFrame frame(g.ctx, 112);
+  DestroyPairEffect(g, At<CameraPairEffect>(effect));
+  ctx.r3.u64 = DeleteIfFlagged(g, effect, flags);
+}
+
+// The effects' shared virtuals (vtables 0x820024D0, 0x82002508, 0x82002570,
+// 0x820025C8, 0x82002618): SetSource (virtual 16, +4 set from r4), and
+// virtual 1 calling the effect's own virtual 2 (its field of view) with r4
+// the camera.
+extern "C" REX_FUNC(sub_820A7060) {
+  SBX_CAMERAS_FALLBACK(sub_820A7060)
+  At<CameraEffect>(ctx.r3.u32)->source = ctx.r4.u32;
+}
+
+extern "C" REX_FUNC(sub_820A7138) {
+  SBX_CAMERAS_FALLBACK(sub_820A7138)
+  constexpr uint32_t kFieldOfViewSlot = 2;
+  g.CallVirtual(At<void>(ctx.r3.u32), kFieldOfViewSlot, ctx.r4.u32);
+}
+
+// CameraFlagEffect: its kind (11), its state's flag, its destructor and
+// deleting destructor.
+extern "C" REX_FUNC(sub_820A7B58) {
+  SBX_CAMERAS_FALLBACK(sub_820A7B58)
+  ctx.r3.u64 = 11;
+}
+
+extern "C" REX_FUNC(sub_820A7BA8) {
+  SBX_CAMERAS_FALLBACK(sub_820A7BA8)
+  ctx.r3.u64 = At<CameraFlagEffect>(ctx.r3.u32)->state->done;
+}
+
+extern "C" REX_FUNC(sub_820A7B60) {
+  SBX_CAMERAS_FALLBACK(sub_820A7B60)
+  DestroyFlagEffect(g, At<CameraFlagEffect>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820A7BB8) {
+  SBX_CAMERAS_FALLBACK(sub_820A7BB8)
+  const uint32_t effect = ctx.r3.u32;
+  DestroyFlagEffect(g, At<CameraFlagEffect>(effect));
+  ctx.r3.u64 = DeleteIfFlagged(g, effect, ctx.r4.u32);
+}
+
+// AppCamera's view and the second matrix (its interfaces at +8 and +12):
+// r3 where the copy goes, r4 the interface. The rows' w are set first, then
+// the 64 bytes copied over them.
+extern "C" REX_FUNC(sub_820A8A10) {
+  SBX_CAMERAS_FALLBACK(sub_820A8A10)
+  Matrix* out = At<Matrix>(ctx.r3.u32);
+  const uint32_t app_camera = ctx.r4.u32 - 8;
+  for (Vector* row : {&out->right, &out->up, &out->forward, &out->position}) {
+    row->w = 1.0f;
+  }
+  const uint32_t view = app_camera + uint32_t(offsetof(game::AppCamera, unknown_96) + 4 * sizeof(Vector));
+  g.Call(sub_8258CB90, out, view, 64u);  // memcpy
+  ctx.r3.u64 = AddressOf(out);
+}
+
+extern "C" REX_FUNC(sub_820A8A60) {
+  SBX_CAMERAS_FALLBACK(sub_820A8A60)
+  Matrix* out = At<Matrix>(ctx.r3.u32);
+  const uint32_t app_camera = ctx.r4.u32 - 12;
+  for (Vector* row : {&out->right, &out->up, &out->forward, &out->position}) {
+    row->w = 1.0f;
+  }
+  const uint32_t matrix = app_camera + uint32_t(offsetof(game::AppCamera, unknown_240));
+  g.Call(sub_8258CB90, out, matrix, 64u);  // memcpy
+  ctx.r3.u64 = AddressOf(out);
+}
+
+// AppCameraList: Clear (virtual 0), PopBack (2), Last (3), Count (4) and its
+// deleting destructor (5).
+extern "C" REX_FUNC(sub_820A9178) {
+  SBX_CAMERAS_FALLBACK(sub_820A9178)
+  game::WordVector* vector = ListVector(At<game::AppCameraList>(ctx.r3.u32));
+  if (vector != nullptr) {
+    WordVectorClear(g, vector);
+    ctx.r3.u64 = AddressOf(vector);  // As the tail call leaves it.
+  } else {
+    g.Call(sub_820A9110, vector);  // WordVector::Clear (on no vector: the original's checks)
+  }
+}
+
+extern "C" REX_FUNC(sub_820A8FF0) {
+  SBX_CAMERAS_FALLBACK(sub_820A8FF0)
+  ListPopBack(g, At<game::AppCameraList>(ctx.r3.u32));
+  ctx.r3.u64 = 0;
+}
+
+extern "C" REX_FUNC(sub_820A95E8) {
+  SBX_CAMERAS_FALLBACK(sub_820A95E8)
+  ctx.r3.u64 = ListLast(g, At<game::AppCameraList>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820A8E18) {
+  SBX_CAMERAS_FALLBACK(sub_820A8E18)
+  ctx.r3.u64 = uint64_t(int64_t(WordCount(ListVector(At<game::AppCameraList>(ctx.r3.u32)))));
+}
+
+extern "C" REX_FUNC(sub_820A9180) {
+  SBX_CAMERAS_FALLBACK(sub_820A9180)
+  game::AppCameraList* list = At<game::AppCameraList>(ctx.r3.u32);
+  const uint32_t flags = ctx.r4.u32;
+  list->vtable = kAppCameraListVtable;
+  if (list->vector != 0) {
+    DeleteWordVector(g, ListVector(list), 1);
+  }
+  ctx.r3.u64 = DeleteIfFlagged(g, AddressOf(list), flags);
+}
+
+// WordVector's deleting destructor, iterator less n (r4 the iterator's
+// address, r5 n), Erase(where) (r4 the vector, r5 the iterator), At (r4
+// the index), and the subscript error.
+extern "C" REX_FUNC(sub_820A8F88) {
+  SBX_CAMERAS_FALLBACK(sub_820A8F88)
+  ctx.r3.u64 = DeleteWordVector(g, At<game::WordVector>(ctx.r3.u32), ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8E40) {
+  SBX_CAMERAS_FALLBACK(sub_820A8E40)
+  const WordIterator it = Unpack(*At<guest::be<uint64_t>>(ctx.r4.u32));
+  const uint64_t moved = uint64_t(it.vector) << 32 | uint32_t(it.element - ctx.r5.u32 * 4);
+  *At<guest::be<uint64_t>>(ctx.r3.u32) = moved;
+}
+
+extern "C" REX_FUNC(sub_820A8E98) {
+  SBX_CAMERAS_FALLBACK(sub_820A8E98)
+  const uint32_t result = ctx.r3.u32;
+  const uint64_t where = ctx.r5.u64;
+  WordVectorEraseAt(g, At<game::WordVector>(ctx.r4.u32), Unpack(where).element);
+  *At<guest::be<uint64_t>>(result) = where;
+  ctx.r3.u64 = result;
+}
+
+extern "C" REX_FUNC(sub_820A9248) {
+  SBX_CAMERAS_FALLBACK(sub_820A9248)
+  ctx.r3.u64 = WordVectorAt(g, At<game::WordVector>(ctx.r3.u32), ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A91E8) {
+  SBX_CAMERAS_FALLBACK(sub_820A91E8)
+  SubscriptError(g);
+}
+
+// The app camera's camera: its inverse (virtual 6), eye and target (7 to
+// 10: set from r4, or copied into r3 from r4's), Reset (11), the word at
+// +800 (12, 13), and its settings block (14, 15: memcpy, as tail calls).
+extern "C" REX_FUNC(sub_820A9FC8) {
+  SBX_CAMERAS_FALLBACK(sub_820A9FC8)
+  ctx.r3.u64 = AddressOf(At<game::AppCameraCamera>(ctx.r3.u32)->unknown_560);
+}
+
+extern "C" REX_FUNC(sub_820A9FE0) {
+  SBX_CAMERAS_FALLBACK(sub_820A9FE0)
+  At<game::AppCameraCamera>(ctx.r3.u32)->eye = *At<Vector>(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A9FF8) {
+  SBX_CAMERAS_FALLBACK(sub_820A9FF8)
+  *At<Vector>(ctx.r3.u32) = At<game::AppCameraCamera>(ctx.r4.u32)->eye;
+}
+
+extern "C" REX_FUNC(sub_820AA010) {
+  SBX_CAMERAS_FALLBACK(sub_820AA010)
+  At<game::AppCameraCamera>(ctx.r3.u32)->target = *At<Vector>(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820AA028) {
+  SBX_CAMERAS_FALLBACK(sub_820AA028)
+  *At<Vector>(ctx.r3.u32) = At<game::AppCameraCamera>(ctx.r4.u32)->target;
+}
+
+extern "C" REX_FUNC(sub_820A9B90) {
+  SBX_CAMERAS_FALLBACK(sub_820A9B90)
+  ResetAppCameraCamera(At<game::AppCameraCamera>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820A9FD0) {
+  SBX_CAMERAS_FALLBACK(sub_820A9FD0)
+  At<game::AppCameraCamera>(ctx.r3.u32)->unknown_800 = ctx.r4.u32;
+}
+
+extern "C" REX_FUNC(sub_820A9FD8) {
+  SBX_CAMERAS_FALLBACK(sub_820A9FD8)
+  ctx.r3.u64 = At<game::AppCameraCamera>(ctx.r3.u32)->unknown_800;
+}
+
+extern "C" REX_FUNC(sub_820A9878) {
+  SBX_CAMERAS_FALLBACK(sub_820A9878)
+  constexpr uint32_t kSettingsBytes = 128;
+  game::AppCameraCamera* camera = At<game::AppCameraCamera>(ctx.r3.u32);
+  ctx.r3.u64 = g.Call(sub_8258CB90, &camera->unknown_672, ctx.r4.u32, kSettingsBytes);  // memcpy
+}
+
+extern "C" REX_FUNC(sub_820A9888) {
+  SBX_CAMERAS_FALLBACK(sub_820A9888)
+  constexpr uint32_t kSettingsBytes = 128;
+  game::AppCameraCamera* camera = At<game::AppCameraCamera>(ctx.r3.u32);
+  ctx.r3.u64 = g.Call(sub_8258CB90, ctx.r4.u32, &camera->unknown_672, kSettingsBytes);  // memcpy
+}
+
+// CameraPasses::RenderTarget's split-off case 0: [0x826AA8C8].
+extern "C" REX_FUNC(sub_8209F8D4) {
+  SBX_CAMERAS_FALLBACK(sub_8209F8D4)
+  constexpr uint32_t kTarget0 = 0x826AA8C8;
+  ctx.r3.u64 = *At<u32_be>(kTarget0);
+}
+
+// The camera effects' blend step (sub_820A6648, from sub_820A7198 and
+// sub_820A7C08): f1 to f8 as the callers pass them (doubles). Each step
+// rounds to a float as the game's does; the two multiply-adds are fused. With
+// the span (f2 - f1, at most f8) 0 the value comes back as it was.
+namespace {
+double CameraEffectBlend(double f1, double f2, double f3, double f4, double f5, double f6,
+                         double f7, double f8) {
+  const float gap = float(f2 - f3);
+  const float span = float(f2 - f1);
+  const float scaled_gap = float(double(gap) * f4);
+  double limit = double(span);  // f8 itself when that is less (not rounded).
+  if (double(span) > f8) {
+    limit = f8;
+  }
+  if (limit == 0.0) {
+    return f1;
+  }
+  const float a = float(double(scaled_gap) * double(span));
+  const float rest = float(f6 - limit);
+  const float ratio = float(double(a) / limit);
+  const float b = float(double(rest) * f5);
+  const float blended = float(std::fma(double(ratio), f7, double(b)));
+  const float step = float(double(blended) * f4);
+  return double(float(std::fma(double(step), double(span), f1)));
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_820A6648) {
+  SBX_CAMERAS_FALLBACK(sub_820A6648)
+  ScalarFloats(g);
+  ctx.f1.f64 = CameraEffectBlend(ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64, ctx.f5.f64,
+                                 ctx.f6.f64, ctx.f7.f64, ctx.f8.f64);
+}
+
+// --- The app camera's virtuals ---
+
+namespace {
+
+using game::AppCamera;
+using game::AppCameraCamera;
+
+// AppCamera's virtuals (vtable 0x82002670) that its own code calls.
+struct AppCameraSlots {
+  static constexpr uint32_t kDeactivate = 8;
+  static constexpr uint32_t kPushEffect = 12;
+  static constexpr uint32_t kPopEffect = 14;
+  static constexpr uint32_t kCurrentEffect = 15;
+  static constexpr uint32_t kFollows = 33;  // Its +324 flag.
+  static constexpr uint32_t kCreateEffect = 40;
+  static constexpr uint32_t kRunEffect = 43;
+  static constexpr uint32_t kDefaultEffect = 42;
+};
+
+// AppCameraList's virtuals (vtable 0x82002738).
+struct AppCameraListSlots {
+  static constexpr uint32_t kAdd = 1;
+  static constexpr uint32_t kPopBack = 2;
+  static constexpr uint32_t kLast = 3;
+  static constexpr uint32_t kDelete = 5;
+};
+
+// A camera effect's virtuals that the app camera calls.
+struct CameraEffectSlots {
+  static constexpr uint32_t kSetCamera = 3;  // 3 to 7, each with the camera.
+  static constexpr uint32_t kHoldsCamera = 13;
+  static constexpr uint32_t kIsDone = 14;
+  static constexpr uint32_t kKind = 15;
+  static constexpr uint32_t kSetSource = 16;
+  static constexpr uint32_t kSetLooping = 20;  // The entry's: 0 kind 4, 1 kind 5.
+};
+
+// The camera's virtuals the app camera calls.
+struct AppCameraCameraSlots {
+  static constexpr uint32_t kBegin = 2;
+  static constexpr uint32_t kEnd = 5;
+  static constexpr uint32_t kSetEye = 7;
+  static constexpr uint32_t kSetTarget = 9;
+  static constexpr uint32_t kReset = 11;
+  static constexpr uint32_t kHold = 17;
+};
+
+// The app camera's controller's virtuals.
+struct CameraControllerSlots {
+  static constexpr uint32_t kAttach = 1;
+  static constexpr uint32_t kUpdate = 8;
+};
+
+// --- The camera effects' updates (virtual 7) ---
+
+// The effects' owner interfaces: the app camera itself (the orbit's), and
+// its interfaces at +8 (the pair's) and +12 (the flag's).
+struct CameraEffectOwnerSlots {
+  static constexpr uint32_t kTargetMatrix = 0;  // +8 and +12: the target's matrix (returned in r3's).
+  static constexpr uint32_t kClearChanges = 0;  // The app camera: its change bits cleared.
+  static constexpr uint32_t kChanged = 2;       // The app camera: change bit r4 set.
+  static constexpr uint32_t kEye = 3;           // The app camera's settings since changed (bits 0 to 3).
+  static constexpr uint32_t kTarget = 4;
+  static constexpr uint32_t kDistance = 5;
+  static constexpr uint32_t kHeight = 6;
+};
+
+// The effect source's (the input manager's) processor slot, and the entry
+// the orbit reads (its x the sideways stick, probably).
+constexpr uint32_t kInputProcessorSlot = 1;
+constexpr int32_t kOrbitStickEntry = 1;
+
+constexpr float kEffectHalfSpan = 50.0f;      // 0x82002534: the eye's distance from the target.
+constexpr float kEffectHeight = 20.0f;        // 0x82002520
+constexpr float kEffectRate = 0.04f;          // 0x82002524
+constexpr float kEffectPull = 4.5f;           // 0x82002528
+constexpr float kEffectLead = 3.5f;           // 0x8200252C
+constexpr float kEffectMost = 0.0001f;        // 0x82002530
+constexpr float kPairStraight = 0.999999f;    // 0x82002208: a dot this close to 1 is no turn.
+constexpr float kFlagStraight = 0.99999f;     // 0x82002630
+constexpr float kFlagRate = 0.01f;            // 0x820021EC
+constexpr float kFlagPull = 2.5f;             // 0x8200262C
+constexpr float kFlagUpdates = 60.0f;         // 0x82000F0C
+constexpr float kOrbitStickScale = 10.0f;     // 0x82001FB0
+constexpr float kOrbitStickStep = 2.0f;       // 0x820021A8
+constexpr float kOrbitNudge = 0.1f;           // 0x82001F94
+
+// The target's matrix (the owner interface's virtual 0, which returns it
+// into `out`).
+void TargetMatrix(Guest& g, Matrix* out, uint32_t owner) {
+  const uint32_t function = *At<u32_be>(*At<u32_be>(owner) + 4 * CameraEffectOwnerSlots::kTargetMatrix);
+  g.CallAddress(function, out, owner);
+}
+
+// The heading the camera turns to: the direction from the target to the
+// eye, the turn from the target's back to that direction (its sign by the
+// cross product's y, none when they line up within `straight`), and their
+// sum. `on_line` is called when they line up.
+struct EffectHeading {
+  float heading;  // atan2 of the direction to the eye.
+  float goal;     // heading + turn.
+};
+template <typename OnLine>
+EffectHeading TurnTowardEye(Guest& g, const Vector& eye, const Matrix& target, float straight,
+                            OnLine on_line) {
+  ScalarFloats(g);
+  const float tx = target.position.x;
+  const float tz = target.position.z;
+  const Vector to_eye = MakeVector(eye.x - tx, 0.0f, eye.z - tz, 1.0f);
+  // Each step rounded on its own (no fused multiply-add), as the game's.
+  const float back_x = -float(target.forward.x) * kEffectHalfSpan;
+  const float back_z = -float(target.forward.z) * kEffectHalfSpan;
+  const float behind_x = back_x + tx;
+  const float behind_z = back_z + tz;
+  const Vector behind = MakeVector(behind_x - tx, 0.0f, behind_z - tz, 1.0f);
+  VectorFloats(g);
+  const Vec direction = Normalize(Load(to_eye));
+  const Vec back = Normalize(Load(behind));
+  const float dot = X(Dot3(direction, back));
+  ScalarFloats(g);
+  float turn = 0.0f;
+  if (!(dot >= straight)) {
+    turn = float(game::crt::ArcCos(g, double(dot)));
+    VectorFloats(g);
+    Vector cross;
+    Store(cross, Cross(direction, back));
+    ScalarFloats(g);
+    if (!(float(cross.y) >= 0.0f)) {
+      turn = -turn;
+    }
+  } else {
+    on_line();
+  }
+  Vector to = {};
+  Store(to, direction);
+  const float heading = float(game::crt::ArcTan2(g, double(float(to.x)), double(float(to.z))));
+  return {heading, heading + turn};
+}
+
+// The eye behind the target at `heading`: 50 out along the turned forward,
+// 20 above. Built at the frame's `eye_at` (with the turn at `turned_at`,
+// scratch at `scratch_at`), then handed to the camera with the target's
+// position.
+void PlaceEffectEye(Guest& g, const StackFrame& frame, AppCameraCamera* camera, float heading,
+                    Matrix* target, uint32_t turned_at, uint32_t scratch_at, uint32_t eye_at) {
+  Matrix* turned = At<Matrix>(frame.Local(turned_at));
+  Matrix* turn = At<Matrix>(frame.Local(scratch_at));
+  *turned = Identity();
+  RotationY(g, turn, WrapAngle(heading));
+  MatrixMultiply(g, turned, turned, turn);
+  ScalarFloats(g);
+  Vector* eye = At<Vector>(frame.Local(eye_at));
+  const float out_x = float(turned->forward.x) * kEffectHalfSpan;
+  const float out_z = float(turned->forward.z) * kEffectHalfSpan;
+  eye->x = out_x + float(target->position.x);
+  eye->y = float(target->position.y) + kEffectHeight;
+  eye->z = out_z + float(target->position.z);
+  eye->w = 1.0f;
+}
+
+void SetEyeAndTarget(Guest& g, AppCameraCamera* camera, Vector* eye, Vector* target) {
+  g.CallVirtual(camera, AppCameraCameraSlots::kSetEye, eye);
+  g.CallVirtual(camera, AppCameraCameraSlots::kSetTarget, target);
+}
+
+// CameraPairEffect's update (virtual 7, sub_820A7198): the eye swings round
+// behind the target: the heading eases (CameraEffectBlend) from the camera's
+// direction from the target toward the target's back, the goal following
+// the target while `following` is set.
+void PairEffectUpdate(Guest& g, CameraPairEffect* effect, AppCameraCamera* camera) {
+  StackFrame frame(g.ctx, 432);
+  const Vector eye = reinterpret_cast<CameraPass*>(camera->camera)->position;
+  Matrix* target = At<Matrix>(frame.Local(256));
+  TargetMatrix(g, target, effect->owner);
+  const EffectHeading turn = TurnTowardEye(g, eye, *target, kPairStraight, [] {});
+  CameraPairState* state = effect->state;
+  if (state->following != 0) {
+    state->goal = turn.goal;
+  }
+  state->heading = float(CameraEffectBlend(double(turn.heading), double(turn.goal), double(turn.goal),
+                                           kEffectRate, kEffectPull, kEffectPull, kEffectLead,
+                                           kEffectMost));
+  PlaceEffectEye(g, frame, camera, state->heading, target, 192, 128, 112);
+  effect->state->goal = turn.goal;
+  SetEyeAndTarget(g, camera, At<Vector>(frame.Local(112)), &target->position);
+}
+
+// CameraFlagEffect's update (virtual 7, sub_820A7C08): as the pair's, the
+// heading and goal taken once at the start, eased more slowly; done once the
+// camera lines up behind the target or after 60 updates.
+void FlagEffectUpdate(Guest& g, CameraFlagEffect* effect, AppCameraCamera* camera) {
+  StackFrame frame(g.ctx, 432);
+  const Vector eye = reinterpret_cast<CameraPass*>(camera->camera)->position;
+  Matrix* target = At<Matrix>(frame.Local(192));
+  TargetMatrix(g, target, effect->owner);
+  const EffectHeading turn =
+      TurnTowardEye(g, eye, *target, kFlagStraight, [effect] { effect->state->done = 1; });
+  if (effect->state->starting != 0) {
+    effect->state->heading = turn.heading;
+    effect->state->goal = turn.goal;
+    effect->state->starting = 0;
+  }
+  CameraFlagState* state = effect->state;
+  const float goal = state->goal;
+  state->heading = float(CameraEffectBlend(double(float(state->heading)), double(goal), double(goal),
+                                           kFlagRate, kFlagPull, kEffectPull, kEffectLead, kEffectMost));
+  PlaceEffectEye(g, frame, camera, effect->state->heading, target, 256, 128, 112);
+  SetEyeAndTarget(g, camera, At<Vector>(frame.Local(112)), &target->position);
+  ScalarFloats(g);
+  effect->state->updates = float(effect->state->updates) + 1.0f;
+  if (!(float(effect->state->updates) <= kFlagUpdates)) {
+    effect->state->done = 1;
+  }
+}
+
+// CameraOrbitEffect's update (virtual 7, sub_820A7708): the eye and target
+// the app camera changed since (then its change bits cleared); the stick
+// moves the eye sideways (10 x 2 per full tilt, the eye's w less 1, as the
+// game's); then the eye is held at `distance` from the target across the
+// ground (nudged 0.1 off a zero distance), `height` above it.
+void OrbitEffectUpdate(Guest& g, CameraOrbitEffect* effect, AppCameraCamera* camera) {
+  StackFrame frame(g.ctx, 240);
+  u32_be* processor_index = At<u32_be>(frame.Local(80));
+  *processor_index = 0;
+  const uint32_t processor =
+      g.CallVirtual(At<void>(effect->base.source), kInputProcessorSlot, processor_index);
+  void* owner = At<void>(effect->base.owner);
+  auto changed = [&](uint32_t bit) {
+    return uint8_t(g.CallVirtual(owner, CameraEffectOwnerSlots::kChanged, bit)) != 0;
+  };
+  Vector* returned = At<Vector>(frame.Local(112));
+  if (changed(0)) {
+    const uint32_t function = *At<u32_be>(*At<u32_be>(AddressOf(owner)) + 4 * CameraEffectOwnerSlots::kEye);
+    effect->eye = *At<Vector>(g.CallAddress(function, returned, AddressOf(owner)));
+  }
+  if (changed(1)) {
+    const uint32_t function = *At<u32_be>(*At<u32_be>(AddressOf(owner)) + 4 * CameraEffectOwnerSlots::kTarget);
+    effect->target = *At<Vector>(g.CallAddress(function, returned, AddressOf(owner)));
+  }
+  if (changed(2)) {
+    g.CallVirtual(owner, CameraEffectOwnerSlots::kDistance);
+    effect->distance = float(g.ctx.f1.f64);
+  }
+  if (changed(3)) {
+    g.CallVirtual(owner, CameraEffectOwnerSlots::kHeight);
+    effect->height = float(g.ctx.f1.f64);
+  }
+  g.CallVirtual(owner, CameraEffectOwnerSlots::kClearChanges);
+
+  ScalarFloats(g);
+  Vector& eye = effect->eye;
+  const Vector& target = effect->target;
+  const Vector toward = MakeVector(float(target.x) - float(eye.x), float(target.y) - float(eye.y),
+                                   float(target.z) - float(eye.z), 1.0f);
+  const Vector up = MakeVector(0.0f, 1.0f, 0.0f, 1.0f);
+  VectorFloats(g);
+  Vector side;
+  Store(side, Cross(Normalize(Load(toward)), Load(up)));
+  i32_be* entry = At<i32_be>(frame.Local(84));
+  *entry = kOrbitStickEntry;
+  game::CopyTableEntry(returned, At<Vector>(processor), entry);
+  const float stick = returned->x;
+  i32_be* entry_again = At<i32_be>(frame.Local(88));
+  *entry_again = kOrbitStickEntry;
+  game::CopyTableEntry(returned, At<Vector>(processor), entry_again);
+  ScalarFloats(g);
+  float shift = stick * kOrbitStickScale;
+  if (shift != 0.0f) {
+    shift = shift * kOrbitStickStep;
+    const Vector step = MakeVector(float(side.x) * shift, float(side.y) * shift, float(side.z) * shift, 1.0f);
+    VectorFloats(g);
+    Store(eye, simde_mm_sub_ps(Load(eye), Load(step)));
+    ScalarFloats(g);
+  }
+  const float dx = float(target.x) - float(eye.x);
+  const float dz = float(target.z) - float(eye.z);
+  const float distance = std::sqrt(FusedMulAdd(dz, dz, dx * dx));
+  if (distance == 0.0f) {
+    eye.x = float(eye.x) + kOrbitNudge;
+    eye.z = float(eye.z) + kOrbitNudge;
+  }
+  const float out = distance - float(effect->distance);
+  eye.y = float(effect->height) + float(target.y);
+  VectorFloats(g);
+  Vector across;
+  Store(across, Normalize(Load(MakeVector(dx, 0.0f, dz, 1.0f))));
+  ScalarFloats(g);
+  const float move_x = float(across.x) * out;
+  const float move_z = float(across.z) * out;
+  eye.x = float(eye.x) + move_x;
+  eye.z = float(eye.z) + move_z;
+  SetEyeAndTarget(g, camera, &effect->eye, &effect->target);
+}
+
+// The effect kinds CreateEffect makes.
+constexpr int32_t kEffectEntry = 4;
+constexpr int32_t kEffectLoopingEntry = 5;
+constexpr int32_t kEffectOrbit = 9;
+constexpr int32_t kEffectPair = 10;
+constexpr int32_t kEffectFlag = 11;
+
+void* ListOf(AppCamera* camera) { return At<void>(camera->list); }
+
+// The flag word's bits: 1 << n.
+uint32_t FlagBit(uint32_t n) { return (n & 32) != 0 ? 0 : 1u << (n & 31); }
+
+// AppCamera::CreateEffect (virtual 40, sub_820A8180): a new effect of `kind`
+// made for this camera; 0 for other kinds or no memory.
+uint32_t CreateEffect(Guest& g, AppCamera* camera, int32_t kind) {
+  guest::StackFrame frame(g.ctx, 96);
+  const uint32_t self = AddressOf(camera);
+  if (kind == kEffectEntry || kind == kEffectLoopingEntry) {
+    uint32_t entry = OperatorNew(g, 16);
+    if (entry != 0) {
+      entry = g.Call(sub_820A7568, entry);  // AppCameraEntry::AppCameraEntry
+    }
+    g.CallVirtual(At<void>(entry), CameraEffectSlots::kSetLooping,
+                  kind == kEffectLoopingEntry ? 1u : 0u);
+    return entry;
+  }
+  if (kind == kEffectOrbit) {
+    const uint32_t effect = OperatorNew(g, 64);
+    if (effect == 0) {
+      return 0;
+    }
+    ConstructOrbitEffect(At<CameraOrbitEffect>(effect), self);
+    return effect;
+  }
+  if (kind == kEffectPair || kind == kEffectFlag) {
+    const uint32_t effect = OperatorNew(g, 16);
+    if (effect == 0) {
+      return 0;
+    }
+    if (kind == kEffectPair) {
+      ConstructPairEffect(g, At<CameraPairEffect>(effect), self != 0 ? self + 8 : 0);
+    } else {
+      ConstructFlagEffect(g, At<CameraFlagEffect>(effect), self != 0 ? self + 12 : 0);
+    }
+    return effect;
+  }
+  return 0;
+}
+
+// AppCamera::PushEffect (virtual 12, sub_820A82A8): a new effect of `kind`
+// (r4 passed on as is) onto the list.
+bool PushEffect(Guest& g, AppCamera* camera, uint32_t kind) {
+  guest::StackFrame frame(g.ctx, 96);
+  const uint32_t effect = g.CallVirtual(camera, AppCameraSlots::kCreateEffect, kind);
+  g.CallVirtual(ListOf(camera), AppCameraListSlots::kAdd, effect);
+  return true;
+}
+
+// AppCamera::SetEffect (virtual 13, sub_820A8300): nothing when the current
+// effect is of `kind` already, otherwise a new one pushed.
+uint32_t SetEffect(Guest& g, AppCamera* camera, int32_t kind) {
+  guest::StackFrame frame(g.ctx, 112);
+  const uint32_t current = g.CallVirtual(camera, AppCameraSlots::kCurrentEffect);
+  if (current != 0 &&
+      int32_t(g.CallVirtual(At<void>(current), CameraEffectSlots::kKind)) == kind) {
+    return 1;
+  }
+  return g.CallVirtual(camera, AppCameraSlots::kPushEffect, kind);
+}
+
+// AppCamera::RunEffect (virtual 43, sub_820A84C8): when it follows (+324),
+// the effect gets the services' source and the camera (its virtuals 3 to 7),
+// holds the camera if it asks, and, once done, is popped; then the camera's
+// begin and end.
+void RunEffect(Guest& g, AppCamera* camera, uint32_t effect) {
+  constexpr uint32_t kGetSourceSlot = 2;
+  guest::StackFrame frame(g.ctx, 112);
+  AppCameraCamera* view = camera->camera;
+  if (effect != 0 && uint8_t(g.CallVirtual(camera, AppCameraSlots::kFollows)) != 0) {
+    void* object = At<void>(effect);
+    const uint32_t source = g.CallVirtual(At<void>(camera->services), kGetSourceSlot);
+    g.CallVirtual(object, CameraEffectSlots::kSetSource, source);
+    for (uint32_t slot = CameraEffectSlots::kSetCamera; slot < CameraEffectSlots::kSetCamera + 5;
+         slot++) {
+      g.CallVirtual(object, slot, view);
+    }
+    if (uint8_t(g.CallVirtual(object, CameraEffectSlots::kHoldsCamera)) != 0) {
+      g.CallVirtual(view, AppCameraCameraSlots::kHold);
+    }
+    g.CallVirtual(object, CameraEffectSlots::kSetSource, 0u);
+    if (uint8_t(g.CallVirtual(object, CameraEffectSlots::kIsDone)) != 0) {
+      g.CallVirtual(camera, AppCameraSlots::kPopEffect);
+    }
+  }
+  g.CallVirtual(view, AppCameraCameraSlots::kBegin);
+  g.CallVirtual(view, AppCameraCameraSlots::kEnd);
+}
+
+// AppCamera::Activate (virtual 9, sub_820A80C8): with a controller, the
+// camera's +536..+544 cleared, the controller attached, and the default
+// effect run.
+void ActivateAppCamera(Guest& g, AppCamera* camera) {
+  guest::StackFrame frame(g.ctx, 96);
+  if (camera->controller == 0) {
+    return;
+  }
+  camera->camera->unknown_536 = 0.0f;  // [0x82000A24]
+  camera->camera->unknown_540 = 0;
+  camera->camera->unknown_544 = 0;
+  g.CallVirtual(At<void>(camera->controller), CameraControllerSlots::kAttach, camera->camera.get());
+  const uint32_t effect = g.CallVirtual(camera, AppCameraSlots::kDefaultEffect);
+  g.CallVirtual(camera, AppCameraSlots::kRunEffect, effect);
+}
+
+// AppCamera::OnMessage (virtual 47, sub_820A86C8): on message 6 it takes its
+// handlers (key 0) off the app interface: handler, toggled handler, listener.
+void AppCameraOnMessage(Guest& g, uint32_t app, const u32_be* message) {
+  constexpr uint32_t kRemoveListenerSlot = 5;
+  constexpr uint32_t kRemoveToggledHandlerSlot = 7;
+  constexpr uint32_t kRemoveHandlerSlot = 8;
+  guest::StackFrame frame(g.ctx, 112);
+  if (*message != 6) {
+    return;
+  }
+  u32_be* key = At<u32_be>(frame.Local(80));
+  for (uint32_t slot : {kRemoveHandlerSlot, kRemoveToggledHandlerSlot, kRemoveListenerSlot}) {
+    *key = 0;
+    g.CallVirtual(At<void>(app), slot, key);
+  }
+}
+
+// Deletes the list in *slot (its virtual 5) and clears the slot (sub_820A8760).
+void ReleaseList(Guest& g, u32_be* slot) {
+  guest::StackFrame frame(g.ctx, 96);
+  if (*slot == 0) {
+    return;
+  }
+  g.CallVirtual(At<void>(*slot), AppCameraListSlots::kDelete, 1u);
+  *slot = 0;
+}
+
+// AppCamera::~AppCamera (sub_820A87E0): its list popped, inactive, the camera
+// and the list released.
+void DestroyAppCamera(Guest& g, AppCamera* camera) {
+  guest::StackFrame frame(g.ctx, 112);
+  camera->vtable = 0x82002670;
+  camera->vtable_8 = 0x82002660;
+  camera->vtable_12 = 0x82002654;
+  g.CallVirtual(ListOf(camera), AppCameraListSlots::kPopBack);
+  camera->unknown_340 = 0;
+  g.Call(sub_82090460, &camera->camera);  // The camera deleted (its virtual 4), cleared.
+  ReleaseList(g, &camera->list);
+}
+
+}  // namespace
+
+// AppCamera's flags (virtuals 1 and 2): r4 the bit's number.
+extern "C" REX_FUNC(sub_820A8010) {
+  SBX_CAMERAS_FALLBACK(sub_820A8010)
+  At<AppCamera>(ctx.r3.u32)->unknown_4 |= FlagBit(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8028) {
+  SBX_CAMERAS_FALLBACK(sub_820A8028)
+  ctx.r3.u64 = (At<AppCamera>(ctx.r3.u32)->unknown_4 & FlagBit(ctx.r4.u32)) != 0;
+}
+
+// The +324 and +328 switches (virtuals 31 and 32 set, 33 and 34 get).
+extern "C" REX_FUNC(sub_820A8048) {
+  SBX_CAMERAS_FALLBACK(sub_820A8048)
+  At<AppCamera>(ctx.r3.u32)->unknown_324 = uint8_t(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8058) {
+  SBX_CAMERAS_FALLBACK(sub_820A8058)
+  At<AppCamera>(ctx.r3.u32)->unknown_328 = uint8_t(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A88D8) {
+  SBX_CAMERAS_FALLBACK(sub_820A88D8)
+  ctx.r3.u64 = At<AppCamera>(ctx.r3.u32)->unknown_324 != 0;
+}
+
+extern "C" REX_FUNC(sub_820A88F0) {
+  SBX_CAMERAS_FALLBACK(sub_820A88F0)
+  ctx.r3.u64 = At<AppCamera>(ctx.r3.u32)->unknown_328 != 0;
+}
+
+// AppCamera::Reset (virtual 7): the camera's Reset, then Deactivate.
+extern "C" REX_FUNC(sub_820A8068) {
+  SBX_CAMERAS_FALLBACK(sub_820A8068)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  guest::StackFrame frame(g.ctx, 96);
+  g.CallVirtual(camera->camera.get(), AppCameraCameraSlots::kReset);
+  g.CallVirtual(camera, AppCameraSlots::kDeactivate);
+}
+
+// AppCamera::Deactivate (virtual 8) and IsActive (18).
+extern "C" REX_FUNC(sub_820A80B8) {
+  SBX_CAMERAS_FALLBACK(sub_820A80B8)
+  At<AppCamera>(ctx.r3.u32)->unknown_340 = 0;
+}
+
+extern "C" REX_FUNC(sub_820A8868) {
+  SBX_CAMERAS_FALLBACK(sub_820A8868)
+  ctx.r3.u64 = At<AppCamera>(ctx.r3.u32)->unknown_340 != 0;
+}
+
+extern "C" REX_FUNC(sub_820A80C8) {
+  SBX_CAMERAS_FALLBACK(sub_820A80C8)
+  ActivateAppCamera(g, At<AppCamera>(ctx.r3.u32));
+}
+
+// Virtual 10: +316 set to 0 or 1 (other values ignored).
+extern "C" REX_FUNC(sub_820A8168) {
+  SBX_CAMERAS_FALLBACK(sub_820A8168)
+  const uint32_t value = ctx.r4.u32;
+  if (value == 0 || value == 1) {
+    At<AppCamera>(ctx.r3.u32)->unknown_316 = value;
+  }
+}
+
+// The effects: PushEffect (12), SetEffect (13), PopEffect (14: the list's
+// PopBack, true when it answers nonzero), CurrentEffect (15: the list's
+// last), CreateEffect (40).
+extern "C" REX_FUNC(sub_820A82A8) {
+  SBX_CAMERAS_FALLBACK(sub_820A82A8)
+  ctx.r3.u64 = PushEffect(g, At<AppCamera>(ctx.r3.u32), ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8300) {
+  SBX_CAMERAS_FALLBACK(sub_820A8300)
+  ctx.r3.u64 = SetEffect(g, At<AppCamera>(ctx.r3.u32), int32_t(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820A8388) {
+  SBX_CAMERAS_FALLBACK(sub_820A8388)
+  guest::StackFrame frame(g.ctx, 96);
+  ctx.r3.u64 = g.CallVirtual(ListOf(At<AppCamera>(ctx.r3.u32)), AppCameraListSlots::kPopBack) != 0;
+}
+
+extern "C" REX_FUNC(sub_820A83C8) {
+  SBX_CAMERAS_FALLBACK(sub_820A83C8)
+  ctx.r3.u64 = g.CallVirtual(ListOf(At<AppCamera>(ctx.r3.u32)), AppCameraListSlots::kLast);
+}
+
+extern "C" REX_FUNC(sub_820A8180) {
+  SBX_CAMERAS_FALLBACK(sub_820A8180)
+  ctx.r3.u64 = CreateEffect(g, At<AppCamera>(ctx.r3.u32), int32_t(ctx.r4.u32));
+}
+
+// Virtual 35: +320 (a byte), +332 and +336.
+extern "C" REX_FUNC(sub_820A83E0) {
+  SBX_CAMERAS_FALLBACK(sub_820A83E0)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  camera->unknown_332 = ctx.r5.u32;
+  camera->unknown_336 = ctx.r6.u32;
+  camera->unknown_320 = uint8_t(ctx.r4.u32);
+}
+
+// While active, the camera's +696 (36), whether its +736 is set (37), its
+// +720 vector into r4 (38) and its +732 (39); 0 otherwise.
+extern "C" REX_FUNC(sub_820A83F8) {
+  SBX_CAMERAS_FALLBACK(sub_820A83F8)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  ctx.f1.f64 = double(camera->unknown_340 != 0 ? float(camera->camera->unknown_696) : 0.0f);
+}
+
+extern "C" REX_FUNC(sub_820A8420) {
+  SBX_CAMERAS_FALLBACK(sub_820A8420)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  ctx.r3.u64 = camera->unknown_340 != 0 && camera->camera->unknown_736 != 0;
+}
+
+extern "C" REX_FUNC(sub_820A8450) {
+  SBX_CAMERAS_FALLBACK(sub_820A8450)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  if (camera->unknown_340 == 0) {
+    return;
+  }
+  f32_be* out = At<f32_be>(ctx.r4.u32);
+  for (int i = 0; i < 3; i++) {
+    out[i] = camera->camera->unknown_720[i];
+  }
+}
+
+extern "C" REX_FUNC(sub_820A8480) {
+  SBX_CAMERAS_FALLBACK(sub_820A8480)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  ctx.f1.f64 = double(camera->unknown_340 != 0 ? float(camera->camera->unknown_732) : 0.0f);
+}
+
+// AppCamera::SetController (virtual 41): false for none.
+extern "C" REX_FUNC(sub_820A84A8) {
+  SBX_CAMERAS_FALLBACK(sub_820A84A8)
+  const uint32_t controller = ctx.r4.u32;
+  if (controller == 0) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  At<AppCamera>(ctx.r3.u32)->controller = controller;
+  ctx.r3.u64 = 1;
+}
+
+// AppCamera::RunEffect (virtual 43): r4 the effect.
+extern "C" REX_FUNC(sub_820A84C8) {
+  SBX_CAMERAS_FALLBACK(sub_820A84C8)
+  RunEffect(g, At<AppCamera>(ctx.r3.u32), ctx.r4.u32);
+}
+
+// AppCamera::Update (virtual 44): the controller's update with the camera.
+extern "C" REX_FUNC(sub_820A8650) {
+  SBX_CAMERAS_FALLBACK(sub_820A8650)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  g.CallVirtual(At<void>(camera->controller), CameraControllerSlots::kUpdate,
+                camera->camera.get());
+}
+
+// Virtuals 45 and 46: the current effect run, if any.
+extern "C" REX_FUNC(sub_820A8670) {
+  SBX_CAMERAS_FALLBACK(sub_820A8670)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  guest::StackFrame frame(g.ctx, 96);
+  const uint32_t effect = g.CallVirtual(camera, AppCameraSlots::kCurrentEffect);
+  if (effect != 0) {
+    g.CallVirtual(camera, AppCameraSlots::kRunEffect, effect);
+  }
+}
+
+// AppCamera::OnMessage (virtual 47): r4 the app interface, r5 the message.
+extern "C" REX_FUNC(sub_820A86C8) {
+  SBX_CAMERAS_FALLBACK(sub_820A86C8)
+  AppCameraOnMessage(g, ctx.r4.u32, At<u32_be>(ctx.r5.u32));
+}
+
+// The list released (virtual 5, freed) and its slot cleared: r3 the slot.
+extern "C" REX_FUNC(sub_820A8760) {
+  SBX_CAMERAS_FALLBACK(sub_820A8760)
+  ReleaseList(g, At<u32_be>(ctx.r3.u32));
+}
+
+// AppCamera::~AppCamera
+extern "C" REX_FUNC(sub_820A87E0) {
+  SBX_CAMERAS_FALLBACK(sub_820A87E0)
+  DestroyAppCamera(g, At<AppCamera>(ctx.r3.u32));
+}
+
+// Calls to the object's own virtuals 46, 47 and 45 (r3 and the rest passed on).
+extern "C" REX_FUNC(sub_820A87B0) {
+  SBX_CAMERAS_FALLBACK(sub_820A87B0)
+  g.CallVirtual(At<void>(ctx.r3.u32), 46);
+}
+
+extern "C" REX_FUNC(sub_820A87C0) {
+  SBX_CAMERAS_FALLBACK(sub_820A87C0)
+  g.CallVirtual(At<void>(ctx.r3.u32), 47);
+}
+
+extern "C" REX_FUNC(sub_820A87D0) {
+  SBX_CAMERAS_FALLBACK(sub_820A87D0)
+  g.CallVirtual(At<void>(ctx.r3.u32), 45);
+}
+
+// The +48 and +64 vectors (virtuals 19 and 20 set them with flags 1 and 2;
+// 3 and 4 copy them out to r3, r4 the camera) and the +80 and +84 floats (21
+// and 22 set them with flags 4 and 8 from r4's float; 5 and 6 get them).
+extern "C" REX_FUNC(sub_820A8938) {
+  SBX_CAMERAS_FALLBACK(sub_820A8938)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  camera->unknown_4 |= 1;
+  camera->unknown_48[0] = *At<Vector>(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8958) {
+  SBX_CAMERAS_FALLBACK(sub_820A8958)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  camera->unknown_4 |= 2;
+  camera->unknown_48[1] = *At<Vector>(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8990) {
+  SBX_CAMERAS_FALLBACK(sub_820A8990)
+  *At<Vector>(ctx.r3.u32) = At<AppCamera>(ctx.r4.u32)->unknown_48[0];
+}
+
+extern "C" REX_FUNC(sub_820A89A8) {
+  SBX_CAMERAS_FALLBACK(sub_820A89A8)
+  *At<Vector>(ctx.r3.u32) = At<AppCamera>(ctx.r4.u32)->unknown_48[1];
+}
+
+extern "C" REX_FUNC(sub_820A8880) {
+  SBX_CAMERAS_FALLBACK(sub_820A8880)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  camera->unknown_4 |= 4;
+  camera->unknown_80 = *At<f32_be>(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8898) {
+  SBX_CAMERAS_FALLBACK(sub_820A8898)
+  AppCamera* camera = At<AppCamera>(ctx.r3.u32);
+  camera->unknown_4 |= 8;
+  camera->unknown_84 = *At<f32_be>(ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_820A8908) {
+  SBX_CAMERAS_FALLBACK(sub_820A8908)
+  ctx.f1.f64 = double(float(At<AppCamera>(ctx.r3.u32)->unknown_80));
+}
+
+extern "C" REX_FUNC(sub_820A8910) {
+  SBX_CAMERAS_FALLBACK(sub_820A8910)
+  ctx.f1.f64 = double(float(At<AppCamera>(ctx.r3.u32)->unknown_84));
+}
+
+// The matrices at +96, +160 and +240 set from r4's (virtuals 23, 24, 27).
+extern "C" REX_FUNC(sub_820A8978) {
+  SBX_CAMERAS_FALLBACK(sub_820A8978)
+  MatrixCopy(g, At<Matrix>(ctx.r3.u32 + offsetof(AppCamera, unknown_96)), At<Matrix>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820A8980) {
+  SBX_CAMERAS_FALLBACK(sub_820A8980)
+  MatrixCopy(g, At<Matrix>(ctx.r3.u32 + offsetof(AppCamera, unknown_96) + 4 * sizeof(Vector)),
+                   At<Matrix>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820A8988) {
+  SBX_CAMERAS_FALLBACK(sub_820A8988)
+  MatrixCopy(g, At<Matrix>(ctx.r3.u32 + offsetof(AppCamera, unknown_240)), At<Matrix>(ctx.r4.u32));
+}
+
+// Floats set from f1 (virtuals 26, 28, 29).
+extern "C" REX_FUNC(sub_820A88B8) {
+  SBX_CAMERAS_FALLBACK(sub_820A88B8)
+  At<AppCamera>(ctx.r3.u32)->unknown_228 = float(ctx.f1.f64);
+}
+
+extern "C" REX_FUNC(sub_820A88C0) {
+  SBX_CAMERAS_FALLBACK(sub_820A88C0)
+  At<AppCamera>(ctx.r3.u32)->unknown_304 = float(ctx.f1.f64);
+}
+
+extern "C" REX_FUNC(sub_820A88C8) {
+  SBX_CAMERAS_FALLBACK(sub_820A88C8)
+  At<AppCamera>(ctx.r3.u32)->unknown_308 = float(ctx.f1.f64);
+}
+
+// The floats virtuals 25, 26, 28 and 29 set, read through the interfaces:
+// +8's slots 2 and 3 (+224, +228), +12's slots 1 and 2 (+304, +308).
+extern "C" REX_FUNC(sub_820A8918) {
+  SBX_CAMERAS_FALLBACK(sub_820A8918)
+  ctx.f1.f64 = double(float(At<AppCamera>(ctx.r3.u32 - 8)->unknown_224));
+}
+
+extern "C" REX_FUNC(sub_820A8920) {
+  SBX_CAMERAS_FALLBACK(sub_820A8920)
+  ctx.f1.f64 = double(float(At<AppCamera>(ctx.r3.u32 - 8)->unknown_228));
+}
+
+extern "C" REX_FUNC(sub_820A8928) {
+  SBX_CAMERAS_FALLBACK(sub_820A8928)
+  ctx.f1.f64 = double(float(At<AppCamera>(ctx.r3.u32 - 12)->unknown_304));
+}
+
+extern "C" REX_FUNC(sub_820A8930) {
+  SBX_CAMERAS_FALLBACK(sub_820A8930)
+  ctx.f1.f64 = double(float(At<AppCamera>(ctx.r3.u32 - 12)->unknown_308));
+}
+
+// The +8 interface's slot 0: the +96 matrix copied out to r3 (the rows' w
+// set first, then the 64 bytes copied over them).
+extern "C" REX_FUNC(sub_820A89C0) {
+  SBX_CAMERAS_FALLBACK(sub_820A89C0)
+  Matrix* out = At<Matrix>(ctx.r3.u32);
+  const uint32_t app_camera = ctx.r4.u32 - 8;
+  guest::StackFrame frame(g.ctx, 96);
+  for (Vector* row : {&out->right, &out->up, &out->forward, &out->position}) {
+    row->w = 1.0f;
+  }
+  g.Call(sub_8258CB90, out, app_camera + uint32_t(offsetof(AppCamera, unknown_96)), 64u);  // memcpy
+  ctx.r3.u64 = AddressOf(out);
+}
+
+// AppCamera's deleting destructor (virtual 48).
+extern "C" REX_FUNC(sub_820A8AB0) {
+  SBX_CAMERAS_FALLBACK(sub_820A8AB0)
+  const uint32_t object = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  guest::StackFrame frame(g.ctx, 112);
+  DestroyAppCamera(g, At<AppCamera>(object));
+  ctx.r3.u64 = DeleteIfFlagged(g, object, flags);
+}
+
+// CameraFollow::Step: r3 out, r4 current, r5 target, r6 previous; f1 rate,
+// f2 pull, f3 rest, f4 lead, f5 most. Returns r3.
+extern "C" REX_FUNC(sub_820A6698) {
+  SBX_CAMERAS_FALLBACK(sub_820A6698)
+  ctx.r3.u64 = AddressOf(game::CameraFollowStep(
+      g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
+      At<Vector>(ctx.r6.u32), float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f3.f64),
+      float(ctx.f4.f64), float(ctx.f5.f64)));
+}
+
+// CameraFollow::Aim: r3 the angles, r4 from, r5 to. Returns r3.
+extern "C" REX_FUNC(sub_820A9CB0) {
+  SBX_CAMERAS_FALLBACK(sub_820A9CB0)
+  ctx.r3.u64 = AddressOf(game::CameraFollowAim(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32),
+                                               At<Vector>(ctx.r5.u32)));
+}
+
+// AppCamera::Camera's follow update and its aim at the target (r3 the camera).
+extern "C" REX_FUNC(sub_820AA040) {
+  SBX_CAMERAS_FALLBACK(sub_820AA040)
+  auto* camera = At<game::AppCameraCamera>(ctx.r3.u32);
+  FollowCameraUpdate(g, camera);
+  ctx.r3.u64 = AddressOf(&reinterpret_cast<CameraPass*>(camera->camera)->angles);  // As the aim leaves it.
+}
+
+extern "C" REX_FUNC(sub_820AA150) {
+  SBX_CAMERAS_FALLBACK(sub_820AA150)
+  auto* camera = At<game::AppCameraCamera>(ctx.r3.u32);
+  auto* pass = reinterpret_cast<CameraPass*>(camera->camera);
+  ctx.r3.u64 = AddressOf(game::CameraFollowAim(g, &pass->angles, &pass->position, &camera->target));
+}
+
+// The camera effects' updates (virtual 7): r3 the effect, r4 the app
+// camera's camera.
+extern "C" REX_FUNC(sub_820A7198) {
+  SBX_CAMERAS_FALLBACK(sub_820A7198)
+  PairEffectUpdate(g, At<CameraPairEffect>(ctx.r3.u32), At<AppCameraCamera>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820A7708) {
+  SBX_CAMERAS_FALLBACK(sub_820A7708)
+  OrbitEffectUpdate(g, At<CameraOrbitEffect>(ctx.r3.u32), At<AppCameraCamera>(ctx.r4.u32));
+}
+
+extern "C" REX_FUNC(sub_820A7C08) {
+  SBX_CAMERAS_FALLBACK(sub_820A7C08)
+  FlagEffectUpdate(g, At<CameraFlagEffect>(ctx.r3.u32), At<AppCameraCamera>(ctx.r4.u32));
 }

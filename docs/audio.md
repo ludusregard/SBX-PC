@@ -26,7 +26,7 @@ at the end).
    v                              v
  XAudio 0x82440000-0x82468000 (voices, mixer, X3DAudio)
    v
- render driver -> ours (native_audio.cpp); XMA -> ours (xma_stream.*)
+ render driver -> ours (native_audio.cpp, output*.cpp); XMA -> ours (xma_stream.*)
 ```
 
 - There are two paths. Everything except the cars is an XACT cue played
@@ -38,7 +38,7 @@ at the end).
   the engine sounds don't use XACT's variables.
 - Movies play through our own player (`src/movies/`), not this stack.
 - Voice chat has its own library (`0x8255xxxx`-`0x82564xxx`); its worker is
-  skipped (`src/hooks/voice.cpp`).
+  skipped (`src/game/voice.cpp`, `native_voice`: the game gets a null voice engine and the library never runs).
 
 ## XAudio and the output
 
@@ -55,12 +55,37 @@ at the end).
   | `AudioRenderDriver::Submit` (`sub_8244D128`) | `XAudioSubmitRenderDriverFrame` |
   | `AudioRenderDriver::Destroy` (`sub_8244D188`) | `XAudioUnregisterRenderDriverClient` |
 
-  These are ours, always on (`src/audio/native_audio.cpp`,
-  `output_mix.cpp`): one guest thread runs each client's mixer whenever
-  SDL3 has played a frame and sleeps otherwise, instead of the SDK's Audio
-  Worker (which polls a 9-handle wait, most of a core). The SDK's XMA
-  decoder is still set up and shut down there, as its audio system does,
-  but has nothing to do.
+  These are ours, always on (`src/audio/native_audio.cpp`; the output in
+  `src/audio/output.cpp`, `audio::Output`, and `output_mix.cpp`): one
+  thread runs each client's mixer whenever SDL3 has played a frame and
+  sleeps otherwise, instead of the SDK's Audio Worker (which polls a
+  9-handle wait, most of a core).
+- `--sbx_audio_output` (Overrides > System, off by default, restart; needs
+  the CMake option `SBX_KERNEL_IMPORTS`, on by default): the output with no
+  SDK audio system. The runtime's audio slot holds only a hook that opens
+  and closes `audio::Output` (until SBX's own `main()`); the SDK's XMA
+  decoder isn't set up. The driver's three functions and the buffer's
+  description (`sub_82448738`) are the game's own in C++, calling the five
+  render driver imports, which SBX answers (`src/audio/output_driver.cpp`)
+  as ReXGlue v0.10.0 does: `XAudioRegisterRenderDriverClient` (the record
+  {callback, argument}; `E_INVALIDARG` for no record or a 0 callback,
+  `STATUS_UNSUCCESSFUL` when the output doesn't open, else the handle
+  `0x41550000` + the client's index), `XAudioUnregisterRenderDriverClient`
+  and `XAudioSubmitRenderDriverFrame` (success; the client's index is the
+  handle's low half), `XAudioGetVoiceCategoryVolumeChangeMask` (mask 0,
+  after a 1 us sleep, as ReXGlue) and `XAudioGetVoiceCategoryVolume` (1.0).
+  Where ReXGlue's answer isn't defined, SBX's: a handle naming no client
+  logs once and answers success; a ninth client is refused. With
+  `--sbx_kernel_threads` the mixer runs on a guest thread SBX's kernel makes
+  at the first registration (128 KB stack, the title process), the mixer
+  callback called through SBX's call table (else ReXGlue's function table);
+  without it on the SDK's host thread through the SDK's dispatch, as
+  before. `audio_maxqframes` and `audio_mute` are SBX's settings either way.
+- With the setting off the SDK's audio system (`SbxAudioSystem`) owns the
+  output: the SDK's XMA decoder set up and shut down (it has nothing to
+  do), the mixer on the SDK's host thread, the driver's functions calling
+  the output directly with handles of SBX's own (`0x5342xxxx`). The samples
+  are the same both ways (A4's offline render test).
 - XMA, the console's compressed format, is decoded by our own code, always
   on (`src/audio/xma_stream.*`, `xma_packets.*`, `src/hooks/xma.cpp`;
   FFmpeg's `xma2` decoder). The game's XMA objects are ours: a source
@@ -77,7 +102,9 @@ at the end).
   0, logged once); there is no frame walk. The game imports only
   `XMACreateContext` and `XMAReleaseContext`.
 - Other audio imports: `XAudioGetVoiceCategoryVolume` and
-  `XAudioGetVoiceCategoryVolumeChangeMask`.
+  `XAudioGetVoiceCategoryVolumeChangeMask` (XAudio's mixer, `sub_824447B8`,
+  asks both every frame: the change mask for the driver's handle, then the
+  volume of categories 0 and 1 whose bit is set).
 - X3DAudio (`X3DAudioInitialize` `0x82464B20`, `X3DAudioCalculate`
   `0x82465CB8`) has two instances, both 5.1 (speaker mask 0x3F): XLAudio's
   (for cues) and the car sounds' at `0x826B5970` (set up by `sub_82110180`).
@@ -274,7 +301,7 @@ reads with this.
 entry size at +72), the entries, two unused, the wave data. An entry is 40
 bytes: flags and duration, the mini format (codec in bits 0-1: 0 PCM, 1
 XMA; channels in bits 2-4; rate in bits 5-22), the play offset and length
-in bytes, the loop start and length (samples for PCM), 16 zero bytes. The
+in bytes, the loop start and length (bytes, for PCM too), 16 zero bytes. The
 engine banks and `car_se` are 16-bit mono PCM at 44.1 kHz; the music is
 stereo XMA (one wave a bank, about a minute, with loop points); the menu
 effects are mono XMA.
@@ -464,7 +491,7 @@ octaves `0x82443248`, output levels `0x82442EB0`).
   Default category doesn't reach the cars.
 - **`car_se`**, by the code that plays each wave: 0 a loop while car+2424
   is set, 1 tire squeal (two voices), 2 road noise, 4 a steady tone
-  (car+2944), 5 the blow-off, 6 wind, 8 the car+2960 event, 9-11 impacts (9
+  (car+2944), 5 the blow-off, 6 off-road (once when a wheel reaches a slow surface above 50 km/h), 8 the car+2960 event, 9-11 impacts (9
   + the strength / 3000, up to 2), 12 a scrape (looped), 13-15 the horn (13
   + the car's horn type, held on control bit 0x20000), 17 the pass-by.
   Waves 3, 7, 16 and 18 are never played.
@@ -573,7 +600,7 @@ reached.
 | +840 * | `sub_8210F1D8` | `car_se` 8 | car+2960, car+2504 (a shift or backfire, probably) |
 | +888 * | `sub_8210F390` | `car_se` 0 (looped) | car+2424: fades in and out, fixed pitch |
 | +792 * | `sub_8210DEB8` | `car_se` 2 (looped) | Speed (`Vehicle::GetSpeedKmh`): road noise |
-| +1016 * | `sub_8210F260` | `car_se` 6 | Speed: wind |
+| +1016 * | `sub_8210F260` | `car_se` 6 | Off-road: once when a wheel reaches a slow surface above 50 km/h |
 | +1072 * | `sub_8210F5C8` | `car_se` 13-15 (looped) | The horn, with Doppler |
 
 \* The player's car only (car+6148 & 0x81).
@@ -602,6 +629,14 @@ reached.
 
 The menus that call them are in `docs/menus.md`, "Volumes".
 
+The game never calls them when a save loads at the title (only `Settings::Read`,
+the options sound page and the pause menus do), so after a boot the music
+and effects played at full volume until Options was opened. With
+`apply_saved_volumes` (on by default) the title's load (`LoadWait`, page 7,
+`game/save_screen.cpp`) calls both with the save's bytes (+29 effects, +28
+music) right after copying the save into player 0's. The options screen's
+load already applies them through `Settings::Reload`.
+
 | Global | What | Written by |
 |---|---|---|
 | `0x82606BC4` | The effects option's gain | `SoundOptions::SetEffectsVolume` |
@@ -614,19 +649,285 @@ The options also set the XACT categories: the effects option `Default`,
 the music option `Music` (slot 30). A setting 0-15 is the gain setting /
 15. Nothing sets `Global`.
 
+## SBX's cue runtime
+
+`--native_audio_runtime` (Overrides > Audio, off by default; read when the
+engine is made): SBX's own player for the part of XACT the game uses
+(`src/audio/cues/`, the game's side in `src/game/xact_runtime.cpp`). With
+it on, XACTCreateEngine hands the game SBX's engine and XACT's engine is
+never made: every bank the game makes (`SB_SYSTEM_SE`, `BGM_SYSTEM`, the
+`bgm_tmp_NN` pairs) is SBX's. Step 1 of "Replacing it" below.
+
+- **Files.** `xact_files.*` reads the XGS, XSB and XWB in place, at the
+  offsets XACT reads (version 37): categories (+23, 10 bytes: +6 parent, +8
+  volume byte, +9 flags, bit 1 public), cues (+26 simple, 5 bytes; +30
+  complex, 15 bytes; both start with the flags and the sound's offset), cue
+  and category names through XACT's name hash (`sub_825A51F8`), wave bank
+  names (+50), the bank's name (+74), wave entries (40 bytes). Every volume
+  byte goes through XACT's gain table at `0x82072258`.
+- **Cues and sounds** as XACT prepares them (`sub_825ABF90`): the cue
+  record's flags pick the class (bit 1 interactive, bit 0 complex; a
+  complex-class cue with bit 2 names its sound, else +1 is a variation
+  table). A simple sound (`sub_825B1F00`) is one track with one play-wave
+  event of its own (type 1, time 0, loop count 0, the sound's wave). A
+  complex sound (`sub_825B1BD8`): +9 the track count, the tracks at +10, 5
+  bytes each (+0 the volume byte, +1 the event list). An event list (the
+  bank's iterator, `sub_825AD238`/`sub_825AD2A0`): a count byte, then the
+  events; each starts with a word (bits 0-4 the type, 5-28 the time in ms,
+  bit 29 no previous event, else +6 its index) and has its type's length (0:
+  8, 1: 12, 2: 16, 3: 16 + 5n, 4: 19, 5: 23, 6: 23 + 5n, 7, 8: 22, 9: 11,
+  10: 45, 11: 49 + 6n, 12: 42, 13: 18, 14: 13, 15: 22, 16, 17: 26, 18: 15,
+  19: 11, 20: 15 + 6n; n a halfword at +10, +17, +43, +9). The event
+  factory (`sub_825B5EA8`) makes play-wave events for types 1, 2, 4, 5
+  (`sub_825BD888`: +8 the wave, +10 the sound bank's wave bank, +11 the
+  loop count, 255 forever), wave variations for 3 and 6, then pitch (7,
+  16), volume (8, 17), marker (9, 18) and the rest. The track keeps the
+  last event of types 1-6 as its wave event (`sub_825BAEF8`, the track's
+  +36): the cue properties read it.
+- **What it plays:** play-wave events (types 1, 2, 4, 5), each from its
+  time on, looping as its loop count and the wave's loop region say. The
+  game's banks have nothing else (every cue one sound, one track, one
+  play-wave event). Interactive cues, variation tables, RPC or DSP data and
+  other events aren't played: a bank with any still loads, the log names
+  them once ("audio runtime: sound bank ... has ...: not played"), and those
+  parts are silent with their cues' states as if played.
+- **Wave banks.** Found by name among the wave banks made, in the order made,
+  and kept once found (`sub_825AC560`, `sub_825A58F0`). No wave bank of that
+  name: Prepare answers 0x8AC70013 and no cue is made, as XACT's play-wave
+  event's prepare does (`sub_825BDC28`); a wave index past the bank's end
+  0x8AC7000D (`sub_825B4420`).
+- **Loops.** PCM: the entry's +16 and +20 are the loop start and length in
+  samples (both 0: the whole wave, `sub_825AD7E8`); the wave plays to the
+  loop's end, loops back `count` more times (255 forever), then plays on to
+  its end. XMA: +16 is the loop start's bit offset, +20 the loop end's bit
+  offset in bits 4-31, `(w >> 2) & 3` the last frame's subframe field and
+  `(w & 3) + 1` the start's subframe skip (`sub_825B20C0`); XAudio hands
+  them to SBX's XMA layer's SetLoopData (`sub_82445F80`, through
+  `sub_82453C98`) only when the loop count isn't 0, and never a start point
+  for the first stream. The runtime hands `xma::Stream::SetLoop` the same.
+- **Handles.** SBX's engine, wave banks, sound banks and cues are 8-byte
+  guest blocks (XMemAlloc) carrying XACT's vtables (`0x820721A0`,
+  `0x82072938`, `0x820728D8`, `0x82072748`), so the game's virtual calls
+  reach its overrides; any other object runs XACT's function. XACTCreateEngine
+  hands out the one engine again without a new reference, as XACT does;
+  Release frees everything the runtime still holds with the last reference.
+- **States** change where XACT's do: Prepare gives prepared at once (every
+  wave is in memory), Play playing, Stop stopping; stopped at the next
+  output frame after every event's last sample (XACT: its per-frame update,
+  the processing callback `sub_825A57E0` on XAudio's mixer). DoWork has
+  nothing to do for SBX's engine (no notifications; XACT's DoWork frees
+  destroyed objects and polls streaming waves, neither of which the game's
+  banks have). The cue properties call (slot 15, `sub_825AAF28`) writes the
+  same 14 bytes: the sound's category and priority, then over the tracks:
+  the first track's wave index and length in ms, the most channels and the
+  most loops of any track's wave event, the track count.
+- **Categories** as XACT's engine: GetCategory -1 (sign-extended) without
+  settings, for a name that isn't there or a category that isn't public;
+  SetVolume the volume byte's gain times the game's value (0x8AC7000B for a
+  category that isn't public); Pause (`sub_825A65C8`) pauses or resumes each
+  cue then made whose sound is in the category or under it, unless it has
+  stopped (`sub_825AA218`) or started stopping (`sub_825AFC20`). XACT keeps
+  no pause on the category itself: a cue prepared later isn't paused. A
+  paused cue holds its voices and its events' times.
+- **Volume** of a voice (`sub_825B0AF8`, `sub_825B5208`): the category's
+  volume times its parents' (`sub_825A5A68`), times the sound's volume
+  byte's gain, times the track's (at least 0; a simple sound's track 1.0).
+  A change moves over one output frame (256 samples), as XAudio ramps a
+  voice's volume.
+- **Mix.** The voices are added to XAudio's frame in
+  `AudioRenderDriver::Submit` (`native_audio.cpp`), each resampled to 48
+  kHz. `--audio_cue_resampler`: `console` (the default) as XAudio's mixer
+  does it (its kernels at `0x82459A08`-`0x8245D950`): linear between two
+  input frames, the position in 32.32 fixed point stepped by the frequency
+  ratio as a float, the fraction's top 31 bits as the weight; `sinc` a
+  Kaiser-windowed sinc (32 taps). The console's linear resampling is
+  audibly different from a sinc at the top (a 15 kHz tone comes out about
+  3 dB lower and with images; the host test), so the default matches the
+  console. Stereo waves go to front left and right; mono ones by
+  `--audio_cue_mono_levels` (six levels, front left and right at 1.0 until
+  measured: XACT gives a mono wave the front center's speaker mask,
+  `sub_825AEF78`, and what XAudio's mixer makes of it is to be measured,
+  `tools/audio_ab.py mono`).
+- **Custom music** (`docs/custom_music.md`): a stereo XMA wave starting
+  (the music) asks `custom_music::TakeTrack` at Prepare, as XAudio's XMA
+  voice did at its start, and plays the track it gets in the wave's place
+  (shuffle's next track chained the same way, the game's loop count handed
+  over when it isn't 0).
+- **Exact:** what the game reads back: each call's answer, the cue states and
+  the call or frame each changes at, the properties record, names to
+  indices, the category volumes and pause flags, the bank's in-use state.
+  **Close:** the mix: the event times (XACT counts milliseconds of its tick
+  count, the runtime output frames), the summing order, the mono routing
+  until measured.
+
+### Comparing (A/B)
+
+- `--audio_record=FILE.wav` (Logging > Audio; read at start-up) writes the
+  audio output, every frame from start-up to exit, as a 6-channel 32-bit
+  float 48 kHz WAV (the header's sizes are written every second, so a run
+  ended any way leaves a readable file), with the runtime on or off.
+- `--log_cues` (Logging > Audio) logs every Prepare (the bank's name and
+  the cue's index, its answer), Play, Stop and Destroy and every change of
+  the state the game reads back through GetState, with the tick and the
+  milliseconds since start, from XACT (off) or SBX's runtime (on) alike;
+  with the runtime on, also each change on the audio thread with its output
+  frame. The same scene played both ways must show the same sequence per
+  cue; the tick of a change on the audio thread may differ by one.
+- `sbx_pc/tools/audio_ab.py compare OFF.wav ON.wav`: aligns the two
+  recordings and prints each channel's level, the difference, a null (the
+  residual against OFF), third-octave bands and the largest 100 ms level
+  difference. `audio_ab.py mono OFF.wav REF.wav` measures XACT's routing
+  of a mono cue against a reference recorded with
+  `--audio_cue_mono_levels=1,0,0,0,0,0` and prints the setting's value.
+
+## SBX's car voices
+
+`--native_audio_cars` (Overrides > Audio, off by default; read once, at
+start-up): the cars' XAudio voices on SBX's own mixer
+(`src/audio/voices/voice_mixer.*`; the game's side in
+`src/game/car_voices.cpp`) with the submix's reverb ported exactly
+(`src/audio/voices/reverb.*`). Positional audio (X3DAudio) is native code on
+its own setting, `--native_positional_audio` (Overrides > Audio, on by
+default; `src/game/positional_audio.*`). Step 2 of "Replacing it" below.
+
+- **Whose voices.** The cars' submix (made into `[0x826B5924]`) is SBX's,
+  and so is every source voice that sends to it (the car sounds' AddVoice,
+  `sub_8210D1D8`). Any other voice (XACT's with `--native_audio_runtime` off,
+  voice chat's with `--native_voice` off) stays XAudio's: each of the 11
+  voice calls (`0x82443670` create source, `0x824436D0` create submix,
+  `0x82442FB8` submit, `0x82443070` start, `0x824430B8` stop, `0x82442D80`
+  release, `0x82442F08` state, `0x824431D0` volume, `0x82443248` pitch,
+  `0x82442EB0` output levels, `0x82442DE8` effect parameters) answers for
+  SBX's voices and runs XAudio's function for the rest. The game holds a
+  16-byte guest block (XMemAlloc) as each voice's handle.
+- **XAudio not started.** With `--native_audio_runtime` and `--native_voice`
+  on too, nothing else can make an XAudio voice, so `XAudioInitialize`
+  (`0x82443668`) doesn't start XAudio (no engine, no mixer thread, no effect
+  tables) and SBX's output opens a client of its own whose every frame starts
+  silent and gets the cue runtime's and the cars' voices
+  (`native_audio::StartHostOutput`). Otherwise XAudio mixes as before and the
+  cars' voices are added to its frame (`audio::cues::MixIntoGameFrame`).
+- **The records** the car code hands XAudio (`src/game/car_voices.h`): a
+  source voice's set-up (the wave format at +0, its XAudio voice category at
+  +56, the outputs at +72); an output list (a count byte, then 8-byte
+  entries: the voice sent to, 0 the master, and a matrix); a matrix (a count
+  byte, then 8-byte entries: input channel, output channel, level); a buffer
+  (+0 the data, +4 its bytes, +8 the loop count, 0 none and `0xFFFFFFFF`
+  forever, +12 the loop start and +16 its length in bytes, as the wave banks'
+  entries hold them; XAudio takes a
+  count past 255 as forever); SetOutputs' list (a count byte, then entries of
+  an output's index and a list of level changes, each a matrix entry's
+  index and its new level).
+- **The car submix's routing**, as `CarSounds::Init` builds it: one input
+  channel at 48 kHz (the set-up's +1; its +9, 6, is the most channels its
+  outputs carry), one effect (XAudio's reverb, effect 3), and one output, to
+  the master, each of the effect's six channels to itself at 0.2 and the
+  center at 0.0 (the six 1.0 entries on Init's frame at +160 are never
+  pointed to). Each source voice sends to the master through the 3D step's
+  matrix (X3DAudio's levels times the effects level) and to the submix at
+  the reverb level; XAudio mixes only the matrix entries whose output channel
+  the destination has (`sub_8244DD08`), so the submix gets entry 0 alone.
+- **The presets**: SetEffectParameters (r5 the parameter, r7 its data) with
+  parameter 1 and a record `{address, 48}` of an I3DL2 preset: `0x826065C0`
+  (the open road, Room -10000 mB) and `0x82606680` (the tunnel), switched by
+  the car update (`sub_8210FFA0`) as the course's flag (+5314 bit 1) changes.
+  The effect copies it and takes it at its next block. Parameter 2 is the
+  wet level (a float, 0 to 1); parameter 0, the effect's own settings, isn't
+  used by the game (SBX answers it 0x80070057).
+- **What XAudio does, as read from SBX's code** (the mixer follows it):
+  - Frequency ratio (`0x82453470`): 2 to the power of the octaves (`pow`),
+    kept as a float; each channel's converter rate is the wave's rate times
+    it, truncated to whole Hz, and its step that over 48000
+    (`sub_82457640`), linearly interpolated.
+  - Volume (`0x82453378`): the voice's volume times XAudio's category volume
+    for the set-up's category (`sub_82447308`; the car voices' category is 0:
+    the system's volume, taken as 1.0), moved over a frame; on a voice's
+    first frame at once.
+  - Matrix levels (`XAudioMatrix::SetLevels`, `sub_8244DA58`): a level change
+    sets the entry's target; while the voice isn't playing the current level
+    too. Each frame mixes every entry from its current level to its target
+    in the vector unit's four-lane ramp (`sub_8244DD08`, `sub_8244DBE0`), then
+    the current level is the target. SBX's `MixRamp` is the same arithmetic
+    (products rounded then summed, denormals flushed) and matches the
+    recompiled kernel bit for bit (A2's host test).
+  - States (what the car code reads, bit 0 playing and bit 2 "finished"):
+    Start sets playing; Stop (not at once) marks the voice stopping (bits
+    0 and 2) and sets its tail, the most of its codec's and effects' tails
+    (`sub_8244F990`; a source voice's PCM codec answers 10 passes,
+    `sub_8244E740`, the halfword at `0x82048810`). Each pass the voice runs
+    on, the codec halves its volume (`sub_82454798`: the target 0.5 times
+    the last, 0 at the tenth, each reached over the pass); the pass after
+    the tail stops it at once and mixes nothing (`sub_8244F6F8`), clearing
+    both bits. A buffer played to its end leaves the voice stopped with bit
+    2 kept (the car code's sign to destroy a finished one-shot).
+- **The reverb** (`src/audio/voices/reverb.*`, ported exactly: bit for bit
+  with the recompiled effect, every output sample and every word of its
+  state, A3's host test). XAudio's I3DL2 effect: the effect object
+  (`sub_8244CEC8` set-up, `sub_8244CCD8` process, `sub_8244CB10` the
+  parameter changes then the core, `sub_82449938` set parameters), its
+  core (`sub_824518C0` set-up, `sub_8244B440` a block, its parts
+  `sub_82449DA8`-`sub_8244AED0`) and the conversion (`sub_82452750`,
+  `sub_82452490` the preset into settings, `sub_82450A78` the settings into
+  the parts, `sub_82450618` a low-pass's coefficients, `sub_82456570` the
+  nearest prime). About 5,000 lines of the generated code: all scalar but
+  the final mix. (The kernels at `0x8245E110`-`0x82464778` and the tables at
+  `0x82049EC0`/`0x82049EFC` are the sample-rate converter's, not the
+  reverb's.)
+  - One or two inputs (one feeds both sides), 256 samples a block at 48
+    kHz; out the front and back pairs of a 5.1 frame (XAudio clears the
+    effect's output first, so the center and LFE stay silent).
+  - Each input: a delay crossfading to a new length over about 5000 samples
+    (the reflections delay), a two-pole low-pass (the high-frequency
+    reference and the room's levels), a tapped delay and a 128-sample
+    allpass, a long tapped delay and two allpasses, two reverb taps. The
+    early mix crosses the sides' taps at the reflections level; the late
+    loop (four branches of allpasses, shelves, dampings and four delays of
+    about 1,400-3,800 samples, a sample at a time) takes the reverb taps;
+    its outputs pass two allpasses each, the back pair a crossfading delay
+    too; the wet level (1.0 unless parameter 2 sets it) mixes the front pair
+    with the dry input (`(1 - wet) * dry + wet * reverb`, the vector unit's
+    flush to zero) and sets the back pair at twice the wet level.
+  - Lengths are primes (the library's table: 1 and the primes below 10000)
+    scaled by the size (100%) and the density; the loop's decay per pass is
+    `10^(-3 * loop length / (rate * decay time))`; the levels are
+    `10^(dB/20)`. The math is the game's C runtime (`pow`, `log10`, `cos`),
+    on the thread that mixes: the effect converts a new preset at its next
+    block, as XAudio does.
+  - The final mix reads the game's vector of ones at `0x8263D280` (writable
+    data) each block.
+  - The open road's preset (Room -10000 mB) makes the reverb close to
+    silent: XAudio's effect is wet-only at the default wet level, so the
+    dry sound reaches the master only through the voices' own sends.
+- **Positional audio** (`0x82464B20` initialize, `0x82465CB8` calculate):
+  ported step by step (the distance, the emitter angle, the curves with the
+  library's defaults, the cone, the speaker matrix with the channels turned
+  about the emitter's top and panned by tangent between the nearest
+  speakers, the delays, the Doppler factor), in the library's float and
+  double order; the C runtime's sin, cos, tan, atan2 and acos are SBX's
+  native ones. A matrix for a speaker count other than 2 or 6 runs the
+  library's (it reads its speaker angles from address 0).
+
+What to play to compare (`--native_audio_cars` off, then on, with
+`--audio_record` and `tools/audio_ab.py compare`): the engine from idle to
+the rev limit in each view (the cockpit view plays the player's car centered
+at 0.4), tire squeal, impacts and a scrape, a tunnel and the garage (the
+reverb's tail in the back pair), the parking area, traffic passing (the
+pass-by and the Doppler).
+
 ## Replacing it
 
 The seams, in the order that keeps the game running at each step:
 
-1. **A cue player of our own behind `AudioManager`.** The game only uses
+1. **A cue player of our own behind `AudioManager`** (in progress: SBX's
+   cue runtime above, under XACT's interfaces until the cut). The game only uses
    slots 4-8, 10, 13, 14 and 25-32 and the update; give them our own C++
    (bank slots that read the XSB and XWB above, one voice a playing cue in
    our mixer, XMA through `xma_stream`, the three categories with volume
    and pause, music looping on the wave's loop region). XACT and XLAudio
    then go unused, and custom music (`docs/custom_music.md`) moves from
    under XACT's voice to the bank slot.
-2. **The cars**: our own car audio at the car tick and `CarSounds::Init`,
-   the submix and its effect our own bus.
+2. **The cars** (SBX's car voices above): the car sounds' XAudio voices,
+   the submix and its reverb on SBX's mixer, positional audio native.
 3. **XAudio off**: nothing else makes a voice, so XAudio, X3DAudio and the
    SDK's XMA path go unused and the render driver is our mixer's only
    output.

@@ -10,6 +10,8 @@ What it does:
   2. Resets include/rex/version.h.in in the rexglue-sdk submodule, so the
      file is back to clean source.
   3. Re-applies the patch to the submodule.
+  4. Sets kVersion in sbx_pc/src/base/version.h (what the launcher reads
+     through --engine-info).
 
 Then run sbx_pc\build.bat to rebuild.
 """
@@ -54,6 +56,15 @@ def main():
     git("checkout", "--", SDK_FILE)
     git("apply", "--check", str(PATCH))
     git("apply", str(PATCH))
+
+    version_h = ROOT / "sbx_pc" / "src" / "base" / "version.h"
+    with open(version_h, encoding="utf-8", newline="") as f:
+        source = f.read()
+    source, count = re.subn(r'(kVersion\[\] = ")[^"]*(")', lambda m: f"{m.group(1)}{number}{m.group(2)}", source)
+    if count != 1:
+        sys.exit(f"Expected one kVersion line in {version_h}, found {count}.")
+    with open(version_h, "w", encoding="utf-8", newline="") as f:
+        f.write(source)
 
     print(f"Build number set to {number} (title: v{number}).")
     print("The patch is re-applied to rexglue-sdk. Run sbx_pc\build.bat to rebuild.")

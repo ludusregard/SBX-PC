@@ -30,22 +30,14 @@ struct AccessoryFile {
 };
 GUEST_SIZE(AccessoryFile, 36);
 
-// The accessory's skeleton. Its first 176 bytes are a game::Skeleton, up to its node values.
-struct AccessorySkeleton {
+// The accessory's skeleton: a SkeletonBase with a second base (its job interface) at +176.
+// Its steps are counted in the base's `stepped` (0 before its first step).
+struct AccessorySkeleton : SkeletonBase {
   static constexpr uint32_t kVtable = 0x820066D8;
   static constexpr uint32_t kVtable176 = 0x820066D4;
 
-  u32_be vtable;
-  uint8_t unknown_4[76];
-  NodeFileView node_file;  // The skeleton's (Skeleton::node_file).
-  u32_be cursors;
-  u32_be own_matrices;
-  ptr<NodeState> node_states;  // One a node (Skeleton::node_states).
-  ptr<NodeState> bone_states;  // The first bone's state.
-  ptr<BoneMatrix> bone_matrices;  // One a bone.
-  u32_be matrices;  // The nodes' matrices (Skeleton::matrices).
-  u32_be steps;  // 0 before its first step.
-  uint8_t unknown_156[20];
+  u32_be& steps() { return stepped; }
+
   u32_be vtable_176;
   AccessoryFile file;  // Its node file.
   // The step's job (+216 to +255) calls `job_function` on `job_object`.
@@ -76,11 +68,6 @@ struct AccessorySkeleton {
 GUEST_OFFSET(AccessorySkeleton, vtable_176, 176);
 GUEST_OFFSET(AccessorySkeleton, file, 180);
 GUEST_OFFSET(AccessorySkeleton, member_240, 240);
-GUEST_OFFSET(AccessorySkeleton, node_file, 80);
-GUEST_OFFSET(AccessorySkeleton, node_states, 136);
-GUEST_OFFSET(AccessorySkeleton, bone_matrices, 144);
-GUEST_OFFSET(AccessorySkeleton, matrices, 148);
-GUEST_OFFSET(AccessorySkeleton, steps, 152);
 GUEST_OFFSET(AccessorySkeleton, anchor_node, 256);
 GUEST_OFFSET(AccessorySkeleton, anchor_matrix, 288);
 GUEST_OFFSET(AccessorySkeleton, start_matrix, 352);
@@ -132,5 +119,20 @@ struct Accessories {
 };
 GUEST_SIZE(Accessories, 32);
 GUEST_OFFSET(Accessories, scale, 16);
+
+void AccessoryFileSetData(AccessoryFile* file, uint32_t data, uint32_t owns_data);  // sub_820F0A80
+void AccessoryFileConstruct(AccessoryFile* file);  // sub_820F0AE0
+void AccessoriesSetScale(Accessories* set, Vector* vector);  // sub_820F0D90
+uint32_t AccessoryConstruct(guest::Guest& g, Accessory* accessory);  // sub_820EF0C8
+void AccessoryDestruct(guest::Guest& g, Accessory* accessory);  // sub_820EF180
+void AccessorySkeletonDestruct(guest::Guest& g, AccessorySkeleton* skeleton);  // sub_820EFE58
+void AccessoriesReleaseAll(guest::Guest& g, Accessories* accessories);  // sub_820F0968
+void AccessoriesBaseDestruct(guest::Guest& g, Accessories* set);  // sub_820F09E8
+uint32_t AccessoriesCreate(guest::Guest& g);  // sub_820F0EC8: 0 if one exists
+void AccessoriesDestroy(guest::Guest& g);  // sub_820F0F08
+void AccessoriesRelease(guest::Guest& g, Accessories* set, uint32_t index);  // sub_820F0920
+void AccessoryFileReset(guest::Guest& g, AccessoryFile* file);  // sub_820F0BC0
+void AccessoryFileDestruct(guest::Guest& g, AccessoryFile* file);  // sub_820F0C48
+void StepSkeleton(guest::Guest& g, AccessorySkeleton* skeleton, uint32_t queue);
 
 }  // namespace game

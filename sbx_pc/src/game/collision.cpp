@@ -1,18 +1,20 @@
 // Native collision shapes and pair solver (--native_collision): shapes and
 // shape records, the box-box test, and the pair response.
 //
-// Still recompiled: matrix math, memcpy, operator new/delete, and the car
-// physics calls the response makes (CollisionObject::Translate,
-// AccumulateForce, AddContact, RigidBody::ContactImpulseWith). Every float
-// step keeps the original's order and fused rounding so replays match.
+// Still recompiled: matrix math, memcpy and operator new/delete. Every float
+// step keeps the original's order and fused rounding so replays match, and the
+// solve and the response keep the original's frames, so the impulse's (which
+// reads a fixed body's unwritten half from its frame) sits where it did.
 
 #include "game/collision.h"
 #include "base/settings.h"
 #include "game/math.h"
 #include "game/physics.h"
+#include "game/track_collision.h"
 
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 SBX_SETTING_BOOL(native_collision, true, "Overrides", "Cars", "Collision shapes and pair solver.");
 
@@ -29,12 +31,14 @@ using game::Matrix;
 using game::Query;
 using game::QueryContact;
 using game::RigidBody;
+using game::SegmentHit;
 using game::Shape;
 using game::Vector;
 using guest::AddressOf;
 using guest::At;
 using guest::f32_be;
 using guest::Guest;
+using guest::GuestFrame;
 using guest::u32_be;
 
 constexpr uint32_t kShapeVtable = 0x82002A88;
@@ -72,23 +76,12 @@ enum BoxFaceIndex : uint32_t {
   kFaceMinusZ = 5,
 };
 
-// Nonzero while the recompiled solver runs (a fixed body meeting an impulse):
-// overrides it reaches run the recompiled functions too, so its stack stays
-// the game's.
-thread_local int recompiled_solves = 0;
-
-bool On() { return recompiled_solves == 0 && SBX_GET(native_collision); }
-
-}  // namespace
-
-bool game::InRecompiledSolve() { return recompiled_solves != 0; }
-
-namespace {
+bool On() { return SBX_GET(native_collision); }
 
 // Flush-to-zero off for scalar float steps, as the original sets it.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// fmadds/fmsubs: rounded once from the double result.
+// a * b + c and a * b - c, rounded once from the double result.
 float MulAdd(float a, float b, float c) { return float(std::fma(double(a), double(b), double(c))); }
 float MulSub(float a, float b, float c) { return float(std::fma(double(a), double(b), -double(c))); }
 
@@ -109,23 +102,9 @@ Vector& Row(Matrix& m, uint32_t row) {
 Vector Direction(const Vector& v) { return Vector{v.x, v.y, v.z, 0.0f}; }
 Vector Point(const Vector& v) { return Vector{v.x, v.y, v.z, 1.0f}; }
 
-// Guest stack space for temporaries passed by address to recompiled code.
-template <typename T>
-class GuestTemporaries {
- public:
-  explicit GuestTemporaries(Guest& g)
-      : frame_(g.ctx, (80 + uint32_t(sizeof(T)) + 15) & ~15u), locals_(At<T>(frame_.Local(80))) {}
-  T* operator->() const { return locals_; }
-  T* get() const { return locals_; }
-
- private:
-  guest::StackFrame frame_;
-  T* locals_;
-};
-
 // --- Vector library and recompiled helpers
 
-void VectorCopy(Guest& g, Vector* to, const Vector* from) { g.Call(sub_82291B20, to, from); }
+void VectorCopy(Guest& g, Vector* to, const Vector* from) { *to = *from; }
 void VectorAddTo(Guest& g, Vector* v, const Vector* offset) {
   Scalar(g);
   game::vec::AddTo(*v, *offset);
@@ -188,7 +167,7 @@ void TransformPoint(Guest& g, Vector* out, const Matrix* matrix, const Vector* p
   Scalar(g);
   game::vec::TransformPoint(*out, *matrix, *point);
 }
-void SetIdentity(Guest& g, Matrix* matrix) { g.Call(sub_82291120, matrix); }
+void SetIdentity(Guest& g, Matrix* matrix) { game::MatrixSetIdentity(matrix); }
 void Memcpy(Guest& g, void* to, const void* from, uint32_t size) {
   g.Call(sub_8258CB90, to, from, size);
 }
@@ -199,7 +178,7 @@ float Mass(Guest& g, RigidBody* body) {
   Scalar(g);
   return float(g.ctx.f1.f64);
 }
-bool IsFixed(Guest& g, RigidBody* body) { return (g.Call(sub_820B64D0, body) & 0xFF) != 0; }
+bool IsFixed(Guest& g, RigidBody* body) { return (body->fixed & 0xFF) != 0; }
 // 0.0 when fixed.
 float MaxSpeed(Guest& g, RigidBody* body) {
   g.Call(sub_820B6740, body);
@@ -310,7 +289,7 @@ Vector* BoxFaceDirection(Guest& g, BoxShape* box, uint32_t edge) {
   struct Temporaries {
     Vector along_z, along_y, along_x, along_xy, sum;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   const Vector* factors = guest::Element<Vector>(kEdgeFaceFactors, edge);
   Scaled(g, &t->along_z, &box->faces[kFacePlusZ].direction, factors->z);
   Scaled(g, &t->along_y, &box->faces[kFacePlusY].direction, factors->y);
@@ -340,7 +319,7 @@ void UpdateMotionPosition(Guest& g, CollisionShape* record) {
   struct Temporaries {
     Vector move, row, negated, turned;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   const Shape* previous = record->previous;
   const Shape* current = record->current;
   Difference(g, &t->move, &current->center, &previous->center);
@@ -454,7 +433,7 @@ void BlockCorners(Guest& g, BoxInBox* block) {
   struct Temporaries {
     Vector step, result, sum_1, sum_2, sum_3, offset;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   SumPoint(g, &t->sum_1, &block->center, &block->axes[0]);
   SumPoint(g, &t->sum_2, &t->sum_1, &block->axes[1]);
   SumPoint(g, &t->sum_3, &t->sum_2, &block->axes[2]);
@@ -585,7 +564,7 @@ bool BoxBoxSeparatedAfterMove(Guest& g, Query* query) {
   struct Temporaries {
     Vector b_in_a_was, offset, a_in_b_was, change;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   t->b_in_a_was = Direction(b_in_a->center);
   RelativeCenter(g, a, b_in_a, b);
   b_in_a->outcode = BlockOutcode(g, b_in_a);
@@ -607,14 +586,16 @@ bool BoxBoxSeparatedAfterMove(Guest& g, Query* query) {
   return false;
 }
 
+bool SpheresSeparatedAfterMove(Guest& g, Query* query);
+
 // Query::Separated, Query::SeparatedAfterMove: non-box shapes (none in the
-// game) go to the recompiled test.
+// game) take the spheres' sweep.
 uint32_t QuerySeparated(Guest& g, Query* query, u32_be* cache) {
   if (ShapeType(g, query->shape_a) == game::kBoxType &&
       ShapeType(g, query->shape_b) == game::kBoxType) {
     return BoxBoxSeparated(g, query, cache);
   }
-  return g.Call(sub_820BCD60, query);
+  return SpheresSeparatedAfterMove(g, query) ? 1 : 0;
 }
 
 uint32_t QuerySeparatedAfterMove(Guest& g, Query* query) {
@@ -622,7 +603,7 @@ uint32_t QuerySeparatedAfterMove(Guest& g, Query* query) {
       ShapeType(g, query->shape_b) == game::kBoxType) {
     return BoxBoxSeparatedAfterMove(g, query);
   }
-  return g.Call(sub_820BCD60, query);
+  return SpheresSeparatedAfterMove(g, query) ? 1 : 0;
 }
 
 // Contact::Set, Contact::Flip
@@ -741,6 +722,37 @@ void BoxBoxFindImpact(Guest& g, Query* query) {
   }
 }
 
+// Contact::SetWithPush: a separate push-out direction.
+void SetContactWithPush(QueryContact* contact, const Vector* position, const Vector* normal,
+                        const Vector* push, float depth, float time) {
+  contact->position = *position;
+  contact->normal = *normal;
+  contact->push_direction = *push;
+  contact->depth = depth;
+  contact->time = time;
+}
+
+// BoxBox::PushOutAlong: a unit-box push along one axis; keeps the smallest
+// that clears the faces at -1 and 1, and the face it leaves by.
+void PushOutAlong(f32_be* smallest, guest::i32_be* face, float along, float position,
+                  int32_t plus_face, int32_t minus_face) {
+  if (along > 0.0f) {
+    const float room = 1.0f - position;
+    if (!(*smallest * along > room)) {
+      return;
+    }
+    *smallest = room / along;
+    *face = plus_face;
+  } else if (along < 0.0f) {
+    const float room = position + 1.0f;
+    if (!(-(*smallest * along) > room)) {
+      return;
+    }
+    *smallest = -(room / along);
+    *face = minus_face;
+  }
+}
+
 // BoxBox::PushOutCorners: the corner of A needing the longest push out of B
 // along the query's direction sets the contact.
 void PushOutCorners(Guest& g, Query* query) {
@@ -754,7 +766,7 @@ void PushOutCorners(Guest& g, Query* query) {
     Vector push;          // Longest push, unit box.
     Vector total, along_z, along_y, along_x, along_xy;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   Scalar(g);
   t->along.w = 0.0f;
   for (uint32_t axis = 0; axis < 3; axis++) {
@@ -778,13 +790,10 @@ void PushOutCorners(Guest& g, Query* query) {
     }
     t->way_out = FLT_MAX;
     t->face = -1;
-    // Recompiled: never ran in play.
     for (uint32_t axis = 0; axis < 3; axis++) {
-      g.ctx.f1.f64 = double(float(Axis(t->along, axis)));
-      g.ctx.f2.f64 = double(float(Axis(corner.point, axis)));
-      g.Call(sub_820BDF10, &t->way_out, &t->face, 0u, 0u, axis, axis + 3);
+      PushOutAlong(&t->way_out, &t->face, Axis(t->along, axis), Axis(corner.point, axis),
+                   int32_t(axis), int32_t(axis + 3));
     }
-    Scalar(g);
     if (longest < t->way_out) {
       longest_face = t->face;
       longest = t->way_out;
@@ -812,10 +821,7 @@ void PushOutCorners(Guest& g, Query* query) {
   }
   const BoxFace* face = FaceOf(g, b, longest_face);
   const Vector* point = CornerOf(g, a, longest_corner);
-  // Contact::Set's other form, recompiled: never ran in play.
-  g.ctx.f1.f64 = double(depth);
-  g.ctx.f2.f64 = 0.0;
-  g.Call(sub_820BC6E0, &query->contact, point, &face->direction, &query->direction);
+  SetContactWithPush(&query->contact, point, &face->direction, &query->direction, depth, 0.0f);
 }
 
 // `faces`: the outcode bits the edge's ends differ in.
@@ -883,7 +889,7 @@ void PushOutEdges(Guest& g, Query* query) {
     Vector normal, middles_half, edge_a, edge_b, best_normal, best_point, flipped, middles,
         between, midpoint, sum_a, sum_b;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   float best = kNoPush;
   for (uint32_t i = 0; i < BoxShape::kEdges; i++) {
     if (!a_crossing[i]) {
@@ -967,7 +973,7 @@ void ResetContact(Guest& g, Query* query) {
   Scalar(g);
   query->contact.depth = 0.0f;
   query->contact.time = 2.0f;
-  query->contact.unknown_56 = 2.0f;
+  query->contact.sweep_time = 2.0f;
 }
 
 void RunTest(Guest& g, Query* query, uint32_t table) {
@@ -1009,21 +1015,25 @@ void ConstructQuery(Query* query) {
 
 // --- Pair
 
+// The push is depth along the contact's push direction, into `push`; the
+// object moves by its share of it (`offset`).
 void PushOut(Guest& g, CollisionObject* object, const QueryContact* contact, float depth,
-             float share) {
-  struct Temporaries {
-    Vector push, offset;
-  };
-  GuestTemporaries<Temporaries> t(g);
-  Scaled(g, &t->push, &contact->push_direction, depth);
-  Scaled(g, &t->offset, &t->push, share);
-  g.Call(sub_820B7A00, object, &t->offset);  // CollisionObject::Translate
+             float share, Vector* push, Vector* offset) {
+  Scaled(g, push, &contact->push_direction, depth);
+  Scaled(g, offset, push, share);
+  game::CollisionObjectTranslate(g, object, offset);
   Scalar(g);
 }
 
 // CollisionPair::Respond: push-out shares are the other's mass over both; a
-// fixed body isn't moved and the other takes it all.
+// fixed body isn't moved and the other takes it all. Its frame is the
+// original's (the force at +80, the scaled vectors at +96 and +112), so
+// RigidBody::ContactImpulseWith's sits where it did.
 void Respond(Guest& g, CollisionObject* a, CollisionObject* b, const QueryContact* contact) {
+  guest::StackFrame frame(g.ctx, 240);
+  Vector* force = At<Vector>(frame.Local(80));
+  Vector* scaled_96 = At<Vector>(frame.Local(96));
+  Vector* scaled_112 = At<Vector>(frame.Local(112));
   Scalar(g);
   const float depth = contact->depth + kContactSlop;
   const bool push_a = (a->push_out_groups & b->groups) != 0;
@@ -1042,49 +1052,45 @@ void Respond(Guest& g, CollisionObject* a, CollisionObject* b, const QueryContac
     if (!IsFixed(g, a->body)) {
       share_b = -(Mass(g, a->body) * inverse_masses);
       if (push_a) {
-        PushOut(g, a, contact, depth, share_a);
+        PushOut(g, a, contact, depth, share_a, scaled_96, scaled_112);
       }
     }
     if (push_b) {
-      PushOut(g, b, contact, depth, share_b);
+      PushOut(g, b, contact, depth, share_b, scaled_112, scaled_96);
     }
   }
 
-  struct Temporaries {
-    Vector force, scaled;
-  };
-  GuestTemporaries<Temporaries> t(g);
   const bool impulse_a = (a->response_groups & b->groups) != 0;
   const bool impulse_b = (b->response_groups & a->groups) != 0;
   float impulse = 0.0f;
   if (impulse_a || impulse_b) {
-    // RigidBody::ContactImpulseWith
-    g.Call(sub_820B7168, a->body.get(), &contact->position, &contact->normal, b->body.get());
+    force->w = 0.0f;
+    impulse = game::RigidBodyContactImpulseWith(g, a->body, &contact->position, &contact->normal,
+                                                b->body);
     Scalar(g);
-    impulse = float(g.ctx.f1.f64);
     const float scale = *At<f32_be>(kImpulseScale);
-    Scaled(g, &t->scaled, &contact->normal, scale * impulse);
-    VectorCopy(g, &t->force, &t->scaled);
+    Scaled(g, scaled_112, &contact->normal, scale * impulse);
+    VectorCopy(g, force, scaled_112);
     if (impulse_a) {
-      g.Call(sub_820B7C90, a, &contact->position, &t->force);  // CollisionObject::AccumulateForce
+      game::CollisionObjectAccumulateForce(g, a, &contact->position, force);
     }
     if (impulse_b) {
-      Scaled(g, &t->scaled, &t->force, -1.0);
-      g.Call(sub_820B7C90, b, &contact->position, &t->scaled);
+      Scaled(g, scaled_112, force, -1.0);
+      game::CollisionObjectAccumulateForce(g, b, &contact->position, scaled_112);
     }
   }
 
   // CollisionObject::AddContact: null when the pool is used up.
-  if (Contact* added = At<Contact>(g.Call(sub_820B7AF0, a))) {
+  if (Contact* added = game::CollisionObjectAddContact(g, a)) {
     VectorCopy(g, &added->direction, &contact->normal);
     VectorCopy(g, &added->point, &contact->position);
     added->strength = impulse;
     added->other = b;
     added->other_groups = b->groups;
   }
-  if (Contact* added = At<Contact>(g.Call(sub_820B7AF0, b))) {
-    Scaled(g, &t->scaled, &contact->normal, -1.0);
-    VectorCopy(g, &added->direction, &t->scaled);
+  if (Contact* added = game::CollisionObjectAddContact(g, b)) {
+    Scaled(g, scaled_112, &contact->normal, -1.0);
+    VectorCopy(g, &added->direction, scaled_112);
     VectorCopy(g, &added->point, &contact->position);
     added->strength = impulse;
     added->other = a;
@@ -1097,37 +1103,25 @@ bool PushesBothWays(const CollisionObject* a, const CollisionObject* b) {
 }
 
 // B's previous center to A's, scaled per axis by both objects' sizes;
-// (1, 0, 0) when too short.
-void PushOutDirection(Guest& g, CollisionObject* a, CollisionObject* b, Vector* direction) {
-  struct Temporaries {
-    Vector between, unit_x;
-  };
-  GuestTemporaries<Temporaries> t(g);
+// (1, 0, 0) when too short. `between` and `unit_x` are the original's frame
+// slots.
+void PushOutDirection(Guest& g, CollisionObject* a, CollisionObject* b, Vector* direction,
+                      Vector* between, Vector* unit_x) {
+  direction->w = 0.0f;
   const Vector* previous_b = &b->shape.previous->center;
   const Vector* previous_a = &a->shape.previous->center;
-  Difference(g, &t->between, previous_a, previous_b);
-  VectorCopy(g, direction, &t->between);
+  Difference(g, between, previous_a, previous_b);
+  VectorCopy(g, direction, between);
   Scalar(g);
   for (uint32_t axis = 0; axis < 3; axis++) {
     const float sizes = Axis(a->size, axis) * Axis(b->size, axis);
     SetAxis(*direction, axis, sizes * Axis(*direction, axis));
   }
   if (LengthSquared(g, direction) < kContactSlop) {
-    t->unit_x = Vector{1.0f, 0.0f, 0.0f, 0.0f};
-    VectorCopy(g, direction, &t->unit_x);
+    *unit_x = Vector{1.0f, 0.0f, 0.0f, 0.0f};
+    VectorCopy(g, direction, unit_x);
   }
   Normalize(g, direction);
-}
-
-// RigidBody::ContactImpulseWith reads stack leftovers for a fixed body (the
-// half of the sum it never wrote), which only the full recompiled solver
-// leaves as the game does. The game's cars aren't fixed.
-bool ImpulseMeetsFixedBody(const CollisionPair* pair) {
-  const CollisionObject* a = pair->a;
-  const CollisionObject* b = pair->b;
-  const bool impulse = (a->response_groups & b->groups) != 0 ||
-                       (b->response_groups & a->groups) != 0;
-  return impulse && (a->body->fixed != 0 || b->body->fixed != 0);
 }
 
 }  // namespace
@@ -1139,7 +1133,7 @@ void game::BoxSetCorners(Guest& g, BoxShape* box, const Vector* low, const Vecto
   struct Temporaries {
     Vector sum, half, axis;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   Sum(g, &t->sum, low, high);
   Scaled(g, &t->half, &t->sum, 0.5);
   VectorCopy(g, &box->shape.center, &t->half);
@@ -1185,7 +1179,7 @@ void game::BoxPlace(Guest& g, BoxShape* box, const Matrix* matrix, BoxShape* fro
   struct Temporaries {
     Vector row, point;
   };
-  GuestTemporaries<Temporaries> t(g);
+  GuestFrame<Temporaries> t(g);
   VectorCopy(g, &box->half_extents, &from->half_extents);
   VectorCopy(g, &box->inverse_half_extents, &from->inverse_half_extents);
   TransformPoint(g, &t->point, matrix, &from->shape.center);
@@ -1226,6 +1220,16 @@ void game::BoxCopy(Guest& g, BoxShape* to, const BoxShape* from) {
   Memcpy(g, to->faces, from->faces, sizeof(to->faces));
 }
 
+// BoxShape::LowerCorner: of the axis' two corners (bit 1 flipped), the lower in y.
+Vector* game::BoxLowerCorner(BoxShape* box, uint32_t axis) {
+  const uint32_t first = *guest::Element<u32_be>(kAxisCorners, axis);
+  const uint32_t second = first ^ 2;
+  const uint32_t corners = AddressOf(box->corners);
+  const float a = guest::Element<Vector>(corners, first)->y;
+  const float b = guest::Element<Vector>(corners, second)->y;
+  return guest::Element<Vector>(corners, a < b ? first : second);
+}
+
 // BoxShape::FaceDistance
 float game::BoxFaceDistance(Guest& g, BoxShape* box, uint32_t face, const Vector* point) {
   BoxFace* side = guest::Element<BoxFace>(AddressOf(box->faces), face);
@@ -1261,7 +1265,7 @@ void game::CollisionShapePlace(Guest& g, CollisionShape* record, const Matrix* m
   const uint32_t type = g.CallVirtual(record->current.get(), kShapeType);
   Scalar(g);
   if (type == kBoxType && record->bottom_lowering != 0.0f) {
-    GuestTemporaries<BoxShape> lowered(g);
+    GuestFrame<BoxShape> lowered(g);
     BoxShape* box = lowered.get();
     BoxCopy(g, box, AsBox(record->shape));
     Scalar(g);
@@ -1319,7 +1323,7 @@ float game::CollisionPairNextCheckTime(Guest& g, CollisionPair* pair) {
   if (speeds == 0.0f) {
     return clock + step;
   }
-  GuestTemporaries<Vector> between(g);
+  GuestFrame<Vector> between(g);
   const Vector* center_b = &b->shape.current->center;
   const Vector* center_a = &a->shape.current->center;
   Difference(g, between.get(), center_a, center_b);
@@ -1334,12 +1338,11 @@ float game::CollisionPairNextCheckTime(Guest& g, CollisionPair* pair) {
 // CollisionPair::Solve: stops early when one object doesn't push out of the
 // other or the boxes come apart.
 bool game::CollisionPairSolve(Guest& g, CollisionPair* pair) {
-  struct Temporaries {
-    Query query;
-    Vector direction;
-  };
-  GuestTemporaries<Temporaries> t(g);
-  Query* query = &t->query;
+  // The original's frame: the push-out direction at +80, its temporaries at
+  // +96 and +112, the query at +128.
+  guest::StackFrame frame(g.ctx, 1632);
+  Vector* direction = At<Vector>(frame.Local(80));
+  Query* query = At<Query>(frame.Local(128));
   ConstructQuery(query);
   query->shape_a = &pair->a->shape;
   query->shape_b = &pair->b->shape;
@@ -1354,8 +1357,9 @@ bool game::CollisionPairSolve(Guest& g, CollisionPair* pair) {
       return true;
     }
   }
-  PushOutDirection(g, pair->a, pair->b, &t->direction);
-  for (int i = 0; i < 3 && QueryFindPushOut(g, query, &t->direction); i++) {
+  PushOutDirection(g, pair->a, pair->b, direction, At<Vector>(frame.Local(112)),
+                   At<Vector>(frame.Local(96)));
+  for (int i = 0; i < 3 && QueryFindPushOut(g, query, direction); i++) {
     Respond(g, pair->a, pair->b, &query->contact);
     touched = true;
     if (!PushesBothWays(pair->a, pair->b) || QuerySeparatedAfterMove(g, query)) {
@@ -1367,6 +1371,823 @@ bool game::CollisionPairSolve(Guest& g, CollisionPair* pair) {
 
 // --- Overrides
 
+// --- Spheres, the other shapes' tests and the flat ground
+//
+// The base shape is a sphere about its center. The game only makes boxes, so
+// these run only for a shape some code makes by hand; they're kept as the
+// game has them.
+
+namespace {
+
+constexpr float kSmallestSquare = 1e-6f;   // The sweeps' smallest squared motion.
+constexpr float kFaceGapMinimum = 1e-5f;   // Smaller gap changes cross no face.
+
+// -(a * b - c), rounded once.
+float NegMulSub(float a, float b, float c) { return -float(std::fma(double(a), double(b), -double(c))); }
+
+// The original's own frame, for records its virtual calls are handed: each
+// local at the original's offset.
+class OriginalFrame {
+ public:
+  OriginalFrame(Guest& g, uint32_t size) : frame_(g.ctx, size) {}
+  template <typename T>
+  T* Local(uint32_t offset) const {
+    return At<T>(frame_.Local(offset));
+  }
+
+ private:
+  guest::StackFrame frame_;
+};
+
+Vector* CornerAt(Guest& g, Shape* shape, uint32_t corner) {
+  return At<Vector>(g.CallVirtual(shape, game::kShapeCorner, corner));
+}
+BoxFace* FaceAt(Guest& g, Shape* shape, uint32_t face) {
+  return At<BoxFace>(g.CallVirtual(shape, game::kShapeFace, face));
+}
+uint32_t CornerCount(Guest& g, Shape* shape) { return g.CallVirtual(shape, game::kShapeCornerCount); }
+uint32_t FaceCount(Guest& g, Shape* shape) { return g.CallVirtual(shape, game::kShapeFaceCount); }
+uint32_t EdgeCount(Guest& g, Shape* shape) { return g.CallVirtual(shape, game::kShapeEdgeCount); }
+
+// The previous and current placements, as Query's sphere tests read them.
+Shape* PreviousOf(CollisionShape* record) { return record->previous; }
+Shape* CurrentOf(CollisionShape* record) { return record->current; }
+
+// The times (through `motion`, 0 to 1) a point starting at `offset` from a
+// sphere's center is on the sphere: false when it never is. The factors are
+// a = |motion|^2 (at least 1e-6), b = 2 motion . offset, c = |offset|^2 - r^2.
+bool SphereCrossings(const Vector& motion, const Vector& offset, float radius, float* enter,
+                     float* leave) {
+  float a = game::vec::Dot(motion, motion);
+  const float b = game::vec::Dot(motion, offset) * 2.0f;
+  const float c = NegMulSub(radius, radius, game::vec::Dot(offset, offset));
+  const float discriminant = MulSub(b, b, c * a * 4.0f);
+  if (discriminant < 0.0f) {
+    return false;
+  }
+  const float root = game::vec::Sqrt(double(discriminant));
+  if (a < kSmallestSquare) {
+    a = kSmallestSquare;
+  }
+  const float half_over_a = 0.5f / a;
+  *enter = (-b - root) * half_over_a;
+  *leave = (root - b) * half_over_a;
+  return true;
+}
+
+// Whether a crossing pair misses the 0 to 1 span: both before it or both after.
+bool MissesSpan(float enter, float leave) {
+  return (enter < 0.0f && leave < 0.0f) || (enter > 1.0f && leave > 1.0f);
+}
+
+// Shape::SegmentHits (slot 7): where start -> end passes through the sphere.
+bool SphereSegmentHits(Shape* sphere, SegmentHit* hit, const Vector* start, const Vector* end) {
+  Vector offset;
+  game::vec::Difference(offset, *start, sphere->center);
+  Vector motion;
+  game::vec::Difference(motion, *end, *start);
+  float enter = 0.0f;
+  float leave = 0.0f;
+  if (!SphereCrossings(motion, offset, sphere->radius, &enter, &leave) ||
+      MissesSpan(enter, leave)) {
+    return false;
+  }
+  hit->enter = enter;
+  hit->leave = leave;
+  hit->enter_face = -1;
+  hit->leave_face = -1;
+  return true;
+}
+
+// BoxShape::Contains (slot 8): the point inside every face.
+bool BoxContains(BoxShape* box, const Vector* point) {
+  for (const BoxFace& face : box->faces) {
+    if (game::vec::Dot(*point, face.direction) > face.distance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// BoxShape::SegmentHits (slot 7): the segment must cross exactly two faces
+// within the box, one of them within 0 to 1.
+bool BoxSegmentHits(BoxShape* box, SegmentHit* hit, const Vector* start, const Vector* end) {
+  for (const BoxFace& face : box->faces) {
+    if (game::vec::Dot(*start, face.direction) < face.distance) {
+      continue;
+    }
+    if (game::vec::Dot(*end, face.direction) > face.distance) {
+      return false;  // Both ends beyond this face.
+    }
+  }
+  Vector motion;
+  game::vec::Difference(motion, *end, *start);
+  uint32_t crossings = 0;
+  int32_t first_face = 0;
+  int32_t second_face = 0;
+  float first = 0.0f;
+  float second = 0.0f;
+  for (uint32_t i = 0; i < BoxShape::kFaces; i++) {
+    const BoxFace& face = box->faces[i];
+    const float along = game::vec::Dot(motion, face.direction);
+    if (along == 0.0f) {
+      continue;
+    }
+    const float t = (face.distance - game::vec::Dot(*start, face.direction)) / along;
+    Vector step;
+    game::vec::Scaled(step, motion, double(t));
+    Vector point;
+    game::vec::Sum(point, *start, step);
+    bool inside = true;
+    for (uint32_t j = 0; j < BoxShape::kFaces; j++) {
+      if (j != i && game::vec::Dot(point, box->faces[j].direction) > box->faces[j].distance) {
+        inside = false;
+        break;
+      }
+    }
+    if (!inside) {
+      continue;
+    }
+    if (crossings == 0) {
+      first_face = int32_t(i);
+      first = t;
+    } else {
+      second_face = int32_t(i);
+      second = t;
+    }
+    crossings++;
+  }
+  if (crossings != 2 || MissesSpan(first, second)) {
+    return false;
+  }
+  if (!(first < second)) {
+    hit->enter = second;
+    hit->enter_face = second_face;
+    hit->leave = first;
+    hit->leave_face = first_face;
+  } else {
+    hit->enter = first;
+    hit->enter_face = first_face;
+    hit->leave = second;
+    hit->leave_face = second_face;
+  }
+  return true;
+}
+
+// BoxShape::Bounds: the sums of the faces' planes, +x +y +z faces for the high
+// corner and the others for the low one.
+void BoxBounds(BoxShape* box, Vector* low, Vector* high) {
+  Vector part;
+  game::vec::Scaled(part, box->faces[kFacePlusX].direction, box->faces[kFacePlusX].distance);
+  *high = part;
+  game::vec::Scaled(part, box->faces[kFacePlusY].direction, box->faces[kFacePlusY].distance);
+  game::vec::AddTo(*high, part);
+  game::vec::Scaled(part, box->faces[kFacePlusZ].direction, box->faces[kFacePlusZ].distance);
+  game::vec::AddTo(*high, part);
+  game::vec::Scaled(part, box->faces[kFaceMinusX].direction, box->faces[kFaceMinusX].distance);
+  *low = part;
+  game::vec::Scaled(part, box->faces[kFaceMinusY].direction, box->faces[kFaceMinusY].distance);
+  game::vec::AddTo(*low, part);
+  game::vec::Scaled(part, box->faces[kFaceMinusZ].direction, box->faces[kFaceMinusZ].distance);
+  game::vec::AddTo(*low, part);
+}
+
+// The corners and face distances from the center, the half extents and the
+// faces' directions.
+void PlaceCornersAndFaces(BoxShape* box) {
+  const Vector& x = box->faces[kFacePlusX].direction;
+  const Vector& y = box->faces[kFacePlusY].direction;
+  const Vector& z = box->faces[kFacePlusZ].direction;
+  Vector along_x, along_y, along_z, partial, partial_2;
+  game::vec::Scaled(along_z, z, box->half_extents.z);
+  game::vec::Scaled(along_y, y, box->half_extents.y);
+  game::vec::Scaled(along_x, x, box->half_extents.x);
+  Vector low;
+  game::vec::Difference(partial, box->shape.center, along_x);
+  game::vec::Difference(partial_2, partial, along_y);
+  game::vec::Difference(low, partial_2, along_z);
+  game::vec::Scaled(along_z, z, box->half_extents.z);
+  game::vec::Scaled(along_y, y, box->half_extents.y);
+  game::vec::Scaled(along_x, x, box->half_extents.x);
+  Vector high;
+  game::vec::Sum(partial, box->shape.center, along_x);
+  game::vec::Sum(partial_2, partial, along_y);
+  game::vec::Sum(high, partial_2, along_z);
+  for (uint32_t i = 0; i < BoxShape::kCorners; i++) {
+    Vector& corner = box->corners[i];
+    corner.x = (i & 1) ? low.x : high.x;
+    corner.y = (i & 2) ? low.y : high.y;
+    corner.z = (i & 4) ? low.z : high.z;
+  }
+  for (uint32_t i = 0; i < 3; i++) {
+    box->faces[i].distance = game::vec::Dot(box->faces[i].direction, high);
+  }
+  for (uint32_t i = 3; i < BoxShape::kFaces; i++) {
+    box->faces[i].distance = game::vec::Dot(box->faces[i].direction, low);
+  }
+}
+
+// BoxShape::SetHalfExtents: the bounding radius, the extents and their
+// inverses, then the corners and faces.
+void BoxSetHalfExtents(BoxShape* box, const Vector* extents) {
+  box->shape.radius = game::vec::Length(*extents);
+  box->half_extents = *extents;
+  box->inverse_half_extents.x = 1.0f / box->half_extents.x;
+  box->inverse_half_extents.y = 1.0f / box->half_extents.y;
+  box->inverse_half_extents.z = 1.0f / box->half_extents.z;
+  PlaceCornersAndFaces(box);
+}
+
+// BoxShape::SetSize (slot 1): a cube.
+void BoxSetSize(BoxShape* box, float half_size) {
+  const Vector extents{half_size, half_size, half_size, 0.0f};
+  BoxSetHalfExtents(box, &extents);
+}
+
+// BoxShape::SetCenter (slot 2).
+void BoxSetCenter(BoxShape* box, const Vector* center) {
+  box->shape.center = *center;
+  PlaceCornersAndFaces(box);
+}
+
+// BoxShape::MoveCenter (slot 3): the center through the pose, and the half
+// extents grown to hold the pose's rotation of the box.
+void BoxMoveCenter(Guest& g, BoxShape* box, game::ScaledPose* pose) {
+  OriginalFrame frame(g, 256);
+  Scalar(g);
+  Vector moved;
+  game::PoseTransformPoint(moved, *pose, box->shape.center);
+  box->shape.center = moved;
+  Vector* along_x = frame.Local<Vector>(80);
+  Vector* along_y = frame.Local<Vector>(96);
+  Vector* along_z = frame.Local<Vector>(112);
+  Vector* turned_x = frame.Local<Vector>(176);
+  Vector* turned_y = frame.Local<Vector>(144);
+  Vector* turned_z = frame.Local<Vector>(160);
+  *along_x = Vector{box->half_extents.x, 0.0f, 0.0f, 0.0f};
+  g.Call(sub_82291A10, turned_x, pose, along_x);  // ScaledPose::Rotate
+  *along_y = Vector{0.0f, box->half_extents.y, 0.0f, 0.0f};
+  g.Call(sub_82291A10, turned_y, pose, along_y);
+  *along_z = Vector{0.0f, 0.0f, box->half_extents.z, 0.0f};
+  g.Call(sub_82291A10, turned_z, pose, along_z);
+  Scalar(g);
+  Vector extents;
+  extents.w = 0.0f;
+  extents.x = (std::fabs(float(turned_z->x)) + std::fabs(float(turned_y->x))) +
+              std::fabs(float(turned_x->x));
+  extents.y = (std::fabs(float(turned_z->y)) + std::fabs(float(turned_y->y))) +
+              std::fabs(float(turned_x->y));
+  extents.z = (std::fabs(float(turned_z->z)) + std::fabs(float(turned_y->z))) +
+              std::fabs(float(turned_x->z));
+  BoxSetHalfExtents(box, &extents);
+}
+
+// BoxShape::SetScaledFrom (slot 6): this box set to another's bounds scaled.
+void BoxSetScaledFrom(Guest& g, BoxShape* box, BoxShape* from, double scale) {
+  Vector low, high;
+  low.w = 0.0f;
+  high.w = 0.0f;
+  BoxBounds(from, &low, &high);
+  Vector scaled_high, scaled_low;
+  game::vec::Scaled(scaled_high, high, scale);
+  game::vec::Scaled(scaled_low, low, scale);
+  game::BoxSetCorners(g, box, &scaled_low, &scaled_high);
+}
+
+// The flat ground's surface: no surface kind, up everywhere, height y.
+constexpr uint32_t kFlatGroundUp = 0x826281D0;  // Writable: the world's up vector.
+
+// FlatGround::Ground: r3 the ground (not read).
+bool FlatGroundProbe(game::GroundResult* result, const Vector* point) {
+  result->normal = *At<Vector>(kFlatGroundUp);
+  result->surface = game::GroundResult::kNoSurface;
+  result->depth = point->y;
+  result->position = nullptr;
+  return true;
+}
+
+// FlatGround::GroundWithoutKind: the probe with the surface kind bits cleared.
+bool FlatGroundProbeBare(game::GroundResult* result, const Vector* point) {
+  if (!FlatGroundProbe(result, point)) {
+    return false;
+  }
+  result->surface = result->surface & 0x80FFFFFFu;
+  return true;
+}
+
+// FlatGround::PushOut: the deepest point of the shape below the ground sets
+// the hit; true (with 0.01 added to the depth) when anything was below.
+bool FlatGroundPushOut(Guest& g, game::CollisionHit* hit, Shape* shape) {
+  Scalar(g);
+  hit->depth = 0.0f;
+  const uint32_t type = g.CallVirtual(shape, game::kShapeType);
+  Scalar(g);
+  if (type == 1) {
+    for (uint32_t i = 0; i < CornerCount(g, shape); i++) {
+      game::GroundResult result;
+      result.normal.w = 0.0f;
+      result.normal_again.w = 0.0f;
+      g.CallVirtual(shape, game::kShapeTrackPosition, i);  // The flat ground doesn't use it.
+      FlatGroundProbe(&result, CornerAt(g, shape, i));
+      Scalar(g);
+      if (-result.depth > hit->depth) {
+        hit->normal = result.normal;
+        hit->depth = -result.depth;
+        hit->point = *CornerAt(g, shape, i);
+        hit->surface = result.surface;
+      }
+      g.CallVirtual(shape, game::kShapeSetTrackPosition, i, result.position);
+    }
+  } else if (type == game::kBoxType) {
+    BoxShape* box = AsBox(shape);
+    for (uint32_t i = 0; i < 4; i++) {
+      game::GroundResult result;
+      result.normal.w = 0.0f;
+      result.normal_again.w = 0.0f;
+      const Vector* corner = game::BoxLowerCorner(box, i);
+      g.CallVirtual(shape, game::kShapeTrackPosition, i);
+      FlatGroundProbe(&result, corner);
+      Scalar(g);
+      if (-result.depth > hit->depth) {
+        hit->normal = result.normal;
+        hit->depth = -result.depth;
+        hit->point = *corner;
+        hit->surface = result.surface;
+      }
+      g.CallVirtual(shape, game::kShapeSetTrackPosition, i, result.position);
+    }
+  } else {
+    game::GroundResult result;
+    result.normal.w = 0.0f;
+    result.normal_again.w = 0.0f;
+    FlatGroundProbe(&result, &shape->center);
+    const float depth = shape->radius - result.depth;
+    if (depth > hit->depth) {
+      hit->normal = result.normal;
+      hit->depth = depth;
+      hit->point = shape->center;
+      hit->point.z = hit->point.z - shape->radius;
+      hit->surface = result.surface;
+    }
+  }
+  if (!(hit->depth > 0.0f)) {
+    return false;
+  }
+  hit->depth = hit->depth + 0.01f;
+  return true;
+}
+
+// Query::SpheresSeparatedAfterMove: the spheres' paths never come within
+// their radii during the tick; else the time they first do.
+bool SpheresSeparatedAfterMove(Guest& g, Query* query) {
+  Shape* previous_a = PreviousOf(query->shape_a);
+  Shape* current_a = CurrentOf(query->shape_a);
+  Shape* previous_b = PreviousOf(query->shape_b);
+  Shape* current_b = CurrentOf(query->shape_b);
+  Scalar(g);
+  const float radius_a = previous_a->radius;
+  const float radii = previous_b->radius + radius_a;
+  Vector was, now, motion;
+  game::vec::Difference(was, previous_b->center, previous_a->center);
+  game::vec::Difference(now, current_b->center, current_a->center);
+  game::vec::Difference(motion, now, was);
+  float enter = 0.0f;
+  float leave = 0.0f;
+  if (!SphereCrossings(motion, was, radii, &enter, &leave) || MissesSpan(enter, leave)) {
+    return true;
+  }
+  query->contact.sweep_time = enter;
+  return false;
+}
+
+// Query::SpheresImpact (the impact tests' sphere and sphere): the contact at
+// the sweep's time, between the centers.
+void SpheresImpact(Guest& g, Query* query) {
+  Shape* previous_a = PreviousOf(query->shape_a);
+  Shape* current_a = CurrentOf(query->shape_a);
+  Shape* previous_b = PreviousOf(query->shape_b);
+  Shape* current_b = CurrentOf(query->shape_b);
+  Scalar(g);
+  const float time = query->contact.sweep_time;
+  if (time < 0.0f || query->contact.time < time) {
+    return;
+  }
+  Vector was, now, motion;
+  game::vec::Difference(was, previous_b->center, previous_a->center);
+  game::vec::Difference(now, current_b->center, current_a->center);
+  game::vec::Difference(motion, now, was);
+  Vector a, b;
+  game::vec::Lerp(a, previous_a->center, current_a->center, double(query->contact.sweep_time));
+  game::vec::Lerp(b, previous_b->center, current_b->center, double(query->contact.sweep_time));
+  Vector normal;
+  game::vec::Difference(normal, a, b);
+  if (game::vec::Dot(normal, normal) == 0.0f) {
+    normal.x = 0.0f;
+    normal.y = 1.0f;
+    normal.z = 0.0f;
+  }
+  game::vec::NormalizeSelf(normal);
+  const float speed = game::vec::Length(motion);  // How far they closed in the tick.
+  const float at = query->contact.sweep_time;
+  Vector sum, middle;
+  game::vec::Sum(sum, a, b);
+  game::vec::Scaled(middle, sum, 0.5);
+  SetContact(g, &query->contact, &middle, &normal, double((1.0f - at) * speed), double(at));
+}
+
+// Query::SpheresPushOut (the push-out tests' sphere and sphere): apart along
+// the centers' line (+z when they share a center).
+void SpheresPushOut(Guest& g, Query* query) {
+  Shape* a = CurrentOf(query->shape_a);
+  Shape* b = CurrentOf(query->shape_b);
+  Scalar(g);
+  Vector apart;
+  game::vec::Difference(apart, a->center, b->center);
+  const float distance_squared = game::vec::Dot(apart, apart);
+  const float radii = b->radius + a->radius;
+  if (distance_squared > radii * radii) {
+    return;
+  }
+  const float distance = game::vec::Sqrt(double(distance_squared));
+  Vector normal;
+  normal.w = 0.0f;
+  if (distance < 0.001f) {
+    normal = Vector{0.0f, 0.0f, 1.0f, 0.0f};
+  } else {
+    Vector scaled;
+    game::vec::Scaled(scaled, apart, double(1.0f / distance));
+    normal = scaled;
+  }
+  Vector sum, middle;
+  game::vec::Sum(sum, a->center, b->center);
+  game::vec::Scaled(middle, sum, 0.5);
+  SetContact(g, &query->contact, &middle, &normal, double(radii - distance), 0.0);
+}
+
+// Each face's gap before and after the tick (Query::FacesImpact and
+// SphereFacesImpact); the frame holds up to this many.
+struct FaceGaps {
+  float before;
+  float after;
+};
+
+// The faces a point crosses into during the tick: the crossing time on each
+// face it was outside and is now inside, kept when every face is behind it
+// then (as the game checks it, by that face's own gaps). Sets the contact for
+// each such crossing earlier than the contact's.
+template <typename ContactAt>
+void FaceCrossings(Guest& g, Query* query, Shape* previous_b, Shape* current_b,
+                   const std::vector<FaceGaps>& gaps, ContactAt contact_at) {
+  for (uint32_t j = 0; j < FaceCount(g, previous_b); j++) {
+    const float after = gaps[j].after;
+    if (after > 0.0f) {
+      continue;
+    }
+    const float before = gaps[j].before;
+    const float span = before - after;
+    if (std::fabs(span) < kFaceGapMinimum) {
+      continue;
+    }
+    const float time = before / span;
+    bool behind_all = true;
+    for (uint32_t k = 0; k < FaceCount(g, previous_b); k++) {
+      if (k == j) {
+        continue;
+      }
+      // FaceGapAt (sub_82292038) is asked about this face's gaps each time.
+      g.ctx.f1.f64 = double(time);
+      g.ctx.f2.f64 = double(before);
+      g.ctx.f3.f64 = double(after);
+      g.Call(sub_82292038);
+      Scalar(g);
+      if (float(g.ctx.f1.f64) > 0.0f) {
+        behind_all = false;
+      }
+    }
+    if (!behind_all) {
+      continue;
+    }
+    if (!(time < 1.0f) || !(time < query->contact.time) || !(time > -1.0f)) {
+      continue;
+    }
+    BoxFace* face = FaceAt(g, current_b, j);
+    Vector point;
+    contact_at(point, time);
+    SetContact(g, &query->contact, &point, &face->direction, double(-after), double(time));
+  }
+}
+
+// Query::CornersFacesImpact: each corner of A against B's faces.
+void CornersFacesImpact(Guest& g, Query* query) {
+  Shape* previous_a = PreviousOf(query->shape_a);
+  Shape* current_a = CurrentOf(query->shape_a);
+  Shape* previous_b = PreviousOf(query->shape_b);
+  Shape* current_b = CurrentOf(query->shape_b);
+  FaceCount(g, previous_b);  // Asked and not used.
+  std::vector<FaceGaps> gaps;
+  for (uint32_t i = 0; i < CornerCount(g, previous_a); i++) {
+    const Vector was = *CornerAt(g, previous_a, i);
+    const Vector now = *CornerAt(g, current_a, i);
+    bool outside_throughout = false;
+    for (uint32_t j = 0; j < FaceCount(g, previous_b); j++) {
+      if (gaps.size() <= j) {
+        gaps.resize(j + 1);
+      }
+      const BoxFace* face = FaceAt(g, previous_b, j);
+      Scalar(g);
+      const float before_along = game::vec::Dot(was, face->direction);
+      face = FaceAt(g, previous_b, j);
+      gaps[j].before = before_along - face->distance;
+      face = FaceAt(g, current_b, j);
+      Scalar(g);
+      const float after_along = game::vec::Dot(now, face->direction);
+      face = FaceAt(g, current_b, j);
+      gaps[j].after = after_along - face->distance;
+      if (gaps[j].before > 0.0f && gaps[j].after > 0.0f) {
+        outside_throughout = true;
+        break;
+      }
+    }
+    if (outside_throughout) {
+      continue;
+    }
+    FaceCrossings(g, query, previous_b, current_b, gaps, [&](Vector& point, float time) {
+      game::vec::Lerp(point, was, now, double(time));
+    });
+  }
+}
+
+// Query::SphereFacesImpact: sphere A against B's faces; A's radius off each
+// gap.
+void SphereFacesImpact(Guest& g, Query* query) {
+  Shape* previous_a = PreviousOf(query->shape_a);
+  Shape* current_a = CurrentOf(query->shape_a);
+  Shape* previous_b = PreviousOf(query->shape_b);
+  Shape* current_b = CurrentOf(query->shape_b);
+  FaceCount(g, previous_b);  // Asked and not used.
+  std::vector<FaceGaps> gaps;
+  for (uint32_t j = 0; j < FaceCount(g, previous_b); j++) {
+    gaps.resize(j + 1);
+    const BoxFace* face = FaceAt(g, previous_b, j);
+    Scalar(g);
+    const float before_along = game::vec::Dot(previous_a->center, face->direction);
+    face = FaceAt(g, previous_b, j);
+    gaps[j].before = (before_along - face->distance) - previous_a->radius;
+    face = FaceAt(g, current_b, j);
+    Scalar(g);
+    const float after_along = game::vec::Dot(current_a->center, face->direction);
+    face = FaceAt(g, current_b, j);
+    gaps[j].after = (after_along - face->distance) - current_a->radius;
+    if (gaps[j].before > 0.0f && gaps[j].after > 0.0f) {
+      return;
+    }
+  }
+  FaceCrossings(g, query, previous_b, current_b, gaps, [&](Vector& point, float time) {
+    game::vec::Lerp(point, previous_a->center, current_a->center, double(time));
+  });
+}
+
+// Query::CornersPushOut: A's corners pushed out of B along the query's
+// direction, over and over while any is inside; the contact is the whole push.
+void CornersPushOut(Guest& g, Query* query) {
+  Shape* a = CurrentOf(query->shape_a);
+  Shape* b = CurrentOf(query->shape_b);
+  OriginalFrame frame(g, 272);
+  Vector* push = frame.Local<Vector>(80);
+  Vector* corner = frame.Local<Vector>(96);
+  Scalar(g);
+  game::vec::Scaled(*push, query->contact.push_direction, query->contact.depth);
+  bool pushed = false;
+  int32_t pushed_corner = -1;
+  bool any_inside = true;
+  while (any_inside) {
+    any_inside = false;
+    for (uint32_t i = 0; i < CornerCount(g, a); i++) {
+      const Vector* point = CornerAt(g, a, i);
+      Scalar(g);
+      game::vec::Sum(*corner, *point, *push);
+      if (g.CallVirtual(b, game::kShapeContains, corner) == 0) {
+        continue;
+      }
+      any_inside = true;
+      float nearest = kNoPush;
+      int32_t nearest_face = -1;
+      float nearest_gap = 0.0f;
+      for (uint32_t j = 0; j < FaceCount(g, b); j++) {
+        const BoxFace* face = FaceAt(g, b, j);
+        Scalar(g);
+        const float along = game::vec::Dot(query->direction, face->direction);
+        if (!(along > 0.0f)) {
+          continue;
+        }
+        face = FaceAt(g, b, j);
+        const BoxFace* same_face = FaceAt(g, b, j);
+        Scalar(g);
+        const float gap = face->distance - game::vec::Dot(*corner, same_face->direction);
+        const float distance = gap / along;
+        if (nearest > distance) {
+          nearest = distance;
+          nearest_face = int32_t(j);
+          nearest_gap = gap;
+          pushed_corner = int32_t(i);
+        }
+      }
+      if (nearest_face < 0) {
+        continue;
+      }
+      const BoxFace* face = FaceAt(g, b, uint32_t(nearest_face));
+      Scalar(g);
+      Vector step;
+      game::vec::Scaled(step, face->direction, double(nearest_gap + kContactSlop));
+      game::vec::AddTo(*push, step);
+      pushed = true;
+    }
+  }
+  if (!pushed) {
+    return;
+  }
+  Scalar(g);
+  const float length = game::vec::Length(*push);
+  Vector normal;
+  game::vec::Scaled(normal, *push, double(1.0f / length));
+  // The game takes B's corner of the pushed corner's number.
+  const Vector* position = CornerAt(g, b, uint32_t(pushed_corner));
+  SetContact(g, &query->contact, position, &normal, double(length), 0.0);
+}
+
+// Query::EdgesPushOut: A's edges pushed off B's edges they pass through,
+// along their common perpendicular, over and over while any pushes.
+void EdgesPushOut(Guest& g, Query* query) {
+  Shape* a = CurrentOf(query->shape_a);
+  Shape* b = CurrentOf(query->shape_b);
+  OriginalFrame frame(g, 448);
+  Vector* across = frame.Local<Vector>(80);
+  Vector* push = frame.Local<Vector>(96);
+  Vector* b_start = frame.Local<Vector>(112);
+  SegmentHit* hit = frame.Local<SegmentHit>(128);
+  Vector* a_start = frame.Local<Vector>(144);
+  Vector* b_end = frame.Local<Vector>(160);
+  Vector* best_normal = frame.Local<Vector>(176);
+  Vector* a_end = frame.Local<Vector>(192);
+  Vector* best_point = frame.Local<Vector>(208);
+  Scalar(g);
+  game::vec::Scaled(*push, query->contact.push_direction, query->contact.depth);
+  bool pushed = false;
+  best_point->w = 0.0f;
+  for (;;) {
+    best_normal->w = 0.0f;
+    float nearest = kNoPush;
+    float best_gap = 0.0f;
+    for (uint32_t i = 0; i < EdgeCount(g, a); i++) {
+      const Vector* start = CornerAt(g, a, g.CallVirtual(a, game::kShapeEdgeStart, i));
+      Scalar(g);
+      game::vec::Sum(*a_start, *start, *push);
+      const Vector* end = CornerAt(g, a, g.CallVirtual(a, game::kShapeEdgeEnd, i));
+      Scalar(g);
+      game::vec::Sum(*a_end, *end, *push);
+      if (g.CallVirtual(b, game::kShapeSegmentHits, hit, a_start, a_end) == 0) {
+        continue;
+      }
+      for (uint32_t j = 0; j < EdgeCount(g, b); j++) {
+        *b_start = *CornerAt(g, b, g.CallVirtual(b, game::kShapeEdgeStart, j));
+        *b_end = *CornerAt(g, b, g.CallVirtual(b, game::kShapeEdgeEnd, j));
+        if (g.CallVirtual(a, game::kShapeSegmentHits, hit, b_start, b_end) == 0) {
+          continue;
+        }
+        Scalar(g);
+        Vector a_edge, b_edge;
+        game::vec::Difference(a_edge, *a_end, *a_start);
+        game::vec::Difference(b_edge, *b_end, *b_start);
+        game::vec::Cross(*across, a_edge, b_edge);
+        if (game::vec::Dot(*across, *across) == 0.0f) {
+          continue;
+        }
+        game::vec::NormalizeSelf(*across);
+        const Vector* outward = At<Vector>(g.CallVirtual(b, game::kShapeFaceDirection, j));
+        Scalar(g);
+        if (game::vec::Dot(*across, *outward) > 0.0f) {
+          Vector flipped;
+          game::vec::Scaled(flipped, *across, -1.0);
+          *across = flipped;
+        }
+        Vector between;
+        game::vec::Difference(between, *b_start, *a_start);
+        const float gap = game::vec::Dot(between, *across);
+        if (double(gap) < kMinimumEdgeGap) {
+          continue;
+        }
+        const float along = game::vec::Dot(query->direction, *across);
+        if (!(along > 0.0f)) {
+          continue;
+        }
+        const float distance = gap / along;
+        if (!(nearest > distance)) {
+          continue;
+        }
+        nearest = distance;
+        best_gap = gap;
+        *best_normal = *across;
+        Vector middle;
+        game::vec::Lerp(middle, *b_start, *b_end, double((hit->leave + hit->enter) * 0.5f));
+        *best_point = middle;
+      }
+    }
+    if (!(best_gap > 0.0f)) {
+      break;
+    }
+    Scalar(g);
+    Vector step;
+    game::vec::Scaled(step, *best_normal, double(best_gap));
+    game::vec::AddTo(*push, step);
+    pushed = true;
+  }
+  if (!pushed) {
+    return;
+  }
+  Scalar(g);
+  const float length = game::vec::Length(*push);
+  Vector normal;
+  game::vec::Scaled(normal, *push, double(1.0f / length));
+  SetContact(g, &query->contact, best_point, &normal, double(length), 0.0);
+}
+
+// Query::SphereBoxPushOut: a sphere out of a box (`flip`: the sphere is B).
+// The box grown by the sphere's radius must hold the sphere's center; the
+// push is the shortest along the query's direction to its faces.
+void SphereBoxPushOut(Guest& g, Query* query, bool flip) {
+  CollisionShape* sphere_record = flip ? query->shape_b.get() : query->shape_a.get();
+  CollisionShape* box_record = flip ? query->shape_a.get() : query->shape_b.get();
+  Shape* sphere = CurrentOf(sphere_record);
+  BoxShape* box = AsBox(game::CollisionShapeCurrent(g, box_record));
+  const Vector* center = &sphere->center;
+  Scalar(g);
+  Vector apart;
+  game::vec::Difference(apart, *center, box->shape.center);
+  const float distance_squared = game::vec::Dot(apart, apart);
+  const float sphere_radius = sphere->radius;
+  const float reach = box->shape.radius + sphere_radius;
+  if (distance_squared > reach * reach) {
+    return;
+  }
+  // (The game also works out the direction apart here, and doesn't use it.)
+  const Vector half = box->half_extents;
+  Vector grown;
+  grown.w = 0.0f;
+  grown.x = (sphere_radius / half.x + 1.0f) * half.x;
+  grown.y = (sphere_radius / half.y + 1.0f) * half.y;
+  grown.z = (sphere_radius / half.z + 1.0f) * half.z;
+  OriginalFrame frame(g, 864);
+  BoxShape* big = frame.Local<BoxShape>(256);
+  game::BoxCopy(g, big, AsBox(game::CollisionShapeCurrent(g, box_record)));
+  BoxSetHalfExtents(big, &grown);
+  if (BoxContains(big, center)) {
+    Scalar(g);
+    f32_be smallest = kNoPush;
+    guest::i32_be face = -1;
+    Vector along;  // The query's direction in the big box's unit box.
+    along.w = 0.0f;
+    along.x = big->inverse_half_extents.x * game::vec::Dot(big->faces[kFacePlusX].direction, query->direction);
+    along.y = big->inverse_half_extents.y * game::vec::Dot(big->faces[kFacePlusY].direction, query->direction);
+    along.z = big->inverse_half_extents.z * game::vec::Dot(big->faces[kFacePlusZ].direction, query->direction);
+    // The center's place in the unit box, per axis.
+    float position[3];
+    for (uint32_t axis = 0; axis < 3; axis++) {
+      const float plus = game::BoxFaceDistance(g, big, axis, center);
+      const float twice = plus * 2.0f;
+      const float minus = game::BoxFaceDistance(g, big, axis + 3, center);
+      Scalar(g);
+      position[axis] = 1.0f - twice / (minus + plus);
+    }
+    if (flip) {
+      game::vec::ScaleBy(along, -1.0);
+    }
+    PushOutAlong(&smallest, &face, along.x, position[0], kFacePlusX, kFaceMinusX);
+    PushOutAlong(&smallest, &face, along.y, position[1], kFacePlusY, kFaceMinusY);
+    PushOutAlong(&smallest, &face, along.z, position[2], kFacePlusZ, kFaceMinusZ);
+    if (smallest > 0.0f) {
+      Vector unit_push;
+      game::vec::Scaled(unit_push, along, double(float(smallest)));
+      Vector along_x, along_y, along_z, partial, total;
+      game::vec::Scaled(along_z, big->faces[kFacePlusZ].direction,
+                        double(big->half_extents.z * unit_push.z));
+      game::vec::Scaled(along_y, big->faces[kFacePlusY].direction,
+                        double(big->half_extents.y * unit_push.y));
+      game::vec::Scaled(along_x, big->faces[kFacePlusX].direction,
+                        double(big->half_extents.x * unit_push.x));
+      game::vec::Sum(partial, along_x, along_y);
+      game::vec::Sum(total, partial, along_z);
+      const float depth = game::vec::Length(total);
+      if (depth > query->contact.depth) {
+        const BoxFace* out = &big->faces[int32_t(face)];
+        SetContact(g, &query->contact, center, &out->direction, double(depth), 0.0);
+      }
+    }
+  }
+  big->shape.vtable = kShapeVtable;  // Its destructor's effect.
+}
+
+}  // namespace
+
 #define SBX_COLLISION_FALLBACK(name)   \
   REX_FUNC_PROLOGUE();                 \
   if (!On()) {                         \
@@ -1374,6 +2195,32 @@ bool game::CollisionPairSolve(Guest& g, CollisionPair* pair) {
     return;                            \
   }                                    \
   Guest g(ctx, base);
+
+namespace game {
+
+// CollisionShape::~CollisionShape
+void CollisionShapeDestruct(Guest& g, CollisionShape* record) {
+  for (guest::ptr<Shape>* placement : {&record->previous, &record->current}) {
+    if (Shape* object = *placement) {
+      g.CallVirtual(object, game::kShapeDelete, 1u);
+      *placement = nullptr;
+    }
+  }
+}
+
+// CollisionShape::Previous
+uint32_t CollisionShapePrevious(Guest& g, CollisionShape* record) {
+  ShapeType(g, record);
+  return record->previous.address;
+}
+
+// CollisionShape::Current: the original queries the type first and ignores it.
+Shape* CollisionShapeCurrent(Guest& g, CollisionShape* record) {
+  ShapeType(g, record);
+  return record->current.get();
+}
+
+}  // namespace game
 
 // Query::Query
 extern "C" REX_FUNC(sub_820BD000) {
@@ -1521,13 +2368,7 @@ extern "C" REX_FUNC(sub_820BA998) {
 // BoxShape::LowerCorner: the axis' corner that's lower in y.
 extern "C" REX_FUNC(sub_820BA1C8) {
   SBX_COLLISION_FALLBACK(sub_820BA1C8)
-  const uint32_t box = ctx.r3.u32;
-  const uint32_t first = *guest::Element<u32_be>(kAxisCorners, ctx.r4.u32);
-  const uint32_t second = first ^ 2;
-  const uint32_t corners = box + offsetof(BoxShape, corners);
-  const float a = guest::Element<Vector>(corners, first)->y;
-  const float b = guest::Element<Vector>(corners, second)->y;
-  ctx.r3.u64 = corners + (a < b ? first : second) * sizeof(Vector);
+  ctx.r3.u64 = AddressOf(game::BoxLowerCorner(At<BoxShape>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // BoxShape::FaceDistance
@@ -1575,19 +2416,15 @@ extern "C" REX_FUNC(sub_820BAB08) {
   ShapeType(g, At<CollisionShape>(ctx.r3.u32));
 }
 
-// CollisionShape::Previous, Current
+// CollisionShape::Previous
 extern "C" REX_FUNC(sub_820BAC48) {
   SBX_COLLISION_FALLBACK(sub_820BAC48)
-  CollisionShape* record = At<CollisionShape>(ctx.r3.u32);
-  ShapeType(g, record);
-  ctx.r3.u64 = record->previous.address;
+  ctx.r3.u64 = game::CollisionShapePrevious(g, At<CollisionShape>(ctx.r3.u32));
 }
 
 extern "C" REX_FUNC(sub_820BAC88) {
   SBX_COLLISION_FALLBACK(sub_820BAC88)
-  CollisionShape* record = At<CollisionShape>(ctx.r3.u32);
-  ShapeType(g, record);
-  ctx.r3.u64 = record->current.address;
+  ctx.r3.u64 = AddressOf(game::CollisionShapeCurrent(g, At<CollisionShape>(ctx.r3.u32)));
 }
 
 // CollisionShape::UpdateBounds
@@ -1599,13 +2436,7 @@ extern "C" REX_FUNC(sub_820BAA50) {
 // CollisionShape::~CollisionShape
 extern "C" REX_FUNC(sub_820BA8F8) {
   SBX_COLLISION_FALLBACK(sub_820BA8F8)
-  CollisionShape* record = At<CollisionShape>(ctx.r3.u32);
-  for (guest::ptr<Shape>* placement : {&record->previous, &record->current}) {
-    if (Shape* object = *placement) {
-      g.CallVirtual(object, game::kShapeDelete, 1u);
-      *placement = nullptr;
-    }
-  }
+  game::CollisionShapeDestruct(g, At<CollisionShape>(ctx.r3.u32));
 }
 
 // CollisionShape::SetUp
@@ -1680,11 +2511,326 @@ extern "C" REX_FUNC(sub_820BB968) {
 extern "C" REX_FUNC(sub_820BBC78) {
   SBX_COLLISION_FALLBACK(sub_820BBC78)
   CollisionPair* pair = At<CollisionPair>(ctx.r3.u32);
-  if (ImpulseMeetsFixedBody(pair)) {
-    recompiled_solves++;
-    __imp__sub_820BBC78(ctx, base);
-    recompiled_solves--;
-    return;
-  }
   ctx.r3.u64 = game::CollisionPairSolve(g, pair) ? 1 : 0;
+}
+
+// --- The base shape's virtuals (a sphere about its center) ---
+
+namespace {
+
+constexpr uint32_t kShapeNoCorner = 0x82955D00;  // What Corner and the edges answer.
+constexpr uint32_t kShapeNoFace = 0x826B2A80;    // What Face answers.
+
+// Shape::Contains (slot 8): the point within the bounding sphere.
+bool ShapeContains(const Shape* shape, const Vector& point, float* dot) {
+  Vector offset;
+  game::vec::Difference(offset, point, shape->center);
+  *dot = game::vec::Dot(offset, offset);
+  return *dot < shape->radius * shape->radius;
+}
+
+// Shape::Place (slot 9): the source's center through the matrix, and the
+// matrix's three rotation rows as the axes (w 0).
+void PlaceShape(Shape* shape, const Matrix& matrix, const Shape* source) {
+  Vector center;
+  game::vec::TransformPoint(center, matrix, source->center);
+  shape->center = center;
+  const Vector* rows[3] = {&matrix.right, &matrix.up, &matrix.forward};
+  for (int i = 0; i < 3; i++) {
+    shape->axes[i] = Vector{rows[i]->x, rows[i]->y, rows[i]->z, 0.0f};
+  }
+}
+
+// Shape::CopyCache (slot 22): both shapes' types asked (not used), then each
+// cached word of `from` set on the shape.
+void CopyShapeCache(Guest& g, Shape* shape, Shape* from) {
+  g.CallVirtual(shape, game::kShapeType);
+  g.CallVirtual(from, game::kShapeType);
+  const uint32_t count = g.CallVirtual(shape, game::kShapeCacheCount);
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t word = g.CallVirtual(from, game::kShapeTrackPosition, i);
+    g.CallVirtual(shape, game::kShapeSetTrackPosition, i, word);
+  }
+}
+
+}  // namespace
+
+// Shape::Shape: the vtable.
+extern "C" REX_FUNC(sub_820B9AA0) {
+  SBX_COLLISION_FALLBACK(sub_820B9AA0)
+  At<Shape>(ctx.r3.u32)->vtable = kShapeVtable;
+}
+
+// Shape::Center: its address.
+extern "C" REX_FUNC(sub_820B9648) {
+  SBX_COLLISION_FALLBACK(sub_820B9648)
+  ctx.r3.u64 = AddressOf(&At<Shape>(ctx.r3.u32)->center);
+}
+
+// Shape::SetRadius (slot 1): f1.
+extern "C" REX_FUNC(sub_820B9658) {
+  SBX_COLLISION_FALLBACK(sub_820B9658)
+  At<Shape>(ctx.r3.u32)->radius = float(ctx.f1.f64);
+}
+
+// Shape::SetCenter (slot 2): r4 the point.
+extern "C" REX_FUNC(sub_820B9650) {
+  SBX_COLLISION_FALLBACK(sub_820B9650)
+  Shape* shape = At<Shape>(ctx.r3.u32);
+  shape->center = *At<Vector>(ctx.r4.u32);
+  ctx.r3.u64 = AddressOf(&shape->center);  // As the copy's tail call leaves it.
+}
+
+// Shape::MoveCenter (slot 3): its center through the pose at r4.
+extern "C" REX_FUNC(sub_820B97F8) {
+  SBX_COLLISION_FALLBACK(sub_820B97F8)
+  ctx.fpscr.disableFlushMode();
+  Shape* shape = At<Shape>(ctx.r3.u32);
+  Vector center;
+  game::PoseTransformPoint(center, *At<game::ScaledPose>(ctx.r4.u32), shape->center);
+  shape->center = center;
+  ctx.r3.u64 = AddressOf(&shape->center);  // As the copy leaves it.
+}
+
+// Shape::Contains (slot 8): r4 the point.
+extern "C" REX_FUNC(sub_820B9488) {
+  SBX_COLLISION_FALLBACK(sub_820B9488)
+  ctx.fpscr.disableFlushMode();
+  float dot = 0.0f;
+  ctx.r3.u64 = ShapeContains(At<Shape>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), &dot) ? 1 : 0;
+  ctx.f1.f64 = double(dot);  // As the original leaves it.
+}
+
+// Shape::Place (slot 9): r4 the matrix, r5 the source shape.
+extern "C" REX_FUNC(sub_820B9660) {
+  SBX_COLLISION_FALLBACK(sub_820B9660)
+  ctx.fpscr.disableFlushMode();
+  Shape* shape = At<Shape>(ctx.r3.u32);
+  PlaceShape(shape, *At<Matrix>(ctx.r4.u32), At<Shape>(ctx.r5.u32));
+  ctx.r3.u64 = AddressOf(&shape->axes[2]);  // As the last copy leaves it.
+}
+
+// Shape::Translate (slot 10): r4 the offset.
+extern "C" REX_FUNC(sub_820B94E0) {
+  SBX_COLLISION_FALLBACK(sub_820B94E0)
+  ctx.fpscr.disableFlushMode();
+  Shape* shape = At<Shape>(ctx.r3.u32);
+  game::vec::AddTo(shape->center, *At<Vector>(ctx.r4.u32));
+  ctx.r3.u64 = AddressOf(&shape->center);  // As the tail call leaves it.
+}
+
+// Shape::Corner and the edges' corners (slots 12, 16, 18), Shape::Face
+// (slot 14): a shape without them answers fixed addresses.
+extern "C" REX_FUNC(sub_820B97D8) {
+  SBX_COLLISION_FALLBACK(sub_820B97D8)
+  ctx.r3.u64 = kShapeNoCorner;
+}
+
+extern "C" REX_FUNC(sub_820B97E8) {
+  SBX_COLLISION_FALLBACK(sub_820B97E8)
+  ctx.r3.u64 = kShapeNoFace;
+}
+
+// Shape::CopyCache (slot 22): r4 the shape the cache comes from.
+extern "C" REX_FUNC(sub_820B9738) {
+  SBX_COLLISION_FALLBACK(sub_820B9738)
+  CopyShapeCache(g, At<Shape>(ctx.r3.u32), At<Shape>(ctx.r4.u32));
+}
+
+// --- Spheres, the other shapes' tests and the flat ground ---
+
+// Shape::SegmentHits (slot 7): r4 the hit, r5 and r6 the segment's ends.
+extern "C" REX_FUNC(sub_820B9508) {
+  SBX_COLLISION_FALLBACK(sub_820B9508)
+  Scalar(g);
+  ctx.r3.u64 = SphereSegmentHits(At<Shape>(ctx.r3.u32), At<SegmentHit>(ctx.r4.u32),
+                                 At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32)) ? 1 : 0;
+}
+
+// BoxShape::SegmentHits (slot 7)
+extern "C" REX_FUNC(sub_820B9E58) {
+  SBX_COLLISION_FALLBACK(sub_820B9E58)
+  Scalar(g);
+  ctx.r3.u64 = BoxSegmentHits(At<BoxShape>(ctx.r3.u32), At<SegmentHit>(ctx.r4.u32),
+                              At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32)) ? 1 : 0;
+}
+
+// BoxShape::Contains (slot 8): r4 the point.
+extern "C" REX_FUNC(sub_820BA030) {
+  SBX_COLLISION_FALLBACK(sub_820BA030)
+  Scalar(g);
+  ctx.r3.u64 = BoxContains(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32)) ? 1 : 0;
+}
+
+// BoxShape::Bounds: r4 the low corner, r5 the high one.
+extern "C" REX_FUNC(sub_820BA088) {
+  SBX_COLLISION_FALLBACK(sub_820BA088)
+  Scalar(g);
+  BoxBounds(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
+}
+
+// BoxShape::SetHalfExtents: r4 the extents.
+extern "C" REX_FUNC(sub_820BA4E8) {
+  SBX_COLLISION_FALLBACK(sub_820BA4E8)
+  Scalar(g);
+  BoxSetHalfExtents(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
+}
+
+// BoxShape::SetCenter (slot 2): r4 the center.
+extern "C" REX_FUNC(sub_820BA6E8) {
+  SBX_COLLISION_FALLBACK(sub_820BA6E8)
+  Scalar(g);
+  BoxSetCenter(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
+}
+
+// BoxShape::SetScaledFrom (slot 6): r4 the other box, f1 the scale.
+extern "C" REX_FUNC(sub_820BB0B8) {
+  SBX_COLLISION_FALLBACK(sub_820BB0B8)
+  Scalar(g);
+  BoxSetScaledFrom(g, At<BoxShape>(ctx.r3.u32), At<BoxShape>(ctx.r4.u32), ctx.f1.f64);
+}
+
+// BoxShape::SetSize (slot 1): f1 the half size.
+extern "C" REX_FUNC(sub_820BB258) {
+  SBX_COLLISION_FALLBACK(sub_820BB258)
+  Scalar(g);
+  BoxSetSize(At<BoxShape>(ctx.r3.u32), float(ctx.f1.f64));
+}
+
+// BoxShape::MoveCenter (slot 3): r4 the pose.
+extern "C" REX_FUNC(sub_820BB298) {
+  SBX_COLLISION_FALLBACK(sub_820BB298)
+  BoxMoveCenter(g, At<BoxShape>(ctx.r3.u32), At<game::ScaledPose>(ctx.r4.u32));
+}
+
+// FlatGround::Ground: r3 the ground, r4 the result, r5 the point, r6 the
+// point's route position (not read).
+extern "C" REX_FUNC(sub_820BBFE0) {
+  SBX_COLLISION_FALLBACK(sub_820BBFE0)
+  ctx.r3.u64 = FlatGroundProbe(At<game::GroundResult>(ctx.r4.u32), At<Vector>(ctx.r5.u32)) ? 1 : 0;
+}
+
+// FlatGround::GroundWithoutKind: r3 the result, r4 the point, r5 its route position.
+extern "C" REX_FUNC(sub_820BC318) {
+  SBX_COLLISION_FALLBACK(sub_820BC318)
+  ctx.r3.u64 = FlatGroundProbeBare(At<game::GroundResult>(ctx.r3.u32), At<Vector>(ctx.r4.u32)) ? 1 : 0;
+}
+
+// FlatGround::PushOut: r3 the ground, r4 the hit, r5 the shape.
+extern "C" REX_FUNC(sub_820BC3A8) {
+  SBX_COLLISION_FALLBACK(sub_820BC3A8)
+  ctx.r3.u64 = FlatGroundPushOut(g, At<game::CollisionHit>(ctx.r4.u32), At<Shape>(ctx.r5.u32)) ? 1 : 0;
+}
+
+// FlatGround::PushOutShape: r3 the hit, r4 the shape (the world's flat ground).
+extern "C" REX_FUNC(sub_820BC670) {
+  SBX_COLLISION_FALLBACK(sub_820BC670)
+  ctx.r3.u64 = FlatGroundPushOut(g, At<game::CollisionHit>(ctx.r3.u32), At<Shape>(ctx.r4.u32)) ? 1 : 0;
+}
+
+// Contact::SetWithPush: r4 the position, r5 the normal, r6 the push, f1 the
+// depth, f2 the time.
+extern "C" REX_FUNC(sub_820BC6E0) {
+  SBX_COLLISION_FALLBACK(sub_820BC6E0)
+  SetContactWithPush(At<QueryContact>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
+                     At<Vector>(ctx.r6.u32), float(ctx.f1.f64), float(ctx.f2.f64));
+}
+
+// Query::SpheresSeparatedAfterMove
+extern "C" REX_FUNC(sub_820BCD60) {
+  SBX_COLLISION_FALLBACK(sub_820BCD60)
+  ctx.r3.u64 = SpheresSeparatedAfterMove(g, At<Query>(ctx.r3.u32)) ? 1 : 0;
+}
+
+// Query::SpheresImpact, SpheresPushOut (the tables' sphere and sphere)
+extern "C" REX_FUNC(sub_820BD578) {
+  SBX_COLLISION_FALLBACK(sub_820BD578)
+  SpheresImpact(g, At<Query>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820BD730) {
+  SBX_COLLISION_FALLBACK(sub_820BD730)
+  SpheresPushOut(g, At<Query>(ctx.r3.u32));
+}
+
+// Query::EdgesPushOut, CornersPushOut
+extern "C" REX_FUNC(sub_820BD880) {
+  SBX_COLLISION_FALLBACK(sub_820BD880)
+  EdgesPushOut(g, At<Query>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_820BDC78) {
+  SBX_COLLISION_FALLBACK(sub_820BDC78)
+  CornersPushOut(g, At<Query>(ctx.r3.u32));
+}
+
+// BoxBox::PushOutAlong: r3 the smallest push, r4 its face, f1 the direction
+// along the axis, f2 the position on it, r7 and r8 the axis' faces.
+extern "C" REX_FUNC(sub_820BDF10) {
+  SBX_COLLISION_FALLBACK(sub_820BDF10)
+  Scalar(g);
+  PushOutAlong(At<f32_be>(ctx.r3.u32), At<guest::i32_be>(ctx.r4.u32), float(ctx.f1.f64),
+               float(ctx.f2.f64), ctx.r7.s32, ctx.r8.s32);
+}
+
+// Query::CornersFacesImpact: A's corners against B's faces.
+extern "C" REX_FUNC(sub_820BE328) {
+  SBX_COLLISION_FALLBACK(sub_820BE328)
+  CornersFacesImpact(g, At<Query>(ctx.r3.u32));
+}
+
+// The impact tables' shapes with corners: each against the other's faces.
+extern "C" REX_FUNC(sub_820BE698) {
+  SBX_COLLISION_FALLBACK(sub_820BE698)
+  guest::StackFrame frame(ctx, 96);  // The original's, so the tests' frames sit where they did.
+  Query* query = At<Query>(ctx.r3.u32);
+  CornersFacesImpact(g, query);
+  SwapForImpact(g, query);
+  CornersFacesImpact(g, query);
+  SwapForImpact(g, query);
+}
+
+// Query::SphereFacesImpact: sphere A against B's faces.
+extern "C" REX_FUNC(sub_820BE6E0) {
+  SBX_COLLISION_FALLBACK(sub_820BE6E0)
+  SphereFacesImpact(g, At<Query>(ctx.r3.u32));
+}
+
+// The impact tables' faces and sphere: B the sphere.
+extern "C" REX_FUNC(sub_820BE9E8) {
+  SBX_COLLISION_FALLBACK(sub_820BE9E8)
+  guest::StackFrame frame(ctx, 96);  // The original's, so the tests' frames sit where they did.
+  Query* query = At<Query>(ctx.r3.u32);
+  SwapForImpact(g, query);
+  SphereFacesImpact(g, query);
+  SwapForImpact(g, query);
+}
+
+// The push-out tables' shapes with corners: corners both ways, then edges.
+extern "C" REX_FUNC(sub_820BEA88) {
+  SBX_COLLISION_FALLBACK(sub_820BEA88)
+  guest::StackFrame frame(ctx, 96);  // The original's, so the tests' frames sit where they did.
+  Query* query = At<Query>(ctx.r3.u32);
+  CornersPushOut(g, query);
+  SwapForPushOut(g, query);
+  CornersPushOut(g, query);
+  SwapForPushOut(g, query);
+  EdgesPushOut(g, query);
+}
+
+// Query::SphereBoxPushOut: r4 1 when the sphere is B.
+extern "C" REX_FUNC(sub_820BF4C8) {
+  SBX_COLLISION_FALLBACK(sub_820BF4C8)
+  SphereBoxPushOut(g, At<Query>(ctx.r3.u32), ctx.r4.u32 != 0);
+}
+
+// The push-out tables' sphere and box, box and sphere.
+extern "C" REX_FUNC(sub_820BF9E0) {
+  SBX_COLLISION_FALLBACK(sub_820BF9E0)
+  SphereBoxPushOut(g, At<Query>(ctx.r3.u32), false);
+}
+
+extern "C" REX_FUNC(sub_820BF9E8) {
+  SBX_COLLISION_FALLBACK(sub_820BF9E8)
+  SphereBoxPushOut(g, At<Query>(ctx.r3.u32), true);
 }

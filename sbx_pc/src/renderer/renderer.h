@@ -2,7 +2,13 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <memory>
+
+namespace subtick {
+struct TickListInfo;
+}
 
 namespace renderer {
 
@@ -15,6 +21,12 @@ struct ListCamera {
   // subtick::CarTransforms_CameraCutSerial (0 without
   // --reset_effects_on_camera_cut). A change resets our passes' history.
   uint64_t cut_serial = 0;
+  // Set at the hand-over (Renderer_OnListHandedOver): the pass's point in the
+  // tick (subtick::CarTransforms_Progress), the ticks released by then, and
+  // whether the camera cut on that tick (--log_subtick's checks).
+  float amount = 0.0f;
+  uint64_t tick = 0;
+  bool tick_cut = false;
   float view[16] = {};
   float projection[16] = {};
   float view_projection[16] = {};
@@ -28,8 +40,10 @@ struct ListCamera {
 
 // Main thread, as a pass's command list is handed to the render thread
 // (before Renderer::WaitForFrame). OnReplayStart (render thread) takes the
-// next list's values for Renderer_ReplayingLogicList and ReplayingCamera.
-void Renderer_OnListHandedOver(bool logic_pass, const ListCamera& camera = {});
+// next list's values for Renderer_ReplayingLogicList and ReplayingCamera,
+// and tick replay's (subtick::TickTags_Replaying).
+void Renderer_OnListHandedOver(bool logic_pass, const ListCamera& camera = {},
+                               std::shared_ptr<const subtick::TickListInfo> tick_info = nullptr);
 
 // The frame's aspect over 16:9 (--aspect_ratio; 1 at 16:9 and before the
 // renderer starts), for the main camera's projection. Any thread.
@@ -41,6 +55,11 @@ float Renderer_FrameAspect();
 // Up to four sheets, by address. Any thread.
 void Renderer_SetDistanceFieldFont(uint32_t base_address, float spread, float glow_strength = 0.0f,
                                    float glow_radius = 0.0f);
+
+// The course's fog (src/game/course_options.cpp): its color (0xRRGGBB) and
+// where it starts, is all there is, and where nothing is drawn any more, in
+// meters from the camera. An end not past the start: none. Any thread.
+void Renderer_SetCourseFog(uint32_t color, float start, float end, float hide);
 void Renderer_OnReplayStart();
 bool Renderer_ReplayingLogicList();
 ListCamera Renderer_ReplayingCamera();
@@ -82,6 +101,20 @@ void Renderer_DrawMovie(uint8_t* base, uint32_t device, uint32_t width, uint32_t
 
 // Render thread, after each frame's replay and present.
 void Renderer_EndFrame();
+
+// Tick replay's frames between ticks (docs/renderer.md, "Tick replay").
+// Render thread, its own loop (game/framework.cpp) running or not.
+void Renderer_SetBetweenTicksLoop(bool running);
+// Any thread: whether that loop runs (the main loop may then run ticks only).
+bool Renderer_BetweenTicksLoop();
+// Render thread, waiting for the next list: when the next frame between ticks
+// is due; false when none comes before the next list.
+bool Renderer_NextBetweenTicks(std::chrono::steady_clock::time_point& at);
+// Render thread: a frame between ticks drawn now from the kept tick frame.
+void Renderer_DrawBetweenTicks();
+// Render thread, around a frame between ticks: the frame replays no list
+// (Renderer_ReplayingLogicList false) and draws with `camera`.
+void Renderer_SetReplayingBetweenTicks(const ListCamera& camera);
 
 // Main thread, at exit: writes the pipeline cache, stops background work.
 void Renderer_OnExit();

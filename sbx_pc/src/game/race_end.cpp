@@ -6,6 +6,7 @@
 //
 // Achievements, stats, the save data look-up and replay keep stay recompiled.
 
+#include "base/integer_ops.h"
 #include "game/race_states.h"
 
 #include "base/settings.h"
@@ -56,7 +57,7 @@ i16_be* LinkTo(CourseRecord* record, int32_t position) {
 }
 
 uint32_t SaveDataOf(Guest& g, uint32_t player) {
-  return g.Call(sub_82105790, player);  // SaveData::Of
+  return AddressOf(game::SaveDataOf(player));
 }
 
 }  // namespace
@@ -149,7 +150,7 @@ void CourseRecordsSave(Guest& g, CourseRecords* records, RaceData* race) {
   const uint32_t stages = AddressOf(&race->stages);
   const int32_t course = race->course;
   const uint32_t no_traffic = race->racers.unknown_444768[2] == 0 ? 1 : 0;
-  const int32_t type = int32_t(g.Call(sub_820FFD38, stages, -1));  // Stages::Type
+  const int32_t type = int32_t(At<Stages>(stages)->StageAt(-1).unknown_0);  // Stages::Type
   if (type == 1 || type == 3) {
     const uint32_t to = AddressOf(records->records) +
                         uint32_t(sizeof(CourseRecord)) * (uint32_t(course) * 2 + no_traffic);
@@ -230,11 +231,15 @@ constexpr int32_t kEndingB = 8;
 constexpr int32_t kNoEvent = -1;
 constexpr int32_t kLastDay = 999;
 
-// Career::UpdateLocation (probably): save +6108 14..19 map to locations 4..9, else 4.
+// Career::UpdateLocation (probably): save +6108 14..19 map to locations 4..9,
+// else 4. The location is handed on by address from the original's 96-byte
+// frame (+80).
 void UpdateSaveLocation(Guest& g, const SaveData* save) {
+  guest::StackFrame frame(g.ctx, 96);
+  i32_be* location = At<i32_be>(frame.Local(80));
   const uint32_t place = save->unknown_6108;
-  const i32_be location = place >= 14 && place <= 19 ? int32_t(place) - 10 : 4;
-  game::race_event::UpdateLocation(g, &location);
+  *location = place >= 14 && place <= 19 ? int32_t(place) - 10 : 4;
+  game::race_event::UpdateLocation(g, location);
 }
 
 // Sets up the boot mode to play an ending's two movies, then mode 9.
@@ -252,13 +257,18 @@ void PlayEnding(uint32_t first, uint32_t second) {
 
 }  // namespace
 
-// RaceMode::ModeAfterRace
+// RaceMode::ModeAfterRace. The answer starts as no change (its padding left
+// as it was); a change is built in the original's 144-byte frame (+80) and
+// copied whole, its padding bytes the frame's.
 void ModeAfterRace(Guest& g, NextMode* answer) {
-  // Padding zeroed; the original leaves stack bytes there.
-  *answer = NextMode{};
-  const auto change_to = [answer](uint32_t mode) {
-    answer->change = 1;
-    answer->mode = mode;
+  guest::StackFrame frame(g.ctx, 144);
+  answer->mode = 0;
+  answer->change = 0;
+  const auto change_to = [answer, &frame](uint32_t mode) {
+    NextMode* built = At<NextMode>(frame.Local(80));
+    built->mode = mode;
+    built->change = 1;
+    *answer = *built;
   };
   RaceData* race = TheRaceData();
   u32_be& flags = race->camera_flags;
@@ -298,7 +308,7 @@ void ModeAfterRace(Guest& g, NextMode* answer) {
     default:
       break;
   }
-  SaveData* save = At<SaveData>(g.Call(sub_82105790, 0));  // SaveData::Of
+  SaveData* save = game::SaveDataOf(0);
   if (TheRaceData()->race_mode == 0 || TheRaceData()->race_mode == 1) {
     change_to(ModeTypes::kGarage);
     return;
@@ -340,7 +350,7 @@ void ModeAfterRace(Guest& g, NextMode* answer) {
   if ((flags & RaceFlags::kFlag8) != 0) {
     flags = flags & ~RaceFlags::kFlag8;
     if (TheRaceData()->play_mode == 1) {
-      const int32_t day = At<SaveData>(g.Call(sub_82105790, 0))->day;  // SaveData::Of
+      const int32_t day = game::SaveDataOf(0)->day;
       if (day <= kLastDay && day == 1) {
         change_to(ModeTypes::kGarage);
         return;
@@ -356,6 +366,76 @@ void ModeAfterRace(Guest& g, NextMode* answer) {
     return;
   }
   change_to(ModeTypes::kType9);
+}
+
+// The race-end tally the money reward goes into.
+struct RewardTally {
+  i32_be money;
+  u32_be unknown_4;
+  i32_be races;  // The entries counted, added to.
+};
+GUEST_SIZE(RewardTally, 12);
+
+// The reward band for a money gap (have - target): a lead pays less, a
+// deficit more. In percent.
+int32_t GapPercent(int32_t gap) {
+  if (gap < 0) {
+    if (gap <= -10000) return 200;
+    if (gap <= -5000) return 150;
+    if (gap <= -3000) return 130;
+    if (gap <= -1000) return 110;
+    return 100;
+  }
+  if (gap >= 10000) return 70;
+  if (gap >= 5000) return 80;
+  if (gap >= 3000) return 90;
+  if (gap >= 1000) return 95;
+  return 100;
+}
+
+// RaceEnd::AddReward (probably): the race's entries counted until the first
+// unused one, by side (+3924: 1 or 2); the side's (`first_side` picks side 1)
+// wins and its parts' +784 totals give a rate, the rate a multiplier, the
+// money gap to `target` a percentage; the reward is added to the tally's
+// money and returned.
+int32_t AddReward(RewardTally* tally, RaceEntries* entries, bool first_side, int32_t target) {
+  int32_t counted = 0, side_1 = 0, side_2 = 0;
+  uint32_t total_1 = 0, total_2 = 0;  // Wrapping as the game's adds.
+  for (int32_t i = 0; i < int32_t(entries->unknown_381792); i++) {
+    RaceEntry* entry = RaceEntriesAt(entries, i);
+    if (entry->unknown_3920 == 0) {
+      break;
+    }
+    if (int32_t(entry->unknown_3924) == 1) {
+      side_1++;
+    } else if (int32_t(entry->unknown_3924) == 2) {
+      side_2++;
+    }
+    total_1 += int32_t(entry->parts[0].unknown_784);
+    total_2 += int32_t(entry->parts[1].unknown_784);
+    counted++;
+  }
+  const int32_t wins = first_side ? side_1 : side_2;
+  const int32_t total = int32_t((first_side ? total_1 : total_2) * 100u);
+  const int32_t rate = base::Divide(base::Divide(total, 12000), counted);
+  int32_t multiplier;
+  if (rate == 100) {
+    multiplier = 150;
+  } else if (rate >= 80) {
+    multiplier = 130;
+  } else if (rate >= 60) {
+    multiplier = 110;
+  } else {
+    multiplier = 100;
+  }
+  const int32_t bonus = (side_1 > side_2) == first_side ? 300 : 0;
+  const int32_t money = tally->money;
+  const uint32_t product = (uint32_t(wins) * 100u + uint32_t(bonus)) *
+                           uint32_t(GapPercent(int32_t(uint32_t(money) - uint32_t(target)))) * uint32_t(multiplier);
+  const int32_t reward = base::Divide(int32_t(product), 10000);
+  tally->races = tally->races + counted;
+  tally->money = money + reward;
+  return reward;
 }
 
 }  // namespace game::race_states
@@ -391,6 +471,14 @@ extern "C" REX_FUNC(sub_8214F490) {
 extern "C" REX_FUNC(sub_821115C0) {
   SBX_RACE_END_FALLBACK(sub_821115C0)
   rs::UpdateSaveLocation(g, At<game::SaveData>(ctx.r3.u32));
+}
+
+// RaceEnd::AddReward: r3 the tally, r4 the race entries, r5 the side
+// (not 0: side 1), r6 the target money. Returns the reward.
+extern "C" REX_FUNC(sub_82105B60) {
+  SBX_RACE_END_FALLBACK(sub_82105B60)
+  ctx.r3.s64 = rs::AddReward(At<rs::RewardTally>(ctx.r3.u32), At<game::RaceEntries>(ctx.r4.u32),
+                             ctx.r5.u32 != 0, ctx.r6.s32);
 }
 
 // CourseEntry::Clear: r3 the entry.

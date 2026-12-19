@@ -3,6 +3,7 @@
 #pragma once
 
 #include "game/guest_types.h"
+#include "game/math.h"
 
 namespace game {
 
@@ -93,10 +94,13 @@ struct TextStyle {
   u32_be vertical_align;
   i32_be letter_spacing;
   i32_be line_spacing;
-  uint8_t unknown_92[4];
+  uint8_t second_red;  // The second pass's color.
+  uint8_t second_green;
+  uint8_t second_blue;
+  uint8_t unknown_95;
   f32_be second_offset_x;  // The second pass's glyphs from the first's, unscaled.
   f32_be second_offset_y;
-  uint8_t unknown_104[4];
+  f32_be second_alpha;  // 0 to 1.
   u32_be second_page;  // The second pass's page.
   u32_be second_pass;  // Not 0: the text drawn again (never in play).
   i32_be layer;
@@ -108,6 +112,8 @@ GUEST_OFFSET(TextStyle, page, 60);
 GUEST_OFFSET(TextStyle, box_width, 68);
 GUEST_OFFSET(TextStyle, letter_spacing, 84);
 GUEST_OFFSET(TextStyle, second_offset_x, 96);
+GUEST_OFFSET(TextStyle, second_red, 92);
+GUEST_OFFSET(TextStyle, second_alpha, 104);
 GUEST_OFFSET(TextStyle, second_page, 108);
 GUEST_OFFSET(TextStyle, layer, 116);
 
@@ -135,7 +141,8 @@ struct Font {
   FontPoint second_pass_points[1024];  // By the character's index in the text.
   f32_be letter_spacing;    // Pixels between glyphs, between lines.
   f32_be line_spacing;
-  uint8_t unknown_8264[72];
+  uint8_t unknown_8264[8];
+  Matrix transform;  // Turns rotated text's vertices (Font::RotateVertex).
   uint8_t colors[10][3];    // The colors' red, green, blue (Font::Font).
   uint8_t unknown_8366[2];
   u32_be vertex_declaration;  // Font::CreateShaders makes them.
@@ -150,6 +157,7 @@ GUEST_OFFSET(Font, page, 36);
 GUEST_OFFSET(Font, page_files, 40);
 GUEST_OFFSET(Font, start_x, 56);
 GUEST_OFFSET(Font, letter_spacing, 8256);
+GUEST_OFFSET(Font, transform, 8272);
 GUEST_OFFSET(Font, colors, 8336);
 GUEST_OFFSET(Font, vertex_declaration, 8368);
 GUEST_OFFSET(Font, pixel_shaders, 8376);
@@ -209,9 +217,16 @@ void CopyPage(u16_be* out, const u16_be* text, int32_t page, int32_t skip);
 // is a guest va_list. Format leaves 0xFFD2 as it is. Return `out`.
 uint32_t StringsFormatV(guest::Guest& g, uint32_t table, uint32_t out, uint32_t id, uint32_t args);
 uint32_t StringsFormat(guest::Guest& g, uint32_t table, uint32_t out, uint32_t id, uint32_t args);
+// Font::FromMultibyte (sub_82108B90): 8-bit text into `out` as the font's characters.
+// Returns `out`.
+uint32_t FontFromMultibyte(guest::Guest& g, uint32_t out, uint32_t text);
 // Text::Draw (sub_8210A888)
 void TextDraw(guest::Guest& g, TextStyle* style, uint32_t text);
+// Strings::Load (sub_8210AA00): the files in `mask` asked for and read.
+void StringsLoad(guest::Guest& g, StringTable* table, uint32_t mask);
 // XPR::Release (sub_82108980): also clears the slot.
 void ReleaseXpr(guest::Guest& g, u32_be* slot);
+Font* TheFont();
+bool FontIsLoaded(Font* font);
 
 }  // namespace game

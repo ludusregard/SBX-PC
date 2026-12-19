@@ -93,6 +93,13 @@ int32_t FirstOwned(guest::Guest& g, const RaceEvent* event);
 int32_t CurrentFirstOwned(guest::Guest& g);
 // RaceEvent::UpdateLocation (sub_821430C8)
 void UpdateLocation(guest::Guest& g, const guest::i32_be* location);
+// Items::Available (sub_82141F50)
+int32_t ItemAvailable(guest::Guest& g, uint32_t id);
+// RaceEvent::SectionRivalCurrent (sub_82141E28)
+int32_t SectionRivalCurrent(guest::Guest& g, const track_route::Place* place);
+// RaceEvent::PlaceUnlockedCurrent (sub_82142C60)
+int32_t PlaceUnlockedCurrent(guest::Guest& g, const track_route::Place* place,
+                             const guest::i32_be* place_them);
 
 }  // namespace race_event
 

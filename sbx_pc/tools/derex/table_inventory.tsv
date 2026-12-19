@@ -1,0 +1,1395 @@
+address	section	kind	names	type	element	count	count_from	extent	span	builders	files	table
+82000724	.rdata	data	kGpuClockSlot	u32_be	4			16	16	1	src/renderer/scaler_filters.cpp	
+82000734	.rdata	data	kCalibrationLockSlot					108	108	1	src/renderer/device_present.cpp	
+820007A0	.rdata	data	kDevicePointerSlot	u32_be	4			4	4	15	src/renderer/device_create.cpp,src/renderer/device_link.cpp,src/renderer/device_resources.cpp	
+820007A4	.rdata	data	kGraphicsMonitorSlot					40	40	11	src/game/xapi.cpp,src/renderer/device_create.cpp,src/renderer/device_present.cpp,src/renderer/device_resolves.cpp	
+820007CC	.rdata	data	kModuleHandleSlot	u32_be	4			16	16	1	src/game/heap.cpp	
+820007DC	.rdata	data	kCommandLineSlot					4	4	1	src/game/start_up.cpp	
+820007E0	.rdata	data	kDebugMonitorSlot					12	12	14	src/game/threads.h	
+820007EC	.rdata	data	kThreadObjectTypeSlot	u32_be	4			20	80	3	src/game/threads_system.cpp,src/guest/kernel/thread_imports.cpp,src/guest/kernel/threads.cpp	
+8200083C	.rdata	data	kTimeStampBundleSlot					52	260	1	src/game/xapi.cpp	
+82000940	.rdata	data	kPrimitiveSplits,kPrimitiveVertexCounts	PrimitiveVertexCount	8			4	112	6	src/game/render_queue.h,src/renderer/device_draws.cpp	
+820009B0	.rdata	data	kSine1,kSineTerms	f32_be	4			16	16	3	src/game/matrix_math.cpp,src/game/type67_modes.cpp	
+820009C0	.rdata	data	kSine9					16	16	3	src/game/matrix_math.cpp	
+820009D0	.rdata	data	kSine17					16	16	3	src/game/matrix_math.cpp	
+820009E0	.rdata	data	kCosine0,kCosineTerms	f32_be	4			16	16	2	src/game/matrix_math.cpp,src/game/type67_modes.cpp	
+820009F0	.rdata	data	kCosine8					16	16	2	src/game/matrix_math.cpp	
+82000A00	.rdata	data	kCosine16					16	16	2	src/game/matrix_math.cpp	
+82000A10	.rdata	data	kTurnConstants	f32_be	4			16	16	1	src/game/type67_modes.cpp	
+82000A20	.rdata	data	kAngleStep,kHelpScrollSpeed,kOne,kOpaque,kUnitScale,kValueOne	f32_be	4			4	4	866	src/game/camera_modes.cpp,src/game/car_models.cpp,src/game/kind6_menu.cpp,src/game/load_poll.cpp,src/game/location_screen.cpp,src/game/race_overlays.cpp,src/game/rival_list.cpp,src/game/static_init.cpp,src/game/tuning_menu_input.cpp,src/game/tuning_menu_pages.cpp,src/game/type2_screens.cpp,src/game/type67_modes.cpp,src/game/vinyl_editor.cpp	
+82000A24	.rdata	data	kAddRacerDistance,kNoRate,kRaceZero,kRowsTop,kStartSpeed,kSwatchAlpha,kValueZero,kZero	f32_be	4			4	4	1037	src/game/camera_modes.cpp,src/game/car_models.cpp,src/game/garage_screen.cpp,src/game/load_poll.cpp,src/game/location_screen.cpp,src/game/online_mode.cpp,src/game/race_overlays.cpp,src/game/rival_list.cpp,src/game/static_init.cpp,src/game/tuning_menu_input.cpp,src/game/tuning_menu_pages.cpp,src/game/type2_hub.cpp,src/game/type67_lists.cpp,src/game/type67_modes.cpp,src/game/type8_list_parts.cpp,src/game/type8_lists.cpp,src/game/vinyl_editor.cpp	
+82000A28	.rdata	vtable	kBaseVtable					24	24	6	src/game/input.cpp	
+82000A40	.rdata	vtable	kConfirmPanelVtable,kEmptyVtable,kListNodeVtable,kNodeBaseVtable,kNodeVtable					4	60	21	src/game/accessories.cpp,src/game/archive.cpp,src/game/car_list.cpp,src/game/screen_constructors.cpp,src/game/type8_panel_screen.cpp	
+82000A7C	.rdata	vtable	kBaseVtable,kInterfaceBaseVtable					16	60	11	src/game/app_states.cpp,src/game/framework.cpp,src/game/sound_layer.h	
+82000AB8	.rdata	vtable	kJobBaseVtable,kJobSecondBaseVtable,kJobSecondRootVtable,kListenerBaseVtable2,kVtable					8	8	24	src/game/accessories.cpp,src/game/framework.cpp,src/game/library_leftovers.cpp,src/game/movie_player.cpp,src/game/sound_cues.cpp	
+82000AC0	.rdata	vtable	kBaseVtable,kFunctorBaseVtable,kHandlerBaseVtable					12	236	29	src/game/app.h,src/game/input.cpp,src/game/movie_player.cpp	
+82000BAC	.rdata	vtable	kJobDelegateVtable					12	12	8	src/game/accessories.cpp	
+82000BB8	.rdata	vtable	kJobSecondBaseVtable,kListenerBaseVtable2First					8	8	10	src/game/movie_player.cpp,src/game/sound_cues.cpp	
+82000BC0	.rdata	text	kFontPath					24	132	1	src/game/framework.cpp	
+82000C44	.rdata	data	kEight					4	16	28	src/game/race_overlays.cpp	
+82000C54	.rdata	data	kMarkAlphaMax,kUnitToByte	f32_be	4			4	124	30	src/game/car_dealer.cpp,src/game/car_list.cpp,src/game/race_overlays.cpp,src/game/tuning_menu_pages.cpp,src/hooks/paint_swatches.cpp	
+82000CD0	.rdata	vtable	kVtable					12	12	16	src/game/heap.cpp	
+82000CDC	.rdata	vtable	kBadAllocVtable					12	12	13	src/game/heap.cpp	
+82000CE8	.rdata	vtable	kVtable					12	12	4	src/game/std_string.cpp	
+82000CF4	.rdata	vtable	kErrorVtable,kExceptionVtable,kLengthErrorVtable,kLogicErrorVtable,kOutOfRangeVtable,kRangeErrorVtable					12	16	21	src/game/cameras.cpp,src/game/models.cpp,src/game/network.cpp,src/game/sound_cues.cpp,src/game/std_list.cpp,src/game/std_string.cpp	
+82000D04	.rdata	text	kUnknownMessage					8	8	6	src/game/std_string.cpp	
+82000D0C	.rdata	text	kBadTreeIterator,kInvalidIterator,kMessage					28	28	4	src/game/framework.cpp,src/game/network.cpp,src/game/uv_maps.cpp	
+82000D28	.rdata	text	kMapTooLong,kSetTooLong,kTreeTooLong					20	20	4	src/game/framework.cpp,src/game/network.cpp,src/game/uv_maps.cpp	
+82000D3C	.rdata	text	kListTooLong					24	24	3	src/game/app_states.cpp,src/game/models.cpp,src/game/std_list.cpp	
+82000D54	.rdata	data	kBlendPasses	f32_be	4			4	4	22	src/game/location_screen.cpp	
+82000D58	.rdata	text	kVectorTooLong					20	20	2	src/game/sound_cues.cpp	
+82000D6C	.rdata	vtable	kInterfaceVtable					16	312	2	src/game/framework.cpp	
+82000EA4	.rdata	text	kSoundBanks					12	12	1	src/game/app_start_up.cpp	
+82000EB0	.rdata	vtable	kJobBaseVtable,kListenerBaseVtable					28	28	13	src/game/framework.cpp,src/game/movie_player.cpp,src/game/sound_cues.cpp	
+82000ECC	.rdata	vtable	kThreadOwnerBaseVtable					8	48	1	src/game/platform_objects.h	
+82000EFC	.rdata	vtable	kSecondVtable					8	16	2	src/game/framework.cpp	
+82000F0C	.rdata	data	kFieldOfView					4	52	9	src/game/type67_modes.cpp	
+82000F40	.rdata	vtable	kInputManagerVtable					24	48	2	src/game/input.cpp	
+82000F70	.rdata	vtable	kUsersBaseVtable					40	40	2	src/game/users_and_save_slots.cpp	
+82000F98	.rdata	vtable	kUsersVtable					40	72	2	src/game/users_and_save_slots.cpp	
+82000FE0	.rdata	vtable	kVtable					32	3036	2	src/game/app.h	
+82001BBC	.rdata	text	kPixelProfile					8	8	4	src/game/app_start_up.cpp,src/game/model_animation.cpp	
+82001BC4	.rdata	text	kEntryPoint,kShaderEntry					8	8	3	src/game/app_start_up.cpp,src/game/model_animation.cpp,src/game/strings_and_font.cpp	
+82001BCC	.rdata	text	kVertexProfile,kVertexShaderProfile					8	12	5	src/game/app_start_up.cpp,src/game/model_animation.cpp,src/game/strings_and_font.cpp	
+82001BD8	.rdata	data	kMinusOne,kValueMinusOne	f32_be	4			4	4	100	src/game/camera_modes.cpp,src/game/race_overlays.cpp,src/game/sticker_editor.cpp,src/game/vinyl_editor.cpp	
+82001BDC	.rdata	data	kHalf,kSparkRestDistance	f32_be	4			4	8	273	src/game/race_overlays.cpp,src/game/vinyl_editor.cpp	
+82001BE4	.rdata	data	kBootFadeScreen,kFadeInPasses,kFadeInScreen,kFadePasses	i32_be	4			4	4	69	src/game/boot_mode.cpp,src/game/car_dealer.cpp,src/game/car_list.cpp,src/game/car_settings_update.cpp,src/game/garage_screen.cpp,src/game/location_screen.cpp,src/game/mode_tick.cpp,src/game/online_mode.cpp,src/game/online_mode_select.cpp,src/game/online_time_attack.cpp,src/game/options_pages.cpp,src/game/race_menu.cpp,src/game/race_results.cpp,src/game/race_states.cpp,src/game/replay_theater.cpp,src/game/tuning_machine.cpp,src/game/tuning_menu_pages.cpp,src/game/type12_screens.cpp,src/game/type2_hub.cpp,src/game/type2_modes.cpp,src/game/type2_screens.cpp,src/game/type67_modes.cpp	
+82001BE8	.rdata	data	kFadeOutPasses,kFadeOutScreen,kLeaveFadePasses	i32_be	4			4	460	51	src/game/car_dealer.cpp,src/game/car_list.cpp,src/game/garage_screen.cpp,src/game/location_screen.cpp,src/game/online_mode_select.cpp,src/game/online_time_attack.cpp,src/game/race_menu.cpp,src/game/race_results.cpp,src/game/race_states.cpp,src/game/replay_theater.cpp,src/game/rival_list.cpp,src/game/tuning_menu_pages.cpp,src/game/type12_screens.cpp,src/game/type2_hub.cpp,src/game/vinyl_editor.cpp	
+82001DB4	.rdata	vtable	kVtable					12	12	1	src/game/archive.cpp	
+82001DC0	.rdata	data	kSlash					4	4	2	src/game/archive.cpp,src/game/ui_movie_text.cpp	
+82001DC4	.rdata	data	kBackslash					4	4	1	src/game/archive.cpp	
+82001DC8	.rdata	text	kCrsDatPath					36	36	1	src/game/archive.cpp	
+82001DEC	.rdata	text	kBuildDatPath					32	120	1	src/game/archive.cpp	
+82001E64	.rdata	data	kRowY	f32_be	4			4	52	11	src/game/type2_hub.cpp	
+82001E98	.rdata	vtable	kCameraPassVtable,kCameraVtable					20	20	4	src/game/cameras.cpp,src/game/static_init.cpp	
+82001EAC	.rdata	text	kRootName					12	220	1	src/game/save_interface.cpp	
+82001F88	.rdata	data		f32_be	4			4	12	29	src/game/tuning_menu_input.cpp,src/game/vinyl_editor.cpp	
+82001F94	.rdata	data	kMarkAlphaPerSpeed,kNodeScale,kPointShift,kSmallestScale,kTenth,kTrackScale	f32_be	4			4	28	54	src/game/car_models.cpp,src/game/race_overlays.cpp,src/game/static_init.cpp,src/game/type67_modes.cpp,src/game/vinyl_editor.cpp	
+82001FB0	.rdata	data	kNarrowest,kTen	f32_be	4			4	344	47	src/game/rival_list.cpp,src/game/type67_modes.cpp	
+82002108	.rdata	vtable	kBaseVtable					72	72	2	src/game/movie_player.cpp,src/game/save_interface.h	
+82002150	.rdata	vtable	kSaveSlotVtable,kSlotVtable					8	8	2	src/game/save_interface.cpp,src/game/users_and_save_slots.cpp	
+82002158	.rdata	vtable	kVtable					72	72	2	src/game/save_interface.h	
+820021A0	.rdata	data	kDevicesRootName	char	1			4	4	2	src/game/save_interface.cpp	
+820021A4	.rdata	data	kSparkStreakLengthHigh,kValueThree					4	4	34	src/game/camera_modes.cpp,src/game/race_overlays.cpp	
+820021A8	.rdata	data	kLargestScale,kMarkWidthScale,kSmokeRadiusScale,kSparkStreakLengthLow,kTwo,kValueTwo,kWheelsPerAxle	f32_be	4			4	8	142	src/game/camera_modes.cpp,src/game/car_list.cpp,src/game/garage_screen.cpp,src/game/race_overlays.cpp,src/game/type12_car_pick.cpp,src/game/type2_hub.cpp,src/game/vinyl_editor.cpp	
+820021B0	.rdata	data	kConversionFailedText,kDashboard,kEmptyText					4	8	23	src/game/car_models.cpp,src/game/system_events.cpp,src/game/xapi.cpp	
+820021B8	.rdata	data	kNearest,kTickerSpeed,kValueFour	f32_be	4			4	4	38	src/game/camera_modes.cpp,src/game/rival_list.cpp,src/game/type67_modes.cpp	
+820021BC	.rdata	data		f32_be	4			4	4	9	src/game/tuning_menu_pages.cpp	
+820021C0	.rdata	data	kByteToUnit	f32_be	4			4	4	38	src/game/car_dealer.cpp,src/game/car_list.cpp,src/game/tuning_menu_pages.cpp,src/hooks/paint_swatches.cpp	
+820021C4	.rdata	data	kPositionStep,kTwentieth					4	4	29	src/game/race_overlays.cpp,src/game/type67_modes.cpp	
+820021C8	.rdata	data	kPartsShare,kSparkLift					4	4	40	src/game/garage_screen.cpp,src/game/race_overlays.cpp	
+820021CC	.rdata	text	kMessage					28	32	2	src/game/cameras.cpp	
+820021EC	.rdata	data	kDistanceStep,kScaleStep,kSmokeDriftBase					16	20	45	src/game/race_overlays.cpp,src/game/type67_modes.cpp,src/game/vinyl_editor.cpp	
+82002200	.rdata	data	kPi					4	40	32	src/game/race_overlays.cpp,src/game/type67_modes.cpp	
+82002228	.rdata	vtable	kGameFileVtable					48	48	3	src/game/file_layer.cpp	
+82002258	.rdata	vtable	kGamePathVtable					12	552	2	src/game/file_layer.cpp	
+82002480	.rdata	vtable	kCameraEffectBaseVtable					80	80	3	src/game/cameras.cpp	
+820024D0	.rdata	vtable	kVtable					76	76	2	src/game/cameras.cpp	
+8200251C	.rdata	data	kCameraEffectFieldOfView	f32_be	4			4	4	6	src/game/cameras.cpp	
+82002520	.rdata	data	kMarkerAlphaMin,kSparkSlowSpeed					4	24	32	src/game/race_overlays.cpp	
+82002538	.rdata	vtable	kAppCameraEntryVtable					88	512	1	src/game/app_start_up.cpp	
+82002738	.rdata	vtable	kAppCameraListVtable					24	36	2	src/game/cameras.cpp	
+8200275C	.rdata	data	kListBack,kSparkStrength					4	12	17	src/game/race_overlays.cpp,src/game/vinyl_editor.cpp	
+82002768	.rdata	vtable	kAppCameraCameraVtable					80	116	1	src/game/cameras.cpp	
+820027DC	.rdata	data	kValueMinusFive					4	4	2	src/game/camera_modes.cpp	
+820027E0	.rdata	data	kValueMinusThree					12	32	2	src/game/camera_modes.cpp	
+82002800	.rdata	vtable	kVtable2					8	8	1	src/game/framework.cpp	
+82002808	.rdata	vtable	kBaseVtable					16	16	2	src/game/framework.cpp	
+82002818	.rdata	vtable	kJobVtable2,kMovieListenerVtable2,kSecondVtable					8	8	9	src/game/accessories.cpp,src/game/app.h,src/game/movie_player.cpp	
+82002820	.rdata	vtable	kJobVtable,kMovieListenerVtable					32	32	9	src/game/accessories.cpp,src/game/movie_player.cpp	
+82002840	.rdata	vtable	kVtable					20	20	2	src/game/framework.cpp	
+82002854	.rdata	vtable	kStateBaseVtable					48	48	4	src/game/app_states.cpp	
+82002884	.rdata	vtable	kStateVtable					48	88	3	src/game/app.h	
+820028DC	.rdata	vtable	kFunctorVtable,kMovieHandlerVtable					12	12	13	src/game/input.cpp,src/game/movie_player.cpp	
+820028E8	.rdata	vtable	kMovieVtable					56	56	2	src/game/movie_player.cpp	
+82002920	.rdata	data	kAngleStep,kDegreesToRadians					4	32	31	src/game/race_overlays.cpp,src/game/type67_modes.cpp	
+82002940	.rdata	data	kWonScale	f32_be	4			4	20	32	src/game/type2_screens.cpp	
+82002954	.rdata	data	kBodySpeedCap					4	72	3	src/game/vehicle_setup.cpp	
+8200299C	.rdata	data	kMinusPi					4	12	17	src/game/race_overlays.cpp,src/game/type67_modes.cpp	
+820029A8	.rdata	data	kSlipCap					4	4	16	src/game/race_overlays.cpp	
+820029AC	.rdata	data	kSmokeGrowthHigh					4	16	16	src/game/race_overlays.cpp	
+820029BC	.rdata	data	kSmokeGrowthPerSpeed,kSparkSpreadScale					4	4	3	src/game/race_overlays.cpp	
+820029C0	.rdata	data		f32_be	4			4	4	4	src/game/tuning_menu_pages.cpp	
+820029C4	.rdata	data	kSmokeCountPerSpeed					4	28	8	src/game/race_overlays.cpp	
+820029E0	.rdata	data	kSparkDrop					4	8	5	src/game/race_overlays.cpp	
+820029E8	.rdata	data	kMarkerHeight,kPositionY,kSpriteRise					4	4	25	src/game/race_overlays.cpp,src/game/type67_modes.cpp	
+820029EC	.rdata	data	kSpriteRiseMiddle					4	8	24	src/game/race_overlays.cpp	
+820029F4	.rdata	data	kAmbientLevel	f32_be	4			4	24	6	src/game/rival_list.cpp	
+82002A0C	.rdata	data	kParticleSpeedMax					4	4	6	src/game/race_overlays.cpp	
+82002A10	.rdata	data	kPercent,kRatePercent,kWidest	f32_be	4			4	8	43	src/game/type2_hub.cpp,src/game/type2_screens.cpp,src/game/type67_modes.cpp	
+82002A18	.rdata	data	kDimmedAlpha,kParticleSpeedBase,kSpriteRiseFar	f32_be	4			4	20	26	src/game/race_overlays.cpp,src/game/tuning_menu_input.cpp,src/game/tuning_menu_pages.cpp	
+82002A2C	.rdata	data	kQuarterTurn					4	72	8	src/game/car_models.cpp	
+82002A74	.rdata	vtable	kCollisionObjectVtable					4	20	2	src/game/car_physics.cpp	
+82002A88	.rdata	vtable	kShapeVtable					96	100	5	src/game/collision.cpp	
+82002AEC	.rdata	data	kAxisCorners	u32_be	4			36	36	1	src/game/collision.cpp	
+82002B10	.rdata	vtable	kBoxShapeVtable					96	164	2	src/game/collision.cpp	
+82002BB4	.rdata	data	kRandomScale					4	64	11	src/game/race_overlays.cpp	
+82002BF4	.rdata	data		f32_be	4			4	28	4	src/game/tuning_menu_pages.cpp	
+82002C10	.rdata	data		f32_be	4			4	8	4	src/game/tuning_menu_pages.cpp	
+82002C18	.rdata	data	kSpinCap					4	4	8	src/game/race_overlays.cpp	
+82002C1C	.rdata	data	kMarkerAlphaMax					4	16	4	src/game/race_overlays.cpp	
+82002C2C	.rdata	data	kSparkSpeed					4	4	4	src/game/race_overlays.cpp	
+82002C30	.rdata	data	kSmokeSizeJitter,kSpriteInset					4	4	6	src/game/race_overlays.cpp	
+82002C34	.rdata	data	kSparkSpreadMax					4	76	9	src/game/race_overlays.cpp	
+82002C80	.rdata	data		f32_be	4			4	16	5	src/game/tuning_menu_pages.cpp	
+82002C90	.rdata	data		f32_be	4			4	144	9	src/game/tuning_menu_pages.cpp	
+82002D20	.rdata	data	kProjectorPassSets	ProjectorPassSet	60	3	constant kProjectorPassSetCount	4	184	1	src/game/scene.cpp	
+82002DD8	.rdata	data	kRaceDrawSetUps					256	256	1	src/game/scene.cpp	
+82002ED8	.rdata	data	kFrontEndDrawSetUp					64	64	1	src/game/scene.cpp	
+82002F18	.rdata	data	kMode8DrawSetUp					64	120	1	src/game/scene.cpp	
+82002F90	.rdata	data	kMarkerFade,kRise,kSparkSpeedScale					4	48	9	src/game/race_overlays.cpp	
+82002FC0	.rdata	data	kInner					8	20	2	src/game/scene.cpp	
+82002FD4	.rdata	data	kMetallicValueBump,kTwoShadeValueBump					4	4	3	src/game/car_dealer.cpp,src/game/car_list.cpp,src/game/type12_car_pick.cpp,src/hooks/paint_swatches.cpp	
+82002FD8	.rdata	data	kOtherValueBump,kValueBump					720	916	3	src/game/car_dealer.cpp,src/game/car_list.cpp,src/game/type12_car_pick.cpp,src/hooks/paint_swatches.cpp	
+8200336C	.rdata	vtable	kPartModelVtable					8	548	3	src/game/models.cpp	
+82003590	.rdata	data	kFarthest					4	80	5	src/game/type67_modes.cpp	
+820035E0	.rdata	data	kGauges					128	128	1	src/game/load_poll.cpp	
+82003660	.rdata	data	kPaintRecords					2168	2168	1	src/game/model.h	PaintRecords
+82003ED8	.rdata	data	kCarTires					1080	1464	1	src/game/wheel_setups.cpp	CarTires
+82004490	.rdata	data	kCarWheels,kWheelDefaults	WheelDefaults	44			4	2784	3	src/game/car_models.cpp,src/game/part_draws.cpp,src/game/wheel_setups.cpp	CarWheels
+82004F70	.rdata	vtable	kPoolNodeVtable,kPoolObjectVtable					4	4	16	src/game/scene_loaders.cpp,src/game/second_set.cpp	
+82004F74	.rdata	vtable	kCarModelVtable					4	16	2	src/game/scene_loaders.cpp	
+82004F84	.rdata	text	kNumberedFormat					8	8	4	src/game/car_models.cpp,src/game/scene_loaders.cpp	
+82004F8C	.rdata	text	kTireFL					8	60	3	src/game/car_models.cpp	
+82004FC8	.rdata	text	kNameFormat,kTextureFormat					8	20	8	src/game/car_models.cpp,src/game/scene_loaders.cpp	
+82004FDC	.rdata	text	kInteriorOnNumbered					12	12	2	src/game/scene_loaders.cpp	
+82004FE8	.rdata	text	kInteriorOn					24	24	2	src/game/scene_loaders.cpp	
+82005000	.rdata	vtable	kCockpitVtable					4	68	2	src/game/scene_loaders.cpp	
+82005044	.rdata	data	kPool4ObjectVtable					12	48	2	src/game/scene_loaders.cpp	
+82005074	.rdata	vtable	kCarPartsVtable					8	8	2	src/game/scene_loaders.cpp	
+8200507C	.rdata	data	kInteriorVtable					16	16	2	src/game/scene_loaders.cpp	
+8200508C	.rdata	text	kBodyNumbered					8	8	1	src/game/scene_loaders.cpp	
+82005094	.rdata	vtable	kTrafficCarVtable					4	4	2	src/game/scene_loaders.cpp	
+82005098	.rdata	text	kTextureSuffix					4	4	1	src/game/scene_loaders.cpp	
+8200509C	.rdata	data	kTrafficLoadError					68	68	1	src/game/scene_models.cpp	
+820050E0	.rdata	data	kWheelsVtable					24	48	2	src/game/scene_loaders.cpp	
+82005110	.rdata	vtable	kSceneCarModelVtable					4	264	2	src/game/second_set.cpp	
+82005218	.rdata	pointers	kCockpitFenderNames					12	12	1	src/game/second_set.cpp	
+82005224	.rdata	pointers	kCockpitCabinNames					8	8	2	src/game/second_set.cpp	
+8200522C	.rdata	pointers	kCockpitBonnetName					4	4	3	src/game/second_set.cpp	
+82005230	.rdata	pointers	kCockpitDoorNames					8	8	1	src/game/second_set.cpp	
+82005238	.rdata	pointers	kCockpitMirrorName					4	4	3	src/game/second_set.cpp	
+8200523C	.rdata	pointers	kCockpitHeadlightNames					32	32	1	src/game/second_set.cpp	
+8200525C	.rdata	vtable	kSceneCockpitVtable					4	884	3	src/game/second_set.cpp	
+820055D0	.rdata	pointers	kLightFrontNames					72	72	1	src/game/second_set.cpp	
+82005618	.rdata	pointers	kLightSideNames					72	72	2	src/game/second_set.cpp	
+82005660	.rdata	pointers	kLightRearNames					72	88	2	src/game/second_set.cpp	
+820056B8	.rdata	data	kTwo					8	8	37	src/game/static_init.cpp	
+820056C0	.rdata	vtable	kSceneLightsVtable					4	2372	2	src/game/second_set.cpp	
+82006004	.rdata	vtable	kScenePartsVtable					4	704	2	src/game/second_set.cpp	
+820062C4	.rdata	vtable	kSceneInteriorVtable					4	320	2	src/game/second_set.cpp	
+82006404	.rdata	vtable	kSceneTrafficVtable					4	532	2	src/game/second_set.cpp	
+82006618	.rdata	data	kSceneWheelsVtable					20	20	2	src/game/second_set.cpp	
+8200662C	.rdata	data	kKanaCells	Pair	4			4	96	1	src/game/car_models.cpp	
+8200668C	.rdata	data	kTgaTypeError					52	60	1	src/game/car_models.cpp	
+820066C8	.rdata	data	kGroups	u32_be	4	2	loop src/game/accessories.cpp:330	12	12	1	src/game/accessories.cpp	
+820066D4	.rdata	vtable	kVtable176					4	20	2	src/game/accessories.h	
+820066E8	.rdata	text	kAnchorNodeName					8	28	1	src/game/accessories.cpp	
+82006704	.rdata	vtable	kBaseVtable					12	20	2	src/game/accessories.h	
+82006718	.rdata	vtable	kVtable					12	12	2	src/game/accessories.h	
+82006724	.rdata	vtable	kPool0Vtable					12	12	1	src/game/course_scenery.cpp	
+82006730	.rdata	vtable	kPool1Vtable					12	12	1	src/game/course_scenery.cpp	
+8200673C	.rdata	vtable	kVtable					8	8	2	src/game/course_scenery.h	
+82006744	.rdata	vtable	kAreaLightsVtable					12	12	1	src/game/course_scenery.cpp	
+82006750	.rdata	vtable	kAreaModelVtable					12	12	1	src/game/course_scenery.cpp	
+8200675C	.rdata	data	kCourseSetVtable					28	196	1	src/game/course_scenery.cpp	
+82006820	.rdata	vtable	kPoolObjectVtable					24	156	2	src/game/course_scenery.cpp	
+820068BC	.rdata	data	kNoTime	u32_be	4			4	4	2	src/game/race_end.cpp,src/game/race_progress.cpp	
+820068C0	.rdata	data		u32_be	4			4	148	1	src/game/race_progress.cpp	
+82006954	.rdata	vtable	kEmpty,kEmptyHandlerVtable					8	48	14	src/game/game_modes.cpp,src/game/game_modes.h	
+82006984	.rdata	vtable	kModeMember2Vtable					12	12	5	src/game/game_modes.cpp	
+82006990	.rdata	vtable	kModeVtable					32	32	5	src/game/game_modes.cpp	
+820069B0	.rdata	text	kBankNames					12	48	2	src/game/game_modes.cpp,src/hooks/custom_music.cpp	
+820069E0	.rdata	text	kWinMusic					12	60	3	src/game/online_results.cpp	
+82006A1C	.rdata	text	kLoseMusic					12	108	3	src/game/online_results.cpp	
+82006A88	.rdata	vtable	kModesVtable					48	48	1	src/game/game_modes.cpp	
+82006AB8	.rdata	vtable	kModeMemberVtable					4	4	1	src/game/game_modes.cpp	
+82006ABC	.rdata	vtable	kChaseVtable,kObject384Vtable					8	8	4	src/game/camera_modes.cpp,src/game/game_modes.cpp	
+82006AC4	.rdata	vtable	kCockpitCameraVtable,kObject1104Vtable2					8	8	2	src/game/game_modes.cpp,src/game/race_camera.cpp	
+82006ACC	.rdata	vtable	kHoodVtable,kObject1104Vtable					8	8	2	src/game/camera_modes.cpp,src/game/game_modes.cpp	
+82006AD4	.rdata	vtable	kMember56896Vtable					8	36	2	src/game/game_modes.cpp	
+82006AF8	.rdata	vtable	kRaceModeMemberVtable					4	4	2	src/game/game_modes.cpp	
+82006AFC	.rdata	vtable	kBootModeVtable2					12	12	2	src/game/game_modes.cpp	
+82006B08	.rdata	vtable	kBootModeVtable					32	32	2	src/game/game_modes.cpp	
+82006B28	.rdata	vtable	kGarageModeVtable2					12	12	1	src/game/game_modes.cpp	
+82006B34	.rdata	vtable	kGarageModeVtable					56	56	1	src/game/game_modes.cpp	
+82006B6C	.rdata	vtable	kTitleModeVtable2					12	12	1	src/game/game_modes.cpp	
+82006B78	.rdata	vtable	kTitleModeVtable					56	56	1	src/game/game_modes.cpp	
+82006BB0	.rdata	vtable	kParkingModeVtable2					12	12	1	src/game/game_modes.cpp	
+82006BBC	.rdata	vtable	kParkingModeVtable					60	60	1	src/game/game_modes.cpp	
+82006BF8	.rdata	vtable	kMode12Vtable2					12	12	1	src/game/game_modes.cpp	
+82006C04	.rdata	vtable	kMode12Vtable					52	52	1	src/game/game_modes.cpp	
+82006C38	.rdata	vtable	kMode9Vtable2					12	12	1	src/game/game_modes.cpp	
+82006C44	.rdata	vtable	kMode9Vtable					56	56	1	src/game/game_modes.cpp	
+82006C7C	.rdata	vtable	kMode10Vtable2					12	12	1	src/game/game_modes.cpp	
+82006C88	.rdata	vtable	kMode10Vtable					56	56	1	src/game/game_modes.cpp	
+82006CC0	.rdata	vtable	kRaceModeVtable2					12	12	2	src/game/game_modes.cpp	
+82006CCC	.rdata	vtable	kRaceModeVtable					32	32	2	src/game/game_modes.cpp	
+82006CEC	.rdata	vtable	kMode8Vtable2					12	12	2	src/game/game_modes.cpp	
+82006CF8	.rdata	vtable	kMode8Vtable					48	3836	2	src/game/game_modes.cpp	
+82007BF4	.rdata	data	kFontPageAssets	u32_be	4			16	16	1	src/game/strings_and_font.cpp	FontPageAssets
+82007C04	.rdata	text	kPixelShaderProfile					12	20	2	src/game/strings_and_font.cpp	
+82007C18	.rdata	data	kFontFinalizeError					40	336	1	src/game/data_load.cpp	
+82007D68	.rdata	data	kStringFileAssets	u32_be	4			68	72	1	src/game/strings_and_font.cpp	StringFileAssets
+82007DB0	.rdata	data	kStringFileFirstIds					4	72	1	src/game/strings.h	StringIdBounds
+82007DF8	.rdata	data	kMessagesFinalizeError					44	44	2	src/game/data_load.cpp	
+82007E24	.rdata	data	kNegativeFormat					8	28	1	src/game/strings_and_font.cpp	
+82007E40	.rdata	data	kWidthFormat					12	12	2	src/game/strings_and_font.cpp	
+82007E4C	.rdata	data	kPrecisionFormat					16	16	2	src/game/strings_and_font.cpp	
+82007E5C	.rdata	data	kZeroPaddedFormat					20	20	2	src/game/strings_and_font.cpp	
+82007E70	.rdata	vtable	kInputClientVtable					64	64	3	src/game/action_mappers.cpp	
+82007EB0	.rdata	vtable	kInputClientListVtable					8	80	2	src/game/action_mappers.cpp	
+82007F00	.rdata	vtable	kRepeatVtable					8	8	1	src/game/action_mappers.cpp	
+82007F08	.rdata	vtable	kCurveVtable					8	8	1	src/game/action_mappers.cpp	
+82007F10	.rdata	vtable	kMapperVtable					64	152	2	src/game/action_mappers.cpp	
+82007FA8	.rdata	pointers	kSubmixChain					8	8	1	src/game/car_sounds.cpp	
+82007FB0	.rdata	vtable	kVtable					4	72	3	src/game/car_sounds.h	
+82007FF8	.rdata	data	kSpinScale					4	8	3	src/game/race_overlays.cpp	
+82008000	.rdata	data	kSlipScale					4	152	12	src/game/race_overlays.cpp	
+82008098	.rdata	text	kSystemBankName					28	224	1	src/game/car_sounds.cpp	
+82008178	.rdata	data	kListBottom					4	224	6	src/game/vinyl_editor.cpp	
+82008258	.rdata	vtable	kBaseVtable					132	132	2	src/game/sound_layer.h	
+820082DC	.rdata	text	kMusicCategory,kMusicCategoryName					8	8	6	src/game/menu_sounds.cpp,src/game/race_sounds.cpp,src/game/sound_cues.cpp	
+820082E4	.rdata	text	kSettingsPath					20	20	1	src/game/sound_cues.cpp	
+820082F8	.rdata	vtable	kSoundSourceVtable					9	16	2	src/game/sound_layer.h	
+82008308	.rdata	vtable	kEngineSourceVtable					16	16	2	src/game/sound_layer.h	
+82008318	.rdata	vtable	kVtable					136	136	2	src/game/sound_layer.h	
+820083A0	.rdata	data	kColors	u32_be	4			36	36	2	src/game/ui_movie_nodes.cpp	
+820083C4	.rdata	data	kEmptyText					8	240	1	src/game/ui_movie_nodes.cpp	
+820084B4	.rdata	vtable	kVtable					28	28	2	src/game/race_overlays.h	
+820084D0	.rdata	data	kParticleStrengthScale,kSparkCountScale					12	24	3	src/game/race_overlays.cpp	
+820084E8	.rdata	data	kOverlayViewports	OverlayViewport	12			72	72	2	src/game/race_overlays.cpp,src/game/race_overlays.h	
+82008530	.rdata	data	kOverlayViewportWords	u32_be	4			56	340	1	src/game/race_overlays.cpp,src/game/race_overlays.h	
+82008684	.rdata	data	kSmokeSpreadPerSpeed					4	4	2	src/game/race_overlays.cpp	
+82008688	.rdata	data	kSmokeDriftPerSpeed					4	144	1	src/game/race_overlays.cpp	
+82008718	.rdata	data	kSparkFall					4	4	1	src/game/race_overlays.cpp	
+8200871C	.rdata	data	kSparkStreakFall					4	4	1	src/game/race_overlays.cpp	
+82008720	.rdata	data	kSparkSpeedBack					4	116	1	src/game/race_overlays.cpp	
+82008794	.rdata	vtable	kPostEffectVtable					8	8	13	src/game/post_effect_objects.cpp	
+8200879C	.rdata	vtable	kTextureEffectVtable					8	8	2	src/game/post_effect_objects.cpp	
+820087A4	.rdata	vtable	kBlurEffectVtable					16	16	2	src/game/post_effect_objects.cpp	
+820087B4	.rdata	vtable	kColorFilterVtable					56	60	2	src/game/post_effect_objects.cpp	
+820087F0	.rdata	vtable	kTargetFilterVtable,kVtable					8	8	2	src/game/post_effect_objects.cpp	
+820087F8	.rdata	vtable	kMotionBlurVtable					8	8	2	src/game/post_effect_objects.cpp	
+82008800	.rdata	vtable	kGlowVtable					96	96	2	src/game/post_effect_objects.cpp	
+82008860	.rdata	data	kRowsBottom					4	88	6	src/game/type2_hub.cpp	
+820088B8	.rdata	data	kBranchMaskLists					16	144	3	src/game/ai_drivers.cpp	
+82008948	.rdata	data	kMainRoadMasks	u32_be	4			8	8	1	src/game/track_route.cpp	
+82008950	.rdata	data	kPreferredSections	PreferredSectionList				768	876	1	src/game/ai_drivers.cpp	
+82008CBC	.rdata	data	kLocationGroups	i16_be	2			20	20	2	src/game/race_event.cpp	
+82008CD0	.rdata	data	kModeIds	i32_be	4			12	12	2	src/game/race_event.cpp	
+82008CDC	.rdata	data	kKind25Word	i32_be	4			4	96	1	src/game/race_event.cpp	
+82008D3C	.rdata	data	kModeMasks	i32_be	4			12	12	1	src/game/race_event.cpp	
+82008D48	.rdata	data	kGroupCaps	i16_be	2			8	8	1	src/game/race_event.cpp	
+82008D50	.rdata	data	kGroupMinLevels	int8_t	1			12	92	1	src/game/race_event.cpp	
+82008DAC	.rdata	data	kBlendTable	u32_be	4			20	52	1	src/game/scenery_lists.cpp	
+82008DE0	.rdata	data	kProfileSettingIds			26	constant kProfileSettingCount	104	244	3	src/game/system_events.cpp	
+82008ED4	.rdata	data	kNotHostingText					68	68	1	src/game/network.cpp	
+82008F18	.rdata	data	kNoPeersText					112	112	1	src/game/network.cpp	
+82008F88	.rdata	data	kRejectedText					40	40	1	src/game/network.cpp	
+82008FB0	.rdata	data	kRefusedText					72	72	1	src/game/network.cpp	
+82008FF8	.rdata	data	kAddressText					80	152	1	src/game/network.cpp	
+82009090	.rdata	data	kRegisterFailedText					68	68	1	src/game/network.cpp	
+820090D4	.rdata	data	kStartFailedText					48	48	1	src/game/network.cpp	
+82009104	.rdata	data	kEndFailedText					44	64	1	src/game/network.cpp	
+82009144	.rdata	data	kSignInErrorTitle					20	20	1	src/game/system_events.cpp	
+82009158	.rdata	data	kSignInErrorText					148	172	1	src/game/system_events.cpp	
+82009204	.rdata	text	kWaitingCourseText					20	20	1	src/game/race_loading.cpp	
+82009218	.rdata	text	kWaitingDrawText					28	52	1	src/game/race_loading.cpp	
+8200924C	.rdata	data	kChaseAngles	f32_be	4			20	132	1	src/game/camera_modes.cpp	ChaseAngles
+820092D0	.rdata	vtable	kBuffer28Vtable,kPathBufferVtable					4	4	4	src/game/camera_modes.cpp,src/game/game_modes.cpp	
+820092D4	.rdata	vtable	kAdjusted					4	12	12	src/game/game_modes.h	
+820092E0	.rdata	data	kIntroAngle					8	16	2	src/game/camera_modes.cpp	
+820092F0	.rdata	vtable	kMember13360Vtable,kTvVtable					8	8	2	src/game/camera_modes.cpp,src/game/game_modes.cpp	
+820092F8	.rdata	vtable	kIntroVtable,kMember67760Vtable					8	32	2	src/game/camera_modes.cpp,src/game/game_modes.cpp	
+82009318	.rdata	data	kBodyKits	BodyKitEntry	24			864	1656	1	src/game/car_makers.cpp	BodyKits
+82009990	.rdata	data	kAeroSets	AeroSetEntry	24			1008	1128	1	src/game/stand_models.cpp	AeroSets
+82009DF8	.rdata	data	kZoomScale					4	8	5	src/game/type67_modes.cpp	
+82009E00	.rdata	data	kNewtonMetersToKgf,kTorqueScale	f32_be	4			4	16	8	src/game/car_list.cpp,src/game/garage_screen.cpp,src/game/type12_car_pick.cpp,src/game/type2_hub.cpp	
+82009E10	.rdata	data	kDistance					8	8	1	src/game/type67_modes.cpp	
+82009E18	.rdata	data	kFieldOfViewAngle					8	8	1	src/game/type67_modes.cpp	
+82009E20	.rdata	data	kPitch					4	4	1	src/game/type67_modes.cpp	
+82009E24	.rdata	data	kPositionX					20	1108	1	src/game/type67_modes.cpp	
+8200A278	.rdata	data	kBasePriceShare					4	52	2	src/game/garage_screen.cpp	
+8200A2AC	.rdata	data	kSaleDistances					4	32	1	src/game/garage_screen.cpp	
+8200A2CC	.rdata	data	kSaleFactors					4	100	1	src/game/garage_screen.cpp	
+8200A330	.rdata	data	kVtable					12	360	57	src/game/game_modes.h	
+8200A498	.rdata	data	kCategories	i32_be	4			144	300	3	src/game/options_page_steps.cpp,src/game/options_pages.cpp	OptionsCategories
+8200A5C4	.rdata	text	kDefaultCategory					8	1820	1	src/game/menu_sounds.cpp	
+8200ACE0	.rdata	data	kInteriorMarks	Mark				4	2060	1	src/game/tuning_menu_pages.cpp	
+8200B4EC	.rdata	data		f32_be	4			4	4	8	src/game/tuning_menu_pages.cpp	
+8200B4F0	.rdata	data		f32_be	4			4	4	2	src/game/tuning_menu_pages.cpp	
+8200B4F4	.rdata	data		f32_be	4			20	20	2	src/game/tuning_menu_pages.cpp	
+8200B508	.rdata	data	kStickerGroups	StickerGroup				4	72	2	src/game/sticker_editor.cpp	StickerGroups
+8200B550	.rdata	data	kStickerKinds	i32_be	4			4	248	5	src/game/sticker_editor.cpp	
+8200B648	.rdata	data	kAreaLayouts					2944	2944	1	src/game/sticker_editor.cpp	AreaLayouts
+8200C1C8	.rdata	data	kAreaBounds	AreaBounds				4	172	1	src/game/sticker_editor.cpp	
+8200C274	.rdata	data	kLastAngle					20	20	3	src/game/vinyl_editor.cpp	
+8200C288	.rdata	data	kPageLayouts	TuningLayout	16			736	736	1	src/game/vinyl_editor.cpp	PageLayouts
+8200C568	.rdata	data	kLayerBounds	LayerBounds	16			4	832	1	src/game/vinyl_editor.cpp	
+8200C8A8	.rdata	data	kPauseItems	i32_be	4			216	228	3	src/game/pause_menu.cpp	PauseItems
+8200C98C	.rdata	data	kPauseFinalizeError					32	52	1	src/game/pause_menu.cpp	
+8200C9C0	.rdata	data	kPauseItems	i32_be	4			48	60	3	src/game/split_pause_menu.cpp	
+8200C9FC	.rdata	data	kSplitPauseFinalizeError					44	44	1	src/game/race_screens.cpp	
+8200CA28	.rdata	data	kLogoRecords	LogoRecord	12			304	304	1	src/game/camera_modes.cpp	LogoRecords
+8200CB58	.rdata	data	kLogoTextures	u32_be	4			184	696	1	src/game/camera_modes.cpp	RivalLogoTextures
+8200CE10	.rdata	data	kMovieAssets	u32_be	4	23	loop src/game/race_hud_object.cpp:2077	92	108	1	src/game/race_hud_object.cpp	RaceMovieAssets
+8200CE7C	.rdata	data	kFinalizeError					52	52	1	src/game/race_hud_object.cpp	
+8200CEB0	.rdata	data	kTachCurves					112	336	1	src/game/race_hud_object.cpp	TachCurves
+8200D000	.rdata	data	kBoostCurve					112	112	1	src/game/race_hud_object.cpp	BoostCurve
+8200D070	.rdata	data	kTachFaces	TachFaces	16			4	1152	1	src/game/race_hud_object.cpp	TachFaces
+8200D4F0	.rdata	data	kSignColors	i32_be	4			4	24	1	src/game/race_hud_object.cpp	SignColors
+8200D508	.rdata	data	kSignPanels	SignPanels	12			384	7560	1	src/game/race_hud_object.cpp	SignPanels
+8200F290	.rdata	data	kCourseSignFlags					312	312	1	src/game/race_hud_object.cpp	
+8200F3C8	.rdata	text	kItemDebugText					16	64	1	src/game/race_hud_object.cpp	
+8200F408	.rdata	data	kSplitTachCurves					112	336	1	src/game/race_hud_object.cpp	SplitTachCurves
+8200F558	.rdata	data	kSplitTachFaces	TachFaces	16			4	1160	1	src/game/race_hud_object.cpp	SplitTachFaces
+8200F9E0	.rdata	data	kAltTachCurves					112	336	1	src/game/race_hud_object.cpp	AltTachCurves
+8200FB30	.rdata	data	kAltBoostCurve					112	112	1	src/game/race_hud_object.cpp	AltBoostCurve
+8200FBA0	.rdata	data	kAltTachFaces	TachFaces	16			4	1204	1	src/game/race_hud_object.cpp	AltTachFaces
+82010054	.rdata	data	kResultFinalizeError					32	140	1	src/game/race_screens.cpp	
+820100E0	.rdata	data	kMenuItems	i32_be	4			112	124	5	src/game/after_race_menu.cpp	
+8201015C	.rdata	data	kFinalizeError					36	172	1	src/game/after_race_menu.cpp	
+82010208	.rdata	data	kTimeAttackFinalizeError					60	60	2	src/game/race_screens.cpp	
+82010244	.rdata	data	kVsFinalizeError					44	500	1	src/game/race_screens.cpp	
+82010438	.rdata	data	kAnimationTimes	u32_be	4			4	416	4	src/game/location_screen.cpp	
+820105D8	.rdata	vtable	kType6PanelScreenVtable					88	88	2	src/game/screen_constructors.cpp,src/game/type67_panels.cpp	
+82010630	.rdata	vtable	kPanelGroupVtable					4	4	7	src/game/screen_constructors.cpp,src/game/type67_panels.cpp	
+82010634	.rdata	vtable	kPanel6CVtable,kVtable					16	16	2	src/game/screen_constructors.cpp	
+82010644	.rdata	data	kPanelGroupBaseVtable,kPanelVtable					20	28	7	src/game/car_list.cpp,src/game/screen_constructors.cpp	
+82010660	.rdata	vtable	kType6ListScreenVtable					132	132	2	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+820106E4	.rdata	vtable	kPowerGraphScreenBaseVtable					16	16	2	src/game/type67_modes.cpp	
+820106F4	.rdata	vtable	kMode6Vtable2					12	12	1	src/game/game_modes.cpp	
+82010700	.rdata	vtable	kMode6Vtable					32	32	1	src/game/game_modes.cpp	
+82010720	.rdata	vtable	kType6Screen52692Vtable					16	16	1	src/game/screen_constructors.cpp	
+82010730	.rdata	vtable	kType6ScreensVtable					8	8	2	src/game/screen_constructors.cpp,src/game/type67_modes.cpp	
+82010738	.rdata	vtable	kType6NodeScreenVtable					112	200	3	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82010800	.rdata	vtable	kPanelGroup8Vtable					4	4	1	src/game/type8_panel_screen.cpp	
+82010804	.rdata	vtable	kPanelVtable,kVtable					4	4	3	src/game/static_init.cpp,src/game/type8_panel_screen.cpp	
+82010808	.rdata	data	kPanel8CVtable					36	64	1	src/game/type8_panel_screen.cpp	
+82010848	.rdata	data	kColorItemStrings	u32_be	4			36	36	1	src/game/type8_lists.cpp	
+8201086C	.rdata	data	kColorDetailStrings	u32_be	4			32	32	1	src/game/type8_lists.cpp	
+8201088C	.rdata	data	kColorLabelStrings	u32_be	4	3	loop src/game/type8_lists.cpp:938	12	12	1	src/game/type8_lists.cpp	
+82010898	.rdata	data	kColorItems	ColorItem	28	9	constant kColorItemCount	8	272	4	src/game/type8_lists.cpp	
+820109A8	.rdata	vtable	kVtable					128	128	1	src/game/type8_mode.h	
+82010A28	.rdata	data	kCourseStrings	u32_be	4			32	32	1	src/game/type8_lists.cpp	
+82010A48	.rdata	data	kCourseRecords	u32_be	4			128	256	1	src/game/type8_lists.cpp	
+82010B48	.rdata	vtable	kType7PanelScreenVtable					84	84	2	src/game/screen_constructors.cpp,src/game/type67_panels.cpp	
+82010B9C	.rdata	data	kPanel7CVtable					36	52	2	src/game/car_list.cpp,src/game/screen_constructors.cpp	
+82010BD0	.rdata	vtable	kType7ListScreenVtable					52	136	2	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82010C58	.rdata	vtable	kMode7Vtable2					12	12	1	src/game/game_modes.cpp	
+82010C64	.rdata	vtable	kMode7Vtable					32	32	1	src/game/game_modes.cpp	
+82010C84	.rdata	vtable	kType7Screen42352Vtable					16	16	1	src/game/screen_constructors.cpp	
+82010C94	.rdata	data	kType7ScreensVtable					16	16	2	src/game/screen_constructors.cpp,src/game/type67_modes.cpp	
+82010CA4	.rdata	vtable	kNodeBaseVtable,kNodeTableVtable					8	8	3	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82010CAC	.rdata	vtable	kPairedNodeTableVtable					8	8	1	src/game/screen_constructors.cpp	
+82010CB4	.rdata	data	kColorNodeTableVtable					20	20	1	src/game/screen_constructors.cpp	
+82010CC8	.rdata	vtable	kPanelSetInterfaceVtable					76	76	3	src/game/car_list.cpp	
+82010D14	.rdata	vtable	kGroupHolderVtable					32	32	2	src/game/type67_panels.cpp	
+82010D34	.rdata	vtable	kGroupPairVtable					32	32	1	src/game/screen_constructors.cpp	
+82010D54	.rdata	vtable	kSingleGroupVtable					32	32	1	src/game/type67_panels.cpp	
+82010D74	.rdata	vtable	kPanelSetBaseVtable					4	4	2	src/game/car_list.cpp,src/game/screen_constructors.cpp	
+82010D78	.rdata	vtable	kSinglePanelSetVtable					80	80	2	src/game/car_list.cpp,src/game/screen_constructors.cpp	
+82010DC8	.rdata	vtable	kPanelSetPairVtable					80	80	2	src/game/car_list.cpp	
+82010E18	.rdata	vtable	kMachineScreenBaseVtable,kMachineScreenVtable					88	88	2	src/game/screen_constructors.cpp,src/game/type67_panels.cpp	
+82010E70	.rdata	data	kCarPanelBaseVtable,kPanelCBaseVtable					56	88	3	src/game/car_list.cpp,src/game/screen_constructors.cpp	
+82010EC8	.rdata	vtable	kListScreenVtable					100	100	3	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82010F2C	.rdata	vtable	kPartBaseVtable					36	36	2	src/game/type67_lists.cpp	
+82010F50	.rdata	vtable	kListPartBaseVtable					44	44	1	src/game/screen_constructors.cpp	
+82010F7C	.rdata	vtable	kInnerBaseVtable,kListPartInnerBaseVtable					36	36	3	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82010FA0	.rdata	data	kInnerSelectionAnimations	u32_be	4			8	8	2	src/game/type67_lists.cpp	
+82010FA8	.rdata	vtable	kInnerVtable,kListPartInnerVtable					28	28	2	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82010FC4	.rdata	vtable	kListPartVtable,kPartVtable					52	52	2	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82010FF8	.rdata	data	kColorReadyAnimations	i32_be	4			4	24	1	src/game/type8_list_parts.cpp	
+82011010	.rdata	data	kColorOpeningAnimations	i32_be	4			4	24	1	src/game/type8_list_parts.cpp	
+82011028	.rdata	data	kColorShownLoopsA	i32_be	4			4	16	1	src/game/type8_list_parts.cpp	
+82011038	.rdata	data	kColorShownLoopsB	i32_be	4			4	16	1	src/game/type8_list_parts.cpp	
+82011048	.rdata	data	kColorItemAnimations	i32_be	4			8	24	1	src/game/type8_list_parts.cpp	
+82011060	.rdata	data	kColorSideAnimations	i32_be	4			4	16	1	src/game/type8_list_parts.cpp	
+82011070	.rdata	data	kColorNumberLoops	i32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+82011078	.rdata	data	kColorReadyLoops	i32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+82011080	.rdata	data	kColorScenes	i32_be	4			8	96	1	src/game/type8_list_parts.cpp	
+820110E0	.rdata	data	kPlayerReadyAnimations	i32_be	4			4	16	1	src/game/type8_list_parts.cpp	
+820110F0	.rdata	data	kPlayerOpeningAnimations	i32_be	4			4	16	1	src/game/type8_list_parts.cpp	
+82011100	.rdata	data	kPlayerShownLoops	i32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+82011108	.rdata	data	kPlayerOtherShownLoops	i32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+82011110	.rdata	data	kPlayerItemAnimations	i32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+82011118	.rdata	data	kPlayerOtherItemAnimations	i32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+82011120	.rdata	data	kPlayerSettingAnimations	i32_be	4			4	16	1	src/game/type8_list_parts.cpp	
+82011130	.rdata	data	kPlayerReadyLoops	i32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+82011138	.rdata	data	kPlayerScenes	i32_be	4			8	88	1	src/game/type8_list_parts.cpp	
+82011190	.rdata	vtable	kColorListScreenVtable					120	120	2	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82011208	.rdata	vtable	kNodeListScreenVtable					112	112	2	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82011278	.rdata	vtable	kTitledListScreenVtable					112	240	3	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82011368	.rdata	vtable	kNodeScreenVtable					100	200	2	src/game/screen_constructors.cpp,src/game/type67_lists.cpp	
+82011430	.rdata	data	kRowHelp	u32_be	4			28	56	3	src/game/type12_screens.cpp	
+82011468	.rdata	text	kNoWins					8	8	1	src/game/online_sessions.cpp	
+82011470	.rdata	text	kNoAverage					8	8	1	src/game/online_sessions.cpp	
+82011478	.rdata	text	kNoPoints					8	8	1	src/game/online_sessions.cpp	
+82011480	.rdata	data	kNoRaces					4	64	7	src/game/online_sessions.cpp	
+820114C0	.rdata	data	kNoRematchText					56	560	1	src/game/online_results.cpp	
+820116F0	.rdata	vtable	kMember					4	208	69	src/game/game_modes.h	
+820117C0	.rdata	vtable	kZoneVtables					12	984	1	src/game/track_zones.cpp	
+82011B98	.rdata	text	kSavePath	char	1			20	20	4	src/game/save_interface.cpp	
+82011BAC	.rdata	data	kSaveNameFormat					48	48	1	src/game/save_interface.cpp	
+82011BDC	.rdata	data	kSaveNameText					20	20	1	src/game/save_interface.cpp	
+82011BF0	.rdata	data	kBlankDisplayName					8	8	1	src/game/save_interface.cpp	
+82011BF8	.rdata	data	kReplayDisplayFormat					68	68	1	src/game/save_interface.cpp	
+82011C3C	.rdata	data	kReplayDataText					24	24	1	src/game/save_interface.cpp	
+82011C54	.rdata	text	kReplayNameFormat					52	520	2	src/game/save_interface.cpp	
+82011E5C	.rdata	data	kKind4113Text					12	656	2	src/game/race_loading.cpp	
+820120EC	.rdata	data	kRequestTextC					12	12	1	src/game/race_loading.cpp	
+820120F8	.rdata	data	kRequestTextB					40	40	1	src/game/race_loading.cpp	
+82012120	.rdata	data	kRequestTextA					12	12	1	src/game/race_loading.cpp	
+8201212C	.rdata	text	kOutOfRangeText					36	1220	1	src/game/race_loading.cpp	
+820125F0	.rdata	vtable	kListVtable					8	2720	3	src/game/archive.cpp	
+82013090	.rdata	data	kMainReturnedText					248	248	1	src/game/start_up.cpp	
+82013188	.rdata	data	kFormatTable,kTextureFormats	FormatInfo				1	204	9	src/renderer/device_resolves.cpp,src/renderer/device_resources.cpp	
+82013254	.rdata	data	kPrimaryStartWords	u32_be	4			4	204	1	src/renderer/device_create.cpp	
+82013320	.rdata	data	kWholeViewport					24	24	3	src/renderer/device_resolves.cpp	
+82013338	.rdata	data	kWholeScissor					16	16	2	src/renderer/device_resolves.cpp	
+82013348	.rdata	data	kAnisotropyTable	u32_be	4			72	104	3	src/renderer/device.cpp,src/renderer/device_calls.cpp	
+820133B0	.rdata	data	kTexCoordSizes	uint8_t	1			4	2112	1	src/renderer/device_create.cpp	
+82013BF0	.rdata	data	kTrainingFailedText					92	112	1	src/renderer/device_create.cpp	
+82013C60	.rdata	data	kFormatBytesTable					64	144	1	src/renderer/device_draws.cpp	
+82013CF0	.rdata	data	kColorToTextureFormat					16	128	1	src/renderer/device_resolves.cpp	
+82013D70	.rdata	data	kChannelBits					4	4	1	src/renderer/device_resolves.cpp	
+82013D74	.rdata	data	kAlphaBits					4	208	1	src/renderer/device_resolves.cpp	
+82013E44	.rdata	text	kUnnamedCapture					20	20	1	src/renderer/device_present.cpp	
+82013E58	.rdata	data	kCrashDumpText					196	196	1	src/renderer/device_present.cpp	
+82013F1C	.rdata	text	kCaptureTag					8	8	1	src/renderer/device_present.cpp	
+82013F24	.rdata	text	kCrashDumpCapture					16	16	1	src/renderer/device_present.cpp	
+82013F34	.rdata	text	kPerformanceCaptureFile					684	876	1	src/renderer/device_present.cpp	
+820142A0	.rdata	data	kEngineTable1					1152	1152	1	src/renderer/device_create.cpp	
+82014720	.rdata	data	kEngineTable2					9216	9220	1	src/renderer/device_create.cpp	
+82016B24	.rdata	vtable	kCaptureRecorderVtable					44	4836	2	src/renderer/device_present.cpp	
+82017E08	.rdata	vtable	kBufferVtable					28	20328	2	src/game/shader_compile.cpp	
+8201CD70	.rdata	data	kBufferId					1	32	1	src/game/shader_compile.cpp	
+8201CD90	.rdata	data	kUnknownId					1	65536	2	src/game/shader_compile.cpp	
+82038620	.rdata	vtable	kImageCodecVtable					16	61296	2	src/game/texture_compression.cpp	
+82047590	.rdata	vtable	kDriverClientBaseVtable,kVoiceRootVtable					20	332	18	src/audio/native_audio.cpp,src/game/xaudio.cpp	
+820476DC	.rdata	vtable	kObjectBaseVtable					4	348	9	src/game/xaudio.cpp	
+82047838	.rdata	vtable	kAllocatorVtable					24	24	5	src/game/xaudio.cpp	
+82047850	.rdata	vtable	kAllocatorInterfaceVtable					20	144	2	src/game/xaudio.cpp	
+820478E0	.rdata	vtable	kRenderDriverClientVtable					28	28	3	src/audio/native_audio.cpp	
+820478FC	.rdata	vtable	kRenderDriverVtable					40	40	3	src/audio/native_audio.cpp	
+82047924	.rdata	vtable	kMatrixInterfaceVtable					28	28	2	src/game/xaudio.cpp	
+82047940	.rdata	vtable	kMatrixVtable					64	64	2	src/game/xaudio.cpp	
+82047980	.rdata	vtable	kXAudioCodecBaseVtable					88	88	3	src/game/xaudio.cpp	
+820479D8	.rdata	vtable	kXAudioCodecVtable					40	48	3	src/game/xaudio.cpp	
+82047A08	.rdata	vtable	kVoiceOutputsVtable					96	3600	2	src/game/xaudio.cpp	
+82048818	.rdata	vtable	kCodecBaseVtable					88	65536	3	src/game/xaudio.cpp	
+82064308	.rdata	vtable	kChatMode,kChatModeWord	u32_be	4			4	4	8	src/game/network.cpp,src/game/voice.cpp	
+8206430C	.rdata	vtable	kLoopbackMode					4	19044	2	src/game/network.cpp	
+82068D70	.rdata	data	kDeclarationError					44	44	1	src/game/models.cpp	
+82068D9C	.rdata	data	kSkinPoolFullMessage					20	20	1	src/game/accessories.cpp	
+82068DB0	.rdata	data	kDynamicHeadersError					12	12	1	src/game/models.cpp	
+82068DBC	.rdata	data	kDynamicSpaceError					20	20	1	src/game/models.cpp	
+82068DD0	.rdata	text	kFontTextureName					8	8	1	src/game/framework.cpp	
+82068DD8	.rdata	vtable	kStreamVtable					24	24	2	src/game/file_layer.cpp	
+82068DF0	.rdata	text	kWriteFailed					44	44	1	src/game/file_layer.cpp	
+82068E1C	.rdata	text	kFileLineFormat,kSourceLineFormat,kWhereFormat					8	8	9	src/game/file_layer.cpp,src/game/platform_objects.cpp,src/game/scenery_lists.cpp,src/game/sound_cues.cpp	
+82068E24	.rdata	text	kFileSource					24	24	1	src/game/file_layer.cpp	
+82068E3C	.rdata	vtable	kFileVtable					36	36	1	src/game/file_layer.cpp	
+82068E60	.rdata	vtable	kVtable					4	4	3	src/game/command_list.h	
+82068E64	.rdata	data	kChunkOpenMessage					36	36	1	src/game/command_list.cpp	
+82068E88	.rdata	data	kListFullMessage					28	28	4	src/game/command_list.cpp	
+82068EA4	.rdata	vtable	kInputProcessorVtable					8	2612	3	src/game/input.cpp	
+820698D8	.rdata	vtable	kVideoOutputVtable					4	4	3	src/game/video_output.cpp	
+820698DC	.rdata	data	kEventFailed					28	28	1	src/game/platform_objects.cpp	
+820698F8	.rdata	text	kEventSource					24	24	1	src/game/platform_objects.cpp	
+82069910	.rdata	vtable	kVtable					8	8	3	src/game/platform_objects.h	
+82069918	.rdata	data	kAddWarning					44	44	1	src/game/render_queue.cpp	
+82069944	.rdata	data	kConstantTypeWarning					36	40	2	src/game/render_commands.cpp,src/game/render_queue.cpp	
+8206996C	.rdata	vtable	kVtable					40	40	2	src/game/render_queue.h	
+82069994	.rdata	data	kPrimitiveElements					48	48	1	src/game/render_queue.cpp	
+820699C4	.rdata	vtable	kLogicalPadBaseVtable,kPadBaseVtable					8	8	3	src/game/input.cpp	
+820699CC	.rdata	vtable	kLogicalPadVtable					8	8	1	src/game/input.cpp	
+820699D4	.rdata	vtable	kPhysicalPadVtable					8	12	2	src/game/input.cpp	
+820699E0	.rdata	vtable	kInputProcessorBaseVtable					8	12	3	src/game/input.cpp	
+820699EC	.rdata	vtable	kAsyncFileVtable					48	48	3	src/game/file_layer.cpp	
+82069A1C	.rdata	vtable	kPathVtable					12	12	3	src/game/file_layer.cpp	
+82069A28	.rdata	text	kPlainFormat					12	12	1	src/game/file_layer.cpp	
+82069A34	.rdata	text	kPlain2Format					12	12	1	src/game/file_layer.cpp	
+82069A40	.rdata	text	kFoldersFormat					20	48	1	src/game/file_layer.cpp	
+82069A70	.rdata	vtable	kVtable					32	32	2	src/game/movie_player.cpp	
+82069A90	.rdata	vtable	kPoolNodeVtable					4	4	2	src/game/scene_loaders.cpp	
+82069A94	.rdata	vtable	kVtable					48	48	3	src/game/model.h	
+82069AC4	.rdata	data	kReserveMessage					24	24	1	src/game/scenery_lists.cpp	
+82069ADC	.rdata	text	kSourceFile					28	28	1	src/game/scenery_lists.cpp	
+82069AF8	.rdata	vtable	kModelVtable					8	8	2	src/game/models.cpp	
+82069B00	.rdata	data	kVertexCountError					44	44	1	src/game/morph.cpp	
+82069B2C	.rdata	data	kVertexFormatError					48	48	1	src/game/morph.cpp	
+82069B5C	.rdata	data	kVertexAllocError					36	36	1	src/game/shader_objects.cpp	
+82069B80	.rdata	data	kPixelAllocError					36	40	1	src/game/shader_objects.cpp	
+82069BA8	.rdata	data	kPhysicalAllocError					32	32	1	src/game/models.cpp	
+82069BC8	.rdata	data	kVersionError					20	20	1	src/game/models.cpp	
+82069BDC	.rdata	data	kNoMemoryMessage					36	36	1	src/game/models.cpp	
+82069C00	.rdata	data	kNotXprMessage					32	32	1	src/game/models.cpp	
+82069C20	.rdata	data	kBoxEmptyMax	f32_be	4			4	4	1	src/game/models.cpp	
+82069C24	.rdata	data	kBoxEmptyMin	f32_be	4			4	52	1	src/game/models.cpp	
+82069C58	.rdata	data	kJisToUnicode	u16_be	2			17672	17672	1	src/game/text_encoding.cpp	
+8206E160	.rdata	vtable	kClientNodeVtable					64	64	3	src/game/action_mappers.cpp	
+8206E1A0	.rdata	vtable	kClientListVtable					8	24	3	src/game/action_mappers.cpp	
+8206E1B8	.rdata	pointers	kXAudioEffectTable					8	8	1	src/game/sound_cues.cpp	
+8206E1C0	.rdata	vtable	kXAudioVoiceTable					84	128	1	src/game/sound_cues.cpp	
+8206E240	.rdata	data	kXAudioInitializeError					36	36	1	src/game/sound_cues.cpp	
+8206E264	.rdata	text	kEngineSourceFile					36	36	6	src/game/sound_cues.cpp	
+8206E288	.rdata	data	kWaveBankError					44	44	2	src/game/sound_cues.cpp	
+8206E2B4	.rdata	data	kSoundBankError					36	36	2	src/game/sound_cues.cpp	
+8206E2D8	.rdata	data	kEngineInitializeError					40	3292	1	src/game/sound_cues.cpp	
+8206EFB4	.rdata	vtable	kVtable					24	24	3	src/game/model_animation.h	
+8206EFCC	.rdata	data	kDeclarationError					40	112	1	src/game/model_animation.cpp	
+8206F03C	.rdata	data		f32_be	4			8	52	1	src/game/static_init.cpp	
+8206F070	.rdata	data		f32_be	4			4	4	1	src/game/static_init.cpp	
+8206F074	.rdata	data		f32_be	4			4	52	1	src/game/static_init.cpp	
+8206F0A8	.rdata	text	kStringTooLong					16	128	1	src/game/c_runtime_exit.cpp	
+8206F128	.rdata	text	kBadStringPosition					24	84	1	src/game/c_runtime_exit.cpp	
+8206F17C	.rdata	vtable	kFloatSetUpPointer					4	4	1	src/game/start_up.cpp	
+8206F180	.rdata	vtable	kThreadStartHook					4	3184	1	src/game/c_runtime_init.cpp	
+8206FDF0	.rdata	text	kExponentTemplate					8	1324	1	src/game/c_runtime_format.cpp	
+8207031C	.rdata	data	kNullWideText					16	16	0	src/game/c_runtime_format.cpp	
+8207032C	.rdata	text	kNullText					8	20	0	src/game/c_runtime_format.cpp	
+82070340	.rdata	data	kFormatTable	uint8_t	1			96	4032	2	src/game/c_runtime_format.cpp	
+82071300	.rdata	text	kQuietNaNText					8	3720	1	src/game/c_runtime_format.cpp	
+82072188	.rdata	vtable	kEventVtable					4	208	28	src/game/xact.cpp	
+82072258	.rdata	data	kGainTable	f32_be	4			1024	1264	2	src/game/xact_runtime.cpp	
+82072748	.rdata	vtable	kSimpleCueVtable					140	400	3	src/game/xact_runtime.cpp	
+820728D8	.rdata	vtable	kVtable					84	96	2	src/game/xact_runtime.cpp	
+82072938	.rdata	vtable	kWaveBankVtable					60	6084	2	src/game/xact_runtime.cpp	
+820740FC	.rdata	data	kBadAllocThrowInfo					16	232	1	src/game/heap.cpp	
+825F0000	.data	initial values	kSystemInitializers					12	16	1	src/game/start_up.h	
+825F0010	.data	initial values	kStaticInitializers					616	620	1	src/game/start_up.h	
+825F027C	.data	initial values	kRuntimeInitializers					12	116	1	src/game/start_up.h	
+825F02F0	.data	initial values	kWorkerPoolMode	u32_be	4			20	20	4	src/game/framework.cpp	
+825F0304	.data	initial values	kNoUserName	u32_be	4			36	36	1	src/game/users_and_save_slots.cpp	
+825F0328	.data	initial values	kReadErrorScreen					4	4	4	src/game/app_start_up.cpp	
+825F032C	.data	initial values	kReadErrorApp	u32_be	4			8	8	2	src/game/app_start_up.cpp	
+825F0334	.data	initial values	kTiling	u32_be	4			4	1800	2	src/game/app_start_up.cpp	
+825F0A3C	.data	initial values	kBillboardVertexSource					12	12	1	src/game/app_start_up.cpp	
+825F0A48	.data	initial values	kBillboardPixelSource					4	4	1	src/game/app_start_up.cpp	
+825F0A4C	.data	initial values	kBillboardElements					56	56	1	src/game/app_start_up.cpp	
+825F0A84	.data	initial values	kBuildDatHandle	u32_be	4			4	4	3	src/game/archive.cpp	
+825F0A88	.data	initial values	kCrsDatHandle	u32_be	4			4	4	3	src/game/archive.cpp	
+825F0A8C	.data	initial values	kCallbackSerial	u32_be	4			4	4	2	src/game/archive.cpp	
+825F0A90	.data	initial values	kBuildCountCopy	u32_be	4			16	16	1	src/game/archive.cpp	
+825F0AA0	.data	initial values	kCrsCountCopy	u32_be	4			16	16	1	src/game/archive.cpp	
+825F0AB0	.data	initial values	kLooseFiles	LooseFile	8			8	128	1	src/game/archive.cpp	
+825F0B30	.data	initial values	kLoaderFunctor	LoaderFunctor				4	52	2	src/game/archive.cpp	
+825F0B64	.data	initial values	kActionSettingsIndex					4	4	1	src/game/input.h	
+825F0B68	.data	initial values	kActionSettings					4	100	1	src/game/input.h	
+825F0BCC	.data	initial values	kMovieNames	u32_be	4			216	216	1	src/game/movie_player.cpp	
+825F0CA4	.data	initial values	kEngineInertiaScale	f32_be	4			8	8	1	src/game/vehicle_setup.cpp	
+825F0CAC	.data	initial values		f32_be	4			4	4	1	src/game/vehicle_step.cpp	
+825F0CB0	.data	initial values		f32_be	4			4	4	1	src/game/vehicle_step.cpp	
+825F0CB4	.data	initial values	kLongForce	TireCoefficients				16	16	2	src/game/vehicle_step.cpp	
+825F0CC4	.data	initial values	kSideForce	TireCoefficients				16	16	1	src/game/vehicle_step.cpp	
+825F0CD4	.data	initial values	kGripByLoad	TireCoefficients				20	20	1	src/game/vehicle_step.cpp	
+825F0CE8	.data	initial values	kCounterSteerSpin	f32_be	4			4	4	1	src/game/vehicle_step.cpp	
+825F0CEC	.data	initial values	kCounterSteerSlip	f32_be	4			24	24	1	src/game/vehicle_step.cpp	
+825F0D04	.data	initial values	kEdgeStarts	u32_be	4			48	48	2	src/game/collision.cpp	
+825F0D34	.data	initial values	kEdgeEnds	u32_be	4			60	60	2	src/game/collision.cpp	
+825F0D70	.data	initial values	kEdgeFaceFactors	Vector	16			196	196	1	src/game/collision.cpp	
+825F0E34	.data	initial values	kImpulseScale	f32_be	4			12	12	1	src/game/collision.cpp	
+825F0E40	.data	initial values	kPushOutTests					36	36	1	src/game/collision.cpp	
+825F0E64	.data	initial values	kImpactTests					52	52	1	src/game/collision.cpp	
+825F0E98	.data	initial values	kCameraCurves					1440	1440	1	src/game/vehicle.h	CameraCurves
+825F1438	.data	initial values	kSurfaceGripScale	f32_be	4			24	24	1	src/game/vehicle.cpp	SurfaceGripScale
+825F1450	.data	initial values	kGripPairsA	f32_be	4			4	192	1	src/game/vehicle.cpp	TireGripFactorsA
+825F1510	.data	initial values	kGripPairsB	f32_be	4			4	32	1	src/game/vehicle.cpp	TireGripFactorsB
+825F1530	.data	initial values	kSurfaceGrips	f32_be	4			144	668	1	src/game/vehicle.cpp	SurfaceGrips
+825F17CC	.data	initial values	kAxleTables					28	28	1	src/game/physics.h	
+825F17E8	.data	initial values	kStepLength	f32_be	4			28	28	3	src/game/vehicle.cpp	
+825F1804	.data	initial values	kDefaultGroup0Key,kDrawValueA	u32_be	4			4	4	2	src/game/scene.cpp	
+825F1808	.data	initial values	kDefaultGroup1Key	u32_be	4			4	4	2	src/game/scene.cpp	
+825F180C	.data	initial values	kFrameCountdown,kSceneDrawState	u32_be	4			72	72	2	src/game/game_modes.cpp,src/game/scene.cpp,src/subtick/per_frame_logic.cpp	
+825F1854	.data	initial values	kPartBlendTable	u32_be	4			36	36	1	src/game/models.cpp	
+825F1878	.data	initial values	kCarNames,kCockpitNames	u32_be	4			184	184	3	src/game/car_models.cpp,src/game/scene_loaders.cpp	
+825F1930	.data	initial values	kCarNames	u32_be	4			128	128	2	src/game/scene_loaders.cpp	
+825F19B0	.data	initial values	kPaintVectors	Vector	16			2816	2928	2	src/game/material_passes.cpp,src/game/static_init.cpp	
+825F2520	.data	initial values	kSheetSize	SheetSize				4	132	5	src/game/car_models.cpp	
+825F25A4	.data	initial values	kFrontBumperNames					44	44	1	src/game/second_set.cpp	
+825F25D0	.data	initial values	kCoolerName					4	4	3	src/game/second_set.cpp	
+825F25D4	.data	initial values	kRearBumperNames					28	28	1	src/game/second_set.cpp	
+825F25F0	.data	initial values	kSideSkirtsName					4	4	3	src/game/second_set.cpp	
+825F25F4	.data	initial values	kRearSpoilerNames					12	12	1	src/game/second_set.cpp	
+825F2600	.data	initial values	kBonnetNames					8	8	2	src/game/second_set.cpp	
+825F2608	.data	initial values	kLeftDoorNames					100	100	2	src/game/second_set.cpp	
+825F266C	.data	initial values	kLeftMirrorName					4	4	3	src/game/second_set.cpp	
+825F2670	.data	initial values	kRightDoorNames					100	100	1	src/game/second_set.cpp	
+825F26D4	.data	initial values	kRightMirrorName					4	4	3	src/game/second_set.cpp	
+825F26D8	.data	initial values	kDoorNames					92	92	1	src/game/second_set.cpp	
+825F2734	.data	initial values	kMirrorName					4	4	3	src/game/second_set.cpp	
+825F2738	.data	initial values	kHeadlightNames					52	52	1	src/game/second_set.cpp	
+825F276C	.data	initial values	kTailLightNames					60	60	2	src/game/second_set.cpp	
+825F27A8	.data	initial values	kFenderNames					28	28	2	src/game/second_set.cpp	
+825F27C4	.data	initial values	kCabinNames					20	20	2	src/game/second_set.cpp	
+825F27D8	.data	initial values	kEngineNames					8	8	2	src/game/second_set.cpp	
+825F27E0	.data	initial values	kMufflerNames					20	20	2	src/game/second_set.cpp	
+825F27F4	.data	initial values	kShadowNames					16	32	2	src/game/second_set.cpp	
+825F2814	.data	initial values	kInteriorBodyName					4	4	2	src/game/second_set.cpp	
+825F2818	.data	initial values	kDialNames					48	48	1	src/game/second_set.cpp	
+825F2848	.data	initial values	kMeterNames					88	88	2	src/game/second_set.cpp	
+825F28A0	.data	initial values	kSteeringNames					16	16	2	src/game/second_set.cpp	
+825F28B0	.data	initial values	kSeatNames					16	16	2	src/game/second_set.cpp	
+825F28C0	.data	initial values	kRollCageNames					16	28	2	src/game/second_set.cpp	
+825F28DC	.data	initial values	kTrafficBodyNames					24	24	1	src/game/second_set.cpp	
+825F28F4	.data	initial values	kTrafficHeadlightNames					28	28	2	src/game/second_set.cpp	
+825F2910	.data	initial values	kTrafficTailLightNames					48	60	2	src/game/second_set.cpp	
+825F294C	.data	initial values	kTireNames					24	24	1	src/game/second_set.cpp	
+825F2964	.data	initial values	kRimANames					28	28	2	src/game/second_set.cpp	
+825F2980	.data	initial values	kRimBNames					28	28	2	src/game/second_set.cpp	
+825F299C	.data	initial values	kBrakeNames					48	100	2	src/game/second_set.cpp	
+825F2A00	.data	zeroed	kDecalRegions	DecalRegion	16	10	constant kDecalRegionCount	8	160	1	src/game/car_models.cpp	
+825F2AA0	.data	initial values	kPlateSlots	PlateSlot	16	11	constant kPlateSlotCount	244	928	1	src/game/car_models.cpp	PlateSlots
+825F2E40	.data	initial values	kCourseEntries,kCourseScenery,kSceneryTable	u32_be	4			4	200	3	src/game/location_screen.cpp,src/game/race_scene.cpp,src/game/track_collision.cpp	Courses
+825F2F08	.data	zeroed	kPassRecords	ScenePassRecord	16	14	loop src/game/course_scenery.cpp:1082	4	224	3	src/game/course_scenery.cpp	
+825F2FE8	.data	zeroed	kSkyPasses					4	72	1	src/game/course_scenery.cpp	
+825F3030	.data	zeroed	kSetModelPasses					4	72	1	src/game/course_scenery.cpp	
+825F3078	.data	zeroed	kAreaPasses					4	240	1	src/game/course_scenery.cpp	
+825F3168	.data	zeroed	kSetPasses					4	72	1	src/game/course_scenery.cpp	
+825F31B0	.data	zeroed	kMinimapPass					4	76	1	src/game/course_scenery.cpp	
+825F31FC	.data	initial values	kSlicesCounted	i32_be	4			8	8	2	src/game/camera_modes.cpp,src/game/track_zones.cpp	
+825F3204	.data	initial values	kTickStep	f32_be	4			44	96	1	src/game/track_collision.cpp	
+825F3264	.data	initial values	kGameMode,kModeType,kModesOwner	u32_be	4			4	4	20	src/game/car_settings.cpp,src/game/game_modes.cpp,src/game/options_pages.h,src/game/save_screen.cpp,src/game/scene.cpp,src/game/scene_models.cpp	
+825F3268	.data	initial values	kModeBefore,kPreviousModeType,kType8ModeBefore	u32_be	4			12	24	6	src/game/game_modes.cpp,src/game/online_mode.cpp,src/game/type2_modes.cpp,src/game/type8_mode.cpp,src/game/type8_mode.h,src/game/type8_panel_screen.cpp	
+825F3280	.data	initial values	kFontVertexElements					64	64	1	src/game/strings_and_font.cpp	
+825F32C0	.data	initial values	kFontVertexSource	u32_be	4			4	4	1	src/game/strings_and_font.cpp	
+825F32C4	.data	initial values	kFontShaderTexts	u32_be	4	4	loop src/game/strings_and_font.cpp:1160	4	65536	1	src/game/strings_and_font.cpp	
+826062A0	.data	initial values	kCarSounds,kRecordTable	u32_be	4			8	800	2	src/game/car_sounds.cpp,src/game/scene_models.cpp	
+826065C0	.data	initial values	kSubmixEffect					192	192	2	src/game/car_sounds.cpp	
+82606680	.data	initial values	kTunnelReverb					1248	1268	1	src/game/car_sounds.cpp	
+82606B74	.data	initial values	kMusicLevel,kMusicVolume	f32_be	4			72	72	10	src/game/car_sounds.cpp,src/game/menu_sounds.cpp,src/game/race_sounds.cpp	
+82606BBC	.data	initial values	kMusicLevelSaved,kSavedMusicLevel	f32_be	4			4	4	9	src/game/car_sounds.cpp,src/game/race_sounds.cpp	
+82606BC0	.data	initial values	kEffectsLevel,kEffectsVolume	f32_be	4			4	4	10	src/game/car_sounds.cpp,src/game/menu_sounds.cpp,src/game/race_sounds.cpp	
+82606BC4	.data	initial values	kEffectsOption,kEffectsVolume2	f32_be	4			20	40	8	src/game/car_sounds.cpp,src/game/menu_sounds.cpp,src/game/race_sounds.cpp	
+82606BEC	.data	initial values	kTableIds	u32_be	4			32	324	2	src/game/data_tables.cpp	DataTableAssets
+82606D30	.data	initial values	kWhiteSpriteColor	Vector	16			8	128	2	src/game/race_overlays.cpp	
+82606DB0	.data	initial values	kKind3SpriteColor,kTwinkleColor	Vector	16			8	16	2	src/game/race_overlays.cpp	
+82606DC0	.data	initial values	kTwinkleColorKind4					8	36	1	src/game/race_overlays.cpp	
+82606DE4	.data	initial values	kTrailTable					20	20	1	src/game/race_overlays.cpp	
+82606DF8	.data	initial values	kSmokeTable					16	16	1	src/game/race_overlays.cpp	
+82606E08	.data	initial values	kLightTable					16	16	1	src/game/race_overlays.cpp	
+82606E18	.data	initial values	kSparksTable					16	16	1	src/game/race_overlays.cpp	
+82606E28	.data	initial values	kParticlesBTable					32	32	1	src/game/race_overlays.cpp	
+82606E48	.data	initial values	kMarkerTable					16	16	1	src/game/race_overlays.cpp	
+82606E58	.data	initial values	kModelSpriteTable					72	88	1	src/game/race_overlays.cpp	
+82606EB0	.data	initial values	kMarkLift	Vector	16			16	16	1	src/game/race_overlays.cpp	
+82606EC0	.data	initial values	kCarOverlaysTable					164	444	2	src/game/race_overlays.cpp	
+8260707C	.data	initial values	kSpeedScale	f32_be	4			20	188	6	src/game/race_overlay_vectors.cpp	
+82607138	.data	zeroed	kStarTable	StarEntry	28			4	168	1	src/game/post_effect_objects.cpp	
+826071E0	.data	zeroed	kGlareTable	GlareEntry	44			4	552	1	src/game/post_effect_objects.cpp	
+82607408	.data	initial values	kDescriptions	PostEffectDesc	36	15	loop src/game/post_effect_objects.cpp:778	32	540	2	src/game/post_effect_objects.cpp	
+82607624	.data	initial values	kBootTextureSource					108	108	1	src/game/post_effect_objects.cpp	
+82607690	.data	initial values	kReactionScale	f32_be	4			32	32	1	src/game/ai_drivers.cpp	
+826076B0	.data	initial values	kPointBuffers	PointBuffer	256			256	5132	1	src/game/scenery_lists.cpp	
+82608ABC	.data	initial values	kJoinerWait,kStreamSocket					4	4	9	src/game/network.cpp,src/game/online_results.cpp,src/game/online_room.cpp	
+82608AC0	.data	initial values	kAcceptedSocket,kHostWait					28	28	7	src/game/network.cpp,src/game/online_results.cpp,src/game/online_room.cpp	
+82608ADC	.data	initial values	kRequestHighest					4	8	4	src/game/race_loading.cpp	
+82608AE4	.data	initial values	kCardUser,kProfileCardPlayer,kProfileCardUser	u32_be	4			4	48	8	src/game/online_results.cpp,src/game/online_room.cpp,src/game/type12_mode.cpp	
+82608B14	.data	initial values	kSetting452	u32_be	4			4	380	1	src/game/game_modes.cpp	
+82608C90	.data	initial values	kTvZones					132	144	2	src/game/camera_modes.h	
+82608D20	.data	initial values	kCockpitPoints			45	constant kCockpitPointCount	16	1508	1	src/game/race_camera.h	CockpitPoints
+82609304	.data	initial values	kTickSeconds	f32_be	4			8	36	1	src/game/race_progress.cpp	
+82609328	.data	initial values	kTickLength	f32_be	4			4	12	2	src/game/race_world.cpp	
+82609334	.data	initial values	kMusicNames	u32_be	4			4	84	3	src/game/race_sounds.cpp	
+82609388	.data	initial values	kGarageCameraPresets					57496	65536	1	src/game/type67_modes.cpp	
+826258B0	.data	zeroed	kGarageLightTable,kLightDefaults	f32_be	4			8	1344	2	src/game/rival_list.cpp,src/game/type67_modes.cpp	
+82625DF0	.data	initial values	kCarOpenings	CarOpenings	48			20	880	6	src/game/stand_models.cpp	
+82626160	.data	initial values	kDialogShowing					4	4	10	src/game/type2_dialog.cpp	
+82626164	.data	initial values	kDialogStatus					96	340	16	src/game/type2_dialog.cpp,src/game/type2_modes.cpp	
+826262B8	.data	initial values	kShowEditedLayer	u32_be	4			32	328	1	src/game/vinyl_editor.cpp	
+82626400	.data	initial values	kRowHelp	u32_be	4			76	76	3	src/game/kind6_menu.cpp	
+8262644C	.data	initial values	kQuitToFrontEnd,kSignInPrompted,kTitleOpened,kTitleOpenedFlag,kTitleReturn	u32_be	4			44	44	20	src/game/front_end_screens.h,src/game/mode_tick.cpp,src/game/options_pages.h,src/game/race_end.cpp,src/game/type2_hub.cpp,src/game/type8_mode.cpp	
+82626478	.data	initial values	kLocationAnimations	LocationAnimation	16			4	96	8	src/game/location_screen.cpp	FrontEndScenes
+826264D8	.data	initial values	kCardEntries	LocationCardAnimation	24			4	296	2	src/game/location_screen.cpp	
+82626600	.data	initial values	kLightB	Quad				8	16	1	src/game/location_screen.cpp	
+82626610	.data	zeroed	kLightA	Quad				8	16	1	src/game/location_screen.cpp	
+82626620	.data	initial values	kLightC	Quad				60	60	1	src/game/location_screen.cpp	
+8262665C	.data	initial values	kType6CourseStrings,kType6ItemStrings	u32_be	4			36	36	2	src/game/type67_lists.cpp	
+82626680	.data	initial values	kType6CourseRecordSets	u32_be	4			152	152	1	src/game/type67_lists.cpp	
+82626718	.data	initial values	kType6Pages	u32_be	4			16	16	1	src/game/type67_first_screens.cpp	
+82626728	.data	initial values	kType6Steps	u32_be	4			32	32	1	src/game/type67_first_screens.cpp	
+82626748	.data	zeroed	kType6Car					2	2032	13	src/game/type67_screens.h	
+82626F38	.data	initial values	kStandStages	StandStage		2	loop src/game/type8_mode.cpp:318	8	116	1	src/game/type8_mode.cpp	
+82626FAC	.data	initial values	kType7ItemStrings	u32_be	4			36	36	1	src/game/type67_lists.cpp	
+82626FD0	.data	initial values	kType7DetailStrings	u32_be	4			32	32	1	src/game/type67_lists.cpp	
+82626FF0	.data	zeroed	kType7Items	Type7Item	28			8	8	3	src/game/type67_lists.cpp	
+82626FF8	.data	initial values	kType7ColorRows	ColorRow	28	15	loop src/game/screen_constructors.cpp:1038	12	244	1	src/game/screen_constructors.cpp	
+826270EC	.data	initial values	kType7TitleStrings	u32_be	4	3	loop src/game/type67_lists.cpp:2146	12	16	1	src/game/type67_lists.cpp	
+826270FC	.data	initial values	kType7ListTable					44	44	1	src/game/screen_constructors.cpp	
+82627128	.data	zeroed	kType7Car					2	1992	13	src/game/type67_screens.h	
+826278F0	.data	initial values	kLoadingAnimations	u32_be	4			28	28	2	src/game/race_loading.cpp	
+8262790C	.data	initial values	kPairInput	u32_be	4			104	104	2	src/game/car_list.cpp	
+82627974	.data	initial values	kInnerPages					12	12	1	src/game/type67_lists.cpp	
+82627980	.data	initial values	kInnerSteps	u32_be	4			24	24	1	src/game/type67_lists.cpp	
+82627998	.data	initial values	kColorSteps					8	8	1	src/game/type8_list_parts.cpp	
+826279A0	.data	initial values	kColorPages					24	24	1	src/game/type8_list_parts.cpp	
+826279B8	.data	initial values	kPlayerControllers	u32_be	4			8	8	1	src/game/type8_list_parts.cpp	
+826279C0	.data	initial values	kListSteps					8	8	1	src/game/type8_list_parts.cpp	
+826279C8	.data	initial values	kListPages					192	192	1	src/game/type8_list_parts.cpp	
+82627A88	.data	initial values	kColorCursorAnimations					4	36	3	src/game/type12_car_pick.cpp	
+82627AAC	.data	initial values	kColorSwatchAnimations					72	192	2	src/game/type12_car_pick.cpp	
+82627B6C	.data	initial values	kRowStrings					4	128	3	src/game/online_mode.h	
+82627BEC	.data	initial values	kOtherEffectParams					44	44	1	src/game/race_scene.cpp	
+82627C18	.data	initial values	kEffectParams					1064	1064	1	src/game/race_scene.cpp	
+82628040	.data	initial values	kGameDataFileName	char	1			16	16	4	src/game/save_interface.cpp	
+82628050	.data	initial values	kModeNames	u32_be	4			48	48	1	src/game/save_interface.cpp	
+82628080	.data	initial values	kNotice	Notice				4	8	6	src/game/mode_tick.cpp	
+82628088	.data	initial values	kOtherMovieFlag	u32_be	4			4	4	1	src/game/data_load.cpp	
+8262808C	.data	initial values	kOtherMovieIds	u32_be	4			12	20	1	src/game/data_load.cpp	
+826280A0	.data	initial values	kGhostItemName					64	64	1	src/game/online_requests.h	
+826280E0	.data	initial values	kRandomSeed	u32_be	4			32	32	1	src/game/race_overlays.cpp	
+82628100	.data	initial values	kIdentityQuaternion	Vector	16			32	80	1	src/game/rigid_body.cpp	
+82628150	.data	zeroed		Matrix	64			64	112	1	src/game/static_init.cpp	
+826281C0	.data	initial values	kCamberAxis,kWheelAxis	Vector	16			16	16	3	src/game/vehicle_setup.cpp,src/game/vehicle_step.cpp	
+826281D0	.data	initial values	kFlatGroundUp,kGroundUp,kUp	Vector	16			16	48	4	src/game/collision.cpp,src/game/track_collision.cpp,src/game/vehicle_step.cpp	
+82628200	.data	zeroed	kWallUp	Vector	16			4	32	2	src/game/track_collision.cpp	
+82628220	.data	initial values	kOrientationRow,kOrigin	Vector	16			56	56	3	src/game/matrix_math.cpp,src/game/vehicle.cpp	
+82628258	.data	initial values	kCopyByteStep					4	4	1	src/game/xapi.cpp	
+8262825C	.data	initial values	kFillBlockStep					52	52	1	src/game/xapi.cpp	
+82628290	.data	initial values	kSortWeights					1024	1024	1	src/game/xapi.cpp	
+82628690	.data	initial values	kTieAnswers					48	48	1	src/game/xapi.cpp	
+826286C0	.data	initial values	kPhysicalProtections	u32_be	4			16	16	1	src/game/heap.cpp	
+826286D0	.data	initial values	kNotifyLock					8	28	2	src/game/threads.cpp	
+826286EC	.data	initial values	kNotifyList	ListLink	8			4	20	2	src/game/threads.cpp	
+82628700	.data	initial values	kReplacementCharacter					4	4	1	src/game/xapi.cpp	
+82628704	.data	initial values	kMaxSingleUnit					4	4	1	src/game/xapi.cpp	
+82628708	.data	initial values	kMaxCodePoint					4	4	1	src/game/xapi.cpp	
+8262870C	.data	initial values	kSurrogateShift					4	4	1	src/game/xapi.cpp	
+82628710	.data	initial values	kSurrogateBase					4	4	1	src/game/xapi.cpp	
+82628714	.data	initial values	kSurrogateMask					4	4	1	src/game/xapi.cpp	
+82628718	.data	initial values	kHighSurrogateStart					4	4	1	src/game/xapi.cpp	
+8262871C	.data	initial values	kLowSurrogateStart					4	4	1	src/game/xapi.cpp	
+82628720	.data	initial values	kUtf8Offsets					24	24	1	src/game/xapi.cpp	
+82628738	.data	initial values	kUtf8TrailingBytes					256	272	1	src/game/xapi.cpp	
+82628848	.data	initial values	kRenderStateTable	StateTableEntry	12			4	1168	1	src/renderer/device_create.cpp	
+82628CD8	.data	initial values	kSamplerStateTable	StateTableEntry	12			4	344	1	src/renderer/device_create.cpp	
+82628E30	.data	initial values	kDeviceWordSource	u64_be	8			8	464	1	src/renderer/device_create.cpp	
+82629000	.data	initial values	kTerminateRegistration					16	65536	2	src/renderer/device_create.cpp	
+8263D280	.data	initial values	kReverbOnes	f32_be	4			16	65288	1	src/game/car_voices.cpp	
+8264D188	.data	initial values	kMessageData	u32_be	4			4	52	1	src/online/offline_answers.cpp	
+8264D1BC	.data	initial values	kVoiceEffects	AudioEffectTable	8			4	5744	1	src/game/voice.cpp	
+8264E82C	.data	initial values	kElementLists	DeclarationRow		11	loop src/game/models.cpp:1402	28	308	1	src/game/models.cpp	
+8264E960	.data	initial values	kFirstStreamKinds	u32_be	4			72	72	1	src/game/models.cpp	
+8264E9A8	.data	initial values	kThirdStreamKinds	u32_be	4			88	88	1	src/game/models.cpp	
+8264EA00	.data	zeroed	kSceneView	Matrix	64			8	64	7	src/game/course_scenery.cpp,src/game/minimap.cpp,src/game/models.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp	
+8264EA40	.data	zeroed	kSceneEye,kViewEye	Vector	16			8	16	7	src/game/camera_modes.cpp,src/game/course_scenery.cpp,src/game/location_screen.cpp,src/game/models.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp	
+8264EA50	.data	zeroed	kSceneEyeScale					8	16	1	src/game/models.cpp	
+8264EA60	.data	zeroed	kAmbientColor,kEyePosition,kLightBCopy,kSceneViewCenter	Vector	16			4	16	8	src/game/course_scenery.cpp,src/game/location_screen.cpp,src/game/models.cpp,src/game/race_update.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp,src/game/stand_models.cpp,src/game/type67_modes.cpp	
+8264EA70	.data	zeroed	kDepthPixelConstant,kLightWeights	Vector	16			8	16	2	src/game/part_draws.cpp,src/game/scenery_lists.cpp	
+8264EA80	.data	zeroed	kDefaultVertexRange,kDefaultVertexScale,kFirstValue	Vector	16			4	16	4	src/game/framework.cpp,src/game/models.cpp,src/game/scenery_lists.cpp	
+8264EA90	.data	zeroed	kDefaultPixelColor,kDefaultPixelConstant,kSecondValue	Vector	16			4	16	4	src/game/framework.cpp,src/game/models.cpp,src/game/scenery_lists.cpp	
+8264EAA0	.data	initial values	kDebugFontEnabled	uint8_t	1			8	8	2	src/game/framework.cpp	
+8264EAA8	.data	initial values	kSingleHandlers	u32_be	4			152	152	1	src/game/render_queue.cpp	
+8264EB40	.data	initial values	kCommandHandlers	u32_be	4			156	156	5	src/game/render_queue.cpp	
+8264EBDC	.data	zeroed	kFolderString2	String	28			4	28	3	src/game/file_layer.cpp	
+8264EBF8	.data	zeroed	kFolderString1	String	28			4	28	3	src/game/file_layer.cpp	
+8264EC14	.data	initial values	kBlendTable	u32_be	4			28	28	1	src/game/models.cpp	
+8264EC30	.data	initial values	kProjectorAdjust	Matrix	64			64	50204	3	src/game/models.cpp	
+8265B04C	.data	initial values	kPrimitiveElements					48	80	1	src/game/model_animation.cpp	
+8265B09C	.data	initial values	kBadAllocText	u32_be	4			4	172	1	src/game/heap.cpp	
+8265B148	.data	initial values	kLibraryLockCount	u32_be	4			28	28	2	src/game/c_runtime_init.cpp	
+8265B164	.data	initial values	kLibraryExitNext					108	108	1	src/game/c_runtime_init.cpp	
+8265B1D0	.data	initial values	kOsErrorTable	OsErrorEntry		45	constant kOsErrorCount	4	360	1	src/game/c_runtime.cpp	
+8265B338	.data	initial values	kFallbackErrno					4	8	2	src/game/c_runtime.cpp	
+8265B340	.data	initial values	kArcTanTable	ArcTanTable				8	184	3	src/game/c_runtime_math.cpp	
+8265B3F8	.data	initial values	kSineTable	SineTable	120			8	120	2	src/game/c_runtime_math.cpp	
+8265B470	.data	initial values	kTanHalfPi	HalfPiParts				8	16	1	src/game/c_runtime_math.cpp	
+8265B480	.data	initial values	kPowLargestExponent	f64_be				16	16	1	src/game/c_runtime_math.cpp	
+8265B490	.data	initial values	kHandler8265B490					4	4	2	src/game/c_runtime.cpp	
+8265B494	.data	initial values	kDataIndex	u32_be	4			4	4	4	src/game/c_runtime.cpp	
+8265B498	.data	initial values	kGetterIndex	u32_be	4			8	24	5	src/game/c_runtime.cpp,src/game/c_runtime_init.cpp	
+8265B4B0	.data	initial values	kStandardStreamTable	Stream	32			16	652	4	src/game/c_runtime.h,src/game/c_runtime_init.cpp	
+8265B73C	.data	initial values	kFloatConversionTable	u32_be	4			4	44	4	src/game/c_runtime.cpp	
+8265B768	.data	initial values	kRuntimeMessages	RuntimeMessage	8	23	constant kRuntimeMessageCount	4	184	1	src/game/c_runtime_init.cpp	
+8265B820	.data	initial values	kMathErrorNames	MathErrorName		29	constant kMathErrorNameCount	232	232	1	src/game/c_runtime_math.cpp	
+8265B908	.data	initial values	kSpecialValues	SpecialValues	40			8	48	9	src/game/c_runtime_math.cpp	
+8265B938	.data	initial values	kInitialLocaleInfo	LocaleInfo	204			200	224	5	src/game/c_runtime_format.cpp	
+8265BA18	.data	initial values	kGlobalLocale,kLocaleInfo,kLocaleInfoPointer	u32_be	4			8	8	11	src/game/c_runtime_format.cpp,src/game/c_runtime_parse.cpp	
+8265BA20	.data	initial values	kLockTable	u32_be	4	36	constant kLockCount	80	288	6	src/game/c_runtime.cpp,src/game/c_runtime_init.cpp	
+8265BB40	.data	initial values	kInitialMultibyteInfo					120	160	5	src/game/c_runtime.cpp,src/game/c_runtime_init.cpp	
+8265BBE0	.data	initial values	kCountOutputSetting	u32_be	4			8	192	1	src/game/c_runtime_format.cpp	
+8265BCA0	.data	initial values	kBadHandleInfo	HandleInfo	44			4	108	9	src/game/c_runtime_format.cpp	
+8265BD0C	.data	initial values	kLocaleConversions	u32_be	4			4	4	6	src/game/c_runtime_format.cpp,src/game/c_runtime_parse.cpp	
+8265BD10	.data	initial values	kMathErrorsOff	u32_be	4			8	8	4	src/game/c_runtime_math.cpp	
+8265BD18	.data	initial values	kSingleByteTemplate	MultibyteInfo				1064	1064	1	src/game/c_runtime_init.cpp	
+8265C140	.data	initial values	kMultibyteInfoPointer					8	196	1	src/game/c_runtime_init.cpp	
+8265C204	.data	initial values	kDoubleFormat					4	24	1	src/game/c_runtime_parse.cpp	
+8265C21C	.data	initial values	kFloatFormat					4	28	1	src/game/c_runtime_parse.cpp	
+8265C238	.data	initial values	kPowersOfTen					256	352	2	src/game/c_runtime_long_double.cpp	
+8265C398	.data	initial values	kNegativePowersOfTen					352	2504	2	src/game/c_runtime_long_double.cpp	
+8265CD60	.data	zeroed	kDebugTextInstance	u32_be	4			4	4	2	src/game/framework.cpp	
+8265CD64	.data	zeroed	kAppInterface84	u32_be	4			4	4	2	src/game/app_start_up.cpp	
+8265CD68	.data	zeroed	kDisplay					4	4	24	src/game/render_services.h	
+8265CD6C	.data	zeroed	kSceneTarget,kTargetRecorder	u32_be	4			4	4	6	src/game/framework.cpp,src/game/render_services.h,src/game/scene_target.cpp	
+8265CD70	.data	zeroed	kBillboardAlphaReference,kBillboardFloat	f32_be	4			8	8	2	src/game/app_start_up.cpp,src/game/sprites.cpp	
+8265CD78	.data	zeroed	kBillboardRing					45496	65536	1	src/game/sprites.cpp	
+82694D78	.data	zeroed	kBillboardRing,kBillboardRingHalf,kBillboardsBuilt	u32_be	4			4	4	3	src/game/app_start_up.cpp,src/game/mode_tick.cpp,src/game/sprites.cpp	
+82694D7C	.data	zeroed	kBillboardVertexCount,kBillboardsWord	u32_be	4			4	4	3	src/game/app_start_up.cpp,src/game/sprites.cpp	
+82694D80	.data	zeroed	kBillboardVertexShader,kGraphicsObjectB	u32_be	4			4	4	3	src/game/app_start_up.cpp,src/game/sprites.cpp	
+82694D84	.data	zeroed	kBillboardPixelShader,kGraphicsObjectA	u32_be	4			4	4	3	src/game/app_start_up.cpp,src/game/sprites.cpp	
+82694D88	.data	zeroed	kBillboardDeclaration	u32_be	4			4	4	2	src/game/app_start_up.cpp,src/game/sprites.cpp	
+82694D8C	.data	zeroed	kScreenFades	ScreenFades	64			4	40	3	src/game/car_dealer.cpp,src/game/garage_screen.cpp,src/game/mode_tick.h	
+82694DB4	.data	zeroed	kFadeAlpha,kFadeHolds	u32_be	4			4	8	11	src/game/camera_modes.cpp,src/game/race_states.cpp	
+82694DBC	.data	zeroed	kFadeCountsA,kFadeInLeft,kFadeOutCount,kFadeOutCounts	u32_be	4			4	8	93	src/game/online_mode.cpp,src/game/online_results.cpp,src/game/race_menu.cpp,src/game/race_results.cpp,src/game/race_states.cpp,src/game/tuning_menu_pages.cpp,src/subtick/per_frame_logic.cpp	
+82694DC4	.data	zeroed	kFadeCountsB,kFadeInCount,kFadeInCounts,kFadeOutLeft	u32_be	4			4	28	93	src/game/online_mode.cpp,src/game/online_results.cpp,src/game/race_menu.cpp,src/game/race_results.cpp,src/game/race_states.cpp,src/game/tuning_menu_pages.cpp,src/subtick/per_frame_logic.cpp	
+82694DE0	.data	zeroed	kThreadRunner	u32_be	4			4	4	1	src/game/archive.cpp	
+82694DE4	.data	zeroed	kArchiveState	ArchiveState				4	28	2	src/game/archive.cpp,src/game/car_models.cpp	
+82694E00	.data	zeroed	kBuildTocPointer					4	8	4	src/hooks/patch_loader.cpp	
+82694E08	.data	zeroed	kBuildCrsTocPointer					4	8	4	src/hooks/patch_loader.cpp	
+82694E10	.data	zeroed	kSharedBufferSize	u32_be	4			4	4	3	src/game/course_scenery.cpp	
+82694E14	.data	zeroed	kShaderBuffer,kSharedBuffer,kXprArchiveBuffer	u32_be	4			36	52	6	src/game/camera_modes.cpp,src/game/course_scenery.cpp,src/game/models.cpp	
+82694E48	.data	zeroed	kNodePool			960	constant kNodePoolCount	8	65536	4	src/game/static_init.cpp	
+826AA748	.data	zeroed	kArchiveQueue	ArchiveQueue	180			40	180	7	src/game/archive.cpp	
+826AA7FC	.data	zeroed	kPreviousProfileName					32	32	2	src/game/mode_tick.cpp	
+826AA81C	.data	zeroed	kModesWord2,kSignInState,kSignInWatch	u32_be	4			4	4	16	src/game/game_modes.cpp,src/game/mode_tick.cpp,src/game/race_result_screens.cpp,src/game/race_states.cpp	
+826AA820	.data	zeroed	kModesWords,kPlayerFlags	u32_be	4	4	loop src/game/save_data.cpp:413	4	16	14	src/game/game_modes.cpp,src/game/save_data.cpp,src/game/save_screen.cpp,src/game/title_screen.cpp	
+826AA830	.data	zeroed	kModesWord4,kOnlineReturnFlag,kTitleReturn	u32_be	4			4	12	6	src/game/online_lobby.cpp,src/game/online_mode.cpp,src/game/online_mode_select.cpp,src/game/type12_car_pick.cpp	
+826AA83C	.data	zeroed	kSignInReason	u32_be	4			4	20	8	src/game/race_result_screens.cpp,src/game/race_states.cpp	
+826AA850	.data	zeroed	kModesWord3,kRemakeSave	u32_be	4			4	8	4	src/game/game_modes.cpp,src/game/mode_tick.cpp	
+826AA858	.data	zeroed	kInputOwner					4	4	4	src/game/input.h	
+826AA85C	.data	zeroed	kActionMappers,kInputClients					4	4	3	src/game/game_modes.cpp,src/game/input.h	
+826AA860	.data	zeroed	kActionMappers,kMapperEntries,kPadButtons,kPads,kPlayerMappers	MapperEntry				4	32	121	src/game/boot_mode.cpp,src/game/camera_modes.cpp,src/game/career_results.cpp,src/game/garage_screen.cpp,src/game/input.h,src/game/menu.h,src/game/menu_list.cpp,src/game/online_requests.cpp,src/game/online_results.cpp,src/game/online_time_attack.cpp,src/game/race_hud_object.cpp,src/game/race_menu.cpp,src/game/race_result_screens.cpp,src/game/race_states.cpp,src/game/sticker_editor.cpp,src/game/tuning_commands.cpp,src/game/tuning_menu_input.cpp,src/game/tuning_menu_pages.cpp,src/game/type2_screens.cpp,src/game/vinyl_editor.cpp	
+826AA880	.data	zeroed	kRenderManager	u32_be	4			4	4	27	src/game/power_graph.cpp,src/game/race_overlays.cpp,src/game/render_services.h,src/game/sprites.cpp	
+826AA884	.data	zeroed	kControllers,kCurrentPlayer,kPadIndex,kPadOfPlayer,kPlayerControllers,kPlayerEntryIndex,kPlayerUsers,kRequestPad,kSaveController	u32_be	4	4	loop src/game/save_data.cpp:298	4	28	172	src/game/achievements.cpp,src/game/boot_mode.cpp,src/game/camera_modes.cpp,src/game/career_results.cpp,src/game/garage_screen.cpp,src/game/input.h,src/game/menu.h,src/game/menu_list.cpp,src/game/mode_tick.cpp,src/game/network.cpp,src/game/online_results.cpp,src/game/online_time_attack.cpp,src/game/race_hud_object.cpp,src/game/race_loading.cpp,src/game/race_menu.cpp,src/game/race_result_screens.cpp,src/game/race_states.cpp,src/game/save_data.cpp,src/game/save_interface.cpp,src/game/sticker_editor.cpp,src/game/system_events.cpp,src/game/title_screen.cpp,src/game/tuning_commands.cpp,src/game/tuning_menu_input.cpp,src/game/tuning_menu_pages.cpp,src/game/type2_screens.cpp,src/game/vinyl_editor.cpp	
+826AA8A0	.data	zeroed	kCameraPassWords					4	40	6	src/game/race_camera.h	
+826AA8C8	.data	zeroed	kTarget0	u32_be	4			4	24	3	src/game/cameras.cpp	
+826AA8E0	.data	zeroed	kCameraPasses,kFadeRecordTarget,kMainCamera,kMainPass	CameraPass	592			144	400	68	src/game/camera_modes.cpp,src/game/minimap.cpp,src/game/mode_tick.cpp,src/game/race_camera.h,src/game/race_overlay_vectors.cpp,src/game/race_overlays.cpp,src/game/sprites.cpp,src/game/static_init.cpp,src/hooks/post_effects.cpp,src/subtick/car_transforms.cpp,src/subtick/per_frame_logic.cpp,src/subtick/renderer_hooks.cpp	
+826AAA70	.data	zeroed	kMarkerEye	Vector	16			4	64	3	src/game/race_overlays.cpp	
+826AAAB0	.data	zeroed	kMarkerEyeAxis	Vector	16			8	11968	1	src/game/race_overlays.cpp	
+826AD970	.data	zeroed	kAppServices	u32_be	4			8	8	21	src/game/save_interface.cpp	
+826AD978	.data	zeroed	kPixelTable,kSharedPixelShaders	u32_be	4			8224	8224	2	src/game/models.cpp,src/game/shader_objects.cpp	
+826AF998	.data	zeroed	kSharedVertexShaders,kVertexTable	u32_be	4			1648	8224	2	src/game/models.cpp,src/game/shader_objects.cpp	
+826B19B8	.data	zeroed	kShadersLoaded	u32_be	4			4	4	2	src/game/models.cpp	
+826B19BC	.data	zeroed	kPlayer	u32_be	4			4108	4108	9	src/game/movie_player.cpp	
+826B29C8	.data	zeroed	kCamera,kOverlayScenes,kPostEffects,kViewports	u32_be	4			8	8	33	src/game/race_camera.h,src/game/race_mode_zones.cpp,src/game/race_overlays.cpp,src/game/race_overlays.h,src/game/race_scene.cpp,src/game/race_states.cpp,src/game/race_update.cpp,src/online/car_audio_log.cpp,src/subtick/per_frame_logic.cpp	
+826B29D0	.data	zeroed	kViewportUp					4	16	1	src/game/race_camera.h	
+826B29E0	.data	zeroed	kViewportTargetOffset					4	16	1	src/game/race_camera.h	
+826B29F0	.data	zeroed	kViewportOrigin					4	16	1	src/game/race_camera.h	
+826B2A00	.data	zeroed	kViewportVectorGuard					16	16	1	src/game/race_camera.h	
+826B2A10	.data	zeroed	kSplineBasis					64	64	1	src/game/camera_modes.cpp	
+826B2A50	.data	zeroed	kSplineBasisMade	u32_be	4			4	4	1	src/game/camera_modes.cpp	
+826B2A54	.data	zeroed		f32_be	4			4	4	1	src/game/vehicle_step.cpp	
+826B2A58	.data	zeroed	kCollisionCurrentA,kWallQuery	u32_be	4			4	4	3	src/game/collision_world.cpp,src/game/vehicle_accessors.cpp	
+826B2A5C	.data	zeroed	kCollisionCurrentB,kGroundQuery	u32_be	4			4	4	3	src/game/collision_world.cpp,src/game/vehicle_accessors.cpp	
+826B2A60	.data	zeroed	kClock,kTrafficClock,kWorldClock	f32_be	4			4	4	3	src/game/collision.cpp,src/game/collision_world.cpp,src/game/race_world.cpp	
+826B2A64	.data	zeroed	kStep,kWorldStep	f32_be	4			4	4	2	src/game/collision.cpp,src/game/collision_world.cpp	
+826B2A68	.data	zeroed	kCollisionWorld,kWorld	u32_be	4			24	24	20	src/game/collision_world.cpp,src/game/physics.h,src/game/vehicle_accessors.cpp	
+826B2A80	.data	zeroed	kShapeNoFace					64	64	1	src/game/collision.cpp	
+826B2AC0	.data	zeroed	kFaceDirectionResult	Vector	16			16	16	1	src/game/collision.cpp	
+826B2AD0	.data	zeroed	kCollisionSurfaces					4	64	3	src/game/physics.h	
+826B2B10	.data	zeroed	kCollisionSurfacesOwner					4	4	3	src/game/physics.h	
+826B2B14	.data	zeroed	kVehicles	u32_be	4			4	4	3	src/game/vehicle.h,src/game/vehicle_accessors.cpp	
+826B2B18	.data	zeroed	kSlipThreshold	f32_be	4			4	4	1	src/game/vehicle.cpp	
+826B2B1C	.data	zeroed	kSlipThresholdSet	u32_be	4			4	4	1	src/game/vehicle.cpp	
+826B2B20	.data	zeroed	kFirstSet,kResetValue	u32_be	4			4	4	26	src/game/car_models.cpp,src/game/scene.cpp,src/game/scene_loaders.cpp,src/game/scene_models.cpp,src/game/second_set.cpp	
+826B2B24	.data	zeroed	kCarScene,kCarSceneHolder,kCarScenePointer,kDrawObject,kPlayerCarScene,kResetValue,kScene,kTheCarScene	u32_be	4			4	4	125	src/game/camera_modes.cpp,src/game/car_makers.cpp,src/game/car_models.cpp,src/game/course_scenery.cpp,src/game/load_poll.cpp,src/game/location_screen.cpp,src/game/part_draws.cpp,src/game/race_camera.cpp,src/game/race_loading.cpp,src/game/race_overlays.cpp,src/game/race_scene.cpp,src/game/race_update.cpp,src/game/scene.cpp,src/game/scene_loaders.cpp,src/game/scene_models.cpp,src/game/second_set.cpp,src/game/stand_models.cpp,src/game/tuning_menu_pages.cpp,src/game/tuning_screen.cpp,src/game/type67_modes.cpp,src/game/wheel_setups.cpp,src/hooks/parking_area_wheels.cpp,src/subtick/per_frame_logic.cpp	
+826B2B28	.data	zeroed	kParams	u32_be	4			508	508	10	src/game/car_specs.cpp	
+826B2D24	.data	zeroed	kDefaultSettings,kUnlockedBits,kUnlockedTable	Settings				4	60	2	src/game/car_makers.cpp,src/game/data_load.cpp,src/game/save_data.cpp	
+826B2D60	.data	zeroed	kGroupBits	GroupBits	60	48	loop src/game/data_load.cpp:200	2980	2980	1	src/game/data_load.cpp	
+826B3904	.data	zeroed	kNewGameBitsA,kNewGameTableA	u32_be	4			4	528	2	src/game/data_load.cpp,src/game/save_data.cpp	
+826B3B14	.data	zeroed	kLeftOutTable	u32_be	4			560	560	1	src/game/save_data.cpp	
+826B3D44	.data	zeroed	kScratchBits	u32_be	4			4	4164	1	src/game/data_load.cpp	
+826B4D88	.data	zeroed	kNewGameBits,kNewGameTable60	u32_be	4			4	60	2	src/game/data_load.cpp,src/game/save_data.cpp	
+826B4DC4	.data	zeroed	kNewGameBitsB,kNewGameTableB	u32_be	4			4	28	2	src/game/data_load.cpp,src/game/save_data.cpp	
+826B4DE0	.data	zeroed	kSwapCullModes	u32_be	4			4	4	2	src/game/models.cpp,src/game/stand_models.cpp	
+826B4DE4	.data	zeroed	kGlowPassWord,kNoRenderState48	u32_be	4			12	12	6	src/game/models.cpp,src/game/part_draws.cpp	
+826B4DF0	.data	zeroed	kPaintPalette	PaintPaletteEntry	64	16	loop src/game/scene_loaders.cpp:1939	12	1024	3	src/game/material_passes.cpp,src/game/scene_loaders.cpp	
+826B51F0	.data	zeroed	kAccessories,kSet	u32_be	4			4	4	3	src/game/accessories.cpp,src/game/scene_models.cpp	
+826B51F4	.data	zeroed	kScenery,kSceneryGlobal	u32_be	4			4	4	9	src/game/course_scenery.cpp,src/game/race_loading.cpp	
+826B51F8	.data	zeroed	kPhysicalBytes	u32_be	4			4	4	3	src/game/course_scenery.cpp	
+826B51FC	.data	zeroed	kCreatedManager,kLightSets,kSceneryManager	u32_be	4			4	1416	7	src/game/course_scenery.cpp,src/game/location_screen.cpp,src/game/part_draws.cpp,src/game/race_scene.cpp	
+826B5784	.data	zeroed	kBlinkFrames,kMinimapBlinkFrames	u32_be	4			4	4	1	src/game/minimap.cpp,src/subtick/per_frame_logic.cpp	
+826B5788	.data	zeroed	kBlinkPhase,kMinimapBlinkPhase	u32_be	4			8	8	2	src/game/minimap.cpp,src/subtick/per_frame_logic.cpp	
+826B5790	.data	zeroed	kMarkerColors_	Color				4	80	1	src/game/minimap.cpp	
+826B57E0	.data	zeroed	kMarkerColorsGuard	u32_be	4			4	4	1	src/game/minimap.cpp	
+826B57E4	.data	zeroed	kSearchedSections	i16_be	2			6	12	1	src/game/track_collision.cpp	
+826B57F0	.data	zeroed	kRoute	Route	12			4	12	74	src/game/race_loading.cpp,src/game/track_route.cpp,src/game/track_route.h	
+826B57FC	.data	zeroed	kTrackMesh					8	12	7	src/game/race_loading.cpp,src/game/track_collision.h	
+826B5808	.data	zeroed	kTrackBlock,kTrackCollision	u32_be	4			4	4	9	src/game/race_world.cpp,src/game/track_collision.cpp	
+826B580C	.data	zeroed	kRaceData,kRaceDataHolder,kRaceDataPointer,kReplayData	u32_be	4			4	4	206	src/game/ai_drivers.cpp,src/game/car_settings.cpp,src/game/career_progress.cpp,src/game/data_load.cpp,src/game/kind6_menu.cpp,src/game/location_screen.cpp,src/game/minimap.cpp,src/game/mode_tick.cpp,src/game/part_draws.cpp,src/game/race_camera.h,src/game/race_end.cpp,src/game/race_event.cpp,src/game/race_flow.cpp,src/game/race_overlays.cpp,src/game/race_progress.cpp,src/game/race_setup.cpp,src/game/race_setup.h,src/game/race_sounds.cpp,src/game/race_states.cpp,src/game/race_update.cpp,src/game/race_world.cpp,src/game/replay_snapshots.cpp,src/game/replay_theater.cpp,src/game/save_data.cpp,src/game/scenery_lists.cpp,src/game/track_collision.h,src/game/track_zones.cpp,src/game/type8_lists.cpp	
+826B5810	.data	zeroed	kCarInputs,kVehicleControls	u32_be	4			4	28	25	src/game/ai_drivers.cpp,src/game/race_flow.cpp,src/game/race_hud_object.cpp,src/game/race_progress.cpp,src/game/race_states.cpp,src/game/race_update.cpp,src/game/vehicle.cpp,src/game/vehicle.h	
+826B582C	.data	zeroed	kGhostRecordings,kInputRecordings,kInputRecordingsHolder,kReplayCar	u32_be	4			4	4	12	src/game/data_load.cpp,src/game/input.h,src/game/online_ranking.cpp,src/game/replay_theater.cpp	
+826B5830	.data	zeroed	kGhostReplay,kReplay,kReplayBuffer,kReplaySave	u32_be	4			4	8	9	src/game/data_load.cpp,src/game/kind6_menu.cpp,src/game/online_ranking.cpp,src/game/online_requests.cpp,src/game/replay_snapshots.h,src/game/replay_theater.cpp	
+826B5838	.data	zeroed	kInputTablesPointer,kSaveDataSlots,kSaves	u32_be	4			4	8	3	src/game/save_data.cpp,src/game/save_data.h,src/game/type8_mode.cpp,src/subtick/input.cpp	
+826B5840	.data	zeroed	kBootData,kLayerAnswers	u32_be	4			4	8	2	src/game/game_modes.cpp,src/game/title_screen.cpp	
+826B5848	.data	zeroed	kDefaultHandler,kNoEntry	Handler	32			4	32	1	src/game/game_modes.cpp,src/hooks/autosave.cpp	
+826B5868	.data	zeroed	kDefaultHandlerMade	u32_be	4			4	4	1	src/game/game_modes.cpp	
+826B586C	.data	zeroed	kBootLoaded,kModesWord	u32_be	4			4	4	3	src/game/data_load.cpp,src/game/game_modes.cpp	
+826B5870	.data	zeroed	kModesWord4,kPlayClock,kPlayFrames,kPlayTimeFrames	u32_be	4			4	4	5	src/game/career.cpp,src/game/game_modes.cpp,src/game/save_data.cpp,src/game/save_interface.cpp,src/subtick/per_frame_logic.cpp	
+826B5874	.data	zeroed	kMenuMusicLoaded					4	4	1	src/game/game_modes.cpp	
+826B5878	.data	zeroed	kInFrontEnd					4	12	1	src/game/game_modes.cpp	
+826B5884	.data	zeroed	kMoviePaused					4	4	2	src/game/boot_mode.cpp	
+826B5888	.data	zeroed	kModeAsked					4	4	4	src/game/boot_mode.cpp	
+826B588C	.data	zeroed	kBootMovies	BootMovies	32			4	32	8	src/game/boot_mode.cpp,src/game/car_dealer.cpp,src/game/game_modes.h,src/game/race_menu.cpp,src/game/race_results.cpp	
+826B58AC	.data	zeroed	kFontChannels					4	52	2	src/game/strings.h	
+826B58E0	.data	zeroed	kFont	u32_be	4			4	4	11	src/game/strings.h,src/game/ui_movie_text.cpp	
+826B58E4	.data	zeroed	kFontShaderSources					4	48	2	src/game/strings.h	
+826B5914	.data	zeroed	kStringTable	u32_be	4			4	4	33	src/game/race_hud_object.cpp,src/game/race_results.cpp,src/game/strings.h,src/game/type2_modes.cpp,src/game/type8_mode.cpp,src/game/ui_movie_text.cpp	
+826B5918	.data	zeroed	kAzimuths					4	4	1	src/game/car_sounds.cpp	
+826B591C	.data	zeroed	kCarSounds	u32_be	4	7	constant kCarSoundsCount	4	4	11	src/game/car_sounds.cpp,src/game/car_sounds.h,src/game/race_sounds.cpp,src/online/car_audio_log.cpp	
+826B5920	.data	zeroed	kCarSoundCount	u32_be	4			4	4	1	src/game/car_sounds.cpp,src/game/car_sounds.h	
+826B5924	.data	zeroed	kCarSubmix	u32_be	4			4	4	4	src/game/car_sounds.cpp,src/game/car_sounds.h	
+826B5928	.data	zeroed	kEngineBanks,kSoundBlocks,kSoundWordsB	u32_be	4	7	loop src/game/car_sounds.cpp:1071	4	28	4	src/game/car_sounds.cpp,src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826B5944	.data	zeroed	kEngineTiers,kSoundVariants,kSoundWordsA	u32_be	4	7	loop src/game/car_sounds.cpp:1068	4	28	4	src/game/car_sounds.cpp,src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826B5960	.data	zeroed	kAudioManager,kSoundManager,kSounds	u32_be	4			4	4	56	src/game/car_sounds.cpp,src/game/front_end_helpers.cpp,src/game/game_modes.cpp,src/game/menu_sounds.cpp,src/game/online_mode.cpp,src/game/online_results.cpp,src/game/online_room.cpp,src/game/options_page_input.cpp,src/game/options_pages.cpp,src/game/options_screen.cpp,src/game/race_hud_object.cpp,src/game/race_menu.cpp,src/game/race_results.cpp,src/game/race_sounds.cpp,src/game/type67_first_screens.cpp,src/game/type67_lists.cpp,src/game/type67_modes.cpp,src/game/type8_lists.cpp,src/game/type8_mode.cpp	
+826B5964	.data	zeroed	kMusicFading	uint8_t	1			1	1	7	src/game/car_sounds.cpp,src/game/race_sounds.cpp	
+826B5965	.data	zeroed	kMusicFlag	uint8_t	1			3	3	1	src/game/car_sounds.cpp	
+826B5968	.data	zeroed	kFixedWaveBuffer	u32_be	4			4	4	3	src/game/car_sounds.cpp,src/game/sound_cues.cpp	
+826B596C	.data	zeroed	kFixedSoundBuffer	u32_be	4			4	4	3	src/game/car_sounds.cpp,src/game/sound_cues.cpp	
+826B5970	.data	zeroed	kCarListener					16	16	2	src/game/car_sounds.cpp	
+826B5980	.data	zeroed	kDataTables	u32_be	4			4	16	15	src/game/career_picks.cpp,src/game/career_progress.cpp,src/game/data_tables.h	
+826B5990	.data	zeroed	kScreenFlag	u32_be	4			4	28	1	src/game/ui_movie_nodes.cpp	
+826B59AC	.data	zeroed	kMovieTable,kPairs,kUiMovieTable	MoviePairs	12			8	12	1266	src/game/camera_modes.cpp,src/game/car_dealer.cpp,src/game/car_makers.cpp,src/game/front_end_movies.cpp,src/game/garage_screen.cpp,src/game/options_load_save.cpp,src/game/power_graph.cpp,src/game/race_hud.cpp,src/game/race_hud_object.cpp,src/game/race_menu.cpp,src/game/race_result_screens.cpp,src/game/race_results.cpp,src/game/race_screens.cpp,src/game/split_pause_menu.cpp,src/game/static_init.cpp,src/game/sticker_editor.cpp,src/game/tuning_menu_input.cpp,src/game/tuning_menu_pages.cpp,src/game/tuning_pages.cpp,src/game/ui_movie_nodes.cpp,src/game/ui_movie_text.cpp,src/game/ui_movies.h,src/game/vinyl_editor.cpp	
+826B59B8	.data	zeroed	kNoText					4	4	1	src/game/ui_movie_nodes.cpp	
+826B59BC	.data	zeroed	kNoMovie					4	20	1	src/game/ui_movie_nodes.cpp	
+826B59D0	.data	zeroed	kModelSpriteNoEntries					4	48	1	src/game/race_overlays.cpp	
+826B5A00	.data	zeroed	kDefaultSpriteColor	Vector	16			8	32	2	src/game/race_overlays.cpp	
+826B5A20	.data	zeroed	kMarkOffset	Vector	16			4	28	2	src/game/race_overlays.cpp	
+826B5A3C	.data	zeroed	kMarkerWords,kOverlayRecordTargets,kRecordTargets	u32_be	4			4	28	4	src/game/race_overlay_vectors.cpp,src/game/race_overlays.cpp,src/game/sprites.cpp	
+826B5A58	.data	zeroed	kEffects	u32_be	4	15	constant kEffectCount	4	60	6	src/game/post_effect_objects.cpp	
+826B5A94	.data	zeroed	kBootTexture					4	4	7	src/game/post_effect_objects.cpp	
+826B5A98	.data	zeroed	kGlareSurfaceTile					8	8	4	src/game/post_effect_objects.cpp	
+826B5AA0	.data	zeroed	kRenderTextures	RenderTexture	36			4	684	2	src/game/post_effect_objects.cpp	
+826B5D4C	.data	zeroed	kAiDrivers	u32_be	4	7	constant kAiDriverCount	4	4	9	src/game/ai_drivers.cpp,src/game/ai_drivers.h	
+826B5D50	.data	zeroed	kRaceEvent	u32_be	4			8	8	11	src/game/race_event.cpp,src/game/race_event.h,src/game/race_world.cpp	
+826B5D58	.data	zeroed	kDeviceRequest,kProfileRequest,kRequest,kSearchRequest,kSettingsResult,kSignInState	OverlappedRecord	28			28	28	37	src/game/mode_tick.cpp,src/game/network.cpp,src/game/online_requests.h,src/game/online_sessions.cpp,src/game/save_screen.cpp,src/game/system_events.cpp,src/game/type12_screens.cpp	
+826B5D74	.data	zeroed	kLinkReceivedTime,kReceivedTime	u32_be	4			4	4	3	src/game/network.cpp,src/game/race_world.cpp	
+826B5D78	.data	zeroed	kReadable	SocketSet	260			260	260	3	src/game/network.cpp	
+826B5E7C	.data	zeroed	kLinkReceivedRotation,kReceivedRotation	f32_be	4			4	16	3	src/game/network.cpp,src/game/race_world.cpp	
+826B5E8C	.data	zeroed	kMatchOutcome,kRaceOutcomes	u32_be	4			4	8	2	src/game/network.cpp,src/game/online_results.cpp	
+826B5E94	.data	zeroed	kItemCarPosition,kLinkReceivedPosition,kReceivedPosition	f32_be	4			4	12	4	src/game/network.cpp,src/game/race_world.cpp	
+826B5EA0	.data	zeroed	kSessionUserIds					32	32	5	src/game/online_requests.h	
+826B5EC0	.data	zeroed	kSockets	SocketSet	260			4	260	3	src/game/network.cpp	
+826B5FC4	.data	zeroed	kLinkReceivedInput,kReceivedInput	CarInput	20			4	20	4	src/game/car_sounds.cpp,src/game/network.cpp,src/game/race_world.cpp	
+826B5FD8	.data	zeroed	kStatsSpec	StatsSpec	136			4	136	6	src/game/network.cpp,src/game/online_requests.h	
+826B6060	.data	zeroed	kRaceStats	StatsProperty	24			8	96	1	src/game/network.cpp	
+826B60C0	.data	zeroed	kSkillStats	StatsProperty	24			8	48	1	src/game/network.cpp	
+826B60F0	.data	zeroed	kRaceVector					4	12	1	src/game/network.cpp	
+826B60FC	.data	zeroed	kMatchPoints,kRaceScores	u32_be	4			4	4	5	src/game/network.cpp,src/game/online_results.cpp,src/game/online_room.cpp	
+826B6100	.data	zeroed	kMessage26					4	4	4	src/game/network.cpp	
+826B6104	.data	zeroed	kLinkReceivedItems,kReceivedItem	u32_be	4			4	4	3	src/game/network.cpp,src/game/race_world.cpp	
+826B6108	.data	zeroed	kStatsViews	StatsView	12			4	24	1	src/game/network.cpp	
+826B6120	.data	zeroed	kSessionInfo,kStatsLeft	uint8_t	1			64	64	2	src/game/network.cpp,src/game/online_requests.h	
+826B6160	.data	zeroed	kProfileBuffers	ProfileSetting	40			32	1040	2	src/game/system_events.cpp	
+826B6570	.data	zeroed	kDatagramSocket					4	4	4	src/game/network.cpp	
+826B6574	.data	zeroed	kNetState,kRequestKind,kServiceStatus	u32_be	4			4	4	25	src/game/network.cpp,src/game/online_requests.cpp,src/game/online_screens.h,src/game/race_loading.cpp,src/game/system_events.cpp,src/game/type12_car_pick.cpp,src/game/type12_screens.cpp,src/online/sockets.cpp	
+826B6578	.data	zeroed	kOutcomeWordB,kStatsWriteStep					4	4	3	src/game/network.cpp,src/game/online_results.cpp	
+826B657C	.data	zeroed	kNetBuffer,kStatsRows					4	4	16	src/game/network.cpp,src/game/type12_screens.h	
+826B6580	.data	zeroed	kInviteListener,kNetworkHandles	u32_be	4			4	4	3	src/game/app_start_up.cpp,src/game/network.cpp,src/game/system_events.cpp	
+826B6584	.data	zeroed	kNetListener					4	4	3	src/game/network.cpp,src/game/system_events.cpp	
+826B6588	.data	zeroed	kSessionNonce					8	8	1	src/game/online_requests.h	
+826B6590	.data	zeroed	kSession,kUnknown6590					4	4	10	src/game/network.cpp,src/game/online_requests.h	
+826B6594	.data	zeroed	kSessionUsers					4	4	5	src/game/online_requests.h	
+826B6598	.data	zeroed	kProfileReadSize					4	4	1	src/game/system_events.cpp	
+826B659C	.data	zeroed	kProfileRead,kProfileSettings					4	4	3	src/game/save_screen.cpp,src/game/system_events.cpp	
+826B65A0	.data	zeroed	kLeaderboard,kStatsResults					4	4	31	src/game/network.cpp,src/game/online_requests.h	
+826B65A4	.data	zeroed	kReadyCheckTick					4	4	1	src/game/network.cpp	
+826B65A8	.data	zeroed	kLinked					4	4	3	src/game/network.cpp	
+826B65AC	.data	zeroed	kRankingRead					4	4	2	src/game/network.cpp	
+826B65B0	.data	zeroed	kRankingPending					4	4	2	src/game/network.cpp	
+826B65B4	.data	zeroed	kGuestReady,kReady16,kResultsReadWord,kSessionCleared					4	4	6	src/game/network.cpp,src/game/online_results.cpp,src/game/online_room.cpp,src/game/type12_screens.cpp	
+826B65B8	.data	zeroed	kOutcomeWordA,kUnknown65B8					4	4	2	src/game/network.cpp,src/game/online_results.cpp	
+826B65BC	.data	zeroed	kFlag18					4	4	4	src/game/network.cpp	
+826B65C0	.data	zeroed	kMatchNonce	u64_be	8			8	8	2	src/game/network.cpp	
+826B65C8	.data	zeroed	kFlag19					4	4	4	src/game/network.cpp	
+826B65CC	.data	zeroed	kFlag20					4	4	4	src/game/network.cpp	
+826B65D0	.data	zeroed	kFlag21,kOtherLoaded,kStandingStartWord	u32_be	4			4	4	6	src/game/network.cpp,src/game/race_result_screens.cpp,src/game/race_states.cpp	
+826B65D4	.data	zeroed	kFlag22					4	4	3	src/game/network.cpp	
+826B65D8	.data	zeroed	kJoinerReady,kLinkSide,kLobbyStatus,kResultsReadByte,kSearchJoinByte	uint8_t	1			2	2	13	src/game/mode_tick.cpp,src/game/network.cpp,src/game/online_lobby.cpp,src/game/online_results.cpp,src/game/online_room.cpp,src/game/race_result_screens.cpp,src/game/race_states.cpp,src/game/race_world.cpp	
+826B65DA	.data	zeroed	kLinkHalfwords	u16_be	2			2	4	1	src/game/race_world.cpp	
+826B65DE	.data	zeroed	kOutcomeByte,kRaceIndex	uint8_t	1			2	2	3	src/game/network.cpp,src/game/online_results.cpp	
+826B65E0	.data	zeroed	kLobbySetup,kSessionCourse					4	4	4	src/game/network.cpp,src/game/online_room.cpp	
+826B65E4	.data	zeroed	kBoardReadPending,kRanked,kSaveWord,kUnranked	u32_be	4			4	4	23	src/game/mode_tick.cpp,src/game/network.cpp,src/game/online_screens.h,src/game/type12_screens.cpp	
+826B65E8	.data	zeroed	kCarData13,kJoinerCar,kPeerCarId	u32_be	4			12	760	6	src/game/network.cpp,src/game/online_room.cpp	
+826B68E0	.data	zeroed	kCarData14,kPeerCarPartB					344	480	4	src/game/network.cpp,src/game/online_room.cpp	
+826B6AC0	.data	zeroed	kCarData15,kPeerCarPartC					24	640	4	src/game/network.cpp,src/game/online_room.cpp	
+826B6D40	.data	zeroed	kGameType					4	4	4	src/game/network.cpp	
+826B6D44	.data	zeroed	kGameMode					4	4	12	src/game/network.cpp,src/game/online_room.cpp	
+826B6D48	.data	zeroed	kPlayerCount,kRaceCount					4	4	15	src/game/network.cpp,src/game/online_room.cpp,src/game/online_screens.h	
+826B6D4C	.data	zeroed	kPropertyUnknown6D4C,kUnknown6D4C					4	4	10	src/game/network.cpp,src/game/online_room.cpp	
+826B6D50	.data	zeroed	kLocalRegion					4	4	5	src/game/online_requests.cpp,src/game/online_sessions.cpp,src/game/system_events.cpp	
+826B6D54	.data	zeroed	kPropertyRanked,kRankedWord					4	4	3	src/game/network.cpp,src/game/online_room.cpp	
+826B6D58	.data	zeroed	kPropertyRaces					8	8	2	src/game/online_room.cpp	
+826B6D60	.data	zeroed	kPropertyWins					8	8	2	src/game/online_room.cpp	
+826B6D68	.data	zeroed	kPropertyPoints					8	8	2	src/game/online_room.cpp	
+826B6D70	.data	zeroed	kPropertyName					8	16	2	src/game/online_room.cpp	
+826B6D80	.data	zeroed	kPropertyUserId					8	8	2	src/game/online_room.cpp	
+826B6D88	.data	zeroed	kSearchLow	i32_be	4			4	4	2	src/game/network.cpp,src/game/online_room.cpp	
+826B6D8C	.data	zeroed	kSearchHigh	i32_be	4			4	4	2	src/game/network.cpp,src/game/online_room.cpp	
+826B6D90	.data	zeroed	kSearchSetting					4	4	2	src/game/network.cpp,src/game/online_room.cpp	
+826B6D94	.data	zeroed	kUnknown6D94					4	16	2	src/game/network.cpp	
+826B6DA4	.data	zeroed	kSessionStepWord,kVoiceOn					4	4	3	src/game/network.cpp,src/game/online_room.cpp	
+826B6DA8	.data	zeroed	kJoinSent,kLastContact,kSaveHandle	u32_be	4			4	4	7	src/game/mode_tick.cpp,src/game/network.cpp,src/game/online_lobby.cpp,src/game/online_room.cpp,src/game/type12_screens.cpp	
+826B6DAC	.data	zeroed	kLastKeepAlive					4	4	2	src/game/network.cpp	
+826B6DB0	.data	zeroed	kBoard,kBoardReadStarted					4	4	10	src/game/online_requests.h,src/game/type12_screens.cpp	
+826B6DB4	.data	zeroed	kChosenUser,kInviteUser,kSignInCount	u32_be	4			4	4	6	src/game/mode_tick.cpp,src/game/network.cpp,src/game/system_events.cpp,src/game/type12_screens.cpp	
+826B6DB8	.data	zeroed	kInvitePending					4	4	2	src/game/network.cpp,src/game/system_events.cpp	
+826B6DBC	.data	zeroed	kNetHost					4	4	2	src/game/network.cpp,src/game/system_events.cpp	
+826B6DC0	.data	zeroed	kInviteTaken,kSaveState	u32_be	4			4	4	4	src/game/mode_tick.cpp,src/game/network.cpp,src/game/system_events.cpp	
+826B6DC4	.data	zeroed	kLinkPeers,kPeers,kVector	LinkPeers				4	20	35	src/game/mode_tick.cpp,src/game/online_screens.h,src/game/race_hud_object.cpp,src/game/race_result_screens.cpp,src/game/race_screens.h,src/game/static_init.cpp,src/game/type12_screens.cpp	
+826B6DD8	.data	zeroed	kDefaultPeer,kJoinerPeer,kJoinerPeerRecord,kLinkPeerDefault	NetPlayers	384			8	384	28	src/game/network.cpp,src/game/online_room.cpp,src/game/online_screens.h,src/game/race_hud_object.cpp,src/game/race_result_screens.cpp,src/game/race_screens.h,src/game/type12_screens.cpp	
+826B6F58	.data	zeroed	kStatsWritePeer	PeerIterator	8			4	8	1	src/game/network.cpp	
+826B6F60	.data	zeroed	kAddress,kVoice					464	464	12	src/game/network.h,src/game/system_events.cpp	
+826B7130	.data	zeroed	kAddress,kCounter,kOnlinePlayers,kPlayerNames,kProfileNames,kUserTable,kUsers	ProfileName	32			12	144	36	src/game/mode_tick.cpp,src/game/online_screens.h,src/game/race_hud_object.cpp,src/game/race_world.cpp,src/game/system_events.h,src/game/type12_screens.cpp,src/game/type12_screens.h,src/online/tick_sync.cpp	
+826B71C0	.data	zeroed	kUserCounters					8	220	12	src/game/race_world.cpp	
+826B729C	.data	zeroed	kNetworkWins					20	68	6	src/game/front_end_screens.h	
+826B72E0	.data	zeroed	kLink,kLinkMode,kSecondCarModel,kSystemLinkMode,kVoiceStatus	u32_be	4			4	4	77	src/game/minimap.cpp,src/game/mode_tick.cpp,src/game/online_screens.h,src/game/pause_menu.cpp,src/game/race_camera.cpp,src/game/race_hud_object.cpp,src/game/race_result_screens.cpp,src/game/race_screens.h,src/game/race_sounds.cpp,src/game/race_update.cpp,src/game/system_events.cpp,src/game/track_zones.cpp,src/game/type12_screens.cpp	
+826B72E4	.data	zeroed	kLinkWord,kOnlinePlay	u32_be	4			4	84	49	src/game/race_scene.cpp,src/game/race_world.cpp	
+826B7338	.data	zeroed	kRequestExtraLine					32	64	18	src/game/race_loading.cpp	
+826B7378	.data	zeroed	kSearchContexts	SearchContext	8			4	32	1	src/game/network.cpp	
+826B7398	.data	zeroed	kSearchProperties	StatsProperty	24			8	96	1	src/game/network.cpp	
+826B73F8	.data	zeroed	kControllersChanged,kControllersSet	u32_be	4			4	8	4	src/game/save_data.cpp,src/game/title_screen.cpp	
+826B7400	.data	zeroed	kStatusAsked					4	4	3	src/game/online_room.cpp	
+826B7404	.data	zeroed	kRequestLowest					4	8	4	src/game/race_loading.cpp	
+826B740C	.data	zeroed	kNetworkHandle	u32_be	4			4	8	3	src/game/app_start_up.cpp	
+826B7414	.data	zeroed	kRequestMaskA,kSignedInUsers	u32_be	4			4	4	8	src/game/mode_tick.cpp,src/game/race_loading.cpp,src/game/race_world.cpp,src/game/type12_screens.cpp	
+826B7418	.data	zeroed	kRequestValue,kSettingsRequest,kSignInUserCount	u32_be	4			4	4	5	src/game/mode_tick.cpp,src/game/race_loading.cpp,src/game/save_screen.cpp	
+826B741C	.data	zeroed	kOnlineUsers,kPointsSenders,kRequestMaskB,kUsersWithProfiles	u32_be	4			4	4	11	src/game/mode_tick.cpp,src/game/online_mode_select.cpp,src/game/online_requests.cpp,src/game/online_screens.h,src/game/race_loading.cpp	
+826B7420	.data	zeroed	kPadBlocked,kPadReadHolds,kPadsBlocked,kPausedA,kSystemUiHolds	u32_be	4			4	4	14	src/game/boot_mode.cpp,src/game/input.h,src/game/online_requests.cpp,src/game/race_sounds.cpp,src/game/save_screen.cpp,src/game/type8_mode.cpp	
+826B7424	.data	zeroed	kPausedB					4	56	15	src/game/race_sounds.cpp	
+826B745C	.data	zeroed	kNetworkWord	u32_be	4			4	4	3	src/game/app_start_up.cpp	
+826B7460	.data	zeroed	kAnimGlobalA	u32_be	4			4	4	2	src/game/camera_modes.cpp	
+826B7464	.data	zeroed	kAnimGlobalB	u32_be	4			4	4	2	src/game/camera_modes.cpp	
+826B7468	.data	zeroed	kAnimGlobalZero	f32_be	4			4	4	2	src/game/camera_modes.cpp	
+826B746C	.data	zeroed	kAnimGlobalFloat	f32_be	4			4	4	2	src/game/camera_modes.cpp	
+826B7470	.data	zeroed	kAnimGlobalC	u32_be	4			8	8	2	src/game/camera_modes.cpp	
+826B7478	.data	zeroed	kCameraAnimations					264	65536	5	src/game/camera_modes.h	
+826C7C80	.data	zeroed	kIntroOtherTarget					4	16	1	src/game/camera_modes.cpp	
+826C7C90	.data	zeroed	kIntroUp					4	16	1	src/game/camera_modes.cpp	
+826C7CA0	.data	zeroed	kIntroStatics	u32_be	4			16	16	1	src/game/camera_modes.cpp	
+826C7CB0	.data	zeroed	kChaseOtherTarget	Vector	16			4	16	1	src/game/camera_modes.cpp	
+826C7CC0	.data	zeroed	kChaseUp	Vector	16			4	16	1	src/game/camera_modes.cpp	
+826C7CD0	.data	zeroed	kChaseStatics	u32_be	4			16	160	1	src/game/camera_modes.cpp	
+826C7D70	.data	zeroed	kHoodStatics	u32_be	4			4	4	1	src/game/camera_modes.cpp	
+826C7D74	.data	zeroed	kIntroSwingStart	u32_be	4			4	8	1	src/game/camera_modes.cpp	
+826C7D7C	.data	zeroed	kRaceScene,kScene	u32_be	4			4	20	10	src/game/race_scene.cpp,src/game/race_scene.h	
+826C7D90	.data	zeroed	kRaceProgress,kRaceProgressHolder	u32_be	4			4	12	22	src/game/ai_drivers.cpp,src/game/course_scenery.cpp,src/game/race_progress.cpp,src/game/race_states.cpp,src/game/race_states.h	
+826C7D9C	.data	zeroed	kRaceRacers	u32_be	4			4	8	64	src/game/ai_drivers.cpp,src/game/race_event.cpp,src/game/race_flow.cpp,src/game/race_progress.cpp,src/game/race_setup.h,src/game/race_states.cpp,src/game/race_update.cpp,src/game/race_world.h	
+826C7DA4	.data	zeroed	kSoundHolderPairs,kSoundHolders	u32_be	4			4	56	4	src/game/race_sounds.cpp	
+826C7DDC	.data	zeroed	kSlotNumbers,kSoundContexts	u32_be	4			28	28	2	src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826C7DF8	.data	zeroed	kSlotFlags,kSoundLoadsDone	uint8_t	1			8	8	3	src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826C7E00	.data	zeroed	kSoundBuffersB	u32_be	4			28	28	5	src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826C7E1C	.data	zeroed	kSoundBuffersA	u32_be	4			28	28	5	src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826C7E38	.data	zeroed	kSoundLoading	u32_be	4			28	28	4	src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826C7E54	.data	zeroed	kSoundLoaded	u32_be	4			28	28	5	src/game/race_sounds.cpp,src/game/scene_models.cpp	
+826C7E70	.data	zeroed	kEffectsBankLoaded					4	8	3	src/game/race_sounds.cpp	
+826C7E78	.data	zeroed	kFlatDraw,kPrimitiveLists	FlatDraw				4	8	6	src/game/minimap.cpp,src/game/mode_tick.cpp	
+826C7E80	.data	zeroed	kLineQueue	u32_be	4			4	4	1	src/game/power_graph.cpp	
+826C7E84	.data	zeroed	kLineCommandList	u32_be	4			4	4	1	src/game/power_graph.cpp	
+826C7E88	.data	zeroed	kGarageStage,kStageHolder,kStand,kStandHolder,kStandScreens	u32_be	4			4	4	103	src/game/car_dealer.cpp,src/game/car_list.cpp,src/game/car_makers.cpp,src/game/car_settings.cpp,src/game/car_settings_steps.cpp,src/game/car_settings_update.cpp,src/game/garage_screen.cpp,src/game/online_lobby.cpp,src/game/power_graph.cpp,src/game/rival_list.cpp,src/game/stand_models.h,src/game/sticker_editor.cpp,src/game/tuning_commands.cpp,src/game/tuning_menu_input.cpp,src/game/tuning_menu_pages.cpp,src/game/tuning_screen.cpp,src/game/type12_car_pick.cpp,src/game/type67_first_screens.cpp,src/game/type8_mode.cpp,src/game/vinyl_editor.cpp	
+826C7E8C	.data	zeroed	kReloadCount	u32_be	4			4	4	1	src/game/car_makers.cpp	
+826C7E90	.data	zeroed	kDealerPages	u32_be	4			4	4	16	src/game/car_dealer.cpp	
+826C7E94	.data	zeroed	kDealerMenu	u32_be	4			4	4	29	src/game/car_dealer.cpp	
+826C7E98	.data	zeroed	kDealerMenu2	u32_be	4			4	4	6	src/game/car_dealer.cpp	
+826C7E9C	.data	zeroed	kCarDealer	u32_be	4			4	16	47	src/game/car_dealer.cpp,src/game/car_makers.cpp,src/hooks/paint_swatches.cpp	
+826C7EAC	.data	zeroed	kListPages	u32_be	4			4	4	16	src/game/race_menu.cpp	
+826C7EB0	.data	zeroed	kDialogPages	u32_be	4			4	4	4	src/game/race_menu.cpp	
+826C7EB4	.data	zeroed	kRaceMenuCursor	u32_be	4			4	4	9	src/game/race_menu.cpp	
+826C7EB8	.data	zeroed	kHubPages					4	4	13	src/game/type2_hub.cpp	
+826C7EBC	.data	zeroed	kHubMenu					4	4	12	src/game/type2_hub.cpp	
+826C7EC0	.data	zeroed	kCurrentRace,kHubData					4	4	30	src/game/type2_hub.cpp,src/hooks/post_race.cpp	
+826C7EC4	.data	zeroed	kCheckCount					4	4	1	src/hooks/post_race.cpp	
+826C7EC8	.data	zeroed	kGaragePages	u32_be	4			4	4	15	src/game/garage_screen.cpp	
+826C7ECC	.data	zeroed	kGarageMenu	u32_be	4			4	4	22	src/game/garage_screen.cpp	
+826C7ED0	.data	zeroed	kGarageMenu2	u32_be	4			4	4	5	src/game/garage_screen.cpp	
+826C7ED4	.data	zeroed	kGarageScreenData	u32_be	4			4	4	42	src/game/car_screens.h,src/game/garage_screen.cpp	
+826C7ED8	.data	zeroed	kPlatePages					4	4	15	src/game/type2_screens.cpp	
+826C7EDC	.data	zeroed	kPlateMenu					4	4	36	src/game/type2_screens.cpp	
+826C7EE0	.data	zeroed	kPlateEditorData	u32_be	4			4	4	45	src/game/car_dealer.cpp,src/game/car_screens.h,src/game/garage_screen.cpp	
+826C7EE4	.data	zeroed	kBuildPages,kRivalListPages,kRivalPages	u32_be	4			4	4	12	src/game/car_makers.cpp,src/game/rival_list.cpp,src/game/type2_screens.cpp	
+826C7EE8	.data	zeroed	kBuildList,kRivalMenu	u32_be	4			4	4	42	src/game/rival_list.cpp,src/game/type2_screens.cpp	
+826C7EEC	.data	zeroed	kBuildList2,kRivalMenu2	u32_be	4			4	4	8	src/game/rival_list.cpp,src/game/type2_screens.cpp	
+826C7EF0	.data	zeroed	kBuildData,kRivalListScreen,kRivalScreen	u32_be	4			4	4	48	src/game/car_makers.cpp,src/game/rival_list.cpp,src/game/type2_screens.cpp	
+826C7EF4	.data	zeroed	kSaveScreenPages					4	4	34	src/game/front_end_screens.h	
+826C7EF8	.data	zeroed	kSaveScreenList					4	4	26	src/game/front_end_screens.h	
+826C7EFC	.data	zeroed	kSaveScreenData					4	4	62	src/game/front_end_screens.h	
+826C7F00	.data	zeroed	kCarSettingsPages	u32_be	4			4	4	45	src/game/car_settings.cpp,src/game/car_settings.h	
+826C7F04	.data	zeroed	kCarSettingsCursor	u32_be	4			4	4	133	src/game/car_settings.cpp,src/game/car_settings.h	
+826C7F08	.data	zeroed	kCarSettingsData	u32_be	4			4	4	168	src/game/car_settings.cpp,src/game/car_settings.h	
+826C7F0C	.data	zeroed	kSpecPages,kSpecSheetPages	u32_be	4			4	4	8	src/game/power_graph.cpp,src/game/spec_sheet_pages.cpp,src/game/type2_screens.cpp	
+826C7F10	.data	zeroed	kSpecMenu,kSpecSheetCursor	u32_be	4			4	4	4	src/game/spec_sheet_pages.cpp,src/game/type2_screens.cpp	
+826C7F14	.data	zeroed	kSpecData,kSpecSheetData	u32_be	4			4	4	14	src/game/car_dealer.cpp,src/game/garage_screen.cpp,src/game/power_graph.cpp,src/game/spec_sheet_pages.cpp,src/game/type12_car_pick.cpp,src/game/type2_hub.cpp,src/game/type2_screens.cpp	
+826C7F18	.data	zeroed	kOptionsPages,kScreenPages					4	4	37	src/game/options_load_save.cpp,src/game/options_pages.h	
+826C7F1C	.data	zeroed	kOptionsCursor					4	4	55	src/game/options_pages.h	
+826C7F20	.data	zeroed	kOptionsScreen	u32_be	4			4	4	107	src/game/options_load_save.cpp,src/game/options_pages.h,src/game/title_screen.cpp,src/game/type2_modes.cpp	
+826C7F24	.data	zeroed	kLoadSubPages,kOptionsLoadPages					4	4	8	src/game/options_load_save.cpp,src/game/options_pages.h	
+826C7F28	.data	zeroed	kOptionsBlock28					4	4	2	src/game/options_pages.h	
+826C7F2C	.data	zeroed	kDialogMenu,kOptionsDialogCursor	u32_be	4			4	4	14	src/game/options_load_save.cpp,src/game/options_pages.h	
+826C7F30	.data	zeroed	kOptionsSavePages,kSaveSubPages					4	4	8	src/game/options_load_save.cpp,src/game/options_pages.h	
+826C7F34	.data	zeroed	kControllerOptionBuffers,kControllerPages	u32_be	4			4	4	12	src/game/options_pages.h,src/game/type67_modes.cpp	
+826C7F38	.data	zeroed	kControllerCursor					4	4	19	src/game/options_pages.h	
+826C7F3C	.data	zeroed	kControllerSettings					4	4	19	src/game/options_pages.h	
+826C7F40	.data	zeroed	kStandDoorsOpen					4	4	1	src/game/tuning_commands.cpp	
+826C7F44	.data	zeroed	kStandBootOpen					4	4	1	src/game/tuning_commands.cpp	
+826C7F48	.data	zeroed	kStandBonnetOpen					4	4	1	src/game/tuning_commands.cpp	
+826C7F4C	.data	zeroed	kKeepTicks	u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F50	.data	zeroed	kGroupTicks	u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F54	.data	zeroed	kStepDirection	u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F58	.data	zeroed	kStepWait	u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F5C	.data	zeroed	kPickWait	u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F60	.data	zeroed	kPickerTicks	u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F64	.data	zeroed		u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F68	.data	zeroed		u32_be	4			4	4	1	src/game/vinyl_editor.cpp	
+826C7F6C	.data	zeroed	kUserInfoPages					4	4	6	src/game/front_end_screens.h	
+826C7F70	.data	zeroed	kUserInfoMenu					4	4	3	src/game/front_end_screens.h	
+826C7F74	.data	zeroed	kUserInfoData					4	4	8	src/game/front_end_screens.h	
+826C7F78	.data	zeroed	kPauseMenu					4	4	42	src/game/pause_menu.cpp,src/game/race_hud_object.cpp	
+826C7F7C	.data	zeroed	kPauseData					4	4	41	src/game/pause_menu.cpp	
+826C7F80	.data	zeroed	kPausePages					4	4	13	src/game/pause_menu.cpp	
+826C7F84	.data	zeroed	kPauseList					4	4	31	src/game/pause_menu.cpp	
+826C7F88	.data	zeroed	kSplitPauseMenu					4	4	22	src/game/race_hud_object.cpp,src/game/race_screens.cpp,src/game/split_pause_menu.cpp	
+826C7F8C	.data	zeroed	kSplitPauseData					4	4	20	src/game/race_screens.cpp,src/game/split_pause_menu.cpp	
+826C7F90	.data	zeroed	kSplitPausePages					4	4	9	src/game/race_screens.cpp,src/game/split_pause_menu.cpp	
+826C7F94	.data	zeroed	kSplitPauseList					4	4	17	src/game/race_screens.cpp,src/game/split_pause_menu.cpp	
+826C7F98	.data	zeroed	kRaceScreens,kText					4	4	8	src/game/race_hud.h,src/game/race_loading.cpp	
+826C7F9C	.data	zeroed	kDialogList					4	4	10	src/game/race_dialog.cpp	
+826C7FA0	.data	zeroed	kDialogPages					4	4	13	src/game/race_dialog.cpp	
+826C7FA4	.data	zeroed	kRaceDialog					4	4	17	src/game/race_dialog.cpp,src/game/race_hud_object.cpp	
+826C7FA8	.data	zeroed	kCareerResults					8	8	17	src/game/career_results.cpp,src/game/race_hud_object.cpp,src/game/race_screens.cpp	
+826C7FB0	.data	zeroed	kAfterRaceMenu,kAfterRaceScreen					4	4	18	src/game/after_race_menu.cpp,src/game/race_hud_object.cpp	
+826C7FB4	.data	zeroed	kAfterRaceMenu,kResultsDialog					4	4	12	src/game/after_race_menu.cpp,src/game/race_hud_object.cpp	
+826C7FB8	.data	zeroed	kAfterRacePages					4	4	13	src/game/after_race_menu.cpp	
+826C7FBC	.data	zeroed	kAfterRaceList					4	65536	20	src/game/after_race_menu.cpp	
+826FD440	.data	zeroed	kReplay826D8520Records					5232	65536	1	src/game/data_load.cpp	
+8280DE20	.data	zeroed	kKind6Menu,kKind6MenuBlock,kSystemLinkMenu					4	4	53	src/game/race_hud_object.cpp,src/game/race_screens.cpp,src/game/race_screens.h	
+8280DE24	.data	zeroed	kKind6MenuMode,kKind6Word					4	4	3	src/game/race_screens.cpp,src/game/race_screens.h	
+8280DE28	.data	zeroed	kRaceResults					4	4	7	src/game/race_hud_object.cpp,src/game/race_result_screens.cpp,src/game/race_screens.cpp	
+8280DE2C	.data	zeroed	kSplitResults					4	4	8	src/game/race_hud_object.cpp,src/game/race_result_screens.cpp,src/game/race_screens.cpp	
+8280DE30	.data	zeroed	kLinkTicks					4	4	3	src/game/race_result_screens.cpp	
+8280DE34	.data	zeroed	kLinkAnswered					4	4	3	src/game/race_result_screens.cpp	
+8280DE38	.data	zeroed	kFrontEndStatePointer,kTitleLoadData					4	4	23	src/game/front_end_screens.h,src/hooks/intro_movie.cpp	
+8280DE3C	.data	zeroed	kTitlePages					4	4	14	src/game/front_end_screens.h	
+8280DE40	.data	zeroed	kTitleMenuList	u32_be	4			4	4	17	src/game/front_end_screens.h,src/game/save_data.cpp	
+8280DE44	.data	zeroed	kTitleData,kTitleScreenPointer,kTitleState	u32_be	4			4	4	24	src/game/front_end_screens.h,src/game/save_data.cpp,src/hooks/title_screen.cpp	
+8280DE48	.data	zeroed	kTitleCursor					4	16	6	src/game/front_end_screens.h	
+8280DE58	.data	zeroed	kLocationPages	u32_be	4			4	4	18	src/game/location_screen.cpp,src/game/location_screen.h	
+8280DE5C	.data	zeroed	kLocationMenu	u32_be	4			4	4	11	src/game/location_screen.cpp,src/game/location_screen.h	
+8280DE60	.data	zeroed	kLocationScreen	u32_be	4			4	4	59	src/game/location_screen.cpp,src/game/location_screen.h	
+8280DE64	.data	zeroed	kLocationMenu2					4	4	10	src/game/location_screen.h	
+8280DE68	.data	zeroed	kLocationMenu3	u32_be	4			4	4	9	src/game/location_screen.cpp,src/game/location_screen.h	
+8280DE6C	.data	zeroed	kLocationMenu4	u32_be	4			4	4	8	src/game/location_screen.cpp,src/game/location_screen.h	
+8280DE70	.data	zeroed	kPickedKind	u32_be	4			4	4	1	src/game/location_screen.cpp	
+8280DE74	.data	zeroed	kPickedItem	u32_be	4			4	4	1	src/game/location_screen.cpp	
+8280DE78	.data	zeroed	kPicked	u32_be	4			4	4	1	src/game/location_screen.cpp	
+8280DE7C	.data	zeroed	kAskingPlayer,kType8AskingPlayer	u32_be	4			4	4	3	src/game/type8_mode.cpp,src/game/type8_mode.h,src/game/type8_panel_screen.cpp	
+8280DE80	.data	zeroed	kScreen0Steps	MemberFunction	8			4	32	1	src/game/type8_mode.cpp	
+8280DEA0	.data	zeroed	kScreen0StepsGuard					4	4	1	src/game/type8_mode.cpp	
+8280DEA4	.data	zeroed	kScreen0Pages	MemberFunction	8			4	32	1	src/game/type8_mode.cpp	
+8280DEC4	.data	zeroed	kScreen0PagesGuard					4	4	1	src/game/type8_mode.cpp	
+8280DEC8	.data	zeroed	kGarageCars	GarageCar	1968	2	loop src/game/car_makers.cpp:814	2	3936	7	src/game/car_makers.cpp,src/game/car_makers.h,src/game/type8_lists.cpp,src/game/type8_mode.cpp,src/game/type8_panel_screen.cpp	
+8280EE28	.data	zeroed	kType7Pages					4	24	1	src/game/type67_first_screens.cpp	
+8280EE40	.data	zeroed	kType7PagesGuard					4	4	1	src/game/type67_first_screens.cpp	
+8280EE44	.data	zeroed	kType7Steps					4	32	1	src/game/type67_first_screens.cpp	
+8280EE64	.data	zeroed	kType7StepsGuard					4	4	1	src/game/type67_first_screens.cpp	
+8280EE68	.data	zeroed	kLoadingShown	u32_be	4			4	4	2	src/game/race_loading.cpp	
+8280EE6C	.data	zeroed	kLoadingScreen	i32_be	4			4	4	3	src/game/race_loading.cpp	
+8280EE70	.data	zeroed	kLoadingMovies,kLoadingScreenMovies	MovieList				64	68	6	src/game/data_load.cpp,src/game/race_loading.cpp	
+8280EEB4	.data	zeroed	kPanelSetGlobal,kTwoPlayers	u32_be	4			4	4	14	src/game/car_list.cpp,src/game/screen_constructors.cpp	
+8280EEB8	.data	zeroed	kFadeBusy,kGroupOpened,kPanelFadePending	u32_be	4			4	4	10	src/game/car_list.cpp,src/game/type67_panels.cpp,src/game/type8_panel_screen.cpp	
+8280EEBC	.data	zeroed	kGraphPages	u32_be	4			4	4	6	src/game/power_graph.cpp	
+8280EEC0	.data	zeroed	kGraphMenu	u32_be	4			4	4	3	src/game/power_graph.cpp	
+8280EEC4	.data	zeroed	kGraphData	u32_be	4			4	4	9	src/game/car_list.cpp,src/game/power_graph.cpp	
+8280EEC8	.data	zeroed	kGraphShown	u32_be	4			8	8	7	src/game/power_graph.cpp	
+8280EED0	.data	zeroed	kColorPages					4	88	1	src/game/type67_lists.cpp	
+8280EF28	.data	zeroed	kColorPagesGuard					8	8	1	src/game/type67_lists.cpp	
+8280EF30	.data	zeroed	kColorSteps					4	88	1	src/game/type67_lists.cpp	
+8280EF88	.data	zeroed	kColorStepsGuard					8	8	1	src/game/type67_lists.cpp	
+8280EF90	.data	zeroed	kTitledPages					4	72	1	src/game/type67_lists.cpp	
+8280EFD8	.data	zeroed	kTitledPagesGuard					4	4	1	src/game/type67_lists.cpp	
+8280EFDC	.data	zeroed	kTitledSteps					4	24	1	src/game/type67_lists.cpp	
+8280EFF4	.data	zeroed	kTitledStepsGuard					4	4	1	src/game/type67_lists.cpp	
+8280EFF8	.data	zeroed	kListPages					4	80	1	src/game/type8_lists.cpp	
+8280F048	.data	zeroed	kListPagesGuard					4	4	1	src/game/type8_lists.cpp	
+8280F04C	.data	zeroed	kListSteps					4	48	1	src/game/type8_lists.cpp	
+8280F07C	.data	zeroed	kListStepsGuard					4	4	1	src/game/type8_lists.cpp	
+8280F080	.data	zeroed	kRecordsPages					4	48	1	src/game/type67_lists.cpp	
+8280F0B0	.data	zeroed	kRecordsPagesGuard					4	4	1	src/game/type67_lists.cpp	
+8280F0B4	.data	zeroed	kRecordsSteps					4	24	1	src/game/type67_lists.cpp	
+8280F0CC	.data	zeroed	kRecordsStepsGuard					4	4	1	src/game/type67_lists.cpp	
+8280F0D0	.data	zeroed	kResultPages	u32_be	4			4	4	6	src/game/race_results.cpp	
+8280F0D4	.data	zeroed	kResultMenu	u32_be	4			4	4	3	src/game/race_results.cpp	
+8280F0D8	.data	zeroed	kResultData	u32_be	4			4	4	6	src/game/race_results.cpp	
+8280F0DC	.data	zeroed	kEventPages	u32_be	4			4	4	6	src/game/race_results.cpp	
+8280F0E0	.data	zeroed	kEventMenu	u32_be	4			4	4	3	src/game/race_results.cpp	
+8280F0E4	.data	zeroed	kEventData	u32_be	4			4	4	13	src/game/race_results.cpp	
+8280F0E8	.data	zeroed	kType12MenuPages					4	4	8	src/game/type12_screens.h	
+8280F0EC	.data	zeroed	kType12MenuCursor					4	4	7	src/game/type12_screens.h	
+8280F0F0	.data	zeroed	kType12MenuData					4	4	8	src/game/type12_screens.h	
+8280F0F4	.data	zeroed	kType12MenuTicks					4	4	1	src/game/type12_screens.h	
+8280F0F8	.data	zeroed	kSessionRecord	OnlineSessionRecord	32			8	32	2	src/game/type12_screens.cpp	
+8280F118	.data	zeroed	kLobbyHostFlag,kPrivateMatch,kRankedShown,kSaveDeviceChosen,kWords8110	u32_be	4			4	4	22	src/game/app_start_up.cpp,src/game/mode_tick.cpp,src/game/online_results.cpp,src/game/online_room.cpp,src/game/online_screens.h	
+8280F11C	.data	zeroed	kMenuRow					4	4	10	src/game/online_screens.h	
+8280F120	.data	zeroed	kInviteJoin,kSaveDeviceLost	i32_be	4			4	4	3	src/game/mode_tick.cpp,src/game/system_events.cpp	
+8280F124	.data	zeroed	kOnlineBackToRoom					4	4	4	src/game/online_requests.h	
+8280F128	.data	zeroed	kLeaderboardPlayerRank,kRankedShown					4	4	3	src/game/online_sessions.cpp,src/game/type12_screens.h	
+8280F12C	.data	zeroed	kLastAverage,kPlayerAverage					4	4	4	src/game/online_results.cpp,src/game/online_room.cpp,src/game/online_sessions.cpp,src/game/type12_screens.cpp	
+8280F130	.data	zeroed	kPlayerFigure					4	4	1	src/game/type12_screens.cpp	
+8280F134	.data	zeroed	kEventFirst					4	4	3	src/game/online_room.cpp,src/game/type12_screens.cpp	
+8280F138	.data	zeroed	kEventOther					4	4	5	src/game/type12_screens.cpp	
+8280F13C	.data	zeroed	kEvent4					4	4	5	src/game/type12_screens.cpp	
+8280F140	.data	zeroed	kEvent5					4	4	5	src/game/type12_screens.cpp	
+8280F144	.data	zeroed	kEvent6,kEventStatus					4	4	2	src/game/online_room.cpp,src/game/type12_screens.cpp	
+8280F148	.data	zeroed	kLeaderboardStep,kPickedSession,kShownSession	u32_be	4			4	4	6	src/game/online_lobby.cpp,src/game/online_room.cpp,src/game/type12_mode.cpp	
+8280F14C	.data	zeroed	kLeaderboardPages,kSessionListPages					3	4	19	src/game/online_screens.h,src/game/type12_screens.h	
+8280F150	.data	zeroed	kLeaderboardCursor,kSessionListCursor					4	4	15	src/game/online_screens.h,src/game/type12_screens.h	
+8280F154	.data	zeroed	kOnlineResultsPages					4	4	10	src/game/online_screens.h	
+8280F158	.data	zeroed	kOnlineResultsCursor					4	4	11	src/game/online_screens.h	
+8280F15C	.data	zeroed	kOnlineMenuPages					4	4	13	src/game/online_screens.h	
+8280F160	.data	zeroed	kOnlineMenuCursor					4	4	14	src/game/online_screens.h	
+8280F164	.data	zeroed	kLeaderboardLeft,kRematchAsked					4	4	7	src/game/online_results.cpp,src/game/online_screens.h,src/game/type12_screens.h	
+8280F168	.data	zeroed	kMenu,kSessionRoomPages					4	4	19	src/game/online_screens.h,src/online/sockets.cpp	
+8280F16C	.data	zeroed	kSessionRoomCursor	u32_be	4			4	4	35	src/game/online_room.cpp,src/game/online_screens.h	
+8280F170	.data	zeroed	kSessionRoomPair					4	4	3	src/game/online_screens.h	
+8280F174	.data	zeroed	kCarPickPages	u32_be	4			4	4	14	src/game/type12_car_pick.cpp,src/game/type12_mode.h	
+8280F178	.data	zeroed	kCarPickListCursor	u32_be	4			4	4	17	src/game/type12_car_pick.cpp,src/game/type12_mode.h	
+8280F17C	.data	zeroed	kCarPickCarCursor	u32_be	4			4	4	19	src/game/type12_car_pick.cpp,src/game/type12_mode.h	
+8280F180	.data	zeroed	kCarPickSheetCursor	u32_be	4			4	4	6	src/game/type12_car_pick.cpp,src/game/type12_mode.h	
+8280F184	.data	zeroed	kCarPickColorCursor	u32_be	4			4	4	10	src/game/type12_car_pick.cpp,src/game/type12_mode.h	
+8280F188	.data	zeroed	kCarPickData,kGarageStage,kOtherBlock	u32_be	4			4	4	54	src/game/online_mode.h,src/game/online_results.cpp,src/game/online_screens.h,src/game/type12_car_pick.cpp,src/game/type12_mode.h,src/game/type12_screens.cpp	
+8280F18C	.data	zeroed	kCarPickWaits	u32_be	4			4	4	1	src/game/type12_car_pick.cpp,src/game/type12_mode.h	
+8280F190	.data	zeroed	kReopenedPages,kType12DialogPages	u32_be	4			4	4	7	src/game/screen_movie_handlers.cpp,src/game/type12_mode.cpp,src/game/type12_mode.h	
+8280F194	.data	zeroed	kType12DialogCursor	u32_be	4			4	16	5	src/game/type12_mode.cpp,src/game/type12_mode.h	
+8280F1A4	.data	zeroed	kDialog13Pages					4	4	7	src/game/online_mode.h	
+8280F1A8	.data	zeroed	kDialog13Cursor					4	4	6	src/game/online_mode.h	
+8280F1AC	.data	zeroed	kDialog13Kind,kHelpShown,kLeaveDialog					4	4	16	src/game/online_mode.h,src/game/online_results.cpp,src/game/type12_screens.cpp	
+8280F1B0	.data	zeroed	kDialog12Pages					4	4	9	src/game/online_mode.h	
+8280F1B4	.data	zeroed	kDialog12Cursor					4	4	3	src/game/online_mode.h	
+8280F1B8	.data	zeroed	kDialog12Kind,kSessionDialog					4	4	12	src/game/online_lobby.cpp,src/game/online_mode.h,src/game/online_results.cpp,src/game/online_sessions.cpp	
+8280F1BC	.data	zeroed	kRequestKind	u32_be	4			4	12	9	src/game/type12_car_pick.cpp	
+8280F1C8	.data	zeroed	kWaitTicks					4	4	1	src/game/online_mode.h	
+8280F1CC	.data	zeroed	kPages					4	4	19	src/game/online_mode.h	
+8280F1D0	.data	zeroed	kCursor					4	4	12	src/game/online_mode.h	
+8280F1D4	.data	zeroed	kCursor2					4	4	14	src/game/online_mode.h	
+8280F1D8	.data	zeroed	kState					4	4	36	src/game/online_mode.h	
+8280F1DC	.data	zeroed	kDialog10Pages					4	4	8	src/game/online_mode.h	
+8280F1E0	.data	zeroed	kDialog10Cursor					4	4	2	src/game/online_mode.h	
+8280F1E4	.data	zeroed	kDialog10Kind,kLobbyStep,kOtherDialogKind					4	4	16	src/game/online_mode.h,src/game/online_results.cpp,src/game/online_sessions.cpp	
+8280F1E8	.data	zeroed	kTheaterPages					4	4	15	src/game/replay_theater.cpp,src/game/type2_modes.cpp	
+8280F1EC	.data	zeroed	kTheaterList					4	4	10	src/game/replay_theater.cpp	
+8280F1F0	.data	zeroed	kTheaterData					4	4	12	src/game/replay_theater.cpp	
+8280F1F4	.data	zeroed	kTrackZones					4	4	5	src/game/track_zones.h	
+8280F1F8	.data	zeroed	kReplaySlots,kSaveBuffers	u32_be	4			8	8	25	src/game/after_race_menu.cpp,src/game/kind6_menu.cpp,src/game/options_load_save.cpp,src/game/race_dialog.cpp,src/game/replay_theater.cpp,src/game/save_interface.cpp,src/game/save_screen.cpp	
+8280F200	.data	zeroed	kAchievementOverlapped					28	760	1	src/game/front_end_screens.h	
+8280F4F8	.data	zeroed	kAchievementWrites	AchievementWrite	8			4	224	1	src/game/achievements.cpp,src/game/front_end_screens.h	
+8280F5D8	.data	zeroed	kNoticeFramesSet,kOtherMovieWords	u32_be	4	9	constant kOtherMovieWordCount	4	36	2	src/game/data_load.cpp,src/game/mode_tick.cpp	
+8280F5FC	.data	zeroed	kNoticeMovies	NoticeMovies				4	12	3	src/game/mode_tick.cpp	
+8280F608	.data	zeroed	kOtherMovieWord	u32_be	4	9	constant kOtherMovieWordCount	4	16	5	src/game/data_load.cpp	
+8280F618	.data	zeroed	kOtherMovies	MovieList				4	72	8	src/game/data_load.cpp	
+8280F660	.data	zeroed	kRaceCourse,kTimeAttackCourse					32	32	4	src/game/kind6_menu.cpp,src/game/online_mode.h	
+8280F680	.data	zeroed	kRaceAtNight,kTimeAttackVariant					4	4	3	src/game/kind6_menu.cpp,src/game/online_mode.h	
+8280F684	.data	zeroed	kTimeAttackSetting					4	4	2	src/game/online_mode.h	
+8280F688	.data	zeroed	kOnlineCar,kTimeAttackCar,kType12Car	Car	3896			12	1964	5	src/game/online_mode.h,src/game/type12_car_pick.cpp,src/game/type12_screens.cpp,src/game/type12_screens.h	
+8280FE34	.data	zeroed	kTimeAttackAnswer					4	4	2	src/game/online_mode.h	
+8280FE38	.data	zeroed	kLinkResults,kMatch,kOnlineRecord,kSession,kSystemRequest	u32_be	4			4	4	40	src/game/online_requests.h,src/game/race_end.cpp,src/game/race_hud.cpp,src/game/race_loading.cpp,src/game/type12_car_pick.cpp	
+8280FE3C	.data	zeroed	kOnlineCarFromGarage,kPlates,kType12Plates	u32_be	4			4	4	4	src/game/online_lobby.cpp,src/game/type12_car_pick.cpp,src/game/type12_screens.h	
+8280FE40	.data	zeroed	kRaceBoardVariant					4	4	2	src/game/online_ranking.cpp	
+8280FE44	.data	zeroed	kRaceBoardRow					12	12	2	src/game/online_ranking.cpp	
+8280FE50	.data	zeroed	kUploadGhost					431	65536	3	src/game/online_requests.h	
+828452D0	.data	zeroed	kReplay82816E50Records					5232	65536	1	src/game/data_load.cpp	
+82955CB0	.data	zeroed	kIdentity	Matrix	64			80	80	2	src/game/matrix_math.cpp,src/game/static_init.cpp	
+82955D00	.data	zeroed	kShapeNoCorner,kZeroVector	Vector	16			8	32	14	src/game/collision.cpp,src/game/physics.h,src/game/vehicle_setup.cpp	
+82955D20	.data	zeroed	kSmallPhysicalPagesOnly	u32_be	4			8	8	2	src/game/memory_pages.cpp	
+82955D28	.data	zeroed	kUseCommandLine					4	4	1	src/game/start_up.cpp	
+82955D2C	.data	zeroed	kTrainingFailed,kWaitAtFirstSegment					4	4	2	src/renderer/device_create.cpp,src/renderer/device_link.cpp	
+82955D30	.data	zeroed	kHiStencilTaken	u32_be	4			28	28	3	src/renderer/device_resources.cpp	
+82955D4C	.data	zeroed	kStartupWord1					4	4	1	src/renderer/device_create.cpp	
+82955D50	.data	zeroed	kCounterGating0,kStartupWord2					4	4	2	src/renderer/device_create.cpp,src/renderer/device_present.cpp	
+82955D54	.data	zeroed	kCounterGating1,kStartupWord3					8	8	2	src/renderer/device_create.cpp,src/renderer/device_present.cpp	
+82955D5C	.data	zeroed	kNextDeclarationId	u32_be	4			84	1044	1	src/renderer/device_draws.cpp	
+82956170	.data	zeroed	kCaptureFile					256	256	1	src/renderer/device_present.cpp	
+82956270	.data	zeroed	kCaptureState,kHangState					4	4	3	src/renderer/device_link.cpp,src/renderer/device_present.cpp	
+82956274	.data	zeroed	kMonitorWord					4	4	2	src/renderer/device_create.cpp	
+82956278	.data	zeroed	kTileMemoryMap	u32_be	4			8	4332	2	src/renderer/device_resources.cpp	
+82957364	.data	zeroed	kMixerEngine	u32_be	4			4	10108	32	src/game/xaudio.cpp	
+82959AE0	.data	zeroed	kMessageTable	MessageTable	76			40	80	6	src/online/offline_answers.cpp	
+82959B30	.data	zeroed	kEngineVtable	u32_be	4			88	176	1	src/game/voice.cpp	
+82959BE0	.data	zeroed	kDynamicHeaders					65536	65536	1	src/game/models.cpp	
+8296DBE0	.data	zeroed	kDrawWorkMemory,kDynamicVertices,kSkinMatrixPool	DrawWorkMemory	52			4	52	4	src/game/accessories.cpp,src/game/models.cpp	
+8296DC14	.data	zeroed	kSharedShaders	u32_be	4			4	64	2	src/game/models.cpp	
+8296DC54	.data	zeroed	kDeclarations					28	196	2	src/game/models.cpp	
+8296DD18	.data	zeroed	kDepthDeclarations	DepthDeclarations				20	56	3	src/game/scenery_lists.cpp	
+8296DD50	.data	zeroed	kSharedEnvironmentTexture	u32_be	4			4	4	2	src/game/models.cpp,src/game/scene.cpp	
+8296DD54	.data	zeroed	kDrawFloat,kSamplerBiasValue	f32_be	4			4	4	2	src/game/camera_modes.cpp,src/game/framework.cpp	
+8296DD58	.data	zeroed	kDepthKey2	u32_be	4			4	4	7	src/game/course_scenery.cpp,src/game/part_draws.cpp	
+8296DD5C	.data	zeroed	kDepthKey,kDepthShapeKey	u32_be	4			4	4	8	src/game/course_scenery.cpp,src/game/part_draws.cpp,src/game/scenery_lists.cpp	
+8296DD60	.data	zeroed	kDrawKey2,kGroup1Key	u32_be	4			4	4	13	src/game/course_scenery.cpp,src/game/framework.cpp,src/game/minimap.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp	
+8296DD64	.data	zeroed	kJobWaitKey	u32_be	4			4	4	1	src/game/models.cpp	
+8296DD68	.data	zeroed	kDepthPassKey,kDrawKind,kShapeDepthKey	u32_be	4			4	4	6	src/game/course_scenery.cpp,src/game/framework.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp	
+8296DD6C	.data	zeroed	kDrawKey,kGroup0Key	u32_be	4			4	4	13	src/game/course_scenery.cpp,src/game/framework.cpp,src/game/minimap.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp	
+8296DD70	.data	zeroed	kPoolMaker,kSkinTaskMaker	u32_be	4			4	4	2	src/game/framework.cpp,src/game/models.cpp	
+8296DD74	.data	zeroed	kMorphTaskMaker,kPoolMaker2	u32_be	4			4	4	2	src/game/framework.cpp,src/game/models.cpp	
+8296DD78	.data	zeroed	kCommandList,kCommandListHolder	u32_be	4			4	4	16	src/game/accessories.cpp,src/game/camera_modes.cpp,src/game/framework.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scenery_lists.cpp	
+8296DD7C	.data	zeroed	kDrawRenderer,kRenderQueue,kRenderQueueHolder,kRenderer	u32_be	4			20	20	10	src/game/accessories.cpp,src/game/camera_modes.cpp,src/game/framework.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scenery_lists.cpp	
+8296DD90	.data	zeroed	kSkinMatrixLock					32	32	3	src/game/accessories.cpp	
+8296DDB0	.data	zeroed	kLightsC,kSunDirections	Vector	16			8	48	8	src/game/location_screen.cpp,src/game/models.cpp,src/game/race_update.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp	
+8296DDE0	.data	zeroed	kLightRows,kLightRows1,kLightsOne,kProjectorRows,kSunLevels	Vector	16			4	48	9	src/game/location_screen.cpp,src/game/models.cpp,src/game/race_update.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp	
+8296DE10	.data	zeroed	kLightRows2,kLightsOne2,kSunWhites	Vector	16			4	48	8	src/game/location_screen.cpp,src/game/race_update.cpp,src/game/scene.cpp	
+8296DE40	.data	zeroed	kLightColors,kLightPositions,kSpotFirst,kSpotPositions	Vector	16			12	128	8	src/game/course_scenery.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp,src/game/stand_models.cpp,src/game/type67_modes.cpp	
+8296DEC0	.data	zeroed	kLightBeams,kLightColors2,kLightCones2,kLightShapes,kSpotShapes,kSpotSixth	Vector	16			12	128	9	src/game/course_scenery.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp,src/game/stand_models.cpp,src/game/type67_modes.cpp	
+8296DF40	.data	zeroed	kLightColors,kLightDiffuse,kProjectorMatrices,kSpotDiffuse,kSpotThird,kZeroLights	Vector	16			4	128	10	src/game/course_scenery.cpp,src/game/location_screen.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp,src/game/stand_models.cpp,src/game/type67_modes.cpp	
+8296DFC0	.data	zeroed	kLightAmbient,kLightColors2,kSpotAmbient,kSpotFourth	Vector	16			4	128	10	src/game/course_scenery.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/stand_models.cpp,src/game/type67_modes.cpp	
+8296E040	.data	zeroed	kLightDirections,kLightUps,kProjectorDirections,kSpotDirections	Vector	16			12	128	9	src/game/course_scenery.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp,src/game/stand_models.cpp,src/game/type67_modes.cpp	
+8296E0C0	.data	zeroed	kLightCones,kLightExtras,kProjectorColors,kSpotCones	Vector	16			12	128	9	src/game/course_scenery.cpp,src/game/models.cpp,src/game/part_draws.cpp,src/game/scene.cpp,src/game/scenery_lists.cpp,src/game/stand_models.cpp,src/game/type67_modes.cpp	
+8296E140	.data	zeroed	kDebugFontPosition	DebugFont				4	72	5	src/game/framework.cpp	
+8296E188	.data	zeroed	kOpenChunks	u32_be	4			4	4	2	src/game/command_list.cpp,src/game/command_list.h	
+8296E18C	.data	zeroed	kVblankCount					4	4	1	src/game/video_output.cpp	
+8296E190	.data	zeroed	kVblankCountSinceStart	u32_be	4			4	4	4	src/game/video_output.cpp	
+8296E194	.data	zeroed	kVblankEvent	GameEvent	4			4	4	4	src/game/static_init.cpp,src/game/video_output.cpp	
+8296E198	.data	zeroed	kMemoryBlocksLock					28	28	8	src/game/allocators.cpp,src/game/models.cpp	
+8296E1B4	.data	zeroed	kList,kPendingFrees	PtrList	12			4	12	5	src/game/models.cpp,src/game/static_init.cpp	
+8296E1C0	.data	zeroed	kSavedTargets	SavedTargets	44			24	44	2	src/game/render_commands.cpp	
+8296E1EC	.data	zeroed	kReleased	u32_be	4			4	4	3	src/game/render_commands.cpp,src/game/render_queue.cpp	
+8296E1F0	.data	zeroed	kDevice,kDevicePointer	u32_be	4			8	8	52	src/game/render_commands.cpp,src/game/render_queue.cpp,src/renderer/state.h	
+8296E1F8	.data	zeroed	kSortItems	u32_be	4			20000	20000	1	src/game/render_queue.cpp	
+82973018	.data	zeroed	kDrawer	u32_be	4			4	4	7	src/game/render_commands.cpp,src/game/render_queue.cpp	
+8297301C	.data	zeroed	kDrawerParameters	u32_be	4			4	4	11	src/game/render_commands.cpp,src/game/render_queue.cpp	
+82973020	.data	zeroed	kRenderTargets	u32_be	4			4	4	2	src/game/render_commands.cpp,src/game/render_queue.cpp	
+82973024	.data	zeroed	kBufferIndex	u32_be	4			4	4	1	src/game/command_list.cpp	
+82973028	.data	zeroed	kPrimitiveDeclaration	u32_be	4			12	12	1	src/game/render_queue.cpp	
+82973034	.data	zeroed	kRenderQueueHolder2	u32_be	4			4	4	1	src/game/framework.cpp	
+82973038	.data	zeroed	kCommandListHolder2	u32_be	4			4	4	1	src/game/framework.cpp	
+8297303C	.data	zeroed	kPrimitiveDeclarationReady	u32_be	4			20	20	1	src/game/render_queue.cpp	
+82973050	.data	zeroed	kAimSide	Vector	16			4	16	1	src/game/accessories.cpp	
+82973060	.data	zeroed	kAimUp	Vector	16			4	16	1	src/game/accessories.cpp	
+82973070	.data	zeroed	kAimStatics	u32_be	4			4	4	1	src/game/accessories.cpp	
+82973074	.data	zeroed	kClientList	u32_be	4			4	4	5	src/game/action_mappers.cpp	
+82973078	.data	zeroed	kRenderer	u32_be	4			4	4	4	src/game/ui_movie_draw.cpp	
+8297307C	.data	zeroed	kCommandList	u32_be	4			4	4	4	src/game/ui_movie_draw.cpp	
+82973080	.data	zeroed	kTrackPropertiesReady	uint8_t	1			8	8	1	src/game/ui_movie_draw.cpp,src/subtick/per_frame_logic.cpp	
+82973088	.data	zeroed	kTrackProperties	MovieTrackProperty	12			4	768	1	src/game/ui_movie_draw.cpp,src/subtick/per_frame_logic.cpp	
+82973388	.data	zeroed	kTrackPropertiesGuard	u32_be	4			4	4	1	src/game/ui_movie_draw.cpp	
+8297338C	.data	zeroed	kPrimitiveVertexShaders	PrimitiveShader	12	2	loop src/game/model_animation.cpp:417	4	24	4	src/game/model_animation.cpp	
+829733A4	.data	zeroed	kPrimitivePixelShaders	PrimitiveShader	12	5	loop src/game/model_animation.cpp:422	4	60	4	src/game/model_animation.cpp	
+829733E0	.data	zeroed	kPowerScales	f32_be	4			4	40	3	src/game/static_init.cpp	
+82973408	.data	zeroed		f32_be	4			4	40	2	src/game/static_init.cpp	
+82973430	.data	zeroed		f32_be	4			4	40	2	src/game/static_init.cpp	
+82973458	.data	zeroed	kBadAlloc,kObject	RuntimeException	12			4	12	2	src/game/heap.cpp,src/game/static_init.cpp	
+82973464	.data	zeroed	kBadAllocGuard	u32_be	4			4	4	1	src/game/heap.cpp	
+82973468	.data	zeroed	kRaiseHandler	u32_be	4			8	8	3	src/game/models.cpp,src/game/std_string.cpp	
+82973470	.data	zeroed	kLibraryLocks			28	constant kLibraryLockSize	112	256	4	src/game/c_runtime_init.cpp,src/game/c_runtime_start.cpp	
+82973570	.data	zeroed	kLibraryExitFunctions	u32_be	4			40	64	1	src/game/c_runtime_init.cpp	
+829735B0	.data	zeroed	kThreadNotifyRecord	ThreadNotifyRecord	12			8	12	1	src/game/c_runtime_init.cpp	
+829735BC	.data	zeroed	kSlotAlloc					4	4	1	src/game/c_runtime_init.cpp	
+829735C0	.data	zeroed	kDataGetter	u32_be	4			4	4	2	src/game/c_runtime.cpp	
+829735C4	.data	zeroed	kDataSetter	u32_be	4			4	12	3	src/game/c_runtime.cpp	
+829735D0	.data	zeroed	kHandler829735D0,kNewHandler	u32_be	4			4	4	2	src/game/c_runtime.cpp,src/game/heap.cpp	
+829735D4	.data	zeroed	kStreamBuffersMade					4	4	2	src/game/c_runtime_init.cpp	
+829735D8	.data	zeroed	kHandler829735D8,kPureCallHandler					36	36	2	src/game/c_runtime.cpp,src/game/c_runtime_exit.cpp	
+829735FC	.data	zeroed	kNewMode	i32_be	4			4	4	3	src/game/heap.cpp	
+82973600	.data	zeroed	kPreallocatedSections					28	392	1	src/game/c_runtime_init.cpp	
+82973788	.data	zeroed	kHandler82973788					4	4	2	src/game/c_runtime.cpp	
+8297378C	.data	zeroed	kHandler8297378C,kSectionInitFunction					4	28	2	src/game/c_runtime.cpp,src/game/c_runtime_init.cpp	
+829737A8	.data	zeroed	kPreviousExceptionFilter					4	16	3	src/game/start_up.h	
+829737B8	.data	zeroed	kOutputFormat	u32_be	4			4	20	1	src/game/c_runtime_format.cpp	
+829737CC	.data	zeroed	kMultibyteCodePage					268	284	1	src/game/c_runtime_init.cpp	
+829738E8	.data	zeroed	kProcessHeap	u32_be	4			4	4	2	src/game/heap.cpp	
+829738EC	.data	zeroed	kExceptionFilter	u32_be	4			20	28000	2	src/game/threads.cpp	
+8297A64C	.data	zeroed	kDebuggerHookWord	u32_be	4			4	4	1	src/game/c_runtime_format.cpp,src/game/c_runtime_init.cpp	
+8297A650	.data	zeroed	kHandleCount					16	16	9	src/game/c_runtime_init.cpp	
+8297A660	.data	zeroed	kHandleBlocks	u32_be	4			256	256	26	src/game/c_runtime_format.cpp	
+8297A760	.data	zeroed	kHandler8297A760	u32_be	4			4	8	3	src/game/c_runtime.cpp,src/game/c_runtime_format.cpp	
+8297A768	.data	zeroed	kStreamCount					4	12	5	src/game/c_runtime_init.cpp	
+8297A774	.data	zeroed	kExitTableBegin	u32_be	4			4	4	4	src/game/c_runtime.cpp,src/game/c_runtime_init.cpp,src/game/start_up.cpp	
+8297A778	.data	zeroed	kMultibyteTableDone					4	4	1	src/game/c_runtime_init.cpp	

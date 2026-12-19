@@ -7,7 +7,7 @@
 // shadow_taps; shader_ports.cpp, kSpecShadowFilter).
 layout(constant_id = 13) const bool SHADOW_FILTER = false;
 
-// passes.cpp's ShaderFamily, read from the SPIR-V. 4 is glass, which the AO
+// passes_state.h's ShaderFamily, read from the SPIR-V. 4 is glass, which the AO
 // looks through: only windows and light covers have a third UV (UV2_REG,
 // stream type 0x10).
 #if defined(COURSE_MODEL)

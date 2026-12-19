@@ -52,6 +52,29 @@ class Presenter {
 
   // Before a dump reads the frame back.
   virtual void WaitIdle() = 0;
+
+  // The GPU device was lost (Vulkan) or removed (D3D12): nothing more is
+  // drawn until the presenter is made again.
+  virtual bool device_lost() const { return false; }
+
+  // GPU timing (frame_timings.h): called with the frame's list as EndFrame
+  // ends it, after the overlay and the copy to the window.
+  using FrameEndFn = void (*)(void* user, gpu::CommandList* list);
+  void set_frame_end(FrameEndFn fn, void* user) {
+    frame_end_ = fn;
+    frame_end_user_ = user;
+  }
+
+ protected:
+  void FrameEnding(gpu::CommandList* list) {
+    if (frame_end_) {
+      frame_end_(frame_end_user_, list);
+    }
+  }
+
+ private:
+  FrameEndFn frame_end_ = nullptr;
+  void* frame_end_user_ = nullptr;
 };
 
 // See gpu::HasBackend.

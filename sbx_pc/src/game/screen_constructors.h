@@ -5,6 +5,7 @@
 
 #include "game/game_modes.h"
 #include "game/guest_types.h"
+#include "game/race_screens.h"
 
 namespace game {
 
@@ -54,65 +55,125 @@ GUEST_SIZE(PanelE, 160);
 struct PanelF {
   u32_be vtable;
   u32_be unknown_4;
-  uint8_t unknown_8[16];
+  i32_be tab;          // The car list's tabs: the tab the cursor is on.
+  u32_be enabled[3];   // Each tab's: 1 when it can be picked.
   i32_be words[29];  // From +24.
   u32_be unknown_140;
 };
 GUEST_OFFSET(PanelF, words, 24);
 GUEST_OFFSET(PanelF, unknown_140, 140);
 
+// One of the car list's three lists: 8,448-byte entries (a car's spec, +8432
+// its id, +8436 a color).
+struct CarEntryList {
+  u32_be entries[128];
+  u32_be count;
+};
+GUEST_SIZE(CarEntryList, 516);
+
+// The colors the car list's color panel shows: up to 13 color records (each
+// a color's red, green and blue words) and their count.
+struct SwatchList {
+  u32_be colors[13];
+  u32_be count;
+};
+GUEST_SIZE(SwatchList, 56);
+
+// The car list's panel set (PanelSetBase; the one- and two-player sets hold it
+// after their vtable): its lists, a page machine and the panels the screens
+// build.
 struct PanelSet {
   u32_be vtable;
   u32_be unknown_4;
-  uint8_t unknown_8[4];
-  u32_be unknown_12[5];
-  uint8_t unknown_32[88];
-  u32_be unknown_120;
-  uint8_t unknown_124[4];
-  u32_be unknown_128;
-  uint8_t unknown_132[60];
-  u32_be unknown_192;
-  uint8_t unknown_196[4];
-  u32_be unknown_200[13];  // +224 is -1 when made, the rest 0.
-  uint8_t unknown_252[532];
-  u32_be unknown_784;
-  uint8_t unknown_788[512];
-  u32_be unknown_1300;
-  uint8_t unknown_1304[512];
-  u32_be unknown_1816;
-  uint8_t unknown_1820[56];
-  u32_be unknown_1876;
-  uint8_t unknown_1880[12];
-  u32_be unknown_1892[7];
+  u32_be accepted;     // The answer: a car picked (with `answered`).
+  u32_be answered;
+  u32_be power_graph;  // The power graph asked for (with `accepted`).
+  u32_be unknown_20;
+  u32_be unknown_24;
+  u32_be unknown_28;
+  i32_be page;          // The page drawn (-1 while a step runs).
+  i32_be next_page;     // The page after the step.
+  i32_be previous_page;
+  i32_be step;          // Run each frame until it answers nonzero (-1 none).
+  i32_be queued_step;   // Run after it (-1 none).
+  i32_be unknown_52;
+  u32_be first_pass;    // 0 on a step's first call.
+  MenuList menu;        // The tabs', actions' or colors' cursor.
+  MenuList rows_menu;   // The car rows' cursor.
+  u32_be unknown_204[6];
+  i32_be unknown_228;
+  i32_be unknown_232;
+  i32_be row;           // The rows' cursor and first row shown.
+  i32_be first_row;
+  u32_be unknown_244;
+  u32_be unknown_248;
+  i32_be unknown_252[5];  // Build sets 20, 6000, 1, 20, 10.
+  CarEntryList lists[3];  // Two of cars on sale, the garage's.
+  u32_be current_list;    // The list shown (one of `lists`).
+  SwatchList colors;
+  i32_be previous_tab;    // Set by the screens before opening.
+  i32_be previous_entry;
+  i32_be previous_color;
+  u32_be unknown_1892;    // An object: its +4 set from its +8 or +12.
+  u32_be tabs;            // PanelF
+  u32_be rows;            // PanelE
+  u32_be colors_panel;    // PanelD
+  u32_be car_panel;       // PanelC
+  u32_be confirm;         // ConfirmPanel (two players), or 0
+  u32_be rows_shown;      // Car rows shown at most.
   u32_be unknown_1920;
-  uint8_t unknown_1924[4];
-  i32_be unknown_1928[11];
+  i32_be colors_shown;    // Color rows shown at once.
+  i32_be open_kind;       // 1 opens on the tabs.
+  i32_be unknown_1932;
+  i32_be unknown_1936;
+  i32_be unknown_1940;
+  i32_be backed_out;      // The panel screens ask their quit dialog on the next Draw.
+  i32_be fades;           // Nonzero: the screen fades with the tabs.
+  i32_be player;
+  i32_be unknown_1956[4];
 };
-GUEST_OFFSET(PanelSet, unknown_200, 200);
-GUEST_OFFSET(PanelSet, unknown_784, 784);
-GUEST_OFFSET(PanelSet, unknown_1816, 1816);
-GUEST_OFFSET(PanelSet, unknown_1892, 1892);
-GUEST_OFFSET(PanelSet, unknown_1928, 1928);
+GUEST_OFFSET(PanelSet, page, 32);
+GUEST_OFFSET(PanelSet, menu, 60);
+GUEST_OFFSET(PanelSet, rows_menu, 132);
+GUEST_OFFSET(PanelSet, unknown_228, 228);
+GUEST_OFFSET(PanelSet, lists, 272);
+GUEST_OFFSET(PanelSet, current_list, 1820);
+GUEST_OFFSET(PanelSet, colors, 1824);
+GUEST_OFFSET(PanelSet, previous_tab, 1880);
+GUEST_OFFSET(PanelSet, tabs, 1896);
+GUEST_OFFSET(PanelSet, open_kind, 1928);
+GUEST_OFFSET(PanelSet, fades, 1948);
+GUEST_SIZE(PanelSet, 1972);
 
+// Two panel groups (UI movies 4 and 28), one of them current.
 struct GroupPair {
   u32_be vtable;
-  uint8_t unknown_4[4];
+  u32_be current;
   u32_be first;
   u32_be second;
 };
 GUEST_OFFSET(GroupPair, first, 8);
 
+// The panel screens' base. unknown_9652: set, the show skips the car list's
+// set-up and the movie's load goes to state 3.
 struct MachineScreen {
   u32_be vtable;
   StateTable machine;
-  uint8_t unknown_9612[40];
+  u32_be movie_loaded;
+  u32_be opens_at_start;  // Opens its movie at the mode's start, else waits for the open message.
+  u32_be deletes_movie;  // The unload step (messages 5 and 7) deletes the movie; set by the mode's Init.
+  uint8_t unknown_9624[20];
+  u32_be car_list;  // The screen's car list (its SinglePanelSet).
+  u32_be groups;    // The screen's GroupPair.
   u32_be unknown_9652;
 };
+GUEST_OFFSET(MachineScreen, movie_loaded, 9612);
+GUEST_OFFSET(MachineScreen, car_list, 9644);
 GUEST_OFFSET(MachineScreen, unknown_9652, 9652);
 
 struct NodeTable {
   u32_be vtable;
-  u32_be unknown_4;  // A count (25 for a node list screen's).
+  u32_be movie;  // Its UI movie's id (25 a node list screen's, 15 a node screen's).
   i32_be words[76];  // From +8.
   u32_be unknown_312[27];
   i32_be unknown_420[2];
@@ -120,6 +181,7 @@ struct NodeTable {
 GUEST_SIZE(NodeTable, 428);
 GUEST_OFFSET(NodeTable, unknown_420, 420);
 
+// An item index now (unknown_0) and as last shown (unknown_4, -1 none).
 struct NodePair {
   u32_be unknown_0;
   i32_be unknown_4;
@@ -133,22 +195,35 @@ GUEST_SIZE(PairedNodeTable, 460);
 
 struct ColorNodeTable {
   PairedNodeTable paired;
-  uint8_t unknown_460[16];
+  NodePair marks[2];  // Two color marks' bit numbers (MarkSelected), now and before.
   i32_be unknown_476[19];
   u32_be colors[8];  // One byte value a word.
 };
+GUEST_OFFSET(ColorNodeTable, marks, 460);
 GUEST_OFFSET(ColorNodeTable, unknown_476, 476);
 GUEST_OFFSET(ColorNodeTable, colors, 552);
 GUEST_SIZE(ColorNodeTable, 584);
 
+// unknown_9676: the list part; unknown_9680[0] the UI movie's id;
+// unknown_9712 and unknown_9792 node, scene and named animation numbers (-1
+// none; type67_lists.cpp names them); unknown_9772 two node arrays and
+// unknown_9784 their count; unknown_9788 the title node shown; unknown_10136
+// and unknown_10140 the scroll text shown (-1 none).
 struct ListScreen {
   u32_be vtable;
   StateTable machine;
-  uint8_t unknown_9612[60];
+  u32_be movie_loaded;
+  u32_be opens_at_start;  // Opens its movie at the mode's start, else waits for the open message.
+  u32_be deletes_movie;  // The unload step (messages 5 and 7) deletes the movie; set by the mode's Init.
+  uint8_t unknown_9624[20];
+  ScreenPages pages;  // Draw runs the page, Update the step.
   u32_be table;  // A node list screen's node table.
   u32_be unknown_9676;
   u32_be unknown_9680[2];
-  uint8_t unknown_9688[20];
+  u32_be race_set;   // 1: the screen ends in state 11 (the mode answers the race).
+  u32_be was_loaded;
+  u32_be part_input;  // The list part's input runs in Update.
+  u32_be item_info[2];
   u32_be unknown_9708;
   i32_be unknown_9712[15];
   u32_be unknown_9772[2];
@@ -159,7 +234,9 @@ struct ListScreen {
   u32_be unknown_10136;
   i32_be unknown_10140;
 };
+GUEST_OFFSET(ListScreen, pages, 9644);
 GUEST_OFFSET(ListScreen, table, 9672);
+GUEST_OFFSET(ListScreen, race_set, 9688);
 GUEST_OFFSET(ListScreen, unknown_9712, 9712);
 GUEST_OFFSET(ListScreen, unknown_9792, 9792);
 GUEST_OFFSET(ListScreen, unknown_10140, 10140);
@@ -187,9 +264,13 @@ GUEST_OFFSET(NodeListScreen, unknown_10356, 10356);
 GUEST_OFFSET(NodeListScreen, nodes, 10360);
 GUEST_OFFSET(NodeListScreen, unknown_10820, 10820);
 
+// A two-item prompt (yes, back) on the part's movie. unknown_32: the answer
+// (yes, back), unknown_40 to +111 a MenuList, unknown_112 its state (0
+// opening, 1 shown, 2 closing, 3 done, 4 asked to leave), unknown_116 leaving
+// asked.
 struct ListPartInner {
   u32_be vtable;
-  uint8_t unknown_4[28];
+  ScreenPages pages;
   u32_be unknown_32[2];
   uint8_t unknown_40[60];
   u32_be unknown_100;
@@ -201,6 +282,8 @@ struct ListPartInner {
 GUEST_OFFSET(ListPartInner, unknown_100, 100);
 GUEST_OFFSET(ListPartInner, unknown_116, 116);
 
+// unknown_4: the inner's answer (yes, back) once picked; unknown_12 the
+// movie's id.
 struct ListPart {
   u32_be vtable;
   u32_be unknown_4[2];
@@ -213,20 +296,26 @@ GUEST_OFFSET(ListPart, inner, 20);
 struct NodeScreen {
   PairedNodeTable nodes;
   StateTable machine;
-  uint8_t unknown_10068[32];
-  u32_be unknown_10100;
-  uint8_t unknown_10104[88];
+  u32_be movie_loaded;
+  u32_be opens_at_start;  // Opens its movie at the mode's start, else waits for the open message.
+  u32_be deletes_movie;  // Suspending deletes the movie (set by the mode's Init).
+  uint8_t unknown_10080[20];
+  u32_be unknown_10100;  // Its UI movie's id (15).
+  ScreenPages pages;     // Draw runs the page, Update the step.
+  uint8_t unknown_10132[60];  // With unknown_10192 and unknown_10200: the courses' MenuList.
   u32_be unknown_10192;
   uint8_t unknown_10196[4];
   u32_be unknown_10200;
-  uint8_t unknown_10204[60];
+  uint8_t unknown_10204[60];  // With unknown_10264 and unknown_10272: the two-item toggle's MenuList.
   u32_be unknown_10264;
   uint8_t unknown_10268[4];
   u32_be unknown_10272;
   i32_be words[69];  // From +10276.
 };
 GUEST_OFFSET(NodeScreen, machine, 460);
+GUEST_OFFSET(NodeScreen, movie_loaded, 10068);
 GUEST_OFFSET(NodeScreen, unknown_10100, 10100);
+GUEST_OFFSET(NodeScreen, pages, 10104);
 GUEST_OFFSET(NodeScreen, unknown_10192, 10192);
 GUEST_OFFSET(NodeScreen, words, 10276);
 GUEST_SIZE(NodeScreen, 10552);
@@ -298,5 +387,8 @@ GUEST_OFFSET(Type7Screens, screen_42352, 42352);
 GUEST_OFFSET(Type7Screens, screens, 51996);
 GUEST_OFFSET(Type7Screens, unknown_71276, 71276);
 GUEST_OFFSET(Type7Screens, unknown_71280, 71280);
+
+void ConstructPairedNodeTable(PairedNodeTable* table, uint32_t vtable);
+void ConstructPanelGroupBase(PanelGroup* group);
 
 }  // namespace game

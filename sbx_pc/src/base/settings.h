@@ -3,15 +3,18 @@
 // one .cpp (SBX_SETTING_BOOL and friends); read it from any thread with SBX_GET,
 // one relaxed atomic load.
 //
-// Priority, rising: default, sbx.toml, REX_<NAME> environment variables, the
-// command line, the F4 menu. A source never replaces a value a higher one set.
-// These are not ReXGlue cvars: main.cpp filters them off the command line
-// before ReXGlue's parser sees it. See docs/native-code.md.
+// Priority, rising: default, sbx.toml, SBX_<NAME> environment variables (the
+// old REX_<NAME> still read, with a warning), the command line, the F4 menu.
+// A source never replaces a value a higher one set. These are not ReXGlue
+// cvars: main.cpp filters them off the command line before ReXGlue's parser
+// sees it, and base/log_sdk.cpp hands the value of one named like a ReXGlue
+// cvar on to the SDK. See docs/native-code.md.
 
 #pragma once
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <span>
 #include <string>
@@ -35,7 +38,7 @@ inline constexpr Applies kRestart = Applies::kRestart;
 enum class SettingSource : uint8_t {
   kDefault,
   kConfig,       // sbx.toml
-  kEnvironment,  // REX_<NAME>
+  kEnvironment,  // SBX_<NAME> (or the old REX_<NAME>)
   kCommandLine,  // --name=value
   kRuntime,      // the F4 menu or code
 };
@@ -52,6 +55,17 @@ class SettingBase {
   SettingType type() const { return type_; }
   bool restart() const { return applies_ == Applies::kRestart; }
   SettingSource source() const { return source_.load(std::memory_order_relaxed); }
+
+  // A file the setting needs, relative to the game data folder
+  // (SBX_SETTING_REQUIRES). Without it the setting is grayed out in the menus
+  // and the code reading it treats it as off.
+  std::string_view required_file() const { return required_file_; }
+  std::string_view required_text() const { return required_text_; }
+  bool available() const;
+  void SetRequirement(std::string_view file, std::string_view text) {
+    required_file_ = file;
+    required_text_ = text;
+  }
 
   virtual std::string ValueText() const = 0;
   virtual std::string DefaultText() const = 0;
@@ -85,6 +99,8 @@ class SettingBase {
   SettingType type_;
   Applies applies_;
   std::atomic<SettingSource> source_{SettingSource::kDefault};
+  std::string_view required_file_;
+  std::string_view required_text_;
 };
 
 namespace settings_detail {
@@ -224,6 +240,10 @@ std::span<SettingBase* const> All();
 
 SettingBase* Find(std::string_view name);
 
+// The game data folder the settings' required files are under; until it's
+// set, a setting with a requirement is unavailable.
+void SetDataRoot(const std::filesystem::path& root);
+
 // Called on the changing thread after a setting's value changes.
 using ChangeListener = std::function<void(const SettingBase&)>;
 void AddChangeListener(ChangeListener listener);
@@ -234,7 +254,8 @@ void AddChangeListener(ChangeListener listener);
 // Stops at a bare "--". A bad value is logged and its argument still taken.
 std::vector<size_t> ApplyCommandLine(std::span<const std::string> args);
 
-// `lookup` is std::getenv unless a test passes its own.
+// SBX_<NAME> first, then the old REX_<NAME> with a warning. `lookup` is
+// std::getenv unless a test passes its own.
 void ApplyEnvironment(const std::function<const char*(const char*)>& lookup = {});
 
 // The command line, then the environment. Called once, before ReXGlue sees
@@ -243,8 +264,11 @@ std::vector<size_t> ApplyLaunchOptions(std::span<const std::string> args);
 
 bool LaunchOptionsApplied();
 
-// REX_ and the name in capitals.
+// SBX_ and the name in capitals.
 std::string EnvironmentName(std::string_view name);
+
+// The old name, REX_ and the name in capitals: read for one release.
+std::string OldEnvironmentName(std::string_view name);
 
 }  // namespace settings
 }  // namespace sbx
@@ -269,6 +293,11 @@ std::string EnvironmentName(std::string_view name);
 #define SBX_SETTING_STRING(name, default_val, group, subgroup, desc, ...)                     \
   SBX_SETTING_DEFINE_(std::string, name, default_val, group, subgroup, desc __VA_OPT__(, ) \
                           __VA_ARGS__)
+
+// A file `name` needs, relative to the game data folder, and the text shown
+// when it's missing (SettingBase::available); after the setting's definition.
+#define SBX_SETTING_REQUIRES(name, file, text) \
+  static const bool sbx_setting_requires_##name = (sbx_setting_##name.SetRequirement(file, text), true)
 
 // For a setting defined in another file; at file scope.
 #define SBX_SETTING_DECLARE(type, name) extern ::sbx::Setting<type> sbx_setting_##name

@@ -2,7 +2,7 @@
 // native camera code reports each one where it happens; subtick then doesn't
 // blend the camera across it, and the effects that carry earlier frames
 // (bloom, motion blur, eye adaptation, AO, the frame blend) start again
-// (subtick/camera_cuts.cpp, hooks/post_effects.cpp, renderer/passes.cpp).
+// (subtick/camera_cuts.cpp, hooks/post_effects.cpp, renderer/passes*.cpp).
 //
 // Report a cut on the tick its new view is first written to the viewport.
 

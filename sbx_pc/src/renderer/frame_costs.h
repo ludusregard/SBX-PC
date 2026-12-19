@@ -1,5 +1,6 @@
 // Diagnostics: time a frame spent on occasional work (texture loads, shader
-// and pipeline creation). Render thread only; logged and reset each present.
+// and pipeline creation, guest memory copied for the GPU). Render thread
+// only; logged (the long frame and hitch lines) and reset each present.
 
 #pragma once
 
@@ -20,6 +21,12 @@ struct FrameCosts {
   uint32_t shaders = 0;
   int64_t pipeline_ns = 0;
   uint32_t pipelines = 0;
+  uint32_t texture_creates = 0;   // GPU textures made
+  int64_t redraw_ns = 0;          // texture library redraws taken (read, unless read ahead)
+  uint32_t redraws = 0;
+  uint64_t mirror_bytes = 0;      // guest memory copied into the mirrors
+  uint64_t mirror_gpu_bytes = 0;  // mirror ranges copied to GPU memory
+  uint32_t mirror_gpu_copies = 0;
 };
 
 inline FrameCosts g_frame_costs;

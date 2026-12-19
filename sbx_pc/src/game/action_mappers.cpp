@@ -8,14 +8,18 @@
 
 #include <simde/x86/sse2.h>
 
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/input.h"
+#include "game/memory.h"
 #include "hooks/native_calls.h"
 
 SBX_SETTING_BOOL(native_action_mappers, true, "Overrides", "Runtime",
                  "Input clients and action mappers.");
 
 namespace {
+using game::ClientListFind;
+using game::ClientListCount;
 
 using game::ActionAnalog;
 using game::ActionAnalogConfig;
@@ -87,7 +91,7 @@ bool On() { return SBX_GET(native_action_mappers); }
 // original's float loads do.
 void ScalarMode(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-// fmadds and fnmsubs, rounded once.
+// a * b + c and c - a * b, each rounded once.
 float MulAdd(float a, float b, float c) {
   return float(std::fma(double(a), double(b), double(c)));
 }
@@ -95,18 +99,7 @@ float NegMulSub(float a, float b, float c) {
   return -float(std::fma(double(a), double(b), -double(c)));
 }
 
-// A float truncated to an integer as the game's fctidz does it.
-int64_t TruncateToInt64(double x) {
-  if (std::isnan(x)) {
-    return INT64_MIN;
-  }
-  if (x > double(INT64_MAX)) {
-    return INT64_MAX;
-  }
-  return simde_mm_cvttsd_si64(simde_mm_load_sd(&x));
-}
-
-// A raw value as a float (fcfid, frsp).
+// A raw value as a float.
 float RawToFloat(uint16_t raw) { return float(double(int64_t(raw))); }
 
 // --- The input clients ---
@@ -141,30 +134,7 @@ void ConstructInputClientList(ClientList* list, uint32_t owner) {
   list->vtable = kInputClientListVtable;
 }
 
-// ClientList::Find
-ClientNode* ClientListFind(uint32_t type, uint32_t n) {
-  ClientList* list = GlobalClientList();
-  if (list == nullptr) {
-    return nullptr;
-  }
-  for (ClientNode* node = list->first; node != nullptr; node = node->next) {
-    if (node->type == type) {
-      if (n == 0) {
-        return node;
-      }
-      n--;
-    }
-  }
-  return nullptr;
-}
 
-// ClientList::Count and BoundCount
-uint32_t ClientListCount(ClientList* list, uint32_t type, bool add) {
-  if (add) {
-    ++list->counts[type];
-  }
-  return list->counts[type];
-}
 
 uint32_t ClientListBoundCount(ClientList* list, uint32_t type, bool add) {
   if (add) {
@@ -311,9 +281,14 @@ uint8_t Hysteresis(ActionStates* states, uint32_t action, double value, const Ac
 }
 
 // ActionMapper::Words (UpdateButtons)
+// The held word is built in the original's 144-byte frame (+80): its bits 30
+// and 31 are never written and keep what the stack held, into states->held.
 void Words(Guest& g, ActionStates* states, const ActionConfig* config, uint32_t on) {
-  // Bits 30 and 31 are 0; the original leaves stack garbage there, and nothing reads them.
-  uint32_t held = 0;
+  constexpr uint32_t kFrameBytes = 144;
+  constexpr uint32_t kHeldWord = 80;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  u32_be* held_word = At<u32_be>(frame.Local(kHeldWord));
+  uint32_t held = *held_word;
   for (uint32_t action = 0; action < uint32_t(kActions); action++) {
     const uint32_t bit = 1u << action;
     bool is_held = false;
@@ -323,6 +298,7 @@ void Words(Guest& g, ActionStates* states, const ActionConfig* config, uint32_t 
     }
     held = is_held ? held | bit : held & ~bit;
   }
+  *held_word = held;
   const uint32_t before = states->held | states->pending;
   states->held_before = before;
   states->held = held;
@@ -340,9 +316,15 @@ void Words(Guest& g, ActionStates* states, const ActionConfig* config, uint32_t 
 }
 
 // ActionMapper::Rebuild.
+// The actions' on word is built in the original's 144-byte frame (+80), its
+// unused bits 30 and 31 left as the stack held them.
 void Rebuild(Guest& g, ActionStates* states, ActionConfig* config, const u16_be* raw) {
+  constexpr uint32_t kFrameBytes = 144;
+  constexpr uint32_t kOnWord = 80;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
+  u32_be* on_word = At<u32_be>(frame.Local(kOnWord));
   Analog(g, &states->analog, &config->analog, raw);
-  uint32_t on = 0;
+  uint32_t on = *on_word;
   for (uint32_t action = 0; action < uint32_t(kActions); action++) {
     ScalarMode(g);
     if (Hysteresis(states, action, states->analog.values[action], config) != 0) {
@@ -351,6 +333,7 @@ void Rebuild(Guest& g, ActionStates* states, ActionConfig* config, const u16_be*
       on &= ~(1u << action);
     }
   }
+  *on_word = on;
   Words(g, states, config, on);
 }
 
@@ -500,7 +483,7 @@ void ConstructMapper(Guest& g, ActionMapper* mapper, uint32_t player) {
   for (ActionCurve& curve : states.analog.curve_objects) {
     curve.vtable = kCurveVtable;
   }
-  g.Call(sub_825729F8, &mapper->listener);  // InputProcessor::InputProcessor
+  game::InputProcessorConstruct(&mapper->listener);
   mapper->player = player;
   mapper->bound = 0;
   ResetStages(g, &states);
@@ -622,14 +605,14 @@ bool ProcessorAllHeld(const InputProcessor* processor, uint32_t mask) {
 // A pad value's size as a raw value, the low 16 bits.
 uint16_t RawMagnitude(float value) {
   const float scaled = value * kFullScale;
-  return uint16_t(TruncateToInt64(std::fabs(double(scaled))));
+  return uint16_t(base::TruncateToInt64(std::fabs(double(scaled))));
 }
 
 // An axis from its two directions' raw values: 0 to 32,767.
 uint16_t RawAxis(uint16_t negative, uint16_t positive) {
   const float down = NegMulSub(RawToFloat(negative), kAxisScale, kHalf);
   const float value = MulAdd(RawToFloat(positive), kAxisScale, down);
-  return uint16_t(TruncateToInt64(value * kFullScale));
+  return uint16_t(base::TruncateToInt64(value * kFullScale));
 }
 
 // The listener's held-word buttons and their actions.
@@ -659,6 +642,7 @@ enum RawAction : int {
 
 // ActionMapper::Update
 void MapperUpdate(Guest& g, ActionMapper* mapper) {
+  guest::StackFrame frame(g.ctx, 320);  // ActionMapper::Update's, so Rebuild's and Words' frames sit as they did.
   for (u16_be& raw : mapper->raw) {
     raw = 0;
   }
@@ -734,6 +718,38 @@ void hooks::NativeActionMappers_MapperUpdate(PPCContext& ctx, uint8_t* base) {
   Guest g(ctx, base);
 
 // --- The input clients ---
+
+namespace game {
+
+// ClientList::Count and BoundCount
+uint32_t ClientListCount(ClientList* list, uint32_t type, bool add) {
+  if (add) {
+    ++list->counts[type];
+  }
+  return list->counts[type];
+}
+
+// ClientList::Find
+ClientNode* ClientListFind(uint32_t type, uint32_t n) {
+  ClientList* list = GlobalClientList();
+  if (list == nullptr) {
+    return nullptr;
+  }
+  for (ClientNode* node = list->first; node != nullptr; node = node->next) {
+    if (node->type == type) {
+      if (n == 0) {
+        return node;
+      }
+      n--;
+    }
+  }
+  return nullptr;
+}
+
+// ActionMappers::Init
+void ActionMappersInit(Guest& g, uint32_t owner, uint32_t index) { ::Init(g, owner, index); }
+
+}  // namespace game
 
 // InputClient::InputClient and ClientNode::ClientNode
 extern "C" REX_FUNC(sub_8210AF88) {
@@ -959,8 +975,233 @@ extern "C" REX_FUNC(sub_8210C148) {
   ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.fired, ctx.r4.u32);
 }
 
+// ActionMapper::HeldBefore and Released: as Held.
+extern "C" REX_FUNC(sub_8210C010) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210C010)
+  ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.held_before, ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_8210C0E0) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210C0E0)
+  ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.released, ctx.r4.u32);
+}
+
+// ActionMapper::AnalogValue: the action's curved value, 0.0 for an id out
+// of range.
+extern "C" REX_FUNC(sub_8210BBA0) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210BBA0)
+  const uint32_t action = IndexOf(ctx.r4.u32);
+  ctx.f1.f64 = action != kNoAction ? float(At<ActionMapper>(ctx.r3.u32)->states.analog.values[action])
+                                   : 0.0f;
+}
+
 // ActionMapper::AnalogRaw (slot 14)
 extern "C" REX_FUNC(sub_8210BB60) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BB60)
   ctx.r3.u64 = AnalogRaw(At<ActionMapper>(ctx.r3.u32), ctx.r4.u32);
+}
+
+// --- Teardown and the remaining slots ---
+
+namespace {
+
+// ClientNode::~ClientNode (sub_82581E00)
+void DestroyClientNode(ClientNode* node) { node->vtable = kClientNodeVtable; }
+
+// InputClient::~InputClient (sub_8210AFC8)
+void DestroyInputClient(ClientNode* client) {
+  client->vtable = kInputClientVtable;
+  DestroyClientNode(client);
+}
+
+// ClientList::~ClientList (sub_82581F10): the list is no longer the last made.
+void DestroyClientList(ClientList* list) {
+  list->vtable = kClientListVtable;
+  *At<u32_be>(kClientList) = 0;
+}
+
+// ActionMapper::~ActionMapper: unbound from the input manager first.
+void DestroyActionMapper(Guest& g, ActionMapper* mapper) {
+  guest::StackFrame frame(g.ctx, 96);  // The original's, so Unbind's frame word sits as it did.
+  mapper->client.vtable = kMapperVtable;
+  game::ActionMapperUnbind(g, mapper);
+  game::InputProcessorDestroy(g, &mapper->listener);
+  DestroyInputClient(&mapper->client);
+}
+
+using game::memory::DeleteIfFlagged;
+
+// ActionMapper::SetRepeatObject (slot 3) and SetCurveObject (slot 6): the
+// action's repeat or curve becomes `object`, or the mapper's own for 0, and
+// is reset (its slot 0). Nothing for an action the mapper doesn't have.
+void SetRepeatObject(Guest& g, ActionMapper* mapper, uint32_t id, uint32_t object) {
+  const uint32_t action = IndexOf(id);
+  if (action == kNoAction) {
+    return;
+  }
+  ActionStates* states = &mapper->states;
+  if (object == 0) {
+    object = AddressOf(&states->repeat_objects[action]);
+  }
+  states->repeats[action].address = object;
+  g.CallVirtual(At<void>(object), 0);
+}
+
+void SetCurveObject(Guest& g, ActionMapper* mapper, uint32_t id, uint32_t object) {
+  const uint32_t action = IndexOf(id);
+  if (action == kNoAction) {
+    return;
+  }
+  ActionAnalog* analog = &mapper->states.analog;
+  if (object == 0) {
+    object = AddressOf(&analog->curve_objects[action]);
+  }
+  analog->curves[action].address = object;
+  g.CallVirtual(At<void>(object), 0);
+}
+
+}  // namespace
+
+extern "C" REX_FUNC(sub_82581E00) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_82581E00)
+  DestroyClientNode(At<ClientNode>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_8210AFC8) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210AFC8)
+  DestroyInputClient(At<ClientNode>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_82581F10) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_82581F10)
+  DestroyClientList(At<ClientList>(ctx.r3.u32));
+}
+
+// The deleting destructors (slot 0): r4 the flags; return r3.
+extern "C" REX_FUNC(sub_8210B1B8) {  // InputClient
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210B1B8)
+  const uint32_t client = ctx.r3.u32;
+  DestroyInputClient(At<ClientNode>(client));
+  ctx.r3.u64 = DeleteIfFlagged(g, client, ctx.r4.u32);
+}
+
+extern "C" REX_FUNC(sub_8210B210) {  // InputClientList
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210B210)
+  const uint32_t list = ctx.r3.u32;
+  At<ClientList>(list)->vtable = kInputClientListVtable;
+  DestroyClientList(At<ClientList>(list));
+  ctx.r3.u64 = DeleteIfFlagged(g, list, ctx.r4.u32);
+}
+
+// ActionMapper::~ActionMapper, and its deleting destructor.
+extern "C" REX_FUNC(sub_8210B788) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210B788)
+  DestroyActionMapper(g, At<ActionMapper>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_8210BA40) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210BA40)
+  const uint32_t mapper = ctx.r3.u32;
+  DestroyActionMapper(g, At<ActionMapper>(mapper));
+  ctx.r3.u64 = DeleteIfFlagged(g, mapper, ctx.r4.u32);
+}
+
+// ActionRepeat::Reset (the repeats' slot 0; other classes share it).
+extern "C" REX_FUNC(sub_8210B690) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210B690)
+  At<ActionRepeat>(ctx.r3.u32)->count = 0;
+}
+
+// ActionMapper::Reset (slot 1)
+extern "C" REX_FUNC(sub_8210BEF0) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210BEF0)
+  ActionMapper* mapper = At<ActionMapper>(ctx.r3.u32);
+  ResetWords(g, &mapper->states);
+  ResetAnalog(g, &mapper->states.analog);
+}
+
+// ActionMapper::SetRepeatObject (slot 3) and SetCurveObject (slot 6): r4 the
+// action's id, r5 the object or 0.
+extern "C" REX_FUNC(sub_8210BA90) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210BA90)
+  SetRepeatObject(g, At<ActionMapper>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+}
+
+extern "C" REX_FUNC(sub_8210BAF8) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210BAF8)
+  SetCurveObject(g, At<ActionMapper>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+}
+
+// ActionMapper::RawMaximum (slot 13): 32,767, or 0 for an action the mapper
+// doesn't have.
+extern "C" REX_FUNC(sub_8210B820) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_8210B820)
+  ctx.r3.u64 = IndexOf(ctx.r4.u32) == kNoAction ? 0 : 32767;
+}
+
+// --- Client nodes' and lists' virtuals (vtables 0x8206E160 and 0x8206E1A0;
+// input clients share slots 5 and 14) ---
+
+namespace {
+
+// A client node's virtuals that slots 5 and 14 call. The meaning of 8 is
+// only known as a yes or no.
+struct ClientNodeSlots {
+  static constexpr uint32_t kActive = 8;
+  static constexpr uint32_t kRead = 13;
+};
+
+bool ClientActive(Guest& g, void* client) {
+  return (g.CallVirtual(client, ClientNodeSlots::kActive) & 0xFF) != 0;
+}
+
+}  // namespace
+
+// ClientNode's deleting destructor: r4 the flags.
+extern "C" REX_FUNC(sub_82581FE0) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_82581FE0)
+  const uint32_t node = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  *At<u32_be>(node) = kClientNodeVtable;
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, node);  // operator delete
+  }
+  ctx.r3.u64 = node;
+}
+
+// ClientList's deleting destructor: the last list made forgotten. r4 the flags.
+extern "C" REX_FUNC(sub_82582028) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_82582028)
+  const uint32_t list = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  *At<u32_be>(list) = kClientListVtable;
+  *At<u32_be>(kClientList) = 0;
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, list);  // operator delete
+  }
+  ctx.r3.u64 = list;
+}
+
+// Slot 5: 1.0 when active, else 0.0.
+extern "C" REX_FUNC(sub_82581E88) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_82581E88)
+  ctx.f1.f64 = ClientActive(g, At<void>(ctx.r3.u32)) ? double(kOne) : double(kZero);
+}
+
+// Slot 14: slot 13's answer for r4 when active, else 0.
+extern "C" REX_FUNC(sub_82581E18) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_82581E18)
+  void* client = At<void>(ctx.r3.u32);
+  const uint32_t which = ctx.r4.u32;
+  if (ClientActive(g, client)) {
+    g.CallVirtual(client, ClientNodeSlots::kRead, which);  // Its r3 is the answer, as it left it.
+  } else {
+    ctx.r3.u64 = 0;
+  }
+}
+
+// Slot 13 of a plain client node: -1.
+extern "C" REX_FUNC(sub_82581E10) {
+  SBX_ACTION_MAPPERS_FALLBACK(sub_82581E10)
+  ctx.r3.u64 = ~uint64_t(0);
 }

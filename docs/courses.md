@@ -351,6 +351,88 @@ files:
   The area models' 16-byte entries are empty XPR2s; their textures are
   in set file 1's XPR2 (the "course XPR link" it's missing).
 
+## COURSE.xml
+
+A course's folder under `PATCH_DATA/BUILD/TXR/BUILD_CRS/` can hold a
+`COURSE.xml` for what the game's files have no place for. It's read each time
+the course set loads (`src/game/course_options.cpp`), from beside the file
+the course's set file 2 (the areas) is served from, so it counts only for that
+course. `sbxr port-course` writes one for maps of other games.
+
+```
+<Course>
+  <Fog Color="#000000" Start="5" End="75" Hide="600"/>
+  <Scenery DrawDistance="600"/>
+  <Reflections Lift="0.4"/>
+  <Minimap Zoom="10"/>
+</Course>
+```
+
+- **Fog**: the course's scenery fades to the color from Start to End (meters
+  from the camera), is all that color past End, and isn't drawn past Hide
+  (End when it's left out), so the sky shows there. What's
+  added to the picture or subtracted from it fades to nothing. Only the
+  scenery's shaders have it (pairs 2000 to 2027: `course.frag`,
+  `course_projected.frag`, with `course_fog.glsl`): not the cars, the lamps'
+  flares or the sky.
+- **Scenery**: how far the area models are loaded and drawn, in meters, in
+  place of `--draw_distance` ("Draw distance" below).
+- **Lights** (`<Lights Distance="100"/>`): how far the lamps' glows are
+  drawn, in meters; they fade over the last 40%. Left out, it's the draw
+  distance: past that no hill is there to hide them, and they hang in the
+  sky. The game's own courses draw them up to 1,000 m.
+- A ported course's own lamp flares need nothing here: they're its light file's
+  data. `sbxr port-course` puts the other game's flare picture after set file 1's
+  textures and gives the area's light set two groups: the lamps (no size, so not
+  drawn; `Lights::FindNearest` lights the cars by the first group only), then the
+  flares, each its own place, size and color, with that picture as the group's
+  texture. `LightGroups::Draw` draws every group, so the flares replace the test
+  course's glow.
+- **Reflections**: how many meters above the car's place its reflection map is
+  seen from. The game's own is some 10 cm over the road, which a road that
+  bends up and down can put under it.
+- **Minimap**: how much larger than the game's it's drawn. The overhead
+  view's height (8,000 m) is divided by it; the markers keep their size.
+
+## Draw distance
+
+`Scenery::CollectModels` lists the models up to the main camera's far plane
+(5,000 m) + 50, but only the 16 nearest are kept (`Scenery::PoolSizes`).
+On the race map the 16 reach 800 m at the middle place of the route (510 m at the
+densest 5%), far short of the far plane.
+
+`--draw_distance` (Graphics, Game; meters, 100 to 5,000; 0, the default, is the
+game's rule) or the course's `COURSE.xml` lists the models within that distance
+instead (to their box, not its corners), and keeps up to 64, all a visible
+area's record has room for. They're added two at a time while at
+least 112 MB of physical memory is free, and given back below 64 MB; the
+log says when that holds it ("scenery: draw distance"). Race map, from the files:
+
+| Models kept | Reach (middle) | Their files (middle, most) |
+|---|---|---|
+| 16 | 800 m | 33, 66 MB |
+| 32 | 1,530 m | 67, 117 MB |
+| 48 | 2,120 m | 110, 162 MB |
+| 64 | 2,720 m | 142, 192 MB |
+
+The render queue's lists (4,096 entries, now 16,384) and the command list
+(512,000 slots, now 1,536,000) were made larger for it: what doesn't fit isn't
+drawn. The far plane stays, so the sky and depth are the game's.
+
+## Shadows of cutouts
+
+A material's `pass_mask` (+404; +412 of a model file's record) says which
+passes it's drawn in. Bit 0x1 is the headlights' shadow map, drawn with
+positions only (`Model::RecordShapeDepth`): no texture, so a tree or a fence
+with it casts its whole plane. The game's trees don't have the bit and cast
+nothing; a few of its fences and signs do.
+
+Bit 0x4 is ours. No material of the game's has it. `SceneryDrawCutoutDepth`
+draws those into the same shadow map with their first texture and the alpha
+test (pair 2000's shaders), so the holes let the light through. Ported courses'
+cutouts have 0x4 and not 0x1; a mod's course can do the same. It works for the
+opaque group's materials with alpha (`has_alpha`) and a texture.
+
 ## Not known yet
 
 - What sets race data +24 (the route bits).

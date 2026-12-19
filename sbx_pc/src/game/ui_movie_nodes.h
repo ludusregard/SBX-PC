@@ -158,6 +158,9 @@ struct MoviePicture {
 };
 GUEST_OFFSET(MoviePicture, width, 100);
 GUEST_OFFSET(MoviePicture, texture_entry, 108);
+inline void SetPictureFrame(MovieNode* picture, uint32_t frame) {
+  reinterpret_cast<MoviePicture*>(picture)->texture_entry = frame;
+}
 GUEST_OFFSET(MoviePicture, source_left, 116);
 GUEST_OFFSET(MoviePicture, flip_x, 132);
 GUEST_OFFSET(MoviePicture, textured, 140);
@@ -381,5 +384,8 @@ void AssignLayers(guest::Guest& g, UiMovie* movie, MovieGroup* scene, MovieGroup
 void RemoveAt(AnimationList* list, uint32_t position);
 void GetSlot(AnimationSlot* to, AnimationList* list, uint32_t position);
 AnimationSlot* InsertSlot(AnimationList* list, const AnimationSlot* slot, uint32_t position);
+MovieNode* UiMovieFindNode(UiMovie* movie, int32_t sub_scene, int32_t index);
+
+uint32_t UiMovieSwapTexture(UiMovie* movie, uint32_t index, uint32_t texture);  // sub_8211AD60
 
 }  // namespace game

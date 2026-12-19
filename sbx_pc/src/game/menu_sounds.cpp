@@ -98,7 +98,7 @@ extern "C" REX_FUNC(sub_82173710) {
   guest::StackFrame frame(ctx, 96);
   f32_be* volume = At<f32_be>(frame.Local(80));
   *volume = 1.0f;
-  guest::ReturnAddress from(g, 0x8217374C);
+  guest::ReturnAddress from(g, 0x82173750);
   g.CallVirtual(SoundManager(), kPlayCue2DSlot, bank, cue, volume);
 }
 

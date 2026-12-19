@@ -20,7 +20,6 @@
 #include "hooks/autosave.h"
 #include "subtick/game_messages.h"
 
-#include <rex/logging.h>
 
 SBX_SETTING_DECLARE(bool, subtick);
 

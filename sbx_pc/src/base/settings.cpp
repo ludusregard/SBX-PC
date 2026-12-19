@@ -2,6 +2,7 @@
 
 #include "base/settings.h"
 
+#include "base/launch.h"
 #include "base/log.h"
 
 #include <algorithm>
@@ -187,6 +188,42 @@ const std::string& Setting<std::string>::FirstValue() const {
   return *expected;
 }
 
+namespace {
+
+// The game data folder and the required files found under it (each checked
+// once: an install doesn't change while the game runs).
+std::mutex& DataRootMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+std::optional<std::filesystem::path>& DataRoot() {
+  static std::optional<std::filesystem::path> root;
+  return root;
+}
+std::map<std::string, bool, std::less<>>& FoundFiles() {
+  static std::map<std::string, bool, std::less<>> found;
+  return found;
+}
+
+}  // namespace
+
+bool SettingBase::available() const {
+  if (required_file_.empty()) {
+    return true;
+  }
+  std::lock_guard lock(DataRootMutex());
+  if (!DataRoot()) {
+    return false;
+  }
+  auto it = FoundFiles().find(required_file_);
+  if (it == FoundFiles().end()) {
+    std::error_code error;
+    const bool there = std::filesystem::is_regular_file(*DataRoot() / std::filesystem::path(required_file_), error);
+    it = FoundFiles().emplace(std::string(required_file_), there).first;
+  }
+  return it->second;
+}
+
 SettingRegistrar::SettingRegistrar(SettingBase& setting) {
   Registry& registry = GetRegistry();
   if (!registry.by_name.emplace(setting.name(), &setting).second) {
@@ -206,6 +243,12 @@ SettingBase* Find(std::string_view name) {
   const Registry& registry = GetRegistry();
   auto it = registry.by_name.find(name);
   return it != registry.by_name.end() ? it->second : nullptr;
+}
+
+void SetDataRoot(const std::filesystem::path& root) {
+  std::lock_guard lock(DataRootMutex());
+  DataRoot() = root;
+  FoundFiles().clear();
 }
 
 void AddChangeListener(ChangeListener listener) {
@@ -271,20 +314,41 @@ std::vector<size_t> ApplyCommandLine(std::span<const std::string> args) {
   return used;
 }
 
-std::string EnvironmentName(std::string_view name) {
-  std::string variable = "REX_";
+namespace {
+
+std::string UpperWithPrefix(std::string_view prefix, std::string_view name) {
+  std::string variable(prefix);
   for (char c : name) {
     variable += char(std::toupper(static_cast<unsigned char>(c)));
   }
   return variable;
 }
 
+}  // namespace
+
+std::string EnvironmentName(std::string_view name) {
+  return UpperWithPrefix("SBX_", name);
+}
+
+std::string OldEnvironmentName(std::string_view name) {
+  return UpperWithPrefix("REX_", name);
+}
+
 void ApplyEnvironment(const std::function<const char*(const char*)>& lookup) {
+  auto get = [&lookup](const std::string& variable) {
+    return lookup ? lookup(variable.c_str()) : std::getenv(variable.c_str());
+  };
   for (SettingBase* setting : All()) {
     std::string variable = EnvironmentName(setting->name());
-    const char* value = lookup ? lookup(variable.c_str()) : std::getenv(variable.c_str());
+    const char* value = get(variable);
     if (!value) {
-      continue;
+      std::string old = OldEnvironmentName(setting->name());
+      value = get(old);
+      if (!value) {
+        continue;
+      }
+      SBX_LOG_WARN("settings: {} is the old name of {}; read this release only", old, variable);
+      variable = std::move(old);
     }
     if (!setting->SetText(value, SettingSource::kEnvironment)) {
       SBX_LOG_WARN("settings: {}={} isn't {}; kept {}", variable, value,
@@ -294,7 +358,22 @@ void ApplyEnvironment(const std::function<const char*(const char*)>& lookup) {
 }
 
 std::vector<size_t> ApplyLaunchOptions(std::span<const std::string> args) {
-  std::vector<size_t> used = ApplyCommandLine(args);
+  // The launcher's options first (base/launch.h), then the settings from what's left.
+  std::vector<size_t> used = launch::Apply(args);
+  std::vector<std::string> rest;
+  std::vector<size_t> rest_at;
+  for (size_t i = 0, next = 0; i < args.size(); ++i) {
+    if (next < used.size() && used[next] == i) {
+      ++next;
+      continue;
+    }
+    rest.push_back(args[i]);
+    rest_at.push_back(i);
+  }
+  for (size_t i : ApplyCommandLine(rest)) {
+    used.push_back(rest_at[i]);
+  }
+  std::sort(used.begin(), used.end());
   ApplyEnvironment();
   g_launch_options_applied = true;
   return used;

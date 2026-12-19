@@ -106,10 +106,16 @@
   X(vkCmdFillBuffer)                   \
   X(vkCmdCopyImage)                    \
   X(vkCmdUpdateBuffer)                 \
+  X(vkCmdCopyBuffer)                   \
   X(vkDestroyDescriptorSetLayout)      \
   X(vkDestroyPipelineLayout)           \
   X(vkDestroyDescriptorPool)           \
-  X(vkDestroySampler)
+  X(vkDestroySampler)                  \
+  X(vkCreateQueryPool)                 \
+  X(vkDestroyQueryPool)                \
+  X(vkCmdResetQueryPool)               \
+  X(vkCmdWriteTimestamp)               \
+  X(vkGetQueryPoolResults)
 
 namespace renderer::vk {
 

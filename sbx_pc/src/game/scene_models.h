@@ -37,7 +37,11 @@ struct SceneModel {
   i32_be wheel_blur[4];    // 0, 1 above 5 pi rad/s of spin, 2 above 10 pi.
   f32_be wheel_values[4];  // Vehicle's brake_fade_copy x 0.01.
   f32_be unknown_4916;  // Set by SceneModel::SetUp from the scene's kind.
-  uint8_t unknown_4920[56];
+  uint8_t unknown_4920[8];
+  f32_be lid;  // GarageStage::Step: the stand pose's bonnet opening.
+  uint8_t unknown_4932[12];
+  Vector doors;  // GarageStage::Step: the stand pose's doors (y the opening, z a folding door's second stage).
+  Vector unknown_4960;  // GarageStage::Step: the doors again.
   u32_be lights_on;    // GarageStage::SetLightsOn.
   f32_be light_value;  // 0.0 with the lights on, else the parts' light value.
   f32_be speed;  // km/h, each race tick.
@@ -59,19 +63,19 @@ struct SceneModel {
   ptr<SceneCarModel> car_model;
   u32_be car_model_ready;
   u32_be decals_ready;
-  ptr<PolledParts> parts;
+  ptr<SceneParts> parts;
   u32_be parts_ready;
-  ptr<PolledInterior> interior;
+  ptr<SceneInterior> interior;
   u32_be interior_ready;
-  ptr<PolledCockpit> cockpit;  // Or 0.
+  ptr<SceneCockpit> cockpit;  // Or 0.
   u32_be cockpit_ready;        // Set at once when there's no cockpit.
-  ptr<PolledLights> lights;
+  ptr<SceneLights> lights;
   u32_be lights_ready;
-  ptr<PolledTraffic> traffic;  // A traffic model's body.
+  ptr<SceneTraffic> traffic;  // A traffic model's body.
   u32_be traffic_ready;
-  ptr<PolledWheels> wheels;
+  ptr<SceneWheels> wheels;
   u32_be wheels_ready;
-  ptr<PolledWheels> second_wheels;
+  ptr<SceneWheels> second_wheels;
   u32_be unknown_5112;
   ptr<CarScene> scene;
 };
@@ -85,6 +89,9 @@ GUEST_OFFSET(SceneModel, wheel_spins, 4624);
 GUEST_OFFSET(SceneModel, wheel_blur, 4884);
 GUEST_OFFSET(SceneModel, speed, 4984);
 GUEST_OFFSET(SceneModel, unknown_5020, 5020);
+GUEST_OFFSET(SceneModel, lid, 4928);
+GUEST_OFFSET(SceneModel, doors, 4944);
+GUEST_OFFSET(SceneModel, unknown_4960, 4960);
 GUEST_OFFSET(SceneModel, unknown_4916, 4916);
 GUEST_OFFSET(SceneModel, lights_on, 4976);
 GUEST_OFFSET(SceneModel, unknown_5016, 5016);
@@ -131,6 +138,9 @@ uint32_t ScenePoolsSetUpB(Guest& g, CarScene* scene, uint32_t pool, uint32_t ind
                           uint32_t record);
 uint32_t SceneModelApplyRecord(Guest& g, SceneModel* model);
 void SceneModelReloadDecals(Guest& g, SceneModel* model);
+// SceneModelRecord::Copy (sub_820DAF58)
+void SceneModelRecordCopy(Guest& g, SceneModelRecord& to, const SceneModelRecord& from);
 uint32_t SceneModelAddSecondWheels(Guest& g, SceneModel* model);
+void SetCarModel(CarSceneObjectHead* object, uint32_t car_model);
 
 }  // namespace game

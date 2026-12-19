@@ -1,3 +1,5 @@
+#include "base/launch.h"
+#include "base/text.h"
 #include "movies/movie.h"
 
 #include "guest.h"
@@ -72,6 +74,8 @@ std::optional<std::filesystem::path> HostPath(const std::string& game_path) {
   }
   std::replace(relative.begin(), relative.end(), '\\', '/');
   std::filesystem::path file = g_data_root / relative;
+  // An install keeps each disc's movies under its prefix (SBX_OPENING.wmv).
+  file = sbx::launch::PerSourceFile(file.parent_path(), file.filename().string());
   std::error_code error;
   if (!std::filesystem::is_regular_file(file, error)) {
     return std::nullopt;
@@ -79,11 +83,7 @@ std::optional<std::filesystem::path> HostPath(const std::string& game_path) {
   return file;
 }
 
-std::string Upper(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(),
-                 [](unsigned char c) { return char(std::toupper(c)); });
-  return s;
-}
+using base::Upper;
 
 }  // namespace
 
@@ -101,7 +101,7 @@ namespace {
 std::filesystem::path FindIn(const std::filesystem::path& data_root, const std::string& language,
                              const std::string& stem) {
   std::error_code error;
-  std::filesystem::path folder = data_root;
+  std::filesystem::path folder = sbx::launch::LayerParent(data_root, "ADDON_DATA");
   for (const std::string& part : {std::string("ADDON_DATA"), std::string("LANGUAGE"), language,
                                   std::string("MOVIE")}) {
     std::filesystem::path next;

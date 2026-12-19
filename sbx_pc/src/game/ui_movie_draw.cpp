@@ -6,10 +6,13 @@
 // goes through Guest::Call so subtick's wrapper runs.
 
 #include "game/ui_movie_draw.h"
+#include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/render_services.h"
 #include "game/ui_movies.h"
 
 #include "hooks/native_calls.h"
+#include "subtick/ui_samples.h"
 
 #include <algorithm>
 #include <bit>
@@ -63,39 +66,13 @@ constexpr int16_t kScreenHeight = 720;
 
 // --- Number conversions as the guest code does them ---
 
-// fmuls, fadds, fsubs and fmadds results.
+// Each result rounded to float.
 double Single(double value) { return double(float(value)); }
 
-// fctiwz: saturating; NaN gives INT_MIN.
-int32_t TruncateToInt(double value) {
-  if (std::isnan(value) || value < -2147483648.0) {
-    return INT32_MIN;
-  }
-  if (value >= 2147483647.0) {
-    return INT32_MAX;
-  }
-  return int32_t(value);
-}
+using base::TruncateToInt32;
 
-// fctidz's low word (the quads' color words). NaN and out of range give the
-// smallest 64-bit value (low word 0), above 2^63 the largest.
-uint32_t TruncateToLowWord(double value) {
-  constexpr double kTwoTo63 = 9223372036854775808.0;
-  if (std::isnan(value) || value >= kTwoTo63 || value < -kTwoTo63) {
-    return value > kTwoTo63 ? 0xFFFFFFFFu : 0u;
-  }
-  return uint32_t(int64_t(value));
-}
-
-// A NaN counts as near zero, as the guest's ble has it.
+// A NaN counts as near zero.
 bool NearZero(float value) { return !((value > 0.0f ? value : -value) > kNearZero); }
-
-void SetIdentity(Matrix& m) {
-  m.right = {1.0f, 0.0f, 0.0f, 0.0f};
-  m.up = {0.0f, 1.0f, 0.0f, 0.0f};
-  m.forward = {0.0f, 0.0f, 1.0f, 0.0f};
-  m.position = {0.0f, 0.0f, 0.0f, 1.0f};
-}
 
 bool ClipIsSet(const MovieClip& clip) {
   return clip.x0 != 0 || clip.y0 != 0 || clip.x1 != 0 || clip.y1 != 0;
@@ -195,36 +172,14 @@ namespace {
 
 // --- Recording quads on the command list ---
 
-// The recorders write the first two or three words.
-struct Command {
-  u32_be command;
-  u32_be a;
-  u32_be b;
-  uint8_t unknown_12[4];
-};
-GUEST_SIZE(Command, 16);
-
-struct ChunkHeader {
-  uint8_t unknown_0[2];
-  u16_be kind;  // 5
-  u32_be unknown_4;
-};
-
-// CommandList::AllocateVertices
-struct RecordedVertex {
-  f32_be x, y, z;
-  u32_be color;  // a, r, g, b bytes
-  f32_be u, v;
-};
-GUEST_SIZE(RecordedVertex, 24);
 
 uint32_t CommandList() { return *At<u32_be>(kCommandList); }
 
-ChunkHeader* OpenChunk(Guest& g) {
+CommandChunkHeader* OpenChunk(Guest& g) {
   g.Call(sub_82572568, CommandList());  // CommandList::OpenChunk
-  ChunkHeader* header = At<ChunkHeader>(g.Call(sub_82572638, CommandList(), 1u));  // AllocateSlots
+  CommandChunkHeader* header = At<CommandChunkHeader>(g.Call(sub_82572638, CommandList(), 1u));  // AllocateSlots
   header->kind = 5;
-  header->unknown_4 = 0;
+  header->link = 0;
   return header;
 }
 
@@ -236,17 +191,17 @@ Command* NextSlot(Guest& g) {
 void Put(Guest& g, uint32_t command, uint32_t a) {
   Command* slot = NextSlot(g);
   slot->command = command;
-  slot->a = a;
+  slot->count = a;
 }
 
 void Put(Guest& g, uint32_t command, uint32_t a, uint32_t b) {
   Command* slot = NextSlot(g);
   slot->command = command;
-  slot->a = a;
-  slot->b = b;
+  slot->count = a;
+  slot->argument = b;
 }
 
-void CloseAndSubmit(Guest& g, ChunkHeader* header, uint64_t key, float depth) {
+void CloseAndSubmit(Guest& g, CommandChunkHeader* header, uint64_t key, float depth) {
   g.Call(sub_825725E8, CommandList());  // CommandList::CloseChunk
   void* renderer = At<u32_be>(*At<u32_be>(kRenderer));
   g.ctx.f1.f64 = double(depth);
@@ -258,7 +213,7 @@ void CloseAndSubmit(Guest& g, ChunkHeader* header, uint64_t key, float depth) {
 // UiMovie::ResetClip (sub_82582EA8, and sub_825831B8 after the movie's draws):
 // the clip reset to the whole screen, then turned off.
 void ResetClip(Guest& g, uint64_t key) {
-  ChunkHeader* header = OpenChunk(g);
+  CommandChunkHeader* header = OpenChunk(g);
   Put(g, 31, 1, 0);
   MovieClip16* screen = At<MovieClip16>(AddressOf(NextSlot(g)));
   screen->x0 = 0;
@@ -322,7 +277,7 @@ void PutBlend(Guest& g, uint32_t blend) {
 
 // sub_825831C8 with a texture, sub_82583790 without.
 void RecordQuad(Guest& g, MovieQuad* quad, uint64_t key, bool textured) {
-  ChunkHeader* header = OpenChunk(g);
+  CommandChunkHeader* header = OpenChunk(g);
   if (quad->clipped != 0) {
     Put(g, 31, 1);
     *At<MovieClip16>(AddressOf(NextSlot(g))) = quad->clip;
@@ -343,12 +298,12 @@ void RecordQuad(Guest& g, MovieQuad* quad, uint64_t key, bool textured) {
   Put(g, 6, 1, textured ? 2 : 0);
   Put(g, 5, quad->vertex_count, 0);
 
-  RecordedVertex* vertices = At<RecordedVertex>(
+  PrimitiveVertex* vertices = At<PrimitiveVertex>(
       g.Call(sub_825726A0, CommandList(), uint32_t(quad->vertex_count), 0u));  // AllocateVertices
   for (uint32_t i = 0; i < quad->vertex_count; i++) {
     const Vector& position = quad->positions[i];
     const MovieColorWords& color = quad->colors[i];
-    RecordedVertex& out = vertices[i];
+    PrimitiveVertex& out = vertices[i];
     out.x = position.x;
     out.y = position.y;
     out.z = position.z;
@@ -360,6 +315,11 @@ void RecordQuad(Guest& g, MovieQuad* quad, uint64_t key, bool textured) {
       out.v = texcoord.y;
     }
   }
+  // Tick replay: the quad's vertices for the frames between ticks.
+  const int16_t clip[4] = {quad->clip.x0, quad->clip.y0, quad->clip.x1, quad->clip.y1};
+  subtick::UiSamples_NoteQuad(guest::AddressOf(vertices), quad->vertex_count, uint32_t(key),
+                              textured ? uint32_t(quad->texture) : 0u, quad->blend,
+                              quad->clipped != 0, clip);
 
   Put(g, 15, 1, 0);
   NextSlot(g);  // Allocated, left as it is.
@@ -379,7 +339,7 @@ void DrawQuad(Guest& g, MovieQuad* quad, uint64_t key) {
 
 // DrawContext::DrawContext
 void InitContext(MovieDrawContext* context) {
-  SetIdentity(context->matrix);
+  context->matrix = Identity();
   context->red = 1.0f;
   context->green = 1.0f;
   context->blue = 1.0f;
@@ -445,8 +405,8 @@ void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) 
   g.ctx.fpscr.disableFlushMode();
 
   if (ClipIsSet(node->clip)) {
-    const uint32_t offset_x = uint32_t(TruncateToInt(double(float(context->matrix.forward.x))));
-    const uint32_t offset_y = uint32_t(TruncateToInt(double(float(context->matrix.forward.y))));
+    const uint32_t offset_x = uint32_t(TruncateToInt32(double(float(context->matrix.forward.x))));
+    const uint32_t offset_y = uint32_t(TruncateToInt32(double(float(context->matrix.forward.y))));
     MovieClip clip;
     clip.x0 = int32_t(uint32_t(int32_t(node->clip.x0)) + offset_x);
     clip.y0 = int32_t(uint32_t(int32_t(node->clip.y0)) + offset_y);
@@ -469,7 +429,7 @@ void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) 
   Matrix& local = frame->local;
   if (node->pivot_x != 0 || !(float(node->x) == 0.0f) || node->pivot_y != 0 ||
       !(float(node->y) == 0.0f)) {
-    SetIdentity(local);
+    local = Identity();
     local.position.z = 0.0f;
     local.position.x = float(node->x) + float(int32_t(node->pivot_x));
     local.position.y = float(node->y) + float(int32_t(node->pivot_y));
@@ -478,7 +438,7 @@ void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) 
 
   const float rotation = node->rotation;
   if (!NearZero(rotation)) {
-    SetIdentity(frame->turn);
+    frame->turn = Identity();
     g.ctx.f1.f64 = double(rotation * kDegreesToRadians);
     g.Call(sub_820A3088, &local);  // Matrix::RotateZ
     Multiply(g, &frame->turn, &frame->turn, &local);
@@ -487,7 +447,7 @@ void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) 
 
   const float scale_x = node->scale_x;
   if (!NearZero(scale_x) || !NearZero(node->scale_y)) {
-    SetIdentity(local);
+    local = Identity();
     local.right.x = scale_x;
     local.up.y = node->scale_y;
     Multiply(g, &context->matrix, &local, &context->matrix);
@@ -497,7 +457,7 @@ void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) 
   }
 
   if (node->pivot_x != 0 || node->pivot_y != 0) {
-    SetIdentity(local);
+    local = Identity();
     local.position.z = 0.0f;
     local.position.x = float(int32_t(0u - uint32_t(int32_t(node->pivot_x))));
     local.position.y = float(int32_t(0u - uint32_t(int32_t(node->pivot_y))));
@@ -525,7 +485,7 @@ void SetQuadClip(MovieQuad* quad, const MovieDrawContext* context) {
   quad->clip = {std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1)};
 }
 
-uint32_t ColorWord(float value) { return TruncateToLowWord(double(value * kColorWords)); }
+uint32_t ColorWord(float value) { return uint32_t(base::TruncateToInt64(double(value * kColorWords))); }
 
 double LayerDepth(uint32_t layer) { return double(float(layer) * kDepthScale); }
 
@@ -634,7 +594,9 @@ void DrawPicture(Guest& g, MovieDrawContext* context, MoviePicture* picture) {
   DrawQuad(g, quad, uint32_t(picture->node.layer));
 }
 
-// UiMovie::DrawPrimitive's frame: room for 16 vertices.
+// UiMovie::DrawPrimitive's frame: room for 16 vertices. More aren't checked:
+// the positions run on over the colors, the colors over the texture
+// coordinates, those past the frame, as in the game.
 struct PrimitiveFrame {
   uint8_t linkage[96];
   MovieQuad quad;
@@ -649,7 +611,7 @@ GUEST_OFFSET(PrimitiveFrame, quad, 96);
 GUEST_OFFSET(PrimitiveFrame, positions, 272);
 GUEST_OFFSET(PrimitiveFrame, colors, 528);
 GUEST_OFFSET(PrimitiveFrame, texcoords, 784);
-constexpr uint32_t kPrimitiveRoom = 16;
+
 
 // UiMovie::DrawPrimitive
 void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitive) {
@@ -675,7 +637,7 @@ void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitiv
 
   for (uint32_t i = 0; i < primitive->vertex_count; i++) {
     const MovieVertex* vertex = primitive->VertexAt(i);
-    Vector& position = frame->positions[i];
+    Vector& position = *guest::Element<Vector>(AddressOf(frame->positions), i);
     position.x = vertex->x;
     position.y = vertex->y;
     position.z = 0.0f;
@@ -683,7 +645,7 @@ void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitiv
     g.Call(sub_820AB518, &position, context, &position);  // Vector::Transform
     g.ctx.fpscr.disableFlushMode();
 
-    Vector& uv = frame->texcoords[i];
+    Vector& uv = *guest::Element<Vector>(AddressOf(frame->texcoords), i);
     if (texture != nullptr) {
       uv.x = float(int32_t(vertex->u)) / float(uint32_t(texture->width));
       uv.y = float(int32_t(vertex->v)) / float(uint32_t(texture->height));
@@ -701,7 +663,7 @@ void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitiv
       green = green * green;
       blue = blue * blue;
     }
-    MovieColorWords& color = frame->colors[i];
+    MovieColorWords& color = *guest::Element<MovieColorWords>(AddressOf(frame->colors), i);
     color.r = ColorWord(red);
     color.g = ColorWord(green);
     color.b = ColorWord(blue);
@@ -715,15 +677,6 @@ void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitiv
   DrawQuad(g, quad, uint32_t(primitive->node.layer));
 }
 
-// Still recompiled for more than kPrimitiveRoom vertices: the original overruns
-// its frame and that behavior is kept.
-void DrawPrimitiveRecompiled(Guest& g, MovieDrawContext* context, MoviePrimitive* primitive,
-                             uint32_t layer) {
-  g.ctx.r3.u64 = AddressOf(context);
-  g.ctx.r5.u64 = AddressOf(primitive);
-  g.ctx.r6.u64 = layer;
-  __imp__sub_82584A40(g.ctx, g.base);
-}
 
 // --- Texts ---
 
@@ -741,7 +694,7 @@ void CopyText(Guest& g, MovieTextItem* to, const MovieTextItem* from) {
 // TextList::Append: doubles when full.
 void AppendText(Guest& g, MovieTextList* list, const MovieTextItem* text) {
   if (!(list->count < list->capacity)) {
-    g.Call(sub_82584350, list, uint32_t(list->capacity) << 1);  // TextList::Grow
+    GrowTextList(g, list, uint32_t(list->capacity) << 1);
   }
   const uint32_t index = list->count;
   MovieTextItem* slot = guest::Element<MovieTextItem>(list->items.address, index);
@@ -802,15 +755,9 @@ void DrawNode(Guest& g, MovieDrawContext* context, MovieGroup* scene, MovieGroup
       case kTagPicture:
         DrawPicture(g, child_context, reinterpret_cast<MoviePicture*>(child));
         break;
-      case kTagPrimitive: {
-        MoviePrimitive* primitive = reinterpret_cast<MoviePrimitive*>(child);
-        if (primitive->vertex_count > kPrimitiveRoom) {
-          DrawPrimitiveRecompiled(g, child_context, primitive, uint32_t(child_layer));
-        } else {
-          DrawPrimitive(g, child_context, primitive);
-        }
+      case kTagPrimitive:
+        DrawPrimitive(g, child_context, reinterpret_cast<MoviePrimitive*>(child));
         break;
-      }
       case kTagText:
         QueueText(g, child_context, child, uint32_t(child_layer));
         break;
@@ -846,7 +793,7 @@ int32_t EaseInteger(Guest& g, const MovieTrackKey* from, const MovieTrackKey* to
   const double eased = Single(std::fma(Single(in * t), t, Single(out * rest)));
   const double to_value = double(float(to->IntValue()));
   const double from_value = double(float(from->IntValue()));
-  return TruncateToInt(Single(std::fma(from_value, Single(one - eased), Single(to_value * eased))));
+  return TruncateToInt32(Single(std::fma(from_value, Single(one - eased), Single(to_value * eased))));
 }
 
 namespace {
@@ -888,7 +835,59 @@ int32_t CubicInteger(Guest& g, const MovieTrackKey* from, const MovieTrackKey* t
   g.ctx.fpscr.disableFlushMode();
   const double from_value = double(float(from->IntValue()));
   const double to_value = double(float(to->IntValue()));
-  return TruncateToInt(Cubic(g, from, to, t, from_value, to_value));
+  return TruncateToInt32(Cubic(g, from, to, t, from_value, to_value));
+}
+
+// The unsigned words' ease and cubic (the values taken unsigned, the result
+// truncated through 64 bits, its low word kept).
+uint32_t EaseUnsigned(Guest& g, const MovieTrackKey* from, const MovieTrackKey* to, double t) {
+  g.ctx.fpscr.disableFlushMode();
+  const double one = 1.0, three = double(kThree);
+  const double rest = Single(one - t);
+  const double out = Single(Single(Single(double(float(to->curve_16)) * t) * three) * rest);
+  const double in = Single(std::fma(Single(double(float(to->curve_12)) * rest), three, t));
+  const double eased = Single(std::fma(Single(in * t), t, Single(out * rest)));
+  const double to_value = double(float(uint32_t(to->value)));
+  const double from_value = double(float(uint32_t(from->value)));
+  return uint32_t(base::TruncateToInt64(Single(std::fma(from_value, Single(one - eased), Single(to_value * eased)))));
+}
+
+uint32_t CubicUnsigned(Guest& g, const MovieTrackKey* from, const MovieTrackKey* to, double t) {
+  g.ctx.fpscr.disableFlushMode();
+  const double from_value = double(float(uint32_t(from->value)));
+  const double to_value = double(float(uint32_t(to->value)));
+  return uint32_t(base::TruncateToInt64(Cubic(g, from, to, t, from_value, to_value)));
+}
+
+// TextList::Grow (sub_82584350): new storage for `capacity` items (an array
+// with its count before it), the items that fit copied, the old ones
+// deleted.
+void GrowTextList(Guest& g, MovieTextList* list, uint32_t capacity) {
+  constexpr uint32_t kItemBytes = sizeof(MovieTextItem);
+  if (capacity == list->capacity) {
+    return;
+  }
+  // operator new[]'s size: the count word's 16 bytes, all ones on overflow.
+  const uint32_t item_bytes = capacity <= 0x1FFFFFFu ? capacity * kItemBytes : 0xFFFFFFFFu;
+  const uint32_t bytes = item_bytes <= 0xFFFFFFEFu ? item_bytes + 16 : 0xFFFFFFFFu;
+  const uint32_t block = g.Call(sub_8258C0C0, bytes);  // operator new[]
+  uint32_t items = 0;
+  if (block != 0) {
+    items = block + 16;
+    *At<u32_be>(block) = capacity;
+    for (int32_t i = 0; i < int32_t(capacity); i++) {  // None for a count past 2^31.
+      MakeTextItem(At<MovieTextItem>(items + uint32_t(i) * kItemBytes));
+    }
+  }
+  for (uint32_t i = 0; i < std::min(uint32_t(list->capacity), capacity); i++) {
+    CopyText(g, At<MovieTextItem>(items + i * kItemBytes),
+             At<MovieTextItem>(list->items.address + i * kItemBytes));
+  }
+  if (list->items.address != 0) {
+    DeleteTextItems(g, list->items.get(), 3);
+  }
+  list->items.address = items;
+  list->capacity = capacity;
 }
 
 namespace {
@@ -1014,9 +1013,13 @@ static_assert(std::size(kTrackPropertyEntries) == 48);
 
 }  // namespace
 
-// UiMovie::TrackProperty: the descriptors' last two bytes are the original's
-// stack leftovers; 0 here (nothing reads them).
+// UiMovie::TrackProperty: each descriptor's last word is built in the
+// original's 128-byte frame (+88, its two flags) and copied whole, so its
+// last two bytes are the frame's (nothing reads them).
 MovieTrackProperty* TrackProperty(Guest& g, uint32_t id) {
+  constexpr uint32_t kFrameBytes = 128;
+  constexpr uint32_t kFlagsWord = 88;
+  guest::StackFrame frame(g.ctx, kFrameBytes);
   MovieTrackProperty* table = At<MovieTrackProperty>(kTrackProperties);
   u32_be* guard = At<u32_be>(kTrackPropertiesGuard);
   if ((*guard & 1) == 0) {
@@ -1037,8 +1040,9 @@ MovieTrackProperty* TrackProperty(Guest& g, uint32_t id) {
       table[i].type = entry.type;
       table[i].set = entry.set ? 1 : 0;
       table[i].in_array = entry.in_array ? 1 : 0;
-      table[i].unknown_10[0] = 0;
-      table[i].unknown_10[1] = 0;
+      const uint8_t* flags_word = At<uint8_t>(frame.Local(kFlagsWord));
+      table[i].unknown_10[0] = flags_word[2];
+      table[i].unknown_10[1] = flags_word[3];
     }
     *ready = 1;
   }
@@ -1291,12 +1295,7 @@ extern "C" REX_FUNC(sub_82584438) {
 // UiMovie::DrawPrimitive
 extern "C" REX_FUNC(sub_82584A40) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584A40)
-  MoviePrimitive* primitive = At<MoviePrimitive>(ctx.r5.u32);
-  if (primitive->vertex_count > kPrimitiveRoom) {
-    __imp__sub_82584A40(ctx, base);
-    return;
-  }
-  DrawPrimitive(g, At<MovieDrawContext>(ctx.r3.u32), primitive);
+  DrawPrimitive(g, At<MovieDrawContext>(ctx.r3.u32), At<MoviePrimitive>(ctx.r5.u32));
 }
 
 // TextList::Append
@@ -1404,4 +1403,21 @@ extern "C" REX_FUNC(sub_82585FD8) {
                      ctx.r6.u32)
           ? 1
           : 0;
+}
+
+// The unsigned key curves: r3 the key, r4 the next, f1 t; the word in r3.
+extern "C" REX_FUNC(sub_825851A0) {
+  SBX_UI_MOVIE_DRAW_FALLBACK(sub_825851A0)
+  ctx.r3.u64 = EaseUnsigned(g, At<MovieTrackKey>(ctx.r3.u32), At<MovieTrackKey>(ctx.r4.u32), ctx.f1.f64);
+}
+
+extern "C" REX_FUNC(sub_82585438) {
+  SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585438)
+  ctx.r3.u64 = CubicUnsigned(g, At<MovieTrackKey>(ctx.r3.u32), At<MovieTrackKey>(ctx.r4.u32), ctx.f1.f64);
+}
+
+// TextList::Grow: r4 the new capacity.
+extern "C" REX_FUNC(sub_82584350) {
+  SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584350)
+  GrowTextList(g, At<MovieTextList>(ctx.r3.u32), ctx.r4.u32);
 }

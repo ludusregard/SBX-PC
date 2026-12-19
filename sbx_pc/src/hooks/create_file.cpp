@@ -4,8 +4,9 @@
 
 #include "base/settings.h"
 #include "guest.h"
+#include "hooks/native_calls.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
 
 #include <string>
 
@@ -23,7 +24,7 @@ extern "C" REX_FUNC(sub_82292F48) {
       }
       path += c;
     }
-    REXLOG_INFO("file open: {} (from {:08X})", path, uint32_t(ctx.lr));
+    SBX_LOG_INFO("file open: {} (from {:08X})", path, uint32_t(ctx.lr));
   }
-  __imp__sub_82292F48(ctx, base);
+  hooks::NativeFiles_CreateFile(ctx, base);
 }

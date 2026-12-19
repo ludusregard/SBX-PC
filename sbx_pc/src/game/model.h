@@ -23,15 +23,9 @@ struct GpuBuffer {
 GUEST_SIZE(GpuBuffer, 32);
 
 struct Material {
-  static constexpr uint32_t kKind1002 = 1002;  // Old name (material_passes.cpp): kPairTextureAndVinyl.
+  static constexpr uint32_t kPairTextureAndVinyl = 1002;  // A shared_pair: texture and vinyl.
 
-  union {
-    Vector vertex_color;  // Vertex c13 (the material animation writes it).
-    struct {
-      uint8_t unknown_0[12];
-      f32_be alpha;  // Old name (material_passes.cpp): vertex_color.w.
-    };
-  };
+  Vector vertex_color;  // Vertex c13 (the material animation writes it).
   Vector color_16;      // Pixel c65 (w from color_80.z).
   Vector color_32;      // Pixel c66.
   uint8_t unknown_48[16];
@@ -60,10 +54,7 @@ struct Material {
   GpuBuffer index_buffer;  // Relocated to the model's vertex data by Mesh::Parse.
   u32_be unknown_384;      // Made an address in the header copy.
   u32_be has_alpha;        // Render state 96 for group 0.
-  union {
-    u32_be shared_pair;  // A shared shader pair (1000 on), or 0 for the model's own.
-    u32_be kind;         // Old name (material_passes.cpp).
-  };
+  u32_be shared_pair;  // A shared shader pair (1000 on), or 0 for the model's own.
   i32_be animation;        // A material animation of the model's +364 set, or -1.
   uint8_t unknown_400[4];
   u32_be pass_mask;        // The depth record's materials by mask.
@@ -108,10 +99,33 @@ struct VertexWeights {
   u32_be unknown_4;
   u32_be counts;   // A u32_be a vertex.
   u32_be weights;  // A Vector a weight.
-  u32_be unknown_16;
-  u32_be index_buffer;  // 0 for none.
+  u32_be bones;    // A u32_be bone index a weight.
+  u32_be skin_job;  // The worker's skin or morph task, its draw waits on it; 0 for none.
 };
 GUEST_SIZE(VertexWeights, 24);
+GUEST_OFFSET(VertexWeights, bones, 16);
+GUEST_OFFSET(VertexWeights, skin_job, 20);
+
+// Skinning's set-up: Model::SkinShape builds it, the worker's skin task keeps
+// a copy. The posed vertices are the bind pose's through each weight's bone
+// matrix, scaled by the weight and summed.
+struct SkinningSetUp {
+  u32_be weight_counts;  // A u32_be a vertex (0 counts as 1).
+  u32_be weights;        // A Vector a weight.
+  u32_be bones;          // A u32_be bone index a weight.
+  u32_be source;         // The first stream's bind pose.
+  u32_be destination;    // Its posed vertices.
+  u32_be source_2;       // The second stream's (kind 5).
+  u32_be destination_2;
+  u32_be matrices;       // The bones' matrices.
+  u32_be matrix_count;
+  u32_be vertex_count;
+  u32_be kind;    // The first stream's format: 5 (positions; a second stream), 9 or 10 (one stream).
+  u32_be format;  // The second stream's: 6 (none), 7 or 8.
+};
+GUEST_SIZE(SkinningSetUp, 48);
+GUEST_OFFSET(SkinningSetUp, matrices, 28);
+GUEST_OFFSET(SkinningSetUp, kind, 40);
 
 // A model's mesh (a shape).
 struct Mesh {
@@ -138,10 +152,10 @@ struct Mesh {
   u32_be unknown_400;  // Made an address in the header copy.
   u32_be unknown_404;  // Made an address in the header copy.
   ptr<VertexWeights> weights;
-  u32_be skin_stream_1;  // A skinned mesh's streams 1 and 2.
-  uint8_t unknown_416[4];
+  u32_be skin_stream_1;  // A skinned mesh's streams 1 and 2: their vertex buffer headers
+  u32_be skin_vertices_1;  // and posed vertices (DynamicVertices::Allocate), set each frame.
   u32_be skin_stream_2;
-  uint8_t unknown_424[4];
+  u32_be skin_vertices_2;  // 0 for none.
   u32_be skinned;           // A skinned mesh has only stream 0's buffer.
   u32_be sampler_28_value;  // Sampler state 28 of samplers 0-3.
   u32_be sort_offset;  // Added to the draw order its draws are sorted by (Accessory::DrawShape).
@@ -167,17 +181,12 @@ GUEST_OFFSET(Mesh, sampler_28_value, 432);
 
 // An XPR: header copied to normal memory, data in physical memory.
 struct XPR {
-  union {
-    struct {
-      u32_be header;
-      u32_be header_size;
-      u32_be data;
-      u32_be data_size;
-      u32_be records;  // An XPRRecord each, in the header.
-      u32_be record_count;
-    };
-    u32_be words[6];  // Old view (scene.cpp, scene_loaders.cpp clear it by words).
-  };
+  u32_be header;
+  u32_be header_size;
+  u32_be data;
+  u32_be data_size;
+  u32_be records;  // An XPRRecord each, in the header.
+  u32_be record_count;
 };
 GUEST_SIZE(XPR, 24);
 
@@ -203,11 +212,39 @@ struct PointerVector {
 };
 GUEST_SIZE(PointerVector, 16);
 
+// An axis-aligned box: its smallest and largest corners (w 1).
+struct Box {
+  Vector min;
+  Vector max;
+};
+GUEST_SIZE(Box, 32);
+
+// A guest std::vector of 16-byte items (vectors, boxes' corners).
+struct VectorArray {
+  static constexpr uint32_t kItemBytes = 16;
+
+  u32_be allocator;  // Never read.
+  u32_be first;
+  u32_be last;
+  u32_be end;
+
+  // A signed shift of the byte distance, as the game does it.
+  uint32_t Size() const { return first == 0 ? 0 : uint32_t(int32_t(last - first) >> 4); }
+  uint32_t Capacity() const { return first == 0 ? 0 : uint32_t(int32_t(end - first) >> 4); }
+};
+GUEST_SIZE(VectorArray, 16);
+
 // XPR objects by slot (XPRList::XPRList, sub_8257A150). Also the texture
 // provider draws look textures up in: vtable slots 2 Reset, 4 Set, 5 and 6
 // the textures.
 struct XPRList {
   static constexpr uint32_t kVtable = 0x82069A94;
+  // Its virtuals (a model's texture provider has the same slots).
+  static constexpr uint32_t kResetSlot = 2;
+  static constexpr uint32_t kGetSlot = 3;
+  static constexpr uint32_t kSetSlot = 4;         // (slot, XPR)
+  static constexpr uint32_t kTextureSlot = 5;     // (XPR index, texture index)
+  static constexpr uint32_t kTexture2Slot = 6;    // The same lookup.
 
   u32_be vtable;
   PointerVector items;
@@ -225,25 +262,18 @@ struct Model {
   u32_be header_sections[2];  // The header's +20 and +24.
   u32_be meshes;              // Mesh array.
   u32_be header_section_44;   // The header's +32.
-  union {
-    ptr<XPRList> texture_provider;  // Its own XPR list once loaded.
-    u32_be unknown_48;              // Old name (load_poll.cpp, scene_loaders.cpp).
-  };
+  ptr<XPRList> texture_provider;  // Its own XPR list once loaded.
   uint8_t unknown_52[4];
   XPR xpr;
   XPRList xpr_list;  // Slot 0 the model's own.
   uint8_t unknown_100[12];
   uint8_t skeleton[192];  // SkeletonObject()
   TrackSet tracks[5];
-  union {
-    struct {  // MeshFileHeader::counts
-      u32_be header_count_0;
-      u32_be header_count_1;  // 0: no skeleton.
-      u32_be shape_count;
-      u32_be header_count_3;
-    };
-    u32_be unknown_404[4];  // Old view (scene_loaders.cpp reads [1] and [2]).
-  };
+  // MeshFileHeader::counts
+  u32_be header_count_0;
+  u32_be header_count_1;  // 0: no skeleton.
+  u32_be shape_count;
+  u32_be header_count_3;
   u32_be shader_pair_count;
 
   Mesh* MeshAt(uint32_t index) { return guest::Element<Mesh>(meshes, index); }
@@ -309,11 +339,34 @@ struct PartModel {
 GUEST_OFFSET(PartModel, unknown_432, 432);
 GUEST_OFFSET(PartModel, vinyl_textures, 444);
 
-// A paint table row (0x82003660).
+// A paint table row (0x82003660), by block: also the cockpit's speedometer
+// and tachometer marks (Dial::TachometerAngles).
 struct PaintRecord {
-  uint8_t unknown_0[48];
+  struct Mark {
+    guest::f32_be value;  // Revs.
+    guest::f32_be angle;  // The needle's, in radians before the dial's scale.
+  };
+  // The speed at which the needle reaches `speed_angles[0]` and the speed at
+  // `speed_angles[1]`; the interior record's first word picks the pair.
+  guest::f32_be speed_ranges[2][2];
+  guest::f32_be speed_angles[2];
+  Mark revs_marks[3];  // The tachometer's needle between the marks.
 };
 GUEST_SIZE(PaintRecord, 48);
+GUEST_OFFSET(PaintRecord, speed_angles, 16);
+GUEST_OFFSET(PaintRecord, revs_marks, 24);
+constexpr uint32_t kPaintRecords = 0x82003660;
+
+// PaintRecords::At (sub_820D3370), by block.
+inline uint32_t PaintRecordAt(uint32_t block) {
+  return kPaintRecords + block * uint32_t(sizeof(PaintRecord));
+}
+// IsBlockSetA (sub_820D3248) and IsBlockSetB (sub_820D3280): the blocks with
+// the first and second dial lights.
+inline bool IsBlockSetA(int32_t block) {
+  return block == 1 || block == 26 || block == 28 || block == 33 || block == 36;
+}
+inline bool IsBlockSetB(int32_t block) { return block == 10 || block == 37; }
 
 // --- models.cpp ---
 
@@ -329,8 +382,19 @@ uint32_t ModelRecordShape(guest::Guest& g, Model* model, uint32_t shape, int32_t
                           uint32_t set_shaders, uint32_t pixel_color,
                           uint32_t vertex_scale);  // sub_8257AE50
 
+// The put-off frees counted down, those due freed (PendingFrees::FreeDue, sub_82573DD8).
+void FreeDuePendingFrees(guest::Guest& g);
+// The draw blocks put off to be freed (sub_8256F1D0, the render service's destructor's).
+void FreeDrawBlocks(guest::Guest& g);
+// The draw work memory's other half taken (WorkMem::Flip, sub_8256F5F8).
+void FlipDrawWorkMemory();
+// The draw globals, vertex declarations and draw work memory set up at boot
+// (DrawGlobals::Init, sub_8256F9F8).
+void DrawGlobalsInit(guest::Guest& g, uint32_t other_bytes, uint32_t vertices);
+
 void XprConstruct(XPR* xpr);                                     // sub_8257C780
 void XprFree(guest::Guest& g, XPR* xpr);                         // sub_8257C9C0, sub_8257CA60
+uint32_t XprGetTexture(const XPR* xpr, uint32_t index);          // sub_8257CA30
 void XprListConstruct(guest::Guest& g, XPRList* list, int32_t count);  // sub_8257A150
 
 // 0 before they're set.
@@ -339,6 +403,100 @@ uint32_t SharedPixelShader(uint32_t pair);   // sub_8256F280
 uint32_t VertexDeclaration(guest::Guest& g, int32_t first, int32_t second,
                            int32_t third);  // sub_8256F2A8
 
-void SkeletonUpdateNodeMatrices(guest::Guest& g, Skeleton* skeleton);  // sub_82581AA8
+void SkeletonUpdateNodeMatrices(guest::Guest& g, SkeletonBase* skeleton);  // sub_82581AA8
+
+// Skinning and morphs (skinning.cpp, models.cpp).
+// The skin steps (Skinning::Run's): kind 5 with format 6, 7 or 8; kind 9; kind 10.
+void SkinPositions(guest::Guest& g, const SkinningSetUp* set_up);             // sub_825707D8
+void SkinTwoStreams(guest::Guest& g, const SkinningSetUp* set_up);            // sub_82570920
+void SkinWideSecondStream(guest::Guest& g, const SkinningSetUp* set_up);      // sub_82570B00
+void SkinPositionAndNormal(guest::Guest& g, const SkinningSetUp* set_up);     // sub_82570D40
+void SkinPositionAndTwoVectors(guest::Guest& g, const SkinningSetUp* set_up); // sub_82570EE8
+// The draw command that waits for a worker task, queued on its own (sub_8257A788).
+void ModelQueueJobWait(guest::Guest& g, uint32_t job);
+// A skinned shape's posed vertices for this frame, on the worker or here (sub_8257A8D0).
+void ModelSkinShape(guest::Guest& g, Model* model, uint32_t matrices, uint32_t matrix_count, uint32_t shape);
+struct Morph;
+// The morphed shape's blended vertices, on the worker or here (sub_8257AA10).
+void ModelMorphShape(guest::Guest& g, Model* model, Morph* morph, uint32_t shape);
+void ModelSetVinylTextures(PartModel* part, uint32_t first, uint32_t second);  // sub_820CE7B8
+void ShadersLoadAll(guest::Guest& g);  // sub_820A0A88
+void ScenePoolsMakeA(guest::Guest& g);  // sub_820C3A50
+uint32_t PartModelConstruct(guest::Guest& g, PartModel* part);  // sub_820CE6E8
+void PartModelDestruct(guest::Guest& g, PartModel* part);  // sub_820CE750
+void TextInit(guest::Guest& g);  // sub_8210AEF8
+bool TextIsLoaded();  // sub_8220FA18
+void TextLoad(guest::Guest& g);  // sub_8210AF20
+void ClearPartModel(PartModel* part);
+uint32_t RecordShapeDepth(guest::Guest& g, Model* model, uint32_t shape, uint32_t group, uint32_t mask, uint32_t with_alpha);
+void SkeletonLocalMatrices(guest::Guest& g, Skeleton* skeleton);
+void SkeletonResetPose(guest::Guest& g, Skeleton* skeleton);
+void SkeletonSetUp(guest::Guest& g, SkeletonBase* skeleton, uint32_t file, uint32_t matrices, int32_t instances);
+void XprListDestruct(guest::Guest& g, XPRList* list);
+void SkeletonBind(guest::Guest& g, Skeleton* skeleton, uint32_t file, uint32_t matrices);
+
+// Pointer vectors (PointerVector).
+uint32_t PointersClear(PointerVector* vector);  // sub_825768C0: keeps the storage
+uint32_t PointersInsert(guest::Guest& g, PointerVector* vector, uint32_t where,
+                        uint32_t value);  // sub_82576A48
+void PointersPushBack(guest::Guest& g, PointerVector* vector, uint32_t value);  // sub_82576DC0
+uint32_t PointersCopyBackward(guest::Guest& g, uint32_t first, uint32_t last,
+                              uint32_t to_end);  // sub_82576870
+
+// Boxes and matrices.
+void BoxExtend(Box* box, const Vector* point);  // sub_8257CA68
+// The box around the array's points (an empty array: the inverted largest box) (sub_8257CB28).
+Box* BoxFromPoints(Box* box, const VectorArray* points);
+// A perspective projection: f1 the field of view, the aspect, the near and far planes (sub_8257CBC0).
+void MatrixPerspective(guest::Guest& g, Matrix* m, double field_of_view, double aspect, double near_plane,
+                       double far_plane);
+// A view from `eye` towards `target` (sub_8257CC90); `eye` and `up` read 16-byte aligned.
+void MatrixLookAt(guest::Guest& g, Matrix* m, const Vector* eye, const Vector* target, const Vector* up);
+// Projector::Build (sub_8257CF28): the look-at view times the perspective, times the
+// projectors' adjustment.
+void ProjectorBuild(guest::Guest& g, Matrix* out, const Vector* eye, const Vector* target,
+                    const Vector* up, double field_of_view, double aspect, double near_plane,
+                    double far_plane);
+// The same with an orthographic projection `width` by `height` (sub_8257CE30).
+void OrthoProjectorBuild(guest::Guest& g, Matrix* out, const Vector* eye, const Vector* target,
+                         const Vector* up, double width, double height, double near_plane,
+                         double far_plane);
+
+// A view's frustum (Frustum::FromMatrix).
+struct Frustum {
+  Vector planes[6];         // Normal and distance; the last column less and plus x, y and z.
+  u32_be sign_masks[6];     // Each plane's normal signs: 1 x, 2 y, 4 z below 0.
+  uint8_t unknown_120[8];
+  Vector corners[8];        // Where three planes meet.
+};
+GUEST_SIZE(Frustum, 256);
+GUEST_OFFSET(Frustum, sign_masks, 96);
+GUEST_OFFSET(Frustum, corners, 128);
+
+// Where three planes meet, w 1; false (out unchanged) when they don't (sub_8257CFE0).
+bool PlanesMeet(guest::Guest& g, Vector* out, const Vector* a, const Vector* b, const Vector* c);
+void FrustumFromMatrix(guest::Guest& g, Frustum* frustum, const Matrix* m);  // sub_8257D190
+// Where the line from `from` to `to` meets the plane, w 1; false when parallel (sub_8257D770).
+bool LineMeetsPlane(guest::Guest& g, Vector* out, const Vector* plane, const Vector* to, const Vector* from);
+// The planar shadow matrix for a light and the plane through `point` (sub_8257D8F8).
+void MatrixShadow(guest::Guest& g, Matrix* out, const Vector* light, const Vector* point, const Vector* normal);
+
+struct CameraPass;  // race_camera.h
+// The car scene's light-space perspective shadow projector (sub_8257DFB8):
+// the camera's view between the planes y = `top` and y = `bottom`, seen
+// from the light along `light_direction`; `view_distance` caps the far
+// plane, the projector sits `distance_factor` times the far plane (at least
+// `min_distance`) behind the view.
+void FitShadowProjector(guest::Guest& g, Matrix* out, const CameraPass* camera,
+                        const Vector* light_direction, double top, double bottom,
+                        double view_distance, double min_distance, double distance_factor);
+
+// Vector arrays (VectorArray). `value` is a 16-byte item.
+uint32_t VectorArraySize(const VectorArray* array);  // sub_8257CB00
+void VectorArrayInsertN(guest::Guest& g, VectorArray* array, uint32_t where, uint32_t count,
+                        const Vector* value);  // sub_8257DAE0
+// The new item's address (sub_8257DE98).
+uint32_t VectorArrayInsert(guest::Guest& g, VectorArray* array, uint32_t where, const Vector* value);
+void VectorArrayPushBack(guest::Guest& g, VectorArray* array, const Vector* value);  // sub_8257DF08
 
 }  // namespace game

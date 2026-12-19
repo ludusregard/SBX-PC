@@ -24,11 +24,66 @@ struct StatRecord {
 };
 GUEST_SIZE(StatRecord, 48);
 
-struct StatRecords {
-  StatRecord records[15];
-  u32_be unknown_720;
+// One of the last results (ResultRecord::Fill): the player's entry's first
+// part, its other parts' +4, and the race's.
+struct ResultRecord {
+  i32_be track_hits;
+  i32_be car_hits;
+  f32_be unknown_8;  // With unknown_12, the part's RunningMean (+792).
+  u32_be unknown_12;
+  u32_be won;
+  i32_be unknown_20[3];
+  u32_be braked;
+  i32_be course_variant;  // The race data's.
+  i32_be car_id;          // The racer's car.
+  i32_be unknown_44;      // The part's +964, sign-extended.
 };
+GUEST_SIZE(ResultRecord, 48);
+
+// The last results: a count (up to 15), then the records, newest first.
+struct StatRecords {
+  union {
+    struct {  // Old view (Stats::Reset's): the same bytes from +0.
+      StatRecord records[15];
+      u32_be unknown_720;
+    };
+    struct {
+      i32_be count;
+      ResultRecord results[15];
+    };
+  };
+};
+GUEST_OFFSET(StatRecords, results, 4);
 GUEST_SIZE(StatRecords, 724);
+
+// The last ten days (DayLog::Push): a count, then a record a day, newest first.
+struct DayLog {
+  struct Day {
+    i32_be races;
+    f32_be unknown_4;
+    i32_be unknown_8;
+  };
+  i32_be count;
+  Day days[10];
+};
+GUEST_SIZE(DayLog, 124);
+
+// A results counter (24 bytes): bit sets of the item kinds met by a first win, a first
+// loss and a first outcome 3 (indexed from each set by the kind, unchecked), then the
+// counts (at most 9,999).
+struct ResultCounter {
+  u32_be won_kinds;
+  u32_be lost_kinds;
+  u32_be outcome3_kinds;
+  i16_be wins;
+  i16_be losses;
+  i16_be outcome3;
+  uint8_t unknown_18[4];
+  i16_be races;
+};
+GUEST_OFFSET(ResultCounter, wins, 12);
+GUEST_OFFSET(ResultCounter, races, 22);
+GUEST_SIZE(ResultCounter, 24);
 
 // Frames at 30 a second.
 struct PlayTime {
@@ -48,45 +103,108 @@ struct StatPair {
 // A mode's race count and what follows it.
 struct StatModeCount {
   i16_be races;
-  uint8_t unknown_2[12];
+  i16_be wins;  // Stats::AddWin, AddLoss and AddOutcome3 (at most 9,999).
+  i16_be losses;
+  i16_be outcome3;
+  i16_be unknown_8;  // Losses whose entry's +3920 is 3 (Stats::AddRaceResult; at most 9,999).
+  i16_be results;  // Every result counted.
+  i16_be rival_wins;  // Career::AddRivalWin (at most 9,999).
 };
 GUEST_SIZE(StatModeCount, 14);
+
+// The career's records of the day (SaveStats::day_block): its counts, then
+// its streaks (DayResults::WinStreak, BestStreak and Word4832 read them).
+struct DayResults {
+  uint8_t unknown_0[12];
+  i16_be wins;
+  i16_be unknown_14;
+  i16_be unknown_16;
+  i16_be unknown_18;  // The day log's +8.
+  uint8_t unknown_20[2];
+  i16_be races;
+  // The items raced today (Opponents::AddWin) and each item's tally by id.
+  i32_be opponents[400];
+  u32_be opponent_count;
+  struct Tally {
+    i16_be losses;
+    i16_be wins;
+    i16_be outcome3;  // At most 999 each.
+    uint8_t unknown_6[2];
+  } tallies[400];
+  u16_be win_streak;
+  u16_be best_streak;
+  u32_be unknown_4832;
+};
+GUEST_OFFSET(DayResults, wins, 12);
+GUEST_OFFSET(DayResults, races, 22);
+GUEST_OFFSET(DayResults, opponent_count, 1624);
+GUEST_OFFSET(DayResults, tallies, 1628);
+GUEST_OFFSET(DayResults, win_streak, 4828);
+GUEST_SIZE(DayResults, 4836);
+
+// An unlock made on the career day: a 56-byte data entry, shown once.
+struct SaveUnlock {
+  u32_be shown;
+  u32_be table;  // DataTables::Entry56's table and entry.
+  i32_be entry;
+};
+GUEST_SIZE(SaveUnlock, 12);
 
 // The save's stats (6,044 bytes at +48).
 struct SaveStats {
   uint8_t unknown_0[12];
   i16_be wins;        // Kind 8.
-  uint8_t unknown_14[6];
+  i16_be unknown_14;
+  i16_be unknown_16;
+  i16_be unknown_18;  // Losses whose entry's +3920 is 3, every mode.
   i16_be race_count;  // Kind 7.
   i16_be race_count_22;  // Kind 6.
-  uint8_t day_block[4836];  // The career's records by day (DayBlock::BestStreak).
+  DayResults day_block;  // The career's records of the day.
   f32_be distance_4860;  // km, added when a race is left (SaveData::AddDistance; kind 39).
-  uint8_t unknown_4864[24];
+  ResultCounter week;  // The week's results (Stats::StartDay clears it on day 0).
   f32_be unknown_4888[2];
   u32_be unknown_4896;
-  uint8_t unknown_4900[48];
+  u32_be unknown_4900;
+  uint8_t unknown_4904[4];
+  u32_be unknown_4908;
+  u32_be unknown_4912;
+  i16_be week_kind1_wins;    // Stats::AddWin
+  i16_be unknown_4918;
+  i16_be week_kind4_losses;  // WeekCounter::AddLoss
+  i16_be week_kind5_losses;
+  ResultCounter counter_4924;
   StatRecords records;
-  uint8_t unknown_5672[124];
+  DayLog day_log;
   StatModeCount modes[3];  // SaveStats::CountMode.
   // Races per route (Race::SetUp: routes 14 to 19 count as 0 to 5); [12] is kind 30.
   i16_be route_races[14];
   uint8_t unknown_5866[14];
   StatPair pairs_5880[9];
-  uint8_t unknown_5952[4];
+  i32_be unknown_5952;  // Over unknown_5956, in hundredths: the day's mean (Stats::CloseDay).
   u32_be unknown_5956;  // 1 once reset.
-  uint8_t unknown_5960[16];
+  i32_be unknown_5960;  // The day's; folded into pairs_5880[7] (Stats::CloseDay).
+  i32_be unknown_5964;  // Into pairs_5880[8].
+  i16_be unknown_5968;  // The best win streak.
+  u16_be win_streak;
+  u16_be loss_streak;
+  uint8_t unknown_5974[2];
   f32_be unknown_5976;  // A best or a sum (kind 11).
-  uint8_t unknown_5980[4];
+  f32_be unknown_5980;  // The longest route distance, km (Stats::AddRaceResult).
   f32_be unknown_5984;  // Kind 15, truncated.
-  uint8_t unknown_5988[4];
+  f32_be distance_5988;  // km: every counted race's (Stats::AddRaceResult).
   f32_be distance_5992;  // km, added with distance_4860.
   u32_be unknown_5996;  // A best time in ticks (kind 16).
-  uint8_t unknown_6000[4];
+  u32_be unknown_6000;  // Set: Items::AllWon is false.
   i16_be unknown_6004;  // Kind 27.
   i16_be unknown_6006;  // Kind 28 (probably the cars sold).
   u32_be unknown_6008;  // 3 once reset.
   u16_be mode_streak;  // Races in a row in the last event's mode (RaceEvent::SetMode).
-  uint8_t unknown_6014[18];
+  uint8_t unknown_6014[10];
+  i32_be points;  // At most 9,999,999 (Stats::AddPoints; probably the money earned); the player record's last count.
+  // Stats::CloseDay (at most 9,999); cleared when a location list entry of tables 2 to 7 is
+  // chosen.
+  i16_be days_closed;
+  uint8_t unknown_6030[2];
   PlayTime play_time;  // PlayTime::Add's total.
   u32_be play_clock_mark;  // The play clock ([0x826B5870]) at the last PlayTime::Add.
 };
@@ -95,6 +213,10 @@ GUEST_OFFSET(SaveStats, race_count, 20);
 GUEST_OFFSET(SaveStats, day_block, 24);
 GUEST_OFFSET(SaveStats, distance_4860, 4860);
 GUEST_OFFSET(SaveStats, unknown_4896, 4896);
+GUEST_OFFSET(SaveStats, week, 4864);
+GUEST_OFFSET(SaveStats, week_kind4_losses, 4920);
+GUEST_OFFSET(SaveStats, counter_4924, 4924);
+GUEST_OFFSET(SaveStats, win_streak, 5970);
 GUEST_OFFSET(SaveStats, records, 4948);
 GUEST_OFFSET(SaveStats, pairs_5880, 5880);
 GUEST_OFFSET(SaveStats, modes, 5796);
@@ -107,6 +229,8 @@ GUEST_OFFSET(SaveStats, unknown_5996, 5996);
 GUEST_OFFSET(SaveStats, unknown_6004, 6004);
 GUEST_OFFSET(SaveStats, unknown_6008, 6008);
 GUEST_OFFSET(SaveStats, mode_streak, 6012);
+GUEST_OFFSET(SaveStats, day_log, 5672);
+GUEST_OFFSET(SaveStats, points, 6024);
 GUEST_OFFSET(SaveStats, play_time, 6032);
 GUEST_OFFSET(SaveStats, play_clock_mark, 6040);
 GUEST_SIZE(SaveStats, 6044);
@@ -118,9 +242,18 @@ struct ItemResult {
   i16_be wins;  // 1 for a run-ending item won once (RaceStates' run end checks it).
   i16_be unknown_4;
   i16_be unknown_6;  // Probably the rival's wins (kind 24).
-  uint8_t unknown_8[4];
+  u32_be build_state;  // Kept by the build screen (BuildScreen::SaveBuildStates).
 };
 GUEST_SIZE(ItemResult, 12);
+
+// An opponent a result is counted against (Counter::AddWin's r4): its item id, its
+// save record and its data-table item (ItemRecord).
+struct RaceOpponent {
+  i32_be id;
+  guest::ptr<ItemResult> record;
+  u32_be item;
+};
+GUEST_SIZE(RaceOpponent, 12);
 
 struct SaveEntry {
   u32_be unknown_0;  // 6 once cleared.
@@ -154,7 +287,8 @@ GUEST_SIZE(ControlMap, 60);
 struct SaveOptions {
   u32_be unknown_0[6];  // 1 by default.
   u32_be camera_view;   // Starting view: 0 hood, 1 cockpit, 2 chase (default).
-  uint8_t unknown_28[2];  // 15 by default.
+  uint8_t music_volume;    // 0 to 15 (15 by default).
+  uint8_t effects_volume;  // 0 to 15 (15 by default).
   uint8_t unknown_30[2];
   u32_be unknown_32;
   union {
@@ -164,6 +298,7 @@ struct SaveOptions {
   uint8_t unknown_42[2];
   ControlMap maps[4];
 };
+GUEST_OFFSET(SaveOptions, music_volume, 28);
 GUEST_OFFSET(SaveOptions, maps, 44);
 GUEST_SIZE(SaveOptions, 284);
 
@@ -193,11 +328,19 @@ struct SavedCar {
   static constexpr uint32_t kCarBytes = 1880;
 
   uint8_t car[kCarBytes];
-  uint8_t unknown_1880[8];
+  u32_be unknown_1880;  // 3 kept by Car::SetModelAndClass; else the spec's block 2 +108.
+  uint8_t unknown_1884[4];
   f32_be distance;  // km (SaveData::AddDistance).
-  uint8_t unknown_1892[72];
+  u32_be days_owned;  // Career::NextDay adds 1 a day.
+  i32_be value;  // The tuning shop prices its parts as fractions of it (TuningScreen::SetPrices).
+  // The parts bought for this car: one bit per part, numbered as the save's unlock bits
+  // (TuningScreen::LoadOwnedParts).
+  u32_be owned_parts[15];
+  u32_be unknown_1960;  // The car settings' test run: 1 when its dialog was answered yes (the car's +3892).
 };
 GUEST_SIZE(SavedCar, 1964);
+GUEST_OFFSET(SavedCar, value, 1896);
+GUEST_OFFSET(SavedCar, owned_parts, 1900);
 
 // SaveData + 6120.
 struct SaveGarage {
@@ -226,6 +369,22 @@ GUEST_OFFSET(SaveGarage, unknown_98412, 98412);
 GUEST_OFFSET(SaveGarage, selected, 98416);
 GUEST_SIZE(SaveGarage, 98420);
 
+// A DataTables::Entry56 entry listed for a location (the location screen's
+// list).
+struct SaveLocationEntry {
+  u32_be unknown_0;
+  u32_be table;
+  i32_be entry;
+};
+GUEST_SIZE(SaveLocationEntry, 12);
+
+// A location's list (the location screen's page 1).
+struct SaveLocationRecord {
+  SaveLocationEntry entries[8];
+  u32_be count;  // 0: the list can't be opened.
+};
+GUEST_SIZE(SaveLocationRecord, 100);
+
 struct SaveData {
   static constexpr uint32_t kBytes = 129200;
 
@@ -247,7 +406,7 @@ struct SaveData {
   u32_be unknown_6116;  // Probably the money, in thousands (kind 10).
   SaveGarage garage;
   u32_be car_unlocks;  // The first word of the car unlock bits.
-  uint8_t unknown_104544[8];
+  u32_be more_car_unlocks[2];  // The car unlock bits' next two words.
   uint8_t unknown_104552[60];
   u32_be unknown_104612[15];
   uint8_t unknown_104672[28];
@@ -258,13 +417,19 @@ struct SaveData {
   u32_be unknown_104740;
   uint8_t unknown_104744[8];
   ItemResult item_results[400];  // By data-table item id.
-  uint8_t unknown_109552[44];
+  uint8_t unknown_109552[40];
+  u32_be unknown_109592;  // Cleared by Career::NextDay.
   u32_be bits_109596[13];  // BitSet400.
-  uint8_t unknown_109648[4];
+  u32_be bits_109648;  // Bits 0 to 3 set by SaveData::NewGameKeepCars.
   u32_be unknown_109652;
-  uint8_t unknown_109656[7512];
-  u32_be unknown_117168;  // Nonzero: RaceMode::ModeAfterRace stays in the race unless flags 0x8/0x10.
-  uint8_t unknown_117172[2728];
+  SaveLocationRecord locations[6];  // The location screen's lists, by location.
+  u32_be entry_marks[8][192];  // By DataTables::Entry56 table and entry: 2 hides the list's mark.
+  SaveUnlock unlocks[64];  // Made by the last career day, for today's event.
+  u32_be unknown_117168;  // The unlocks' count (today's event clears it once shown).  // Nonzero: RaceMode::ModeAfterRace stays in the race unless flags 0x8/0x10.
+  uint8_t unknown_117172[8];
+  SaveUnlock record_notices[224];  // The hub's record notices (Type2Hub::NextNotice2).
+  u32_be record_notice_count;
+  uint8_t unknown_119872[28];
   i32_be unknown_119900;  // The career's next event kind (RaceMode::ModeAfterRace).
   uint8_t unknown_119904[4];
   CourseRecords course_records;
@@ -286,7 +451,12 @@ GUEST_OFFSET(SaveData, unknown_104728, 104728);
 GUEST_OFFSET(SaveData, item_results, 104752);
 GUEST_OFFSET(SaveData, bits_109596, 109596);
 GUEST_OFFSET(SaveData, unknown_109652, 109652);
+GUEST_OFFSET(SaveData, locations, 109656);
+GUEST_OFFSET(SaveData, entry_marks, 110256);
+GUEST_OFFSET(SaveData, unlocks, 116400);
 GUEST_OFFSET(SaveData, unknown_117168, 117168);
+GUEST_OFFSET(SaveData, record_notices, 117180);
+GUEST_OFFSET(SaveData, record_notice_count, 119868);
 GUEST_OFFSET(SaveData, unknown_119900, 119900);
 GUEST_OFFSET(SaveData, course_records, 119908);
 GUEST_OFFSET(SaveData, options, 128916);
@@ -316,5 +486,7 @@ void CreateSave(guest::Guest& g, uint32_t slot);
 
 // SaveData::Teardown (sub_821057F8, probably): frees the boot objects.
 void TearDownBootObjects(guest::Guest& g);
+void SaveDataDelete(guest::Guest& g, uint32_t slot);
+void PlayersResetControllers();
 
 }  // namespace game

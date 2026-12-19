@@ -216,6 +216,8 @@ uint32_t SectionOutcode(guest::Guest& g, const Route* route, const Vector* point
 // --- Points and distances ---
 
 void LanePoint(guest::Guest& g, const Route* route, Vector* out, const Place* place, int32_t lane);
+// Vector::Toward (sub_820F8E80): the unit vector from b to a into `out`; returns the length.
+float UnitToward(guest::Guest& g, Vector* out, const Point3& a, const Point3& b);
 int32_t LaneAt(guest::Guest& g, const Route* route, const Vector* point, const Place* place);
 bool LinkDistance(guest::Guest& g, const Route* route, const Place* target, const Place* from,
                   float* distance, int32_t depth);
@@ -240,5 +242,9 @@ bool OnSlice(guest::Guest& g, const Route* route, const Vector* point, const Pla
              f32_be* score);
 void Follow(guest::Guest& g, const Route* route, Place* place, const Vector* point,
             const Place* before);
+// Follow's last try (sub_820FB190): the nearest slice of the sections linked to `section`, the
+// previous one's, then all; failing those, `place` (or a fallback).
+Place FullSearch(guest::Guest& g, const Route* route, Place place, const Vector* point, int16_t section,
+                 int16_t before);
 
 }  // namespace game::track_route

@@ -67,6 +67,7 @@ class D3D12Presenter final : public Presenter {
   bool EndFrame(uint32_t frame, gpu::Texture* shown, gpu::Extent2D source,
                 gpu::CommandList* uploads, const overlay::FrameInfo& overlay_frame) override;
   void WaitIdle() override { device_->WaitIdle(); }
+  bool device_lost() const override { return device_lost_; }
 
  private:
   bool MakeBuffers();
@@ -78,6 +79,7 @@ class D3D12Presenter final : public Presenter {
   gpu::Extent2D WindowPixels() const;
 
   bool debug_layer_ = false;
+  bool device_lost_ = false;
   SDL_Window* window_ = nullptr;
   ComPtr<IDXGIFactory4> factory_;
   std::unique_ptr<gpu::d3d12::D3D12Device> device_;
@@ -281,6 +283,7 @@ bool D3D12Presenter::EndFrame(uint32_t frame, gpu::Texture* shown, gpu::Extent2D
     const gpu::Extent2D pixels = WindowPixels();
     if (pixels.width && pixels.height &&
         (!(pixels == extent_) || wanted_buffers != buffer_count_)) {
+      FrameEnding(list);
       list->End();
       gpu::CommandList* lists[] = {uploads, list};
       done_[frame] =
@@ -348,6 +351,7 @@ bool D3D12Presenter::EndFrame(uint32_t frame, gpu::Texture* shown, gpu::Extent2D
     barrier.new_layout = gpu::Layout::kPresent;
     list->Barrier(gpu::kSyncColorOutput, gpu::kSyncBottom, {&barrier, 1}, 0, 0);
   }
+  FrameEnding(list);
   list->End();
   gpu::CommandList* lists[] = {uploads, list};
   done_[frame] = device_->Submit(uploads ? std::span(lists) : std::span(lists).subspan(1));
@@ -371,10 +375,14 @@ bool D3D12Presenter::EndFrame(uint32_t frame, gpu::Texture* shown, gpu::Extent2D
   const HRESULT result = swapchain_->Present(
       wait ? 1 : 0, tear && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
   if (FAILED(result)) {
-    SBX_LOG_ERROR("renderer: D3D12: Present: {:08X}", uint32_t(result));
-    if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
+    if (!device_lost_) {
+      SBX_LOG_ERROR("renderer: D3D12: Present: {:08X}", uint32_t(result));
+    }
+    if (!device_lost_ &&
+        (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)) {
       SBX_LOG_ERROR("renderer: D3D12: device removed: {:08X}",
                     uint32_t(device_->device()->GetDeviceRemovedReason()));
+      device_lost_ = true;
     }
     return false;
   }

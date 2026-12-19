@@ -15,6 +15,26 @@ using guest::Guest;
 using guest::u16_be;
 using guest::u32_be;
 
+// A voice's parts (and XAudio's objects) begin with one or two vtables.
+struct VtablePair {
+  u32_be first;
+  u32_be second;
+};
+
+bool On() { return SBX_GET(native_xaudio); }
+
+}  // namespace
+
+// XAudio's own objects and helpers run only inside XAudio, which isn't
+// started with the cues, the cars and voice chat SBX's (car_voices.cpp);
+// tools/derex/reach.py checks that nothing else reaches them.
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice (only from
+// sub_82447AF0, sub_824483B0, sub_82447F90, sub_82447FA0, sub_82448AB0, sub_82448B90,
+// sub_82449498, sub_8244DCE0, sub_8244E760, sub_8244EDC0, sub_82450598, sub_82450A58,
+// sub_82452980, sub_824529C0, sub_824529D8, sub_824554E8, sub_824565E8, sub_824566E0,
+// sub_8244F7C8)
+namespace {
+
 constexpr uint32_t kVoiceRootVtable = 0x82047590;  // The base every voice part ends as.
 constexpr uint32_t kVoiceOutputsVtable = 0x82047A08;
 constexpr uint32_t kAllocatorVtable = 0x82047838;
@@ -68,12 +88,6 @@ struct PcmCodec {
   XAudioCodec codec;  // From +4; its +12 (the codec's base) has the third vtable.
 };
 
-// A voice's parts begin with one or two vtables.
-struct VtablePair {
-  u32_be first;
-  u32_be second;
-};
-
 struct Allocator {
   VtablePair vtables;
   uint8_t unknown_8[16];
@@ -95,8 +109,6 @@ struct Voice {
   uint8_t unknown_0[52];
   u32_be format_words[2];
 };
-
-bool On() { return SBX_GET(native_xaudio); }
 
 void InitRing(PacketLists::Ring& ring) {
   ring.next = AddressOf(&ring);
@@ -133,6 +145,7 @@ void DestroyXAudioCodec(Guest& g, XAudioCodec* codec) {
   Guest g(ctx, base);
 
 // XAudioSourceVoice and XAudioSubmixVoice::DeletingDestructor
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82447AF0) {
   SBX_XAUDIO_FALLBACK(sub_82447AF0)
   const uint32_t voice = ctx.r3.u32;
@@ -140,6 +153,7 @@ extern "C" REX_FUNC(sub_82447AF0) {
   ctx.r3.u64 = voice;
 }
 
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_824483B0) {
   SBX_XAUDIO_FALLBACK(sub_824483B0)
   const uint32_t voice = ctx.r3.u32;
@@ -148,29 +162,34 @@ extern "C" REX_FUNC(sub_824483B0) {
 }
 
 // XAudio::Alloc and XAudio::Free: forwarded to XMemAlloc and XMemFree.
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82447F90) {
   SBX_XAUDIO_FALLBACK(sub_82447F90)
   g.Call(sub_82295118, ctx.r4.u32, ctx.r5.u32);
 }
 
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82447FA0) {
   SBX_XAUDIO_FALLBACK(sub_82447FA0)
   g.Call(sub_822951B0, ctx.r4.u32, ctx.r5.u32);
 }
 
 // XAudioVoice::SetRootVtable
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82448AB0) {
   SBX_XAUDIO_FALLBACK(sub_82448AB0)
   At<VtablePair>(ctx.r3.u32)->first = kVoiceRootVtable;
 }
 
 // XAudio::MixerCallback
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82448B90) {
   SBX_XAUDIO_FALLBACK(sub_82448B90)
   g.Call(sub_82444FB8, *At<u32_be>(kMixerEngine));
 }
 
 // XAudioDefaultAllocator::~XAudioDefaultAllocator
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82449498) {
   SBX_XAUDIO_FALLBACK(sub_82449498)
   Allocator* allocator = At<Allocator>(ctx.r3.u32);
@@ -182,6 +201,7 @@ extern "C" REX_FUNC(sub_82449498) {
 }
 
 // XAudioMatrix::Destruct
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_8244DCE0) {
   SBX_XAUDIO_FALLBACK(sub_8244DCE0)
   VtablePair* matrix = At<VtablePair>(ctx.r3.u32);
@@ -191,12 +211,14 @@ extern "C" REX_FUNC(sub_8244DCE0) {
 }
 
 // XAudioCodec::Destruct
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_8244E760) {
   SBX_XAUDIO_FALLBACK(sub_8244E760)
   DestroyXAudioCodec(g, At<XAudioCodec>(ctx.r3.u32));
 }
 
 // XAudioVoice::ConstructOutputs
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_8244EDC0) {
   SBX_XAUDIO_FALLBACK(sub_8244EDC0)
   VtablePair* voice = At<VtablePair>(ctx.r3.u32);
@@ -206,6 +228,7 @@ extern "C" REX_FUNC(sub_8244EDC0) {
 }
 
 // ReverbCore::Defaults
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82450598) {
   SBX_XAUDIO_FALLBACK(sub_82450598)
   ReverbCore* reverb = At<ReverbCore>(ctx.r3.u32);
@@ -224,12 +247,14 @@ extern "C" REX_FUNC(sub_82450598) {
 }
 
 // ReverbCore::SetStereo
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82450A58) {
   SBX_XAUDIO_FALLBACK(sub_82450A58)
   At<ReverbCore>(ctx.r3.u32)->stereo = ctx.r4.u32;
 }
 
 // CodecBase::CodecBase
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_82452980) {
   SBX_XAUDIO_FALLBACK(sub_82452980)
   CodecBase* codec = At<CodecBase>(ctx.r3.u32);
@@ -238,12 +263,14 @@ extern "C" REX_FUNC(sub_82452980) {
 }
 
 // CodecBase::~CodecBase
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_824529C0) {
   SBX_XAUDIO_FALLBACK(sub_824529C0)
   DestroyCodecBase(g, At<CodecBase>(ctx.r3.u32));
 }
 
 // CodecBase::Init: r4 wave format, r5 packet count, r7 allocator.
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_824529D8) {
   SBX_XAUDIO_FALLBACK(sub_824529D8)
   CodecBase* codec = At<CodecBase>(ctx.r3.u32);
@@ -262,6 +289,7 @@ extern "C" REX_FUNC(sub_824529D8) {
 }
 
 // PcmCodec::~PcmCodec
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_824554E8) {
   SBX_XAUDIO_FALLBACK(sub_824554E8)
   PcmCodec* codec = At<PcmCodec>(ctx.r3.u32);
@@ -273,6 +301,7 @@ extern "C" REX_FUNC(sub_824554E8) {
 }
 
 // PacketLists::Clear
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_824565E8) {
   SBX_XAUDIO_FALLBACK(sub_824565E8)
   PacketLists* lists = At<PacketLists>(ctx.r3.u32);
@@ -281,16 +310,64 @@ extern "C" REX_FUNC(sub_824565E8) {
 }
 
 // PacketLists::Init
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_824566E0) {
   SBX_XAUDIO_FALLBACK(sub_824566E0)
   InitPacketLists(At<PacketLists>(ctx.r3.u32));
 }
 
 // XAudioVoice::SetFormatWords
+// reach: unused with native_audio_cars, native_audio_runtime, native_voice
 extern "C" REX_FUNC(sub_8244F7C8) {
   SBX_XAUDIO_FALLBACK(sub_8244F7C8)
   Voice* voice = At<Voice>(ctx.r3.u32);
   const u32_be* words = At<u32_be>(ctx.r4.u32);
   voice->format_words[0] = words[0];
   voice->format_words[1] = words[1];
+}
+
+// --- Reached without XAudio started ---
+
+namespace {
+
+// XAudio's object base's vtable (slot 0 its deleting destructor), held by
+// XAudio's two static lock owners (static_init.cpp) and the cars' reverb
+// state (audio/voices/reverb.cpp).
+constexpr uint32_t kObjectBaseVtable = 0x820476DC;
+// The attributes XAudio allocates its objects with (XAudio::Free's).
+constexpr uint32_t kObjectAttributes = 0x61820000;
+
+// The objects the shared getter below reads (XAudio's and the game's): the
+// word at +4.
+struct WordAt4Object {
+  u32_be unknown_0;
+  u32_be word;
+};
+GUEST_OFFSET(WordAt4Object, word, 4);
+
+// XAudio's object base's deleting destructor: the base's vtable put back, and
+// the block freed (XAudio::Free, XMemFree with XAudio's attributes) when bit 0
+// of `flags` asks.
+void DestroyObjectBase(Guest& g, VtablePair* object, uint32_t flags) {
+  object->first = kObjectBaseVtable;
+  if ((flags & 1) != 0) {
+    g.Call(sub_822951B0, AddressOf(object), kObjectAttributes);  // XMemFree
+  }
+}
+
+}  // namespace
+
+// XAudioObject::DeletingDestructor: r4 the flags; returns the object.
+extern "C" REX_FUNC(sub_82446F78) {
+  SBX_XAUDIO_FALLBACK(sub_82446F78)
+  VtablePair* object = At<VtablePair>(ctx.r3.u32);
+  DestroyObjectBase(g, object, ctx.r4.u32);
+  ctx.r3.u64 = AddressOf(object);
+}
+
+// The word at +4: a getter XAudio shares with the game's classes (slot 17 of
+// the camera effects' vtables among them).
+extern "C" REX_FUNC(sub_82443A38) {
+  SBX_XAUDIO_FALLBACK(sub_82443A38)
+  ctx.r3.u64 = At<WordAt4Object>(ctx.r3.u32)->word;
 }

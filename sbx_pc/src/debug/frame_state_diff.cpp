@@ -4,8 +4,8 @@
 #include "guest.h"
 #include "hooks/native_calls.h"
 #include "subtick/game_messages.h"
+#include "base/log.h"
 
-#include <rex/logging.h>
 
 #include <algorithm>
 #include <chrono>
@@ -225,8 +225,8 @@ class FrameStateDiff {
         changes_[{std::string(kind), id, watched_[i]}]++;
         if (forced_.count(watched_[i]) && logged_values_ < kMaxLoggedValues) {
           logged_values_++;
-          REXLOG_INFO("per-frame state: pass {} {} {:08X} wrote {:08X}: {} -> {}",
-                      subtick::GameMessages_PassNumber(), kind, id, watched_[i], values[i], now);
+          SBX_LOG_INFO("per-frame state: pass {} {} {:08X} wrote {:08X}: {} -> {}",
+                       subtick::GameMessages_PassNumber(), kind, id, watched_[i], values[i], now);
         }
       }
     }
@@ -283,9 +283,9 @@ class FrameStateDiff {
       }
       offset += r.size;
     }
-    REXLOG_INFO("per-frame state: pass {}: {} words stepped like timers over a render-only "
-                "pass:{}",
-                subtick::GameMessages_PassNumber(), found, sample);
+    SBX_LOG_INFO("per-frame state: pass {}: {} words stepped like timers over a render-only "
+                 "pass:{}",
+                 subtick::GameMessages_PassNumber(), found, sample);
     // Watch words that stepped in more than one sample, not one-off changes.
     for (uint32_t address : stepped_now) {
       hits_[address]++;
@@ -316,9 +316,9 @@ class FrameStateDiff {
       uint32_t value = guest::LoadU32(base, address);
       auto last = forced_last_.find(address);
       if (last != forced_last_.end() && last->second != value) {
-        REXLOG_INFO("per-frame state: pass {} ({}): {:08X} {} -> {} (float {} -> {})",
-                    subtick::GameMessages_PassNumber(), render_only_ ? "render-only" : "logic",
-                    address, last->second, value, AsFloat(last->second), AsFloat(value));
+        SBX_LOG_INFO("per-frame state: pass {} ({}): {:08X} {} -> {} (float {} -> {})",
+                     subtick::GameMessages_PassNumber(), render_only_ ? "render-only" : "logic",
+                     address, last->second, value, AsFloat(last->second), AsFloat(value));
       }
       forced_last_[address] = value;
     }
@@ -333,8 +333,8 @@ class FrameStateDiff {
     last_log_ = now;
     logged_values_ = 0;
     for (const auto& [key, n] : changes_) {
-      REXLOG_INFO("per-frame state: {} {:08X} changed {:08X} ({} times)", std::get<0>(key),
-                  std::get<1>(key), std::get<2>(key), n);
+      SBX_LOG_INFO("per-frame state: {} {:08X} changed {:08X} ({} times)", std::get<0>(key),
+                   std::get<1>(key), std::get<2>(key), n);
     }
     changes_.clear();
   }
@@ -423,25 +423,7 @@ extern "C" REX_FUNC(sub_8209A1C0) {
 }
 
 // Race::DrawStep's parts (called by sub_82159540), wrapped to name which one
-// advances watched state.
-#define SBX_FRAME_STATE_WRAP(address)                                  \
-  extern "C" REX_FUNC(sub_##address) {                                 \
-    REX_FUNC_PROLOGUE();                                               \
-    if (!SBX_GET(find_per_frame_state)) {                          \
-      __imp__sub_##address(ctx, base);                                 \
-      return;                                                          \
-    }                                                                  \
-    debug::FrameStateDiff_Before(base);                                \
-    __imp__sub_##address(ctx, base);                                   \
-    debug::FrameStateDiff_After(base, "draw step part", 0x##address);  \
-  }
-SBX_FRAME_STATE_WRAP(820C5BA0)  // draws the cars
-SBX_FRAME_STATE_WRAP(82132438)
-SBX_FRAME_STATE_WRAP(821325C0)
-SBX_FRAME_STATE_WRAP(8212F5D8)
-#undef SBX_FRAME_STATE_WRAP
-
-// The same for the draw step's native parts: camera passes and CarScene::Update.
+// advances watched state: the cars' draws, camera passes and CarScene::Update.
 #define SBX_FRAME_STATE_WRAP_NATIVE(address, native)                   \
   extern "C" REX_FUNC(sub_##address) {                                 \
     REX_FUNC_PROLOGUE();                                               \
@@ -453,11 +435,15 @@ SBX_FRAME_STATE_WRAP(8212F5D8)
     hooks::native(ctx, base);                                          \
     debug::FrameStateDiff_After(base, "draw step part", 0x##address);  \
   }
+SBX_FRAME_STATE_WRAP_NATIVE(820C5BA0, NativeScene_DrawObjects)  // draws the cars
 SBX_FRAME_STATE_WRAP_NATIVE(820A0B40, NativeCameras_Disable)  // per camera pass
 SBX_FRAME_STATE_WRAP_NATIVE(820AA160, NativeCameras_EnableForView)
 SBX_FRAME_STATE_WRAP_NATIVE(8209F998, NativeCameras_RecordBegins)
 SBX_FRAME_STATE_WRAP_NATIVE(8209F9F8, NativeCameras_RecordEnds)
 SBX_FRAME_STATE_WRAP_NATIVE(820C93A8, NativeScene_CarSceneUpdate)
+SBX_FRAME_STATE_WRAP_NATIVE(8212F5D8, NativeScreenObjects_Record)
+SBX_FRAME_STATE_WRAP_NATIVE(82132438, NativePostEffects_Record)
+SBX_FRAME_STATE_WRAP_NATIVE(821325C0, NativePostEffects_Get)
 #undef SBX_FRAME_STATE_WRAP_NATIVE
 
 // Scenery::Draw (sub_820F5F48), native.

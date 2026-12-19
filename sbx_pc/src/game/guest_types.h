@@ -156,6 +156,9 @@ struct Guest {
   uint8_t* base;
 };
 
+// Every guest class's virtual 0: its deleting destructor (r4 the flags: 1 freed, 2 an array).
+constexpr uint32_t kDeletingDestructorSlot = 0;
+
 // Sets lr for callees while it lives. A few hooks tell their callers apart
 // by the return address, so calls keep the original's.
 class ReturnAddress {
@@ -172,9 +175,32 @@ class ReturnAddress {
   uint64_t saved_;
 };
 
+// Room on the guest's stack for a T handed by address to recompiled code, at
+// +80 of a frame: one of the original's size where its place matters, else
+// just large enough.
+template <typename T, uint32_t kFrameSize = (80 + uint32_t(sizeof(T)) + 15) & ~15u>
+class GuestFrame {
+  static_assert(80 + sizeof(T) <= kFrameSize);
+
+ public:
+  explicit GuestFrame(Guest& g, uint32_t frame_size = kFrameSize)
+      : frame_(g.ctx, frame_size), locals_(At<T>(frame_.Local(80))) {}
+  T* operator->() const { return locals_; }
+  T* get() const { return locals_; }
+
+ private:
+  StackFrame frame_;
+  T* locals_;
+};
+
 }  // namespace guest
 
 // Checks a guest struct's layout against the game's.
 #define GUEST_SIZE(Type, bytes) static_assert(sizeof(Type) == (bytes), #Type " size")
-#define GUEST_OFFSET(Type, field, offset) \
-  static_assert(offsetof(Type, field) == (offset), #Type "::" #field " offset")
+// Types that extend another guest struct (the game's single inheritance) aren't standard
+// layout; their offsets are still the plain C layout, so the warning is off for the check.
+#define GUEST_OFFSET(Type, field, offset)                                       \
+  _Pragma("clang diagnostic push")                                              \
+  _Pragma("clang diagnostic ignored \"-Winvalid-offsetof\"")                    \
+  static_assert(offsetof(Type, field) == (offset), #Type "::" #field " offset") \
+  _Pragma("clang diagnostic pop")

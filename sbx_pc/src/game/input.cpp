@@ -5,17 +5,24 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include <simde/x86/sse2.h>
 #include <simde/x86/sse4.1.h>
 
+#include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/input.h"
+#include "game/std_types.h"
+#include "game/vector_unit.h"
 #include "hooks/native_calls.h"
+#include "input/pads.h"
 
 SBX_SETTING_BOOL(native_input, true, "Overrides", "Runtime", "Input manager and controllers.");
 
 namespace {
+using game::ProcessorPressedOrRepeat;
+using game::InputCreate;
 
 using game::InputManager;
 using game::InputProcessor;
@@ -27,6 +34,7 @@ using game::PhysicalPad;
 using game::PtrList;
 using game::PtrListNode;
 using game::Vector;
+using game::vu::VectorMode;
 using guest::AddressOf;
 using guest::At;
 using guest::Element;
@@ -40,6 +48,7 @@ constexpr uint32_t kInputProcessorBaseVtable = 0x820699E0;
 constexpr uint32_t kInputProcessorVtable = 0x82068EA4;
 constexpr uint32_t kLogicalPadVtable = 0x820699CC;
 constexpr uint32_t kPhysicalPadVtable = 0x820699D4;
+constexpr uint32_t kPadBaseVtable = 0x820699C4;  // The pads' base (destructors leave it).
 constexpr uint32_t kFunctorVtable = 0x820028DC;  // Member function handler.
 constexpr uint32_t kFunctorBaseVtable = 0x82000AC0;  // Left on a handler once destroyed.
 
@@ -79,6 +88,19 @@ struct XInputVibration {
   u16_be motors[2];
 };
 
+// XINPUT_CAPABILITIES, written for SBX's input (--sbx_input).
+struct XInputCapabilities {
+  uint8_t type;
+  uint8_t sub_type;
+  u16_be flags;
+  u16_be buttons;
+  uint8_t left_trigger;
+  uint8_t right_trigger;
+  guest::i16_be thumbs[4];
+  u16_be motors[2];
+};
+GUEST_SIZE(XInputCapabilities, 20);
+
 constexpr uint32_t kXInputFlagGamepad = 1;  // XINPUT_FLAG_GAMEPAD.
 
 // Each button's bit and its pad value, from kFirstButtonValue.
@@ -99,32 +121,10 @@ bool On() { return SBX_GET(native_input); }
 // original's float loads and vector steps do.
 void ScalarMode(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
-class VectorMode {
- public:
-  explicit VectorMode(Guest& g) : g_(g) { g_.ctx.fpscr.enableFlushModeUnconditional(); }
-  ~VectorMode() { g_.ctx.fpscr.disableFlushModeUnconditional(); }
-  VectorMode(const VectorMode&) = delete;
-  VectorMode& operator=(const VectorMode&) = delete;
-
- private:
-  Guest& g_;
-};
-
 int32_t WrappingAdd(int32_t a, int32_t b) { return int32_t(uint32_t(a) + uint32_t(b)); }
 
 // A float loaded into a register (made a double) and stored back.
 float Moved(float x) { return float(double(x)); }
-
-// As fctidz.
-int64_t TruncateToInt64(double x) {
-  if (std::isnan(x)) {
-    return INT64_MIN;
-  }
-  if (x > double(INT64_MAX)) {
-    return INT64_MAX;
-  }
-  return simde_mm_cvttsd_si64(simde_mm_load_sd(&x));
-}
 
 // --- Constructors and the pads' values ---
 
@@ -211,36 +211,15 @@ void ProcessorAssign(Guest& g, InputProcessor* to, const InputProcessor* from) {
 // The vector unit's lane order: x in the last lane.
 simde__m128 Lanes(const Vector& v) { return simde_mm_set_ps(v.x, v.y, v.z, v.w); }
 
-Vector FromLanes(simde__m128 lanes) {
-  alignas(16) float f[4];
-  simde_mm_store_ps(f, lanes);
-  return Vector{f[3], f[2], f[1], f[0]};
-}
+using game::vu::FromLanes;
 
-// As vmsum3fp, the reciprocal square root and one Newton step; a zero vector
-// stays zero.
+// The vector unit's normalize; a zero vector stays zero.
 Vector NormalizedDirection(Guest& g, const Vector& v) {
   VectorMode mode(g);
-  const simde__m128 a = Lanes(v);
-  const simde__m128 half = simde_mm_mul_ps(simde_mm_cvtepi32_ps(simde_mm_set1_epi32(1)),
-                                           simde_mm_castsi128_ps(simde_mm_set1_epi32(0x3F000000)));
-  const simde__m128 dot = simde_mm_dp_ps(a, a, 0xEF);
-  simde__m128 estimate = simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(dot));
-  const simde__m128 half_dot = simde_mm_mul_ps(dot, half);
-  const simde__m128 zero = simde_mm_cmpeq_ps(dot, simde_mm_castsi128_ps(simde_mm_set1_epi32(0)));
-  const simde__m128 squared = simde_mm_mul_ps(estimate, estimate);
-  const simde__m128 step =
-      simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(half_dot, squared), half),
-                      simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));
-  estimate = simde_mm_add_ps(simde_mm_mul_ps(estimate, step), estimate);
-  const simde__m128 scaled = simde_mm_mul_ps(a, estimate);
-  const simde__m128i picked = simde_mm_or_si128(
-      simde_mm_andnot_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(scaled)),
-      simde_mm_and_si128(simde_mm_castps_si128(zero), simde_mm_castps_si128(dot)));
-  return FromLanes(simde_mm_castsi128_ps(picked));
+  return FromLanes(game::vu::Normalize(Lanes(v)));
 }
 
-// lvx/stvx use the 16-byte aligned address.
+// Vector loads and stores use the 16-byte aligned address.
 Vector& AlignedVector(Vector& v) { return *At<Vector>(AddressOf(&v) & ~0xFu); }
 
 // InputProcessor::Update
@@ -311,19 +290,6 @@ void ProcessorUpdate(Guest& g, InputProcessor* processor, void* pad) {
   processor->released = changed & held_before;
 }
 
-// InputProcessor::PressedOrRepeat: the mask's lowest button only.
-bool ProcessorPressedOrRepeat(const InputProcessor* processor, uint32_t mask) {
-  int button = 0;
-  while (button < InputProcessor::kButtons && (mask & (1u << button)) == 0) {
-    button++;
-  }
-  if (button == InputProcessor::kButtons || (processor->held & (1u << button)) == 0) {
-    return false;
-  }
-  const int32_t ticks = processor->held_ticks[button];
-  const int32_t delay = processor->repeat_delay;
-  return ticks >= delay ? ticks == delay : ticks == 1;
-}
 
 // InputProcessor::Reset: keeps the dead zones, button values and repeat ticks.
 void ProcessorReset(InputProcessor* processor) {
@@ -354,17 +320,63 @@ void PadMotorTick(PadMotor* motor) {
   }
 }
 
-// The XamInput calls.
+// The XamInput calls: SBX's input with --sbx_input, else ReXGlue's.
 uint32_t XInputGetCapabilities(Guest& g, uint32_t user, uint32_t flags, uint32_t capabilities) {
-  return g.Call(__imp__XamInputGetCapabilities, user, flags, capabilities);
+  if (!input::Enabled()) {
+    return g.Call(__imp__XamInputGetCapabilities, user, flags, capabilities);
+  }
+  if (capabilities == 0) {
+    return input::kBadArguments;
+  }
+  input::Capabilities read;
+  const uint32_t result = input::GetCapabilities(user, flags, &read);
+  if (result == input::kSuccess) {
+    auto* out = At<XInputCapabilities>(capabilities);
+    out->type = read.type;
+    out->sub_type = read.sub_type;
+    out->flags = read.flags;
+    out->buttons = read.gamepad.buttons;
+    out->left_trigger = read.gamepad.left_trigger;
+    out->right_trigger = read.gamepad.right_trigger;
+    out->thumbs[0] = read.gamepad.thumb_lx;
+    out->thumbs[1] = read.gamepad.thumb_ly;
+    out->thumbs[2] = read.gamepad.thumb_rx;
+    out->thumbs[3] = read.gamepad.thumb_ry;
+    out->motors[0] = read.left_motor_speed;
+    out->motors[1] = read.right_motor_speed;
+  }
+  return result;
 }
 
 uint32_t XInputGetState(Guest& g, uint32_t user, uint32_t state) {
-  return g.Call(__imp__XamInputGetState, user, 0u, state);
+  if (!input::Enabled()) {
+    return g.Call(__imp__XamInputGetState, user, 0u, state);
+  }
+  input::State read;
+  const uint32_t result = input::GetState(user, 0, state != 0 ? &read : nullptr);
+  if (result == input::kSuccess && state != 0) {
+    auto* out = At<XInputState>(state);
+    out->packet = read.packet_number;
+    out->buttons = read.gamepad.buttons;
+    out->left_trigger = read.gamepad.left_trigger;
+    out->right_trigger = read.gamepad.right_trigger;
+    out->thumbs[0] = read.gamepad.thumb_lx;
+    out->thumbs[1] = read.gamepad.thumb_ly;
+    out->thumbs[2] = read.gamepad.thumb_rx;
+    out->thumbs[3] = read.gamepad.thumb_ry;
+  }
+  return result;
 }
 
 uint32_t XInputSetState(Guest& g, uint32_t user, uint32_t vibration) {
-  return g.Call(__imp__XamInputSetState, user, 0u, vibration, 0u, 0u, 0u);
+  if (!input::Enabled()) {
+    return g.Call(__imp__XamInputSetState, user, 0u, vibration, 0u, 0u, 0u);
+  }
+  if (vibration == 0) {
+    return input::kBadArguments;
+  }
+  const auto* motors = At<XInputVibration>(vibration);
+  return input::SetVibration(user, motors->motors[0], motors->motors[1]);
 }
 
 // PhysicalPad::Read: each stick axis is also split into its two halves.
@@ -401,7 +413,7 @@ void PhysicalPadRead(Guest& g, PhysicalPad* pad, uint32_t user) {
   ScalarMode(g);
   for (int m = 0; m < 2; m++) {
     const float speed = pad->motors[m].speed * kMotorScale;  // PadMotor::Speed
-    vibration->motors[m] = uint16_t(TruncateToInt64(speed));
+    vibration->motors[m] = uint16_t(base::TruncateToInt64(speed));
   }
   XInputSetState(g, user, vibration_address);
   ScalarMode(g);
@@ -523,7 +535,7 @@ void ConstructManager(Guest& g, InputManager* manager, const InputSetUp* setup) 
     ConstructProcessor(&processor);
   }
   for (PtrList& list : manager->listeners) {
-    g.Call(sub_82099420, &list);  // PtrList::PtrList
+    game::PtrListConstruct(g, &list);
   }
   // The dispatcher takes the message id and the handler by address.
   guest::StackFrame frame(g.ctx, 192);
@@ -571,14 +583,6 @@ void RemoveListener(Guest& g, InputManager* manager, uint32_t pad, InputProcesso
   }
 }
 
-// Input::Create
-InputManager* CreateManager(Guest& g, const InputSetUp* setup) {
-  auto* manager = At<InputManager>(g.Call(sub_8258C000, kInputManagerBytes));  // operator new
-  if (manager != nullptr) {
-    ConstructManager(g, manager, setup);
-  }
-  return manager;
-}
 
 }  // namespace
 
@@ -600,6 +604,15 @@ void hooks::NativeInput_Update(PPCContext& ctx, uint8_t* base) {
   InputUpdate(g, At<InputManager>(ctx.r3.u32));
 }
 
+namespace game {
+
+void CopyTableEntry(Vector* out, const Vector* table, const guest::i32_be* index) {
+  const uint32_t entry = uint32_t(int32_t(*index)) + 4;
+  std::memcpy(out, At<Vector>(AddressOf(table) + entry * sizeof(Vector)), sizeof(Vector));
+}
+
+}  // namespace game
+
 #define SBX_INPUT_FALLBACK(name)   \
   REX_FUNC_PROLOGUE();             \
   if (!On()) {                     \
@@ -610,12 +623,43 @@ void hooks::NativeInput_Update(PPCContext& ctx, uint8_t* base) {
 
 // --- Constructors and the pads' values ---
 
+namespace game {
+
+// InputProcessor::InputProcessor
+uint32_t InputProcessorConstruct(InputProcessor* processor) {
+  ConstructProcessor(processor);
+  return AddressOf(processor);
+}
+
+// Input::Create
+InputManager* InputCreate(Guest& g, const InputSetUp* setup) {
+  auto* manager = At<InputManager>(g.Call(sub_8258C000, kInputManagerBytes));  // operator new
+  if (manager != nullptr) {
+    ConstructManager(g, manager, setup);
+  }
+  return manager;
+}
+
+// InputProcessor::PressedOrRepeat: the mask's lowest button only.
+bool ProcessorPressedOrRepeat(const InputProcessor* processor, uint32_t mask) {
+  int button = 0;
+  while (button < InputProcessor::kButtons && (mask & (1u << button)) == 0) {
+    button++;
+  }
+  if (button == InputProcessor::kButtons || (processor->held & (1u << button)) == 0) {
+    return false;
+  }
+  const int32_t ticks = processor->held_ticks[button];
+  const int32_t delay = processor->repeat_delay;
+  return ticks >= delay ? ticks == delay : ticks == 1;
+}
+
+}  // namespace game
+
 // InputProcessor::InputProcessor
 extern "C" REX_FUNC(sub_825729F8) {
   SBX_INPUT_FALLBACK(sub_825729F8)
-  InputProcessor* processor = At<InputProcessor>(ctx.r3.u32);
-  ConstructProcessor(processor);
-  ctx.r3.u64 = AddressOf(processor);
+  ctx.r3.u64 = game::InputProcessorConstruct(At<InputProcessor>(ctx.r3.u32));
 }
 
 // InputProcessorBase::InputProcessorBase
@@ -640,6 +684,15 @@ extern "C" REX_FUNC(sub_825773E8) {
 extern "C" REX_FUNC(sub_82577368) {
   SBX_INPUT_FALLBACK(sub_82577368)
   ctx.r3.u64 = AddressOf(&At<LogicalPad>(ctx.r3.u32)->values);
+}
+
+// sub_82577928: r3 the copy, r4 a table of 16-byte entries, r5 the index's
+// address: the entry four past the index, copied as it is.
+extern "C" REX_FUNC(sub_82577928) {
+  SBX_INPUT_FALLBACK(sub_82577928)
+  (void)g;
+  game::CopyTableEntry(At<game::Vector>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32),
+                       At<guest::i32_be>(ctx.r5.u32));
 }
 
 extern "C" REX_FUNC(sub_82582398) {
@@ -683,7 +736,7 @@ extern "C" REX_FUNC(sub_820997F0) {
 // Input::Create: r3 the set-up's block.
 extern "C" REX_FUNC(sub_820999F8) {
   SBX_INPUT_FALLBACK(sub_820999F8)
-  ctx.r3.u64 = AddressOf(CreateManager(g, At<InputSetUp>(ctx.r3.u32)));
+  ctx.r3.u64 = AddressOf(InputCreate(g, At<InputSetUp>(ctx.r3.u32)));
 }
 
 // --- The input processors ---
@@ -798,4 +851,164 @@ extern "C" REX_FUNC(sub_8259FBF8) {
 extern "C" REX_FUNC(sub_8259FC08) {
   SBX_INPUT_FALLBACK(sub_8259FC08)
   XInputSetState(g, ctx.r3.u32, ctx.r4.u32);
+}
+
+// --- Teardown ---
+
+namespace {
+
+constexpr uint32_t kLogicalPadBaseVtable = 0x820699C4;
+
+// LogicalPad::~LogicalPad (sub_82577118): the base's vtable.
+void DestroyLogicalPad(LogicalPad* pad) { pad->vtable = kLogicalPadBaseVtable; }
+
+// InputManager::~InputManager: the listener lists freed (each left without a
+// head), then the processors, physical and logical pads destroyed, the last
+// first.
+void DestroyInputManager(Guest& g, InputManager* manager) {
+  constexpr uint32_t kBaseVtable = 0x82000A28;
+  manager->vtable = kInputManagerVtable;
+  for (int i = InputManager::kLogicalPads - 1; i >= 0; i--) {
+    PtrList* list = &manager->listeners[i];
+    g.Call(sub_82118900, list);  // List::Clear
+    g.Call(sub_8258C868, list->head.address);  // operator delete
+    list->head = nullptr;
+  }
+  for (int i = InputManager::kLogicalPads - 1; i >= 0; i--) {
+    game::InputProcessorDestroy(g, &manager->processors[i]);
+  }
+  for (int i = InputManager::kPhysicalPads - 1; i >= 0; i--) {
+    g.Call(sub_82577438, &manager->physical_pads[i]);  // PhysicalPad::~PhysicalPad
+  }
+  for (int i = InputManager::kLogicalPads - 1; i >= 0; i--) {
+    DestroyLogicalPad(&manager->logical_pads[i]);
+  }
+  manager->vtable = kBaseVtable;
+}
+
+// InputManager::OnMessage7: on event 1 (quit) it takes its handlers off the
+// dispatcher (the tick handler, then message 7's).
+void InputOnMessage7(Guest& g, uint32_t dispatcher, const u32_be* event) {
+  constexpr uint32_t kDispatcherRemoveTickSlot = 4;
+  constexpr uint32_t kDispatcherRemoveSlot = 3;
+  if (*event != 1) {
+    return;
+  }
+  guest::StackFrame frame(g.ctx, 112);
+  u32_be* key = At<u32_be>(frame.Local(80));
+  *key = kTickMessage;
+  g.CallVirtual(At<void>(dispatcher), kDispatcherRemoveTickSlot, key);
+  *key = kMessage7;
+  g.CallVirtual(At<void>(dispatcher), kDispatcherRemoveSlot, key);
+}
+
+}  // namespace
+
+// InputProcessor::~InputProcessor: its own vtable, then the base's
+// destructor.
+void game::InputProcessorDestroy(Guest& g, InputProcessor* processor) {
+  processor->vtable = kInputProcessorVtable;
+  g.Call(sub_825779F8, processor);  // InputProcessorBase::~InputProcessorBase
+}
+
+extern "C" REX_FUNC(sub_82572A38) {
+  SBX_INPUT_FALLBACK(sub_82572A38)
+  game::InputProcessorDestroy(g, At<InputProcessor>(ctx.r3.u32));
+}
+
+// InputProcessor's deleting destructor (vtable slot 0): r4 the flags.
+extern "C" REX_FUNC(sub_82572AD8) {
+  SBX_INPUT_FALLBACK(sub_82572AD8)
+  const uint32_t processor = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  game::InputProcessorDestroy(g, At<InputProcessor>(processor));
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, processor);  // operator delete
+  }
+  ctx.r3.u64 = processor;
+}
+
+extern "C" REX_FUNC(sub_82577118) {
+  SBX_INPUT_FALLBACK(sub_82577118)
+  DestroyLogicalPad(At<LogicalPad>(ctx.r3.u32));
+}
+
+// InputManager::~InputManager, and its deleting destructor (slot 0).
+extern "C" REX_FUNC(sub_82099480) {
+  SBX_INPUT_FALLBACK(sub_82099480)
+  DestroyInputManager(g, At<InputManager>(ctx.r3.u32));
+}
+
+extern "C" REX_FUNC(sub_82099608) {
+  SBX_INPUT_FALLBACK(sub_82099608)
+  const uint32_t manager = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  DestroyInputManager(g, At<InputManager>(manager));
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, manager);  // operator delete
+  }
+  ctx.r3.u64 = manager;
+}
+
+// InputManager::OnMessage7: r4 the dispatcher, r5 the message's address.
+extern "C" REX_FUNC(sub_82099210) {
+  SBX_INPUT_FALLBACK(sub_82099210)
+  InputOnMessage7(g, ctx.r4.u32, At<u32_be>(ctx.r5.u32));
+}
+
+// --- Destructors ---
+
+// The pads' base deleting destructor (also LogicalPad's): r4 the flags.
+extern "C" REX_FUNC(sub_825773A0) {
+  SBX_INPUT_FALLBACK(sub_825773A0)
+  const uint32_t pad = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  *At<u32_be>(pad) = kPadBaseVtable;
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, pad);  // operator delete
+  }
+  ctx.r3.u64 = pad;
+}
+
+namespace {
+
+// PhysicalPad::~PhysicalPad: its motors' destructors are an empty function;
+// the base's vtable is left.
+void DestructPhysicalPad(PhysicalPad* pad) { pad->vtable = kPadBaseVtable; }
+
+}  // namespace
+
+extern "C" REX_FUNC(sub_82577438) {
+  SBX_INPUT_FALLBACK(sub_82577438)
+  DestructPhysicalPad(At<PhysicalPad>(ctx.r3.u32));
+}
+
+// PhysicalPad's deleting destructor: r4 the flags.
+extern "C" REX_FUNC(sub_825778D8) {
+  SBX_INPUT_FALLBACK(sub_825778D8)
+  PhysicalPad* pad = At<PhysicalPad>(ctx.r3.u32);
+  const uint32_t flags = ctx.r4.u32;
+  DestructPhysicalPad(pad);
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, pad);  // operator delete
+  }
+  ctx.r3.u64 = AddressOf(pad);
+}
+
+// InputProcessorBase::~InputProcessorBase
+extern "C" REX_FUNC(sub_825779F8) {
+  SBX_INPUT_FALLBACK(sub_825779F8)
+  At<InputProcessor>(ctx.r3.u32)->vtable = kInputProcessorBaseVtable;
+}
+
+// InputProcessorBase's deleting destructor: r4 the flags.
+extern "C" REX_FUNC(sub_82577E28) {
+  SBX_INPUT_FALLBACK(sub_82577E28)
+  const uint32_t processor = ctx.r3.u32;
+  const uint32_t flags = ctx.r4.u32;
+  At<InputProcessor>(processor)->vtable = kInputProcessorBaseVtable;
+  if ((flags & 1) != 0) {
+    g.Call(sub_8258C868, processor);  // operator delete
+  }
+  ctx.r3.u64 = processor;
 }

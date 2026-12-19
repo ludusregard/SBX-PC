@@ -21,6 +21,17 @@ const D3D12_RESOURCE_STATES kWriteStates = D3D12_RESOURCE_STATES(
 const D3D12_RESOURCE_STATES kShaderRead = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
+// ID3D12GraphicsCommandList9, for RSSetDepthBias. The Windows SDK headers
+// the build takes (10.0.22621) don't declare it: the method is called by
+// its place in the interface (after IUnknown's, ID3D12Object's,
+// ID3D12DeviceChild's and ID3D12GraphicsCommandList1-8's methods).
+constexpr GUID kIidGraphicsCommandList9 = {
+    0x34ed2808, 0xffe6, 0x4c2b, {0xb1, 0x1a, 0xca, 0xbd, 0x2b, 0x0c, 0x59, 0xe1}};
+constexpr size_t kRSSetDepthBiasSlot = 82;
+using RSSetDepthBiasFn = void(STDMETHODCALLTYPE*)(IUnknown* list, FLOAT depth_bias,
+                                                   FLOAT depth_bias_clamp,
+                                                   FLOAT slope_scaled_depth_bias);
+
 bool IsRead(D3D12_RESOURCE_STATES state) {
   return state != D3D12_RESOURCE_STATE_COMMON && !(state & kWriteStates);
 }
@@ -61,7 +72,20 @@ bool D3D12CommandList::Init() {
   }
   list_->Close();
   list_.As(&list1_);
+  if (FAILED(list_->QueryInterface(kIidGraphicsCommandList9,
+                                   reinterpret_cast<void**>(list9_.GetAddressOf())))) {
+    list9_.Reset();
+  }
   return true;
+}
+
+void D3D12CommandList::SetDynamicDepthBias(float constant, float clamp, float slope) {
+  if (!list9_) {
+    return;
+  }
+  void** table = *reinterpret_cast<void***>(list9_.Get());
+  reinterpret_cast<RSSetDepthBiasFn>(table[kRSSetDepthBiasSlot])(list9_.Get(), constant, clamp,
+                                                                  slope);
 }
 
 void D3D12CommandList::Recycle() {
@@ -106,6 +130,7 @@ void D3D12CommandList::Begin() {
   vertex_info_[0] = INT32_MIN;
   rendering_ = false;
   blend_applied_ = false;
+  bias_applied_ = false;
 }
 
 void* D3D12CommandList::BeginNative() {
@@ -125,6 +150,7 @@ void D3D12CommandList::EndNative() {
   topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
   vertex_info_[0] = INT32_MIN;
   blend_applied_ = false;
+  bias_applied_ = false;
 }
 
 void D3D12CommandList::End() {
@@ -252,18 +278,31 @@ void D3D12CommandList::Require(D3D12Buffer* buffer, D3D12_RESOURCE_STATES state)
     return;  // upload and readback memory stay in theirs
   }
   // Buffers start each command list in COMMON (they decay to it after
-  // each ExecuteCommandLists), from where any use promotes them.
-  auto [entry, added] = buffer_states_.try_emplace(buffer, D3D12_RESOURCE_STATE_COMMON);
-  D3D12_RESOURCE_STATES& current = entry->second;
+  // each ExecuteCommandLists, and CopyBuffer leaves its destination there),
+  // from where any use promotes them. Read promotions add up (an index
+  // buffer also read by shaders: the guest memory mirror in device memory),
+  // so reads in any order need no barrier.
+  auto [entry, added] =
+      buffer_states_.try_emplace(buffer, BufferState{D3D12_RESOURCE_STATE_COMMON, false});
+  D3D12_RESOURCE_STATES& current = entry->second.state;
+  bool& promoted = entry->second.promoted_read;
   if (current == state) {
     return;
   }
   if (current == D3D12_RESOURCE_STATE_COMMON) {
     current = state;
+    promoted = IsRead(state);
     return;
   }
-  if (IsRead(current) && IsRead(state) && (state & ~current) == 0) {
-    return;
+  if (IsRead(current) && IsRead(state)) {
+    if ((state & ~current) == 0) {
+      return;
+    }
+    if (promoted) {
+      current = D3D12_RESOURCE_STATES(current | state);
+      return;
+    }
+    state = D3D12_RESOURCE_STATES(current | state);  // one transition for both
   }
   D3D12_RESOURCE_BARRIER& barrier = barriers_.emplace_back();
   barrier = {};
@@ -273,6 +312,7 @@ void D3D12CommandList::Require(D3D12Buffer* buffer, D3D12_RESOURCE_STATES state)
   barrier.Transition.StateBefore = current;
   barrier.Transition.StateAfter = state;
   current = state;
+  promoted = false;
 }
 
 void D3D12CommandList::UavBarrier(ID3D12Resource* resource) {
@@ -564,6 +604,17 @@ void D3D12CommandList::BindGraphicsState() {
   if (state && state != applied_state_) {
     list_->SetPipelineState(state);
     applied_state_ = state;
+    bias_applied_ = false;  // set again with each dynamic-bias state
+  }
+  if (pipeline_->dynamic_bias) {
+    // As the baked variants round the constant (D3D12_RASTERIZER_DESC's is
+    // an integer).
+    const float bias[3] = {float(std::lround(bias_[0])), bias_[1], bias_[2]};
+    if (!bias_applied_ || !std::equal(bias, bias + 3, applied_bias_)) {
+      SetDynamicDepthBias(bias[0], bias[1], bias[2]);
+      std::copy(bias, bias + 3, applied_bias_);
+      bias_applied_ = true;
+    }
   }
   if (pipeline_->topology != topology_) {
     list_->IASetPrimitiveTopology(pipeline_->topology);
@@ -1079,6 +1130,42 @@ void D3D12CommandList::UpdateBuffer(Buffer* base, uint64_t offset, uint64_t size
   Require(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
   FlushBarriers();
   list_->CopyBufferRegion(buffer->resource.Get(), offset, upload.resource, upload.offset, size);
+}
+
+void D3D12CommandList::WriteTimestamp(TimestampPool* pool, uint32_t index) {
+  FlushBarriers();  // the work before includes the barriers asked for
+  list_->EndQuery(static_cast<D3D12TimestampPool*>(pool)->heap.Get(),
+                  D3D12_QUERY_TYPE_TIMESTAMP, index);
+}
+
+void D3D12CommandList::ResolveTimestamps(TimestampPool* pool, uint32_t first, uint32_t count) {
+  auto* p = static_cast<D3D12TimestampPool*>(pool);
+  FlushBarriers();
+  list_->ResolveQueryData(p->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, count,
+                          p->readback.Get(), uint64_t(first) * 8);
+}
+
+void D3D12CommandList::CopyBuffer(Buffer* src_base, Buffer* dst_base,
+                                  std::span<const BufferCopy> regions) {
+  auto* src = static_cast<D3D12Buffer*>(src_base);
+  auto* dst = static_cast<D3D12Buffer*>(dst_base);
+  if (regions.empty()) {
+    return;
+  }
+  Require(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Require(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+  FlushBarriers();
+  for (const BufferCopy& region : regions) {
+    list_->CopyBufferRegion(dst->resource.Get(), region.dst_offset, src->resource.Get(),
+                            region.src_offset, region.size);
+  }
+  // Back to COMMON, so a later list in the same submission (the frame after
+  // its uploads) can promote it as Require assumes.
+  if (dst->memory() == Memory::kDevice) {
+    Require(dst, D3D12_RESOURCE_STATE_COMMON);
+    FlushBarriers();
+    buffer_states_.erase(dst);
+  }
 }
 
 void D3D12CommandList::FillBuffer(Buffer* base, uint64_t offset, uint64_t size, uint32_t value) {

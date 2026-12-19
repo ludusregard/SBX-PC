@@ -1,5 +1,5 @@
 #version 450
-// Object motion (passes.cpp, DrawObjectMotion): the game's velocity pass
+// Object motion (passes_ao.cpp, DrawObjectMotion): the game's velocity pass
 // redrawn at the main view's size, its old matrix last drawn frame's instead
 // of last tick's. The vertex shader is the game's (model.vert,
 // CLIP_POSITION_REG=0 OLD_CLIP_POSITION_REG=1).

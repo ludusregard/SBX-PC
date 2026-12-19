@@ -7,7 +7,9 @@
 // override. sub_82105E20, the heap and VirtualAlloc stay recompiled.
 
 #include "base/settings.h"
+#include "game/data_tables.h"
 #include "game/race_screens.h"
+#include "game/replay_snapshots.h"
 #include "game/save_data.h"
 #include "hooks/native_calls.h"
 
@@ -16,12 +18,15 @@
 SBX_SETTING_BOOL(native_save_data, true, "Overrides", "Data and Saves", "Save data defaults.");
 
 namespace {
+using game::PlayersResetControllers;
+using game::SaveDataDelete;
 
 using game::ControlMap;
 using game::CourseKey;
 using game::CourseRecords;
 using game::MenuList;
 using game::SaveData;
+using game::SaveGarage;
 using game::SaveEntry;
 using game::SaveListIndex;
 using game::SaveOptions;
@@ -149,8 +154,8 @@ void SetDefaultOptions(SaveOptions& options) {
     word = 1;
   }
   options.camera_view = 2;
-  options.unknown_28[0] = 15;
-  options.unknown_28[1] = 15;
+  options.music_volume = 15;
+  options.effects_volume = 15;
   options.unknown_32 = 0;
   for (uint8_t& byte : options.unknown_36) {
     byte = 0;
@@ -200,11 +205,6 @@ void ResetCourseRecords(Guest& g, CourseRecords& records) {
   }
 }
 
-// SaveData::Delete (sub_82105748)
-void DeleteSave(Guest& g, uint32_t slot) {
-  g.Call(sub_8258C868, SaveSlot(slot));  // operator delete
-  SaveSlot(slot) = 0;
-}
 
 // `address` can be 0: the originals go on after a failed allocation.
 template <typename T>
@@ -234,13 +234,6 @@ void SetAllBits400(u32_be* words) {
   words[12] = 0x0000FFFFu;
 }
 
-// Players::ResetControllers (sub_8209F718)
-void ResetControllers() {
-  for (uint32_t i = 0; i < 4; i++) {
-    *guest::Element<u32_be>(kControllers, i) = i;
-  }
-  *At<u32_be>(kControllersSet) = 1;
-}
 
 }  // namespace
 
@@ -257,13 +250,31 @@ void game::CreateSave(Guest& g, uint32_t slot) {
   g.Call(sub_82105B48, SaveSlot(slot) + uint32_t(offsetof(SaveData, unknown_128904)));
 }
 
+namespace {
+
+constexpr uint32_t kRaceDataHolder = 0x826B580C;  // Holds the race data's address.
+
+// RaceData::Destroy: frees its block.
+void DestroyRaceData(Guest& g) {
+  g.Call(sub_8258C940, *At<u32_be>(kRaceDataHolder));  // operator delete[]
+}
+
+// DataTables::Destroy: the tables' block, then the object.
+void DestroyDataTables(Guest& g) {
+  const game::DataTables* tables = At<game::DataTables>(*At<u32_be>(game::kDataTables));
+  g.Call(sub_8258C940, tables->block);  // operator delete[]
+  g.Call(sub_8258C868, *At<u32_be>(game::kDataTables));  // operator delete
+}
+
+}  // namespace
+
 // SaveData::Teardown (sub_821057F8, probably)
 void game::TearDownBootObjects(Guest& g) {
-  g.Call(sub_82105070);  // input recordings
-  g.Call(sub_82105090);  // replay
-  g.Call(sub_820FFA58);  // race data
-  DeleteSave(g, 0);
-  g.Call(sub_82117118);  // data tables
+  game::InputRecordingsDestroy(g);  // input recordings
+  game::ReplayDestroy(g);  // replay
+  DestroyRaceData(g);
+  SaveDataDelete(g, 0);
+  DestroyDataTables(g);
 }
 
 #define SBX_SAVE_DATA_FALLBACK(name) \
@@ -273,6 +284,24 @@ void game::TearDownBootObjects(Guest& g) {
     return;                          \
   }                                  \
   Guest g(ctx, base);
+
+namespace game {
+
+// SaveData::Delete (sub_82105748)
+void SaveDataDelete(Guest& g, uint32_t slot) {
+  g.Call(sub_8258C868, SaveSlot(slot));  // operator delete
+  SaveSlot(slot) = 0;
+}
+
+// Players::PlayersResetControllers (sub_8209F718)
+void PlayersResetControllers() {
+  for (uint32_t i = 0; i < 4; i++) {
+    *guest::Element<u32_be>(kControllers, i) = i;
+  }
+  *At<u32_be>(kControllersSet) = 1;
+}
+
+}  // namespace game
 
 extern "C" REX_FUNC(sub_82105830) {
   SBX_SAVE_DATA_FALLBACK(sub_82105830)
@@ -320,7 +349,7 @@ extern "C" REX_FUNC(sub_82105E98) {
 
 extern "C" REX_FUNC(sub_82105748) {
   SBX_SAVE_DATA_FALLBACK(sub_82105748)
-  DeleteSave(g, ctx.r3.u32);
+  SaveDataDelete(g, ctx.r3.u32);
 }
 
 extern "C" REX_FUNC(sub_82105938) {
@@ -355,7 +384,7 @@ extern "C" REX_FUNC(sub_821057F8) {
 
 extern "C" REX_FUNC(sub_8209F718) {
   SBX_SAVE_DATA_FALLBACK(sub_8209F718)
-  ResetControllers();
+  PlayersResetControllers();
 }
 
 // MenuList::Init: r3 the list, r4 its count, r5 the most shown, r6 into
@@ -384,9 +413,9 @@ extern "C" REX_FUNC(sub_8221F7A8) {
   for (uint32_t i = 0; i < 4; i++) {
     *guest::Element<u32_be>(kPlayerFlags, i) = 1;
   }
-  DeleteSave(g, 0);
+  SaveDataDelete(g, 0);
   game::CreateSave(g, 0);
-  ResetControllers();
+  PlayersResetControllers();
 }
 
 // The defaults' tables' getters.
@@ -454,4 +483,65 @@ void hooks::NativeSaveData_NewGame(PPCContext& ctx, uint8_t* base) {
     save->bits_109596[bit >> 5] &= ~(1u << (bit & 31));
   }
   save->stats.play_clock_mark = *At<u32_be>(kPlayClock);
+}
+
+// SaveData::NewGameKeepCars (sub_82114278): a new game that keeps the garage,
+// the money and the car unlocks, and sets bits 0 to 3 of +109648. The kept
+// blocks are copied out to the original's 98,720-byte frame and back.
+// Called from unlock_cut_cars' override, which sets the cut cars' bits after it.
+void hooks::NativeSaveData_NewGameKeepCars(PPCContext& ctx, uint8_t* base) {
+  if (!On()) {
+    __imp__sub_82114278(ctx, base);
+    return;
+  }
+  Guest g(ctx, base);
+  SaveData* save = At<SaveData>(ctx.r3.u32);
+  constexpr uint32_t kGarageBytes = offsetof(SaveGarage, unknown_98412);  // The list and cars.
+  struct KeepCarsFrame {
+    uint8_t linkage[80];
+    uint8_t kept_104700[28];
+    uint8_t unknown_108[4];
+    uint8_t kept_104672[28];
+    uint8_t unknown_140[4];
+    uint8_t kept_104552[60];
+    uint8_t unknown_204[4];
+    uint8_t garage[kGarageBytes];
+  };
+  static_assert(offsetof(KeepCarsFrame, kept_104672) == 112);
+  static_assert(offsetof(KeepCarsFrame, kept_104552) == 144);
+  static_assert(offsetof(KeepCarsFrame, garage) == 208);
+  guest::StackFrame frame(ctx, 98720);
+  KeepCarsFrame* kept = At<KeepCarsFrame>(frame.Local(0));
+  g.Call(sub_8258CB90, kept->garage, &save->garage, kGarageBytes);  // memcpy
+  g.Call(sub_8258CB90, kept->kept_104552, save->unknown_104552, 60u);
+  g.Call(sub_8258CB90, kept->kept_104672, save->unknown_104672, 28u);
+  g.Call(sub_8258CB90, kept->kept_104700, save->unknown_104700, 28u);
+  const uint32_t money = save->unknown_6116;
+  const uint32_t unlocks[3] = {save->car_unlocks, save->more_car_unlocks[0],
+                               save->more_car_unlocks[1]};
+
+  ClearProgress(*save);
+  g.Call(sub_82113FB0, save);  // SaveData::NewGame (wrapped by unlock_cut_cars)
+  save->unknown_4 = 1;
+
+  g.Call(sub_8258CB90, &save->garage, kept->garage, kGarageBytes);
+  g.Call(sub_8258CB90, save->unknown_104552, kept->kept_104552, 60u);
+  g.Call(sub_8258CB90, save->unknown_104672, kept->kept_104672, 28u);
+  g.Call(sub_8258CB90, save->unknown_104700, kept->kept_104700, 28u);
+  save->unknown_6116 = money;
+  save->car_unlocks = unlocks[0];
+  save->more_car_unlocks[0] = unlocks[1];
+  save->more_car_unlocks[1] = unlocks[2];
+  save->bits_109648 = save->bits_109648 | 0xFu;
+}
+
+// RaceData::Destroy, DataTables::Destroy
+extern "C" REX_FUNC(sub_820FFA58) {
+  SBX_SAVE_DATA_FALLBACK(sub_820FFA58)
+  DestroyRaceData(g);
+}
+
+extern "C" REX_FUNC(sub_82117118) {
+  SBX_SAVE_DATA_FALLBACK(sub_82117118)
+  DestroyDataTables(g);
 }

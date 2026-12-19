@@ -8,6 +8,7 @@
 #include "game/math.h"
 #include "game/model.h"
 #include "game/track_zones.h"
+#include "game/ui_movie_nodes.h"
 
 namespace game {
 
@@ -88,15 +89,39 @@ struct Transition {
   uint32_t next_state;
 };
 
-// kAdjusted gets an adjustment of 0. Unread functor words are 0 (the original
-// copies them unwritten from its stack frame).
-void AddTransitions(StateTable* machine, uint32_t owner, const Transition* transitions,
-                    size_t count, uint32_t vtable = HandlerVtables::kMember);
-template <size_t N>
-void AddTransitions(StateTable* machine, uint32_t owner, const Transition (&transitions)[N],
-                    uint32_t vtable = HandlerVtables::kMember) {
-  AddTransitions(machine, owner, transitions, N, vtable);
+// Where an adder builds a transition's functor on its guest frame and where it
+// copies it (the handler StateTable::Add is handed starts 4 bytes before).
+constexpr uint32_t kCallerFrame = 0;
+
+struct FunctorSlots {
+  uint16_t built;
+  uint16_t copy;
+};
+// StateTable::Add (sub_821062E8) for each transition, as the game's adders make
+// it on a guest frame of `frame_bytes` (the key at +80). A member functor gets
+// its vtable, owner and function (kAdjusted also its adjustment, 0); a
+// kNoHandler entry only the empty handler's vtable. The words it doesn't write
+// are the frame's, copied unwritten as the originals copy them. A `frame_bytes`
+// of kCallerFrame: the caller has reserved the original's frame already.
+void AddTransitionsOnFrame(guest::Guest& g, StateTable* machine, uint32_t owner,
+                           const Transition* transitions, const FunctorSlots* slots,
+                           size_t count, uint32_t frame_bytes,
+                           uint32_t vtable = HandlerVtables::kMember);
+template <size_t N, size_t M>
+void AddTransitionsOnFrame(guest::Guest& g, StateTable* machine, uint32_t owner,
+                           const Transition (&transitions)[N], const FunctorSlots (&slots)[M],
+                           uint32_t frame_bytes, uint32_t vtable = HandlerVtables::kMember) {
+  static_assert(N == M, "one functor slot per transition");
+  AddTransitionsOnFrame(g, machine, owner, transitions, slots, N, frame_bytes, vtable);
 }
+// Arrays, an int and a vtable: with the two overloads above this call picks
+// the pointer one (count = the int, frame_bytes = the vtable), which ran the
+// camera director's adds off its table on PC. Write the count out instead:
+// (..., transitions, slots, std::size(transitions), frame_bytes, vtable).
+template <size_t N, size_t M>
+void AddTransitionsOnFrame(guest::Guest& g, StateTable* machine, uint32_t owner,
+                           const Transition (&transitions)[N], const FunctorSlots (&slots)[M],
+                           int frame_bytes, uint32_t vtable) = delete;
 
 // The race mode's dispatcher hands each message to all the race's state
 // machines, in RaceMode::Init's order. kMessageN: not identified.
@@ -187,22 +212,17 @@ struct RaceState {
   static constexpr uint32_t kRunning = 38;  // The scene's and the camera's: the race shown.
 };
 
-struct RaceOverlay {
-  uint8_t unknown_0[772];
-  u32_be unknown_772;
-  u32_be unknown_776;
-  u32_be unknown_780;
-};
+struct CarOverlays;  // race_overlays.h
 
 struct RaceOverlaysMachine {
   static constexpr int kOverlays = 25;
 
   StateTable machine;
-  ptr<RaceOverlay> overlays[kOverlays];
+  ptr<CarOverlays> overlays[kOverlays];  // Each car's overlays.
 };
 
 // RaceOverlaysMachine::Init (sub_8215C618)
-void InitRaceOverlaysMachine(RaceOverlaysMachine* machine);
+void InitRaceOverlaysMachine(guest::Guest& g, RaceOverlaysMachine* machine);
 
 // A mode's dispatcher (GameMessages::Dispatch): its state machines and a
 // ring of queued messages.
@@ -227,6 +247,7 @@ GUEST_SIZE(MessageDispatcher, 812);
 
 // Arguments 0.
 void QueueMessage(MessageDispatcher* dispatcher, uint32_t message);
+
 // Added after the others.
 void AddMessageHandler(MessageDispatcher* dispatcher, StateTable* machine);
 
@@ -359,14 +380,6 @@ GUEST_SIZE(Buffer28, 28);
 GUEST_OFFSET(Buffer28, vtable, 0);
 GUEST_OFFSET(Buffer28, block, 20);
 
-// A texture handed to a UI movie, with its level 0 size.
-struct MovieTexture {
-  u32_be texture;
-  u32_be width;
-  u32_be height;
-};
-GUEST_SIZE(MovieTexture, 12);
-
 // An XPR loaded from the archive for a UI movie (the rival logo's).
 struct XPRHolder {
   enum Flags : uint32_t {
@@ -487,12 +500,15 @@ GUEST_SIZE(Member67760, 760);
 GUEST_OFFSET(Member67760, object, 0);
 GUEST_OFFSET(Member67760, list, 352);
 
+// One of race mode 2's eight camera zones (race_mode_zones.cpp): a car on
+// the route range, past the speed and on the side, sets the zone off.
 struct Block1104 {
-  uint8_t unknown_0[1064];
-  f32_be unknown_1064;
-  uint8_t unknown_1068[4];
-  Vector unknown_1072;
-  uint8_t unknown_1088[16];
+  RouteRange range;     // From the zone's start (RouteRange::InitAt).
+  f32_be unknown_1064;  // The speed (km/h) the car must be above.
+  u32_be side;          // 0: left of the route's line, 1: right of it.
+  Vector unknown_1072;  // A point (w 1).
+  f32_be unknown_1088;  // 3.0.
+  uint8_t unknown_1092[12];
 };
 GUEST_SIZE(Block1104, 1104);
 GUEST_OFFSET(Block1104, unknown_1072, 1072);
@@ -507,6 +523,16 @@ GUEST_SIZE(CockpitCameraObject, 1120);
 
 // Member56896::Member56896 (sub_82106BC8)
 void ConstructScriptedCamera(Member56896* camera);
+void Buffer28Reset(guest::Guest& g, Buffer28* buffer);
+void ScriptedNextCamera(game::Member56896* scripted);
+void ScriptedPreviousCamera(game::Member56896* scripted);
+void TvCameraTrack(guest::Guest& g, game::Member13360* tv, uint32_t place);
+// ChaseCamera::Start (sub_82152620), HoodCamera::Start (sub_82152D30), the
+// mode 3 camera's (sub_82156F08) and TvCameras::Start (sub_82153280).
+void ChaseCameraStart(guest::Guest& g, GameObject384* chase, uint32_t viewport, uint32_t car);
+void HoodCameraStart(guest::Guest& g, GameObject1104* hood, uint32_t viewport, uint32_t car);
+void IntroCameraStart(guest::Guest& g, Member67760* intro, uint32_t viewport, uint32_t car);
+void TvCamerasStart(guest::Guest& g, Member13360* tv, uint32_t viewport, uint32_t car);
 
 // The race mode's member and the race camera (game/race_camera.h). One camera
 // mode object (two in split screen) is active.
@@ -534,7 +560,8 @@ struct RaceModeMember {
   u32_be unknown_77364;
   u32_be unknown_77368;
   u32_be unknown_77372;
-  uint8_t unknown_77376[16];
+  i32_be zone_ticks;  // The zone camera's stage 3 count (to 90).
+  uint8_t unknown_77380[12];
   u32_be followed_controller;  // Low byte: the control record the race camera reads.
   uint8_t unknown_77396[12];
 };
@@ -597,12 +624,37 @@ GUEST_OFFSET(RaceStates, still_ticks, 9628);
 GUEST_OFFSET(RaceStates, settle_ticks, 9640);
 GUEST_SIZE(RaceStates, 9644);
 
+// A linked race's peer car state as the peer sent it, by race time
+// (RaceWorld::StageStep).
+struct LinkCarState {
+  uint8_t unknown_0[16];  // Not written by StageStep; copied as they stand.
+  u32_be time;            // Race time in milliseconds; -1 none (an empty slot).
+  uint8_t input[20];      // The car's CarInput (vehicle.h).
+  u32_be items;           // Its result's item word (RaceEntryPart +784).
+  f32_be rotation[4];     // The body's rotation.
+  f32_be position[3];
+};
+GUEST_SIZE(LinkCarState, 72);
+GUEST_OFFSET(LinkCarState, time, 16);
+GUEST_OFFSET(LinkCarState, items, 40);
+GUEST_OFFSET(LinkCarState, position, 60);
+
 // Set up by RaceWorld::Init.
 struct RaceWorldMachine {
+  static constexpr int kLinkHistory = 30;
+
   StateTable machine;
   u32_be ticking;  // Set: RaceWorld::Tick runs the item and stage steps.
+  LinkCarState link_applied;  // The state last put on the peer's car.
+  LinkCarState link_history[kLinkHistory];  // States received, waiting for their time.
+  u32_be link_history_count;
+  u32_be link_last_time;  // The last received state's time, -1 none.
 };
 GUEST_OFFSET(RaceWorldMachine, ticking, 9608);
+GUEST_OFFSET(RaceWorldMachine, link_applied, 9612);
+GUEST_OFFSET(RaceWorldMachine, link_history, 9684);
+GUEST_OFFSET(RaceWorldMachine, link_history_count, 11844);
+GUEST_SIZE(RaceWorldMachine, 11852);
 
 // Mode::Create's type 1. Each state machine is the first part of one of the
 // race's objects.
@@ -615,7 +667,6 @@ struct RaceMode {
   RaceFlow race_flow;              // RaceFlow::Init.
   RaceStates states;               // RaceStates::Init.
   RaceWorldMachine world;  // RaceWorld::Init (sub_82172BE8).
-  uint8_t unknown_126408[2240];
   StateTable machine_128648;  // Set up by sub_8216C590.
   uint8_t unknown_138256[12];
   StateTable machine_138268;  // Set up by sub_82175238.
@@ -680,6 +731,11 @@ struct Mode852 {
   u32_be unknown_848;
 };
 GUEST_SIZE(Mode852, 852);
+// The mode whose +32 member is `member`: that is `this` for Interrupt,
+// ForceExit and Resume.
+inline Mode852* Mode852OfMember(uint32_t member) {
+  return guest::At<Mode852>(member - uint32_t(offsetof(Mode, member2_vtable)));
+}
 
 // Writable. RaceMode::ModeAfterRace sets up the endings here.
 struct BootMovies {

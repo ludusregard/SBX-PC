@@ -20,6 +20,13 @@ struct Matrix {
 };
 GUEST_SIZE(Matrix, 64);
 
+inline Matrix Identity() {
+  return {{1.0f, 0.0f, 0.0f, 0.0f},
+          {0.0f, 1.0f, 0.0f, 0.0f},
+          {0.0f, 0.0f, 1.0f, 0.0f},
+          {0.0f, 0.0f, 0.0f, 1.0f}};
+}
+
 // The game's vector library (sub_82290FD0 to sub_82292048). Float steps run
 // in the game's order: fused multiply-adds round once, dot products flush to
 // zero as the vector unit does. `out` may alias an argument. A scale or t is
@@ -51,7 +58,32 @@ void Scaled(Vector& out, const Vector& v, double scale);             // sub_8229
 void ScaledW1(Vector& out, const Vector& v, double scale);           // sub_82291EF0
 void Cross(Vector& out, const Vector& a, const Vector& b);           // sub_82291F58: a x b, w 0
 void Lerp(Vector& out, const Vector& a, const Vector& b, double t);  // sub_82291FA8: a - (a - b) t
+// v rotated by the unit quaternion q (x, y, z, w), w 0 (sub_82291718).
+void QuaternionRotate(Vector& out, const Vector& q, const Vector& v);
 
 }  // namespace vec
+
+void Vec3SwapXZ(Vector* v);  // sub_820AB640
+uint32_t MatrixSet(Matrix* m, Matrix* matrix);  // sub_82290FE0
+void MatrixSetIdentity(Matrix* m);  // sub_82291120
+// A rotation (a quaternion), a translation and a scale (+32): a point scaled,
+// rotated, then moved (sub_822919A8).
+struct ScaledPose {
+  Vector rotation;
+  Vector translation;
+  f32_be scale;
+};
+GUEST_OFFSET(ScaledPose, scale, 32);
+void PoseTransformPoint(Vector& out, const ScaledPose& pose, const Vector& point);
+// The angle's sine and cosine as the game computes them (sub_820A0CA8): the
+// angle (a double, as the game takes it) brought into -pi to pi by whole turns,
+// then the vector unit's series. Called with the scalar float mode on.
+void SinCos(double angle, float* sine, float* cosine);
+// Rotations about x, y and z by `angle` radians (sub_820A6818, sub_820A68E8,
+// sub_820A3088): the whole matrix written, the position 0.
+void MatrixRotationX(Matrix* m, double angle);
+void MatrixRotationY(Matrix* m, double angle);
+void MatrixRotationZ(Matrix* m, double angle);
+void CollisionWorldCallback(guest::Guest& g);  // sub_820B8630
 
 }  // namespace game

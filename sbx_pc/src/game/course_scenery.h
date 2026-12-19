@@ -364,6 +364,13 @@ struct Animation {
 };
 GUEST_OFFSET(Animation, key_frames, 16);
 
+// A texture animation's frame (AnimationSet::CurrentFrame), handed to the texture provider.
+struct AnimationFrame {
+  u32_be xpr;
+  u32_be texture;  // A texture id.
+};
+GUEST_SIZE(AnimationFrame, 8);
+
 // Offsets are from the end of the offset table.
 struct AnimationSet {
   u32_be count;
@@ -510,6 +517,18 @@ bool PointListIsEntryOn(int32_t entry);                                     // s
 void SceneryModelResetDrawState(SceneryModel* model);  // sub_82145338
 
 void SetBillboardPass(SceneryDrawPass* pass, uint32_t word_0, uint32_t word_4);  // sub_82146EF8
+void SceneryCreate(guest::Guest& g);
+void SceneryDestroy(guest::Guest& g);
+uint32_t RecordSceneLights(guest::Guest& g);
+bool SceneryIsLoaded(guest::Guest& g, SceneryManager* manager);
+uint32_t ScenerySetup(guest::Guest& g, SceneryManager* manager, uint32_t configuration);
+// Scenery::Unload (sub_820F2A20)
+void SceneryUnload(guest::Guest& g, SceneryManager* manager);
+void SceneryStartLoad(guest::Guest& g, SceneryManager* manager);
+void SceneryUpdate(guest::Guest& g, SceneryManager* manager);
+// Race::DrawStep, before the cars: the headlights' slots from this frame's
+// poses (course_scenery.cpp).
+void SceneryPrewriteLightSlots(guest::Guest& g);
 
 // `range` is the optional vertex c86, `pixel_constant` the optional c76, and
 // `pair_offset` is added to the shared shader pairs.
@@ -523,6 +542,9 @@ void ModelDrawShape(guest::Guest& g, Model* model, Matrix* view_projection, Matr
 void ModelDrawShapeDepth(guest::Guest& g, Model* model, Matrix* view_projection, Matrix* world,
                          uint32_t shape, uint8_t group, uint32_t mask,
                          uint32_t with_alpha);  // sub_8257C660
+// Ours: a shape's cutouts marked for it into the shadow pass, with their holes.
+void SceneryDrawCutoutDepth(guest::Guest& g, SceneryModel* scenery, Matrix* view_projection,
+                            Matrix* world, uint32_t shape);
 void PointListDraw(guest::Guest& g, PointList* list, uint32_t entry,
                    uint32_t camera_pass);  // sub_821468E8
 

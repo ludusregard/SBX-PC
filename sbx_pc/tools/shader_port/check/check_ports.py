@@ -64,34 +64,60 @@ def random_float(rng, infinities=True):
 
 
 def patch_vertex_fetches(words, port, rng):
-    """The microcode with each vertex fetch given a random layout, as the
-    game's patcher does, and the fields for the port's constants."""
+    """The microcode as the game's patcher leaves it (PatchVertexShader,
+    src/renderer/device_draws.cpp) for a random vertex declaration: each
+    fetch's stream, format, offset and stride, its components remapped, the
+    fetches sorted by stream and offset and made mini-fetches of the one
+    before. Also the fields for the port's constants."""
     words = list(words)
-    fields = []
+    streams = rng.choice([1, 2, 3])
+    stride = [0] * streams
+    fetches, fields = [], []
     chosen = []
-    strides = {}  # a vertex buffer's fetches share its stride
     for f in port.vfetches:
-        fmt = rng.choice(VERTEX_FORMATS)
-        offset = rng.randrange(0, 4)
-        chosen.append((fmt, offset))
-        strides[f.fetch_constant] = max(strides.get(f.fetch_constant, 1),
-                                        FORMAT_WORDS[fmt] + offset + rng.randrange(0, 3))
+        stream, fmt, offset = rng.randrange(streams), rng.choice(VERTEX_FORMATS), rng.randrange(0, 7)
+        chosen.append((stream, fmt, offset))
+        stride[stream] = max(stride[stream], FORMAT_WORDS[fmt] + offset + rng.randrange(0, 3))
     for n, f in enumerate(port.vfetches):
-        fmt, offset = chosen[n]
+        stream, fmt, offset = chosen[n]
+        constant = 95 - stream
         signed, integer = rng.random() < 0.5, rng.random() < 0.3
         no_zero, rounded = rng.random() < 0.3, rng.random() < 0.3
         exp = rng.choice([0, 0, 0, 1, -2])
-        stride = strides[f.fetch_constant]
-        a = f.address * 3
-        w1 = words[a + 1] & ~(0x3FFFF << 12)
-        w1 |= (signed << 12) | (integer << 13) | (no_zero << 14) | (rounded << 15) | (fmt << 16) | \
-            ((exp & 0x3F) << 24)
-        words[a + 1] = w1
-        words[a + 2] = (words[a + 2] & 0x80000000) | stride | (offset << 8)
+        # Where the element's x, y, z and w come from: as they are, a color's
+        # order, w = 1, or anything.
+        sources = rng.choice([(0, 1, 2, 3), (2, 1, 0, 3), (0, 1, 2, 5), (0, 1, 4, 5),
+                              tuple(rng.randrange(6) for _ in range(4))])
+        w0, w1, w2 = words[f.address * 3:f.address * 3 + 3]
+        swizzle = 0
+        for c in range(4):
+            select = (w1 >> (3 * c)) & 7
+            swizzle |= (sources[select] if select < 4 else select) << (3 * c)
+        w0 = (w0 & ~0x3FF00000) | (constant // 3) << 20 | (constant % 3) << 25
+        w1 = (w1 & ~(0x3FFFF << 12) & ~0xFFF) | swizzle | (signed << 12) | (integer << 13) | \
+            (no_zero << 14) | (rounded << 15) | (fmt << 16) | ((exp & 0x3F) << 24)
+        w2 = (w2 & 0x80000000) | stride[stream] | (offset << 8)
         flags = signed | (integer << 1) | (no_zero << 2) | (rounded << 3)
-        fields += [(100 + 10 * n + 0, f.fetch_constant), (100 + 10 * n + 1, offset),
-                   (100 + 10 * n + 2, stride), (100 + 10 * n + 3, fmt), (100 + 10 * n + 4, flags),
-                   (100 + 10 * n + 5, exp)]
+        element = sum(s << (3 * c) for c, s in enumerate(sources))
+        fields += [(100 + 10 * n + k, v) for k, v in enumerate(
+            (constant, offset, stride[stream], fmt, flags, exp, element))]
+        # A fetch that overwrites the index stays last.
+        last = f.dest == f.source and ((w1 >> (3 * f.source_component)) & 7) != 7
+        fetches.append([w0, w1, w2, last, stream, offset, FORMAT_WORDS[fmt]])
+    if rng.random() < 0.85:
+        marked = [f[4] for f in fetches if f[3]]
+        fetches.sort(key=lambda f: (f[3], f[4] in marked, f[4], f[5], f[6]))
+        first = fetches[0]
+        for f in fetches[1:]:
+            span = f[6] - first[5] + f[5]
+            if f[4] == first[4] and first[5] <= f[5] and span <= 8:
+                prefetch = max((first[0] >> 27) & 7, span - 1)
+                first[0] = (first[0] & ~0x38000000) | prefetch << 27
+                f[1] |= 0x40000000
+            else:
+                first = f
+    for place, f in zip(port.vfetches, fetches):
+        words[place.address * 3:place.address * 3 + 3] = f[:3]
     return words, fields
 
 
@@ -149,8 +175,7 @@ def make_job(port, translated_spv, port_spv, textures, sampler_count, floats, rn
     for fc in range(32):
         fetch[fc * 6 + 2] = (TEXTURE_SIZE - 1) | ((TEXTURE_SIZE - 1) << 13)
         fetch[fc * 6 + 4] = rng.choice([0, 0, rng.getrandbits(32)])
-    for f in port.vfetches if port.vertex else []:
-        c = f.fetch_constant
+    for c in (93, 94, 95) if port.vertex else []:
         fetch[c * 2] = (1024 << 2) | 3
         fetch[c * 2 + 1] = (4096 << 2) | rng.randrange(4)
     job += words_le(*fetch)
