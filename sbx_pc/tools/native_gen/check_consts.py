@@ -46,7 +46,7 @@ files = sys.argv[1:]
 for f in files:
     s=open(H+f+'.cpp').read()
     # per override body; helpers are checked per file below
-    for m in re.finditer(r'extern "C" REX_FUNC\(sub_([0-9A-F]{8})\) \{\n(.*?)^\}', s, re.S|re.M):
+    for m in re.finditer(r'extern "C" GUEST_FUNC\(sub_([0-9A-F]{8})\) \{\n(.*?)^\}', s, re.S|re.M):
         a,body=m.group(1),m.group(2)
         if 'guest_memory::Apply' in body and 'sub_' not in body.replace('__imp__sub_','') : pass
         body=re.sub(r'__imp__sub_\w+|sub_[0-9A-F]{8}|//[^\n]*','',body)
@@ -58,12 +58,12 @@ for f in files:
 print('==== named constants / helpers')
 for f in files:
     s=open(H+f+'.cpp').read()
-    addrs=set(re.findall(r'REX_FUNC\(sub_([0-9A-F]{8})\)',s))
+    addrs=set(re.findall(r'GUEST_FUNC\(sub_([0-9A-F]{8})\)',s))
     # helpers are checked against all of the file's originals
     ac=set()
     for a in addrs: ac|=asm_consts(a)
     # strip overrides and Fill tables
-    rest=re.sub(r'extern "C" REX_FUNC\(sub_[0-9A-F]{8}\) \{\n.*?^\}', '', s, flags=re.S|re.M)
+    rest=re.sub(r'extern "C" GUEST_FUNC\(sub_[0-9A-F]{8}\) \{\n.*?^\}', '', s, flags=re.S|re.M)
     rest=re.sub(r'constexpr Fill \w+\[\] = \{.*?\};', '', rest, flags=re.S)
     rest=re.sub(r'//[^\n]*|REXCVAR_DEFINE_BOOL\(.*?\);|SBX_SETTING_\w+\(.*?\);|#include[^\n]*|__imp__sub_\w+|sub_[0-9A-F]{8}', '', rest, flags=re.S)
     lits=set(int(n,0) for n in re.findall(r'(?<![\w.])(0x[0-9A-Fa-f]+|\d+)(?:u|ull|ULL|U|f)?(?![\w.])',rest))

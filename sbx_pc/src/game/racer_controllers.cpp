@@ -1,4 +1,4 @@
-// Native racer controllers (--native_racer_controllers): car input records,
+// Native racer controllers: car input records,
 // replay recording, pad reading through the action mappers, and the race flow
 // steps that drive each car by player or AI.
 //
@@ -14,17 +14,17 @@
 #include "game/data_tables.h"
 #include "game/game_modes.h"
 #include "game/input.h"
+#include "game/memory.h"
 #include "game/race_camera.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/save_data.h"
 #include "game/vehicle.h"
-#include "hooks/native_calls.h"
+#include "subtick/input.h"
 
-SBX_SETTING_BOOL(native_racer_controllers, true, "Overrides", "Race",
-                 "Racer controllers and replay recording.");
 SBX_SETTING_BOOL(brake_to_reverse, false, "Game", "ITC",
                  "Brake held at a stop engages reverse; throttle while backing up brakes.");
+
 
 namespace {
 using game::AiDriverSetup;
@@ -85,7 +85,6 @@ constexpr uint32_t kPauseMessage = 29;
 constexpr uint32_t kSecondPlayerPauseMessage = 30;
 constexpr uint32_t kRaceEndMessage = 34;
 
-bool On() { return SBX_GET(native_racer_controllers); }
 
 RaceData* Race() { return At<RaceData>(*At<u32_be>(game::kRaceData)); }
 
@@ -118,7 +117,7 @@ bool StageIsType2Or3(Guest& g) {
 void CreateInputs(Guest& g) {
   auto* records = At<u32_be>(game::kCarInputs);
   for (int i = 0; i < kCarInputCount; i++) {
-    records[i] = g.Call(sub_8258C000, kCarInputBytes);  // operator new
+    records[i] = game::memory::OperatorNew(g, kCarInputBytes);       // operator new
     game::ClearCarInput(At<CarInput>(records[i]));                   // CarInput::Clear
   }
 }
@@ -128,9 +127,13 @@ InputRecording* RecordingOf(uint32_t player) {
   return Element<InputRecording>(*At<u32_be>(game::kInputRecordingsHolder), player);
 }
 
-bool RecordingHasRoom(uint32_t player) {
+}  // namespace
+
+bool game::RecordingHasRoom(uint32_t player) {
   return RecordingOf(player)->count < InputRecording::kMaxRecords;
 }
+
+namespace {
 
 bool RecordingAppend(const CarInput* record, uint32_t player) {
   InputRecording* recording = RecordingOf(player);
@@ -272,10 +275,19 @@ PhysicalPad* PadOf(Guest& g, ActionMapperEntry* entry, guest::StackFrame& frame)
   return At<PhysicalPad>(g.CallVirtual(manager, kManagerPhysicalPadSlot, index_word));
 }
 
-bool PadIsConnected(Guest& g, ActionMapperEntry* entry) {
+}  // namespace
+
+bool game::PlayerInputControl(Guest& g, uint32_t player, uint32_t control, uint32_t kind,
+                              uint32_t out) {
+  return Control(g, player, control, kind, At<Answer>(out));
+}
+
+bool game::PadIsConnected(Guest& g, ActionMapperEntry* entry) {
   guest::StackFrame frame(g.ctx, 96);
   return (PadOf(g, entry, frame)->flags & PhysicalPad::kConnected) != 0;
 }
+
+namespace {
 
 bool PadIsWheel(Guest& g, ActionMapperEntry* entry) {
   guest::StackFrame frame(g.ctx, 112);
@@ -428,7 +440,7 @@ uint32_t ReadPad(Guest& g, CarInput* record, uint32_t racer, uint32_t player,
   }
   if (check_pad) {
     const u32_be* holds = At<u32_be>(game::kPadReadHolds);
-    if (!PadIsConnected(g, entry) || holds[0] != 0 || holds[1] != 0) {
+    if (!game::PadIsConnected(g, entry) || holds[0] != 0 || holds[1] != 0) {
       if (may_pause != 0) {
         PostPause(record, player, dispatcher);
       }
@@ -604,7 +616,7 @@ uint32_t PlayerControlUpdate(Guest& g, uint32_t record, uint32_t vehicle, uint32
     return 0;
   }
   // Subtick's wrapper sits on ReadPad.
-  const uint32_t answer = g.Call(sub_8215DBF8, local, vehicle, player, dispatcher,
+  const uint32_t answer = subtick::ReadPlayerPad(g, local, vehicle, player, dispatcher,
                                  may_pause);  // PlayerControl::ReadPad
   const uint32_t flags = Race()->camera_flags;
   if ((flags & kReplaying) != 0) {
@@ -787,24 +799,13 @@ void game::RacerDriveByAi(Guest& g, uint32_t vehicle, uint32_t stop) {
   DriveByAi(g, vehicle, stop);
 }
 
-// PlayerControl::ReadPad (sub_8215DBF8), from subtick's wrapper: r3 record,
-// r4 racer, r5 player, r6 dispatcher, r7 may pause.
-void hooks::NativeRacerControllers_ReadPad(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8215DBF8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.r3.u64 = ReadPad(g, At<CarInput>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
-                       At<MessageDispatcher>(ctx.r6.u32), ctx.r7.u32);
+uint32_t game::PlayerControlReadPad(Guest& g, CarInput* record, uint32_t racer, uint32_t player,
+                                    MessageDispatcher* dispatcher, uint32_t may_pause) {
+  return ReadPad(g, record, racer, player, dispatcher, may_pause);
 }
 
 #define SBX_CONTROLLERS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 // --- Car input records ---
@@ -814,7 +815,7 @@ namespace game {
 // CarInputs::Destroy
 void CarInputsDestroy(Guest& g) {
   for (int i = 0; i < kCarInputCount; i++) {
-    g.Call(sub_8258C868, At<u32_be>(game::kCarInputs)[i]);  // operator delete
+    memory::OperatorDelete(g, At<u32_be>(game::kCarInputs)[i]);  // operator delete
   }
 }
 
@@ -836,30 +837,30 @@ void AiDriverSetup(Guest& g, uint32_t racer, int32_t item, bool hold) {
 }  // namespace game
 
 // CarInputs::Create
-extern "C" REX_FUNC(sub_821023E0) {
+extern "C" GUEST_FUNC(sub_821023E0) {
   SBX_CONTROLLERS_FALLBACK(sub_821023E0)
   CreateInputs(g);
 }
 
 // CarInputs::Destroy
-extern "C" REX_FUNC(sub_82102488) {
+extern "C" GUEST_FUNC(sub_82102488) {
   SBX_CONTROLLERS_FALLBACK(sub_82102488)
   game::CarInputsDestroy(g);
 }
 
 // InputRecording::HasRoom: r3 player. Append: r3 record, r4 player.
-extern "C" REX_FUNC(sub_82102AF0) {
+extern "C" GUEST_FUNC(sub_82102AF0) {
   SBX_CONTROLLERS_FALLBACK(sub_82102AF0)
-  ctx.r3.u64 = RecordingHasRoom(ctx.r3.u32) ? 1 : 0;
+  ctx.r3.u64 = game::RecordingHasRoom(ctx.r3.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82102B30) {
+extern "C" GUEST_FUNC(sub_82102B30) {
   SBX_CONTROLLERS_FALLBACK(sub_82102B30)
   ctx.r3.u64 = RecordingAppend(At<CarInput>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
 // InputRecording::Next: r3 record, r4 player.
-extern "C" REX_FUNC(sub_82102BB0) {
+extern "C" GUEST_FUNC(sub_82102BB0) {
   SBX_CONTROLLERS_FALLBACK(sub_82102BB0)
   ctx.r3.u64 = RecordingNext(At<CarInput>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
@@ -867,24 +868,24 @@ extern "C" REX_FUNC(sub_82102BB0) {
 // --- Pads ---
 
 // PlayerInput::Read: r3 player, r4 action id, r5 kind, r6 &answer.
-extern "C" REX_FUNC(sub_821024D8) {
+extern "C" GUEST_FUNC(sub_821024D8) {
   SBX_CONTROLLERS_FALLBACK(sub_821024D8)
   Read(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, At<Answer>(ctx.r6.u32));
 }
 
 // PlayerInput::Control: r3 player, r4 control, r5 kind, r6 &answer.
-extern "C" REX_FUNC(sub_82102610) {
+extern "C" GUEST_FUNC(sub_82102610) {
   SBX_CONTROLLERS_FALLBACK(sub_82102610)
   ctx.r3.u64 = Control(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, At<Answer>(ctx.r6.u32)) ? 1 : 0;
 }
 
 // Pad::IsConnected, Pad::IsWheel: r3 mapper entry.
-extern "C" REX_FUNC(sub_8209F478) {
+extern "C" GUEST_FUNC(sub_8209F478) {
   SBX_CONTROLLERS_FALLBACK(sub_8209F478)
-  ctx.r3.u64 = PadIsConnected(g, At<ActionMapperEntry>(ctx.r3.u32)) ? 1 : 0;
+  ctx.r3.u64 = game::PadIsConnected(g, At<ActionMapperEntry>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8209F4F0) {
+extern "C" GUEST_FUNC(sub_8209F4F0) {
   SBX_CONTROLLERS_FALLBACK(sub_8209F4F0)
   ctx.r3.u64 = PadIsWheel(g, At<ActionMapperEntry>(ctx.r3.u32)) ? 1 : 0;
 }
@@ -892,26 +893,26 @@ extern "C" REX_FUNC(sub_8209F4F0) {
 // --- One car's record ---
 
 // RacerControl::DriveByAi: r3 vehicle index, r4 stop.
-extern "C" REX_FUNC(sub_8215D8B8) {
+extern "C" GUEST_FUNC(sub_8215D8B8) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D8B8)
   DriveByAi(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // RacerControl::DriveByAiWithPad: r4 vehicle, r5 stop, r6 player (r3 unread).
-extern "C" REX_FUNC(sub_8215D738) {
+extern "C" GUEST_FUNC(sub_8215D738) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D738)
   DriveByAiWithPad(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // PlayerControl::Update: r3 racer record, r4 vehicle, r5 player, r6 dispatcher,
 // r7 may pause.
-extern "C" REX_FUNC(sub_8215E390) {
+extern "C" GUEST_FUNC(sub_8215E390) {
   SBX_CONTROLLERS_FALLBACK(sub_8215E390)
   ctx.r3.u64 = PlayerControlUpdate(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
 }
 
 // RaceFlow::ClearAllRecords (r3, r4 unread).
-extern "C" REX_FUNC(sub_8215D540) {
+extern "C" GUEST_FUNC(sub_8215D540) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D540)
   ctx.r3.u64 = ClearAllRecords(g);
 }
@@ -919,82 +920,82 @@ extern "C" REX_FUNC(sub_8215D540) {
 // --- Race flow steps ---
 
 // RaceFlow::OnSetUp: r3 race flow.
-extern "C" REX_FUNC(sub_8215D678) {
+extern "C" GUEST_FUNC(sub_8215D678) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D678)
   ctx.r3.u64 = OnSetUp(g, At<RaceFlow>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // RaceFlow::OnEnd
-extern "C" REX_FUNC(sub_8215D538) {
+extern "C" GUEST_FUNC(sub_8215D538) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D538)
   game::CarInputsDestroy(g);
 }
 
 // RaceFlow::HoldAll
-extern "C" REX_FUNC(sub_8215D960) {
+extern "C" GUEST_FUNC(sub_8215D960) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D960)
   ctx.r3.u64 = HoldAll(g);
 }
 
 // RaceFlow::OnHold, OnState7: r3 race flow.
-extern "C" REX_FUNC(sub_8215DAE0) {
+extern "C" GUEST_FUNC(sub_8215DAE0) {
   SBX_CONTROLLERS_FALLBACK(sub_8215DAE0)
   ctx.r3.u64 = HoldAll(g);
 }
 
-extern "C" REX_FUNC(sub_8215E808) {
+extern "C" GUEST_FUNC(sub_8215E808) {
   SBX_CONTROLLERS_FALLBACK(sub_8215E808)
   ctx.r3.u64 = PlayersAndAi(g, At<RaceFlow>(ctx.r3.u32), ctx.r4.u32, false);
 }
 
 // RaceFlow::AllByAi: r3 race flow, r4 passed on.
-extern "C" REX_FUNC(sub_8215D9B8) {
+extern "C" GUEST_FUNC(sub_8215D9B8) {
   SBX_CONTROLLERS_FALLBACK(sub_8215D9B8)
   ctx.r3.u64 = AllByAi(g, At<RaceFlow>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceFlow::OnState16, OnState22: r3 race flow, r4 passed on.
-extern "C" REX_FUNC(sub_8215DAE8) {
+extern "C" GUEST_FUNC(sub_8215DAE8) {
   SBX_CONTROLLERS_FALLBACK(sub_8215DAE8)
   ctx.r3.u64 = OnState16(g, At<RaceFlow>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8215E810) {
+extern "C" GUEST_FUNC(sub_8215E810) {
   SBX_CONTROLLERS_FALLBACK(sub_8215E810)
   ctx.r3.u64 = OnState22(g, At<RaceFlow>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceFlow::PlayersAndAiNoPause: r3 race flow, r4 dispatcher.
-extern "C" REX_FUNC(sub_8215E748) {
+extern "C" GUEST_FUNC(sub_8215E748) {
   SBX_CONTROLLERS_FALLBACK(sub_8215E748)
   ctx.r3.u64 = PlayersAndAiNoPause(g, At<RaceFlow>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceFlow::OnState34
-extern "C" REX_FUNC(sub_8215DB88) {
+extern "C" GUEST_FUNC(sub_8215DB88) {
   SBX_CONTROLLERS_FALLBACK(sub_8215DB88)
   ctx.r3.u64 = OnState34(g);
 }
 
 // RaceFlow::PlayersAndHeldAi, PlayersAndAi: r3 race flow, r4 dispatcher.
-extern "C" REX_FUNC(sub_8215E598) {
+extern "C" GUEST_FUNC(sub_8215E598) {
   SBX_CONTROLLERS_FALLBACK(sub_8215E598)
   ctx.r3.u64 = PlayersAndAi(g, At<RaceFlow>(ctx.r3.u32), ctx.r4.u32, false);
 }
 
-extern "C" REX_FUNC(sub_8215E668) {
+extern "C" GUEST_FUNC(sub_8215E668) {
   SBX_CONTROLLERS_FALLBACK(sub_8215E668)
   ctx.r3.u64 = PlayersAndAi(g, At<RaceFlow>(ctx.r3.u32), ctx.r4.u32, true);
 }
 
 // RaceFlow::OnState23: r3 race flow, r4 dispatcher.
-extern "C" REX_FUNC(sub_8215E8A8) {
+extern "C" GUEST_FUNC(sub_8215E8A8) {
   SBX_CONTROLLERS_FALLBACK(sub_8215E8A8)
   ctx.r3.u64 = OnState23(g, At<RaceFlow>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // AiDriver::Setup: r3 &racer, r4 &item id, r5 &hold.
-extern "C" REX_FUNC(sub_8216EEA0) {
+extern "C" GUEST_FUNC(sub_8216EEA0) {
   SBX_CONTROLLERS_FALLBACK(sub_8216EEA0)
   AiDriverSetup(g, *At<u32_be>(ctx.r3.u32), int32_t(*At<guest::i32_be>(ctx.r4.u32)),
                 *At<u32_be>(ctx.r5.u32) != 0);

@@ -1,10 +1,8 @@
-// The video imports the game's graphics library calls (Vd*), answered by SBX
-// in the build with SBX's own main() (CMake SBX_OWN_MAIN), where ReXGlue's
-// kernel isn't made. Each answer is what ReXGlue's kernel gave with no GPU of
-// its own (SBX's renderer draws from the game's commands): the display is the
-// console's 1280 x 720 at 60 Hz (video.h), the engine, interrupt and ring
-// buffer calls change nothing, and the swap writes its packet into the ring as
-// ReXGlue's did.
+// The video imports the game's graphics library calls (Vd*; video.h), as a
+// console whose GPU does no work of its own (SBX's renderer draws from the
+// game's commands): the display is the console's 1280 x 720 at 60 Hz, the
+// engine, interrupt and ring buffer calls change nothing (video.h), and the
+// swap writes its packet into the ring.
 
 #include "base/log.h"
 #include "game/guest_types.h"
@@ -66,10 +64,7 @@ constexpr uint32_t kSixteenMegabytePages = 16 * 1024 * 1024;
 
 u32_be& Word(uint32_t address) { return *At<u32_be>(address); }
 
-// The arguments past the eighth are on the caller's stack.
-uint32_t StackArgument(const PPCContext& ctx, uint32_t index) {
-  return Word(ctx.r1.u32 + 0x54 + (index - 8) * 8);
-}
+}  // namespace
 
 void GetDisplayGamma(uint32_t kind, uint32_t power) {
   Word(kind) = kGammaKind;
@@ -130,8 +125,6 @@ uint32_t PersistDisplay(uint32_t handed) {
   return 1;
 }
 
-// VdSwap: the ring's packet for the front buffer, its fetch constant
-// pointing at physical memory.
 void Swap(uint32_t ring, uint32_t fetch, uint32_t width, uint32_t height) {
   uint32_t fetch_words[kFetchWords];
   for (uint32_t i = 0; i < kFetchWords; ++i) {
@@ -165,50 +158,4 @@ void Swap(uint32_t ring, uint32_t fetch, uint32_t width, uint32_t height) {
   }
 }
 
-}  // namespace
-
 }  // namespace guest::kernel
-
-// The imports: arguments from the guest registers, answers in r3 (calls with
-// no answer leave r3 as it was, as ReXGlue's do).
-
-#define SBX_VIDEO_IMPORT(name) \
-  extern "C" void __imp__##name([[maybe_unused]] PPCContext& __restrict ctx, \
-                                [[maybe_unused]] uint8_t* base)
-
-namespace kernel = ::guest::kernel;
-
-SBX_VIDEO_IMPORT(VdGetCurrentDisplayGamma) { kernel::GetDisplayGamma(ctx.r3.u32, ctx.r4.u32); }
-SBX_VIDEO_IMPORT(VdGetCurrentDisplayInformation) { kernel::GetDisplayInformation(ctx.r3.u32); }
-SBX_VIDEO_IMPORT(VdQueryVideoMode) { kernel::WriteVideoMode(ctx.r3.u32); }
-SBX_VIDEO_IMPORT(VdQueryVideoFlags) { ctx.r3.u64 = kernel::QueryVideoFlags(); }
-SBX_VIDEO_IMPORT(VdSetDisplayMode) { ctx.r3.u64 = 0; }
-SBX_VIDEO_IMPORT(VdInitializeEngines) { ctx.r3.u64 = 1; }
-SBX_VIDEO_IMPORT(VdShutdownEngines) {}
-SBX_VIDEO_IMPORT(VdEnableDisableClockGating) { ctx.r3.u64 = 0; }
-// No GPU of the kernel's: nothing interrupts, the ring isn't read.
-SBX_VIDEO_IMPORT(VdSetGraphicsInterruptCallback) {}
-SBX_VIDEO_IMPORT(VdInitializeRingBuffer) {}
-SBX_VIDEO_IMPORT(VdEnableRingBufferRPtrWriteBack) {}
-SBX_VIDEO_IMPORT(VdGetSystemCommandBuffer) {
-  kernel::GetSystemCommandBuffer(ctx.r3.u32, ctx.r4.u32);
-}
-SBX_VIDEO_IMPORT(VdSetSystemCommandBufferGpuIdentifierAddress) {}
-// (source xy, source size, output xy, output size, front buffer size, filters
-// and their parameters, then on the stack: the destination and its word count).
-SBX_VIDEO_IMPORT(VdInitializeScalerCommandBuffer) {
-  ctx.r3.u64 = kernel::InitializeScalerCommandBuffer(kernel::StackArgument(ctx, 10),
-                                                     kernel::StackArgument(ctx, 11));
-}
-SBX_VIDEO_IMPORT(VdCallGraphicsNotificationRoutines) { ctx.r3.u64 = 0; }
-SBX_VIDEO_IMPORT(VdIsHSIOTrainingSucceeded) { ctx.r3.u64 = 1; }
-SBX_VIDEO_IMPORT(VdPersistDisplay) { ctx.r3.u64 = kernel::PersistDisplay(ctx.r4.u32); }
-SBX_VIDEO_IMPORT(VdRetrainEDRAMWorker) { ctx.r3.u64 = 0; }
-SBX_VIDEO_IMPORT(VdRetrainEDRAM) { ctx.r3.u64 = 0; }
-// (ring, fetch constant, write-back, system command buffer and its mark,
-// front buffer address word, format word, color space word, width word,
-// height word).
-SBX_VIDEO_IMPORT(VdSwap) {
-  kernel::Swap(ctx.r3.u32, ctx.r4.u32, kernel::StackArgument(ctx, 8),
-               kernel::StackArgument(ctx, 9));
-}

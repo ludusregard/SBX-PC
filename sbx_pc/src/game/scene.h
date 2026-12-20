@@ -208,6 +208,21 @@ void CarSceneUpdateModels(guest::Guest& g, CarScene* scene);
 int32_t CarScenePoolClaim(CarScene* scene, uint32_t pool);                   // sub_820C5868
 PoolNode* CarScenePoolObject(CarScene* scene, uint32_t pool, int32_t index);  // sub_820C59D8
 void ScaleMaterials(guest::Guest& g, game::Model* model, uint32_t shape, float factor);
-bool CarSceneLoadsDone(guest::Guest& g, CarScene& scene);
+bool CarSceneLoadsDone(guest::Guest& g, CarScene& scene);  // sub_820C5550
+void CarSceneCreate(guest::Guest& g);                       // sub_820C8808
+// CarScene::Update (sub_820C93A8): the adapter's wrapper (frame_state_diff.cpp)
+// isn't run for native callers.
+void CarSceneUpdate(guest::Guest& g);
+// CarScene::DrawObjects (sub_820C5BA0; wrapped by frame_state_diff.cpp):
+// `world` a world matrix or null. Returns what the original leaves in r3:
+// camera pass 0's view-projection (from the last copy), or the scene when
+// torn down; a menu handler (sub_8222C840) returns it as its own result.
+uint32_t CarSceneDrawObjects(guest::Guest& g, CarScene* scene, const Matrix* world);
+void CarSceneSetInteriorWord(CarScene* scene, uint32_t word);  // sub_820C8708
+// CarScene::DrawStage (sub_820C8238): the stage model drawn at the origin
+// when `draw` is set (the front end only).
+void CarSceneDrawStage(guest::Guest& g, CarScene* scene, Matrix* world, bool draw);
+// FreePagesIn (sub_820D0750): the pages a word holds freed (VirtualFree).
+void FreePagesIn(guest::Guest& g, const u32_be* pages);
 
 }  // namespace game

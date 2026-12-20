@@ -1,8 +1,7 @@
 // Small handlers of the type 6, 7 and 8 modes' screens around their UI
 // movies: the panel screen's movie opening, the list screens' movie checks,
-// a screen's reopen and movie 41's finish (--native_type67_modes, defined in
-// type67_modes.cpp; --native_type8_mode, defined in type8_mode.cpp, for the
-// type 8 list screens' movie delete).
+// a screen's reopen and movie 41's finish, and the type 8 list screens'
+// movie delete.
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
@@ -11,8 +10,6 @@
 #include "game/screen_constructors.h"
 #include "game/ui_movie_text.h"
 
-SBX_SETTING_DECLARE(bool, native_type67_modes);
-SBX_SETTING_DECLARE(bool, native_type8_mode);
 
 namespace {
 
@@ -39,10 +36,11 @@ uint32_t ListMovie(const ListScreen* screen) { return screen->unknown_9680[0]; }
 
 namespace game {
 
-// PanelScreen::OpenMovies: UiMovies::Open of both group movies.
-void PanelScreenOpenMovies(Guest& g) {
-  g.Call(sub_8211E9C8, kGroupMovieA, kGroupAssetA);  // UiMovies::Open
-  g.Call(sub_8211E9C8, kGroupMovieB, kGroupAssetB);
+// PanelScreen::OpenMovies: UiMovies::Open of both group movies; the second's
+// answer.
+bool PanelScreenOpenMovies(Guest& g) {
+  UiMoviesOpen(g, kGroupMovieA, kGroupAssetA);
+  return UiMoviesOpen(g, kGroupMovieB, kGroupAssetB);
 }
 
 // ListScreen::IsMovieLoaded: the screen's movie is loaded.
@@ -73,42 +71,38 @@ void FinishMovie41(Guest& g) {
 
 }  // namespace game
 
-#define SBX_SCREEN_MOVIE_FALLBACK(flag, name) \
-  REX_FUNC_PROLOGUE();                        \
-  if (!SBX_GET(flag)) {                       \
-    __imp__##name(ctx, base);                 \
-    return;                                   \
-  }                                           \
+#define SBX_SCREEN_MOVIE_FALLBACK(name)       \
+  GUEST_FUNC_PROLOGUE();                      \
   Guest g(ctx, base);                         \
   (void)g;
 
 // PanelScreen::OpenMovies: r3 the screen, unread.
-extern "C" REX_FUNC(sub_8222E1F8) {
-  SBX_SCREEN_MOVIE_FALLBACK(native_type67_modes, sub_8222E1F8)
-  game::PanelScreenOpenMovies(g);
+extern "C" GUEST_FUNC(sub_8222E1F8) {
+  SBX_SCREEN_MOVIE_FALLBACK(sub_8222E1F8)
+  ctx.r3.u64 = game::PanelScreenOpenMovies(g) ? 1 : 0;
 }
 
 // ListScreen::IsMovieLoaded: r3 the screen.
-extern "C" REX_FUNC(sub_822310F0) {
-  SBX_SCREEN_MOVIE_FALLBACK(native_type67_modes, sub_822310F0)
+extern "C" GUEST_FUNC(sub_822310F0) {
+  SBX_SCREEN_MOVIE_FALLBACK(sub_822310F0)
   ctx.r3.u64 = game::ListScreenMovieLoaded(At<ListScreen>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // The type 8 list screens' movie delete: UiMovies::Delete of the screen's
 // movie (r3 the screen).
-extern "C" REX_FUNC(sub_8223C808) {
-  SBX_SCREEN_MOVIE_FALLBACK(native_type8_mode, sub_8223C808)
+extern "C" GUEST_FUNC(sub_8223C808) {
+  SBX_SCREEN_MOVIE_FALLBACK(sub_8223C808)
   game::UiMoviesDelete(g, ListMovie(At<ListScreen>(ctx.r3.u32)));
 }
 
 // r3 the machine.
-extern "C" REX_FUNC(sub_822745E0) {
-  SBX_SCREEN_MOVIE_FALLBACK(native_type67_modes, sub_822745E0)
+extern "C" GUEST_FUNC(sub_822745E0) {
+  SBX_SCREEN_MOVIE_FALLBACK(sub_822745E0)
   game::ReopenScreen(At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // r3 the machine, unread.
-extern "C" REX_FUNC(sub_82274640) {
-  SBX_SCREEN_MOVIE_FALLBACK(native_type67_modes, sub_82274640)
+extern "C" GUEST_FUNC(sub_82274640) {
+  SBX_SCREEN_MOVIE_FALLBACK(sub_82274640)
   game::FinishMovie41(g);
 }

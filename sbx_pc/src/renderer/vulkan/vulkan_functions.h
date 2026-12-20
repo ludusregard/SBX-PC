@@ -3,10 +3,16 @@
 
 #pragma once
 
-// Through the SDK's Vulkan header, so every Vulkan include in the build
-// agrees on its defines (no prototypes, beta extensions, Wayland and XCB):
-// the shader translator's headers use the C++ bindings.
-#include <rex/ui/vulkan/api.h>
+// No prototypes (Vulkan is loaded at run time) and the beta extensions:
+// every Vulkan include in the build agrees (cmake/thirdparty.cmake defines
+// them for the whole engine too).
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#ifndef VK_ENABLE_BETA_EXTENSIONS
+#define VK_ENABLE_BETA_EXTENSIONS
+#endif
+#include <vulkan/vulkan.h>
 
 #define NATIVE_VK_GLOBAL_FUNCTIONS(X) \
   X(vkCreateInstance)                 \
@@ -30,36 +36,36 @@
   X(vkGetPhysicalDeviceMemoryProperties)       \
   X(vkEnumerateDeviceExtensionProperties)
 
-#define NATIVE_VK_DEVICE_FUNCTIONS(X) \
-  X(vkCreatePipelineCache)            \
-  X(vkDestroyPipelineCache)           \
-  X(vkGetPipelineCacheData)           \
-  X(vkDestroyDevice)                  \
-  X(vkGetDeviceQueue)                 \
-  X(vkDeviceWaitIdle)                 \
-  X(vkCreateSwapchainKHR)             \
-  X(vkDestroySwapchainKHR)            \
-  X(vkGetSwapchainImagesKHR)          \
-  X(vkAcquireNextImageKHR)            \
-  X(vkQueuePresentKHR)                \
-  X(vkQueueSubmit)                    \
-  X(vkCreateCommandPool)              \
-  X(vkDestroyCommandPool)             \
-  X(vkAllocateCommandBuffers)         \
-  X(vkResetCommandBuffer)             \
-  X(vkBeginCommandBuffer)             \
-  X(vkEndCommandBuffer)               \
-  X(vkCmdPipelineBarrier)             \
-  X(vkCmdClearColorImage)             \
-  X(vkCmdClearDepthStencilImage)      \
-  X(vkCmdResolveImage)                \
-  X(vkCmdPushConstants)               \
-  X(vkCmdDraw)                        \
-  X(vkCreateFence)                    \
-  X(vkDestroyFence)                   \
-  X(vkWaitForFences)                  \
-  X(vkResetFences)                    \
-  X(vkCreateSemaphore)                \
+#define NATIVE_VK_DEVICE_FUNCTIONS(X)  \
+  X(vkCreatePipelineCache)             \
+  X(vkDestroyPipelineCache)            \
+  X(vkGetPipelineCacheData)            \
+  X(vkDestroyDevice)                   \
+  X(vkGetDeviceQueue)                  \
+  X(vkDeviceWaitIdle)                  \
+  X(vkCreateSwapchainKHR)              \
+  X(vkDestroySwapchainKHR)             \
+  X(vkGetSwapchainImagesKHR)           \
+  X(vkAcquireNextImageKHR)             \
+  X(vkQueuePresentKHR)                 \
+  X(vkQueueSubmit)                     \
+  X(vkCreateCommandPool)               \
+  X(vkDestroyCommandPool)              \
+  X(vkAllocateCommandBuffers)          \
+  X(vkResetCommandBuffer)              \
+  X(vkBeginCommandBuffer)              \
+  X(vkEndCommandBuffer)                \
+  X(vkCmdPipelineBarrier)              \
+  X(vkCmdClearColorImage)              \
+  X(vkCmdClearDepthStencilImage)       \
+  X(vkCmdResolveImage)                 \
+  X(vkCmdPushConstants)                \
+  X(vkCmdDraw)                         \
+  X(vkCreateFence)                     \
+  X(vkDestroyFence)                    \
+  X(vkWaitForFences)                   \
+  X(vkResetFences)                     \
+  X(vkCreateSemaphore)                 \
   X(vkDestroySemaphore)                \
   X(vkCreateBuffer)                    \
   X(vkDestroyBuffer)                   \

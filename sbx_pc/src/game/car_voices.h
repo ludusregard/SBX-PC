@@ -1,5 +1,5 @@
-// The records the car sounds hand XAudio's voice calls (car_voices.cpp,
-// --native_audio_cars): a voice's set-up, its outputs and their matrices, a
+// The records the car sounds hand XAudio's voice calls (car_voices.cpp): a
+// voice's set-up, its outputs and their matrices, a
 // buffer, level changes, the reverb's parameters. The car code builds them on
 // its stack frames (car_sounds.cpp) and in the car audio object (the 3D step,
 // sub_8210E4D8). docs/audio.md, "SBX's car voices".
@@ -111,5 +111,27 @@ struct ReverbParameterRecord {
   u32_be bytes;
 };
 GUEST_SIZE(ReverbParameterRecord, 8);
+
+// XAudio's calls for SBX's voices (car_voices.cpp): XAudioInitialize
+// (sub_82443668), XAudioCreateSourceVoice and XAudioCreateSubmixVoice
+// (sub_82443670, sub_824436D0: the voice to `voice_out`), SubmitSourceBuffer
+// (sub_82442FB8), a voice's Start, Stop (`flags` bit 0: at once), Release,
+// GetState, SetVolume, SetFrequencyRatio (in octaves), SetOutputs and
+// SetEffectParameters (sub_82443070, sub_824430B8, sub_82442D80,
+// sub_82442F08, sub_824431D0, sub_82443248, sub_82442EB0, sub_82442DE8). A
+// voice that isn't SBX's stops the game (XAudio's own function isn't kept).
+int32_t XAudioInitialize(uint32_t parameters);
+int32_t XAudioCreateSourceVoice(guest::Guest& g, const SourceVoiceSetup* setup, u32_be* voice_out);
+int32_t XAudioCreateSubmixVoice(guest::Guest& g, const SubmixVoiceSetup* setup, u32_be* voice_out);
+int32_t XAudioSubmitSourceBuffer(guest::Guest& g, uint32_t voice, const VoiceBuffer* buffer);
+int32_t XAudioVoiceStart(guest::Guest& g, uint32_t voice);
+int32_t XAudioVoiceStop(guest::Guest& g, uint32_t voice, uint32_t flags);
+void XAudioVoiceRelease(guest::Guest& g, uint32_t voice);
+void XAudioVoiceGetState(guest::Guest& g, uint32_t voice, uint8_t* state);
+int32_t XAudioVoiceSetVolume(guest::Guest& g, uint32_t voice, float volume);
+int32_t XAudioVoiceSetPitch(guest::Guest& g, uint32_t voice, double octaves);
+int32_t XAudioVoiceSetOutputs(guest::Guest& g, uint32_t voice, const VoiceOutputLevelList* list);
+int32_t XAudioVoiceSetEffectParameters(guest::Guest& g, uint32_t voice, uint32_t effect,
+                                       uint32_t parameter, uint32_t data);
 
 }  // namespace game

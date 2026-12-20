@@ -5,7 +5,8 @@
 // normals from depth, in its view space and packing. Taken only where the
 // written distance matches the depth: where a later draw wrote depth but no
 // normal (glass, an unlit solid, a translated shader), the normal left from
-// behind it isn't its own, so the normal from depth stays. Sample 0 of a
+// behind it isn't its own, so the normal from depth stays; also where the
+// material's is far off the depth's (bad mesh normals). Sample 0 of a
 // multisampled target, as BuildDepthMotion takes its depth.
 //   binding 0: the normals target (r32g32ui)
 //   binding 1: XeGTAO's normals (r32ui), read and written
@@ -81,6 +82,14 @@ void main() {
                   (1.0 - uv.y * 2.0) * constants.tan_half_fov.y, 1.0);
   if (dot(normal, ray) > 0.0) {
     normal = -normal;
+  }
+  // A material normal far off the surface's own (from depth, already in
+  // `normals`) isn't this surface's (bad mesh normals, as the test course's
+  // 2000m sign has); smooth normals on curved scenery stay well within it.
+  // Unlit course meshes write none (course.frag): the AO uses the depth's.
+  vec3 from_depth = Unpack(imageLoad(normals, position).r) * 2.0 - 1.0;
+  if (dot(from_depth, from_depth) > 0.25 && dot(normal, normalize(from_depth)) < 0.3) {
+    return;
   }
   imageStore(normals, position, uvec4(Pack(normal * 0.5 + 0.5)));
 }

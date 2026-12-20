@@ -21,12 +21,6 @@
 #include <format>
 
 
-SBX_SETTING_BOOL(device_compare, false, "Logging", "Renderer",
-                 "Device API: at each draw, the first state differing from the library's per "
-                 "group and frame (with --native_device).");
-SBX_SETTING_BOOL(device_draws_from_api, false, "Renderer", "Debugging",
-                 "Draws from the device API's state where it knows it, instead of the library's "
-                 "(with --native_device).");
 
 namespace renderer::device {
 namespace {
@@ -127,7 +121,6 @@ const char* const kGroupNames[kGroupCount] = {
     "render states",   "texture fetch constants", "vertex fetch constants",
 };
 
-const char* StageName(uint32_t stage) { return stage == 0 ? "vertex" : "pixel"; }
 
 std::string Hex(const uint8_t* bytes, uint32_t size) {
   std::string out;
@@ -173,171 +166,13 @@ class Compare {
   std::string first_[kGroupCount];
 };
 
-void CompareShaders(Compare& c) {
-  const State& s = g_state;
-  if (s.known_shaders[0]) {
-    c.Value(Group::kShaders, "vertex shader", s.vertex_shader, c.Word(library::kVertexShader));
-  }
-  if (s.known_shaders[1]) {
-    c.Value(Group::kShaders, "pixel shader", s.pixel_shader, c.Word(library::kPixelShader));
-  }
-  if (s.known_declaration) {
-    c.Value(Group::kVertexDeclaration, "declaration", s.vertex_declaration,
-            c.Word(library::kVertexDeclaration));
-  }
-}
 
-void CompareBuffers(Compare& c, bool inline_draw) {
-  const State& s = g_state;
-  if (inline_draw) {
-    return;  // the library draws from its own ring
-  }
-  if (s.known_indices) {
-    c.Value(Group::kIndices, "index buffer", s.index_buffer, c.Word(library::kIndexBuffer));
-  }
-  for (uint32_t i = 0; i < kStreams; i++) {
-    if (!s.known_streams[i]) {
-      continue;
-    }
-    const Stream& stream = s.streams[i];
-    const uint32_t at = library::kStreams + 8 * i;
-    c.Value(Group::kStreams, std::format("stream {} buffer", i), stream.buffer, c.Word(at + 4));
-    c.Value(Group::kStreams, std::format("stream {} offset", i), stream.offset, c.Word(at));
-    c.Value(Group::kStreams, std::format("stream {} stride / 4", i), (stream.stride >> 2) & 0xFF,
-            c.Byte(library::kStreamStrides + i));
-  }
-}
 
-void CompareTextures(Compare& c) {
-  const State& s = g_state;
-  for (uint32_t i = 0; i < kSamplers; i++) {
-    if (s.known_textures[i]) {
-      c.Value(Group::kTextures, std::format("sampler {}", i), s.textures[i],
-              c.Word(library::kTextures + 4 * i));
-    }
-  }
-  for (uint32_t i = 0; i < kRenderTargets; i++) {
-    if (s.known_blend[i]) {
-      const uint32_t at = i == 0 ? library::kBlendControl0 : library::kBlendControl1 + 4 * (i - 1);
-      c.Value(Group::kBlend, std::format("target {}", i), s.blend_controls[i], c.Word(at));
-    }
-  }
-}
 
-void CompareConstants(Compare& c) {
-  const State& s = g_state;
-  for (uint32_t stage = 0; stage < 2; stage++) {
-    for (uint32_t r = 0; r < kFloatConstants; r++) {
-      if (!s.known_float_constants[stage][r]) {
-        continue;
-      }
-      uint8_t library[16];
-      c.Bytes16(library::kFloatConstants[stage] + 16 * r, library);
-      if (std::memcmp(s.float_constants[stage][r], library, 16) != 0) {
-        c.Differs(Group::kFloatConstants,
-                  std::format("{} c{}: device {}, library {}", StageName(stage), r,
-                              Hex(s.float_constants[stage][r], 16), Hex(library, 16)));
-      }
-    }
-    for (uint32_t r = 0; r < kIntConstants; r++) {
-      if (s.known_int_constants[stage][r]) {
-        c.Value(Group::kIntConstants, std::format("{} i{}", StageName(stage), r),
-                s.int_constants[stage][r], c.Word(library::kIntConstants[stage] + 4 * r));
-      }
-    }
-    for (uint32_t r = 0; r < kBoolConstants; r++) {
-      if (s.known_bool_constants[stage][r]) {
-        const uint32_t word = c.Word(library::kBoolConstants[stage] + 4 * (r >> 5));
-        c.Value(Group::kBoolConstants, std::format("{} b{}", StageName(stage), r),
-                s.bool_constants[stage][r] ? 1 : 0, (word >> (r & 31)) & 1);
-      }
-    }
-  }
-}
 
-void CompareTargets(Compare& c) {
-  const State& s = g_state;
-  for (uint32_t i = 0; i < kRenderTargets; i++) {
-    if (s.known_render_targets[i]) {
-      c.Value(Group::kTargets, std::format("render target {}", i), s.render_targets[i],
-              c.Word(library::kRenderTargets + 4 * i));
-    }
-  }
-  if (s.known_depth_stencil) {
-    c.Value(Group::kTargets, "depth stencil", s.depth_stencil, c.Word(library::kDepthStencil));
-  }
-  if (s.known_viewport) {
-    const Viewport& v = s.viewport;
-    const uint32_t ours[6] = {v.x, v.y, v.width, v.height, std::bit_cast<uint32_t>(v.min_z),
-                              std::bit_cast<uint32_t>(v.max_z)};
-    static const char* const kNames[6] = {"x", "y", "width", "height", "min Z", "max Z"};
-    for (uint32_t i = 0; i < 6; i++) {
-      c.Value(Group::kViewport, kNames[i], ours[i], c.Word(library::kViewport + 4 * i));
-    }
-  }
-  if (s.known_scissor_enable) {
-    c.Value(Group::kScissor, "enable", s.scissor_enable ? 1 : 0,
-            c.Word(library::kScissorEnable) != 0 ? 1 : 0);
-  }
-  if (s.known_scissor) {
-    const ScissorRect& r = s.scissor;
-    const int32_t ours[4] = {r.left, r.top, r.right, r.bottom};
-    static const char* const kNames[4] = {"left", "top", "right", "bottom"};
-    for (uint32_t i = 0; i < 4; i++) {
-      c.Value(Group::kScissor, kNames[i], uint32_t(ours[i]), c.Word(library::kScissorRect + 4 * i));
-    }
-  }
-}
 
-void CompareRegisters(Compare& c) {
-  for (uint32_t r = 0; r < kRegisterCount; r++) {
-    const RegisterWord& word = g_state.registers[r];
-    if (word.known == 0) {
-      continue;
-    }
-    const uint32_t library = c.Word(kRegisters[r].library_offset);
-    if ((word.value ^ library) & word.known) {
-      c.Differs(Group::kRenderStates,
-                std::format("{} (register {:04X}): device {:08X}, library {:08X}, bits known {:08X}",
-                            kRegisters[r].name, kRegisters[r].number, word.value, library,
-                            word.known));
-    }
-  }
-}
 
-void CompareFetchConstants(Compare& c) {
-  for (uint32_t i = 0; i < kTextureSamplers; i++) {
-    for (uint32_t k = 0; k < kFetchConstantWords; k++) {
-      const RegisterWord& word = g_state.fetch_constants[i][k];
-      if (word.known == 0) {
-        continue;
-      }
-      const uint32_t library = c.Word(library::kFetchConstants + 24 * i + 4 * k);
-      if ((word.value ^ library) & word.known) {
-        c.Differs(Group::kSamplerStates,
-                  std::format("sampler {} word {}: device {:08X}, library {:08X}, bits known {:08X}",
-                              i, k, word.value, library, word.known));
-      }
-    }
-  }
-}
 
-void CompareVertexFetch(Compare& c) {
-  for (uint32_t i = 0; i < kStreams; i++) {
-    for (uint32_t k = 0; k < 2; k++) {
-      const RegisterWord& word = g_state.vertex_fetch[i][k];
-      if (word.known == 0) {
-        continue;
-      }
-      const uint32_t library = c.Word(library::kVertexFetch - 8 * i + 4 * k);
-      if ((word.value ^ library) & word.known) {
-        c.Differs(Group::kVertexFetch,
-                  std::format("stream {} word {}: device {:08X}, library {:08X}", i, k, word.value,
-                              library));
-      }
-    }
-  }
-}
 
 void LogSummary() {
   std::string groups;
@@ -1098,12 +933,8 @@ const State& Current() { return g_state; }
 uint32_t RegisterNumber(Register reg) { return kRegisters[uint32_t(reg)].number; }
 const char* RegisterName(Register reg) { return kRegisters[uint32_t(reg)].name; }
 
-bool DrawsFromApi() { return SBX_GET(device_draws_from_api); }
 
 void MergeRegisters(uint32_t* register_values) {
-  if (!DrawsFromApi()) {
-    return;
-  }
   const State& s = g_state;
   for (uint32_t r = 0; r < kRegisterCount; r++) {
     const RegisterWord& word = s.registers[r];
@@ -1151,67 +982,62 @@ void MergedRegisterNumbers(std::vector<uint32_t>& out) {
 
 uint32_t LibraryWord(uint8_t* base, uint32_t device, uint32_t offset) {
   const State& s = g_state;
-  if (DrawsFromApi()) {
-    if (offset >= library::kRenderTargets &&
-        offset < library::kRenderTargets + 4 * kRenderTargets && offset % 4 == 0) {
-      const uint32_t i = (offset - library::kRenderTargets) / 4;
-      if (s.known_render_targets[i]) {
-        return s.render_targets[i];
+  if (offset >= library::kRenderTargets &&
+      offset < library::kRenderTargets + 4 * kRenderTargets && offset % 4 == 0) {
+    const uint32_t i = (offset - library::kRenderTargets) / 4;
+    if (s.known_render_targets[i]) {
+      return s.render_targets[i];
+    }
+  }
+  switch (offset) {
+    case library::kDepthStencil:
+      if (s.known_depth_stencil) {
+        return s.depth_stencil;
       }
-    }
-    switch (offset) {
-      case library::kDepthStencil:
-        if (s.known_depth_stencil) {
-          return s.depth_stencil;
-        }
-        break;
-      case library::kVertexShader:
-        if (s.known_shaders[0]) {
-          return s.vertex_shader;
-        }
-        break;
-      case library::kPixelShader:
-        if (s.known_shaders[1]) {
-          return s.pixel_shader;
-        }
-        break;
-      case library::kVertexDeclaration:
-        if (s.known_declaration) {
-          return s.vertex_declaration;
-        }
-        break;
-      case library::kIndexBuffer:
-        if (s.known_indices) {
-          return s.index_buffer;
-        }
-        break;
-      case library::kScissorEnable:
-        if (s.known_scissor_enable) {
-          return s.scissor_enable ? 1 : 0;
-        }
-        break;
-      case library::kScissorRect:
-      case library::kScissorRect + 4:
-      case library::kScissorRect + 8:
-      case library::kScissorRect + 12:
-        if (s.known_scissor) {
-          const int32_t sides[4] = {s.scissor.left, s.scissor.top, s.scissor.right,
-                                    s.scissor.bottom};
-          return uint32_t(sides[(offset - library::kScissorRect) / 4]);
-        }
-        break;
-      default:
-        break;
-    }
+      break;
+    case library::kVertexShader:
+      if (s.known_shaders[0]) {
+        return s.vertex_shader;
+      }
+      break;
+    case library::kPixelShader:
+      if (s.known_shaders[1]) {
+        return s.pixel_shader;
+      }
+      break;
+    case library::kVertexDeclaration:
+      if (s.known_declaration) {
+        return s.vertex_declaration;
+      }
+      break;
+    case library::kIndexBuffer:
+      if (s.known_indices) {
+        return s.index_buffer;
+      }
+      break;
+    case library::kScissorEnable:
+      if (s.known_scissor_enable) {
+        return s.scissor_enable ? 1 : 0;
+      }
+      break;
+    case library::kScissorRect:
+    case library::kScissorRect + 4:
+    case library::kScissorRect + 8:
+    case library::kScissorRect + 12:
+      if (s.known_scissor) {
+        const int32_t sides[4] = {s.scissor.left, s.scissor.top, s.scissor.right,
+                                  s.scissor.bottom};
+        return uint32_t(sides[(offset - library::kScissorRect) / 4]);
+      }
+      break;
+    default:
+      break;
   }
   return guest::LoadU32(base, device + offset);
 }
 
 bool CopyFloatConstants(Stage stage, uint32_t first, uint32_t count, uint32_t* out,
                         bool& changed) {
-  if (!DrawsFromApi()) {
-    return false;
-  }
   const uint32_t s = uint32_t(stage);
   for (uint32_t i = 0; i < count; i++) {
     if (first + i >= kFloatConstants || !g_state.known_float_constants[s][first + i]) {
@@ -1557,44 +1383,11 @@ void MakeVertexFetch(uint8_t* base, DrawKind kind) {
 void Draw(uint8_t* base, DrawKind kind, uint32_t command, bool single) {
   g_draws_in_frame++;
   MakeVertexFetch(base, kind);
-  if (!SBX_GET(device_compare)) {
-    return;
-  }
-  const uint32_t device = guest::LoadU32(base, kDevicePointer);
-  if (device == 0) {
-    return;
-  }
-  Compare c(base, device);
-  CompareShaders(c);
-  CompareBuffers(c, kind == DrawKind::kInlineVertices || kind == DrawKind::kInlineIndexed);
-  CompareTextures(c);
-  CompareConstants(c);
-  CompareTargets(c);
-  CompareRegisters(c);
-  CompareFetchConstants(c);
-  CompareVertexFetch(c);
-  g_compared++;
-  for (uint32_t g = 0; g < kGroupCount; g++) {
-    const std::string& first = c.First(g);
-    if (first.empty()) {
-      continue;
-    }
-    g_differed[g]++;
-    if (g_logged_frame[g] != g_frame) {
-      g_logged_frame[g] = g_frame;
-      SBX_LOG_INFO("renderer: device: {} differs at draw {} of frame {} ({}command {}): {}",
-                   kGroupNames[g], g_draws_in_frame, g_frame, single ? "single " : "", command,
-                   first);
-    }
-  }
 }
 
 void EndFrame() {
   g_frame++;
   g_draws_in_frame = 0;
-  if (SBX_GET(device_compare) && ++g_frames >= kSummaryFrames) {
-    LogSummary();
-  }
 }
 
 }  // namespace renderer::device

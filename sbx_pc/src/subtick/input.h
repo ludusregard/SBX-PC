@@ -8,7 +8,20 @@
 #include <cstdint>
 #include <vector>
 
+namespace guest {
+struct Guest;
+}
+
 namespace subtick {
+
+// The wrapped input calls (input.cpp): ActionMappers::Update (sub_8210B140,
+// `list` the mapper list), ActionMapper::Update (sub_8210C4A8) and
+// PlayerControl::ReadPad (sub_8215DBF8: `record` the car input record; the
+// game's answer back).
+uint32_t UpdateActionMappers(guest::Guest& g, uint32_t list);
+void UpdateActionMapper(guest::Guest& g, uint32_t mapper);
+uint32_t ReadPlayerPad(guest::Guest& g, uint32_t record, uint32_t vehicle, uint32_t pad,
+                       uint32_t dispatcher, uint32_t may_pause);
 
 // The analog part of a car's control record, as the record builder
 // (sub_8215DBF8) works it out.
@@ -25,7 +38,7 @@ constexpr uint32_t kPresenceBits = 0x4 | 0x8 | 0x8000;
 // Main thread, start of a render-only pass: rereads the pads' analog values
 // (digital state is put back, so presses still count once a tick) and takes a
 // sample per player.
-void Input_OnRenderOnlyPass(PPCContext& ctx, uint8_t* base, float progress);
+void Input_OnRenderOnlyPass(guest::Guest& g, float progress);
 
 // Main thread: the last sample carries over as the next tick's first.
 void Input_OnLogicPassFinished();

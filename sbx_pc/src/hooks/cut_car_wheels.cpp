@@ -4,8 +4,11 @@
 // Wheel numbers are only filled while -1. See docs/game_data.md.
 
 #include "base/settings.h"
+#include "game/car_registry.h"
+#include "game/car_models.h"
+#include "game/tuning_screen.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
+#include "hooks/cut_car_wheels.h"
 #include "base/log.h"
 
 
@@ -37,7 +40,8 @@ void UseLorryWheels(uint8_t* base, uint32_t car, uint32_t second_offset) {
   if (!UseSteelies() || int32_t(guest::LoadU32(base, car + 28)) == kTraffic) {
     return;
   }
-  int32_t block = int32_t(guest::LoadU32(base, guest::LoadU32(base, car + 24) + 32));
+  // An addon car's: its base's block (its model files).
+  int32_t block = int32_t(game::ModelAssetBlock(guest::LoadU32(base, guest::LoadU32(base, car + 24) + 32)));
   if (!IsSteelieBlock(block)) {
     return;
   }
@@ -56,7 +60,7 @@ void UseLorryWheels(uint8_t* base, uint32_t car, uint32_t second_offset) {
 // +6120 (1,964 bytes each, car id at +224), a linked list of slot numbers from
 // +6120+204 walked [save+0x19858] steps.
 uint32_t ShopCarId(uint8_t* base, uint32_t menu) {
-  auto load_s16 = [&](uint32_t address) { return int16_t(REX_LOAD_U16(address)); };
+  auto load_s16 = [&](uint32_t address) { return int16_t(GUEST_LOAD_U16(address)); };
   uint32_t save = guest::LoadU32(base, menu + 18904);
   uint32_t slots = save + 6120;
   uint32_t steps = guest::LoadU32(base, save + 0x19858);
@@ -72,26 +76,35 @@ uint32_t ShopCarId(uint8_t* base, uint32_t menu) {
 
 // sub_821ED5D8: r3 the tuning menu; returns the wheel shop's inch-up count
 // (20 inches minus the stock rim, at most 4; 0 for the cut cars).
-extern "C" REX_FUNC(sub_821ED5D8) {
-  uint32_t menu = ctx.r3.u32;
-  hooks::NativeTuningPages_MaxInchUp(ctx, base);
-  if (!SBX_GET(cut_car_wheels) || ctx.r3.u32 != 0) {
-    return;
+uint32_t hooks::CutCarWheels_MaxInchUp(guest::Guest& g, uint32_t menu) {
+  uint8_t* base = g.base;
+  const uint32_t inches = game::WheelShopMaxInchUp(guest::At<game::TuningScreen>(menu));
+  if (!SBX_GET(cut_car_wheels) || inches != 0) {
+    return inches;
   }
-  uint32_t car = ShopCarId(base, menu);
+  const uint32_t car = uint32_t(game::CarBaseId(int32_t(ShopCarId(base, menu))));  // an addon car: its base's
   if (car == kEcliId) {
-    ctx.r3.u64 = 3;
-  } else if (car == kS30Id || car == kL86Id || car == kT86Id) {
-    ctx.r3.u64 = 4;
+    return 3;
   }
+  if (car == kS30Id || car == kL86Id || car == kT86Id) {
+    return 4;
+  }
+  return 0;
+}
+
+extern "C" GUEST_FUNC(sub_821ED5D8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = hooks::CutCarWheels_MaxInchUp(g, ctx.r3.u32);
 }
 
 // Wheels::BlockDefault (sub_820D3620): r3 a model block (18 or more), r4 and
 // r5 the front and rear wheel numbers to fill in.
-extern "C" REX_FUNC(sub_820D3620) {
-  int32_t block = ctx.r3.s32;
-  uint32_t front = ctx.r4.u32;
-  uint32_t rear = ctx.r5.u32;
+void hooks::CutCarWheels_BlockDefault(guest::Guest& g, int32_t block, uint32_t front,
+                                      uint32_t rear) {
+  uint8_t* base = g.base;
+  guest::i32_be* front_number = guest::At<guest::i32_be>(front);
+  guest::i32_be* rear_number = guest::At<guest::i32_be>(rear);
   if (SBX_GET(cut_car_wheels)) {
     if (block == kEcliBlock || (IsSteelieBlock(block) && UseSteelies())) {
       guest::StoreU32(base, front, uint32_t(-1));
@@ -100,24 +113,39 @@ extern "C" REX_FUNC(sub_820D3620) {
       return;
     }
     if (IsSteelieBlock(block)) {
-      ctx.r3.s64 = kBoss00Block;
-      hooks::NativeCarModels_BlockDefault(ctx, base);
+      game::WheelsBlockDefault(kBoss00Block, front_number, rear_number);
       SBX_LOG_INFO("cut_car_wheels: block {}: the BOSS00's wheels (front {}, rear {})", block,
                    int32_t(guest::LoadU32(base, front)), int32_t(guest::LoadU32(base, rear)));
       return;
     }
   }
-  hooks::NativeCarModels_BlockDefault(ctx, base);
+  game::WheelsBlockDefault(block, front_number, rear_number);
 }
 
-extern "C" REX_FUNC(sub_820D8860) {
-  uint32_t car = ctx.r3.u32;
-  hooks::NativeCarModels_PickSetA(ctx, base);
-  UseLorryWheels(base, car, 1);
+extern "C" GUEST_FUNC(sub_820D3620) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  hooks::CutCarWheels_BlockDefault(g, ctx.r3.s32, ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_820D8900) {
-  uint32_t car = ctx.r3.u32;
-  hooks::NativeCarModels_PickSetB(ctx, base);
-  UseLorryWheels(base, car, 2);
+void hooks::CutCarWheels_PickSetA(guest::Guest& g, uint32_t car) {
+  game::WheelsPickSetA(guest::At<game::Wheels>(car));
+  UseLorryWheels(g.base, car, 1);
+}
+
+extern "C" GUEST_FUNC(sub_820D8860) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  hooks::CutCarWheels_PickSetA(g, ctx.r3.u32);
+}
+
+void hooks::CutCarWheels_PickSetB(guest::Guest& g, uint32_t car) {
+  game::WheelsPickSetB(guest::At<game::Wheels>(car));
+  UseLorryWheels(g.base, car, 2);
+}
+
+extern "C" GUEST_FUNC(sub_820D8900) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  hooks::CutCarWheels_PickSetB(g, ctx.r3.u32);
 }

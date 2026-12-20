@@ -13,30 +13,26 @@
 
 namespace guest::kernel::format {
 
-Arguments Arguments::Variadic(const PPCContext& ctx, uint32_t first) {
-  Arguments arguments;
-  arguments.ctx_ = &ctx;
-  arguments.index_ = first;
-  return arguments;
-}
-
 Arguments Arguments::List(uint32_t address) {
   Arguments arguments;
   arguments.list_ = address;
   return arguments;
 }
 
+Arguments Arguments::Values(const uint64_t* values, uint32_t count) {
+  Arguments arguments;
+  arguments.from_values_ = true;
+  arguments.values_ = values;
+  arguments.value_count_ = count;
+  return arguments;
+}
+
 uint64_t Arguments::Next64() {
   const uint32_t index = index_++;
-  if (!ctx_) {
-    return *At<be<uint64_t>>(list_ + 8 * index);
+  if (from_values_) {
+    return index < value_count_ ? values_[index] : 0;
   }
-  const PPCRegister* registers[] = {&ctx_->r3, &ctx_->r4, &ctx_->r5, &ctx_->r6,
-                                    &ctx_->r7, &ctx_->r8, &ctx_->r9, &ctx_->r10};
-  if (index < 8) {
-    return registers[index]->u64;
-  }
-  return *At<be<uint64_t>>(ctx_->r1.u32 + 0x54 + (index - 8) * 8);
+  return *At<be<uint64_t>>(list_ + 8 * index);
 }
 
 namespace {

@@ -1,4 +1,4 @@
-// The car scene's part draws (--native_part_draws): Model::Draw and
+// The car scene's part draws: Model::Draw and
 // CarPart::Draw, and the point tables' draws for the body's parts, the
 // cockpit, the interior, the traffic cars and the light kits.
 
@@ -68,5 +68,18 @@ bool CarShadowsInView(guest::Guest& g, uint32_t pass, const Vector* position);
 // SceneModel::DrawUpdate (Car::DrawUpdate, sub_820DA930; wrapped by
 // subtick): the car's per-view update and draws.
 void SceneModelDrawUpdate(guest::Guest& g, SceneModel* model);
+
+// LightPoints::AdvanceBlinks (BlinkTimers::Advance, sub_820DC5C8; wrapped by
+// subtick, which skips it on render-only passes).
+void LightPointsAdvanceBlinks(guest::Guest& g, LightPoints* lights);
+// InteriorDials::DrawNeedles (sub_820E3EB0) and InteriorMeters::DrawNeedles
+// (sub_820E4178; wrapped by subtick, which holds the gauges between ticks).
+void InteriorDialsDrawNeedles(guest::Guest& g, InteriorDials* dials, SceneModelBlock* block,
+                              CameraPass* pass);
+void InteriorMetersDrawNeedles(guest::Guest& g, InteriorMeters* meters, SceneModelBlock* block,
+                               CameraPass* pass);
+// SceneWheels::Draw (sub_820ECA60; wrapped by the parking area's hook, which
+// may run it as set a).
+void SceneWheelsDraw(guest::Guest& g, SceneWheels* wheels, SceneModelBlock* block);
 
 }  // namespace game

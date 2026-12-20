@@ -1,9 +1,8 @@
 // The precompiled header (CMakeLists.txt, SBX_PCH): standard headers most
-// sources include, directly or through base/log.h, base/settings.h and the
-// SDK headers under guest.h. Standard headers only, so it changes nothing a
-// source sees (no platform or SDK headers, no macros of ours). check.py
-// builds without it (each source includes what it uses), or with it
-// (--pch).
+// sources include, directly or through base/log.h, base/settings.h and
+// guest.h. Standard headers only, so it changes nothing a source sees (no
+// platform headers, no macros of ours); each source still includes what it
+// uses, so a build without it (-DSBX_PCH=OFF) works too.
 
 #pragma once
 

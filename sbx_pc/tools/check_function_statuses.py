@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Checks the Status column of docs/functions.md against the overrides in
-sbx_pc/src. Reports only.
+"""Checks the Status column of docs/functions.md against the GUEST_FUNC adapters
+in sbx_pc/src (call_table.py's scan: the call table's entries). Reports only.
 
 usage: check_function_statuses.py [repo root]   (default: this repo)
 
 For each table row, every sub_XXXXXXXX in its first column is checked:
-  error    Native, but an override (extern "C" REX_FUNC(sub_X) or a macro
-           defining one) exists
-  error    Overridden or Wrapped, but no override exists
-  error    no status, but an override exists
-  check    Wrapped, but the override never calls __imp__sub_X
-  note     Overridden, and its file calls __imp__sub_X (fine for a
-           fallback; calling it for the work would make it Wrapped)
-Then lists overrides in src/ that no row's first column names.
+  error    Native, but an adapter (GUEST_FUNC(sub_X) or a macro defining one)
+           exists
+  error    Overridden or Wrapped, but no adapter exists
+  error    no status, but an adapter exists
+Then lists adapters in src/ that no row's first column names.
 Exits 1 if there are errors.
 """
 
@@ -24,58 +21,20 @@ ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else
                        os.path.join(os.path.dirname(__file__), "..", ".."))
 DOC = os.path.join(ROOT, "docs", "functions.md")
 SRC = os.path.join(ROOT, "sbx_pc", "src")
-
-OVERRIDE = re.compile(r'extern\s+"C"\s+REX_FUNC\((sub_[0-9A-F]{8})\)')
 SUB = re.compile(r"sub_[0-9A-F]{8}")
 
-
-# A macro that defines overrides: #define NAME(address, ...) with
-# REX_FUNC(sub_##address) in its body (continued lines included).
-DEFINE = re.compile(r"^#define\s+(\w+)\(([^)]*)\)((?:.*\\\n)*.*)$", re.M)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "derex"))
+import call_table  # noqa: E402
 
 
-def sources():
-    for directory, _, files in os.walk(SRC):
-        for name in files:
-            if name.endswith((".cpp", ".h")):
-                path = os.path.join(directory, name)
-                with open(path, errors="replace") as f:
-                    yield os.path.relpath(path, ROOT), f.read()
-
-
-def overrides():
-    """sub_X -> (file, whether it calls __imp__sub_X)."""
-    found = {}
-    macros = {}  # name -> whether its body calls __imp__sub_##
-    named = {}  # the same, for macros given the whole sub_ name
-    files = list(sources())
-    for path, text in files:
-        for m in OVERRIDE.finditer(text):
-            sub = m.group(1)
-            found[sub] = (path, "__imp__" + sub in text)
-        for m in DEFINE.finditer(text):
-            body = m.group(3)
-            first = m.group(2).split(",")[0].strip()
-            if re.search(r"REX_FUNC\(\s*sub_\s*##", body):
-                macros[m.group(1)] = bool(re.search(r"__imp__sub_\s*##", body))
-            elif first and re.search(r"REX_FUNC\(\s*" + re.escape(first) + r"\s*\)", body):
-                # NAME(sub_XXXXXXXX, ...): the whole name is the argument. Its
-                # fallback may be in another macro the body uses (FALLBACK(name)).
-                named[m.group(1)] = bool(re.search(r"__imp__\s*##\s*" + re.escape(first), body)
-                                         or re.search(r"FALLBACK\(\s*" + re.escape(first), body))
-    for path, text in files:
-        for name, calls in macros.items():
-            for m in re.finditer(r"^\s*" + name + r"\(\s*(?:0x)?([0-9A-Fa-f]{8})\b", text, re.M):
-                found["sub_" + m.group(1).upper()] = (path, calls)
-        for name, calls in named.items():
-            for m in re.finditer(r"^\s*" + name + r"\(\s*(sub_[0-9A-F]{8})\b", text, re.M):
-                found[m.group(1)] = (path, calls)
-    return found
+def adapters():
+    """sub_X -> the file defining its adapter."""
+    return {"sub_%08X" % a: rel for a, (rel, _) in call_table.scan(SRC).items()}
 
 
 def rows():
     """(line number, [subs in the first column], status)."""
-    with open(DOC) as f:
+    with open(DOC, encoding="utf-8") as f:
         for number, line in enumerate(f, 1):
             if not line.startswith("| `sub_"):
                 continue
@@ -86,34 +45,29 @@ def rows():
 
 
 def main():
-    found = overrides()
+    found = adapters()
     named = set()
-    errors = checks = notes = 0
+    errors = 0
     for number, subs, status in rows():
+        # "Wrapped (replaces the existing row ...)": the word before any note.
+        word = status.split(" ")[0] if status else ""
         for sub in subs:
             named.add(sub)
-            override = found.get(sub)
+            adapter = found.get(sub)
             where = f"functions.md:{number} {sub} ({status or 'no status'})"
-            if status == "Native" and override:
-                print(f"error  {where}: an override exists in {override[0]}")
+            if word == "Native" and adapter:
+                print(f"error  {where}: an adapter exists in {adapter}")
                 errors += 1
-            elif status in ("Overridden", "Wrapped") and not override:
-                print(f"error  {where}: no override in src/")
+            elif word in ("Overridden", "Wrapped") and not adapter:
+                print(f"error  {where}: no adapter in src/")
                 errors += 1
-            elif not status and override:
-                print(f"error  {where}: an override exists in {override[0]}")
+            elif not word and adapter:
+                print(f"error  {where}: an adapter exists in {adapter}")
                 errors += 1
-            elif status == "Wrapped" and not override[1]:
-                print(f"check  {where}: {override[0]} never calls __imp__{sub}")
-                checks += 1
-            elif status == "Overridden" and override[1]:
-                print(f"note   {where}: {override[0]} calls __imp__{sub}")
-                notes += 1
     unnamed = sorted(set(found) - named)
     for sub in unnamed:
-        print(f"no row {sub}: overridden in {found[sub][0]}")
-    print(f"{errors} errors, {checks} to check, {notes} notes, {len(unnamed)} overrides "
-          f"without a row ({len(found)} overrides in src/)")
+        print(f"no row {sub}: adapter in {found[sub]}")
+    print(f"{errors} errors, {len(unnamed)} adapters without a row ({len(found)} adapters in src/)")
     return 1 if errors else 0
 
 

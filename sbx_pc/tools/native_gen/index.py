@@ -32,7 +32,7 @@ for f in glob.glob(os.path.join(paths.SRC, '**', '*.*'), recursive=True):
     if not f.endswith(('.cpp', '.h', '.inc')):
         continue
     t = open(f, errors='replace').read()
-    for m in re.finditer(r'REX_FUNC\(sub_([0-9A-F]{8})\)', t):
+    for m in re.finditer(r'GUEST_FUNC\(sub_([0-9A-F]{8})\)', t):
         ov[m.group(1)].append(os.path.relpath(f, paths.REPO))
 print('overridden', len(ov))
 

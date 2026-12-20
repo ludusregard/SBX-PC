@@ -5,8 +5,9 @@
 
 #include "base/log.h"
 #include "base/settings.h"
+#include "game/data_file.h"
+#include "game/strings.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "renderer/renderer.h"
 
 
@@ -70,11 +71,13 @@ bool ReadSbxf(uint8_t* base, uint32_t container, Sbxf& out) {
 
 // Font::LoadSheet (sub_82109280): r3 the font, r4 the container, r6 the
 // description (+16/+20 the texture's width and height, from sub_822A3160).
-extern "C" REX_FUNC(sub_82109280) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82109280) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
   const uint32_t container = ctx.r4.u32;
   const uint32_t description = ctx.r6.u32;
-  hooks::NativeStringsAndFont_LoadSheet(ctx, base);
+  game::FontLoadSheet(g, guest::At<game::DataFile>(container),
+                      guest::At<game::FontPage>(description));
 
   const uint32_t width = guest::LoadU32(base, description + kTextureWidth);
   const uint32_t height = guest::LoadU32(base, description + kTextureHeight);

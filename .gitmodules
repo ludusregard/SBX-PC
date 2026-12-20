@@ -14,3 +14,15 @@
 	shallow = true
 	path = sbx_pc/thirdparty/SPIRV-Cross
 	url = https://github.com/KhronosGroup/SPIRV-Cross.git
+[submodule "sbx_pc/thirdparty/SDL"]
+	path = sbx_pc/thirdparty/SDL
+	url = https://github.com/libsdl-org/SDL
+[submodule "sbx_pc/thirdparty/imgui"]
+	path = sbx_pc/thirdparty/imgui
+	url = https://github.com/ocornut/imgui.git
+[submodule "sbx_pc/thirdparty/Vulkan-Headers"]
+	path = sbx_pc/thirdparty/Vulkan-Headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git
+[submodule "sbx_pc/thirdparty/simde"]
+	path = sbx_pc/thirdparty/simde
+	url = https://github.com/simd-everywhere/simde.git

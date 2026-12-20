@@ -551,6 +551,15 @@ void GetCarParts(uint32_t car, uint32_t parts[CarParams::kPartTables]);
 // defaults.
 void GetBodyKitPart(guest::Guest& g, AeroPart36& out, const uint32_t parts[CarParams::kPartTables],
                     int32_t level);
+// Params::GetCarParts (sub_820C9BA0) into guest words; `out` back.
+u32_be* GetCarPartsInto(u32_be* out, uint32_t car);
+// AeroParts::Get74 to Get82 (sub_820CB5E8 to sub_820CBA30; `table` 74 to 82)
+// from the nine part words at `parts`; `out` back.
+AeroPart36* GetAeroPartOf(guest::Guest& g, uint32_t table, AeroPart36* out, const u32_be* parts,
+                          int32_t level);
+// Params::CountBodyKits (sub_820CBAC0): table 82's first two records whose
+// first float isn't 0.0.
+uint32_t CountBodyKits(guest::Guest& g, const u32_be* parts);
 
 // Car::Refresh (sub_820C47A8): rebuilds the car's working copy of its spec,
 // tires, aero parts and wheels.

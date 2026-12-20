@@ -1,22 +1,27 @@
-// The render queue (--native_render_queue): its pass lists, adding chunks,
+// The render queue: its pass lists, adding chunks,
 // the frame's replay (each bucket sorted by key, then by order added) and the
 // chunk chain walker with the single-command handlers (the table at
 // 0x8264EAA8). The handlers' state calls go through renderer::device's
-// calls (renderer/device_calls.h: the device's answers with --native_device,
-// the graphics library's without); their draws, resolves and clears and the
+// calls (renderer/device_calls.h); their draws, resolves and clears and the
 // replayed commands (the table at 0x8264EB40, wrapped by
-// renderer/replay_hooks.cpp) stay calls into the graphics library, and with
-// --native_device the single commands' draws tell renderer::device too
+// renderer/replay_hooks.cpp) go through the graphics library's entry points,
+// and the single commands' draws tell renderer::device too
 // (game/render_commands.cpp). Nothing is kept between calls.
 
 #include "game/render_queue.h"
 
 #include "base/log.h"
 #include "base/settings.h"
+#include "game/memory.h"
 #include "game/model.h"
-#include "hooks/native_calls.h"
+#include "game/model_animation.h"
+#include "game/xapi.h"
+#include "renderer/buffers.h"
 #include "renderer/device.h"
 #include "renderer/device_calls.h"
+#include "renderer/device_resolves.h"
+#include "renderer/device_resources.h"
+#include "renderer/replay_hooks.h"
 #include "subtick/tick_tags.h"
 #include "subtick/ui_samples.h"
 
@@ -30,13 +35,10 @@
 #include <memory>
 #include <vector>
 
-SBX_SETTING_BOOL(native_render_queue, true, "Overrides", "Scene",
-                 "Render queue: chunk sorting, replay and single commands.");
 SBX_SETTING_BOOL(render_queue_fast_sort, true, "Overrides", "Scene",
                  "Render queue: sort each bucket with one host sort by key, then order added "
                  "(the same order as the original's quicksort, which is quadratic on keys added "
                  "in order).");
-SBX_SETTING_DECLARE(bool, native_device);
 
 namespace game {
 namespace {
@@ -64,10 +66,6 @@ bool HoldReleases() {
   const std::shared_ptr<const subtick::TickListInfo> info = subtick::TickTags_Replaying();
   return info && info->between_ticks;
 }
-
-bool On() { return SBX_GET(native_render_queue); }
-// The single commands tell the device what they set (render_commands.cpp's flag).
-bool TellDevice() { return SBX_GET(native_device); }
 
 // The graphics device the replay draws with ([kDevice]; set for the replay).
 constexpr uint32_t kDevice = 0x8296E1F0;
@@ -152,10 +150,11 @@ void PassListConstruct(Guest& g, PassList* list, uint32_t capacity, uint32_t buc
   list->walk_done = 1;
   list->bucket_count = bucket_count;
   // An oversized count asks for 0xFFFFFFFF bytes (operator new[] fails), as the original.
-  list->entries = g.Call(sub_8258C0C0,  // operator new[]
-                         capacity <= 0x0CCCCCCCu ? capacity * uint32_t(sizeof(PassEntry)) : ~0u);
-  list->buckets = g.Call(sub_8258C0C0,
-                         bucket_count <= 0x0FFFFFFFu ? bucket_count * uint32_t(sizeof(PassBucket)) : ~0u);
+  list->entries = memory::OperatorNewArray(
+      g,  // operator new[]
+      capacity <= 0x0CCCCCCCu ? capacity * uint32_t(sizeof(PassEntry)) : ~0u);
+  list->buckets = memory::OperatorNewArray(
+      g, bucket_count <= 0x0FFFFFFFu ? bucket_count * uint32_t(sizeof(PassBucket)) : ~0u);
   PassListClear(list);
   for (uint32_t i = 0; i + 1 < list->bucket_count; i++) {
     PassBucket* bucket = Element<PassBucket>(list->buckets, i);
@@ -170,10 +169,10 @@ void PassListConstruct(Guest& g, PassList* list, uint32_t capacity, uint32_t buc
 // PassList::~PassList, deleting (sub_82576730)
 void PassListDestruct(Guest& g, PassList* list, uint32_t flags) {
   list->vtable = PassList::kVtable;
-  g.Call(sub_8258C940, list->entries);  // operator delete[]
-  g.Call(sub_8258C940, list->buckets);
+  memory::OperatorDeleteArray(g, list->entries);  // operator delete[]
+  memory::OperatorDeleteArray(g, list->buckets);
   if (flags & 1) {
-    g.Call(sub_8258C868, list);  // operator delete
+    memory::OperatorDelete(g, list);  // operator delete
   }
 }
 
@@ -289,7 +288,8 @@ uint32_t Add(Guest& g, RenderQueue* queue, uint32_t chunk, uint32_t bucket, doub
     // DebugPrintf spills its arguments into its caller's frame: the original's.
     StackFrame frame(g.ctx, 144);
     g.ctx.f1.f64 = key;
-    result = g.Call(sub_82586A00, kAddWarning, chunk, bucket, std::bit_cast<uint64_t>(key));  // DebugPrintf
+    result =
+        DebugPrintf(g, kAddWarning, chunk, bucket, std::bit_cast<uint64_t>(key));  // DebugPrintf
   }
   if (chunk == 0) {
     return result;
@@ -433,7 +433,7 @@ void Render(Guest& g, RenderQueue* queue, uint32_t device, uint32_t value) {
     held.swap(g_held_releases);
     for (const HeldRelease& release : held) {
       if (release.resource) {
-        g.Call(sub_822A3DB8, release.object);  // Resource::Release
+        renderer::device::Release(g, At<renderer::device::ResourceHeader>(release.object));  // Resource::Release
       } else {
         g.CallVirtual(At<void>(release.object), guest::kDeletingDestructorSlot, 1u);
       }
@@ -461,7 +461,7 @@ void Render(Guest& g, RenderQueue* queue, uint32_t device, uint32_t value) {
   for (uint32_t i = 0; i < released_count; i++) {
     PointerVector* released = At<PointerVector>(*At<u32_be>(kReleased));
     if (released->first == 0 || released->Size() <= i) {
-      g.Call(sub_82579AD8);  // std::_Xran (throws)
+      game::ThrowVectorRangeError(g);  // std::_Xran (throws)
     }
     u32_be* item = At<u32_be>(released->first + i * 4);
     if (*item != 0) {
@@ -482,16 +482,16 @@ void Render(Guest& g, RenderQueue* queue, uint32_t device, uint32_t value) {
 // drawn) and 1,024 buckets, both cleared.
 void Construct(Guest& g, RenderQueue* queue) {
   queue->vtable = RenderQueue::kVtable;
-  RenderQueueState* state = At<RenderQueueState>(g.Call(sub_8258C000, 88u));  // operator new
+  RenderQueueState* state = At<RenderQueueState>(memory::OperatorNew(g, 88u));  // operator new
   if (state != nullptr) {
-    g.Call(sub_82586A60, &state->drawer);  // PrimitiveDrawer::PrimitiveDrawer
+    ConstructPrimitiveDrawer(g, &state->drawer);  // PrimitiveDrawer::PrimitiveDrawer
     state->released_first = 0;
     state->released_last = 0;
     state->released_end = 0;
   }
   queue->state = AddressOf(state);
   for (uint32_t i = 0; i < 2; i++) {
-    PassList* list = At<PassList>(g.Call(sub_8258C000, uint32_t(sizeof(PassList))));
+    PassList* list = At<PassList>(memory::OperatorNew(g, uint32_t(sizeof(PassList))));
     if (list != nullptr) {
       PassListConstruct(g, list, 16384, 1024);
     }
@@ -521,13 +521,13 @@ void Destruct(Guest& g, RenderQueue* queue) {
     return;
   }
   if (state->released_first != 0) {
-    g.Call(sub_8258C868, state->released_first);  // operator delete
+    memory::OperatorDelete(g, state->released_first);  // operator delete
   }
   state->released_first = 0;
   state->released_last = 0;
   state->released_end = 0;
-  g.Call(sub_82586AA8, &state->drawer);  // PrimitiveDrawer::~PrimitiveDrawer
-  g.Call(sub_8258C868, state);
+  DestructPrimitiveDrawer(g, &state->drawer);  // PrimitiveDrawer::~PrimitiveDrawer
+  memory::OperatorDelete(g, state);
 }
 
 // --- The chunk chain ---
@@ -680,7 +680,7 @@ uint32_t SetShaderConstants(Guest& g, SingleCommand* command) {
       break;
     case 3:
       g.ctx.r5.u64 = data;  // Left from the other types' calls; the print reads it.
-      g.Call(sub_82293CB8, kConstantTypeWarning);  // A debug print
+      game::xapi::OutputDebugText(g, kConstantTypeWarning);  // A debug print
       break;
     case 4: {
       // Booleans: a bit mask and a count, set as one word each from the original's frame.
@@ -756,14 +756,14 @@ uint32_t DrawerDraw(Guest& g) {
                 uint32_t(parameters->vertices), uint32_t(parameters->vertex_count),
                 uint32_t(parameters->indices), uint32_t(parameters->index_count),
                 uint32_t(parameters->indices_32_bit));
-  if (TellDevice()) {
-    device::Draw(g.base, device::DrawKind::kInlineIndexed, 16, true);
-  }
+  device::Draw(g.base, device::DrawKind::kInlineIndexed, 16, true);
   calls::SetStreamSource(g, Device(), 0, 0, 0, 0);
   calls::SetTexture(g, Device(), 0, 0);
   calls::SetRenderState(g, Device(), device::render_state::kViewportEnable, saved);
   return 0;
 }
+
+}  // namespace
 
 // The second table's 15 (sub_82575148): the drawer's draw of its vertices
 // (no indices), with the toggle and unsets as DrawerDraw's.
@@ -780,24 +780,22 @@ uint32_t DrawerDrawVertices(Guest& g) {
   void* drawer = At<void>(*At<u32_be>(kDrawer));
   g.CallVirtual(drawer, PrimitiveDrawerSlots::kDraw, Device(), uint32_t(parameters->primitive_type),
                 uint32_t(parameters->vertices), uint32_t(parameters->vertex_count));
-  if (TellDevice()) {
-    device::Draw(g.base, device::DrawKind::kInlineVertices, 15, true);
-  }
+  device::Draw(g.base, device::DrawKind::kInlineVertices, 15, true);
   calls::SetStreamSource(g, Device(), 0, 0, 0, 0);
   calls::SetTexture(g, Device(), 0, 0);
   calls::SetRenderState(g, Device(), device::render_state::kViewportEnable, saved);
   return 0;
 }
 
+namespace {
+
 // 17: DrawVertices (type, start, primitive count).
 uint32_t DrawVertices(Guest& g, SingleCommand* command) {
   const uint32_t type = command->count;
   const uint32_t start = command->word_8;
   const uint32_t vertices = VertexCount(type, command->word_12);
-  g.Call(sub_825A3B00, Device(), type, start, vertices);  // Device::DrawVertices
-  if (TellDevice()) {
-    device::Draw(g.base, device::DrawKind::kVertices, 17, true);
-  }
+  renderer::DrawVertices(g, Device(), type, start, vertices);  // Device::DrawVertices
+  device::Draw(g.base, device::DrawKind::kVertices, 17, true);
   return 0;
 }
 
@@ -807,11 +805,9 @@ uint32_t DrawIndexedVertices(Guest& g, SingleCommand* command) {
   const uint32_t type = command->count;
   const uint32_t starts = command->word_8;
   const uint32_t vertices = VertexCount(type, command->word_12);
-  g.Call(sub_825A3ED0, Device(), type, int32_t(starts) >> 16, starts & 0xFFFF,
-         vertices);  // Device::DrawIndexedVertices
-  if (TellDevice()) {
-    device::Draw(g.base, device::DrawKind::kIndexed, 18, true);
-  }
+  renderer::DrawIndexedVertices(g, Device(), type, int32_t(starts) >> 16, starts & 0xFFFF,
+                                vertices);  // Device::DrawIndexedVertices
+  device::Draw(g.base, device::DrawKind::kIndexed, 18, true);
   return 0;
 }
 
@@ -825,15 +821,13 @@ uint32_t DrawPrimitiveUP(Guest& g, SingleCommand* command) {
     u32_be vertices;
   };
   const DrawUp* draw = reinterpret_cast<const DrawUp*>(command);
-  const uint32_t to = g.Call(sub_825A31A0, Device(), uint32_t(draw->type), uint32_t(draw->count),
-                             uint32_t(draw->stride));  // Device::BeginVertices
+  const uint32_t to = renderer::BeginVertices(g, Device(), uint32_t(draw->type),
+                                              uint32_t(draw->count), uint32_t(draw->stride));  // Device::BeginVertices
   if (to != 0) {
-    g.Call(sub_8258CB90, to, uint32_t(draw->vertices),
+    renderer::Memcpy(g, to, uint32_t(draw->vertices),
            uint32_t(draw->stride) * uint32_t(draw->count));  // memcpy (wrapped)
-    g.Call(sub_825A3AE0, Device());  // Device::EndVertices
-    if (TellDevice()) {
-      device::Draw(g.base, device::DrawKind::kInlineVertices, 19, true);
-    }
+    renderer::EndVertices(g, Device());  // Device::EndVertices
+    device::Draw(g.base, device::DrawKind::kInlineVertices, 19, true);
   }
   return 0;
 }
@@ -848,7 +842,8 @@ uint32_t ReleaseResources(Guest& g, SingleCommand* command) {
         continue;
       }
       subtick::TickTags_NoteReleased(uint32_t(pairs[i].first));  // tick replay: not drawn again
-      g.Call(sub_822A3DB8, uint32_t(pairs[i].first));  // Resource::Release
+      renderer::device::Release(
+          g, At<renderer::device::ResourceHeader>(uint32_t(pairs[i].first)));  // Resource::Release
     }
   }
   return command->count;
@@ -903,13 +898,12 @@ uint32_t Resolve(Guest& g, SingleCommand* command) {
   const uint32_t flags = data->flags;
   *At<u32_be>(frame.Local(100)) = (flags & 16) != 0 ? AddressOf(&data->unknown_56) : 0;
   *At<u32_be>(frame.Local(92)) = uint32_t(data->unknown_52);
-  g.ctx.f1.f64 = double(float(data->clear_z));
-  g.Call(sub_822AC858, Device(), uint32_t(data->resolve_flags),
-         (flags & 1) != 0 ? AddressOf(data->source_rect) : 0u,
-         (flags & 2) != 0 ? uint32_t(data->destination) : 0u,
-         (flags & 4) != 0 ? AddressOf(data->point) : 0u, uint32_t(data->unknown_36),
-         uint32_t(data->unknown_40),
-         (flags & 8) != 0 ? color : 0u);  // Device::Resolve (wrapped)
+  renderer::Resolve(g, Device(), uint32_t(data->resolve_flags),
+                    (flags & 1) != 0 ? AddressOf(data->source_rect) : 0u,
+                    (flags & 2) != 0 ? uint32_t(data->destination) : 0u,
+                    (flags & 4) != 0 ? AddressOf(data->point) : 0u, uint32_t(data->unknown_36),
+                    uint32_t(data->unknown_40), (flags & 8) != 0 ? color : 0u,
+                    double(float(data->clear_z)));  // Device::Resolve (wrapped)
   return command->count;
 }
 
@@ -927,7 +921,7 @@ uint32_t Clear(Guest& g, SingleCommand* command) {
   g.ctx.f1.f64 = double(float(data->z));
   g.ctx.r9.u64 = uint32_t(data->stencil);
   g.ctx.r10.u64 = 0;
-  g.Call(sub_8229DB38, Device(), 0u, 0u, uint32_t(data->flags), uint32_t(data->color));  // Device::Clear
+  renderer::device::calls::Clear(g, Device(), 0u, 0u, uint32_t(data->flags), uint32_t(data->color), g.ctx.f1.f64, g.ctx.r9.u32);  // Device::Clear
   return command->count;
 }
 
@@ -948,23 +942,20 @@ uint32_t DrawIndexedPrimitiveUP(Guest& g, SingleCommand* command) {
   StackFrame frame(g.ctx, 144);
   const uint32_t index_to = frame.Local(96);
   const uint32_t vertex_to = frame.Local(100);
-  *At<u32_be>(frame.Local(84)) = vertex_to;  // The ninth argument, on the stack.
   *At<u32_be>(index_to) = 0;
   *At<u32_be>(vertex_to) = 0;
-  const uint32_t failed = g.Call(sub_825A35F0, Device(), uint32_t(draw->type),
-                                 uint32_t(draw->base_vertex), uint32_t(draw->vertex_count),
-                                 uint32_t(draw->index_count), uint32_t(draw->index_format),
-                                 uint32_t(draw->stride), index_to);  // Device::BeginIndexedVertices
+  const uint32_t failed = renderer::BeginIndexedVertices(
+      g, Device(), uint32_t(draw->type), uint32_t(draw->base_vertex), uint32_t(draw->vertex_count),
+      uint32_t(draw->index_count), uint32_t(draw->index_format), uint32_t(draw->stride), index_to,
+      vertex_to, 0x82575690);  // Device::BeginIndexedVertices, from Single::DrawIndexedPrimitiveUP
   if (failed == 0) {
     const uint32_t index_size = draw->index_format == 1 ? 2 : 4;
-    g.Call(sub_8258CB90, uint32_t(*At<u32_be>(index_to)), uint32_t(draw->indices),
+    renderer::Memcpy(g, uint32_t(*At<u32_be>(index_to)), uint32_t(draw->indices),
            draw->index_count * index_size);  // memcpy (wrapped)
-    g.Call(sub_8258CB90, uint32_t(*At<u32_be>(vertex_to)), uint32_t(draw->vertices),
+    renderer::Memcpy(g, uint32_t(*At<u32_be>(vertex_to)), uint32_t(draw->vertices),
            draw->vertex_count * draw->stride);
-    g.Call(sub_825A3AE0, Device());  // Device::EndVertices
-    if (TellDevice()) {
-      device::Draw(g.base, device::DrawKind::kInlineIndexed, 27, true);
-    }
+    renderer::EndVertices(g, Device());  // Device::EndVertices
+    device::Draw(g.base, device::DrawKind::kInlineIndexed, 27, true);
   }
   return command->count;
 }
@@ -972,16 +963,14 @@ uint32_t DrawIndexedPrimitiveUP(Guest& g, SingleCommand* command) {
 // 28: a callback object's virtual 0 with the device.
 uint32_t Callback(Guest& g, SingleCommand* command) {
   g.CallVirtual(At<void>(command->count), 0, Device());
-  if (TellDevice()) {
-    device::ForgetAll();  // a callback sets what it likes
-  }
+  device::ForgetAll();  // a callback sets what it likes
   return 0;
 }
 
 // PrimitiveDecl::Init (sub_825770D8)
 void PrimitiveDeclarationInit(Guest& g) {
   *At<u32_be>(kPrimitiveDeclaration) =
-      g.Call(sub_822A5F28, kPrimitiveElements);  // CreateVertexDeclaration
+      renderer::device::CreateVertexDeclaration(g, kPrimitiveElements);  // CreateVertexDeclaration
   *At<u32_be>(kPrimitiveDeclarationReady) = 1;
 }
 
@@ -1005,35 +994,19 @@ void RenderQueueRunChain(Guest& g, RenderQueue* /*queue*/, uint32_t chunk) {
 using namespace game;
 
 #define SBX_RENDER_QUEUE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
-
-// The second table's 15 (the helper object's draw): r3 its slot (not read);
-// r3 back 0, the slots used after it. Called from
-// src/renderer/replay_hooks.cpp's wrapper.
-void hooks::NativeRenderQueue_DrawerDrawVertices(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82575148(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.r3.u64 = DrawerDrawVertices(g);
-}
 
 // --- The queue's virtuals ---
 
 // RenderQueue::Init (slot 0): r4 the device.
-extern "C" REX_FUNC(sub_82574910) {
+extern "C" GUEST_FUNC(sub_82574910) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574910)
   Init(g, At<RenderQueue>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Slot 1: the drawer's Release, with the caller's other registers as they are.
-extern "C" REX_FUNC(sub_825741D0) {
+extern "C" GUEST_FUNC(sub_825741D0) {
   SBX_RENDER_QUEUE_FALLBACK(sub_825741D0)
   RenderQueue* queue = At<RenderQueue>(ctx.r3.u32);
   void* drawer = &State(queue)->drawer;
@@ -1041,78 +1014,82 @@ extern "C" REX_FUNC(sub_825741D0) {
 }
 
 // RenderQueue::ClearRecording (slot 2)
-extern "C" REX_FUNC(sub_82574988) {
+extern "C" GUEST_FUNC(sub_82574988) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574988)
   ClearRecording(g, At<RenderQueue>(ctx.r3.u32));
 }
 
 // RenderQueue::Add (slot 4): r4 the chunk, r5 the bucket, f1 the key.
-extern "C" REX_FUNC(sub_825749D8) {
+extern "C" GUEST_FUNC(sub_825749D8) {
   SBX_RENDER_QUEUE_FALLBACK(sub_825749D8)
   ctx.r3.u64 = Add(g, At<RenderQueue>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.f1.f64,
                    uint32_t(ctx.lr));
 }
 
 // RenderQueue::Render (slot 5): r4 the device.
-extern "C" REX_FUNC(sub_82576AB8) {
+extern "C" GUEST_FUNC(sub_82576AB8) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82576AB8)
   Render(g, At<RenderQueue>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // RenderQueue::Flip (slot 6)
-extern "C" REX_FUNC(sub_825741E8) {
+extern "C" GUEST_FUNC(sub_825741E8) {
   SBX_RENDER_QUEUE_FALLBACK(sub_825741E8)
   RenderQueueState* state = State(At<RenderQueue>(ctx.r3.u32));
   state->replaying = state->replaying == 0 ? 1 : 0;
 }
 
 // RenderQueue::Recording (slot 7)
-extern "C" REX_FUNC(sub_82574200) {
+extern "C" GUEST_FUNC(sub_82574200) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574200)
   ctx.r3.u64 = AddressOf(Recording(At<RenderQueue>(ctx.r3.u32)));
 }
 
 // RenderQueue::Replaying (slot 8)
-extern "C" REX_FUNC(sub_82574220) {
+extern "C" GUEST_FUNC(sub_82574220) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574220)
   ctx.r3.u64 = AddressOf(Replaying(At<RenderQueue>(ctx.r3.u32)));
 }
 
 // RenderQueue::RenderQueue
-extern "C" REX_FUNC(sub_82576E60) {
+void game::RenderQueueConstruct(Guest& g, RenderQueue* queue) { Construct(g, queue); }
+
+extern "C" GUEST_FUNC(sub_82576E60) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82576E60)
   RenderQueue* queue = At<RenderQueue>(ctx.r3.u32);
-  Construct(g, queue);
+  RenderQueueConstruct(g, queue);
   ctx.r3.u64 = AddressOf(queue);
 }
 
 // RenderQueue::~RenderQueue
-extern "C" REX_FUNC(sub_82576938) {
+void game::RenderQueueDestruct(Guest& g, RenderQueue* queue) { Destruct(g, queue); }
+
+extern "C" GUEST_FUNC(sub_82576938) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82576938)
-  Destruct(g, At<RenderQueue>(ctx.r3.u32));
+  RenderQueueDestruct(g, At<RenderQueue>(ctx.r3.u32));
 }
 
 // RenderQueue's deleting destructor (slot 9): r4 the flags.
-extern "C" REX_FUNC(sub_825769F8) {
+extern "C" GUEST_FUNC(sub_825769F8) {
   SBX_RENDER_QUEUE_FALLBACK(sub_825769F8)
   RenderQueue* queue = At<RenderQueue>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
   Destruct(g, queue);
   if (flags & 1) {
-    g.Call(sub_8258C868, queue);  // operator delete
+    memory::OperatorDelete(g, queue);  // operator delete
   }
   ctx.r3.u64 = AddressOf(queue);
 }
 
 // --- Pass lists and sorting ---
 
-extern "C" REX_FUNC(sub_82574748) {
+extern "C" GUEST_FUNC(sub_82574748) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574748)
   PassListClear(At<PassList>(ctx.r3.u32));
 }
 
 // PassList::Add: r4 and r5 hold the QueuedChunk (chunk, key; sequence, -), r6 the bucket.
-extern "C" REX_FUNC(sub_82574798) {
+extern "C" GUEST_FUNC(sub_82574798) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574798)
   QueuedChunk item;
   item.chunk = uint32_t(ctx.r4.u64 >> 32);
@@ -1122,7 +1099,7 @@ extern "C" REX_FUNC(sub_82574798) {
 }
 
 // PassList::PassList: r4 the capacity, r5 the bucket count.
-extern "C" REX_FUNC(sub_82576620) {
+extern "C" GUEST_FUNC(sub_82576620) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82576620)
   PassList* list = At<PassList>(ctx.r3.u32);
   PassListConstruct(g, list, ctx.r4.u32, ctx.r5.u32);
@@ -1130,7 +1107,7 @@ extern "C" REX_FUNC(sub_82576620) {
 }
 
 // PassList's deleting destructor
-extern "C" REX_FUNC(sub_82576730) {
+extern "C" GUEST_FUNC(sub_82576730) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82576730)
   PassList* list = At<PassList>(ctx.r3.u32);
   PassListDestruct(g, list, ctx.r4.u32);
@@ -1138,20 +1115,20 @@ extern "C" REX_FUNC(sub_82576730) {
 }
 
 // RenderQueue::Partition: r3 the items, r4 low, r5 high, r6 the key getter.
-extern "C" REX_FUNC(sub_82574848) {
+extern "C" GUEST_FUNC(sub_82574848) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574848)
   ctx.r3.u64 = uint64_t(int64_t(
       Partition(g, ctx.r3.u32, int32_t(ctx.r4.u32), int32_t(ctx.r5.u32), ctx.r6.u32)));
 }
 
 // RenderQueue::QuickSort: the same arguments.
-extern "C" REX_FUNC(sub_82576798) {
+extern "C" GUEST_FUNC(sub_82576798) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82576798)
   QuickSort(g, ctx.r3.u32, int32_t(ctx.r4.u32), int32_t(ctx.r5.u32), ctx.r6.u32);
 }
 
 // QueuedChunk::Sequence (the sort's second key; f1)
-extern "C" REX_FUNC(sub_825741C8) {
+extern "C" GUEST_FUNC(sub_825741C8) {
   SBX_RENDER_QUEUE_FALLBACK(sub_825741C8)
   ctx.f1.f64 = double(float(At<QueuedChunk>(ctx.r3.u32)->sequence));
 }
@@ -1159,14 +1136,14 @@ extern "C" REX_FUNC(sub_825741C8) {
 // --- The chunk chain ---
 
 // ChunkChain::Run: r4 the first chunk.
-extern "C" REX_FUNC(sub_82574AA8) {
+extern "C" GUEST_FUNC(sub_82574AA8) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574AA8)
   RenderQueueRunChain(g, At<RenderQueue>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // The chunk kinds' runs: r4 the chunk; each returns the next chunk or 0.
 #define SBX_CHUNK_RUN(name, kind)                  \
-  extern "C" REX_FUNC(name) {                      \
+  extern "C" GUEST_FUNC(name) {                    \
     SBX_RENDER_QUEUE_FALLBACK(name)                \
     ctx.r3.u64 = RunChunk(g, kind, ctx.r4.u32);    \
   }
@@ -1180,7 +1157,7 @@ SBX_CHUNK_RUN(sub_82574470, kChunkInlineLast)
 // --- Single commands: r3 the command's slot; r3 back the extra slots used ---
 
 #define SBX_SINGLE(name, call)                             \
-  extern "C" REX_FUNC(name) {                              \
+  extern "C" GUEST_FUNC(name) {                            \
     SBX_RENDER_QUEUE_FALLBACK(name)                        \
     SingleCommand* command = At<SingleCommand>(ctx.r3.u32); \
     (void)command;                                         \
@@ -1245,15 +1222,18 @@ SBX_SINGLE(sub_825745C0, Callback(g, command))
 // Returns its second argument: the replay table's no-op command (ids 0, 36
 // and 37 of 0x8264EB40 return their first argument word) and other tables'
 // folded copies.
-extern "C" REX_FUNC(sub_82574600) {
+extern "C" GUEST_FUNC(sub_82574600) {
   SBX_RENDER_QUEUE_FALLBACK(sub_82574600)
   (void)g;
   ctx.r3.u64 = ctx.r4.u64;
 }
 
 // PrimitiveDecl::Init: returns 1.
-extern "C" REX_FUNC(sub_825770D8) {
+void game::PrimitiveDeclInit(Guest& g) { PrimitiveDeclarationInit(g); }
+
+// Returns 1.
+extern "C" GUEST_FUNC(sub_825770D8) {
   SBX_RENDER_QUEUE_FALLBACK(sub_825770D8)
-  PrimitiveDeclarationInit(g);
+  PrimitiveDeclInit(g);
   ctx.r3.u64 = 1;
 }

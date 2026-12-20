@@ -45,8 +45,11 @@ REMAP = SOURCE_ASSETS / "REMAP"
 # The launcher's text, one file per language (docs/launcher.md, "Languages").
 LAUNCHER_TEXT = ROOT / "data" / "LAUNCHER"
 
-# The table schema the engine ships with (addresses and layouts, no game data).
+# The table schema the engine ships with (addresses and layouts, no game data),
+# and its corrections for the other disc (deltas over its data).
 TABLES_XML = ROOT / "data" / "TABLES.xml"
+TABLE_CORRECTIONS = ROOT / "data" / "itc_corrections"
+TABLE_KEYS = ROOT / "data" / "KEYS.xml"  # the stock ids' labels the dumps show
 
 # The launcher layout (docs/launcher.md, "Layout"): the launcher at the root,
 # the game folder SBX beside it with the engine, its settings and content.
@@ -140,7 +143,7 @@ def copy_file(source: Path, destination: Path) -> None:
 RELEASE_SETTINGS = """# Shutoko Battle X settings, loaded at every start.
 # Written by the Save button in the F4 menu; safe to edit by hand while the
 # game is closed. One setting per line: name = value (strings in quotes).
-# Launch options (--name=value) and REX_<NAME> variables win over this file.
+# Launch options (--name=value) and SBX_<NAME> variables win over this file.
 
 # Online / General
 online_backend = "eos"
@@ -149,16 +152,18 @@ online_log = true
 
 
 def write_game_folder_files(game_dir: Path) -> None:
-    """Write the game folder's manifest and starting sbx.toml, and copy TABLES.xml."""
+    """Write the game folder's manifest and starting sbx.toml, and copy TABLES.xml, its corrections and KEYS.xml."""
     with (game_dir / "game.xml").open("w", encoding="utf-8", newline="\n") as file:
         file.write(GAME_XML)
 
     copy_file(TABLES_XML, game_dir / "TABLES.xml")
+    copy_tree_contents(TABLE_CORRECTIONS, game_dir / TABLE_CORRECTIONS.name)
+    copy_file(TABLE_KEYS, game_dir / "KEYS.xml")
 
     with (game_dir / "sbx.toml").open("w", encoding="utf-8", newline="\n") as file:
         file.write(RELEASE_SETTINGS)
 
-    print("Wrote game.xml and sbx.toml (online_backend = eos), copied TABLES.xml.")
+    print("Wrote game.xml and sbx.toml (online_backend = eos), copied TABLES.xml, itc_corrections and KEYS.xml.")
 
 
 def copy_eos_config(build_dir: Path, game_dir: Path) -> None:
@@ -188,10 +193,10 @@ def validate_inputs() -> None:
     required_paths = [
         BUILD / "sbx_pc.exe",
         BUILD / "sbx.exe",
-        BUILD / "SDL3rd.dll",
         PATCH_DATA,
         ADDON_DATA,
         TABLES_XML,
+        TABLE_CORRECTIONS,
         LAUNCHER_TEXT,
     ]
 
@@ -206,7 +211,7 @@ def validate_inputs() -> None:
             f"Required paths are missing:\n{details}"
         )
 
-    for name in ("sbx_pc.exe", "sbx.exe", "SDL3rd.dll"):
+    for name in ("sbx_pc.exe", "sbx.exe"):
         if not (BUILD / name).is_file():
             raise FileNotFoundError(f"Not a file: {BUILD / name}")
 
@@ -230,9 +235,8 @@ def package_windows() -> None:
     game_dir = WIN_DIR / GAME_FOLDER
     game_dir.mkdir(parents=True, exist_ok=True)
 
-    # The launcher at the root, with the SDL it opens its window with.
+    # The launcher at the root (SDL is linked in).
     copy_file(BUILD / "sbx.exe", WIN_DIR / "sbx.exe")
-    copy_file(BUILD / "SDL3rd.dll", WIN_DIR / "SDL3rd.dll")
     copy_tree_contents(LAUNCHER_TEXT, WIN_DIR / "LAUNCHER")
 
     # The engine with every DLL beside it, in the game folder.
@@ -447,6 +451,7 @@ def clean_test_directory() -> None:
 
     TEST_GAME.mkdir(parents=True, exist_ok=True)
 
+    # SDL3rd.dll: an older release's (SDL is linked in now).
     for name in ("sbx.exe", "SDL3rd.dll", "LAUNCHER"):
         path = TEST_DIR / name
         if path.exists():
@@ -476,7 +481,6 @@ def deploy_test_build() -> None:
     TEST_GAME.mkdir(parents=True, exist_ok=True)
 
     copy_file(WIN_DIR / "sbx.exe", TEST_DIR / "sbx.exe")
-    copy_file(WIN_DIR / "SDL3rd.dll", TEST_DIR / "SDL3rd.dll")
     copy_tree_contents(WIN_DIR / "LAUNCHER", TEST_DIR / "LAUNCHER")
     copy_tree_contents(WIN_DIR / GAME_FOLDER, TEST_GAME)
 

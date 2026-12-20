@@ -1,5 +1,5 @@
-// The scenery's model lists, scene lights and shape draws/records
-// (--native_scenery_lists). Recorder::RecordObject is here for subtick's
+// The scenery's model lists, scene lights and shape draws/records.
+// Recorder::RecordObject is here for subtick's
 // wrapper; the draws call it through its address so the wrapper runs.
 
 #include <algorithm>
@@ -9,15 +9,18 @@
 #include "game/course_scenery.h"
 #include "game/data_file.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/model.h"
+#include "game/model_animation.h"
 #include "game/race_camera.h"
 #include "game/race_setup.h"
+#include "game/scenery_lists.h"
 #include "game/shader_objects.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "renderer/buffers.h"
+#include "subtick/car_transforms.h"
 
-SBX_SETTING_BOOL(native_scenery_lists, true, "Overrides", "Scene",
-                 "Scenery model lists and draws.");
 
 namespace {
 using game::RecordShapeDepth;
@@ -149,7 +152,6 @@ struct SceneLightConstants {
 };
 GUEST_SIZE(SceneLightConstants, 63 * 16);
 
-bool On() { return SBX_GET(native_scenery_lists); }
 
 // --- Which set list entries are drawn ---
 
@@ -230,7 +232,7 @@ bool IsShapeVisible(Guest& g, Model* model, game::Matrix* view_projection, game:
   product->up.w = 1.0f;
   product->forward.w = 1.0f;
   product->position.w = 1.0f;
-  g.Call(sub_8209BE70, product, world, view_projection);  // Matrix::Multiply
+  game::MatrixMultiply(g, product, world, view_projection);  // Matrix::Multiply
 
   const Vector* rows[4] = {&product->right, &product->up, &product->forward, &product->position};
   float columns[4][4];  // x, y, z, w.
@@ -303,16 +305,16 @@ uint32_t RecordObject(Guest& g, uint32_t view_projection, uint32_t world) {
   g.ctx.fpscr.disableFlushMode();
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
   game::CommandListOpenChunk(g, At<game::CommandList>(list()));
-  CommandHeader* header = At<CommandHeader>(g.Call(sub_82572638, list(), 1u));  // CommandList::AllocateSlots
+  CommandHeader* header = At<CommandHeader>(game::CommandListTake(g, At<game::CommandList>(list()), 1u));  // CommandList::AllocateSlots
   header->command = kSetPixelConstants;
   header->count = 9;
   header->argument = kVertexConstantsC0;
   ObjectConstants* constants =
-      At<ObjectConstants>(g.Call(sub_82572638, list(), 9u));  // CommandList::AllocateSlots
-  g.Call(sub_8209BE70, &constants->world_view_projection, world, view_projection);  // Matrix::Multiply
-  g.Call(sub_820A0E18, &constants->world, world);  // Matrix::Copy
+      At<ObjectConstants>(game::CommandListTake(g, At<game::CommandList>(list()), 9u));  // CommandList::AllocateSlots
+  game::MatrixMultiply(g, &constants->world_view_projection, At<game::Matrix>(world), At<game::Matrix>(view_projection));  // Matrix::Multiply
+  game::MatrixCopy(g, &constants->world, At<game::Matrix>(world));  // Matrix::Copy
   constants->eye = *At<Vector>(kSceneEye);
-  CommandHeader* end = At<CommandHeader>(g.Call(sub_82572638, list(), 1u));  // CommandList::AllocateSlots
+  CommandHeader* end = At<CommandHeader>(game::CommandListTake(g, At<game::CommandList>(list()), 1u));  // CommandList::AllocateSlots
   end->count = 0;
   end->command = kEndCommands;
   end->argument = 0;
@@ -387,12 +389,10 @@ void DrawAtPoint(Guest& g, PointDrawFrame* frame, SceneryModel* model, const Vec
   frame->translation = *position;
   const float angle = point->w * kDegreesToRadians;
   frame->world = kIdentityMatrix;
-  g.ctx.f1.f64 = angle;
-  g.Call(sub_820A68E8, &frame->rotation);                          // Matrix::RotateY
-  g.Call(sub_8209BE70, &frame->world, &frame->world, &frame->rotation);  // Matrix::Multiply
-  g.ctx.f1.f64 = kQuarterTurnBack;
-  g.Call(sub_820A68E8, &frame->rotation);                          // Matrix::RotateY
-  g.Call(sub_8209BE70, &frame->world, &frame->world, &frame->rotation);  // Matrix::Multiply
+  game::MatrixRotationY(g, &frame->rotation, angle);  // Matrix::RotateY
+  game::MatrixMultiply(g, &frame->world, &frame->world, &frame->rotation);  // Matrix::Multiply
+  game::MatrixRotationY(g, &frame->rotation, kQuarterTurnBack);  // Matrix::RotateY
+  game::MatrixMultiply(g, &frame->world, &frame->world, &frame->rotation);  // Matrix::Multiply
   game::MatrixMultiplyTranslation(g, &frame->world, &frame->world, &frame->translation);
   range->near = kPointNear;
   range->far = kPointFar;
@@ -418,7 +418,7 @@ constexpr uint32_t kRenderStateCull = 56;
 // The list is read from [kCommandList] for each slot.
 template <typename T>
 T* SceneSlot(Guest& g) {
-  return At<T>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), 1u));  // CommandList::AllocateSlots
+  return At<T>(game::CommandListTake(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))), 1u));  // CommandList::AllocateSlots
 }
 CommandHeader* SceneCommand(Guest& g, uint32_t id, uint32_t count) {
   CommandHeader* command = SceneSlot<CommandHeader>(g);
@@ -503,14 +503,15 @@ void DrawShape(Guest& g, const ShapeDraw& draw, Model* model, game::Matrix* view
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
   game::CommandListOpenChunk(g, At<game::CommandList>(list()));
   LitQueueEntry* entries[2];
-  entries[0] = At<LitQueueEntry>(g.Call(sub_82572638, list(), 3u));  // CommandList::AllocateSlots
-  entries[1] = At<LitQueueEntry>(g.Call(sub_82572638, list(), 3u));  // CommandList::AllocateSlots
+  entries[0] = At<LitQueueEntry>(game::CommandListTake(g, At<game::CommandList>(list()), 3u));  // CommandList::AllocateSlots
+  entries[1] = At<LitQueueEntry>(game::CommandListTake(g, At<game::CommandList>(list()), 3u));  // CommandList::AllocateSlots
   game::CommandListCloseChunk(At<game::CommandList>(list()));
 
   uint32_t object;
   {
     guest::ReturnAddress from(g, draw.record_object_return);
-    object = g.Call(sub_8257ACD0, model, view_projection, world);  // Recorder::RecordObject (wrapped)
+    object = subtick::RecordObject(g, AddressOf(model), AddressOf(view_projection),
+                                   AddressOf(world));  // Recorder::RecordObject (wrapped)
   }
   const uint32_t lights = RecordSceneLights(g);
   auto depth = [object] { return float(At<ObjectCommand>(object)->world_view_projection.position.z); };
@@ -537,7 +538,7 @@ void DrawShape(Guest& g, const ShapeDraw& draw, Model* model, game::Matrix* view
     return;
   }
   game::CommandListOpenChunk(g, At<game::CommandList>(list()));
-  QueueEntry* entry = At<QueueEntry>(g.Call(sub_82572638, list(), 2u));  // CommandList::AllocateSlots
+  QueueEntry* entry = At<QueueEntry>(game::CommandListTake(g, At<game::CommandList>(list()), 2u));  // CommandList::AllocateSlots
   game::CommandListCloseChunk(At<game::CommandList>(list()));
   if (!GroupHasMaterials(draw, model, shape, 0)) {
     return;
@@ -737,7 +738,7 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
       // Vertex c9-c13. A texture color's track z goes to pixel c67.
       CommandHeader* constants_command = SceneCommand(g, kSetPixelConstants, 5);
       constants_command->argument = kVertexConstantsC9;
-      Vector* constants = At<Vector>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), 5u));  // CommandList::AllocateSlots
+      Vector* constants = At<Vector>(game::CommandListTake(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))), 5u));  // CommandList::AllocateSlots
       for (int32_t t = 0; t < material->texture_count; t++) {
         const int32_t id = material->texture_colors[t];
         if (id != -1) {
@@ -754,15 +755,15 @@ uint32_t SceneryRecordShape(Guest& g, SceneryModel* scenery, uint32_t shape, uin
       }
       constants[4] = material->vertex_color;
       if (material->animation != -1) {
-        g.Call(sub_82586878, &model->tracks[3], &constants[4],
-               int32_t(material->animation));  // TrackSet::ApplyMaterial
+        TrackSetApplyMaterial(&model->tracks[3], reinterpret_cast<guest::f32_be*>(&constants[4]),
+                              int32_t(material->animation));  // TrackSet::ApplyMaterial
       }
       g.CallVirtual(model, 1, shape, index, &constants[4], &frame->blend);  // The model's draw hook
 
       // Pixel c63-c67.
       CommandHeader* pixel_command = SceneCommand(g, kSetPixelConstants, 5);
       pixel_command->argument = kPixelConstantsC63;
-      Vector* pixel = At<Vector>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), 5u));  // CommandList::AllocateSlots
+      Vector* pixel = At<Vector>(game::CommandListTake(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))), 5u));  // CommandList::AllocateSlots
       const Vector texture_z{frame->texture_z[0], frame->texture_z[1], frame->texture_z[2],
                              frame->texture_z[3]};
       pixel[0] = material->color_64;
@@ -921,12 +922,12 @@ void TextureListSet(Guest& g, XPRList* list, uint32_t slot, uint32_t texture) {
   game::PointerVector& items = list->items;
   if (items.first == 0 || slot >= items.Capacity()) {
     const uint32_t room = slot >= 1 ? 1 : 0;
-    g.Call(sub_82579E70, &items, room);  // PointerVector::reserve
-    g.Call(sub_82586A00, kWhereFormat, kSourceFile, kSourceLine);  // The debug print
-    g.Call(sub_82586A00, kReserveMessage);
+    game::PointersReserve(g, &items, room);  // PointerVector::reserve
+    game::DebugPrintf(g, kWhereFormat, kSourceFile, kSourceLine);  // The debug print
+    game::DebugPrintf(g, kReserveMessage);
   }
   if (items.first == 0 || slot >= items.Size()) {
-    g.Call(sub_82579AD8);  // std::_Xran
+    game::ThrowVectorRangeError(g);  // std::_Xran
   }
   *guest::Element<u32_be>(items.first, slot) = texture;
 }
@@ -943,7 +944,7 @@ void ModelListLoad(Guest& g, ModelList* list, DataFile* container) {
   list->models.Reset();
   for (int32_t i = 0; i < count; i++) {
     SceneryModel* model =
-        At<SceneryModel>(g.Call(sub_8258C000, uint32_t(sizeof(SceneryModel))));  // operator new
+        At<SceneryModel>(memory::OperatorNew(g, uint32_t(sizeof(SceneryModel))));  // operator new
     if (model != nullptr) {
       ModelConstruct(g, &model->model);
       model->model.vtable = SceneryModel::kVtable;
@@ -1057,11 +1058,12 @@ void ModelDrawShapeDepth(Guest& g, Model* model, Matrix* view_projection, Matrix
   uint32_t object;
   {
     guest::ReturnAddress from(g, 0x8257C6B4);
-    object = g.Call(sub_8257ACD0, model, view_projection, world);  // Recorder::RecordObject (wrapped)
+    object = subtick::RecordObject(g, AddressOf(model), AddressOf(view_projection),
+                                   AddressOf(world));  // Recorder::RecordObject (wrapped)
   }
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
   game::CommandListOpenChunk(g, At<game::CommandList>(list()));
-  QueueEntry* entry = At<QueueEntry>(g.Call(sub_82572638, list(), 2u));  // CommandList::AllocateSlots
+  QueueEntry* entry = At<QueueEntry>(game::CommandListTake(g, At<game::CommandList>(list()), 2u));  // CommandList::AllocateSlots
   game::CommandListCloseChunk(At<game::CommandList>(list()));
 
   const uint32_t group_index = group != 0 ? 1 : 0;
@@ -1086,7 +1088,7 @@ void PointListDraw(Guest& g, PointList* list, uint32_t entry, uint32_t camera_pa
   PointDrawFrame* frame = At<PointDrawFrame>(stack.Local(0));
   frame->world = kIdentityMatrix;
   frame->translation = Vector{0.0f, 0.0f, 0.0f, 1.0f};
-  g.Call(sub_8258CB90, &frame->view_projection, &At<game::CameraPass>(camera_pass)->view_projection,
+  renderer::Memcpy(g, AddressOf(&frame->view_projection), AddressOf(&At<game::CameraPass>(camera_pass)->view_projection),
          uint32_t(sizeof(game::Matrix)));  // memcpy
   const uint32_t points = *guest::Element<u32_be>(AddressOf(list->point_buffers), entry);
 
@@ -1146,18 +1148,18 @@ void SetBillboardPass(SceneryDrawPass* pass, uint32_t word_0, uint32_t word_4) {
 uint32_t RecordSceneLights(Guest& g) {
   auto list = [] { return uint32_t(*At<u32_be>(kCommandList)); };
   game::CommandListOpenChunk(g, At<game::CommandList>(list()));
-  const uint32_t header_slot = g.Call(sub_82572638, list(), 1u);  // CommandList::AllocateSlots
+  const uint32_t header_slot = game::CommandListTake(g, At<game::CommandList>(list()), 1u);  // CommandList::AllocateSlots
   CommandHeader* header = At<CommandHeader>(header_slot);
   header->command = kSetPixelConstants;
   header->count = 63;
   header->argument = kSceneLightRegisters;
   SceneLightConstants* constants =
-      At<SceneLightConstants>(g.Call(sub_82572638, list(), 63u));  // CommandList::AllocateSlots
-  g.Call(sub_820A0E18, &constants->view, kSceneView);  // Matrix::Copy
+      At<SceneLightConstants>(game::CommandListTake(g, At<game::CommandList>(list()), 63u));  // CommandList::AllocateSlots
+  game::MatrixCopy(g, &constants->view, At<game::Matrix>(kSceneView));  // Matrix::Copy
   constants->eye = *At<Vector>(kSceneEye);
   RecordDirections(g, &constants->directions);
   RecordProjectors(&constants->projectors);
-  CommandHeader* end = At<CommandHeader>(g.Call(sub_82572638, list(), 1u));  // CommandList::AllocateSlots
+  CommandHeader* end = At<CommandHeader>(game::CommandListTake(g, At<game::CommandList>(list()), 1u));  // CommandList::AllocateSlots
   end->count = 0;
   end->command = kEndCommands;
   end->argument = 0;
@@ -1280,7 +1282,7 @@ void SceneryDrawCutoutDepth(Guest& g, SceneryModel* scenery, Matrix* view_projec
   }
   CommandList* list = At<CommandList>(*At<u32_be>(kCommandList));
   CommandListOpenChunk(g, list);
-  QueueEntry* entry = At<QueueEntry>(g.Call(sub_82572638, AddressOf(list), 2u));  // CommandList::AllocateSlots
+  QueueEntry* entry = At<QueueEntry>(CommandListTake(g, list, 2u));  // CommandList::AllocateSlots
   CommandListCloseChunk(list);
 
   CommandListOpenChunk(g, list);
@@ -1392,116 +1394,123 @@ void RecordPrimitiveReset(Guest& g) {
   g.CallVirtual(At<u32_be>(*At<u32_be>(kRenderQueue)), RenderQueueSlots::kSubmit, header, 0u);
 }
 
+uint32_t AnimationSetCurrentFrame(AnimationSet* set, uint32_t animation) {
+  return AddressOf(::CurrentFrame(set, animation));
+}
+
+int32_t RaceCourseLayout(Guest& g) { return ::CourseLayout(g); }
+
+bool ModelIsShapeVisible(Guest& g, Model* model, Matrix* view_projection, Matrix* world,
+                         uint32_t shape) {
+  return ::IsShapeVisible(g, model, view_projection, world, shape);
+}
+
 }  // namespace game
 
 #define SBX_SCENERY_LISTS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                     \
-  if (!On()) {                             \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   Guest g(ctx, base);
 
 // SceneryModel::ResetDrawState: r3 the model. Returns it.
-extern "C" REX_FUNC(sub_82145338) {
+extern "C" GUEST_FUNC(sub_82145338) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82145338)
   game::SceneryModelResetDrawState(At<SceneryModel>(ctx.r3.u32));
 }
 
 // ModelList::Load: r3 the list, r4 the container.
-extern "C" REX_FUNC(sub_82146CD0) {
+extern "C" GUEST_FUNC(sub_82146CD0) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82146CD0)
   game::ModelListLoad(g, At<ModelList>(ctx.r3.u32), At<game::DataFile>(ctx.r4.u32));
 }
 
 // ModelList::LoadPoints: r3 the point list, r4 the container.
-extern "C" REX_FUNC(sub_82146DD0) {
+extern "C" GUEST_FUNC(sub_82146DD0) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82146DD0)
   game::PointListLoad(g, At<PointList>(ctx.r3.u32), At<game::DataFile>(ctx.r4.u32));
 }
 
 // ModelList::Release: r3 the list.
-extern "C" REX_FUNC(sub_82146848) {
+extern "C" GUEST_FUNC(sub_82146848) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82146848)
   game::ModelListRelease(g, At<ModelList>(ctx.r3.u32));
 }
 
 // Race::CourseLayout: no arguments.
-extern "C" REX_FUNC(sub_8228C7F0) {
+extern "C" GUEST_FUNC(sub_8228C7F0) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8228C7F0)
-  ctx.r3.s64 = CourseLayout(g);
+  ctx.r3.s64 = game::RaceCourseLayout(g);
 }
 
 // ModelList::IsBEntryOn: r3 the list (not read), r4 the entry.
-extern "C" REX_FUNC(sub_821460E0) {
+extern "C" GUEST_FUNC(sub_821460E0) {
   SBX_SCENERY_LISTS_FALLBACK(sub_821460E0)
   ctx.r3.u64 = game::ModelListIsBEntryOn(ctx.r4.u32);
 }
 
 // ModelList::IsCEntryOn: r3 the list (not read), r4 the entry.
-extern "C" REX_FUNC(sub_821461E8) {
+extern "C" GUEST_FUNC(sub_821461E8) {
   SBX_SCENERY_LISTS_FALLBACK(sub_821461E8)
   const uint32_t entry = ctx.r4.u32;
   ctx.r3.u64 = game::ModelListIsCEntryOn(g, entry);
 }
 
 // PointList::IsEntryOn: r3 the list (not read), r4 the entry.
-extern "C" REX_FUNC(sub_821463A8) {
+extern "C" GUEST_FUNC(sub_821463A8) {
   SBX_SCENERY_LISTS_FALLBACK(sub_821463A8)
   ctx.r3.u64 = game::PointListIsEntryOn(ctx.r4.s32);
 }
 
 // AnimationSet::CurrentFrame: r3 the set, r4 the animation. 0 for none.
-extern "C" REX_FUNC(sub_82145410) {
+extern "C" GUEST_FUNC(sub_82145410) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82145410)
-  ctx.r3.u64 = AddressOf(CurrentFrame(At<AnimationSet>(ctx.r3.u32), ctx.r4.u32));
+  ctx.r3.u64 = game::AnimationSetCurrentFrame(At<AnimationSet>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // TextureProvider::Set (vtable slot 4): r3 the list, r4 the slot, r5 the
 // texture.
-extern "C" REX_FUNC(sub_8257A018) {
+extern "C" GUEST_FUNC(sub_8257A018) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257A018)
   TextureListSet(g, At<XPRList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // VertexDeclarations::ForDepth: r3 the stream type.
-extern "C" REX_FUNC(sub_8256F4F0) {
+extern "C" GUEST_FUNC(sub_8256F4F0) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8256F4F0)
   ctx.r3.u64 = DepthDeclaration(ctx.r3.u32);
 }
 
 // PassDescription::Set (only SetBillboardPass's tail call): r3 the pass,
 // r4 and r6 its two billboard words (r5 unused).
-extern "C" REX_FUNC(sub_8209BE60) {
+extern "C" GUEST_FUNC(sub_8209BE60) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8209BE60)
   game::SetBillboardPass(At<SceneryDrawPass>(ctx.r3.u32), ctx.r4.u32, ctx.r6.u32);
 }
 
 // PassDescription::SetBillboardPass: r3 the pass, r4 and r6 its two words.
 // Returns r3.
-extern "C" REX_FUNC(sub_82146EF8) {
+extern "C" GUEST_FUNC(sub_82146EF8) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82146EF8)
   game::SetBillboardPass(At<SceneryDrawPass>(ctx.r3.u32), ctx.r4.u32, ctx.r6.u32);
 }
 
 // SceneLights::RecordProjectors: r3 the record. Returns it.
-extern "C" REX_FUNC(sub_8256F6D8) {
+extern "C" GUEST_FUNC(sub_8256F6D8) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8256F6D8)
   RecordProjectors(At<ProjectorRecord>(ctx.r3.u32));
 }
 
 // Model::IsShapeVisible: r3 the model, r4 the view-projection, r5 the
 // world matrix, r6 the shape.
-extern "C" REX_FUNC(sub_8257AAE0) {
+extern "C" GUEST_FUNC(sub_8257AAE0) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257AAE0)
-  ctx.r3.u64 = IsShapeVisible(g, At<Model>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32),
-                              At<game::Matrix>(ctx.r5.u32), ctx.r6.u32);
+  ctx.r3.u64 = game::ModelIsShapeVisible(g, At<Model>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32),
+                                         At<game::Matrix>(ctx.r5.u32), ctx.r6.u32);
 }
 
 // Model::DrawShapeDepth: r3 the model, r4 the view-projection, r5 the
 // world matrix, r6 the shape, r7 the group (a byte), r8 a material mask, r9
 // a flag (both for Model::RecordShapeDepth).
-extern "C" REX_FUNC(sub_8257C660) {
+extern "C" GUEST_FUNC(sub_8257C660) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257C660)
   game::ModelDrawShapeDepth(g, At<Model>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32),
                             At<game::Matrix>(ctx.r5.u32), ctx.r6.u32, uint8_t(ctx.r7.u32), ctx.r8.u32,
@@ -1509,7 +1518,7 @@ extern "C" REX_FUNC(sub_8257C660) {
 }
 
 // PointList::Draw: r3 the point list, r4 the entry, r5 the camera pass.
-extern "C" REX_FUNC(sub_821468E8) {
+extern "C" GUEST_FUNC(sub_821468E8) {
   SBX_SCENERY_LISTS_FALLBACK(sub_821468E8)
   game::PointListDraw(g, At<PointList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
@@ -1517,7 +1526,7 @@ extern "C" REX_FUNC(sub_821468E8) {
 // Model::RecordShapeDepth: r3 the model, r4 the shape, r5 the group, r7 a
 // material mask, r8 the alpha flag (a byte). Returns the chunk's first
 // slot, or 0.
-extern "C" REX_FUNC(sub_8257BA38) {
+extern "C" GUEST_FUNC(sub_8257BA38) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257BA38)
   ctx.r3.u64 = RecordShapeDepth(g, At<Model>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r7.u32,
                                 ctx.r8.u32);
@@ -1527,7 +1536,7 @@ extern "C" REX_FUNC(sub_8257BA38) {
 // world matrix, r6 the shape, r7 whether to draw the depth pass too, r8 an
 // optional pixel c76, r9 an optional range for vertex c86, r10 an offset
 // added to the shared shader pair.
-extern "C" REX_FUNC(sub_82146618) {
+extern "C" GUEST_FUNC(sub_82146618) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82146618)
   game::SceneryModelDrawShape(g, At<SceneryModel>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32),
                               At<game::Matrix>(ctx.r5.u32), ctx.r6.u32, ctx.r7.u32,
@@ -1537,7 +1546,7 @@ extern "C" REX_FUNC(sub_82146618) {
 // Model::DrawShape: r3 the model, r4 the view-projection, r5 the world
 // matrix, r6 the shape, r7 the depth pass too, r8 and r9 to
 // Model::RecordShape.
-extern "C" REX_FUNC(sub_8257C430) {
+extern "C" GUEST_FUNC(sub_8257C430) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257C430)
   game::ModelDrawShape(g, At<Model>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32),
                        At<game::Matrix>(ctx.r5.u32), ctx.r6.u32, ctx.r7.u32, At<Vector>(ctx.r8.u32),
@@ -1545,7 +1554,7 @@ extern "C" REX_FUNC(sub_8257C430) {
 }
 
 // SceneLights::RecordDirections: r3 the constants (35 vectors).
-extern "C" REX_FUNC(sub_82571500) {
+extern "C" GUEST_FUNC(sub_82571500) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82571500)
   RecordDirections(g, At<DirectionConstants>(ctx.r3.u32));
 }
@@ -1554,7 +1563,7 @@ extern "C" REX_FUNC(sub_82571500) {
 // whether to set the shaders, r7 an optional pixel c76, r8 an optional
 // range for vertex c86, r9 an offset to the shared shader pair. Returns the
 // chunk's first slot, or 0.
-extern "C" REX_FUNC(sub_82145460) {
+extern "C" GUEST_FUNC(sub_82145460) {
   SBX_SCENERY_LISTS_FALLBACK(sub_82145460)
   ctx.r3.u64 = SceneryRecordShape(g, At<SceneryModel>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                                   ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32);
@@ -1562,26 +1571,17 @@ extern "C" REX_FUNC(sub_82145460) {
 
 // Recorder::RecordSceneLights: r3 the model, r4 the world matrix (neither
 // read). Returns the command's first slot.
-extern "C" REX_FUNC(sub_8257AD90) {
+extern "C" GUEST_FUNC(sub_8257AD90) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8257AD90)
   ctx.r3.u64 = RecordSceneLights(g);
 }
 
-// Recorder::RecordObject (sub_8257ACD0): r3 the model (not read), r4 the
-// view-projection, r5 the world matrix. Returns the command's first slot.
-// Called from subtick's wrapper (subtick/car_transforms.cpp), which reads
-// the caller (lr) first.
-void hooks::NativeSceneryLists_RecordObject(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8257ACD0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.r3.u64 = RecordObject(g, ctx.r4.u32, ctx.r5.u32);
+uint32_t game::RecorderRecordObject(Guest& g, uint32_t view_projection, uint32_t world) {
+  return ::RecordObject(g, view_projection, world);
 }
 
 // FramePasses::RecordPrimitiveReset
-extern "C" REX_FUNC(sub_8256F510) {
+extern "C" GUEST_FUNC(sub_8256F510) {
   SBX_SCENERY_LISTS_FALLBACK(sub_8256F510)
   game::RecordPrimitiveReset(g);
 }

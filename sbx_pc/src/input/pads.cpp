@@ -19,14 +19,9 @@
 #include <string>
 #include <vector>
 
-SBX_SETTING_BOOL(sbx_input, false, "Overrides", "System",
-                 "SBX's input: SDL gamepads and the keyboard answer the game's input calls in "
-                 "place of ReXGlue's input system.",
-                 sbx::kRestart);
-// The names and places ReXGlue's cvars had; base/log_sdk.cpp hands them on to
-// the SDK, whose input system reads them while --sbx_input is off.
-SBX_SETTING_BOOL(guide_button, false, "ReXGlue", "Input", "Enable guide button pass-through");
-SBX_SETTING_STRING(hid_mappings_file, "gamecontrollerdb.txt", "ReXGlue", "Input",
+// The names the SDK's cvars had (old settings files keep working).
+SBX_SETTING_BOOL(guide_button, false, "Game", "Input", "Enable guide button pass-through");
+SBX_SETTING_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Game", "Input",
                    "Path to SDL gamecontroller mappings file", sbx::kRestart);
 
 namespace input {
@@ -344,10 +339,7 @@ void MergeInto(State& into, const State& from) {
 }  // namespace detail
 
 void Start() {
-  g_enabled = SBX_GET(sbx_input);
-  if (!g_enabled) {
-    return;
-  }
+  g_enabled = true;
   // Before the subsystem starts, so the pads already plugged in are seen.
   SDL_AddEventWatch(WatchEvents, nullptr);
   if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -368,10 +360,6 @@ void Start() {
   SBX_LOG_INFO("input: SBX's input answers the game (SDL {}.{}.{}), keyboard {}",
                SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_MICRO_VERSION,
                detail::KeyboardOn() ? "on" : "off");
-}
-
-bool Enabled() {
-  return g_enabled;
 }
 
 uint32_t GetState(uint32_t user, uint32_t flags, State* state) {

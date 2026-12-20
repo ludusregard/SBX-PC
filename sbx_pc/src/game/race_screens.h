@@ -62,6 +62,25 @@ bool MenuListStartPressed(guest::Guest& g, const MenuList* list);
 bool MenuListPressed166(guest::Guest& g, const MenuList* list);
 bool MenuListFired(guest::Guest& g, const MenuList* list, uint32_t action);
 void MenuListUpdate(guest::Guest& g, MenuList* list);
+// Selection, SetSelection (the old one kept as the previous), SetEnabled and
+// IsEnabled (race_screens.cpp: sub_8242B828, sub_822099C8, sub_822099A8,
+// sub_822099B8).
+uint32_t MenuListSelection(const MenuList* list);
+void MenuListSetSelection(MenuList* list, uint32_t row);
+void MenuListSetEnabled(MenuList* list, uint32_t row, uint32_t enabled);
+uint32_t MenuListIsEnabled(const MenuList* list, uint32_t row);
+
+// MenuList::Release (sub_82209958, race_hud_object.cpp): its enabled flags freed.
+void ReleaseMenuList(guest::Guest& g, MenuList* list);
+
+// The race dialog and system link flags (race_hud_object.cpp): the dialog's
+// confirmed flag set (sub_8220FA68), the online match freed (sub_8220FA80),
+// whether the system link's results are ready (sub_8220FC18, 1 or 0; the
+// flags of what isn't set) and the results done (sub_8220FCA0).
+void RaceDialogSetConfirmed();
+void RaceFreeOnlineMatch(guest::Guest& g);
+uint32_t SystemLinkResultsReady(guest::Guest& g);
+void SystemLinkResultsDone();
 
 // ScreenPages::Init, Go and Finish (sub_82209840, sub_82209810, sub_822097D0):
 // Init shows `page`; Go shows `page` now when `step` is -1, else runs `step`
@@ -104,6 +123,8 @@ void RestoreScreenNode(guest::Guest& g, uint32_t movie, int32_t group, int32_t i
 // The UI movie with that id (UiMovies::Find; a missing id gives the table's
 // stand-in word).
 uint32_t ScreenMovieById(uint32_t id);
+// RaceScreens::RunMovie18 (sub_82209790): UI movie 18 run; its answer.
+uint32_t RunMovie18(guest::Guest& g);
 // MenuList::Init with the menus' actions (down, up, left, right, accept and
 // cancel; the last two on the caller's frame, `frame_bytes` the original's).
 void InitScreenList(guest::Guest& g, MenuList* list, uint32_t count, uint32_t shown,
@@ -200,6 +221,7 @@ void AfterRaceMenuOpen(guest::Guest& g, AfterRaceScreen* screen, uint32_t kind, 
 uint32_t AfterRaceMenuUpdate(guest::Guest& g);
 void AfterRaceMenuDraw(guest::Guest& g, AfterRaceScreen* screen);
 bool AfterRaceMenuNotOnList();
+void AfterRaceMenuClose(guest::Guest& g);  // sub_82218140
 
 // ---- The race dialog (race_dialog.cpp): UI movie 14's question and notices
 
@@ -396,6 +418,8 @@ struct EventImage {
   u32_be unknown_12;  // The image's XPR (24 bytes).
 };
 GUEST_SIZE(EventImage, 16);
+// Type2Hub::FreeImage (sub_82259330, type2_hub.cpp): also today's event's.
+void Type2HubFreeImage(guest::Guest& g, EventImage* image);
 
 
 // ---- The results screens of race kinds 1, 2, 4 and 6 (race_result_screens.cpp)
@@ -431,6 +455,16 @@ struct SplitResults {
 GUEST_OFFSET(SplitResults, movie, 8);
 GUEST_OFFSET(SplitResults, pages, 12);
 GUEST_SIZE(SplitResults, 40);
+
+// RaceResults::Open (sub_8221D518), Update (1 once done; sub_8221D4B8) and
+// Draw (sub_8221D358).
+void RaceResultsOpen(guest::Guest& g, RaceResults* results, const RaceResultsRecord* record);
+uint32_t RaceResultsUpdate(guest::Guest& g, RaceResults* results);
+void RaceResultsDraw(guest::Guest& g, RaceResults* results);
+// SplitResults::Open (sub_8221DBA0), Update (sub_8221DB40) and Draw (sub_8221DC30).
+void SplitResultsOpen(guest::Guest& g, SplitResults* split, uint32_t outcome, uint32_t mode);
+uint32_t SplitResultsUpdate(guest::Guest& g, SplitResults* split);
+void SplitResultsDraw(guest::Guest& g, SplitResults* split);
 
 // What RaceHudMachine::ShowLinkResults hands Kind6Menu::Open (24 bytes, copied
 // whole).

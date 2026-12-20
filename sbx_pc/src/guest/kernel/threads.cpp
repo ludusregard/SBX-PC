@@ -167,33 +167,33 @@ void RemoveEntry(uint32_t entry) {
 }
 
 // A spin lock in guest memory taken at the dispatch level by the thread
-// whose registers are `ctx` (its processor block owns it meanwhile).
+// whose processor block is `processor` (it owns the lock meanwhile).
 class GuestSpinLock {
  public:
-  GuestSpinLock(const PPCContext& ctx, uint32_t lock) : ctx_(ctx), lock_(lock) {
-    level_ = RaiseInterruptLevel(ctx_, kDispatchLevel);
-    AcquireSpinLock(ctx_, lock_);
+  GuestSpinLock(ProcessorBlock* processor, uint32_t lock) : processor_(processor), lock_(lock) {
+    level_ = RaiseInterruptLevel(processor_, kDispatchLevel);
+    AcquireSpinLock(processor_, lock_);
   }
   ~GuestSpinLock() { Release(); }
   void Release() {
     if (held_) {
       ReleaseSpinLock(lock_);
       if (level_ < kDispatchLevel) {
-        LowerInterruptLevel(ctx_, level_);
+        LowerInterruptLevel(processor_, level_);
       }
       held_ = false;
     }
   }
   void Retake() {
-    level_ = RaiseInterruptLevel(ctx_, kDispatchLevel);
-    AcquireSpinLock(ctx_, lock_);
+    level_ = RaiseInterruptLevel(processor_, kDispatchLevel);
+    AcquireSpinLock(processor_, lock_);
     held_ = true;
   }
   GuestSpinLock(const GuestSpinLock&) = delete;
   GuestSpinLock& operator=(const GuestSpinLock&) = delete;
 
  private:
-  const PPCContext& ctx_;
+  ProcessorBlock* processor_;
   uint32_t lock_;
   uint8_t level_ = 0;
   bool held_ = true;
@@ -223,14 +223,10 @@ void SetProcessor(Thread& thread, uint8_t processor) {
 
 // --- Calling guest code ---
 
-// Through SBX's call table where it has the address, else ReXGlue's table.
+// Through SBX's call table.
 void CallGuest(PPCContext& ctx, uint8_t* base, uint32_t address) {
   if (const sbx::call_table::Entry* entry = sbx::call_table::Find(address)) {
     entry->function(ctx, base);
-    return;
-  }
-  if (PPCFunc* function = thread_link::SdkFunction(address)) {
-    function(ctx, base);
     return;
   }
   SBX_LOG_ERROR("kernel: a thread's call to 0x{:08X}: no function there; the game can't go on",
@@ -261,7 +257,7 @@ void DropQueuedCalls(Thread& thread) {
   KernelThread* object = ObjectFor(thread);
   for (int mode = 1; mode >= 0; --mode) {
     const uint32_t head = AddressOf(&object->apc_lists[mode]);
-    GuestSpinLock lock(*thread.ctx, AddressOf(&object->apc_lock));
+    GuestSpinLock lock(CurrentProcessor(*thread.ctx), AddressOf(&object->apc_lock));
     object->may_queue_apcs = 0;
     while (Link(head)->next != head) {
       const uint32_t link = Link(head)->next;
@@ -340,15 +336,14 @@ void LinkIntoProcess(Thread& thread, uint32_t process_address) {
   KernelProcess* process = At<KernelProcess>(process_address);
   object->process_type = process->process_type;
   object->process_type_copy = process->process_type;
-  PPCContext owner{};
-  owner.r13.u64 = thread.processor_block;
-  GuestSpinLock lock(owner, AddressOf(&process->thread_list_lock));
+  GuestSpinLock lock(At<ProcessorBlock>(thread.processor_block),
+                     AddressOf(&process->thread_list_lock));
   InsertTail(AddressOf(&process->thread_list_next), AddressOf(&object->process_link_next));
   process->thread_count = process->thread_count + 1;
 }
 
-// `owner` the registers whose processor block holds the list's lock.
-void UnlinkFromProcess(Thread& thread, const PPCContext& owner) {
+// `owner` the processor block that holds the list's lock.
+void UnlinkFromProcess(Thread& thread, ProcessorBlock* owner) {
   KernelThread* object = ObjectFor(thread);
   KernelProcess* process = At<KernelProcess>(object->process);
   if (process == nullptr) {
@@ -505,9 +500,7 @@ Created Make(const CreateParameters& parameters, uint32_t stack_size, uint32_t p
   created.thread = thread;
   if (!StartHostThread(thread)) {
     SBX_LOG_ERROR("kernel: the host wouldn't start a thread");
-    PPCContext owner{};
-    owner.r13.u64 = thread->processor_block;
-    UnlinkFromProcess(*thread, owner);
+    UnlinkFromProcess(*thread, At<ProcessorBlock>(thread->processor_block));
     thread_link::FreeStack(thread->stack);
     {
       std::lock_guard lock(handles::Lock());
@@ -522,8 +515,6 @@ Created Make(const CreateParameters& parameters, uint32_t stack_size, uint32_t p
 }
 
 }  // namespace
-
-bool On() { return Answers(Group::kThreads); }
 
 Created Create(const CreateParameters& parameters) {
   uint32_t process = thread_link::TitleProcess();
@@ -551,7 +542,7 @@ void ExitCurrent(uint32_t exit_code) {
     object->exit_status = exit_code;
   }
   WakeWaiters();
-  UnlinkFromProcess(*thread, *thread->ctx);
+  UnlinkFromProcess(*thread, CurrentProcessor(*thread->ctx));
   // The stack belongs to the thread's run, not its handles.
   thread_link::FreeStack(thread->stack);
   thread->stack = {};
@@ -562,6 +553,10 @@ void ExitCurrent(uint32_t exit_code) {
 Thread* Current() { return current; }
 
 PPCContext& ContextOf(Thread& thread) { return *thread.ctx; }
+
+ProcessorBlock* ProcessorOf(const Thread& thread) {
+  return At<ProcessorBlock>(thread.processor_block);
+}
 
 uint32_t ObjectOf(const Thread& thread) { return thread.object; }
 
@@ -650,7 +645,7 @@ uint32_t SetAffinity(Thread& thread, uint32_t affinity) {
   return previous;
 }
 
-bool QueueUserCall(const PPCContext& caller, Thread& thread, uint32_t routine, uint32_t context,
+bool QueueUserCall(ProcessorBlock* caller, Thread& thread, uint32_t routine, uint32_t context,
                    uint32_t argument1, uint32_t argument2) {
   const uint32_t record = memory_link::AllocateKernelBlock(sizeof(QueuedCall));
   if (record == 0) {
@@ -700,7 +695,7 @@ bool RunUserCalls(Thread& thread) {
   KernelThread* object = ObjectFor(thread);
   const uint32_t head = UserList(thread);
   bool ran = false;
-  GuestSpinLock lock(*thread.ctx, AddressOf(&object->apc_lock));
+  GuestSpinLock lock(CurrentProcessor(*thread.ctx), AddressOf(&object->apc_lock));
   while (Link(head)->next != head && object->apc_disable_count == 0) {
     const uint32_t link = Link(head)->next;
     const uint32_t record = link - uint32_t(offsetof(QueuedCall, link_next));

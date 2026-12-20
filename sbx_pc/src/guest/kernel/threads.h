@@ -1,4 +1,4 @@
-// SBX's guest threads (--sbx_kernel_threads): every thread the game makes is a
+// SBX's guest threads: every thread the game makes is a
 // host thread of SBX's with a guest stack, a processor block (r13) and a
 // thread object in guest memory, laid out as ReXGlue's kernel lays them out,
 // and a handle in SBX's own range.
@@ -6,9 +6,7 @@
 // - Creation (ExCreateThread): the stack from guest memory's stack range, a
 //   guard page each side, filled with 0xBE; the thread object, its processor
 //   block and its local slots from the kernel's blocks; linked into its
-//   process's thread list (ReXGlue's title process while ReXGlue still makes
-//   threads of its own). The start routine runs through SBX's call table
-//   where it has an entry, else ReXGlue's function table.
+//   process's thread list. The start routine runs through SBX's call table.
 // - Handles: in SBX's one table (handles.h), counted as ReXGlue counts them.
 // - Exit (ExTerminateThread, or the start routine returning): its queued calls
 //   are dropped, the object is signalled under the dispatch lock (waits on it
@@ -19,9 +17,6 @@
 // - Suspension: a thread made suspended waits before its first step; a thread
 //   that suspends itself waits until another resumes it; another running
 //   thread stops at its next wait or delay (the console stops it at once).
-//
-// While ReXGlue is linked each thread also carries ReXGlue's per-thread state
-// (thread_link.h), so ReXGlue's answers that still run find its registers.
 
 #pragma once
 
@@ -31,6 +26,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+
+namespace game {
+struct ProcessorBlock;
+}  // namespace game
 
 namespace guest::kernel::threads {
 
@@ -64,10 +63,6 @@ GUEST_SIZE(QueuedCall, 40);
 struct Thread;
 using ThreadRef = std::shared_ptr<Thread>;
 
-// Whether SBX makes and answers the threads (the setting, with sync and TLS
-// on; read once).
-bool On();
-
 // A function the main thread runs in place of a start routine.
 using HostEntry = std::function<void(PPCContext& ctx, uint8_t* base)>;
 
@@ -100,6 +95,8 @@ Created Create(const CreateParameters& parameters);
 Thread* Current();
 // Its registers (the context guest code runs on).
 PPCContext& ContextOf(Thread& thread);
+// Its processor block (its r13).
+game::ProcessorBlock* ProcessorOf(const Thread& thread);
 uint32_t ObjectOf(const Thread& thread);
 uint32_t IdOf(const Thread& thread);
 
@@ -137,10 +134,10 @@ int32_t SetBasePriority(Thread& thread, int32_t increment);
 uint32_t SetAffinity(Thread& thread, uint32_t affinity);
 
 // Queued calls. QueueUserCall adds one to the thread's user list (false when
-// the thread takes none); `caller` is the calling thread's registers (its
-// processor block owns the list's lock meanwhile).
-bool QueueUserCall(const PPCContext& caller, Thread& thread, uint32_t routine, uint32_t context,
-                   uint32_t argument1, uint32_t argument2);
+// the thread takes none); `caller` is the calling thread's processor block
+// (it owns the list's lock meanwhile).
+bool QueueUserCall(game::ProcessorBlock* caller, Thread& thread, uint32_t routine,
+                   uint32_t context, uint32_t argument1, uint32_t argument2);
 bool HasUserCalls(const Thread& thread);
 // Runs the calling thread's user calls (at an alertable wait); true when any ran.
 bool RunUserCalls(Thread& thread);

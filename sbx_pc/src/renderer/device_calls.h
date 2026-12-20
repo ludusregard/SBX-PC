@@ -1,13 +1,10 @@
-// The graphics library's state calls, answered by renderer::device
-// (--native_device): the render and sampler states, the blend controls,
+// The graphics library's state calls, answered by renderer::device:
+// the render and sampler states, the blend controls,
 // textures, shaders and declarations, streams and indices, shader constants,
 // render targets and the depth surface, the viewport and scissor, and their
 // getters. The device writes the device object's words (device_object.h) as
 // the library's setters did, without running them, and keeps its own state
-// (device.h). With --device_compare (or --native_device off) these call the
-// library's entry point instead (renderer/state_hooks.cpp), which runs the
-// library's own setter (and with the compare tells the device, which
-// compares its state with the library's at each draw).
+// (device.h).
 //
 // The game's calls reach these through the library's entry points; the
 // replay's and the render queue's handlers call them directly.

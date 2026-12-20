@@ -1,4 +1,4 @@
-// SBX's memory calls (--sbx_memory): virtual pages (NtAllocateVirtualMemory,
+// SBX's memory calls: virtual pages (NtAllocateVirtualMemory,
 // NtFreeVirtualMemory, NtQueryVirtualMemory), physical pages
 // (MmAllocatePhysicalMemoryEx, MmFreePhysicalMemory, MmGetPhysicalAddress,
 // MmQueryAddressProtect, MmQueryAllocationSize), the cache lock
@@ -102,6 +102,8 @@ struct MemoryInformation {
   u32_be type;
 };
 GUEST_SIZE(MemoryInformation, 28);
+
+}  // namespace
 
 // NtAllocateVirtualMemory: reserves and/or commits virtual pages at
 // [base_out] (0 picks a place) for [size_out] bytes; both words get what was
@@ -348,52 +350,7 @@ uint32_t ImageHeaderField(uint32_t header, uint32_t key) {
   return 0;
 }
 
-// --- The imports: arguments from the guest registers, answers in r3 ---
+uint32_t LockCache() { return 0; }
+void UnlockCache() {}
 
-void AnswerAllocateVirtualMemory(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = AllocateVirtualMemory(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
-}
-void AnswerFreeVirtualMemory(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = FreeVirtualMemory(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
-}
-void AnswerQueryVirtualMemory(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = QueryVirtualMemory(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
-}
-void AnswerAllocatePhysicalMemoryEx(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = AllocatePhysicalMemory(ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32);
-}
-void AnswerFreePhysicalMemory(PPCContext& ctx, uint8_t*) { FreePhysicalMemory(ctx.r4.u32); }
-void AnswerGetPhysicalAddress(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = PhysicalAddress(ctx.r3.u32);
-}
-void AnswerQueryAddressProtect(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = AddressProtect(ctx.r3.u32);
-}
-void AnswerQueryAllocationSize(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = AllocationSize(ctx.r3.u32);
-}
-// The L2 cache lock: the host's caches need none.
-void AnswerLockL2(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 0; }
-void AnswerUnlockL2(PPCContext&, uint8_t*) {}
-void AnswerImageHeaderField(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = ImageHeaderField(ctx.r3.u32, ctx.r4.u32);
-}
-
-}  // namespace
 }  // namespace guest::kernel
-
-using guest::kernel::Group;
-
-SBX_KERNEL_IMPORT(NtAllocateVirtualMemory, Group::kMemory,
-                  guest::kernel::AnswerAllocateVirtualMemory)
-SBX_KERNEL_IMPORT(NtFreeVirtualMemory, Group::kMemory, guest::kernel::AnswerFreeVirtualMemory)
-SBX_KERNEL_IMPORT(NtQueryVirtualMemory, Group::kMemory, guest::kernel::AnswerQueryVirtualMemory)
-SBX_KERNEL_IMPORT(MmAllocatePhysicalMemoryEx, Group::kMemory,
-                  guest::kernel::AnswerAllocatePhysicalMemoryEx)
-SBX_KERNEL_IMPORT(MmFreePhysicalMemory, Group::kMemory, guest::kernel::AnswerFreePhysicalMemory)
-SBX_KERNEL_IMPORT(MmGetPhysicalAddress, Group::kMemory, guest::kernel::AnswerGetPhysicalAddress)
-SBX_KERNEL_IMPORT(MmQueryAddressProtect, Group::kMemory, guest::kernel::AnswerQueryAddressProtect)
-SBX_KERNEL_IMPORT(MmQueryAllocationSize, Group::kMemory, guest::kernel::AnswerQueryAllocationSize)
-SBX_KERNEL_IMPORT(KeLockL2, Group::kMemory, guest::kernel::AnswerLockL2)
-SBX_KERNEL_IMPORT(KeUnlockL2, Group::kMemory, guest::kernel::AnswerUnlockL2)
-SBX_KERNEL_IMPORT(RtlImageXexHeaderField, Group::kMemory, guest::kernel::AnswerImageHeaderField)

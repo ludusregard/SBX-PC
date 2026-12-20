@@ -6,14 +6,18 @@
 #include <cstdint>
 #include <filesystem>
 
-namespace rex::system {
-class IInputSystem;
+namespace guest {
+struct Guest;
 }
 
 namespace hooks {
 
-// Start-up (SbxApp::OnPostSetup).
-void IntroMovie_Setup(const std::filesystem::path& data_root, rex::system::IInputSystem* input);
+// Splash::Run (sub_8221EC18): `step` the splash step; with --skip_splash
+// handed over at once.
+void SplashRun(guest::Guest& g, uint32_t step);
+
+// Start-up (app/main.cpp).
+void IntroMovie_Setup(const std::filesystem::path& data_root);
 
 // Main thread, from UiMovies::Open and UiMovie::Play/PlayNamed. The title
 // screen's movie starting the first time starts the intro.

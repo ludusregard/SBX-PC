@@ -241,7 +241,7 @@ bool Install(Source& source, const Identified& identified, const std::filesystem
   bool wanted = options.only.empty();
   bool image = options.only.empty();
   for (const std::string& path : options.only) {
-    const bool image_file = path == kImageMapFile || path.starts_with(std::string(kImageTablesFolder) + "/");
+    const bool image_file = path.starts_with("IMAGE/") || path.starts_with(std::string(kImageTablesFolder) + "/");
     wanted = wanted || image_file || path.starts_with("ACHIEVEMENTS/");
     image = image || image_file;
   }
@@ -258,19 +258,22 @@ bool Install(Source& source, const Identified& identified, const std::filesystem
       const auto path = ImageTranslationPath(game_folder / PathFromUtf8(options.content), build);
       std::ifstream in(path, std::ios::binary);
       const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      if (!in && text.empty()) {
-        error = "the install table for " + std::string(build.name) + " is missing (" + Utf8(path) +
-                ", shipped with the engine)";
-        return false;
+      // Without the install table: the tables through TABLES.xml's builds (tables mode).
+      if (in || !text.empty()) {
+        if (!ParseImageTranslation(text, translation, error)) {
+          error = Utf8(path) + ": " + error;
+          return false;
+        }
+        data_options.translation = &translation;
       }
-      if (!ParseImageTranslation(text, translation, error)) {
-        error = Utf8(path) + ": " + error;
-        return false;
-      }
-      data_options.translation = &translation;
     }
     std::vector<WrittenFile> made;
     if (!ExtractGameData(source, build, data_options, made, error)) {
+      if (image && build.id != kImageBuild && !data_options.translation) {
+        error = "can't install the tables from " + std::string(build.name) + " (sbx_image_source = tables): " + error +
+                ". Install Shutokou Battle X's disc, or ship its install table REMAP/" + std::string(build.id) +
+                "_image_map.tsv";
+      }
       return false;
     }
     if (options.only.empty()) {

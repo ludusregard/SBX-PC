@@ -1,10 +1,13 @@
-// The menu after a race (AfterRaceMenu, UI movie 9; --native_race_screens):
+// The menu after a race (AfterRaceMenu, UI movie 9):
 // up to four items by the race's kind (retry, the replay save, leaving...),
 // the replay list where the save picks a slot, the confirm dialog and the
 // answer the race HUD machine reads.
 
 #include "base/settings.h"
+#include "game/car_registry.h"
 #include "game/front_end_movies.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/replay_snapshots.h"
@@ -13,11 +16,12 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/xapi.h"
+#include "hooks/autosave.h"
 
 #include <cstring>
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -26,7 +30,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // [each] the object.
 constexpr uint32_t kAfterRaceScreen = 0x826C7FB0;
@@ -102,23 +105,23 @@ int32_t PreviousSelection() { return int32_t(uint32_t(List()->previous_selection
 int32_t Top() { return int32_t(uint32_t(List()->unknown_4[0])); }
 
 void Go(int32_t page, int32_t step, int32_t after) { ScreenPagesGo(Pages(), page, step, after); }
-void PlaySound(Guest& g, uint32_t sound) { g.Call(sub_82110318, sound); }  // MenuSound::Play
+void PlaySound(Guest& g, uint32_t sound) { PlayMenuCue(g, sound); }  // MenuSound::Play
 void PlayNamed(Guest& g, uint32_t movie, int32_t named) {
-  g.Call(sub_8211DC88, movie, named, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+  UiMoviePlayNamed(g, At<UiMovie>(movie), named, 0u, 0u, 0u, 0u);
 }
 void FinishNamed(Guest& g, uint32_t movie, int32_t named) {
   UiMovieFinishNamed(g, MovieAt(movie), named);
 }
-uint32_t DeviceState(Guest& g) { return g.Call(sub_8228CDD0, 0u); }  // SaveGame::DeviceState
+uint32_t DeviceState(Guest& g) { return hooks::SaveGameDeviceState(g, 0u); }
 
 // UiMovie::SetText on a child of the replay scene (the string's arguments in
 // r7 to r10).
 void SetReplayText(Guest& g, uint32_t movie, int32_t child, uint32_t string, uint32_t a = 0,
                    uint32_t b = 0, uint32_t c = 0, uint32_t d = 0) {
-  g.Call(sub_8211C3C8, movie, kReplayScene, child, string, a, b, c, d);  // UiMovie::SetText
+  UiMovieSetText(g, At<UiMovie>(movie), kReplayScene, child, string, a, b, c, d);
 }
 void ClearReplayText(Guest& g, uint32_t movie, int32_t child) {
-  g.Call(sub_8211C640, movie, kReplayScene, child);  // UiMovie::ClearText
+  UiMovieClearText(g, At<UiMovie>(movie), kReplayScene, child);
 }
 
 // The list's arrow at the selected row (40 a row).
@@ -140,7 +143,7 @@ void ShowItems(Guest& g) {
     const int32_t id = ItemId(Menu()->kind, uint32_t(i));
     const int32_t child = group->first_child + i;
     if (id != -1 && i < int32_t(kItemsPerKind)) {
-      g.Call(sub_8211C3C8, movie, kItemScene, child, kItemString + id, 0u, 0u, 0u, 0u);  // UiMovie::SetText
+      UiMovieSetText(g, At<UiMovie>(movie), kItemScene, child, kItemString + id, 0u, 0u, 0u, 0u);
     } else {
       FindNode(movie, kItemScene, child)->visible = 0;
     }
@@ -151,7 +154,7 @@ void ShowItems(Guest& g) {
 void ColorItems(Guest& g, AfterRaceScreen* screen) {
   MovieGroup* group = FindGroup(screen->movie, kItemScene, 0);
   for (int32_t i = 0; i < group->child_count; i++) {
-    const bool enabled = g.Call(sub_822099B8, List(), i) != 0;  // MenuList::IsEnabled
+    const bool enabled = game::MenuListIsEnabled(List(), i) != 0;  // MenuList::IsEnabled
     const int32_t child = group->first_child + i;
     FindNode(screen->movie, kItemScene, child)->red = enabled ? 205 : 255;
     FindNode(screen->movie, kItemScene, child)->green = enabled ? 235 : 255;
@@ -163,12 +166,12 @@ void ColorItems(Guest& g, AfterRaceScreen* screen) {
 // and 2 grayed.
 void SetUpItems(Guest& g) {
   InitScreenList(g, List(), uint32_t(Menu()->item_count), uint32_t(Menu()->item_count), 1, 144);
-  g.Call(sub_822099C8, List(), uint32_t(Menu()->main_selection));  // MenuList::SetSelection
+  game::MenuListSetSelection(List(), uint32_t(Menu()->main_selection));  // MenuList::SetSelection
   if (Menu()->no_saving != 0) {
     for (int32_t i = 0; i < Menu()->item_count; i++) {
       const int32_t id = ItemId(Menu()->kind, uint32_t(i));
       if (id == 1 || id == 2) {
-        g.Call(sub_822099A8, List(), i, 0u);  // MenuList::SetEnabled
+        game::MenuListSetEnabled(List(), i, 0u);  // MenuList::SetEnabled
       }
     }
   }
@@ -211,9 +214,9 @@ void ShowReplay(Guest& g, const ReplayRecord* record) {
   SetReplayText(g, movie, 7, 474 + record->mode);
   SetReplayText(g, movie, 10, 529, (time >> 16) & 0x7FFF, (time >> 10) & 0x3F, time & 0x3FF);
   const uint32_t car = record->unknown_24;
-  SetReplayText(g, movie, 16, 1647 + car);
-  SetReplayText(g, movie, 17, 1791 + car);
-  SetReplayText(g, movie, 18, 1719 + car);
+  SetReplayText(g, movie, 16, CarString(CarText::kMaker, int32_t(uint32_t(car))));
+  SetReplayText(g, movie, 17, CarString(CarText::kClass, int32_t(uint32_t(car))));
+  SetReplayText(g, movie, 18, CarString(CarText::kName, int32_t(uint32_t(car))));
   switch (uint32_t(record->mode)) {
     case 0:
       reinterpret_cast<MoviePicture*>(FindNode(movie, kReplayScene, 14))->texture_entry = 0;
@@ -250,12 +253,13 @@ void ShowList(Guest& g) {
   const int32_t rows = count < kListRows ? count : kListRows;
   MovieGroup* group = FindGroup(movie, kListScene, 0);
   for (uint32_t i = 0; i < uint32_t(kListRows); i++) {
-    g.Call(sub_8211CE18, movie, Child(group, i + 5));  // UiMovie::ClearNodeText
+    UiMovieClearNodeText(g, At<UiMovie>(movie), Child(group, i + 5));
   }
   for (int32_t i = 0; i < rows; i++) {
     MovieNode* row = Child(group, uint32_t(i + 5));
     const int32_t number = Element<ReplayRecord>(records, uint32_t(top + i))->number;
-    g.Call(sub_8211C9B0, movie, row, number == 0 ? kEmptySlotString : kSlotString, uint32_t(number));  // UiMovie::SetNodeText
+    UiMovieSetNodeText(g, At<UiMovie>(movie), row, number == 0 ? kEmptySlotString : kSlotString,
+                       uint32_t(number));
   }
   bool up = false, down = false;
   if (count > kListRows) {
@@ -290,7 +294,7 @@ void SaveReplay(Guest& g) {
   ReplayRecord* record = At<ReplayRecord>(frame.Local(80));
   std::memset(record, 0, sizeof(ReplayRecord));
   const uint32_t replay = Global(kReplay);
-  g.Call(sub_82294300, record);  // The local time into the record.
+  game::xapi::LocalTimeNow(g, reinterpret_cast<game::LocalTime*>(record));  // The local time into the record.
   record->unknown_24 = race->racers.records[0].car.car_id;
   record->time = RaceEntriesAt(entries, -1)->parts[0].time;
   switch (uint32_t(race->play_mode)) {
@@ -433,11 +437,11 @@ bool MoveList(Guest& g, u32_be* started) {
       const int32_t moved = int32_t(uint32_t(List()->unknown_24[0]));
       if (moved < 0) {
         const int32_t number = Element<ReplayRecord>(records, uint32_t(top))->number;
-        g.Call(sub_8211C9B0, movie, Child(rows, 15), kSlotString, uint32_t(number));  // UiMovie::SetNodeText
+        UiMovieSetNodeText(g, At<UiMovie>(movie), Child(rows, 15), kSlotString, uint32_t(number));
         PlayNamed(g, movie, 12);
       } else if (moved > 0) {
         const int32_t number = Element<ReplayRecord>(records, uint32_t(top + kListRows))->number;
-        g.Call(sub_8211C9B0, movie, Child(rows, 11), kSlotString, uint32_t(number));  // UiMovie::SetNodeText
+        UiMovieSetNodeText(g, At<UiMovie>(movie), Child(rows, 11), kSlotString, uint32_t(number));
         PlayNamed(g, movie, 13);
       }
     }
@@ -513,7 +517,7 @@ uint32_t MainPage(Guest& g) {
       return 0;
     case 2:  // Save the replay.
       Go(kSavePage, -1, -1);
-      g.Call(sub_8228CA98);  // SaveBuffers::Create
+      game::SaveBuffersCreate(g);  // SaveBuffers::Create
       RaceDialogStartSave(g);
       return 0;
     case 3:
@@ -622,7 +626,7 @@ uint32_t AnswerPage() { return Menu()->answer_page; }
 void AfterRaceMenuCreate(Guest& g) {
   constexpr uint32_t kMemCommit = 0x1000, kPageReadWrite = 4;
   auto alloc = [&](uint32_t bytes) {
-    return g.Call(sub_82292DD8, 0u, bytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
+    return memory::AllocateVirtual(g, 0u, bytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
   };
   Global(kAfterRaceScreen) = alloc(sizeof(AfterRaceScreen));
   Global(kAfterRaceMenu) = alloc(sizeof(AfterRaceMenu));
@@ -638,12 +642,12 @@ void AfterRaceMenuCreate(Guest& g) {
 void AfterRaceMenuDestroy(Guest& g) {
   constexpr uint32_t kMemRelease = 0x8000;
   if (Global(kAfterRaceScreen) == 0) {
-    g.Call(sub_82293CB8, kFinalizeError);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, kFinalizeError);  // OutputDebugStringA
     return;
   }
-  g.Call(sub_82209958, Global(kAfterRaceList));  // MenuList::Release
+  game::ReleaseMenuList(g, At<game::MenuList>(Global(kAfterRaceList)));  // MenuList::Release
   for (const uint32_t global : {kAfterRaceScreen, kAfterRaceMenu, kAfterRaceList, kAfterRacePages}) {
-    g.Call(sub_82292D70, uint32_t(Global(global)), 0u, kMemRelease);  // VirtualFree
+    memory::FreeVirtual(g, uint32_t(Global(global)), 0u, kMemRelease);  // VirtualFree
     Global(global) = 0;
   }
 }
@@ -653,7 +657,7 @@ void AfterRaceMenuDestroy(Guest& g) {
 void AfterRaceMenuOpen(Guest& g, AfterRaceScreen* screen, uint32_t kind, uint32_t no_saving) {
   Menu()->kind = kind;
   screen->movie = ScreenMovieById(kMenuMovie);
-  g.Call(sub_8211AD78, uint32_t(screen->movie));  // UiMovie::ResetPose
+  UiMovieResetPose(At<UiMovie>(uint32_t(screen->movie)));  // UiMovie::ResetPose
   AfterRaceMenu* menu = Menu();
   menu->item_count = int32_t(kItemsPerKind);
   for (uint32_t i = 0; i < kItemsPerKind; i++) {
@@ -716,176 +720,177 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_AFTER_RACE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!game::On()) {                  \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // The steps: r3 the step's started word; r3 = 1 once ended.
-extern "C" REX_FUNC(sub_822183D8) {
+extern "C" GUEST_FUNC(sub_822183D8) {
   SBX_AFTER_RACE_FALLBACK(sub_822183D8)
   ctx.r3.u64 = game::Intro(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82218450) {
+extern "C" GUEST_FUNC(sub_82218450) {
   SBX_AFTER_RACE_FALLBACK(sub_82218450)
   ctx.r3.u64 = game::ShowMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82218550) {
+extern "C" GUEST_FUNC(sub_82218550) {
   SBX_AFTER_RACE_FALLBACK(sub_82218550)
   ctx.r3.u64 = game::BackToMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822186C8) {
+extern "C" GUEST_FUNC(sub_822186C8) {
   SBX_AFTER_RACE_FALLBACK(sub_822186C8)
   ctx.r3.u64 = game::MoveMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822185F8) {
+extern "C" GUEST_FUNC(sub_822185F8) {
   SBX_AFTER_RACE_FALLBACK(sub_822185F8)
   ctx.r3.u64 = game::CloseMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822195C0) {
+extern "C" GUEST_FUNC(sub_822195C0) {
   SBX_AFTER_RACE_FALLBACK(sub_822195C0)
   ctx.r3.u64 = game::OpenList(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82218780) {
+extern "C" GUEST_FUNC(sub_82218780) {
   SBX_AFTER_RACE_FALLBACK(sub_82218780)
   ctx.r3.u64 = game::ShowListRow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82219070) {
+extern "C" GUEST_FUNC(sub_82219070) {
   SBX_AFTER_RACE_FALLBACK(sub_82219070)
   ctx.r3.u64 = game::MoveList(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82219670) {
+extern "C" GUEST_FUNC(sub_82219670) {
   SBX_AFTER_RACE_FALLBACK(sub_82219670)
   ctx.r3.u64 = game::CloseList(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82218808) {
+extern "C" GUEST_FUNC(sub_82218808) {
   SBX_AFTER_RACE_FALLBACK(sub_82218808)
   ctx.r3.u64 = game::EndListRow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // The pages: r3 the answer (0 none).
-extern "C" REX_FUNC(sub_82219508) {
+extern "C" GUEST_FUNC(sub_82219508) {
   SBX_AFTER_RACE_FALLBACK(sub_82219508)
   ctx.r3.u64 = game::StartPage(g);
 }
 
-extern "C" REX_FUNC(sub_82218150) {
+extern "C" GUEST_FUNC(sub_82218150) {
   SBX_AFTER_RACE_FALLBACK(sub_82218150)
   ctx.r3.u64 = game::MainPage(g);
 }
 
-extern "C" REX_FUNC(sub_822182B8) {
+extern "C" GUEST_FUNC(sub_822182B8) {
   SBX_AFTER_RACE_FALLBACK(sub_822182B8)
   ctx.r3.u64 = game::SavePage(g);
 }
 
-extern "C" REX_FUNC(sub_82219550) {
+extern "C" GUEST_FUNC(sub_82219550) {
   SBX_AFTER_RACE_FALLBACK(sub_82219550)
   ctx.r3.u64 = game::SlotPage(g);
 }
 
-extern "C" REX_FUNC(sub_82218328) {
+extern "C" GUEST_FUNC(sub_82218328) {
   SBX_AFTER_RACE_FALLBACK(sub_82218328)
   ctx.r3.u64 = game::NoDevicePage(g);
 }
 
-extern "C" REX_FUNC(sub_82218F40) {
+extern "C" GUEST_FUNC(sub_82218F40) {
   SBX_AFTER_RACE_FALLBACK(sub_82218F40)
   ctx.r3.u64 = game::ListPage(g);
 }
 
-extern "C" REX_FUNC(sub_82218370) {
+extern "C" GUEST_FUNC(sub_82218370) {
   SBX_AFTER_RACE_FALLBACK(sub_82218370)
   ctx.r3.u64 = game::ConfirmPage(g);
 }
 
-extern "C" REX_FUNC(sub_822183C8) {
+extern "C" GUEST_FUNC(sub_822183C8) {
   SBX_AFTER_RACE_FALLBACK(sub_822183C8)
   ctx.r3.u64 = game::AnswerPage();
 }
 
 // The menu: Create, Destroy, Open (r3 the screen, r4 the kind, r5 items 1 and
 // 2 grayed), Update (r3 the answer), Draw (r3 the screen), NotOnList (r3).
-extern "C" REX_FUNC(sub_82218E98) {
+extern "C" GUEST_FUNC(sub_82218E98) {
   SBX_AFTER_RACE_FALLBACK(sub_82218E98)
   game::AfterRaceMenuCreate(g);
 }
 
-extern "C" REX_FUNC(sub_82218090) {
+extern "C" GUEST_FUNC(sub_82218090) {
   SBX_AFTER_RACE_FALLBACK(sub_82218090)
   game::AfterRaceMenuDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_82219710) {
+extern "C" GUEST_FUNC(sub_82219710) {
   SBX_AFTER_RACE_FALLBACK(sub_82219710)
   game::AfterRaceMenuOpen(g, At<game::AfterRaceScreen>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_822199C8) {
+extern "C" GUEST_FUNC(sub_822199C8) {
   SBX_AFTER_RACE_FALLBACK(sub_822199C8)
   ctx.r3.u64 = game::AfterRaceMenuUpdate(g);
 }
 
-extern "C" REX_FUNC(sub_822197F0) {
+extern "C" GUEST_FUNC(sub_822197F0) {
   SBX_AFTER_RACE_FALLBACK(sub_822197F0)
   game::AfterRaceMenuDraw(g, At<game::AfterRaceScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82218888) {
+extern "C" GUEST_FUNC(sub_82218888) {
   SBX_AFTER_RACE_FALLBACK(sub_82218888)
   ctx.r3.u64 = game::AfterRaceMenuNotOnList() ? 1 : 0;
 }
 
-// Close (r3 unused): the list's flags freed.
-extern "C" REX_FUNC(sub_82218140) {
+// Close: the list's flags freed.
+void game::AfterRaceMenuClose(Guest& g) {
+  ReleaseMenuList(g, At<MenuList>(Global(kAfterRaceList)));
+}
+
+// r3 unused.
+extern "C" GUEST_FUNC(sub_82218140) {
   SBX_AFTER_RACE_FALLBACK(sub_82218140)
-  g.Call(sub_82209958, game::Global(game::kAfterRaceList));
+  game::AfterRaceMenuClose(g);
 }
   // MenuList::Release
 
 // The helpers: no arguments unless noted.
-extern "C" REX_FUNC(sub_822188A8) {
+extern "C" GUEST_FUNC(sub_822188A8) {
   SBX_AFTER_RACE_FALLBACK(sub_822188A8)
   game::ShowItems(g);
 }
 
-extern "C" REX_FUNC(sub_82219410) {
+extern "C" GUEST_FUNC(sub_82219410) {
   SBX_AFTER_RACE_FALLBACK(sub_82219410)
   game::ColorItems(g, At<game::AfterRaceScreen>(ctx.r3.u32));
 }
   // r3 the screen
-extern "C" REX_FUNC(sub_82219270) {
+extern "C" GUEST_FUNC(sub_82219270) {
   SBX_AFTER_RACE_FALLBACK(sub_82219270)
   game::SetUpItems(g);
 }
 
-extern "C" REX_FUNC(sub_82218968) {
+extern "C" GUEST_FUNC(sub_82218968) {
   SBX_AFTER_RACE_FALLBACK(sub_82218968)
   game::ShowList(g);
 }
 
-extern "C" REX_FUNC(sub_82218B00) {
+extern "C" GUEST_FUNC(sub_82218B00) {
   SBX_AFTER_RACE_FALLBACK(sub_82218B00)
   game::ShowReplay(g, At<game::ReplayRecord>(ctx.r3.u32));
 }
   // r3 the record
-extern "C" REX_FUNC(sub_82219348) {
+extern "C" GUEST_FUNC(sub_82219348) {
   SBX_AFTER_RACE_FALLBACK(sub_82219348)
   game::SetUpList(g);
 }
 
-extern "C" REX_FUNC(sub_82218D68) {
+extern "C" GUEST_FUNC(sub_82218D68) {
   SBX_AFTER_RACE_FALLBACK(sub_82218D68)
   game::SaveReplay(g);
 }

@@ -1,4 +1,4 @@
-// The C runtime's string and memory functions (--native_c_runtime): memset,
+// The C runtime's string and memory functions: memset,
 // memmove and its checked forms, the second memcpy, the string copies and
 // compares, bsearch, _snscanf's set-up and the stack probe. Each keeps the
 // library's behavior: what an overlapping copy leaves, what a short buffer
@@ -7,11 +7,11 @@
 #include "game/c_runtime.h"
 
 #include "base/settings.h"
+#include "renderer/buffers.h"
 
 #include <climits>
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_c_runtime);
 
 namespace game::crt {
 
@@ -25,7 +25,7 @@ constexpr int32_t kErrnoInvalid = 22, kErrnoRange = 34;
 
 // errno set and the invalid-parameter handler called; the code back.
 int32_t Fail(Guest& g, int32_t code) {
-  *At<u32_be>(g.Call(sub_8258DA80)) = uint32_t(code);  // _errno
+  *At<u32_be>(game::crt::ErrnoAddress(g)) = uint32_t(code);  // _errno
   InvalidParameter(g);
   return code;
 }
@@ -90,7 +90,7 @@ uint32_t MoveMemory(Guest& g, uint32_t destination, uint32_t source, uint32_t si
     return destination;
   }
   if (int32_t(destination) < int32_t(source)) {
-    return g.Call(sub_8258CB90, destination, source, size);  // memcpy (wrapped)
+    return renderer::Memcpy(g, destination, source, size);  // memcpy (wrapped)
   }
   // From the end down: safe for a destination above the source.
   if (Contiguous(destination, size) && Contiguous(source, size)) {
@@ -126,7 +126,7 @@ int32_t CopyMemoryChecked(Guest& g, uint32_t destination, uint32_t room, uint32_
     return Fail(g, kErrnoInvalid);
   }
   if (source != 0 && room >= size) {
-    g.Call(sub_8258CB90, destination, source, size);  // memcpy (wrapped)
+    renderer::Memcpy(g, destination, source, size);  // memcpy (wrapped)
     return 0;
   }
   FillMemory(destination, 0, room);
@@ -354,11 +354,7 @@ int32_t ScanString(Guest& g, uint32_t scanner, uint32_t text, uint32_t count, ui
 // The overrides
 
 #define SBX_CRT_STRINGS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!SBX_GET(native_c_runtime)) {    \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 using game::crt::Guest;
@@ -366,49 +362,49 @@ using guest::At;
 namespace crt = game::crt;
 
 // memset
-extern "C" REX_FUNC(sub_8258C950) {
+extern "C" GUEST_FUNC(sub_8258C950) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258C950)
   ctx.r3.u64 = crt::FillMemory(ctx.r3.u32, uint8_t(ctx.r4.u32), ctx.r5.u32);
 }
 
 // memcpy_s
-extern "C" REX_FUNC(sub_8258C9F0) {
+extern "C" GUEST_FUNC(sub_8258C9F0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258C9F0)
   ctx.r3.s64 = crt::CopyMemoryChecked(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // memmove_s
-extern "C" REX_FUNC(sub_8258CAC8) {
+extern "C" GUEST_FUNC(sub_8258CAC8) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258CAC8)
   ctx.r3.s64 = crt::MoveMemoryChecked(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // memmove
-extern "C" REX_FUNC(sub_82590230) {
+extern "C" GUEST_FUNC(sub_82590230) {
   SBX_CRT_STRINGS_FALLBACK(sub_82590230)
   ctx.r3.u64 = crt::MoveMemory(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // memcpy (the second, unwrapped one)
-extern "C" REX_FUNC(sub_8258CFB0) {
+extern "C" GUEST_FUNC(sub_8258CFB0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258CFB0)
   ctx.r3.u64 = crt::CopyForward(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // wcscpy
-extern "C" REX_FUNC(sub_8258D6B0) {
+extern "C" GUEST_FUNC(sub_8258D6B0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258D6B0)
   ctx.r3.u64 = crt::CopyWideString(ctx.r3.u32, ctx.r4.u32);
 }
 
 // strncpy
-extern "C" REX_FUNC(sub_8258D6D0) {
+extern "C" GUEST_FUNC(sub_8258D6D0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258D6D0)
   ctx.r3.u64 = crt::CopyStringCounted(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // toupper for ASCII
-extern "C" REX_FUNC(sub_8258DEA0) {
+extern "C" GUEST_FUNC(sub_8258DEA0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258DEA0)
   if (ctx.r3.u32 - 'a' <= 25u) {
     ctx.r3.u64 -= 32;
@@ -416,7 +412,7 @@ extern "C" REX_FUNC(sub_8258DEA0) {
 }
 
 // tolower for ASCII
-extern "C" REX_FUNC(sub_8258DEB8) {
+extern "C" GUEST_FUNC(sub_8258DEB8) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258DEB8)
   if (ctx.r3.u32 - 'A' <= 25u) {
     ctx.r3.u64 += 32;
@@ -424,70 +420,73 @@ extern "C" REX_FUNC(sub_8258DEB8) {
 }
 
 // strrchr
-extern "C" REX_FUNC(sub_8258DED0) {
+extern "C" GUEST_FUNC(sub_8258DED0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258DED0)
   ctx.r3.u64 = crt::FindLastChar(ctx.r3.u32, ctx.r4.s32);
 }
 
 // strstr
-extern "C" REX_FUNC(sub_8258F248) {
+extern "C" GUEST_FUNC(sub_8258F248) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258F248)
   ctx.r3.u64 = crt::FindString(ctx.r3.u32, ctx.r4.u32);
 }
 
 // strcpy_s
-extern "C" REX_FUNC(sub_8258F7D0) {
+extern "C" GUEST_FUNC(sub_8258F7D0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258F7D0)
   ctx.r3.s64 = crt::CopyStringChecked(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // wcscpy_s
-extern "C" REX_FUNC(sub_8258F8B8) {
+extern "C" GUEST_FUNC(sub_8258F8B8) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258F8B8)
   ctx.r3.s64 = crt::CopyWideStringChecked(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // _snscanf's body: a string stream for the scanner at r3.
-extern "C" REX_FUNC(sub_8258F9A0) {
+extern "C" GUEST_FUNC(sub_8258F9A0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258F9A0)
   ctx.r3.s64 = crt::ScanString(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
                                ctx.r8.u32);
 }
 
-// _snscanf(text, count, format, ...): the arguments from r6 on stored to the caller's home
+// _snscanf(text, count, format, ...): the first five arguments stored to the caller's home
 // slots, as the original does, so the va_list runs on into the stack arguments.
-extern "C" REX_FUNC(sub_8258FA50) {
-  SBX_CRT_STRINGS_FALLBACK(sub_8258FA50)
-  PPCRegister* registers[] = {&ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
-  guest::be<uint64_t>* home = At<guest::be<uint64_t>>(ctx.r1.u32 + 40);
+int32_t crt::ScanText(Guest& g, uint32_t text, uint32_t count, uint32_t format,
+                      const uint64_t (&arguments)[5]) {
+  guest::be<uint64_t>* home = At<guest::be<uint64_t>>(g.ctx.r1.u32 + 40);
   for (int i = 0; i < 5; i++) {
-    home[i] = registers[i]->u64;
+    home[i] = arguments[i];
   }
-  ctx.r3.s64 = crt::ScanString(g, crt::kScanCore, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, 0,
-                               ctx.r1.u32 + 40);
+  return ScanString(g, kScanCore, text, count, format, 0, g.ctx.r1.u32 + 40);
+}
+extern "C" GUEST_FUNC(sub_8258FA50) {
+  SBX_CRT_STRINGS_FALLBACK(sub_8258FA50)
+  ctx.r3.s64 = crt::ScanText(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
+                             {ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64});
 }
 
 // _stricmp
-extern "C" REX_FUNC(sub_8258FAF0) {
+extern "C" GUEST_FUNC(sub_8258FAF0) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258FAF0)
   ctx.r3.s64 = crt::CompareNoCase(ctx.r3.u32, ctx.r4.u32);
 }
 
 // strncmp
-extern "C" REX_FUNC(sub_82590930) {
+extern "C" GUEST_FUNC(sub_82590930) {
   SBX_CRT_STRINGS_FALLBACK(sub_82590930)
   ctx.r3.s64 = crt::CompareCounted(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // bsearch
-extern "C" REX_FUNC(sub_825923E8) {
+extern "C" GUEST_FUNC(sub_825923E8) {
   SBX_CRT_STRINGS_FALLBACK(sub_825923E8)
   ctx.r3.u64 = crt::BinarySearch(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
 }
 
 // __chkstk: touches each 4 KB page of the frame (r12 bytes) below the stack pointer, as the
 // original reads them; r11 and r0 left as it leaves them.
-extern "C" REX_FUNC(sub_8258F2D4) {
+extern "C" GUEST_FUNC(sub_8258F2D4) {
   SBX_CRT_STRINGS_FALLBACK(sub_8258F2D4)
   ctx.r11.s64 = -ctx.r12.s64;
   const int32_t pages = int32_t(ctx.r11.u32 + 4095) >> 12;

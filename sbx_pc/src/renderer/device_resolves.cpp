@@ -6,14 +6,18 @@
 
 #include "base/float_convert.h"
 #include "base/integer_ops.h"
+#include "renderer/buffers.h"
 #include "renderer/device_calls.h"
 #include "renderer/device_draws.h"
 #include "renderer/device_link.h"
 #include "renderer/device_object.h"
 #include "renderer/device_resources.h"
+#include "renderer/gpu_link.h"
+#include "renderer/replay_hooks.h"
 #include "renderer/state.h"
 
 #include "game/threads.h"
+#include "renderer/draw_packets.h"
 
 #include <algorithm>
 #include <bit>
@@ -861,7 +865,7 @@ uint32_t RecordRoom(Guest& g, DeviceRecordList& list, uint32_t bytes) {
 // list emptied, the tiles recorded for the GPU link.
 void BeginTilingLists(Guest& g, uint32_t device) {
   DeviceObject& d = Device(device);
-  g.Call(sub_8229C8D8, device);  // the segment ends (the GPU link's kick)
+  renderer::EndCommandSegment(g, device);  // the segment ends (the GPU link's kick)
   d.saved_ring[0] = uint32_t(d.command_write);
   d.saved_ring[1] = uint32_t(d.command_end);
   d.saved_ring[2] = uint32_t(d.ring.segment_start);
@@ -877,7 +881,7 @@ void BeginTilingLists(Guest& g, uint32_t device) {
   u32_be* words = At<u32_be>(record);
   words[0] = GpuPhysicalAddress(d.predicated_draws.first_block) + 0xC0000000;
   words[1] = uint32_t(d.tile_count);
-  g.Call(sub_8258CB90, record + 8, AddressOf(d.tile_rects), kMaxTiles * 16);  // memcpy
+  renderer::Memcpy(g, record + 8, AddressOf(d.tile_rects), kMaxTiles * 16);  // memcpy
   d.tiling_list.write = record + kTilingBeginRecordBytes;
 }
 
@@ -969,7 +973,7 @@ void BeginTiling(Guest& g, uint32_t device, uint32_t flags, uint32_t count, uint
     StackFrame frame(g.ctx, 240);
     const uint32_t saved_viewport = frame.Local(128);
     const uint32_t saved_scissor = frame.Local(112);
-    g.Call(sub_8258CB90, saved_viewport, AddressOf(&d.viewport), 24u);  // memcpy
+    renderer::Memcpy(g, saved_viewport, AddressOf(&d.viewport), 24u);  // memcpy
     *At<DeviceRect>(saved_scissor) = d.scissor_rect;
     SetViewport(g, device, kWholeViewport);
     SetScissorRect(g, device, kWholeScissor);
@@ -1053,20 +1057,17 @@ uint32_t EndTiling(Guest& g, uint32_t device, uint32_t flags, uint32_t rects,
         *At<u32_be>(frame.Local(100)) = 0;
         *At<u32_be>(frame.Local(92)) = uint32_t(d.tiling_clear_stencil);
         g.ctx.fpscr.disableFlushMode();
-        g.ctx.f1.f64 = double(float(d.tiling_clear_z));
-        g.Call(sub_822AC858, device, tile_flags, rect, destination, tile, 0u, 0u,
-               AddressOf(d.tiling_clear_color));  // Resolve
+        renderer::Resolve(g, device, tile_flags, rect, destination, tile, 0u, 0u,
+                          AddressOf(d.tiling_clear_color), double(float(d.tiling_clear_z)));  // Resolve
       } else {
         *At<u32_be>(frame.Local(100)) = clear_formats;
         *At<u32_be>(frame.Local(92)) = clear_stencil;
-        g.ctx.f1.f64 = clear_z;
-        g.Call(sub_822AC858, device, flags, rect, destination, tile, 0u, 0u,
-               clear_color);  // Resolve
+        renderer::Resolve(g, device, flags, rect, destination, tile, 0u, 0u, clear_color, clear_z);  // Resolve
       }
     }
   }
   SelectTiles(d, 0);
-  g.Call(sub_8229C8D8, device);  // the segment ends (the GPU link's kick)
+  renderer::EndCommandSegment(g, device);  // the segment ends (the GPU link's kick)
   uint32_t processors = ShiftLeft(0x01000000, d.worker_processor);
   if ((d.tiling_flags & 0x3F000000) != 0) {
     processors = d.tiling_flags & 0x3F000000;
@@ -1078,7 +1079,7 @@ uint32_t EndTiling(Guest& g, uint32_t device, uint32_t flags, uint32_t rects,
                     GpuPhysicalAddress(d.tiling_list.first_block) + 0xC0000000);
     SelectTiles(d, 0);
   }
-  g.Call(sub_8229C8D8, device);  // the segment ends (the GPU link's kick)
+  renderer::EndCommandSegment(g, device);  // the segment ends (the GPU link's kick)
   const uint32_t mark = RecordRoom(g, d.tiling_list, 4);
   *At<u32_be>(mark) = kTilingEndMark;
   d.tiling_list.write = mark + 4;
@@ -1088,7 +1089,7 @@ uint32_t EndTiling(Guest& g, uint32_t device, uint32_t flags, uint32_t rects,
   if (TargetsAreTiling(d)) {
     d.flags |= device_flags::kTilingTargets;
   }
-  const uint32_t failed = g.Call(sub_822B1888, device, uint32_t(d.tile_count), processors);  // the deferred kick (wrapped)
+  const uint32_t failed = renderer::KickTiling(g, device, uint32_t(d.tile_count), processors);  // the deferred kick (wrapped)
   SetViewport(g, device, kWholeViewport);
   if (int32_t(failed) != 0) {
     ResetState(g, device);

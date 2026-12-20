@@ -23,7 +23,7 @@
 
 #include "base/settings.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
+#include "game/save_interface.h"
 
 #ifdef SBX_RENDERER
 #include "renderer/overlay.h"
@@ -93,9 +93,13 @@ void Notify(const char* text) {
 #endif
 }
 
-// r3 = 0: the save slot.
-#define SAVE_CALL(function) \
-  (g_in_autosave = true, ctx.r3.u64 = 0, function(ctx, base), g_in_autosave = false, ctx.r3.u32)
+// SaveGame's device state for player 0 (sub_8228CDD0), as the autosave's call.
+uint32_t AutosaveDeviceState(guest::Guest& g) {
+  g_in_autosave = true;
+  const uint32_t state = hooks::SaveGameDeviceState(g, 0);
+  g_in_autosave = false;
+  return state;
+}
 
 void MarkPending(const char* reason) {
   if (!SBX_GET(autosave)) {
@@ -115,7 +119,7 @@ void MarkPending(const char* reason) {
 // at 3 (idle), then only reads the device state, which runs 7, 5, 6 and back to
 // 3. SaveGame::Status stays 0 for these saves, and calling the pump
 // (sub_8228CE40) or SaveGame::Finish around a write hangs a later manual save.
-void Step(PPCContext& ctx, uint8_t* base) {
+void Step(guest::Guest& g) {
   const auto now = Clock::now();
   if (now - g_last_poll < kPollInterval) {
     return;
@@ -127,7 +131,7 @@ void Step(PPCContext& ctx, uint8_t* base) {
   };
 
   if (g_phase == Phase::kPending) {
-    const uint32_t device = SAVE_CALL(sub_8228CDD0);
+    const uint32_t device = AutosaveDeviceState(g);
     if (device == 1) {
       SBX_LOG_WARN("autosave: not saved: no save device (sub_8228CDD0 answered 1)");
       Notify("Autosave skipped: no save device");
@@ -145,7 +149,7 @@ void Step(PPCContext& ctx, uint8_t* base) {
     }
     SBX_LOG_INFO("autosave: saving ({})", g_reason);
     g_in_autosave = true;
-    sub_8228CEE8(ctx, base);  // SaveGame::Write
+    hooks::SaveGameWrite(g);
     g_in_autosave = false;
     g_phase = Phase::kSaving;
     g_phase_start = now;
@@ -157,7 +161,7 @@ void Step(PPCContext& ctx, uint8_t* base) {
   if (g_phase != Phase::kSaving) {
     return;
   }
-  const uint32_t device = SAVE_CALL(sub_8228CDD0);
+  const uint32_t device = AutosaveDeviceState(g);
   if (device != g_last_device) {
     if (log) {
       SBX_LOG_INFO("autosave: device state {} after {} ms", device, elapsed());
@@ -218,13 +222,12 @@ namespace hooks {
 
 bool Autosave_Watching() { return SBX_GET(autosave) || SBX_GET(log_autosave); }
 
-// After StateTable::Handle (sub_82106410). ctx.r3, the table entry, is kept.
-void Autosave_OnDispatch(PPCContext& ctx, uint8_t* base, uint32_t object, uint32_t id,
-                         uint32_t before) {
-  const uint64_t entry = ctx.r3.u64;
+// After StateTable::Handle (sub_82106410), with its answer, the table entry.
+void Autosave_OnDispatch(guest::Guest& g, uint32_t object, uint32_t id, uint32_t before,
+                         uint32_t entry) {
   const bool log = SBX_GET(log_autosave);
-  const uint32_t after = guest::LoadU32(base, object + kStateOffset);
-  const bool found = ctx.r3.u32 != kNoEntry;
+  const uint32_t after = guest::LoadU32(g.base, object + kStateOffset);
+  const bool found = entry != kNoEntry;
   const bool top = object != 0 && object == g_garage_top;
 
   if (log && ((found && id > 1) || before != after)) {
@@ -238,15 +241,15 @@ void Autosave_OnDispatch(PPCContext& ctx, uint8_t* base, uint32_t object, uint32
     OnBackAtTop();
   }
   if (top && after == kActive && g_phase != Phase::kIdle) {
-    Step(ctx, base);
+    Step(g);
   }
-  ctx.r3.u64 = entry;
 }
 
 }  // namespace hooks
 
-// --log_autosave's trace of the save functions, game's and ours, by caller.
-// Repeats of the same caller and answer aren't logged.
+// --log_autosave's trace of the save functions, game's and ours, by caller
+// (the adapters' return address; 0 from native code). Repeats of the same
+// caller and answer aren't logged.
 
 namespace {
 
@@ -265,33 +268,41 @@ void Trace(TraceKey& last, const char* name, uint32_t lr, uint32_t result) {
 
 }  // namespace
 
-#define SBX_TRACE_SAVE_CALL(name, label, native)         \
-  extern "C" REX_FUNC(name) {                          \
-    REX_FUNC_PROLOGUE();                               \
-    static TraceKey last;                              \
-    const uint32_t lr = uint32_t(ctx.lr);              \
-    hooks::native(ctx, base);                          \
-    Trace(last, label, lr, ctx.r3.u32);                \
+#define SBX_TRACE_SAVE_CALL(name, label, typed, untraced)                     \
+  uint32_t hooks::typed(guest::Guest& g, uint32_t player, uint32_t caller) { \
+    static TraceKey last;                                                    \
+    const uint32_t result = game::untraced(g, player);                       \
+    Trace(last, label, caller, result);                                      \
+    return result;                                                           \
+  }                                                                          \
+  extern "C" GUEST_FUNC(name) {                                              \
+    GUEST_FUNC_PROLOGUE();                                                   \
+    guest::Guest g(ctx, base);                                               \
+    ctx.r3.u64 = hooks::typed(g, ctx.r3.u32, uint32_t(ctx.lr));              \
   }
 
-SBX_TRACE_SAVE_CALL(sub_8228CDD0, "SaveGame::SlotState (sub_8228CDD0)", NativeSaveInterface_DeviceState)
-SBX_TRACE_SAVE_CALL(sub_8228CE08, "SaveGame::Failure (sub_8228CE08)", NativeSaveInterface_Status)
-SBX_TRACE_SAVE_CALL(sub_8228CE40, "SaveGame::AcknowledgeFailure (sub_8228CE40)", NativeSaveInterface_Pump)
-SBX_TRACE_SAVE_CALL(sub_8228CD98, "SaveGame::RequestDevice (sub_8228CD98)", NativeSaveInterface_Finish)
-SBX_TRACE_SAVE_CALL(sub_8228CFA8, "SaveGame::Read (sub_8228CFA8)", NativeSaveInterface_Read)
+SBX_TRACE_SAVE_CALL(sub_8228CDD0, "SaveGame::SlotState (sub_8228CDD0)", SaveGameDeviceState,
+                    SaveInterfaceDeviceState)
+SBX_TRACE_SAVE_CALL(sub_8228CE08, "SaveGame::Failure (sub_8228CE08)", SaveGameFailure,
+                    SaveInterfaceStatus)
+SBX_TRACE_SAVE_CALL(sub_8228CE40, "SaveGame::AcknowledgeFailure (sub_8228CE40)",
+                    SaveGameAcknowledgeFailure, SaveInterfacePump)
+SBX_TRACE_SAVE_CALL(sub_8228CD98, "SaveGame::RequestDevice (sub_8228CD98)", SaveGameRequestDevice,
+                    SaveInterfaceFinish)
+SBX_TRACE_SAVE_CALL(sub_8228CFA8, "SaveGame::Read (sub_8228CFA8)", SaveGameRead, SaveInterfaceRead)
 
 // SaveGame::Write (sub_8228CEE8): also logs the device state before it.
-extern "C" REX_FUNC(sub_8228CEE8) {
-  REX_FUNC_PROLOGUE();
+void hooks::SaveGameWrite(guest::Guest& g, uint32_t caller) {
   if (SBX_GET(log_autosave)) {
-    const uint32_t lr = uint32_t(ctx.lr);
-    const uint64_t r3 = ctx.r3.u64;
-    ctx.r3.u64 = 0;
-    hooks::NativeSaveInterface_DeviceState(ctx, base);
-    SBX_LOG_INFO("autosave trace: SaveGame::Write from {:08X} ({}), device state {}", lr,
-                 g_in_autosave ? "autosave" : "game", ctx.r3.u32);
-    ctx.r3.u64 = r3;
-    ctx.lr = lr;
+    const uint32_t state = game::SaveInterfaceDeviceState(g, 0);
+    SBX_LOG_INFO("autosave trace: SaveGame::Write from {:08X} ({}), device state {}", caller,
+                 g_in_autosave ? "autosave" : "game", state);
   }
-  hooks::NativeSaveInterface_Write(ctx, base);
+  game::SaveInterfaceWrite(g);
+}
+
+extern "C" GUEST_FUNC(sub_8228CEE8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  hooks::SaveGameWrite(g, uint32_t(ctx.lr));
 }

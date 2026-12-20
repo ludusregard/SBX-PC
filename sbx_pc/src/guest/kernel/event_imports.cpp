@@ -1,11 +1,11 @@
-// The game's events and timers by handle (--sbx_kernel_handles): NtCreateEvent,
+// The game's events and timers by handle: NtCreateEvent,
 // NtSetEvent, NtClearEvent, NtCreateTimer, NtSetTimerEx, NtCancelTimer.
 //
 // Each object is in guest memory, as the kernel makes it (the object header,
 // then the KEVENT or KTIMER), with a handle in SBX's table (handles.h); its
 // state is its header's, so SBX's waits (sync.h) serve it by handle
 // (NtWaitForSingleObjectEx) and by address (KeWaitForSingleObject after
-// ObReferenceObjectByHandle). The answers are ReXGlue's:
+// ObReferenceObjectByHandle). The answers:
 // - an event's type is notification for 0, synchronization for anything
 //   else; NtSetEvent's previous state is always 1;
 // - a named object of the same kind is opened (one more count on its first
@@ -16,19 +16,19 @@
 //   system time's low and high words) is queued to the thread that set it;
 //   a resumed timer isn't set (STATUS_TIMER_RESUME_IGNORED); NtCancelTimer's
 //   state is always 0.
-// A handle ReXGlue's table still holds goes to ReXGlue; any other handle gets
-// STATUS_INVALID_HANDLE, as ReXGlue answers a dead one.
+// A handle that isn't a live object of the call's kind gets
+// STATUS_INVALID_HANDLE.
 
 #include "base/log.h"
 #include "game/threads.h"
 #include "guest/kernel/clock.h"
-#include "guest/kernel/handle_link.h"
 #include "guest/kernel/handles.h"
 #include "guest/kernel/imports.h"
 #include "guest/kernel/memory_link.h"
 #include "guest/kernel/objects.h"
 #include "guest/kernel/sync.h"
 #include "guest/kernel/threads.h"
+#include "guest/kernel/title.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -49,7 +49,7 @@ using handles::ObjectRef;
 // Where the object is in its block: after the object header.
 constexpr uint32_t kObjectHeaderSize = sizeof(ObjectHeader);
 
-// A new object's block, zeroed (as ReXGlue's kernel makes its objects), with
+// A new object's block, zeroed (as the kernel makes its objects), with
 // its type's record in the header.
 uint32_t AllocateObject(uint32_t object_size, uint32_t type_record) {
   const uint32_t size = kObjectHeaderSize + object_size;
@@ -89,19 +89,7 @@ ObjectRef OfKind(uint32_t handle, Kind kind) {
   return object != nullptr && object->kind == kind ? object : nullptr;
 }
 
-// Whether ReXGlue answers a call by handle: it holds the object. Said once
-// per import when it happens on one of SBX's threads.
-bool ToSdk(uint32_t handle, const char* import, const PPCContext& ctx) {
-  if (handles::IsSbxHandle(handle) || !handle_link::SdkHolds(handle)) {
-    return false;
-  }
-  if (threads::Current() != nullptr) {
-    handle_link::NoteSdkAnswer(import, uint32_t(ctx.lr));
-  }
-  return true;
-}
-
-// Opens a named object of `kind` as ReXGlue does: one more count on its
+// Opens a named object of `kind` as the kernel does: one more count on its
 // first handle, which goes to `handle_out`.
 bool OpenNamed(const std::string& name, Kind kind, uint32_t handle_out) {
   if (name.empty()) {
@@ -138,19 +126,16 @@ struct Event : handles::Object {
   }
 };
 
-// NtCreateEvent (handle*, attributes, type, initial state).
-void AnswerCreateEvent(PPCContext& ctx, uint8_t*) {
-  const uint32_t handle_out = ctx.r3.u32;
-  const uint32_t attributes = ctx.r4.u32;
-  const uint32_t type = ctx.r5.u32;
-  const uint32_t initial = ctx.r6.u32;
+}  // namespace
+
+uint32_t CreateEventHandle(uint32_t handle_out, uint32_t attributes, uint32_t type,
+                           uint32_t initial) {
   const std::string name = NameIn(attributes);
   if (OpenNamed(name, Kind::kEvent, handle_out)) {
-    ctx.r3.u64 = kStatusObjectNameExists;
-    return;
+    return kStatusObjectNameExists;
   }
   auto event = std::make_shared<Event>();
-  event->block = AllocateObject(sizeof(DispatcherHeader), handle_link::EventObjectType());
+  event->block = AllocateObject(sizeof(DispatcherHeader), title::EventObjectType());
   if (event->block == 0) {
     SBX_LOG_ERROR("kernel: no memory for an event; the game can't go on");
     std::abort();
@@ -161,52 +146,36 @@ void AnswerCreateEvent(PPCContext& ctx, uint8_t*) {
   header->signal_state = initial != 0 ? 1 : 0;
   const uint32_t handle = AddObject(event, name);
   WriteWord(handle_out, handle);
-  ctx.r3.u64 = kStatusSuccess;
+  return kStatusSuccess;
 }
 
-// NtSetEvent (handle, previous state*).
-void AnswerSetEvent(PPCContext& ctx, uint8_t* base) {
-  const uint32_t handle = ctx.r3.u32;
-  if (ToSdk(handle, "NtSetEvent", ctx)) {
-    static constinit SdkImport sdk{"NtSetEvent"};
-    sdk.Get()(ctx, base);
-    return;
-  }
+uint32_t SetEventByHandle(uint32_t handle, uint32_t previous_out) {
   ObjectRef event = OfKind(handle, Kind::kEvent);
   if (event == nullptr) {
-    ctx.r3.u64 = kStatusInvalidHandle;
-    return;
+    return kStatusInvalidHandle;
   }
   const handles::Use use(event);
   if (event->object == 0) {
-    ctx.r3.u64 = kStatusInvalidHandle;
-    return;
+    return kStatusInvalidHandle;
   }
-  WriteWord(ctx.r4.u32, SetEvent(event->object));
-  ctx.r3.u64 = kStatusSuccess;
+  WriteWord(previous_out, SetEvent(event->object));
+  return kStatusSuccess;
 }
 
-// NtClearEvent (handle).
-void AnswerClearEvent(PPCContext& ctx, uint8_t* base) {
-  const uint32_t handle = ctx.r3.u32;
-  if (ToSdk(handle, "NtClearEvent", ctx)) {
-    static constinit SdkImport sdk{"NtClearEvent"};
-    sdk.Get()(ctx, base);
-    return;
-  }
+uint32_t ClearEventByHandle(uint32_t handle) {
   ObjectRef event = OfKind(handle, Kind::kEvent);
   if (event == nullptr) {
-    ctx.r3.u64 = kStatusInvalidHandle;
-    return;
+    return kStatusInvalidHandle;
   }
   const handles::Use use(event);
   if (event->object == 0) {
-    ctx.r3.u64 = kStatusInvalidHandle;
-    return;
+    return kStatusInvalidHandle;
   }
   ResetEvent(event->object);
-  ctx.r3.u64 = kStatusSuccess;
+  return kStatusSuccess;
 }
+
+namespace {
 
 // ---------------------------------------------------------------- timers
 
@@ -297,10 +266,8 @@ class TimerService {
     WakeWaiters();
     if (routine != 0 && thread != nullptr) {
       const uint64_t time = clock::SystemTime();
-      PPCContext caller{};
-      caller.r13.u64 = processor_block_;
-      threads::QueueUserCall(caller, *thread, routine, argument, uint32_t(time),
-                             uint32_t(time >> 32));
+      threads::QueueUserCall(At<game::ProcessorBlock>(processor_block_), *thread, routine,
+                             argument, uint32_t(time), uint32_t(time >> 32));
     }
   }
 
@@ -319,23 +286,23 @@ void Timer::FreeGuestSide() {
   block = 0;
 }
 
-// NtCreateTimer (handle*, attributes, type: 0 notification, 1 synchronization).
-void AnswerCreateTimer(PPCContext& ctx, uint8_t*) {
-  const uint32_t handle_out = ctx.r3.u32;
-  const uint32_t attributes = ctx.r4.u32;
-  const uint32_t type = ctx.r5.u32;
+using i64_be = guest::be<int64_t>;
+
+}  // namespace
+
+uint32_t CreateTimerHandle(uint32_t handle_out, uint32_t attributes, uint32_t type,
+                           uint32_t caller) {
   const std::string name = NameIn(attributes);
   if (OpenNamed(name, Kind::kTimer, handle_out)) {
-    ctx.r3.u64 = kStatusObjectNameExists;
-    return;
+    return kStatusObjectNameExists;
   }
   if (type > 1) {
     SBX_LOG_ERROR("kernel: NtCreateTimer of type {} from 0x{:08X}; the game can't go on", type,
-                  uint32_t(ctx.lr));
+                  caller);
     std::abort();
   }
   auto timer = std::make_shared<Timer>();
-  timer->block = AllocateObject(sizeof(KernelTimer), handle_link::TimerObjectType());
+  timer->block = AllocateObject(sizeof(KernelTimer), title::TimerObjectType());
   if (timer->block == 0) {
     SBX_LOG_ERROR("kernel: no memory for a timer; the game can't go on");
     std::abort();
@@ -346,45 +313,30 @@ void AnswerCreateTimer(PPCContext& ctx, uint8_t*) {
   header->signal_state = 0;
   const uint32_t handle = AddObject(timer, name);
   WriteWord(handle_out, handle);
-  ctx.r3.u64 = kStatusSuccess;
+  return kStatusSuccess;
 }
 
-using i64_be = guest::be<int64_t>;
-
-// NtSetTimerEx (handle, due time*, routine, mode, argument, resume, period
-// in ms, unused).
-void AnswerSetTimer(PPCContext& ctx, uint8_t* base) {
-  const uint32_t handle = ctx.r3.u32;
-  if (ToSdk(handle, "NtSetTimerEx", ctx)) {
-    static constinit SdkImport sdk{"NtSetTimerEx"};
-    sdk.Get()(ctx, base);
-    return;
-  }
-  const int64_t due_time = *At<i64_be>(ctx.r4.u32);
-  const uint32_t routine = ctx.r5.u32;
-  const uint32_t argument = ctx.r7.u32;
-  const uint32_t resume = ctx.r8.u32;
-  const uint32_t period_ms = ctx.r9.u32;
+uint32_t SetTimerByHandle(uint32_t handle, uint32_t due_time_address, uint32_t routine,
+                          uint32_t argument, uint32_t resume, uint32_t period_ms,
+                          uint32_t caller) {
+  const int64_t due_time = *At<i64_be>(due_time_address);
   auto timer = std::static_pointer_cast<Timer>(OfKind(handle, Kind::kTimer));
   if (timer == nullptr) {
-    ctx.r3.u64 = kStatusInvalidHandle;
-    return;
+    return kStatusInvalidHandle;
   }
   if (resume != 0) {
-    ctx.r3.u64 = kStatusTimerResumeIgnored;
-    return;
+    return kStatusTimerResumeIgnored;
   }
   threads::Thread* setter = threads::Current();
   if (routine != 0 && setter == nullptr) {
-    SBX_LOG_ERROR("kernel: NtSetTimerEx with a routine from a thread ReXGlue made (0x{:08X}); "
+    SBX_LOG_ERROR("kernel: NtSetTimerEx with a routine from a thread SBX didn't make (0x{:08X}); "
                   "the game can't go on",
-                  uint32_t(ctx.lr));
+                  caller);
     std::abort();
   }
   const handles::Use use(timer);
   if (timer->object == 0) {
-    ctx.r3.u64 = kStatusInvalidHandle;
-    return;
+    return kStatusInvalidHandle;
   }
   const auto due = clock::Deadline(due_time);
   std::lock_guard lock(TimerLock());
@@ -399,34 +351,17 @@ void AnswerSetTimer(PPCContext& ctx, uint8_t* base) {
     At<DispatcherHeader>(timer->object)->signal_state = 0;
   }
   TimerService::Get().ScheduleLocked(timer, due);
-  ctx.r3.u64 = kStatusSuccess;
+  return kStatusSuccess;
 }
 
-// NtCancelTimer (handle, current state*).
-void AnswerCancelTimer(PPCContext& ctx, uint8_t* base) {
-  const uint32_t handle = ctx.r3.u32;
-  if (ToSdk(handle, "NtCancelTimer", ctx)) {
-    static constinit SdkImport sdk{"NtCancelTimer"};
-    sdk.Get()(ctx, base);
-    return;
-  }
+uint32_t CancelTimerByHandle(uint32_t handle, uint32_t state_out) {
   auto timer = std::static_pointer_cast<Timer>(OfKind(handle, Kind::kTimer));
   if (timer != nullptr) {
     std::lock_guard lock(TimerLock());
     timer->generation++;
   }
-  WriteWord(ctx.r4.u32, 0);
-  ctx.r3.u64 = timer != nullptr ? kStatusSuccess : kStatusInvalidHandle;
+  WriteWord(state_out, 0);
+  return timer != nullptr ? kStatusSuccess : kStatusInvalidHandle;
 }
 
-}  // namespace
 }  // namespace guest::kernel
-
-using guest::kernel::Group;
-
-SBX_KERNEL_IMPORT(NtCreateEvent, Group::kHandles, guest::kernel::AnswerCreateEvent)
-SBX_KERNEL_IMPORT(NtSetEvent, Group::kHandles, guest::kernel::AnswerSetEvent)
-SBX_KERNEL_IMPORT(NtClearEvent, Group::kHandles, guest::kernel::AnswerClearEvent)
-SBX_KERNEL_IMPORT(NtCreateTimer, Group::kHandles, guest::kernel::AnswerCreateTimer)
-SBX_KERNEL_IMPORT(NtSetTimerEx, Group::kHandles, guest::kernel::AnswerSetTimer)
-SBX_KERNEL_IMPORT(NtCancelTimer, Group::kHandles, guest::kernel::AnswerCancelTimer)

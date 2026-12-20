@@ -1,4 +1,4 @@
-// The course's route (--native_track_route).
+// The course's route.
 //
 // The float math matches the guest code step for step: X360 replays depend on it.
 // Still recompiled: the unit vector SlicePoint's far points use (sub_820F8E80).
@@ -14,8 +14,6 @@
 
 #include "base/settings.h"
 
-SBX_SETTING_BOOL(native_track_route, true, "Overrides", "Race",
-                 "Course route and track positions.");
 
 namespace game::track_route {
 
@@ -1296,7 +1294,6 @@ using guest::Guest;
 using guest::i16_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_track_route); }
 
 const route::Route* RouteIn(const PPCRegister& r) { return At<route::Route>(r.u32); }
 route::Place* PlaceIn(const PPCRegister& r) { return At<route::Place>(r.u32); }
@@ -1304,39 +1301,35 @@ route::Place* PlaceIn(const PPCRegister& r) { return At<route::Place>(r.u32); }
 }  // namespace
 
 #define SBX_TRACK_ROUTE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // TrackRoute::ToIndex
-extern "C" REX_FUNC(sub_820AB3C0) {
+extern "C" GUEST_FUNC(sub_820AB3C0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820AB3C0)
   ctx.r3.s64 = route::ToIndex(route::Unpack(ctx.r3.u32));
 }
 
 // TrackRoute::FromIndex
-extern "C" REX_FUNC(sub_820AB450) {
+extern "C" GUEST_FUNC(sub_820AB450) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820AB450)
   ctx.r3.u64 = route::Pack(route::FromIndex(ctx.r3.s32));
 }
 
 // TrackRoute::ClampPosition
-extern "C" REX_FUNC(sub_820F8300) {
+extern "C" GUEST_FUNC(sub_820F8300) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8300)
   *PlaceIn(ctx.r3) = route::ClampPlace(route::Unpack(ctx.r4.u32));
 }
 
 // TrackRoute::LanePoint
-extern "C" REX_FUNC(sub_820F8548) {
+extern "C" GUEST_FUNC(sub_820F8548) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8548)
   route::LanePoint(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5), ctx.r6.s32);
 }
 
 // TrackRoute::LinkDistance
-extern "C" REX_FUNC(sub_820F8600) {
+extern "C" GUEST_FUNC(sub_820F8600) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8600)
   guest::f32_be* distance = At<guest::f32_be>(ctx.r6.u32);
   float value = *distance;
@@ -1349,200 +1342,200 @@ extern "C" REX_FUNC(sub_820F8600) {
 }
 
 // TrackRoute::LaneAt
-extern "C" REX_FUNC(sub_820F8800) {
+extern "C" GUEST_FUNC(sub_820F8800) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8800)
   ctx.r3.s64 = route::LaneAt(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5));
 }
 
 // TrackRoute::Link
-extern "C" REX_FUNC(sub_820F88D0) {
+extern "C" GUEST_FUNC(sub_820F88D0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F88D0)
   ctx.r3.s64 = route::Link(RouteIn(ctx.r3), uint16_t(ctx.r4.u32), uint16_t(ctx.r5.u32));
 }
 
 // TrackRoute::StepBack
-extern "C" REX_FUNC(sub_820F8938) {
+extern "C" GUEST_FUNC(sub_820F8938) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8938)
   ctx.r3.u64 = route::StepBack(RouteIn(ctx.r3), PlaceIn(ctx.r4));
 }
 
 // TrackRoute::StepForward
-extern "C" REX_FUNC(sub_820F8A28) {
+extern "C" GUEST_FUNC(sub_820F8A28) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8A28)
   ctx.r3.u64 = route::StepForward(RouteIn(ctx.r3), PlaceIn(ctx.r4), *At<guest::i32_be>(ctx.r5.u32));
 }
 
 // TrackRoute::BranchesMatching
-extern "C" REX_FUNC(sub_820F8AB0) {
+extern "C" GUEST_FUNC(sub_820F8AB0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8AB0)
   ctx.r3.s64 = route::BranchesMatching(RouteIn(ctx.r3), At<route::Branch>(ctx.r4.u32),
                                        At<route::Section>(ctx.r5.u32), *At<u32_be>(ctx.r6.u32));
 }
 
 // TrackRoute::StepAlongPath
-extern "C" REX_FUNC(sub_820F8B38) {
+extern "C" GUEST_FUNC(sub_820F8B38) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8B38)
   ctx.r3.u64 = route::StepAlongPath(RouteIn(ctx.r3), PlaceIn(ctx.r4), *At<guest::i32_be>(ctx.r5.u32),
                                     At<i16_be>(ctx.r6.u32));
 }
 
 // TrackRoute::LinkLane
-extern "C" REX_FUNC(sub_820F8BC8) {
+extern "C" GUEST_FUNC(sub_820F8BC8) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8BC8)
   ctx.r3.s64 = route::LinkLane(RouteIn(ctx.r3), PlaceIn(ctx.r4), *At<i16_be>(ctx.r5.u32),
                                *At<i16_be>(ctx.r6.u32));
 }
 
 // TrackRoute::SpecialSection
-extern "C" REX_FUNC(sub_820F8C18) {
+extern "C" GUEST_FUNC(sub_820F8C18) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8C18)
   ctx.r3.s64 = route::SpecialSection(RouteIn(ctx.r3), PlaceIn(ctx.r4));
 }
 
 // TrackRoute::SliceTest
-extern "C" REX_FUNC(sub_820F8CC8) {
+extern "C" GUEST_FUNC(sub_820F8CC8) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8CC8)
   ctx.r3.u64 = route::SliceTest(RouteIn(ctx.r3), PlaceIn(ctx.r4));
 }
 
 // TrackRoute::IsMainRoad
-extern "C" REX_FUNC(sub_820F8D78) {
+extern "C" GUEST_FUNC(sub_820F8D78) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8D78)
   ctx.r3.u64 = route::IsMainRoad(RouteIn(ctx.r3), PlaceIn(ctx.r4));
 }
 
 // TrackRoute::SectionOutcode
-extern "C" REX_FUNC(sub_820F8DD0) {
+extern "C" GUEST_FUNC(sub_820F8DD0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8DD0)
   ctx.r3.u64 = route::SectionOutcode(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), uint16_t(ctx.r5.u32));
 }
 
 // TrackRoute::Distance
-extern "C" REX_FUNC(sub_820F9158) {
+extern "C" GUEST_FUNC(sub_820F9158) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9158)
   ctx.f1.f64 = route::Distance(g, RouteIn(ctx.r3), PlaceIn(ctx.r4), PlaceIn(ctx.r5));
 }
 
 // TrackRoute::NormalizeBack
-extern "C" REX_FUNC(sub_820F9200) {
+extern "C" GUEST_FUNC(sub_820F9200) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9200)
   ctx.r3.u64 = route::NormalizeBack(RouteIn(ctx.r3), PlaceIn(ctx.r4));
 }
 
 // TrackRoute::StepForwardMasked
-extern "C" REX_FUNC(sub_820F9280) {
+extern "C" GUEST_FUNC(sub_820F9280) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9280)
   ctx.r3.u64 = route::StepForwardMasked(RouteIn(ctx.r3), PlaceIn(ctx.r4),
                                         *At<guest::i32_be>(ctx.r5.u32), At<u32_be>(ctx.r6.u32));
 }
 
 // TrackRoute::StepForwardLane
-extern "C" REX_FUNC(sub_820F9328) {
+extern "C" GUEST_FUNC(sub_820F9328) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9328)
   ctx.r3.u64 = route::StepForwardLane(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<i16_be>(ctx.r5.u32),
                                       *At<guest::i32_be>(ctx.r6.u32));
 }
 
 // TrackRoute::StepForwardLaneMasked
-extern "C" REX_FUNC(sub_820F94E0) {
+extern "C" GUEST_FUNC(sub_820F94E0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F94E0)
   ctx.r3.u64 = route::StepForwardLaneMasked(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<i16_be>(ctx.r5.u32),
                                             *At<guest::i32_be>(ctx.r6.u32), At<u32_be>(ctx.r7.u32));
 }
 
 // TrackRoute::SlicePoint
-extern "C" REX_FUNC(sub_820F9648) {
+extern "C" GUEST_FUNC(sub_820F9648) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9648)
   route::SlicePoint(g, At<route::Point3>(ctx.r3.u32), ctx.r4.u32, uint16_t(ctx.r5.u32), ctx.r6.s32);
 }
 
 // TrackRoute::NormalizeForward
-extern "C" REX_FUNC(sub_820F9D88) {
+extern "C" GUEST_FUNC(sub_820F9D88) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9D88)
   ctx.r3.u64 = route::NormalizeForward(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<u32_be>(ctx.r5.u32));
 }
 
 // TrackRoute::NormalizeForwardPath
-extern "C" REX_FUNC(sub_820F9E38) {
+extern "C" GUEST_FUNC(sub_820F9E38) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9E38)
   ctx.r3.u64 = route::NormalizeForwardPath(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<i16_be>(ctx.r5.u32),
                                            At<u32_be>(ctx.r6.u32));
 }
 
 // TrackRoute::Normalize
-extern "C" REX_FUNC(sub_820F9EC8) {
+extern "C" GUEST_FUNC(sub_820F9EC8) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9EC8)
   ctx.r3.u64 = route::Normalize(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<u32_be>(ctx.r5.u32));
 }
 
 // TrackRoute::NormalizePath
-extern "C" REX_FUNC(sub_820F9FD8) {
+extern "C" GUEST_FUNC(sub_820F9FD8) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F9FD8)
   ctx.r3.u64 = route::NormalizePath(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<i16_be>(ctx.r5.u32),
                                     At<u32_be>(ctx.r6.u32));
 }
 
 // TrackRoute::NormalizeLane
-extern "C" REX_FUNC(sub_820FA0F0) {
+extern "C" GUEST_FUNC(sub_820FA0F0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FA0F0)
   ctx.r3.u64 = route::NormalizeLane(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<i16_be>(ctx.r5.u32));
 }
 
 // TrackRoute::NormalizeLaneMasked
-extern "C" REX_FUNC(sub_820FA230) {
+extern "C" GUEST_FUNC(sub_820FA230) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FA230)
   ctx.r3.u64 = route::NormalizeLaneMasked(RouteIn(ctx.r3), PlaceIn(ctx.r4), At<i16_be>(ctx.r5.u32),
                                           At<u32_be>(ctx.r6.u32));
 }
 
 // TrackRoute::TakeBranch
-extern "C" REX_FUNC(sub_820FA388) {
+extern "C" GUEST_FUNC(sub_820FA388) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FA388)
   ctx.r3.u64 = route::TakeBranch(RouteIn(ctx.r3), PlaceIn(ctx.r4), *At<guest::i32_be>(ctx.r5.u32));
 }
 
 // TrackRoute::ToMainRoad
-extern "C" REX_FUNC(sub_820FA608) {
+extern "C" GUEST_FUNC(sub_820FA608) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FA608)
   ctx.r3.u64 = route::ToMainRoad(RouteIn(ctx.r3), PlaceIn(ctx.r4), ctx.r5.u32 != 0);
 }
 
 // TrackRoute::Point
-extern "C" REX_FUNC(sub_820FA740) {
+extern "C" GUEST_FUNC(sub_820FA740) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FA740)
   ctx.r3.u64 = route::PointAt(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5));
 }
 
 // TrackRoute::PathDistance
-extern "C" REX_FUNC(sub_820FA8B0) {
+extern "C" GUEST_FUNC(sub_820FA8B0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FA8B0)
   ctx.f1.f64 = route::PathDistance(g, RouteIn(ctx.r3), route::Unpack(ctx.r4.u32),
                                    route::Unpack(ctx.r5.u32), At<i16_be>(ctx.r6.u32), ctx.r7.s32);
 }
 
 // TrackRoute::AlongSlice
-extern "C" REX_FUNC(sub_820FAD58) {
+extern "C" GUEST_FUNC(sub_820FAD58) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FAD58)
   ctx.r3.s64 = route::AlongSlice(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5),
                                  At<route::Slice>(ctx.r6.u32));
 }
 
 // TrackRoute::Locate
-extern "C" REX_FUNC(sub_820FAE68) {
+extern "C" GUEST_FUNC(sub_820FAE68) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FAE68)
   ctx.r3.s64 = route::Locate(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5),
                              At<route::Slice>(ctx.r6.u32));
 }
 
 // TrackRoute::LocateShoulder
-extern "C" REX_FUNC(sub_820FAF10) {
+extern "C" GUEST_FUNC(sub_820FAF10) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FAF10)
   ctx.r3.s64 = route::LocateShoulder(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5),
                                      At<route::Slice>(ctx.r6.u32));
 }
 
 // TrackRoute::NoteShoulder
-extern "C" REX_FUNC(sub_820FAFE0) {
+extern "C" GUEST_FUNC(sub_820FAFE0) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FAFE0)
   guest::f32_be* best_distance = At<guest::f32_be>(ctx.r7.u32);
   float value = *best_distance;
@@ -1552,26 +1545,26 @@ extern "C" REX_FUNC(sub_820FAFE0) {
 }
 
 // TrackRoute::OnSlice
-extern "C" REX_FUNC(sub_820FB098) {
+extern "C" GUEST_FUNC(sub_820FB098) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FB098)
   ctx.r3.u64 = route::OnSlice(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5),
                               At<guest::f32_be>(ctx.r6.u32));
 }
 
 // TrackRoute::Follow
-extern "C" REX_FUNC(sub_820FB560) {
+extern "C" GUEST_FUNC(sub_820FB560) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FB560)
   route::Follow(g, RouteIn(ctx.r3), PlaceIn(ctx.r4), At<Vector>(ctx.r5.u32), PlaceIn(ctx.r6));
 }
 
 // TrackRoute::LocateAt
-extern "C" REX_FUNC(sub_820FB768) {
+extern "C" GUEST_FUNC(sub_820FB768) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FB768)
   ctx.r3.s64 = route::LocateAt(g, RouteIn(ctx.r3), At<Vector>(ctx.r4.u32), PlaceIn(ctx.r5));
 }
 
 // Vector::Toward: r3 out, r4 a, r5 b; the length in f1.
-extern "C" REX_FUNC(sub_820F8E80) {
+extern "C" GUEST_FUNC(sub_820F8E80) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820F8E80)
   ctx.f1.f64 = double(route::UnitToward(g, At<Vector>(ctx.r3.u32), *At<route::Point3>(ctx.r4.u32),
                                         *At<route::Point3>(ctx.r5.u32)));
@@ -1579,7 +1572,7 @@ extern "C" REX_FUNC(sub_820F8E80) {
 
 // TrackRoute::FullSearch: r3 the route, r4 the place (searched from and
 // written), r5 the point, r6 the section, r7 the previous section (halfwords).
-extern "C" REX_FUNC(sub_820FB190) {
+extern "C" GUEST_FUNC(sub_820FB190) {
   SBX_TRACK_ROUTE_FALLBACK(sub_820FB190)
   route::Place* place = At<route::Place>(ctx.r4.u32);
   *place = route::FullSearch(g, RouteIn(ctx.r3), *place, At<Vector>(ctx.r5.u32), int16_t(ctx.r6.u32),

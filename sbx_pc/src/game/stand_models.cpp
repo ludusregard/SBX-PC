@@ -1,9 +1,12 @@
-// The garage stand's car (--native_stand_models): the setters the tuning
+// The garage stand's car: the setters the tuning
 // screens change it through, the second wheels' steps, the stage's scene
 // model, its animations and its step (the lights, the car's pose, the draws).
 
 #include "base/float_convert.h"
+#include "debug/frame_state_diff.h"
 #include "game/scene.h"
+#include "game/accessories.h"
+#include "game/material_passes.h"
 #include "game/stand_models.h"
 
 #include "base/settings.h"
@@ -11,14 +14,18 @@
 #include "game/c_runtime.h"
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
+#include "game/garage_stage.h"
 #include "game/load_poll.h"
 #include "game/matrix_math.h"
 #include "game/physics.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
+#include "game/table_refs.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
 #include "hooks/unlock_cut_cars.h"
+#include "game/camera_modes.h"
+#include "game/front_end_car_draw.h"
+#include "renderer/buffers.h"
 
 #include <algorithm>
 #include <bit>
@@ -26,7 +33,6 @@
 #include <cmath>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_stand_models, true, "Overrides", "Cars", "Garage stand car.");
 
 namespace {
 
@@ -55,7 +61,6 @@ using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_stand_models); }
 
 constexpr uint32_t kCarScene = 0x826B2B24;  // Holds the car scene (the second set).
 constexpr uint32_t kStageModelPool = 7;
@@ -219,8 +224,8 @@ uint32_t SetCarWord(Guest& g, GarageStageHolder* holder, int index, uint32_t wor
 // Returns the second memcpy's result.
 uint32_t SceneInteriorSetRecord(Guest& g, SceneInterior* interior, const InteriorRecord* record) {
   const uint32_t bytes = uint32_t(sizeof(InteriorRecord));
-  g.Call(sub_8258CB90, &interior->record, record, bytes);  // memcpy
-  return g.Call(sub_8258CB90, &interior->interior->record, record, bytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(&interior->record), AddressOf(record), bytes);  // memcpy
+  return renderer::Memcpy(g, AddressOf(&interior->interior->record), AddressOf(record), bytes);  // memcpy
 }
 
 // SceneModel::ApplyInterior
@@ -280,15 +285,7 @@ SceneModel* SetDecal(Guest& g, GarageStageHolder* holder, uint32_t first_layer, 
 constexpr uint32_t kStickerKinds[7] = {8, 2, 1, 3, 4, 7, 6};
 constexpr uint32_t kLastStickerKind = 5;
 
-struct Sticker {
-  int32_t area;
-  uint32_t slot;
-  uint32_t id;
-  uint32_t flag;
-  Vector position;
-  float angle;
-  Vector size;
-};
+using Sticker = game::GarageSticker;
 
 SceneModel* SetSticker(Guest& g, GarageStageHolder* holder, const Sticker& sticker) {
   SceneModel* model = StageModel(g, holder);
@@ -351,8 +348,8 @@ uint32_t WheelsSetRecord(Guest& g, SceneWheels* wheels) {
 
 // Wheels::SetTireTextures: PartModel::SetTexture with -1 for every pass.
 uint32_t WheelsSetTireTextures(Guest& g, Wheels* models) {
-  g.Call(sub_820D1420, &models->loads.parts_48[0], models->record.unknown_4[2], -1);
-  return g.Call(sub_820D1420, &models->loads.parts_48[1], models->record.unknown_28, -1);
+  game::PartModelSetTexture(&models->loads.parts_48[0], models->record.unknown_4[2], -1);
+  return game::PartModelSetTexture(&models->loads.parts_48[1], models->record.unknown_28, -1);
 }
 
 // SceneWheels::SetTireGrades
@@ -426,7 +423,7 @@ void FitAxles(Guest& g, GarageStageHolder* holder, uint32_t car) {
   guest::StackFrame frame(g.ctx, 1968);
   CarData* data = At<CarData>(frame.Local(80));
   game::CarDataConstruct(g, data);
-  g.Call(sub_820CD368, car, data);  // Car::SetupVehicle
+  game::SetUpCarData(g, data, At<game::Car>(car));  // Car::SetupVehicle
   GarageStage* stage = holder->stage;
   Vector& front = stage->axle_positions[0];
   front.x = data->axles[0].position.x;
@@ -450,11 +447,6 @@ uint32_t SelectedCarId(const game::SaveData* save) {
 // --- The aero set ---
 
 // Two entries per model block; -1 keeps the part.
-struct AeroSetEntry {
-  i32_be words[6];
-};
-GUEST_SIZE(AeroSetEntry, 24);
-constexpr uint32_t kAeroSets = 0x82009990;
 constexpr uint32_t kAeroSetFlag = 8;  // In the body kit's word: the set is kept.
 
 // GarageStage::SetAeroSet: `fifth` and `sixth` are used where the set has
@@ -473,13 +465,13 @@ uint32_t SetAeroSet(Guest& g, GarageStageHolder* holder, uint32_t set, uint32_t 
   {
     guest::StackFrame frame(g.ctx, 224);
     const uint32_t parts = frame.Local(80), copy = frame.Local(128);
-    const uint32_t found = g.Call(sub_820C9BA0, parts, car_id);  // Params::GetCarParts
-    g.Call(sub_8258CB90, copy, found, 36u);                       // memcpy
-    const uint32_t kit = g.Call(sub_820CBA30, parts, copy, level);  // AeroParts::Get82
+    const uint32_t found = guest::AddressOf(game::GetCarPartsInto(At<u32_be>(parts), car_id));  // Params::GetCarParts
+    renderer::Memcpy(g, copy, found, 36u);                       // memcpy
+    const uint32_t kit = guest::AddressOf(game::GetAeroPartOf(g, 82, At<game::AeroPart36>(parts), At<u32_be>(copy), level));  // AeroParts::Get82
     kit_flags = At<game::AeroPart>(kit)->unknown_24;
   }
   const uint32_t index = 2 * uint32_t(int32_t(model->record.car.unknown_0)) + set;
-  const AeroSetEntry& entry = *guest::Element<AeroSetEntry>(kAeroSets, index);
+  const game::AeroSetEntry& entry = game::tables::kAeroSets[index];
   u32_be* words = model->record.parts.unknown_0;
   constexpr int kKept[4] = {0, 2, 3, 10};  // The parts record words of the first four.
   for (int i = 0; i < 4; i++) {
@@ -597,7 +589,7 @@ void PreviewWheel(Guest& g, TuningScreen* screen, int32_t number, int32_t which)
   guest::StackFrame frame(g.ctx, 4016);
   game::Car* car = At<game::Car>(frame.Local(80));
   game::race_setup::InitCar(g, car);                                       // Car::Init
-  g.Call(sub_8258CB90, car, entry.car, uint32_t(sizeof(entry.car)));  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(entry.car), uint32_t(sizeof(entry.car)));  // memcpy
   car->unknown_3888 |= 1;
   game::RefreshCar(g, *car);  // Car::Refresh
   SetWheel(g, CurrentHolder(), number, which, car);
@@ -728,24 +720,9 @@ constexpr uint32_t kSoundOpen = 12;
 constexpr uint32_t kSoundClose = 13;
 constexpr uint32_t kSoundLid = 15;
 
-// Each car's opening limits (48 bytes a car, by the car's id; writable).
-struct CarOpenings {
-  f32_be lid;
-  uint8_t unknown_4[16];
-  f32_be door;
-  uint8_t unknown_24[12];
-  f32_be fold_first;   // A folding door's first stage.
-  f32_be fold_second;  // And its second.
-  uint8_t unknown_44[4];
-};
-GUEST_OFFSET(CarOpenings, door, 20);
-GUEST_OFFSET(CarOpenings, fold_first, 36);
-GUEST_SIZE(CarOpenings, 48);
-constexpr uint32_t kCarOpenings = 0x82625DF0;
-
-const CarOpenings& OpeningsOf(int32_t car) {
-  return *guest::Element<CarOpenings>(kCarOpenings, uint32_t(car));
-}
+// The opening limits by the car's model block (CarOpenings: blocks 0-17; the
+// original reads past the rows for the others, and so does the ref).
+const game::CarOpenings& OpeningsOf(int32_t car) { return game::tables::kCarOpenings[uint32_t(car)]; }
 
 // The car an animation's model shows (its record's first word).
 int32_t AnimCar(const GarageAnim* anim) { return PoolModel(anim->model_index)->record.car.unknown_0; }
@@ -998,7 +975,7 @@ void GarageAnimsAdd(Guest& g, GarageAnims* anims, int32_t kind, uint32_t target,
     anims->count = 0;
     if (first != count) {
       anims->count = 1;
-      g.Call(sub_8258CB90, &anims->anims[0], &anims->anims[first], kAnimBytes);  // memcpy
+      renderer::Memcpy(g, AddressOf(&anims->anims[0]), AddressOf(&anims->anims[first]), kAnimBytes);  // memcpy
     }
     return;
   }
@@ -1035,7 +1012,7 @@ void GarageAnimsAdd(Guest& g, GarageAnims* anims, int32_t kind, uint32_t target,
     added->step = (kFullTurn - float(At<GarageCamera>(target)->yaw)) / passes;
   }
   anims->count = count + 1;
-  g.Call(sub_8258CB90, &anims->anims[count], added, kAnimBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(&anims->anims[count]), AddressOf(added), kAnimBytes);  // memcpy
 }
 
 // GarageStage::Command (sub_8217DFF0): the stand's commands: 0 turn back
@@ -1084,7 +1061,8 @@ void GarageStageCommand(Guest& g, GarageStageHolder* holder, int32_t command) {
         GarageStepAngles(&holder->stage->pose, command);
       } else if (command >= 14 && command <= 64) {
         GarageStage* s = holder->stage;
-        g.Call(sub_8217B198, &s->anims, command - 14, s, uint32_t(s->model_index));  // GarageStage::SetCameraPreset
+        SetGarageCameraPreset(g, s, command - 14,
+                              uint32_t(s->model_index));  // GarageStage::SetCameraPreset
       }
       break;
   }
@@ -1137,7 +1115,7 @@ const Matrix kIdentity{{1.0f, 0.0f, 0.0f, 0.0f},
                        {0.0f, 0.0f, 0.0f, 1.0f}};
 
 void Memcpy(Guest& g, void* to, const void* from, uint32_t bytes) {
-  g.Call(sub_8258CB90, to, from, bytes);  // memcpy (wrapped)
+  renderer::Memcpy(g, AddressOf(to), AddressOf(from), bytes);  // memcpy (wrapped)
 }
 
 // GarageStage::PoseCar's frame (784 bytes), at the original's offsets: what
@@ -1253,9 +1231,9 @@ void GarageStageUpdatePlates(Guest& g, GarageStageHolder* holder) {
     return;
   }
   if (plates == 1) {
-    g.Call(sub_820DEF48, &parts->points);  // Plates::Show
+    PlatesShow(AddressOf(&parts->points));
   } else {
-    g.Call(sub_820DEF58, &parts->points);  // Plates::Hide
+    PlatesHide(AddressOf(&parts->points));
   }
 }
 
@@ -1417,8 +1395,8 @@ void GarageStagePoseCar(Guest& g, GarageStageHolder* holder, SceneModel* model, 
   f->mirror_angles = Vector{kZero, kZero, kZero, kZero};
   f->mirror_position = Vector{kZero, kZero, kZero, kZero};
   f->mirror_scale = Vector{kOne, kFlipScale, kOne, kZero};
-  g.Call(sub_820EF4D0, mirror, &f->mirror_angles, &f->mirror_position,
-         &f->mirror_scale);  // Matrix::FromScaleRotationTranslation
+  game::MatrixFromScaleRotationTranslation(g, mirror, &f->mirror_angles, &f->mirror_position,
+                                           &f->mirror_scale);  // Matrix::FromScaleRotationTranslation
 }
 
 // GarageStage::Step (sub_8217DD48), once a tick while the stage's camera
@@ -1443,8 +1421,8 @@ void GarageStageStep(Guest& g, GarageStageHolder* holder, bool turn) {
     GarageStage* stage = holder->stage;
     const int32_t preset = stage->pending_camera_preset;
     if (preset != -1) {
-      g.Call(sub_8217B198, &stage->anims, preset, stage,
-             uint32_t(stage->model_index));  // GarageStage::SetCameraPreset
+      SetGarageCameraPreset(g, stage, preset,
+                            uint32_t(stage->model_index));  // GarageStage::SetCameraPreset
     }
   }
   if (turn) {
@@ -1453,7 +1431,7 @@ void GarageStageStep(Guest& g, GarageStageHolder* holder, bool turn) {
     angles.y = WrapAngle(float(angles.y) - kTurnStep);
   }
   GarageAnimsStep(g, &holder->stage->anims);
-  g.Call(sub_82179EE8, &holder->stage->camera);  // GarageCamera::Update
+  UpdateGarageCamera(g, &holder->stage->camera);  // GarageCamera::Update
   if (holder->stage->dark != 0) {
     ScalarFloats(g);
     GarageStageSetLightKit(g, holder, 3, 0, 0, kZero, kZero, kZero);
@@ -1479,33 +1457,30 @@ void GarageStageStep(Guest& g, GarageStageHolder* holder, bool turn) {
     GarageLightsApply(g, lights, false);
     GarageStagePoseCar(g, holder, model, mirror);
     *swap_cull_modes = *swap_cull_modes == 0 ? 1u : 0u;
-    g.Call(sub_820C8708, scene, 0u);  // CarScene::SetInteriorWord
-    g.Call(sub_820C93A8);             // CarScene::Update (wrapped)
-    g.Call(sub_820C5BA0, scene, mirror);  // CarScene::DrawObjects (wrapped), mirrored
+    CarSceneSetInteriorWord(scene, 0u);
+    debug::FrameStateDiff_UpdateCarScene(g);
+    debug::FrameStateDiff_DrawCarScene(
+        g, AddressOf(scene), AddressOf(mirror));  // CarScene::DrawObjects (wrapped), mirrored
     const uint32_t floor_world = frame.Local(kFloorWorldOffset);
     Memcpy(g, At<Matrix>(floor_world), &model->transform, sizeof(Matrix));
-    g.Call(sub_820C8238, scene, floor_world, uint32_t(model->unknown_4296));  // CarScene::DrawStage
+    CarSceneDrawStage(g, scene, At<Matrix>(floor_world), uint32_t(model->unknown_4296));
     GarageLightsApply(g, &holder->stage->lights, false);
     GarageStagePoseCar(g, holder, model, mirror);
     *swap_cull_modes = *swap_cull_modes == 0 ? 1u : 0u;
-    g.Call(sub_820C8708, scene, 1u);  // CarScene::SetInteriorWord
+    CarSceneSetInteriorWord(scene, 1u);
   } else {
     GarageLightsApply(g, lights, false);
     GarageStagePoseCar(g, holder, model, mirror);
-    g.Call(sub_820C93A8);  // CarScene::Update (wrapped)
+    debug::FrameStateDiff_UpdateCarScene(g);
   }
-  g.Call(sub_820C5BA0, scene, 0u);  // CarScene::DrawObjects (wrapped)
+  debug::FrameStateDiff_DrawCarScene(g, AddressOf(scene), 0u);  // CarScene::DrawObjects (wrapped)
 }
 
 }  // namespace game
 
 
 #define SBX_STAND_MODELS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 namespace {
@@ -1514,115 +1489,206 @@ GarageStageHolder* HolderArg(PPCContext& ctx) { return At<GarageStageHolder>(ctx
 
 }  // namespace
 
+namespace game {
+
+void GarageStageMakeModel(Guest& g, GarageStageHolder* holder, uint32_t block, uint32_t draw_word) {
+  ::MakeModel(g, holder, block, draw_word);
+}
+uint32_t GarageStageSetPart(Guest& g, GarageStageHolder* holder, uint32_t slot, uint32_t word) {
+  return ::SetPart(g, holder, slot, word);
+}
+uint32_t GarageStageSetParts(Guest& g, GarageStageHolder* holder, const uint32_t (&words)[6]) {
+  return ::SetParts(g, holder, words);
+}
+SceneModel* GarageStageSetInteriorClass(Guest& g, GarageStageHolder* holder, int32_t value) {
+  return ::SetInteriorClass(g, holder, value);
+}
+uint32_t GarageStageSetInteriorWord(Guest& g, GarageStageHolder* holder, int32_t kind,
+                                    uint32_t word) {
+  return ::SetInteriorWord(g, holder, kind, word);
+}
+uint32_t GarageStageSetInteriorLevel(Guest& g, GarageStageHolder* holder, int32_t level) {
+  return ::SetInteriorLevel(g, holder, level);
+}
+uint32_t GarageStageSetInteriorPair(Guest& g, GarageStageHolder* holder, uint32_t index,
+                                    uint32_t word) {
+  return ::SetInteriorPair(g, holder, index, word);
+}
+uint32_t GarageStageSetChoice(Guest& g, GarageStageHolder* holder, uint32_t choice, uint32_t image,
+                              uint32_t word) {
+  return ::SetChoice(g, holder, choice, image, word);
+}
+uint32_t GarageStageClearChoice(Guest& g, GarageStageHolder* holder, uint32_t choice) {
+  return ::ClearChoice(g, holder, choice);
+}
+uint32_t GarageStageSetAero(Guest& g, GarageStageHolder* holder, uint32_t word) {
+  return ::SetCarWord(g, holder, 1, word);
+}
+uint32_t GarageStageSetAero2(Guest& g, GarageStageHolder* holder, uint32_t word) {
+  return ::SetCarWord(g, holder, 2, word);
+}
+SceneModel* GarageStageSetWord5016(Guest& g, GarageStageHolder* holder, uint32_t word) {
+  SceneModel* model = StageModel(g, holder);
+  model->unknown_5016 = word;
+  return model;
+}
+SceneModel* GarageStageSetWheelWord(Guest& g, GarageStageHolder* holder, uint32_t word) {
+  SceneModel* model = StageModel(g, holder);
+  model->record.wheels.unknown_4[1] = word;
+  return model;
+}
+uint32_t GarageStageSetAccessory(Guest& g, GarageStageHolder* holder, int32_t accessory,
+                                 uint32_t word) {
+  return ::SetAccessory(g, holder, accessory, word);
+}
+SceneModel* GarageStageSetSticker(Guest& g, GarageStageHolder* holder,
+                                  const GarageSticker& sticker) {
+  g.ctx.fpscr.disableFlushMode();
+  return ::SetSticker(g, holder, sticker);
+}
+void GarageStageSetDecalWord(Guest& g, GarageStageHolder* holder, uint32_t word) {
+  ::SetDecalWord(g, holder, word);
+}
+void GarageStageReloadDecals(Guest& g, GarageStageHolder* holder) {
+  SceneModelReloadDecals(g, StageModel(g, holder));
+}
+SceneModel* GarageStageSetLightsOn(Guest& g, GarageStageHolder* holder, uint32_t on) {
+  return ::SetLightsOn(g, holder, on);
+}
+uint32_t GarageStageClearLightKit(Guest& g, GarageStageHolder* holder, int32_t group) {
+  return ::ClearLightKit(g, holder, group);
+}
+uint32_t GarageStageSetTireGrade(Guest& g, GarageStageHolder* holder, int32_t which,
+                                 uint32_t grade) {
+  return ::SetTireGrade(g, holder, which, grade);
+}
+void SetTuningTireGrade(Guest& g, int32_t which, uint32_t choice) {
+  ::TuningScreenSetTireGrade(g, which, choice);
+}
+uint32_t GarageStageSetWheelExtras(Guest& g, GarageStageHolder* holder, uint32_t word,
+                                   uint32_t texture) {
+  return ::SetWheelExtras(g, holder, word, texture);
+}
+void GarageStageFitAxles(Guest& g, GarageStageHolder* holder, uint32_t car) {
+  ::FitAxles(g, holder, car);
+}
+void TuningScreenStepSecondWheels(Guest& g, TuningScreen* screen) {
+  ::StepSecondWheels(g, screen);
+}
+uint32_t GarageStageSetAeroSet(Guest& g, GarageStageHolder* holder, uint32_t set, uint32_t fifth,
+                               uint32_t sixth) {
+  return ::SetAeroSet(g, holder, set, fifth, sixth);
+}
+void TuningScreenPreviewWheel(Guest& g, TuningScreen* screen, int32_t number, int32_t which) {
+  ::PreviewWheel(g, screen, number, which);
+}
+
+}  // namespace game
+
 // GarageStage::MakeModel: r3 the holder, r4 the model's block, r5 its draw
 // word.
-extern "C" REX_FUNC(sub_8217DB98) {
+extern "C" GUEST_FUNC(sub_8217DB98) {
   SBX_STAND_MODELS_FALLBACK(sub_8217DB98)
-  MakeModel(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
+  game::GarageStageMakeModel(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
 }
 
 // GarageStage::SetPart: r4 the slot, r5 the word.
-extern "C" REX_FUNC(sub_82176F50) {
+extern "C" GUEST_FUNC(sub_82176F50) {
   SBX_STAND_MODELS_FALLBACK(sub_82176F50)
-  ctx.r3.u64 = SetPart(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
+  ctx.r3.u64 = game::GarageStageSetPart(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
 }
 
 // GarageStage::SetParts: r4 to r9 the six words.
-extern "C" REX_FUNC(sub_821777F8) {
+extern "C" GUEST_FUNC(sub_821777F8) {
   SBX_STAND_MODELS_FALLBACK(sub_821777F8)
   const uint32_t words[6] = {ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
                              ctx.r7.u32, ctx.r8.u32, ctx.r9.u32};
-  ctx.r3.u64 = SetParts(g, HolderArg(ctx), words);
+  ctx.r3.u64 = game::GarageStageSetParts(g, HolderArg(ctx), words);
 }
 
 // GarageStage::SetInteriorClass: r4 the value. Returns the model.
-extern "C" REX_FUNC(sub_82177038) {
+extern "C" GUEST_FUNC(sub_82177038) {
   SBX_STAND_MODELS_FALLBACK(sub_82177038)
-  ctx.r3.u64 = AddressOf(SetInteriorClass(g, HolderArg(ctx), ctx.r4.s32));
+  ctx.r3.u64 = AddressOf(game::GarageStageSetInteriorClass(g, HolderArg(ctx), ctx.r4.s32));
 }
 
 // GarageStage::SetInteriorWord: r4 the kind, r5 the word.
-extern "C" REX_FUNC(sub_821770A0) {
+extern "C" GUEST_FUNC(sub_821770A0) {
   SBX_STAND_MODELS_FALLBACK(sub_821770A0)
-  ctx.r3.u64 = SetInteriorWord(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32);
+  ctx.r3.u64 = game::GarageStageSetInteriorWord(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32);
 }
 
 // GarageStage::SetInteriorLevel: r4 the level.
-extern "C" REX_FUNC(sub_82177210) {
+extern "C" GUEST_FUNC(sub_82177210) {
   SBX_STAND_MODELS_FALLBACK(sub_82177210)
-  ctx.r3.u64 = SetInteriorLevel(g, HolderArg(ctx), ctx.r4.s32);
+  ctx.r3.u64 = game::GarageStageSetInteriorLevel(g, HolderArg(ctx), ctx.r4.s32);
 }
 
 // GarageStage::SetInteriorPair: r4 the part index, r5 the word.
-extern "C" REX_FUNC(sub_821772A0) {
+extern "C" GUEST_FUNC(sub_821772A0) {
   SBX_STAND_MODELS_FALLBACK(sub_821772A0)
-  ctx.r3.u64 = SetInteriorPair(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
+  ctx.r3.u64 = game::GarageStageSetInteriorPair(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
 }
 
 // GarageStage::SetChoice: r4 the choice, r5 and r6 its words.
-extern "C" REX_FUNC(sub_82177360) {
+extern "C" GUEST_FUNC(sub_82177360) {
   SBX_STAND_MODELS_FALLBACK(sub_82177360)
-  ctx.r3.u64 = SetChoice(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+  ctx.r3.u64 =
+      game::GarageStageSetChoice(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // GarageStage::ClearChoice: r4 the choice.
-extern "C" REX_FUNC(sub_821773C8) {
+extern "C" GUEST_FUNC(sub_821773C8) {
   SBX_STAND_MODELS_FALLBACK(sub_821773C8)
-  ctx.r3.u64 = ClearChoice(g, HolderArg(ctx), ctx.r4.u32);
+  ctx.r3.u64 = game::GarageStageClearChoice(g, HolderArg(ctx), ctx.r4.u32);
 }
 
 // GarageStage::SetAero: r4 the word.
-extern "C" REX_FUNC(sub_821774F8) {
+extern "C" GUEST_FUNC(sub_821774F8) {
   SBX_STAND_MODELS_FALLBACK(sub_821774F8)
-  ctx.r3.u64 = SetCarWord(g, HolderArg(ctx), 1, ctx.r4.u32);
+  ctx.r3.u64 = game::GarageStageSetAero(g, HolderArg(ctx), ctx.r4.u32);
 }
 
 // GarageStage::SetAero2: r4 the word.
-extern "C" REX_FUNC(sub_82177548) {
+extern "C" GUEST_FUNC(sub_82177548) {
   SBX_STAND_MODELS_FALLBACK(sub_82177548)
-  ctx.r3.u64 = SetCarWord(g, HolderArg(ctx), 2, ctx.r4.u32);
+  ctx.r3.u64 = game::GarageStageSetAero2(g, HolderArg(ctx), ctx.r4.u32);
 }
 
 // GarageStage::SetWord5016: r4 the word. Returns the model.
-extern "C" REX_FUNC(sub_821775E8) {
+extern "C" GUEST_FUNC(sub_821775E8) {
   SBX_STAND_MODELS_FALLBACK(sub_821775E8)
-  const uint32_t word = ctx.r4.u32;
-  SceneModel* model = StageModel(g, HolderArg(ctx));
-  model->unknown_5016 = word;
-  ctx.r3.u64 = AddressOf(model);
+  ctx.r3.u64 = AddressOf(game::GarageStageSetWord5016(g, HolderArg(ctx), ctx.r4.u32));
 }
 
 // GarageStage::SetWheelWord: r4 the word. Returns the model.
-extern "C" REX_FUNC(sub_82177A68) {
+extern "C" GUEST_FUNC(sub_82177A68) {
   SBX_STAND_MODELS_FALLBACK(sub_82177A68)
-  const uint32_t word = ctx.r4.u32;
-  SceneModel* model = StageModel(g, HolderArg(ctx));
-  model->record.wheels.unknown_4[1] = word;
-  ctx.r3.u64 = AddressOf(model);
+  ctx.r3.u64 = AddressOf(game::GarageStageSetWheelWord(g, HolderArg(ctx), ctx.r4.u32));
 }
 
 // SceneInterior::SetRecord: r3 the interior, r4 the record.
-extern "C" REX_FUNC(sub_820E34A8) {
+extern "C" GUEST_FUNC(sub_820E34A8) {
   SBX_STAND_MODELS_FALLBACK(sub_820E34A8)
   ctx.r3.u64 = SceneInteriorSetRecord(g, At<SceneInterior>(ctx.r3.u32),
                                       At<InteriorRecord>(ctx.r4.u32));
 }
 
 // SceneModel::ApplyInterior: r3 the scene model.
-extern "C" REX_FUNC(sub_820D9C08) {
+extern "C" GUEST_FUNC(sub_820D9C08) {
   SBX_STAND_MODELS_FALLBACK(sub_820D9C08)
   ctx.r3.u64 = ApplyInterior(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // GarageStage::SetAccessory: r4 the accessory, r5 the word.
-extern "C" REX_FUNC(sub_82177300) {
+extern "C" GUEST_FUNC(sub_82177300) {
   SBX_STAND_MODELS_FALLBACK(sub_82177300)
-  ctx.r3.u64 = SetAccessory(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32);
+  ctx.r3.u64 = game::GarageStageSetAccessory(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32);
 }
 
 // GarageStage::SetColor0 to SetColor5: f1 to f3 the color.
 #define SBX_STAND_SET_COLOR(name, piece)                                                   \
-  extern "C" REX_FUNC(name) {                                                              \
+  extern "C" GUEST_FUNC(name) {                                                            \
     SBX_STAND_MODELS_FALLBACK(name)                                                        \
     ctx.fpscr.disableFlushMode();                                                          \
     SetColor(g, HolderArg(ctx), piece, float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f3.f64)); \
@@ -1637,7 +1703,7 @@ SBX_STAND_SET_COLOR(sub_82179398, 5)
 
 // GarageStage::SetDecalA and SetDecalB: r4 the entry, r5 and r6 the words,
 // f1 to f4 the position, angle and size. Return the model.
-extern "C" REX_FUNC(sub_82177868) {
+extern "C" GUEST_FUNC(sub_82177868) {
   SBX_STAND_MODELS_FALLBACK(sub_82177868)
   ctx.fpscr.disableFlushMode();
   ctx.r3.u64 = AddressOf(SetDecal(g, HolderArg(ctx), 0, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
@@ -1645,7 +1711,7 @@ extern "C" REX_FUNC(sub_82177868) {
                                   float(ctx.f4.f64)));
 }
 
-extern "C" REX_FUNC(sub_82177928) {
+extern "C" GUEST_FUNC(sub_82177928) {
   SBX_STAND_MODELS_FALLBACK(sub_82177928)
   ctx.fpscr.disableFlushMode();
   ctx.r3.u64 = AddressOf(SetDecal(g, HolderArg(ctx), 3, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
@@ -1668,7 +1734,7 @@ GUEST_OFFSET(StickerStackArguments, size, 96);
 // GarageStage::SetSticker: r4 the area, r5 the slot, r6 the id, r7 the
 // flag, r8 and r9 the position, f1 the angle, the size (16 bytes) on the
 // caller's stack at +96. Returns the model.
-extern "C" REX_FUNC(sub_82179428) {
+extern "C" GUEST_FUNC(sub_82179428) {
   SBX_STAND_MODELS_FALLBACK(sub_82179428)
   ctx.fpscr.disableFlushMode();
   Sticker sticker;
@@ -1679,88 +1745,88 @@ extern "C" REX_FUNC(sub_82179428) {
   sticker.position = VectorOf(ctx.r8.u64, ctx.r9.u64);
   sticker.angle = float(ctx.f1.f64);
   sticker.size = At<StickerStackArguments>(ctx.r1.u32)->size;
-  ctx.r3.u64 = AddressOf(SetSticker(g, HolderArg(ctx), sticker));
+  ctx.r3.u64 = AddressOf(game::GarageStageSetSticker(g, HolderArg(ctx), sticker));
 }
 
 // GarageStage::SetDecalWord: r4 the word.
-extern "C" REX_FUNC(sub_82177420) {
+extern "C" GUEST_FUNC(sub_82177420) {
   SBX_STAND_MODELS_FALLBACK(sub_82177420)
-  SetDecalWord(g, HolderArg(ctx), ctx.r4.u32);
+  game::GarageStageSetDecalWord(g, HolderArg(ctx), ctx.r4.u32);
 }
 
 // GarageStage::ReloadDecals
-extern "C" REX_FUNC(sub_82176F10) {
+extern "C" GUEST_FUNC(sub_82176F10) {
   SBX_STAND_MODELS_FALLBACK(sub_82176F10)
-  game::SceneModelReloadDecals(g, StageModel(g, HolderArg(ctx)));
+  game::GarageStageReloadDecals(g, HolderArg(ctx));
 }
 
 // GarageStage::SetLightsOn: r4 the flag. Returns the model.
-extern "C" REX_FUNC(sub_82177470) {
+extern "C" GUEST_FUNC(sub_82177470) {
   SBX_STAND_MODELS_FALLBACK(sub_82177470)
-  ctx.r3.u64 = AddressOf(SetLightsOn(g, HolderArg(ctx), ctx.r4.u32));
+  ctx.r3.u64 = AddressOf(game::GarageStageSetLightsOn(g, HolderArg(ctx), ctx.r4.u32));
 }
 
 // SceneParts::LightValue: r3 the parts' points; the value in f1.
-extern "C" REX_FUNC(sub_820DEF68) {
+extern "C" GUEST_FUNC(sub_820DEF68) {
   SBX_STAND_MODELS_FALLBACK(sub_820DEF68)
   ctx.fpscr.disableFlushMode();
   ctx.f1.f64 = double(LightValue(*At<PartsPoints>(ctx.r3.u32)));
 }
 
 // GarageStage::ClearLightKit: r4 the group.
-extern "C" REX_FUNC(sub_82177630) {
+extern "C" GUEST_FUNC(sub_82177630) {
   SBX_STAND_MODELS_FALLBACK(sub_82177630)
-  ctx.r3.u64 = ClearLightKit(g, HolderArg(ctx), ctx.r4.s32);
+  ctx.r3.u64 = game::GarageStageClearLightKit(g, HolderArg(ctx), ctx.r4.s32);
 }
 
 // Wheels::SetTireTextures: r3 the wheel models.
-extern "C" REX_FUNC(sub_820D8BE0) {
+extern "C" GUEST_FUNC(sub_820D8BE0) {
   SBX_STAND_MODELS_FALLBACK(sub_820D8BE0)
   ctx.r3.u64 = WheelsSetTireTextures(g, At<Wheels>(ctx.r3.u32));
 }
 
 // SceneWheels::SetTireGrades: r3 the scene's wheels, r4 and r5 the front
 // and rear grades.
-extern "C" REX_FUNC(sub_820E7058) {
+extern "C" GUEST_FUNC(sub_820E7058) {
   SBX_STAND_MODELS_FALLBACK(sub_820E7058)
   ctx.r3.u64 = SceneWheelsSetTireGrades(g, At<SceneWheels>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // GarageStage::SetTireGrade: r4 which tires, r5 the grade.
-extern "C" REX_FUNC(sub_82177180) {
+extern "C" GUEST_FUNC(sub_82177180) {
   SBX_STAND_MODELS_FALLBACK(sub_82177180)
-  ctx.r3.u64 = SetTireGrade(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32);
+  ctx.r3.u64 = game::GarageStageSetTireGrade(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32);
 }
 
 // TuningScreen::SetTireGrade: r4 which tires, r5 the tire choice (r3 not
 // read).
-extern "C" REX_FUNC(sub_821CAF70) {
+extern "C" GUEST_FUNC(sub_821CAF70) {
   SBX_STAND_MODELS_FALLBACK(sub_821CAF70)
-  TuningScreenSetTireGrade(g, ctx.r4.s32, ctx.r5.u32);
+  game::SetTuningTireGrade(g, ctx.r4.s32, ctx.r5.u32);
 }
 
 // SceneWheels::SetWord68: r4 the word.
-extern "C" REX_FUNC(sub_820E6FF8) {
+extern "C" GUEST_FUNC(sub_820E6FF8) {
   SBX_STAND_MODELS_FALLBACK(sub_820E6FF8)
   ctx.r3.u64 = SceneWheelsSetWord68(g, At<SceneWheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SceneWheels::SetCaliperTexture: r4 the texture.
-extern "C" REX_FUNC(sub_820E7010) {
+extern "C" GUEST_FUNC(sub_820E7010) {
   SBX_STAND_MODELS_FALLBACK(sub_820E7010)
   ctx.r3.u64 = SceneWheelsSetCaliperTexture(g, At<SceneWheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // GarageStage::SetWheelExtras: r4 the word, r5 the caliper texture.
-extern "C" REX_FUNC(sub_82177120) {
+extern "C" GUEST_FUNC(sub_82177120) {
   SBX_STAND_MODELS_FALLBACK(sub_82177120)
-  ctx.r3.u64 = SetWheelExtras(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
+  ctx.r3.u64 = game::GarageStageSetWheelExtras(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32);
 }
 
 // SceneWheels::SetSizes: r4 and r5 two words; r6, r7 the front size and r8,
 // r9 the rear (each 12 bytes: the first register's two words and the
 // second's high word).
-extern "C" REX_FUNC(sub_820E6F68) {
+extern "C" GUEST_FUNC(sub_820E6F68) {
   SBX_STAND_MODELS_FALLBACK(sub_820E6F68)
   const game::Record12 front = SizeOf(ctx.r6.u64, ctx.r7.u64);
   const game::Record12 rear = SizeOf(ctx.r8.u64, ctx.r9.u64);
@@ -1768,91 +1834,92 @@ extern "C" REX_FUNC(sub_820E6F68) {
 }
 
 // GarageStage::FitAxles: r4 the car.
-extern "C" REX_FUNC(sub_82176BE8) {
+extern "C" GUEST_FUNC(sub_82176BE8) {
   SBX_STAND_MODELS_FALLBACK(sub_82176BE8)
-  FitAxles(g, HolderArg(ctx), ctx.r4.u32);
+  game::GarageStageFitAxles(g, HolderArg(ctx), ctx.r4.u32);
 }
 
 // GarageStage::SecondWheelsPending
-extern "C" REX_FUNC(sub_82177C98) {
+extern "C" GUEST_FUNC(sub_82177C98) {
   SBX_STAND_MODELS_FALLBACK(sub_82177C98)
   ctx.r3.u64 = SecondWheelsPending(g, HolderArg(ctx));
 }
 
 // GarageStage::AddSecondWheels
-extern "C" REX_FUNC(sub_821779E8) {
+extern "C" GUEST_FUNC(sub_821779E8) {
   SBX_STAND_MODELS_FALLBACK(sub_821779E8)
   ctx.r3.u64 = game::SceneModelAddSecondWheels(g, StageModel(g, HolderArg(ctx)));
 }
 
 // GarageStage::ApplyWheelPaint
-extern "C" REX_FUNC(sub_82177A28) {
+extern "C" GUEST_FUNC(sub_82177A28) {
   SBX_STAND_MODELS_FALLBACK(sub_82177A28)
   game::SceneModelApplyWheelPaint(g, StageModel(g, HolderArg(ctx)));
 }
 
 // TuningScreen::StepSecondWheels: r3 the tuning screen.
-extern "C" REX_FUNC(sub_821CADC8) {
+extern "C" GUEST_FUNC(sub_821CADC8) {
   SBX_STAND_MODELS_FALLBACK(sub_821CADC8)
-  StepSecondWheels(g, At<TuningScreen>(ctx.r3.u32));
+  game::TuningScreenStepSecondWheels(g, At<TuningScreen>(ctx.r3.u32));
 }
 
 // GarageStage::SetAeroSet: r4 the set, r5 and r6 the fifth and sixth words
 // where the set has none.
-extern "C" REX_FUNC(sub_8217BAA8) {
+extern "C" GUEST_FUNC(sub_8217BAA8) {
   SBX_STAND_MODELS_FALLBACK(sub_8217BAA8)
-  ctx.r3.u64 = SetAeroSet(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+  ctx.r3.u64 =
+      game::GarageStageSetAeroSet(g, HolderArg(ctx), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // GarageStage::SetWheel: r4 the wheel number, r5 which wheels, r6 the car.
-extern "C" REX_FUNC(sub_8217BC20) {
+extern "C" GUEST_FUNC(sub_8217BC20) {
   SBX_STAND_MODELS_FALLBACK(sub_8217BC20)
   SetWheel(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.s32, At<game::Car>(ctx.r6.u32));
 }
 
 // TuningScreen::PreviewWheel: r3 the tuning screen, r4 the wheel number, r5
 // which wheels.
-extern "C" REX_FUNC(sub_821DDE78) {
+extern "C" GUEST_FUNC(sub_821DDE78) {
   SBX_STAND_MODELS_FALLBACK(sub_821DDE78)
-  PreviewWheel(g, At<TuningScreen>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
+  game::TuningScreenPreviewWheel(g, At<TuningScreen>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
 // GarageStage::SetDrawWord: r3 the holder, r4 the word.
-extern "C" REX_FUNC(sub_82176B90) {
+extern "C" GUEST_FUNC(sub_82176B90) {
   SBX_STAND_MODELS_FALLBACK(sub_82176B90)
   game::GarageStageSetDrawWord(g, HolderArg(ctx), ctx.r4.u32);
 }
 
 // GarageStage::SetLightKit: r4 which color, r5 its word, r6 the kit, f1 to
 // f3 the color.
-extern "C" REX_FUNC(sub_821776C8) {
+extern "C" GUEST_FUNC(sub_821776C8) {
   SBX_STAND_MODELS_FALLBACK(sub_821776C8)
   game::GarageStageSetLightKit(g, HolderArg(ctx), ctx.r4.s32, ctx.r5.u32, ctx.r6.u32,
                                float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f3.f64));
 }
 
 // GarageStage::IsBusy
-extern "C" REX_FUNC(sub_82177C30) {
+extern "C" GUEST_FUNC(sub_82177C30) {
   SBX_STAND_MODELS_FALLBACK(sub_82177C30)
   ctx.r3.u64 = game::GarageStageIsBusy(g, HolderArg(ctx)) ? 1 : 0;
 }
 
 // GarageStage::Command: r4 the command.
-extern "C" REX_FUNC(sub_8217DFF0) {
+extern "C" GUEST_FUNC(sub_8217DFF0) {
   SBX_STAND_MODELS_FALLBACK(sub_8217DFF0)
   game::GarageStageCommand(g, HolderArg(ctx), ctx.r4.s32);
 }
 
 // GarageStage::StepAngles: r3 the animations (unused), r4 the command, r5
 // the pose.
-extern "C" REX_FUNC(sub_82177CD8) {
+extern "C" GUEST_FUNC(sub_82177CD8) {
   SBX_STAND_MODELS_FALLBACK(sub_82177CD8)
   game::GarageStepAngles(At<GaragePose>(ctx.r5.u32), ctx.r4.s32);
 }
 
 // GarageAnims::Add: r3 the list, r4 the kind, r5 the target, r6 the model,
 // r7 keep, f1 the passes.
-extern "C" REX_FUNC(sub_8217D8C8) {
+extern "C" GUEST_FUNC(sub_8217D8C8) {
   SBX_STAND_MODELS_FALLBACK(sub_8217D8C8)
   game::GarageAnimsAdd(g, At<GarageAnims>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32, ctx.r6.u32,
                        ctx.r7.u32, float(ctx.f1.f64));
@@ -1861,7 +1928,7 @@ extern "C" REX_FUNC(sub_8217D8C8) {
 // The animations' passes: r3 the list (unused), r4 the animation, r5 the
 // car (the doors' own); r3 done.
 #define SBX_GARAGE_ANIM(name, call)                   \
-  extern "C" REX_FUNC(name) {                         \
+  extern "C" GUEST_FUNC(name) {                       \
     SBX_STAND_MODELS_FALLBACK(name)                   \
     GarageAnim* anim = At<GarageAnim>(ctx.r4.u32);    \
     ctx.r3.u64 = (call) ? 1 : 0;                      \
@@ -1878,34 +1945,27 @@ SBX_GARAGE_ANIM(sub_82179790, game::GarageAnimDoors(g, anim, false))
 #undef SBX_GARAGE_ANIM
 
 // GarageAnims::Step: r3 the list. Returns whether one finished.
-extern "C" REX_FUNC(sub_8217B008) {
+extern "C" GUEST_FUNC(sub_8217B008) {
   SBX_STAND_MODELS_FALLBACK(sub_8217B008)
   ctx.r3.u64 = game::GarageAnimsStep(g, At<GarageAnims>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // GarageStage::UpdatePlates: r3 the holder.
-extern "C" REX_FUNC(sub_82179038) {
+extern "C" GUEST_FUNC(sub_82179038) {
   SBX_STAND_MODELS_FALLBACK(sub_82179038)
   game::GarageStageUpdatePlates(g, HolderArg(ctx));
 }
 
 // GarageLights::Apply: r3 the lights, r4 nonzero mirrored.
-extern "C" REX_FUNC(sub_82179A70) {
+extern "C" GUEST_FUNC(sub_82179A70) {
   SBX_STAND_MODELS_FALLBACK(sub_82179A70)
   game::GarageLightsApply(g, At<game::GarageLights>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // GarageStage::PoseCar: r3 the holder, r4 the model's draw_flags (+4288), r5
 // the mirror matrix out (r6, 1 or 2 from Step, isn't read).
-extern "C" REX_FUNC(sub_8217A9D0) {
+extern "C" GUEST_FUNC(sub_8217A9D0) {
   SBX_STAND_MODELS_FALLBACK(sub_8217A9D0)
   const uint32_t model = ctx.r4.u32 - uint32_t(offsetof(SceneModel, draw_flags));
   game::GarageStagePoseCar(g, HolderArg(ctx), At<SceneModel>(model), At<game::Matrix>(ctx.r5.u32));
-}
-
-// GarageStage::Step's original work, for subtick/per_frame_logic.cpp's
-// wrapper: r3 the holder, r5 nonzero turns the car a step.
-void hooks::NativeStandModels_GarageStageStep(PPCContext& ctx, uint8_t* base) {
-  SBX_STAND_MODELS_FALLBACK(sub_8217DD48)
-  game::GarageStageStep(g, HolderArg(ctx), ctx.r5.u32 != 0);
 }

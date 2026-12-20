@@ -1,4 +1,4 @@
-// The system library's threads and sync (--native_threads): the last error,
+// The system library's threads and sync: the last error,
 // waits and sleeps, events, overlapped results, thread creation and control,
 // the thread notify routines, the exception filter and RaiseException.
 //
@@ -8,13 +8,11 @@
 // stack frame at the original's offsets.
 
 #include "game/threads.h"
+#include "game/c_runtime.h"
 
 #include "base/settings.h"
 #include "game/files.h"
 
-SBX_SETTING_BOOL(native_threads, true, "Overrides", "System",
-                 "The system library's threads, events, waits, last error and exception "
-                 "filter.");
 
 namespace game::threads {
 
@@ -44,7 +42,6 @@ constexpr uint32_t kRaiseExceptionAddress = 0x8259FC20;
 // CreateThread's CREATE_SUSPENDED, and where the processor goes in the
 // kernel's flags (its affinity mask in the top byte).
 constexpr uint32_t kCreateSuspended = 4;
-constexpr uint32_t kAnyProcessor = 0xFFFFFFFF;
 constexpr uint32_t kProcessorCount = 6;
 
 // SetThreadPriority's THREAD_PRIORITY_TIME_CRITICAL and _IDLE, and the
@@ -64,7 +61,6 @@ int64_t RelativeInterval(uint32_t milliseconds) {
   return int64_t(uint64_t(milliseconds) * uint64_t(-10000));
 }
 
-bool On() { return SBX_GET(native_threads); }
 
 // A word of guest memory (address 0 included, as the original reads it).
 u32_be& Word(uint32_t address) { return *reinterpret_cast<u32_be*>(guest::Host(address)); }
@@ -451,7 +447,7 @@ void RaiseException(Guest& g, uint32_t code, uint32_t flags, uint32_t parameter_
                                : parameter_count;
     record->parameter_count = count;
     if (count != 0) {
-      g.Call(sub_8258CFB0, record->parameters, parameters, count * 4);  // memcpy
+      game::crt::CopyForward(guest::AddressOf(record->parameters), parameters, count * 4);  // memcpy
     }
   } else {
     record->parameter_count = 0;
@@ -473,93 +469,89 @@ namespace threads = game::threads;
 }  // namespace
 
 #define SBX_THREADS_FALLBACK(name)      \
-  REX_FUNC_PROLOGUE();                  \
-  if (!game::threads::On()) {           \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   [[maybe_unused]] Guest g(ctx, base);
 
 // GetLastError
-extern "C" REX_FUNC(sub_822948E8) {
+extern "C" GUEST_FUNC(sub_822948E8) {
   SBX_THREADS_FALLBACK(sub_822948E8)
   ctx.r3.u64 = threads::LastError(g);
 }
 
 // GetLastError (the second entry)
-extern "C" REX_FUNC(sub_82293960) {
+extern "C" GUEST_FUNC(sub_82293960) {
   SBX_THREADS_FALLBACK(sub_82293960)
   ctx.r3.u64 = threads::LastError(g);
 }
 
 // SetLastError
-extern "C" REX_FUNC(sub_82294898) {
+extern "C" GUEST_FUNC(sub_82294898) {
   SBX_THREADS_FALLBACK(sub_82294898)
   threads::SetLastError(g, ctx.r3.u32);
 }
 
 // SetLastError (the second entry)
-extern "C" REX_FUNC(sub_822949F8) {
+extern "C" GUEST_FUNC(sub_822949F8) {
   SBX_THREADS_FALLBACK(sub_822949F8)
   threads::SetLastError(g, ctx.r3.u32);
 }
 
 // BaseSetLastNTError
-extern "C" REX_FUNC(sub_822948B0) {
+extern "C" GUEST_FUNC(sub_822948B0) {
   SBX_THREADS_FALLBACK(sub_822948B0)
   threads::SetLastErrorFromStatus(g, ctx.r3.u32);
 }
 
 // BaseSetLastNTError (the second entry)
-extern "C" REX_FUNC(sub_82294890) {
+extern "C" GUEST_FUNC(sub_82294890) {
   SBX_THREADS_FALLBACK(sub_82294890)
   threads::SetLastErrorFromStatus(g, ctx.r3.u32);
 }
 
 // GetCurrentThreadId
-extern "C" REX_FUNC(sub_8259F4D0) {
+extern "C" GUEST_FUNC(sub_8259F4D0) {
   SBX_THREADS_FALLBACK(sub_8259F4D0)
   ctx.r3.u64 = threads::CurrentThreadId(g);
 }
 
 // GetCurrentProcessorNumber
-extern "C" REX_FUNC(sub_82295358) {
+extern "C" GUEST_FUNC(sub_82295358) {
   SBX_THREADS_FALLBACK(sub_82295358)
   ctx.r3.u64 = threads::CurrentProcessorNumber(g);
 }
 
 // Sleep
-extern "C" REX_FUNC(sub_82292F40) {
+extern "C" GUEST_FUNC(sub_82292F40) {
   SBX_THREADS_FALLBACK(sub_82292F40)
   ctx.r3.u64 = threads::Sleep(g, ctx.r3.u32, 0);
 }
 
 // SleepEx
-extern "C" REX_FUNC(sub_82294970) {
+extern "C" GUEST_FUNC(sub_82294970) {
   SBX_THREADS_FALLBACK(sub_82294970)
   ctx.r3.u64 = threads::Sleep(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // WaitForSingleObject
-extern "C" REX_FUNC(sub_82294AC0) {
+extern "C" GUEST_FUNC(sub_82294AC0) {
   SBX_THREADS_FALLBACK(sub_82294AC0)
   ctx.r3.u64 = threads::WaitForObject(g, ctx.r3.u32, ctx.r4.u32, 0);
 }
 
 // WaitForSingleObjectEx
-extern "C" REX_FUNC(sub_82295778) {
+extern "C" GUEST_FUNC(sub_82295778) {
   SBX_THREADS_FALLBACK(sub_82295778)
   ctx.r3.u64 = threads::WaitForObject(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // The wait's timeout (r3 where to write it, r4 the milliseconds)
-extern "C" REX_FUNC(sub_82295758) {
+extern "C" GUEST_FUNC(sub_82295758) {
   SBX_THREADS_FALLBACK(sub_82295758)
   ctx.r3.u64 = threads::WaitTimeout(At<guest::be<int64_t>>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // InitNamedObjectAttributes (r3 the attributes, r4 the name's string, r5 the name)
-extern "C" REX_FUNC(sub_82294AC8) {
+extern "C" GUEST_FUNC(sub_82294AC8) {
   SBX_THREADS_FALLBACK(sub_82294AC8)
   ctx.r3.u64 = guest::AddressOf(threads::InitNamedObjectAttributes(
       g, At<game::ObjectAttributes>(ctx.r3.u32), At<game::CountedString>(ctx.r4.u32),
@@ -567,58 +559,58 @@ extern "C" REX_FUNC(sub_82294AC8) {
 }
 
 // CreateEvent (r3 the security attributes, unused)
-extern "C" REX_FUNC(sub_822938C0) {
+extern "C" GUEST_FUNC(sub_822938C0) {
   SBX_THREADS_FALLBACK(sub_822938C0)
   ctx.r3.u64 = threads::CreateEvent(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // SetEvent
-extern "C" REX_FUNC(sub_8259F898) {
+extern "C" GUEST_FUNC(sub_8259F898) {
   SBX_THREADS_FALLBACK(sub_8259F898)
   ctx.r3.u64 = threads::SetEvent(g, ctx.r3.u32);
 }
 
 // ResetEvent
-extern "C" REX_FUNC(sub_8259F820) {
+extern "C" GUEST_FUNC(sub_8259F820) {
   SBX_THREADS_FALLBACK(sub_8259F820)
   ctx.r3.u64 = threads::ResetEvent(g, ctx.r3.u32);
 }
 
 // DuplicateHandle (r4 the handle, r6 where the copy goes, r9 the options;
 // the processes, access and inheritance unused)
-extern "C" REX_FUNC(sub_8259F9F0) {
+extern "C" GUEST_FUNC(sub_8259F9F0) {
   SBX_THREADS_FALLBACK(sub_8259F9F0)
   ctx.r3.u64 = threads::DuplicateHandle(g, ctx.r4.u32, ctx.r6.u32, ctx.r9.u32);
 }
 
 // GetOverlappedResult
-extern "C" REX_FUNC(sub_82293968) {
+extern "C" GUEST_FUNC(sub_82293968) {
   SBX_THREADS_FALLBACK(sub_82293968)
   ctx.r3.u64 = threads::GetOverlappedResult(g, ctx.r3.u32, At<FileOverlapped>(ctx.r4.u32),
                                             At<u32_be>(ctx.r5.u32), ctx.r6.u32);
 }
 
 // XGetOverlappedResult
-extern "C" REX_FUNC(sub_822936E0) {
+extern "C" GUEST_FUNC(sub_822936E0) {
   SBX_THREADS_FALLBACK(sub_822936E0)
   ctx.r3.u64 = threads::GetSystemOverlappedResult(g, At<SystemOverlapped>(ctx.r3.u32),
                                                   At<u32_be>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // XGetOverlappedExtendedError
-extern "C" REX_FUNC(sub_82293140) {
+extern "C" GUEST_FUNC(sub_82293140) {
   SBX_THREADS_FALLBACK(sub_82293140)
   ctx.r3.u64 = threads::SystemOverlappedExtendedError(g, At<SystemOverlapped>(ctx.r3.u32));
 }
 
 // CancelIo
-extern "C" REX_FUNC(sub_8259F7A0) {
+extern "C" GUEST_FUNC(sub_8259F7A0) {
   SBX_THREADS_FALLBACK(sub_8259F7A0)
   ctx.r3.u64 = threads::CancelIo(g);
 }
 
 // CreateThread (r3 the security attributes, unused)
-extern "C" REX_FUNC(sub_8259F810) {
+extern "C" GUEST_FUNC(sub_8259F810) {
   SBX_THREADS_FALLBACK(sub_8259F810)
   ctx.r3.u64 = threads::CreateThread(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
                                      threads::kAnyProcessor, ctx.r8.u32);
@@ -626,91 +618,91 @@ extern "C" REX_FUNC(sub_8259F810) {
 
 // CreateThread with a processor (r3 the security attributes, unused; r8 the
 // processor, r9 where the thread's ID goes)
-extern "C" REX_FUNC(sub_8259FA38) {
+extern "C" GUEST_FUNC(sub_8259FA38) {
   SBX_THREADS_FALLBACK(sub_8259FA38)
   ctx.r3.u64 = threads::CreateThread(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
                                      ctx.r8.u32, ctx.r9.u32);
 }
 
 // XapiThreadStartup: run by the kernel, r3 the thread's routine, r4 its parameter
-extern "C" REX_FUNC(sub_8259FD58) {
+extern "C" GUEST_FUNC(sub_8259FD58) {
   SBX_THREADS_FALLBACK(sub_8259FD58)
   threads::RunThread(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // ResumeThread
-extern "C" REX_FUNC(sub_8259F7D0) {
+extern "C" GUEST_FUNC(sub_8259F7D0) {
   SBX_THREADS_FALLBACK(sub_8259F7D0)
   ctx.r3.u64 = threads::ResumeThread(g, ctx.r3.u32);
 }
 
 // SuspendThread
-extern "C" REX_FUNC(sub_82295250) {
+extern "C" GUEST_FUNC(sub_82295250) {
   SBX_THREADS_FALLBACK(sub_82295250)
   ctx.r3.u64 = threads::SuspendThread(g, ctx.r3.u32);
 }
 
 // SetThreadPriority
-extern "C" REX_FUNC(sub_822951D0) {
+extern "C" GUEST_FUNC(sub_822951D0) {
   SBX_THREADS_FALLBACK(sub_822951D0)
   ctx.r3.u64 = threads::SetThreadPriority(g, ctx.r3.u32, ctx.r4.s32);
 }
 
 // XSetThreadProcessor
-extern "C" REX_FUNC(sub_822952A8) {
+extern "C" GUEST_FUNC(sub_822952A8) {
   SBX_THREADS_FALLBACK(sub_822952A8)
   ctx.r3.u64 = threads::SetThreadProcessor(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // XapiCallThreadNotifyRoutines
-extern "C" REX_FUNC(sub_82295558) {
+extern "C" GUEST_FUNC(sub_82295558) {
   SBX_THREADS_FALLBACK(sub_82295558)
   threads::CallThreadNotifyRoutines(g, ctx.r3.u32);
 }
 
 // XRegisterThreadNotifyRoutine
-extern "C" REX_FUNC(sub_822955B8) {
+extern "C" GUEST_FUNC(sub_822955B8) {
   SBX_THREADS_FALLBACK(sub_822955B8)
   threads::RegisterThreadNotifyRoutine(g, At<game::ThreadNotifyRecord>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SetUnhandledExceptionFilter
-extern "C" REX_FUNC(sub_82295290) {
+extern "C" GUEST_FUNC(sub_82295290) {
   SBX_THREADS_FALLBACK(sub_82295290)
   ctx.r3.u64 = threads::SetUnhandledExceptionFilter(ctx.r3.u32);
 }
 
 // UnhandledExceptionFilter
-extern "C" REX_FUNC(sub_82295360) {
+extern "C" GUEST_FUNC(sub_82295360) {
   SBX_THREADS_FALLBACK(sub_82295360)
   ctx.r3.s64 = threads::FilterUnhandledException(g, ctx.r3.u32);
 }
 
 // The start-up's exception filter: UnhandledExceptionFilter
-extern "C" REX_FUNC(sub_82294868) {
+extern "C" GUEST_FUNC(sub_82294868) {
   SBX_THREADS_FALLBACK(sub_82294868)
   ctx.r3.s64 = threads::FilterUnhandledException(g, ctx.r3.u32);
 }
 
 // XapiThreadStartup's exception filter: UnhandledExceptionFilter
-extern "C" REX_FUNC(sub_8259FDB8) {
+extern "C" GUEST_FUNC(sub_8259FDB8) {
   SBX_THREADS_FALLBACK(sub_8259FDB8)
   ctx.r3.s64 = threads::FilterUnhandledException(g, ctx.r3.u32);
 }
 
 // RaiseException
-extern "C" REX_FUNC(sub_8259FC20) {
+extern "C" GUEST_FUNC(sub_8259FC20) {
   SBX_THREADS_FALLBACK(sub_8259FC20)
   threads::RaiseException(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // DebugBreak
-extern "C" REX_FUNC(sub_8259F6F8) {
+extern "C" GUEST_FUNC(sub_8259F6F8) {
   SBX_THREADS_FALLBACK(sub_8259F6F8)
   game::kernel::BreakIntoDebugger(g);
 }
 
 // An empty routine (the library's default notify, unreferenced)
-extern "C" REX_FUNC(sub_822951C8) {
+extern "C" GUEST_FUNC(sub_822951C8) {
   SBX_THREADS_FALLBACK(sub_822951C8)
 }

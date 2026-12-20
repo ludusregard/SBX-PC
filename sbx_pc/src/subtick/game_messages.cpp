@@ -4,7 +4,7 @@
 #include "debug/frame_state_diff.h"
 #include "guest.h"
 #include "hooks/autosave.h"
-#include "hooks/native_calls.h"
+#include "hooks/title_screen.h"
 #include "subtick/car_transforms.h"
 #include "subtick/frame_pacer.h"
 #include "subtick/per_frame_logic.h"
@@ -14,6 +14,10 @@
 #endif
 
 #include "base/log.h"
+#include "game/app.h"
+#include "game/game_modes.h"
+#include "game/guest_types.h"
+#include "game/race_scene.h"
 
 #include <algorithm>
 #include <array>
@@ -45,10 +49,6 @@ constexpr uint32_t kQueueCountOffset = 804;
 constexpr uint32_t kQueueReadIndexOffset = 808;
 constexpr uint32_t kQueueCapacity = 50;
 constexpr uint32_t kMessageBytes = 12;  // id and two arguments
-
-// Return addresses of the dispatcher's two calls.
-constexpr uint32_t kPickHandlerReturn = 0x82106500;
-constexpr uint32_t kHandlerCallReturn = 0x82106518;
 
 // The rival intro cutscene's Update handler: the one Update render-only
 // passes still deliver, to redraw its logo.
@@ -120,8 +120,8 @@ void LogHandlersIfChanged() {
 }
 
 // only_target, when set, delivers to that handler alone.
-void Deliver(PPCContext& ctx, uint8_t* base, uint32_t dispatcher, uint32_t message,
-             uint32_t only_target = 0) {
+void Deliver(guest::Guest& g, uint32_t dispatcher, uint32_t message, uint32_t only_target = 0) {
+  uint8_t* base = g.base;
   uint32_t handler_count = guest::LoadU32(base, dispatcher + kHandlerCountOffset);
   const bool note_objects = !g_render_only_pass && !g_in_race &&
                             std::this_thread::get_id() == g_main_thread;
@@ -129,13 +129,11 @@ void Deliver(PPCContext& ctx, uint8_t* base, uint32_t dispatcher, uint32_t messa
     if (note_objects) {
       g_pass_handler_objects.push_back(guest::LoadU32(base, dispatcher + kHandlersOffset + 4 * i));
     }
-    // sub_82106410 picks the object that handles this message for handler
-    // i; its first virtual method takes it.
-    ctx.r3.u64 = guest::LoadU32(base, dispatcher + kHandlersOffset + 4 * i);
-    ctx.r4.u64 = message;
-    ctx.lr = kPickHandlerReturn;
-    sub_82106410(ctx, base);
-    uint32_t object = guest::LoadU32(base, ctx.r3.u32);
+    // StateTable::Handle (sub_82106410) picks the object that handles this
+    // message for handler i; its first virtual method takes it.
+    const uint32_t picked =
+        hooks::StateTableHandle(g, guest::LoadU32(base, dispatcher + kHandlersOffset + 4 * i), message);
+    uint32_t object = guest::LoadU32(base, picked);
     uint32_t method = guest::LoadU32(base, guest::LoadU32(base, object));
     // Delegate::Invoke and MemberDelegate::Invoke keep the real target at +8.
     uint32_t target = (method == kDelegateInvoke || method == kMemberDelegateInvoke)
@@ -147,13 +145,10 @@ void Deliver(PPCContext& ctx, uint8_t* base, uint32_t dispatcher, uint32_t messa
     if (SBX_GET(log_message_handlers) && !g_render_only_pass) {
       g_pass_handlers.emplace_back(guest::LoadU32(base, message), target);
     }
-    ctx.r3.u64 = object;
-    ctx.r4.u64 = dispatcher;
-    ctx.lr = kHandlerCallReturn;
     debug::FrameStateDiff_Before(base);
     const uint32_t outer_target = g_handler_target;
     g_handler_target = target;
-    REX_CALL_INDIRECT_FUNC(method);
+    g.CallAddress(method, object, dispatcher);
     g_handler_target = outer_target;
     debug::FrameStateDiff_After(base, "message handler", target);
   }
@@ -163,7 +158,8 @@ void Deliver(PPCContext& ctx, uint8_t* base, uint32_t dispatcher, uint32_t messa
 // (0 is their update and UI movies), so nothing is delivered. Update and Draw
 // are consumed; other messages stay queued for the next logic pass. The last
 // logic pass's UI movies are drawn again instead.
-void DispatchMenuRenderOnly(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
+void DispatchMenuRenderOnly(guest::Guest& g, uint32_t dispatcher) {
+  uint8_t* base = g.base;
   std::vector<std::array<uint32_t, 3>> kept;
   while (guest::LoadU32(base, dispatcher + kQueueCountOffset) != 0) {
     uint32_t count = guest::LoadU32(base, dispatcher + kQueueCountOffset);
@@ -197,7 +193,7 @@ void DispatchMenuRenderOnly(PPCContext& ctx, uint8_t* base, uint32_t dispatcher)
     std::array<uint8_t, kQueueBytes> queue;
     std::memcpy(queue.data(), base + dispatcher + kQueueOffset, kQueueBytes);
     const uint32_t count = guest::LoadU32(base, dispatcher + kQueueCountOffset);
-    PerFrameLogic_RedrawMenuUiMovies(ctx, base);
+    PerFrameLogic_RedrawMenuUiMovies(g);
     const int32_t posted = int32_t(guest::LoadU32(base, dispatcher + kQueueCountOffset) - count);
     if (posted != 0 && SBX_GET(log_message_handlers)) {
       SBX_LOG_INFO("message handlers (pass {}): the menus' redraw changed the queue by {} "
@@ -264,14 +260,15 @@ void NoteMenuWaits(uint8_t* base) {
   g_pass_handler_objects.clear();
 }
 
-void DispatchMessages(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
+void DispatchMessages(guest::Guest& g, uint32_t dispatcher) {
+  uint8_t* base = g.base;
   const bool main_thread = std::this_thread::get_id() == g_main_thread;
   if (g_render_only_pass && main_thread && !g_in_race) {
-    DispatchMenuRenderOnly(ctx, base, dispatcher);
+    DispatchMenuRenderOnly(g, dispatcher);
     return;
   }
   // The original's frame (stwu r1,-144(r1)), with the message copied to +80.
-  guest::StackFrame frame(ctx, 144);
+  guest::StackFrame frame(g.ctx, 144);
   uint32_t message = frame.Local(80);
   while (guest::LoadU32(base, dispatcher + kQueueCountOffset) != 0) {
     uint32_t count = guest::LoadU32(base, dispatcher + kQueueCountOffset);
@@ -285,7 +282,7 @@ void DispatchMessages(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
     if (guest::LoadU32(base, message) == kUpdate && g_render_only_pass && main_thread) {
       // Render-only: only the rival intro cutscene's handler runs.
       if (kRedrawRivalLogo) {
-        Deliver(ctx, base, dispatcher, message, kRivalCutsceneHandler);
+        Deliver(g, dispatcher, message, kRivalCutsceneHandler);
       }
       continue;
     }
@@ -295,7 +292,7 @@ void DispatchMessages(PPCContext& ctx, uint8_t* base, uint32_t dispatcher) {
     const bool timed = main_thread && !outer && guest::LoadU32(base, message) == kDraw;
     const FramePacer::Clock::time_point start =
         timed ? FramePacer::Clock::now() : FramePacer::Clock::time_point{};
-    Deliver(ctx, base, dispatcher, message);
+    Deliver(g, dispatcher, message);
     if (timed) {
       GetFramePacer().AddDrawTime(FramePacer::Clock::now() - start);
     }
@@ -386,21 +383,29 @@ void GameMessages_PassFromAnyThread(uint64_t& number, bool& render_only, bool& m
 
 }  // namespace subtick
 
-// GameMessages::Dispatch (sub_82106478): r3 = the dispatcher. Replaced with
-// the same steps when Update may be skipped or handlers logged.
-extern "C" REX_FUNC(sub_82106478) {
-  REX_FUNC_PROLOGUE();
+void subtick::DispatchGameMessages(guest::Guest& g, uint32_t dispatcher) {
+  PPCContext& ctx = g.ctx;
+  uint8_t* base = g.base;
+  ctx.r3.u64 = dispatcher;
   if (!SBX_GET(subtick) && !SBX_GET(log_message_handlers)) {
-    hooks::NativeGameModes_Dispatch(ctx, base);
+    game::GameMessagesDispatch(g, guest::At<game::MessageDispatcher>(dispatcher));
     return;
   }
-  subtick::DispatchMessages(ctx, base, ctx.r3.u32);
+  subtick::DispatchMessages(g, dispatcher);
+}
+
+// GameMessages::Dispatch (sub_82106478): r3 = the dispatcher. Replaced with
+// the same steps when Update may be skipped or handlers logged.
+extern "C" GUEST_FUNC(sub_82106478) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::DispatchGameMessages(g, ctx.r3.u32);
 }
 
 // Scene::Draw (sub_82098E68): r3 = the scene. Calls the mode object's (+64)
 // vtable slot 5.
-extern "C" REX_FUNC(sub_82098E68) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82098E68) {
+  GUEST_FUNC_PROLOGUE();
   subtick::g_scene_mode = ctx.r3.u32 ? guest::LoadU32(base, ctx.r3.u32 + 64) : 0;
   if (SBX_GET(log_message_handlers)) {
     static uint32_t last_mode = 0, last_draw = 0;
@@ -418,21 +423,28 @@ extern "C" REX_FUNC(sub_82098E68) {
       last_draw = draw;
     }
   }
-  hooks::NativeFramework_SceneDraw(ctx, base);
+  guest::Guest g(ctx, base);
+  game::app::DrawScene(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
-// Race::DrawStep (sub_82159540): noted to tell races from menus.
-extern "C" REX_FUNC(sub_82159540) {
-  REX_FUNC_PROLOGUE();
+void subtick::RaceDrawStep(guest::Guest& g, uint32_t scene) {
+  uint8_t* base = g.base;
   subtick::g_race_draw_step_seen = true;
   hooks::Autosave_OnRaceDrawn();  // a day of racing, for --autosave
   // Order: this frame's camera passes, then the race overlays recorded with
   // them, then the cars blended for the step.
-  subtick::CarTransforms_RebuildCamera(ctx, base);
-  subtick::PerFrameLogic_RecordRaceOverlays(ctx, base);
+  subtick::CarTransforms_RebuildCamera(g);
+  subtick::PerFrameLogic_RecordRaceOverlays(g);
   auto restores = subtick::CarTransforms_BlendAll(base);
   subtick::CarTransforms_DrawStepBegin();
-  hooks::NativeRaceScene_DrawStep(ctx, base);
+  game::RaceDrawStep(g, guest::At<game::RaceScene>(scene));
   subtick::CarTransforms_DrawStepEnd();
   subtick::CarTransforms_RestoreAll(base, restores);
+}
+
+// Race::DrawStep (sub_82159540): noted to tell races from menus.
+extern "C" GUEST_FUNC(sub_82159540) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::RaceDrawStep(g, ctx.r3.u32);
 }

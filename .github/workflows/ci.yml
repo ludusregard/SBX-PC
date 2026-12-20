@@ -1,0 +1,288 @@
+# SBX PC's CI (docs/build_run.md, "CI"): the source checks, then the
+# Windows and Linux RelWithDebInfo builds of the engine and the launcher with
+# the launcher tests. No game data and no secrets; the proprietary SDKs
+# (EOS, DLSS, FSR, XeSS) aren't in Git, so CMake builds without them.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks (scripts and tools)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Shell scripts parse (bash -n)
+        run: |
+          status=0
+          while IFS= read -r -d '' f; do
+            bash -n "$f" || status=1
+          done < <(find . -name '*.sh' -not -path './sbx_pc/thirdparty/*' -not -path './.git/*' -print0)
+          exit $status
+
+      - name: Python files compile
+        run: |
+          python - <<'EOF'
+          import pathlib, sys
+          bad = 0
+          files = [p for p in pathlib.Path('.').rglob('*.py')
+                   if 'thirdparty' not in p.parts and '.git' not in p.parts]
+          for p in files:
+              try:
+                  compile(p.read_bytes(), str(p), 'exec')
+              except SyntaxError as e:
+                  print(f'{p}: {e}')
+                  bad += 1
+          print(f'{len(files)} Python files, {bad} with errors')
+          sys.exit(1 if bad else 0)
+          EOF
+
+      - name: CMakePresets.json parses
+        run: python -m json.tool sbx_pc/CMakePresets.json > /dev/null
+
+      - name: Call table from src/
+        working-directory: sbx_pc
+        run: |
+          python tools/derex/call_table.py --src src --functions ../docs/functions.md \
+            --out-dir "$RUNNER_TEMP/call_table" --stamp "$RUNNER_TEMP/call_table/call_table.stamp"
+
+      - name: Constants and call arguments (generated/ as data)
+        working-directory: sbx_pc
+        run: |
+          python tools/derex/check_constants.py > "$RUNNER_TEMP/constants.tsv"
+          head -n 1 "$RUNNER_TEMP/constants.tsv"
+          python tools/derex/check_call_args.py > "$RUNNER_TEMP/call_args.tsv"
+          head -n 1 "$RUNNER_TEMP/call_args.tsv"
+
+      # Reports only: docs/functions.md's Status column against src/.
+      - name: Function statuses (report)
+        working-directory: sbx_pc
+        continue-on-error: true
+        run: python tools/check_function_statuses.py
+
+  linux:
+    name: Linux (clang 20, RelWithDebInfo)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PRESET: linux-amd64-relwithdebinfo
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Packages (clang 20, Ninja, SDL's X11/Wayland/audio headers)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-20 ninja-build \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev libdbus-1-dev libudev-dev
+
+      # The presets ask for "clang"; build.sh does the same with wrappers.
+      - name: clang 20 as clang
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang-bin"
+          ln -s "$(command -v clang-20)" "$RUNNER_TEMP/clang-bin/clang"
+          ln -s "$(command -v clang++-20)" "$RUNNER_TEMP/clang-bin/clang++"
+          echo "$RUNNER_TEMP/clang-bin" >> "$GITHUB_PATH"
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-${{ env.PRESET }}
+
+      - name: Configure
+        working-directory: sbx_pc
+        run: |
+          clang++ --version
+          cmake --preset "$PRESET" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        working-directory: sbx_pc
+        run: cmake --build --preset "$PRESET"
+
+      - name: Test
+        working-directory: sbx_pc
+        run: ctest --test-dir "out/build/$PRESET" --output-on-failure
+
+      - name: Lay out (the release's layout, program only)
+        run: |
+          B="sbx_pc/out/build/$PRESET"
+          D="$RUNNER_TEMP/sbx-linux-amd64"
+          S="$RUNNER_TEMP/sbx-linux-amd64-debug"
+          mkdir -p "$D/SBX" "$S"
+          cp "$B/sbx" "$D/"
+          cp "$B/sbx_pc" "$B/TABLES.xml" "$D/SBX/"
+          cp -r "$B/itc_corrections" "$D/SBX/"
+          shopt -s nullglob
+          for lib in "$B"/*.so "$B"/*.so.*; do cp "$lib" "$D/SBX/"; done
+          cat > "$D/SBX/game.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- A game folder for the launcher: the engine it starts and the content it reads. -->
+          <Game Id="sbx" Name="Shutokou Battle X" Engine="sbx_pc" Content="ASSETS" Schema="1">
+            <Disc Id="sbx"/>
+            <Disc Id="itc"/>
+          </Game>
+          EOF
+          # The debug info apart, as the release strips it.
+          for f in "$D/sbx" "$D/SBX/sbx_pc"; do
+            objcopy --only-keep-debug "$f" "$S/$(basename "$f").debug"
+            strip --strip-debug "$f"
+            objcopy --add-gnu-debuglink="$S/$(basename "$f").debug" "$f"
+          done
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/sbx-linux-amd64.tar.gz" sbx-linux-amd64
+
+      # A tar keeps the executable bits (an artifact's zip doesn't).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbx-linux-amd64
+          path: ${{ runner.temp }}/sbx-linux-amd64.tar.gz
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbx-linux-amd64-debug
+          path: ${{ runner.temp }}/sbx-linux-amd64-debug
+          retention-days: 7
+
+  windows:
+    name: Windows (clang, MSVC libraries, RelWithDebInfo)
+    runs-on: windows-2025
+    timeout-minutes: 150
+    env:
+      PRESET: win-amd64-relwithdebinfo
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "true"
+      CCACHE_MAXSIZE: 1G
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # The MSVC headers, libraries and rc.exe for clang (the presets' compiler).
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: clang 19 or newer, Ninja
+        run: |
+          $major = 0
+          if (Get-Command clang -ErrorAction SilentlyContinue) {
+            $major = [int]((clang -dumpversion) -split '\.')[0]
+          }
+          if ($major -lt 19) {
+            choco install llvm -y --no-progress
+            "C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          exit 0
+
+      # DXC's release (dxcompiler.dll, dxil.dll) for the D3D12 back end, from
+      # GitHub; without it the build is Vulkan only.
+      - name: DXC (D3D12 back end)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zips = "$env:RUNNER_TEMP\dxc_zip"
+          gh release download -R microsoft/DirectXShaderCompiler -p 'dxc_*.zip' -D $zips
+          $downloaded = $LASTEXITCODE -eq 0
+          $zip = Get-ChildItem "$zips\dxc_*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($downloaded -and $zip) {
+            Expand-Archive $zip.FullName "$env:RUNNER_TEMP\dxc"
+            $dir = ("$env:RUNNER_TEMP\dxc" -replace '\\', '/')
+            "SBX_DXC_DIR=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } else {
+            "::warning::DXC download failed: building without D3D12"
+          }
+          exit 0
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-${{ env.PRESET }}
+
+      - name: Configure
+        working-directory: sbx_pc
+        run: |
+          clang --version
+          $extra = @()
+          if ($env:SBX_DXC_DIR) { $extra += "-DSBX_DXC_DIR=$env:SBX_DXC_DIR" }
+          cmake --preset $env:PRESET `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache @extra
+
+      - name: Build
+        working-directory: sbx_pc
+        run: cmake --build --preset $env:PRESET
+
+      - name: Test
+        working-directory: sbx_pc
+        run: ctest --test-dir "out/build/$env:PRESET" --output-on-failure
+
+      - name: Lay out (the release's layout, program only)
+        shell: bash
+        run: |
+          B="sbx_pc/out/build/$PRESET"
+          D="$RUNNER_TEMP/sbx-win-amd64"
+          S="$RUNNER_TEMP/sbx-win-amd64-pdb"
+          mkdir -p "$D/SBX" "$S"
+          cp "$B/sbx.exe" "$D/"
+          cp "$B/sbx_pc.exe" "$B/TABLES.xml" "$D/SBX/"
+          cp -r "$B/itc_corrections" "$D/SBX/"
+          shopt -s nullglob
+          for dll in "$B"/*.dll; do cp "$dll" "$D/SBX/"; done
+          for pdb in "$B/sbx.pdb" "$B/sbx_pc.pdb"; do
+            if [ -f "$pdb" ]; then cp "$pdb" "$S/"; fi
+          done
+          cat > "$D/SBX/game.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- A game folder for the launcher: the engine it starts and the content it reads. -->
+          <Game Id="sbx" Name="Shutokou Battle X" Engine="sbx_pc.exe" Content="ASSETS" Schema="1">
+            <Disc Id="sbx"/>
+            <Disc Id="itc"/>
+          </Game>
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbx-win-amd64
+          path: ${{ runner.temp }}/sbx-win-amd64
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbx-win-amd64-pdb
+          path: ${{ runner.temp }}/sbx-win-amd64-pdb
+          retention-days: 7
+          if-no-files-found: ignore

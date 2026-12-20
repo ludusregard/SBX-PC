@@ -3,7 +3,11 @@
 // library writes them.
 
 #include "renderer/device_create.h"
+#include "renderer/device_calls.h"
+#include "game/xapi.h"
 
+#include "game/memory.h"
+#include "renderer/buffers.h"
 #include "renderer/device_link.h"
 #include "renderer/device_object.h"
 #include "renderer/device_present.h"
@@ -12,14 +16,18 @@
 #include "base/settings.h"
 #include "game/c_runtime.h"
 #include "game/threads.h"
+#include "guest/kernel/imports.h"
 #include "guest/kernel/objects.h"
+#include "guest/kernel/sync.h"
 #include "guest/kernel/video.h"
+#include "renderer/device_calls.h"
+#include "renderer/draw_packets.h"
+#include "renderer/gpu_link.h"
+#include "renderer/resource_hooks.h"
 
 #include <algorithm>
 #include <bit>
 #include <cstddef>
-
-SBX_SETTING_DECLARE(bool, native_device);  // game/render_commands.cpp
 
 namespace renderer::device {
 namespace create {
@@ -122,14 +130,11 @@ constexpr uint32_t kEngineInitWord = 0x0A4E0000;
 
 // The library's functions handed on as addresses.
 constexpr uint32_t kRingAllocator = 0x8229BAD8;
-// reach: target unused with native_device (only from sub_822AA078)
 constexpr uint32_t kInterruptCallback = 0x8229B878;  // never called: SBX's kernel has no GPU interrupt
 constexpr uint32_t kEnginesCallback = 0x822A9B58;
 constexpr uint32_t kTilingWorkerThread = 0x822B1678;
 // The graphics monitor's callbacks (only the monitor calls them; SBX has none).
-// reach: target unused with native_device (only from sub_822AE660)
 constexpr uint32_t kMonitorCallback28 = 0x822ADB10;
-// reach: target unused with native_device (only from sub_822AE660)
 constexpr uint32_t kMonitorCallback47 = 0x822AE4A0;
 
 // The GPU's engine registers the engines' callback writes.
@@ -215,8 +220,6 @@ constexpr uint32_t kLockedCache = 0x7F100000;
 // The worker's wait: 30 ms (relative, 100 ns steps); the timeout status.
 constexpr int64_t kWorkerWait = -300000;
 constexpr uint32_t kStatusTimeout = 258;
-// KeWaitForSingleObject's reason (a user request) and mode (user).
-constexpr uint32_t kWaitUserRequest = 3;
 
 // Kernel user setting 10 of category 3 (four bytes).
 constexpr uint32_t kUserCategory = 3;
@@ -228,18 +231,16 @@ constexpr uint32_t kNotifyRegister47 = 47;
 constexpr uint32_t kNotifyRelease28 = 28;
 constexpr uint32_t kNotifyRelease48 = 48;
 
-// The library's entry points still called as such: the state and resource
-// calls (their adapters run the library's with --device_compare), the GPU
-// link's wrapped segment end, the tiling job (wrapped), Swap and the video
-// mode code (D11).
+// The library's entry points still called as such: the GPU link's wrapped
+// segment end, the tiling job (wrapped), Swap and the video mode code.
 uint32_t EndSegment(Guest& g, uint32_t device) {
-  return g.Call(sub_8229C8D8, device);  // GpuLink::EndSegment (wrapped)
+  return renderer::EndCommandSegment(g, device);  // GpuLink::EndSegment (wrapped)
 }
 void Free(Guest& g, uint32_t block, uint32_t attributes) {
-  g.Call(sub_822951B0, block, attributes);  // XMemFree
+  game::memory::FreeByAttributes(g, block, attributes);  // XMemFree
 }
 uint32_t Allocate(Guest& g, uint32_t bytes, uint32_t attributes) {
-  return g.Call(sub_82295118, bytes, attributes);  // XMemAlloc
+  return game::memory::AllocateByAttributes(g, bytes, attributes);  // XMemAlloc
 }
 
 // The command write position with room for a few words (the segment ended
@@ -604,15 +605,15 @@ void SetDefaultStates(Guest& g, uint32_t device) {
       g.CallAddress(d.sampler_state_setters[i], device, sampler,
                     uint32_t(sampler_states[i].default_value));
     }
-    g.Call(sub_822A35F0, device, sampler, 0u);  // SetTexture
+    renderer::device::calls::SetTexture(g, device, sampler, 0u);  // SetTexture
   }
   d.fvf_declaration.reference_count = 1;
   d.fvf_declaration.flags = kFvfDeclarationKind;
   present::SetBackendControl(g, device, 2);  // the render backend's mode bits
   SetFVF(g, device, kFvfStart);
-  g.Call(sub_822A00E0, device, interval);  // SetPresentInterval (render state 380)
+  calls::SetRenderState(g, device, 380u, interval);  // SetPresentInterval
   if ((d.flags & device_flags::kRecording) == 0) {
-    g.Call(sub_822A6008, device, 0u, 0u, 0u);  // SetShaderGprAllocation
+    renderer::device::present::SetShaderGprAllocation(g, device, 0u, 0u, 0u);  // SetShaderGprAllocation
   }
 }
 
@@ -646,7 +647,7 @@ uint32_t InitRing(Guest& g, uint32_t device, const PresentParameters* parameters
   d.allocated_ring = 0;
   d.command_write = 0;
   d.command_end = 0;
-  g.Call(__imp__VdSetSystemCommandBufferGpuIdentifierAddress, 0u);
+  guest::kernel::SetSystemCommandBufferMark(0u);  // VdSetSystemCommandBufferGpuIdentifierAddress
   Free(g, d.interrupt_block, kPhysicalFreeAttributes);
   Free(g, d.progress_block, kPhysicalFreeAttributes);
   if (parameters == nullptr) {
@@ -693,11 +694,11 @@ uint32_t InitRing(Guest& g, uint32_t device, const PresentParameters* parameters
   game::crt::FillMemory(d.interrupt_block, 0, kInterruptBlockBytes);
 
   // The kernel told where the rings are.
-  const uint32_t physical = g.Call(__imp__MmGetPhysicalAddress, primary);
-  g.Call(__imp__VdInitializeRingBuffer, physical, HighestBit(primary_bytes) - 3);
+  const uint32_t physical = guest::kernel::PhysicalAddress(primary);
+  guest::kernel::InitializeRingBuffer(physical, HighestBit(primary_bytes) - 3);
   const uint32_t write_back_shift = std::min(HighestBit(primary_bytes >> 9), kMaxWriteBackShift);
-  g.Call(__imp__VdEnableRingBufferRPtrWriteBack,
-         link::GpuAddress(d.progress_block + kProgressReadPosition), write_back_shift);
+  guest::kernel::SetRingReadPositionWriteBack(  // VdEnableRingBufferRPtrWriteBack
+      link::GpuAddress(d.progress_block + kProgressReadPosition), write_back_shift);
 
   const uint32_t ring_words = ring_bytes / 4;
   const uint32_t segment_end = ring + (segment_bytes & ~3u);
@@ -723,8 +724,7 @@ uint32_t InitRing(Guest& g, uint32_t device, const PresentParameters* parameters
   // The progress block: the fence the GPU passed and its ring position.
   Word(d.progress_block) = d.current_fence - 2;
   Word(d.progress_block + 4) = (d.ring.wraps & kWrapBits) | d.command_write;
-  g.Call(__imp__VdSetSystemCommandBufferGpuIdentifierAddress,
-         d.progress_block + kProgressSystemMark);
+  guest::kernel::SetSystemCommandBufferMark(d.progress_block + kProgressSystemMark);
 
   // The primary ring's start-up record (19 words), handed to the kernel and
   // written into the primary ring.
@@ -742,7 +742,7 @@ uint32_t InitRing(Guest& g, uint32_t device, const PresentParameters* parameters
   for (uint32_t i = 14; i < kPrimaryStartRecordWords; i++) {
     record[i] = 0;
   }
-  g.Call(__imp__KiApcNormalRoutineNop, frame.Local(80), kPrimaryStartRecordWords);
+  guest::kernel::NoOperation();  // the kernel's no-op routine, called with the record
   link::WritePrimary(g, device, frame.Local(80), kPrimaryStartRecordWords);
 
   // The ring's first commands.
@@ -805,7 +805,8 @@ uint32_t CreateTilingWorkers(Guest& g, uint32_t device) {
     if (game::kernel::Failed(status)) {
       return 0;
     }
-    g.Call(__imp__KeSetBasePriorityThread, uint32_t(worker.thread), kWorkerPriority);
+    guest::kernel::SetThreadBasePriority(uint32_t(worker.thread), kWorkerPriority,
+                                         game::kernel::Caller(g));
   }
   return 1;
 }
@@ -817,13 +818,12 @@ void StopTilingWorkers(Guest& g, uint32_t device) {
   d.link.unknown_4 = 0;
   for (TilingWorker& worker : d.workers) {
     if (worker.thread != 0) {
-      g.Call(__imp__KeSetEvent, AddressOf(worker.event), 1u, 0u);
+      guest::kernel::SetEvent(AddressOf(worker.event));
     }
   }
   for (TilingWorker& worker : d.workers) {
     if (worker.thread != 0) {
-      g.Call(__imp__KeWaitForSingleObject, uint32_t(worker.thread), kWaitUserRequest,
-             game::kernel::kUserMode, 0u, 0u);
+      guest::kernel::WaitForObject(uint32_t(worker.thread), 0u, 0u, game::kernel::Caller(g));
     }
   }
 }
@@ -858,7 +858,7 @@ uint32_t InitPresentation(Guest& g, uint32_t device, uint32_t parameters_address
   uint32_t front_format = FrontBufferFormat(parameters.front_buffer_format);
 
   const uint32_t mode_address = frame.Local(80);
-  g.Call(__imp__VdQueryVideoMode, mode_address);
+  guest::kernel::WriteVideoMode(mode_address);  // VdQueryVideoMode
   const guest::kernel::VideoMode& mode = *At<guest::kernel::VideoMode>(mode_address);
   d.display_width = mode.width;
   d.display_height = mode.height;
@@ -868,7 +868,7 @@ uint32_t InitPresentation(Guest& g, uint32_t device, uint32_t parameters_address
   if (parameters.no_auto_front_buffer == 0) {
     // CreateTexture: one level, render target usage, the default pool.
     const uint32_t texture =
-        g.Call(sub_822A32F0, width, height, 1u, 1u, 0u, front_format, 0u, 3u);
+        renderer::device::CreateTextureOfType(g, width, height, 1u, 1u, 0u, front_format, 0u, 3u);
     if (texture == 0) {
       return 0;
     }
@@ -876,23 +876,25 @@ uint32_t InitPresentation(Guest& g, uint32_t device, uint32_t parameters_address
   }
   if (parameters.no_auto_back_buffer == 0) {
     // CreateSurface
-    const uint32_t surface = g.Call(sub_822A3410, width, height, back_format, multisample, 0u);
+    const uint32_t surface =
+        renderer::device::CreateSurface(g, width, height, back_format, multisample, 0u);
     if (surface == 0) {
       return 0;
     }
     d.auto_back_buffer = surface;
-    g.Call(sub_822A1400, device, 0u, surface);  // SetRenderTarget
+    renderer::device::calls::SetRenderTarget(g, device, 0u, surface);  // SetRenderTarget
   }
   if (parameters.auto_depth_stencil != 0) {
     // CreateSurface
-    const uint32_t surface = g.Call(sub_822A3410, width, height, depth_format, multisample, 0u);
+    const uint32_t surface =
+        renderer::device::CreateSurface(g, width, height, depth_format, multisample, 0u);
     if (surface == 0) {
       return 0;
     }
     d.auto_depth_stencil = surface;
-    g.Call(sub_822A1710, device, surface);  // SetDepthStencilSurface
+    renderer::device::calls::SetDepthStencil(g, device, surface);  // SetDepthStencilSurface
   }
-  g.Call(sub_8258CB90, AddressOf(&d.back_buffer_width), parameters_address,
+  renderer::Memcpy(g, AddressOf(&d.back_buffer_width), parameters_address,
          uint32_t(sizeof(PresentParameters)));  // memcpy (wrapped)
   if (front_format == kFrontBufferBigEndian) {
     front_format = kFrontBufferDefault;
@@ -901,8 +903,8 @@ uint32_t InitPresentation(Guest& g, uint32_t device, uint32_t parameters_address
   }
   d.front_buffer_format = front_format;
   // The scaler for the display (the video mode code, D11's).
-  g.Call(sub_822B09D8, device,
-         parameters_address + uint32_t(offsetof(PresentParameters, unknown_96)));
+  renderer::device::present::SetVideoScaler(g, device,
+                                            parameters_address + uint32_t(offsetof(PresentParameters, unknown_96)));
   d.flags_10929 |= kPresentationMade;
   return 1;
 }
@@ -912,15 +914,15 @@ uint32_t InitPresentation(Guest& g, uint32_t device, uint32_t parameters_address
 void ReleasePresentation(Guest& g, uint32_t device) {
   DeviceObject& d = Device(device);
   if (d.command_write != 0) {
-    g.Call(sub_822A1710, device, 0u);  // SetDepthStencilSurface
+    renderer::device::calls::SetDepthStencil(g, device, 0u);  // SetDepthStencilSurface
     for (uint32_t target = 0; target < 4; target++) {
-      g.Call(sub_822A1400, device, target, 0u);  // SetRenderTarget
+      renderer::device::calls::SetRenderTarget(g, device, target, 0u);  // SetRenderTarget
     }
     link::FinishCommands(g, device);  // BlockUntilIdle
   }
   for (u32_be* buffer : {&d.auto_front_buffer, &d.auto_back_buffer, &d.auto_depth_stencil}) {
     if (*buffer != 0) {
-      g.Call(sub_822A3DB8, uint32_t(*buffer));  // Resource::Release
+      renderer::device::Release(g, At<ResourceHeader>(uint32_t(*buffer)));  // Resource::Release
       *buffer = 0;
     }
   }
@@ -930,10 +932,10 @@ void ReleasePresentation(Guest& g, uint32_t device) {
 
 // The engines started and the kernel's callbacks registered.
 uint32_t InitEngines(Guest& g, uint32_t device) {
-  g.Call(__imp__VdInitializeEngines, kEngineInitWord, kEnginesCallback, 0u, kEngineTable1,
-         kEngineTable2);
-  g.Call(__imp__ExRegisterTitleTerminateNotification, kTerminateRegistration, 1u);
-  g.Call(__imp__VdSetGraphicsInterruptCallback, kInterruptCallback, device);
+  guest::kernel::InitializeEngines(kEngineInitWord, kEnginesCallback, 0u, kEngineTable1,
+                                   kEngineTable2);  // VdInitializeEngines
+  guest::kernel::RegisterTitleTerminateNotification(kTerminateRegistration, true);
+  guest::kernel::SetGraphicsInterruptCallback(kInterruptCallback, device);
   return 1;
 }
 
@@ -975,7 +977,7 @@ uint32_t InitCommon(Guest& g, uint32_t device) {
   DeviceObject& d = Device(device);
   d.reference_count = 1;
   d.unknown_10880 = uint64_t(*At<u64_be>(kDeviceWordSource));
-  d.owner_thread = g.Call(sub_8259F4D0);  // GetCurrentThreadId
+  d.owner_thread = game::threads::CurrentThreadId(g);  // GetCurrentThreadId
   d.unknown_10892 = 0;
   const uint32_t spare = Allocate(g, kSpareBytes, kPhysicalAttributes);
   d.spare_commands = spare;
@@ -1015,11 +1017,11 @@ uint32_t InitDevice(Guest& g, uint32_t device, uint32_t parameters_address) {
   DeviceObject& d = Device(device);
   Word(Word(kDevicePointerSlot)) = device;
   *At<u16_be>(frame.Local(80)) = 0;
-  if (game::kernel::Failed(g.Call(__imp__ExGetXConfigSetting, kUserCategory, kUserSetting10,
-                                  AddressOf(&d.unknown_15352), 4u, frame.Local(80)))) {
+  if (game::kernel::Failed(guest::kernel::GetConfigSetting(
+          kUserCategory, kUserSetting10, AddressOf(&d.unknown_15352), 4, frame.Local(80)))) {
     return 0;
   }
-  g.Call(__imp__RtlInitializeCriticalSection, AddressOf(d.present_lock));
+  guest::kernel::InitializeCriticalSection(AddressOf(d.present_lock));
   d.ring_allocator_object = device;
   d.ring_allocator = kRingAllocator;
   d.flags_10930 |= device_flags_10930::kRingWrapped;
@@ -1047,26 +1049,26 @@ uint32_t InitDevice(Guest& g, uint32_t device, uint32_t parameters_address) {
 
   // The time base's frequency and step.
   const uint32_t frequency_address = frame.Local(88);
-  g.Call(sub_8259F4E0, frequency_address);  // QueryPerformanceFrequency
+  game::xapi::PerformanceFrequency(g, At<guest::be<int64_t>>(frequency_address));  // QueryPerformanceFrequency
   const int64_t frequency = int64_t(uint64_t(*At<u64_be>(frequency_address)));
   const float ticks = float(double(frequency));
   d.time_base_frequency = ticks;
   d.time_base_scale = kOne / ticks;
 
   RegisterMonitorCallbacks(g);
-  g.Call(sub_822AEA78, device, 1u, 1u);  // the EDRAM retrained (D11's, shared with Swap)
-  g.Call(sub_822A1268, device, 0u);  // the state sent again (D11's, shared with Swap)
+  renderer::device::present::RetrainEdram(g, device, 1u, 1u);  // the EDRAM retrained (D11's, shared with Swap)
+  renderer::device::present::ResetDrawState(g, device, 0u);  // the state sent again (D11's, shared with Swap)
 
   u32_be& failed = Word(kTrainingFailed);
   if (failed == 0) {
-    failed = g.Call(__imp__VdIsHSIOTrainingSucceeded) == 0 ? 1 : 0;
+    failed = guest::kernel::HsioTrainingSucceeded() == 0 ? 1 : 0;  // VdIsHSIOTrainingSucceeded
     if (failed == 0) {
       return 1;
     }
   }
   // The library's debug print (sub_822A9688 formats the text into 260 bytes
   // first: it has no fields).
-  g.Call(__imp__DbgPrint, kTrainingFailedText);
+  guest::kernel::DebugPrint(kTrainingFailedText);
   return 1;
 }
 
@@ -1077,21 +1079,21 @@ void UnbindAll(Guest& g, uint32_t device) {
   DeviceObject& d = Device(device);
   for (uint32_t target = 0; target < 4; target++) {
     if (d.render_targets[target] != d.auto_back_buffer) {
-      g.Call(sub_822A1400, device, target, 0u);  // SetRenderTarget
+      renderer::device::calls::SetRenderTarget(g, device, target, 0u);  // SetRenderTarget
     }
   }
   if (d.depth_stencil != d.auto_depth_stencil) {
-    g.Call(sub_822A1710, device, 0u);  // SetDepthStencilSurface
+    renderer::device::calls::SetDepthStencil(g, device, 0u);  // SetDepthStencilSurface
   }
-  g.Call(sub_822A5F00, device, 0u);  // SetVertexShader
-  g.Call(sub_822A5BB8, device, 0u);  // SetPixelShader
-  g.Call(sub_822A5F08, device, 0u);  // SetVertexDeclaration
-  g.Call(sub_822A0F10, device, 0u);  // SetIndices
+  renderer::device::calls::SetVertexShader(g, device, 0u);  // SetVertexShader
+  renderer::device::calls::SetPixelShader(g, device, 0u);  // SetPixelShader
+  renderer::device::calls::SetVertexDeclaration(g, device, 0u);  // SetVertexDeclaration
+  renderer::device::calls::SetIndices(g, device, 0u);  // SetIndices
   for (uint32_t stream = 0; stream < 16; stream++) {
-    g.Call(sub_822A0DE8, device, stream, 0u, 0u, 4u);  // SetStreamSource
+    renderer::device::calls::SetStreamSource(g, device, stream, 0u, 0u, 4u);  // SetStreamSource
   }
   for (uint32_t sampler = 0; sampler < kSamplers; sampler++) {
-    g.Call(sub_822A35F0, device, sampler, 0u);  // SetTexture
+    renderer::device::calls::SetTexture(g, device, sampler, 0u);  // SetTexture
   }
 }
 
@@ -1115,15 +1117,15 @@ void Shutdown(Guest& g, uint32_t device) {
     if (const uint32_t routine = DebugMonitorRoutine(); routine != 0) {
       g.CallAddress(routine, kNotifyRelease48, 2u);
     }
-    g.Call(__imp__VdSetSystemCommandBufferGpuIdentifierAddress, 0u);
+    guest::kernel::SetSystemCommandBufferMark(0u);
     ReleasePresentation(g, device);
     StopTilingWorkers(g, device);
     SetMonitorRecord(0, 0, 0, 0);
-    g.Call(__imp__VdSetGraphicsInterruptCallback, 0u, 0u);
+    guest::kernel::SetGraphicsInterruptCallback(0u, 0u);
     InitRing(g, device, nullptr);
     Word(Word(kDevicePointerSlot)) = 0;
-    g.Call(__imp__ExRegisterTitleTerminateNotification, kTerminateRegistration, 0u);
-    g.Call(__imp__VdShutdownEngines);
+    guest::kernel::RegisterTitleTerminateNotification(kTerminateRegistration, false);
+    guest::kernel::ShutdownEngines();  // VdShutdownEngines
   }
   if (const uint32_t spare = d.spare_commands; spare != 0) {
     Free(g, spare, kPhysicalFreeAttributes);
@@ -1187,23 +1189,24 @@ void TilingWorkerMain(Guest& g, uint32_t worker_address) {
     const DeviceObject& link_device = DeviceOfLink(worker.link);
     const uint32_t timeout =
         worker.processor == link_device.worker_processor ? timeout_address : 0;
-    while (g.Call(__imp__KeWaitForSingleObject, event, kWaitUserRequest, game::kernel::kUserMode,
-                  0u, timeout) == kStatusTimeout) {
+    while (guest::kernel::WaitForObject(event, 0u, timeout, game::kernel::Caller(g)) ==
+           kStatusTimeout) {
       // Timed out: present again if the device asks for it.
       const uint32_t device = link::LibraryDevice();
       DeviceObject& d = Device(device);
-      g.Call(__imp__RtlEnterCriticalSection, AddressOf(d.present_lock));
+      guest::kernel::EnterCriticalSection(game::kernel::CurrentProcessor(g),
+                                          AddressOf(d.present_lock));
       if (d.flags_10930 & device_flags_10930::kPresentAgain) {
         present::WaitForPresentInterval(g, device);
-        g.Call(sub_8229DEC8, device, AddressOf(d.front_buffer_header), 0u);  // Swap (D11's)
+        renderer::device::present::Swap(g, device, AddressOf(d.front_buffer_header), 0u);  // Swap (D11's)
       }
-      g.Call(__imp__RtlLeaveCriticalSection, AddressOf(d.present_lock));
+      guest::kernel::LeaveCriticalSection(AddressOf(d.present_lock));
     }
-    g.Call(__imp__KeResetEvent, event);
+    guest::kernel::ResetEvent(event);
     if (link_device.link.unknown_4 == 0) {
       return;  // the device is shutting down
     }
-    g.Call(sub_822B1450, worker_address);  // TilingWorker::RunJob (wrapped)
+    renderer::RunTilingWorkerJob(g, worker_address);  // TilingWorker::RunJob (wrapped)
   }
 }
 
@@ -1213,8 +1216,8 @@ void InitEnginesCallback() {
 }
 
 void TerminateNotification(Guest& g, uint32_t registration) {
-  g.Call(__imp__ExRegisterTitleTerminateNotification, registration, 0u);
-  g.Call(__imp__VdShutdownEngines);
+  guest::kernel::RegisterTitleTerminateNotification(registration, false);
+  guest::kernel::ShutdownEngines();  // VdShutdownEngines
 }
 
 }  // namespace create
@@ -1226,48 +1229,42 @@ namespace {
 
 namespace create = renderer::device::create;
 
-bool On() { return SBX_GET(native_device); }
-
 }  // namespace
 
 #define SBX_DEVICE_CREATE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   guest::Guest g(ctx, base);
 
 // Direct3D::CreateDevice: r3 the adapter, r4 the device type, r5 the focus
 // window, r6 the flags, r7 the presentation parameters, r8 where the device
 // goes.
-extern "C" REX_FUNC(sub_8229B510) {
+extern "C" GUEST_FUNC(sub_8229B510) {
   SBX_DEVICE_CREATE_FALLBACK(sub_8229B510)
   ctx.r3.u64 = create::CreateDevice(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
                                     ctx.r7.u32, ctx.r8.u32);
 }
 
 // The device's Release: r3 the device.
-extern "C" REX_FUNC(sub_8229B378) {
+extern "C" GUEST_FUNC(sub_8229B378) {
   SBX_DEVICE_CREATE_FALLBACK(sub_8229B378)
   ctx.r3.u64 = create::Release(g, ctx.r3.u32);
 }
 
 // The tiling worker's thread: r3 its TilingWorker.
-extern "C" REX_FUNC(sub_822B1678) {
+extern "C" GUEST_FUNC(sub_822B1678) {
   SBX_DEVICE_CREATE_FALLBACK(sub_822B1678)
   create::TilingWorkerMain(g, ctx.r3.u32);
 }
 
 // The engines' start-up callback (VdInitializeEngines').
-extern "C" REX_FUNC(sub_822A9B58) {
+extern "C" GUEST_FUNC(sub_822A9B58) {
   SBX_DEVICE_CREATE_FALLBACK(sub_822A9B58)
   (void)g;
   create::InitEnginesCallback();
 }
 
 // The title's terminate notification: r3 its registration.
-extern "C" REX_FUNC(sub_822A9B78) {
+extern "C" GUEST_FUNC(sub_822A9B78) {
   SBX_DEVICE_CREATE_FALLBACK(sub_822A9B78)
   create::TerminateNotification(g, ctx.r3.u32);
 }

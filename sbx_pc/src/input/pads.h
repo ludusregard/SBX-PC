@@ -1,4 +1,4 @@
-// SBX's input (--sbx_input): SDL gamepads and the keyboard (--mnk_mode)
+// SBX's input: SDL gamepads and the keyboard (--mnk_mode)
 // answering the game's three input calls (XamInputGetState, XamInputSetState,
 // XamInputGetCapabilities) without ReXGlue's input system. Same mappings,
 // thresholds and rumble as the SDK's SDL and keyboard drivers, the same
@@ -61,12 +61,9 @@ constexpr uint16_t kB = 0x2000;
 constexpr uint16_t kX = 0x4000;
 constexpr uint16_t kY = 0x8000;
 
-// Main thread, at start-up (SbxApp::OnPostSetup): reads --sbx_input and, when
-// on, opens SDL's gamepads and starts taking the events.
+// Main thread, at start-up (app/main.cpp): opens SDL's gamepads and starts
+// taking the events.
 void Start();
-
-// --sbx_input as read at start-up.
-bool Enabled();
 
 // The three calls as the game makes them: `user` 0-3 (0xFF or the any-user
 // flag means player 1), `flags` the device type asked for (0 or the gamepad's
@@ -77,7 +74,7 @@ uint32_t SetVibration(uint32_t user, uint16_t left_motor_speed, uint16_t right_m
 
 // While a system dialog is open (system/system_ui.h) GetState reads neutral,
 // and then until everything is let go. The dialogs read player 1's pads here
-// (no keyboard); false when there's none (or --sbx_input is off).
+// (no keyboard); false when there's none (or before Start()).
 bool ReadForSystem(Gamepad* gamepad);
 
 // Main thread: the overlay's panels or a system dialog take the mouse and

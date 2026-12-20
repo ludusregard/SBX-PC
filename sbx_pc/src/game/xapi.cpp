@@ -1,23 +1,23 @@
-// The rest of the system library (--native_xapi): the vector memory copy and
+// The rest of the system library: the vector memory copy and
 // fill, text conversion and comparison, the clocks, local time and the time
 // zone, the memory status, debug output and the debug monitor's
 // notifications. Kernel calls go through threads_system.cpp.
 
 #include "game/xapi.h"
+#include "game/c_runtime.h"
 
 #include "base/integer_ops.h"
 #include "base/log.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/files.h"
 #include "game/save_interface.h"
 #include "game/threads.h"
+#include "online/sessions.h"
 
 #include <cstring>
 #include <string_view>
 
-SBX_SETTING_BOOL(native_xapi, true, "Overrides", "System",
-                 "The system library's memory copy and fill, text, clocks, local time and "
-                 "time zone.");
 
 namespace game::xapi {
 
@@ -31,7 +31,6 @@ using guest::u16_be;
 using guest::u32_be;
 using i64_be = guest::be<int64_t>;
 
-bool On() { return SBX_GET(native_xapi); }
 
 // A word of guest memory (address 0 included, as the original reads it).
 u32_be& Word(uint32_t address) { return *reinterpret_cast<u32_be*>(guest::Host(address)); }
@@ -102,7 +101,7 @@ uint32_t CopyMemory(Guest& g, uint32_t to, uint32_t from, uint32_t count) {
     }
     if ((s & 3) == 0 && left >= 4) {
       const uint32_t bytes = left / 4 * 4;
-      g.Call(sub_8258CFB0, d, s, bytes);  // memcpy
+      game::crt::CopyForward(d, s, bytes);  // memcpy
       d += bytes;
       s += bytes;
       left -= bytes;
@@ -489,7 +488,7 @@ uint32_t Utf8ToWide(Guest& g, uint32_t text, int32_t length, uint32_t wide, int3
 // the last error 122 when they don't fit.
 uint32_t WideToUtf8(Guest& g, uint32_t wide, int32_t length, uint32_t text, int32_t capacity) {
   if (length == -1) {
-    length = int32_t(g.Call(sub_8258F2F8, wide)) + 1;  // wcslen
+    length = game::crt::Wcslen(guest::At<guest::u16_be>(wide)) + 1;  // wcslen
   }
   int32_t count = 0;
   if (length > 0) {
@@ -563,7 +562,7 @@ uint32_t WideCharToMultiByte(Guest& g, uint32_t code_page, uint32_t wide, int32_
   if (code_page == kUtf8) {
     return WideToUtf8(g, wide, length, text, capacity);
   }
-  const int32_t units = length == -1 ? int32_t(g.Call(sub_8258F2F8, wide)) + 1  // wcslen
+  const int32_t units = length == -1 ? game::crt::Wcslen(guest::At<guest::u16_be>(wide)) + 1  // wcslen
                                      : length;
   if (capacity == 0) {
     return uint32_t(units);
@@ -707,7 +706,7 @@ int32_t CompareTextIgnoringCase(Guest& g, uint32_t first, uint32_t second) {
   if (second == 0) {
     return 1;
   }
-  return int32_t(g.Call(sub_8258FAF0, first, second));  // _stricmp
+  return int32_t(game::crt::CompareNoCase(first, second));  // _stricmp
 }
 
 // --- Time ---
@@ -896,7 +895,7 @@ uint32_t ReadTimeZoneSettings(Guest& g, TimeZoneInformation* zone, u32_be* dayli
   };
   // A change date: month, week, weekday and hour.
   auto set_date = [&](uint8_t* date, uint32_t offset) {
-    g.Call(sub_8258C950, guest::AddressOf(date), 0u, 16u);  // memset
+    game::crt::FillMemory(guest::AddressOf(date), 0u, 16u);  // memset
     LocalTime* change = LocalTimeAt(date);
     change->month = bytes_at(offset)[0];
     change->day = bytes_at(offset)[1];
@@ -955,10 +954,10 @@ uint32_t TimeZoneInfo(Guest& g, TimeZoneInformation* zone) {
   }
   if (*At<u32_be>(frame.Local(80)) == 0) {
     zone->standard_bias = 0;
-    g.Call(sub_8258C950, zone->standard_date, 0u, 16u);  // memset
+    game::crt::FillMemory(guest::AddressOf(zone->standard_date), 0u, 16u);  // memset
     zone->daylight_bias = 0;
-    g.Call(sub_8258C950, zone->daylight_date, 0u, 16u);  // memset
-    g.Call(sub_8258C950, zone->daylight_name, 0u, 64u);  // memset
+    game::crt::FillMemory(guest::AddressOf(zone->daylight_date), 0u, 16u);  // memset
+    game::crt::FillMemory(guest::AddressOf(zone->daylight_name), 0u, 64u);  // memset
   }
   i64_be* now = At<i64_be>(frame.Local(88));
   kernel::QuerySystemTime(g, frame.Local(88));
@@ -1029,7 +1028,7 @@ void LocalTimeNow(Guest& g, LocalTime* out) {
 // last error set (0 when the size's low word is -1).
 uint32_t FileSize(Guest& g, uint32_t file, u32_be* high) {
   StackFrame frame(g.ctx, 112);
-  if (g.Call(sub_82294D00, file, frame.Local(80)) == 0) {  // GetFileSizeEx
+  if (game::files::GetFileSizeEx(g, file, frame.Local(80)) == 0) {
     return 0xFFFFFFFF;
   }
   if (high != nullptr) {
@@ -1070,138 +1069,141 @@ namespace xapi = game::xapi;
 }  // namespace
 
 #define SBX_XAPI_FALLBACK(name)        \
-  REX_FUNC_PROLOGUE();                 \
-  if (!game::xapi::On()) {             \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   [[maybe_unused]] Guest g(ctx, base);
 
 // XMemCpy
-extern "C" REX_FUNC(sub_822932D0) {
+extern "C" GUEST_FUNC(sub_822932D0) {
   SBX_XAPI_FALLBACK(sub_822932D0)
   ctx.r3.u64 = xapi::CopyMemory(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // XMemCpy's line copy (r3 where to, r4 from, r5 the bytes); gives where it ended
-extern "C" REX_FUNC(sub_82294A00) {
+extern "C" GUEST_FUNC(sub_82294A00) {
   SBX_XAPI_FALLBACK(sub_82294A00)
   ctx.r3.u64 = xapi::CopyLines(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // XMemSet
-extern "C" REX_FUNC(sub_82293CF8) {
+extern "C" GUEST_FUNC(sub_82293CF8) {
   SBX_XAPI_FALLBACK(sub_82293CF8)
   ctx.r3.u64 = xapi::FillMemory(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // GetTickCount
-extern "C" REX_FUNC(sub_82293130) {
+extern "C" GUEST_FUNC(sub_82293130) {
   SBX_XAPI_FALLBACK(sub_82293130)
   ctx.r3.u64 = xapi::TickCount();
 }
 
 // QueryPerformanceFrequency
-extern "C" REX_FUNC(sub_8259F4E0) {
+extern "C" GUEST_FUNC(sub_8259F4E0) {
   SBX_XAPI_FALLBACK(sub_8259F4E0)
   ctx.r3.u64 = xapi::PerformanceFrequency(g, At<i64_be>(ctx.r3.u32));
 }
 
 // QueryPerformanceCounter
-extern "C" REX_FUNC(sub_8259F788) {
+extern "C" GUEST_FUNC(sub_8259F788) {
   SBX_XAPI_FALLBACK(sub_8259F788)
   ctx.r3.u64 = xapi::PerformanceCounter(At<i64_be>(ctx.r3.u32));
 }
 
 // GetSystemTimeAsFileTime
-extern "C" REX_FUNC(sub_8259F700) {
+extern "C" GUEST_FUNC(sub_8259F700) {
   SBX_XAPI_FALLBACK(sub_8259F700)
   game::kernel::QuerySystemTime(g, ctx.r3.u32);
 }
 
 // GlobalMemoryStatus
-extern "C" REX_FUNC(sub_822927E0) {
+extern "C" GUEST_FUNC(sub_822927E0) {
   SBX_XAPI_FALLBACK(sub_822927E0)
   xapi::MemoryStatusOf(g, At<game::MemoryStatus>(ctx.r3.u32));
 }
 
 // XContentCalculateSize (r3 the data's bytes, r4 the folders)
-extern "C" REX_FUNC(sub_82293660) {
+extern "C" GUEST_FUNC(sub_82293660) {
   SBX_XAPI_FALLBACK(sub_82293660)
   ctx.r3.u64 = xapi::ContentSize(ctx.r3.u32, ctx.r4.u32);
 }
 
 // XUserSetContext. Xbox Live: XUserSetContextEx with no request.
-extern "C" REX_FUNC(sub_822929B0) {
+uint32_t xapi::SetUserContext(Guest& g, uint32_t user, uint32_t id, uint32_t value) {
+  return sbx::online::UserSetContext(g, user, id, value, 0u);
+}
+extern "C" GUEST_FUNC(sub_822929B0) {
   SBX_XAPI_FALLBACK(sub_822929B0)
-  ctx.r3.u64 = g.Call(sub_82292918, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, 0u);
+  ctx.r3.u64 = xapi::SetUserContext(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // XUserSetProperty. Xbox Live: XUserSetPropertyEx with no request.
-extern "C" REX_FUNC(sub_82292A58) {
+uint32_t xapi::SetUserProperty(Guest& g, uint32_t user, uint32_t id, uint32_t size, uint32_t value) {
+  return sbx::online::UserSetProperty(g, user, id, size, value, 0u);
+}
+extern "C" GUEST_FUNC(sub_82292A58) {
   SBX_XAPI_FALLBACK(sub_82292A58)
-  ctx.r3.u64 = g.Call(sub_822929B8, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, 0u);
+  ctx.r3.u64 = xapi::SetUserProperty(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // ReadFileEx's completion (r3 the game's routine, r4 the read's status)
-extern "C" REX_FUNC(sub_82292E28) {
+extern "C" GUEST_FUNC(sub_82292E28) {
   SBX_XAPI_FALLBACK(sub_82292E28)
   xapi::CompleteRead(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // GetFileSize
-extern "C" REX_FUNC(sub_82294028) {
+extern "C" GUEST_FUNC(sub_82294028) {
   SBX_XAPI_FALLBACK(sub_82294028)
   ctx.r3.u64 = xapi::FileSize(g, ctx.r3.u32, At<u32_be>(ctx.r4.u32));
 }
 
 // lstrcpyW: the C runtime's wcscpy
-extern "C" REX_FUNC(sub_82293790) {
+uint32_t xapi::CopyWideText(uint32_t to, uint32_t from) { return crt::CopyWideString(to, from); }
+extern "C" GUEST_FUNC(sub_82293790) {
   SBX_XAPI_FALLBACK(sub_82293790)
-  ctx.r3.u64 = g.Call(sub_8258D6B0, ctx.r3.u32, ctx.r4.u32);  // wcscpy
+  ctx.r3.u64 = xapi::CopyWideText(ctx.r3.u32, ctx.r4.u32);
 }
 
 // CompareStringA (r3 the flags, then the texts and their lengths)
-extern "C" REX_FUNC(sub_82294B20) {
+extern "C" GUEST_FUNC(sub_82294B20) {
   SBX_XAPI_FALLBACK(sub_82294B20)
   ctx.r3.u64 = xapi::CompareText(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32, ctx.r6.u32, ctx.r7.s32);
 }
 
 // lstrcmpiA
-extern "C" REX_FUNC(sub_82293C28) {
+extern "C" GUEST_FUNC(sub_82293C28) {
   SBX_XAPI_FALLBACK(sub_82293C28)
   ctx.r3.s64 = xapi::CompareTextIgnoringCase(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // MultiByteToWideChar (r4 the flags, unused)
-extern "C" REX_FUNC(sub_82294090) {
+extern "C" GUEST_FUNC(sub_82294090) {
   SBX_XAPI_FALLBACK(sub_82294090)
   ctx.r3.u64 = xapi::MultiByteToWideChar(g, ctx.r3.u32, ctx.r5.u32, ctx.r6.s32, ctx.r7.u32,
                                          ctx.r8.s32);
 }
 
 // MultiByteToWideChar's UTF-8 (r3 the text, r4 its length, r5 where to, r6 the capacity)
-extern "C" REX_FUNC(sub_82294D60) {
+extern "C" GUEST_FUNC(sub_82294D60) {
   SBX_XAPI_FALLBACK(sub_82294D60)
   ctx.r3.u64 = xapi::Utf8ToWide(g, ctx.r3.u32, ctx.r4.s32, ctx.r5.u32, ctx.r6.s32);
 }
 
 // WideCharToMultiByte (r4 the flags and r9 the default character, unused)
-extern "C" REX_FUNC(sub_82294168) {
+extern "C" GUEST_FUNC(sub_82294168) {
   SBX_XAPI_FALLBACK(sub_82294168)
   ctx.r3.u64 = xapi::WideCharToMultiByte(g, ctx.r3.u32, ctx.r5.u32, ctx.r6.s32, ctx.r7.u32,
                                          ctx.r8.s32, At<u32_be>(ctx.r10.u32));
 }
 
 // WideCharToMultiByte's UTF-8 (r3 the text, r4 its length, r5 where to, r6 the capacity)
-extern "C" REX_FUNC(sub_82294F60) {
+extern "C" GUEST_FUNC(sub_82294F60) {
   SBX_XAPI_FALLBACK(sub_82294F60)
   ctx.r3.u64 = xapi::WideToUtf8(g, ctx.r3.u32, ctx.r4.s32, ctx.r5.u32, ctx.r6.s32);
 }
 
 // swprintf: the arguments after the format go to the caller's parameter
 // words, where the formatter reads them (the rest are on the stack after).
-extern "C" REX_FUNC(sub_822942B8) {
+extern "C" GUEST_FUNC(sub_822942B8) {
   SBX_XAPI_FALLBACK(sub_822942B8)
   const uint64_t arguments[] = {ctx.r5.u64, ctx.r6.u64, ctx.r7.u64,
                                 ctx.r8.u64, ctx.r9.u64, ctx.r10.u64};
@@ -1213,32 +1215,32 @@ extern "C" REX_FUNC(sub_822942B8) {
 }
 
 // GetLocalTime
-extern "C" REX_FUNC(sub_82294300) {
+extern "C" GUEST_FUNC(sub_82294300) {
   SBX_XAPI_FALLBACK(sub_82294300)
   xapi::LocalTimeNow(g, At<game::LocalTime>(ctx.r3.u32));
 }
 
 // GetTimeZoneBias (r3 where the 64-bit bias goes)
-extern "C" REX_FUNC(sub_82295098) {
+extern "C" GUEST_FUNC(sub_82295098) {
   SBX_XAPI_FALLBACK(sub_82295098)
   xapi::TimeZoneBias(g, At<i64_be>(ctx.r3.u32));
 }
 
 // GetTimeZoneInformation
-extern "C" REX_FUNC(sub_822957E8) {
+extern "C" GUEST_FUNC(sub_822957E8) {
   SBX_XAPI_FALLBACK(sub_822957E8)
   ctx.r3.u64 = xapi::TimeZoneInfo(g, At<game::TimeZoneInformation>(ctx.r3.u32));
 }
 
 // ReadTimeZoneSettings (r3 the zone, r4 where daylight time's switch goes, or 0)
-extern "C" REX_FUNC(sub_82298E60) {
+extern "C" GUEST_FUNC(sub_82298E60) {
   SBX_XAPI_FALLBACK(sub_82298E60)
   ctx.r3.u64 = xapi::ReadTimeZoneSettings(g, At<game::TimeZoneInformation>(ctx.r3.u32),
                                           At<u32_be>(ctx.r4.u32));
 }
 
 // GetCutoverTime (r3 the change, r4 where the time goes, r5 now, r6 this year only)
-extern "C" REX_FUNC(sub_82298C08) {
+extern "C" GUEST_FUNC(sub_82298C08) {
   SBX_XAPI_FALLBACK(sub_82298C08)
   ctx.r3.u64 = xapi::CutoverTime(g, At<game::LocalTime>(ctx.r3.u32), At<i64_be>(ctx.r4.u32),
                                  At<i64_be>(ctx.r5.u32), ctx.r6.u32)
@@ -1247,58 +1249,58 @@ extern "C" REX_FUNC(sub_82298C08) {
 }
 
 // SystemTimeToFileTime
-extern "C" REX_FUNC(sub_822990A0) {
+extern "C" GUEST_FUNC(sub_822990A0) {
   SBX_XAPI_FALLBACK(sub_822990A0)
   ctx.r3.u64 = xapi::LocalTimeToFileTime(g, At<game::LocalTime>(ctx.r3.u32),
                                          At<i64_be>(ctx.r4.u32));
 }
 
 // FileTimeToSystemTime
-extern "C" REX_FUNC(sub_82299140) {
+extern "C" GUEST_FUNC(sub_82299140) {
   SBX_XAPI_FALLBACK(sub_82299140)
   ctx.r3.u64 = xapi::FileTimeToLocalTime(g, At<i64_be>(ctx.r3.u32),
                                          At<game::LocalTime>(ctx.r4.u32));
 }
 
 // OutputDebugStringA
-extern "C" REX_FUNC(sub_82293CB8) {
+extern "C" GUEST_FUNC(sub_82293CB8) {
   SBX_XAPI_FALLBACK(sub_82293CB8)
   xapi::OutputDebugText(g, ctx.r3.u32);
 }
 
 // The debug print of a counted string (r3 the string)
-extern "C" REX_FUNC(sub_82294CF0) {
+extern "C" GUEST_FUNC(sub_82294CF0) {
   SBX_XAPI_FALLBACK(sub_82294CF0)
   const game::CountedString* string = At<game::CountedString>(ctx.r3.u32);
   xapi::DebugPrint(string->text, string->length);
 }
 
 // The debug print service (r3 the text, r4 its length)
-extern "C" REX_FUNC(sub_822957E0) {
+extern "C" GUEST_FUNC(sub_822957E0) {
   SBX_XAPI_FALLBACK(sub_822957E0)
   xapi::DebugPrint(ctx.r3.u32, ctx.r4.u32 & 0xFFFF);
 }
 
 // OutputDebugStringW
-extern "C" REX_FUNC(sub_8259FCA0) {
+extern "C" GUEST_FUNC(sub_8259FCA0) {
   SBX_XAPI_FALLBACK(sub_8259FCA0)
   xapi::OutputDebugWideText(g, ctx.r3.u32);
 }
 
 // The graphics monitor's notification 37 (three words)
-extern "C" REX_FUNC(sub_8259F518) {
+extern "C" GUEST_FUNC(sub_8259F518) {
   SBX_XAPI_FALLBACK(sub_8259F518)
   ctx.r3.u64 = xapi::NotifyMonitor37(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // The graphics monitor's notification 38 (one word)
-extern "C" REX_FUNC(sub_8259F5A0) {
+extern "C" GUEST_FUNC(sub_8259F5A0) {
   SBX_XAPI_FALLBACK(sub_8259F5A0)
   ctx.r3.u64 = xapi::NotifyMonitor38(g, ctx.r3.u32);
 }
 
 // The debug monitor's notification 39 (r3 a word, f1 a float)
-extern "C" REX_FUNC(sub_8259F618) {
+extern "C" GUEST_FUNC(sub_8259F618) {
   SBX_XAPI_FALLBACK(sub_8259F618)
   xapi::NotifyMonitor39(g, ctx.r3.u32, float(ctx.f1.f64));
 }

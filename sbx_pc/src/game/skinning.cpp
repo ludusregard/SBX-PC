@@ -1,4 +1,4 @@
-// CPU skinning (--native_models): Skinning::Run's steps. Each vertex's bind
+// CPU skinning: Skinning::Run's steps. Each vertex's bind
 // pose goes through its weights' bone matrices (the position by all four
 // rows, the normals by x, y and z), each scaled by its weight vector and
 // summed, the first onto (0, 0, 0, 1). The vertex formats differ only in
@@ -8,7 +8,6 @@
 #include "game/model.h"
 #include "game/vector_unit.h"
 
-SBX_SETTING_DECLARE(bool, native_models);
 
 namespace {
 
@@ -123,35 +122,31 @@ void SkinPositionAndTwoVectors(Guest& g, const SkinningSetUp* set_up) {
 }  // namespace game
 
 #define SBX_SKINNING_FALLBACK(name)  \
-  REX_FUNC_PROLOGUE();               \
-  if (!SBX_GET(native_models)) {     \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // The skin steps: r3 the set-up.
-extern "C" REX_FUNC(sub_825707D8) {
+extern "C" GUEST_FUNC(sub_825707D8) {
   SBX_SKINNING_FALLBACK(sub_825707D8)
   game::SkinPositions(g, At<SkinningSetUp>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82570920) {
+extern "C" GUEST_FUNC(sub_82570920) {
   SBX_SKINNING_FALLBACK(sub_82570920)
   game::SkinTwoStreams(g, At<SkinningSetUp>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82570B00) {
+extern "C" GUEST_FUNC(sub_82570B00) {
   SBX_SKINNING_FALLBACK(sub_82570B00)
   game::SkinWideSecondStream(g, At<SkinningSetUp>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82570D40) {
+extern "C" GUEST_FUNC(sub_82570D40) {
   SBX_SKINNING_FALLBACK(sub_82570D40)
   game::SkinPositionAndNormal(g, At<SkinningSetUp>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82570EE8) {
+extern "C" GUEST_FUNC(sub_82570EE8) {
   SBX_SKINNING_FALLBACK(sub_82570EE8)
   game::SkinPositionAndTwoVectors(g, At<SkinningSetUp>(ctx.r3.u32));
 }

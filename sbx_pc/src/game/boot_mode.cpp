@@ -1,15 +1,14 @@
-// Native boot mode (--native_boot_mode): the boot movies, BootMode's set-up
+// Native boot mode: the boot movies, BootMode's set-up
 // and next-mode query, the modes' next-mode delegates, and the screen
 // machines' constructor.
 
 #include "base/settings.h"
 #include "game/game_modes.h"
 #include "game/mode_tick.h"
+#include "game/movie_player.h"
 #include "game/race_camera.h"
-#include "hooks/native_calls.h"
+#include "subtick/game_messages.h"
 
-SBX_SETTING_BOOL(native_boot_mode, true, "Overrides", "Menus and UI",
-                 "Boot mode and the screen machines.");
 
 namespace {
 
@@ -25,7 +24,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_boot_mode); }
 
 // The mode another screen asked for (13 for none), and whether the movie
 // is paused.
@@ -53,7 +51,7 @@ constexpr uint32_t kMessageMovieDone = 1;
 // Boot::StartMovie (state 0, Update)
 void StartMovie(Guest& g) {
   BootMovies* movies = Movies();
-  g.Call(sub_820A45D0, uint32_t(movies->movies[movies->index]));  // Movies::Play
+  game::MoviesPlay(g, uint32_t(movies->movies[movies->index]));  // Movies::Play
   const uint32_t screen = Global(kBootFadeScreen);
   movies->index = movies->index + 1;
   game::ScreenFadesFadeIn(screen, 0, 0, 0, 0);
@@ -61,8 +59,8 @@ void StartMovie(Guest& g) {
 
 // Boot::EndMovie (state 1, message 1)
 void EndMovie(Guest& g) {
-  g.Call(sub_820A4618);  // Movies::Stop
-  g.Call(sub_820A4660);  // Movies::Release
+  game::MoviesStop(g);  // Movies::Stop
+  game::MoviesRelease(g);  // Movies::Release
 }
 
 // Boot::WaitForMovie (state 1, Update)
@@ -77,15 +75,15 @@ void WaitForMovie(Guest& g, BootMachine* machine, game::MessageDispatcher* dispa
       end = true;
     }
   }
-  if (int32_t(g.Call(sub_820A4678)) == 1 && int32_t(machine->movie_started) == 1) {  // Movies::IsFinished
+  if (int32_t(game::MoviesState(g)) == 1 && int32_t(machine->movie_started) == 1) {  // Movies::IsFinished
     end = true;
   }
   if (end) {
     game::ScreenFadesFadeOut(1, 0, 0, 0, 0);
     game::QueueMessage(dispatcher, kMessageMovieDone);
   }
-  if (int32_t(g.Call(sub_820A4678)) == 1 && int32_t(machine->movie_started) == 0) {
-    g.Call(sub_820A4600);  // Movies::Start
+  if (int32_t(game::MoviesState(g)) == 1 && int32_t(machine->movie_started) == 0) {
+    game::MoviesStart(g);  // Movies::Start
     machine->movie_started = 1;
   }
 }
@@ -135,13 +133,13 @@ void BootNextMode(Guest& g, NextMode* answer, BootMode* mode) {
   Global(kMoviePaused) = paused ? 1 : 0;
   if (int32_t(was_paused) != (paused ? 1 : 0)) {
     if (paused) {
-      g.Call(sub_820A4630);  // Movies::Pause
+      game::MoviesPause(g);  // Movies::Pause
     } else {
-      g.Call(sub_820A4648);  // Movies::Resume
+      game::MoviesResume(g);  // Movies::Resume
     }
   }
   game::QueueMessage(mode->mode.dispatcher(), kMessageUpdate);
-  g.Call(sub_82106478, mode->mode.dispatcher());  // GameMessages::Dispatch (wrapped)
+  subtick::DispatchGameMessages(g, AddressOf(mode->mode.dispatcher()));  // GameMessages::Dispatch (wrapped)
   if (int32_t(mode->machine.machine.state) != 2) {
     return;
   }
@@ -172,11 +170,7 @@ void game::ConstructScreenMachine(Guest& g, ScreenMachine* machine) {
 }
 
 #define SBX_BOOT_MODE_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 namespace game {
@@ -184,7 +178,7 @@ namespace game {
 }  // namespace game
 
 // ScreenMachine::ScreenMachine
-extern "C" REX_FUNC(sub_82107480) {
+extern "C" GUEST_FUNC(sub_82107480) {
   SBX_BOOT_MODE_FALLBACK(sub_82107480)
   ScreenMachine* machine = At<ScreenMachine>(ctx.r3.u32);
   game::ConstructScreenMachine(g, machine);
@@ -192,60 +186,55 @@ extern "C" REX_FUNC(sub_82107480) {
 }
 
 // BootMachine::Init
-extern "C" REX_FUNC(sub_82107EF8) {
+extern "C" GUEST_FUNC(sub_82107EF8) {
   SBX_BOOT_MODE_FALLBACK(sub_82107EF8)
   InitBootMachine(g, At<BootMachine>(ctx.r3.u32));
 }
 
 // The boot machine's handlers.
-extern "C" REX_FUNC(sub_82107CB8) {  // Boot::StartMovie
+extern "C" GUEST_FUNC(sub_82107CB8) {  // Boot::StartMovie
   SBX_BOOT_MODE_FALLBACK(sub_82107CB8)
   StartMovie(g);
 }
 
-extern "C" REX_FUNC(sub_82107D20) {  // Boot::EndMovie
+extern "C" GUEST_FUNC(sub_82107D20) {  // Boot::EndMovie
   SBX_BOOT_MODE_FALLBACK(sub_82107D20)
   EndMovie(g);
 }
 
-// Boot::WaitForMovie (sub_82107D80), from title_screen.cpp's override.
-void hooks::NativeBootMode_WaitForMovie(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82107D80(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  WaitForMovie(g, At<BootMachine>(ctx.r3.u32), At<game::MessageDispatcher>(ctx.r4.u32));
+// Boot::WaitForMovie (sub_82107D80), from title_screen.cpp's wrapper.
+void game::BootWaitForMovie(Guest& g, BootMachine* machine, MessageDispatcher* dispatcher) {
+  WaitForMovie(g, machine, dispatcher);
 }
 
 // The boot mode's +32 interface: slot 0 asks for a mode, slot 1 ends the
 // movie, slot 2 takes back the mode asked for.
-extern "C" REX_FUNC(sub_82107D48) {
+extern "C" GUEST_FUNC(sub_82107D48) {
   SBX_BOOT_MODE_FALLBACK(sub_82107D48)
   const int32_t number = ctx.r4.s32;
   Global(kModeAsked) = number >= 2 && number <= 3 ? 12 : 4;
   ctx.r3.u64 = 1;
 }
 
-extern "C" REX_FUNC(sub_82107EA8) {
+extern "C" GUEST_FUNC(sub_82107EA8) {
   SBX_BOOT_MODE_FALLBACK(sub_82107EA8)
   Mode* mode = At<Mode>(ctx.r3.u32 - uint32_t(offsetof(Mode, member2_vtable)));
   game::QueueMessage(mode->dispatcher(), kMessageMovieDone);
 }
 
-extern "C" REX_FUNC(sub_82107D70) {
+extern "C" GUEST_FUNC(sub_82107D70) {
   SBX_BOOT_MODE_FALLBACK(sub_82107D70)
   Global(kModeAsked) = kNoModeAsked;
 }
 
 // BootMode::Init (slot 0)
-extern "C" REX_FUNC(sub_82108090) {
+extern "C" GUEST_FUNC(sub_82108090) {
   SBX_BOOT_MODE_FALLBACK(sub_82108090)
   InitBootMode(g, At<BootMode>(ctx.r3.u32));
 }
 
 // BootMode::NextMode (slot 6)
-extern "C" REX_FUNC(sub_82108140) {
+extern "C" GUEST_FUNC(sub_82108140) {
   SBX_BOOT_MODE_FALLBACK(sub_82108140)
   NextMode* answer = At<NextMode>(ctx.r3.u32);
   BootNextMode(g, answer, At<BootMode>(ctx.r4.u32));
@@ -253,7 +242,7 @@ extern "C" REX_FUNC(sub_82108140) {
 }
 
 // Mode::NextModeThunk (the delegates' function): a tail call.
-extern "C" REX_FUNC(sub_8214F480) {
+extern "C" GUEST_FUNC(sub_8214F480) {
   SBX_BOOT_MODE_FALLBACK(sub_8214F480)
   const uint32_t mode = ctx.r4.u32;
   const uint32_t vtable = *At<u32_be>(mode);
@@ -261,7 +250,7 @@ extern "C" REX_FUNC(sub_8214F480) {
 }
 
 // ModeDelegate::Invoke (slot 0)
-extern "C" REX_FUNC(sub_82243B88) {
+extern "C" GUEST_FUNC(sub_82243B88) {
   SBX_BOOT_MODE_FALLBACK(sub_82243B88)
   const uint32_t answer = ctx.r3.u32;
   const game::ModeDelegate* delegate = At<game::ModeDelegate>(ctx.r4.u32);

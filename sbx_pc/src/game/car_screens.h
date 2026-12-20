@@ -110,22 +110,6 @@ GUEST_SIZE(DealerSpecTexts, 24);
 // The texts on scene 18 of the dealer's or the garage's movie (car_dealer.cpp).
 void ShowSpecTexts(guest::Guest& g, UiMovie* movie, const DealerSpecTexts* texts);
 
-// A car id's frame in the list pictures' textures (its maker's logo): ids
-// below 35 their own (2 shows 35's), 43 shows 35's, 47 to 56 show 36 to 45, 71
-// shows 44; the rest none (-1).
-inline int32_t CarPicture(int32_t car_id) {
-  if (car_id < 35) {
-    return car_id == 2 ? 35 : car_id;
-  }
-  if (car_id == 43) {
-    return 35;
-  }
-  if (uint32_t(car_id - 47) <= 9) {
-    return car_id - 11;
-  }
-  return car_id == 71 ? 44 : -1;
-}
-
 // The license plate editor's data (64 bytes, VirtualAlloc'd by
 // PlateEditor::Create, [0x826C7EE0]); the dealer and the garage set it up
 // before the editor opens.
@@ -191,8 +175,45 @@ GUEST_OFFSET(GarageScreenData, sale_price, 100);
 GUEST_SIZE(GarageScreenData, 104);
 constexpr uint32_t kGarageScreenData = 0x826C7ED4;  // [it]
 
+struct FrontEndScreen;
+struct SaveGarage;
+struct SavedCar;
+// GarageScreen::CopyGarageCar (sub_82190380): the garage's car at `place`
+// copied to `out`. GarageScreen::InitStates (sub_821940F0).
+void GarageScreenCopyGarageCar(guest::Guest& g, SavedCar* out, const SaveGarage* garage,
+                               uint32_t place);
+void GarageScreenInitStates(guest::Guest& g, FrontEndScreen* screen);
+
 // PowerGraph::SetCar (sub_8224DE58, car_list.cpp): the power graph's figures
 // from a garage car's record; `kind` the screen that opens it.
 void PowerGraphSetCar(guest::Guest& g, uint32_t saved_car, uint32_t kind);
+
+// The car lists' panels and panel sets (car_list.cpp; their guest addresses'
+// adapters call these).
+// PanelCBase::~PanelCBase (sub_8224B258)
+void DestructCarPanelBase(PanelC* panel);
+// Panel6C::SetStats (sub_8224BEC0)
+void Panel6CSetStats(guest::Guest& g, PanelC* panel, const CarStats* stats);
+// ConfirmPanelBase::ConfirmPanelBase (sub_8224C590)
+void ConstructConfirmPanel(ConfirmPanel* panel);
+// PanelGroupBase::~PanelGroupBase (sub_8224C8E8): then NodeBase's.
+void DestructPanelGroupBase(guest::Guest& g, NodeBase* panel);
+// PanelSet::~PanelSet for the one-player set (sub_82249158)
+void DestructSinglePanelSet(guest::Guest& g, SinglePanelSet* single);
+// The panels a base of the two-player set gets.
+struct PairPanels {
+  uint32_t tabs;     // PanelF
+  uint32_t rows;     // PanelE
+  uint32_t colors;   // PanelD
+  uint32_t car;      // PanelC
+  uint32_t confirm;  // ConfirmPanel
+};
+// PanelSetPair::PanelSetPair (sub_822491A0): player 0's and 1's panels.
+void ConstructPanelSetPair(guest::Guest& g, PanelSetPair* pair, const PairPanels (&panels)[2],
+                           uint32_t word);
+// PanelSetPair::~PanelSetPair (sub_82249280)
+void DestructPanelSetPair(guest::Guest& g, PanelSetPair* pair);
+// GarageStages::DrawAll (sub_8217E6C8)
+void GarageStagesDrawAll(guest::Guest& g);
 
 }  // namespace game

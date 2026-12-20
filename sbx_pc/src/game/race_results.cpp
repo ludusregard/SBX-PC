@@ -1,10 +1,17 @@
-// The type 9 mode's screens after a career day (--native_race_screens):
+// The type 9 mode's screens after a career day:
 // today's result (the day's and the career's counts, UI movie 27) and
 // today's event's set-up and unload (the unlocks, UI movie 0).
 
+#include "game/race_results.h"
+
 #include "base/settings.h"
+#include "game/archive.h"
+#include "game/career.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
+#include "game/race_event.h"
 #include "game/strings.h"
 #include "game/data_tables.h"
 #include "game/menu.h"
@@ -17,10 +24,13 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/career.h"
+#include "game/xapi.h"
+#include "renderer/buffers.h"
+#include "subtick/game_messages.h"
 
 #include <bit>
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -29,7 +39,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // ---- Shared by the screens
 
@@ -49,7 +58,7 @@ enum ScreenState : uint32_t {
 constexpr uint32_t kMemRelease = 0x8000;
 
 void Free(Guest& g, uint32_t global) {
-  g.Call(sub_82292D70, uint32_t(*At<u32_be>(global)), 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, uint32_t(*At<u32_be>(global)), 0u, kMemRelease);  // VirtualFree
 }
 
 // A screen's page object, as the screens' Create sets it up.
@@ -89,7 +98,7 @@ void NewMenu(Guest& g, uint32_t global, int32_t last_row) {
 
 // UiMovie::SetText: r7 on are the string's arguments (0 where none).
 void SetText(Guest& g, UiMovie* movie, int32_t node, uint32_t string, uint64_t argument = 0) {
-  g.Call(sub_8211C3C8, movie, -1, node, string, argument, 0u, 0u, 0u);
+  UiMovieSetText(g, movie, -1, node, string, argument, 0u, 0u, 0u);
 }
 
 void SetFloatText(Guest& g, UiMovie* movie, int32_t node, uint32_t string, float value) {
@@ -99,7 +108,7 @@ void SetFloatText(Guest& g, UiMovie* movie, int32_t node, uint32_t string, float
 }
 
 void SetNumberText(Guest& g, UiMovie* movie, int32_t node, uint32_t number) {
-  g.Call(sub_8211C908, movie, -1, node, number);  // UiMovie::SetNumberText
+  UiMovieSetNumberText(g, movie, -1, node, number);
 }
 
 constexpr uint32_t kNumberString = 8;
@@ -150,7 +159,7 @@ void QueueCareerMovie(Guest& g) {
   list->movies[0] = uint32_t(int32_t(save->unknown_119900));
   save->unknown_119900 = kNoMovieQueued;
   list->next_mode = kGarageMode;
-  g.Call(sub_82116418, save);
+  game::ProgressCheckUnlocks(g, save);
 }
 
 // TodaysResult::ReadDay (sub_82257E98): the day's and career's counts into
@@ -163,8 +172,8 @@ void ReadDay(Guest& g) {
   SaveData* save = SaveDataOf(0);
   const uint32_t stats_copy = frame.Local(4944);
   const uint32_t day_copy = frame.Local(96);
-  g.Call(sub_8258CB90, stats_copy, &save->stats, uint32_t(sizeof(SaveStats)));  // memcpy
-  g.Call(sub_8258CB90, day_copy, AddressOf(&At<SaveStats>(stats_copy)->day_block),
+  renderer::Memcpy(g, stats_copy, AddressOf(&save->stats), uint32_t(sizeof(SaveStats)));  // memcpy
+  renderer::Memcpy(g, day_copy, AddressOf(&At<SaveStats>(stats_copy)->day_block),
          kDayCopyBytes);  // memcpy
   const SaveStats& stats = *At<SaveStats>(stats_copy);
   const DayResults* today = At<DayResults>(day_copy);
@@ -182,8 +191,8 @@ void ReadDay(Guest& g) {
     ResultData()->day_win_rate = float(int16_t(today->wins)) / float(int16_t(today->races)) * 100.0f;
   }
   // DayResults::WinStreak and Word4832 read the day's copy.
-  ResultData()->win_streak = int16_t(g.Call(sub_821104A8, day_copy));
-  ResultData()->unknown_28 = g.Call(sub_821104C8, day_copy);
+  ResultData()->win_streak = int16_t(DayResultsWinStreak(At<DayResults>(day_copy)));
+  ResultData()->unknown_28 = DayResultsWord4832(At<DayResults>(day_copy));
 
   ResultData()->career_counts[0] = int16_t(stats.wins);
   ResultData()->career_counts[1] = int16_t(stats.unknown_14);
@@ -195,7 +204,7 @@ void ReadDay(Guest& g) {
   }
   ResultData()->unknown_48 = int16_t(stats.unknown_5968);
   ResultData()->money = save->unknown_6116;
-  g.Call(sub_82116C58, SaveDataOf(0));  // Career::NextDay
+  game::CareerNextDay(g, SaveDataOf(0));  // Career::NextDay
 
   const u32_be* name = reinterpret_cast<const u32_be*>(&save->unknown_8);
   for (int i = 0; i < 5; i++) {
@@ -231,7 +240,7 @@ void SetResultTexts(Guest& g) {
   SetFloatText(g, movie, 47, kPercentString, ResultData()->career_win_rate);
   SetText(g, movie, 49, kNumberString, uint32_t(int32_t(ResultData()->unknown_48)));
   SetNumberText(g, movie, 50, ResultData()->money);
-  g.Call(sub_8211DAF0, movie, -1, 7, ResultData()->name);  // UiMovie::SetChildNameText
+  UiMovieSetChildNameText(g, movie, -1, 7, AddressOf(ResultData()->name));
 }
 
 // TodaysResult::SetUpMovie (sub_82258BD0): the texts, two nodes hidden, two
@@ -284,11 +293,12 @@ void WaitForResultMovie(ScreenMachine* machine) {
 
 // TodaysResult::WaitPage (sub_82258328): accept fades out and leaves.
 void ResultWaitPage(Guest& g) {
-  if (g.Call(sub_821843C8, uint32_t(*At<u32_be>(kResultMenu)), kMenuAccept) == 0) {  // MenuCursor::Pressed
+  if (!game::MenuCursorPressed(g, guest::At<game::MenuCursor>(uint32_t(*At<u32_be>(kResultMenu))),
+                               kMenuAccept)) {  // MenuCursor::Pressed
     return;
   }
   StartTransition(ResultPages(), kFadeOutStep, -1, kLeavePage);
-  g.Call(sub_82110318, kAcceptSound);  // MenuSound::Play
+  PlayMenuCue(g, kAcceptSound);  // MenuSound::Play
 }
 
 // TodaysResult::LeavePage (sub_822584A8): the career's movie queued when it
@@ -301,7 +311,7 @@ void ResultLeavePage(Guest& g, MessageDispatcher* dispatcher) {
     queued = 1;
   }
   ResultData()->movie_queued = queued;
-  g.Call(sub_82143780);  // RaceEvent::Destroy
+  race_event::Destroy(g);  // RaceEvent::Destroy
 }
 
 // TodaysResult::Unload (sub_82258398)
@@ -325,22 +335,22 @@ void LeaveResult(Guest& g, ScreenMachine* machine, MessageDispatcher* dispatcher
 bool ResultIntro(Guest& g, u32_be* started) {
   UiMovie* movie = FindMovie(kResultMovie);
   if (*started == 0) {
-    g.Call(sub_8211DC88, movie, 5, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+    UiMoviePlayNamed(g, movie, 5, 0u, 0u, 0u, 0u);
     ScreenFadesFadeIn(FadePasses(kFadeInPasses), 0, 0, 0, 0);
     *started = 1;
   }
-  return g.Call(sub_8211E378, movie, 0u) == 0;  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u) == 0;
 }
 
 // TodaysResult::ShowLoop (sub_82258600): animation 4 looping; done at once.
 bool ResultShowLoop(Guest& g, u32_be* started) {
   UiMovie* movie = FindMovie(kResultMovie);
   if (*started == 0) {
-    g.Call(sub_8211DC88, movie, 4, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+    UiMoviePlayNamed(g, movie, 4, 0u, 0u, 0u, 0u);
     UiMovieMoveNamedAnimation(movie, 4, true);
     *started = 1;
   }
-  g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  UiMovieRun(g, movie, 0u);
   return true;
 }
 
@@ -353,7 +363,7 @@ bool ResultFadeOut(Guest& g, u32_be* started) {
     ScreenFadesFadeOut(FadePasses(kFadeOutPasses), 0, 0, 0, 0);
     *started = 1;
   }
-  g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  UiMovieRun(g, movie, 0u);
   return FadesDone();
 }
 
@@ -385,7 +395,7 @@ void UpdateResult(Guest& g) {
     return false;  // Past the table (the original calls a word of its frame).
   });
   if (!stepped && ResultPages()->page != kLeavePage) {
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+    UiMovieRun(g, movie, 0u);
   }
 }
 
@@ -537,12 +547,12 @@ uint32_t TitleString(const DataEntry56* entry) { return entry->unknown_4[2]; }
 int32_t ImageIndex(const DataEntry56* entry) { return int32_t(entry->unknown_4[3]); }
 
 const DataEntry56* DataEntry(Guest& g, uint32_t table, int32_t entry) {
-  return At<DataEntry56>(g.Call(sub_821172F8, table, entry));  // DataTables::Entry56
+  return DataTableEntry56(table, entry);  // DataTables::Entry56
 }
 
 void SetTextIn(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t string,
                uint64_t argument = 0) {
-  g.Call(sub_8211C3C8, movie, scene, node, string, argument, 0u, 0u, 0u);
+  UiMovieSetText(g, movie, scene, node, string, argument, 0u, 0u, 0u);
 }
 
 // TodaysEvent::QueueEventMovies (sub_82259388): the career's movie (6 has 7
@@ -563,7 +573,7 @@ void QueueEventMovies(Guest& g) {
   }
   save->unknown_119900 = kNoMovieQueued;
   list->next_mode = kType9ModeNext;
-  g.Call(sub_82116418, save);
+  game::ProgressCheckUnlocks(g, save);
 }
 
 // TodaysEvent::Kind (sub_82259418): 0 nothing to show, 1 unlocks, 2 unlocks
@@ -635,8 +645,8 @@ void FreeImageList(Guest& g, EventImageList& list) {
   while (list.count != 0) {
     list.count = list.count - 1;
     const uint32_t image = list.images[list.count];
-    g.Call(sub_82259330, image);                  // Type2Hub::FreeImage
-    g.Call(sub_82292D70, image, 0u, kMemRelease);  // VirtualFree
+    game::Type2HubFreeImage(g, At<game::EventImage>(image));  // Type2Hub::FreeImage
+    memory::FreeVirtual(g, image, 0u, kMemRelease);  // VirtualFree
   }
 }
 
@@ -656,9 +666,9 @@ void LoadImagePair(Guest& g, TodaysEventData* data, int32_t index) {
   const Load loads[] = {{kFirstImageAsset + uint32_t(index), &data->first_images},
                         {kSecondImageAsset + uint32_t(index), &data->second_images}};
   for (const Load& load : loads) {
-    const uint32_t size = g.Call(sub_820A0860, load.asset);  // Archive::GetSize
+    const uint32_t size = ArchiveAssetSize(load.asset);  // Archive::GetSize
     const uint32_t buffer = AllocPages(g, size);
-    g.Call(sub_82293CF8, buffer, 0u, size);  // XMemSet
+    game::xapi::FillMemory(buffer, 0u, size);  // XMemSet
     EventImage* image = At<EventImage>(AllocPages(g, sizeof(EventImage)));
     image->index = uint32_t(index);
     image->loaded = 0;
@@ -666,7 +676,7 @@ void LoadImagePair(Guest& g, TodaysEventData* data, int32_t index) {
     image->unknown_12 = 0;
     load.list->images[load.list->count] = AddressOf(image);
     load.list->count = load.list->count + 1;
-    g.Call(sub_8209DF80, load.asset, buffer, kImageLoaded, image, 0u, 0u);  // Archive::Load
+    ArchiveLoad(g, load.asset, buffer, kImageLoaded, AddressOf(image), 0u, 0u);  // Archive::Load
   }
 }
 
@@ -768,7 +778,7 @@ void ShowImages(uint32_t index) {
 
 // Node (0, 0) shows while the text has more to reveal.
 void ShowMoreMark(Guest& g, UiMovie* movie) {
-  const bool more = g.Call(sub_8211DA98, movie, 0, 2) != 0;  // UiMovie::HasMoreText
+  const bool more = UiMovieHasMoreText(g, movie, 0, 2) != 0;
   UiMovieFindNode(movie, 0, 0)->visible = more ? 1 : 0;
 }
 
@@ -788,8 +798,8 @@ void SetUpEventTexts(Guest& g) {
   UiMovie* movie = FindMovie(kEventMovie);
   SaveData* save = SaveDataOf(0);
   const int32_t day = save->day;
-  g.Call(sub_8211DAF0, movie, 8, 6, &save->unknown_8);  // UiMovie::SetChildNameText
-  g.Call(sub_8211C908, movie, 8, 9, uint32_t(save->unknown_6116));  // UiMovie::SetNumberText
+  UiMovieSetChildNameText(g, movie, 8, 6, AddressOf(&save->unknown_8));
+  UiMovieSetNumberText(g, movie, 8, 9, uint32_t(save->unknown_6116));
   SetTextIn(g, movie, 8, 13, kNumberString, uint32_t(day > 999 ? 999 : day));
   SetPictureFrame(UiMovieFindNode(movie, 8, 11), uint32_t(day - day / 7 * 7));
   for (int32_t node : {6, 8, 7, 9}) {
@@ -801,12 +811,13 @@ void SetUpEventTexts(Guest& g) {
 // TodaysEvent::EventPage (sub_82259DF8): accept reveals the rest of the text,
 // then goes to the next page, the next unlock or the end.
 void EventUnlockPage(Guest& g) {
-  if (g.Call(sub_821843C8, uint32_t(*At<u32_be>(kEventMenu)), kMenuAccept) == 0) {  // MenuCursor::Pressed
+  if (!game::MenuCursorPressed(g, guest::At<game::MenuCursor>(uint32_t(*At<u32_be>(kEventMenu))),
+                               kMenuAccept)) {  // MenuCursor::Pressed
     return;
   }
-  g.Call(sub_82110318, kAcceptSound);  // MenuSound::Play
+  PlayMenuCue(g, kAcceptSound);  // MenuSound::Play
   UiMovie* movie = FindMovie(kEventMovie);
-  if (g.Call(sub_8211DA40, movie, 0, 2) != 0) {  // UiMovie::RevealText
+  if (UiMovieRevealText(g, movie, 0, 2) != 0) {
     ShowMoreMark(g, movie);
     return;
   }
@@ -861,7 +872,7 @@ void StartEvent(Guest& g) {
     SoundFrame* locals = At<SoundFrame>(frame.Local(0));
     locals->cue = kEventSoundCue;
     locals->bank = kEventSoundBank;
-    g.Call(sub_82173710, &locals->bank, &locals->cue);  // Sound::Play
+    PlaySoundCue(g, &locals->bank, &locals->cue);  // Sound::Play
   }
   UiMovie* movie = FindMovie(kEventMovie);
   EventData()->saved_textures[0] = At<u32_be>(movie->textures.data)[9];
@@ -879,19 +890,19 @@ bool EventIntro(Guest& g, u32_be* started) {
   if (*started == 0) {
     PlayAnimation(g, movie, -1, 2);
     PlayAnimation(g, movie, 8, 0);
-    g.Call(sub_8211DFA8, movie);  // UiMovie::LoopLast
+    UiMovieLoopLast(movie);
     PlayAnimation(g, movie, 15, 0);
-    g.Call(sub_8211DFA8, movie);  // UiMovie::LoopLast
-    g.Call(sub_8211DC88, movie, 2, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+    UiMovieLoopLast(movie);
+    UiMoviePlayNamed(g, movie, 2, 0u, 0u, 0u, 0u);
     UiMovieMoveNamedAnimation(movie, 2, true);
     ScreenFadesFadeIn(FadePasses(kFadeInPasses), 0, 0, 0, 0);
     ShowUnlock(g);
     *started = 1;
   }
-  const bool done = g.Call(sub_8211E378, movie, 0u) == 0;  // UiMovie::Run
+  const bool done = UiMovieRun(g, movie, 0u) == 0;
   if (done) {
     PlayAnimation(g, movie, 12, 1);
-    g.Call(sub_8211DF98, movie, 12, 1);  // UiMovie::Loop
+    UiMovieLoop(movie, 12, 1);
   }
   return done;
 }
@@ -900,13 +911,13 @@ bool EventIntro(Guest& g, u32_be* started) {
 bool EventFadeOut(Guest& g, u32_be* started) {
   UiMovie* movie = FindMovie(kEventMovie);
   if (*started == 0) {
-    g.Call(sub_8211DFF8, movie, 8, 0);   // UiMovie::Finish
-    g.Call(sub_8211DFF8, movie, 15, 0);  // UiMovie::Finish
+    UiMovieFinish(g, movie, 8, 0);
+    UiMovieFinish(g, movie, 15, 0);
     UiMovieFinishNamed(g, movie, 2);
     ScreenFadesFadeOut(60, 0, 0, 0, 0);
     *started = 1;
   }
-  g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  UiMovieRun(g, movie, 0u);
   return FadesDone();
 }
 
@@ -919,7 +930,7 @@ bool EventNextUnlock(Guest& g, u32_be* started) {
     ShowUnlock(g);
     *started = 1;
   }
-  g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  UiMovieRun(g, movie, 0u);
   return FadesDone();
 }
 
@@ -931,7 +942,7 @@ bool EventNextPage(Guest& g, u32_be* started) {
     ShowUnlock(g);
     *started = 1;
   }
-  return g.Call(sub_8211E378, movie, 0u) == 0;  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u) == 0;
 }
 
 // TodaysEvent::Update (sub_8225A920)
@@ -955,7 +966,7 @@ void UpdateEvent(Guest& g) {
     return false;  // Past the table (the original calls a word of its frame).
   });
   if (!stepped) {
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+    UiMovieRun(g, movie, 0u);
   }
 }
 
@@ -1035,7 +1046,7 @@ constexpr uint32_t kOpenResultMessage = 6;
 constexpr uint32_t kOpenEventMessage = 8;
 
 void Dispatch(Guest& g, ModeType9* mode) {
-  g.Call(sub_82106478, mode->mode.dispatcher());  // GameMessages::Dispatch
+  subtick::DispatchGameMessages(g, AddressOf(mode->mode.dispatcher()));  // GameMessages::Dispatch
 }
 
 void ClearNext(NextMode* next) {
@@ -1065,7 +1076,7 @@ void InitEventStates(Guest& g, ScreenMachine* machine) {
 // ModeType9::Init (sub_8225B1E8): the block and its two machines; today's
 // event first when it has unlocks to show.
 void InitMode(Guest& g, ModeType9* mode) {
-  g.Call(sub_8211AED0, mode);  // Mode::StartScreen
+  ResetUiMovies(g);  // Mode::StartScreen
   game::StringsLoad(g, At<game::StringTable>(uint32_t(*At<u32_be>(kStringTable))), kType9Strings);  // Strings::Load
   mode->unknown_848 = AllocPages(g, sizeof(ModeType9Block));
   {
@@ -1085,7 +1096,7 @@ void InitMode(Guest& g, ModeType9* mode) {
   WaitsForOpen(&block->event) = 1;
   DeletesMovie(&block->event) = 0;
   SetModeStep(&mode->mode, kWaitForLoadsStep);
-  g.Call(sub_82245470, 1u, 0u, -1);  // LoadingScreen::Show
+  game::LoadingScreenShow(g, 1u, 0u, -1);  // LoadingScreen::Show
   ScreenFadesFadeIn(FadePasses(kFadeInPasses), 0, 0, 0, 0);
 }
 
@@ -1195,325 +1206,323 @@ void Leaving(Guest& g, NextMode* next, ModeType9* mode) {
 using namespace game;
 
 #define SBX_RACE_RESULTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // The machine's handlers: r3 the machine, r4 the mode's dispatcher.
 
 // TodaysResult::OpenMovie: UiMovies::Open's answer in r3.
-extern "C" REX_FUNC(sub_82257E88) {
+extern "C" GUEST_FUNC(sub_82257E88) {
   SBX_RACE_RESULTS_FALLBACK(sub_82257E88)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, uint32_t(kResultMovie), kResultAsset);  // UiMovies::Open
+  ctx.r3.u64 = UiMoviesOpen(g, uint32_t(kResultMovie), kResultAsset);
 }
 
 // TodaysResult::ReadDay
-extern "C" REX_FUNC(sub_82257E98) {
+extern "C" GUEST_FUNC(sub_82257E98) {
   SBX_RACE_RESULTS_FALLBACK(sub_82257E98)
   ReadDay(g);
 }
 
 // TodaysResult::QueueMovie
-extern "C" REX_FUNC(sub_82258098) {
+extern "C" GUEST_FUNC(sub_82258098) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258098)
   QueueCareerMovie(g);
 }
 
 // TodaysResult::Create
-extern "C" REX_FUNC(sub_82258118) {
+extern "C" GUEST_FUNC(sub_82258118) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258118)
   CreateResult(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysResult::Destroy
-extern "C" REX_FUNC(sub_82258220) {
+extern "C" GUEST_FUNC(sub_82258220) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258220)
   DestroyResult(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysResult::WaitForMovie
-extern "C" REX_FUNC(sub_822582A8) {
+extern "C" GUEST_FUNC(sub_822582A8) {
   SBX_RACE_RESULTS_FALLBACK(sub_822582A8)
   WaitForResultMovie(At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysResult::Unloaded
-extern "C" REX_FUNC(sub_82258318) {
+extern "C" GUEST_FUNC(sub_82258318) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258318)
   At<ScreenMachine>(ctx.r3.u32)->machine.state = kUnloaded;
 }
 
 // TodaysResult::WaitPage
-extern "C" REX_FUNC(sub_82258328) {
+extern "C" GUEST_FUNC(sub_82258328) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258328)
   ResultWaitPage(g);
 }
 
 // TodaysResult::Unload
-extern "C" REX_FUNC(sub_82258398) {
+extern "C" GUEST_FUNC(sub_82258398) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258398)
   UnloadResult(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysResult::Leave
-extern "C" REX_FUNC(sub_82258400) {
+extern "C" GUEST_FUNC(sub_82258400) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258400)
   LeaveResult(g, At<ScreenMachine>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // TodaysResult::LeavePage: r3 the mode's dispatcher.
-extern "C" REX_FUNC(sub_822584A8) {
+extern "C" GUEST_FUNC(sub_822584A8) {
   SBX_RACE_RESULTS_FALLBACK(sub_822584A8)
   ResultLeavePage(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
 // The steps: r3 the started word; 1 when done.
-extern "C" REX_FUNC(sub_82258550) {  // TodaysResult::Intro
+extern "C" GUEST_FUNC(sub_82258550) {  // TodaysResult::Intro
   SBX_RACE_RESULTS_FALLBACK(sub_82258550)
   ctx.r3.u64 = ResultIntro(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82258600) {  // TodaysResult::ShowLoop
+extern "C" GUEST_FUNC(sub_82258600) {  // TodaysResult::ShowLoop
   SBX_RACE_RESULTS_FALLBACK(sub_82258600)
   ctx.r3.u64 = ResultShowLoop(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82258698) {  // TodaysResult::FadeOut
+extern "C" GUEST_FUNC(sub_82258698) {  // TodaysResult::FadeOut
   SBX_RACE_RESULTS_FALLBACK(sub_82258698)
   ctx.r3.u64 = ResultFadeOut(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // TodaysResult::SetTexts
-extern "C" REX_FUNC(sub_82258758) {
+extern "C" GUEST_FUNC(sub_82258758) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258758)
   SetResultTexts(g);
 }
 
 // TodaysResult::Draw
-extern "C" REX_FUNC(sub_82258A40) {
+extern "C" GUEST_FUNC(sub_82258A40) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258A40)
   DrawResult(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // TodaysResult::Update
-extern "C" REX_FUNC(sub_82258AA0) {
+extern "C" GUEST_FUNC(sub_82258AA0) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258AA0)
   UpdateResult(g);
 }
 
 // TodaysResult::SetUpMovie
-extern "C" REX_FUNC(sub_82258BD0) {
+extern "C" GUEST_FUNC(sub_82258BD0) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258BD0)
   SetUpResultMovie(g);
 }
 
 // TodaysResult::Start
-extern "C" REX_FUNC(sub_82258C78) {
+extern "C" GUEST_FUNC(sub_82258C78) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258C78)
   StartResult(g);
 }
 
 // TodaysResult::InitStates: r3 the machine.
-extern "C" REX_FUNC(sub_82258CD0) {
+extern "C" GUEST_FUNC(sub_82258CD0) {
   SBX_RACE_RESULTS_FALLBACK(sub_82258CD0)
   InitResultStates(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysEvent::OpenMovie: the movie, then its images (TodaysEvent::LoadImages).
-extern "C" REX_FUNC(sub_82259B00) {
+extern "C" GUEST_FUNC(sub_82259B00) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259B00)
-  g.Call(sub_8211E9C8, uint32_t(kEventMovie), kEventAsset);  // UiMovies::Open
-  g.Call(sub_822599D8);  // TodaysEvent::LoadImages
+  UiMoviesOpen(g, uint32_t(kEventMovie), kEventAsset);
+  TodaysEventLoadImages(g);
 }
 
 // TodaysEvent::ImagesLoadedA and B: r3 the data. 1 when every image is in.
-extern "C" REX_FUNC(sub_82259A70) {
+extern "C" GUEST_FUNC(sub_82259A70) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259A70)
   ctx.r3.u64 = ImagesLoaded(At<TodaysEventData>(ctx.r3.u32)->first_images) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82259AB8) {
+extern "C" GUEST_FUNC(sub_82259AB8) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259AB8)
   ctx.r3.u64 = ImagesLoaded(At<TodaysEventData>(ctx.r3.u32)->second_images) ? 1 : 0;
 }
 
 // TodaysEvent::Unload
-extern "C" REX_FUNC(sub_82259BC8) {
+extern "C" GUEST_FUNC(sub_82259BC8) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259BC8)
   UnloadEvent(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysEvent::Unloaded
-extern "C" REX_FUNC(sub_82259C48) {
+extern "C" GUEST_FUNC(sub_82259C48) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259C48)
   EventUnloaded(g, At<ScreenMachine>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // TodaysEvent::InitStates: r3 the machine.
-extern "C" REX_FUNC(sub_8225AA68) {
+extern "C" GUEST_FUNC(sub_8225AA68) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225AA68)
   InitEventStates(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysEvent::QueueEventMovies
-extern "C" REX_FUNC(sub_82259388) {
+extern "C" GUEST_FUNC(sub_82259388) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259388)
   QueueEventMovies(g);
 }
 
 // TodaysEvent::Kind
-extern "C" REX_FUNC(sub_82259418) {
+extern "C" GUEST_FUNC(sub_82259418) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259418)
   ctx.r3.u64 = EventKind();
 }
 
 // TodaysEvent::MarkImages
-extern "C" REX_FUNC(sub_82259488) {
+extern "C" GUEST_FUNC(sub_82259488) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259488)
   MarkImages(g);
 }
 
 // TodaysEvent::NextUnlockEntry: 0 the next page, 1 the next unlock, 2 none.
-extern "C" REX_FUNC(sub_82259540) {
+extern "C" GUEST_FUNC(sub_82259540) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259540)
   ctx.r3.u64 = NextUnlockEntry(g);
 }
 
 // TodaysEvent::FreeImages: r3 the data.
-extern "C" REX_FUNC(sub_82259630) {
+extern "C" GUEST_FUNC(sub_82259630) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259630)
   FreeImages(g, At<TodaysEventData>(ctx.r3.u32));
 }
 
 // TodaysEvent::LoadImagePair: r3 the data, r4 the image.
-extern "C" REX_FUNC(sub_822596E0) {
+extern "C" GUEST_FUNC(sub_822596E0) {
   SBX_RACE_RESULTS_FALLBACK(sub_822596E0)
   LoadImagePair(g, At<TodaysEventData>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // TodaysEvent::Create
-extern "C" REX_FUNC(sub_82259820) {
+extern "C" GUEST_FUNC(sub_82259820) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259820)
   CreateEvent(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysEvent::Destroy
-extern "C" REX_FUNC(sub_82259948) {
+extern "C" GUEST_FUNC(sub_82259948) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259948)
   DestroyEvent(g, At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysEvent::LoadImages
-extern "C" REX_FUNC(sub_822599D8) {
+void game::TodaysEventLoadImages(Guest& g) { LoadImages(g); }
+
+extern "C" GUEST_FUNC(sub_822599D8) {
   SBX_RACE_RESULTS_FALLBACK(sub_822599D8)
-  LoadImages(g);
+  TodaysEventLoadImages(g);
 }
 
 // TodaysEvent::WaitForMovie
-extern "C" REX_FUNC(sub_82259B30) {
+extern "C" GUEST_FUNC(sub_82259B30) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259B30)
   WaitForEventMovie(At<ScreenMachine>(ctx.r3.u32));
 }
 
 // TodaysEvent::Leave
-extern "C" REX_FUNC(sub_82259D18) {
+extern "C" GUEST_FUNC(sub_82259D18) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259D18)
   LeaveEvent(g, At<ScreenMachine>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // TodaysEvent::EventPage
-extern "C" REX_FUNC(sub_82259DF8) {
+extern "C" GUEST_FUNC(sub_82259DF8) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259DF8)
   EventUnlockPage(g);
 }
 
 // TodaysEvent::EndPage: r3 the dispatcher, r4 the machine.
-extern "C" REX_FUNC(sub_82259F60) {
+extern "C" GUEST_FUNC(sub_82259F60) {
   SBX_RACE_RESULTS_FALLBACK(sub_82259F60)
   EventEndPage(g, At<MessageDispatcher>(ctx.r3.u32), At<ScreenMachine>(ctx.r4.u32));
 }
 
 // TodaysEvent::SetUpTexts
-extern "C" REX_FUNC(sub_8225A018) {
+extern "C" GUEST_FUNC(sub_8225A018) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225A018)
   SetUpEventTexts(g);
 }
 
 // The steps: r3 the started word; 1 when done.
-extern "C" REX_FUNC(sub_8225A140) {  // TodaysEvent::FadeOut
+extern "C" GUEST_FUNC(sub_8225A140) {  // TodaysEvent::FadeOut
   SBX_RACE_RESULTS_FALLBACK(sub_8225A140)
   ctx.r3.u64 = EventFadeOut(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // TodaysEvent::ShowImages: r3 the image.
-extern "C" REX_FUNC(sub_8225A380) {
+extern "C" GUEST_FUNC(sub_8225A380) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225A380)
   ShowImages(ctx.r3.u32);
 }
 
 // TodaysEvent::Draw
-extern "C" REX_FUNC(sub_8225A460) {
+extern "C" GUEST_FUNC(sub_8225A460) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225A460)
   DrawEvent(g, At<ScreenMachine>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // TodaysEvent::Start
-extern "C" REX_FUNC(sub_8225A4C8) {
+extern "C" GUEST_FUNC(sub_8225A4C8) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225A4C8)
   StartEvent(g);
 }
 
 // TodaysEvent::ShowUnlock
-extern "C" REX_FUNC(sub_8225A588) {
+extern "C" GUEST_FUNC(sub_8225A588) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225A588)
   ShowUnlock(g);
 }
 
-extern "C" REX_FUNC(sub_8225A650) {  // TodaysEvent::Intro
+extern "C" GUEST_FUNC(sub_8225A650) {  // TodaysEvent::Intro
   SBX_RACE_RESULTS_FALLBACK(sub_8225A650)
   ctx.r3.u64 = EventIntro(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8225A7B8) {  // TodaysEvent::NextUnlock
+extern "C" GUEST_FUNC(sub_8225A7B8) {  // TodaysEvent::NextUnlock
   SBX_RACE_RESULTS_FALLBACK(sub_8225A7B8)
   ctx.r3.u64 = EventNextUnlock(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8225A888) {  // TodaysEvent::NextPage
+extern "C" GUEST_FUNC(sub_8225A888) {  // TodaysEvent::NextPage
   SBX_RACE_RESULTS_FALLBACK(sub_8225A888)
   ctx.r3.u64 = EventNextPage(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // TodaysEvent::Update
-extern "C" REX_FUNC(sub_8225A920) {
+extern "C" GUEST_FUNC(sub_8225A920) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225A920)
   UpdateEvent(g);
 }
 
 // ModeType9::FindShown: r3 the block.
-extern "C" REX_FUNC(sub_8225B170) {
+extern "C" GUEST_FUNC(sub_8225B170) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225B170)
   FindShown(At<ModeType9Block>(ctx.r3.u32));
 }
 
 // ModeType9::IsLoaded: r3 the mode's +32 interface.
-extern "C" REX_FUNC(sub_8225B1C0) {
+extern "C" GUEST_FUNC(sub_8225B1C0) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225B1C0)
   ctx.r3.u64 = ModeLoaded(At<ModeType9>(ctx.r3.u32 - 32)) ? 1 : 0;
 }
 
 // ModeType9::Init: r3 the mode.
-extern "C" REX_FUNC(sub_8225B1E8) {
+extern "C" GUEST_FUNC(sub_8225B1E8) {
   SBX_RACE_RESULTS_FALLBACK(sub_8225B1E8)
   InitMode(g, At<ModeType9>(ctx.r3.u32));
 }
 
 // The mode's steps: r3 the answer (a NextMode), r4 the mode; r3 returned.
 #define SBX_MODE_STEP(address, step)                                \
-  extern "C" REX_FUNC(sub_##address) {                              \
+  extern "C" GUEST_FUNC(sub_##address) {                            \
     SBX_RACE_RESULTS_FALLBACK(sub_##address)                        \
     const uint32_t answer = ctx.r3.u32;                             \
     step(g, At<NextMode>(answer), At<ModeType9>(ctx.r4.u32));       \

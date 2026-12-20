@@ -1,4 +1,4 @@
-// The type 12 (online) mode (--native_online_screens): the mode's steps and its
+// The type 12 (online) mode: the mode's steps and its
 // screens' common transitions (online_mode.cpp), the online mode select
 // (online_mode_select.cpp), the mode's two message dialogs (online_dialogs.cpp),
 // the time attack course select (online_time_attack.cpp) and the rankings'
@@ -16,15 +16,10 @@
 #include "game/online_requests.h"
 #include "game/race_screens.h"
 
-SBX_SETTING_DECLARE(bool, native_online_screens);
 
 // An override's flag check: with the flag off the recompiled function runs.
-#define SBX_ONLINE_MODE_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                   \
-  if (!SBX_GET(native_online_screens)) {    \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+#define SBX_ONLINE_MODE_FALLBACK(name)      \
+  GUEST_FUNC_PROLOGUE();                    \
   guest::Guest g(ctx, base);
 
 namespace game {

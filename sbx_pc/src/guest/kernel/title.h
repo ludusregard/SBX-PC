@@ -1,8 +1,6 @@
-// The title in SBX's guest memory (--sbx_memory, the cut's step 5): the
-// image from the image map (ASSETS/IMAGE/SBX.image), the kernel's variables
-// the image imports, the module record, the title and system processes, and
-// the function table the generated code's indirect calls read. With it, every
-// guest thread runs on SBX's memory and ReXGlue's is left to ReXGlue.
+// The title in SBX's guest memory: the image from the image map
+// (ASSETS/IMAGE/SBX.image), the kernel's variables the image imports, the
+// module record, and the title and system processes.
 
 #pragma once
 
@@ -16,9 +14,7 @@
 namespace guest::kernel::title {
 
 // Makes SBX's guest memory and puts the title in it, before any guest code
-// runs (the image is loaded by ReXGlue and the game hasn't started). With
-// --sbx_memory off, or its needs unmet, or anything missing, it logs why and
-// the game stays on ReXGlue's memory. True when the game runs on SBX's.
+// runs. Anything missing is logged and stops the game.
 bool Start(const std::filesystem::path& assets);
 
 // The records in SBX's memory (0 before Start).
@@ -31,11 +27,6 @@ uint32_t TimerObjectType();
 // The image's main thread: its stack size and entry point (the image map's).
 uint32_t StackSize();
 uint32_t EntryPoint();
-
-// The function table's function for a code address (any function the game
-// can call by address, the import thunks among them), or null: none there,
-// or SBX's memory isn't made.
-PPCFunc* TableFunction(uint32_t address);
 
 // An object type record (OBJECT_TYPE): the kernel's routines for the kind,
 // none here; only its pool tag is set.

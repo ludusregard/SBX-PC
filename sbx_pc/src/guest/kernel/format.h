@@ -1,7 +1,6 @@
-// The kernel's printf engine (sprintf, _vsnprintf, vswprintf, DbgPrint) for
-// --sbx_kernel_helpers, giving what ReXGlue's kernel gives: the game was
-// tested against those answers, quirks included (a %n leaves the next
-// character read as a conversion type; an unknown type prints only its
+// The kernel's printf engine (sprintf, _vsnprintf, vswprintf, DbgPrint), with
+// the answers the game was tested against, quirks included (a %n leaves the
+// next character read as a conversion type; an unknown type prints only its
 // padding).
 
 #pragma once
@@ -16,17 +15,19 @@ namespace guest::kernel::format {
 // Where the values for the conversions come from.
 class Arguments {
  public:
-  // A variadic call's: the registers from `first` (0 is r3), then the
-  // caller's stack, 8 bytes each from r1 + 0x54.
-  static Arguments Variadic(const PPCContext& ctx, uint32_t first);
   // A va_list: 8 bytes each from `address`.
   static Arguments List(uint32_t address);
+  // Values from native code: `count` of them at `values` (0 past the end),
+  // kept alive by the caller.
+  static Arguments Values(const uint64_t* values, uint32_t count);
 
   uint64_t Next64();
   uint32_t Next32() { return uint32_t(Next64()); }
 
  private:
-  const PPCContext* ctx_ = nullptr;
+  bool from_values_ = false;
+  const uint64_t* values_ = nullptr;
+  uint32_t value_count_ = 0;
   uint32_t list_ = 0;
   uint32_t index_ = 0;
 };

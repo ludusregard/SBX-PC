@@ -1,4 +1,4 @@
-// Vehicle::PhysicsStep in C++ (--native_car_physics; game/physics.h), run twice a
+// Vehicle::PhysicsStep in C++ (game/physics.h), run twice a
 // tick per car in the game's order.
 //
 // Replays depend on every float here: operations run in the game's order, a fused
@@ -17,7 +17,9 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
 #include "game/physics.h"
 #include "game/track_collision.h"
 #include "game/vehicle.h"
@@ -27,7 +29,6 @@
 #pragma clang fp contract(off)
 #endif
 
-SBX_SETTING_DECLARE(bool, native_car_physics);
 
 namespace {
 
@@ -52,7 +53,6 @@ using guest::GuestFrame;
 using game::SteerRecordCurve;
 using game::SteerRecordFill;
 
-bool On() { return SBX_GET(native_car_physics); }
 
 // --- Floats ---
 
@@ -403,13 +403,13 @@ struct TireCoefficients {
 
 double Atan(Guest& g, double x) {
   g.ctx.f1.f64 = x;
-  g.Call(sub_8258DF28);  // atan
+  g.ctx.f1.f64 = game::crt::ArcTan(g, g.ctx.f1.f64);  // atan
   ScalarMode(g);
   return g.ctx.f1.f64;
 }
 double Sin(Guest& g, double x) {
   g.ctx.f1.f64 = x;
-  g.Call(sub_8258E140);  // sin
+  g.ctx.f1.f64 = game::crt::Sin(g, g.ctx.f1.f64);  // sin
   ScalarMode(g);
   return g.ctx.f1.f64;
 }
@@ -704,11 +704,7 @@ float AxleReactionTorque(VehicleDynamics& d, int first) {
 // --- The overrides ---
 
 #define SBX_VEHICLE_STEP_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);                   \
   ScalarMode(g);
 
@@ -717,31 +713,31 @@ VehicleDynamics& Vehicle(PPCContext& ctx) { return *At<VehicleDynamics>(ctx.r3.u
 }  // namespace
 
 // Vehicle::BeginStep
-extern "C" REX_FUNC(sub_820AF9D0) {
+extern "C" GUEST_FUNC(sub_820AF9D0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820AF9D0)
   BeginStep(g, Vehicle(ctx), float(ctx.f1.f64));
 }
 
 // Vehicle::WheelLoads
-extern "C" REX_FUNC(sub_820AFC18) {
+extern "C" GUEST_FUNC(sub_820AFC18) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820AFC18)
   WheelLoads(Vehicle(ctx));
 }
 
 // Vehicle::TurnWheels
-extern "C" REX_FUNC(sub_820AFC90) {
+extern "C" GUEST_FUNC(sub_820AFC90) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820AFC90)
   TurnWheels(Vehicle(ctx));
 }
 
 // Vehicle::EngineTorque
-extern "C" REX_FUNC(sub_820AFFB0) {
+extern "C" GUEST_FUNC(sub_820AFFB0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820AFFB0)
   ctx.f1.f64 = double(EngineTorque(Vehicle(ctx), float(ctx.f1.f64)));
 }
 
 // Vehicle::SuspensionSpring
-extern "C" REX_FUNC(sub_820B0080) {
+extern "C" GUEST_FUNC(sub_820B0080) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B0080)
   f32_be* speed_field = At<f32_be>(ctx.r6.u32);
   float speed = *speed_field;
@@ -751,68 +747,68 @@ extern "C" REX_FUNC(sub_820B0080) {
 }
 
 // SteerRecord::Fill
-extern "C" REX_FUNC(sub_820B0550) {
+extern "C" GUEST_FUNC(sub_820B0550) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B0550)
   SteerRecordFill(*At<SteerRecord>(ctx.r3.u32), *At<CarAxle>(ctx.r7.u32),
                   float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f3.f64));
 }
 
 // Vehicle::AntiLock
-extern "C" REX_FUNC(sub_820B0600) {
+extern "C" GUEST_FUNC(sub_820B0600) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B0600)
   AntiLock(g, Vehicle(ctx));
 }
 
 // Vehicle::BrakeTorques
-extern "C" REX_FUNC(sub_820B0720) {
+extern "C" GUEST_FUNC(sub_820B0720) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B0720)
   BrakeTorques(Vehicle(ctx));
 }
 
 // Vehicle::AccumulateTireForces
-extern "C" REX_FUNC(sub_820B07F0) {
+extern "C" GUEST_FUNC(sub_820B07F0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B07F0)
   AccumulateTireForces(g, Vehicle(ctx));
 }
 
 // Tire::MagicFormula
-extern "C" REX_FUNC(sub_820B08B0) {
+extern "C" GUEST_FUNC(sub_820B08B0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B08B0)
   ctx.f1.f64 = double(MagicFormula(g, *At<TireCoefficients>(ctx.r4.u32), float(ctx.f1.f64)));
 }
 
 // Vehicle::TractionControl
-extern "C" REX_FUNC(sub_820B1678) {
+extern "C" GUEST_FUNC(sub_820B1678) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B1678)
   TractionControl(Vehicle(ctx));
 }
 
 // Vehicle::UpdateEngineTorque
-extern "C" REX_FUNC(sub_820B21D0) {
+extern "C" GUEST_FUNC(sub_820B21D0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B21D0)
   UpdateEngineTorque(Vehicle(ctx));
 }
 
 // Vehicle::UpdateTurbo
-extern "C" REX_FUNC(sub_820B23A0) {
+extern "C" GUEST_FUNC(sub_820B23A0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B23A0)
   UpdateTurbo(Vehicle(ctx));
 }
 
 // Vehicle::RollingResistance
-extern "C" REX_FUNC(sub_820B25E0) {
+extern "C" GUEST_FUNC(sub_820B25E0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B25E0)
   RollingResistance(Vehicle(ctx));
 }
 
 // Vehicle::UpdateFreeAxle
-extern "C" REX_FUNC(sub_820B2EA8) {
+extern "C" GUEST_FUNC(sub_820B2EA8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B2EA8)
   UpdateFreeAxle(Vehicle(ctx), int(ctx.r4.u32));
 }
 
 // Vehicle::AxleReactionTorque
-extern "C" REX_FUNC(sub_820B2FC8) {
+extern "C" GUEST_FUNC(sub_820B2FC8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B2FC8)
   ctx.f1.f64 = double(AxleReactionTorque(Vehicle(ctx), int(ctx.r4.u32)));
 }
@@ -1040,7 +1036,7 @@ void SetSteering(Guest& g, VehicleDynamics& d, float input) {
 
 double Tan(Guest& g, double x) {
   g.ctx.f1.f64 = x;
-  g.Call(sub_8258E2F0);  // tan
+  g.ctx.f1.f64 = game::crt::Tan(g, g.ctx.f1.f64);  // tan
   ScalarMode(g);
   return g.ctx.f1.f64;
 }
@@ -1087,19 +1083,19 @@ namespace {
 }  // namespace
 
 // Vehicle::UpdateBrakeHeat
-extern "C" REX_FUNC(sub_820B3460) {
+extern "C" GUEST_FUNC(sub_820B3460) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3460)
   UpdateBrakeHeat(Vehicle(ctx));
 }
 
 // Vehicle::UpdateBackfire
-extern "C" REX_FUNC(sub_820B3620) {
+extern "C" GUEST_FUNC(sub_820B3620) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3620)
   UpdateBackfire(Vehicle(ctx));
 }
 
 // Vehicle::UpdateTireWear: r3 kept, since the recompiled Vehicle::PhysicsStep reuses it.
-extern "C" REX_FUNC(sub_820B3860) {
+extern "C" GUEST_FUNC(sub_820B3860) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3860)
   VehicleDynamics& d = Vehicle(ctx);
   UpdateTireWear(g, d);
@@ -1107,13 +1103,13 @@ extern "C" REX_FUNC(sub_820B3860) {
 }
 
 // Vehicle::SetSteering
-extern "C" REX_FUNC(sub_820B3BA8) {
+extern "C" GUEST_FUNC(sub_820B3BA8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3BA8)
   SetSteering(g, Vehicle(ctx), float(ctx.f1.f64));
 }
 
 // SteerRecord::Curve
-extern "C" REX_FUNC(sub_820B3D30) {
+extern "C" GUEST_FUNC(sub_820B3D30) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3D30)
   ctx.f1.f64 = double(SteerRecordCurve(g, *At<SteerRecord>(ctx.r3.u32), float(ctx.f1.f64)));
 }
@@ -1737,31 +1733,31 @@ void ShiftGears(Guest& g, VehicleDynamics& d) {
 }  // namespace
 
 // Vehicle::AxleTableShare: f1 the input (a float).
-extern "C" REX_FUNC(sub_820B0228) {
+extern "C" GUEST_FUNC(sub_820B0228) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B0228)
   ctx.f1.f64 = double(AxleTableShare(Vehicle(ctx), float(ctx.f1.f64)));
 }
 
 // Vehicle::UpdateTorqueSplit
-extern "C" REX_FUNC(sub_820B1FF8) {
+extern "C" GUEST_FUNC(sub_820B1FF8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B1FF8)
   UpdateTorqueSplit(Vehicle(ctx));
 }
 
 // Vehicle::UpdateTireGrip
-extern "C" REX_FUNC(sub_820B1EB0) {
+extern "C" GUEST_FUNC(sub_820B1EB0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B1EB0)
   UpdateTireGrip(g, Vehicle(ctx));
 }
 
 // Vehicle::SuspensionTorques
-extern "C" REX_FUNC(sub_820AFAC0) {
+extern "C" GUEST_FUNC(sub_820AFAC0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820AFAC0)
   SuspensionTorques(g, Vehicle(ctx));
 }
 
 // Vehicle::UpdateWheelSuspension: r3 kept, as the original does.
-extern "C" REX_FUNC(sub_820B5420) {
+extern "C" GUEST_FUNC(sub_820B5420) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B5420)
   VehicleDynamics& d = Vehicle(ctx);
   UpdateWheelSuspension(g, d, int(ctx.r4.u32));
@@ -1769,13 +1765,13 @@ extern "C" REX_FUNC(sub_820B5420) {
 }
 
 // Vehicle::UpdateSuspension
-extern "C" REX_FUNC(sub_820B61C0) {
+extern "C" GUEST_FUNC(sub_820B61C0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B61C0)
   UpdateSuspension(g, Vehicle(ctx));
 }
 
 // Vehicle::SteerTowards
-extern "C" REX_FUNC(sub_820B5E70) {
+extern "C" GUEST_FUNC(sub_820B5E70) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B5E70)
   ctx.f1.f64 = double(SteerTowards(g, Vehicle(ctx), float(ctx.f1.f64), float(ctx.f2.f64),
                                    float(ctx.f3.f64), (ctx.r4.u32 & 0xFF) != 0,
@@ -1783,7 +1779,7 @@ extern "C" REX_FUNC(sub_820B5E70) {
 }
 
 // Vehicle::ShiftGears: r3 kept, since the recompiled Vehicle::PhysicsStep reuses it.
-extern "C" REX_FUNC(sub_820B62C8) {
+extern "C" GUEST_FUNC(sub_820B62C8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B62C8)
   VehicleDynamics& d = Vehicle(ctx);
   ShiftGears(g, d);
@@ -1818,7 +1814,7 @@ void NormalizeSelf(Guest& g, Vector* v) {
 }
 // By the rotation's transpose.
 Vector* InverseRotate(Guest& g, Vector* out, const Matrix* matrix, const Vector* v) {
-  Vector* result = At<Vector>(g.Call(sub_822913D8, out, matrix, v));  // Matrix::InverseRotate
+  Vector* result = game::MatrixInverseRotate(g, out, matrix, v);  // Matrix::InverseRotate
   ScalarMode(g);
   return result;
 }
@@ -1826,19 +1822,14 @@ void SetIdentity(Guest& g, Matrix* matrix) {
   game::MatrixSetIdentity(matrix);
   ScalarMode(g);
 }
-void QuaternionFromMatrix(Guest& g, Vector* out, const Matrix* matrix) {
-  g.Call(sub_82291518, out, matrix);  // Quaternion::FromMatrix
-  ScalarMode(g);
-}
 void QuaternionFromAxisAngle(Guest& g, Vector* out, const Vector* axis, float angle) {
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_822918A8, out, axis);  // Quaternion::FromAxisAngle
+  game::QuaternionFromAxisAngle(g, out, axis, double(angle));  // Quaternion::FromAxisAngle
   ScalarMode(g);
 }
 double Atan2(Guest& g, double y, double x) {
   g.ctx.f1.f64 = y;
   g.ctx.f2.f64 = x;
-  g.Call(sub_8258E010);  // atan2
+  g.ctx.f1.f64 = game::crt::ArcTan2(g, g.ctx.f1.f64, g.ctx.f2.f64);  // atan2
   ScalarMode(g);
   return g.ctx.f1.f64;
 }
@@ -1848,11 +1839,11 @@ double Atan2(Guest& g, double y, double x) {
 void SinCos(Guest& g, double angle, f32_be* sine, f32_be* cosine) {
   guest::StackFrame frame(g.ctx, 112);
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E140);  // sin
+  g.ctx.f1.f64 = game::crt::Sin(g, g.ctx.f1.f64);  // sin
   ScalarMode(g);
   *sine = float(g.ctx.f1.f64);
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E218);  // cos
+  g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);  // cos
   ScalarMode(g);
   *cosine = float(g.ctx.f1.f64);
 }
@@ -2446,12 +2437,20 @@ void PhysicsStep(Guest& g, VehicleDynamics& d, float step_length) {
 }  // namespace
 
 // Vehicle::PhysicsStep
-extern "C" REX_FUNC(sub_820B6330) {
+extern "C" GUEST_FUNC(sub_820B6330) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B6330)
-  PhysicsStep(g, Vehicle(ctx), float(ctx.f1.f64));
+  game::VehiclePhysicsStep(g, &Vehicle(ctx), float(ctx.f1.f64));
 }
 
 namespace game {
+
+void VehiclePhysicsStep(Guest& g, VehicleDynamics* d, float step_length) {
+  ::PhysicsStep(g, *d, step_length);
+}
+
+void RuntimeSinCos(Guest& g, double angle, f32_be* sine, f32_be* cosine) {
+  ::SinCos(g, angle, sine, cosine);
+}
 
 // Matrix::MultiplyTranslation: via the recompiled Matrix::Multiply. Flush to zero
 // stays on after it, as the original leaves it.
@@ -2465,7 +2464,7 @@ void MatrixMultiplyTranslation(Guest& g, Matrix* out, const Matrix* a, const Vec
   t->translation.up = Vector{kZero, kOne, kZero, kZero};
   t->translation.forward = Vector{kZero, kZero, kOne, kZero};
   t->translation.position = Vector{v->x, v->y, v->z, kOne};
-  g.Call(sub_8209BE70, out, a, &t->translation);  // Matrix::Multiply
+  game::MatrixMultiply(g, out, a, &t->translation);  // Matrix::Multiply
 }
 
 void VehicleProbeGround(Guest& g, VehicleDynamics& d) { ProbeGround(g, d); }
@@ -2480,56 +2479,56 @@ float VehicleSteerTowards(Guest& g, VehicleDynamics& d, float target, float step
 }  // namespace game
 
 // Matrix::MultiplyTranslation: r3 as Matrix::Multiply leaves it.
-extern "C" REX_FUNC(sub_820B0C50) {
+extern "C" GUEST_FUNC(sub_820B0C50) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B0C50)
   game::MatrixMultiplyTranslation(g, At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // Vehicle::ProbeGround, UpdateWheelAxes, UpdateSteering, UpdateAtRest, ApplyForces
 // and Unflip.
-extern "C" REX_FUNC(sub_820B42B8) {
+extern "C" GUEST_FUNC(sub_820B42B8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B42B8)
   ProbeGround(g, Vehicle(ctx));
 }
 
-extern "C" REX_FUNC(sub_820B19F8) {
+extern "C" GUEST_FUNC(sub_820B19F8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B19F8)
   UpdateWheelAxes(g, Vehicle(ctx));
 }
 
-extern "C" REX_FUNC(sub_820B17A0) {
+extern "C" GUEST_FUNC(sub_820B17A0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B17A0)
   UpdateSteering(g, Vehicle(ctx));
 }
 
-extern "C" REX_FUNC(sub_820B26A0) {
+extern "C" GUEST_FUNC(sub_820B26A0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B26A0)
   UpdateAtRest(g, Vehicle(ctx));
 }
 
 // RigidBody::SetAngularMomentum, AngularMomentum
-extern "C" REX_FUNC(sub_820B67D8) {
+extern "C" GUEST_FUNC(sub_820B67D8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B67D8)
   SetAngularMomentum(At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820B67E0) {
+extern "C" GUEST_FUNC(sub_820B67E0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B67E0)
   ctx.r3.u64 = AddressOf(AngularMomentum(At<RigidBody>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_820B2B58) {
+extern "C" GUEST_FUNC(sub_820B2B58) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B2B58)
   ApplyForces(g, Vehicle(ctx));
 }
 
-extern "C" REX_FUNC(sub_820AFD78) {
+extern "C" GUEST_FUNC(sub_820AFD78) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820AFD78)
   Unflip(g, Vehicle(ctx));
 }
 
 // Vehicle::UpdateGearbox: r3 kept for the recompiled Vehicle::ShiftGears.
-extern "C" REX_FUNC(sub_820B4B88) {
+extern "C" GUEST_FUNC(sub_820B4B88) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B4B88)
   VehicleDynamics& d = Vehicle(ctx);
   UpdateGearbox(g, d, (ctx.r4.u32 & 0xFF) != 0);
@@ -2790,14 +2789,14 @@ void UpdateDrivetrain(VehicleDynamics& d) {
 }  // namespace
 
 // Vehicle::UpdateDrivenAxle
-extern "C" REX_FUNC(sub_820B3068) {
+extern "C" GUEST_FUNC(sub_820B3068) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3068)
   UpdateDrivenAxle(Vehicle(ctx), int(ctx.r4.u32), float(ctx.f1.f64));
 }
 
 // Vehicle::UpdateDrivetrain: r3 must stay the vehicle; the recompiled
 // Vehicle::PhysicsStep reads it.
-extern "C" REX_FUNC(sub_820B4610) {
+extern "C" GUEST_FUNC(sub_820B4610) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B4610)
   UpdateDrivetrain(Vehicle(ctx));
 }
@@ -2885,7 +2884,7 @@ void UpdateAero(Guest& g, VehicleDynamics& d) {
 }  // namespace
 
 // Vehicle::UpdateAero
-extern "C" REX_FUNC(sub_820B28E0) {
+extern "C" GUEST_FUNC(sub_820B28E0) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B28E0)
   UpdateAero(g, Vehicle(ctx));
 }
@@ -3007,13 +3006,13 @@ void UpdateTireForces(Guest& g, VehicleDynamics& d) {
 }  // namespace
 
 // Vehicle::UpdateTireForces
-extern "C" REX_FUNC(sub_820B3E18) {
+extern "C" GUEST_FUNC(sub_820B3E18) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B3E18)
   UpdateTireForces(g, Vehicle(ctx));
 }
 
 // SinCos: f1 the angle, r4 and r5 where the sine and cosine go (r3 not read).
-extern "C" REX_FUNC(sub_820B0CF8) {
+extern "C" GUEST_FUNC(sub_820B0CF8) {
   SBX_VEHICLE_STEP_FALLBACK(sub_820B0CF8)
-  SinCos(g, ctx.f1.f64, At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
+  game::RuntimeSinCos(g, ctx.f1.f64, At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
 }

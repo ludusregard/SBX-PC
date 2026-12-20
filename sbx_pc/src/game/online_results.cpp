@@ -1,28 +1,38 @@
 // The online results after a match (Type12Screen9, UI movie 43): the wins of
 // both players, the points, the profile names, and the menu (rematch, the
-// peer's profile card, leave) (--native_online_screens, defined here).
+// peer's profile card, leave).
 
 #include "game/menu.h"
+#include "game/menu_sounds.h"
+#include "game/network.h"
 #include "game/online_screens.h"
 
 #include "base/settings.h"
+#include "game/car_makers.h"
 #include "game/front_end_movies.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/mode_tick.h"
 #include "game/race_setup.h"
 #include "game/race_screens.h"
+#include "game/race_states.h"
 #include "game/save_data.h"
 #include "game/sound_layer.h"
+#include "game/system_library.h"
 #include "game/tuning_pages.h"
+#include "game/type12_screens.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/online_mode.h"
+#include "game/xapi.h"
+#include "hooks/custom_music.h"
+#include "online/sockets.h"
+#include "renderer/buffers.h"
 
 #include <cstring>
 #include <iterator>
 
-SBX_SETTING_BOOL(native_online_screens, true, "Overrides", "Menus",
-                 "The online (type 12) mode's screens: car pick, menu, session list and room, results, leaderboards.");
 
 namespace game::online {
 
@@ -30,26 +40,26 @@ using guest::At;
 using guest::Guest;
 
 uint32_t RunUiMovie(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 void ShowNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
 }
 void HideNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
 }
 void SetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, node, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, node, entry);  // UiMovie::SetNodeTexture
 }
 void SetText(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t string) {
-  g.Call(sub_8211C3C8, movie, scene, node, string);  // UiMovie::SetText
+  UiMovieSetText(g, movie, scene, node, string);
 }
 void SetTextWith(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t string,
                  uint32_t argument) {
-  g.Call(sub_8211C3C8, movie, scene, node, string, argument);  // UiMovie::SetText
+  UiMovieSetText(g, movie, scene, node, string, argument);
 }
 void SetCharText(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t text) {
-  g.Call(sub_8211C498, movie, scene, node, text);  // UiMovie::SetCharText
+  UiMovieSetCharText(g, movie, scene, node, text);
 }
 // UiNode::SetRgb (sub_821E6160)
 void SetNodeRgb(MovieNode* node, int32_t red, int32_t green, int32_t blue) {
@@ -234,7 +244,8 @@ void StopMusicForJingle(Guest& g, StackFrame& frame, uint32_t kind_at, uint32_t 
                 frame.Local(stop_at));
   *At<u32_be>(frame.Local(cue_at)) = cue;
   *At<u32_be>(frame.Local(bank_at)) = 1;
-  g.Call(sub_82173710, frame.Local(bank_at), frame.Local(cue_at));  // Sound::Play
+  PlaySoundCue(g, At<guest::u32_be>(frame.Local(bank_at)),
+               At<guest::u32_be>(frame.Local(cue_at)));  // Sound::Play
 }
 
 // The peer to send to: the first in the host's list (none when it's
@@ -255,7 +266,10 @@ bool PeerAddress(uint32_t* peer) {
 
 // The other player's identity (sub_8225E0D0, 32 bytes) into `buffer` on
 // the caller's frame; returns where it is.
-uint32_t PeerIdentity(Guest& g, uint32_t buffer) { return g.Call(sub_8225E0D0, buffer); }
+uint32_t PeerIdentity(Guest& g, uint32_t buffer) {
+  OnlineSessionGet(At<uint8_t>(buffer));
+  return buffer;
+}
 
 // ---- The help line and dialogs
 
@@ -280,10 +294,10 @@ void SetHelp(Guest& g, OnlineResultsScreen* screen) {
   } else if (row == kRowLeave) {
     SetText(g, movie, kHelpScene, 0, kLeaveHelp);
   }
-  g.Call(sub_8211C7C8, movie, kHelpScene, 0);  // UiMovie::RestartTextScroll
-  g.ctx.f1.f64 = kHelpScrollSpeed;
-  g.Call(sub_8211C6C0, movie, kHelpScene, 0, kScrollDelay);  // UiMovie::SetTextScrollTiming
-  g.Call(sub_8211C740, movie, kHelpScene, 0, 1u);            // UiMovie::SetTextScroll
+  UiMovieRestartTextScroll(g, movie, kHelpScene, 0);
+  UiMovieSetTextScroll(g, movie, kHelpScene, 0, kScrollDelay,
+                       float(kHelpScrollSpeed));  // UiMovie::SetTextScrollTiming
+  UiMovieScrollText(g, movie, kHelpScene, 0, 1u);            // UiMovie::SetTextScroll
 }
 
 // The dialog on scene 1: its frame shown, the parts and buttons by kind.
@@ -349,7 +363,7 @@ bool Intro(Guest& g, OnlineResultsScreen* screen, u32_be* started) {
   constexpr uint32_t kIdentityAt = 128;
   constexpr uint32_t kIdentityCopyAt = 96;
   StackFrame frame(g.ctx, kFrame);
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   UiMovie* movie = FindMovie(kMovie);
   if (*started == 0) {
     UiMovieFindNode(movie, -1, 3)->y = Ranked() ? kRankedStatsY : kPrivateStatsY;
@@ -387,7 +401,7 @@ bool Intro(Guest& g, OnlineResultsScreen* screen, u32_be* started) {
     SetHelp(g, screen);
     // The profile name made 8-bit (WideCharToMultiByte).
     const uint32_t name = OnlineWords::kUsers + 14 + slot * 32;
-    g.Call(sub_82294168, 0u, 0u, name, -1, frame.Local(kNameAt), kProfileNameBytes, 0u, 0u);
+    game::xapi::WideCharToMultiByte(g, 0u, name, -1, frame.Local(kNameAt), kProfileNameBytes, nullptr);
     SetCharText(g, movie, -1, 32, frame.Local(kNameAt));
     const uint32_t identity = PeerIdentity(g, frame.Local(kIdentityAt));
     std::memcpy(At<uint8_t>(frame.Local(kIdentityCopyAt)), At<uint8_t>(identity), 32);
@@ -553,14 +567,14 @@ bool Close(Guest& g, u32_be* started) {
 // The lobby status (message 23: this player's status word) to the peer.
 void SendLobbyStatus(Guest& g, StackFrame& frame) {
   constexpr uint32_t kRecordAt = 176;
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   uint8_t* record = At<uint8_t>(frame.Local(kRecordAt));
   // Its first two bytes are the frame's.
   record[2] = OnlineMessage::kLobbyStatus;
   record[3] = uint8_t(Global(OnlineWords::kUserStatus + slot * 4));
   uint32_t peer = 0;
   if (PeerAddress(&peer)) {
-    g.Call(sub_82149398, frame.Local(kRecordAt), peer);  // Network::Send
+    network::SendReliable(g, At<NetMessage>(frame.Local(kRecordAt)), peer);  // Network::Send
   }
 }
 
@@ -572,8 +586,8 @@ void MenuTick(Guest& g, OnlineResultsScreen* screen, MessageDispatcher* dispatch
   if (Global(OnlineWords::kLink + 88) != 0) {
     const uint32_t state = NetState();
     if (state == OnlineWords::kRace || state == OnlineWords::kLobbyAfterRace) {
-      g.Call(sub_8225E218);                          // Session::Leave
-      g.Call(sub_82149B80, OnlineWords::kOffline);  // NetState::Set
+      SystemLinkEndSession(g);                          // Session::Leave
+      sbx::online::NetStateSet(g, OnlineWords::kOffline);  // NetState::Set
       screen->connected = 0;
       if (Global(OnlineWords::kRanked) == 1) {
         ShowPage(Pages(), kPageSessionEnded);
@@ -620,8 +634,8 @@ void MenuTick(Guest& g, OnlineResultsScreen* screen, MessageDispatcher* dispatch
     } else if (row == kRowPlayerReview) {
       const uint32_t identity = PeerIdentity(g, frame.Local(144));
       // Xbox Live: XShowPlayerReviewUI
-      g.Call(sub_82292D18, uint32_t(Global(kPlayerEntryIndex)),
-             uint64_t(*At<guest::be<uint64_t>>(identity + 16)));
+      system_library::ShowPlayerReview(uint32_t(Global(kPlayerEntryIndex)),
+                                       uint64_t(*At<guest::be<uint64_t>>(identity + 16)));
       PlayMenuSound(g, kSoundAccept);
     } else {
       const bool ranked_host = Global(OnlineWords::kLink + 4) == 1 && Global(OnlineWords::kRanked) == 1;
@@ -640,8 +654,8 @@ void MenuTick(Guest& g, OnlineResultsScreen* screen, MessageDispatcher* dispatch
   } else if (MenuCursorPressed(g, Cursor(), 160)) {
     const uint32_t identity = PeerIdentity(g, frame.Local(144));
     // Xbox Live: XShowGamerCardUI
-    g.Call(sub_82292D10, uint32_t(Global(kProfileCardUser)),
-           uint64_t(*At<guest::be<uint64_t>>(identity + 16)));
+    system_library::ShowProfileCard(uint32_t(Global(kProfileCardUser)),
+                                    uint64_t(*At<guest::be<uint64_t>>(identity + 16)));
   }
   if (Cursor()->moved != 0) {
     PlayMenuSound(g, kSoundMove);
@@ -677,10 +691,10 @@ void WaitSendTick(Guest& g, MessageDispatcher* dispatcher) {
   } else {
     sent = int32_t(Global(kMatchPoints + 4));
   }
-  if (sent == -1 || g.Call(sub_82148F78) != 0) {  // Network::Busy
+  if (sent == -1 || network::WriteAllStats(g) != 0) {  // Network::Busy
     return;
   }
-  g.Call(sub_82149B80, 4106u);  // NetState::Set
+  sbx::online::NetStateSet(g, 4106u);  // NetState::Set
   ShowPage(Pages(), kPageSent);
   QueueMessage(dispatcher, kMessageStatusOut);
   QueueMessage(dispatcher, kMessageStatusOut2);
@@ -797,9 +811,9 @@ void OnlineResultsAnswer(Guest& g, OnlineResultsScreen* screen) {
     StopMusicForJingle(g, frame, 84, 80, 88, 96, 92, 1);
     const uint32_t state = NetState();
     if (state == OnlineWords::kRace || state == OnlineWords::kLobbyAfterRace) {
-      g.Call(sub_8225E218);  // Session::Leave
+      SystemLinkEndSession(g);  // Session::Leave
     }
-    g.Call(sub_82149B80, OnlineWords::kOffline);  // NetState::Set
+    sbx::online::NetStateSet(g, OnlineWords::kOffline);  // NetState::Set
     ShowPage(Pages(), kPageClosed);
   } else if (screen->accept_open == 1 ? page == kPageSessionEnded : page == kPageMenu) {
     if (page == kPageSessionEnded) {
@@ -830,7 +844,7 @@ void OnlineResultsStart(Guest& g, OnlineResultsScreen* screen, MessageDispatcher
   constexpr uint32_t kLoseMusic = 0x82006A1C;  // "bgm_tmp_08"
   StackFrame frame(g.ctx, kFrame);
   const uint32_t player = Global(kPlayerEntryIndex);
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   screen->races = 0;
   screen->unknown_9676 = 0;
   screen->rematch = 0;
@@ -866,11 +880,8 @@ void OnlineResultsStart(Guest& g, OnlineResultsScreen* screen, MessageDispatcher
   *At<uint8_t>(frame.Local(kMusicFlagAt)) = 0;
   *At<u32_be>(frame.Local(kMusicKindAt)) = kMusicKind;
   const bool won = int32_t(screen->losses) < int32_t(screen->wins);
-  {
-    guest::ReturnAddress from(g, won ? 0x82262678 : 0x822626B0);
-    g.Call(sub_82106540, frame.Local(kMusicKindAt), won ? kWinMusic : kLoseMusic,
-           frame.Local(kMusicFlagAt));  // Bgm::Load
-  }
+  custom_music::LoadBgm(g, frame.Local(kMusicKindAt), won ? kWinMusic : kLoseMusic,
+                        frame.Local(kMusicFlagAt), won ? 0x82262678 : 0x822626B0);  // Bgm::Load
   bool ranked = Global(OnlineWords::kRanked) != 0;
   if (won && !ranked) {
     u32_be* earned = At<u32_be>(frame.Local(kEarnedAt));
@@ -891,9 +902,9 @@ void OnlineResultsStart(Guest& g, OnlineResultsScreen* screen, MessageDispatcher
     } else {
       // OnlinePoints::Add: this match's points into the save's record.
       const uint32_t points =
-          g.Call(sub_82105B60, AddressOf(save->unknown_128904), results,
-                 uint32_t(Global(OnlineWords::kLink + 4)),
-                 uint32_t(*At<u32_be>(frame.Local(kIdentityTargetAt))));
+          uint32_t(race_states::AddReward(At<race_states::RewardTally>(AddressOf(save->unknown_128904)), results,
+                                          uint32_t(Global(OnlineWords::kLink + 4)) != 0,
+                                          int32_t(*At<u32_be>(frame.Local(kIdentityTargetAt)))));
       screen->points = points;
       screen->total_points = Global(OnlineWords::kUserTotals + slot * 4) + points;
       const uint32_t races = Global(OnlineWords::kUserRaces + slot * 4) + 1;
@@ -913,7 +924,7 @@ void OnlineResultsStart(Guest& g, OnlineResultsScreen* screen, MessageDispatcher
         record[2] = OnlineMessage::kPoints;
         uint32_t peer = 0;
         if (PeerAddress(&peer)) {
-          g.Call(sub_82149398, frame.Local(kPointsAt), peer);  // Network::Send
+          network::SendReliable(g, At<NetMessage>(frame.Local(kPointsAt)), peer);  // Network::Send
         }
       } else {
         Global(kMatchPoints + 4) = 0;
@@ -932,7 +943,7 @@ void OnlineResultsStart(Guest& g, OnlineResultsScreen* screen, MessageDispatcher
     } else {
       const uint32_t state = NetState();
       if (state == OnlineWords::kRace || state == OnlineWords::kLobbyAfterRace) {
-        g.Call(sub_8225E218);  // Session::Leave
+        SystemLinkEndSession(g);  // Session::Leave
       }
       StartTransition(Pages(), kStepIntro, 1, kPageMenu);
       cursor = Cursor();
@@ -942,7 +953,7 @@ void OnlineResultsStart(Guest& g, OnlineResultsScreen* screen, MessageDispatcher
   } else {
     const uint32_t state = NetState();
     if (state == OnlineWords::kRace || state == OnlineWords::kLobbyAfterRace) {
-      g.Call(sub_82149B80, OnlineWords::kRaceFinished);  // NetState::Set
+      sbx::online::NetStateSet(g, OnlineWords::kRaceFinished);  // NetState::Set
     } else {
       screen->connected = 0;
     }
@@ -954,8 +965,8 @@ void OnlineResultsStart(Guest& g, OnlineResultsScreen* screen, MessageDispatcher
   const uint32_t which = Global(OnlineWords::kLink + 4) == 0 ? 1 : 0;
   Global(kRankedShown) = Global(OnlineWords::kRanked) == 1 ? 1 : 0;
   RacerRecord* source = &Races()->racers.records[which];
-  g.Call(sub_82110370, car);  // GarageCar::Reset
-  g.Call(sub_8258CB90, car, source, kCarBytes);  // memcpy
+  GarageCarReset(g, At<GarageCar>(car));  // GarageCar::Reset
+  renderer::Memcpy(g, car, AddressOf(source), kCarBytes);  // memcpy
   ShowQuestionDialog(g);
 }
 
@@ -971,7 +982,8 @@ void OnlineResultsTick(Guest& g, OnlineResultsScreen* screen, MessageDispatcher*
     if ((playing & 0xFF) == 0) {
       *At<u32_be>(frame.Local(88)) = kMusicKind;
       *At<u32_be>(frame.Local(84)) = 0;
-      g.Call(sub_82173710, frame.Local(88), frame.Local(84));  // Sound::Play
+      PlaySoundCue(g, At<guest::u32_be>(frame.Local(88)),
+                   At<guest::u32_be>(frame.Local(84)));  // Sound::Play
       screen->music_started = 1;
       return;
     }
@@ -994,7 +1006,7 @@ void OnlineResultsTick(Guest& g, OnlineResultsScreen* screen, MessageDispatcher*
       break;
     case kPageSent:
       if (NetState() == OnlineWords::kLobbyAfterRace) {
-        g.Call(sub_8225E218);  // Session::Leave
+        SystemLinkEndSession(g);  // Session::Leave
       }
       break;
     default:
@@ -1059,7 +1071,8 @@ constexpr uint32_t kStateClosing = 8;
 void InitOnlineScreen(Guest& g, FrontEndScreen* screen, uint32_t id, const Transition* transitions,
                       const FunctorSlots* slots, size_t count, uint32_t frame_bytes) {
   StackFrame frame(g.ctx, frame_bytes);
-  g.Call(sub_822788D0, screen, id, screen);  // OnlineScreens::AddCommonTransitions
+  AddType12CommonTransitions(g, &screen->machine, id,
+                             AddressOf(screen));  // OnlineScreens::AddCommonTransitions
   AddTransitionsOnFrame(g, &screen->machine, AddressOf(screen), transitions, slots, count,
                         kCallerFrame);
 }
@@ -1141,157 +1154,157 @@ guest::u32_be* StartedAt(uint32_t address) { return At<guest::u32_be>(address); 
 
 // The screen's steps, for the recompiled callers with the flag off and the
 // other recompiled code.
-extern "C" REX_FUNC(sub_82261188) {
+extern "C" GUEST_FUNC(sub_82261188) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82261188)
   game::SetHelp(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82261280) {
+extern "C" GUEST_FUNC(sub_82261280) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82261280)
   game::ShowSessionEndedDialog(g);
 }
 
-extern "C" REX_FUNC(sub_82261328) {
+extern "C" GUEST_FUNC(sub_82261328) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82261328)
   game::ShowQuestionDialog(g);
 }
 
-extern "C" REX_FUNC(sub_822613F8) {
+extern "C" GUEST_FUNC(sub_822613F8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822613F8)
   game::ShowLeaveDialog(g);
 }
 
-extern "C" REX_FUNC(sub_82261780) {
+extern "C" GUEST_FUNC(sub_82261780) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82261780)
   ctx.r3.u64 = game::Intro(g, ScreenAt(ctx.r3.u32), StartedAt(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82260E50) {
+extern "C" GUEST_FUNC(sub_82260E50) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260E50)
   ctx.r3.u64 = game::ShowResults(g, ScreenAt(ctx.r3.u32), StartedAt(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82261C18) {
+extern "C" GUEST_FUNC(sub_82261C18) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82261C18)
   ctx.r3.u64 = game::BackToMenu(g, ScreenAt(ctx.r3.u32), StartedAt(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82261D20) {
+extern "C" GUEST_FUNC(sub_82261D20) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82261D20)
   ctx.r3.u64 = game::MoveRow(g, ScreenAt(ctx.r3.u32), StartedAt(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82261F10) {
+extern "C" GUEST_FUNC(sub_82261F10) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82261F10)
   ctx.r3.u64 = game::LeaveRow(g, ScreenAt(ctx.r3.u32), StartedAt(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822610D8) {
+extern "C" GUEST_FUNC(sub_822610D8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822610D8)
   ctx.r3.u64 = game::Close(g, StartedAt(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82262B00) {
+extern "C" GUEST_FUNC(sub_82262B00) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82262B00)
   game::MenuTick(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822616E0) {
+extern "C" GUEST_FUNC(sub_822616E0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822616E0)
   game::SessionEndedTick(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82262FC8) {
+extern "C" GUEST_FUNC(sub_82262FC8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82262FC8)
   game::WaitSendTick(g, DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82260A08) {
+extern "C" GUEST_FUNC(sub_82260A08) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260A08)
   game::OnlineResultsCreate(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82260B80) {
+extern "C" GUEST_FUNC(sub_82260B80) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260B80)
   game::OnlineResultsDestroy(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822609B0) {
+extern "C" GUEST_FUNC(sub_822609B0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822609B0)
-  g.Call(sub_8211E9C8, game::kOnlineResultsMovie, game::kOnlineResultsAsset);  // UiMovies::Open
+  game::UiMoviesOpen(g, game::kOnlineResultsMovie, game::kOnlineResultsAsset);
 }
 
-extern "C" REX_FUNC(sub_82260C10) {
+extern "C" GUEST_FUNC(sub_82260C10) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260C10)
   game::OnlineResultsWaitForMovie(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82260C88) {
+extern "C" GUEST_FUNC(sub_82260C88) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260C88)
   game::OnlineResultsOpen(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82260CD8) {
+extern "C" GUEST_FUNC(sub_82260CD8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260CD8)
   game::OnlineResultsFinishMovie(g);
 }
 
-extern "C" REX_FUNC(sub_82260D18) {
+extern "C" GUEST_FUNC(sub_82260D18) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260D18)
   game::OnlineResultsClosed(ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82260D90) {
+extern "C" GUEST_FUNC(sub_82260D90) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260D90)
   game::OnlineResultsLeave(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822609C0) {
+extern "C" GUEST_FUNC(sub_822609C0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822609C0)
   game::OnlineResultsCloseForRematch(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822614C8) {
+extern "C" GUEST_FUNC(sub_822614C8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822614C8)
   game::OnlineResultsAnswer(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822624F0) {
+extern "C" GUEST_FUNC(sub_822624F0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822624F0)
   game::OnlineResultsStart(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82263138) {
+extern "C" GUEST_FUNC(sub_82263138) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82263138)
   game::OnlineResultsTick(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82262398) {
+extern "C" GUEST_FUNC(sub_82262398) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82262398)
   game::OnlineResultsDraw(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822603F0) {
+extern "C" GUEST_FUNC(sub_822603F0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822603F0)
   game::SessionListInitStates(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82262010) {
+extern "C" GUEST_FUNC(sub_82262010) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82262010)
   game::OnlineResultsInitStates(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82265D28) {
+extern "C" GUEST_FUNC(sub_82265D28) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82265D28)
   game::LobbyInitStates(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82263290) {
+extern "C" GUEST_FUNC(sub_82263290) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82263290)
   game::SetAcceptOpen(ctx.r3.u32, 1);
 }
 
-extern "C" REX_FUNC(sub_822632A0) {
+extern "C" GUEST_FUNC(sub_822632A0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822632A0)
   game::SetAcceptOpen(ctx.r3.u32, 0);
 }

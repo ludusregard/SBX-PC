@@ -1,5 +1,5 @@
-// The game's shader compiles answered from the shaders it compiled
-// (--native_shader_compile): D3DXCompileShader runs at boot only, for the
+// The game's shader compiles answered from the shaders it compiled:
+// D3DXCompileShader runs at boot only, for the
 // font's, the primitive drawer's and the billboards' shaders, from HLSL source
 // in the image. Their compiled output is in graphics/compiled_shaders.h (by
 // source address), so the call hands back a copy of it in the library's
@@ -7,6 +7,8 @@
 // (its vtable at 0x82017E08) is ported whole, since the callers release it
 // through its vtable.
 
+#include "game/memory.h"
+#include "game/shader_compile.h"
 #include "graphics/compiled_shaders.h"
 
 #include "base/log.h"
@@ -16,9 +18,6 @@
 #include <cstring>
 #include <string_view>
 
-SBX_SETTING_BOOL(native_shader_compile, true, "Overrides", "System",
-                 "The boot shaders' compiles answered from their compiled output, without "
-                 "the HLSL compiler.");
 
 namespace {
 
@@ -50,10 +49,12 @@ struct Buffer {
 };
 GUEST_SIZE(Buffer, 16);
 
-bool On() { return SBX_GET(native_shader_compile); }
-
-uint32_t XMemAlloc(Guest& g, uint32_t bytes) { return g.Call(sub_82295118, bytes, kBufferAttributes); }
-void XMemFree(Guest& g, uint32_t block) { g.Call(sub_822951B0, block, kBufferAttributes); }
+uint32_t XMemAlloc(Guest& g, uint32_t bytes) {
+  return game::memory::AllocateByAttributes(g, bytes, kBufferAttributes);
+}
+void XMemFree(Guest& g, uint32_t block) {
+  game::memory::FreeByAttributes(g, block, kBufferAttributes);
+}
 
 // Buffer::Init (slot 6): the data's storage.
 uint32_t InitBuffer(Guest& g, Buffer* buffer, uint32_t bytes) {
@@ -128,29 +129,33 @@ uint32_t CompileShader(Guest& g, uint32_t source, uint32_t length, uint32_t prof
 }  // namespace
 
 #define SBX_SHADER_COMPILE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!On()) {                            \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   Guest g(ctx, base);
 
 // D3DXCompileShader
-extern "C" REX_FUNC(sub_822B3678) {
+uint32_t game::D3DXCompileShader(Guest& g, uint32_t source, uint32_t length, uint32_t profile,
+                                 u32_be* shader_out, u32_be* errors_out, u32_be* constants_out) {
+  return CompileShader(g, source, length, profile, shader_out, errors_out, constants_out);
+}
+
+// r3 the source, r4 its length, r8 the profile, r10 where the shader goes; on
+// the caller's stack, +84 where the errors go and +92 the constant table's.
+extern "C" GUEST_FUNC(sub_822B3678) {
   SBX_SHADER_COMPILE_FALLBACK(sub_822B3678)
-  ctx.r3.u64 = CompileShader(g, ctx.r3.u32, ctx.r4.u32, ctx.r8.u32, At<u32_be>(ctx.r10.u32),
-                             At<u32_be>(*At<u32_be>(ctx.r1.u32 + 84)),
-                             At<u32_be>(*At<u32_be>(ctx.r1.u32 + 92)));
+  ctx.r3.u64 = game::D3DXCompileShader(g, ctx.r3.u32, ctx.r4.u32, ctx.r8.u32,
+                                       At<u32_be>(ctx.r10.u32),
+                                       At<u32_be>(*At<u32_be>(ctx.r1.u32 + 84)),
+                                       At<u32_be>(*At<u32_be>(ctx.r1.u32 + 92)));
 }
 
 // D3DXCreateBuffer: r3 the size, r4 where the buffer goes
-extern "C" REX_FUNC(sub_822B8C18) {
+extern "C" GUEST_FUNC(sub_822B8C18) {
   SBX_SHADER_COMPILE_FALLBACK(sub_822B8C18)
   ctx.r3.u64 = CreateBuffer(g, ctx.r3.u32, At<u32_be>(ctx.r4.u32));
 }
 
 // Buffer::QueryInterface (slot 0): r4 the interface id, r5 where it goes
-extern "C" REX_FUNC(sub_822B8AF8) {
+extern "C" GUEST_FUNC(sub_822B8AF8) {
   SBX_SHADER_COMPILE_FALLBACK(sub_822B8AF8)
   u32_be* out = At<u32_be>(ctx.r5.u32);
   *out = 0;
@@ -167,7 +172,7 @@ extern "C" REX_FUNC(sub_822B8AF8) {
 
 // Buffer::AddRef (slot 1): the count at +4 up one; returns it. Other classes
 // with their count at +4 share the function (XAudio's among them).
-extern "C" REX_FUNC(sub_82448880) {
+extern "C" GUEST_FUNC(sub_82448880) {
   SBX_SHADER_COMPILE_FALLBACK(sub_82448880)
   u32_be* count = At<u32_be>(ctx.r3.u32 + 4);
   const uint64_t now = uint64_t(uint32_t(*count)) + 1;
@@ -176,7 +181,7 @@ extern "C" REX_FUNC(sub_82448880) {
 }
 
 // Buffer::Release (slot 2): returns the count left
-extern "C" REX_FUNC(sub_822B8A38) {
+extern "C" GUEST_FUNC(sub_822B8A38) {
   SBX_SHADER_COMPILE_FALLBACK(sub_822B8A38)
   Buffer* buffer = At<Buffer>(ctx.r3.u32);
   const uint32_t before = buffer->references;
@@ -189,7 +194,7 @@ extern "C" REX_FUNC(sub_822B8A38) {
 }
 
 // Buffer's deleting destructor (slot 5): r4 bit 0 frees the object
-extern "C" REX_FUNC(sub_822B8BB0) {
+extern "C" GUEST_FUNC(sub_822B8BB0) {
   SBX_SHADER_COMPILE_FALLBACK(sub_822B8BB0)
   Buffer* buffer = At<Buffer>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
@@ -202,7 +207,7 @@ extern "C" REX_FUNC(sub_822B8BB0) {
 }
 
 // Buffer::Init (slot 6): r4 the size
-extern "C" REX_FUNC(sub_822B8A98) {
+extern "C" GUEST_FUNC(sub_822B8A98) {
   SBX_SHADER_COMPILE_FALLBACK(sub_822B8A98)
   ctx.r3.u64 = InitBuffer(g, At<Buffer>(ctx.r3.u32), ctx.r4.u32);
 }

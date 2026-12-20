@@ -1,4 +1,4 @@
-// Native boot data set-up (--native_data_load): the boot load and unload,
+// Native boot data set-up: the boot load and unload,
 // the objects it creates and their constructors, the defaults' bit sets, and
 // the two UI movie lists.
 //
@@ -8,9 +8,11 @@
 // stay recompiled.
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/car_spec.h"
 #include "game/data_tables.h"
 #include "game/math.h"
+#include "game/memory.h"
 #include "game/model.h"
 #include "game/race_setup.h"
 #include "game/render_services.h"
@@ -21,8 +23,9 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
-
-SBX_SETTING_BOOL(native_data_load, true, "Overrides", "Data and Saves", "Boot data set-up.");
+#include "game/video_output.h"
+#include "game/xapi.h"
+#include "renderer/device_resources.h"
 
 namespace {
 using game::UnloadBootData;
@@ -37,7 +40,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_data_load); }
 
 // The boot's object pointers and loaded flag.
 constexpr uint32_t kRaceData = 0x826B580C;
@@ -210,7 +212,7 @@ void InitDefaults() {
 // LoadingScreen::AddMovie (sub_82245658), OtherMovies::Add (sub_8228E658):
 // sub_8211ABB8 runs even when the allocation failed.
 void AddMovie(Guest& g, MovieList* list, uint32_t id) {
-  uint32_t movie = g.Call(sub_8258C000, kUiMovieBytes);  // operator new
+  uint32_t movie = game::memory::OperatorNew(g, kUiMovieBytes);  // operator new
   if (movie != 0) {
     movie = game::UiMovieConstruct(g, movie);
   }
@@ -229,7 +231,7 @@ void FreeMovies(Guest& g, MovieList* list) {
     const uint32_t movie = list->Movie(index);
     if (movie != 0) {
       game::UiMovieDestruct(g, At<game::UiMovie>(movie));  // UiMovie::~UiMovie
-      g.Call(sub_8258C868, movie);  // operator delete
+      game::memory::OperatorDelete(g, movie);              // operator delete
     }
   }
 }
@@ -276,12 +278,12 @@ void InitStaticReplay(Guest& g, uint32_t records, uint32_t destructor) {
   for (uint32_t i = 0; i < kStaticReplayRecords; i++) {
     ConstructRecord5232(*guest::Element<Record5232>(records, i));
   }
-  g.Call(sub_8258C7E8, destructor);
+  game::crt::AtExit(g, destructor);
 }
 
 // RaceData::Create (sub_82102390): sub_82102340 constructs it.
 void CreateRaceData(Guest& g) {
-  uint32_t data = g.Call(sub_8258C000, 827904u);  // operator new
+  uint32_t data = game::memory::OperatorNew(g, 827904u);  // operator new
   if (data != 0) {
     data = game::RaceDataConstruct(g, At<game::RaceData>(data));
   }
@@ -291,7 +293,7 @@ void CreateRaceData(Guest& g) {
 // InputRecordings::Create (sub_82105678): +2238992 is cleared even when the
 // allocation failed, as the original does.
 uint32_t CreateInputRecordings(Guest& g) {
-  const uint32_t recordings = g.Call(sub_8258C000, uint32_t(sizeof(InputRecordings)));
+  const uint32_t recordings = game::memory::OperatorNew(g, uint32_t(sizeof(InputRecordings)));
   if (recordings != 0) {
     ConstructInputRecordings(*At<InputRecordings>(recordings));
   }
@@ -303,7 +305,7 @@ uint32_t CreateInputRecordings(Guest& g) {
 // Replay::Create (sub_821056D0): +215372 = 1 is written even when the
 // allocation failed, as the original does.
 void CreateReplay(Guest& g) {
-  const uint32_t address = g.Call(sub_8258C000, uint32_t(sizeof(Replay)));
+  const uint32_t address = game::memory::OperatorNew(g, uint32_t(sizeof(Replay)));
   if (address != 0) {
     for (Record5232& record : At<Replay>(address)->records) {
       ConstructRecord5232(record);
@@ -317,7 +319,7 @@ void CreateReplay(Guest& g) {
 void CreateBootObjects(Guest& g) {
   game::CreateSave(g, 0);
   CreateRaceData(g);
-  g.Call(sub_82102330);
+  game::race_setup::ResetRaceData(g);
   InitDefaults();
   CreateInputRecordings(g);
   CreateReplay(g);
@@ -360,10 +362,11 @@ constexpr uint32_t kMessagesFinalizeError = 0x82007DF8;  // "error ... TSP_Messa
 
 // Font::ReleaseShaders: the vertex declaration, vertex shader and the four pixel shaders.
 void ReleaseFontShaders(Guest& g, game::Font* font) {
-  g.Call(sub_822A3DB8, font->vertex_declaration);  // GPU resource Release
-  g.Call(sub_822A3DB8, font->vertex_shader);
+  renderer::device::Release(
+      g, At<renderer::device::ResourceHeader>(font->vertex_declaration));  // GPU resource Release
+  renderer::device::Release(g, At<renderer::device::ResourceHeader>(font->vertex_shader));
   for (const u32_be& shader : font->pixel_shaders) {
-    g.Call(sub_822A3DB8, shader);
+    renderer::device::Release(g, At<renderer::device::ResourceHeader>(shader));
   }
 }
 
@@ -375,16 +378,16 @@ void DestroyFont(Guest& g, game::Font* font) {
   for (int i = 0; i < game::Font::kPages; i++) {
     if (game::FontPage* page = font->pages[i]) {
       game::ReleaseXpr(g, &page->xpr);
-      g.Call(sub_8258C868, font->pages[i]);  // operator delete
+      game::memory::OperatorDelete(g, font->pages[i]);  // operator delete
     }
     if (font->page_files[i] != 0) {
-      g.Call(sub_82292D70, font->page_files[i], 0u, kMemRelease);  // VirtualFree
+      game::memory::FreeVirtual(g, font->page_files[i], 0u, kMemRelease);  // VirtualFree
     }
   }
   u32_be* device = At<u32_be>(frame.Local(80));
-  *device = g.Call(sub_82573468, font->video_output);  // VideoOutput::LockDevice
+  *device = game::VideoOutputLockDevice(g, At<game::DisplaySettings>(font->video_output));  // VideoOutput::LockDevice
   ReleaseFontShaders(g, font);
-  g.Call(sub_825734A8, font->video_output, device);  // VideoOutput::UnlockDevice
+  game::VideoOutputUnlockDevice(g, At<game::DisplaySettings>(font->video_output), device);  // VideoOutput::UnlockDevice
 }
 
 // Font::Finalize: destroys and frees the font. With none (the second call of Text::Unload)
@@ -396,10 +399,10 @@ void FinalizeFont(Guest& g) {
     DestroyFont(g, At<game::Font>(*slot));
   }
   if (*slot != 0) {
-    g.Call(sub_82292D70, *slot, 0u, kMemRelease);  // VirtualFree
+    game::memory::FreeVirtual(g, *slot, 0u, kMemRelease);  // VirtualFree
     *slot = 0;
   } else {
-    g.Call(sub_82293CB8, kFontFinalizeError);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, kFontFinalizeError);  // OutputDebugStringA
   }
 }
 
@@ -410,10 +413,10 @@ void FinalizeStrings(Guest& g) {
   FinalizeFont(g);
   u32_be* slot = At<u32_be>(game::kStringTable);
   if (*slot != 0) {
-    g.Call(sub_82292D70, *slot, 0u, kMemRelease);  // VirtualFree
+    game::memory::FreeVirtual(g, *slot, 0u, kMemRelease);  // VirtualFree
     *slot = 0;
   } else {
-    g.Call(sub_82293CB8, kMessagesFinalizeError);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, kMessagesFinalizeError);  // OutputDebugStringA
   }
 }
 
@@ -423,9 +426,11 @@ void UnloadText(Guest& g) {
   FinalizeStrings(g);
 }
 
+}  // namespace
+
 // BootData::Load (sub_821067A0): sub_822927E0 is probably
 // GlobalMemoryStatus; its buffer is at +80 of the original's 128-byte frame.
-void LoadBootData(Guest& g) {
+void game::LoadBootData(Guest& g) {
   u32_be* loaded = At<u32_be>(kBootLoaded);
   if (*loaded != 0) {
     return;
@@ -437,7 +442,7 @@ void LoadBootData(Guest& g) {
   };
   guest::StackFrame frame(g.ctx, 128);
   uint8_t* memory_status = At<BootLoadFrame>(frame.Local(0))->memory_status;
-  g.Call(sub_822927E0, memory_status);
+  game::xapi::MemoryStatusOf(g, reinterpret_cast<game::MemoryStatus*>(memory_status));
   game::ShadersLoadAll(g);
   game::TextLoad(g);
   CreateBootObjects(g);
@@ -445,18 +450,16 @@ void LoadBootData(Guest& g) {
   LoadOtherMovies(g);
   game::InitCarParams(g);
   game::LoadCarParams(g);
-  g.Call(sub_822927E0, memory_status);
+  game::xapi::MemoryStatusOf(g, reinterpret_cast<game::MemoryStatus*>(memory_status));
 }
+
+namespace {
 
 
 }  // namespace
 
 #define SBX_DATA_LOAD_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 namespace game {
@@ -476,158 +479,164 @@ void UnloadBootData(Guest& g) {
 }  // namespace game
 
 // LoadingScreen::Load.
-extern "C" REX_FUNC(sub_82245750) {
+extern "C" GUEST_FUNC(sub_82245750) {
   SBX_DATA_LOAD_FALLBACK(sub_82245750)
   LoadLoadingScreen(g);
 }
 
 // LoadingScreen::AddMovie: r3 the movie's asset id.
-extern "C" REX_FUNC(sub_82245658) {
+extern "C" GUEST_FUNC(sub_82245658) {
   SBX_DATA_LOAD_FALLBACK(sub_82245658)
   AddMovie(g, At<MovieList>(kLoadingScreenMovies), ctx.r3.u32);
 }
 
 // OtherMovies::Add: r3 the movie's asset id.
-extern "C" REX_FUNC(sub_8228E658) {
+extern "C" GUEST_FUNC(sub_8228E658) {
   SBX_DATA_LOAD_FALLBACK(sub_8228E658)
   AddMovie(g, At<MovieList>(kOtherMovies), ctx.r3.u32);
 }
 
 // LoadingScreen::Free and OtherMovies::Free.
-extern "C" REX_FUNC(sub_822456E0) {
+extern "C" GUEST_FUNC(sub_822456E0) {
   SBX_DATA_LOAD_FALLBACK(sub_822456E0)
   FreeMovies(g, At<MovieList>(kLoadingScreenMovies));
 }
 
-extern "C" REX_FUNC(sub_8228E7C0) {
+extern "C" GUEST_FUNC(sub_8228E7C0) {
   SBX_DATA_LOAD_FALLBACK(sub_8228E7C0)
   FreeMovies(g, At<MovieList>(kOtherMovies));
 }
 
 // OtherMovies::Load.
-extern "C" REX_FUNC(sub_8228E6E0) {
+extern "C" GUEST_FUNC(sub_8228E6E0) {
   SBX_DATA_LOAD_FALLBACK(sub_8228E6E0)
   LoadOtherMovies(g);
 }
 
 // Defaults::Init.
-extern "C" REX_FUNC(sub_820CCB60) {
+extern "C" GUEST_FUNC(sub_820CCB60) {
   SBX_DATA_LOAD_FALLBACK(sub_820CCB60)
   InitDefaults();
 }
 
 // Text::Unload.
-extern "C" REX_FUNC(sub_8210AF60) {
+extern "C" GUEST_FUNC(sub_8210AF60) {
   SBX_DATA_LOAD_FALLBACK(sub_8210AF60)
   UnloadText(g);
 }
 
 // BootData::Unload.
-extern "C" REX_FUNC(sub_82106858) {
+extern "C" GUEST_FUNC(sub_82106858) {
   SBX_DATA_LOAD_FALLBACK(sub_82106858)
   UnloadBootData(g);
 }
 
 // InputRecordings::InputRecordings: r3 the recordings, returned.
-extern "C" REX_FUNC(sub_82105618) {
+extern "C" GUEST_FUNC(sub_82105618) {
   SBX_DATA_LOAD_FALLBACK(sub_82105618)
   ConstructInputRecordings(*At<InputRecordings>(ctx.r3.u32));
 }
 
 // Replay826D8520::StaticInit and Replay82816E50::StaticInit.
-extern "C" REX_FUNC(sub_825BF238) {
-  SBX_DATA_LOAD_FALLBACK(sub_825BF238)
+void game::StaticInitReplay826D8520(Guest& g) {
   InitStaticReplay(g, kReplay826D8520Records, kReplay826D8520Destructor);
 }
+extern "C" GUEST_FUNC(sub_825BF238) {
+  SBX_DATA_LOAD_FALLBACK(sub_825BF238)
+  game::StaticInitReplay826D8520(g);
+}
 
-extern "C" REX_FUNC(sub_825BF340) {
-  SBX_DATA_LOAD_FALLBACK(sub_825BF340)
+void game::StaticInitReplay82816E50(Guest& g) {
   InitStaticReplay(g, kReplay82816E50Records, kReplay82816E50Destructor);
+}
+extern "C" GUEST_FUNC(sub_825BF340) {
+  SBX_DATA_LOAD_FALLBACK(sub_825BF340)
+  game::StaticInitReplay82816E50(g);
 }
 
 // Part464::Part464: r3 the part, returned.
-extern "C" REX_FUNC(sub_82104410) {
+extern "C" GUEST_FUNC(sub_82104410) {
   SBX_DATA_LOAD_FALLBACK(sub_82104410)
   ConstructPart464(ctx.r3.u32);
 }
 
 // Member4080::Member4080: r3 the member, returned.
-extern "C" REX_FUNC(sub_82104800) {
+extern "C" GUEST_FUNC(sub_82104800) {
   SBX_DATA_LOAD_FALLBACK(sub_82104800)
   ConstructMember4080(*At<Member4080>(ctx.r3.u32));
 }
 
 // Member1136::Member1136: r3 the member, returned.
-extern "C" REX_FUNC(sub_82102A10) {
+extern "C" GUEST_FUNC(sub_82102A10) {
   SBX_DATA_LOAD_FALLBACK(sub_82102A10)
   ConstructMember1136(ctx.r3.u32);
 }
 
 // Record5232::Record5232: r3 the record, returned.
-extern "C" REX_FUNC(sub_82104D90) {
+extern "C" GUEST_FUNC(sub_82104D90) {
   SBX_DATA_LOAD_FALLBACK(sub_82104D90)
   ConstructRecord5232(*At<Record5232>(ctx.r3.u32));
 }
 
 // Bits224::Fill: 7 words, bits 0 to 198 set.
-extern "C" REX_FUNC(sub_820CCAB0) {
+extern "C" GUEST_FUNC(sub_820CCAB0) {
   SBX_DATA_LOAD_FALLBACK(sub_820CCAB0)
   FillBits(At<u32_be>(ctx.r3.u32), 7, 199);
 }
 
 // Bits480::Fill: 15 words, bits 0 to 453 set.
-extern "C" REX_FUNC(sub_820CCB08) {
+extern "C" GUEST_FUNC(sub_820CCB08) {
   SBX_DATA_LOAD_FALLBACK(sub_820CCB08)
   FillBits(At<u32_be>(ctx.r3.u32), 15, 454);
 }
 
 // RaceData::Create.
-extern "C" REX_FUNC(sub_82102390) {
+extern "C" GUEST_FUNC(sub_82102390) {
   SBX_DATA_LOAD_FALLBACK(sub_82102390)
   CreateRaceData(g);
 }
 
 // InputRecordings::Create: returns the recordings.
-extern "C" REX_FUNC(sub_82105678) {
+extern "C" GUEST_FUNC(sub_82105678) {
   SBX_DATA_LOAD_FALLBACK(sub_82105678)
   ctx.r3.u64 = CreateInputRecordings(g);
 }
 
 // Replay::Create.
-extern "C" REX_FUNC(sub_821056D0) {
+extern "C" GUEST_FUNC(sub_821056D0) {
   SBX_DATA_LOAD_FALLBACK(sub_821056D0)
   CreateReplay(g);
 }
 
 // BootData::CreateObjects.
-extern "C" REX_FUNC(sub_821059D8) {
+extern "C" GUEST_FUNC(sub_821059D8) {
   SBX_DATA_LOAD_FALLBACK(sub_821059D8)
   CreateBootObjects(g);
 }
 
 // BootData::Load.
-extern "C" REX_FUNC(sub_821067A0) {
+extern "C" GUEST_FUNC(sub_821067A0) {
   SBX_DATA_LOAD_FALLBACK(sub_821067A0)
-  LoadBootData(g);
+  game::LoadBootData(g);
 }
 
 // Font::ReleaseShaders, Font::Destroy, Font::Finalize, Strings::Finalize
-extern "C" REX_FUNC(sub_82108B28) {
+extern "C" GUEST_FUNC(sub_82108B28) {
   SBX_DATA_LOAD_FALLBACK(sub_82108B28)
   ReleaseFontShaders(g, At<game::Font>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82109520) {
+extern "C" GUEST_FUNC(sub_82109520) {
   SBX_DATA_LOAD_FALLBACK(sub_82109520)
   DestroyFont(g, At<game::Font>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82109B68) {
+extern "C" GUEST_FUNC(sub_82109B68) {
   SBX_DATA_LOAD_FALLBACK(sub_82109B68)
   FinalizeFont(g);
 }
 
-extern "C" REX_FUNC(sub_8210A608) {
+extern "C" GUEST_FUNC(sub_8210A608) {
   SBX_DATA_LOAD_FALLBACK(sub_8210A608)
   FinalizeStrings(g);
 }

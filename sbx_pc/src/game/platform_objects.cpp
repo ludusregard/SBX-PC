@@ -1,4 +1,4 @@
-// The game library's small runtime objects (--native_platform_objects): the
+// The game library's small runtime objects: the
 // stopwatch over the performance counter, events and threads. The system
 // calls under them (the counter, CreateEvent, CreateThread, the waits) stay
 // with the system layer.
@@ -6,9 +6,11 @@
 #include "game/platform_objects.h"
 
 #include "base/settings.h"
-
-SBX_SETTING_BOOL(native_platform_objects, true, "Overrides", "Runtime",
-                 "The game library's runtime objects: stopwatch, events, threads, the video output.");
+#include "game/files.h"
+#include "game/memory.h"
+#include "game/model_animation.h"
+#include "game/threads.h"
+#include "game/xapi.h"
 
 namespace game {
 
@@ -30,7 +32,7 @@ constexpr uint32_t kCounterLocal = 80;
 int64_t QueryCounter(Guest& g) {
   guest::StackFrame frame(g.ctx, kCounterFrame);
   const uint32_t value = frame.Local(kCounterLocal);
-  g.Call(sub_8259F788, value);  // QueryPerformanceCounter
+  game::xapi::PerformanceCounter(At<guest::be<int64_t>>(value));  // QueryPerformanceCounter
   return *At<guest::be<int64_t>>(value);
 }
 
@@ -54,7 +56,7 @@ void StopwatchConstruct(Guest& g, Stopwatch* watch) {
   watch->frequency = 0;
   guest::StackFrame frame(g.ctx, kCounterFrame);
   const uint32_t value = frame.Local(kCounterLocal);
-  const bool read = g.Call(sub_8259F4E0, value) != 0;  // QueryPerformanceFrequency
+  const bool read = game::xapi::PerformanceFrequency(g, At<guest::be<int64_t>>(value)) != 0;  // QueryPerformanceFrequency
   watch->frequency = *At<guest::be<int64_t>>(value);
   watch->available = read ? 1 : 0;
 }
@@ -144,12 +146,12 @@ constexpr uint32_t kEventFailed = 0x820698DC;       // "Create Failed of Event.\
 
 void EventCreate(Guest& g, GameEvent* event) {
   event->handle = -1;
-  const int32_t handle = int32_t(g.Call(sub_822938C0, 0, 0, 0, 0));  // CreateEvent
+  const int32_t handle = int32_t(threads::CreateEvent(g, 0, 0, 0));  // CreateEvent
   event->handle = handle;
   if (handle == 0 || handle == -1) {
     event->handle = -1;
-    g.Call(sub_82586A00, kSourceLineFormat, kEventSource, 13);  // the debug print
-    g.Call(sub_82586A00, kEventFailed);
+    DebugPrintf(g, kSourceLineFormat, kEventSource, 13);  // the debug print
+    DebugPrintf(g, kEventFailed);
     // The original stops here with a write to address 0.
     *reinterpret_cast<volatile uint32_t*>(guest::Host(0)) = 0;
   }
@@ -159,21 +161,21 @@ uint32_t EventClose(Guest& g, GameEvent* event) {
   if (event->handle == -1) {
     return uint32_t(-1);
   }
-  return g.Call(sub_82292860, int32_t(event->handle));  // CloseHandle
+  return game::files::CloseAnyHandle(g, int32_t(event->handle));  // CloseHandle
 }
 
 uint32_t EventSignal(Guest& g, GameEvent* event) {
   if (event->handle == -1) {
     return uint32_t(-1);
   }
-  return g.Call(sub_8259F898, int32_t(event->handle));  // SetEvent
+  return threads::SetEvent(g, int32_t(event->handle));  // SetEvent
 }
 
 bool EventWait(Guest& g, GameEvent* event, const u32_be* timeout) {
   if (event->handle == -1) {
     return false;
   }
-  return g.Call(sub_82294AC0, int32_t(event->handle), uint32_t(*timeout)) == 0;  // WaitForSingleObject
+  return threads::WaitForObject(g, int32_t(event->handle), uint32_t(*timeout), 0) == 0;  // WaitForSingleObject
 }
 
 // ---- Threads
@@ -204,8 +206,8 @@ uint32_t ThreadBegin(Guest& g, GameThread* thread, uint32_t target, const u32_be
   thread->target = target != 0 ? target : guest::AddressOf(thread);
   thread->processor = *processor;
   thread->priority = *priority;
-  const int32_t handle = int32_t(g.Call(sub_8259F810, 0, 0, kThreadStart, thread,  // CreateThread
-                                        kCreateSuspended, 0));
+  const int32_t handle = int32_t(threads::CreateThread(g, 0, kThreadStart, guest::AddressOf(thread), // CreateThread
+                                        kCreateSuspended, threads::kAnyProcessor, 0));
   thread->handle = handle;
   if (handle == -1) {
     return uint32_t(handle);
@@ -213,25 +215,25 @@ uint32_t ThreadBegin(Guest& g, GameThread* thread, uint32_t target, const u32_be
   // The original indexes a five-word table on its frame: a priority past 4 reads
   // the frame's other words (the game's are 0 to 4); here it's normal.
   const uint32_t index = thread->priority;
-  g.Call(sub_822951D0, handle, index < 5 ? kThreadPriorities[index] : 0);  // SetThreadPriority
-  g.Call(sub_822952A8, int32_t(thread->handle), uint32_t(thread->processor));  // XSetThreadProcessor
-  return g.Call(sub_8259F7D0, int32_t(thread->handle));  // ResumeThread
+  threads::SetThreadPriority(g, handle, index < 5 ? kThreadPriorities[index] : 0);  // SetThreadPriority
+  threads::SetThreadProcessor(g, int32_t(thread->handle), uint32_t(thread->processor));  // XSetThreadProcessor
+  return threads::ResumeThread(g, int32_t(thread->handle));  // ResumeThread
 }
 
 bool ThreadJoin(Guest& g, GameThread* thread, const u32_be* timeout) {
   if (thread->handle == -1) {
     return true;
   }
-  if (g.Call(sub_82294AC0, int32_t(thread->handle), uint32_t(*timeout)) != 0) {  // WaitForSingleObject
+  if (threads::WaitForObject(g, int32_t(thread->handle), uint32_t(*timeout), 0) != 0) {  // WaitForSingleObject
     return false;
   }
-  g.Call(sub_82292860, int32_t(thread->handle));  // CloseHandle
+  game::files::CloseAnyHandle(g, int32_t(thread->handle));  // CloseHandle
   thread->handle = -1;
   return true;
 }
 
 void ThreadSleep(Guest& g, const u32_be* milliseconds) {
-  g.Call(sub_82292F40, uint32_t(*milliseconds));  // Sleep
+  threads::Sleep(g, uint32_t(*milliseconds), 0);  // Sleep
 }
 
 }  // namespace game
@@ -249,163 +251,160 @@ using guest::u32_be;
 }  // namespace
 
 #define SBX_PLATFORM_OBJECTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                      \
-  if (!SBX_GET(native_platform_objects)) {  \
-    __imp__##name(ctx, base);               \
-    return;                                 \
-  }                                         \
+  GUEST_FUNC_PROLOGUE();                    \
   Guest g(ctx, base);
 
 // ---- Stopwatch: r3 the stopwatch
 
-extern "C" REX_FUNC(sub_82572B38) {  // Stopwatch::Stopwatch
+extern "C" GUEST_FUNC(sub_82572B38) {  // Stopwatch::Stopwatch
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572B38)
   Stopwatch* watch = At<Stopwatch>(ctx.r3.u32);
   game::StopwatchConstruct(g, watch);
   ctx.r3.u64 = AddressOf(watch);
 }
 
-extern "C" REX_FUNC(sub_82572BB8) {  // Stopwatch::~Stopwatch
+extern "C" GUEST_FUNC(sub_82572BB8) {  // Stopwatch::~Stopwatch
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572BB8)
   At<Stopwatch>(ctx.r3.u32)->vtable = Stopwatch::kVtable;
 }
 
 // Slot 0, the deleting destructor: r4 the flags.
-extern "C" REX_FUNC(sub_82572FE0) {
+extern "C" GUEST_FUNC(sub_82572FE0) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572FE0)
   const uint32_t watch = ctx.r3.u32;
   At<Stopwatch>(watch)->vtable = Stopwatch::kVtable;
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, watch);  // operator delete
+    game::memory::OperatorDelete(g, watch);  // operator delete
   }
   ctx.r3.u64 = watch;
 }
 
-extern "C" REX_FUNC(sub_82572BC8) {  // Slot 1: Reset
+extern "C" GUEST_FUNC(sub_82572BC8) {  // Slot 1: Reset
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572BC8)
   game::StopwatchReset(g, At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572D08) {  // Slot 2: Resume
+extern "C" GUEST_FUNC(sub_82572D08) {  // Slot 2: Resume
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572D08)
   game::StopwatchResume(g, At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572D78) {  // Slot 3: Pause
+extern "C" GUEST_FUNC(sub_82572D78) {  // Slot 3: Pause
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572D78)
   game::StopwatchPause(g, At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572DE0) {  // Slot 4: StepPaused
+extern "C" GUEST_FUNC(sub_82572DE0) {  // Slot 4: StepPaused
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572DE0)
   game::StopwatchStepPaused(At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572E28) {  // Slot 5: Seconds
+extern "C" GUEST_FUNC(sub_82572E28) {  // Slot 5: Seconds
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572E28)
   ctx.f1.f64 = game::StopwatchSeconds(g, At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572EB0) {  // Slot 6: ElapsedSeconds
+extern "C" GUEST_FUNC(sub_82572EB0) {  // Slot 6: ElapsedSeconds
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572EB0)
   ctx.f1.f64 = game::StopwatchElapsedSeconds(g, At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572F40) {  // Slot 7: LapSeconds
+extern "C" GUEST_FUNC(sub_82572F40) {  // Slot 7: LapSeconds
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572F40)
   ctx.f1.f64 = game::StopwatchLapSeconds(g, At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572FD8) {  // Slot 8: IsPaused
+extern "C" GUEST_FUNC(sub_82572FD8) {  // Slot 8: IsPaused
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572FD8)
   ctx.r3.u64 = At<Stopwatch>(ctx.r3.u32)->paused;
 }
 
-extern "C" REX_FUNC(sub_82572C28) {  // Slot 9: Mark
+extern "C" GUEST_FUNC(sub_82572C28) {  // Slot 9: Mark
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572C28)
   game::StopwatchMark(g, At<Stopwatch>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572C70) {  // Slot 10: SinceMark
+extern "C" GUEST_FUNC(sub_82572C70) {  // Slot 10: SinceMark
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82572C70)
   ctx.f1.f64 = double(game::StopwatchSinceMark(g, At<Stopwatch>(ctx.r3.u32)));
 }
 
 // ---- Events: r3 the event
 
-extern "C" REX_FUNC(sub_82573858) {  // Event::Event
+extern "C" GUEST_FUNC(sub_82573858) {  // Event::Event
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573858)
   GameEvent* event = At<GameEvent>(ctx.r3.u32);
   game::EventCreate(g, event);
   ctx.r3.u64 = AddressOf(event);
 }
 
-extern "C" REX_FUNC(sub_825738F0) {  // Event::~Event
+extern "C" GUEST_FUNC(sub_825738F0) {  // Event::~Event
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_825738F0)
   ctx.r3.u64 = game::EventClose(g, At<GameEvent>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82573908) {  // Event::Signal
+extern "C" GUEST_FUNC(sub_82573908) {  // Event::Signal
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573908)
   ctx.r3.u64 = game::EventSignal(g, At<GameEvent>(ctx.r3.u32));
 }
 
 // Event::Wait: r4 the timeout's address; 1 when signaled.
-extern "C" REX_FUNC(sub_82573920) {
+extern "C" GUEST_FUNC(sub_82573920) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573920)
   ctx.r3.u64 = game::EventWait(g, At<GameEvent>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // ---- Threads: r3 the thread
 
-extern "C" REX_FUNC(sub_82573A18) {  // Thread::Thread
+extern "C" GUEST_FUNC(sub_82573A18) {  // Thread::Thread
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573A18)
   game::ThreadConstruct(At<GameThread>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82573960) {  // Thread::~Thread
+extern "C" GUEST_FUNC(sub_82573960) {  // Thread::~Thread
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573960)
   game::ThreadDestroy(At<GameThread>(ctx.r3.u32));
 }
 
 // Slot 0, the deleting destructor: r4 the flags.
-extern "C" REX_FUNC(sub_82573A48) {
+extern "C" GUEST_FUNC(sub_82573A48) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573A48)
   const uint32_t thread = ctx.r3.u32;
   game::ThreadDestroy(At<GameThread>(thread));
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, thread);  // operator delete
+    game::memory::OperatorDelete(g, thread);  // operator delete
   }
   ctx.r3.u64 = thread;
 }
 
 // The thread owner base's destructor: its vtable.
-extern "C" REX_FUNC(sub_82574130) {
+void game::ThreadOwnerBaseDestruct(uint32_t object) { At<u32_be>(object)[0] = kThreadOwnerBaseVtable; }
+extern "C" GUEST_FUNC(sub_82574130) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82574130)
-  At<u32_be>(ctx.r3.u32)[0] = game::kThreadOwnerBaseVtable;
+  game::ThreadOwnerBaseDestruct(ctx.r3.u32);
 }
 
 // Thread::Begin: r4 the target, r5 the processor's address, r6 the priority's.
-extern "C" REX_FUNC(sub_82573AA8) {
+extern "C" GUEST_FUNC(sub_82573AA8) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573AA8)
   ctx.r3.u64 = game::ThreadBegin(g, At<GameThread>(ctx.r3.u32), ctx.r4.u32,
                                  At<u32_be>(ctx.r5.u32), At<u32_be>(ctx.r6.u32));
 }
 
 // Thread::Join: r4 the timeout's address; 1 once ended.
-extern "C" REX_FUNC(sub_82573970) {
+extern "C" GUEST_FUNC(sub_82573970) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82573970)
   ctx.r3.u64 = game::ThreadJoin(g, At<GameThread>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Thread::Sleep: r4 the milliseconds' address (Sleep, which stays with the system layer).
-extern "C" REX_FUNC(sub_82574140) {
+extern "C" GUEST_FUNC(sub_82574140) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_82574140)
   game::ThreadSleep(g, At<u32_be>(ctx.r4.u32));
 }
 
 // The thread procedure: r3 the thread; its target's virtual 1, then 0.
-extern "C" REX_FUNC(sub_825739E0) {
+extern "C" GUEST_FUNC(sub_825739E0) {
   SBX_PLATFORM_OBJECTS_FALLBACK(sub_825739E0)
   const GameThread* thread = At<GameThread>(ctx.r3.u32);
   g.CallVirtual(At<u32_be>(thread->target), 1);  // the thread's body

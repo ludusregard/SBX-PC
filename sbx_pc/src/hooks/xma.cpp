@@ -116,7 +116,7 @@ void FreeBuffer(StreamState& s) {
 uint32_t Stage(uint8_t* base, StreamState& s) {
   const uint32_t count = std::min(Contiguous(s, s.ring_samples), s.staging_samples);
   if (count) {
-    std::memcpy(REX_RAW_ADDR(s.staging), SamplesAtPosition(s), size_t(count) * s.channels * 2);
+    std::memcpy(GUEST_RAW_ADDR(s.staging), SamplesAtPosition(s), size_t(count) * s.channels * 2);
   }
   return count;
 }
@@ -129,10 +129,10 @@ void Reset(StreamState& s) {
 
 bool Start(uint8_t* base, StreamState& s, uint32_t data, uint32_t size) {
   FreeBuffer(s);
-  // REX_RAW_ADDR, not base + data: the 0xE0000000-0xFFFFFFFF range sits
-  // 4 KB further on in host memory (REX_PHYS_HOST_OFFSET), and SBX's banks
+  // GUEST_RAW_ADDR, not base + data: the 0xE0000000-0xFFFFFFFF range sits
+  // 4 KB further on in host memory (GUEST_PHYS_HOST_OFFSET), and SBX's banks
   // load there (FD8C6800...).
-  const uint8_t* host = REX_RAW_ADDR(data);
+  const uint8_t* host = GUEST_RAW_ADDR(data);
   s.staging_samples = std::max(s.ring_samples, 1u);
   const uint32_t bytes = s.staging_samples * s.channels * 2;
   s.staging = game::memory::AllocateSystemBlock(bytes);
@@ -200,8 +200,8 @@ void OnStream(PPCContext& ctx, uint32_t none, F f) {
 // XmaObject::Create (sub_82445690): r3 stream count, r4 descriptions of 12
 // bytes each (sample rate +0, output ring samples +4, channels +8), r5 flags
 // with bit 0 = contexts made later, r6 out handle.
-extern "C" REX_FUNC(sub_82445690) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445690) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t count = ctx.r3.u32, descriptions = ctx.r4.u32, flags = ctx.r5.u32,
                  out = ctx.r6.u32;
   auto object = std::make_shared<Object>();
@@ -228,8 +228,8 @@ extern "C" REX_FUNC(sub_82445690) {
 }
 
 // XmaObject::Destroy (sub_824458C0)
-extern "C" REX_FUNC(sub_824458C0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_824458C0) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t handle = ctx.r3.u32;
   std::shared_ptr<Object> object;
   {
@@ -252,8 +252,8 @@ extern "C" REX_FUNC(sub_824458C0) {
 
 // XmaObject::ReleaseContexts (sub_82445910) and MakeContexts (sub_824460E0):
 // only the "made" state is kept; sub_82445988 reads it.
-extern "C" REX_FUNC(sub_82445910) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445910) {
+  GUEST_FUNC_PROLOGUE();
   if (auto object = Find(ctx.r3.u32)) {
     std::lock_guard lock(object->mutex);
     object->contexts_made = false;
@@ -261,8 +261,8 @@ extern "C" REX_FUNC(sub_82445910) {
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(sub_824460E0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_824460E0) {
+  GUEST_FUNC_PROLOGUE();
   if (auto object = Find(ctx.r3.u32)) {
     std::lock_guard lock(object->mutex);
     object->contexts_made = true;
@@ -270,15 +270,15 @@ extern "C" REX_FUNC(sub_824460E0) {
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(sub_82445988) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445988) {
+  GUEST_FUNC_PROLOGUE();
   auto object = Find(ctx.r3.u32);
   ctx.r3.u64 = object && object->contexts_made ? 1 : 0;
 }
 
 // XmaObject::SetInputBuffer (sub_82445998): r5 data, r6 size in bytes.
-extern "C" REX_FUNC(sub_82445998) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445998) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t data = ctx.r5.u32, size = ctx.r6.u32;
   OnStream(ctx, kBothInUse, [&](StreamState& s) -> uint32_t {
     if (!s.input) {
@@ -295,8 +295,8 @@ extern "C" REX_FUNC(sub_82445998) {
 }
 
 // (object, stream, address): 1 if a sound at that address is still playing.
-extern "C" REX_FUNC(sub_82445A70) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445A70) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t address = ctx.r5.u32;
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
     return (Valid(s) && s.input == address) || s.pending == address;
@@ -304,28 +304,28 @@ extern "C" REX_FUNC(sub_82445A70) {
 }
 
 // (object, stream): 1 unless both input slots are taken.
-extern "C" REX_FUNC(sub_82445AD0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445AD0) {
+  GUEST_FUNC_PROLOGUE();
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t { return !(Valid(s) && s.pending); });
 }
 
 // (object, stream): 1 if no sound is playing.
-extern "C" REX_FUNC(sub_82445B28) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445B28) {
+  GUEST_FUNC_PROLOGUE();
   OnStream(ctx, 1, [&](StreamState& s) -> uint32_t { return !Valid(s) && !s.pending; });
 }
 
 // (object, stream): samples ready.
-extern "C" REX_FUNC(sub_82445B90) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445B90) {
+  GUEST_FUNC_PROLOGUE();
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
     return s.input ? ReadyCount(s, s.ring_samples) : 0;
   });
 }
 
 // (object, stream, r5 out address): where to read, and the contiguous samples there.
-extern "C" REX_FUNC(sub_82445DC0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445DC0) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t out = ctx.r5.u32;
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
     guest::StoreU32(base, out, s.staging);
@@ -334,8 +334,8 @@ extern "C" REX_FUNC(sub_82445DC0) {
 }
 
 // (object, stream, r5 samples, r6 out address): takes up to that many samples.
-extern "C" REX_FUNC(sub_82445C08) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445C08) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t count = ctx.r5.u32, out = ctx.r6.u32;
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
     guest::StoreU32(base, out, s.staging);
@@ -351,14 +351,14 @@ extern "C" REX_FUNC(sub_82445C08) {
 }
 
 // (object, stream): samples taken so far.
-extern "C" REX_FUNC(sub_82445FF8) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445FF8) {
+  GUEST_FUNC_PROLOGUE();
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t { return s.consumed; });
 }
 
 // XmaObject::ResetStream (sub_82445E68)
-extern "C" REX_FUNC(sub_82445E68) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445E68) {
+  GUEST_FUNC_PROLOGUE();
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
     Reset(s);
     return 0;
@@ -366,15 +366,15 @@ extern "C" REX_FUNC(sub_82445E68) {
 }
 
 // (object, stream): the error status, always 0.
-extern "C" REX_FUNC(sub_82445F30) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445F30) {
+  GUEST_FUNC_PROLOGUE();
   OnStream(ctx, 0, [&](StreamState&) -> uint32_t { return 0; });
 }
 
 // XmaObject::SetLoopData (sub_82445F80): r5 loop data with start bit +0 and
 // end bit +4 (26 bits each), last-frame subframes - 1 +8, start skip +9, count +10.
-extern "C" REX_FUNC(sub_82445F80) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445F80) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t loop = ctx.r5.u32;
   const uint32_t start_bit = guest::LoadU32(base, loop) & 0x3FFFFFF;
   const uint32_t end_bit = guest::LoadU32(base, loop + 4) & 0x3FFFFFF;
@@ -395,8 +395,8 @@ extern "C" REX_FUNC(sub_82445F80) {
 }
 
 // (object, stream, r5 the start's bit offset, r6 subframes to skip).
-extern "C" REX_FUNC(sub_82446088) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82446088) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t bit = ctx.r5.u32 & 0x3FFFFFF, skip = ctx.r6.u32 & 7;
   OnStream(ctx, 0, [&](StreamState& s) -> uint32_t {
     if (!s.custom) {
@@ -408,25 +408,25 @@ extern "C" REX_FUNC(sub_82446088) {
 
 // XmaObject::Lock (sub_824461B0), IsLocked (sub_82446310), Unlock
 // (sub_82446490): nothing to wait for. Unlock decodes ahead.
-extern "C" REX_FUNC(sub_824461B0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_824461B0) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(sub_82446310) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82446310) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.u64 = 1;
 }
 
 // The hardware wait: polled sub_82446310 and reset the XMA hardware after
 // 1/8 s. Nothing to wait for.
-extern "C" REX_FUNC(sub_82446248) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82446248) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(sub_82446490) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82446490) {
+  GUEST_FUNC_PROLOGUE();
   if (auto object = Find(ctx.r3.u32)) {
     std::lock_guard lock(object->mutex);
     for (auto& s : object->streams) {
@@ -438,12 +438,12 @@ extern "C" REX_FUNC(sub_82446490) {
 }
 
 // Reads the XMA registers' context array address at boot; no hardware.
-extern "C" REX_FUNC(sub_82445678) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82445678) {
+  GUEST_FUNC_PROLOGUE();
 }
 
-extern "C" REX_FUNC(sub_82446018) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82446018) {
+  GUEST_FUNC_PROLOGUE();
   // (object, stream, r5 out): the input buffer's address, read offset and
   // word 1's low 3 bits. Called by the flush (sub_824539F0); no input
   // position is kept, so zeros.

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "game/guest_types.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -33,5 +35,10 @@ bool Shuffle();
 
 // --custom_music_log, for xma.cpp's messages.
 bool Logging();
+
+// Bgm::Load: `name` the bank's, swapped when the game's pick is blocked; `caller` the original
+// call's return address, which tells the music's category. Returns what the original leaves in
+// r3 (sub_82106540)
+uint32_t LoadBgm(guest::Guest& g, uint32_t kind, uint32_t name, uint32_t flag, uint32_t caller);
 
 }  // namespace custom_music

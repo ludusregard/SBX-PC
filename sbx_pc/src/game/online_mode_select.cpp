@@ -1,17 +1,20 @@
-// The online mode's mode select (NetModeSelect, --native_online_screens): the
+// The online mode's mode select (NetModeSelect): the
 // battle (the session menus) or the time attack, with the sign-in and the
 // multiplayer check first. UI movie 35; page 0 the menu, 2 leaving, 4 the
 // battle's checks, 5 the time attack's, 6 and 7 the sign-in waits, 8 back to
 // the title.
 
+#include "game/network.h"
 #include "game/online_mode.h"
 
 #include "game/input.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
+#include "game/system_library.h"
 #include "game/type2_screens.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
+#include "hooks/autosave.h"
 
 namespace game {
 
@@ -66,7 +69,7 @@ UiMovie* Movie() { return online_mode::Movie(kMovie); }
 
 // The menu player's profile is signed in, with a storage device.
 bool SignedIn(Guest& g) {
-  if (g.Call(sub_8228CDD0, 0u) == 0) {  // SaveGame::DeviceState
+  if (hooks::SaveGameDeviceState(g, 0u) == 0) {
     return false;
   }
   const uint32_t shift = Global(kPlayerEntryIndex) & 63;
@@ -77,7 +80,7 @@ bool SignedIn(Guest& g) {
 // Xbox Live: XUserCheckPrivilege (the game's wrapper, sub_8214DC90) of the
 // menu player's multiplayer privilege.
 uint32_t CheckMultiplayer(Guest& g) {
-  return g.Call(sub_8214DC90, Global(kPlayerEntryIndex), kMultiplayerPrivilege);
+  return network::CheckPrivilege(g, Global(kPlayerEntryIndex), kMultiplayerPrivilege);
 }
 
 // Messages 39, 40 and 41 (the sign-in question's yes, no and cancel): the
@@ -117,7 +120,7 @@ void SignInWait(Guest& g, int32_t next_page) {
     return;
   }
   if (state->sign_in_shown == 0) {
-    g.Call(sub_82292D00, 1u, 2u);  // Xbox Live: XShowSigninUI
+    system_library::ShowSignIn(1u, 2u);  // Xbox Live: XShowSigninUI
     State()->sign_in_shown = 1;
     return;
   }
@@ -546,108 +549,108 @@ MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>
 }  // namespace
 
 // The handlers: r3 the screen, r4 the dispatcher.
-extern "C" REX_FUNC(sub_82279470) {
+extern "C" GUEST_FUNC(sub_82279470) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279470)
   game::OnSignInYes();
 }
 
-extern "C" REX_FUNC(sub_822794A8) {
+extern "C" GUEST_FUNC(sub_822794A8) {
   SBX_ONLINE_MODE_FALLBACK(sub_822794A8)
   game::OnSignInNo();
 }
 
-extern "C" REX_FUNC(sub_822794C8) {
+extern "C" GUEST_FUNC(sub_822794C8) {
   SBX_ONLINE_MODE_FALLBACK(sub_822794C8)
   game::OnDialogClosed();
 }
 
 // OpenMovie (state 1): UiMovies::Open of the screen's movie; its r3 returned.
-extern "C" REX_FUNC(sub_82279568) {
+extern "C" GUEST_FUNC(sub_82279568) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279568)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::ModeSelectWords::kMovie, game::ModeSelectWords::kAsset);
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::ModeSelectWords::kMovie, game::ModeSelectWords::kAsset);
 }
 
 // The pages' inputs: r3 the dispatcher, r4 the screen.
-extern "C" REX_FUNC(sub_82279578) {
+extern "C" GUEST_FUNC(sub_82279578) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279578)
   game::SignInWait(g, 5);
 }
 
-extern "C" REX_FUNC(sub_82279700) {
+extern "C" GUEST_FUNC(sub_82279700) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279700)
   game::SignInWait(g, 4);
 }
 
-extern "C" REX_FUNC(sub_82279888) {
+extern "C" GUEST_FUNC(sub_82279888) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279888)
   game::Create(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822799A8) {
+extern "C" GUEST_FUNC(sub_822799A8) {
   SBX_ONLINE_MODE_FALLBACK(sub_822799A8)
   game::Destroy(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82279A48) {
+extern "C" GUEST_FUNC(sub_82279A48) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279A48)
   game::WaitForMovie(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82279AB8) {
+extern "C" GUEST_FUNC(sub_82279AB8) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279AB8)
   game::Open(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82279B48) {
+extern "C" GUEST_FUNC(sub_82279B48) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279B48)
   game::MenuPage(g);
 }
 
-extern "C" REX_FUNC(sub_82279C98) {
+extern "C" GUEST_FUNC(sub_82279C98) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279C98)
   game::Close(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82279D00) {
+extern "C" GUEST_FUNC(sub_82279D00) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279D00)
   const uint32_t leftover = *At<u32_be>(ctx.r1.u32 - 16);
   game::Closed(ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32), leftover);
 }
 
-extern "C" REX_FUNC(sub_82279DB0) {
+extern "C" GUEST_FUNC(sub_82279DB0) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279DB0)
   game::Leave(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82279E60) {
+extern "C" GUEST_FUNC(sub_82279E60) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279E60)
   game::LeavePage(DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82279EE0) {
+extern "C" GUEST_FUNC(sub_82279EE0) {
   SBX_ONLINE_MODE_FALLBACK(sub_82279EE0)
   game::BattlePage(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227A028) {
+extern "C" GUEST_FUNC(sub_8227A028) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227A028)
   game::TimeAttackPage(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227A168) {
+extern "C" GUEST_FUNC(sub_8227A168) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227A168)
   game::BackPage(DispatcherAt(ctx.r3.u32));
 }
 
 // SetUp (from Start).
-extern "C" REX_FUNC(sub_8227A1D0) {
+extern "C" GUEST_FUNC(sub_8227A1D0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227A1D0)
   game::SetUp(g);
 }
 
 // The transitions: r3 the pages' started word; r3 returned, 1 once done.
 #define SBX_MODE_SELECT_STEP(name, step)                              \
-  extern "C" REX_FUNC(name) {                                         \
+  extern "C" GUEST_FUNC(name) {                                       \
     SBX_ONLINE_MODE_FALLBACK(name)                                    \
     ctx.r3.u64 = game::step(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;       \
   }
@@ -659,27 +662,27 @@ SBX_MODE_SELECT_STEP(sub_8227A628, ShowCursor)
 SBX_MODE_SELECT_STEP(sub_8227A870, MoveCursor)
 
 // SetCursorY: r3 the y.
-extern "C" REX_FUNC(sub_8227A6C8) {
+extern "C" GUEST_FUNC(sub_8227A6C8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227A6C8)
   game::ModeSelectSetCursorY(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8227A738) {
+extern "C" GUEST_FUNC(sub_8227A738) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227A738)
   game::PageInput(g, DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227A7F0) {
+extern "C" GUEST_FUNC(sub_8227A7F0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227A7F0)
   game::Start(g);
 }
 
-extern "C" REX_FUNC(sub_8227A9D8) {
+extern "C" GUEST_FUNC(sub_8227A9D8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227A9D8)
   game::Tick(g);
 }
 
-extern "C" REX_FUNC(sub_8227AB70) {
+extern "C" GUEST_FUNC(sub_8227AB70) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227AB70)
   game::ModeSelectInitStates(g, ScreenAt(ctx.r3.u32));
 }

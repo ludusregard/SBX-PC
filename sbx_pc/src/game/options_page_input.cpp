@@ -1,9 +1,10 @@
 // The options screen's page input (Options::Draw's pages 1 to 8): each
 // page's cursor, its left and right changes, accept and back; the screen's
-// start, the sound page's step and the button clash checks
-// (--native_front_end, defined in title_screen.cpp). Update's steps are in
+// start, the sound page's step and the button clash checks.
+// Update's steps are in
 // options_page_steps.cpp.
 
+#include "game/menu_sounds.h"
 #include "game/options_pages.h"
 
 #include "base/settings.h"
@@ -13,10 +14,10 @@
 #include "game/menu.h"
 #include "game/options_load_save.h"
 #include "game/race_screens.h"
+#include "renderer/buffers.h"
 
 #include <cstddef>
 
-SBX_SETTING_DECLARE(bool, native_front_end);
 
 namespace {
 
@@ -30,7 +31,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_front_end); }
 
 u32_be& Global(uint32_t address) { return *At<u32_be>(address); }
 OptionsScreen* Options() { return At<OptionsScreen>(Global(game::kOptionsScreen)); }
@@ -84,10 +84,10 @@ constexpr size_t kDefaultAnalog = 38;
 // SoundOptions::SetEffectsVolume and SetMusicVolume (menu_sounds.cpp): the
 // level as a signed byte.
 void SetEffectsVolume(Guest& g, int32_t level) {
-  g.Call(sub_821B80C8, int32_t(int8_t(level)));
+  game::SetEffectsVolumeSetting(g, int32_t(int8_t(level)));
 }
 void SetMusicVolume(Guest& g, int32_t level) {
-  g.Call(sub_821B8198, int32_t(int8_t(level)));
+  game::SetMusicVolumeSetting(g, int32_t(int8_t(level)));
 }
 
 // The audio manager's StopCue (slot 13), handed the bank and cue as words
@@ -627,19 +627,15 @@ void ScreenReenter(FrontEndScreen* screen) {
 // ---- Adapters
 
 #define SBX_OPTIONS_INPUT_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);                    \
   (void)g;
 
 // Draw's pages: r3 the dispatcher, unread.
 #define SBX_OPTIONS_PAGE(name, call) \
-  extern "C" REX_FUNC(name) {  \
+  extern "C" GUEST_FUNC(name) {      \
     SBX_OPTIONS_INPUT_FALLBACK(name) \
-    call;                               \
+    call;                            \
   }
 SBX_OPTIONS_PAGE(sub_821BF7C0, game::OptionsHudPage(g))        // Options::HudPage (page 1)
 SBX_OPTIONS_PAGE(sub_821BF9E8, game::SoundPage(g))        // Options::SoundPage (page 2)
@@ -652,28 +648,28 @@ SBX_OPTIONS_PAGE(sub_821C08E8, game::AnalogPage2P(g))     // Options::AnalogPage
 #undef SBX_OPTIONS_PAGE
 
 // Options::Start: r3 the machine (unread), r4 the dispatcher.
-extern "C" REX_FUNC(sub_821BF6A8) {
+extern "C" GUEST_FUNC(sub_821BF6A8) {
   SBX_OPTIONS_INPUT_FALLBACK(sub_821BF6A8)
   game::OptionsStart(g, At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // ScreenMachine::Reenter: r3 the machine.
-extern "C" REX_FUNC(sub_821BA140) {
+extern "C" GUEST_FUNC(sub_821BA140) {
   SBX_OPTIONS_INPUT_FALLBACK(sub_821BA140)
   game::ScreenReenter(At<game::FrontEndScreen>(ctx.r3.u32));
 }
 
 // Options::StepSound, HasButtonClash and ControllerOptions::HasButtonClash:
 // answers in r3.
-extern "C" REX_FUNC(sub_821BCB00) {
+extern "C" GUEST_FUNC(sub_821BCB00) {
   SBX_OPTIONS_INPUT_FALLBACK(sub_821BCB00)
   ctx.r3.u64 = game::StepSound() ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_821B8D50) {
+extern "C" GUEST_FUNC(sub_821B8D50) {
   SBX_OPTIONS_INPUT_FALLBACK(sub_821B8D50)
   ctx.r3.u64 = game::HasButtonClash() ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_821B99E8) {
+extern "C" GUEST_FUNC(sub_821B99E8) {
   SBX_OPTIONS_INPUT_FALLBACK(sub_821B99E8)
   ctx.r3.u64 = game::HasControllerButtonClash() ? 1 : 0;
 }

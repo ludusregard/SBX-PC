@@ -1,4 +1,4 @@
-// The type 2 mode's hub (the garage's top menu, --native_type2_modes): its
+// The type 2 mode's hub (the garage's top menu): its
 // machine, the menu, the unlock and record notices with their images, the
 // status line and the car on the stand. Its pages, menu cursor and data are
 // globals its Create allocates; UI movie 0 shows it.
@@ -10,14 +10,19 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/archive.h"
 #include "game/car_spec.h"
 #include "game/data_tables.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
+#include "game/model.h"
 #include "game/physics.h"
+#include "game/save_interface.h"
+#include "game/type67_modes.h"
 #include "game/vehicle.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
@@ -26,8 +31,12 @@
 #include "game/type2_screens.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
-
-SBX_SETTING_DECLARE(bool, native_type2_modes);
+#include "game/ui_movie_text.h"
+#include "game/xapi.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "renderer/resource_hooks.h"
+#include "subtick/per_frame_logic.h"
 
 namespace {
 
@@ -36,7 +45,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type2_modes); }
 
 constexpr uint32_t kFadeInPasses = 0x82001BE4;   // Read-only.
 constexpr uint32_t kFadeOutPasses = 0x82001BE8;  // Read-only.
@@ -169,7 +177,7 @@ using game::PlayAnimation;
 // UiMovie::SetText (sub_8211C3C8) on a scene's child with at most one argument.
 void SetText(Guest& g, UiMovie* movie, int32_t scene, int32_t child, uint32_t string,
              uint64_t argument = 0) {
-  g.Call(sub_8211C3C8, movie, scene, child, string, argument);
+  UiMovieSetText(g, movie, scene, child, string, argument);
 }
 
 using game::SetPictureFrame;
@@ -177,15 +185,15 @@ using game::SetPictureFrame;
 // UiMovie::RevealText (sub_8211DA40): the text's next page shown; false when
 // there was none. HasMoreText (sub_8211DA98).
 bool RevealText(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  return g.Call(sub_8211DA40, movie, scene, child) != 0;
+  return UiMovieRevealText(g, movie, scene, child) != 0;
 }
 bool HasMoreText(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  return g.Call(sub_8211DA98, movie, scene, child) != 0;
+  return UiMovieHasMoreText(g, movie, scene, child) != 0;
 }
 
 // DataTables::Entry56 (sub_821172F8), and the unlock entry's fields.
 const DataEntry56* DataEntry(Guest& g, uint32_t table, int32_t entry) {
-  return At<DataEntry56>(g.Call(sub_821172F8, table, entry));
+  return game::DataTableEntry56(table, entry);
 }
 int32_t NextPageOffset(const DataEntry56* entry) { return int32_t(entry->unknown_4[1]); }
 uint32_t TitleString(const DataEntry56* entry) { return entry->unknown_4[2]; }
@@ -208,7 +216,7 @@ void AskQuestion(Guest& g, uint32_t title, uint32_t row) {
 // The selected garage car of player 0 copied to `to` (memcpy, 1,964 bytes).
 void CopySelectedCar(Guest& g, uint32_t to) {
   SavedCar& car = SaveDataOf(0)->garage.Selected();
-  g.Call(sub_8258CB90, to, AddressOf(&car), uint32_t(sizeof(SavedCar)));  // memcpy
+  renderer::Memcpy(g, to, AddressOf(&car), uint32_t(sizeof(SavedCar)));  // memcpy
 }
 
 // A saved car's id (its first bytes are a car object's).
@@ -216,7 +224,7 @@ uint32_t SavedCarId(uint32_t saved_car) { return At<Car>(saved_car)->car_id; }
 
 // CarModels::BlockOf (sub_82158AD0) of a saved car's model.
 uint32_t ModelBlockOf(Guest& g, uint32_t saved_car) {
-  return g.Call(sub_82158AD0, SavedCarId(saved_car));
+  return game::CarModelBlock(SavedCarId(saved_car));
 }
 
 // ---- The images
@@ -239,12 +247,13 @@ void ImageLoaded(Guest& g, uint32_t buffer, EventImage* image) {
   };
   guest::StackFrame frame(g.ctx, 144);
   image->unknown_12 = AllocPages(g, kXPRBytes);
-  g.Call(sub_8257C880, uint32_t(image->unknown_12), buffer);  // XPR::Create
+  texture_library::CreateXpr(g, At<game::XPR>(uint32_t(image->unknown_12)), buffer);  // XPR::Create
   image->texture = AllocPages(g, kTextureBytes);
-  const uint32_t texture = g.Call(sub_8257CA30, uint32_t(image->unknown_12), 0u);  // XPR::GetTexture
+  const uint32_t texture = game::XprGetTexture(At<game::XPR>(uint32_t(image->unknown_12)), 0u);  // XPR::GetTexture
   At<TextureRecord>(image->texture)->texture = texture;
-  g.Call(sub_822A3160, uint32_t(At<TextureRecord>(image->texture)->texture), 0u,
-         frame.Local(80));  // Texture::GetLevelDesc
+  renderer::device::GetTextureLevelDesc(
+      At<renderer::device::TextureHeader>(uint32_t(At<TextureRecord>(image->texture)->texture)), 0u,
+      At<renderer::device::SurfaceDescription>(frame.Local(80)));  // Texture::GetLevelDesc
   const LevelDesc* desc = At<LevelDesc>(frame.Local(80));
   At<TextureRecord>(image->texture)->width = desc->width;
   At<TextureRecord>(image->texture)->height = desc->height;
@@ -252,12 +261,16 @@ void ImageLoaded(Guest& g, uint32_t buffer, EventImage* image) {
   image->loaded = 1;
 }
 
+}  // namespace
+
 // Type2Hub::FreeImage
-void FreeImage(Guest& g, EventImage* image) {
+void game::Type2HubFreeImage(Guest& g, EventImage* image) {
   image->loaded = 0;
   FreePages(g, image->texture);
   FreePages(g, image->unknown_12);
 }
+
+namespace {
 
 // Type2Hub::FreeImages: both lists emptied from the last.
 void FreeImages(Guest& g, HubData* data) {
@@ -265,7 +278,7 @@ void FreeImages(Guest& g, HubData* data) {
     while (list->count != 0) {
       list->count = list->count - 1;
       const uint32_t image = list->images[list->count];
-      FreeImage(g, At<EventImage>(image));
+      game::Type2HubFreeImage(g, At<EventImage>(image));
       FreePages(g, image);
     }
   }
@@ -285,9 +298,9 @@ bool ImagesLoaded(const EventImageList* list) {
 // record added to the list, the archive's load.
 void LoadImageFile(Guest& g, EventImageList* list, uint32_t asset, int32_t index) {
   constexpr uint32_t kRecordBytes = 16;
-  const uint32_t size = g.Call(sub_820A0860, asset);  // Archive::AssetSize
+  const uint32_t size = ArchiveAssetSize(asset);  // Archive::AssetSize
   const uint32_t buffer = AllocPages(g, size);
-  g.Call(sub_82293CF8, buffer, 0u, size);  // XMemSet
+  game::xapi::FillMemory(buffer, 0u, size);  // XMemSet
   const uint32_t record = AllocPages(g, kRecordBytes);
   EventImage* image = At<EventImage>(record);
   image->index = uint32_t(index);
@@ -296,7 +309,7 @@ void LoadImageFile(Guest& g, EventImageList* list, uint32_t asset, int32_t index
   image->unknown_12 = 0;
   list->images[list->count] = record;
   list->count = list->count + 1;
-  g.Call(sub_8209DF80, asset, buffer, kImageLoaded, record, 0u, 0u);  // Archive::Load
+  ArchiveLoad(g, asset, buffer, kImageLoaded, record, 0u, 0u);  // Archive::Load
 }
 
 // Type2Hub::LoadNoticeImage
@@ -430,11 +443,11 @@ void SetUpStatus(Guest& g) {
   UiMovie* movie = FindMovie(kHubMovie);
   SaveData* save = SaveDataOf(0);
   const int32_t day = save->day;
-  g.Call(sub_8211DAF0, movie, kStatusScene, 6, AddressOf(&save->unknown_8));  // SetChildNameText
-  g.Call(sub_8211C908, movie, kStatusScene, 9, uint64_t(uint32_t(save->unknown_6116)));  // SetNumberText
+  UiMovieSetChildNameText(g, movie, kStatusScene, 6, AddressOf(&save->unknown_8));
+  UiMovieSetNumberText(g, movie, kStatusScene, 9, uint64_t(uint32_t(save->unknown_6116)));
   SetText(g, movie, kStatusScene, 13, kNumberString, uint64_t(uint32_t(day > kMaxDay ? kMaxDay : day)));
   SetPictureFrame(UiMovieFindNode(movie, kStatusScene, 11), uint32_t(day % 7));
-  g.Call(sub_82176E38, Stage(), 1u);  // GarageStage::SetPlates
+  game::GarageStageSetPlates(Stage(), 1u);  // GarageStage::SetPlates
   Data()->status_set = 1;
   Data()->to_title = 0;
   Data()->stand_ready = 0;
@@ -479,8 +492,8 @@ void FillMenu(Guest& g) {
     SetText(g, movie, kRowScene, int32_t(5 + i), kRowStrings[i]);
   }
   const int32_t row = Menu()->row;
-  g.Call(sub_8211C740, movie, kDescriptionScene, 0u, 1u);  // UiMovie::ScrollText
-  g.Call(sub_8211C7C8, movie, kDescriptionScene, 0u);      // UiMovie::RestartScroll
+  UiMovieScrollText(g, movie, kDescriptionScene, 0u, 1u);
+  UiMovieRestartTextScroll(g, movie, kDescriptionScene, 0u);      // UiMovie::RestartScroll
   uint32_t description = kDescriptionString + uint32_t(row);
   if (row == 2 && Data()->uses_car0_parts != 0) {
     description = kNoPartsString2;
@@ -502,7 +515,7 @@ void FillPlayerRecord(Guest& g) {
   guest::StackFrame frame(g.ctx, 6176);
   UserInfoData* record = At<UserInfoData>(Global(kUserInfoData));
   SaveData* save = SaveDataOf(0);
-  g.Call(sub_8258CB90, frame.Local(96), AddressOf(&save->stats), uint32_t(sizeof(SaveStats)));  // memcpy
+  renderer::Memcpy(g, frame.Local(96), AddressOf(&save->stats), uint32_t(sizeof(SaveStats)));  // memcpy
   const SaveStats* stats = At<SaveStats>(frame.Local(96));
   record->counts[0] = uint32_t(int32_t(stats->wins));
   record->counts[1] = uint32_t(int32_t(stats->unknown_14));
@@ -519,8 +532,7 @@ void FillPlayerRecord(Guest& g) {
   record->distances[1] = float(stats->pairs_5880[3].unknown_0);
   record->count_36 = uint32_t(TruncateToInt32(float(stats->distance_5992)));
   record->number_40 = uint32_t(int32_t(stats->points));
-  const PlayTime* time =
-      At<PlayTime>(g.Call(sub_82110928, frame.Local(80), AddressOf(&save->stats)));  // PlayTime::Add
+  const PlayTime* time = game::PlayTimeAdd(At<game::PlayTime>(frame.Local(80)), &save->stats);  // PlayTime::Add
   record->play_time = *time;
   record->pair[0] = uint32_t(int32_t(int16_t(save->garage.list.count)));
   record->pair[1] = save->garage.unknown_98412;
@@ -542,13 +554,14 @@ void FillSpecSheet(Guest& g, uint32_t saved_car) {
   SpecSheetData* sheet = At<SpecSheetData>(Global(kSpecSheetData));
   Car* car = At<Car>(frame.Local(1152));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, frame.Local(1152), saved_car, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, frame.Local(1152), saved_car, SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
   const SpecBlock2& spec = car->setup.block2;  // Car::GetSpecSheet
   CarData* data = At<CarData>(AddressOf(sheet->car_data));
   SetUpCarData(g, data, car);
   PowerCurve* curve = At<PowerCurve>(frame.Local(80));
-  g.Call(sub_820CE598, frame.Local(80), AddressOf(data->drivetrain));  // PowerCurve::FromEngine
+  PowerCurveForEngine(g, At<PowerCurve>(frame.Local(80)),
+                      data->drivetrain);  // PowerCurve::FromEngine
   PowerCurveShift(g, curve, 0);
   g.ctx.fpscr.disableFlushMode();
   const SavedCar* saved = At<SavedCar>(saved_car);
@@ -586,10 +599,10 @@ void PutCarOnStand(Guest& g, uint32_t saved_car) {
   guest::StackFrame frame(g.ctx, 4000);
   Car* car = At<Car>(frame.Local(80));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, frame.Local(80), saved_car, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, frame.Local(80), saved_car, SavedCar::kCarBytes);  // memcpy
   car->unknown_3888 = car->unknown_3888 | kOnStand;
   RefreshCar(g, *car);
-  g.Call(sub_8217DC40, Stage(), frame.Local(80), -1);  // GarageStage::SetCar
+  game::GarageStageSetCar(g, Stage(), frame.Local(80), -1);  // GarageStage::SetCar
 }
 
 // Type2Hub::ShowBusy and HideBusy: the busy marker's animations.
@@ -641,7 +654,7 @@ bool ShowCursor(Guest& g, u32_be* started) {
       LoopLastStarted(g, movie);
     }
     PlayAnimation(g, movie, kCursorScene, 1);
-    g.Call(sub_8211DF98, movie, kCursorScene, 1);  // UiMovie::Loop
+    UiMovieLoop(movie, kCursorScene, 1);
     if (Data()->uses_car0_parts != 0) {
       SetNodeColor(g, movie, kRowScene, 6, 2);
       SetNodeColor(g, movie, kRowScene, 7, 2);
@@ -654,7 +667,7 @@ bool ShowCursor(Guest& g, u32_be* started) {
 
 // UiMovie::Finish (sub_8211DFF8) of one of a scene's animations.
 void FinishScene(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, scene, animation);
+  UiMovieFinish(g, movie, scene, animation);
 }
 
 // The menu's row list placed at its top or bottom.
@@ -685,7 +698,7 @@ bool MoveCursor(Guest& g, u32_be* started) {
       PlayNamed(g, movie, 40, 1, 1);
       FinishNamed(g, movie, 40);
     } else {
-      g.Call(sub_8211DB38, movie, kRowScene, Menu()->row + 2, 1u, 0u, 0u, 0u);  // UiMovie::Play
+      UiMoviePlay(g, movie, kRowScene, Menu()->row + 2, 1u, 0u, 0u, 0u);
       LoopLastStarted(g, movie);
     }
     FinishScene(g, movie, kRowScene, kScrollDown);
@@ -706,7 +719,7 @@ bool MoveCursor(Guest& g, u32_be* started) {
       }
     }
     const int32_t new_item = Menu()->row + 1;
-    g.Call(sub_8211C740, movie, kDescriptionScene, 0u, 1u);  // UiMovie::ScrollText
+    UiMovieScrollText(g, movie, kDescriptionScene, 0u, 1u);
     uint32_t description = kDescriptionString + uint32_t(new_item);
     if (new_item == 2 && Data()->uses_car0_parts != 0) {
       description = kNoPartsString1;
@@ -714,7 +727,7 @@ bool MoveCursor(Guest& g, u32_be* started) {
       description = kNoPartsString2;
     }
     SetText(g, movie, kDescriptionScene, 0, description);
-    g.Call(sub_8211C7C8, movie, kDescriptionScene, 0u);  // UiMovie::RestartScroll
+    UiMovieRestartTextScroll(g, movie, kDescriptionScene, 0u);  // UiMovie::RestartScroll
     *started = 1;
   }
   RunUiMovie(g, movie);
@@ -735,20 +748,22 @@ bool Back(Guest& g, u32_be* started) {
     Menu()->previous_row = kLastRow;
     FinishScene(g, movie, kRowScene, row + 2);
     PlayAnimation(g, movie, kRowScene, kQuitAnimation);
-    g.Call(sub_8211DF98, movie, kRowScene, kQuitAnimation);  // UiMovie::Loop
+    UiMovieLoop(movie, kRowScene, kQuitAnimation);
     FinishScene(g, movie, kRowScene, 13);
     FinishScene(g, movie, kRowScene, 12);
     PlaceRows(movie, kRowsBottom);
     SetText(g, movie, kDescriptionScene, 0, kQuitDescription);
-    g.Call(sub_8211C7C8, movie, kDescriptionScene, 0u);  // UiMovie::RestartScroll
+    UiMovieRestartTextScroll(g, movie, kDescriptionScene, 0u);  // UiMovie::RestartScroll
     *started = 1;
   }
   RunUiMovie(g, movie);
   return true;
 }
 
+}  // namespace
+
 // Transition3: the fade out.
-bool FadeOut(Guest& g, u32_be* started) {
+bool game::Type2HubFadeOut(Guest& g, u32_be* started) {
   UiMovie* movie = FindMovie(kHubMovie);
   if (*started == 0) {
     ScreenFadesFadeOut(*At<i32_be>(kFadeOutPasses), 0, 0, 0, 0);
@@ -757,6 +772,8 @@ bool FadeOut(Guest& g, u32_be* started) {
   RunUiMovie(g, movie);
   return FadesDone();
 }
+
+namespace {
 
 // Transition4: back from another screen, faded in.
 bool FadeBackIn(Guest& g, u32_be* started) {
@@ -867,7 +884,7 @@ bool NextPageOut(Guest& g, u32_be* started) {
 }
 
 constexpr TransitionStep kTransitions[] = {
-    FadeInMenu,       ShowCursor,        MoveCursor,       FadeOut,     FadeBackIn,
+    FadeInMenu,       ShowCursor,        MoveCursor,       game::Type2HubFadeOut, FadeBackIn,
     FadeInNotice,     NoticesDone,       MenuAfterNotices, NextUnlockFadeIn,
     NextUnlockFadeOut, NextPageIn,       NextPageOut,      Back,
 };
@@ -1075,8 +1092,8 @@ void OpenHubMovie(Guest& g) {
     CopySelectedCar(g, frame.Local(80));
     block = ModelBlockOf(g, frame.Local(80));
   }
-  g.Call(sub_8217DB98, Stage(), block, 1u);  // GarageStage::MakeModel
-  g.Call(sub_8211E9C8, kHubMovie, kHubAsset);  // UiMovies::Open
+  game::GarageStageMakeModel(g, Stage(), block, 1u);  // GarageStage::MakeModel
+  UiMoviesOpen(g, kHubMovie, kHubAsset);
   LoadNoticeImages(g);
 }
 
@@ -1123,7 +1140,7 @@ void UpdateHub(Guest& g) {
       FinishTransition(Pages());
     }
   }
-  const bool busy = g.Call(sub_82177C30, Stage()) != 0;  // GarageStage::IsBusy
+  const bool busy = game::GarageStageIsBusy(g, Stage()) != 0;  // GarageStage::IsBusy
   if (Data()->busy_shown == 0) {
     if (busy) {
       ShowBusy(g);
@@ -1137,15 +1154,15 @@ void UpdateHub(Guest& g) {
     return;
   }
   if (Data()->stand_ready != 0) {
-    g.Call(sub_8217DD48, Stage(), 0u, 1u);  // GarageStage::Draw
+    subtick::PerFrameLogic_GarageStageStep(g, AddressOf(Stage()), 0u, 1u);  // GarageStage::Draw
     return;
   }
   CopySelectedCar(g, frame.Local(160));
   const uint32_t block = ModelBlockOf(g, frame.Local(160));
-  Data()->stand_ready = g.Call(sub_8217D768, Stage(), block);  // GarageStage::ReloadModel
+  Data()->stand_ready = game::GarageStageReloadModel(g, Stage(), block);  // GarageStage::ReloadModel
   if (Data()->stand_ready != 0) {
     PutCarOnStand(g, frame.Local(160));
-    g.Call(sub_8217DFF0, Stage(), kCarOnStand);  // GarageStage::Command
+    game::GarageStageCommand(g, Stage(), kCarOnStand);  // GarageStage::Command
   }
 }
 
@@ -1160,7 +1177,7 @@ void BackToMenu() {
 void LeaveForTitle(Guest& g) {
   *At<u32_be>(kTitleOpened) = 0;
   StartTransition(Pages(), kFadeOut, kNoPage, kChoosePage);
-  g.Call(sub_82112988, SaveDataOf(0));  // PlayTime::Update
+  game::PlayTimeUpdate(SaveDataOf(0));  // PlayTime::Update
 }
 
 // Type2Hub::OnDialogDone (5, 42): by the question and its answer. The quit
@@ -1316,6 +1333,14 @@ void Type2HubSelectCarSettings() {
   Data()->status_set = 1;
 }
 
+bool Type2HubFirstImagesLoaded(uint32_t hub) {
+  return ImagesLoaded(&At<HubData>(hub)->first_images);
+}
+
+bool Type2HubSecondImagesLoaded(uint32_t hub) {
+  return ImagesLoaded(&At<HubData>(hub)->second_images);
+}
+
 // Type2Hub::Resume: after the mode's interrupt, the record's notice when one
 // waits.
 void Type2HubResume() {
@@ -1331,16 +1356,12 @@ void Type2HubResume() {
 }  // namespace game
 
 #define SBX_TYPE2_HUB_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // A machine's handler: r3 the machine, r4 the mode's dispatcher.
 #define SBX_HUB_HANDLER(name, body)                                                      \
-  extern "C" REX_FUNC(name) {                                                            \
+  extern "C" GUEST_FUNC(name) {                                                          \
     SBX_TYPE2_HUB_FALLBACK(name)                                                         \
     [[maybe_unused]] FrontEndScreen* machine = At<FrontEndScreen>(ctx.r3.u32);           \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r4.u32);  \
@@ -1349,7 +1370,7 @@ void Type2HubResume() {
 
 // A transition: r3 the started word; answers done.
 #define SBX_HUB_TRANSITION(name, function)                     \
-  extern "C" REX_FUNC(name) {                                  \
+  extern "C" GUEST_FUNC(name) {                                \
     SBX_TYPE2_HUB_FALLBACK(name)                               \
     ctx.r3.u64 = function(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;  \
   }
@@ -1367,12 +1388,12 @@ SBX_HUB_HANDLER(sub_8218B7D8, ReenterHub(machine))
 SBX_HUB_HANDLER(sub_8218B868, FillPlayerRecord(g))
 // Type2Hub::PutCarOnStand: r3 the saved car.
 SBX_HUB_HANDLER(sub_8218B980, PutCarOnStand(g, ctx.r3.u32))
-extern "C" REX_FUNC(sub_8218B9F0) {
+extern "C" GUEST_FUNC(sub_8218B9F0) {
   SBX_TYPE2_HUB_FALLBACK(sub_8218B9F0)
   ctx.r3.u64 = NextNotice(g);
 }
 SBX_HUB_HANDLER(sub_8218BAE0, MarkNoticeImages(g))
-extern "C" REX_FUNC(sub_8218BB98) {
+extern "C" GUEST_FUNC(sub_8218BB98) {
   SBX_TYPE2_HUB_FALLBACK(sub_8218BB98)
   ctx.r3.u64 = NextRecordNotice() ? 1 : 0;
 }
@@ -1386,13 +1407,13 @@ SBX_HUB_HANDLER(sub_8218BFC8, DestroyHub(g, machine))
 SBX_HUB_HANDLER(sub_8218C060, LoadNoticeImages(g))
 // Type2Hub::ImagesLoadedA and B: r3 the data. Also called by
 // hooks/post_race.cpp's PostRace::Check.
-extern "C" REX_FUNC(sub_8218C0F8) {
+extern "C" GUEST_FUNC(sub_8218C0F8) {
   SBX_TYPE2_HUB_FALLBACK(sub_8218C0F8)
-  ctx.r3.u64 = ImagesLoaded(&At<HubData>(ctx.r3.u32)->first_images) ? 1 : 0;
+  ctx.r3.u64 = Type2HubFirstImagesLoaded(ctx.r3.u32) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_8218C140) {
+extern "C" GUEST_FUNC(sub_8218C140) {
   SBX_TYPE2_HUB_FALLBACK(sub_8218C140)
-  ctx.r3.u64 = ImagesLoaded(&At<HubData>(ctx.r3.u32)->second_images) ? 1 : 0;
+  ctx.r3.u64 = Type2HubSecondImagesLoaded(ctx.r3.u32) ? 1 : 0;
 }
 SBX_HUB_HANDLER(sub_8218C188, OpenHubMovie(g))
 SBX_HUB_HANDLER(sub_8218C350, UnloadHub(g, machine))
@@ -1438,8 +1459,8 @@ SBX_HUB_TRANSITION(sub_8218E298, NextUnlockFadeIn)
 SBX_HUB_TRANSITION(sub_8218E368, NextPageIn)
 SBX_HUB_HANDLER(sub_8218E400, UpdateHub(g))
 SBX_HUB_HANDLER(sub_8218E720, InitType2Hub(g, machine))
-SBX_HUB_TRANSITION(sub_82220B28, FadeOut)
+SBX_HUB_TRANSITION(sub_82220B28, game::Type2HubFadeOut)
 // Type2Hub::FreeImage: r3 the image (also today's event's).
-SBX_HUB_HANDLER(sub_82259330, FreeImage(g, At<EventImage>(ctx.r3.u32)))
+SBX_HUB_HANDLER(sub_82259330, game::Type2HubFreeImage(g, At<EventImage>(ctx.r3.u32)))
 SBX_HUB_TRANSITION(sub_8225A218, NextUnlockFadeOut)
 SBX_HUB_TRANSITION(sub_8225A2E8, NextPageOut)

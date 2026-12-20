@@ -1,4 +1,4 @@
-// The scene parts' point tables (--native_second_set): the point records (clear,
+// The scene parts' point tables: the point records (clear,
 // names, finds by shape), each part group's defaults, the resets and finds for the
 // car body, cockpit, interior, lights, traffic cars and wheels, the scene objects
 // that own them (constructors, releases, destructors), the scene model's
@@ -9,16 +9,20 @@
 #include <cstddef>
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/load_poll.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/model.h"
 #include "game/model_animation.h"
 #include "game/scene.h"
+#include "game/scene_loads.h"
 #include "game/scene_models.h"
 #include "game/scene_points.h"
+#include "game/second_set.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_BOOL(native_second_set, true, "Overrides", "Scene",
-                 "Scene part point tables and model streams.");
 
 namespace {
 
@@ -56,7 +60,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_second_set); }
 
 // Writable: the car scene, copied into each scene object when it's reset.
 constexpr uint32_t kResetValue = 0x826B2B24;
@@ -210,7 +213,7 @@ void ResetValue(u32_be& to) { to = *At<u32_be>(kResetValue); }
 // ScenePools::ReleaseA on a first-set object, and ReleaseB on one of a car scene's.
 void ReleaseFirstSet(Guest& g, uint32_t pool, uint32_t object) {
   const uint32_t index = uint32_t(At<ScenePoolObjectHeader>(object)->index);
-  g.Call(sub_820C4298, uint32_t(*At<u32_be>(kFirstSet)), pool, index);
+  game::ScenePoolsReleaseA(g, At<game::ScenePoolSet>(uint32_t(*At<u32_be>(kFirstSet))), pool, index);
 }
 void ReleaseSecondSet(Guest& g, uint32_t scene, uint32_t pool, uint32_t object) {
   const int32_t index = At<ScenePoolObjectHeader>(object)->index;
@@ -219,7 +222,7 @@ void ReleaseSecondSet(Guest& g, uint32_t scene, uint32_t pool, uint32_t object) 
 
 // The scene objects' base: PoolNode::PoolNode (with the list the caller gave).
 void ConstructBase(Guest& g, ScenePoolObjectHeader* header, uint32_t list, uint32_t vtable) {
-  g.Call(sub_82579600, header, list);  // PoolNode::PoolNode
+  game::PoolNodeConstruct(&header->node, At<game::PoolNodeList>(list));  // PoolNode::PoolNode
   header->index = -1;
   header->node.vtable = vtable;
   header->state = 0;
@@ -227,24 +230,20 @@ void ConstructBase(Guest& g, ScenePoolObjectHeader* header, uint32_t list, uint3
 
 uint32_t DestroyBase(Guest& g, ScenePoolObjectHeader* header) {
   header->node.vtable = kPoolNodeVtable;
-  return g.Call(sub_82579678, header);  // PoolNode::~PoolNode
+  return guest::AddressOf(game::PoolNodeDestroy(&header->node));  // PoolNode::~PoolNode
 }
 
 // A deleting destructor's flag 1 frees the object.
 void FreeIf(Guest& g, void* object, uint32_t flags) {
   if (flags & 1) {
-    g.Call(sub_8258C868, object);  // operator delete
+    game::memory::OperatorDelete(g, object);  // operator delete
   }
 }
 
 }  // namespace
 
 #define SBX_SECOND_SET_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!On()) {                        \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 namespace game {
@@ -261,9 +260,9 @@ void PointRecordClear(Guest& g, PointRecord* record) {
   record->unknown_4 = 0;
   record->unknown_8 = 0;
   *identity = Identity();
-  g.Call(sub_8258CB90, RecordMatrix(*record, 0), identity, 64u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(RecordMatrix(*record, 0)), guest::AddressOf(identity), 64u);  // memcpy
   *identity = Identity();
-  g.Call(sub_8258CB90, RecordMatrix(*record, 1), identity, 64u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(RecordMatrix(*record, 1)), guest::AddressOf(identity), 64u);  // memcpy
   record->points[8] = {0.0f, 0.0f, 0.0f, 1.0f};
   record->node[0] = 0;
   record->shape[0] = 0;
@@ -300,7 +299,7 @@ bool ModelPointFindShape(Guest& g, PointRecord* record, uint32_t model_address) 
   record->unknown_4 = 0;
   record->unknown_8 = 0;
   *identity = Identity();
-  g.Call(sub_8258CB90, RecordMatrix(*record, 0), identity, 64u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(RecordMatrix(*record, 0)), guest::AddressOf(identity), 64u);  // memcpy
   const int32_t count = int32_t(model->header_count_1);
   for (int32_t i = 0; i < count; i++) {
     const ModelShapeNode* node =
@@ -309,7 +308,7 @@ bool ModelPointFindShape(Guest& g, PointRecord* record, uint32_t model_address) 
       continue;
     }
     const uint32_t mesh = guest::AddressOf(model->MeshAt(uint32_t(int32_t(node->shape_index))));
-    if (g.Call(sub_820CE5C0, mesh, record->shape) != 0) {  // NameMatches
+    if (ModelNameMatches(At<char>(mesh), record->shape) != 0) {  // NameMatches
       record->unknown_4 = model_address;
       record->unknown_8 = mesh;
       record->unknown_228 = node->shape_index;
@@ -576,7 +575,7 @@ void PartsPointsResetHeadlights(Guest& g, HeadlightPoints* lights) {
   Matrix* identity = At<Matrix>(frame.Local(80));
   ResetRecords(g, lights->records, 13, kHeadlightNames, 7);
   *identity = Identity();
-  g.Call(sub_8258CB90, lights->points, identity, 64u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(lights->points), guest::AddressOf(identity), 64u);  // memcpy
 }
 
 void PartsPointsResetTailLights(Guest& g, PointRecord* records) {
@@ -815,8 +814,8 @@ void PartsPointsFindMufflers(Guest& g, MufflerPoints* mufflers, uint32_t model) 
     PointRecord& record = mufflers->records[i];
     if (i < 4) {
       FindByNode(g, record, model);
-      g.Call(sub_8258CB90, copy, RecordMatrix(record, 0), 64u);  // memcpy
-      g.Call(sub_820A0E18, &mufflers->points[4 * i], copy);       // Matrix::Copy
+      renderer::Memcpy(g, guest::AddressOf(copy), guest::AddressOf(RecordMatrix(record, 0)), 64u);  // memcpy
+      game::MatrixCopy(g, reinterpret_cast<game::Matrix*>(&mufflers->points[4 * i]), copy);  // Matrix::Copy
     } else {
       FindByShape(g, record, model);
     }
@@ -929,7 +928,7 @@ void ScenePartsReset(Guest& g, SceneParts* scene) {
   scene->unknown_37280 = 0;
   scene->loaded = 0;
   ResetValue(scene->scene.address);
-  g.Call(sub_8258C950, scene->part_models, 0u, uint32_t(sizeof(scene->part_models)));  // memset
+  game::crt::FillMemory(AddressOf(scene->part_models), 0u, uint32_t(sizeof(scene->part_models)));  // memset
 }
 
 void ScenePartsRelease(Guest& g, SceneParts* scene) {
@@ -1233,7 +1232,7 @@ void WheelPointsResetTire(Guest& g, TirePoints* tire) {
   for (Vector& point : tire->points) {
     point = {0.0f, 0.0f, 0.0f, 1.0f};
   }
-  g.Call(sub_8258C950, tire->sizes, 0u, uint32_t(sizeof(tire->sizes)));  // memset
+  game::crt::FillMemory(guest::AddressOf(tire->sizes), 0u, uint32_t(sizeof(tire->sizes)));  // memset
 }
 
 // The rims' and the brakes' defaults.
@@ -1433,13 +1432,15 @@ void SceneModelBlockReset(Guest& g, SceneModelBlock* block) {
     v = 0;
   }
   *first = Identity();
-  g.Call(sub_8258CB90, block->points_16, first, 64u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(block->points_16), guest::AddressOf(first), 64u);  // memcpy
   block->unknown_592 = 0;
   for (int wheel = 0; wheel < 4; wheel++) {
     *first = Identity();
-    g.Call(sub_8258CB90, &block->points_336[4 * wheel], first, 64u);  // memcpy
+    renderer::Memcpy(g, guest::AddressOf(&block->points_336[4 * wheel]), guest::AddressOf(first),
+                     64u);  // memcpy
     *second = Identity();
-    g.Call(sub_8258CB90, &block->points_80[4 * wheel], second, 64u);  // memcpy
+    renderer::Memcpy(g, guest::AddressOf(&block->points_80[4 * wheel]), guest::AddressOf(second),
+                     64u);  // memcpy
     block->unknown_612[wheel] = 0.0f;
     block->unknown_596[wheel] = 2;
   }
@@ -1582,43 +1583,43 @@ uint32_t SceneModelConstruct(Guest& g, SceneModel* model, uint32_t list) {
 using namespace game;
 
 // Point records: r3 the record.
-extern "C" REX_FUNC(sub_820CE7C8) {  // PointRecord::Clear (r3 left as memcpy left it)
+extern "C" GUEST_FUNC(sub_820CE7C8) {  // PointRecord::Clear (r3 left as memcpy left it)
   SBX_SECOND_SET_FALLBACK(sub_820CE7C8)
   PointRecordClear(g, At<PointRecord>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D0030) {  // PointRecord::PointRecord
+extern "C" GUEST_FUNC(sub_820D0030) {  // PointRecord::PointRecord
   SBX_SECOND_SET_FALLBACK(sub_820D0030)
   ctx.r3.u64 = PointRecordConstruct(g, At<PointRecord>(ctx.r3.u32));
 }
 
 // PointRecord::SetNode and SetShape: r4 the name.
-extern "C" REX_FUNC(sub_820CE698) {
+extern "C" GUEST_FUNC(sub_820CE698) {
   SBX_SECOND_SET_FALLBACK(sub_820CE698)
   PointRecordSetNode(At<PointRecord>(ctx.r3.u32), At<char>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820CE6C0) {
+extern "C" GUEST_FUNC(sub_820CE6C0) {
   SBX_SECOND_SET_FALLBACK(sub_820CE6C0)
   PointRecordSetShape(At<PointRecord>(ctx.r3.u32), At<char>(ctx.r4.u32));
 }
 
 // ModelPoint::FindShape: r4 the part model. Returns whether it found one.
-extern "C" REX_FUNC(sub_820CE8F0) {
+extern "C" GUEST_FUNC(sub_820CE8F0) {
   SBX_SECOND_SET_FALLBACK(sub_820CE8F0)
   ctx.r3.u64 = ModelPointFindShape(g, At<PointRecord>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
 // Adapters that return nothing: r3 the group or object, r4 a model or the models.
 #define SBX_SECOND_SET_GROUP(name, call) \
-  extern "C" REX_FUNC(name) {            \
+  extern "C" GUEST_FUNC(name) {          \
     SBX_SECOND_SET_FALLBACK(name)        \
     call;                                \
   }
 
 // Constructors that return r3.
 #define SBX_SECOND_SET_INIT(name, call) \
-  extern "C" REX_FUNC(name) {           \
+  extern "C" GUEST_FUNC(name) {         \
     SBX_SECOND_SET_FALLBACK(name)       \
     ctx.r3.u64 = call;                  \
   }
@@ -1626,11 +1627,11 @@ extern "C" REX_FUNC(sub_820CE8F0) {
 // Scene objects: destructor, deleting destructor (r4 the flags), constructor (r4 the
 // pool's list), release.
 #define SBX_SECOND_SET_OBJECT(Type, destroy, deleting, construct, release) \
-  extern "C" REX_FUNC(destroy) {                                         \
+  extern "C" GUEST_FUNC(destroy) {                                       \
     SBX_SECOND_SET_FALLBACK(destroy)                                     \
-    ctx.r3.u64 = Type##Destroy(g, At<Type>(ctx.r3.u32));                   \
+    ctx.r3.u64 = Type##Destroy(g, At<Type>(ctx.r3.u32));                 \
   }                                                                      \
-  extern "C" REX_FUNC(deleting) {                                        \
+  extern "C" GUEST_FUNC(deleting) {                                      \
     SBX_SECOND_SET_FALLBACK(deleting)                                    \
     Type* object = At<Type>(ctx.r3.u32);                                 \
     const uint32_t flags = ctx.r4.u32;                                   \
@@ -1638,11 +1639,11 @@ extern "C" REX_FUNC(sub_820CE8F0) {
     FreeIf(g, object, flags);                                            \
     ctx.r3.u64 = guest::AddressOf(object);                               \
   }                                                                      \
-  extern "C" REX_FUNC(construct) {                                       \
+  extern "C" GUEST_FUNC(construct) {                                     \
     SBX_SECOND_SET_FALLBACK(construct)                                   \
     ctx.r3.u64 = Type##Construct(g, At<Type>(ctx.r3.u32), ctx.r4.u32);   \
   }                                                                      \
-  extern "C" REX_FUNC(release) {                                         \
+  extern "C" GUEST_FUNC(release) {                                       \
     SBX_SECOND_SET_FALLBACK(release)                                     \
     Type##Release(g, At<Type>(ctx.r3.u32));                              \
   }
@@ -1791,7 +1792,7 @@ SBX_SECOND_SET_GROUP(sub_820C5A40, ScenePoolsReleaseB(g, R3(CarScene), ctx.r4.u3
 SBX_SECOND_SET_INIT(sub_820DAFF8, SceneModelConstruct(g, R3(SceneModel), ctx.r4.u32))
 
 // Morph::Run: r4 the morph, r5 and r6 its inputs.
-extern "C" REX_FUNC(sub_8257A610) {
+extern "C" GUEST_FUNC(sub_8257A610) {
   SBX_SECOND_SET_FALLBACK(sub_8257A610)
   Morph* morph = At<Morph>(ctx.r4.u32);
   morph->input_a = ctx.r5.u32;
@@ -1800,22 +1801,22 @@ extern "C" REX_FUNC(sub_8257A610) {
 }
 
 // A model's mesh's streams: r3 the model, r4 the mesh's index.
-extern "C" REX_FUNC(sub_8257A360) {  // Model::StreamData
+extern "C" GUEST_FUNC(sub_8257A360) {  // Model::StreamData
   SBX_SECOND_SET_FALLBACK(sub_8257A360)
   ctx.r3.u64 = uint32_t(At<Model>(ctx.r3.u32)->MeshAt(ctx.r4.u32)->stream_data);
 }
 
-extern "C" REX_FUNC(sub_8257A378) {  // Model::StreamSize
+extern "C" GUEST_FUNC(sub_8257A378) {  // Model::StreamSize
   SBX_SECOND_SET_FALLBACK(sub_8257A378)
   ctx.r3.u64 = uint32_t(At<Model>(ctx.r3.u32)->MeshAt(ctx.r4.u32)->stream_size);
 }
 
-extern "C" REX_FUNC(sub_8257A390) {  // Model::StreamData2
+extern "C" GUEST_FUNC(sub_8257A390) {  // Model::StreamData2
   SBX_SECOND_SET_FALLBACK(sub_8257A390)
   ctx.r3.u64 = uint32_t(At<Model>(ctx.r3.u32)->MeshAt(ctx.r4.u32)->stream2_data);
 }
 
-extern "C" REX_FUNC(sub_8257A3A8) {  // Model::StreamSize2
+extern "C" GUEST_FUNC(sub_8257A3A8) {  // Model::StreamSize2
   SBX_SECOND_SET_FALLBACK(sub_8257A3A8)
   ctx.r3.u64 = uint32_t(At<Model>(ctx.r3.u32)->MeshAt(ctx.r4.u32)->stream2_size);
 }

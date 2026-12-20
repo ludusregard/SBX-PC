@@ -5,11 +5,18 @@
 #include "game/system_events.h"
 
 #include "base/settings.h"
+#include "game/files.h"
+#include "game/memory.h"
+#include "game/mode_tick.h"
+#include "game/network.h"
+#include "game/threads.h"
+#include "game/xapi.h"
+#include "online/sessions.h"
+#include "online/sockets.h"
 #include "system/notifications.h"
 
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_system);
 
 namespace game::system_events {
 namespace {
@@ -81,11 +88,11 @@ bool CountInRange(uint32_t count) {
 
 // Players::SignedInSlot (sub_8209F750)
 int32_t SignedInSlot(Guest& g, uint32_t player) {
-  return int32_t(g.Call(sub_8209F750, player));
+  return game::PlayersSignedInSlot(player);
 }
 
 // XUserGetSigninState (sub_82292A68, the online layer's)
-uint32_t SignInStateOf(Guest& g, uint32_t user) { return g.Call(sub_82292A68, user); }
+uint32_t SignInStateOf(Guest& g, uint32_t user) { return sbx::online::UserSigninState(g, user); }
 
 // The users' sign-in count after a sign-in change.
 void CountUsers(Guest& g) {
@@ -137,7 +144,7 @@ void TakeAnswer(Guest& g) {
   }
   state.message_box_open = 0;
   // XGetOverlappedResult (sub_822936E0)
-  if (g.Call(sub_822936E0, AddressOf(&state.message_box_request), 0u, 1u) != 0) {
+  if (threads::GetSystemOverlappedResult(g, &state.message_box_request, 0u, 1u) != 0) {
     return;
   }
   const uint32_t answer = state.message_box_answer;
@@ -177,8 +184,8 @@ void UsersRefresh(Guest& g, Users* users) {
     if (record.signed_in == 0) {
       continue;
     }
-    g.Call(sub_82292A60, user, record.profile_name, 16u);  // XUserGetName
-    g.Call(sub_82292CA8, user, &record.id);                // XUserGetXUID
+    sbx::online::UserGetName(g, user, guest::AddressOf(record.profile_name), 16u);  // XUserGetName
+    sbx::online::UserGetXuid(g, user, guest::AddressOf(&record.id));                // XUserGetXUID
     record.online = 0;
     if (record.signed_in == 2) {
       record.online = 1;
@@ -212,7 +219,8 @@ void UsersPoll(Guest& g, Users* users) {
 
 uint32_t CheckDevice(Guest& g, SaveSlot* slot) {
   StackFrame frame(g.ctx, 176);  // XContentGetDeviceData's record at +80.
-  if (slot->device != 0 && g.Call(sub_82293658, slot->device, frame.Local(80)) != 0) {
+  if (slot->device != 0 && files::GetContentDeviceData(
+                               slot->device, At<files::StorageDeviceData>(frame.Local(80))) != 0) {
     slot->device = 0;
   }
   return slot->device;
@@ -279,28 +287,31 @@ void ReadProfileSettings(Guest& g, uint32_t user) {
   std::memset(At<OverlappedRecord>(kProfileRequest), 0, sizeof(OverlappedRecord));
   ProfileSetting* buffers = At<ProfileSetting>(kProfileBuffers);
   if (Word(kProfileRead) != 0) {
-    g.Call(sub_8258C940, uint32_t(Word(kProfileRead)));  // free
+    memory::OperatorDeleteArray(g, uint32_t(Word(kProfileRead)));  // free
     for (uint32_t i = 0; i < kProfileSettingCount; i++) {
-      g.Call(sub_8258C940, uint32_t(buffers[i].data));  // free
+      memory::OperatorDeleteArray(g, uint32_t(buffers[i].data));  // free
     }
   }
   Word(kProfileReadSize) = 0;
   // XUserReadProfileSettings (sub_8255CCB8), first for the size.
-  g.Call(sub_8255CCB8, 0u, 0u, kProfileSettingCount, kProfileSettingIds, kProfileReadSize, 0u, 0u);
-  Word(kProfileRead) = g.Call(sub_8258C0C0, uint32_t(Word(kProfileReadSize)));  // operator new
+  sbx::online::UserReadProfileSettings(g, 0u, 0u, kProfileSettingCount, kProfileSettingIds,
+                                       kProfileReadSize, 0u, 0u);
+  Word(kProfileRead) =
+      memory::OperatorNewArray(g, uint32_t(Word(kProfileReadSize)));  // operator new
   std::memset(At<uint8_t>(Word(kProfileRead)), 0, Word(kProfileReadSize));
   for (uint32_t i = 0; i < kProfileSettingCount; i++) {
     if (i >= kFirstLongSetting) {
-      buffers[i].data = g.Call(sub_8258C0C0, 1000u);  // operator new
+      buffers[i].data = memory::OperatorNewArray(g, 1000u);  // operator new
       buffers[i].value = 1000;
       std::memset(At<uint8_t>(buffers[i].data), 0, 1000);
     } else {
-      buffers[i].data = g.Call(sub_8258C0C0, 512u);  // operator new
+      buffers[i].data = memory::OperatorNewArray(g, 512u);  // operator new
       buffers[i].value = 256;
     }
   }
-  g.Call(sub_8255CCB8, 0u, user, kProfileSettingCount, kProfileSettingIds, kProfileReadSize,
-         uint32_t(Word(kProfileRead)), kProfileRequest);
+  sbx::online::UserReadProfileSettings(g, 0u, user, kProfileSettingCount, kProfileSettingIds,
+                                       kProfileReadSize, uint32_t(Word(kProfileRead)),
+                                       kProfileRequest);
 }
 
 void SystemUiUpdate(Guest& g) {
@@ -410,11 +421,11 @@ void NetworkUpdate(Guest& g) {
         continue;
       }
       const uint32_t slot = players->count;
-      g.Call(sub_82292CA8, user, &players->user_ids[slot]);  // XUserGetXUID
-      g.Call(sub_82292A60, user, frame.Local(96), 16u);       // XUserGetName
+      sbx::online::UserGetXuid(g, user, guest::AddressOf(&players->user_ids[slot]));  // XUserGetXUID
+      sbx::online::UserGetName(g, user, frame.Local(96), 16u);       // XUserGetName
       *At<uint8_t>(frame.Local(111)) = 0;
       // MultiByteToWideChar (sub_82294090)
-      g.Call(sub_82294090, 0u, 0u, frame.Local(96), -1, players->names[slot], 16u);
+      game::xapi::MultiByteToWideChar(g, 0u, frame.Local(96), -1, AddressOf(players->names[slot]), 16u);
       players->count = uint8_t(players->count + 1);
     }
   }
@@ -430,13 +441,13 @@ void NetworkUpdate(Guest& g) {
     state.profile_read = 1;
   }
   if (signed_in_changed) {
-    g.Call(sub_8214DE80, kVoice);  // Voice::UpdateUsers
+    network::UpdateVoiceUsers(g, At<VoiceChat>(kVoice));  // Voice::UpdateUsers
   }
   if ((events & SignInState::kConnectionChanged) != 0) {
     // XNetGetTitleXnAddr until there's an address, then its machine id.
-    while (g.Call(sub_82442CB8, frame.Local(112)) == 0) {
+    while (sbx::online::XNetGetTitleXnAddr(g, frame.Local(112)) == 0) {
     }
-    g.Call(sub_82442CA8, frame.Local(112), players->machine_id);  // XNetXnAddrToMachineId
+    sbx::online::XNetXnAddrToMachineId(g, frame.Local(112), guest::AddressOf(players->machine_id));  // XNetXnAddrToMachineId
   }
   if (!CountInRange(state.user_count)) {
     return;
@@ -448,12 +459,12 @@ void NetworkUpdate(Guest& g) {
   uint32_t id = 0;
   uint32_t data = 0;
   if (system_library::NextNotification(Word(kNetListener), &id, &data) && id == kMuteListChanged) {
-    g.Call(sub_821494B8);
+    network::SendMuteList(g);
   }
-  if (g.Call(sub_8214E0E8, kVoice) != 0) {  // Voice::Talking
-    g.Call(sub_821496F8);
+  if (network::VoiceHasData(g, At<VoiceChat>(kVoice)) != 0) {  // Voice::Talking
+    network::SendVoice(g);
   }
-  g.Call(sub_8214D7D0, kVoiceStatus);
+  network::PollSession(g, At<NetSession>(kVoiceStatus));
   const uint32_t net_state = Word(kNetState);
   if (net_state - kFirstNetState > kLastNetState - kFirstNetState) {
     return;
@@ -462,8 +473,8 @@ void NetworkUpdate(Guest& g) {
   // left out, with the text conversion that fed one (WideCharToMultiByte,
   // sub_82294168, into the frame).
   if (At<u32_be>(kVoiceStatus)[22] == 0) {
-    g.Call(sub_8214BFC0);
-    g.Call(sub_82149610);
+    network::Receive(g);
+    network::SendKeepAlives(g);
   }
 }
 
@@ -475,62 +486,57 @@ using guest::At;
 using guest::Guest;
 namespace events = game::system_events;
 
-bool On() { return SBX_GET(native_system); }
 
 }  // namespace
 
 #define SBX_SYSTEM_EVENTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 // Users::PollNotifications
-extern "C" REX_FUNC(sub_82099F50) {
+extern "C" GUEST_FUNC(sub_82099F50) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_82099F50)
   events::UsersPoll(g, At<game::Users>(ctx.r3.u32));
 }
 
 // Users::Refresh
-extern "C" REX_FUNC(sub_82099D28) {
+extern "C" GUEST_FUNC(sub_82099D28) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_82099D28)
   events::UsersRefresh(g, At<game::Users>(ctx.r3.u32));
 }
 
 // SaveDevices::Update
-extern "C" REX_FUNC(sub_820A4838) {
+extern "C" GUEST_FUNC(sub_820A4838) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_820A4838)
   events::SaveDevicesUpdate(g, At<game::SaveDevices>(ctx.r3.u32));
 }
 
 // SaveSlot::CheckDevice
-extern "C" REX_FUNC(sub_820A47E8) {
+extern "C" GUEST_FUNC(sub_820A47E8) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_820A47E8)
   ctx.r3.u64 = events::CheckDevice(g, At<game::SaveSlot>(ctx.r3.u32));
 }
 
 // Invites::Poll
-extern "C" REX_FUNC(sub_821478D0) {
+extern "C" GUEST_FUNC(sub_821478D0) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_821478D0)
   ctx.r3.u64 = events::InvitesPoll(g) ? 1 : 0;
 }
 
 // Profile::ReadSettings
-extern "C" REX_FUNC(sub_821479C8) {
+extern "C" GUEST_FUNC(sub_821479C8) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_821479C8)
   events::ReadProfileSettings(g, ctx.r3.u32);
 }
 
 // SystemUi::Update
-extern "C" REX_FUNC(sub_8214D900) {
+extern "C" GUEST_FUNC(sub_8214D900) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_8214D900)
   events::SystemUiUpdate(g);
 }
 
 // Network::Update
-extern "C" REX_FUNC(sub_8214C8D0) {
+extern "C" GUEST_FUNC(sub_8214C8D0) {
   SBX_SYSTEM_EVENTS_FALLBACK(sub_8214C8D0)
   events::NetworkUpdate(g);
 }

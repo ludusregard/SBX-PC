@@ -1,5 +1,4 @@
-// The graphics library's draws, answered by renderer::device (--native_device,
-// with --device_compare off): DrawVertices, DrawIndexedVertices, the inline
+// The graphics library's draws, answered by renderer::device: DrawVertices, DrawIndexedVertices, the inline
 // draws' BeginVertices, BeginIndexedVertices and EndVertices, and
 // PatchVertexShader. The device writes what the library's draws write outside
 // their GPU commands, exactly as they did (the vertex fetch constants, the
@@ -10,7 +9,7 @@
 // and the GPU link's walk only looks for fences and interrupts).
 //
 // The game's calls reach these through the library's entry points
-// (renderer/replay_hooks.cpp's wrappers, renderer/draw_hooks.cpp's adapters).
+// (renderer/replay_hooks.cpp's wrappers and adapters).
 
 #pragma once
 

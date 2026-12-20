@@ -25,10 +25,27 @@ struct InteriorAccessoryLoad {
 };
 GUEST_OFFSET(InteriorAccessoryLoad, unknown_808, 808);
 
-// Wheel defaults row (0x82004490): by the car's block, or 45 + a traffic
-// car's index.
+// A tire choice: rim (inches; -1 in a wheels record: the car's stock tire),
+// width (millimeters) and aspect ratio (percent).
+struct TireSpec {
+  i32_be rim;
+  guest::f32_be width;
+  guest::f32_be aspect_ratio;
+};
+GUEST_SIZE(TireSpec, 12);
+
+// A car's stock tires (CarTires: by model block, the traffic cars' after
+// them; game/table_refs.h).
+struct CarTires {
+  TireSpec front;
+  TireSpec rear;
+};
+GUEST_SIZE(CarTires, 24);
+
+// A car's stock wheels (CarWheels: by model block, the traffic cars' after
+// them; game/table_refs.h): its rim size first.
 struct WheelDefaults {
-  u32_be unknown_0;
+  i32_be rim;
   u32_be unknown_4[2];
   u32_be caliper_texture;
   u32_be unknown_16[2];
@@ -128,5 +145,18 @@ void SceneWheelsSetUp(Guest& g, SceneWheels* wheels, uint32_t setup);
 uint32_t TextureFree(guest::Guest& g, u32_be* header, u32_be* data);
 void TgaCreateImage(guest::Guest& g, TGAHeader* header_out, uint32_t size, uint32_t file,
                     u32_be* pixels_out);
+// TGAHeader::Clear (sub_820EEA30) and CarScene::SetUp (sub_820C8B88: `word`
+// kept at +4996).
+void TgaClearHeader(TGAHeader* header);
+struct CarScene;
+struct CarSceneRecord;
+void CarSceneSetUp(guest::Guest& g, CarScene* scene, const CarSceneRecord* record, uint32_t word);
+
+// Wheels::BlockDefault (sub_820D3620): a model block's front and rear wheel
+// numbers. Wheels::PickSetA and PickSetB (sub_820D8860, sub_820D8900). From
+// the cut car wheels' wrappers.
+void WheelsBlockDefault(int32_t block, guest::i32_be* front, guest::i32_be* rear);
+void WheelsPickSetA(Wheels* wheels);
+void WheelsPickSetB(Wheels* wheels);
 
 }  // namespace game

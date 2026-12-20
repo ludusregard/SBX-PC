@@ -1,4 +1,4 @@
-// The sprites' and billboards' helpers (--native_race_hud): the billboard
+// The sprites' and billboards' helpers: the billboard
 // material's set-up and lights, the billboards' states, vertices, draw and
 // record, the light groups' draw, vector helpers, the sprites' resets and
 // draw, a trail's turn side, the overlay's layer by kind and the sprite
@@ -6,17 +6,22 @@
 // The trail overlay's record is race_overlays.cpp's.
 
 #include "base/float_convert.h"
+#include "game/sprites.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
+#include "game/course_scenery.h"
 #include "game/guest_types.h"
 #include "game/lights.h"
 #include "game/command_list.h"
 #include "game/course_options.h"
 #include "game/math.h"
 #include "game/matrix_math.h"
+#include "game/model.h"
 #include "game/race_camera.h"
 #include "game/render_services.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 #include "subtick/tick_tags.h"
 
 #include <algorithm>
@@ -24,7 +29,6 @@
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_race_hud);
 SBX_SETTING_BOOL(sprite_lists_one_draw, true, "Renderer", "Caching",
                  "World sprite lists (light trails, glows, particles) as one draw a list "
                  "instead of one a sprite; same picture. Off under tick replay.");
@@ -181,7 +185,7 @@ uint32_t RenderScene(Guest& g) {
 }
 
 Command* NextSlot(Guest& g, uint32_t list) {
-  return At<Command>(g.Call(sub_82572638, list, 1u));  // CommandList::AllocateSlots
+  return At<Command>(game::CommandListTake(g, At<game::CommandList>(list), 1u));  // CommandList::AllocateSlots
 }
 
 // A command's first slot: the command, its payload's slot count, 0.
@@ -289,19 +293,19 @@ uint32_t BillboardsRecordState(Guest& g, const BillboardSet* set, uint32_t list,
   *At<Vector>((rows + 32) & ~0xFu) = Vector{kZero, kZero, kOne, kZero};
   *At<Vector>((rows + 48) & ~0xFu) = Vector{kZero, kZero, kZero, kOne};
   const CameraPass* pass = At<CameraPass>(set->camera_pass);
-  g.Call(sub_8258CB90, view, &pass->view, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(view), AddressOf(&pass->view), 64u);  // memcpy
   Command* constants_header = NextSlot(g, list);  // Vertex shader constants c0-c3.
   constants_header->command = 7;
   constants_header->count = 4;
   constants_header->argument = 0x10004;
-  const uint32_t constants = g.Call(sub_82572730, list, 64u, 0u);  // CommandList::AllocateBytes
+  const uint32_t constants = game::CommandListTakeBytes(g, At<game::CommandList>(list), 64u, 0u);  // CommandList::AllocateBytes
   pass = At<CameraPass>(set->camera_pass);
   view_projection->right.w = kOne;
   view_projection->up.w = kOne;
   view_projection->forward.w = kOne;
   view_projection->position.w = kOne;
-  g.Call(sub_8209BE70, view_projection, view, &pass->projection);  // Matrix::Multiply
-  g.Call(sub_8209BE70, constants, identity, view_projection);
+  game::MatrixMultiply(g, view_projection, view, &pass->projection);  // Matrix::Multiply
+  game::MatrixMultiply(g, At<game::Matrix>(constants), identity, view_projection);
   CommandHeader(g, list, 8, 1);
   NextSlot(g, list)->command = *At<u32_be>(kBillboardVertexShader);
   CommandHeader(g, list, 9, 1);
@@ -485,7 +489,7 @@ void BillboardsRecord(Guest& g, BillboardSet* set, BillboardMaterial* material) 
   guest::StackFrame frame(g.ctx, 160);
   const uint32_t scene = RenderScene(g);
   const uint32_t list = g.CallVirtual(At<u32_be>(scene), RenderSceneSlots::kCommandList);
-  g.Call(sub_82572568, list);  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(list));  // CommandList::OpenChunk
   CommandChunkHeader* header = At<CommandChunkHeader>(AddressOf(NextSlot(g, list)));
   header->kind = 5;
   header->link = 0;
@@ -507,7 +511,7 @@ void BillboardsRecord(Guest& g, BillboardSet* set, BillboardMaterial* material) 
   slot->count = 0;
   slot->argument = 0;
   slot->command = 36;
-  g.Call(sub_825725E8, list);  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(list));  // CommandList::CloseChunk
   if (vertices == 0) {
     return;
   }
@@ -532,8 +536,9 @@ bool BillboardsDraw(Guest& g, uint32_t set, BillboardMaterial* material) {
 // when the animation set animates it) and lights drawn as billboards. The
 // material sits on the original's frame, where Billboards::Record reads it.
 // Returns the last draw's answer, or `set` with no groups.
-uint32_t LightGroupsDraw(Guest& g, uint32_t set, const LightGroups* groups, uint32_t textures,
+uint32_t LightGroupsDraw(Guest& g, uint32_t set, uint32_t groups_address, uint32_t textures,
                          uint32_t animations) {
+  const LightGroups* groups = At<LightGroups>(groups_address);
   guest::StackFrame frame(g.ctx, 192);
   BillboardMaterial* material = At<BillboardMaterial>(frame.Local(80));
   uint32_t result = set;
@@ -550,13 +555,14 @@ uint32_t LightGroupsDraw(Guest& g, uint32_t set, const LightGroups* groups, uint
     if (textures != 0) {
       uint32_t texture = group->texture;
       if (animations != 0) {
-        const uint32_t animation = g.Call(sub_821452C8, animations, texture);  // AnimationSet::FindByTexture
+        const uint32_t animation = FindAnimationByTexture(At<AnimationSet>(animations),
+                                                          texture);  // AnimationSet::FindByTexture
         if (int32_t(animation) >= 0) {
-          const uint32_t current = g.Call(sub_82145410, animations, animation);  // AnimationSet::CurrentFrame
+          const uint32_t current = AnimationSetCurrentFrame(At<AnimationSet>(animations), animation);  // AnimationSet::CurrentFrame
           texture = At<AnimationFrame>(current)->texture;
         }
       }
-      material->texture = g.Call(sub_8257CA30, textures, texture);  // XPR::GetTexture
+      material->texture = game::XprGetTexture(At<game::XPR>(textures), texture);  // XPR::GetTexture
     }
     BillboardMaterialSetLights(material, group->light_count, lights);
     result = BillboardsDraw(g, set, material) ? 1 : 0;
@@ -611,8 +617,9 @@ int32_t TrailTurnSide(Guest& g, const Vector& a, const Vector& b) {
 // Vector::AngleBetween (sub_821260E0): the angle between two vectors in
 // degrees, acos(a . b / (|a| |b|)), from x, y and z; 0 when either length
 // is 0. The lengths and the dot run on the vector unit (flushing denormals),
-// the rest in scalar floats.
+// the rest in scalar floats. On the original's 144-byte frame.
 float VectorAngleBetween(Guest& g, const Vector& a, const Vector& b) {
+  guest::StackFrame frame(g.ctx, 144);
   const simde__m128 va = Lanes(a);
   const simde__m128 vb = Lanes(b);
   g.ctx.fpscr.enableFlushMode();
@@ -626,7 +633,7 @@ float VectorAngleBetween(Guest& g, const Vector& a, const Vector& b) {
   const float dot = simde_mm_cvtss_f32(simde_mm_dp_ps(va, vb, 0xEF));
   g.ctx.fpscr.disableFlushModeUnconditional();  // The lengths come out the same again.
   g.ctx.f1.f64 = double(dot / (length_b * length_a));
-  g.Call(sub_8258DA10);  // acos
+  g.ctx.f1.f64 = crt::ArcCos(g, g.ctx.f1.f64);  // acos
   g.ctx.fpscr.disableFlushMode();
   return float(g.ctx.f1.f64) * kDegreesPerRadian;
 }
@@ -650,7 +657,7 @@ uint32_t SpriteListDraw(Guest& g, uint32_t list, uint32_t pass, uint32_t layer) 
   if (At<SpriteList>(list)->hidden != 0) {
     return list;
   }
-  return g.Call(sub_821281B0, list, pass, layer);
+  return subtick::PerFrameLogic_RecordSpriteList(g, list, pass, layer);
 }
 
 namespace {
@@ -870,7 +877,7 @@ uint32_t DrawSprite(Guest& g, Sprite* sprite, uint32_t pass, uint32_t layer) {
   if (int32_t(uint32_t(sprite->hidden)) != 0) {
     return AddressOf(sprite);
   }
-  return g.Call(sub_82127C08, AddressOf(sprite), pass, layer);  // Sprite::Record
+  return subtick::PerFrameLogic_RecordSprite(g, AddressOf(sprite), pass, layer);  // Sprite::Record
 }
 
 // The quad sub_8211EDD8 records, at its overlay's +144.
@@ -1588,28 +1595,30 @@ uint32_t SpriteListRecord(Guest& g, const SpriteList* list, const CameraPass* pa
 using namespace game;
 
 #define SBX_SPRITES_FALLBACK(name)    \
-  REX_FUNC_PROLOGUE();                \
-  if (!SBX_GET(native_race_hud)) {    \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   [[maybe_unused]] Guest g(ctx, base);
 
-// Sprite::Reset: r3 the sprite.
-extern "C" REX_FUNC(sub_8211ED20) {
+// Sprite::Reset
+void game::SpriteReset(uint32_t sprite) { ResetSprites(At<SpriteList>(sprite), 4); }
+
+extern "C" GUEST_FUNC(sub_8211ED20) {
   SBX_SPRITES_FALLBACK(sub_8211ED20)
-  ResetSprites(At<SpriteList>(ctx.r3.u32), 4);
+  SpriteReset(ctx.r3.u32);
 }
 
-// SpriteList::Reset: r3 the list.
-extern "C" REX_FUNC(sub_82129320) {
+// SpriteList::Reset
+void game::SpriteListReset(uint32_t list) {
+  ResetSprites(At<SpriteList>(list), SpriteList::kCorners);
+}
+
+extern "C" GUEST_FUNC(sub_82129320) {
   SBX_SPRITES_FALLBACK(sub_82129320)
-  ResetSprites(At<SpriteList>(ctx.r3.u32), SpriteList::kCorners);
+  SpriteListReset(ctx.r3.u32);
 }
 
 // Trail::TurnSide: r3-r4 and r5-r6 the two vectors, two floats a register
 // (the first in the high word).
-extern "C" REX_FUNC(sub_821293A0) {
+extern "C" GUEST_FUNC(sub_821293A0) {
   SBX_SPRITES_FALLBACK(sub_821293A0)
   const auto vector = [](uint64_t xy, uint64_t zw) {
     return Vector{std::bit_cast<float>(uint32_t(xy >> 32)), std::bit_cast<float>(uint32_t(xy)),
@@ -1621,7 +1630,7 @@ extern "C" REX_FUNC(sub_821293A0) {
 // Vector::AngleBetween: r4-r5 and r6-r7 the two vectors, two floats a
 // register; the original stores them in the caller's parameter words and
 // loads them from there as vectors (from 16-byte boundaries). Returns f1.
-extern "C" REX_FUNC(sub_821260E0) {
+extern "C" GUEST_FUNC(sub_821260E0) {
   SBX_SPRITES_FALLBACK(sub_821260E0)
   const uint32_t words = ctx.r1.u32 + 32;
   const uint64_t registers[] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64};
@@ -1631,78 +1640,77 @@ extern "C" REX_FUNC(sub_821260E0) {
   }
   const Vector a = *At<Vector>(words & ~0xFu);
   const Vector b = *At<Vector>((words + 16) & ~0xFu);
-  guest::StackFrame frame(ctx, 144);
   ctx.f1.f64 = double(VectorAngleBetween(g, a, b));
 }
 
 // BillboardMaterial::Init: r3 the material.
-extern "C" REX_FUNC(sub_8209F6D8) {
+extern "C" GUEST_FUNC(sub_8209F6D8) {
   SBX_SPRITES_FALLBACK(sub_8209F6D8)
   BillboardMaterialInit(At<BillboardMaterial>(ctx.r3.u32));
 }
 
 // BillboardMaterial::SetLights: r4 the light count, r5 the lights.
-extern "C" REX_FUNC(sub_8209F700) {
+extern "C" GUEST_FUNC(sub_8209F700) {
   SBX_SPRITES_FALLBACK(sub_8209F700)
   BillboardMaterialSetLights(At<BillboardMaterial>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // Billboards::Record: r3 the billboard set, r4 the material.
-extern "C" REX_FUNC(sub_8209CD58) {
+extern "C" GUEST_FUNC(sub_8209CD58) {
   SBX_SPRITES_FALLBACK(sub_8209CD58)
   BillboardsRecord(g, At<BillboardSet>(ctx.r3.u32), At<BillboardMaterial>(ctx.r4.u32));
 }
 
 // LightGroups::Draw: r3 the billboard set, r4 the groups, r5 the texture
 // table (an XPR, or 0), r6 the animation set (or 0).
-extern "C" REX_FUNC(sub_82146F00) {
+extern "C" GUEST_FUNC(sub_82146F00) {
   SBX_SPRITES_FALLBACK(sub_82146F00)
-  ctx.r3.u64 = LightGroupsDraw(g, ctx.r3.u32, At<LightGroups>(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
+  ctx.r3.u64 = LightGroupsDraw(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // Vec4::Equal: r3 and r4 the vectors.
-extern "C" REX_FUNC(sub_82123488) {
+extern "C" GUEST_FUNC(sub_82123488) {
   SBX_SPRITES_FALLBACK(sub_82123488)
   ctx.r3.u64 = VectorEqual(At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Overlay::LayerFor: r4 the kind.
-extern "C" REX_FUNC(sub_82126038) {
+extern "C" GUEST_FUNC(sub_82126038) {
   SBX_SPRITES_FALLBACK(sub_82126038)
   ctx.r3.u64 = OverlayLayerFor(ctx.r4.u32);
 }
 
 // Billboards::Draw: r3 the billboard set, r4 the material. Returns whether it
 // recorded.
-extern "C" REX_FUNC(sub_8209CED0) {
+extern "C" GUEST_FUNC(sub_8209CED0) {
   SBX_SPRITES_FALLBACK(sub_8209CED0)
   ctx.r3.u64 = BillboardsDraw(g, ctx.r3.u32, At<BillboardMaterial>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // A sprite overlay's record (vtable slot 5): r3 the overlay, r4 the camera
 // pass index.
-extern "C" REX_FUNC(sub_8212B588) {
+extern "C" GUEST_FUNC(sub_8212B588) {
   SBX_SPRITES_FALLBACK(sub_8212B588)
   ctx.r3.u64 = QuadParticlesRecord(g, At<QuadParticles>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // An overlay's record (vtable slot 5): r3 the overlay, r4 the camera pass
 // index.
-extern "C" REX_FUNC(sub_8211EDD8) {
+extern "C" GUEST_FUNC(sub_8211EDD8) {
   SBX_SPRITES_FALLBACK(sub_8211EDD8)
   ctx.r3.u64 = FacingQuadRecord(g, At<FacingQuadOverlay>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // A sprite overlay's record (vtable slot 5): r3 the overlay, r4 the camera
 // pass index.
-extern "C" REX_FUNC(sub_8212A780) {
+extern "C" GUEST_FUNC(sub_8212A780) {
   SBX_SPRITES_FALLBACK(sub_8212A780)
   ctx.r3.u64 = ParticleEmittersRecord(g, At<ParticleEmitters>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Billboards::RecordState: r3 the billboard set, r4 the command list, r5
 // the material. Returns the last slot.
-extern "C" REX_FUNC(sub_8209C2C0) {
+extern "C" GUEST_FUNC(sub_8209C2C0) {
   SBX_SPRITES_FALLBACK(sub_8209C2C0)
   ctx.r3.u64 = BillboardsRecordState(g, At<BillboardSet>(ctx.r3.u32), ctx.r4.u32,
                                      At<BillboardMaterial>(ctx.r5.u32));
@@ -1710,7 +1718,7 @@ extern "C" REX_FUNC(sub_8209C2C0) {
 
 // Billboards::BuildVertices: r3 the billboard set, r4 the command list, r5
 // the material. Returns the vertex count drawn.
-extern "C" REX_FUNC(sub_8209C800) {
+extern "C" GUEST_FUNC(sub_8209C800) {
   SBX_SPRITES_FALLBACK(sub_8209C800)
   ctx.r3.u64 = BillboardsBuildVertices(g, At<BillboardSet>(ctx.r3.u32), ctx.r4.u32,
                                        At<BillboardMaterial>(ctx.r5.u32));
@@ -1718,41 +1726,34 @@ extern "C" REX_FUNC(sub_8209C800) {
 
 // A sprite overlay's record (vtable slot 5): r3 the overlay, r4 the camera
 // pass index.
-extern "C" REX_FUNC(sub_8212CDE8) {
+extern "C" GUEST_FUNC(sub_8212CDE8) {
   SBX_SPRITES_FALLBACK(sub_8212CDE8)
   ctx.r3.u64 = StreaksRecord(g, At<Streaks>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// SpriteList::Draw: a jump to sub_821281B0 (subtick's wrapper) unless hidden;
-// the registers as they came.
-extern "C" REX_FUNC(sub_82128D10) {
+// SpriteList::Draw: a jump to sub_821281B0 (subtick's wrapper) unless
+// hidden. r3 the list, r4 the camera pass, r5 the layer.
+extern "C" GUEST_FUNC(sub_82128D10) {
   SBX_SPRITES_FALLBACK(sub_82128D10)
-  if (At<SpriteList>(ctx.r3.u32)->hidden != 0) {
-    return;
-  }
-  sub_821281B0(ctx, base);
+  ctx.r3.u64 = SpriteListDraw(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
-// Sprite::Draw: the world-space recorder (wrapped by subtick) for a sprite
-// not hidden; every register passed on.
-extern "C" REX_FUNC(sub_82128CF8) {
+// Sprite::Draw
+uint32_t game::SpriteDraw(Guest& g, uint32_t sprite, uint32_t pass, uint32_t layer) {
+  return DrawSprite(g, At<Sprite>(sprite), pass, layer);
+}
+
+// The world-space recorder (wrapped by subtick) for a sprite not hidden: r3
+// the sprite, r4 the camera pass, r5 the layer.
+extern "C" GUEST_FUNC(sub_82128CF8) {
   SBX_SPRITES_FALLBACK(sub_82128CF8)
-  if (int32_t(uint32_t(At<Sprite>(ctx.r3.u32)->hidden)) != 0) {
-    return;
-  }
-  g.Call(sub_82127C08);  // Sprite::Record, every register as it came
+  ctx.r3.u64 = SpriteDraw(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
-// Sprite::Record's and SpriteList::Record's originals' work, for
-// subtick/per_frame_logic.cpp's wrappers: r3 the sprite or list, r4 the
-// camera pass, r5 the layer.
-void hooks::NativeSprites_SpriteRecord(PPCContext& ctx, uint8_t* base) {
-  SBX_SPRITES_FALLBACK(sub_82127C08)
-  ctx.r3.u64 = SpriteRecord(g, At<Sprite>(ctx.r3.u32), At<CameraPass>(ctx.r4.u32), ctx.r5.u32);
+uint32_t game::RecordSprite(Guest& g, uint32_t sprite, const CameraPass* pass, uint32_t layer) {
+  return SpriteRecord(g, At<Sprite>(sprite), pass, layer);
 }
 
-void hooks::NativeSprites_ListRecord(PPCContext& ctx, uint8_t* base) {
-  SBX_SPRITES_FALLBACK(sub_821281B0)
-  ctx.r3.u64 =
-      SpriteListRecord(g, At<SpriteList>(ctx.r3.u32), At<CameraPass>(ctx.r4.u32), ctx.r5.u32);
+uint32_t game::RecordSpriteList(Guest& g, uint32_t list, const CameraPass* pass, uint32_t layer) {
+  return SpriteListRecord(g, At<SpriteList>(list), pass, layer);
 }

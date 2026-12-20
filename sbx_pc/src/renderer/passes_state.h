@@ -48,8 +48,8 @@ namespace renderer {
 
 namespace reg = guest_gpu::reg;
 
-// The device API (device.h): with --device_draws_from_api the state it knows
-// is read from it (LibraryWord, MergeRegisters, CopyFloatConstants).
+// The device API (device.h): the state it knows is read from it (LibraryWord,
+// MergeRegisters, CopyFloatConstants).
 namespace device_api = renderer::device;
 
 namespace passes {

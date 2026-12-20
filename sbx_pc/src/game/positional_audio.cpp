@@ -1,4 +1,4 @@
-// Positional audio (--native_positional_audio): the audio library's X3DAudio, the
+// Positional audio: the audio library's X3DAudio, the
 // handle's set-up and the calculation, step by step as the library does them
 // (the distance, the emitter angle, the distance curves, the cone, the
 // speaker matrix, the delays, the Doppler factor). Its results feed the cars'
@@ -13,10 +13,6 @@
 
 #include <bit>
 #include <cmath>
-
-SBX_SETTING_BOOL(native_positional_audio, true, "Overrides", "Audio",
-                 "Positional audio (the cars' speaker levels, filters and Doppler) as native code, "
-                 "ported exactly from the audio library.");
 
 // No multiply and add may be fused unless written so.
 #if defined(__clang__)
@@ -467,35 +463,33 @@ using guest::At;
 // X3DAudioInitialize: r3 the speaker mask, f1 the speed of sound, r5 the
 // handle. The library also leaves f1's single in its caller's frame (r1+28,
 // a word nothing reads); that store isn't kept.
-extern "C" REX_FUNC(sub_82464B20) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_positional_audio)) {
-    __imp__sub_82464B20(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82464B20) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::PositionalInit(At<PositionalAudio>(ctx.r5.u32), ctx.r3.u32, ctx.f1.f64);
 }
 
-// X3DAudioCalculate: r3 the handle, r4 the listener, r5 the emitter, r6 the
-// flags, r7 the result. A matrix for a speaker count other than 2 or 6 runs
-// the library's (it reads its speaker angles from address 0).
-extern "C" REX_FUNC(sub_82465CB8) {
-  REX_FUNC_PROLOGUE();
-  const PositionalAudio* audio = At<PositionalAudio>(ctx.r3.u32);
-  const uint32_t flags = ctx.r6.u32;
-  const bool odd_speakers = (flags & game::PositionalFlags::kMatrix) != 0 &&
+// X3DAudioCalculate. A matrix for a speaker count other than 2 or 6 has no
+// native version (the library's reads its speaker angles from address 0).
+void game::X3DAudioCalculate(guest::Guest& g, const PositionalAudio* audio,
+                             const PositionalListener* listener, const PositionalEmitter* emitter,
+                             uint32_t flags, PositionalResult* result) {
+  const bool odd_speakers = (flags & PositionalFlags::kMatrix) != 0 &&
                             (audio == nullptr ||
                              (audio->channel_count != 2 && audio->channel_count != 6));
-  if (!SBX_GET(native_positional_audio) || odd_speakers) {
+  if (odd_speakers) {
     // The game's two handles (the cars' and the sound layer's) are both made
     // for 6 speakers (mask 0x3F) before any calculation.
-    // reach: unused with native_positional_audio
-    __imp__sub_82465CB8(ctx, base);
-    return;
+    ::guest::NoNativeFunction(g.ctx, "sub_82465CB8");
   }
+  PositionalCalculate(g, audio, listener, emitter, flags, result);
+}
+
+// r3 the handle, r4 the listener, r5 the emitter, r6 the flags, r7 the result.
+extern "C" GUEST_FUNC(sub_82465CB8) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
-  game::PositionalCalculate(g, audio, At<PositionalListener>(ctx.r4.u32),
-                            At<PositionalEmitter>(ctx.r5.u32), flags,
-                            At<PositionalResult>(ctx.r7.u32));
+  game::X3DAudioCalculate(g, At<PositionalAudio>(ctx.r3.u32), At<PositionalListener>(ctx.r4.u32),
+                          At<PositionalEmitter>(ctx.r5.u32), ctx.r6.u32,
+                          At<PositionalResult>(ctx.r7.u32));
 }

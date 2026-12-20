@@ -1,4 +1,4 @@
-// SBX's own file service (--native_files): the game's file calls and its saves
+// SBX's own file service: the game's file calls and its saves
 // (the content packages) over host files, without the SDK's virtual file
 // system or content manager. See files.cpp and content_packages.cpp.
 
@@ -11,6 +11,10 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+
+namespace game {
+struct ContentData;  // save_interface.h
+}  // namespace game
 
 namespace game::files {
 
@@ -68,6 +72,28 @@ std::shared_ptr<T> Find(uint32_t handle) {
 // False when `handle` isn't SBX's.
 bool CloseHandle(uint32_t handle);
 
+// The system file calls SBX serves (files.cpp). CloseHandle (sub_82292860):
+// SBX's files and notification listeners, else the system's; 1 when closed.
+// WriteFile, ReadFile, GetFileSizeEx and SetFilePointer (sub_82293798,
+// sub_82293A10, sub_82294D00, sub_8259FAA8) only take SBX's files.
+uint32_t CloseAnyHandle(guest::Guest& g, uint32_t handle);
+// CreateFile (sub_82292F48), from hooks/create_file.cpp's wrapper: `path` a
+// guest string; the handle, or -1. A path outside SBX's file service ends the
+// game (no system CreateFile is left).
+uint32_t CreateGameFile(guest::Guest& g, uint32_t path, uint32_t access, uint32_t disposition,
+                        uint32_t flags);
+// XEnumerate (sub_82293778; content_packages.cpp), from online/stats.cpp's
+// wrapper: SBX's save enumerations, the rest to the system's.
+uint32_t Enumerate(guest::Guest& g, uint32_t handle, uint32_t buffer, uint32_t size,
+                   uint32_t items_out, uint32_t overlapped);
+uint32_t WriteFile(guest::Guest& g, uint32_t handle, uint32_t buffer, uint32_t length,
+                   guest::u32_be* bytes, FileOverlapped* overlapped);
+uint32_t ReadFile(guest::Guest& g, uint32_t handle, uint32_t buffer, uint32_t length,
+                  guest::u32_be* bytes, FileOverlapped* overlapped);
+uint32_t GetFileSizeEx(guest::Guest& g, uint32_t handle, uint32_t size_out);
+uint32_t SetFilePointer(guest::Guest& g, uint32_t handle, uint32_t distance,
+                        guest::u32_be* distance_high, uint32_t from);
+
 // A content package's root name ("TXR360") is a device for the file calls
 // while the package is open. Mounting fails when the name is in use.
 bool MountRoot(const std::string& name, const std::filesystem::path& folder);
@@ -94,6 +120,45 @@ std::filesystem::path ContentRoot();
 // case; the last part keeps its own name when it isn't there. Empty when a
 // folder on the way isn't there.
 std::filesystem::path ResolveUnder(const std::filesystem::path& folder, const std::string& relative);
+
+// A storage device's description (XContentGetDeviceData's record).
+struct StorageDeviceData {
+  u32_be device_id;
+  u32_be device_type;  // 1 hard drive, 2 memory unit (and USB), 4 disc.
+  guest::be<uint64_t> total_bytes;
+  guest::be<uint64_t> free_bytes;
+  guest::u16_be name[28];
+};
+GUEST_OFFSET(StorageDeviceData, free_bytes, 16);
+GUEST_SIZE(StorageDeviceData, 80);
+
+// The content package calls (content_packages.cpp), as the system's: 997
+// (pending) with an overlapped record, already finished. The devices are the
+// storage back-end's (system/storage/storage_devices.h).
+// XShowDeviceSelectorUI: the back-end's choice, at once; 1223 when cancelled.
+uint32_t ShowDeviceSelectorUi(guest::Guest& g, uint32_t user, uint32_t content_type, uint32_t flags,
+                              uint64_t bytes_wanted, u32_be* device, SystemOverlapped* overlapped);
+// XContentCreate: `root` the device name it opens as.
+uint32_t CreateContent(guest::Guest& g, uint32_t user, const char* root, const ContentData* record,
+                       uint32_t how, u32_be* disposition, u32_be* license,
+                       SystemOverlapped* overlapped);
+// XContentDelete
+uint32_t DeleteContent(guest::Guest& g, uint32_t user, const ContentData* record,
+                       SystemOverlapped* overlapped);
+// XContentClose
+uint32_t CloseContent(guest::Guest& g, const char* root, SystemOverlapped* overlapped);
+// XContentSetThumbnail
+uint32_t SetContentThumbnail(guest::Guest& g, uint32_t user, const ContentData* record,
+                             uint32_t image, uint32_t size, SystemOverlapped* overlapped);
+// XContentGetCreator
+uint32_t GetContentCreator(guest::Guest& g, uint32_t user, const ContentData* record,
+                           u32_be* is_creator, guest::be<uint64_t>* creator,
+                           SystemOverlapped* overlapped);
+// XContentCreateEnumerator
+uint32_t CreateContentEnumerator(uint32_t user, uint32_t device, uint32_t content_type,
+                                 uint32_t flags, uint32_t per_call, u32_be* size, u32_be* handle);
+// XContentGetDeviceData
+uint32_t GetContentDeviceData(uint32_t device, StorageDeviceData* out);
 
 // The system side, in files_system.cpp: what stays the SDK's (threads).
 

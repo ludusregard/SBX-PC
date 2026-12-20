@@ -186,6 +186,19 @@ void Init(guest::Guest& g, RaceStates* states);
 // RaceMode::ModeAfterRace (sub_8214F490): the mode after a race (race_end.cpp).
 void ModeAfterRace(guest::Guest& g, NextMode* answer);
 
+// The race-end tally the money reward goes into.
+struct RewardTally {
+  guest::i32_be money;
+  guest::u32_be unknown_4;
+  guest::i32_be races;  // The entries counted, added to.
+};
+GUEST_SIZE(RewardTally, 12);
+
+// RaceEnd::AddReward (sub_82105B60, probably; race_end.cpp): the reward for
+// the race's entries of a side (`first_side` side 1) against `target` money,
+// added to the tally's money and returned.
+int32_t AddReward(RewardTally* tally, RaceEntries* entries, bool first_side, int32_t target);
+
 }  // namespace race_states
 
 namespace race_flow {
@@ -195,7 +208,18 @@ void Init(guest::Guest& g, RaceFlow* flow);
 
 }  // namespace race_flow
 
+// Time::Clamp (sub_820FF8E0, race_progress.cpp): 0 to 99:59.999.
+uint32_t TimeClamp(uint32_t time);
 void LoadingScreenFinish(guest::Guest& g, int32_t screen);
 void LoadingScreenRun(guest::Guest& g, int32_t screen);
+// race_loading.cpp: LoadingScreen::Show (sub_82245470: `show_tip` the tip
+// (screen 0), the movie's frames or -1), UiMovie::SetFrames (sub_8228DF18: the
+// movie's data at `movie`, its live scene's frames and its text's), the
+// pending system request answered (sub_82290810: true when answered) and
+// CourseSetup::Init (sub_8214FE68: `setup` the set-up's machine, its first).
+void LoadingScreenShow(guest::Guest& g, uint32_t show_tip, uint32_t screen, int32_t frames);
+void SetMovieFrames(uint32_t movie, uint32_t frames, uint32_t text_frames);
+bool AnswerSystemRequest(guest::Guest& g);
+void CourseSetupInit(guest::Guest& g, StateTable* setup);
 
 }  // namespace game

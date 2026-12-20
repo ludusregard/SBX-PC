@@ -1,8 +1,9 @@
-// The physics', vehicle's, scene pools' and race data's small accessors
-// (--native_vehicle_accessors).
+// The physics', vehicle's, scene pools' and race data's small accessors.
 //
 // Vector temporaries stay on the guest stack in the original's order, so
 // every float comes out the same.
+
+#include "game/vehicle_accessors.h"
 
 #include "base/settings.h"
 #include "game/math.h"
@@ -13,12 +14,13 @@
 #include "game/scene.h"
 #include "game/scene_loads.h"
 #include "game/vehicle.h"
+#include "game/scene_models.h"
+#include "renderer/buffers.h"
 
 #include <iterator>
 
 #include <simde/x86/sse4.1.h>
 
-SBX_SETTING_BOOL(native_vehicle_accessors, true, "Overrides", "Cars", "Vehicle accessors.");
 
 namespace {
 using game::StagesHasNext;
@@ -85,7 +87,6 @@ struct CollisionRecord {
   u32_be words[17];
 };
 
-bool On() { return SBX_GET(native_vehicle_accessors); }
 
 // Flush to zero off for the scalar float steps that follow, as the original sets it.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
@@ -192,6 +193,10 @@ void RigidBodySetCenterOfMass(Guest& g, RigidBody* body, const Vector* offset) {
 
 // How fast the body may close in on another.
 float RigidBodyMaxSpeed(const RigidBody* body) { return body->fixed ? kZero : float(body->unknown_48); }
+float RigidBodyMaxSpeed(Guest& g, const RigidBody* body) {
+  Scalar(g);
+  return RigidBodyMaxSpeed(body);
+}
 
 Vector* RigidBodyPointVelocity(Guest& g, Vector* out, const RigidBody* body, const Vector* point) {
   struct Locals {
@@ -268,6 +273,7 @@ double VehicleWheelSlipSpeed(Guest& g, VehicleDynamics* vehicle, uint32_t w, uin
 
 // 0.0 off the ground or under the threshold.
 float VehicleWheelSlip(Guest& g, VehicleDynamics* vehicle, uint32_t wheel, double threshold) {
+  Scalar(g);
   constexpr float kThresholdShare = 0.27777779f;  // 1 / 3.6: km/h to m/s.
   if (Element<Wheel>(AddressOf(vehicle->wheels), wheel)->on_ground == 0) {
     return kZero;
@@ -279,6 +285,7 @@ float VehicleWheelSlip(Guest& g, VehicleDynamics* vehicle, uint32_t wheel, doubl
 
 // A NaN, once met, is kept.
 float VehicleMaxWheelSlip(Guest& g, VehicleDynamics* vehicle, double threshold) {
+  Scalar(g);
   float largest = kZero;
   for (uint32_t w = 0; w < 4; w++) {
     const float slip = VehicleWheelSlip(g, vehicle, w, threshold);
@@ -393,6 +400,10 @@ float VehicleDistancePerFrame(Guest& g, const Vehicle* vehicle) {
 }
 
 float VehicleSpeedKmh(const Vehicle* vehicle) { return vehicle->dynamics.speed * 3.6f; }
+float VehicleSpeedKmh(Guest& g, const Vehicle* vehicle) {
+  Scalar(g);
+  return VehicleSpeedKmh(vehicle);
+}
 
 RoutePosition* VehicleWheelRoutePosition(Vehicle* vehicle, uint32_t wheel) {
   return Element<RoutePosition>(AddressOf(vehicle->wheel_route_positions), wheel);
@@ -459,7 +470,7 @@ void CollisionWorldCallback(Guest& g) {
 
 // unknown_381792 the count; copied by the game's memcpy.
 void RaceEntriesAdd(Guest& g, RaceEntries* entries, uint32_t from) {
-  g.Call(sub_8258CB90, Element<RaceEntry>(AddressOf(entries->entries), entries->unknown_381792),
+  renderer::Memcpy(g, AddressOf(Element<RaceEntry>(AddressOf(entries->entries), entries->unknown_381792)),
          from, uint32_t(sizeof(RaceEntry)));
   entries->unknown_381792 = entries->unknown_381792 + 1;
 }
@@ -503,7 +514,7 @@ bool StagesHasNext(const Stages* stages) {
 // Stages::Copy: the stage (-1 the current one) copied through the game's memcpy, which an
 // SBX hook wraps.
 void StagesCopy(Guest& g, Stage* out, Stages* stages, int32_t index) {
-  g.Call(sub_8258CB90, out, &stages->StageAt(index), uint32_t(sizeof(Stage)));
+  renderer::Memcpy(g, AddressOf(out), AddressOf(&stages->StageAt(index)), uint32_t(sizeof(Stage)));
 }
 
 }  // namespace game
@@ -573,7 +584,7 @@ void SceneUpdateModels(Guest& g, CarScene* scene) {
   for (int32_t i = 0; i < count; i++) {
     PoolNode* node = ListAt(models, i);
     if (IsInUse(node)) {
-      g.Call(sub_820D9E48, node);
+      SceneModelUpdate(g, reinterpret_cast<game::SceneModel*>(node));
     }
   }
 }
@@ -648,83 +659,97 @@ void PairsAt(Pair* out, const Pair* pairs, int32_t i) {
 }  // namespace
 
 #define SBX_ACCESSORS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // A getter of a member's address: r3 the object; r3 the member.
 #define SBX_MEMBER_ADDRESS(address, Type, member)                    \
-  extern "C" REX_FUNC(sub_##address) {                               \
+  extern "C" GUEST_FUNC(sub_##address) {                             \
     SBX_ACCESSORS_FALLBACK(sub_##address)                            \
     ctx.r3.u64 = AddressOf(&At<Type>(ctx.r3.u32)->member);           \
   }
 
 SBX_MEMBER_ADDRESS(82098DE8, RigidBody, force)             // RigidBody::Force
 SBX_MEMBER_ADDRESS(820B65A0, Contact, point)               // Contact::Position
-SBX_MEMBER_ADDRESS(820B6710, RigidBody, rotation)          // RigidBody::Field80
 SBX_MEMBER_ADDRESS(820B6718, RigidBody, velocity)          // RigidBody::Velocity
 SBX_MEMBER_ADDRESS(820B6720, RigidBody, unknown_144)       // RigidBody::Field144
-SBX_MEMBER_ADDRESS(820B6728, RigidBody, unknown_160)       // RigidBody::Field160
 SBX_MEMBER_ADDRESS(820B67C8, RigidBody, orientation)       // RigidBody::Orientation
-SBX_MEMBER_ADDRESS(820B67D0, RigidBody, transform)         // RigidBody::Matrix
 SBX_MEMBER_ADDRESS(820B67E8, RigidBody, angular_velocity)  // RigidBody::AngularVelocity
-SBX_MEMBER_ADDRESS(820BFFA0, Vehicle, route_position)      // Vehicle::Identity
-SBX_MEMBER_ADDRESS(82249148, RigidBody, position)          // RigidBody::Position
 SBX_MEMBER_ADDRESS(8236FD40, RigidBody, torque)            // RigidBody::Torque
 
 #undef SBX_MEMBER_ADDRESS
 
+// RigidBody::Matrix: r3 the body; r3 its matrix.
+game::Matrix* game::RigidBodyMatrix(RigidBody* body) { return &body->transform; }
+
+extern "C" GUEST_FUNC(sub_820B67D0) {
+  SBX_ACCESSORS_FALLBACK(sub_820B67D0)
+  ctx.r3.u64 = AddressOf(game::RigidBodyMatrix(At<RigidBody>(ctx.r3.u32)));
+}
+
+extern "C" GUEST_FUNC(sub_820B6728) {  // RigidBody::Field160
+  SBX_ACCESSORS_FALLBACK(sub_820B6728)
+  ctx.r3.u64 = AddressOf(game::RigidBodyField160(At<RigidBody>(ctx.r3.u32)));
+}
+
+extern "C" GUEST_FUNC(sub_82249148) {  // RigidBody::Position
+  SBX_ACCESSORS_FALLBACK(sub_82249148)
+  ctx.r3.u64 = AddressOf(game::RigidBodyPosition(At<RigidBody>(ctx.r3.u32)));
+}
+
 // RigidBody::AddForce and AddTorque: r3 the body, r4 the vector added.
-extern "C" REX_FUNC(sub_820B67F8) {
+extern "C" GUEST_FUNC(sub_820B67F8) {
   SBX_ACCESSORS_FALLBACK(sub_820B67F8)
   AddTo(g, &At<RigidBody>(ctx.r3.u32)->force, At<Vector>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820B6800) {
+extern "C" GUEST_FUNC(sub_820B6800) {
   SBX_ACCESSORS_FALLBACK(sub_820B6800)
   AddTo(g, &At<RigidBody>(ctx.r3.u32)->torque, At<Vector>(ctx.r4.u32));
 }
 
 // CollisionObject::SetWord264: r3 the object, r4 the word. Returns r3.
-extern "C" REX_FUNC(sub_820B7B60) {
+extern "C" GUEST_FUNC(sub_820B7B60) {
   SBX_ACCESSORS_FALLBACK(sub_820B7B60)
   At<CollisionObject>(ctx.r3.u32)->unknown_264 = ctx.r4.u32;
 }
 
 // Collision::SetGlobal78 and SetGlobal7C: r3 the object, made the
 // collision world's current one. Returns r3.
-extern "C" REX_FUNC(sub_820B8600) {
+extern "C" GUEST_FUNC(sub_820B8600) {
   SBX_ACCESSORS_FALLBACK(sub_820B8600)
   *At<u32_be>(kCollisionCurrentA) = ctx.r3.u32;
 }
 
-extern "C" REX_FUNC(sub_820B8610) {
+extern "C" GUEST_FUNC(sub_820B8610) {
   SBX_ACCESSORS_FALLBACK(sub_820B8610)
   *At<u32_be>(kCollisionCurrentB) = ctx.r3.u32;
 }
 
 // Stages::SetWord808: r3 the stages, r4 the word. Returns r3.
-extern "C" REX_FUNC(sub_820FFC00) {
+void game::StagesSetWord808(Stages* stages, uint32_t word) { stages->unknown_808 = word; }
+
+extern "C" GUEST_FUNC(sub_820FFC00) {
   SBX_ACCESSORS_FALLBACK(sub_820FFC00)
-  At<Stages>(ctx.r3.u32)->unknown_808 = ctx.r4.u32;
+  game::StagesSetWord808(At<Stages>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// Two debug switches: always on, always off.
-extern "C" REX_FUNC(sub_82432A68) {
+// Two debug switches: always on, always off (their argument unused).
+bool game::DebugSwitchOn() { return true; }
+bool game::DebugSwitchOff() { return false; }
+
+extern "C" GUEST_FUNC(sub_82432A68) {
   SBX_ACCESSORS_FALLBACK(sub_82432A68)
-  ctx.r3.u64 = 1;
+  ctx.r3.u64 = game::DebugSwitchOn() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82433058) {
+extern "C" GUEST_FUNC(sub_82433058) {
   SBX_ACCESSORS_FALLBACK(sub_82433058)
-  ctx.r3.u64 = 0;
+  ctx.r3.u64 = game::DebugSwitchOff() ? 1 : 0;
 }
 
 // List::Init: r3 the list, made empty. Returns r3.
-extern "C" REX_FUNC(sub_82579560) {
+extern "C" GUEST_FUNC(sub_82579560) {
   SBX_ACCESSORS_FALLBACK(sub_82579560)
   PoolNodeList* list = At<PoolNodeList>(ctx.r3.u32);
   list->first = nullptr;
@@ -732,36 +757,38 @@ extern "C" REX_FUNC(sub_82579560) {
 }
 
 // RigidBody::IsFixed: r3 the body.
-extern "C" REX_FUNC(sub_820B64D0) {
+extern "C" GUEST_FUNC(sub_820B64D0) {
   SBX_ACCESSORS_FALLBACK(sub_820B64D0)
   ctx.r3.u64 = At<RigidBody>(ctx.r3.u32)->fixed;
 }
 
 // CollisionObject::Word264: r3 the object.
-extern "C" REX_FUNC(sub_820B7B58) {
+extern "C" GUEST_FUNC(sub_820B7B58) {
   SBX_ACCESSORS_FALLBACK(sub_820B7B58)
   ctx.r3.u64 = At<CollisionObject>(ctx.r3.u32)->unknown_264;
 }
 
 // Float getters: r3 the object; the value in f1.
 #define SBX_FLOAT_GETTER(address, Type, member)                             \
-  extern "C" REX_FUNC(sub_##address) {                                      \
+  extern "C" GUEST_FUNC(sub_##address) {                                    \
     SBX_ACCESSORS_FALLBACK(sub_##address)                                   \
     ctx.fpscr.disableFlushMode();                                           \
     ctx.f1.f64 = double(float(At<Type>(ctx.r3.u32)->member));               \
   }
 
-SBX_FLOAT_GETTER(820B8B98, Contact, strength)              // Contact::Strength
 SBX_FLOAT_GETTER(820B94F0, BoxShape, shape.unknown_28)     // BoxShape::Float28
-SBX_FLOAT_GETTER(820BFF78, VehicleDynamics, unknown_2224)  // Vehicle::Float2224
 SBX_FLOAT_GETTER(820BFF80, VehicleDynamics, speed)         // Vehicle::Speed
-SBX_FLOAT_GETTER(825741C0, RigidBody, mass)                // RigidBody::Mass
 
 #undef SBX_FLOAT_GETTER
 
+extern "C" GUEST_FUNC(sub_825741C0) {  // RigidBody::Mass
+  SBX_ACCESSORS_FALLBACK(sub_825741C0)
+  ctx.f1.f64 = double(game::RigidBodyMass(g, At<RigidBody>(ctx.r3.u32)));
+}
+
 // Float setters: r3 the object, f1 the value.
 #define SBX_FLOAT_SETTER(address, Type, member)                             \
-  extern "C" REX_FUNC(sub_##address) {                                      \
+  extern "C" GUEST_FUNC(sub_##address) {                                    \
     SBX_ACCESSORS_FALLBACK(sub_##address)                                   \
     ctx.fpscr.disableFlushMode();                                           \
     At<Type>(ctx.r3.u32)->member = float(ctx.f1.f64);                       \
@@ -779,102 +806,119 @@ SBX_FLOAT_SETTER(820B94F8, BoxShape, shape.unknown_28)    // BoxShape::SetFloat2
 // A collision object's group bits set or cleared: r3 the object, r4 the
 // bits.
 #define SBX_SET_BITS(address, member)                                       \
-  extern "C" REX_FUNC(sub_##address) {                                      \
+  extern "C" GUEST_FUNC(sub_##address) {                                    \
     SBX_ACCESSORS_FALLBACK(sub_##address)                                   \
     CollisionObject* object = At<CollisionObject>(ctx.r3.u32);              \
     object->member = object->member | ctx.r4.u32;                           \
   }
 #define SBX_CLEAR_BITS(address, member)                                     \
-  extern "C" REX_FUNC(sub_##address) {                                      \
+  extern "C" GUEST_FUNC(sub_##address) {                                    \
     SBX_ACCESSORS_FALLBACK(sub_##address)                                   \
     CollisionObject* object = At<CollisionObject>(ctx.r3.u32);              \
     object->member = object->member & ~ctx.r4.u32;                          \
   }
 
 SBX_CLEAR_BITS(820B7BB8, unknown_252)    // CollisionObject::ClearBits252
-SBX_SET_BITS(820B7BC8, response_groups)  // CollisionObject::AddResponseGroups
 SBX_CLEAR_BITS(820B7BD8, response_groups)
-SBX_SET_BITS(820B7BE8, push_out_groups)  // CollisionObject::AddPushOutGroups
-SBX_CLEAR_BITS(820B7BF8, push_out_groups)
 
 #undef SBX_SET_BITS
+
+extern "C" GUEST_FUNC(sub_820B7BE8) {  // CollisionObject::AddPushOutGroups
+  SBX_ACCESSORS_FALLBACK(sub_820B7BE8)
+  game::CollisionObjectAddPushOutGroups(At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
+}
 #undef SBX_CLEAR_BITS
 
+// CollisionObject::RemovePushOutGroups: r3 the object, r4 the groups.
+void game::CollisionObjectRemovePushOutGroups(CollisionObject* object, uint32_t groups) {
+  object->push_out_groups = object->push_out_groups & ~groups;
+}
+
+extern "C" GUEST_FUNC(sub_820B7BF8) {
+  SBX_ACCESSORS_FALLBACK(sub_820B7BF8)
+  game::CollisionObjectRemovePushOutGroups(At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
+}
+
 // Stages::Word808: r3 the stages.
-extern "C" REX_FUNC(sub_820FFDB8) {
+uint32_t game::StagesWord808(const Stages* stages) { return stages->unknown_808; }
+
+extern "C" GUEST_FUNC(sub_820FFDB8) {
   SBX_ACCESSORS_FALLBACK(sub_820FFDB8)
-  ctx.r3.u64 = At<Stages>(ctx.r3.u32)->unknown_808;
+  ctx.r3.u64 = game::StagesWord808(At<Stages>(ctx.r3.u32));
 }
 
 // CollisionObject::SetSize: r3 the object, r4 the size. Returns the size's
 // address in the object.
-extern "C" REX_FUNC(sub_820B7C08) {
+game::Vector* game::CollisionObjectSetSize(CollisionObject* object, const Vector* size) {
+  object->size = *size;
+  return &object->size;
+}
+
+extern "C" GUEST_FUNC(sub_820B7C08) {
   SBX_ACCESSORS_FALLBACK(sub_820B7C08)
-  CollisionObject* object = At<CollisionObject>(ctx.r3.u32);
-  object->size = *At<Vector>(ctx.r4.u32);
-  ctx.r3.u64 = AddressOf(&object->size);
+  ctx.r3.u64 = AddressOf(game::CollisionObjectSetSize(At<CollisionObject>(ctx.r3.u32),
+                                                      At<Vector>(ctx.r4.u32)));
 }
 
 // Copies: r4 into r3. Each returns r3.
-extern "C" REX_FUNC(sub_820B7C10) {  // CollisionRecord::Copy
+extern "C" GUEST_FUNC(sub_820B7C10) {  // CollisionRecord::Copy
   SBX_ACCESSORS_FALLBACK(sub_820B7C10)
   *At<CollisionRecord>(ctx.r3.u32) = *At<CollisionRecord>(ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820FFFE8) {  // Pair::Copy
+extern "C" GUEST_FUNC(sub_820FFFE8) {  // Pair::Copy
   SBX_ACCESSORS_FALLBACK(sub_820FFFE8)
   *At<Pair>(ctx.r3.u32) = *At<Pair>(ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82291B20) {  // Vector::Copy
+void game::Vec4Copy(Vector* to, const Vector* from) { *to = *from; }
+
+extern "C" GUEST_FUNC(sub_82291B20) {  // Vector::Copy
   SBX_ACCESSORS_FALLBACK(sub_82291B20)
-  *At<Vector>(ctx.r3.u32) = *At<Vector>(ctx.r4.u32);
+  game::Vec4Copy(At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // --- The rigid body ---
 
 // RigidBody::SetGravity: r3 the body, r4 the gravity.
-extern "C" REX_FUNC(sub_820B64D8) {
+extern "C" GUEST_FUNC(sub_820B64D8) {
   SBX_ACCESSORS_FALLBACK(sub_820B64D8)
   game::RigidBodySetGravity(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::SetMass: r3 the body, f1 the mass.
-extern "C" REX_FUNC(sub_820B6530) {
+extern "C" GUEST_FUNC(sub_820B6530) {
   SBX_ACCESSORS_FALLBACK(sub_820B6530)
   game::RigidBodySetMass(g, At<RigidBody>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // RigidBody::SetCenterOfMass: r3 the body, r4 the offset.
-extern "C" REX_FUNC(sub_820B6670) {
+extern "C" GUEST_FUNC(sub_820B6670) {
   SBX_ACCESSORS_FALLBACK(sub_820B6670)
   game::RigidBodySetCenterOfMass(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::MaxSpeed: r3 the body; f1.
-extern "C" REX_FUNC(sub_820B6740) {
+extern "C" GUEST_FUNC(sub_820B6740) {
   SBX_ACCESSORS_FALLBACK(sub_820B6740)
-  ctx.fpscr.disableFlushMode();
-  ctx.f1.f64 = double(game::RigidBodyMaxSpeed(At<RigidBody>(ctx.r3.u32)));
+  ctx.f1.f64 = double(game::RigidBodyMaxSpeed(g, At<RigidBody>(ctx.r3.u32)));
 }
 
 // Vehicle::WheelSlip: r3 the vehicle, r4 the wheel, f1 the threshold (km/h);
 // the slip in f1.
-extern "C" REX_FUNC(sub_820BFFB8) {
+extern "C" GUEST_FUNC(sub_820BFFB8) {
   SBX_ACCESSORS_FALLBACK(sub_820BFFB8)
-  Scalar(g);
   ctx.f1.f64 = double(game::VehicleWheelSlip(g, At<VehicleDynamics>(ctx.r3.u32), ctx.r4.u32, ctx.f1.f64));
 }
 
 // Vehicle::MaxWheelSlip: r3 the vehicle, f1 the threshold; the slip in f1.
-extern "C" REX_FUNC(sub_820C00C8) {
+extern "C" GUEST_FUNC(sub_820C00C8) {
   SBX_ACCESSORS_FALLBACK(sub_820C00C8)
-  Scalar(g);
   ctx.f1.f64 = double(game::VehicleMaxWheelSlip(g, At<VehicleDynamics>(ctx.r3.u32), ctx.f1.f64));
 }
 
 // RigidBody::PointVelocity: r3 out, r4 the body, r5 the point. Returns out.
-extern "C" REX_FUNC(sub_820B6760) {
+extern "C" GUEST_FUNC(sub_820B6760) {
   SBX_ACCESSORS_FALLBACK(sub_820B6760)
   ctx.r3.u64 = AddressOf(game::RigidBodyPointVelocity(
       g, At<Vector>(ctx.r3.u32), At<RigidBody>(ctx.r4.u32), At<Vector>(ctx.r5.u32)));
@@ -882,13 +926,13 @@ extern "C" REX_FUNC(sub_820B6760) {
 
 // RigidBody::AddForceAt and AddTorqueAt: r3 the body, r4 the force, r5 the
 // point.
-extern "C" REX_FUNC(sub_820B6808) {
+extern "C" GUEST_FUNC(sub_820B6808) {
   SBX_ACCESSORS_FALLBACK(sub_820B6808)
   game::RigidBodyAddForceAt(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32),
                             At<Vector>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_820B6878) {
+extern "C" GUEST_FUNC(sub_820B6878) {
   SBX_ACCESSORS_FALLBACK(sub_820B6878)
   ctx.r3.u64 = game::RigidBodyAddTorqueAt(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32),
                                           At<Vector>(ctx.r5.u32));
@@ -897,83 +941,83 @@ extern "C" REX_FUNC(sub_820B6878) {
 // --- The collision object, world and contacts ---
 
 // CollisionObject::Link and Unlink: r3 the object, r4 the list's head.
-extern "C" REX_FUNC(sub_820B7A90) {
+extern "C" GUEST_FUNC(sub_820B7A90) {
   SBX_ACCESSORS_FALLBACK(sub_820B7A90)
   game::CollisionObjectLink(At<CollisionObject>(ctx.r3.u32),
                             At<guest::ptr<CollisionObject>>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820B7AB8) {
+extern "C" GUEST_FUNC(sub_820B7AB8) {
   SBX_ACCESSORS_FALLBACK(sub_820B7AB8)
   game::CollisionObjectUnlink(At<CollisionObject>(ctx.r3.u32),
                               At<guest::ptr<CollisionObject>>(ctx.r4.u32));
 }
 
 // CollisionObject::FirstContact: r3 the object, r4 the groups.
-extern "C" REX_FUNC(sub_820B7B30) {
+extern "C" GUEST_FUNC(sub_820B7B30) {
   SBX_ACCESSORS_FALLBACK(sub_820B7B30)
   ctx.r3.u64 = AddressOf(game::CollisionObjectFirstContact(At<CollisionObject>(ctx.r3.u32),
                                                            ctx.r4.u32));
 }
 
 // CollisionObject::AddGroups and RemoveGroups: r3 the object, r4 the groups.
-extern "C" REX_FUNC(sub_820B7B68) {
+extern "C" GUEST_FUNC(sub_820B7B68) {
   SBX_ACCESSORS_FALLBACK(sub_820B7B68)
   game::CollisionObjectAddGroups(g, At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820B7B90) {
+extern "C" GUEST_FUNC(sub_820B7B90) {
   SBX_ACCESSORS_FALLBACK(sub_820B7B90)
   game::CollisionObjectRemoveGroups(g, At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CollisionWorld::SetCallback: r3 the ground callback.
-extern "C" REX_FUNC(sub_820B8620) {
+extern "C" GUEST_FUNC(sub_820B8620) {
   SBX_ACCESSORS_FALLBACK(sub_820B8620)
   game::TheCollisionWorld()->callback = ctx.r3.u32;
 }
 
 // CollisionWorld::Callback
-extern "C" REX_FUNC(sub_820B8630) {
+extern "C" GUEST_FUNC(sub_820B8630) {
   SBX_ACCESSORS_FALLBACK(sub_820B8630)
   game::CollisionWorldCallback(g);
 }
 
 // CollisionWorld::NewContact: the pool's next contact, or 0.
-extern "C" REX_FUNC(sub_820B88E0) {
+extern "C" GUEST_FUNC(sub_820B88E0) {
   SBX_ACCESSORS_FALLBACK(sub_820B88E0)
   ctx.r3.u64 = AddressOf(game::CollisionWorldNewContact());
 }
 
 // The hit records' count, hits and merged hits.
-extern "C" REX_FUNC(sub_820B8B28) {
+extern "C" GUEST_FUNC(sub_820B8B28) {
   SBX_ACCESSORS_FALLBACK(sub_820B8B28)
   ctx.r3.u64 = game::TheCollisionWorld()->query_capacity;
 }
 
-extern "C" REX_FUNC(sub_820B8B38) {
+extern "C" GUEST_FUNC(sub_820B8B38) {
   SBX_ACCESSORS_FALLBACK(sub_820B8B38)
   ctx.r3.u64 = game::TheCollisionWorld()->hits.address;
 }
 
-extern "C" REX_FUNC(sub_820B8B48) {
+extern "C" GUEST_FUNC(sub_820B8B48) {
   SBX_ACCESSORS_FALLBACK(sub_820B8B48)
   ctx.r3.u64 = game::TheCollisionWorld()->merged_hits.address;
 }
 
 // Contact::Object and OtherObject: r3 the contact.
-extern "C" REX_FUNC(sub_820B8B58) {
+extern "C" GUEST_FUNC(sub_820B8B58) {
   SBX_ACCESSORS_FALLBACK(sub_820B8B58)
   ctx.r3.u64 = AddressOf(game::ContactObject(At<Contact>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_820B8B78) {
+extern "C" GUEST_FUNC(sub_820B8B78) {
   SBX_ACCESSORS_FALLBACK(sub_820B8B78)
   ctx.r3.u64 = AddressOf(game::ContactOtherObject(At<Contact>(ctx.r3.u32)));
 }
 
 // Contact::Next: r3 the contact, r4 the groups.
-extern "C" REX_FUNC(sub_820B8BA0) {
+extern "C" GUEST_FUNC(sub_820B8BA0) {
   SBX_ACCESSORS_FALLBACK(sub_820B8BA0)
   ctx.r3.u64 = AddressOf(game::ContactNext(At<Contact>(ctx.r3.u32), ctx.r4.u32));
 }
@@ -981,69 +1025,69 @@ extern "C" REX_FUNC(sub_820B8BA0) {
 // --- The vehicle ---
 
 // Vehicle::Get: r3 the index.
-extern "C" REX_FUNC(sub_820C0288) {
+extern "C" GUEST_FUNC(sub_820C0288) {
   SBX_ACCESSORS_FALLBACK(sub_820C0288)
   ctx.r3.u64 = AddressOf(game::VehicleGet(ctx.r3.u32));
 }
 
 // Vehicle::GetDistancePerFrame: r3 the vehicle; f1.
-extern "C" REX_FUNC(sub_820BFF88) {
+extern "C" GUEST_FUNC(sub_820BFF88) {
   SBX_ACCESSORS_FALLBACK(sub_820BFF88)
   ctx.f1.f64 = double(game::VehicleDistancePerFrame(g, At<Vehicle>(ctx.r3.u32)));
 }
 
 // Vehicle::GetSpeedKmh: r3 the vehicle; f1.
-extern "C" REX_FUNC(sub_820BFF60) {
+extern "C" GUEST_FUNC(sub_820BFF60) {
   SBX_ACCESSORS_FALLBACK(sub_820BFF60)
-  ctx.fpscr.disableFlushMode();
-  ctx.f1.f64 = double(game::VehicleSpeedKmh(At<Vehicle>(ctx.r3.u32)));
+  ctx.f1.f64 = double(game::VehicleSpeedKmh(g, At<Vehicle>(ctx.r3.u32)));
 }
 
 // Two empty functions; nothing in the image refers to them.
-extern "C" REX_FUNC(sub_820B7B8C) {
+extern "C" GUEST_FUNC(sub_820B7B8C) {
   SBX_ACCESSORS_FALLBACK(sub_820B7B8C)
 }
 
-extern "C" REX_FUNC(sub_820B7BB4) {
+extern "C" GUEST_FUNC(sub_820B7BB4) {
   SBX_ACCESSORS_FALLBACK(sub_820B7BB4)
 }
 
 // Vehicle::WheelContact: r3 the vehicle, r4 the wheel; its route position.
-extern "C" REX_FUNC(sub_820BFFA8) {
+extern "C" GUEST_FUNC(sub_820BFFA8) {
   SBX_ACCESSORS_FALLBACK(sub_820BFFA8)
   ctx.r3.u64 = AddressOf(game::VehicleWheelRoutePosition(At<Vehicle>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // Vehicle::SpeedAndPlace: r3 out, r4 the vehicle.
-extern "C" REX_FUNC(sub_820C03B0) {
+extern "C" GUEST_FUNC(sub_820C03B0) {
   SBX_ACCESSORS_FALLBACK(sub_820C03B0)
   game::VehicleSpeedAndPlace(g, At<game::VehicleSpeedRecord>(ctx.r3.u32),
                              At<Vehicle>(ctx.r4.u32));
 }
 
 // Quaternion::ToMatrix3 and ToMatrix: r3 out, r4 the quaternion. Return out.
-extern "C" REX_FUNC(sub_820C02B0) {
+extern "C" GUEST_FUNC(sub_820C02B0) {
   SBX_ACCESSORS_FALLBACK(sub_820C02B0)
   game::QuaternionToMatrix3(g, At<Matrix>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820C0370) {
+extern "C" GUEST_FUNC(sub_820C0370) {
   SBX_ACCESSORS_FALLBACK(sub_820C0370)
   game::QuaternionToMatrix(g, At<Matrix>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Car::GetSpecSheet: r3 the car; its working copy of its spec's block 2,
 // or 0.
-extern "C" REX_FUNC(sub_820C4360) {
+game::SpecBlock2* game::CarSpecSheet(Car* car) { return car != nullptr ? &car->setup.block2 : nullptr; }
+
+extern "C" GUEST_FUNC(sub_820C4360) {
   SBX_ACCESSORS_FALLBACK(sub_820C4360)
-  Car* car = At<Car>(ctx.r3.u32);
-  ctx.r3.u64 = car != nullptr ? AddressOf(&car->setup.block2) : 0;
+  ctx.r3.u64 = AddressOf(game::CarSpecSheet(At<Car>(ctx.r3.u32)));
 }
 
 // --- Lists and the scene's pools ---
 
 // List::At: r3 the list, r4 n.
-extern "C" REX_FUNC(sub_82579570) {
+extern "C" GUEST_FUNC(sub_82579570) {
   SBX_ACCESSORS_FALLBACK(sub_82579570)
   ctx.r3.u64 = AddressOf(ListAt(At<PoolNodeList>(ctx.r3.u32), ctx.r4.s32));
 }
@@ -1074,136 +1118,162 @@ PoolNode* ScenePoolSetSetUp(Guest& g, ScenePoolSet* set, uint32_t pool, int32_t 
   return ScenePoolsSetUp(g, set, pool, index, record);
 }
 
+Vector* RigidBodyField160(RigidBody* body) { return &body->unknown_160; }
+
+Vector* RigidBodyPosition(RigidBody* body) { return &body->position; }
+
+float RigidBodyMass(Guest& g, const RigidBody* body) {
+  g.ctx.fpscr.disableFlushMode();
+  return float(body->mass);
+}
+
+void CollisionObjectAddPushOutGroups(CollisionObject* object, uint32_t groups) {
+  object->push_out_groups = object->push_out_groups | groups;
+}
+
 }  // namespace game
 
 // ScenePools::ClaimA and ClaimB: r3 the pool set or car scene, r4 the pool.
 // The object's index, or -1.
-extern "C" REX_FUNC(sub_820C40D8) {
+extern "C" GUEST_FUNC(sub_820C40D8) {
   SBX_ACCESSORS_FALLBACK(sub_820C40D8)
   ctx.r3.s64 = ClaimFree(ScenePoolSetList(At<ScenePoolSet>(ctx.r3.u32), ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820C5868) {
+extern "C" GUEST_FUNC(sub_820C5868) {
   SBX_ACCESSORS_FALLBACK(sub_820C5868)
   ctx.r3.s64 = game::CarScenePoolClaim(At<CarScene>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ScenePools::GetA and GetB: r3 the pool set or car scene, r4 the pool, r5
 // the index. The object if it's in use, else 0.
-extern "C" REX_FUNC(sub_820C4230) {
+extern "C" GUEST_FUNC(sub_820C4230) {
   SBX_ACCESSORS_FALLBACK(sub_820C4230)
   ctx.r3.u64 = AddressOf(InUse(ScenePoolSetList(At<ScenePoolSet>(ctx.r3.u32), ctx.r4.u32), ctx.r5.s32));
 }
 
-extern "C" REX_FUNC(sub_820C59D8) {
+extern "C" GUEST_FUNC(sub_820C59D8) {
   SBX_ACCESSORS_FALLBACK(sub_820C59D8)
   ctx.r3.u64 = AddressOf(game::CarScenePoolObject(At<CarScene>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32));
 }
 
 // ScenePools::SetUp: r3 the pool set, r4 the pool, r5 the index, r6 the
 // set-up record. The object, or 0 when it isn't in use.
-extern "C" REX_FUNC(sub_820C4148) {
+extern "C" GUEST_FUNC(sub_820C4148) {
   SBX_ACCESSORS_FALLBACK(sub_820C4148)
   ctx.r3.u64 = AddressOf(ScenePoolsSetUp(g, At<ScenePoolSet>(ctx.r3.u32), ctx.r4.u32,
                                          ctx.r5.s32, ctx.r6.u32));
 }
 
 // CarScene::UpdateModels: r3 the car scene.
-extern "C" REX_FUNC(sub_820C5818) {
+extern "C" GUEST_FUNC(sub_820C5818) {
   SBX_ACCESSORS_FALLBACK(sub_820C5818)
   SceneUpdateModels(g, At<CarScene>(ctx.r3.u32));
 }
 
 // ScenePools::FindModel: r3 the car scene, r4 the type, r5 which of them.
-extern "C" REX_FUNC(sub_820C5B28) {
+extern "C" GUEST_FUNC(sub_820C5B28) {
   SBX_ACCESSORS_FALLBACK(sub_820C5B28)
-  ctx.r3.u64 = AddressOf(SceneFindModel(At<CarScene>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32));
+  ctx.r3.u64 = AddressOf(game::CarSceneFindModel(At<CarScene>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32));
 }
 
 // --- The race data, stages, racers and race entries ---
 
 // RaceData::SetWord59618, SetWord5961C (unless 0) and SetWord32: r3 the
 // word.
-extern "C" REX_FUNC(sub_820FFA68) {
+void game::RaceDataSetWord59618(uint32_t word) {
+  if (word != 0) {
+    TheRaceData()->racers.unknown_444768[2] = word;
+  }
+}
+
+void game::RaceDataSetWord5961C(uint32_t word) {
+  if (word != 0) {
+    TheRaceData()->racers.unknown_444768[3] = word;
+  }
+}
+
+void game::RaceDataSetCourseVariant(int32_t variant) { TheRaceData()->course_variant = variant; }
+
+extern "C" GUEST_FUNC(sub_820FFA68) {
   SBX_ACCESSORS_FALLBACK(sub_820FFA68)
-  if (ctx.r3.u32 != 0) {
-    TheRaceData()->racers.unknown_444768[2] = ctx.r3.u32;
-  }
+  game::RaceDataSetWord59618(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_820FFA88) {
+extern "C" GUEST_FUNC(sub_820FFA88) {
   SBX_ACCESSORS_FALLBACK(sub_820FFA88)
-  if (ctx.r3.u32 != 0) {
-    TheRaceData()->racers.unknown_444768[3] = ctx.r3.u32;
-  }
+  game::RaceDataSetWord5961C(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_820FFAB8) {
+extern "C" GUEST_FUNC(sub_820FFAB8) {
   SBX_ACCESSORS_FALLBACK(sub_820FFAB8)
-  TheRaceData()->course_variant = ctx.r3.s32;
+  game::RaceDataSetCourseVariant(ctx.r3.s32);
 }
 
 // Racers::IndexOf: r3 the racers, r4 the id.
-extern "C" REX_FUNC(sub_820FFB48) {
+extern "C" GUEST_FUNC(sub_820FFB48) {
   SBX_ACCESSORS_FALLBACK(sub_820FFB48)
   ctx.r3.s64 = At<Racers>(ctx.r3.u32)->IndexOf(ctx.r4.s32);
 }
 
 // Stages::HasNext: r3 the stages.
-extern "C" REX_FUNC(sub_820FFB80) {
+extern "C" GUEST_FUNC(sub_820FFB80) {
   SBX_ACCESSORS_FALLBACK(sub_820FFB80)
   ctx.r3.u64 = StagesHasNext(At<Stages>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Stages::SetType: r3 the stages, r4 the type, r5 the stage (-1 a new one).
-extern "C" REX_FUNC(sub_820FFBA0) {
+extern "C" GUEST_FUNC(sub_820FFBA0) {
   SBX_ACCESSORS_FALLBACK(sub_820FFBA0)
   At<Stages>(ctx.r3.u32)->SetType(ctx.r4.s32, ctx.r5.s32);
 }
 
 // A stage's words: r3 the stages, r4 the stage (-1 the current one).
-extern "C" REX_FUNC(sub_820FFD38) {  // Stages::Type
+uint32_t game::StagesType(Stages* stages,
+                          int32_t index) { return StageAt(stages, index)->unknown_0; }
+
+extern "C" GUEST_FUNC(sub_820FFD38) {  // Stages::Type
   SBX_ACCESSORS_FALLBACK(sub_820FFD38)
-  ctx.r3.u64 = StageAt(At<Stages>(ctx.r3.u32), ctx.r4.s32)->unknown_0;
+  ctx.r3.u64 = game::StagesType(At<Stages>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_820FFD58) {  // Stages::Word4
+extern "C" GUEST_FUNC(sub_820FFD58) {  // Stages::Word4
   SBX_ACCESSORS_FALLBACK(sub_820FFD58)
   ctx.r3.u64 = StageAt(At<Stages>(ctx.r3.u32), ctx.r4.s32)->unknown_4;
 }
 
-extern "C" REX_FUNC(sub_820FFD80) {  // Stages::IsType2Or3
+extern "C" GUEST_FUNC(sub_820FFD80) {  // Stages::IsType2Or3
   SBX_ACCESSORS_FALLBACK(sub_820FFD80)
   const uint32_t type = StageAt(At<Stages>(ctx.r3.u32), ctx.r4.s32)->unknown_0;
   ctx.r3.u64 = type == 2 || type == 3 ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_820FFDC0) {  // Stages::Word76
+extern "C" GUEST_FUNC(sub_820FFDC0) {  // Stages::Word76
   SBX_ACCESSORS_FALLBACK(sub_820FFDC0)
   ctx.r3.u64 = StageAt(At<Stages>(ctx.r3.u32), ctx.r4.s32)->unknown_76;
 }
 
 // A stage's racer pair's words: r3 the stages, r4 the pair, r5 the stage.
-extern "C" REX_FUNC(sub_820FFDE8) {  // Stages::Racer
+extern "C" GUEST_FUNC(sub_820FFDE8) {  // Stages::Racer
   SBX_ACCESSORS_FALLBACK(sub_820FFDE8)
   Stage* stage = StageAt(At<Stages>(ctx.r3.u32), ctx.r5.s32);
   ctx.r3.u64 = uint32_t(int32_t(StagePairAt(stage, ctx.r4.s32)->unknown_0));
 }
 
-extern "C" REX_FUNC(sub_820FFE18) {  // Stages::RacerWord
+extern "C" GUEST_FUNC(sub_820FFE18) {  // Stages::RacerWord
   SBX_ACCESSORS_FALLBACK(sub_820FFE18)
   Stage* stage = StageAt(At<Stages>(ctx.r3.u32), ctx.r5.s32);
   ctx.r3.u64 = StagePairAt(stage, ctx.r4.s32)->unknown_4;
 }
 
 // Stages::HasRacer: r3 the stages, r4 the racer's id, r5 the stage.
-extern "C" REX_FUNC(sub_820FFE48) {
+extern "C" GUEST_FUNC(sub_820FFE48) {
   SBX_ACCESSORS_FALLBACK(sub_820FFE48)
   ctx.r3.u64 = StagesHasRacer(At<Stages>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32) ? 1 : 0;
 }
 
 // Stages::Words24: r3 out, r4 the stages, r5 the stage.
-extern "C" REX_FUNC(sub_820FFE98) {
+extern "C" GUEST_FUNC(sub_820FFE98) {
   SBX_ACCESSORS_FALLBACK(sub_820FFE98)
   const Stage* stage = StageAt(At<Stages>(ctx.r4.u32), ctx.r5.s32);
   u32_be words[4];
@@ -1217,7 +1287,7 @@ extern "C" REX_FUNC(sub_820FFE98) {
 }
 
 // Stages::Copy: r3 out, r4 the stages, r5 the stage. Returns out.
-extern "C" REX_FUNC(sub_820FFED8) {
+extern "C" GUEST_FUNC(sub_820FFED8) {
   SBX_ACCESSORS_FALLBACK(sub_820FFED8)
   const uint32_t out = ctx.r3.u32;
   game::StagesCopy(g, At<Stage>(out), At<Stages>(ctx.r4.u32), ctx.r5.s32);
@@ -1225,36 +1295,91 @@ extern "C" REX_FUNC(sub_820FFED8) {
 }
 
 // RaceEntry::AddPart: r3 the entry, r4 and r5 the part's words.
-extern "C" REX_FUNC(sub_820FFF28) {
+extern "C" GUEST_FUNC(sub_820FFF28) {
   SBX_ACCESSORS_FALLBACK(sub_820FFF28)
   RaceEntryAddPart(At<RaceEntry>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // RaceEntries::Add: r3 the entries, r4 the entry copied.
-extern "C" REX_FUNC(sub_820FFF58) {
+extern "C" GUEST_FUNC(sub_820FFF58) {
   SBX_ACCESSORS_FALLBACK(sub_820FFF58)
   RaceEntriesAdd(g, At<RaceEntries>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceEntries::At: r3 the entries, r4 the index (-1 the last).
-extern "C" REX_FUNC(sub_820FFFA8) {
+extern "C" GUEST_FUNC(sub_820FFFA8) {
   SBX_ACCESSORS_FALLBACK(sub_820FFFA8)
   ctx.r3.u64 = AddressOf(RaceEntriesAt(At<RaceEntries>(ctx.r3.u32), ctx.r4.s32));
 }
 
 // Pairs::Last and At: r3 out, r4 the five pairs (r5 the index).
-extern "C" REX_FUNC(sub_82100000) {
-  SBX_ACCESSORS_FALLBACK(sub_82100000)
-  PairsLast(At<Pair>(ctx.r3.u32), At<Pair>(ctx.r4.u32));
+void game::RoutePlacesLast(track_route::Place* out, const track_route::Place* places) {
+  PairsLast(At<Pair>(AddressOf(out)), At<Pair>(AddressOf(places)));
 }
 
-extern "C" REX_FUNC(sub_82100060) {
+extern "C" GUEST_FUNC(sub_82100000) {
+  SBX_ACCESSORS_FALLBACK(sub_82100000)
+  game::RoutePlacesLast(At<game::track_route::Place>(ctx.r3.u32),
+                        At<game::track_route::Place>(ctx.r4.u32));
+}
+
+extern "C" GUEST_FUNC(sub_82100060) {
   SBX_ACCESSORS_FALLBACK(sub_82100060)
   PairsAt(At<Pair>(ctx.r3.u32), At<Pair>(ctx.r4.u32), ctx.r5.s32);
 }
 
 // SaveData::Of: r3 the player.
-extern "C" REX_FUNC(sub_82105790) {
+extern "C" GUEST_FUNC(sub_82105790) {
   SBX_ACCESSORS_FALLBACK(sub_82105790)
   ctx.r3.u64 = AddressOf(game::SaveDataOf(ctx.r3.u32));
+}
+
+// The accessors native code calls by name.
+
+// RigidBody::Field80
+Vector* game::RigidBodyRotation(RigidBody* body) { return &body->rotation; }
+
+extern "C" GUEST_FUNC(sub_820B6710) {
+  SBX_ACCESSORS_FALLBACK(sub_820B6710)
+  ctx.r3.u64 = AddressOf(game::RigidBodyRotation(At<RigidBody>(ctx.r3.u32)));
+}
+
+// Vehicle::Identity
+RoutePosition* game::VehicleRoutePosition(Vehicle* vehicle) { return &vehicle->route_position; }
+
+extern "C" GUEST_FUNC(sub_820BFFA0) {
+  SBX_ACCESSORS_FALLBACK(sub_820BFFA0)
+  ctx.r3.u64 = AddressOf(game::VehicleRoutePosition(At<Vehicle>(ctx.r3.u32)));
+}
+
+// Contact::Strength (f1)
+double game::GetContactStrength(Guest& g, const Contact* contact) {
+  g.ctx.fpscr.disableFlushMode();
+  return double(float(contact->strength));
+}
+
+extern "C" GUEST_FUNC(sub_820B8B98) {
+  SBX_ACCESSORS_FALLBACK(sub_820B8B98)
+  ctx.f1.f64 = game::GetContactStrength(g, At<Contact>(ctx.r3.u32));
+}
+
+// Vehicle::Float2224 (the revs, f1)
+double game::VehicleRevs(Guest& g, const Vehicle* vehicle) {
+  g.ctx.fpscr.disableFlushMode();
+  return double(float(vehicle->dynamics.unknown_2224));
+}
+
+extern "C" GUEST_FUNC(sub_820BFF78) {
+  SBX_ACCESSORS_FALLBACK(sub_820BFF78)
+  ctx.f1.f64 = game::VehicleRevs(g, At<Vehicle>(ctx.r3.u32));
+}
+
+// CollisionObject::AddResponseGroups
+void game::AddResponseGroups(CollisionObject* object, uint32_t groups) {
+  object->response_groups = object->response_groups | groups;
+}
+
+extern "C" GUEST_FUNC(sub_820B7BC8) {
+  SBX_ACCESSORS_FALLBACK(sub_820B7BC8)
+  game::AddResponseGroups(At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
 }

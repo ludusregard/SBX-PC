@@ -1,15 +1,13 @@
 // The graphics library's device creation and release, answered by
-// renderer::device (--native_device): CreateDevice with everything it sets up
+// renderer::device: CreateDevice with everything it sets up
 // (the device object, the GPU link's ring and the GPU's first commands, the
 // tiling workers' threads, the back buffer, depth surface and front buffer,
 // the default render and sampler states, the device's own vertex
 // declaration) and the device's Release with the shutdown under it.
 //
 // Every guest word the library writes is written the same, the GPU commands
-// of the start-up included. The state calls, the resource calls and the GPU
-// link's segment end go through the library's entry points (so
-// --device_compare runs the library's there); Swap, the video mode code and
-// the state reset after tiling (pack D11's) stay calls into the library.
+// of the start-up included. Swap, the video mode code and the state reset
+// after tiling are calls to their own functions (device_present.h).
 //
 // The game reaches these through the library's entry points (the adapters at
 // the end of device_create.cpp).

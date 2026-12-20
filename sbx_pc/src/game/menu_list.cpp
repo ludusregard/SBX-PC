@@ -1,4 +1,4 @@
-// MenuList: a menu's rows stepped by the player's buttons (--native_race_screens).
+// MenuList: a menu's rows stepped by the player's buttons.
 // The list keeps the row picked relative to the first row shown, skips rows
 // that aren't enabled, and scrolls the rows shown to keep it in view.
 
@@ -7,7 +7,6 @@
 #include "game/menu.h"
 #include "game/race_screens.h"
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -16,7 +15,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // The action of the start button; 166 is read by the car dealer's list.
 constexpr uint32_t kMenuStart = 152;
@@ -258,48 +256,44 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_MENU_LIST_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!game::On()) {                 \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // MenuList::Fit: r4 nonzero resets the move.
-extern "C" REX_FUNC(sub_822099D8) {
+extern "C" GUEST_FUNC(sub_822099D8) {
   SBX_MENU_LIST_FALLBACK(sub_822099D8)
   game::MenuListFit(At<game::MenuList>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // MenuList::Accepted, Cancelled, StartPressed and Pressed166: r3 = 1 or 0.
-extern "C" REX_FUNC(sub_82209AE8) {
+extern "C" GUEST_FUNC(sub_82209AE8) {
   SBX_MENU_LIST_FALLBACK(sub_82209AE8)
   ctx.r3.u64 = game::MenuListAccepted(g, At<game::MenuList>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82209B78) {
+extern "C" GUEST_FUNC(sub_82209B78) {
   SBX_MENU_LIST_FALLBACK(sub_82209B78)
   ctx.r3.u64 = game::MenuListCancelled(g, At<game::MenuList>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82209C08) {
+extern "C" GUEST_FUNC(sub_82209C08) {
   SBX_MENU_LIST_FALLBACK(sub_82209C08)
   ctx.r3.u64 = game::MenuListStartPressed(g, At<game::MenuList>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82209D28) {
+extern "C" GUEST_FUNC(sub_82209D28) {
   SBX_MENU_LIST_FALLBACK(sub_82209D28)
   ctx.r3.u64 = game::MenuListPressed166(g, At<game::MenuList>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // MenuList::Fired: r4 the action.
-extern "C" REX_FUNC(sub_82209DB8) {
+extern "C" GUEST_FUNC(sub_82209DB8) {
   SBX_MENU_LIST_FALLBACK(sub_82209DB8)
   ctx.r3.u64 = game::MenuListFired(g, At<game::MenuList>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
 // MenuList::Update: r3 = -1.
-extern "C" REX_FUNC(sub_82209F78) {
+extern "C" GUEST_FUNC(sub_82209F78) {
   SBX_MENU_LIST_FALLBACK(sub_82209F78)
   game::MenuListUpdate(g, At<game::MenuList>(ctx.r3.u32));
   ctx.r3.u64 = uint64_t(int64_t(-1));

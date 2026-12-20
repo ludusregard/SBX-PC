@@ -224,7 +224,7 @@ def main():
                 miss = [x for x in sorted(fr) if f'ctx.{x}.' not in near]
                 if miss:
                     print(f'{name}:{i + 1} F calls {a} without setting', ' '.join(miss))
-        for m in re.finditer(r'extern "C" REX_FUNC\(sub_([0-9A-F]{8})\)\s*\{(.*?)\n\}', src, re.S):
+        for m in re.finditer(r'extern "C" GUEST_FUNC\(sub_([0-9A-F]{8})\)\s*\{(.*?)\n\}', src, re.S):
             a, body = m.group(1), m.group(2)
             miss = [x for x in sorted(reads_f(a)) if f'ctx.{x}.' not in body]
             if miss:

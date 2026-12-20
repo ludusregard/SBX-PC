@@ -1,8 +1,11 @@
-// Race loading (--native_race_loading): the course set-up state machine,
+// Race loading: the course set-up state machine,
 // loading screen movies, UiMovie::SetFrames and the pending system request.
 
+#include "debug/frame_state_diff.h"
 #include "base/settings.h"
+#include "game/archive.h"
 #include "game/online_requests.h"
+#include "game/race_screens.h"
 #include "game/type12_screens.h"
 #include "game/course_scenery.h"
 #include "game/data_tables.h"
@@ -17,8 +20,9 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/xapi.h"
+#include "subtick/game_messages.h"
 
-SBX_SETTING_BOOL(native_race_loading, true, "Overrides", "Race", "Race loading.");
 
 namespace {
 using game::LoadingScreenRun;
@@ -79,7 +83,6 @@ constexpr uint32_t kChunkText = 0x54585400;     // "TXT"
 constexpr uint32_t kChunkPrimary = 0x50524D00;  // "PRM"
 constexpr uint32_t kChunkPicture = 0x50494300;  // "PIC"
 
-bool On() { return SBX_GET(native_race_loading); }
 
 // CourseSetup handlers.
 constexpr uint32_t kStart = 0x8214FA98;          // CourseSetup::Start
@@ -134,7 +137,7 @@ void WaitCourse(Guest& g, CourseSetup& setup, MessageDispatcher& dispatcher) {
 // CourseSetup::WaitDraw
 void WaitDraw(Guest& g, CourseSetup& setup, MessageDispatcher& dispatcher) {
   if (setup.fading == 0) {
-    if (g.Call(sub_8209D8D0) == 0) {  // Archive::QueueLength
+    if (game::ArchiveQueueLength(g) == 0) {  // Archive::QueueLength
       if (Fades().alpha[0] != kOpaque) {
         game::ScreenFadesFadeOut(kFadeOutPasses, 0, 0, 0, 0);
       }
@@ -158,14 +161,15 @@ void Restart(CourseSetup& setup, MessageDispatcher& dispatcher) {
 // CourseSetup::EndTick
 void EndTick(Guest& g, CourseSetup& setup, MessageDispatcher& dispatcher) {
   setup.end_ticks = setup.end_ticks + 1;
-  const bool done = (game::SceneryIsLoaded(g, At<game::SceneryManager>(Word(kScenery)))) != 0 &&            // Scenery::IsLoaded
+  const bool done = (game::SceneryIsLoaded(g, At<game::SceneryManager>(Word(kScenery)))) !=
+                        0 &&  // Scenery::IsLoaded
                     game::CarSceneLoadsDone(g, *At<game::CarScene>(Word(kCarScene))) &&
-                    g.Call(sub_8209D8D0) == 0 &&                            // Archive::QueueLength
+                    game::ArchiveQueueLength(g) == 0 &&  // Archive::QueueLength
                     setup.end_ticks > 2 && (Fades().out_count[0] | Fades().in_count[0]) == 0;
   if (done) {
     QueueMessage(&dispatcher, kMessageDone);
   } else {
-    g.Call(sub_820C93A8);  // CarScene::Update
+    debug::FrameStateDiff_UpdateCarScene(g);
   }
 }
 
@@ -199,11 +203,13 @@ void SetNodeVisible(game::UiMovie* movie, int32_t child, bool visible) {
   game::UiMovieFindNode(movie, -1, child)->visible = visible ? 1 : 0;
 }
 
+}  // namespace
+
 // LoadingScreen::Show (sub_82245470): screen 0 to 2's movie (the one shown
 // from then on) back to its pose, its frames set (unless -1), its texts and
 // nodes set by screen, its animation restarted and looped. Screen 0 shows a
 // tip picked by the clock's milliseconds, or hides the tip.
-void LoadingScreenShow(Guest& g, uint32_t show_tip, uint32_t screen, int32_t frames) {
+void game::LoadingScreenShow(Guest& g, uint32_t show_tip, uint32_t screen, int32_t frames) {
   if (screen >= uint32_t(kLoadingScreens)) {
     return;
   }
@@ -222,7 +228,7 @@ void LoadingScreenShow(Guest& g, uint32_t show_tip, uint32_t screen, int32_t fra
   if (shown == 0) {
     if (show_tip != 0) {
       game::LocalTime* time = At<game::LocalTime>(frame.Local(80));
-      g.Call(sub_82294300, time);  // Local time.
+      game::xapi::LocalTimeNow(g, time);  // Local time.
       const uint32_t tip = uint32_t(int32_t(time->millisecond) % kTips + int32_t(kFirstTip)) * 2;
       SetNodeVisible(movie, 9, true);
       SetNodeVisible(movie, 10, true);
@@ -245,6 +251,8 @@ void LoadingScreenShow(Guest& g, uint32_t show_tip, uint32_t screen, int32_t fra
   game::LoopLastStarted(g, movie);
   *At<u32_be>(kLoadingShown) = 1;
 }
+
+namespace {
 
 // --- System request ---
 
@@ -329,13 +337,17 @@ void AnswerRequest(Guest& g, uint32_t request) {
   }
 }
 
-bool AnswerSystemRequest(Guest& g) {
+}  // namespace
+
+bool game::AnswerSystemRequest(Guest& g) {
   if (Word(kSystemRequest) == 0 || !CheckSystemRequest(g, Word(kSystemRequest))) {
     return false;
   }
   AnswerRequest(g, Word(kSystemRequest));
   return true;
 }
+
+namespace {
 
 // --- Race mode steps ---
 
@@ -364,13 +376,13 @@ void ResetMode(Guest& g, game::RaceMode& mode) {
   mode.initialized = 1;
   mode.overlays.machine.state = kOverlaysIdle;
   Race()->entries.unknown_381796 = 1;
-  g.Call(sub_8220FA80, Text());
+  game::RaceFreeOnlineMatch(g);
 }
 
 // RaceMode::Resume (probably)
 void ResumeMode(Guest& g, game::RaceMode& mode) {
   Race()->camera_flags &= ~(kTitleFlag | kSessionFlag);
-  g.Call(sub_8220FCA0, Text());
+  game::SystemLinkResultsDone();
   mode.initialized = 1;
 }
 
@@ -380,8 +392,8 @@ bool LeaveMode(Guest& g, game::RaceMode& mode, uint32_t kind) {
   const game::Stages& stages = race->stages;
   const uint32_t stage_type = stages.stages[uint32_t(stages.unknown_804)].unknown_0;
   const bool system_link = race->play_mode == game::RaceData::kPlaySystemLink && stage_type != 1;
-  if (mode.course_setup.state != kCourseWaiting || g.Call(sub_8220FC18, Text()) == 0) {
-    g.Call(sub_8220FA68, Text());
+  if (mode.course_setup.state != kCourseWaiting || game::SystemLinkResultsReady(g) == 0) {
+    game::RaceDialogSetConfirmed();
     return false;
   }
   mode.initialized = 0;
@@ -413,8 +425,8 @@ void NextMode(Guest& g, game::RaceMode& mode, game::NextMode* next) {
   if (state == 3 || state == 4) {
     LoadingScreenRun(g, -1);
   }
-  AnswerSystemRequest(g);
-  g.Call(sub_82106478, &mode.mode.messages);  // GameMessages::Dispatch (wrapped)
+  game::AnswerSystemRequest(g);
+  subtick::DispatchGameMessages(g, guest::AddressOf(&mode.mode.messages));  // GameMessages::Dispatch (wrapped)
   if (mode.course_setup.state == kCourseDone) {
     game::race_states::ModeAfterRace(g, next);
   }
@@ -433,11 +445,7 @@ void InitCourseSetup(guest::Guest& g, CourseSetup& setup) {
 }  // namespace
 
 #define SBX_RACE_LOADING_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 namespace game {
@@ -457,19 +465,19 @@ void LoadingScreenRun(Guest& g, int32_t screen) {
     return;
   }
   const int32_t index = LoadingScreenIndex(screen);
-  g.Call(sub_8211E378, *guest::Element<u32_be>(kLoadingMovies, index), 0u);  // UiMovie::Run
+  UiMovieRun(g, At<UiMovie>(*guest::Element<u32_be>(kLoadingMovies, index)), 0u);
 }
 
 }  // namespace game
 
 // CourseSetup::OnCourseReady: r3 the set-up. Returns it.
-extern "C" REX_FUNC(sub_8214F450) {
+extern "C" GUEST_FUNC(sub_8214F450) {
   SBX_RACE_LOADING_FALLBACK(sub_8214F450)
   At<CourseSetup>(ctx.r3.u32)->loading_course = 0;
 }
 
 // CourseSetup::Begin: r3 the set-up. Returns it.
-extern "C" REX_FUNC(sub_8214F460) {
+extern "C" GUEST_FUNC(sub_8214F460) {
   SBX_RACE_LOADING_FALLBACK(sub_8214F460)
   CourseSetup* setup = At<CourseSetup>(ctx.r3.u32);
   setup->unknown_9616[0] = 0;
@@ -481,56 +489,59 @@ extern "C" REX_FUNC(sub_8214F460) {
 }
 
 // CourseSetup steps: r3 the set-up, r4 the dispatcher.
-extern "C" REX_FUNC(sub_8214FA98) {
+extern "C" GUEST_FUNC(sub_8214FA98) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FA98)
   ctx.r3.s64 = Start(*At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8214FB30) {
+extern "C" GUEST_FUNC(sub_8214FB30) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FB30)
   const uint32_t dispatcher = ctx.r4.u32;
   WaitCourse(g, *At<CourseSetup>(ctx.r3.u32), *At<MessageDispatcher>(dispatcher));
 }
 
-extern "C" REX_FUNC(sub_8214FC30) {
+extern "C" GUEST_FUNC(sub_8214FC30) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FC30)
   const uint32_t dispatcher = ctx.r4.u32;
   WaitDraw(g, *At<CourseSetup>(ctx.r3.u32), *At<MessageDispatcher>(dispatcher));
 }
 
-extern "C" REX_FUNC(sub_8214FD28) {
+extern "C" GUEST_FUNC(sub_8214FD28) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FD28)
   Restart(*At<CourseSetup>(ctx.r3.u32), *At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8214FD80) {
+extern "C" GUEST_FUNC(sub_8214FD80) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FD80)
   const uint32_t dispatcher = ctx.r4.u32;
   EndTick(g, *At<CourseSetup>(ctx.r3.u32), *At<MessageDispatcher>(dispatcher));
 }
 
 // LoadingScreen::Run and Finish: r3 the screen (-1 the one shown).
-extern "C" REX_FUNC(sub_82245438) {
+extern "C" GUEST_FUNC(sub_82245438) {
   SBX_RACE_LOADING_FALLBACK(sub_82245438)
   LoadingScreenRun(g, ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_82245618) {
+extern "C" GUEST_FUNC(sub_82245618) {
   SBX_RACE_LOADING_FALLBACK(sub_82245618)
   LoadingScreenFinish(g, ctx.r3.s32);
 }
 
 // LoadingScreen::Show: r3 show the tip (screen 0), r4 the screen, r5 the
 // movie's frames or -1.
-extern "C" REX_FUNC(sub_82245470) {
+extern "C" GUEST_FUNC(sub_82245470) {
   SBX_RACE_LOADING_FALLBACK(sub_82245470)
-  LoadingScreenShow(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32);
+  game::LoadingScreenShow(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32);
 }
 
 // UiMovie::SetFrames: r3 the movie, r4 the frames, r5 the text's.
-extern "C" REX_FUNC(sub_8228DF18) {
+void game::SetMovieFrames(uint32_t movie, uint32_t frames, uint32_t text_frames) {
+  SetFrames(*At<UiMovie>(movie), frames, text_frames);
+}
+extern "C" GUEST_FUNC(sub_8228DF18) {
   SBX_RACE_LOADING_FALLBACK(sub_8228DF18)
-  SetFrames(*At<game::UiMovie>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+  game::SetMovieFrames(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // RaceMode steps: r3 the mode's interface at +32. sub_8214F848 also takes r4 the kind.
@@ -538,23 +549,23 @@ game::RaceMode* ModeOfInterface(uint32_t address) {
   return At<game::RaceMode>(address - uint32_t(offsetof(game::Mode, member2_vtable)));
 }
 
-extern "C" REX_FUNC(sub_8214F980) {
+extern "C" GUEST_FUNC(sub_8214F980) {
   SBX_RACE_LOADING_FALLBACK(sub_8214F980)
   ResetMode(g, *ModeOfInterface(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8214FA18) {
+extern "C" GUEST_FUNC(sub_8214FA18) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FA18)
   ResumeMode(g, *ModeOfInterface(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8214F848) {
+extern "C" GUEST_FUNC(sub_8214F848) {
   SBX_RACE_LOADING_FALLBACK(sub_8214F848)
   ctx.r3.u64 = LeaveMode(g, *ModeOfInterface(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
 // RaceMode::NextMode: r3 the answer, r4 the mode. Returns r3.
-extern "C" REX_FUNC(sub_82150580) {
+extern "C" GUEST_FUNC(sub_82150580) {
   SBX_RACE_LOADING_FALLBACK(sub_82150580)
   const uint32_t out = ctx.r3.u32;
   NextMode(g, *At<game::RaceMode>(ctx.r4.u32), At<game::NextMode>(out));
@@ -562,35 +573,38 @@ extern "C" REX_FUNC(sub_82150580) {
 }
 
 // SystemRequest::Check: r3 the request. Returns 1 when it can be answered.
-extern "C" REX_FUNC(sub_82290708) {
+extern "C" GUEST_FUNC(sub_82290708) {
   SBX_RACE_LOADING_FALLBACK(sub_82290708)
   ctx.r3.u64 = CheckSystemRequest(g, ctx.r3.u32) ? 1 : 0;
 }
 
 // SystemRequest::Answer: r3 the request.
-extern "C" REX_FUNC(sub_8228FBC8) {
+extern "C" GUEST_FUNC(sub_8228FBC8) {
   SBX_RACE_LOADING_FALLBACK(sub_8228FBC8)
   AnswerRequest(g, ctx.r3.u32);
 }
 
 // Answers a pending system request. Returns 1 when answered.
-extern "C" REX_FUNC(sub_82290810) {
+extern "C" GUEST_FUNC(sub_82290810) {
   SBX_RACE_LOADING_FALLBACK(sub_82290810)
-  ctx.r3.u64 = AnswerSystemRequest(g) ? 1 : 0;
+  ctx.r3.u64 = game::AnswerSystemRequest(g) ? 1 : 0;
 }
 
 // CourseSetup::Init: r3 the set-up.
-extern "C" REX_FUNC(sub_8214FE68) {
+void game::CourseSetupInit(Guest& g, StateTable* setup) {
+  InitCourseSetup(g, *At<CourseSetup>(guest::AddressOf(setup)));
+}
+extern "C" GUEST_FUNC(sub_8214FE68) {
   SBX_RACE_LOADING_FALLBACK(sub_8214FE68)
-  InitCourseSetup(g, *At<CourseSetup>(ctx.r3.u32));
+  game::CourseSetupInit(g, At<game::StateTable>(ctx.r3.u32));
 }
 
 // Empty functions (a lone return; nothing in the image refers to them).
-extern "C" REX_FUNC(sub_8224546C) {
+extern "C" GUEST_FUNC(sub_8224546C) {
   SBX_RACE_LOADING_FALLBACK(sub_8224546C)
   (void)g;
 }
-extern "C" REX_FUNC(sub_82245654) {
+extern "C" GUEST_FUNC(sub_82245654) {
   SBX_RACE_LOADING_FALLBACK(sub_82245654)
   (void)g;
 }

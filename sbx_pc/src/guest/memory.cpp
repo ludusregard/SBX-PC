@@ -697,7 +697,7 @@ bool Memory::Initialize() {
   const uint32_t granularity = MappingGranularity();
   host_offset_e0_ = granularity > kHostPage ? 0x1000u : 0u;
   // The generated code adds 4 KB from 0xE0000000 on Windows only
-  // (REX_PHYS_HOST_OFFSET): the views must agree.
+  // (GUEST_PHYS_HOST_OFFSET): the views must agree.
 #ifdef _WIN32
   if (host_offset_e0_ != 0x1000u) {
     SBX_LOG_ERROR("memory: views go in {}-byte steps; the game's code expects 64 KB", granularity);

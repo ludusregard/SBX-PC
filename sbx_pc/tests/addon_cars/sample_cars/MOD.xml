@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A test package with two addon cars (docs/modding.md, "Adding a car"). Copy this folder to
+     <game folder>/ADDON_DATA/sample_cars, enable it in the launcher's Mods tab and start a game:
+     both cars are at the dealer with their own names (STRINGS/EN.xml) on their base cars' models. -->
+<Mod Id="sample_cars" Name="Sample addon cars" Version="1.0" Author="SBX">
+  <Description>Two test cars: a lighter, higher-revving Z33 and an Eclipse with the Z33's aero parts.</Description>
+  <Car Key="Z33_LIGHT" Base="Z33" Path="CARS/Z33_LIGHT/CAR.xml"/>
+  <Car Key="ECLI_GSX" Base="ECLI" Path="CARS/ECLI_GSX/CAR.xml"/>
+  <Strings Path="STRINGS"/>
+</Mod>

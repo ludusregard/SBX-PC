@@ -17,7 +17,7 @@ import paths
 for name in sys.argv[1:]:
     s = open(os.path.join(paths.HOOKS, name + '.cpp')).read()
     for m in re.finditer(
-            r'^(?:extern "C" REX_FUNC\(sub_([0-9A-F]{8})\)|[A-Za-z][^\n]*\)\s*(?:const\s*)?)\s*\{\n(.*?)^\}',
+            r'^(?:extern "C" GUEST_FUNC\(sub_([0-9A-F]{8})\)|[A-Za-z][^\n]*\)\s*(?:const\s*)?)\s*\{\n(.*?)^\}',
             s, re.S | re.M):
         where = m.group(1) or m.group(0).split('\n')[0][:60]
         body = m.group(2)

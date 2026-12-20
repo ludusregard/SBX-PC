@@ -1,4 +1,4 @@
-// The tuning screen's part tables (--native_tuning_screen): the price, the current
+// The tuning screen's part tables: the price, the current
 // choice, the owned and unlocked flags of the menu's category and item, and the loaders
 // that fill them from the garage car and the save.
 
@@ -6,18 +6,17 @@
 #include "base/settings.h"
 #include "game/car_spec.h"
 #include "game/race_setup.h"
+#include "game/tuning_pages.h"
 #include "game/tuning_screen.h"
 
 #include <bit>
 
-SBX_SETTING_DECLARE(bool, native_tuning_screen);
 
 namespace game {
 namespace {
 
 using guest::AddressOf;
 
-bool On() { return SBX_GET(native_tuning_screen); }
 
 // A table's entry; the index isn't checked (the game's addresses wrap in 32 bits).
 i32_be& Entry(const i32_be* table, uint32_t index) {
@@ -856,7 +855,7 @@ void LoadOwnedParts(guest::Guest& g, TuningScreen* screen) {
   }
   for (uint32_t wheel = 0; wheel < 179; wheel++) {
     if (PartOwned(save, 189 + wheel)) {
-      g.Call(sub_821CC4D0, screen, wheel);  // TuningScreen::TestAndSetWheelFlag
+      TestAndSetWheelFlag(screen, wheel);  // TuningScreen::TestAndSetWheelFlag
     }
   }
   LoadOwnedRow(car, t.exterior_1.owned, 389, 2);
@@ -1234,22 +1233,18 @@ void EquipChoice(TuningScreen* screen) {
 }  // namespace game
 
 #define SBX_TUNING_TABLES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!game::On()) {                     \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   guest::Guest g(ctx, base);             \
   (void)g;
 
 // TuningScreen::GetPrice: r3 the screen.
-extern "C" REX_FUNC(sub_821CB698) {
+extern "C" GUEST_FUNC(sub_821CB698) {
   SBX_TUNING_TABLES_FALLBACK(sub_821CB698)
   ctx.r3.u64 = uint32_t(game::GetPrice(guest::At<game::TuningScreen>(ctx.r3.u32)));
 }
 
 // GetPrice's aero item 0 (a table target only): r3 the screen.
-extern "C" REX_FUNC(sub_821CB840) {
+extern "C" GUEST_FUNC(sub_821CB840) {
   SBX_TUNING_TABLES_FALLBACK(sub_821CB840)
   game::TuningScreen* screen = guest::At<game::TuningScreen>(ctx.r3.u32);
   screen->price = int32_t(game::Entry(screen->parts.aero[0].prices, screen->type));
@@ -1257,55 +1252,55 @@ extern "C" REX_FUNC(sub_821CB840) {
 }
 
 // TuningScreen::GetCurrentChoice: r3 the screen.
-extern "C" REX_FUNC(sub_821CBDA0) {
+extern "C" GUEST_FUNC(sub_821CBDA0) {
   SBX_TUNING_TABLES_FALLBACK(sub_821CBDA0)
   ctx.r3.u64 = uint32_t(game::GetCurrentChoice(guest::At<game::TuningScreen>(ctx.r3.u32)));
 }
 
 // TuningScreen::GetChoiceFlag: r3 the screen, r4 the choice.
-extern "C" REX_FUNC(sub_821CC170) {
+extern "C" GUEST_FUNC(sub_821CC170) {
   SBX_TUNING_TABLES_FALLBACK(sub_821CC170)
   ctx.r3.u64 = uint32_t(game::GetChoiceFlag(guest::At<game::TuningScreen>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // TuningScreen::IsItemAvailable: r3 the screen, r4 the choice.
-extern "C" REX_FUNC(sub_821CC050) {
+extern "C" GUEST_FUNC(sub_821CC050) {
   SBX_TUNING_TABLES_FALLBACK(sub_821CC050)
   ctx.r3.u64 = uint32_t(game::IsItemAvailable(guest::At<game::TuningScreen>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // TuningScreen::LoadUnlockedParts: r3 the screen.
-extern "C" REX_FUNC(sub_821CE500) {
+extern "C" GUEST_FUNC(sub_821CE500) {
   SBX_TUNING_TABLES_FALLBACK(sub_821CE500)
   game::LoadUnlockedParts(guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::LoadCurrentChoices: r3 the screen.
-extern "C" REX_FUNC(sub_821D88F0) {
+extern "C" GUEST_FUNC(sub_821D88F0) {
   SBX_TUNING_TABLES_FALLBACK(sub_821D88F0)
   game::LoadCurrentChoices(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::SetPrices: r3 the screen (left in r3).
-extern "C" REX_FUNC(sub_821D9198) {
+extern "C" GUEST_FUNC(sub_821D9198) {
   SBX_TUNING_TABLES_FALLBACK(sub_821D9198)
   game::SetPrices(guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::LoadOwnedParts: r3 the screen.
-extern "C" REX_FUNC(sub_821D9EF0) {
+extern "C" GUEST_FUNC(sub_821D9EF0) {
   SBX_TUNING_TABLES_FALLBACK(sub_821D9EF0)
   game::LoadOwnedParts(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::StoreToGarageCar: r3 the screen.
-extern "C" REX_FUNC(sub_821DB068) {
+extern "C" GUEST_FUNC(sub_821DB068) {
   SBX_TUNING_TABLES_FALLBACK(sub_821DB068)
   game::StoreToGarageCar(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::EquipChoice: r3 the screen (left in r3; Refresh passes it on).
-extern "C" REX_FUNC(sub_821DD888) {
+extern "C" GUEST_FUNC(sub_821DD888) {
   SBX_TUNING_TABLES_FALLBACK(sub_821DD888)
   game::EquipChoice(guest::At<game::TuningScreen>(ctx.r3.u32));
 }

@@ -1,7 +1,7 @@
 // The audio output's side of SBX's cue runtime and car voices: the frame
 // XAudio mixed (or a silent one, when XAudio isn't started) gets the
-// runtime's voices (when the game's engine is SBX's) and the cars' voices
-// (--native_audio_cars), and every frame goes to --audio_record's file when
+// runtime's voices (when the game's engine is SBX's) and the cars' voices,
+// and every frame goes to --audio_record's file when
 // one is set, with the settings on or off, so the same scene can be recorded
 // both ways and compared.
 

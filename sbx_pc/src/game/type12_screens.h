@@ -1,6 +1,6 @@
 // The type 12 (online) mode's screens: its menu (Type12Screen3, UI movie 32)
 // and the leaderboard (Type12Screen8, UI movie 42), and the leaderboard's
-// rows (--native_online_screens).
+// rows.
 
 #pragma once
 
@@ -151,5 +151,25 @@ void OnlineEventsNote(uint32_t event);
 // SystemLink::EndSession (sub_8225E218): the session's end sent to the
 // linked consoles and the session cleared.
 void SystemLinkEndSession(guest::Guest& g);
+
+// Type12Screen3::InitStates (sub_8225CD48).
+void Type12MenuInitStates(guest::Guest& g, FrontEndScreen* screen);
+// The leaderboard's ReadWindow, ShowHelpNodes and StartRead (sub_8225E390,
+// sub_8225ED78, sub_8225EE20), and its moves (sub_8225E448 to sub_8225E8B8):
+// true when the window has to be read again.
+void LeaderboardReadWindow(guest::Guest& g, Type12Leaderboard* board);
+void LeaderboardShowHelpNodes(guest::Guest& g);
+void LeaderboardStartRead(guest::Guest& g, MessageDispatcher* dispatcher);
+bool LeaderboardPageUp(Type12Leaderboard* board);
+bool LeaderboardPageDown(Type12Leaderboard* board);
+bool LeaderboardTop(Type12Leaderboard* board);
+bool LeaderboardBottom(Type12Leaderboard* board);
+bool LeaderboardBackHundred(Type12Leaderboard* board);
+bool LeaderboardAheadHundred(Type12Leaderboard* board);
+bool LeaderboardToPlayer(Type12Leaderboard* board);
+// OnlineSession::Get (sub_8225E0D0): the opponent's record into `out`, and
+// OnlineEvents::Poll (sub_8225E170): true with an event to `out`.
+void OnlineSessionGet(uint8_t* out);
+bool OnlineEventsPoll(guest::Guest& g, u32_be* out);
 
 }  // namespace game

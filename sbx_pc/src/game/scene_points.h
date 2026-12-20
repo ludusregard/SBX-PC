@@ -566,6 +566,10 @@ GUEST_OFFSET(Morph, target_count, 112);
 GUEST_OFFSET(Morph, format, 120);
 
 void MorphBlend(Guest& g, Morph* morph);  // sub_825718A8
+// Morph::SetUp (sub_8257A518): the base mesh's streams and up to seven
+// targets (eight or more count as seven), each with its weight.
+void MorphSetUp(Guest& g, Model* model, Morph* morph, uint32_t mesh, const guest::i32_be* target_meshes,
+                const guest::f32_be* weights, uint32_t count);
 
 uint32_t PointRecordConstruct(Guest& g, PointRecord* record);  // sub_820D0030
 void PointRecordClear(Guest& g, PointRecord* record);                          // sub_820CE7C8

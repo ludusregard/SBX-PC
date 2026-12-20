@@ -1,5 +1,6 @@
 #include "launcher/games.h"
 
+#include "launcher/game_data.h"
 #include "launcher/paths.h"
 
 #include <algorithm>
@@ -51,6 +52,7 @@ std::vector<std::string> EngineArguments(const GameFolder& game, const LaunchOpt
       args.push_back("--content=" + Utf8(game.folder / layer));
     }
   }
+  args.push_back("--mod-list=" + Utf8(ModListFile(game)));
   if (!options.course_source.empty()) {
     args.push_back("--course-source=" + options.course_source);
   }
@@ -61,6 +63,23 @@ std::vector<std::string> EngineArguments(const GameFolder& game, const LaunchOpt
     args.push_back("--profile=" + Utf8(options.profile));
   }
   return args;
+}
+
+std::filesystem::path AddonDataFolder(const GameFolder& game) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(game.folder / "ADDON_DATA", ec)) {
+    return game.folder / "ADDON_DATA";
+  }
+  return game.folder / PathFromUtf8(game.game.content) / "ADDON_DATA";
+}
+
+std::filesystem::path ModListFile(const GameFolder& game) {
+  return (game.folder / PathFromUtf8(game.game.engine)).parent_path() / "mods.xml";
+}
+
+mods::Paths ModPaths(const GameFolder& game) {
+  return {AddonDataFolder(game), ModListFile(game), game.folder / "TABLES.xml",
+          game.folder / PathFromUtf8(game.game.content) / PathFromUtf8(kImageTablesFolder)};
 }
 
 namespace {

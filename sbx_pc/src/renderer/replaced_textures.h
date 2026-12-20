@@ -44,7 +44,7 @@ struct Entry {
   float spread = 0, glow_strength = 0, glow_radius = 0;
 };
 
-// --enable_mods_patches, read once.
+// --patches or --mods, read once (each also leaves out its own redraws).
 bool Enabled();
 
 // False if it isn't a DDS this reads.

@@ -1,4 +1,4 @@
-// SBX's handle table (--sbx_kernel_threads, --sbx_kernel_handles): one table
+// SBX's handle table: one table
 // for every kernel object the game makes (its threads, events and timers),
 // with handles in SBX's own range, counted as ReXGlue's object table counts
 // them:

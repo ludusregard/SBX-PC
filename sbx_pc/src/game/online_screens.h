@@ -1,7 +1,7 @@
 // The type 12 (online) mode's screens: the online results after a match
 // (Type12Screen9, UI movie 43), the lobby's steps (Type12Screen8, UI movie
 // 42), the online menu (Type12Screen6, UI movie 38) and the session room
-// (Type12Screen7, UI movie 39) (--native_online_screens).
+// (Type12Screen7, UI movie 39).
 
 #pragma once
 
@@ -13,15 +13,10 @@
 #include "game/mode_tick.h"
 #include "game/online_requests.h"
 
-SBX_SETTING_DECLARE(bool, native_online_screens);
 
 // An override's flag check: with the flag off the recompiled function runs.
 #define SBX_ONLINE_SCREENS_FALLBACK(name)       \
-  REX_FUNC_PROLOGUE();                          \
-  if (!SBX_GET(native_online_screens)) {        \
-    __imp__##name(ctx, base);                   \
-    return;                                     \
-  }                                             \
+  GUEST_FUNC_PROLOGUE();                        \
   guest::Guest g(ctx, base);
 
 namespace game {
@@ -250,5 +245,12 @@ struct Type12Words {
   static constexpr uint32_t kPrivateMatch = 0x8280F118;
   static constexpr uint32_t kMenuRow = 0x8280F11C;
 };
+
+// The screens' InitStates: Type12Screen8 the session list (sub_822603F0),
+// Type12Screen9 the online results (sub_82262010), Type12Screen6 the lobby
+// (sub_82265D28; online_results.cpp).
+void SessionListInitStates(guest::Guest& g, FrontEndScreen* screen);
+void OnlineResultsInitStates(guest::Guest& g, FrontEndScreen* screen);
+void LobbyInitStates(guest::Guest& g, FrontEndScreen* screen);
 
 }  // namespace game

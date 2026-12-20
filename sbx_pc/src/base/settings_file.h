@@ -1,9 +1,8 @@
 // sbx.toml next to sbx.exe (the PC's settings) and, with a profile
 // (base/paths.h), the profile's sbx.toml with the player's settings
-// (base/settings_scope.h), read over the PC's. One flat `name = value` per line, with no
-// [sections], since the SDK would read `[Input]` `mnk_mode` as a flag named
-// `Input_mnk_mode`. Load reads ours at every start; ReXGlue reads its cvars
-// from the same file right after. The F4 menu's Save button calls Save.
+// (base/settings_scope.h), read over the PC's. One flat `name = value` per
+// line, with no [sections]. Load reads it at every start; the F4 menu's Save
+// button calls Save.
 
 #pragma once
 

@@ -1,32 +1,38 @@
-// The type 12 mode's car pick (screen 1, --native_online_screens): three car
+// The type 12 mode's car pick (screen 1): three car
 // lists (the road cars, the other unlocked cars, the garage) on UI movie 33,
 // the car's sheet and colors on movie 34, the car on the garage stand. Its
 // state is a block of objects VirtualAlloc'd by its Create (type12_mode.h).
 
 #include "base/float_convert.h"
+#include "game/car_registry.h"
 #include "game/car_screens.h"
 #include "game/menu.h"
+#include "game/race_states.h"
 #include "game/type12_mode.h"
 
 #include "base/settings.h"
+#include "game/car_makers.h"
 #include "game/career.h"
 #include "game/front_end_movies.h"
+#include "game/garage_stage.h"
 #include "game/mode_tick.h"
 #include "game/physics.h"
 #include "game/race_setup.h"
 #include "game/stand_models.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 #include "game/units.h"
 
 #include <cmath>
 #include <cstring>
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_online_screens);
 
 namespace game {
 namespace {
@@ -37,7 +43,6 @@ using guest::Element;
 using guest::f32_be;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_online_screens); }
 
 // ---- Shared helpers
 
@@ -107,10 +112,10 @@ UiMovie* ListMovie() { return FindMovie(kListMovie); }
 UiMovie* SheetMovie() { return FindMovie(kSheetMovie); }
 
 void ShowNode(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  g.Call(sub_8211ADD0, movie, scene, child);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, child);  // UiMovie::ShowNode
 }
 void HideNode(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  g.Call(sub_8211AE18, movie, scene, child);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, child);  // UiMovie::HideNode
 }
 void ShowOrHide(Guest& g, UiMovie* movie, bool show, int32_t scene, int32_t child) {
   if (show) {
@@ -120,26 +125,26 @@ void ShowOrHide(Guest& g, UiMovie* movie, bool show, int32_t scene, int32_t chil
   }
 }
 void SetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t child, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, child, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, child, entry);  // UiMovie::SetNodeTexture
 }
 void SetText(Guest& g, UiMovie* movie, int32_t scene, int32_t child, uint32_t string,
              uint64_t argument = 0) {
-  g.Call(sub_8211C3C8, movie, scene, child, string, argument, 0u, 0u, 0u);  // UiMovie::SetText
+  UiMovieSetText(g, movie, scene, child, string, argument, 0u, 0u, 0u);
 }
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, node, string);
 }
 // A scrolling text: shown from its start.
 void SetScrollingText(Guest& g, UiMovie* movie, int32_t scene, int32_t child, uint32_t string) {
   SetText(g, movie, scene, child, string);
-  g.Call(sub_8211C740, movie, scene, child, 1u);  // UiMovie::ScrollText
-  g.Call(sub_8211C7C8, movie, scene, child);      // UiMovie::RestartTextScroll
+  UiMovieScrollText(g, movie, scene, child, 1u);
+  UiMovieRestartTextScroll(g, movie, scene, child);
 }
 bool NamedActive(Guest& g, UiMovie* movie, int32_t named) {
-  return g.Call(sub_8211BDE8, movie, named) != 0;  // UiMovie::IsNamedActive
+  return UiMovieIsNamedActive(movie, named) != 0;  // UiMovie::IsNamedActive
 }
 uint32_t Run(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 void PlayLooped(Guest& g, UiMovie* movie, int32_t named, uint32_t with_next = 0) {
   PlayNamed(g, movie, named, with_next);
@@ -168,15 +173,15 @@ void GrayEmptyLists(Guest& g, UiMovie* movie) {
 void SetCarRow(Guest& g, UiMovie* movie, MovieNode* row, const Type12CarEntry* entry) {
   MovieGroup* group = reinterpret_cast<MovieGroup*>(row);
   reinterpret_cast<MoviePicture*>(Child(group, 3))->texture_entry =
-      uint32_t(CarPicture(int32_t(uint32_t(entry->car_id))));
+      uint32_t(CarPictureFrame(int32_t(uint32_t(entry->car_id))));
   SetNodeText(g, movie, Child(group, 5), 1935 + entry->spec.block2.unknown_129);
-  SetNodeText(g, movie, Child(group, 6), 1647 + entry->car_id);
-  SetNodeText(g, movie, Child(group, 7), 1719 + entry->car_id);
+  SetNodeText(g, movie, Child(group, 6), CarString(CarText::kMaker, int32_t(uint32_t(entry->car_id))));
+  SetNodeText(g, movie, Child(group, 7), CarString(CarText::kName, int32_t(uint32_t(entry->car_id))));
 }
 
 // The car's name under the lists (scene `scene`'s child 0).
 void ShowCarName(Guest& g, UiMovie* movie, int32_t scene) {
-  SetScrollingText(g, movie, scene, 0, 1863 + CursorEntry()->car_id);
+  SetScrollingText(g, movie, scene, 0, CarString(CarText::kHelp, int32_t(uint32_t(CursorEntry()->car_id))));
 }
 
 // The node's y as the game sets it, from an integer.
@@ -243,9 +248,9 @@ void SheetFromGarageCar(Guest& g, SpecSheetData* sheet, const SavedCar* saved) {
   PowerCurve* curve = At<PowerCurve>(frame.Local(80));
   CarDataConstruct(g, data);
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, saved, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(saved), SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
-  const SpecBlock2* spec = At<SpecBlock2>(g.Call(sub_820C4360, car));  // Car::GetSpecSheet
+  const SpecBlock2* spec = game::CarSpecSheet(car);  // Car::GetSpecSheet
   SetUpCarData(g, data, car);
   g.ctx.fpscr.disableFlushMode();
   const float wheels = float(data->axles[0].wheel_mass) + float(data->axles[1].wheel_mass);
@@ -264,7 +269,7 @@ void SheetFromGarageCar(Guest& g, SpecSheetData* sheet, const SavedCar* saved) {
   SetEngineIcon(sheet, *spec);
   sheet->turbo = spec->turbo != 0 ? 1 : 0;
   sheet->displacement = spec->displacement;
-  g.Call(sub_820CE598, curve, &data->drivetrain);  // PowerCurve::FromEngine
+  PowerCurveForEngine(g, curve, data->drivetrain);  // PowerCurve::FromEngine
   PowerCurveShift(g, curve, 0);
   g.ctx.fpscr.disableFlushMode();
   sheet->most_power = TruncateToInt32(double(float(curve->most_power)));
@@ -280,7 +285,7 @@ void SheetCarData(Guest& g, uint32_t car_data, const Type12CarEntry* entry) {
   Car* car = At<Car>(frame.Local(80));
   race_setup::ClearCar(g, car);
   race_setup::SetModel(g, car, entry->car_id);
-  g.Call(sub_82177AB0, StandHolder(), car, car_data);  // CarData::FromGarageCar
+  CarDataFromGarageCar(g, AddressOf(car), car_data);  // CarData::FromGarageCar
 }
 
 SpecSheetData* SpecSheet() { return At<SpecSheetData>(*At<u32_be>(0x826C7F14)); }
@@ -294,7 +299,7 @@ void FillSpecSheet(Guest& g) {
   if (uint32_t(int32_t(ListCursor()->row)) >= uint32_t(kGarageList)) {
     SavedCar* saved = &SaveDataOf(0)->garage.CarAt(row);
     SheetFromGarageCar(g, sheet, saved);
-    g.Call(sub_82177AB0, StandHolder(), saved, sheet->car_data);  // CarData::FromGarageCar
+    CarDataFromGarageCar(g, AddressOf(saved), AddressOf(sheet->car_data));  // CarData::FromGarageCar
   } else {
     const Type12CarEntry* entry = EntryAt(row);
     SheetFromEntry(sheet, entry);
@@ -311,7 +316,7 @@ void ResetData(Guest& g, Type12CarPickData* data) {
   data->unknown_8 = 1;
   data->model_made = 0;
   data->paint_count = 1;
-  g.Call(sub_82110370, &data->car);  // GarageCar::Reset
+  GarageCarReset(g, reinterpret_cast<GarageCar*>(&data->car));  // GarageCar::Reset
   data->has_cars[0] = 0;
   data->has_cars[1] = 0;
   data->list = 0;
@@ -414,14 +419,21 @@ void BuildLists(Guest& g) {
     list.count = n + 1;
     *Element<u32_be>(AddressOf(list.entries), n) = entry;
   };
-  constexpr int32_t kCarIds = 72;
-  for (int32_t id = 0; id < kCarIds; id++) {
-    const uint32_t word = *Element<u32_be>(AddressOf(&save->car_unlocks), uint32_t(id >> 5));
-    if ((word & (1u << (id & 31))) == 0) {
-      continue;
+  constexpr int32_t kCarIds = 72;     // The stock cars; addon cars after them.
+  constexpr uint32_t kListRoom = 64;  // Type12CarList's entries.
+  ForEachCarId([&](int32_t id) {
+    if (!CarUnlocked(save, id)) {
+      return;
+    }
+    // Addon cars past a list's room are left out (logged once).
+    if (id >= kCarIds) {
+      const int8_t list = int8_t(CarSpecOf(uint32_t(id))->block2.uses_car0_parts);
+      if ((list == 0 || list == 1) && !CarListHasRoom("the online car pick", Data()->lists[list].count, kListRoom)) {
+        return;
+      }
     }
     const uint32_t address = AllocPages(g, sizeof(Type12CarEntry));
-    g.Call(sub_8258CB90, address, CarSpecOf(uint32_t(id)), uint32_t(sizeof(CarSpec)));  // memcpy
+    renderer::Memcpy(g, address, AddressOf(CarSpecOf(uint32_t(id))), uint32_t(sizeof(CarSpec)));  // memcpy
     Type12CarEntry* entry = At<Type12CarEntry>(address);
     // The spec's list byte (block 2's +131, also read as uses_car0_parts).
     const int8_t list = int8_t(entry->spec.block2.uses_car0_parts);
@@ -431,13 +443,13 @@ void BuildLists(Guest& g) {
     } else {
       FreePages(g, address);
     }
-  }
+  });
   SaveGarage& garage = save->garage;
   const uint32_t count = uint32_t(int32_t(int16_t(garage.list.count)));
   for (uint32_t i = 0; i < count; i++) {
     const uint32_t address = AllocPages(g, sizeof(Type12CarEntry));
     const uint32_t car_id = At<Car>(AddressOf(garage.CarAt(i).car))->car_id;
-    g.Call(sub_8258CB90, address, CarSpecOf(car_id), uint32_t(sizeof(CarSpec)));  // memcpy
+    renderer::Memcpy(g, address, AddressOf(CarSpecOf(car_id)), uint32_t(sizeof(CarSpec)));  // memcpy
     At<Type12CarEntry>(address)->car_id = At<Car>(AddressOf(garage.CarAt(i).car))->car_id;
     append(Data()->lists[2], address);
   }
@@ -489,7 +501,7 @@ void SetUpListPage(Guest& g) {
 void Show(Guest& g) {
   GarageStageHolder* holder = StandHolder();
   if (holder->stage->has_model == 0) {
-    g.Call(sub_8217DB98, holder, 0u, 1u);  // GarageStage::MakeModel
+    GarageStageMakeModel(g, holder, 0u, 1u);  // GarageStage::MakeModel
   }
   BuildLists(g);
   SetUpListPage(g);
@@ -561,11 +573,11 @@ void FillSheet(Guest& g) {
     PowerCurve* curve = At<PowerCurve>(frame.Local(96));
     CarDataConstruct(g, data);
     race_setup::InitCar(g, car);
-    g.Call(sub_8258CB90, car, saved, SavedCar::kCarBytes);  // memcpy
+    renderer::Memcpy(g, AddressOf(car), AddressOf(saved), SavedCar::kCarBytes);  // memcpy
     RefreshCar(g, *car);
-    const SpecBlock2* spec = At<SpecBlock2>(g.Call(sub_820C4360, car));  // Car::GetSpecSheet
+    const SpecBlock2* spec = game::CarSpecSheet(car);  // Car::GetSpecSheet
     SetUpCarData(g, data, car);
-    g.Call(sub_820CE598, curve, &data->drivetrain);  // PowerCurve::FromEngine
+    PowerCurveForEngine(g, curve, data->drivetrain);  // PowerCurve::FromEngine
     PowerCurveShift(g, curve, 0);
     g.ctx.fpscr.disableFlushMode();
     displacement = spec->displacement;
@@ -588,8 +600,8 @@ void FillSheet(Guest& g) {
   g.ctx.f1.f64 = double(torque);  // The original also hands the figure in f1.
   SetText(g, movie, 13, 12, 437, std::bit_cast<uint64_t>(double(torque)));
   SetText(g, movie, -1, 15, 1935 + uint32_t(entry_spec.unknown_129));
-  SetText(g, movie, -1, 16, 1647 + entry->car_id);
-  SetText(g, movie, -1, 17, 1719 + entry->car_id);
+  SetText(g, movie, -1, 16, CarString(CarText::kMaker, int32_t(uint32_t(entry->car_id))));
+  SetText(g, movie, -1, 17, CarString(CarText::kName, int32_t(uint32_t(entry->car_id))));
   SetText(g, movie, 13, 9, 439);
   SetText(g, movie, 13, 10, 441);
   SetText(g, movie, 13, 13, 438);
@@ -685,8 +697,8 @@ void ShowStandColor(Guest& g, int32_t color) {
   race_setup::SetModel(g, car, car_id);
   car->unknown_3888 = car->unknown_3888 | 1;
   RefreshCar(g, *car);
-  g.Call(sub_82176E38, holder, 0u);           // GarageStage::SetPlates
-  g.Call(sub_8217DCB0, holder, car, color);  // GarageStage::SetCarClass
+  GarageStageSetPlates(holder, 0u);           // GarageStage::SetPlates
+  GarageStageSetCarClass(g, holder, AddressOf(car), color);  // GarageStage::SetCarClass
 }
 
 // Type12CarPick::UpdateStand: while the sheet shows, the stand's car
@@ -699,7 +711,7 @@ void UpdateStand(Guest& g) {
   // The original's 4,032-byte frame (the car at +80), for its callees' frames too.
   guest::StackFrame frame(g.ctx, 4032);
   GarageStageHolder* holder = StandHolder();
-  const uint32_t ready = g.Call(sub_82177C30, holder);
+  const uint32_t ready = GarageStageIsBusy(g, holder);
   if (ready != 0) {
     if (Data()->stand_car_shown == 0) {
       ShowStandCarAnimation(g);
@@ -710,13 +722,13 @@ void UpdateStand(Guest& g) {
     Data()->stand_car_shown = 0;
   }
   if (Data()->model_made != 0) {
-    g.Call(sub_82176B90, holder, 1u);
-    g.Call(sub_8217DD48, holder, 0u, 1u);  // GarageStage::Step
+    GarageStageSetDrawWord(g, holder, 1u);
+    subtick::PerFrameLogic_GarageStageStep(g, AddressOf(holder), 0u, 1u);  // GarageStage::Step
     return;
   }
   const uint32_t car_id = CursorEntry()->car_id;
-  const uint32_t block = g.Call(sub_82158AD0, car_id);  // CarModels::BlockOf
-  Data()->model_made = g.Call(sub_8217D768, holder, block);  // GarageStage::ReloadModel
+  const uint32_t block = CarModelBlock(car_id);  // CarModels::BlockOf
+  Data()->model_made = GarageStageReloadModel(g, holder, block);  // GarageStage::ReloadModel
   if (Data()->model_made == 0) {
     return;
   }
@@ -726,7 +738,7 @@ void UpdateStand(Guest& g) {
   int32_t color;
   uint32_t plates;
   if (ListCursor()->row == kGarageList) {
-    g.Call(sub_8258CB90, car, &SaveDataOf(0)->garage.CarAt(CarCursor()->row),
+    renderer::Memcpy(g, AddressOf(car), AddressOf(&SaveDataOf(0)->garage.CarAt(CarCursor()->row)),
            SavedCar::kCarBytes);  // memcpy
     color = int16_t(uint16_t(car->unknown_0));
     plates = 1;
@@ -735,11 +747,11 @@ void UpdateStand(Guest& g) {
     plates = 0;
     color = ColorCursor()->row;
   }
-  g.Call(sub_82176E38, stand, plates);  // GarageStage::SetPlates
+  GarageStageSetPlates(stand, plates);  // GarageStage::SetPlates
   car->unknown_3888 = car->unknown_3888 | 1;
   RefreshCar(g, *car);
-  g.Call(sub_8217DC40, stand, car, color);  // GarageStage::SetCar
-  g.Call(sub_8217DFF0, holder, 14u);
+  GarageStageSetCar(g, stand, AddressOf(car), color);  // GarageStage::SetCar
+  GarageStageCommand(g, holder, 14u);
 }
 
 // ---- Draw's pages: (dispatcher, screen)
@@ -779,10 +791,11 @@ void TakeCarPage(Guest& g, MessageDispatcher* dispatcher) {
   Type12CarPickData* data = Data();
   const uint32_t car_id = EntryAt(row)->car_id;
   const int32_t color = ColorCursor()->row;
-  g.Call(sub_82110370, &data->car);  // GarageCar::Reset
+  GarageCarReset(g, reinterpret_cast<GarageCar*>(&data->car));  // GarageCar::Reset
   if (uint32_t(int32_t(ListCursor()->row)) >= uint32_t(kGarageList)) {
     save->garage.selected = row;
-    g.Call(sub_8258CB90, &Data()->car, &save->garage.CarAt(row), uint32_t(sizeof(SavedCar)));  // memcpy
+    renderer::Memcpy(g, AddressOf(&Data()->car), AddressOf(&save->garage.CarAt(row)),
+                     uint32_t(sizeof(SavedCar)));  // memcpy
   } else {
     CarSetModelAndClass(g, &Data()->car, car_id);
     Car* car = At<Car>(AddressOf(Data()->car.car));
@@ -943,7 +956,7 @@ void Draw(Guest& g, MessageDispatcher* dispatcher) {
       break;
   }
   if (Data()->request == 1) {
-    g.Call(sub_82290810);  // The profile request.
+    game::AnswerSystemRequest(g);  // The profile request.
   }
 }
 
@@ -1554,7 +1567,7 @@ void OpenNext(Guest& g, FrontEndScreen* screen, MessageDispatcher* dispatcher) {
     } else if (request == 1) {
       if (data->unknown_2812 != 0) {
         *At<u32_be>(kOnlineCarFromGarage) = ListCursor()->row == kGarageList ? 1 : 0;
-        g.Call(sub_8258CB90, kOnlineCar, &data->car, uint32_t(sizeof(SavedCar)));  // memcpy
+        renderer::Memcpy(g, kOnlineCar, AddressOf(&data->car), uint32_t(sizeof(SavedCar)));  // memcpy
         At<u32_be>(*At<u32_be>(kOnlineRecord))[54] = At<Car>(AddressOf(data->car.car))->car_id;
       }
       At<u32_be>(*At<u32_be>(kOnlineRecord))[40] = 0;
@@ -1688,11 +1701,7 @@ void InitType12CarPick(Guest& g, FrontEndScreen* screen) {
 using namespace game;
 
 #define SBX_TYPE12_CAR_PICK_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                     \
-  if (!On()) {                             \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   Guest g(ctx, base);                      \
   (void)g;
 
@@ -1707,340 +1716,343 @@ void RunStep(PPCContext& ctx, Guest& g, StepFunction step) {
 
 // ---- The car pick's handlers: r3 the screen, r4 the dispatcher.
 
-extern "C" REX_FUNC(sub_8226F560) {  // Create
+extern "C" GUEST_FUNC(sub_8226F560) {  // Create
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F560)
   Create(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226F4E8) {  // ResetData: r3 the data.
+extern "C" GUEST_FUNC(sub_8226F4E8) {  // ResetData: r3 the data.
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F4E8)
   ResetData(g, At<Type12CarPickData>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226F768) {  // Destroy
+extern "C" GUEST_FUNC(sub_8226F768) {  // Destroy
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F768)
   Destroy(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226F1C8) {  // OpenMovie
+extern "C" GUEST_FUNC(sub_8226F1C8) {  // OpenMovie
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F1C8)
   OpenMovies(g);
 }
 
-extern "C" REX_FUNC(sub_8226F850) {  // WaitForMovie
+extern "C" GUEST_FUNC(sub_8226F850) {  // WaitForMovie
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F850)
   WaitForMovies(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82272840) {  // Show
+extern "C" GUEST_FUNC(sub_82272840) {  // Show
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272840)
   Show(g);
 }
 
-extern "C" REX_FUNC(sub_82273810) {  // Draw
+extern "C" GUEST_FUNC(sub_82273810) {  // Draw
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82273810)
   Draw(g, DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822738F8) {  // Update
+extern "C" GUEST_FUNC(sub_822738F8) {  // Update
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822738F8)
   Update(g);
 }
 
-extern "C" REX_FUNC(sub_8226FB20) {
+extern "C" GUEST_FUNC(sub_8226FB20) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226FB20)
   BackToSheet(g);
 }
 
-extern "C" REX_FUNC(sub_8226EFE0) {
+extern "C" GUEST_FUNC(sub_8226EFE0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226EFE0)
   RequestYes();
 }
 
-extern "C" REX_FUNC(sub_8226F070) {
+extern "C" GUEST_FUNC(sub_8226F070) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F070)
   RequestNo();
 }
 
-extern "C" REX_FUNC(sub_8226F128) {
+extern "C" GUEST_FUNC(sub_8226F128) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F128)
   QueueReturn();
 }
 
-extern "C" REX_FUNC(sub_8226F160) {
+extern "C" GUEST_FUNC(sub_8226F160) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F160)
   ShowQueuedPage();
 }
 
-extern "C" REX_FUNC(sub_8226FC20) {
+extern "C" GUEST_FUNC(sub_8226FC20) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226FC20)
   Suspend(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226FCC8) {
+extern "C" GUEST_FUNC(sub_8226FCC8) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226FCC8)
   OpenNext(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8226F948) {
+extern "C" GUEST_FUNC(sub_8226F948) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F948)
   Reopen(ScreenAt(ctx.r3.u32), 0);
 }
 
-extern "C" REX_FUNC(sub_8226F918) {
+extern "C" GUEST_FUNC(sub_8226F918) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F918)
   Reopen(ScreenAt(ctx.r3.u32), 1);
 }
 
-extern "C" REX_FUNC(sub_8226FDE0) {
+extern "C" GUEST_FUNC(sub_8226FDE0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226FDE0)
   Leave(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82273AD8) {  // InitStates
+extern "C" GUEST_FUNC(sub_82273AD8) {  // InitStates
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82273AD8)
   InitType12CarPick(g, ScreenAt(ctx.r3.u32));
 }
 
 // ---- Draw's pages: r3 the dispatcher, r4 the screen.
 
-extern "C" REX_FUNC(sub_8226FF68) {
+extern "C" GUEST_FUNC(sub_8226FF68) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226FF68)
   ListsPage(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82270180) {
+extern "C" GUEST_FUNC(sub_82270180) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82270180)
   TakeCarPage(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82270370) {
+extern "C" GUEST_FUNC(sub_82270370) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82270370)
   CarListPage(g);
 }
 
-extern "C" REX_FUNC(sub_822728C0) {
+extern "C" GUEST_FUNC(sub_822728C0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822728C0)
   SheetPage(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82270680) {
+extern "C" GUEST_FUNC(sub_82270680) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82270680)
   SpecSheetPage(g);
 }
 
-extern "C" REX_FUNC(sub_822704E8) {
+extern "C" GUEST_FUNC(sub_822704E8) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822704E8)
   ColorsPage(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822702E8) {
+extern "C" GUEST_FUNC(sub_822702E8) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822702E8)
   BackPage(DispatcherAt(ctx.r3.u32));
 }
 
 // ---- Update's steps: r3 the started word, r3 out done.
 
-extern "C" REX_FUNC(sub_82272D08) {
+extern "C" GUEST_FUNC(sub_82272D08) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272D08)
   RunStep(ctx, g, OpeningStep);
 }
 
-extern "C" REX_FUNC(sub_82271238) {
+extern "C" GUEST_FUNC(sub_82271238) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271238)
   RunStep(ctx, g, ListsBackStep);
 }
 
-extern "C" REX_FUNC(sub_82272EA0) {
+extern "C" GUEST_FUNC(sub_82272EA0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272EA0)
   RunStep(ctx, g, ListCursorStep);
 }
 
-extern "C" REX_FUNC(sub_82271348) {
+extern "C" GUEST_FUNC(sub_82271348) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271348)
   ctx.r3.u64 = FadeOutStep(g, At<u32_be>(ctx.r3.u32), ShownMovie()) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82271420) {
+extern "C" GUEST_FUNC(sub_82271420) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271420)
   RunStep(ctx, g, OpenCarListStep);
 }
 
-extern "C" REX_FUNC(sub_82271610) {
+extern "C" GUEST_FUNC(sub_82271610) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271610)
   RunStep(ctx, g, CloseCarListStep);
 }
 
-extern "C" REX_FUNC(sub_822716E8) {
+extern "C" GUEST_FUNC(sub_822716E8) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822716E8)
   RunStep(ctx, g, CarCursorStep);
 }
 
-extern "C" REX_FUNC(sub_82271940) {
+extern "C" GUEST_FUNC(sub_82271940) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271940)
   ctx.r3.u64 = FadeOutStep(g, At<u32_be>(ctx.r3.u32), ListMovie()) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822719F0) {
+extern "C" GUEST_FUNC(sub_822719F0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822719F0)
   RunStep(ctx, g, FadeInStep);
 }
 
-extern "C" REX_FUNC(sub_82273150) {
+extern "C" GUEST_FUNC(sub_82273150) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82273150)
   RunStep(ctx, g, OpenSheetStep);
 }
 
-extern "C" REX_FUNC(sub_82271B80) {
+extern "C" GUEST_FUNC(sub_82271B80) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271B80)
   RunStep(ctx, g, CloseSheetStep);
 }
 
-extern "C" REX_FUNC(sub_82273400) {
+extern "C" GUEST_FUNC(sub_82273400) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82273400)
   RunStep(ctx, g, SheetCursorStep);
 }
 
-extern "C" REX_FUNC(sub_82271CA0) {
+extern "C" GUEST_FUNC(sub_82271CA0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271CA0)
   RunStep(ctx, g, SheetCarStep);
 }
 
-extern "C" REX_FUNC(sub_82273520) {
+extern "C" GUEST_FUNC(sub_82273520) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82273520)
   RunStep(ctx, g, OpenColorsStep);
 }
 
-extern "C" REX_FUNC(sub_82271EB0) {
+extern "C" GUEST_FUNC(sub_82271EB0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271EB0)
   RunStep(ctx, g, CloseColorsStep);
 }
 
-extern "C" REX_FUNC(sub_82273688) {
+extern "C" GUEST_FUNC(sub_82273688) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82273688)
   RunStep(ctx, g, ColorCursorStep);
 }
 
-extern "C" REX_FUNC(sub_822720C0) {
+extern "C" GUEST_FUNC(sub_822720C0) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822720C0)
   RunStep(ctx, g, SheetWaitStep);
 }
 
 // ---- Helpers the steps share.
 
-extern "C" REX_FUNC(sub_82272370) {  // BuildLists
+extern "C" GUEST_FUNC(sub_82272370) {  // BuildLists
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272370)
   BuildLists(g);
 }
 
-extern "C" REX_FUNC(sub_82270728) {  // SetUpListPage
+extern "C" GUEST_FUNC(sub_82270728) {  // SetUpListPage
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82270728)
   SetUpListPage(g);
 }
 
-extern "C" REX_FUNC(sub_82270A18) {  // ShowCarRows
+extern "C" GUEST_FUNC(sub_82270A18) {  // ShowCarRows
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82270A18)
   ShowCarRows(g);
 }
 
-extern "C" REX_FUNC(sub_82271088) {  // SetSpareRow
+extern "C" GUEST_FUNC(sub_82271088) {  // SetSpareRow
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271088)
   SetSpareRow(g);
 }
 
-extern "C" REX_FUNC(sub_822711B8) {  // r3 the row.
+extern "C" GUEST_FUNC(sub_822711B8) {  // r3 the row.
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822711B8)
   SetTabCursorY(ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_82271B00) {  // r3 the row.
+extern "C" GUEST_FUNC(sub_82271B00) {  // r3 the row.
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271B00)
   SetSheetTabY(ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_82272218) {  // r3 the y.
+extern "C" GUEST_FUNC(sub_82272218) {  // r3 the y.
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272218)
   SetListCursorY(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_82272288) {  // r3 the y.
+extern "C" GUEST_FUNC(sub_82272288) {  // r3 the y.
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272288)
   SetSheetCursorY(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_822722F8) {  // r3 the y.
+extern "C" GUEST_FUNC(sub_822722F8) {  // r3 the y.
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822722F8)
   SetColorCursorY(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_82270BA8) {  // FillSheet
+extern "C" GUEST_FUNC(sub_82270BA8) {  // FillSheet
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82270BA8)
   FillSheet(g);
 }
 
-extern "C" REX_FUNC(sub_82270E68) {  // ShowColors
+extern "C" GUEST_FUNC(sub_82270E68) {  // ShowColors
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82270E68)
   ShowColors(g);
 }
 
-extern "C" REX_FUNC(sub_82272BA0) {  // SetUpSheet
+extern "C" GUEST_FUNC(sub_82272BA0) {  // SetUpSheet
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272BA0)
   SetUpSheet(g);
 }
 
-extern "C" REX_FUNC(sub_82271FA8) {
+extern "C" GUEST_FUNC(sub_82271FA8) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82271FA8)
   ShowStandCarAnimation(g);
 }
 
-extern "C" REX_FUNC(sub_82272040) {
+extern "C" GUEST_FUNC(sub_82272040) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272040)
   HideStandCarAnimation(g);
 }
 
-extern "C" REX_FUNC(sub_822725B8) {  // ShowStandColor: r3 the color.
+extern "C" GUEST_FUNC(sub_822725B8) {  // ShowStandColor: r3 the color.
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_822725B8)
   ShowStandColor(g, ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_82272668) {  // UpdateStand
+extern "C" GUEST_FUNC(sub_82272668) {  // UpdateStand
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272668)
   UpdateStand(g);
 }
 
-extern "C" REX_FUNC(sub_82272128) {  // FillSpecSheet
+extern "C" GUEST_FUNC(sub_82272128) {  // FillSpecSheet
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_82272128)
   FillSpecSheet(g);
 }
 
 // The sheet's figures: r3 the spec sheet's figures (its +16), r4 the entry
 // or the garage car.
-extern "C" REX_FUNC(sub_8226F200) {
+extern "C" GUEST_FUNC(sub_8226F200) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F200)
   SheetFromEntry(At<SpecSheetData>(ctx.r3.u32 - 16), At<Type12CarEntry>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8226F308) {
+extern "C" GUEST_FUNC(sub_8226F308) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F308)
   SheetFromGarageCar(g, At<SpecSheetData>(ctx.r3.u32 - 16), At<SavedCar>(ctx.r4.u32));
 }
 
 // r3 the sheet's car data, r4 the entry.
-extern "C" REX_FUNC(sub_8226F978) {
+extern "C" GUEST_FUNC(sub_8226F978) {
   SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F978)
   SheetCarData(g, ctx.r3.u32, At<Type12CarEntry>(ctx.r4.u32));
 }
 
-// r3 the RGB out, r4 the HSV.
-extern "C" REX_FUNC(sub_8226F9D8) {
-  SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F9D8)
-  f32_be* out = At<f32_be>(ctx.r3.u32);
-  const f32_be* in = At<f32_be>(ctx.r4.u32);
+// HSV to RGB on the game's four and three floats.
+void game::HsvToRgbColor(Guest& g, f32_be* out, const f32_be* in) {
   const float hsv[3] = {in[0], in[1], in[2]};
   float rgb[4] = {out[0], out[1], out[2], out[3]};
   HsvToRgb(rgb, hsv);
   for (int i = 0; i < 4; i++) {
     out[i] = rgb[i];
   }
-  ctx.fpscr.disableFlushMode();
+  g.ctx.fpscr.disableFlushMode();
+}
+
+// r3 the RGB out, r4 the HSV.
+extern "C" GUEST_FUNC(sub_8226F9D8) {
+  SBX_TYPE12_CAR_PICK_FALLBACK(sub_8226F9D8)
+  game::HsvToRgbColor(g, At<f32_be>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
 }

@@ -1,10 +1,8 @@
-// Virtual and physical pages (--native_memory): VirtualAlloc, VirtualFree and
+// Virtual and physical pages: VirtualAlloc, VirtualFree and
 // the XPhysical calls, and the heap's pages.
 //
-// The rules are the console's (memory_page_ops.h), over the guest memory the
-// game runs in: SBX's page tables with --sbx_memory (guest/memory.h), else
-// ReXGlue's. Either way pages ours and the remaining direct kernel calls'
-// (the graphics library's MmFreePhysicalMemory) are the same pages.
+// The rules are the console's (memory_page_ops.h), over SBX's page tables
+// (guest/memory.h).
 // Placement: virtual pages at 0x00000000 (4 KB) or 0x40000000 (64 KB);
 // physical pages in the view their page size picks (0xE0000000 4 KB,
 // 0xA0000000 64 KB, 0xC0000000 16 MB), all over the one 512 MB of physical
@@ -15,16 +13,13 @@
 
 #include "base/settings.h"
 #include "game/memory_page_ops.h"
-#include "game/memory_sdk_space.h"
+#include "game/threads.h"
 
-SBX_SETTING_BOOL(native_memory, true, "Overrides", "System",
-                 "The game's heap, its allocation calls and its page calls on SBX's own "
-                 "allocator. Read at start-up.");
 
 namespace game::memory {
 
 bool On() {
-  static const bool on = SBX_GET(native_memory);
+  static const bool on = true;
   return on;
 }
 
@@ -33,7 +28,6 @@ namespace {
 using guest::At;
 using guest::Guest;
 using guest::u32_be;
-using page_ops::SdkSpace;
 
 // XPhysicalAlloc's switch to 4 KB pages: when set, kLargePages is dropped.
 constexpr uint32_t kSmallPhysicalPagesOnly = 0x82955D20;
@@ -42,18 +36,13 @@ constexpr uint32_t kSmallPhysicalPagesOnly = 0x82955D20;
 constexpr uint32_t kErrorNotEnoughMemory = 8;
 
 // SetLastError from a kernel status (BaseSetLastNTError).
-void SetLastErrorFromStatus(Guest& g, uint32_t status) { g.Call(sub_822948B0, status); }
+void SetLastErrorFromStatus(Guest& g, uint32_t status) { threads::SetLastErrorFromStatus(g, status); }
 
 // Runs a page rule on the guest memory the game runs in.
 template <typename Rule>
 auto InGuestMemory(Rule&& rule) {
-#ifdef SBX_KERNEL_IMPORTS
-  if (guest::Memory* sbx = guest::SbxMemory()) {
-    page_ops::SbxSpace space{*sbx};
-    return rule(space);
-  }
-#endif
-  SdkSpace space{*GuestMemory()};
+  guest::Memory* sbx = guest::SbxMemory();
+  page_ops::SbxSpace space{*sbx};
   return rule(space);
 }
 
@@ -131,7 +120,7 @@ uint32_t AllocatePhysicalInRange(Guest& g, uint32_t bytes, uint32_t lowest, uint
   }
   const uint32_t block = AllocatePhysicalPages(bytes, protect, lowest, highest, alignment);
   if (block == 0) {
-    g.Call(sub_822949F8, kErrorNotEnoughMemory);  // SetLastError
+    threads::SetLastError(g, kErrorNotEnoughMemory);  // SetLastError
   }
   return block;
 }
@@ -157,28 +146,24 @@ using guest::Guest;
 }  // namespace
 
 #define SBX_MEMORY_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!On()) {                    \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }
+  GUEST_FUNC_PROLOGUE();
 
 // VirtualAlloc
-extern "C" REX_FUNC(sub_82292DD8) {
+extern "C" GUEST_FUNC(sub_82292DD8) {
   SBX_MEMORY_FALLBACK(sub_82292DD8)
   Guest g(ctx, base);
   ctx.r3.u64 = game::memory::AllocateVirtual(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // VirtualFree
-extern "C" REX_FUNC(sub_82292D70) {
+extern "C" GUEST_FUNC(sub_82292D70) {
   SBX_MEMORY_FALLBACK(sub_82292D70)
   Guest g(ctx, base);
   ctx.r3.u64 = game::memory::FreeVirtual(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32) ? 1 : 0;
 }
 
 // XPhysicalAlloc
-extern "C" REX_FUNC(sub_82293F10) {
+extern "C" GUEST_FUNC(sub_82293F10) {
   SBX_MEMORY_FALLBACK(sub_82293F10)
   Guest g(ctx, base);
   ctx.r3.u64 =
@@ -186,7 +171,7 @@ extern "C" REX_FUNC(sub_82293F10) {
 }
 
 // XPhysicalAllocEx
-extern "C" REX_FUNC(sub_82293F98) {
+extern "C" GUEST_FUNC(sub_82293F98) {
   SBX_MEMORY_FALLBACK(sub_82293F98)
   Guest g(ctx, base);
   ctx.r3.u64 = game::memory::AllocatePhysicalInRange(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
@@ -194,19 +179,19 @@ extern "C" REX_FUNC(sub_82293F98) {
 }
 
 // XPhysicalSize
-extern "C" REX_FUNC(sub_82294008) {
+extern "C" GUEST_FUNC(sub_82294008) {
   SBX_MEMORY_FALLBACK(sub_82294008)
   ctx.r3.u64 = game::memory::PhysicalRegionSize(ctx.r3.u32);
 }
 
 // XPhysicalFree
-extern "C" REX_FUNC(sub_82294010) {
+extern "C" GUEST_FUNC(sub_82294010) {
   SBX_MEMORY_FALLBACK(sub_82294010)
   game::memory::FreePhysical(ctx.r3.u32);
 }
 
 // XQueryMemoryProtect
-extern "C" REX_FUNC(sub_82294020) {
+extern "C" GUEST_FUNC(sub_82294020) {
   SBX_MEMORY_FALLBACK(sub_82294020)
   ctx.r3.u64 = game::memory::PageProtection(ctx.r3.u32);
 }

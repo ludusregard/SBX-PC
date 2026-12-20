@@ -3,11 +3,8 @@
 // counted, locked and destroyed as the library does it, written into the same
 // guest objects; the texture queries; GPU tile memory; and the device's
 // record of each object (the renderer's handle, keyed by the guest object,
-// with its locks). With --native_device the library's resource entry points
-// run these (renderer/resource_hooks.cpp); with --device_compare each object
-// made and each query answered is also done by the library's own code in
-// scratch memory and compared word by word, and each unlock's count checked
-// against the record's.
+// with its locks). The library's resource entry points run these
+// (renderer/resource_hooks.cpp).
 //
 // The objects stay in guest memory: the game and the library's draw code
 // read them.
@@ -416,33 +413,11 @@ struct ResourceRecord {
   uint32_t words[13] = {};  // the object's words as made (and as the device changes them)
   uint32_t locks = 0;       // locks held, after the device's last Lock or Unlock
 };
-// The record for a guest object; false when the device didn't make it.
-bool FindResource(uint32_t object, ResourceRecord& record);
 // How many objects the device holds.
 uint32_t ResourceCount();
 
-// --- Compares with the library (--device_compare) ---
+// --- Compares with the library ---
 
-// Each runs the library's own code on a copy in scratch memory with the same
-// arguments and logs the words that differ from the device's object.
-void CompareTextureHeader(Guest& g, uint32_t header, const TextureDescription& description,
-                          const TextureSizes& sizes, const uint8_t before[52]);
-void CompareFilledTextureHeader(Guest& g, const TextureDescription& description,
-                                const TextureHeaderPlacement& placement, uint32_t total,
-                                const uint8_t* header_written);
-void CompareVertexBufferHeader(Guest& g, uint32_t header, uint32_t length, uint32_t usage,
-                               uint32_t offset);
-void CompareSurfaceHeader(Guest& g, uint32_t header, uint32_t width, uint32_t height,
-                          uint32_t format, uint32_t multisample, uint32_t parameters,
-                          const SurfaceSizes& sizes, const uint8_t before[48]);
-void CompareTextureLevelDescription(Guest& g, uint32_t texture, uint32_t level,
-                                    const SurfaceDescription& ours);
-void CompareSurfaceDescription(Guest& g, uint32_t surface, const SurfaceDescription& ours);
-void CompareTextureLevelPlace(Guest& g, uint32_t texture, uint32_t face, uint32_t level,
-                              const LevelPlace& ours);
-// The record's lock count against the object's (after an Unlock).
-void CompareLocks(uint32_t object);
-bool CompareOn();
 
 // For the device's summary line: resources compared and differing since the
 // last call.

@@ -1,6 +1,7 @@
 #include "renderer/window.h"
 
-#include "renderer/app_window.h"
+#include "app/app.h"
+
 #include "renderer/debug_camera.h"
 #include "renderer/overlay.h"
 #include "renderer/renderer.h"
@@ -40,8 +41,6 @@ SBX_SETTING_INT(bezel_width, 0, "Graphics", "Window/Displays",
                 "Spanning: pixels hidden behind each seam between displays.");
 SBX_SETTING_INT(display_angle, 0, "Graphics", "Window/Displays",
                 "Spanning: degrees each side display turns toward you. Experimental.");
-// The SDK's; ours follows it.
-// The name and place ReXGlue's cvar had; base/log_sdk.cpp hands it on to the SDK.
 SBX_SETTING_BOOL(fullscreen, true, "Graphics", "Window", "Start the window in fullscreen mode");
 SBX_SETTING_BOOL(exclusive_fullscreen, false, "Graphics", "Window",
                  "Fullscreen sets the display's mode (--width/--height if set) instead of a "
@@ -599,7 +598,7 @@ void SDLCALL MakeWindow(void* data) {
     watching = true;
     SDL_AddEventWatch(WatchWindowEvents, nullptr);
   }
-  AppWindow_AdoptOurWindow(setup->window);
+  SDL_SetWindowTitle(setup->window, app::WindowTitle().c_str());
   if (setup->on_created) {
     if (std::string error = setup->on_created(setup->window); !error.empty()) {
       return finish(std::move(error));

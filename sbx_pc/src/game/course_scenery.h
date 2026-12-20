@@ -517,6 +517,13 @@ bool PointListIsEntryOn(int32_t entry);                                     // s
 void SceneryModelResetDrawState(SceneryModel* model);  // sub_82145338
 
 void SetBillboardPass(SceneryDrawPass* pass, uint32_t word_0, uint32_t word_4);  // sub_82146EF8
+// AnimationSet::CurrentFrame (sub_82145410: the frame's address, 0 for none),
+// Race::CourseLayout (sub_8228C7F0: -1 for none) and Model::IsShapeVisible
+// (sub_8257AAE0).
+uint32_t AnimationSetCurrentFrame(AnimationSet* set, uint32_t animation);
+int32_t RaceCourseLayout(guest::Guest& g);
+bool ModelIsShapeVisible(guest::Guest& g, Model* model, Matrix* view_projection, Matrix* world,
+                         uint32_t shape);
 void SceneryCreate(guest::Guest& g);
 void SceneryDestroy(guest::Guest& g);
 uint32_t RecordSceneLights(guest::Guest& g);
@@ -529,6 +536,10 @@ void SceneryUpdate(guest::Guest& g, SceneryManager* manager);
 // Race::DrawStep, before the cars: the headlights' slots from this frame's
 // poses (course_scenery.cpp).
 void SceneryPrewriteLightSlots(guest::Guest& g);
+// Scenery::Draw (sub_820F5F48) and TextureAnimations::Advance (sub_820F1038),
+// from their wrappers (debug/frame_state_diff.cpp, subtick/per_frame_logic.cpp).
+void SceneryDraw(guest::Guest& g, SceneryManager* manager);
+void TextureAnimationsAdvance(CourseSet* set);
 
 // `range` is the optional vertex c86, `pixel_constant` the optional c76, and
 // `pair_offset` is added to the shared shader pairs.
@@ -547,5 +558,11 @@ void SceneryDrawCutoutDepth(guest::Guest& g, SceneryModel* scenery, Matrix* view
                             Matrix* world, uint32_t shape);
 void PointListDraw(guest::Guest& g, PointList* list, uint32_t entry,
                    uint32_t camera_pass);  // sub_821468E8
+// AnimationSet::FindByTexture (sub_821452C8): -1 for none.
+int32_t FindAnimationByTexture(AnimationSet* set, uint32_t texture);
+struct RaceOpponent;
+struct SaveData;
+// ItemResults::Ref (sub_820F2988): `ref` filled for the save's item `id`; returns it.
+RaceOpponent* ItemResultsRef(guest::Guest& g, RaceOpponent* ref, const SaveData* save, int32_t id);
 
 }  // namespace game

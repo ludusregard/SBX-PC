@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The sample cars' text. Z33_LIGHT's by the convention (car.<KEY>.maker, .name, .class, .help);
+     ECLI_GSX's by the keys its CAR.xml names. -->
+<Strings>
+  <String Key="car.Z33_LIGHT.maker">NISSAN</String>
+  <String Key="car.Z33_LIGHT.name">FAIRLADY Z LIGHT</String>
+  <String Key="car.Z33_LIGHT.class">SAMPLE</String>
+  <String Key="car.Z33_LIGHT.help">A test car: a lighter Z33, and revving to 8,200 rpm.</String>
+  <String Key="sample.gsx.maker">MITSUBISHI</String>
+  <String Key="sample.gsx.name">ECLIPSE GSX</String>
+  <String Key="sample.gsx.class">SAMPLE</String>
+</Strings>

@@ -1,14 +1,15 @@
-// Morphs (--native_second_set): Morph::SetUp points a morph at a base mesh's
+// Morphs: Morph::SetUp points a morph at a base mesh's
 // morph streams and its targets', and Morph::Blend writes the base's vertices
 // plus each target's difference from them, scaled by the target's weight, in
 // the vector unit's float steps.
 
 #include "base/settings.h"
 #include "game/model.h"
+#include "game/model_animation.h"
 #include "game/scene_points.h"
 #include "game/vector_unit.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_second_set);
 
 namespace {
 
@@ -48,7 +49,7 @@ Vec WeightOf(const Morph* morph, uint32_t target) {
 }
 
 void Copy(Guest& g, uint32_t to, uint32_t from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);  // memcpy
+  renderer::Memcpy(g, to, from, size);  // memcpy
 }
 
 // The blended vertex: out + (target - base) * weight.
@@ -147,11 +148,13 @@ void BlendWideSecondStream(Guest& g, Morph* morph) {
 // A morph stream's vertices follow its header.
 uint32_t VerticesOf(const MorphStream* stream) { return guest::AddressOf(stream + 1); }
 
+}  // namespace
+
 // Morph::SetUp: the base mesh's streams and up to seven targets (eight or
 // more count as seven), each with its weight. A target whose vertex count or
 // format differs from the base's gets the debug print and is used anyway.
-void MorphSetUp(Guest& g, Model* model, Morph* morph, uint32_t mesh, const guest::i32_be* target_meshes,
-                const guest::f32_be* weights, uint32_t count) {
+void game::MorphSetUp(Guest& g, Model* model, Morph* morph, uint32_t mesh,
+                      const guest::i32_be* target_meshes, const guest::f32_be* weights, uint32_t count) {
   const MorphStream* base_a = At<MorphStream>(model->MeshAt(mesh)->unknown_400);
   const MorphStream* base_b = At<MorphStream>(model->MeshAt(mesh)->unknown_404);
   if (count >= 8) {
@@ -166,18 +169,18 @@ void MorphSetUp(Guest& g, Model* model, Morph* morph, uint32_t mesh, const guest
   for (uint32_t i = 0; i < count; i++) {
     const MorphStream* target = At<MorphStream>(model->MeshAt(uint32_t(int32_t(target_meshes[i])))->unknown_400);
     if (morph->vertex_count != target->vertex_count) {
-      g.Call(sub_82586A00, kVertexCountError, uint32_t(morph->vertex_count), uint32_t(target->vertex_count));  // debug print
+      game::DebugPrintf(g, kVertexCountError, uint32_t(morph->vertex_count),
+                        uint32_t(target->vertex_count));  // debug print
     }
     if (morph->format != base_b->format) {
-      g.Call(sub_82586A00, kVertexFormatError, uint32_t(morph->format), uint32_t(target->format));  // debug print
+      game::DebugPrintf(g, kVertexFormatError, uint32_t(morph->format),
+                        uint32_t(target->format));  // debug print
     }
     morph->targets_b[i] = base_b_vertices;
     morph->targets_a[i] = VerticesOf(target);
     morph->weights[i] = weights[i];
   }
 }
-
-}  // namespace
 
 void game::MorphBlend(Guest& g, Morph* morph) {
   switch (uint32_t(morph->format)) {
@@ -196,39 +199,35 @@ void game::MorphBlend(Guest& g, Morph* morph) {
 }
 
 #define SBX_MORPH_FALLBACK(name)           \
-  REX_FUNC_PROLOGUE();                     \
-  if (!SBX_GET(native_second_set)) {       \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   Guest g(ctx, base);
 
 // Morph::Blend6, Blend7 and the format 8 blend
-extern "C" REX_FUNC(sub_825710F8) {
+extern "C" GUEST_FUNC(sub_825710F8) {
   SBX_MORPH_FALLBACK(sub_825710F8)
   BlendOneStream(g, At<Morph>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_825711F8) {
+extern "C" GUEST_FUNC(sub_825711F8) {
   SBX_MORPH_FALLBACK(sub_825711F8)
   BlendTwoStreams(g, At<Morph>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82571360) {
+extern "C" GUEST_FUNC(sub_82571360) {
   SBX_MORPH_FALLBACK(sub_82571360)
   BlendWideSecondStream(g, At<Morph>(ctx.r3.u32));
 }
 
 // Morph::Blend
-extern "C" REX_FUNC(sub_825718A8) {
+extern "C" GUEST_FUNC(sub_825718A8) {
   SBX_MORPH_FALLBACK(sub_825718A8)
   game::MorphBlend(g, At<Morph>(ctx.r3.u32));
 }
 
 // Morph::SetUp: r3 the model, r4 the morph, r5 the base mesh, r6 the target
 // meshes, r7 their weights, r8 how many.
-extern "C" REX_FUNC(sub_8257A518) {
+extern "C" GUEST_FUNC(sub_8257A518) {
   SBX_MORPH_FALLBACK(sub_8257A518)
-  MorphSetUp(g, At<Model>(ctx.r3.u32), At<Morph>(ctx.r4.u32), ctx.r5.u32, At<guest::i32_be>(ctx.r6.u32),
-             At<guest::f32_be>(ctx.r7.u32), ctx.r8.u32);
+  game::MorphSetUp(g, At<Model>(ctx.r3.u32), At<Morph>(ctx.r4.u32), ctx.r5.u32,
+                   At<guest::i32_be>(ctx.r6.u32), At<guest::f32_be>(ctx.r7.u32), ctx.r8.u32);
 }

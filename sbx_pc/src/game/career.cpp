@@ -1,4 +1,4 @@
-// Native career records (--native_career): the play time mark, the win streak
+// Native career records: the play time mark, the win streak
 // getters, the last results' means, the day log's sums, the result counters, today's
 // opponents, the stats' wins, losses and outcome 3, the running means, the save's
 // location and item bits, and the career stage.
@@ -14,12 +14,11 @@
 #include "game/career.h"
 #include "game/data_tables.h"
 #include "game/guest_types.h"
+#include "game/race_event.h"
 #include "game/race_setup.h"
 #include "game/race_world.h"
 #include "game/save_data.h"
 
-SBX_SETTING_BOOL(native_career, true, "Overrides", "Menus and UI",
-                 "Career play time and win streak.");
 
 namespace {
 
@@ -33,7 +32,6 @@ constexpr uint32_t kPlayClock = 0x826B5870;  // Writable.
 using game::DayResults;
 
 
-bool On() { return SBX_GET(native_career); }
 
 using game::DayLog;
 using game::ItemRecord;
@@ -417,35 +415,40 @@ uint32_t CareerStage(const SaveData* save) {
 }  // namespace game
 
 #define SBX_CAREER_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();              \
-  if (!On()) {                      \
-    __imp__##name(ctx, base);       \
-    return;                         \
-  }                                 \
+  GUEST_FUNC_PROLOGUE();            \
   Guest g(ctx, base);
 
-// PlayTime::Mark: the save in r3; returns r3.
-extern "C" REX_FUNC(sub_82111598) {
+// PlayTime::Mark
+void game::PlayTimeMark(SaveData* save) {
+  save->stats.play_clock_mark = *At<u32_be>(kPlayClock);
+}
+
+// Returns r3.
+extern "C" GUEST_FUNC(sub_82111598) {
   SBX_CAREER_FALLBACK(sub_82111598)
-  At<game::SaveData>(ctx.r3.u32)->stats.play_clock_mark = *At<u32_be>(kPlayClock);
+  PlayTimeMark(At<SaveData>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821104A8) {  // DayResults::WinStreak
+uint16_t game::DayResultsWinStreak(const DayResults* day) { return day->win_streak; }
+
+extern "C" GUEST_FUNC(sub_821104A8) {  // DayResults::WinStreak
   SBX_CAREER_FALLBACK(sub_821104A8)
-  ctx.r3.u64 = At<DayResults>(ctx.r3.u32)->win_streak;
+  ctx.r3.u64 = DayResultsWinStreak(At<DayResults>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821104B0) {  // DayResults::BestStreak
+extern "C" GUEST_FUNC(sub_821104B0) {  // DayResults::BestStreak
   SBX_CAREER_FALLBACK(sub_821104B0)
   ctx.r3.u64 = At<DayResults>(ctx.r3.u32)->best_streak;
 }
 
-extern "C" REX_FUNC(sub_821104C8) {  // DayResults::Word4832
+uint32_t game::DayResultsWord4832(const DayResults* day) { return day->unknown_4832; }
+
+extern "C" GUEST_FUNC(sub_821104C8) {  // DayResults::Word4832
   SBX_CAREER_FALLBACK(sub_821104C8)
-  ctx.r3.u64 = At<DayResults>(ctx.r3.u32)->unknown_4832;
+  ctx.r3.u64 = DayResultsWord4832(At<DayResults>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82110A80) {  // Stats::WinStreak
+extern "C" GUEST_FUNC(sub_82110A80) {  // Stats::WinStreak
   SBX_CAREER_FALLBACK(sub_82110A80)
   ctx.r3.u64 = At<game::SaveStats>(ctx.r3.u32)->win_streak;
 }
@@ -453,157 +456,168 @@ extern "C" REX_FUNC(sub_82110A80) {  // Stats::WinStreak
 using namespace game;
 
 // The last results: r3 the stats' records (+4948).
-extern "C" REX_FUNC(sub_821104D0) {  // Results::MeanWord0
+extern "C" GUEST_FUNC(sub_821104D0) {  // Results::MeanWord0
   SBX_CAREER_FALLBACK(sub_821104D0)
   ctx.f1.f64 = double(ResultsMeanWord0(g, At<StatRecords>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_82110538) {  // Results::MeanWord4
+extern "C" GUEST_FUNC(sub_82110538) {  // Results::MeanWord4
   SBX_CAREER_FALLBACK(sub_82110538)
   ctx.f1.f64 = double(ResultsMeanWord4(g, At<StatRecords>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_821105A0) {  // Results::MeanFloat8
+extern "C" GUEST_FUNC(sub_821105A0) {  // Results::MeanFloat8
   SBX_CAREER_FALLBACK(sub_821105A0)
   ctx.f1.f64 = double(ResultsMeanFloat8(g, At<StatRecords>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_821105F8) {  // Results::WonPercent
+extern "C" GUEST_FUNC(sub_821105F8) {  // Results::WonPercent
   SBX_CAREER_FALLBACK(sub_821105F8)
   ctx.f1.f64 = double(ResultsWonPercent(g, At<StatRecords>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_82110678) {  // Results::AllWord40Are: r4 the value
+extern "C" GUEST_FUNC(sub_82110678) {  // Results::AllWord40Are: r4 the value
   SBX_CAREER_FALLBACK(sub_82110678)
   ctx.r3.u64 = ResultsAllWord40Are(At<StatRecords>(ctx.r3.u32), ctx.r4.s32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82110708) {  // Results::AnyRepeated: r4 the times
+extern "C" GUEST_FUNC(sub_82110708) {  // Results::AnyRepeated: r4 the times
   SBX_CAREER_FALLBACK(sub_82110708)
   ctx.r3.u64 = ResultsAnyRepeated(At<StatRecords>(ctx.r3.u32), ctx.r4.s32) ? 1 : 0;
 }
 
 // The day log: r3 the stats' +5672.
-extern "C" REX_FUNC(sub_82110898) {  // DayLog::SumRaces
+extern "C" GUEST_FUNC(sub_82110898) {  // DayLog::SumRaces
   SBX_CAREER_FALLBACK(sub_82110898)
   ctx.f1.f64 = double(DayLogSumRaces(g, At<DayLog>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_821108E0) {  // DayLog::SumWord8
+extern "C" GUEST_FUNC(sub_821108E0) {  // DayLog::SumWord8
   SBX_CAREER_FALLBACK(sub_821108E0)
   ctx.f1.f64 = double(DayLogSumWord8(g, At<DayLog>(ctx.r3.u32)));
 }
 
-// DayBlock::AddWord4832: r4 added.
-extern "C" REX_FUNC(sub_821104B8) {
+// DayBlock::AddWord4832
+void game::DayResultsAddWord4832(DayResults* day, uint32_t amount) {
+  day->unknown_4832 = uint32_t(day->unknown_4832) + amount;
+}
+
+extern "C" GUEST_FUNC(sub_821104B8) {
   SBX_CAREER_FALLBACK(sub_821104B8)
-  DayResults* day = At<DayResults>(ctx.r3.u32);
-  day->unknown_4832 = uint32_t(day->unknown_4832) + ctx.r4.u32;
+  DayResultsAddWord4832(At<DayResults>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Counters: r3 the counter, r4 the opponent.
-extern "C" REX_FUNC(sub_82111DA0) {  // Counter::AddWin
+extern "C" GUEST_FUNC(sub_82111DA0) {  // Counter::AddWin
   SBX_CAREER_FALLBACK(sub_82111DA0)
   CounterAddWin(At<ResultCounter>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82111E10) {  // Counter::AddLoss
+extern "C" GUEST_FUNC(sub_82111E10) {  // Counter::AddLoss
   SBX_CAREER_FALLBACK(sub_82111E10)
   CounterAddLoss(At<ResultCounter>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82111E80) {  // Counter::AddOutcome3
+extern "C" GUEST_FUNC(sub_82111E80) {  // Counter::AddOutcome3
   SBX_CAREER_FALLBACK(sub_82111E80)
   CounterAddOutcome3(At<ResultCounter>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82111EF0) {  // WeekCounter::AddLoss: r3 the stats' +4864
+extern "C" GUEST_FUNC(sub_82111EF0) {  // WeekCounter::AddLoss: r3 the stats' +4864
   SBX_CAREER_FALLBACK(sub_82111EF0)
   WeekCounterAddLoss(At<SaveStats>(ctx.r3.u32 - uint32_t(offsetof(SaveStats, week))),
                      At<RaceOpponent>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82110A88) {  // Stats::AddPoints: r4 the amount
+extern "C" GUEST_FUNC(sub_82110A88) {  // Stats::AddPoints: r4 the amount
   SBX_CAREER_FALLBACK(sub_82110A88)
   StatsAddPoints(At<SaveStats>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // RunningMean::Merge: r4 the other mean (upper word, a float) and count (lower word).
-extern "C" REX_FUNC(sub_82111C40) {
+extern "C" GUEST_FUNC(sub_82111C40) {
   SBX_CAREER_FALLBACK(sub_82111C40)
   RunningMeanMerge(g, At<RunningMean>(ctx.r3.u32), std::bit_cast<float>(uint32_t(ctx.r4.u64 >> 32)),
                    int32_t(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821120D8) {  // RunningMean::MergeTwo: r3 the stats
+extern "C" GUEST_FUNC(sub_821120D8) {  // RunningMean::MergeTwo: r3 the stats
   SBX_CAREER_FALLBACK(sub_821120D8)
   StatsMergeMeans(g, At<SaveStats>(ctx.r3.u32), std::bit_cast<float>(uint32_t(ctx.r4.u64 >> 32)),
                   int32_t(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821129F0) {  // Bits24::SetAll
+extern "C" GUEST_FUNC(sub_821129F0) {  // Bits24::SetAll
   SBX_CAREER_FALLBACK(sub_821129F0)
   Bits24SetAll(At<u32_be>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821129B0) {  // ItemFlags::Set: r4 the flag, r5 the item
+extern "C" GUEST_FUNC(sub_821129B0) {  // ItemFlags::Set: r4 the flag, r5 the item
   SBX_CAREER_FALLBACK(sub_821129B0)
   ItemFlagsSet(At<SaveData>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82111CB0) {  // Locations::Unlock: r4 the location
+extern "C" GUEST_FUNC(sub_82111CB0) {  // Locations::Unlock: r4 the location
   SBX_CAREER_FALLBACK(sub_82111CB0)
   LocationsUnlock(At<SaveData>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82111D28) {  // Locations::Unlock2
+extern "C" GUEST_FUNC(sub_82111D28) {  // Locations::Unlock2
   SBX_CAREER_FALLBACK(sub_82111D28)
   LocationsUnlock2(At<SaveData>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82112188) {  // Stage::Of
+extern "C" GUEST_FUNC(sub_82112188) {  // Stage::Of
   SBX_CAREER_FALLBACK(sub_82112188)
   ctx.r3.u64 = CareerStage(At<SaveData>(ctx.r3.u32));
 }
 
-// Career::EventQuery: r4 nonzero gives -1, else the race event's answer.
-extern "C" REX_FUNC(sub_821115A8) {
+// Career::EventQuery: `none` nonzero gives -1, else the race event's answer
+// (given the save and 0).
+uint32_t game::CareerEventQuery(Guest& g, SaveData* save, uint32_t none) {
+  if (none != 0) {
+    return UINT32_MAX;
+  }
+  return uint32_t(race_event::RefreshCurrent(g));
+}
+
+extern "C" GUEST_FUNC(sub_821115A8) {
   SBX_CAREER_FALLBACK(sub_821115A8)
   if (ctx.r4.u32 != 0) {
     ctx.r3.s64 = -1;
     return;
   }
-  g.Call(sub_821430A8);
+  ctx.r3.u64 = CareerEventQuery(g, At<SaveData>(ctx.r3.u32), 0);
 }
 
 // Today's opponents: r3 the day block (stats +24), r4 the opponent.
-extern "C" REX_FUNC(sub_82113620) {  // Opponents::AddWin
+extern "C" GUEST_FUNC(sub_82113620) {  // Opponents::AddWin
   SBX_CAREER_FALLBACK(sub_82113620)
   OpponentsAddWin(At<DayResults>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821136D0) {  // Opponents::AddLoss
+extern "C" GUEST_FUNC(sub_821136D0) {  // Opponents::AddLoss
   SBX_CAREER_FALLBACK(sub_821136D0)
   OpponentsAddLoss(At<DayResults>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82113778) {  // Opponents::AddOutcome3
+extern "C" GUEST_FUNC(sub_82113778) {  // Opponents::AddOutcome3
   SBX_CAREER_FALLBACK(sub_82113778)
   OpponentsAddOutcome3(At<DayResults>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32));
 }
 
 // The stats' results: r3 the stats, r4 the opponent, r5 the mode.
-extern "C" REX_FUNC(sub_82113B08) {  // Stats::AddWin
+extern "C" GUEST_FUNC(sub_82113B08) {  // Stats::AddWin
   SBX_CAREER_FALLBACK(sub_82113B08)
   StatsAddWin(At<SaveStats>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82113C08) {  // Stats::AddLoss
+extern "C" GUEST_FUNC(sub_82113C08) {  // Stats::AddLoss
   SBX_CAREER_FALLBACK(sub_82113C08)
   StatsAddLoss(At<SaveStats>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82113CA0) {  // Stats::AddOutcome3
+extern "C" GUEST_FUNC(sub_82113CA0) {  // Stats::AddOutcome3
   SBX_CAREER_FALLBACK(sub_82113CA0)
   StatsAddOutcome3(At<SaveStats>(ctx.r3.u32), At<RaceOpponent>(ctx.r4.u32), ctx.r5.s32);
 }

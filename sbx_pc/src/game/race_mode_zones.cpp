@@ -1,4 +1,4 @@
-// Race mode 2's camera zones (--native_race_mode_zones): eight route ranges
+// Race mode 2's camera zones: eight route ranges
 // on the course, each with a speed, a side of the route's line and a point.
 // When the followed car crosses into one above its speed and on its side,
 // the zone is set off (its index and stage words in the race mode member,
@@ -7,10 +7,9 @@
 #include "base/settings.h"
 #include "game/game_modes.h"
 #include "game/race_camera.h"
+#include "game/track_zones.h"
 #include "game/vehicle.h"
-
-SBX_SETTING_BOOL(native_race_mode_zones, true, "Overrides", "Race",
-                 "Race mode 2's camera zones.");
+#include "game/vehicle_accessors.h"
 
 namespace game {
 
@@ -64,11 +63,12 @@ constexpr uint32_t kSetUpFrame = 592;
 
 // The car's route place (Vehicle::Identity's + 4).
 const RoutePoint* CarPlace(Guest& g, uint32_t vehicle) {
-  return At<RoutePoint>(g.Call(sub_820BFFA0, vehicle) + 4);  // Vehicle::Identity
+  return At<RoutePoint>(AddressOf(game::VehicleRoutePosition(At<game::Vehicle>(vehicle))) +
+                        4);  // Vehicle::Identity
 }
 
 bool UpdateCrossing(Guest& g, Block1104* zone, const RoutePoint* place) {
-  return g.Call(sub_820FE9B8, &zone->range, place) != 0;  // RouteRange::UpdateCrossing
+  return game::RouteRangeUpdateCrossing(g, &zone->range, place);  // RouteRange::UpdateCrossing
 }
 
 }  // namespace
@@ -83,11 +83,11 @@ void RaceModeZonesSetUp(Guest& g, Block1104* zones, uint32_t vehicle) {
     RoutePoint* start = At<RoutePoint>(frame.Local(setup.record_local));
     start->section = setup.section;
     start->slice = setup.slice;
-    g.Call(sub_820FE090, &zone->range, start);  // RouteRange::InitAt
+    game::RouteRangeInitAt(&zone->range, start);  // RouteRange::InitAt
     zone->range.include_beside = 0;
     for (int32_t section : setup.excluded) {
       if (section != 0) {
-        g.Call(sub_820FE988, &zone->range, section);  // RouteRange::Exclude
+        game::RouteRangeExclude(&zone->range, section);  // RouteRange::Exclude
       }
     }
     zone->side = setup.side;
@@ -122,6 +122,7 @@ bool RaceModeZoneSideMatches(Block1104* zones, int32_t index) {
 // 1, or 2 in viewport mode 4); a set-off zone's stages run on (stage 3
 // counts 90 ticks) and the zone ends when the car leaves it.
 void RaceModeZonesTick(Guest& g, Block1104* zones) {
+  g.ctx.fpscr.disableFlushMode();  // As the game's call.
   RaceModeMember* member = MemberOfZones(zones);
   const Viewport* viewport = At<Viewports>(*At<u32_be>(kViewports))->players[0];
   if (member->unknown_77368 == 0) {
@@ -130,8 +131,8 @@ void RaceModeZonesTick(Guest& g, Block1104* zones) {
       if (!UpdateCrossing(g, zone, CarPlace(g, member->unknown_77372))) {
         continue;
       }
-      g.Call(sub_820BFF60, uint32_t(member->unknown_77372));  // Vehicle::GetSpeedKmh
-      const double speed = g.ctx.f1.f64;
+      const double speed = double(game::VehicleSpeedKmh(g,  // Vehicle::GetSpeedKmh
+                                                        At<game::Vehicle>(member->unknown_77372)));
       if (!(speed > double(float(zone->unknown_1064)))) {
         continue;
       }
@@ -193,28 +194,23 @@ using guest::Guest;
 }  // namespace
 
 #define SBX_RACE_MODE_ZONES_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                       \
-  if (!SBX_GET(native_race_mode_zones)) {    \
-    __imp__##name(ctx, base);                \
-    return;                                  \
-  }                                          \
+  GUEST_FUNC_PROLOGUE();                     \
   Guest g(ctx, base);
 
 // r3 the member's zones, r4 the followed vehicle.
-extern "C" REX_FUNC(sub_82290970) {
+extern "C" GUEST_FUNC(sub_82290970) {
   SBX_RACE_MODE_ZONES_FALLBACK(sub_82290970)
   game::RaceModeZonesSetUp(g, At<Block1104>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // r3 the zones, r4 the zone's index; 1 when the car is on its side.
-extern "C" REX_FUNC(sub_82290918) {
+extern "C" GUEST_FUNC(sub_82290918) {
   SBX_RACE_MODE_ZONES_FALLBACK(sub_82290918)
   ctx.r3.u64 = game::RaceModeZoneSideMatches(At<Block1104>(ctx.r3.u32), int32_t(ctx.r4.u32)) ? 1 : 0;
 }
 
 // r3 the zones.
-extern "C" REX_FUNC(sub_82290E38) {
+extern "C" GUEST_FUNC(sub_82290E38) {
   SBX_RACE_MODE_ZONES_FALLBACK(sub_82290E38)
-  ctx.fpscr.disableFlushMode();
   game::RaceModeZonesTick(g, At<Block1104>(ctx.r3.u32));
 }

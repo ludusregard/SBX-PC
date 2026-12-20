@@ -1,6 +1,4 @@
-// SBX PC's own program (app/main.cpp), built with the CMake option
-// SBX_OWN_MAIN (the cut's step 6): SBX's main(), with no ReXGlue app or
-// runtime made. What other files ask of it.
+// SBX PC's program (app/main.cpp): what other files ask of it.
 
 #pragma once
 

@@ -1,4 +1,4 @@
-// The cars' sounds (--native_car_sounds): the seven car audio objects, their
+// The cars' sounds: the seven car audio objects, their
 // set-up and teardown, the XWB views their waves come from, the voices of
 // each sound part (add, pitch, volume, pause, resume, stop), the engine's
 // layers, the tire squeal and the impacts; the audio system's start and
@@ -14,23 +14,30 @@
 // them.
 
 #include "game/car_sounds.h"
+#include "game/c_runtime.h"
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/car_voices.h"
+#include "game/memory.h"
+#include "game/model.h"
 #include "game/network.h"
 #include "game/race_camera.h"
 #include "game/race_setup.h"
+#include "game/scene_models.h"
+#include "game/table_refs.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
-#include "hooks/native_calls.h"
+#include "game/vehicle_accessors.h"
+#include "game/xapi.h"
+#include "hooks/custom_music.h"
+#include "game/positional_audio.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_car_sounds, true, "Overrides", "Cars",
-                 "Car sounds: the car audio objects, their voices and parts.");
 
 // No multiply and add may be fused unless written so.
 #if defined(__clang__)
@@ -45,10 +52,8 @@ using guest::At;
 using guest::Guest;
 using guest::StackFrame;
 
-bool On() { return SBX_GET(native_car_sounds); }
 
 // Writable globals.
-constexpr uint32_t kRecordTable = 0x826062A0;   // 50 records of 16 bytes (docs/audio.md).
 constexpr uint32_t kSubmixEffect = 0x826065C0;  // The submix's effect preset.
 constexpr uint32_t kAzimuths = 0x826B5918;
 constexpr uint32_t kAudioManager = 0x826B5960;
@@ -84,20 +89,18 @@ const float kScrapeScale = F(0x3C088889);    // 1 / 120
 constexpr uint8_t kPlaying = 0x1;
 constexpr uint8_t kFinished = 0x4;
 
-void VoiceState(Guest& g, uint32_t voice, uint32_t state) { g.Call(sub_82442F08, voice, state); }
-void VoiceStart(Guest& g, uint32_t voice) { g.Call(sub_82443070, voice, 0u); }
-void VoiceStop(Guest& g, uint32_t voice) { g.Call(sub_824430B8, voice, 0u); }
-void VoiceDestroy(Guest& g, uint32_t voice) { g.Call(sub_82442D80, voice); }
+void VoiceState(Guest& g, uint32_t voice, uint32_t state) { XAudioVoiceGetState(g, voice, At<uint8_t>(state)); }
+void VoiceStart(Guest& g, uint32_t voice) { XAudioVoiceStart(g, voice); }
+void VoiceStop(Guest& g, uint32_t voice) { XAudioVoiceStop(g, voice, 0u); }
+void VoiceDestroy(Guest& g, uint32_t voice) { XAudioVoiceRelease(g, voice); }
 void VoiceSetOutputs(Guest& g, uint32_t voice, uint32_t outputs) {
-  g.Call(sub_82442EB0, voice, outputs);
+  XAudioVoiceSetOutputs(g, voice, At<VoiceOutputLevelList>(outputs));
 }
 void VoiceSetVolume(Guest& g, uint32_t voice, double volume) {
-  g.ctx.f1.f64 = volume;
-  g.Call(sub_824431D0, voice);
+  XAudioVoiceSetVolume(g, voice, float(volume));
 }
 void VoiceSetPitch(Guest& g, uint32_t voice, float octaves) {
-  g.ctx.f1.f64 = octaves;
-  g.Call(sub_82443248, voice);
+  XAudioVoiceSetPitch(g, voice, double(octaves));
 }
 
 // Single-precision steps on double inputs, and the fused ones, rounded as the
@@ -158,7 +161,7 @@ uint32_t WaveData(WaveBankView* view, uint32_t index, u32_be* out) {
 }
 
 uint32_t WaveEntry(Guest& g, WaveBankView* view, uint32_t index, uint32_t out) {
-  g.Call(sub_822932D0, out, view->entries + index * uint32_t(sizeof(WaveBankEntry)),
+  game::xapi::CopyMemory(g, out, view->entries + index * uint32_t(sizeof(WaveBankEntry)),
          uint32_t(sizeof(WaveBankEntry)));  // XMemCpy
   return 0;
 }
@@ -186,7 +189,7 @@ u32_be& VoiceAt(SoundChannel* channel, int32_t index) {
 }
 
 void Memset(Guest& g, uint32_t address, uint32_t value, uint32_t bytes) {
-  g.Call(sub_8258C950, address, value, bytes);
+  game::crt::FillMemory(address, value, bytes);
 }
 
 // SoundChannel::AddVoice: a source voice for the wave (looped over its loop
@@ -243,7 +246,7 @@ int32_t AddVoice(Guest& g, SoundChannel* channel, WaveBankView* view, uint32_t w
   u32_be* voice = &channel->voices[index];
   *voice = 0;
   word(392) = frame.Local(144);
-  g.Call(sub_82443670, frame.Local(320), voice);  // XAudioCreateSourceVoice
+  game::XAudioCreateSourceVoice(g, At<SourceVoiceSetup>(frame.Local(320)), voice);  // XAudioCreateSourceVoice
 
   // The buffer: the wave's data and length, its loop region when looped.
   word(224) = 0;
@@ -259,7 +262,7 @@ int32_t AddVoice(Guest& g, SoundChannel* channel, WaveBankView* view, uint32_t w
     word(240) = word(196);
     word(232) = 0xFFFFFFFF;
   }
-  g.Call(sub_82442FB8, uint32_t(*voice), frame.Local(224), 1u);  // SubmitSourceBuffer
+  XAudioSubmitSourceBuffer(g, uint32_t(*voice), At<VoiceBuffer>(frame.Local(224)));  // SubmitSourceBuffer
   channel->voice_count = channel->voice_count + 1;
   return index;
 }
@@ -498,7 +501,7 @@ void UpdateEngineOnLayer(Guest& g, EngineSound* sound, double x, double throttle
     const double clamped = x > 8000.0 ? 8000.0 : x;
     g.ctx.f1.f64 = float(float(clamped - 12000.0) * kPowScale);
     g.ctx.f2.f64 = 2.0;
-    g.Call(sub_8258E778);  // pow
+    g.ctx.f1.f64 = crt::Pow(g, g.ctx.f1.f64, g.ctx.f2.f64);  // pow
     float held = NegMulSub(float(g.ctx.f1.f64), 4400.0, 12000.0);
     if (held > 8000.0f) {
       held = 8000.0f;
@@ -634,12 +637,11 @@ bool ContactStrength(Guest& g, Vehicle* car, uint32_t mask, double* strength) {
   if (object == 0) {
     return false;
   }
-  const uint32_t contact = g.Call(sub_820B7B30, object, mask);
+  const uint32_t contact = AddressOf(CollisionObjectFirstContact(At<CollisionObject>(object), mask));
   if (contact == 0) {
     return false;
   }
-  g.Call(sub_820B8B98, contact);
-  *strength = g.ctx.f1.f64;
+  *strength = game::GetContactStrength(g, At<game::Contact>(contact));
   return true;
 }
 
@@ -709,8 +711,7 @@ void UpdateScrape(Guest& g, ImpactSound* impacts, Vehicle* car) {
   float strength = 0.0f;
   double contact;
   if (ContactStrength(g, car, 0xFF000000, &contact)) {
-    g.Call(sub_820BFF60, car);  // The car's speed (probably)
-    strength = Mul(g.ctx.f1.f64, contact) * kScrapeScale;
+    strength = Mul(double(game::VehicleSpeedKmh(g, car)), contact) * kScrapeScale;  // The car's speed (probably)
   }
   const float loudness = strength * kLoudnessScale;
   float volume = MulAdd(Capped(loudness), 96.0f, 32.0f) * 0.0078125f;
@@ -784,7 +785,7 @@ void EachChannelForPause(CarSound* sound, Fn fn) {
 
 void ReleaseCarSound(Guest& g, CarSound* sound) {
   EachChannelForStop(sound, [&](SoundChannel* channel) { ClearChannel(g, channel); });
-  g.Call(sub_8258C940, sound->result.matrix);  // operator delete[]
+  memory::OperatorDeleteArray(g, sound->result.matrix);  // operator delete[]
   sound->playing = 0;
 }
 
@@ -837,7 +838,7 @@ void SetUpCarSound(Guest& g, CarSound* sound) {
   emitter.curve_distance_scaler = 70.0f;
   emitter.volume_curve = AddressOf(&sound->volume_curve_points_address);
   emitter.doppler_scaler = 1.0f;
-  sound->result.matrix = g.Call(sub_8258C0C0, 24u);  // operator new[]
+  sound->result.matrix = memory::OperatorNewArray(g, 24u);  // operator new[]
   sound->emitter_position = Vector{0.0f, 0.0f, 0.0f, 0.0f};
   sound->listener_position = Vector{0.0f, 0.0f, -10.0f, 0.0f};
 }
@@ -845,7 +846,7 @@ void SetUpCarSound(Guest& g, CarSound* sound) {
 // CarSounds::SetBanks: the record's tier's curve block, its _on half for the
 // _on layer and its _off half (820 bytes on) for the _off layer.
 void SetEngineBanks(CarSound* sound, uint32_t record, uint32_t tier) {
-  const uint32_t tiers = *At<u32_be>(kRecordTable + record * 16);
+  const uint32_t tiers = tables::kEngineSoundRecords[record].tiers;
   const uint32_t block = *At<u32_be>(tiers + tier * 4);
   EngineLayer& on = sound->engine.layers[1];
   on.curves = block;
@@ -941,13 +942,13 @@ uint32_t DeleteCarSounds(Guest& g, uint32_t first, uint32_t flags) {
       DestroyCarSound(At<CarSound>(first + uint32_t(i) * CarSound::kBytes));
     }
     if ((flags & 1) != 0) {
-      g.Call(sub_8258C940, block);  // operator delete[]
+      memory::OperatorDeleteArray(g, block);  // operator delete[]
     }
     return block;
   }
   DestroyCarSound(At<CarSound>(first));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, first);  // operator delete
+    memory::OperatorDelete(g, first);  // operator delete
   }
   return first;
 }
@@ -965,7 +966,7 @@ void InitCarSounds(Guest& g) {
   auto word = [&](uint32_t offset) -> u32_be& { return *At<u32_be>(frame.Local(offset)); };
   auto real = [&](uint32_t offset) -> f32_be& { return *At<f32_be>(frame.Local(offset)); };
 
-  const uint32_t block = g.Call(sub_8258C0C0, 8864u);  // operator new[]
+  const uint32_t block = memory::OperatorNewArray(g, 8864u);  // operator new[]
   uint32_t first = 0;
   if (block != 0) {
     *At<u32_be>(block) = kCarSoundSlots;
@@ -1018,12 +1019,12 @@ void InitCarSounds(Guest& g) {
   byte(225) = 1;
   word(228) = 48000;
   word(240) = frame.Local(144);
-  g.Call(sub_824436D0, frame.Local(224), kCarSubmix);  // XAudioCreateSubmixVoice
+  game::XAudioCreateSubmixVoice(g, At<SubmixVoiceSetup>(frame.Local(224)), At<u32_be>(kCarSubmix));  // XAudioCreateSubmixVoice
 
   word(84) = 0;
   word(80) = kSubmixEffect;
   word(84) = 48;
-  g.Call(sub_82442DE8, uint32_t(*At<u32_be>(kCarSubmix)), 0u, 1u, 3u, frame.Local(80));
+  XAudioVoiceSetEffectParameters(g, uint32_t(*At<u32_be>(kCarSubmix)), 0u, 1u, frame.Local(80));
 }
 
 // CarSounds::Release: every car's voices freed, the objects deleted, the
@@ -1062,16 +1063,15 @@ void InitAudioSystem(Guest& g, uint32_t manager) {
   for (uint32_t i = 0; i < 7; i++) {
     *guest::Element<u32_be>(kSoundWordsB, i) = 0;
   }
-  // Memory::AllocPhysicalEx (through its address, so --native_memory picks it).
-  *At<u32_be>(kFixedSoundBuffer) = g.Call(sub_82573C28, 512u, 0u, -1, 0u, 4u);
-  *At<u32_be>(kFixedWaveBuffer) = g.Call(sub_82573C28, 0x300000u, 0u, -1, 2048u, 4u);
+  // Memory::AllocPhysicalEx.
+  *At<u32_be>(kFixedSoundBuffer) = memory::AllocatePhysicalBlock(g, 512u, 0u, -1, 0u, 4u);
+  *At<u32_be>(kFixedWaveBuffer) = memory::AllocatePhysicalBlock(g, 0x300000u, 0u, -1, 2048u, 4u);
   *At<uint8_t>(frame.Local(80)) = 0;
   *At<u32_be>(frame.Local(84)) = 0;
   // Bgm::Load into slot 0 (wrapped by custom music).
-  g.Call(sub_82106540, frame.Local(84), kSystemBankName, frame.Local(80));
-  g.ctx.f1.f64 = double(kSpeedOfSound);
-  g.ctx.r5.u64 = kCarListener;
-  g.Call(sub_82464B20, 63u);  // X3DAudioInitialize: speakers 0x3F, r5 the instance
+  custom_music::LoadBgm(g, frame.Local(84), kSystemBankName, frame.Local(80), 0x82110280);
+  PositionalInit(At<PositionalAudio>(kCarListener), 63u,
+                 double(kSpeedOfSound));  // X3DAudioInitialize: speakers 0x3F
 }
 
 // AudioSystem::Shutdown: slot 0 released, the fixed buffers freed later.
@@ -1083,11 +1083,40 @@ void ShutdownAudioSystem(Guest& g) {
   g.CallVirtual(At<void>(manager), kReleaseSlot, frame.Local(80));
   const uint32_t wave_buffer = *At<u32_be>(kFixedWaveBuffer);
   *At<u32_be>(kAudioManager) = 0;
-  g.Call(sub_82574010, wave_buffer);  // Memory::FreeLater
-  g.Call(sub_82574010, uint32_t(*At<u32_be>(kFixedSoundBuffer)));
+  game::FreeLater(g, wave_buffer);  // Memory::FreeLater
+  game::FreeLater(g, uint32_t(*At<u32_be>(kFixedSoundBuffer)));
 }
 
 }  // namespace
+
+uint32_t WaveBankViewInit(WaveBankView* view, uint32_t file) { return InitWaveBankView(view, file); }
+
+void CarSoundSetBanks(CarSound* sound, uint32_t record, uint32_t tier) {
+  SetEngineBanks(sound, record, tier);
+}
+
+void CarSoundStart(Guest& g, CarSound* sound, const u32_be* engine_views, uint32_t view) {
+  StartCarSound(g, sound, engine_views, view);
+}
+
+void CarSoundStop(Guest& g, CarSound* sound) { StopCarSound(g, sound); }
+
+void CarSoundPauseAll(Guest& g, CarSound* sound) {
+  guest::StackFrame frame(g.ctx, 112);
+  EachChannelForPause(sound, [&](SoundChannel* channel) { PauseChannel(g, channel); });
+}
+
+void CarSoundResumeAll(Guest& g, CarSound* sound) {
+  guest::StackFrame frame(g.ctx, 112);
+  EachChannelForPause(sound, [&](SoundChannel* channel) { ResumeChannel(g, channel); });
+}
+
+void CarSoundsInit(Guest& g) { InitCarSounds(g); }
+void CarSoundsRelease(Guest& g) { ReleaseCarSounds(g); }
+void CarSoundsStopAll(Guest& g) { StopAllCarSounds(g); }
+void AudioSystemInit(Guest& g, uint32_t manager) { InitAudioSystem(g, manager); }
+void AudioSystemShutdown(Guest& g) { ShutdownAudioSystem(g); }
+
 }  // namespace game
 
 using namespace game;
@@ -1096,85 +1125,81 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_CAR_SOUNDS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // --- The wave bank views: r3 the view, r4 a wave, r5 the answer's address.
 // Each returns 0, or 1 for a wave out of range. ---
 
-extern "C" REX_FUNC(sub_8210C988) {  // WaveBankView::Format
+extern "C" GUEST_FUNC(sub_8210C988) {  // WaveBankView::Format
   SBX_CAR_SOUNDS_FALLBACK(sub_8210C988)
   ctx.r3.u64 = WaveFormatOf(At<WaveBankView>(ctx.r3.u32), ctx.r4.u32, At<WaveFormat>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_8210CA58) {  // WaveBankView::Length
+extern "C" GUEST_FUNC(sub_8210CA58) {  // WaveBankView::Length
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CA58)
   ctx.r3.u64 = WaveLength(At<WaveBankView>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_8210CA90) {  // WaveBankView::Data
+extern "C" GUEST_FUNC(sub_8210CA90) {  // WaveBankView::Data
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CA90)
   ctx.r3.u64 = WaveData(At<WaveBankView>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_8210CAD0) {  // WaveBankView::Entry (40 bytes)
+extern "C" GUEST_FUNC(sub_8210CAD0) {  // WaveBankView::Entry (40 bytes)
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CAD0)
   ctx.r3.u64 = WaveEntry(g, At<WaveBankView>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // WaveBankView::Init: r4 the bank file.
-extern "C" REX_FUNC(sub_8210CB10) {
+extern "C" GUEST_FUNC(sub_8210CB10) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CB10)
-  ctx.r3.u64 = InitWaveBankView(At<WaveBankView>(ctx.r3.u32), ctx.r4.u32);
+  ctx.r3.u64 = game::WaveBankViewInit(At<WaveBankView>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // TireSound::Amount: r3 the tires, f1 the input.
-extern "C" REX_FUNC(sub_8210CB60) {
+extern "C" GUEST_FUNC(sub_8210CB60) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CB60)
   TireAmount(At<TireSound>(ctx.r3.u32), ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_8210CC80) {  // CarSound::SetUp
+extern "C" GUEST_FUNC(sub_8210CC80) {  // CarSound::SetUp
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CC80)
   SetUpCarSound(g, At<CarSound>(ctx.r3.u32));
 }
 
 // CarSounds::SetBanks: r4 the sound record, r5 the tier.
-extern "C" REX_FUNC(sub_8210CEE8) {
+extern "C" GUEST_FUNC(sub_8210CEE8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CEE8)
-  SetEngineBanks(At<CarSound>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+  game::CarSoundSetBanks(At<CarSound>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // EngineSound::EngineSound: returns r3.
-extern "C" REX_FUNC(sub_8210CF40) {
+extern "C" GUEST_FUNC(sub_8210CF40) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CF40)
   ConstructEngineSound(At<EngineSound>(ctx.r3.u32));
 }
 
 // CarSound::CarSound: returns r3.
-extern "C" REX_FUNC(sub_8210CFB8) {
+extern "C" GUEST_FUNC(sub_8210CFB8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210CFB8)
   ConstructCarSound(At<CarSound>(ctx.r3.u32));
 }
 
 // EngineLayer's deleting destructor: r4 the flags. Returns the layer.
-extern "C" REX_FUNC(sub_8210D188) {
+extern "C" GUEST_FUNC(sub_8210D188) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D188)
   EngineLayer* layer = At<EngineLayer>(ctx.r3.u32);
   layer->vtable = EngineLayer::kVtable;
   layer->channel.vtable = SoundChannel::kVtable;
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, layer);  // operator delete
+    memory::OperatorDelete(g, layer);  // operator delete
   }
   ctx.r3.u64 = AddressOf(layer);
 }
 
 // SoundChannel::AddVoice: r4 the view, r5 the wave, r6 looped.
-extern "C" REX_FUNC(sub_8210D1D8) {
+extern "C" GUEST_FUNC(sub_8210D1D8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D1D8)
   ctx.r3.s64 = AddVoice(g, At<SoundChannel>(ctx.r3.u32), At<WaveBankView>(ctx.r4.u32),
                         ctx.r5.u32, ctx.r6.u32 != 0);
@@ -1182,54 +1207,54 @@ extern "C" REX_FUNC(sub_8210D1D8) {
 
 // SoundChannel::SetPitchScaled: r4 the voice, f1 the pitch, f3 the offset,
 // r7 deep, r9 the range.
-extern "C" REX_FUNC(sub_8210D3D0) {
+extern "C" GUEST_FUNC(sub_8210D3D0) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D3D0)
   SetPitchScaled(g, At<SoundChannel>(ctx.r3.u32), ctx.r4.s32, ctx.f1.f64, ctx.f3.f64,
                  ctx.r7.s32 != 0, ctx.r9.s32);
 }
 
 // SoundChannel::SetPitch: r4 the voice, f1 the pitch, r7 deep.
-extern "C" REX_FUNC(sub_8210D4A8) {
+extern "C" GUEST_FUNC(sub_8210D4A8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D4A8)
   SetPitch(g, At<SoundChannel>(ctx.r3.u32), ctx.r4.s32, ctx.f1.f64, ctx.r7.s32 != 0);
 }
 
 // SoundChannel::IsPlaying: r4 the voice.
-extern "C" REX_FUNC(sub_8210D528) {
+extern "C" GUEST_FUNC(sub_8210D528) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D528)
   ctx.r3.u64 = VoicePlaying(g, At<SoundChannel>(ctx.r3.u32), ctx.r4.s32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8210D590) {  // SoundChannel::Pause
+extern "C" GUEST_FUNC(sub_8210D590) {  // SoundChannel::Pause
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D590)
   PauseChannel(g, At<SoundChannel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210D610) {  // SoundChannel::Resume
+extern "C" GUEST_FUNC(sub_8210D610) {  // SoundChannel::Resume
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D610)
   ResumeChannel(g, At<SoundChannel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210D670) {  // SoundChannel::Clear
+extern "C" GUEST_FUNC(sub_8210D670) {  // SoundChannel::Clear
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D670)
   ClearChannel(g, At<SoundChannel>(ctx.r3.u32));
 }
 
 // SoundChannel::UpdateVoices: r4 the outputs (passed by value).
-extern "C" REX_FUNC(sub_8210D6C8) {
+extern "C" GUEST_FUNC(sub_8210D6C8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D6C8)
   UpdateVoices(g, At<SoundChannel>(ctx.r3.u32), ctx.r4.u64);
 }
 
 // EngineLayer::Start: r5 the bank's view.
-extern "C" REX_FUNC(sub_8210D760) {
+extern "C" GUEST_FUNC(sub_8210D760) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D760)
   StartEngineLayer(g, At<EngineLayer>(ctx.r3.u32), ctx.r5.u32);
 }
 
 // EngineLayer::Update: f1 x, f2 the gain, f4 the pitch offset, f5 the car's
 // gain, r7 the outputs (passed by value). Returns 0.
-extern "C" REX_FUNC(sub_8210D7C8) {
+extern "C" GUEST_FUNC(sub_8210D7C8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210D7C8)
   UpdateEngineLayer(g, At<EngineLayer>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64, ctx.f4.f64,
                     ctx.f5.f64, ctx.r7.u64);
@@ -1237,14 +1262,14 @@ extern "C" REX_FUNC(sub_8210D7C8) {
 }
 
 // EngineSound::Start: r5 the two banks' views.
-extern "C" REX_FUNC(sub_8210DA10) {
+extern "C" GUEST_FUNC(sub_8210DA10) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210DA10)
   StartEngineSound(g, At<EngineSound>(ctx.r3.u32), At<u32_be>(ctx.r5.u32));
 }
 
 // EngineLayer::UpdatePitched: r3 the engine, f1 x, f2 the throttle, f3 the
 // pitch offset, f4 the car's gain, r6 the outputs (passed by value).
-extern "C" REX_FUNC(sub_8210DA68) {
+extern "C" GUEST_FUNC(sub_8210DA68) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210DA68)
   UpdateEngineOnLayer(g, At<EngineSound>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64, ctx.f3.f64,
                       ctx.f4.f64, ctx.r6.u64);
@@ -1252,104 +1277,100 @@ extern "C" REX_FUNC(sub_8210DA68) {
 }
 
 // TireSound::Start: r4 the slot, r5 the view.
-extern "C" REX_FUNC(sub_8210DB50) {
+extern "C" GUEST_FUNC(sub_8210DB50) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210DB50)
   StartTires(g, At<TireSound>(ctx.r3.u32), uint8_t(ctx.r4.u32), ctx.r5.u32);
 }
 
 // TireLayer::Update: r4 the layer, r5 on, f1 the volume scale, r7 the
 // outputs (passed by value).
-extern "C" REX_FUNC(sub_8210DBE8) {
+extern "C" GUEST_FUNC(sub_8210DBE8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210DBE8)
   UpdateTireLayer(g, At<TireSound>(ctx.r3.u32), At<TireLayerState>(ctx.r4.u32), ctx.r5.u32,
                   ctx.f1.f64, ctx.r7.u64);
 }
 
 // CarSounds::Destroy: r4 the flags.
-extern "C" REX_FUNC(sub_8210E000) {
+extern "C" GUEST_FUNC(sub_8210E000) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E000)
   ctx.r3.u64 = DeleteCarSounds(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // CarSound::Start: r4 the engine banks' views, r5 car_se's view.
-extern "C" REX_FUNC(sub_8210E120) {
+extern "C" GUEST_FUNC(sub_8210E120) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E120)
-  StartCarSound(g, At<CarSound>(ctx.r3.u32), At<u32_be>(ctx.r4.u32), ctx.r5.u32);
+  game::CarSoundStart(g, At<CarSound>(ctx.r3.u32), At<u32_be>(ctx.r4.u32), ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8210E260) {  // CarSound::Release
+extern "C" GUEST_FUNC(sub_8210E260) {  // CarSound::Release
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E260)
   ReleaseCarSound(g, At<CarSound>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210E308) {  // CarSound::Stop
+extern "C" GUEST_FUNC(sub_8210E308) {  // CarSound::Stop
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E308)
-  StopCarSound(g, At<CarSound>(ctx.r3.u32));
+  game::CarSoundStop(g, At<CarSound>(ctx.r3.u32));
 }
 
 // CarSound::PauseAll and ResumeAll
-extern "C" REX_FUNC(sub_8210E3A8) {
+extern "C" GUEST_FUNC(sub_8210E3A8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E3A8)
-  guest::StackFrame frame(ctx, 112);
-  EachChannelForPause(At<CarSound>(ctx.r3.u32),
-                      [&](SoundChannel* channel) { PauseChannel(g, channel); });
+  game::CarSoundPauseAll(g, At<CarSound>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210E440) {
+extern "C" GUEST_FUNC(sub_8210E440) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E440)
-  guest::StackFrame frame(ctx, 112);
-  EachChannelForPause(At<CarSound>(ctx.r3.u32),
-                      [&](SoundChannel* channel) { ResumeChannel(g, channel); });
+  game::CarSoundResumeAll(g, At<CarSound>(ctx.r3.u32));
 }
 
 // CarSound::PlayOnce: r3 the channel, r4 the view, r5 the wave, f1 the
 // volume, f2 the pitch, r8 looped. The voice's index, or -1.
-extern "C" REX_FUNC(sub_8210E8D0) {
+extern "C" GUEST_FUNC(sub_8210E8D0) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E8D0)
   ctx.r3.s64 = PlayOnce(g, At<SoundChannel>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.f1.f64,
                         ctx.f2.f64, ctx.r8.u32 != 0);
 }
 
 // The impact part's updates: r3 the part, r4 the car's vehicle.
-extern "C" REX_FUNC(sub_8210EC68) {
+extern "C" GUEST_FUNC(sub_8210EC68) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210EC68)
   UpdateImpacts(g, At<ImpactSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8210EE28) {
+extern "C" GUEST_FUNC(sub_8210EE28) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210EE28)
   UpdateScrape(g, At<ImpactSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8210F080) {
+extern "C" GUEST_FUNC(sub_8210F080) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F080)
   UpdateLanding(g, At<ImpactSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8210FC00) {  // CarSounds::Init
+extern "C" GUEST_FUNC(sub_8210FC00) {  // CarSounds::Init
   SBX_CAR_SOUNDS_FALLBACK(sub_8210FC00)
-  InitCarSounds(g);
+  game::CarSoundsInit(g);
 }
 
-extern "C" REX_FUNC(sub_8210FE48) {  // CarSounds::Release
+extern "C" GUEST_FUNC(sub_8210FE48) {  // CarSounds::Release
   SBX_CAR_SOUNDS_FALLBACK(sub_8210FE48)
-  ReleaseCarSounds(g);
+  game::CarSoundsRelease(g);
 }
 
-extern "C" REX_FUNC(sub_8210FEC0) {  // CarSounds::StopAll
+extern "C" GUEST_FUNC(sub_8210FEC0) {  // CarSounds::StopAll
   SBX_CAR_SOUNDS_FALLBACK(sub_8210FEC0)
-  StopAllCarSounds(g);
+  game::CarSoundsStopAll(g);
 }
 
 // AudioSystem::Init: r3 the AudioManager.
-extern "C" REX_FUNC(sub_82110180) {
+extern "C" GUEST_FUNC(sub_82110180) {
   SBX_CAR_SOUNDS_FALLBACK(sub_82110180)
-  InitAudioSystem(g, ctx.r3.u32);
+  game::AudioSystemInit(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_821102B0) {  // AudioSystem::Shutdown
+extern "C" GUEST_FUNC(sub_821102B0) {  // AudioSystem::Shutdown
   SBX_CAR_SOUNDS_FALLBACK(sub_821102B0)
-  ShutdownAudioSystem(g);
+  game::AudioSystemShutdown(g);
 }
 
 // --- SoundChannel::FollowSpeed (from CarSound::Update) ---
@@ -1405,7 +1426,7 @@ void ChannelFollowSpeed(Guest& g, SoundChannel* channel, const game::Vehicle* ve
 
 // SoundChannel::FollowSpeed: r3 the channel, r4 the vehicle, r5 the outputs
 // (both words).
-extern "C" REX_FUNC(sub_8210DEB8) {
+extern "C" GUEST_FUNC(sub_8210DEB8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210DEB8)
   ChannelFollowSpeed(g, At<SoundChannel>(ctx.r3.u32), At<game::Vehicle>(ctx.r4.u32), ctx.r5.u64);
 }
@@ -1516,8 +1537,9 @@ void UpdateCarSound3D(Guest& g, CarSound* sound, bool player) {
   emitter.velocity.y = emitter_step.y * kTicksPerSecond;
   emitter.velocity.z = emitter_step.z * kTicksPerSecond;
 
-  // X3DAudioCalculate (the audio library's; --native_positional_audio picks ours).
-  g.Call(sub_82465CB8, kCarListener, &listener, &emitter, kCalculated, &sound->result);
+  // X3DAudioCalculate (positional_audio.cpp).
+  X3DAudioCalculate(g, At<PositionalAudio>(kCarListener), &listener, &emitter, kCalculated,
+                    &sound->result);
 
   const float cockpit_level = effects * kCockpitLevel;
   for (uint8_t i = 0; i < 6; i++) {
@@ -1603,9 +1625,7 @@ void UpdateEngine(Guest& g, game::EngineSound* engine, Vehicle* car, double dopp
 // both voices stop. Once neither plays, the squeal's state is cleared.
 void UpdateTires(Guest& g, game::TireSound* tires, Vehicle* car, uint64_t outputs) {
   StackFrame frame(g.ctx, 160);
-  g.ctx.f1.f64 = 30.0;
-  g.Call(sub_820C0148, car);  // Vehicle::SlipWheelValue
-  const double slip_value = g.ctx.f1.f64;
+  const double slip_value = game::VehicleSlipWheel(g, car, 30.0);  // Vehicle::SlipWheelValue
   int wheels_down = 0;
   for (const game::Wheel& wheel : car->dynamics.wheels) {
     if (wheel.on_ground != 0) {
@@ -1614,9 +1634,7 @@ void UpdateTires(Guest& g, game::TireSound* tires, Vehicle* car, uint64_t output
   }
   uint32_t on = 0;
   if (wheels_down != 0) {
-    g.ctx.f1.f64 = 35.0;
-    g.Call(sub_820C00C8, car);  // Vehicle::MaxWheelSlip
-    if (g.ctx.f1.f64 != 0.0) {
+    if (game::VehicleMaxWheelSlip(g, &car->dynamics, 35.0) != 0.0f) {  // Vehicle::MaxWheelSlip
       TireAmount(tires, slip_value);
       on = 1;
       tires->pitch_ticks = uint16_t(tires->pitch_ticks + 1);
@@ -1906,7 +1924,7 @@ void SetSubmixReverb(Guest& g, StackFrame& frame, uint32_t offset, uint32_t pres
   record->bytes = 0;
   record->data = preset;
   record->bytes = 48;
-  g.Call(sub_82442DE8, uint32_t(*At<u32_be>(kCarSubmix)), 0u, 1u, 3u, record);
+  game::XAudioVoiceSetEffectParameters(g, uint32_t(*At<u32_be>(kCarSubmix)), 0u, 1u, AddressOf(record));
 }
 
 // CarSound::Update (sub_8210FFA0): the 3D step, the submix's reverb switched
@@ -1952,16 +1970,14 @@ void UpdateCarSound(Guest& g, CarSound* sound) {
 
 }  // namespace
 
-// CarSound::Update's original's work, for online/car_audio_log.cpp's wrapper:
-// r3 the car audio object.
-void hooks::NativeCarSounds_Update(PPCContext& ctx, uint8_t* base) {
-  SBX_CAR_SOUNDS_FALLBACK(sub_8210FFA0)
-  ctx.fpscr.disableFlushMode();
-  UpdateCarSound(g, At<CarSound>(ctx.r3.u32));
+// CarSound::Update's original's work, for online/car_audio_log.cpp's wrapper.
+void game::CarSoundUpdate(Guest& g, CarSound* sound) {
+  g.ctx.fpscr.disableFlushMode();
+  UpdateCarSound(g, sound);
 }
 
 // CarSound::Update3D: r4 1 for the player's car.
-extern "C" REX_FUNC(sub_8210E4D8) {
+extern "C" GUEST_FUNC(sub_8210E4D8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E4D8)
   ctx.fpscr.disableFlushMode();
   UpdateCarSound3D(g, At<CarSound>(ctx.r3.u32), ctx.r4.u32 == 1);
@@ -1969,7 +1985,7 @@ extern "C" REX_FUNC(sub_8210E4D8) {
 
 // EngineSound::Update: r4 the car's vehicle (0 for none), f1 the Doppler
 // factor, f2 the car's gain, r5 the outputs (passed by value).
-extern "C" REX_FUNC(sub_8210E958) {
+extern "C" GUEST_FUNC(sub_8210E958) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210E958)
   ctx.fpscr.disableFlushMode();
   UpdateEngine(g, At<game::EngineSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.f1.f64,
@@ -1978,38 +1994,38 @@ extern "C" REX_FUNC(sub_8210E958) {
 
 // The parts' updates: r3 the part, r4 the car's vehicle, r5 the outputs
 // (passed by value).
-extern "C" REX_FUNC(sub_8210EAB0) {  // TireSound::Update
+extern "C" GUEST_FUNC(sub_8210EAB0) {  // TireSound::Update
   SBX_CAR_SOUNDS_FALLBACK(sub_8210EAB0)
   ctx.fpscr.disableFlushMode();
   UpdateTires(g, At<game::TireSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r5.u64);
 }
 
-extern "C" REX_FUNC(sub_8210F0E0) {  // BlowOffSound::Update
+extern "C" GUEST_FUNC(sub_8210F0E0) {  // BlowOffSound::Update
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F0E0)
   ctx.fpscr.disableFlushMode();
   UpdateBlowOff(g, At<game::BlowOffSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r5.u64);
 }
 
-extern "C" REX_FUNC(sub_8210F1D8) {  // The event part's update
+extern "C" GUEST_FUNC(sub_8210F1D8) {  // The event part's update
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F1D8)
   ctx.fpscr.disableFlushMode();
   UpdateEvents(g, At<game::CarSoundPart>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r5.u64);
 }
 
-extern "C" REX_FUNC(sub_8210F260) {  // OffRoadSound::Update
+extern "C" GUEST_FUNC(sub_8210F260) {  // OffRoadSound::Update
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F260)
   ctx.fpscr.disableFlushMode();
   UpdateOffRoad(g, At<game::OffRoadSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r5.u64);
 }
 
-extern "C" REX_FUNC(sub_8210F390) {  // NitrousSound::Update
+extern "C" GUEST_FUNC(sub_8210F390) {  // NitrousSound::Update
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F390)
   ctx.fpscr.disableFlushMode();
   UpdateNitrous(g, At<game::NitrousSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r5.u64);
 }
 
 // PassBySound::Update: r6 the 3D step's pass-by mark.
-extern "C" REX_FUNC(sub_8210F538) {
+extern "C" GUEST_FUNC(sub_8210F538) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F538)
   ctx.fpscr.disableFlushMode();
   UpdatePassBy(g, At<game::PassBySound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r6.u32,
@@ -2017,19 +2033,19 @@ extern "C" REX_FUNC(sub_8210F538) {
 }
 
 // HornSound::Update: f1 the Doppler factor.
-extern "C" REX_FUNC(sub_8210F5C8) {
+extern "C" GUEST_FUNC(sub_8210F5C8) {
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F5C8)
   ctx.fpscr.disableFlushMode();
   UpdateHorn(g, At<game::HornSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.f1.f64, ctx.r5.u64);
 }
 
-extern "C" REX_FUNC(sub_8210F998) {  // WhineSound::Update
+extern "C" GUEST_FUNC(sub_8210F998) {  // WhineSound::Update
   SBX_CAR_SOUNDS_FALLBACK(sub_8210F998)
   ctx.fpscr.disableFlushMode();
   UpdateWhine(g, At<game::WhineSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r5.u64);
 }
 
-extern "C" REX_FUNC(sub_8210FF18) {  // ImpactSound::Update
+extern "C" GUEST_FUNC(sub_8210FF18) {  // ImpactSound::Update
   SBX_CAR_SOUNDS_FALLBACK(sub_8210FF18)
   ctx.fpscr.disableFlushMode();
   UpdateImpactSound(g, At<game::ImpactSound>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32), ctx.r5.u64);

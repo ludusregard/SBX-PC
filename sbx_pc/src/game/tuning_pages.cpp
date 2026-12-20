@@ -1,18 +1,19 @@
-// Tuning pages (--native_tuning_pages): the decal images the vinyl and
+// Tuning pages: the decal images the vinyl and
 // sticker editors draw, and the editors' movie textures.
 
 #include "base/settings.h"
 #include "game/archive.h"
+#include "game/c_runtime.h"
 #include "game/car_makers.h"
 #include "game/car_models.h"
 #include "game/front_end_movies.h"
+#include "game/memory.h"
 #include "game/tuning_pages.h"
 #include "game/guest_types.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
-
-SBX_SETTING_BOOL(native_tuning_pages, true, "Overrides", "Menus",
-                 "Tuning pages, car settings and the sticker editor.");
+#include "renderer/buffers.h"
+#include "renderer/device_resources.h"
 
 namespace game {
 namespace {
@@ -21,7 +22,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_tuning_pages); }
 
 constexpr int32_t kVinylMovie = 13;
 constexpr int32_t kStickerMovie = 14;
@@ -38,7 +38,7 @@ u32_be& MovieTextureSlot(UiMovie* movie, uint32_t slot) {
 void FreeTexture(Guest& g, u32_be* header, u32_be* data) { TextureFree(g, header, data); }
 
 uint32_t AssetSize(Guest& g, uint32_t asset) {
-  return g.Call(sub_820A0860, asset);  // Archive::AssetSize
+  return ArchiveAssetSize(asset);  // Archive::AssetSize
 }
 
 // The images' asset ids by entry: the placeholders 161, 187 and 381 load
@@ -70,8 +70,8 @@ bool ImageAsset(uint32_t entry, uint32_t id, uint32_t* asset) {
 void LoadImage(Guest& g, DecalImage* image) {
   // OnLoaded matches the handle; the state and loaded flag are set here after.
   game::ArchiveCallbackHold hold;
-  image->handle = g.Call(sub_8209DF80, uint32_t(image->asset), uint32_t(image->buffer),
-                         kOnImageLoaded, image, 0u, 0u);  // Archive::Load
+  image->handle = ArchiveLoad(g, uint32_t(image->asset), uint32_t(image->buffer), kOnImageLoaded,
+                              AddressOf(image), 0u, 0u);  // Archive::Load
   image->state = DecalImage::kLoading;
   image->requested = 1;
   image->size = AssetSize(g, image->asset);
@@ -83,7 +83,7 @@ void AllocateAndLoadImage(Guest& g, DecalImage* image) {
   constexpr uint32_t kMemCommit = 0x1000;
   constexpr uint32_t kPageReadWrite = 4;
   const uint32_t size = AssetSize(g, image->asset);
-  image->buffer = g.Call(sub_82292DD8, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  image->buffer = memory::AllocateVirtual(g, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
   LoadImage(g, image);
 }
 
@@ -99,29 +99,33 @@ void TextureFromTGA(Guest& g, uint32_t file, uint32_t size, u32_be* header, u32_
   constexpr uint32_t kTGAHeader = 96;
   guest::StackFrame frame(g.ctx, 160);
   *At<u32_be>(frame.Local(kFileWord)) = file;
-  g.Call(sub_820EEA30, frame.Local(kTGAHeader));  // TGAHeader::Clear
+  game::TgaClearHeader(At<TGAHeader>(frame.Local(kTGAHeader)));  // TGAHeader::Clear
   *At<u32_be>(frame.Local(kPixels)) = 0;
-  g.Call(sub_820ECC58, frame.Local(kTGAHeader), size, frame.Local(kFileWord),
-         frame.Local(kPixels));  // TGA::CreateImage
+  game::TgaCreateImage(g, At<TGAHeader>(frame.Local(kTGAHeader)), size,
+                       *At<u32_be>(frame.Local(kFileWord)), At<u32_be>(frame.Local(kPixels)));  // TGA::CreateImage
   const TGAHeader* tga = At<TGAHeader>(frame.Local(kTGAHeader));
-  g.Call(sub_820ECB40, kFormat, uint32_t(tga->width), uint32_t(tga->height), header,
-         data);  // Texture::Create
-  const uint32_t surface = g.Call(sub_822A3168, uint32_t(*header), 0u);  // Texture::GetSurfaceLevel
-  g.Call(sub_822A35D0, surface, frame.Local(kLocked), 0u, 0u);  // Surface::LockRect
+  game::TextureCreate(g, kFormat, uint32_t(tga->width), uint32_t(tga->height), header,
+                      data);  // Texture::Create
+  const uint32_t surface =
+      renderer::device::TextureSurfaceLevel(g, uint32_t(*header), 0u);  // Texture::GetSurfaceLevel
+  renderer::device::LockSurfaceRect(g, At<renderer::device::SurfaceHeader>(surface),
+                                    At<renderer::device::LockedRect>(frame.Local(kLocked)), 0u,
+                                    0u);  // Surface::LockRect
   const uint32_t pitch = *At<u32_be>(frame.Local(kLocked));
-  g.Call(sub_822A19E0, surface);  // Surface::UnlockRect
-  g.Call(sub_822A3DB8, surface);  // Release
+  renderer::device::UnlockSurfaceRect(
+      At<renderer::device::SurfaceHeader>(surface));  // Surface::UnlockRect
+  renderer::device::Release(g, At<renderer::device::ResourceHeader>(surface));  // Release
   uint32_t to = *data;
   uint32_t from = *At<u32_be>(frame.Local(kPixels));
   if (tga->height != 0) {
     for (int32_t row = 0; row < int32_t(uint32_t(tga->height)); row++) {
-      g.Call(sub_8258CB90, to, from, uint32_t(tga->width) * 4);  // memcpy
+      renderer::Memcpy(g, to, from, uint32_t(tga->width) * 4);  // memcpy
       to += pitch & ~3u;
       from += uint32_t(tga->width) * 4;
     }
   }
-  g.Call(sub_82292D70, uint32_t(*At<u32_be>(frame.Local(kPixels))), 0u, 0x8000u);  // VirtualFree
-  g.Call(sub_821611F0, frame.Local(kTGAHeader));  // The header's destructor (does nothing)
+  memory::FreeVirtual(g, uint32_t(*At<u32_be>(frame.Local(kPixels))), 0u, 0x8000u);  // VirtualFree
+  game::crt::EmptyFunction();  // The header's destructor (does nothing)
 }
 
 // DecalImages::Load (sub_821F5060): entry `index` loads asset `asset`.
@@ -243,7 +247,7 @@ void DecalImagesUnload(Guest& g, DecalImages* images, int32_t index) {
   DecalImagesFreeTexture(g, images, index);
   image->texture_header = 0;
   image->texture_data = 0;
-  g.Call(sub_82292D70, uint32_t(image->buffer), 0u, 0x8000u);  // VirtualFree
+  memory::FreeVirtual(g, uint32_t(image->buffer), 0u, 0x8000u);  // VirtualFree
   image->buffer = 0;
   image->size = 0;
   image->loaded = 0;
@@ -404,10 +408,10 @@ void DecalImagesSetSlot(Guest& g, DecalImages* images, int32_t scene, int32_t no
                         uint32_t first) {
   UiMovie* movie = FindMovie(kStickerMovie);
   const auto show = [&](int32_t node) {
-    g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+    UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
   };
   const auto hide = [&](int32_t node) {
-    g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+    UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
   };
   if (index < 0) {
     show(node_a);
@@ -451,16 +455,12 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_TUNING_PAGES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!game::On()) {                    \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // DecalImages:: functions: r3 the images.
 #define SBX_DECAL_IMAGES(address, body)        \
-  extern "C" REX_FUNC(sub_##address) {         \
+  extern "C" GUEST_FUNC(sub_##address) {       \
     SBX_TUNING_PAGES_FALLBACK(sub_##address)   \
     DecalImages* images = At<DecalImages>(ctx.r3.u32); \
     body;                                      \
@@ -487,26 +487,26 @@ SBX_DECAL_IMAGES(82206538, game::DecalImagesUnloadAll(g, images))  // UnloadAll
 SBX_DECAL_IMAGES(821F6B88, game::DecalImagesSetSlot(g, images, ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.u32, ctx.r8.u32, ctx.r9.s32, ctx.r10.u32))
 
 // DecalImages::AllLoaded: 1 when no entry is loading.
-extern "C" REX_FUNC(sub_821FC718) {
+extern "C" GUEST_FUNC(sub_821FC718) {
   SBX_TUNING_PAGES_FALLBACK(sub_821FC718)
   ctx.r3.u64 = game::DecalImagesAllLoaded(At<DecalImages>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // DecalImages::OnLoaded: the archive's callback, r3 the load's handle, r6 the entry.
-extern "C" REX_FUNC(sub_821FC748) {
+extern "C" GUEST_FUNC(sub_821FC748) {
   SBX_TUNING_PAGES_FALLBACK(sub_821FC748)
   game::DecalImagesOnLoaded(ctx.r3.u32, At<game::DecalImage>(ctx.r6.u32));
 }
 
 // Texture::FromTGA: r3 the file, r4 its size, r5 and r6 the texture's header and data words.
-extern "C" REX_FUNC(sub_820ED160) {
+extern "C" GUEST_FUNC(sub_820ED160) {
   SBX_TUNING_PAGES_FALLBACK(sub_820ED160)
   game::TextureFromTGA(g, ctx.r3.u32, ctx.r4.u32, At<guest::u32_be>(ctx.r5.u32),
                        At<guest::u32_be>(ctx.r6.u32));
 }
 
 // TuningScreen::SetUpVinylBusyIcon: returns r3 unchanged.
-extern "C" REX_FUNC(sub_821FC6A0) {
+extern "C" GUEST_FUNC(sub_821FC6A0) {
   SBX_TUNING_PAGES_FALLBACK(sub_821FC6A0)
   game::SetUpVinylBusyIcon(At<game::TuningScreen>(ctx.r3.u32));
 }
@@ -739,7 +739,7 @@ using game::TuningScreen;
 
 // TuningScreen helpers: r3 the screen.
 #define SBX_TUNING_SCREEN_HELPER(address, body)  \
-  extern "C" REX_FUNC(sub_##address) {           \
+  extern "C" GUEST_FUNC(sub_##address) {         \
     SBX_TUNING_PAGES_FALLBACK(sub_##address)     \
     [[maybe_unused]] TuningScreen* screen = At<TuningScreen>(ctx.r3.u32); \
     body;                                        \
@@ -766,11 +766,11 @@ SBX_TUNING_SCREEN_HELPER(821FC918, game::KeepListTextures(screen))  // KeepListT
 SBX_TUNING_SCREEN_HELPER(821ED64C, ctx.r3.u64 = 3)  // A piece of InputInches answering 3
 
 // Empty functions (a lone return; nothing in the image refers to them).
-extern "C" REX_FUNC(sub_821FC878) {
+extern "C" GUEST_FUNC(sub_821FC878) {
   SBX_TUNING_PAGES_FALLBACK(sub_821FC878)
   (void)g;
 }
-extern "C" REX_FUNC(sub_821FC8D4) {
+extern "C" GUEST_FUNC(sub_821FC8D4) {
   SBX_TUNING_PAGES_FALLBACK(sub_821FC8D4)
   (void)g;
 }

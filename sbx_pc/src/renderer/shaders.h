@@ -1,5 +1,5 @@
-// The game's shader microcode to SPIR-V: its GLSL port (else, until ReXGlue
-// is cut, the SDK's translator). Cached by MicrocodeHash.
+// The game's shader microcode to SPIR-V: its GLSL port. Cached by
+// MicrocodeHash.
 
 #pragma once
 

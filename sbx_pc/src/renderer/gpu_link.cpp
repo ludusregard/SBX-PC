@@ -4,8 +4,10 @@
 // command list replay instead. The library's interrupt callback (sub_8229B878)
 // is never registered; Interrupt() calls the callback block itself.
 
+#include "renderer/gpu_link.h"
+
 #include "guest.h"
-#include "hooks/native_calls.h"
+#include "renderer/device_link.h"
 #include "renderer/renderer.h"
 #include "renderer/state.h"
 
@@ -305,7 +307,9 @@ bool Compare(uint32_t function, uint32_t value, uint32_t reference) {
 // clear the CPU's bit in +0. PCR +268 is set to the packet's CPU for the call:
 // sub_822B1748 wakes that CPU's worker, and using the caller's CPU hung
 // loading screens.
-void Interrupt(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t mask) {
+void Interrupt(guest::Guest& g, uint32_t device, uint32_t mask) {
+  uint8_t* base = g.base;
+  PPCContext& ctx = g.ctx;
   Effects& e = g_effects;
   uint32_t block = guest::LoadU32(base, device + kDeviceCallbackBlock);
   for (uint32_t cpu = 0; cpu < 6; cpu++) {
@@ -327,8 +331,7 @@ void Interrupt(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t mask) {
                    cpu, own_cpu, function, guest::LoadU32(base, block + 20));
       PPCContext saved = ctx;
       guest::StoreU8(base, ctx.r13.u32 + 268, uint8_t(cpu));
-      ctx.r3.u32 = guest::LoadU32(base, block + 20);
-      REX_CALL_INDIRECT_FUNC(function);
+      g.CallAddress(function, guest::LoadU32(base, block + 20));
       ctx = saved;
       guest::StoreU8(base, ctx.r13.u32 + 268, uint8_t(own_cpu));
     }
@@ -336,8 +339,8 @@ void Interrupt(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t mask) {
   }
 }
 
-void ApplyBuffer(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t address,
-                 uint32_t size, int depth) {
+void ApplyBuffer(guest::Guest& g, uint32_t device, uint32_t address, uint32_t size, int depth) {
+  uint8_t* base = g.base;
   Effects& e = g_effects;
   e.words += size;
   address &= 0x1FFFFFFFu;
@@ -397,7 +400,7 @@ void ApplyBuffer(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t addre
       case 0x3F:  // INDIRECT_BUFFER
       case 0x37:  // INDIRECT_BUFFER_PFD
         if (depth < 4) {
-          ApplyBuffer(ctx, base, device, word(p), word(p + 1) & 0xFFFFF, depth + 1);
+          ApplyBuffer(g, device, word(p), word(p + 1) & 0xFFFFF, depth + 1);
         }
         break;
       case 0x58: {  // EVENT_WRITE_SHD: the fences
@@ -448,7 +451,7 @@ void ApplyBuffer(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t addre
         break;
       }
       case 0x54:  // INTERRUPT
-        Interrupt(ctx, base, device, word(p));
+        Interrupt(g, device, word(p));
         break;
       // No effect outside the GPU.
       case 0x3C:  // WAIT_REG_MEM
@@ -507,13 +510,18 @@ std::mutex g_kicks_mutex;
 std::array<KickRecord, 16> g_recent_kicks;
 uint32_t g_next_kick = 0;
 
-void RecordKick(PPCContext& ctx, uint8_t* base, uint32_t device, uint32_t address,
-                uint32_t size) {
+// The CPU the calling thread runs on (its PCR's +268).
+uint32_t Cpu(guest::Guest& g) {
+  return guest::LoadU8(g.base, g.ctx.r13.u32 + 268);
+}
+
+void RecordKick(guest::Guest& g, uint32_t device, uint32_t address, uint32_t size,
+                uint32_t caller) {
+  uint8_t* base = g.base;
   uint32_t block = guest::LoadU32(base, device + kDeviceProgressBlock);
   std::lock_guard lock(g_kicks_mutex);
   g_recent_kicks[g_next_kick++ % g_recent_kicks.size()] = {
-      address, size, uint32_t(ctx.lr), guest::LoadU8(base, ctx.r13.u32 + 268),
-      block ? guest::LoadU32(base, block + 4) : 0};
+      address, size, caller, Cpu(g), block ? guest::LoadU32(base, block + 4) : 0};
 }
 
 std::string RecentKicks() {
@@ -579,45 +587,58 @@ void LogRingWait(uint8_t* base, const RingWait& w, double seconds) {
 }  // namespace
 }  // namespace renderer
 
-extern "C" REX_FUNC(sub_8229B600) {
-  REX_FUNC_PROLOGUE();
-  using namespace renderer;
+// The ring wait, logged; the ring allocator's own wait (its return address
+// `caller` 0x8229BBD0) skipped.
+void renderer::WaitForRing(guest::Guest& g, uint32_t device, uint32_t end, uint32_t pass,
+                           uint32_t caller) {
   constexpr uint32_t kRingAllocatorWait = 0x8229BBD0;  // sub_8229BAD8's call
-  if (uint32_t(ctx.lr) == kRingAllocatorWait) {
+  if (caller == kRingAllocatorWait) {
     return;
   }
-  g_ring_wait = {true, false, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr), Clock::now()};
-  hooks::NativeDeviceLink_RingWait(ctx, base);
+  g_ring_wait = {true, false, device, end, pass, caller, Clock::now()};
+  renderer::device::link::RingWait(g, device, end, pass);
   if (g_ring_wait.logged) {
     const double seconds =
         std::chrono::duration<double>(Clock::now() - g_ring_wait.start).count();
     SBX_LOG_ERROR("renderer: gpu: ring wait ended after {:.1f} s; {}", seconds,
-                  ProgressBlock(base, g_ring_wait.device));
+                  ProgressBlock(g.base, g_ring_wait.device));
   }
   g_ring_wait.active = false;
 }
 
-// r3 the wait's state. Returns 1 to keep waiting.
-extern "C" REX_FUNC(sub_8229B2A0) {
-  REX_FUNC_PROLOGUE();
-  using namespace renderer;
-  hooks::NativeDeviceLink_PollWait(ctx, base);
+extern "C" GUEST_FUNC(sub_8229B600) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  renderer::WaitForRing(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
+}
+
+// The wait's poll: 1 to keep waiting.
+uint32_t renderer::PollGpuWait(guest::Guest& g, uint32_t wait) {
+  const uint32_t keep_waiting =
+      renderer::device::link::PollWait(g, *guest::At<renderer::device::GpuWait>(wait)) ? 1 : 0;
   RingWait& w = g_ring_wait;
   if (w.active && !w.logged) {
     const double seconds = std::chrono::duration<double>(Clock::now() - w.start).count();
     if (seconds >= 2.0) {
       w.logged = true;
-      LogRingWait(base, w, seconds);
+      LogRingWait(g.base, w, seconds);
     }
   }
+  return keep_waiting;
 }
 
-// The kick: r3 device, r4 pairs of (size in words, address), r5 pair count.
-extern "C" REX_FUNC(sub_8229BDA8) {
-  REX_FUNC_PROLOGUE();
-  using namespace renderer;
+// r3 the wait's state.
+extern "C" GUEST_FUNC(sub_8229B2A0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = renderer::PollGpuWait(g, ctx.r3.u32);
+}
+
+// The kick: `count` (size in words, address) pairs at `pairs`.
+void renderer::KickGpu(guest::Guest& g, uint32_t device, uint32_t pairs, uint32_t count,
+                       uint32_t caller) {
+  uint8_t* base = g.base;
   if (SBX_GET(native_renderer_log_gpu)) {
-    uint32_t device = ctx.r3.u32, pairs = ctx.r4.u32, count = ctx.r5.u32;
     std::lock_guard lock(g_mutex);
     Stats& s = g_stats;
     s.kicks++;
@@ -645,7 +666,7 @@ extern "C" REX_FUNC(sub_8229BDA8) {
         WalkBuffer(base, address, size, 0, &trace);
       }
       g_trace_kicks -= g_trace_kicks != 0;
-      SBX_LOG_INFO("renderer: gpu: kick (lr {:08X}{}): {};{}", uint32_t(ctx.lr),
+      SBX_LOG_INFO("renderer: gpu: kick (from {:08X}{}): {};{}", caller,
                    other_path ? ", other path" : "", ProgressBlock(base, device), trace);
     }
     if (now - g_last_log >= std::chrono::seconds(5)) {
@@ -653,32 +674,34 @@ extern "C" REX_FUNC(sub_8229BDA8) {
       LogStats(base, device);
     }
   }
-  {
-    uint32_t device = ctx.r3.u32, pairs = ctx.r4.u32, count = ctx.r5.u32;
-    g_effects.kicks++;
-    if (uint32_t cpu = guest::LoadU8(base, ctx.r13.u32 + 268);
-        cpu != 1 && SBX_GET(native_renderer_log_gpu) && g_tiling_logs > 0) {
-      g_tiling_logs--;
-      std::string buffers;
-      for (uint32_t i = 0; i < count; i++) {
-        buffers += std::format(" {:08X} ({} words)", guest::LoadU32(base, pairs + 8 * i + 4),
-                               guest::LoadU32(base, pairs + 8 * i));
-      }
-      SBX_LOG_INFO("renderer: tiling: kick on cpu {} (lr {:08X}):{}", cpu,
-                   uint32_t(ctx.lr), buffers);
-    }
+  g_effects.kicks++;
+  if (uint32_t cpu = Cpu(g); cpu != 1 && SBX_GET(native_renderer_log_gpu) && g_tiling_logs > 0) {
+    g_tiling_logs--;
+    std::string buffers;
     for (uint32_t i = 0; i < count; i++) {
-      const uint32_t address = guest::LoadU32(base, pairs + 8 * i + 4);
-      const uint32_t size = guest::LoadU32(base, pairs + 8 * i);
-      ApplyBuffer(ctx, base, device, address, size, 0);
-      RecordKick(ctx, base, device, address, size);
+      buffers += std::format(" {:08X} ({} words)", guest::LoadU32(base, pairs + 8 * i + 4),
+                             guest::LoadU32(base, pairs + 8 * i));
     }
-    static Clock::time_point last_log = Clock::now();
-    if (auto now = Clock::now(); now - last_log >= std::chrono::seconds(5)) {
-      last_log = now;
-      LogEffects();
-    }
+    SBX_LOG_INFO("renderer: tiling: kick on cpu {} (from {:08X}):{}", cpu, caller, buffers);
   }
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t address = guest::LoadU32(base, pairs + 8 * i + 4);
+    const uint32_t size = guest::LoadU32(base, pairs + 8 * i);
+    ApplyBuffer(g, device, address, size, 0);
+    RecordKick(g, device, address, size, caller);
+  }
+  static Clock::time_point last_log = Clock::now();
+  if (auto now = Clock::now(); now - last_log >= std::chrono::seconds(5)) {
+    last_log = now;
+    LogEffects();
+  }
+}
+
+// r3 device, r4 pairs of (size in words, address), r5 pair count.
+extern "C" GUEST_FUNC(sub_8229BDA8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  renderer::KickGpu(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
 }
 
 // Tiling's worker, logging only: EndTiling (sub_825A47F0) -> sub_822B1888
@@ -689,70 +712,83 @@ namespace {
 bool TilingLog() {
   return SBX_GET(native_renderer_log_gpu) && g_tiling_logs.fetch_sub(1) > 0;
 }
-uint32_t Cpu(PPCContext& ctx, uint8_t* base) {
-  return guest::LoadU8(base, ctx.r13.u32 + 268);
-}
 }  // namespace
 }  // namespace renderer
 
-extern "C" REX_FUNC(sub_822B1888) {
-  REX_FUNC_PROLOGUE();
+// The tiling kick: 1 when out of memory.
+uint32_t renderer::KickTiling(guest::Guest& g, uint32_t device, uint32_t tiles,
+                              uint32_t processors, uint32_t caller) {
   if (renderer::TilingLog()) {
     SBX_LOG_INFO("renderer: tiling: insert worker callback (822B1888) on cpu {}: r4 {:08X} "
-                 "r5 {:08X}, lr {:08X}",
-                 renderer::Cpu(ctx, base), ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
+                 "r5 {:08X}, from {:08X}",
+                 renderer::Cpu(g), tiles, processors, caller);
   }
-  hooks::NativeDeviceLink_KickTiling(ctx, base);
+  return renderer::device::link::KickTiling(g, device, tiles, processors);
 }
 
-extern "C" REX_FUNC(sub_822B1748) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_822B1888) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = renderer::KickTiling(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
+}
+
+extern "C" GUEST_FUNC(sub_822B1748) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
   if (renderer::TilingLog()) {
     SBX_LOG_INFO("renderer: tiling: callback 822B1748({:08X}) on cpu {}", ctx.r3.u32,
-                 renderer::Cpu(ctx, base));
+                 renderer::Cpu(g));
   }
-  hooks::NativeDeviceLink_WakeTilingWorker(ctx, base);
+  ctx.r3.u64 = renderer::device::link::WakeTilingWorker(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_822B1450) {
-  REX_FUNC_PROLOGUE();
-  uint32_t block = ctx.r3.u32;
+// The tiling worker's job.
+void renderer::RunTilingWorkerJob(guest::Guest& g, uint32_t block) {
+  uint8_t* base = g.base;
   bool log = renderer::TilingLog();
   uint32_t state = log ? guest::LoadU32(base, block) : 0;
   if (log) {
     SBX_LOG_INFO("renderer: tiling: worker job 822B1450({:08X}) on cpu {}: +0 {:08X} +4 "
                  "{:08X}; state +4 {:08X} +396 {:08X}",
-                 block, renderer::Cpu(ctx, base), state, guest::LoadU32(base, block + 4),
+                 block, renderer::Cpu(g), state, guest::LoadU32(base, block + 4),
                  state ? guest::LoadU32(base, state + 4) : 0,
                  state ? guest::LoadU32(base, state + 396) : 0);
   }
-  hooks::NativeDeviceLink_RunTilingJob(ctx, base);
+  renderer::device::link::RunTilingJob(g, block);
   if (log) {
     SBX_LOG_INFO("renderer: tiling: worker job done on cpu {}: state +4 {:08X} +396 {:08X}",
-                 renderer::Cpu(ctx, base), state ? guest::LoadU32(base, state + 4) : 0,
+                 renderer::Cpu(g), state ? guest::LoadU32(base, state + 4) : 0,
                  state ? guest::LoadU32(base, state + 396) : 0);
   }
 }
 
-// Deferred kick (sub_8229C1F8): r3 device, r4 returned as is, r5 address,
-// r6 size in words, r7 interrupts it will raise, r8 the deferred list
-// (device +13036). Every kick completes at once here, so kick straight away
-// and leave kDevicePendingKicks at 0. Delivering the interrupts instead races
-// the worker against the render thread and hangs loading screens.
-extern "C" REX_FUNC(sub_8229C1F8) {
-  REX_FUNC_PROLOGUE();
-  uint32_t device = ctx.r3.u32, result = ctx.r4.u32;
-  PPCContext saved = ctx;
-  {
-    guest::StackFrame frame(ctx, 96);
-    uint32_t pair = frame.Local(80);
-    guest::StoreU32(base, pair, saved.r6.u32);      // size
-    guest::StoreU32(base, pair + 4, saved.r5.u32);  // address
-    ctx.r3.u32 = device;
-    ctx.r4.u32 = pair;
-    ctx.r5.u32 = 1;
-    sub_8229BDA8(ctx, base);
-  }
-  ctx = saved;
-  ctx.r3.u32 = result;
+extern "C" GUEST_FUNC(sub_822B1450) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  renderer::RunTilingWorkerJob(g, ctx.r3.u32);
+}
+
+// Deferred kick (sub_8229C1F8): `room` returned as is, `address` and `words`
+// the buffer, `interrupts` the interrupts it will raise, `list` the deferred
+// list (device +13036). Every kick completes at once here, so kick straight
+// away and leave kDevicePendingKicks at 0. Delivering the interrupts instead
+// races the worker against the render thread and hangs loading screens.
+uint32_t renderer::KickDeferred(guest::Guest& g, uint32_t device, uint32_t room, uint32_t address,
+                                uint32_t words, uint32_t interrupts, uint32_t list,
+                                uint32_t caller) {
+  guest::StackFrame frame(g.ctx, 96);
+  uint32_t pair = frame.Local(80);
+  guest::StoreU32(g.base, pair, words);
+  guest::StoreU32(g.base, pair + 4, address);
+  KickGpu(g, device, pair, 1, caller);
+  return room;
+}
+
+// r3 device, r4 returned as is, r5 address, r6 size in words, r7 interrupts,
+// r8 the deferred list.
+extern "C" GUEST_FUNC(sub_8229C1F8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = renderer::KickDeferred(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                      ctx.r7.u32, ctx.r8.u32, uint32_t(ctx.lr));
 }

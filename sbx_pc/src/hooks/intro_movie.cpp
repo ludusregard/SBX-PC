@@ -14,15 +14,13 @@
 #include "base/launch.h"
 #include "base/log.h"
 #include "base/settings.h"
+#include "game/guest_types.h"
+#include "game/title_screen.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "input/pads.h"
 #include "movies/movie.h"
 #include "movies/player.h"
 #include "renderer/renderer.h"
-
-#include <rex/input/input.h>
-#include <rex/input/input_system.h>
 
 #include <algorithm>
 #include <atomic>
@@ -44,7 +42,7 @@ namespace {
 // The logo and "press start" (Null_logo, Null_start, logo00, logo01).
 constexpr uint32_t kTitleMovieFile = 22557;
 constexpr uint32_t kFrontEndStatePointer = 0x8280DE38;
-constexpr uint16_t kSkipButtons = rex::input::X_INPUT_GAMEPAD_A | rex::input::X_INPUT_GAMEPAD_START;
+constexpr uint16_t kSkipButtons = input::kA | input::kStart;
 constexpr uint32_t kUsers = 4;
 
 enum class Stage {
@@ -55,7 +53,6 @@ enum class Stage {
 };
 
 std::filesystem::path g_data_root;
-rex::input::InputSystem* g_input = nullptr;
 
 std::atomic<Stage> g_stage{Stage::kWaiting};
 uint16_t g_held = 0;  // A and Start as last read (main thread)
@@ -68,6 +65,10 @@ std::unordered_map<uint32_t, uint32_t> g_files;
 // reference while it draws.
 std::mutex g_mutex;
 std::shared_ptr<movies::Player> g_player;
+// Opened when the title's movie file is opened, so its first frame is decoded
+// (clock stopped) by the time the title starts (main thread).
+std::shared_ptr<movies::Player> g_ready;
+std::filesystem::path g_ready_file;
 
 bool Logging() {
   return SBX_GET(log_boot_modes) && g_stage.load() != Stage::kDone;
@@ -75,22 +76,10 @@ bool Logging() {
 
 uint16_t ReadButtons() {
   uint16_t held = 0;
-  if (input::Enabled()) {
-    for (uint32_t user = 0; user < kUsers; user++) {
-      input::State state;
-      if (input::GetState(user, 0, &state) == input::kSuccess) {
-        held |= uint16_t(state.gamepad.buttons & kSkipButtons);
-      }
-    }
-    return held;
-  }
-  if (!g_input) {
-    return 0;
-  }
   for (uint32_t user = 0; user < kUsers; user++) {
-    rex::input::X_INPUT_STATE state{};
-    if (g_input->GetState(user, &state) == 0) {  // X_ERROR_SUCCESS
-      held |= uint16_t(state.gamepad.buttons) & kSkipButtons;
+    input::State state;
+    if (input::GetState(user, 0, &state) == input::kSuccess) {
+      held |= uint16_t(state.gamepad.buttons & kSkipButtons);
     }
   }
   return held;
@@ -133,21 +122,37 @@ std::filesystem::path FindIntro() {
   return found.empty() ? std::filesystem::path() : found.front();
 }
 
-void StartIntro() {
+bool IntroWanted() { return SBX_GET(intro_movie) && !SBX_GET(skip_cutscenes); }
+
+// Opens the intro into g_ready (its clock stopped); false when it can't play.
+bool OpenIntro() {
+  if (g_ready) {
+    return true;
+  }
   std::filesystem::path file = FindIntro();
   if (file.empty()) {
     SBX_LOG_ERROR("intro movie: no INTRO movie in the language's MOVIE folder or "
                   "PATCH_DATA/TXR/MOVIE; the title follows");
-    g_stage = Stage::kDone;
-    return;
+    return false;
   }
   std::string error;
   std::shared_ptr<movies::Player> player = movies::Player::Open(file, &error);
   if (!player) {
     SBX_LOG_ERROR("intro movie: {} {}; the title follows", file.string(), error);
+    return false;
+  }
+  g_ready = std::move(player);
+  g_ready_file = file;
+  return true;
+}
+
+void StartIntro() {
+  if (!OpenIntro()) {
     g_stage = Stage::kDone;
     return;
   }
+  std::shared_ptr<movies::Player> player = std::move(g_ready);
+  const std::filesystem::path file = g_ready_file;
   SBX_LOG_INFO("intro movie: {} ({}) plays before the title", file.string(), player->Codecs());
   player->Start();
   movies::SetSounding(player.get());
@@ -172,17 +177,16 @@ void EndIntro(bool skipped) {
 
 namespace hooks {
 
-void IntroMovie_Setup(const std::filesystem::path& data_root, rex::system::IInputSystem* input) {
-  g_data_root = data_root;
-  // The SDK's default input system (rex::input::CreateDefaultInputSystem);
-  // none with --sbx_input, whose input is read directly.
-  g_input = static_cast<rex::input::InputSystem*>(input);
-}
+void IntroMovie_Setup(const std::filesystem::path& data_root) { g_data_root = data_root; }
 
 void IntroMovie_OnUiMovieOpened(uint32_t key, uint32_t file) {
   g_files[key] = file;
   if (Logging()) {
     SBX_LOG_INFO("boot modes: UI movie key {} opened with file {}", key, file);
+  }
+  // The intro opened ahead, so the title's first tick can hand straight over.
+  if (file == kTitleMovieFile && g_stage.load() == Stage::kWaiting && IntroWanted()) {
+    OpenIntro();
   }
 }
 
@@ -195,9 +199,10 @@ void IntroMovie_OnUiMovieStarted(uint32_t key) {
   if (file != kTitleMovieFile || g_stage.load() != Stage::kWaiting) {
     return;
   }
-  if (SBX_GET(intro_movie) && !SBX_GET(skip_cutscenes)) {
+  if (IntroWanted()) {
     StartIntro();
   } else {
+    g_ready.reset();
     g_stage = Stage::kDone;
   }
 }
@@ -245,6 +250,11 @@ void IntroMovie_Draw(uint8_t* base, uint32_t device) {
   if (const movies::Frame* frame = player->CurrentFrame()) {
     renderer::Renderer_DrawMovie(base, device, frame->width, frame->height, frame->y.data(),
                                  frame->u.data(), frame->v.data());
+  } else {
+    // No frame decoded yet: black, not the frozen title behind it.
+    static const std::vector<uint8_t> black_y(16 * 16, 0), black_uv(8 * 8, 128);
+    renderer::Renderer_DrawMovie(base, device, 16, 16, black_y.data(), black_uv.data(),
+                                 black_uv.data());
   }
 }
 
@@ -254,12 +264,12 @@ bool IntroMovie_HoldsGameAudio() {
 
 }  // namespace hooks
 
-// Splash::Run (sub_8221EC18): r3 the splash step (+0: its animation started).
-// The hand-over: [0x8280DE38] +8 = -1, +12 = 5, and the step's +0 cleared.
-extern "C" REX_FUNC(sub_8221EC18) {
-  REX_FUNC_PROLOGUE();
+void hooks::SplashRun(guest::Guest& g, uint32_t step) {
+  PPCContext& ctx = g.ctx;
+  uint8_t* base = g.base;
+  ctx.r3.u64 = step;
   if (!SBX_GET(skip_splash)) {
-    hooks::NativeFrontEnd_SplashRun(ctx, base);
+    game::SplashRun(g, guest::At<guest::u32_be>(step));
     return;
   }
   static bool logged = false;
@@ -271,4 +281,12 @@ extern "C" REX_FUNC(sub_8221EC18) {
   guest::StoreU32(base, state + 8, uint32_t(-1));
   guest::StoreU32(base, state + 12, 5);
   guest::StoreU32(base, ctx.r3.u32, 0);
+}
+
+// Splash::Run (sub_8221EC18): r3 the splash step (+0: its animation started).
+// The hand-over: [0x8280DE38] +8 = -1, +12 = 5, and the step's +0 cleared.
+extern "C" GUEST_FUNC(sub_8221EC18) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  hooks::SplashRun(g, ctx.r3.u32);
 }

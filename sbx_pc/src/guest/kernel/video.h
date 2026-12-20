@@ -1,6 +1,9 @@
-// The video mode the kernel tells the game (XGetVideoMode, VdQueryVideoMode):
-// the console's 1280 x 720 at 60 Hz, progressive, widescreen, high
-// definition, the mode the game draws in (helper_imports.cpp).
+// The video imports (Vd*, video_imports.cpp) and the video mode the kernel
+// tells the game (XGetVideoMode, VdQueryVideoMode): the console's 1280 x 720
+// at 60 Hz, progressive, widescreen, high definition, the mode the game draws
+// in (helper_imports.cpp). The kernel's GPU does no work of its own (SBX's
+// renderer draws from the game's command lists), so the engine, interrupt and
+// ring buffer calls change nothing. Addresses are guest addresses.
 
 #pragma once
 
@@ -69,7 +72,43 @@ GUEST_OFFSET(DisplayInformation, display_refresh_rate, 0x4C);
 GUEST_OFFSET(DisplayInformation, actual_display_width, 0x56);
 GUEST_OFFSET(DisplayInformation, display_width, 0x48);
 
-// Writes the mode at `mode_address`.
+// Writes the mode at `mode_address` (VdQueryVideoMode, XGetVideoMode).
 void WriteVideoMode(uint32_t mode_address);
+
+// VdGetCurrentDisplayGamma: BT.709's kind (2) at `kind_out`, its power at
+// `power_out`.
+void GetDisplayGamma(uint32_t kind_out, uint32_t power_out);
+// VdGetCurrentDisplayInformation: the display at `address`.
+void GetDisplayInformation(uint32_t address);
+// VdQueryVideoFlags: widescreen, 1024 and 1920 wide bits for the mode.
+uint32_t QueryVideoFlags();
+// VdGetSystemCommandBuffer: the buffer (0x94 bytes) and its second word.
+void GetSystemCommandBuffer(uint32_t buffer, uint32_t second_out);
+// VdInitializeScalerCommandBuffer (its destination and word count are the
+// caller's stack arguments): `count` no-op words; the count.
+uint32_t InitializeScalerCommandBuffer(uint32_t destination, uint32_t count);
+// VdPersistDisplay: 64 bytes of physical memory at `pages_out` (the game
+// frees them with MmFreePhysicalMemory); 1.
+uint32_t PersistDisplay(uint32_t pages_out);
+// VdSwap: the ring's packet for the front buffer (its fetch constant at
+// `fetch`, pointed at physical memory); the size from the words at
+// `width_word` and `height_word` (the caller's stack arguments).
+void Swap(uint32_t ring, uint32_t fetch, uint32_t width_word, uint32_t height_word);
+
+// The calls with nothing to do, and their answers.
+inline uint32_t SetDisplayMode(uint32_t) { return 0; }
+inline uint32_t InitializeEngines(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return 1; }
+inline void ShutdownEngines() {}
+inline uint32_t SetClockGating(uint32_t) { return 0; }
+inline void SetGraphicsInterruptCallback(uint32_t, uint32_t) {}
+inline void InitializeRingBuffer(uint32_t, uint32_t) {}
+inline void SetRingReadPositionWriteBack(uint32_t, uint32_t) {}
+inline void SetSystemCommandBufferMark(uint32_t) {}
+inline uint32_t CallGraphicsNotificationRoutines(uint32_t, uint32_t) { return 0; }
+inline uint32_t HsioTrainingSucceeded() { return 1; }
+inline uint32_t RetrainEdramWorker(uint32_t) { return 0; }
+inline uint32_t RetrainEdram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+  return 0;
+}
 
 }  // namespace guest::kernel

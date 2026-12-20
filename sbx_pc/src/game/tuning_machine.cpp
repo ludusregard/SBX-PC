@@ -1,4 +1,4 @@
-// The tuning shop screen's machine (--native_tuning_screen): its creation, movies,
+// The tuning shop screen's machine: its creation, movies,
 // start, the dialog's answers, its leave, close and teardown.
 
 #include "base/float_convert.h"
@@ -6,16 +6,21 @@
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
+#include "game/garage_stage.h"
+#include "game/memory.h"
 #include "game/mode_tick.h"
 #include "game/race_setup.h"
+#include "game/tuning_pages.h"
 #include "game/tuning_screen.h"
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
+#include "game/tuning_pages.h"
+#include "game/ui_movie_text.h"
+#include "renderer/buffers.h"
 
 #include <bit>
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_tuning_screen);
 
 namespace game {
 namespace {
@@ -24,7 +29,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_tuning_screen); }
 
 // The machine's states.
 constexpr uint32_t kOpenMovies = 1;
@@ -103,8 +107,8 @@ int32_t PopHistoryTo(TuningScreen* screen, int32_t state) {
 // The category menu reset to the page's rows and cursor (TuningScreen::PageItemCount and
 // PageCursor, native in tuning_pages.cpp but not declared).
 void ResetCategoryMenu(Guest& g, TuningScreen* screen) {
-  const int32_t count = uint8_t(g.Call(sub_821CB2E8, screen));  // TuningScreen::PageItemCount
-  const int32_t cursor = uint8_t(g.Call(sub_821CB270, screen));  // TuningScreen::PageCursor
+  const int32_t count = uint8_t(TuningPageItemCount(screen));    // TuningScreen::PageItemCount
+  const int32_t cursor = uint8_t(TuningPageCursor(screen));
   MenuCursor* menu = screen->category_menu;
   menu->first_row = 0;
   menu->last_row = count - 1;
@@ -128,9 +132,9 @@ SavedCar& TuningGarageCar(const TuningScreen* screen) { return screen->save->gar
 // The car data rebuilt from the garage car, a power curve made from its engine on the
 // caller's frame, and the numbers the menu shows.
 void ComputeCarStats(Guest& g, TuningScreen* screen, PowerCurve* curve) {
-  g.Call(sub_821DD738, screen);  // TuningScreen::SetUpCarData
+  SetUpTuningCarData(g, screen);  // TuningScreen::SetUpCarData
   CarData& car = screen->car_data;
-  g.Call(sub_820CE598, curve, &car.drivetrain[0]);  // PowerCurve::FromEngine
+  PowerCurveForEngine(g, curve, &car.drivetrain[0]);  // PowerCurve::FromEngine
   PowerCurveShift(g, curve, 0);
   screen->shown_displacement = base::TruncateToInt32(float(car.drivetrain[5]));
   screen->shown_torque = float(curve->peak_torque) * kNewtonMetersToKgfM;
@@ -351,9 +355,9 @@ void CreateTuningScreen(Guest& g, TuningScreen* screen) {
 
 // TuningMachine::OpenMovies
 void OpenTuningMovies(Guest& g, TuningScreen* screen) {
-  g.Call(sub_8211E9C8, kTuningMovie, kTuningMovieFile);   // UiMovies::Open
-  g.Call(sub_8211E9C8, kVinylMovie, kVinylMovieFile);     // UiMovies::Open
-  g.Call(sub_8211E9C8, kStickerMovie, kStickerMovieFile); // UiMovies::Open
+  UiMoviesOpen(g, kTuningMovie, kTuningMovieFile);
+  UiMoviesOpen(g, kVinylMovie, kVinylMovieFile);
+  UiMoviesOpen(g, kStickerMovie, kStickerMovieFile);
   screen->movies_loaded = 0;
 }
 
@@ -433,9 +437,9 @@ void SetUpTuningScreen(Guest& g, TuningScreen* screen) {
   const SavedCar& saved = save->garage.Selected();
   Car* car = At<Car>(frame.Local(176));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, &saved, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(&saved), SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
-  const SpecBlock2* spec = At<SpecBlock2>(g.Call(sub_820C4360, car));  // Car::Record1888
+  const SpecBlock2* spec = game::CarSpecSheet(car);  // Car::Record1888
   screen->turbo = spec->turbo;
   screen->unknown_20788 = spec->unknown_130;
   int32_t price_class = 0;
@@ -456,8 +460,8 @@ void SetUpTuningScreen(Guest& g, TuningScreen* screen) {
   for (int i = 0; i < CarParams::kPartTables; i++) {
     found[i] = parts[i];
   }
-  g.Call(sub_8258CB90, frame.Local(80), found, 36u);  // memcpy
-  const uint32_t kits = g.Call(sub_820CBAC0, frame.Local(80));  // Params::CountBodyKits
+  renderer::Memcpy(g, frame.Local(80), AddressOf(found), 36u);  // memcpy
+  const uint32_t kits = CountBodyKits(g, At<u32_be>(frame.Local(80)));  // Params::CountBodyKits
   screen->has_third_type = kits == 1 ? 0 : 1;
   for (u32_be& slot : screen->slot_available) {
     slot = 1;
@@ -468,7 +472,7 @@ void SetUpTuningScreen(Guest& g, TuningScreen* screen) {
   for (u32_be& available : screen->aero_available) {
     available = 1;
   }
-  g.Call(sub_821DC5A0, screen);  // TuningScreen::SetAeroAvailability
+  game::SetAeroAvailability(g, screen);  // TuningScreen::SetAeroAvailability
   LoadOwnedParts(g, screen);
   SetPrices(screen);
   LoadUnlockedParts(screen);
@@ -548,9 +552,9 @@ void CloseTuningScreen(TuningScreen* screen, MessageDispatcher* dispatcher) {
 
 // TuningMachine::Destroy: the queue and the two menus freed.
 void DestroyTuningScreen(Guest& g, TuningScreen* screen) {
-  g.Call(sub_82292D70, screen->pages, 0u, kMemRelease);          // VirtualFree
-  g.Call(sub_82292D70, screen->category_menu, 0u, kMemRelease);  // VirtualFree
-  g.Call(sub_82292D70, screen->editor_menu, 0u, kMemRelease);    // VirtualFree
+  memory::FreeVirtual(g, AddressOf(screen->pages), 0u, kMemRelease);          // VirtualFree
+  memory::FreeVirtual(g, AddressOf(screen->category_menu), 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, AddressOf(screen->editor_menu), 0u, kMemRelease);    // VirtualFree
 }
 
 // TuningMachine::OnNoticeClosed: after the notice of state 10 the history is popped back
@@ -662,7 +666,7 @@ void TuningDialogNo(Guest& g, TuningScreen* screen) {
     screen->unknown_9740[2] = uint32_t(int32_t(screen->category_menu->row));
     pop();
     reset_queue();
-    if (int32_t(g.Call(sub_821CB2E8, screen)) > 8) {  // TuningScreen::PageItemCount
+    if (int32_t(TuningPageItemCount(screen)) > 8) {  // TuningScreen::PageItemCount
       ResetCategoryMenu(g, screen);
     } else if (!keeps_menu()) {
       ResetCategoryMenu(g, screen);
@@ -807,106 +811,102 @@ void TuningDialogNo(Guest& g, TuningScreen* screen) {
 }  // namespace game
 
 #define SBX_TUNING_MACHINE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!game::On()) {                      \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   guest::Guest g(ctx, base);
 
 // TuningMachine::Init: r3 the screen.
-extern "C" REX_FUNC(sub_821E5928) {
+extern "C" GUEST_FUNC(sub_821E5928) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821E5928)
   game::InitTuningMachine(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningMachine::Create: r3 the screen. The original keeps the screen in its caller's
 // parameter area.
-extern "C" REX_FUNC(sub_821CCA00) {
+extern "C" GUEST_FUNC(sub_821CCA00) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821CCA00)
   constexpr uint32_t kCallerParameterArea = 20;
   *guest::At<guest::u32_be>(ctx.r1.u32 + kCallerParameterArea) = ctx.r3.u32;
   game::CreateTuningScreen(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821CA2E8) {
+extern "C" GUEST_FUNC(sub_821CA2E8) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821CA2E8)
   game::OpenTuningMovies(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821CCF20) {
+extern "C" GUEST_FUNC(sub_821CCF20) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821CCF20)
   game::WaitForTuningMovies(guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821E5728) {
+extern "C" GUEST_FUNC(sub_821E5728) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821E5728)
   game::StartTuningScreen(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // r4 the mode's dispatcher.
-extern "C" REX_FUNC(sub_821D4E38) {
+extern "C" GUEST_FUNC(sub_821D4E38) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821D4E38)
   game::UnloadTuningScreen(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821D4EB8) {
+extern "C" GUEST_FUNC(sub_821D4EB8) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821D4EB8)
   game::CloseTuningScreen(guest::At<game::TuningScreen>(ctx.r3.u32), guest::At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821CA280) {
+extern "C" GUEST_FUNC(sub_821CA280) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821CA280)
   game::DestroyTuningScreen(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821D6CD8) {
+extern "C" GUEST_FUNC(sub_821D6CD8) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821D6CD8)
   game::TuningDialogClosed(g, guest::At<game::TuningScreen>(ctx.r3.u32), guest::At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821CCFC0) {
+extern "C" GUEST_FUNC(sub_821CCFC0) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821CCFC0)
   game::TuningDialogNo(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821CDDF0) {
+extern "C" GUEST_FUNC(sub_821CDDF0) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821CDDF0)
   game::TuningNoticeClosed(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningMachine::ZeroRecord16: r4 the record.
-extern "C" REX_FUNC(sub_821FC680) {
+extern "C" GUEST_FUNC(sub_821FC680) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821FC680)
   game::ResetLayout(guest::At<game::TuningLayout>(ctx.r4.u32));
 }
 
 // DecalImages::Reset: r3 the images.
-extern "C" REX_FUNC(sub_821FC6D0) {
+extern "C" GUEST_FUNC(sub_821FC6D0) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821FC6D0)
   game::ResetDecalImages(guest::At<game::DecalImages>(ctx.r3.u32));
 }
 
 // DecalImages::SavePlaceholders: r3 the images.
-extern "C" REX_FUNC(sub_82205F30) {
+extern "C" GUEST_FUNC(sub_82205F30) {
   SBX_TUNING_MACHINE_FALLBACK(sub_82205F30)
   game::SaveDecalPlaceholders(guest::At<game::DecalImages>(ctx.r3.u32));
 }
 
 // DecalImages::SavePlaceholders14: r3 the images.
-extern "C" REX_FUNC(sub_821F6C70) {
+extern "C" GUEST_FUNC(sub_821F6C70) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821F6C70)
   game::SaveStickerPlaceholders(guest::At<game::DecalImages>(ctx.r3.u32));
 }
 
 // TuningScreen::LoadInteriorSlots: r3 the screen.
-extern "C" REX_FUNC(sub_821DC6C0) {
+extern "C" GUEST_FUNC(sub_821DC6C0) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821DC6C0)
   game::LoadInteriorSlots(guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::SetUp: r3 the screen.
-extern "C" REX_FUNC(sub_821DFF48) {
+extern "C" GUEST_FUNC(sub_821DFF48) {
   SBX_TUNING_MACHINE_FALLBACK(sub_821DFF48)
   game::SetUpTuningScreen(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }

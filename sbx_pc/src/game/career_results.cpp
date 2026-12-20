@@ -1,19 +1,21 @@
-// The career results (CareerResults, UI movie 6; --native_race_screens): a
+// The career results (CareerResults, UI movie 6): a
 // career race's prize money, page by page (the result, the figures, the
 // streak's bonus, then each penalty), the money adding up as they show.
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
 #include "game/race_screens.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
+#include "renderer/buffers.h"
 #include "game/units.h"
 
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -22,7 +24,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 constexpr uint32_t kCareerResults = 0x826C7FA8;  // [it] the results.
 constexpr uint32_t kResultsMovie = 6;
@@ -72,20 +73,20 @@ int32_t Add(int32_t a, int32_t b) { return int32_t(uint32_t(a) + uint32_t(b)); }
 // UiMovie::SetText on a scene's child, its one argument (a double's bits for a float).
 void SetResultsText(Guest& g, uint32_t movie, int32_t scene, int32_t child, uint32_t string,
              uint64_t argument = 0) {
-  g.Call(sub_8211C3C8, movie, scene, child, string, argument, 0u, 0u, 0u);  // UiMovie::SetText
+  UiMovieSetText(g, At<UiMovie>(movie), scene, child, string, argument, 0u, 0u, 0u);
 }
 
 // UiMovie::SetNumberText on a scene's child.
 void SetNumber(Guest& g, uint32_t movie, int32_t scene, int32_t child, int32_t value) {
-  g.Call(sub_8211C908, movie, scene, child, uint32_t(value));  // UiMovie::SetNumberText
+  UiMovieSetNumberText(g, At<UiMovie>(movie), scene, child, uint32_t(value));
 }
 
 // The same on a node.
 void SetNodeText(Guest& g, uint32_t movie, MovieNode* node, uint32_t string, uint64_t argument = 0) {
-  g.Call(sub_8211C9B0, movie, node, string, argument, 0u, 0u, 0u, 0u);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, At<UiMovie>(movie), node, string, argument, 0u, 0u, 0u, 0u);
 }
 void SetNodeNumber(Guest& g, uint32_t movie, MovieNode* node, int32_t value) {
-  g.Call(sub_8211CBE0, movie, node, uint32_t(value));  // UiMovie::SetNodeNumberText
+  UiMovieSetNodeNumberText(g, At<UiMovie>(movie), node, uint32_t(value));
 }
 
 // The result's animation (0 won, 1 tie, 2 lost); -1 past them.
@@ -302,7 +303,7 @@ uint32_t FirstPage(Guest& g) {
   if (!AcceptOrBack(g)) {
     return 0;
   }
-  g.Call(sub_82110318, kAcceptSound);  // MenuSound::Play
+  PlayMenuCue(g, kAcceptSound);  // MenuSound::Play
   if (results->prize.items > 0) {
     Go(kBonusPage, kToBonus);
   } else if (results->prize.penalties[0].factor > kNoPenalty) {
@@ -318,7 +319,7 @@ uint32_t BonusPage(Guest& g) {
   if (!AcceptOrBack(g)) {
     return 0;
   }
-  g.Call(sub_82110318, kAcceptSound);  // MenuSound::Play
+  PlayMenuCue(g, kAcceptSound);  // MenuSound::Play
   if (results->prize.penalties[0].factor > kNoPenalty) {
     Go(kPenaltyPage, kBonusToPenalty);
   } else {
@@ -333,7 +334,7 @@ uint32_t PenaltyPage(Guest& g) {
   if (!AcceptOrBack(g)) {
     return 0;
   }
-  g.Call(sub_82110318, kAcceptSound);  // MenuSound::Play
+  PlayMenuCue(g, kAcceptSound);  // MenuSound::Play
   if (count > Results()->penalties_shown) {
     Go(kPenaltyPage, kNextPenalty);
   } else {
@@ -347,9 +348,10 @@ uint32_t PenaltyPage(Guest& g) {
 // The prize copied in, the movie reset, the texts set, the total from the
 // figures; the result's picture on node 8.
 void CareerResultsOpen(Guest& g, CareerResults* results, const CareerPrize* prize) {
-  g.Call(sub_8258CB90, results, prize, uint32_t(sizeof(CareerPrize)));  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(results), guest::AddressOf(prize),
+                   uint32_t(sizeof(CareerPrize)));  // memcpy
   results->movie = ScreenMovieById(kResultsMovie);
-  g.Call(sub_8211AD78, uint32_t(results->movie));  // UiMovie::ResetPose
+  UiMovieResetPose(At<UiMovie>(uint32_t(results->movie)));  // UiMovie::ResetPose
   ScreenPagesInit(&results->pages, 1);
   ScreenPagesGo(&results->pages, kStartPage, kIntro, -1);
   SetTexts(g, results);
@@ -398,103 +400,99 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_CAREER_RESULTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!game::On()) {                      \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   Guest g(ctx, base);
 
 // The steps: r3 the step's started word; r3 = 1 once ended.
-extern "C" REX_FUNC(sub_82216EE0) {
+extern "C" GUEST_FUNC(sub_82216EE0) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82216EE0)
   ctx.r3.u64 = game::Intro(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82216F80) {
+extern "C" GUEST_FUNC(sub_82216F80) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82216F80)
   ctx.r3.u64 = game::Show(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82217290) {
+extern "C" GUEST_FUNC(sub_82217290) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217290)
   ctx.r3.u64 = game::ToBonus(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82217348) {
+extern "C" GUEST_FUNC(sub_82217348) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217348)
   ctx.r3.u64 = game::ToPenalty(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82217400) {
+extern "C" GUEST_FUNC(sub_82217400) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217400)
   ctx.r3.u64 = game::BonusToPenalty(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82217DB8) {
+extern "C" GUEST_FUNC(sub_82217DB8) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217DB8)
   ctx.r3.u64 = game::NextPenalty(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822170A8) {
+extern "C" GUEST_FUNC(sub_822170A8) {
   SBX_CAREER_RESULTS_FALLBACK(sub_822170A8)
   ctx.r3.u64 = game::CloseFromFirst(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82217170) {
+extern "C" GUEST_FUNC(sub_82217170) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217170)
   ctx.r3.u64 = game::CloseFromBonus(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82217200) {
+extern "C" GUEST_FUNC(sub_82217200) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217200)
   ctx.r3.u64 = game::CloseFromPenalty(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // The pages: r3 = 1 once done.
-extern "C" REX_FUNC(sub_82216EA0) {
+extern "C" GUEST_FUNC(sub_82216EA0) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82216EA0)
   ctx.r3.u64 = game::StartPage();
 }
 
-extern "C" REX_FUNC(sub_82217738) {
+extern "C" GUEST_FUNC(sub_82217738) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217738)
   ctx.r3.u64 = game::FirstPage(g);
 }
 
-extern "C" REX_FUNC(sub_82217820) {
+extern "C" GUEST_FUNC(sub_82217820) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217820)
   ctx.r3.u64 = game::BonusPage(g);
 }
 
-extern "C" REX_FUNC(sub_822178F0) {
+extern "C" GUEST_FUNC(sub_822178F0) {
   SBX_CAREER_RESULTS_FALLBACK(sub_822178F0)
   ctx.r3.u64 = game::PenaltyPage(g);
 }
 
 // SetTexts and SetEntry: r3 the results.
-extern "C" REX_FUNC(sub_82217478) {
+extern "C" GUEST_FUNC(sub_82217478) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217478)
   game::SetTexts(g, At<game::CareerResults>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822179C0) {
+extern "C" GUEST_FUNC(sub_822179C0) {
   SBX_CAREER_RESULTS_FALLBACK(sub_822179C0)
   game::SetEntry(g, At<game::CareerResults>(ctx.r3.u32));
 }
 
 // Open: r3 the results, r4 the prize. Update: r3 = 1 once done. Draw.
-extern "C" REX_FUNC(sub_82217E98) {
+extern "C" GUEST_FUNC(sub_82217E98) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217E98)
   game::CareerResultsOpen(g, At<game::CareerResults>(ctx.r3.u32), At<game::CareerPrize>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82217D38) {
+extern "C" GUEST_FUNC(sub_82217D38) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217D38)
   ctx.r3.u64 = game::CareerResultsUpdate(g, At<game::CareerResults>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82217FA0) {
+extern "C" GUEST_FUNC(sub_82217FA0) {
   SBX_CAREER_RESULTS_FALLBACK(sub_82217FA0)
   game::CareerResultsDraw(g, At<game::CareerResults>(ctx.r3.u32));
 }

@@ -1,14 +1,14 @@
-// Shift-JIS to Unicode (--native_text_encoding): the C runtime's mbtowc
+// Shift-JIS to Unicode: the C runtime's mbtowc
 // table lookup the font code uses for the game's Japanese text. Nothing is
 // kept between calls.
+
+#include "game/text_encoding.h"
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
 #include <cstdint>
 
-SBX_SETTING_BOOL(native_text_encoding, true, "Overrides", "Runtime",
-                 "Shift-JIS to Unicode conversion.");
 
 namespace game {
 namespace {
@@ -17,7 +17,6 @@ using guest::Element;
 using guest::Guest;
 using guest::u16_be;
 
-bool On() { return SBX_GET(native_text_encoding); }
 
 // JIS X 0208 rows 1 to 94, 94 characters each, as Unicode (0x82069C58).
 constexpr uint32_t kJisToUnicode = 0x82069C58;
@@ -75,23 +74,20 @@ uint16_t ShiftJisToUnicode(uint32_t lead, uint32_t trail) {
 using namespace game;
 
 #define SBX_TEXT_ENCODING_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);                    \
   (void)g;
 
 // r3 the lead byte (0 for one byte), r4 the trail.
-extern "C" REX_FUNC(sub_82581C50) {
+extern "C" GUEST_FUNC(sub_82581C50) {
   SBX_TEXT_ENCODING_FALLBACK(sub_82581C50)
   ctx.r3.u64 = ShiftJisToUnicode(ctx.r3.u32, ctx.r4.u32);
 }
 
 // r3 the two bytes as one code (lead in bits 8 to 15).
-extern "C" REX_FUNC(sub_82581DD0) {
+uint16_t game::ShiftJisCodeToUnicode(uint32_t code) { return ShiftJisToUnicode((code >> 8) & 0xFF, code & 0xFF); }
+
+extern "C" GUEST_FUNC(sub_82581DD0) {
   SBX_TEXT_ENCODING_FALLBACK(sub_82581DD0)
-  const uint32_t code = ctx.r3.u32;
-  ctx.r3.u64 = ShiftJisToUnicode((code >> 8) & 0xFF, code & 0xFF);
+  ctx.r3.u64 = game::ShiftJisCodeToUnicode(ctx.r3.u32);
 }

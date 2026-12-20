@@ -1,10 +1,13 @@
-// The results screens after a race (--native_race_screens): RaceResults (race
+// The results screens after a race: RaceResults (race
 // kinds 1 and 2, UI movie 7) and SplitResults (kinds 4 and 6, UI movie 8). In
 // a system link race (kind 6) SplitResults' draw sends the result to the other
 // console before the screen shows.
 
 #include "base/settings.h"
+#include "game/car_registry.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
+#include "game/network.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
@@ -12,7 +15,6 @@
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -20,7 +22,6 @@ namespace {
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 constexpr uint32_t kRaceResults = 0x8280DE28;   // [it] the RaceResults.
 constexpr uint32_t kSplitResults = 0x8280DE2C;  // [it] the SplitResults.
@@ -72,7 +73,7 @@ uint32_t FindMovieAddress(int32_t id) {
 }
 
 void PlayNamed(Guest& g, uint32_t movie, int32_t named) {
-  g.Call(sub_8211DC88, movie, named, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+  UiMoviePlayNamed(g, At<UiMovie>(movie), named, 0u, 0u, 0u, 0u);
 }
 
 void PlayLooped(Guest& g, uint32_t movie, int32_t named) {
@@ -81,22 +82,22 @@ void PlayLooped(Guest& g, uint32_t movie, int32_t named) {
 }
 
 uint32_t Run(Guest& g, uint32_t movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, At<UiMovie>(movie), 0u);
 }
 
 // ScreenPages::Init, Go and Finish (race_screens.cpp).
-void InitPages(Guest& g, ScreenPages* pages, int32_t page) { g.Call(sub_82209840, pages, page); }
+void InitPages(Guest& g, ScreenPages* pages, int32_t page) { game::ScreenPagesInit(pages, page); }
 void GoPage(Guest& g, ScreenPages* pages, int32_t page, int32_t next, int32_t after) {
-  g.Call(sub_82209810, pages, page, next, after);
+  game::ScreenPagesGo(pages, page, next, after);
 }
-void FinishStep(Guest& g, ScreenPages* pages, uint32_t done) { g.Call(sub_822097D0, pages, done); }
+void FinishStep(Guest& g, ScreenPages* pages, uint32_t done) { game::ScreenPagesFinish(pages, done != 0); }
 
 // UiMovie::SetText on a child of the movie's scene 2, with up to three of the
 // string's arguments (the game leaves other registers as they were; strings
 // without arguments don't read them).
 void SetText(Guest& g, uint32_t movie, uint32_t child, uint32_t string, uint32_t a = 0,
              uint32_t b = 0, uint32_t c = 0) {
-  g.Call(sub_8211C3C8, movie, 2, child, string, a, b, c, 0u);
+  UiMovieSetText(g, At<UiMovie>(movie), 2, child, string, a, b, c, 0u);
 }
 
 ActionMapperEntry* PlayerEntry(uint32_t player) {
@@ -189,7 +190,7 @@ void RaceResultsSetTexts(Guest& g, RaceResults* results) {
   }
   SetText(g, movie, 6, 529, (time >> 16) & 0x7FFF, (time >> 10) & 0x3F, time & 0x3FF);
   SetText(g, movie, 7, *guest::Element<u32_be>(names, results->record.course));
-  SetText(g, movie, 8, 1719 + results->record.car_id);
+  SetText(g, movie, 8, CarString(CarText::kName, int32_t(uint32_t(results->record.car_id))));
   const uint32_t place = results->record.place;
   if (place == 0) {
     SetText(g, movie, 9, 1986);
@@ -207,11 +208,13 @@ void RaceResultsSetTexts(Guest& g, RaceResults* results) {
 // Page 0: accept or back closes the screen.
 uint32_t RaceResultsMainPage(Guest& g) {
   if (AcceptOrBack(g, PlayerEntry(0))) {
-    g.Call(sub_82110318, kAcceptSound);  // MenuSound::Play
+    PlayMenuCue(g, kAcceptSound);  // MenuSound::Play
     GoPage(g, &Results()->pages, kDonePage, kClose, -1);
   }
   return 0;
 }
+
+}  // namespace
 
 // 1 once the screen is done; 0 while a transition runs. A page past the
 // table calls a word of the game's frame: not kept.
@@ -249,11 +252,13 @@ void RaceResultsDraw(Guest& g, RaceResults* results) {
 void RaceResultsOpen(Guest& g, RaceResults* results, const RaceResultsRecord* record) {
   results->record = *record;
   results->movie = FindMovieAddress(kResultsMovie);
-  g.Call(sub_8211AD78, uint32_t(results->movie));  // UiMovie::ResetPose
+  UiMovieResetPose(At<UiMovie>(uint32_t(results->movie)));  // UiMovie::ResetPose
   InitPages(g, &results->pages, kWaitPage);
   GoPage(g, &results->pages, kWaitPage, kIntro, kShow);
   RaceResultsSetTexts(g, results);
 }
+
+namespace {
 
 // ---- SplitResults
 
@@ -340,11 +345,13 @@ uint32_t SplitResultsMainPage(Guest& g) {
     return 0;
   }
   if (AcceptOrBack(g, first) || AcceptOrBack(g, second)) {
-    g.Call(sub_82110318, kAcceptSound);  // MenuSound::Play
+    PlayMenuCue(g, kAcceptSound);  // MenuSound::Play
     GoPage(g, &Split()->pages, kDonePage, kClose, -1);
   }
   return 0;
 }
+
+}  // namespace
 
 uint32_t SplitResultsUpdate(Guest& g, SplitResults* split) {
   switch (int32_t(split->pages.page)) {
@@ -355,6 +362,8 @@ uint32_t SplitResultsUpdate(Guest& g, SplitResults* split) {
   }
   return 0;  // Past the table (the game calls a word of its frame).
 }
+
+namespace {
 
 // The result message: its id, the outcome and the race progress's +7244,
 // written over the frame's bytes (the rest go as the stack held them) and sent
@@ -369,9 +378,9 @@ void SendResult(Guest& g, uint32_t message, bool first_tick) {
   m->value_middle = uint16_t(word >> 8);
   auto send = [&](uint32_t connection) {
     if (first_tick) {
-      g.Call(sub_82149398, message, connection);
+      network::SendReliable(g, At<NetMessage>(message), connection);
     } else {
-      g.Call(sub_821492C0, message, connection);
+      network::Send(g, At<NetMessage>(message), connection);
     }
   };
   if (At<SystemLinkMode>(kSystemLinkMode)->list_in_use == 0) {
@@ -423,6 +432,8 @@ void SplitResultsExchange(Guest& g, uint32_t frame) {
   Global(kStandingStartWord) = 0;
 }
 
+}  // namespace
+
 void SplitResultsDraw(Guest& g, SplitResults* split) {
   guest::StackFrame frame(g.ctx, 2816);
   if (LinkBattle(CurrentStageType(g, frame.Local(96))) && Global(kLinkAnswered) == 0) {
@@ -453,14 +464,13 @@ void SplitResultsOpen(Guest& g, SplitResults* split, uint32_t outcome, uint32_t 
   split->mode = mode;
   split->outcome = outcome;
   split->movie = FindMovieAddress(kSplitResultsMovie);
-  g.Call(sub_8211AD78, uint32_t(split->movie));  // UiMovie::ResetPose
+  UiMovieResetPose(At<UiMovie>(uint32_t(split->movie)));  // UiMovie::ResetPose
   InitPages(g, &split->pages, kWaitPage);
   GoPage(g, &split->pages, kWaitPage, kIntro, kShow);
   Global(kLinkTicks) = 0;
   Global(kLinkAnswered) = 0;
 }
 
-}  // namespace
 }  // namespace game
 
 using game::RaceResults;
@@ -469,90 +479,86 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_RESULT_SCREENS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!game::On()) {                      \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   Guest g(ctx, base);
 
 // The transitions: r3 the step's started word; r3 = 1 when done.
-extern "C" REX_FUNC(sub_8221CFB0) {
+extern "C" GUEST_FUNC(sub_8221CFB0) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221CFB0)
   ctx.r3.u64 = game::RaceResultsIntro(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8221D038) {
+extern "C" GUEST_FUNC(sub_8221D038) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D038)
   ctx.r3.u64 = game::RaceResultsShow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8221D108) {
+extern "C" GUEST_FUNC(sub_8221D108) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D108)
   ctx.r3.u64 = game::RaceResultsClose(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8221D650) {
+extern "C" GUEST_FUNC(sub_8221D650) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D650)
   ctx.r3.u64 = game::SplitResultsIntro(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8221D738) {
+extern "C" GUEST_FUNC(sub_8221D738) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D738)
   ctx.r3.u64 = game::SplitResultsShow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8221D8E8) {
+extern "C" GUEST_FUNC(sub_8221D8E8) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D8E8)
   ctx.r3.u64 = game::SplitResultsClose(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // RaceResults::SetTexts: r3 the screen.
-extern "C" REX_FUNC(sub_8221D1B0) {
+extern "C" GUEST_FUNC(sub_8221D1B0) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D1B0)
   game::RaceResultsSetTexts(g, At<RaceResults>(ctx.r3.u32));
 }
 
 // The main pages: r3 = 0.
-extern "C" REX_FUNC(sub_8221D3F8) {
+extern "C" GUEST_FUNC(sub_8221D3F8) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D3F8)
   ctx.r3.u64 = game::RaceResultsMainPage(g);
 }
 
-extern "C" REX_FUNC(sub_8221D9C0) {
+extern "C" GUEST_FUNC(sub_8221D9C0) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D9C0)
   ctx.r3.u64 = game::SplitResultsMainPage(g);
 }
 
 // Update and Draw: r3 the screen; Update's r3 = 1 once done.
-extern "C" REX_FUNC(sub_8221D4B8) {
+extern "C" GUEST_FUNC(sub_8221D4B8) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D4B8)
   ctx.r3.u64 = game::RaceResultsUpdate(g, At<RaceResults>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8221D358) {
+extern "C" GUEST_FUNC(sub_8221D358) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D358)
   game::RaceResultsDraw(g, At<RaceResults>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8221DB40) {
+extern "C" GUEST_FUNC(sub_8221DB40) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221DB40)
   ctx.r3.u64 = game::SplitResultsUpdate(g, At<SplitResults>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8221DC30) {
+extern "C" GUEST_FUNC(sub_8221DC30) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221DC30)
   game::SplitResultsDraw(g, At<SplitResults>(ctx.r3.u32));
 }
 
 // RaceResults::Open: r3 the screen, r4 its record. SplitResults::Open: r3 the
 // screen, r4 the outcome, r5 the mode.
-extern "C" REX_FUNC(sub_8221D518) {
+extern "C" GUEST_FUNC(sub_8221D518) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221D518)
   game::RaceResultsOpen(g, At<RaceResults>(ctx.r3.u32), At<game::RaceResultsRecord>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8221DBA0) {
+extern "C" GUEST_FUNC(sub_8221DBA0) {
   SBX_RESULT_SCREENS_FALLBACK(sub_8221DBA0)
   game::SplitResultsOpen(g, At<SplitResults>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }

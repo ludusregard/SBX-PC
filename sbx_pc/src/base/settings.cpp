@@ -256,6 +256,42 @@ void AddChangeListener(ChangeListener listener) {
   Listeners().push_back(std::move(listener));
 }
 
+namespace {
+
+struct RetiredSetting {
+  std::string_view name;
+  std::string_view value;  // what SBX PC always does now, or what replaces it
+  bool replaced;
+};
+
+#define SBX_RETIRED_SETTING(name, value) {#name, value, false},
+#define SBX_REPLACED_SETTING(name, by) {#name, by, true},
+constexpr RetiredSetting kRetired[] = {
+#include "base/retired_settings.inc"
+};
+#undef SBX_RETIRED_SETTING
+#undef SBX_REPLACED_SETTING
+
+}  // namespace
+
+bool Retired(std::string_view name, std::string_view where) {
+  for (const RetiredSetting& retired : kRetired) {
+    if (retired.name != name) {
+      continue;
+    }
+    if (retired.replaced) {
+      SBX_LOG_WARN("settings: {} ({}) is replaced by {}; ignored (this release only: remove it)", name, where,
+                   retired.value);
+    } else {
+      SBX_LOG_WARN("settings: {} ({}) was removed with ReXGlue: SBX PC always runs as with {} = {}; "
+                   "ignored (this release only: remove it)",
+                   name, where, name, retired.value);
+    }
+    return true;
+  }
+  return false;
+}
+
 std::vector<size_t> ApplyCommandLine(std::span<const std::string> args) {
   std::vector<size_t> used;
   for (size_t i = 1; i < args.size(); i++) {
@@ -281,11 +317,20 @@ std::vector<size_t> ApplyCommandLine(std::span<const std::string> args) {
       if (negated && negated->type() == SettingType::kBool) {
         negated->SetText("false", SettingSource::kCommandLine);
         used.push_back(i);
+      } else if (!negated && Retired(name.substr(3), "command line")) {
+        used.push_back(i);
       }
       continue;
     }
     if (!setting) {
-      continue;  // ReXGlue's, or nobody's: passed on
+      if (Retired(name, "command line")) {
+        used.push_back(i);
+        // A value after it (--name false) goes with it.
+        if (!value && i + 1 < args.size() && !args[i + 1].starts_with("--")) {
+          used.push_back(++i);
+        }
+      }
+      continue;  // nobody's: passed on
     }
     used.push_back(i);
 
@@ -379,9 +424,6 @@ std::vector<size_t> ApplyLaunchOptions(std::span<const std::string> args) {
   return used;
 }
 
-bool LaunchOptionsApplied() {
-  return g_launch_options_applied;
-}
 
 }  // namespace settings
 }  // namespace sbx

@@ -1,4 +1,4 @@
-// Race flow (--native_race_flow): the race mode's state machine handlers and
+// Race flow: the race mode's state machine handlers and
 // its transition table.
 
 #include "base/settings.h"
@@ -8,7 +8,6 @@
 #include "game/race_states.h"
 #include "game/vehicle.h"
 
-SBX_SETTING_BOOL(native_race_flow, true, "Overrides", "Race", "Race flow handlers.");
 
 namespace game::race_flow {
 
@@ -141,39 +140,35 @@ void DriveRacersByAi(Guest& g) {
 }  // namespace game::race_flow
 
 #define SBX_RACE_FLOW_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!SBX_GET(native_race_flow)) {  \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   guest::Guest g(ctx, base);
 
 // CarInputs::ClearAll
-extern "C" REX_FUNC(sub_82102438) {
+extern "C" GUEST_FUNC(sub_82102438) {
   SBX_RACE_FLOW_FALLBACK(sub_82102438)
   game::race_flow::ClearCarInputs(g);
 }
 
 // RaceFlow::OnAbort: r3 the race flow.
-extern "C" REX_FUNC(sub_8215D700) {
+extern "C" GUEST_FUNC(sub_8215D700) {
   SBX_RACE_FLOW_FALLBACK(sub_8215D700)
   game::race_flow::OnAbort(g, guest::At<game::RaceFlow>(ctx.r3.u32));
 }
 
 // RaceFlow::AiUnlessFlagged, and OnState14 which jumps to it. Returns 1.
-extern "C" REX_FUNC(sub_8215DA58) {
+extern "C" GUEST_FUNC(sub_8215DA58) {
   SBX_RACE_FLOW_FALLBACK(sub_8215DA58)
   game::race_flow::DriveRacersByAi(g);
   ctx.r3.u64 = 1;
 }
-extern "C" REX_FUNC(sub_8215DB80) {
+extern "C" GUEST_FUNC(sub_8215DB80) {
   SBX_RACE_FLOW_FALLBACK(sub_8215DB80)
   game::race_flow::DriveRacersByAi(g);
   ctx.r3.u64 = 1;
 }
 
 // RaceFlow::Init: r3 the flow.
-extern "C" REX_FUNC(sub_8215E9A8) {
+extern "C" GUEST_FUNC(sub_8215E9A8) {
   SBX_RACE_FLOW_FALLBACK(sub_8215E9A8)
   game::race_flow::Init(g, guest::At<game::RaceFlow>(ctx.r3.u32));
 }

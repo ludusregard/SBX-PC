@@ -1,4 +1,4 @@
-// Native collision world (--native_car_physics; game/physics.h): set-up and
+// Native collision world (game/physics.h): set-up and
 // teardown, objects, pairs, and each tick's update (pairs solved, objects
 // collided with the track's wall and ground queries, responses with surface
 // friction and bounce).
@@ -8,15 +8,17 @@
 // directly. Every float step keeps the original's order so replays match.
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/collision.h"
 #include "game/math.h"
+#include "game/memory.h"
 #include "game/physics.h"
 #include "game/track_collision.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
 
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_car_physics);
 
 namespace {
 
@@ -36,7 +38,6 @@ using guest::GuestFrame;
 using guest::ptr;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_car_physics); }
 
 // Writable globals.
 constexpr uint32_t kWorld = 0x826B2A68;       // CollisionWorld*.
@@ -151,31 +152,31 @@ double Sqrt(Guest& g, double v) {
 double Pow(Guest& g, double x, double y) {
   g.ctx.f1.f64 = x;
   g.ctx.f2.f64 = y;
-  g.Call(sub_8258E778);  // pow
+  g.ctx.f1.f64 = game::crt::Pow(g, g.ctx.f1.f64, g.ctx.f2.f64);  // pow
   Scalar(g);
   return g.ctx.f1.f64;
 }
 
-uint32_t New(Guest& g, uint32_t size) { return g.Call(sub_8258C000, size); }
-uint32_t NewArray(Guest& g, uint32_t size) { return g.Call(sub_8258C0C0, size); }
-void Delete(Guest& g, uint32_t block) { g.Call(sub_8258C868, block); }
-void DeleteArray(Guest& g, uint32_t block) { g.Call(sub_8258C940, block); }
+uint32_t New(Guest& g, uint32_t size) { return game::memory::OperatorNew(g, size); }
+uint32_t NewArray(Guest& g, uint32_t size) { return game::memory::OperatorNewArray(g, size); }
+void Delete(Guest& g, uint32_t block) { game::memory::OperatorDelete(g, block); }
+void DeleteArray(Guest& g, uint32_t block) { game::memory::OperatorDeleteArray(g, block); }
 void Memcpy(Guest& g, void* to, const void* from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);
+  renderer::Memcpy(g, AddressOf(to), AddressOf(from), size);
 }
 
 // Vehicle accessors.
 const Matrix* BodyMatrix(Guest& g, RigidBody* body) {
-  return At<Matrix>(g.Call(sub_820B67D0, body));  // RigidBody::Matrix
+  return RigidBodyMatrix(body);  // RigidBody::Matrix
 }
 Vector* CenterOfMass(Guest& g, RigidBody* body) {
-  return At<Vector>(g.Call(sub_820B65A0, body));  // Contact::Position on the body
+  return &body->unknown_16;  // Contact::Position (sub_820B65A0, its +16) on the body
 }
 const Vector* VelocityDirection(Guest& g, RigidBody* body) {
-  return At<Vector>(g.Call(sub_820B6720, body));  // RigidBody::Field144
+  return &body->unknown_144;  // RigidBody::Field144
 }
 float Speed(Guest& g, RigidBody* body) {
-  const float speed = At<Vector>(g.Call(sub_820B6728, body))->x;  // RigidBody::Field160
+  const float speed = game::RigidBodyField160(body)->x;  // RigidBody::Field160
   Scalar(g);
   return speed;
 }
@@ -197,9 +198,8 @@ void SetCenterOfMassPosition(Guest& g, RigidBody* body, const Vector* position) 
   Scalar(g);
 }
 float ShapeFriction(Guest& g, game::Shape* shape) {
-  g.Call(sub_820B94F0, shape);  // Object344::Float28
-  Scalar(g);
-  return float(g.ctx.f1.f64);
+  Scalar(g);  // BoxShape::Float28 (sub_820B94F0) turns flush-to-zero off.
+  return float(shape->unknown_28);
 }
 void Link(Guest& g, CollisionObject* object, ptr<CollisionObject>* list) {
   game::CollisionObjectLink(object, list);
@@ -1062,7 +1062,7 @@ bool SolvePair(Guest& g, SolveLocals* t, CollisionPair* pair) {
   t->center_b.w = 0.0f;
   Copy(g, &t->center_a, CenterOfMass(g, pair->a->body));
   Copy(g, &t->center_b, CenterOfMass(g, pair->b->body));
-  if (g.Call(sub_820BBC78, pair) == 0) {  // CollisionPair::Solve
+  if (game::CollisionPairSolve(g, pair) == 0) {  // CollisionPair::Solve
     return false;
   }
   game::CollisionObjectCollide(g, pair->a);
@@ -1167,47 +1167,43 @@ void game::CollisionWorldUpdate(Guest& g, double step) {
 // --- Overrides
 
 #define SBX_COLLISION_WORLD_FALLBACK(name)  \
-  REX_FUNC_PROLOGUE();                      \
-  if (!On()) {                              \
-    __imp__##name(ctx, base);               \
-    return;                                 \
-  }                                         \
+  GUEST_FUNC_PROLOGUE();                    \
   Guest g(ctx, base);
 
 // CollisionObject::ResetTransform
-extern "C" REX_FUNC(sub_820B7838) {
+extern "C" GUEST_FUNC(sub_820B7838) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B7838)
   game::CollisionObjectResetTransform(g, At<CollisionObject>(ctx.r3.u32));
 }
 
 // CollisionObject::Init: r7 the world's buffer.
-extern "C" REX_FUNC(sub_820B78A0) {
+extern "C" GUEST_FUNC(sub_820B78A0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B78A0)
   game::CollisionObjectInit(g, At<CollisionObject>(ctx.r3.u32), At<RigidBody>(ctx.r4.u32),
                             At<game::Shape>(ctx.r5.u32), ctx.r6.u32, ctx.r7.u32);
 }
 
 // CollisionObject::Translate
-extern "C" REX_FUNC(sub_820B7A00) {
+extern "C" GUEST_FUNC(sub_820B7A00) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B7A00)
   game::CollisionObjectTranslate(g, At<CollisionObject>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // CollisionObject::AddContact
-extern "C" REX_FUNC(sub_820B7AF0) {
+extern "C" GUEST_FUNC(sub_820B7AF0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B7AF0)
   ctx.r3.u64 = AddressOf(game::CollisionObjectAddContact(g, At<CollisionObject>(ctx.r3.u32)));
 }
 
 // CollisionObject::AccumulateForce
-extern "C" REX_FUNC(sub_820B7C90) {
+extern "C" GUEST_FUNC(sub_820B7C90) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B7C90)
   game::CollisionObjectAccumulateForce(g, At<CollisionObject>(ctx.r3.u32),
                                        At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // CollisionRecords::Merge
-extern "C" REX_FUNC(sub_820B7D68) {
+extern "C" GUEST_FUNC(sub_820B7D68) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B7D68)
   ctx.r3.u64 = game::CollisionRecordsMerge(g, At<CollisionHit>(ctx.r3.u32),
                                            At<CollisionHit>(ctx.r4.u32),
@@ -1215,77 +1211,77 @@ extern "C" REX_FUNC(sub_820B7D68) {
 }
 
 // CollisionObject::Respond: r6 points at a word, nonzero for the first query.
-extern "C" REX_FUNC(sub_820B8060) {
+extern "C" GUEST_FUNC(sub_820B8060) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8060)
   game::CollisionObjectRespond(g, At<CollisionObject>(ctx.r3.u32), At<CollisionHit>(ctx.r4.u32),
                                ctx.r5.u32, *At<u32_be>(ctx.r6.u32) != 0);
 }
 
 // CollisionObject::Collide
-extern "C" REX_FUNC(sub_820B83E0) {
+extern "C" GUEST_FUNC(sub_820B83E0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B83E0)
   game::CollisionObjectCollide(g, At<CollisionObject>(ctx.r3.u32));
 }
 
 // CollisionObject::DeletingDestructor (slot 0)
-extern "C" REX_FUNC(sub_820B8FA0) {
+extern "C" GUEST_FUNC(sub_820B8FA0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8FA0)
   ctx.r3.u64 = game::CollisionObjectDeletingDestructor(g, At<CollisionObject>(ctx.r3.u32),
                                                         ctx.r4.u32);
 }
 
 // CollisionWorld::Reset, Destroy, CollideAll
-extern "C" REX_FUNC(sub_820B8480) {
+extern "C" GUEST_FUNC(sub_820B8480) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8480)
   game::CollisionWorldReset(g);
 }
 
-extern "C" REX_FUNC(sub_820B8550) {
+extern "C" GUEST_FUNC(sub_820B8550) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8550)
   game::CollisionWorldDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_820B8888) {
+extern "C" GUEST_FUNC(sub_820B8888) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8888)
   game::CollisionWorldCollideAll(g);
 }
 
 // CollisionWorld::SolvePairs, Update
-extern "C" REX_FUNC(sub_820B8648) {
+extern "C" GUEST_FUNC(sub_820B8648) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8648)
   game::CollisionWorldSolvePairs(g, ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_820B9158) {
+extern "C" GUEST_FUNC(sub_820B9158) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B9158)
   game::CollisionWorldUpdate(g, ctx.f1.f64);
 }
 
 // CollisionWorld::RemovePair
-extern "C" REX_FUNC(sub_820B8920) {
+extern "C" GUEST_FUNC(sub_820B8920) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8920)
   game::CollisionWorldRemovePair(g, ctx.r3.u32);
 }
 
 // CollisionWorld::RemovePairsByGroups
-extern "C" REX_FUNC(sub_820B8990) {
+extern "C" GUEST_FUNC(sub_820B8990) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8990)
   game::CollisionWorldRemovePairsByGroups(g, At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CollisionWorld::RemovePairsOf, RemoveObject
-extern "C" REX_FUNC(sub_820B8A40) {
+extern "C" GUEST_FUNC(sub_820B8A40) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8A40)
   game::CollisionWorldRemovePairsOf(g, At<CollisionObject>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820B92D8) {
+extern "C" GUEST_FUNC(sub_820B92D8) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B92D8)
   game::CollisionWorldRemoveObject(g, At<CollisionObject>(ctx.r3.u32));
 }
 
 // CollisionWorld::HasPair
-extern "C" REX_FUNC(sub_820B8AB8) {
+extern "C" GUEST_FUNC(sub_820B8AB8) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8AB8)
   ctx.r3.u64 = game::CollisionWorldHasPair(At<CollisionObject>(ctx.r3.u32),
                                            At<CollisionObject>(ctx.r4.u32))
@@ -1295,52 +1291,52 @@ extern "C" REX_FUNC(sub_820B8AB8) {
 
 // CollisionWorld::Create: r3 the objects, r4 the pairs, r5 the contacts, r6 a
 // buffer (0 in play).
-extern "C" REX_FUNC(sub_820B8BC0) {
+extern "C" GUEST_FUNC(sub_820B8BC0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B8BC0)
   game::CollisionWorldCreate(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // CollisionWorld::SetQueryCapacity
-extern "C" REX_FUNC(sub_820B9028) {
+extern "C" GUEST_FUNC(sub_820B9028) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B9028)
   game::CollisionWorldSetQueryCapacity(g, ctx.r3.u32);
 }
 
 // CollisionWorld::AddPairs
-extern "C" REX_FUNC(sub_820B9340) {
+extern "C" GUEST_FUNC(sub_820B9340) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B9340)
   game::CollisionWorldAddPairs(g, At<CollisionObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CollisionWorld::AddObject. With no free object left the original reads
 // through a null pointer and faults; so does this.
-extern "C" REX_FUNC(sub_820B9400) {
+extern "C" GUEST_FUNC(sub_820B9400) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820B9400)
   ctx.r3.u64 = AddressOf(game::CollisionWorldAddObject(g, At<RigidBody>(ctx.r3.u32),
                                                        At<game::Shape>(ctx.r4.u32), ctx.r5.u32));
 }
 
 // CollisionWorld::UnlinkPair
-extern "C" REX_FUNC(sub_820BBA88) {
+extern "C" GUEST_FUNC(sub_820BBA88) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820BBA88)
   game::CollisionWorldUnlinkPair(g, At<CollisionPair>(ctx.r3.u32));
 }
 
 // CollisionWorld::MovePair
-extern "C" REX_FUNC(sub_820BBB78) {
+extern "C" GUEST_FUNC(sub_820BBB78) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820BBB78)
   game::CollisionWorldMovePair(g, At<CollisionPair>(ctx.r3.u32), At<CollisionPair>(ctx.r4.u32));
 }
 
 // CollisionWorld::LinkPair
-extern "C" REX_FUNC(sub_820BBEB0) {
+extern "C" GUEST_FUNC(sub_820BBEB0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820BBEB0)
   game::CollisionWorldLinkPair(g, At<CollisionPair>(ctx.r3.u32), At<CollisionObject>(ctx.r4.u32),
                                At<CollisionObject>(ctx.r5.u32));
 }
 
 // CollisionWorld::Setup
-extern "C" REX_FUNC(sub_820FF3A0) {
+extern "C" GUEST_FUNC(sub_820FF3A0) {
   SBX_COLLISION_WORLD_FALLBACK(sub_820FF3A0)
   game::CollisionWorldSetup(g);
 }

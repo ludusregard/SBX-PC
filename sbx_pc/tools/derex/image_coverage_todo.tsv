@@ -1,0 +1,3 @@
+area	file	nonzero	tables	hints
+cars	src/game/car_models.cpp	4	1	floats 4
+unreached	(no native reader found)	312256	3044	bytes 153894,text 84382,ints 38163,floats 31577,floats+ints 4240

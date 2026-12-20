@@ -4,10 +4,12 @@
 #include "renderer/device_draws.h"
 
 #include "game/shader_objects.h"
+#include "renderer/buffers.h"
 #include "renderer/device_calls.h"
 #include "renderer/device_link.h"
 #include "renderer/device_object.h"
 #include "renderer/device_resources.h"
+#include "renderer/replay_hooks.h"
 #include "renderer/state.h"
 
 #include <algorithm>
@@ -305,15 +307,14 @@ void LoadVertexShaderCopy(Guest& g, uint32_t device, bool remap, uint32_t& progr
   const uint32_t copy = AddressOf(load + 3);
   // The code through its cached view (the physical address + 0xC0000000).
   const uint32_t source = GpuPhysicalAddress(vertex.code) + 0xC0000000u;
-  g.Call(sub_8258CB90, copy, source, bytes);  // memcpy (wrapped)
+  renderer::Memcpy(g, copy, source, bytes);  // memcpy (wrapped)
   // (The library flushes the source's data cache lines here: nothing on the PC.)
   if (remap) {
     RemapInterpolators(vertex_info, copy, program, pixel_info);
   }
   d.flags_10929 = uint8_t((d.flags_10929 & ~device_flags_10929::kRemappedCopy) |
                           (remap ? device_flags_10929::kRemappedCopy : 0));
-  g.Call(sub_822AB028, shader, copy, declaration,
-         AddressOf(d.stream_strides));  // PatchVertexShader (wrapped: the renderer keeps the copy)
+  renderer::PatchVertexShader(g, shader, copy, declaration, AddressOf(d.stream_strides));  // PatchVertexShader (wrapped: the renderer keeps the copy)
   std::memcpy(d.loaded_strides, d.stream_strides, sizeof d.loaded_strides);
   d.command_write = copy + 4 * (words - 1);  // the copy's last word
 }
@@ -338,8 +339,8 @@ bool NeedsPatch(const DeviceObject& d, const VertexShader& vertex, uint32_t decl
 // The vertex shader's own code patched for the declaration.
 void PatchInPlace(Guest& g, DeviceObject& d, uint32_t shader, uint32_t declaration) {
   VertexShader& vertex = Object<VertexShader>(shader);
-  g.Call(sub_822AB028, shader, uint32_t(vertex.code), declaration,
-         AddressOf(d.stream_strides));  // PatchVertexShader (wrapped)
+  renderer::PatchVertexShader(g, shader, uint32_t(vertex.code), declaration,
+                              AddressOf(d.stream_strides));  // PatchVertexShader (wrapped)
   // (The library flushes the code's data cache lines here: nothing on the PC.)
   VertexDeclarationHeader& header = Object<VertexDeclarationHeader>(declaration);
   if (header.id == 0) {

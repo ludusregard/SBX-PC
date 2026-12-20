@@ -1,5 +1,5 @@
 // The system's answers to the game's profile and session calls without Xbox
-// Live (--sbx_system_offline): one local profile signed in (not online), and
+// Live: one local profile signed in (not online), and
 // sessions, stats and storage calls answered the way ReXGlue's system apps
 // answered them (its XAM user calls, the XGI and XLiveBase apps behind
 // XMsgStartIORequest): the session layer (0x8255B950-0x8255E5F0) no longer
@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <string>
 
-SBX_SETTING_DECLARE(bool, sbx_system_offline);
 
 namespace sbx::online::offline {
 
@@ -231,26 +230,7 @@ uint32_t SendTo(Guest& g, uint32_t socket, const uint8_t* data, uint32_t size, u
 // or 1627.
 uint32_t StartNetwork(Guest& g);
 
-// --- The calls online/sessions.cpp and online/stats.cpp override ---
-// Each answers the call in `ctx` (its registers in, r3 out) as the
-// recompiled original did with --sbx_system_offline off, else with the
-// answers above.
-
-void AnswerSetContext(PPCContext& ctx, uint8_t* base);               // sub_82292918
-void AnswerSetProperty(PPCContext& ctx, uint8_t* base);              // sub_822929B8
-void AnswerGetProfileName(PPCContext& ctx, uint8_t* base);           // sub_82292A60
-void AnswerSignInState(PPCContext& ctx, uint8_t* base);              // sub_82292A68
-void AnswerCheckPrivilege(PPCContext& ctx, uint8_t* base);           // sub_82292A70
-void AnswerReadStats(PPCContext& ctx, uint8_t* base);                // sub_82292B00
-void AnswerCreateStatsEnumerator(PPCContext& ctx, uint8_t* base);    // sub_82292BE8
-void AnswerCreateStatsEnumeratorByXuid(PPCContext& ctx, uint8_t* base);  // sub_82292C48
-void AnswerGetProfileId(PPCContext& ctx, uint8_t* base);             // sub_82292CA8
-void AnswerCreateSession(PPCContext& ctx, uint8_t* base);            // sub_8255BC88
-void AnswerModifySession(PPCContext& ctx, uint8_t* base);            // sub_8255BE18
-void AnswerDeleteSession(PPCContext& ctx, uint8_t* base);            // sub_8255BEB8
-void AnswerRegisterArbitration(PPCContext& ctx, uint8_t* base);      // sub_8255C208
-void AnswerStartSession(PPCContext& ctx, uint8_t* base);             // sub_8255C2E0
-void AnswerSearchSessions(PPCContext& ctx, uint8_t* base);           // sub_8255C428
-void AnswerReadProfileSettings(PPCContext& ctx, uint8_t* base);      // sub_8255CCB8
+// online/sessions.cpp and online/stats.cpp answer the session, profile and
+// stats calls with these (online off) or their own over them.
 
 }  // namespace sbx::online::offline

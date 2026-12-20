@@ -1,5 +1,5 @@
 // The matrix kernels the game calls through its whole code (copy, multiply,
-// a vector through a matrix), native in matrix_math.cpp (--native_matrix_math).
+// a vector through a matrix), native in matrix_math.cpp.
 
 #pragma once
 
@@ -31,28 +31,53 @@ void MatrixProjectPoint(Vector* out, const Matrix* m, const Vector* point);
 // Matrix::FromQuaternion (sub_82291130): the rotation rows' first three
 // columns from a quaternion of any length; the rest left.
 void MatrixFromQuaternion(Matrix* m, const Vector* q);
+void MatrixFromQuaternion(guest::Guest& g, Matrix* m, const Vector* q);
 // Matrix::FromQuaternionAndRow (sub_82291218): the rotation and the origin as the position.
 void MatrixFromQuaternionAndRow(Matrix* m, const Vector* q);
 // Matrix::InverseRotate (sub_822913D8): the direction through the matrix's
-// transposed rotation (w 0).
-void MatrixInverseRotate(guest::Guest& g, Vector* out, const Matrix* m, const Vector* v);
+// transposed rotation (w 0). Returns `out`.
+Vector* MatrixInverseRotate(guest::Guest& g, Vector* out, const Matrix* m, const Vector* v);
+// Matrix::TransformPoint (sub_82291330): the point through the matrix (w 0).
+// Returns `out`.
+Vector* MatrixTransformPoint(guest::Guest& g, Vector* out, const Matrix* m, const Vector* v);
 
 // Quaternions: x, y, z, then w.
 float QuaternionLengthSquared(const Vector* q);                      // sub_822916F0
 void QuaternionFromMatrix(Vector* out, const Matrix* m);              // sub_82291518
+void QuaternionFromMatrix(guest::Guest& g, Vector* out, const Matrix* m);
 void QuaternionMultiply(Vector* out, const Vector* a, const Vector* b);  // sub_822917B8
+// Returns `out`.
+Vector* QuaternionMultiply(guest::Guest& g, Vector* out, const Vector* a, const Vector* b);
 // The x axis turned by the quaternion, as a point (w 1) (sub_82291830).
 void QuaternionXAxis(Vector* out, const Vector* q);
+void QuaternionXAxis(guest::Guest& g, Vector* out, const Vector* q);
 // The angle's half sine and cosine through the C runtime (sub_820B0CF8);
 // a zero angle gives the identity (sub_822918A8).
 void QuaternionFromAxisAngle(guest::Guest& g, Vector* out, const Vector* axis, double angle);
 void QuaternionNormalizeSelf(Vector* q);  // sub_82291950
+void QuaternionNormalizeSelf(guest::Guest& g, Vector* q);
 
 // Pose::RotatePoint (sub_82291A10): the point scaled by the pose's scale and
 // turned by its rotation (no translation).
 void PoseRotatePoint(Vector* out, const ScaledPose* pose, const Vector* point);
+// Returns `out`.
+Vector* PoseRotatePoint(guest::Guest& g, Vector* out, const ScaledPose* pose, const Vector* point);
 // Lerp (sub_82292038): a - (a - b) t.
 float LerpScalar(double t, double a, double b);
+float LerpScalar(guest::Guest& g, double t, double a, double b);
+
+// The game's entry points to the rotations (sub_820A6818, sub_820A68E8,
+// sub_820A3088) and the Vec3 kernels (sub_82291CD8 the length, sub_82291CE0,
+// sub_82291D20, sub_82291DF8; those with an out vector return it). These, and
+// the Guest overloads above, turn flush-to-zero off first, as the game's
+// scalar code runs.
+void MatrixRotationX(guest::Guest& g, Matrix* m, double angle);
+void MatrixRotationY(guest::Guest& g, Matrix* m, double angle);
+void MatrixRotationZ(guest::Guest& g, Matrix* m, double angle);
+float Vec3NormalizeSelf(guest::Guest& g, Vector* v);
+Vector* Vec3Sum(guest::Guest& g, Vector* out, const Vector* a, const Vector* b);
+Vector* Vec3Difference(guest::Guest& g, Vector* out, const Vector* a, const Vector* b);
+void Vec3AddTo(guest::Guest& g, Vector* v, const Vector* offset);
 
 // Matrix::Inverse (sub_820A9AD8): the cofactors over the determinant on the
 // vector unit; `inverse` taken 16-byte aligned.

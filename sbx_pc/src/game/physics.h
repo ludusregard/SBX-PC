@@ -1143,6 +1143,21 @@ void SetUpVehiclePhysics(guest::Guest& g, VehicleDynamics* d, CarData* data, uin
 void ResetVehiclePhysics(guest::Guest& g, VehicleDynamics* d, CarData* data, uint32_t groups);
 void DestroyVehiclePhysics(guest::Guest& g, VehicleDynamics* d);
 void VehicleSetGearValues(VehicleDynamics* d);  // sub_820B3B28
+// Matrix::CopyRows (sub_820AFA60), RigidBody::SetFloat48 (sub_820B6730) and
+// RigidBody::RigidBody (sub_820B77C8: the body back).
+void MatrixCopy(Matrix* to, const Matrix* from);
+void RigidBodySetFloat48(RigidBody* body, const f32_be* value);
+RigidBody* RigidBodyConstruct(guest::Guest& g, RigidBody* body);
+// vehicle_accessors.cpp: RigidBody::Field160, Position and Mass (sub_820B6728,
+// sub_82249148, sub_825741C0) and CollisionObject::AddPushOutGroups (sub_820B7BE8).
+Vector* RigidBodyField160(RigidBody* body);
+Vector* RigidBodyPosition(RigidBody* body);
+float RigidBodyMass(guest::Guest& g, const RigidBody* body);
+void CollisionObjectAddPushOutGroups(CollisionObject* object, uint32_t groups);
+// collision.cpp: BoxShape::BoxShape (sub_820BAFD0: the box back) and the
+// linker-shared WordAt8 (sub_822B8A90: the word at +8).
+BoxShape* BoxShapeConstruct(guest::Guest& g, BoxShape* box, const Vector* low, const Vector* high);
+uint32_t WordAt8(uint32_t object);
 uint32_t CarDataConstruct(guest::Guest& g, CarData* data);  // sub_820AEE68
 uint32_t VehicleConstruct(guest::Guest& g, VehicleDynamics* d);  // sub_820B4160
 void VehicleRefreshFromBody(guest::Guest& g, VehicleDynamics* d);  // sub_820B6180
@@ -1154,6 +1169,10 @@ void SetCarDataDefaults(CarData* data);
 void CollisionSurfacesReset();  // sub_820BC280
 
 // vehicle_step.cpp
+// Vehicle::PhysicsStep (sub_820B6330) and SinCos (sub_820B0CF8: the C runtime's
+// sine and cosine, each rounded to float).
+void VehiclePhysicsStep(guest::Guest& g, VehicleDynamics* d, float step_length);
+void RuntimeSinCos(guest::Guest& g, double angle, f32_be* sine, f32_be* cosine);
 // SteerRecord::Fill (sub_820B0550): the front tires' self-aligning numbers.
 void SteerRecordFill(SteerRecord& record, const CarAxle& front, float load_in, float scale,
                      float factor);

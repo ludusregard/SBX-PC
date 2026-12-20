@@ -1,5 +1,5 @@
-// The type 12 front-end mode (the online menus) and its screens
-// (--native_online_screens): the car pick (screen 1) and the session card dialog
+// The type 12 front-end mode (the online menus) and its screens:
+// the car pick (screen 1) and the session card dialog
 // (screen 11). The session room (screen 7) is online_screens.h's.
 
 #pragma once
@@ -96,5 +96,18 @@ constexpr uint32_t kCarPickWaits = 0x8280F18C;  // WaitForMovie's calls.
 // With saturation 0 the three are the value and `rgb[3]` is left; a negative
 // hue leaves `rgb` as it was. Else `rgb[3]` is 1.
 void HsvToRgb(float rgb[4], const float hsv[3]);
+// The same on guest floats (sub_8226F9D8): `out` the RGBA, `in` the HSV.
+void HsvToRgbColor(guest::Guest& g, guest::f32_be* out, const guest::f32_be* in);
+
+// Type12Screen1::InitStates (sub_82273AD8): the car pick's states.
+void InitType12CarPick(guest::Guest& g, FrontEndScreen* screen);
+
+// ModeType12::AllLoaded and FindShown (sub_822753D8, sub_822754E0).
+bool Type12AllLoaded(ModeType12Block* block);
+void Type12FindShown(ModeType12Block* block);
+// The notice dialog's InitStates (sub_82275010) and whether its card closed
+// and the closing animation is over (sub_82274DB8).
+void Type12DialogInitStates(guest::Guest& g, Type12Dialog* dialog);
+bool Type12DialogClosed(guest::Guest& g, Type12Dialog* dialog);
 
 }  // namespace game

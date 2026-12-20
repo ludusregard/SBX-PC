@@ -273,4 +273,13 @@ uint32_t TextFirstLine(UiMovie* movie, uint32_t id);
 uint32_t TextScrolls(UiMovie* movie, uint32_t id);
 uint32_t UiMovieConstruct(guest::Guest& g, uint32_t movie);  // sub_8211E380
 
+struct MovieNode;  // ui_movie_nodes.h
+
+// UiMovie::Update (sub_8211D4B8): `draw_only` only draws, else advances a
+// frame too; whether the movie still runs. UiMovie::ApplyTrack (sub_82585C40):
+// `t` 0 to 1 between the keys, either missing. Both wrapped by subtick.
+uint32_t UiMovieUpdate(guest::Guest& g, UiMovie* movie, bool draw_only);
+void UiMovieApplyTrack(guest::Guest& g, MovieNode* node, const MovieTrack* track,
+                       const MovieTrackKey* from, const MovieTrackKey* to, double t);
+
 }  // namespace game

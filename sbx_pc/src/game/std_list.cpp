@@ -1,11 +1,11 @@
-// The C++ library's std::list of pointers, PtrList (--native_std_list), and
+// The C++ library's std::list of pointers, PtrList, and
 // the allocation and length checks the game's containers share. operator new
 // and delete are still recompiled.
 
 #include "base/settings.h"
+#include "game/memory.h"
 #include "game/std_types.h"
 
-SBX_SETTING_BOOL(native_std_list, true, "Overrides", "Runtime", "std::list of pointers.");
 
 namespace {
 using game::PtrListConstruct;
@@ -20,9 +20,7 @@ using guest::u32_be;
 constexpr uint32_t kMaxSize = 0x3FFFFFFF;
 constexpr uint32_t kListTooLong = 0x82000D3C;  // "list<T> too long"
 
-bool On() { return SBX_GET(native_std_list); }
-
-void OperatorDelete(Guest& g, void* block) { g.Call(sub_8258C868, block); }
+void OperatorDelete(Guest& g, void* block) { game::memory::OperatorDelete(g, block); }
 
 PtrListNode* NewNode(Guest& g) {
   return At<PtrListNode>(game::PtrListAllocateNodes(g, 1));
@@ -72,21 +70,22 @@ uint32_t game::AllocateArray(Guest& g, uint32_t count, uint32_t size) {
     u32_be* error = At<u32_be>(frame.Local(80));
     error[1] = 0;
     error[0] = 0x82000CDC;  // bad_alloc's vtable
-    g.Call(sub_820912C8, error);
+    game::RaiseException(g, reinterpret_cast<game::Exception*>(error));
     error[0] = 0x82000CD0;  // exception's
   }
-  return g.Call(sub_8258C000, count * size);  // operator new
+  return memory::OperatorNew(g, count * size);  // operator new
 }
 
 void game::RaiseLogicError(Guest& g, const guest::StackFrame& frame, uint32_t message) {
   constexpr uint32_t kErrorVtable = 0x82000CF4;
   const uint32_t text = frame.Local(80);
   const uint32_t error = frame.Local(112);
-  g.Call(sub_82091AD8, text, message);  // std::string::string
-  g.Call(sub_82091A80, error, text);    // The error's constructor
-  g.Call(sub_820912C8);                 // exception::_Raise, of the error the constructor returned
+  game::ConstructString(g, At<game::String>(text), At<char>(message));  // std::string::string
+  game::LogicError* made =
+      game::ConstructRangeError(g, At<game::LogicError>(error), At<game::String>(text));  // The error's constructor
+  game::RaiseException(g, &made->base);  // exception::_Raise, of the error the constructor returned
   *At<u32_be>(error) = kErrorVtable;
-  g.Call(sub_820916C0, error);          // The error's destructor
+  game::DestroyLogicError(g, At<game::LogicError>(error));  // The error's destructor
   game::StringTidy(g, At<game::String>(text), true, 0);
 }
 
@@ -96,6 +95,13 @@ uint32_t game::PtrListAllocateNodes(Guest& g, uint32_t count) {
 
 void game::PtrListInsert(Guest& g, PtrList* list, PtrListNode* where, uint32_t value) {
   Insert(g, list, where, value);
+}
+
+PtrListIterator* game::PtrListErase(Guest& g, PtrListIterator* result, PtrList* list,
+                                    PtrListIterator where) {
+  result->list = where.list;
+  result->node = Erase(g, list, where.node);
+  return result;
 }
 
 void game::PtrListRemove(Guest& g, PtrList* list, const guest::u32_be* value) {
@@ -119,34 +125,22 @@ void PtrListConstruct(Guest& g, PtrList* list) {
 }  // namespace game
 
 // PtrList::AllocateNodes: r3 the count.
-extern "C" REX_FUNC(sub_820993A8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820993A8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820993A8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = game::PtrListAllocateNodes(g, ctx.r3.u32);
 }
 
 // PtrList::IncSize: r3 the list, r4 how many.
-extern "C" REX_FUNC(sub_82099A40) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82099A40(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82099A40) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   IncreaseSize(g, At<PtrList>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PtrList::PtrList: r3 the list. Returns it.
-extern "C" REX_FUNC(sub_82099420) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82099420(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82099420) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   PtrList* list = At<PtrList>(ctx.r3.u32);
   PtrListConstruct(g, list);
@@ -155,25 +149,17 @@ extern "C" REX_FUNC(sub_82099420) {
 
 // PtrList::Insert: r3 the list, r4 the node to put it before, r5 the
 // value's address.
-extern "C" REX_FUNC(sub_82099AE0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82099AE0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82099AE0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  Insert(g, At<PtrList>(ctx.r3.u32), At<PtrListNode>(ctx.r4.u32),
-         *At<guest::u32_be>(ctx.r5.u32));
+  game::PtrListInsert(g, At<PtrList>(ctx.r3.u32), At<PtrListNode>(ctx.r4.u32),
+                      *At<guest::u32_be>(ctx.r5.u32));
 }
 
 // PtrList::Remove: r3 the list, r4 the value's address. The original's
 // iterator checks, which trap only to log, are not kept.
-extern "C" REX_FUNC(sub_82099548) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82099548(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82099548) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::PtrListRemove(g, At<PtrList>(ctx.r3.u32), At<guest::u32_be>(ctx.r4.u32));
 }
@@ -181,18 +167,12 @@ extern "C" REX_FUNC(sub_82099548) {
 // PtrList::Erase: r3 the result iterator, r4 the list, r5 the iterator. The
 // original's checks of the iterator (no list, or at its list's head) trap only
 // to log and are not kept; the head is left alone either way.
-extern "C" REX_FUNC(sub_82118970) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82118970(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82118970) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  PtrListIterator* result = At<PtrListIterator>(ctx.r3.u32);
-  PtrList* list = At<PtrList>(ctx.r4.u32);
-  PtrList* iterator_list = At<PtrList>(uint32_t(ctx.r5.u64 >> 32));
-  PtrListNode* node = At<PtrListNode>(ctx.r5.u32);
-  result->list = iterator_list;
-  result->node = Erase(g, list, node);
-  ctx.r3.u64 = guest::AddressOf(result);
+  PtrListIterator where;
+  where.list = At<PtrList>(uint32_t(ctx.r5.u64 >> 32));
+  where.node = At<PtrListNode>(ctx.r5.u32);
+  ctx.r3.u64 = guest::AddressOf(
+      game::PtrListErase(g, At<PtrListIterator>(ctx.r3.u32), At<PtrList>(ctx.r4.u32), where));
 }

@@ -1,28 +1,33 @@
-// Native car scene (--native_scene): set-up, asset loads, updates, teardown,
+// Native car scene: set-up, asset loads, updates, teardown,
 // lighting and the cars' draws (CarScene::DrawObjects).
 
 #include "game/accessories.h"
+#include "debug/frame_state_diff.h"
 #include "game/scene.h"
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/car_models.h"
 #include "game/command_list.h"
 #include "game/course_scenery.h"
 #include "game/load_poll.h"
 #include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/model.h"
 #include "game/part_draws.h"
 #include "game/race_camera.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/render_services.h"
+#include "game/scene_loads.h"
 #include "game/scene_models.h"
 #include "game/vehicle.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "game/cameras.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 #include "subtick/tick_tags.h"
-
-SBX_SETTING_BOOL(native_scene, true, "Overrides", "Scene", "Scene set-up, loads and teardown.");
 
 namespace {
 using game::CarSceneLoadsDone;
@@ -53,7 +58,6 @@ using guest::u32_be;
 void ResetAssets(Guest& g, SceneAssets& a);
 void InitLighting(Guest& g, game::CarSceneLighting& l);
 
-bool On() { return SBX_GET(native_scene); }
 
 constexpr uint32_t kMemRelease = 0x8000;
 constexpr uint32_t kFirstSet = 0x826B2B20;  // Holds the first pool set's address.
@@ -78,7 +82,7 @@ void ConstructPart(Guest& g, PartModel& part) { (game::PartModelConstruct(g, &pa
 void DestroyPart(Guest& g, PartModel& part) { game::PartModelDestruct(g, &part); }
 void FreeSlot(Guest& g, LoadSlot& slot) { game::LoadSlotReleaseBuffer(g, &slot); }
 void FreePages(Guest& g, u32_be& pages) {
-  g.Call(sub_82292D70, uint32_t(pages), 0u, kMemRelease);  // VirtualFree
+  game::memory::FreeVirtual(g, uint32_t(pages), 0u, kMemRelease);  // VirtualFree
 }
 
 void ClearRecord(AssetRecord& record) {
@@ -170,7 +174,7 @@ void DeleteAll(Guest& g, PoolNodeList* list) {
 // Destructor with flags 0 (not freed), then the pages released.
 void FreePoolObject(Guest& g, PoolNode* object) {
   g.CallVirtual(object, guest::kDeletingDestructorSlot, 0);
-  g.Call(sub_82292D70, object, 0u, kMemRelease);  // VirtualFree
+  game::memory::FreeVirtual(g, AddressOf(object), 0u, kMemRelease);  // VirtualFree
 }
 
 ScenePoolSet* FirstSet() { return At<ScenePoolSet>(*At<u32_be>(kFirstSet)); }
@@ -238,8 +242,8 @@ void UpdateFirstSet(Guest& g) {
         FinishRelease(g, *set, i);
       }
     }
-    g.Call(sub_82292D70, FirstSet()->releases.address, 0u, kMemRelease);  // VirtualFree
-    g.Call(sub_82292D70, *At<u32_be>(kFirstSet), 0u, kMemRelease);  // VirtualFree
+    game::memory::FreeVirtual(g, FirstSet()->releases.address, 0u, kMemRelease);  // VirtualFree
+    game::memory::FreeVirtual(g, *At<u32_be>(kFirstSet), 0u, kMemRelease);  // VirtualFree
     *At<u32_be>(kFirstSet) = 0;
     return;
   }
@@ -285,7 +289,7 @@ void DestroyCarScene(Guest& g, CarScene& scene, bool free) {
   }
   DestroyAssets(g, &scene.assets);
   if (free) {
-    g.Call(sub_8258C868, &scene);  // operator delete
+    game::memory::OperatorDelete(g, &scene);  // operator delete
   }
 }
 
@@ -303,7 +307,7 @@ void UpdateCarScene(Guest& g) {
         }
         ReleaseAssets(g, &TheCarScene()->assets);
         DestroyCarScene(g, *TheCarScene(), false);
-        g.Call(sub_82292D70, TheCarScene(), 0u, kMemRelease);  // VirtualFree
+        game::memory::FreeVirtual(g, AddressOf(TheCarScene()), 0u, kMemRelease);  // VirtualFree
         *At<u32_be>(kCarScene) = 0;
       }
     } else {
@@ -375,7 +379,7 @@ void CreateCarScene(Guest& g) {
   constexpr uint32_t kMemCommit = 0x1000, kPageReadWrite = 4;
   constexpr uint32_t kDrawValueA = 0x825F1804, kDrawValueB = 0x825F1808;
   constexpr float kAccessoryScale = 0.0833333358f;  // The image's 0x82002FC8.
-  const uint32_t block = g.Call(sub_82292DD8, 0u, kSceneBytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  const uint32_t block = game::memory::AllocateVirtual(g, 0u, kSceneBytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
   *At<u32_be>(kCarScene) = block;
   if (block != 0) {
     ConstructCarScene(g, At<CarScene>(block));
@@ -391,7 +395,7 @@ void CreateCarScene(Guest& g) {
   scene->unknown_4996 = 0;
   scene->unknown_5000 = 0;
   scene->unknown_5004 = 0;
-  g.Call(sub_820D1F78);
+  game::PaintPaletteInit();
   game::AccessoriesCreate(g);
   guest::StackFrame frame(g.ctx, 128);
   Vector* scale = At<Vector>(frame.Local(80));
@@ -458,7 +462,7 @@ void ResetAssets(Guest& g, SceneAssets& a) {
 constexpr uint32_t kOnFileLoaded = 0x820C5088;  // CarScene::OnFileLoaded
 
 void MakeListedXpr(Guest& g, XPR& xpr, XPRList& list, uint32_t file) {
-  g.Call(sub_8257C880, &xpr, file);  // XPR::Create
+  texture_library::CreateXpr(g, &xpr, file);  // XPR::Create
   g.CallVirtual(&list, game::XPRList::kSetSlot, 0, &xpr);  // Insert at 0.
 }
 
@@ -486,7 +490,7 @@ void OnFileLoaded(Guest& g, uint32_t request, uint32_t file, CarScene& scene) {
     done(slot);
   };
   if (Is(a.slot_0, request)) {
-    g.Call(sub_8257C880, &a.xpr_24, file);  // XPR::Create
+    texture_library::CreateXpr(g, &a.xpr_24, file);  // XPR::Create
     done(a.slot_0);
     return;
   }
@@ -572,7 +576,7 @@ void OnFileLoaded(Guest& g, uint32_t request, uint32_t file, CarScene& scene) {
 // The C runtime's cos, recompiled.
 float Cosine(Guest& g, double angle) {
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E218);  // cos
+  g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);  // cos
   g.ctx.fpscr.disableFlushMode();
   return float(g.ctx.f1.f64);
 }
@@ -654,7 +658,7 @@ void SetShadowView(Guest& g, CarScene* scene, const Vector* direction, double di
   identity->forward = Vec(0.0f, 0.0f, 1.0f, 0.0f);
   identity->position = Vec(0.0f, 0.0f, 0.0f, 1.0f);
   game::vu::Store(scene->shadow_direction, unit);
-  g.Call(sub_8258CB90, &scene->shadow_view, identity, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(&scene->shadow_view), AddressOf(identity), 64u);  // memcpy
   game::vu::ScalarFloats(g);
   const double back = -distance;
   const Vector& d = scene->shadow_direction;
@@ -667,11 +671,7 @@ void SetShadowView(Guest& g, CarScene* scene, const Vector* direction, double di
 void game::CarSceneStartTeardown(Guest& g) { StartTeardown(g); }
 
 #define SBX_SCENE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!On()) {                   \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);
 
 namespace game {
@@ -679,14 +679,14 @@ namespace game {
 }  // namespace game
 
 // sub_820C4DB0: r3 the requested model set.
-extern "C" REX_FUNC(sub_820C4DB0) {
+extern "C" GUEST_FUNC(sub_820C4DB0) {
   SBX_SCENE_FALLBACK(sub_820C4DB0)
   ctx.r3.u64 = CarDrawModelSet(ctx.r3.u32);
 }
 
 // sub_820C4CB0: r3 a car scene's +5024 (its current pass), r4 the
 // direction, f1 the distance.
-extern "C" REX_FUNC(sub_820C4CB0) {
+extern "C" GUEST_FUNC(sub_820C4CB0) {
   SBX_SCENE_FALLBACK(sub_820C4CB0)
   constexpr uint32_t kCurrentPassOffset = 5024;
   SetShadowView(g, At<CarScene>(ctx.r3.u32 - kCurrentPassOffset), At<Vector>(ctx.r4.u32),
@@ -697,7 +697,7 @@ namespace game {
 
 // CarScene::GetTga: the 20-byte TGA header and the pixels' address.
 void CarSceneGetTga(Guest& g, CarScene& scene, uint32_t header, u32_be* pixels) {
-  g.Call(sub_8258CB90, header, &scene.assets.record_928, uint32_t(sizeof(AssetRecord)));  // memcpy
+  renderer::Memcpy(g, header, AddressOf(&scene.assets.record_928), uint32_t(sizeof(AssetRecord)));  // memcpy
   *pixels = scene.assets.pages_948;
 }
 
@@ -807,21 +807,25 @@ bool CarSceneLoadsDone(Guest& g, CarScene& scene) {
 }  // namespace game
 
 // SceneSetUp::SceneSetUp
-extern "C" REX_FUNC(sub_820D0AE0) {
+extern "C" GUEST_FUNC(sub_820D0AE0) {
   SBX_SCENE_FALLBACK(sub_820D0AE0)
   SceneSetUp* setup = At<SceneSetUp>(ctx.r3.u32);
   setup->unknown_36[0] = 0;
   setup->unknown_36[1] = 0;
 }
 
-// FreePagesIn: r3 a word holding pages.
-extern "C" REX_FUNC(sub_820D0750) {
+// FreePagesIn: the pages a word holds freed.
+void game::FreePagesIn(Guest& g, const u32_be* pages) {
+  game::memory::FreeVirtual(g, uint32_t(*pages), 0u, kMemRelease);  // VirtualFree
+}
+
+extern "C" GUEST_FUNC(sub_820D0750) {
   SBX_SCENE_FALLBACK(sub_820D0750)
-  g.Call(sub_82292D70, *At<u32_be>(ctx.r3.u32), 0u, kMemRelease);  // VirtualFree
+  game::FreePagesIn(g, At<u32_be>(ctx.r3.u32));
 }
 
 // SceneAssets::SceneAssets
-extern "C" REX_FUNC(sub_820C4E00) {
+extern "C" GUEST_FUNC(sub_820C4E00) {
   SBX_SCENE_FALLBACK(sub_820C4E00)
   const uint32_t address = ctx.r3.u32;
   ConstructAssets(g, At<SceneAssets>(address));
@@ -829,7 +833,7 @@ extern "C" REX_FUNC(sub_820C4E00) {
 }
 
 // CarScene::CarScene
-extern "C" REX_FUNC(sub_820C8760) {
+extern "C" GUEST_FUNC(sub_820C8760) {
   SBX_SCENE_FALLBACK(sub_820C8760)
   const uint32_t address = ctx.r3.u32;
   ConstructCarScene(g, At<CarScene>(address));
@@ -837,153 +841,150 @@ extern "C" REX_FUNC(sub_820C8760) {
 }
 
 // CarScene::Create
-extern "C" REX_FUNC(sub_820C8808) {
+void game::CarSceneCreate(Guest& g) { CreateCarScene(g); }
+
+extern "C" GUEST_FUNC(sub_820C8808) {
   SBX_SCENE_FALLBACK(sub_820C8808)
-  CreateCarScene(g);
+  game::CarSceneCreate(g);
 }
 
 // List::~List
-extern "C" REX_FUNC(sub_82579750) {
+extern "C" GUEST_FUNC(sub_82579750) {
   SBX_SCENE_FALLBACK(sub_82579750)
   DeleteAll(g, At<PoolNodeList>(ctx.r3.u32));
 }
 
 // List::DeleteAll
-extern "C" REX_FUNC(sub_825795A8) {
+extern "C" GUEST_FUNC(sub_825795A8) {
   SBX_SCENE_FALLBACK(sub_825795A8)
   DeleteAll(g, At<PoolNodeList>(ctx.r3.u32));
 }
 
 // SceneAssets::~SceneAssets
-extern "C" REX_FUNC(sub_820C4F58) {
+extern "C" GUEST_FUNC(sub_820C4F58) {
   SBX_SCENE_FALLBACK(sub_820C4F58)
   DestroyAssets(g, At<SceneAssets>(ctx.r3.u32));
 }
 
 // SceneAssets::Release
-extern "C" REX_FUNC(sub_820C4A80) {
+extern "C" GUEST_FUNC(sub_820C4A80) {
   SBX_SCENE_FALLBACK(sub_820C4A80)
   ReleaseAssets(g, At<SceneAssets>(ctx.r3.u32));
 }
 
 // ScenePools::StartTeardownA
-extern "C" REX_FUNC(sub_820C3A90) {
+extern "C" GUEST_FUNC(sub_820C3A90) {
   SBX_SCENE_FALLBACK(sub_820C3A90)
   StartFirstSetTeardown();
 }
 
 // CarScene::StartTeardown
-extern "C" REX_FUNC(sub_820C4B80) {
+extern "C" GUEST_FUNC(sub_820C4B80) {
   SBX_SCENE_FALLBACK(sub_820C4B80)
   StartTeardown(g);
 }
 
 // ScenePools::DestroyA
-extern "C" REX_FUNC(sub_820C3B08) {
+extern "C" GUEST_FUNC(sub_820C3B08) {
   SBX_SCENE_FALLBACK(sub_820C3B08)
   DestroyFirstSet(g, *At<ScenePoolSet>(ctx.r3.u32));
 }
 
 // ScenePools::UpdateA
-extern "C" REX_FUNC(sub_820C3BB0) {
+extern "C" GUEST_FUNC(sub_820C3BB0) {
   SBX_SCENE_FALLBACK(sub_820C3BB0)
   UpdateFirstSet(g);
 }
 
 // ScenePools::DestroyB
-extern "C" REX_FUNC(sub_820C5768) {
+extern "C" GUEST_FUNC(sub_820C5768) {
   SBX_SCENE_FALLBACK(sub_820C5768)
   DestroySecondSet(g, *At<CarScene>(ctx.r3.u32));
 }
 
 // CarScene::GetTga
-extern "C" REX_FUNC(sub_820C4C60) {
+extern "C" GUEST_FUNC(sub_820C4C60) {
   SBX_SCENE_FALLBACK(sub_820C4C60)
   const uint32_t header = ctx.r4.u32;
   CarSceneGetTga(g, *At<CarScene>(ctx.r3.u32), header, At<u32_be>(ctx.r5.u32));
 }
 
 // CarScene::SetInteriorWord
-extern "C" REX_FUNC(sub_820C8708) {
+void game::CarSceneSetInteriorWord(CarScene* scene, uint32_t word) {
+  SetInteriorWord(*scene, word);
+}
+
+extern "C" GUEST_FUNC(sub_820C8708) {
   SBX_SCENE_FALLBACK(sub_820C8708)
-  SetInteriorWord(*At<CarScene>(ctx.r3.u32), ctx.r4.u32);
+  game::CarSceneSetInteriorWord(At<CarScene>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CarScene::~CarScene: r4 bit 0 frees.
-extern "C" REX_FUNC(sub_820C8EB0) {
+extern "C" GUEST_FUNC(sub_820C8EB0) {
   SBX_SCENE_FALLBACK(sub_820C8EB0)
   const uint32_t address = ctx.r3.u32;
   DestroyCarScene(g, *At<CarScene>(address), (ctx.r4.u32 & 1) != 0);
   ctx.r3.u64 = address;
 }
 
-// CarScene::Update: called from frame_state_diff.cpp's wrapper.
-void hooks::NativeScene_CarSceneUpdate(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820C93A8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  UpdateCarScene(g);
-}
+// CarScene::Update
+void game::CarSceneUpdate(Guest& g) { UpdateCarScene(g); }
 
 // SceneAssets::Reset
-extern "C" REX_FUNC(sub_820C4880) {
+extern "C" GUEST_FUNC(sub_820C4880) {
   SBX_SCENE_FALLBACK(sub_820C4880)
   ResetAssets(g, *At<SceneAssets>(ctx.r3.u32));
 }
 
 // CarScene::LoadAssets
-extern "C" REX_FUNC(sub_820C88F8) {
+extern "C" GUEST_FUNC(sub_820C88F8) {
   SBX_SCENE_FALLBACK(sub_820C88F8)
   CarSceneLoadAssets(g, *At<CarScene>(ctx.r3.u32));
 }
 
 // CarScene::OnFileLoaded: r3 the request, r4 the file, r6 the scene.
-extern "C" REX_FUNC(sub_820C5088) {
+extern "C" GUEST_FUNC(sub_820C5088) {
   SBX_SCENE_FALLBACK(sub_820C5088)
   OnFileLoaded(g, ctx.r3.u32, ctx.r4.u32, *At<CarScene>(ctx.r6.u32));
 }
 
 // CarScene::LoadsDone
-extern "C" REX_FUNC(sub_820C5550) {
+extern "C" GUEST_FUNC(sub_820C5550) {
   SBX_SCENE_FALLBACK(sub_820C5550)
   ctx.r3.u64 = CarSceneLoadsDone(g, *At<CarScene>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // CarScene::InitLighting: r3 the scene's lighting (+5200).
-extern "C" REX_FUNC(sub_820C82E0) {
+extern "C" GUEST_FUNC(sub_820C82E0) {
   SBX_SCENE_FALLBACK(sub_820C82E0)
   InitLighting(g, *At<game::CarSceneLighting>(ctx.r3.u32));
 }
 
 // A part model's brightening: r3 the model, r4 a shape, f1 the factor.
-extern "C" REX_FUNC(sub_820D16B0) {
+extern "C" GUEST_FUNC(sub_820D16B0) {
   SBX_SCENE_FALLBACK(sub_820D16B0)
   ScaleMaterials(g, At<game::Model>(ctx.r3.u32), ctx.r4.u32, float(ctx.f1.f64));
 }
 
 // PoolNode's deleting destructor (vtable 0x82069A90): r4 the flags.
-extern "C" REX_FUNC(sub_82579758) {
+extern "C" GUEST_FUNC(sub_82579758) {
   SBX_SCENE_FALLBACK(sub_82579758)
   const uint32_t node = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
-  g.Call(sub_82579678, node);  // PoolNode::~PoolNode
+  game::PoolNodeDestroy(At<PoolNode>(node));  // PoolNode::~PoolNode
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, node);  // operator delete
+    game::memory::OperatorDelete(g, node);  // operator delete
   }
   ctx.r3.u64 = node;
 }
 
 // --- CarScene::DrawStage (from GarageStage::Step) ---
 
-namespace {
-
 // CarScene::DrawStage (sub_820C8238): in the front end (model set a), with
 // `draw` set, the world matrix's position cleared to the origin and every
 // shape of the scene's stage model (assets' part at +4096) drawn with it in
 // camera pass 0.
-void CarSceneDrawStage(Guest& g, CarScene* scene, game::Matrix* world, bool draw) {
+void game::CarSceneDrawStage(Guest& g, CarScene* scene, game::Matrix* world, bool draw) {
   if (!draw || scene->model_set != 0) {
     return;
   }
@@ -998,12 +999,11 @@ void CarSceneDrawStage(Guest& g, CarScene* scene, game::Matrix* world, bool draw
   }
 }
 
-}  // namespace
-
 // CarScene::DrawStage: r3 the car scene, r4 the world matrix, r5 whether to draw.
-extern "C" REX_FUNC(sub_820C8238) {
+extern "C" GUEST_FUNC(sub_820C8238) {
   SBX_SCENE_FALLBACK(sub_820C8238)
-  CarSceneDrawStage(g, At<CarScene>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32), ctx.r5.s32 != 0);
+  game::CarSceneDrawStage(g, At<CarScene>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32),
+                          ctx.r5.s32 != 0);
 }
 
 // --- CarScene::DrawObjects (from Race::DrawStep, the garage and the menus' car views) ---
@@ -1290,7 +1290,7 @@ void PutGroundPlane(Guest& g, uint32_t constant, const Vector* up, float height)
 // The car's position: the origin through a copy of its transform (made by
 // memcpy, as the original does).
 void CarPosition(Guest& g, SceneModel* model, Matrix* copy, Vector* position) {
-  g.Call(sub_8258CB90, copy, &model->transform, uint32_t(sizeof(Matrix)));  // memcpy
+  renderer::Memcpy(g, AddressOf(copy), AddressOf(&model->transform), uint32_t(sizeof(Matrix)));  // memcpy
   *position = Vec(0.0f, 0.0f, 0.0f, 1.0f);
   game::VectorTransform(g, position, copy, position);
 }
@@ -1306,11 +1306,11 @@ void DrawFrontEndShadows(Guest& g, CarScene* scene, DrawObjectsFrame* f) {
     *At<u32_be>(kSharedEnvironmentTexture) = 0;
   }
   for (int i = 0; i < kCameraPassCount; i++) {
-    g.Call(sub_820A0B40, PassAt(uint32_t(i)));  // CameraPass::Disable (wrapped)
+    debug::CameraPassDisable(g, PassAt(uint32_t(i)));  // CameraPass::Disable (wrapped)
   }
-  g.Call(sub_820AA160);  // CameraPasses::EnableForView (wrapped)
-  g.Call(sub_8209F998);  // CameraPasses::RecordBegins (wrapped)
-  g.Call(sub_8209F9F8);  // CameraPasses::RecordEnds (wrapped)
+  debug::FrameStateDiff_EnableCameraPassesForView(g);  // CameraPasses::EnableForView (wrapped)
+  debug::FrameStateDiff_RecordCameraPassBegins(g);
+  debug::CameraPassesRecordEnds(g);  // CameraPasses::RecordEnds (wrapped)
 
   f->direction = *At<Vector>(kSunDirections);
   game::vu::VectorFloats(g);
@@ -1385,7 +1385,7 @@ void DrawHeadlights(Guest& g, CarScene* scene, const ProjectorPassSet& set, Scen
                     DrawObjectsFrame* f) {
   game::SceneModelBeam(&f->beam, model);
   f->light_offset = scene->lighting.vectors[8];
-  g.Call(sub_8258CB90, &f->car, &model->transform, uint32_t(sizeof(Matrix)));  // memcpy
+  renderer::Memcpy(g, AddressOf(&f->car), AddressOf(&model->transform), uint32_t(sizeof(Matrix)));  // memcpy
   f->light_up = Vec(0.0f, 1.0f, 0.0f, 0.0f);
   game::VectorTransform(g, &f->light_position, &f->car, &f->light_offset);
   f->car.position = Vec(0.0f, 0.0f, 0.0f, 0.0f);  // The rotation only, from here.
@@ -1600,7 +1600,7 @@ void SetCarLights(Guest& g, CarScene* scene, int32_t car_index, int32_t count, D
     if (slot >= kLights) {
       return;
     }
-    g.Call(sub_8258CB90, &f->car, &other->transform, uint32_t(sizeof(Matrix)));  // memcpy
+    renderer::Memcpy(g, AddressOf(&f->car), AddressOf(&other->transform), uint32_t(sizeof(Matrix)));  // memcpy
     game::VectorTransform(g, &f->other_light_position, &f->car, &f->other_light_offset);
     f->car.position = Vec(0.0f, 0.0f, 0.0f, 0.0f);
     game::VectorTransform(g, &f->other_beam, &f->car, &f->other_beam_out);
@@ -1664,7 +1664,7 @@ void DrawCar(Guest& g, CarScene* scene, SceneModel* car, int32_t index, uint32_t
       break;
   }
   scene->draw_options = draw_options;
-  g.Call(sub_820DA930, car);  // Car::DrawUpdate (wrapped)
+  subtick::PerFrameLogic_CarDrawUpdate(g, AddressOf(car));  // Car::DrawUpdate (wrapped)
   scene->draw_options = options;
   *At<u32_be>(kDrawKind) = scene->saved_draw_kind;
   *At<u32_be>(kGroup1Key) = scene->saved_group1_key;
@@ -1686,7 +1686,8 @@ void DrawCars(Guest& g, CarScene* scene, bool race, DrawObjectsFrame* f) {
     if (!race) {
       set_ups = *At<u32_be>(kGameMode) == kMode8 ? kMode8DrawSetUp : kFrontEndDrawSetUp;
     }
-    g.Call(sub_8258CB90, &scene->current_pass, set_ups + v * kDrawSetUpBytes, kDrawSetUpBytes);  // memcpy
+    renderer::Memcpy(g, AddressOf(&scene->current_pass), set_ups + v * kDrawSetUpBytes,
+                     kDrawSetUpBytes);  // memcpy
     CameraPass* pass = CurrentPass(scene);
     if (pass == nullptr) {
       continue;
@@ -1745,20 +1746,9 @@ bool CarSceneDrawObjects(Guest& g, CarScene* scene, const Matrix* world) {
 
 }  // namespace
 
-// CarScene::DrawObjects: called from frame_state_diff.cpp's wrapper. r3 the
-// car scene, r4 a world matrix or 0. r3 is left as the original leaves it
-// (camera pass 0's view-projection, from the last copy; the scene when torn
-// down): a menu handler (sub_8222C840) returns it as its own result.
-void hooks::NativeScene_DrawObjects(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820C5BA0(ctx, base);
-    return;
+uint32_t game::CarSceneDrawObjects(Guest& g, CarScene* scene, const Matrix* world) {
+  if (::CarSceneDrawObjects(g, scene, world)) {
+    return AddressOf(&PassAt(0)->view_projection);
   }
-  Guest g(ctx, base);
-  const uint32_t scene = ctx.r3.u32;
-  if (CarSceneDrawObjects(g, At<CarScene>(scene), At<game::Matrix>(ctx.r4.u32))) {
-    ctx.r3.u64 = AddressOf(&PassAt(0)->view_projection);
-  } else {
-    ctx.r3.u64 = scene;
-  }
+  return AddressOf(scene);
 }

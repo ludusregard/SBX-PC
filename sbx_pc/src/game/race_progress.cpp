@@ -1,8 +1,10 @@
-// Race progress (--native_race_states): the per-racer checks the race tick
+// Race progress: the per-racer checks the race tick
 // runs (route, time, laps, hits, finish, SP, item, rank) and their set-up.
 
 #include "base/float_convert.h"
 #include "game/ai_drivers.h"
+#include "game/memory.h"
+#include "game/race_setup.h"
 #include "game/race_states.h"
 
 #include "base/settings.h"
@@ -12,6 +14,7 @@
 #include "game/track_route.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
 
 #include <bit>
 #include <cmath>
@@ -19,7 +22,6 @@
 
 #include <simde/x86/sse4.1.h>
 
-SBX_SETTING_DECLARE(bool, native_race_states);
 
 namespace game::race_states {
 
@@ -103,8 +105,7 @@ Vehicle* RacerVehicle(const ProgressEntry& slot) { return VehicleGet(slot.racer-
 
 // Vehicle::GetSpeedKmh (recompiled)
 double SpeedKmh(Guest& g, Vehicle* vehicle) {
-  g.Call(sub_820BFF60, vehicle);
-  return g.ctx.f1.f64;
+  return double(game::VehicleSpeedKmh(g, vehicle));
 }
 
 bool LinksAheadTo(const Section* section, int32_t target) {
@@ -259,7 +260,7 @@ bool MapToSection(Guest& g, int32_t section, Place* place) {
 }
 
 RaceProgress* CreateProgress(Guest& g) {
-  const uint32_t block = g.Call(sub_8258C000, uint32_t(sizeof(RaceProgress)));  // operator new
+  const uint32_t block = memory::OperatorNew(g, uint32_t(sizeof(RaceProgress)));  // operator new
   RaceProgress* progress = At<RaceProgress>(block);
   if (progress != nullptr) {
     for (RaceEntryPart& result : progress->entry.parts) {
@@ -501,8 +502,8 @@ RaceCheck CheckLap(Guest& g, RaceProgress* progress, int32_t racer) {
   guest::StackFrame frame(g.ctx, 480);
   const uint32_t made = frame.Local(288);
   const uint32_t route = frame.Local(96);
-  const uint32_t copied = g.Call(sub_821000A0, made, int32_t(progress->Route().course));
-  g.Call(sub_8258CB90, route, copied, 184u);  // memcpy
+  const uint32_t copied = AddressOf(game::race_setup::CourseRoutesGet(g, made, int32_t(progress->Route().course)));
+  renderer::Memcpy(g, route, copied, 184u);  // memcpy
   RaceEntryPart& result = progress->Result(racer);
   LapRecord& laps = *LapsOf(progress, result);
   const uint32_t next = laps.count + 1;
@@ -791,9 +792,9 @@ void StartRoute(Guest& g, RaceStates* states) {
     guest::StackFrame frame(g.ctx, 496);
     const uint32_t made = frame.Local(288);
     const uint32_t route = frame.Local(96);
-    const uint32_t copied =
-        g.Call(sub_821000A0, made, int32_t(states->progress->Route().course));  // CourseRoutes::Get
-    g.Call(sub_8258CB90, route, copied, 184u);  // memcpy
+    const uint32_t copied = AddressOf(game::race_setup::CourseRoutesGet(
+        g, made, int32_t(states->progress->Route().course)));  // CourseRoutes::Get
+    renderer::Memcpy(g, route, copied, 184u);  // memcpy
     states->progress->start = *At<Place>(route);
   }
   SetStarts(states->progress);
@@ -996,7 +997,8 @@ void RouteDistance(Guest& g, RaceProgress* progress, int32_t course_route) {
   guest::StackFrame frame(g.ctx, 656);
   const uint32_t made = frame.Local(368);
   const uint32_t copy = frame.Local(176);
-  g.Call(sub_8258CB90, copy, g.Call(sub_821000A0, made, course_route), uint32_t(sizeof(CourseRouteEntry)));  // CourseRoutes::Get, memcpy
+  renderer::Memcpy(g, copy, guest::AddressOf(game::race_setup::CourseRoutesGet(g, made, course_route)),
+                   uint32_t(sizeof(CourseRouteEntry)));  // CourseRoutes::Get, memcpy
   CourseRouteEntry* route = At<CourseRouteEntry>(copy);
   const Place start = route->places[0];
   const int16_t end = LastPlace(*route).section;
@@ -1080,42 +1082,40 @@ void StoreCheck(PPCContext& ctx, uint32_t out, RaceCheck check) {
 }  // namespace
 
 #define SBX_RACE_PROGRESS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!SBX_GET(native_race_states)) {    \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 // Time::Add: [r3] + [r4].
-extern "C" REX_FUNC(sub_820FF5A8) {
+extern "C" GUEST_FUNC(sub_820FF5A8) {
   SBX_RACE_PROGRESS_FALLBACK(sub_820FF5A8)
   ctx.r3.u64 = rs::TimeAdd(g, *At<u32_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // Time::Sub: [r3] - [r4].
-extern "C" REX_FUNC(sub_821600F8) {
+extern "C" GUEST_FUNC(sub_821600F8) {
   SBX_RACE_PROGRESS_FALLBACK(sub_821600F8)
   ctx.r3.u64 = rs::TimeSub(g, *At<u32_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // Time::Greater: [r3] > [r4].
-extern "C" REX_FUNC(sub_820FF7D0) {
+extern "C" GUEST_FUNC(sub_820FF7D0) {
   SBX_RACE_PROGRESS_FALLBACK(sub_820FF7D0)
   ctx.r3.u64 = rs::TimeGreater(*At<u32_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Time::Clamp: 0 to 99:59.999, the words at 0x820068BC and 0x820068C0.
-extern "C" REX_FUNC(sub_820FF8E0) {
-  SBX_RACE_PROGRESS_FALLBACK(sub_820FF8E0)
-  const uint32_t time = ctx.r3.u32;
+uint32_t game::TimeClamp(uint32_t time) {
   const uint32_t least = *At<u32_be>(0x820068BC);
   const uint32_t most = *At<u32_be>(0x820068C0);
-  ctx.r3.u64 = rs::TimeLess(time, least) ? least : rs::TimeGreater(time, most) ? most : time;
+  return rs::TimeLess(time, least) ? least : rs::TimeGreater(time, most) ? most : time;
+}
+extern "C" GUEST_FUNC(sub_820FF8E0) {
+  SBX_RACE_PROGRESS_FALLBACK(sub_820FF8E0)
+  ctx.r3.u64 = game::TimeClamp(ctx.r3.u32);
 }
 
 // RoutePosition::NotAfter
-extern "C" REX_FUNC(sub_82160170) {
+extern "C" GUEST_FUNC(sub_82160170) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82160170)
   ctx.r3.u64 = rs::PlaceNotAfter(*At<game::track_route::Place>(ctx.r3.u32),
                                  *At<game::track_route::Place>(ctx.r4.u32))
@@ -1124,19 +1124,19 @@ extern "C" REX_FUNC(sub_82160170) {
 }
 
 // RouteSections::Before
-extern "C" REX_FUNC(sub_82160D18) {
+extern "C" GUEST_FUNC(sub_82160D18) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82160D18)
   ctx.r3.u64 = uint64_t(int64_t(rs::SectionBefore(int32_t(ctx.r3.u32), int32_t(ctx.r4.u32))));
 }
 
 // RouteSections::Beside
-extern "C" REX_FUNC(sub_82160E20) {
+extern "C" GUEST_FUNC(sub_82160E20) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82160E20)
   ctx.r3.u64 = rs::SectionBeside(int32_t(ctx.r3.u32), int32_t(ctx.r4.u32)) ? 1 : 0;
 }
 
 // RouteSections::Join: r5 and r6 the links out.
-extern "C" REX_FUNC(sub_82160EA8) {
+extern "C" GUEST_FUNC(sub_82160EA8) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82160EA8)
   int32_t link = 0;
   int32_t joined = 0;
@@ -1147,38 +1147,38 @@ extern "C" REX_FUNC(sub_82160EA8) {
 }
 
 // RoutePosition::MapToSection
-extern "C" REX_FUNC(sub_82161800) {
+extern "C" GUEST_FUNC(sub_82161800) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82161800)
   ctx.r3.u64 =
       rs::MapToSection(g, int32_t(ctx.r3.u32), At<game::track_route::Place>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // RaceProgress::Create: stored at [0x826C7D90].
-extern "C" REX_FUNC(sub_82167748) {
+extern "C" GUEST_FUNC(sub_82167748) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82167748)
   ctx.r3.u64 = guest::AddressOf(rs::CreateProgress(g));
 }
 
 // RaceProgress::Reset
-extern "C" REX_FUNC(sub_821627B0) {
+extern "C" GUEST_FUNC(sub_821627B0) {
   SBX_RACE_PROGRESS_FALLBACK(sub_821627B0)
   rs::ResetProgress(g, At<RaceProgress>(ctx.r3.u32));
 }
 
 // RaceProgress::SetChecks: r6 the stage's word +4.
-extern "C" REX_FUNC(sub_82162888) {
+extern "C" GUEST_FUNC(sub_82162888) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82162888)
   rs::SetChecks(At<RaceProgress>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
 }
 
 // RaceProgress::ReleaseRacers
-extern "C" REX_FUNC(sub_82161310) {
+extern "C" GUEST_FUNC(sub_82161310) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82161310)
   rs::ReleaseRacers(g, At<RaceProgress>(ctx.r3.u32));
 }
 
 // RaceProgress::TickFraction
-extern "C" REX_FUNC(sub_82160FE8) {
+extern "C" GUEST_FUNC(sub_82160FE8) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82160FE8)
   u32_be* word = At<u32_be>(ctx.r5.u32);
   uint32_t time = *word;
@@ -1188,10 +1188,10 @@ extern "C" REX_FUNC(sub_82160FE8) {
 
 // Per-racer checks: r3 the two-word answer, r4 the progress, r5 the racer.
 #define SBX_RACER_CHECK(address, function)                                                  \
-  extern "C" REX_FUNC(address) {                                                            \
+  extern "C" GUEST_FUNC(address) {                                                          \
     SBX_RACE_PROGRESS_FALLBACK(address)                                                     \
     const uint32_t out = ctx.r3.u32;                                                        \
-    StoreCheck(ctx, out, function(g, At<RaceProgress>(ctx.r4.u32), int32_t(ctx.r5.u32))); \
+    StoreCheck(ctx, out, function(g, At<RaceProgress>(ctx.r4.u32), int32_t(ctx.r5.u32)));   \
   }
 SBX_RACER_CHECK(sub_82161B20, rs::FollowRoute)  // RaceProgress::FollowRoute
 SBX_RACER_CHECK(sub_82160CB0, rs::CountTime)    // RaceProgress::CountTime
@@ -1202,33 +1202,33 @@ SBX_RACER_CHECK(sub_821620F8, rs::Damage)       // RaceProgress::Damage
 #undef SBX_RACER_CHECK
 
 // RaceProgress::DrainSp
-extern "C" REX_FUNC(sub_82162F70) {
+extern "C" GUEST_FUNC(sub_82162F70) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82162F70)
   const uint32_t out = ctx.r3.u32;
   StoreCheck(ctx, out, rs::DrainSp(g, At<RaceProgress>(ctx.r4.u32)));
 }
 
 // RaceProgress::CheckItem
-extern "C" REX_FUNC(sub_821632B8) {
+extern "C" GUEST_FUNC(sub_821632B8) {
   SBX_RACE_PROGRESS_FALLBACK(sub_821632B8)
   const uint32_t out = ctx.r3.u32;
   StoreCheck(ctx, out, rs::CheckItem(g, At<RaceProgress>(ctx.r4.u32)));
 }
 
 // RaceProgress::StartRoute
-extern "C" REX_FUNC(sub_821614A0) {
+extern "C" GUEST_FUNC(sub_821614A0) {
   SBX_RACE_PROGRESS_FALLBACK(sub_821614A0)
   rs::StartRoute(g, At<game::RaceStates>(ctx.r3.u32));
 }
 
 // RaceProgress::RouteDistance
-extern "C" REX_FUNC(sub_821601D8) {
+extern "C" GUEST_FUNC(sub_821601D8) {
   SBX_RACE_PROGRESS_FALLBACK(sub_821601D8)
   rs::RouteDistance(g, At<RaceProgress>(ctx.r3.u32), int32_t(ctx.r4.u32));
 }
 
 // RaceProgress::Rank
-extern "C" REX_FUNC(sub_82160C28) {
+extern "C" GUEST_FUNC(sub_82160C28) {
   SBX_RACE_PROGRESS_FALLBACK(sub_82160C28)
   rs::Rank(g, At<RaceProgress>(ctx.r3.u32));
 }

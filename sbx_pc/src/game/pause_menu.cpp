@@ -1,4 +1,4 @@
-// The race's pause menu (PauseMenu, UI movie 4; --native_race_screens): a
+// The race's pause menu (PauseMenu, UI movie 4): a
 // list of up to six items by the pause's kind, the HUD (game config), volume
 // and controller adjustment pages, the confirm dialog and the answer the race
 // HUD machine reads. The pages store into player 0's save options directly.
@@ -6,6 +6,8 @@
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/front_end_movies.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
 #include "game/options_pages.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
@@ -15,11 +17,11 @@
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
+#include "game/xapi.h"
 
 #include <cmath>
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -28,7 +30,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // [each] the object.
 constexpr uint32_t kPauseMenu = 0x826C7F78;
@@ -127,14 +128,14 @@ int32_t Moved() { return int32_t(uint32_t(List()->unknown_24[0])); }
 int32_t Side() { return int32_t(uint32_t(List()->unknown_24[1])); }
 
 void Go(int32_t page, int32_t step, int32_t after) { ScreenPagesGo(Pages(), page, step, after); }
-void PlaySound(Guest& g, uint32_t sound) { g.Call(sub_82110318, sound); }  // MenuSound::Play
+void PlaySound(Guest& g, uint32_t sound) { PlayMenuCue(g, sound); }  // MenuSound::Play
 void SetSelection(Guest& g, uint32_t row) {
-  g.Call(sub_822099C8, List(), row);  // MenuList::SetSelection
+  game::MenuListSetSelection(List(), row);  // MenuList::SetSelection
 }
 
 void SetVolumes(Guest& g, int32_t effects, int32_t music) {
-  g.Call(sub_821B80C8, uint32_t(int8_t(effects)));  // SoundOptions::SetEffectsVolume
-  g.Call(sub_821B8198, uint32_t(int8_t(music)));    // SoundOptions::SetMusicVolume
+  SetEffectsVolumeSetting(g, uint32_t(int8_t(effects)));  // SoundOptions::SetEffectsVolume
+  SetMusicVolumeSetting(g, uint32_t(int8_t(music)));      // SoundOptions::SetMusicVolume
 }
 
 // The bound on each side, as the game compares (a NaN is kept).
@@ -246,7 +247,7 @@ void ShowItems(Guest& g) {
     const int32_t id = ItemId(Data()->kind, uint32_t(i));
     const int32_t child = group->first_child + i;
     if (id != -1 && i < int32_t(kItemsPerKind)) {
-      g.Call(sub_8211C3C8, movie, kItemScene, child, kItemString + id, 0u, 0u, 0u, 0u);  // UiMovie::SetText
+      UiMovieSetText(g, At<UiMovie>(movie), kItemScene, child, kItemString + id, 0u, 0u, 0u, 0u);
     } else {
       FindNode(movie, kItemScene, child)->visible = 0;
     }
@@ -258,7 +259,7 @@ void ColorItems(Guest& g) {
   const uint32_t movie = Movie();
   MovieGroup* group = FindGroup(movie, kItemScene, 0);
   for (int32_t i = 0; i < group->child_count; i++) {
-    const bool enabled = g.Call(sub_822099B8, List(), i) != 0;  // MenuList::IsEnabled
+    const bool enabled = game::MenuListIsEnabled(List(), i) != 0;  // MenuList::IsEnabled
     MovieNode* node = FindNode(movie, kItemScene, group->first_child + i);
     node->red = enabled ? 205 : 255;
     FindNode(movie, kItemScene, group->first_child + i)->green = enabled ? 235 : 255;
@@ -273,12 +274,12 @@ void ShowPauseCareer(Guest& g) {
   const uint32_t kind = Data()->kind;
   panel->visible = kind == 0 || kind == 1 || kind == 2 ? 1 : 0;
   auto set_text = [&](int32_t child, uint32_t string, uint32_t value) {
-    g.Call(sub_8211C3C8, movie, kLiveScene, child, string, value, 0u, 0u, 0u);  // UiMovie::SetText
+    UiMovieSetText(g, At<UiMovie>(movie), kLiveScene, child, string, value, 0u, 0u, 0u);
   };
   set_text(28, kNumberString, uint32_t(Data()->win_streak));
   set_text(29, kNumberString, uint32_t(Data()->odometer));
   set_text(30, kNumberString, uint32_t(Data()->trip));
-  g.Call(sub_8211C908, movie, kLiveScene, 21, uint32_t(Data()->money));  // UiMovie::SetNumberText
+  UiMovieSetNumberText(g, At<UiMovie>(movie), kLiveScene, 21, uint32_t(Data()->money));
   set_text(26, kNumberString, uint32_t(Data()->day));
   set_text(31, 2010, 0);
   set_text(32, 2011, 0);
@@ -303,7 +304,7 @@ void SetUpMain(Guest& g) {
   if (Data()->no_retire != 0) {
     for (int32_t i = 0; i < Data()->item_count; i++) {
       if (ItemId(Data()->kind, uint32_t(i)) == 4) {
-        g.Call(sub_822099A8, List(), i, 0u);  // MenuList::SetEnabled
+        game::MenuListSetEnabled(List(), i, 0u);  // MenuList::SetEnabled
       }
     }
   }
@@ -710,7 +711,7 @@ bool MoveHud(Guest& g, u32_be* started) {
     if (previous != int32_t(kHudLastRow) && row != int32_t(kHudLastRow)) {
       const int32_t moved = Moved();
       if (moved == 1 || moved == -1) {
-        g.Call(sub_8211DC88, movie, moved == 1 ? 20 : 19, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+        UiMoviePlayNamed(g, At<UiMovie>(movie), moved == 1 ? 20 : 19, 0u, 0u, 0u, 0u);
       }
     }
     *started = 1;
@@ -799,7 +800,7 @@ bool MoveVolume(Guest& g, u32_be* started) {
     if (previous != int32_t(kVolumeLastRow) && row != int32_t(kVolumeLastRow)) {
       const int32_t moved = Moved();
       if (moved == 1 || moved == -1) {
-        g.Call(sub_8211DC88, movie, moved == 1 ? 95 : 94, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+        UiMoviePlayNamed(g, At<UiMovie>(movie), moved == 1 ? 95 : 94, 0u, 0u, 0u, 0u);
       }
     }
     *started = 1;
@@ -857,7 +858,7 @@ bool OpenAdjust(Guest& g, u32_be* started) {
 }
 
 void PlayNamedLooping(Guest& g, uint32_t movie, int32_t named) {
-  g.Call(sub_8211DC88, movie, named, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+  UiMoviePlayNamed(g, At<UiMovie>(movie), named, 0u, 0u, 0u, 0u);
   LoopNamed(MovieAt(movie), named);
 }
 
@@ -898,7 +899,7 @@ bool MoveAdjust(Guest& g, u32_be* started) {
     if (row != int32_t(kAdjustLastRow) && previous != int32_t(kAdjustLastRow)) {
       const int32_t moved = Moved();
       if (moved == 1 || moved == -1) {
-        g.Call(sub_8211DC88, movie, moved == 1 ? 149 : 148, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+        UiMoviePlayNamed(g, At<UiMovie>(movie), moved == 1 ? 149 : 148, 0u, 0u, 0u, 0u);
       }
     }
     *started = 1;
@@ -1179,7 +1180,7 @@ uint32_t AnswerPage() { return Data()->answer_page; }
 void PauseMenuCreate(Guest& g) {
   constexpr uint32_t kMemCommit = 0x1000, kPageReadWrite = 4;
   auto alloc = [&](uint32_t bytes) {
-    return g.Call(sub_82292DD8, 0u, bytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
+    return memory::AllocateVirtual(g, 0u, bytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
   };
   Global(kPauseMenu) = alloc(sizeof(PauseMenu));
   Global(kPauseData) = alloc(sizeof(PauseMenuData));
@@ -1195,12 +1196,12 @@ void PauseMenuCreate(Guest& g) {
 void PauseMenuDestroy(Guest& g) {
   constexpr uint32_t kMemRelease = 0x8000;
   if (Global(kPauseMenu) == 0) {
-    g.Call(sub_82293CB8, kPauseFinalizeError);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, kPauseFinalizeError);  // OutputDebugStringA
     return;
   }
-  g.Call(sub_82209958, Global(kPauseList));  // MenuList::Release
+  game::ReleaseMenuList(g, At<game::MenuList>(Global(kPauseList)));  // MenuList::Release
   for (const uint32_t global : {kPauseMenu, kPauseData, kPauseList, kPausePages}) {
-    g.Call(sub_82292D70, uint32_t(Global(global)), 0u, kMemRelease);  // VirtualFree
+    memory::FreeVirtual(g, uint32_t(Global(global)), 0u, kMemRelease);  // VirtualFree
     Global(global) = 0;
   }
 }
@@ -1209,7 +1210,7 @@ void PauseMenuOpen(Guest& g, PauseMenu* menu, uint32_t kind, uint32_t no_retire)
   Data()->kind = kind;
   Data()->no_retire = no_retire;
   menu->movie = ScreenMovieById(kPauseMovie);
-  g.Call(sub_8211AD78, uint32_t(menu->movie));  // UiMovie::ResetPose
+  UiMovieResetPose(At<UiMovie>(uint32_t(menu->movie)));  // UiMovie::ResetPose
   LoadData(g);
   Go(kMainPage, kOpenMain, kShowMain);
   PlaySound(g, kOpenSound);
@@ -1256,308 +1257,304 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_PAUSE_MENU_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!game::On()) {                  \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // The steps: r3 the step's started word; r3 = 1 once ended.
-extern "C" REX_FUNC(sub_8220A378) {
+extern "C" GUEST_FUNC(sub_8220A378) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A378)
   ctx.r3.u64 = game::RunTen(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220CAC8) {
+extern "C" GUEST_FUNC(sub_8220CAC8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220CAC8)
   ctx.r3.u64 = game::OpenMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220CB60) {
+extern "C" GUEST_FUNC(sub_8220CB60) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220CB60)
   ctx.r3.u64 = game::ShowMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220A400) {
+extern "C" GUEST_FUNC(sub_8220A400) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A400)
   ctx.r3.u64 = game::BackToMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220A550) {
+extern "C" GUEST_FUNC(sub_8220A550) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A550)
   ctx.r3.u64 = game::MoveMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220A498) {
+extern "C" GUEST_FUNC(sub_8220A498) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A498)
   ctx.r3.u64 = game::CloseMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220CC28) {
+extern "C" GUEST_FUNC(sub_8220CC28) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220CC28)
   ctx.r3.u64 = game::OpenHud(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220A600) {
+extern "C" GUEST_FUNC(sub_8220A600) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A600)
   ctx.r3.u64 = game::ShowHudRow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220BAD0) {
+extern "C" GUEST_FUNC(sub_8220BAD0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220BAD0)
   ctx.r3.u64 = game::MoveHud(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220A6C8) {
+extern "C" GUEST_FUNC(sub_8220A6C8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A6C8)
   ctx.r3.u64 = game::SetHud(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220CCE0) {
+extern "C" GUEST_FUNC(sub_8220CCE0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220CCE0)
   ctx.r3.u64 = game::CloseHud(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220D408) {
+extern "C" GUEST_FUNC(sub_8220D408) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D408)
   ctx.r3.u64 = game::OpenVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220A7C0) {
+extern "C" GUEST_FUNC(sub_8220A7C0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A7C0)
   ctx.r3.u64 = game::ShowVolumeRow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220BC68) {
+extern "C" GUEST_FUNC(sub_8220BC68) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220BC68)
   ctx.r3.u64 = game::MoveVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220BE30) {
+extern "C" GUEST_FUNC(sub_8220BE30) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220BE30)
   ctx.r3.u64 = game::SetVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220CDD8) {
+extern "C" GUEST_FUNC(sub_8220CDD8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220CDD8)
   ctx.r3.u64 = game::CloseVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220D4C0) {
+extern "C" GUEST_FUNC(sub_8220D4C0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D4C0)
   ctx.r3.u64 = game::OpenAdjust(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220A848) {
+extern "C" GUEST_FUNC(sub_8220A848) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A848)
   ctx.r3.u64 = game::ShowAdjustRow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220BF30) {
+extern "C" GUEST_FUNC(sub_8220BF30) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220BF30)
   ctx.r3.u64 = game::MoveAdjust(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220CEF0) {
+extern "C" GUEST_FUNC(sub_8220CEF0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220CEF0)
   ctx.r3.u64 = game::SetAdjust(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220CFE0) {
+extern "C" GUEST_FUNC(sub_8220CFE0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220CFE0)
   ctx.r3.u64 = game::CloseAdjust(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // The pages: r3 the answer (0 none).
-extern "C" REX_FUNC(sub_8220B5D0) {
+extern "C" GUEST_FUNC(sub_8220B5D0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B5D0)
   ctx.r3.u64 = game::MainPage(g);
 }
 
-extern "C" REX_FUNC(sub_8220B8D0) {
+extern "C" GUEST_FUNC(sub_8220B8D0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B8D0)
   ctx.r3.u64 = game::HudPage(g);
 }
 
-extern "C" REX_FUNC(sub_8220C6C0) {
+extern "C" GUEST_FUNC(sub_8220C6C0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C6C0)
   ctx.r3.u64 = game::VolumePage(g);
 }
 
-extern "C" REX_FUNC(sub_8220C910) {
+extern "C" GUEST_FUNC(sub_8220C910) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C910)
   ctx.r3.u64 = game::AdjustPage(g);
 }
 
-extern "C" REX_FUNC(sub_8220A310) {
+extern "C" GUEST_FUNC(sub_8220A310) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A310)
   ctx.r3.u64 = game::ConfirmPage(g);
 }
 
-extern "C" REX_FUNC(sub_8220A368) {
+extern "C" GUEST_FUNC(sub_8220A368) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A368)
   ctx.r3.u64 = game::AnswerPage();
 }
 
 // The menu: Create, Destroy, Open (r3 the menu, r4 the kind, r5 item 4
 // grayed), Update (r3 the answer), Draw (r3 the menu).
-extern "C" REX_FUNC(sub_8220B520) {
+extern "C" GUEST_FUNC(sub_8220B520) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B520)
   game::PauseMenuCreate(g);
 }
 
-extern "C" REX_FUNC(sub_8220A260) {
+extern "C" GUEST_FUNC(sub_8220A260) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A260)
   game::PauseMenuDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_8220D7C0) {
+extern "C" GUEST_FUNC(sub_8220D7C0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D7C0)
   game::PauseMenuOpen(g, At<game::PauseMenu>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8220D370) {
+extern "C" GUEST_FUNC(sub_8220D370) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D370)
   ctx.r3.u64 = game::PauseMenuUpdate(g);
 }
 
-extern "C" REX_FUNC(sub_8220D848) {
+extern "C" GUEST_FUNC(sub_8220D848) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D848)
   game::PauseMenuDraw(g, At<game::PauseMenu>(ctx.r3.u32));
 }
 
 // Storing and loading: no arguments. Close (r3 unused) stores everything.
-extern "C" REX_FUNC(sub_8220B3D8) {
+extern "C" GUEST_FUNC(sub_8220B3D8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B3D8)
   game::PauseMenuSaveOptions();
 }
 
-extern "C" REX_FUNC(sub_8220B5C8) {
+extern "C" GUEST_FUNC(sub_8220B5C8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B5C8)
   game::PauseMenuSaveOptions();
 }
 
-extern "C" REX_FUNC(sub_8220B478) {
+extern "C" GUEST_FUNC(sub_8220B478) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B478)
   game::SaveHudOptions();
 }
 
-extern "C" REX_FUNC(sub_8220B4D8) {
+extern "C" GUEST_FUNC(sub_8220B4D8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B4D8)
   game::SaveVolumes();
 }
 
-extern "C" REX_FUNC(sub_8220D578) {
+extern "C" GUEST_FUNC(sub_8220D578) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D578)
   game::LoadData(g);
 }
 
 // The pages' helpers: no arguments unless noted.
-extern "C" REX_FUNC(sub_8220A8D0) {
+extern "C" GUEST_FUNC(sub_8220A8D0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A8D0)
   game::ShowItems(g);
 }
 
-extern "C" REX_FUNC(sub_8220C438) {
+extern "C" GUEST_FUNC(sub_8220C438) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C438)
   game::ColorItems(g);
 }
 
-extern "C" REX_FUNC(sub_8220B1B0) {
+extern "C" GUEST_FUNC(sub_8220B1B0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B1B0)
   game::ShowPauseCareer(g);
 }
 
-extern "C" REX_FUNC(sub_8220C150) {
+extern "C" GUEST_FUNC(sub_8220C150) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C150)
   game::SetUpMain(g);
 }
 
-extern "C" REX_FUNC(sub_8220A9F8) {
+extern "C" GUEST_FUNC(sub_8220A9F8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A9F8)
   game::ShowHudOptions();
 }
 
-extern "C" REX_FUNC(sub_8220AB38) {
+extern "C" GUEST_FUNC(sub_8220AB38) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220AB38)
   ctx.r3.u64 = game::ToggleHudOption() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220C268) {
+extern "C" GUEST_FUNC(sub_8220C268) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C268)
   game::SetUpHud(g);
 }
 
-extern "C" REX_FUNC(sub_8220D0F8) {
+extern "C" GUEST_FUNC(sub_8220D0F8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D0F8)
   game::SetUpVolume(g);
 }
 
-extern "C" REX_FUNC(sub_8220D238) {
+extern "C" GUEST_FUNC(sub_8220D238) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220D238)
   game::SetUpAdjust(g);
 }
 
-extern "C" REX_FUNC(sub_8220AE50) {
+extern "C" GUEST_FUNC(sub_8220AE50) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220AE50)
   game::ShowVolumes(g);
 }
 
-extern "C" REX_FUNC(sub_8220C548) {
+extern "C" GUEST_FUNC(sub_8220C548) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C548)
   game::ShowPauseVolumeBars();
 }
 
-extern "C" REX_FUNC(sub_8220AC68) {
+extern "C" GUEST_FUNC(sub_8220AC68) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220AC68)
   ctx.r3.u64 = game::StepVolume() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220C5C0) {
+extern "C" GUEST_FUNC(sub_8220C5C0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C5C0)
   game::ShowAdjust(g);
 }
 
-extern "C" REX_FUNC(sub_8220C640) {
+extern "C" GUEST_FUNC(sub_8220C640) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220C640)
   game::ShowAdjustMarks();
 }
 
-extern "C" REX_FUNC(sub_8220AFE0) {
+extern "C" GUEST_FUNC(sub_8220AFE0) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220AFE0)
   ctx.r3.u64 = game::StepAdjust() ? 1 : 0;
 }
 
 // r3 the arrow's y.
-extern "C" REX_FUNC(sub_8220A990) {
+extern "C" GUEST_FUNC(sub_8220A990) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220A990)
   game::SetArrow(game::kHudScene, ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_8220AC00) {
+extern "C" GUEST_FUNC(sub_8220AC00) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220AC00)
   game::SetArrow(game::kVolumeScene, ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_8220AF70) {
+extern "C" GUEST_FUNC(sub_8220AF70) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220AF70)
   game::SetAdjustArrow(ctx.r3.s32);
 }
 
 // r3 the group child (-1 none), r4 the node.
-extern "C" REX_FUNC(sub_8220B308) {
+extern "C" GUEST_FUNC(sub_8220B308) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220B308)
   game::RestoreScreenNode(g, game::Movie(), ctx.r3.s32, ctx.r4.s32);
 }
 
 // r3 the volume's group, r4 the volume; r3 the slider's group, r4 its value.
-extern "C" REX_FUNC(sub_8220ADD8) {
+extern "C" GUEST_FUNC(sub_8220ADD8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220ADD8)
   game::ShowVolume(g, At<game::MovieGroup>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8220AEC8) {
+extern "C" GUEST_FUNC(sub_8220AEC8) {
   SBX_PAUSE_MENU_FALLBACK(sub_8220AEC8)
   game::ShowAdjustSlider(g, At<game::MovieGroup>(ctx.r3.u32), ctx.r4.s32);
 }

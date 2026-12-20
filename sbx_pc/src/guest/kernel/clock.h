@@ -3,9 +3,7 @@
 //
 // The system time is the host's at SBX's start plus the host's steady clock
 // since, so it never jumps when the host's clock is set. The processor's time
-// base (mftb, QueryPerformanceCounter) is ReXGlue's clock while ReXGlue's
-// runtime is made; in the build with SBX's own main() (CMake SBX_OWN_MAIN) it
-// is TimeBase, which the recompiled code's mftb reads too.
+// base (mftb, QueryPerformanceCounter) is TimeBase.
 
 #pragma once
 

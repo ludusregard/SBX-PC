@@ -1,21 +1,26 @@
-// The race's screen object, the full-screen speed effect
-// (--native_screen_objects): a fan of triangles from the screen's center and
+// The race's screen object, the full-screen speed effect:
+// a fan of triangles from the screen's center and
 // 20 rings around it, drawn over the frame resolved into the object's texture
 // with their texture coordinates pushed out. Its UvMap and UvColumn trees are
 // in uv_maps.cpp.
 
 #include "base/float_convert.h"
+#include "game/command_list.h"
+#include "game/model.h"
 #include "game/render_services.h"
+#include "game/c_runtime.h"
 #include "game/screen_objects.h"
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/race_camera.h"
-#include "hooks/native_calls.h"
+#include "game/video_output.h"
+#include "renderer/device_resources.h"
+#include "renderer/resource_hooks.h"
 
 #include <bit>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_screen_objects, true, "Overrides", "Menus and UI", "Race screen object.");
 
 namespace {
 
@@ -38,7 +43,6 @@ using guest::Guest;
 using guest::u16_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_screen_objects); }
 
 void ScalarFloats(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 
@@ -61,16 +65,23 @@ struct ScreenSourceSlots {
 };
 
 // The C runtime's math (f1 in, f1 out).
-double CallMath(Guest& g, Guest::Function* function, double value) {
+double Cos(Guest& g, double value) {
   g.ctx.f1.f64 = value;
-  g.Call(function);
-  return g.ctx.f1.f64;
+  return g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);
 }
-double Cos(Guest& g, double value) { return CallMath(g, sub_8258E218, value); }
-double Sin(Guest& g, double value) { return CallMath(g, sub_8258E140, value); }
-double Floor(Guest& g, double value) { return CallMath(g, sub_8258E540, value); }
+double Sin(Guest& g, double value) {
+  g.ctx.f1.f64 = value;
+  return g.ctx.f1.f64 = game::crt::Sin(g, g.ctx.f1.f64);
+}
+double Floor(Guest& g, double value) {
+  g.ctx.f1.f64 = value;
+  return g.ctx.f1.f64 = game::crt::Floor(g, value);
+}
 // Library math (r4 27 into sub_8258F5A0; only the curve matters here).
-double Curve(Guest& g, double value) { return CallMath(g, sub_8258F7C0, value); }
+double Curve(Guest& g, double value) {
+  g.ctx.f1.f64 = value;
+  return g.ctx.f1.f64 = game::crt::Log10(g, value);
+}
 
 // A ring point's map key: the coordinate rounded to 0.001.
 double RingKey(Guest& g, double value) {
@@ -98,17 +109,18 @@ void* Device(Guest& g) {
 }
 
 void ReleaseResource(Guest& g, u32_be& resource) {
-  g.Call(sub_822A3DB8, resource);  // Resource::Release
+  renderer::device::Release(g,
+                            At<renderer::device::ResourceHeader>(resource));  // Resource::Release
   resource = 0;
 }
 
 void Release(Guest& g, ScreenObject* object) {
   guest::StackFrame frame(g.ctx, 128);
   u32_be* lock = At<u32_be>(frame.Local(80));
-  *lock = g.Call(sub_82573468, Device(g));  // Device::Lock
+  *lock = game::VideoOutputLockDevice(g, reinterpret_cast<game::DisplaySettings*>(Device(g)));  // Device::Lock
   ReleaseResource(g, object->vertex_declaration);
   ReleaseResource(g, object->texture);
-  g.Call(sub_825734A8, Device(g), lock);  // Device::Unlock
+  game::VideoOutputUnlockDevice(g, reinterpret_cast<game::DisplaySettings*>(Device(g)), lock);  // Device::Unlock
 }
 
 // --- Set-up ---
@@ -184,7 +196,7 @@ void BuildFan(Guest& g, ScreenObject* object) {
         }
       }
       if (object->noise_toggle == 0) {
-        const int32_t random = int32_t(g.Call(sub_8258F558));  // rand
+        const int32_t random = game::crt::Rand(g);  // rand
         ScalarFloats(g);
         // -0.0375 to 0.0125.
         object->fan_noise = float(std::fma(double(float(double(random))), double(1.5259255405908334e-06f),
@@ -311,10 +323,10 @@ void Init(Guest& g, ScreenObject* object, uint32_t width, uint32_t height, uint3
   BuildRings(g, object);
 
   u32_be* lock = At<u32_be>(frame.Local(80));
-  *lock = g.Call(sub_82573468, Device(g));  // Device::Lock
+  *lock = game::VideoOutputLockDevice(g, reinterpret_cast<game::DisplaySettings*>(Device(g)));  // Device::Lock
   // Device::CreateTexture(width, height, depth, levels, usage, A8R8G8B8, 0, type).
-  object->texture = g.Call(sub_822A32F0, uint32_t(object->width), uint32_t(object->height), 1u, 1u, 1u,
-                           0x18280186u, 0u, 3u);
+  object->texture = renderer::device::CreateTextureOfType(
+      g, uint32_t(object->width), uint32_t(object->height), 1u, 1u, 1u, 0x18280186u, 0u, 3u);
   // Position (FLOAT2), color (D3DCOLOR), texture coordinate (FLOAT2), the end.
   VertexElement* elements = At<VertexElement>(frame.Local(96));
   const struct {
@@ -331,8 +343,9 @@ void Init(Guest& g, ScreenObject* object, uint32_t width, uint32_t height, uint3
     elements[i].usage = kElements[i].usage;
     elements[i].usage_index = 0;
   }
-  object->vertex_declaration = g.Call(sub_822A5F28, elements);  // CreateVertexDeclaration
-  g.Call(sub_825734A8, Device(g), lock);  // Device::Unlock
+  object->vertex_declaration =
+      renderer::device::CreateVertexDeclaration(g, AddressOf(elements));  // CreateVertexDeclaration
+  game::VideoOutputUnlockDevice(g, reinterpret_cast<game::DisplaySettings*>(Device(g)), lock);  // Device::Unlock
 }
 
 // --- Strength and the source ---
@@ -407,7 +420,7 @@ void SetSourceValuesForWave(Guest& g, ScreenObject* object) {
 void ShakeFan(Guest& g, ScreenObject* object, double strength) {
   ScalarFloats(g);
   for (uint32_t step = 0; step < 720; step++) {
-    const int32_t random = int32_t(g.Call(sub_8258F558));  // rand
+    const int32_t random = game::crt::Rand(g);  // rand
     ScalarFloats(g);
     float noise = float(std::fma(double(float(double(random))), double(3.051851081181667e-06f),
                                  -double(0.075f)));
@@ -548,12 +561,12 @@ bool UpdateRings(Guest& g, ScreenObject* object) {
 uint32_t RenderScene(Guest& g) {
   return g.CallVirtual(At<void>(*At<u32_be>(game::kRenderManager)), game::RenderManagerSlots::kScene);
 }
-uint32_t CommandList(Guest& g) {
+uint32_t Commands(Guest& g) {
   return g.CallVirtual(At<void>(RenderScene(g)), game::RenderSceneSlots::kCommandList);
 }
 // The next slot of the scene's command list (fetched again for each, as the game).
 uint32_t NextSlot(Guest& g) {
-  return g.Call(sub_82572638, CommandList(g), 1u);  // CommandList::AllocateSlots
+  return game::CommandListTake(g, At<game::CommandList>(Commands(g)), 1u);  // CommandList::AllocateSlots
 }
 void Header(Guest& g, uint32_t command, uint32_t count, uint32_t argument) {
   Command* slot = At<Command>(NextSlot(g));
@@ -621,7 +634,7 @@ void Record(Guest& g, ScreenObject* object) {
     object->strength_set = 0;
     return;
   }
-  g.Call(sub_82572568, CommandList(g));  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(Commands(g)));  // CommandList::OpenChunk
   CommandChunkHeader* chunk = At<CommandChunkHeader>(NextSlot(g));
   chunk->link = 0;
   chunk->kind = 5;
@@ -637,7 +650,7 @@ void Record(Guest& g, ScreenObject* object) {
   viewport->height = uint16_t(int32_t(pass->viewport_height));
 
   Header(g, 25, 1, 0);  // The resolve into the texture.
-  game::ResolveItem* resolve = At<game::ResolveItem>(g.Call(sub_825727C8, CommandList(g), 0u));
+  game::ResolveItem* resolve = At<game::ResolveItem>(game::CommandListTakeResolve(g, At<game::CommandList>(Commands(g)), 0u));
   resolve->flags = (object->x != 0 || object->y != 0) ? 3u : 2u;
   resolve->resolve_flags = 0;
   resolve->clear_z = 0.0f;
@@ -671,10 +684,10 @@ void Record(Guest& g, ScreenObject* object) {
   corner[3] = 0.0f;
   Header(g, 8, 1, 0);  // The shaders.
   u32_be* shader = At<u32_be>(NextSlot(g));
-  *shader = g.Call(sub_8256F258, 8u);
+  *shader = game::SharedVertexShader(8u);
   Header(g, 9, 1, 0);
   shader = At<u32_be>(NextSlot(g));
-  *shader = g.Call(sub_8256F280, 8u);
+  *shader = game::SharedPixelShader(8u);
   Header(g, 10, 1, 0);
   *At<u32_be>(NextSlot(g)) = object->vertex_declaration;
   Header(g, 4, 1, 0);  // The texture.
@@ -725,7 +738,7 @@ void Record(Guest& g, ScreenObject* object) {
 
   RenderStates(g, 1, 1, 1, 6);
   Header(g, 36, 0, 0);
-  g.Call(sub_825725E8, CommandList(g));  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(Commands(g)));  // CommandList::CloseChunk
   void* queue = At<void>(g.CallVirtual(At<void>(RenderScene(g)), game::RenderSceneSlots::kRenderQueue));
   g.ctx.f1.f64 = 0.0;
   g.CallVirtual(queue, game::RenderQueueSlots::kSubmit, chunk, object->sort_key);
@@ -795,56 +808,44 @@ ScreenObject* game::ScreenObjectConstruct(Guest& g, ScreenObject* object, uint32
   return object;
 }
 
-// ScreenObject::Record (sub_8212F5D8): frame_state_diff.cpp's wrapper calls this.
-void hooks::NativeScreenObjects_Record(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8212F5D8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  Record(g, At<ScreenObject>(ctx.r3.u32));
-}
+void game::ScreenObjectRecord(Guest& g, ScreenObject* object) { ::Record(g, object); }
 
 #define SBX_SCREEN_OBJECTS_FALLBACK(address) \
-  REX_FUNC_PROLOGUE();                       \
-  if (!On()) {                               \
-    __imp__##address(ctx, base);             \
-    return;                                  \
-  }                                          \
+  GUEST_FUNC_PROLOGUE();                     \
   Guest g(ctx, base);
 
 // ScreenObject::Start and Stop: r3 the object.
-extern "C" REX_FUNC(sub_8212DB48) {
+extern "C" GUEST_FUNC(sub_8212DB48) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212DB48)
   game::ScreenObjectStart(g, At<ScreenObject>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8212DBF8) {
+extern "C" GUEST_FUNC(sub_8212DBF8) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212DBF8)
   game::ScreenObjectStop(At<ScreenObject>(ctx.r3.u32));
 }
 
 // ScreenObject::SetSpeed: r3 the object, f1 the strength.
-extern "C" REX_FUNC(sub_8212E928) {
+extern "C" GUEST_FUNC(sub_8212E928) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212E928)
   game::ScreenObjectSetSpeed(g, At<ScreenObject>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // ScreenObject::Release: r3 the object.
-extern "C" REX_FUNC(sub_8212DDE0) {
+extern "C" GUEST_FUNC(sub_8212DDE0) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212DDE0)
   Release(g, At<ScreenObject>(ctx.r3.u32));
 }
 
 // ScreenObject::~ScreenObject: r3 the object.
-extern "C" REX_FUNC(sub_82131B98) {
+extern "C" GUEST_FUNC(sub_82131B98) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_82131B98)
   game::ScreenObjectDestroy(g, At<ScreenObject>(ctx.r3.u32));
 }
 
 // ScreenObject::ScreenObject: r3 the object, r4 width, r5 height, r6 x, r7 y,
 // r8 the camera pass, r9 the sort key. Returns r3.
-extern "C" REX_FUNC(sub_82131BD0) {
+extern "C" GUEST_FUNC(sub_82131BD0) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_82131BD0)
   ScreenObject* object = game::ScreenObjectConstruct(g, At<ScreenObject>(ctx.r3.u32), ctx.r4.u32,
                                                      ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.s32,
@@ -853,37 +854,37 @@ extern "C" REX_FUNC(sub_82131BD0) {
 }
 
 // ScreenObject::Init: as the constructor.
-extern "C" REX_FUNC(sub_821318D0) {
+extern "C" GUEST_FUNC(sub_821318D0) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_821318D0)
   Init(g, At<ScreenObject>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.s32,
        ctx.r9.u32);
 }
 
 // ScreenObject::BuildFan and BuildRings: r3 the object.
-extern "C" REX_FUNC(sub_8212DE70) {
+extern "C" GUEST_FUNC(sub_8212DE70) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212DE70)
   BuildFan(g, At<ScreenObject>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821315A8) {
+extern "C" GUEST_FUNC(sub_821315A8) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_821315A8)
   BuildRings(g, At<ScreenObject>(ctx.r3.u32));
 }
 
 // ScreenObject::AddRingPoint and SetRingUv: r3 the object, f1 x, f2 y, f3 u, f4 v.
-extern "C" REX_FUNC(sub_82131368) {
+extern "C" GUEST_FUNC(sub_82131368) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_82131368)
   AddRingPoint(g, At<ScreenObject>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64);
 }
 
-extern "C" REX_FUNC(sub_8212EF90) {
+extern "C" GUEST_FUNC(sub_8212EF90) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212EF90)
   SetRingUv(g, At<ScreenObject>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64);
 }
 
 // ScreenObject::FindRingUv: r3 the object, f1 x, f2 y, r6 and r7 where u and v
 // go. Returns r3 1 if found.
-extern "C" REX_FUNC(sub_8212F0F0) {
+extern "C" GUEST_FUNC(sub_8212F0F0) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212F0F0)
   const bool found = FindRingUv(g, At<ScreenObject>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64,
                                 At<f32_be>(ctx.r6.u32), At<f32_be>(ctx.r7.u32));
@@ -891,31 +892,31 @@ extern "C" REX_FUNC(sub_8212F0F0) {
 }
 
 // ScreenObject::UpdateRings: r3 the object. Returns r3 0 once the wave is done.
-extern "C" REX_FUNC(sub_8212F278) {
+extern "C" GUEST_FUNC(sub_8212F278) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212F278)
   ctx.r3.u64 = UpdateRings(g, At<ScreenObject>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // ScreenObject::ShakeFan and SetSourceValues: r3 the object, f1 the strength.
-extern "C" REX_FUNC(sub_8212E258) {
+extern "C" GUEST_FUNC(sub_8212E258) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212E258)
   ShakeFan(g, At<ScreenObject>(ctx.r3.u32), ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_8212E440) {
+extern "C" GUEST_FUNC(sub_8212E440) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212E440)
   SetSourceValues(g, At<ScreenObject>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // ScreenObject::SetSourceValuesForWave: r3 the object.
-extern "C" REX_FUNC(sub_8212E320) {
+extern "C" GUEST_FUNC(sub_8212E320) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212E320)
   SetSourceValuesForWave(g, At<ScreenObject>(ctx.r3.u32));
 }
 
 // ScreenObject::ToggleHidden: r3 the object.
-extern "C" REX_FUNC(sub_8212DB30) {
+void game::ScreenObjectToggleHidden(ScreenObject* object) { object->hidden = object->hidden == 0 ? 1 : 0; }
+extern "C" GUEST_FUNC(sub_8212DB30) {
   SBX_SCREEN_OBJECTS_FALLBACK(sub_8212DB30)
-  ScreenObject* object = At<ScreenObject>(ctx.r3.u32);
-  object->hidden = object->hidden == 0 ? 1 : 0;
+  game::ScreenObjectToggleHidden(At<ScreenObject>(ctx.r3.u32));
 }

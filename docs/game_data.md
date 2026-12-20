@@ -53,6 +53,9 @@ payload:
 The game treats the two as one id space: an id below 23,009 is in `BUILD`,
 anything else is in `BUILD_CRS` at id - 23,009 (`sub_8209D988`,
 `sub_8209DF80`).
+SBX adds a third range: ids from 24,368 are the mod packages' new files, in
+a TOC SBX makes at `Archive::Init` (all loose files; `docs/modding.md`, "New
+files").
 
 `BUILD_CRS` is the courses: the race map, a smaller course for race
 modes 8-10 and the front end's 3D scenes (see "Courses" below), with no
@@ -223,7 +226,8 @@ from the TOC.
 ### Patch data (`PATCH_DATA`)
 
 The port's patch loader replaces archive entries with loose files
-(`src/hooks/patch_loader.cpp`, `--enable_mods_patches`):
+(`src/hooks/patch_loader.cpp` and the overlay, `src/hooks/overlay.cpp`;
+`--patches`):
 
 ```
 assets/PATCH_DATA/BUILD/TXR/BUILD/<id>.<any extension>       BUILD ids 0-23008
@@ -282,8 +286,10 @@ changed in memory to start sector 0, stored size = the file's size and
 decompressed size 0, which makes it a loose file stored as is; then
 `Archive::FindLooseFile` returns the override's path for it
 (`PATCH_DATA\BUILD\TXR\BUILD\00000072.bin`, under `game:\`). The `.TOC`
-and `.DAT` files aren't changed. Only existing ids can be replaced
-(adding ids needs the counts above patched). The log names each override
+and `.DAT` files aren't changed. `PATCH_DATA` and a package's `Build`
+folders replace existing ids only; new ids are a package's new files, by
+key (`docs/modding.md`, "New files"), whose TOC entries are made the same
+way in the new files' TOC. The log names each override
 at boot and each time one is loaded. Textures are replaced or added by the
 texture library instead ("Texture library" below).
 
@@ -305,8 +311,12 @@ above).
 folders ("Languages" in `docs/modding-plan.md`). The same overlay serves a
 language's files; the languages are read once, at `Archive::Init`, so a
 change of language applies at the next start. The custom music is in
-`ADDON_DATA/CUSTOM_MUSIC/`. The addon loader for new content
-(`docs/modding-plan.md`) isn't built yet.
+`ADDON_DATA/CUSTOM_MUSIC/`. Every other folder of `ADDON_DATA` is a mod
+package (`docs/modding.md`): its archive folders are laid out like
+`PATCH_DATA`'s and load after it, in the mod list's order (later wins), and
+its table patches are merged over the dumped tables ("Tables in the
+executable" below). New files and new text are named by key and get ids
+past the game's (`docs/modding.md`, "New files" and "New text").
 
 ## Containers (`.dat` inside the archive)
 
@@ -355,7 +365,9 @@ bytes, indexed by place x 3 + variant:
 
 The headers and records sit just before the table, at
 `0x825F2B94`-`0x825F2E3C`. Changing a course's ids (or pointing an entry
-at a new record) is a change to this table.
+at a new record) is a change to this table. In the table files they're
+`CoursePlace<N>Header` and `CoursePlace<N>Record(s)` by place, one row a
+variant, and `Courses` points at their rows by name.
 
 | Index | Place | Header ids | Record | Used for |
 |---|---|---|---|---|
@@ -493,6 +505,11 @@ converted; 22652's untranslated Japanese is left as it is).
 | 22647-22651 | Dialog (rival conversations) |
 | 22652 | Online system messages ("Your opponent has stopped responding.") |
 | 22653 | Garage notifications ("BRAKE LEVEL 5 has become available") |
+
+String ids run through the 17 files back to back (`StringIdBounds`,
+`0x82007DB0`: 0-1646 in 22637, ..., up to 7,913); `Strings::Get` uses an
+id's low 16 bits. SBX serves the mod packages' new text from id 8192
+(`docs/modding.md`, "New text").
 
 Control codes inside the strings (as 16-bit units unless noted):
 
@@ -645,14 +662,13 @@ Two sizes, the same cells and the same advances:
 
 - **SDF** (`FONTS/DEFAULT/SDF/TYPEFACE/00022656.dat`): from 4x redraws, 56-pixel
   distance fields (spread 4) in a 2048 x 2048 sheet. Sharp at any
-  resolution; needs `native_shaders`.
+  resolution.
 - **SD** (`FONTS/DEFAULT/SD/TYPEFACE/00022656.dat`): the 28-pixel originals (and
   Restored's accents) as coverage, in a 1024 x 1024 sheet (1024 / 28 = 36
   columns; SBXF flags 0).
 
 SDF is the standard: the loader looks in the `SDF/TYPEFACE` folders first
-and uses SD only as the fallback, for a font SDF lacks or with
-`native_shaders` off (there's no setting). The folders and the lookup
+and uses SD only as the fallback, for a font SDF lacks. The folders and the lookup
 order (the language's script folder, then `FONTS/DEFAULT/`) are in
 `docs/modding-plan.md`, "Languages".
 
@@ -1050,74 +1066,338 @@ the executable's image: car tables, the HUD's gauges, the editors' layouts,
 the course table, menu lists and asset id lists. SBX PC never ships their
 values. The launcher dumps them from the player's own disc into
 `ASSETS/TABLES/SBX/<Name>.xml` at install (`sbx --dump-tables` on an existing
-install, `docs/launcher.md`), and the engine writes the files' values back over
-the image before the game starts (`sbx_tables`, on by default). Every reader,
-native or recompiled, sees the files' values, so editing a file changes the
-game; unedited files change nothing.
+install, `docs/launcher.md`), and the engine writes the files' values into the
+image before the game starts. Every reader sees the files' values, so editing
+a file changes the game; unedited files change nothing. Where the rest of the
+image comes from is `sbx_image_source` ("Running from the tables" below).
 
 The layout is `sbx_pc/data/TABLES.xml` (shipped as `SBX/TABLES.xml`):
-addresses, row counts, strides and fields, never values. The file format is
-in `src/launcher/table_dump.h`. A dumped table is one `<Row>` per entry with a
-value per field (several, space-separated, for a field with a count):
-decimal, `0x` hex for fields marked `Format="hex"`, floats as the shortest
-text that reads back to the same float (a NaN as its bits in hex). A field a
-row leaves out keeps the image's value; a file with the wrong row count or a
-value that doesn't fit its type is logged and left out whole. Bytes between
-the named fields are never written. Rows can't be added: a table's size is
-fixed by the code that reads it.
+addresses, row counts, strides, fields and types, never values. The format,
+with examples, is in `src/launcher/table_dump.h`; in short:
+
+- Rows tables (`Count`, `Stride`, `<Field>`s): one `<Row>` per entry with a
+  value per field (several, space-separated, for a field with a `Count`).
+  Numbers are decimal, `0x` hex for fields marked `Format="hex"`, floats as
+  the shortest text that reads back to the same float (a NaN as its bits in
+  hex). Types: `u8 s8 u16 s16 u32 s32 f32 u64 f64`, `ptr` (an address, below),
+  `ascii` and `utf16` (text in a fixed `Size`, NUL-padded). A field a row
+  leaves out keeps its value; bytes between the named fields are never
+  written. Arrays of structs are rows; a struct inside a row is its fields
+  at their offsets.
+- Raw tables (`Size`, no fields): `<Bytes>` lines in hex.
+- Strings tables (`Kind="strings"`, `Size`, `Encoding="ascii"` or `utf16`,
+  `Align`): a block of NUL-terminated strings, one `<String Value="..."/>`
+  each. Reading lays them out again from the start (each at a multiple of
+  `Align`), so a string can grow while the block still fits; the rest is
+  zeros. String tables reached by pointer (a list of `const char*`) are a
+  strings table for the text and a rows table of `ptr` fields pointing into it.
+- Constants tables (`Kind="constants"`, `<Constant Name Address Type>`): the
+  stray numbers code reads (a gravity, a speed scale), grouped by subsystem
+  (`PhysicsConstants`), each at its own address; one
+  `<Constant Name Address Value/>` each in the file.
+
+Text: `ascii` writes bytes outside 0x20-0x7E as `\xNN` (Shift-JIS text stays
+exact that way), `utf16` writes UTF-8 with `\uXXXX` for control characters; a
+backslash is `\\`. A `ptr` is written as `0`, `0x` hex or a reference into a
+table: `Name` (its first byte), `Name[N]` (row N, or string N of a strings
+table), either with `+K` bytes. The dump names every address inside a table
+the schema has; reading resolves references after laying out the strings
+tables, so a pointer to a string follows it when the strings move. Nested
+tables reached by pointer are tables at the address the pointer holds,
+referenced by name from the `ptr` field.
+
+A file with the wrong row count, a value that doesn't fit its type, text too
+long for its field or block, or a reference to nothing is logged and left out
+whole. Rows can be added only to a growable table (below); every other
+table's size is fixed by the code that reads it.
+
+Growable tables (`Grow="extend"`): the per-car and per-block tables a new car
+needs rows in. Their stock rows stay where the image has them, untouched;
+rows a mod patch adds past them go to an extension block in SBX's content
+arena (a guest range outside the image and the game's heap, the top 16 MB of
+the 4 KB pages, `0x3F000000`; `src/system/content_arena.h`), in the Xbox
+layout and byte order, and the native readers reach both through the table's
+ref (`src/game/table_refs.h`): an index below the stock count reads the stock
+row, from it on the added rows, past those the table's fallback row (logged
+once per call site). With no added rows every stock index reads the same
+bytes as before. The growable tables:
+
+| Table | By | Notes |
+|---|---|---|
+| `TachFaces`, `SplitTachFaces`, `AltTachFaces` | car id | |
+| `PageLayouts`, `AreaLayouts` | car id x 2 + editor, car id x 8 + area | |
+| `InteriorMarks` | car id | |
+| `PaintRecords`, `CockpitPoints`, `PaintVectors` | model block | |
+| `CarModelNames` (strings, 45 stock), `CarModelNameList` | model block | an added name row can point at an added string (`CarModelNames[45]`) |
+| `GarageCameraPresets` | model block | |
+| `CarTires`, `CarWheels` | model block | `Split="45"`: rows 45-60 are the traffic cars' (a second part that doesn't grow); added rows continue the blocks (the first is block 45's) |
+| `BodyKits`, `AeroSets` | block x 2 + kit or set | `Fallback="none"`: blocks 0-17 only; for car 2 (block 18) and the cut cars the original reads what follows the table, and so does the ref |
+| `CarOpenings` | model block | blocks 0-17, `Fallback="none"` as above |
+| `EngineSoundRecords` | sound block (traffic 47) | |
+
+The per-car maps that are code rather than tables (the car pictures' frames,
+`CarPictureFrame` in `car_makers.cpp`; the wheel shop's inch-ups, a switch;
+the aero pictures' checks) aren't growable; the registry will take them.
+`tools/derex/check_constants.py --grow` fails on any literal address inside a
+growable table's rows in `src/` outside `table_refs.cpp`.
 
 `sbx_pc/tools/derex/table_inventory.py` lists every image address native code
 reads (`tools/derex/table_inventory.tsv`: section, kind, C++ type, element
 size, count where the code shows it, files, and the TABLES.xml table holding
 it) and checks TABLES.xml (tables inside a section, no overlaps, fields inside
-the stride). Run it after native code names new data; a table is picked from
-it when it's data a mod would edit (not code pointers, vtables, runtime
+the stride, no two tables with one name). Run it after native code names new
+data (`--image`: the decrypted executable or an image map); a table is picked
+from it when it's data a mod would edit (not code pointers, vtables, runtime
 globals or engine constants).
 
-| Table | Address | Rows x bytes | What |
-|---|---|---|---|
-| `CarTires` | `0x82003ED8` | 61 x 24 | Stock tires by car number (45 cars, then 16 traffic rows): rim, width, aspect ratio, front and rear |
-| `CarWheels` | `0x82004490` | 61 x 44 | Stock wheels by car number: the rim size, caliper texture, aftermarket tires flag, the rest unnamed |
-| `PaintRecords` | `0x82003660` | 45 x 48 | By model block: the speedometer's ranges and angles, the tachometer's marks |
-| `CockpitPoints` | `0x82608D20` | 45 x 32 | By model block: the cockpit view's eye and target |
-| `BodyKits`, `AeroSets` | `0x82009318`, `0x82009990` | 36 x 24 | Two rows per model block 0-17: the aero part levels a body kit and an aero set give (-1 keeps the car's) |
-| `TireGripFactorsA`, `B` | `0x825F1450`, `0x825F1510` | 4 x 8 | By tire type: the grip factor at grades 0 and 4 |
-| `SurfaceGrips` | `0x825F1530` | 4 x 36 | By tire type: the grip on each of the 9 surfaces |
-| `SurfaceGripScale` | `0x825F1438` | 1 x 4 | The grips' scale |
-| `CameraCurves` | `0x825F0E98` | 4 x 360 | CameraCurve::Load's curves, 90 values each |
-| `ChaseAngles` | `0x8200924C` | 5 x 4 | The chase camera's angle (degrees) by view angle |
-| `TachCurves`, `BoostCurve` | `0x8200CEB0`, `0x8200D000` | 3, 1 x 112 | The HUD's gauge curves (`HudCurve`: 11 points, the x range, the point count) |
-| `TachFaces` | `0x8200D070` | 72 x 16 | By car id: the tachometer's curve and its dial picture per class |
-| `SplitTachCurves`, `SplitTachFaces` | `0x8200F408`, `0x8200F558` | 3 x 112, 72 x 16 | The same for the split screen HUD |
-| `AltTachCurves`, `AltBoostCurve`, `AltTachFaces` | `0x8200F9E0`, `0x8200FB30`, `0x8200FBA0` | 3, 1 x 112, 72 x 16 | The same for the other HUD |
-| `SignColors`, `SignPanels` | `0x8200D4F0`, `0x8200D508` | 2, 32 x 12 | The expressway sign's two colors, and by zone its three panels' pictures |
-| `RaceMovieAssets` | `0x8200CE10` | 23 x 4 | The race screens' movies (BUILD ids) |
-| `PageLayouts`, `AreaLayouts` | `0x8200C288`, `0x8200B648` | 46, 184 x 16 | The vinyl and sticker editors' layouts by car id and page (2) or sticker area (8) |
-| `StickerGroups` | `0x8200B508` | 6 x 12 | The sticker picker's groups: first, last, count |
-| `PlateSlots` | `0x825F2AA0` | 11 x 16 | The plate's slots on the vinyl sheet |
-| `LogoRecords`, `RivalLogoTextures` | `0x8200CA28`, `0x8200CB58` | 25 x 12, 46 x 4 | The rival logos: movie, name and BUILD id; each rival's logo texture |
-| `Courses` | `0x825F2E40` | 24 x 8 | The course table: header and record addresses (hex; "The course table" above) |
-| `CourseRecords` | `0x825F2B94` | 171 x 4 | The headers and records the course table points at, word by word (archive ids and counts) |
-| `FrontEndScenes` | `0x82626478` | 6 x 16 | The front end's scenes: three BUILD ids and the scene number |
-| `OptionsCategories` | `0x8200A498` | 5 x 28 | The options screen's categories by context (-1 ends) |
-| `PauseItems` | `0x8200C8A8` | 9 x 24 | The pause menu's items by kind (-1 ends) |
-| `StringFileAssets`, `StringIdBounds` | `0x82007D68`, `0x82007DB0` | 17, 18 x 4 | The string files' BUILD ids, and each file's first string id (then the end) |
-| `FontPageAssets` | `0x82007BF4` | 4 x 4 | The font pages' BUILD ids |
-| `DataTableAssets` | `0x82606BEC` | 8 x 4 | The eight 56-byte data tables' ids (84-96 above) |
+The tables, one page per area of TABLES.xml, are in `docs/tables/`
+(generated by `sbx_pc/tools/derex/tables_doc.py` from TABLES.xml's `Doc`
+attributes, KEYS.xml and the addresses native code names; the same as JSON
+in `docs/tables/tables.json` for tools): each table's address, rows, fields
+with types and docs, the labels its rows go by and the native code that
+reads it.
 
-Not tables (left out): pointer lists to strings in the image (car and part
-node names, the music banks' names, the loose file paths: a string can't
-grow in place), vtables, runtime globals and constants the code reads.
-Strings would need a fixed-size text field type.
+- `docs/tables/Main.md`: cars, the HUD's gauges, the editors' layouts,
+  rivals, courses, menus and the text files' ids.
+- `docs/tables/CarsPhysicsRaceRenderer.md`: the renderer's and device
+  library's tables, car models, physics, the race, the garage menus and the
+  stray numbers by subsystem.
+- `docs/tables/MenusUiText.md`: text, fonts, the car scene's names, the
+  front end's screens and achievements.
+- `docs/tables/AudioMoviesOnlineSystem.md`: engine sounds, music, movies,
+  online, the input settings, the system library and the C runtime.
+- `docs/tables/Unnamed.md`: the unnamed remainder (below).
 
-Import Tuner Challenge: the image map and the tables are always SBX's layout
-(ITC's executable is translated at install), so the schema needs only SBX's
-addresses. ITC's own tables (for an ITC engine reading ITC's image) would need
-the same schema with ITC's addresses (`<Build Id="itc">`, from
-`tools/xex_tables/itc_map.py`'s address map), each table's row counts checked
-against ITC's code (its car and course counts differ), and the ITC-only values
-the install table corrects (`REMAP/itc_image_map.tsv`'s `fix` rows) kept in
-mind: a dump from ITC's image would hold ITC's values.
+Docs: a `Doc` attribute on a `<Table>`, `<Field>` or `<Constant>` says what
+it is, its units and who reads it (short; no values from the disc). Add one
+with every table or field worked out, and run `tables_doc.py` again.
+
+Labels: `sbx_pc/data/KEYS.xml` (shipped beside TABLES.xml) gives SBX's short
+labels for car ids (0-71, the car specs' order, "Car ids" above), model
+blocks (0-44, "Car models: sets a, b and c" below) and the course table's
+entries (0-23), and the tables whose rows go by them; the dumps and patches
+write a labeled row's label as a comment after it (`<!-- 7 Z33 -->`).
+
+Patches: a mod ships only what it changes, `TABLES/<Name>.xml` with
+`Mode="patch"`: rows by `Index` (or `Key`, the stock value of the table's
+key field when it has one) with only the changed fields, constants by name,
+strings by index, raw bytes by offset (format: `table_dump.h`, "Patches").
+`sbx --diff-tables <edited folder> --out <package>/TABLES` writes them from
+edited copies of the dumps (`docs/launcher.md`), compared with the stock
+dump made again from the installed image map;
+`tools/derex/table_files.py diff` does the same from a dump folder or an
+image map. The engine merges the loaded packages' patches over the dumped
+files in load order before the image is made, in both image sources (a later
+package's value for a field wins; `docs/modding.md`). Rows go by index (a
+car number or model block, as the table's `Doc` says) unless the table has a
+`Key`: `Achievements` and `ProfileSettingIds` (`id`). A growable table's
+patch can add rows (`<Row Index="72" Add="true" From="7" .../>`, or
+`<Row Add="true" .../>` to append): in order, each starting as a copy of its
+`From` row (default the fallback row), bytes between fields included; the
+merged file keeps `From` on each added row. An edited dump with more rows
+than the stock one diffs to added rows with every field.
+
+Gameplay: `Gameplay="true"` on a `<Table>` marks one that changes how a race
+plays; the gameplay fingerprint hashes them, added rows included (`docs/modding.md`): the car
+tires and wheels, `BodyKits`, `AeroSets`, the grip and tire tables,
+`AxleTables`, the collision box tables, `PhysicsConstants`,
+`RaceConstants`, `Courses` and every `CoursePlace*` table, the AI's route
+masks and the race events' tables.
+
+The pages list the named tables, laid out by hand. TABLES.xml ends with
+the unnamed remainder (`<!-- Unnamed remainder (generated) -->`): a raw table
+`Unnamed_<address>` for every part of the image no named table, address
+constant or the layout writes ("Running from the tables" below). They hold
+the image's bytes as they are; naming data moves it out of them. Pointers are
+never dumped as references into an unnamed table (`0x` hex instead), so
+regenerating the remainder doesn't break edited files.
+
+Import Tuner Challenge: the table files are always SBX's, whichever disc they
+come from. With ITC's install table shipped (`REMAP/itc_image_map.tsv`) they're
+dumped from the SBX image map built through it. Without it (tables mode), the
+launcher keeps ITC's own image data (`IMAGE/ITC.image`) and dumps each table
+from it through the table's `<Build Id="itc">` (format: `table_dump.h`, "Other
+builds"): where the table's bytes are in ITC's image (`Address`, and `Move` for
+pieces stored elsewhere) and the corrections that make them SBX's: `Pointer` (a
+word holding an image address: SBX's address), `IdShift` (an archive id: ITC's
+id is SBX's plus the shift of the id range it's in; ITC's archive has extra
+entries) and, last, deltas for the data that genuinely differs. The deltas are
+in `data/itc_corrections/itc.xml` (shipped beside TABLES.xml as
+`itc_corrections/`, named once by TABLES.xml's `<Corrections>`; the table's itc
+build says how many it has): SBX's value minus ITC's, per number in the field's
+type with wrap-around integer arithmetic (a float's bits), per byte (mod 256)
+for text and raw bytes; only what differs, a column of rows or a run of bytes
+per `<Delta>`. They're differences, so they give SBX's values only with ITC's
+executable. Without the corrections file those tables have no itc build: the
+install then refuses tables mode and names them.
+
+`tools/xex_tables/itc_tables.py` writes the itc builds and the deltas (from
+both image maps, `image_compare.py`'s translation and `itc_map.py`'s address
+map; it checks that the deltas give SBX's bytes) and lists the tables with
+deltas in `tools/xex_tables/itc_tables.tsv` (name, bytes, differing bytes,
+deltas). The inputs, from sbx_pc/ (the launcher writes each executable's flat
+image `<id>.flat` and its image map in its own layout `<PREFIX>.image`):
+
+    sbx --dump-image <SBX disc or default.xex> --out <dir>
+    sbx --dump-image <ITC disc or default.xex> --out <dir>
+    python tools/xex_tables/itc_map.py <dir>/sbx.flat <dir>/itc.flat --out <dir>
+    python tools/xex_tables/image_compare.py <dir>/sbx.flat <dir>/itc.flat --out <dir> \
+        --address-map <dir>/itc_address_map.tsv
+    python tools/xex_tables/itc_tables.py --sbx <dir>/SBX.image --itc <dir>/ITC.image \
+        --translation <dir>/translation.tsv --address-map <dir>/itc_address_map.tsv --write
+
+`image_remainder.py` keeps an unnamed table's itc build when the table comes
+out at the same address and size, and says how many new or changed ones have
+none yet; run `itc_tables.py --write` again then, and after a table is added,
+renamed or moved. Today, of 3,329 tables (746,699 bytes): 3,021 are ITC's
+bytes as they are, 154 need only moves or corrections, and 154 (216,541 bytes;
+29 named, 125 unnamed) also take deltas (942 `<Delta>`s for 15,959 differing
+bytes; the file is 79,630 bytes): 1,148 moved pieces, 1,499 pointers, 600 id
+shifts (BUILD ids from 22558 +1, from 22838 +2, all of BUILD_CRS +2). What the
+differing tables are, and what ITC's values would do: `docs/itc_differences.md`
+(mostly the SDK's library data, ITC being built with a later SDK; the game's
+own are the paint editors' layouts, the plate, garage camera presets, string ids
+and a few numbers and texts). Every table comes out, so an install from ITC's
+disc works in tables mode. The golden test (`sbx_launcher_tests` with
+`SBX_TEST_SBX_XEX` and `SBX_TEST_ITC_XEX`, `docs/launcher.md`) dumps every table
+from ITC's executable and compares each file with SBX's; with
+`SBX_TEST_TABLES_OUT` it writes ITC's files for `image_coverage.py`.
+
+### Native code reads the tables, not copies
+
+A table only changes the game where the native code reads it from the image.
+`tools/derex/find_data_copies.py --image SBX.image` lists the number arrays
+in `src/` whose values are also in the image (with the table covering each
+match); a match is a copy only when the original reads those values from
+that address. The copies found were replaced by reads through typed structs
+(`Element<T>(table, row)`), so these tables now change the game:
+`EventStartSections` and `EventSplitStarts` (the split start of the player's
+group), `DayRouteBits`, `Achievements`, `AchievementCourseTimes`,
+`AchievementWinCounts`, `StickerSlotRows`, and `PartValueShares` (CarValue
+and SalePrice read it by row; they read the address before too).
+
+What stays in the code, because the original has no table for it (the
+values are instructions, jump tables, tables it builds on its stack, or
+pooled float constants other code shares): the race events' own start
+sections (`PlaceGroupDefault`: the same numbers as `EventStartSections`,
+so an edit moves only the split start, as on the console), the start
+kinds' modes and groups, the online time attack's course ids, the
+tuning shop's price shares (the same numbers as `PartValueShares`, read from
+shared constants: editing the table changes a car's value and sale price,
+not the shop's prices), the course name and map lists the menus build on
+their frames, the type 8 list's labels, and the tuning parts' code tables
+(`docs/parts.md`, "Step 1: what is data": the performance parts' effect
+tables and the nitrous tables, built on frames from shared pooled
+constants; the part bit groups and defaults, the reward kinds' first bits,
+CarValue's bit ranges, the shop's menu counts and the aero pictures'
+tables, all instructions). Library tables (the reverb's
+coefficient tables, the shader microcode's operand counts) and algorithm
+orders (track collision's slice and corner orders) are left as code too.
+Scalars (a stray constant written as a literal) aren't scanned.
+
+`PartValueShares` rows 74-77 (the first tire type's grades 1-4, part bits
+96-99) are never read: the original tests those bits as `bit >= 96 &&
+bit < 20`, which never holds. The native code keeps that
+(`garage_screen.cpp`); editing those rows changes nothing. It looks like a
+typo for `bit < 100`: the range is coded like the two after it (`>= 100 &&
+< 104`, `>= 104 && < 108`, all three reading row `bit - 22`), rows 74-77
+hold a graded series like rows 78-81 and 82-85 (0.12-0.42, 0.10-0.40,
+0.08-0.38), and the tuning shop prices the first tire type at those same
+shares. It makes no difference in the shipped game, though: CarValue reads
+the car's bits (SavedCar +1900), but the tires are bought once for every
+car and stored in the save's bits (SaveData +104612, TuningScreen's
+LoadOwnedParts and StoreOwnedParts); no code sets a car's bits 96-107
+(GarageCar::Reset sets bit 95 only). So no tire type, the first or the other
+two, ever adds to a car's value or sale price.
+
+### Running from the tables
+
+`sbx_image_source` (Overrides > System, restart) says where the engine's image
+data comes from:
+
+- `image` (the default for now): `ASSETS/IMAGE/SBX.image`, the image map the
+  launcher writes from the disc's executable, with the table files over it. A
+  missing schema or table file is logged and the image's values stay.
+- `tables`: no image map file. The engine builds the image from zero fill,
+  the layout and address constants SBX holds (`src/system/image_layout.h`,
+  generated into `image_constants.cpp`: sections, import slots, entry point,
+  stack size, header fields, and every word of the data that is an address of
+  code or image data: vtables, function pointer tables, pointer tables) and
+  every table file TABLES.xml lists, the unnamed remainder included. It
+  refuses to start when TABLES.xml or a table file is missing or doesn't
+  read, and logs what of the extents native code reads the sources write
+  ("image: the game reads N extents ..."). Bytes no source writes are zeros.
+
+The launcher keeps writing SBX.image (so `image` works) and dumps every table
+TABLES.xml lists. With the unnamed remainder, `tables` gives the game exactly
+the image's data: every byte of every data section the image map holds comes
+from zero fill, SBX's layout and address constants (addresses, never values)
+or a table dumped from the player's disc. Then SBX.image can go.
+
+The check is `sbx_pc/tools/derex/image_coverage.py` (run from `sbx_pc/`):
+
+    python tools/derex/table_files.py dump --image <SBX.image> --out <dir>
+    python tools/derex/image_coverage.py --image <SBX.image> --tables <dir>
+
+It builds the image as `tables` does and compares it with a real image map
+byte for byte over every data section (`.rdata` with the header before it,
+`.data`, `.XEXID`: the image map holds no code), checks the layout in
+`image_constants.cpp` against the image map's, and reads every table file
+back. It exits 0 only when the built image is exact, every table round-trips
+and no table file is missing. The summary splits the data bytes by source:
+zero fill, layout, address constants, named tables and the unnamed remainder.
+`tools/derex/image_coverage.tsv` lists the unnamed tables, largest first, with
+a hint (text, utf16, floats, ints or bytes) and the inventory row the game
+reaches each from (`tools/derex/image_data.py`), and `image_coverage_todo.tsv`
+adds them up by area and file: what to name next.
+
+Address constants (`tools/derex/image_constants.py`) are every word of the
+data sections, outside the named tables and the import slots, that is the
+address of code or image data: a function's start (the call table's or the
+old recompiled code's, `generated/`), or a word passing `image_data.py`'s
+checks (code or data addresses among other addresses, a known table's or
+inventory address's start, a string's start; never inside a byte stream).
+
+Adding a table: write its schema in the named sections of TABLES.xml, then
+(from `sbx_pc/`):
+
+    python tools/derex/table_inventory.py --image <SBX.image>
+    python tools/derex/image_constants.py --image <SBX.image>
+    python tools/derex/image_remainder.py --image <SBX.image>
+    python tools/derex/table_files.py dump --image <SBX.image> --out <dir>
+    python tools/derex/table_files.py check --image <SBX.image> --tables <dir>
+    python tools/derex/image_coverage.py --image <SBX.image> --tables <dir>
+    python tools/xex_tables/itc_tables.py --sbx <SBX.image> --itc <ITC.image> \
+        --translation <translation.tsv> --address-map <itc_address_map.tsv> --write
+
+The last one gives the tables their itc builds and deltas ("Import Tuner
+Challenge" above, with its inputs). What the game reads is worked out from `table_inventory.tsv`: every address
+native code names (a constant, any other address literal in an array, a struct
+or a call), each read to the next address anything names, but a vtable only
+its code addresses, a TABLES.xml constant only its size, and an address inside
+a named table at most to its end; then every address word in what that reaches.
+A named raw or strings table's words are never followed (bytes and text). An
+address literal that's only written to, or a read past a table's end the
+inventory can't see (an index the code works out), isn't caught: read the code
+that uses a table before sizing it.
+
+`image_constants.py` leaves a named table's words to it,
+`image_remainder.py` regenerates the unnamed section around both. Every table
+must pass the launcher's own round trip too (`tests/launcher`, "Table round
+trip").
+
+Coverage on SBX's image (December 2026): the data sections are 4,188,516
+bytes, 455,328 of them non-zero, in 3,322 tables (277 named, 3,045 unnamed).
+Zero fill gives 3,400,137 bytes, the layout 768 (the import slots), 10,363
+address constants 41,452 (40,569 non-zero), the named tables 277,111 (101,960
+non-zero) and the unnamed remainder 469,048 (312,364 non-zero). All of the
+150,990 bytes the game's native code reads (the inventory's extents and what
+their pointers reach) are zero or come from the layout, address constants and
+named tables: no byte native code reads is only in an unnamed table. The
+remainder is data nothing native reads: the libraries' own data (the shader
+compiler, XGraphics, the WMA and movie decoders, XACT, the C runtime's
+internals), compiled switches' jump offsets, debug menus' texts, and numbers
+the native code holds itself.
 
 ## Other formats
 
@@ -1181,7 +1461,7 @@ material record (0x200 bytes) names its textures (`Model::RecordShape`,
 Redraws as loose DDS files, drawn in the place of the game's textures
 (`src/hooks/texture_library.cpp`, `src/renderer/replaced_textures.cpp`,
 the texture cache in `src/renderer/textures.cpp`;
-drawn with the mods and patches, `--enable_mods_patches`). A redraw can replace a bitmap by its
+drawn with the patches and mods, `--patches` and `--mods`). A redraw can replace a bitmap by its
 **content hash**, wherever it appears, or a texture by its **archive id and
 number**, which can also **add** textures past a pack's end.
 
@@ -1278,8 +1558,7 @@ pixels, little-endian). A redraw under an SDF folder without them has
 spread 4, no glow; one anywhere with them is a distance field. sbxr's
 `ui-sdf` makes them from an HD redraw (PNG): R8G8B8A8 with every mip
 level. They're drawn by the textured sprite shaders' mode 3
-(`docs/shaders.md`, "UI library distance fields"), so they need
-`--native_shaders`; without it they're skipped. Make them from clean HD
+(`docs/shaders.md`, "UI library distance fields"). Make them from clean HD
 redraws: a field made from the 1x bitmaps loses shading, see-through fills
 and glows.
 
@@ -1296,9 +1575,8 @@ How it's drawn:
    file it's served as: a replaced or language file's packs, not the
    disc's. A pack made again gets a DXT1
    header per added texture (a 4 KiB page of its own, marked "SBXT" with
-   the id and number) and is served from host memory (needs
-   `--native_archive`, and the XPR2 at the end of its file: XMDs and
-   `.xpr` files, not font containers).
+   the id and number) and is served from host memory (needs the XPR2 at
+   the end of its file: XMDs and `.xpr` files, not font containers).
 2. `XPR::Create`'s wrapper hashes the same header bytes of the XPR2 it's
    given (to know an id's pack) and, while there are hash lines, each
    texture's content hash. After the original has relocated it, each
@@ -1308,11 +1586,7 @@ How it's drawn:
    the first 4 KiB of the texture's data. The header's address is the
    data's virtual address (0xFC8E8000 for 22591's first logo); the GPU
    reads 0xE0000000-view addresses as physical + 4 KiB (0x1C8E9000), so
-   that is the page registered. A worker thread then reads the redraw's
-   DDS ahead (`--prefetch_redraws`, on), so the first draw finds it in
-   memory instead of reading it on the render thread: held until a texture
-   takes it, at most 768 MB and 60 s; a draw that needs one being read
-   waits for it.
+   that is the page registered.
 3. The texture cache, making a texture whose fetch constant has a
    registered address, format and size, and whose memory still hashes as
    registered, reads the redraw (kept while a texture uses it; a texture
@@ -1322,7 +1596,7 @@ How it's drawn:
    something else loaded) makes the texture again from guest memory. An
    A8R8G8B8 texture's fetch constant swizzles B, G, R: the redraw gets the
    swizzle with its first and third swapped.
-4. `--enable_mods_patches=false` (a restart) draws the game's textures instead (an
+4. `--patches=false` and `--mods=false` (a restart) draw the game's textures instead (an
    added one is then its blank page). The log names each TOC read, each
    pack prepared, each texture registered and each DDS read.
 
@@ -1493,7 +1767,7 @@ sheet for HD decals would also need the pixel-based parts scaled: the
 quad size in `Vinyl::DrawDecal`, the region table, the 1024 x 1024 check
 in `Vinyl::DrawDecals` and the cleared corner (inferred).
 
-SBX does it on the host instead (`--native_vinyl_sheet`, off until checked in play): the game's sheet stays
+SBX does it on the host instead (not yet checked in play): the game's sheet stays
 1024 x 1024 and its DXT5 is encoded on the host; each decal is also drawn into a host copy at
 `sheet_resolution` (1x, 2x, 4x: corners and regions scaled, UVs unchanged) and the renderer draws that copy as
 BC7 in place of the game's texture (`src/game/vinyl_sheet.cpp`, `src/renderer/host_textures.*`). The sheet is
@@ -1643,7 +1917,7 @@ interior parts, which stays on the current camera, may come from the
 missing seat nodes (inferred; the camera code isn't traced). No node in any car is a camera: the cockpit camera's eye and target are a
 table in the xex (`0x82608D20`, one per car model block), and the chase and
 hood cameras work theirs out from block 2's length and height
-(`docs/functions.md`, `native_race_camera`).
+(`docs/functions.md`, the race camera's functions).
 
 #### Part files (`00 15 00 00`, confirmed against the data)
 
@@ -2245,6 +2519,11 @@ game opens it as `TXR360:\TXR_DATA_1` (`sub_8228CEE8`, `sub_8228CFA8`,
 (From the old save converter. Its garage and unlock regions overlap by 8
 bytes, so one of those boundaries is slightly off.)
 
+With addon cars installed SBX writes `TXR_DATA_1.SBX` beside it in the same
+content package, and a `.SBX` key file beside a replay with an addon car:
+the save itself stays a stock save (`docs/car_ids.md`, "Sidecar save" and
+"Status"; the format is `src/launcher/car_saves.h`).
+
 Car colors in the save presumably use the same 20-byte paint record as
 the car specs (above): `paintmaker.py` writes that layout but with the hue
 big-endian, while the specs store it little-endian, as `car_color.py`
@@ -2263,10 +2542,12 @@ the two convert into each other except for licence plates, which work
 differently.
 
 Where they are on the PC: the saves folder (with a profile its `saves/`,
-`docs/launcher.md` "Profiles"; without one ReXGlue's user data folder,
+`docs/launcher.md` "Profiles"; without one the user data folder
 `Documents/Shutokou Battle X` on Windows, `$XDG_DATA_HOME` or
-`~/.local/share` + `Shutokou Battle X` on Linux), in the content
-manager's layout so ReXGlue's saves keep loading (`src/game/content_packages.cpp`):
+`~/.local/share` + `Shutokou Battle X` on Linux, the folder the ReXGlue
+builds used), in the content manager's layout so saves from those builds
+keep loading (`src/game/content_packages.cpp`; the saves folder is the hard
+drive's content folder of the default storage back-end, `docs/storage.md`):
 `<profile id>/474507D1/00000001/<file name>/` holds the package's files,
 `<profile id>/474507D1/Headers/00000001/<file name>.header` its 328-byte
 record, `__thumbnail.png` in the package its picture; the one local
@@ -2281,7 +2562,8 @@ game data root (`assets/achievements/`) is taken in and left in place.
 
 - **This copy's data and code**: everything marked confirmed above was
   checked against `assets/DATA/BUILD/TXR/*.TOC`, an extraction of
-  `BUILD.DAT`, and `default.xex` / the generated code.
+  `BUILD.DAT`, and `default.xex` (with the old generated code in
+  `sbx_pc/generated/`).
 - **Old research**: the user's own earlier scripts and notes (string,
   bitmap and save tools), kept locally in `docs/old_research/` and not
   committed.

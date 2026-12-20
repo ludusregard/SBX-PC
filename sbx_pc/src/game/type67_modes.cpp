@@ -1,13 +1,21 @@
-// Front-end type 6 and 7 screens and the garage stage (--native_type67_modes;
+// Front-end type 6 and 7 screens and the garage stage (
 // the screens' parts are in type67_lists.cpp and type67_panels.cpp).
 
 #include "base/float_convert.h"
+#include "game/type67_modes.h"
 #include "base/settings.h"
+#include "debug/frame_state_diff.h"
 #include "game/archive.h"
+#include "game/c_runtime.h"
+#include "game/car_models.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
 #include "game/mode_tick.h"
 #include "game/options_load_save.h"
 #include "game/options_pages.h"
@@ -16,21 +24,25 @@
 #include "game/scene.h"
 #include "game/scene_loads.h"
 #include "game/scene_models.h"
+#include "game/screen_constructors.h"
 #include "game/sound_layer.h"
 #include "game/stand_models.h"
 #include "game/strings.h"
+#include "game/table_refs.h"
 #include "game/type67_screens.h"
+#include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 #include "game/vector_unit.h"
-#include "hooks/kd3_test.h"
-#include "hooks/native_calls.h"
+#include "game/xapi.h"
+#include "hooks/parking_area_wheels.h"
+#include "renderer/buffers.h"
+#include "subtick/game_messages.h"
+#include "subtick/per_frame_logic.h"
 
 #include <bit>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_type67_modes, true, "Overrides", "Menus",
-                 "Type 6 and 7 modes and their screens.");
 
 namespace {
 
@@ -63,8 +75,6 @@ struct CameraPreset {
   Vector points[3];
 };
 
-constexpr uint32_t kGarageCameraPresets = 0x82609388;
-
 constexpr uint32_t kControllerOptionBuffers = 0x826C7F34;
 
 // Four dialog movie slots and movies, from these.
@@ -80,7 +90,7 @@ void ReleaseStandScene(Guest& g);
 void LoadCameraPresets(Guest& g, game::GarageCamera* camera);
 
 void FreeBuffer(Guest& g, u32_be& buffer) {
-  g.Call(sub_82292D70, buffer, 0u, kMemRelease);  // VirtualFree
+  game::memory::FreeVirtual(g, buffer, 0u, kMemRelease);  // VirtualFree
 }
 
 // The first screens' three buffers freed, then cleared.
@@ -228,7 +238,7 @@ Vector* TableSlot(uint32_t table, int slot) { return guest::Element<Vector>(tabl
 
 double Cos(Guest& g, float angle) {
   g.ctx.f1.f64 = double(angle);
-  g.Call(sub_8258E218);  // cos
+  g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);  // cos
   return g.ctx.f1.f64;
 }
 
@@ -309,7 +319,7 @@ void ResetGarageCamera(Guest& g, game::GarageCamera* camera) {
   camera->unknown_104 = zero;
   camera->field_of_view = ImageFloat(kFieldOfView);
   g.ctx.f1.f64 = ImageDouble(kFieldOfViewAngle);
-  g.Call(sub_8258E2F0);  // tan
+  g.ctx.f1.f64 = game::crt::Tan(g, g.ctx.f1.f64);  // tan
   const float tangent = float(g.ctx.f1.f64);
   camera->zoom = float(double(ImageFloat(kZoomScale)) / double(tangent));
   Vector* rows = At<Vector>(frame.Local(192));
@@ -317,7 +327,8 @@ void ResetGarageCamera(Guest& g, game::GarageCamera* camera) {
   rows[1] = Vector{0.0f, 1.0f, 0.0f, 0.0f};
   rows[2] = Vector{0.0f, 0.0f, 1.0f, 0.0f};
   rows[3] = Vector{0.0f, 0.0f, 0.0f, 1.0f};
-  g.Call(sub_8258CB90, camera->rotation, rows, uint32_t(sizeof(camera->rotation)));  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(camera->rotation), guest::AddressOf(rows),
+                   uint32_t(sizeof(camera->rotation)));  // memcpy
   camera->yaw = zero;
   camera->distance = ImageFloat(kDistance);
   QuaternionFromAngles(g, &camera->orientation, zero, zero, zero);
@@ -433,10 +444,12 @@ void CommandGarageCamera(Guest& g, game::GarageCamera* camera, uint32_t command)
   rows[1] = Vector{0.0f, 1.0f, 0.0f, 0.0f};
   rows[2] = Vector{0.0f, 0.0f, 1.0f, 0.0f};
   rows[3] = Vector{0.0f, 0.0f, 0.0f, 1.0f};
-  g.Call(sub_8258CB90, camera->rotation, rows, uint32_t(sizeof(camera->rotation)));  // memcpy
-  g.ctx.f1.f64 = double(float(camera->pitch));
-  g.Call(sub_820A6818, rows);  // Matrix::RotateX
-  g.Call(sub_8209BE70, camera->rotation, camera->rotation, rows);  // Matrix::Multiply
+  renderer::Memcpy(g, guest::AddressOf(camera->rotation), guest::AddressOf(rows),
+                   uint32_t(sizeof(camera->rotation)));  // memcpy
+  game::MatrixRotationX(g, reinterpret_cast<game::Matrix*>(rows), double(float(camera->pitch)));  // Matrix::RotateX
+  game::MatrixMultiply(g, reinterpret_cast<game::Matrix*>(camera->rotation),
+                       reinterpret_cast<game::Matrix*>(camera->rotation),
+                       reinterpret_cast<game::Matrix*>(rows));  // Matrix::Multiply
 }
 
 // GarageCamera::Init: reset, the preset table set, the presets' file read.
@@ -444,7 +457,7 @@ void InitGarageCamera(Guest& g, game::GarageCamera* camera) {
   guest::StackFrame frame(g.ctx, 96);  // The original's: Reset's identity rows sit below it.
   ResetGarageCamera(g, camera);
   camera->preset_count = 0;
-  camera->preset_table = kGarageCameraPresets;
+  camera->preset_table = game::tables::kGarageCameraPresets.StockAddress();
   camera->shown = 0;
   LoadCameraPresets(g, camera);
 }
@@ -453,7 +466,7 @@ void InitGarageCamera(Guest& g, game::GarageCamera* camera) {
 
 // The vector sine and cosine (XMVectorSinCos): the angles in v1, the sines
 // stored at r3 and the cosines at r4.
-extern "C" REX_FUNC(sub_821769E8) {
+extern "C" GUEST_FUNC(sub_821769E8) {
   SBX_TYPE67_FALLBACK(sub_821769E8)
   VectorFloats(g);
   Vec sine, cosine;
@@ -463,7 +476,7 @@ extern "C" REX_FUNC(sub_821769E8) {
 }
 
 // The quaternion from three angles: yaw in f1, pitch in f2, roll in f3.
-extern "C" REX_FUNC(sub_8217A170) {
+extern "C" GUEST_FUNC(sub_8217A170) {
   SBX_TYPE67_FALLBACK(sub_8217A170)
   ScalarFloats(g);
   const float yaw = float(ctx.f1.f64);
@@ -473,51 +486,51 @@ extern "C" REX_FUNC(sub_8217A170) {
 }
 
 // GarageLights::Init
-extern "C" REX_FUNC(sub_8217B2B0) {
+extern "C" GUEST_FUNC(sub_8217B2B0) {
   SBX_TYPE67_FALLBACK(sub_8217B2B0)
   InitGarageLights(g, At<game::GarageLights>(ctx.r3.u32));
 }
 
 // GarageStage::ResetPose
-extern "C" REX_FUNC(sub_82178328) {
+extern "C" GUEST_FUNC(sub_82178328) {
   SBX_TYPE67_FALLBACK(sub_82178328)
   ResetGaragePose(At<GaragePose>(ctx.r3.u32));
 }
 
 // CameraPreset::CameraPreset
-extern "C" REX_FUNC(sub_82179E58) {
+extern "C" GUEST_FUNC(sub_82179E58) {
   SBX_TYPE67_FALLBACK(sub_82179E58)
   ConstructCameraPreset(At<CameraPreset>(ctx.r3.u32));
 }
 
 // GarageCamera::Reset
-extern "C" REX_FUNC(sub_8217B770) {
+extern "C" GUEST_FUNC(sub_8217B770) {
   SBX_TYPE67_FALLBACK(sub_8217B770)
   ResetGarageCamera(g, At<game::GarageCamera>(ctx.r3.u32));
 }
 
 // GarageCamera::Command
-extern "C" REX_FUNC(sub_8217E240) {
+extern "C" GUEST_FUNC(sub_8217E240) {
   SBX_TYPE67_FALLBACK(sub_8217E240)
   CommandGarageCamera(g, At<game::GarageCamera>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // GarageCamera::Init
-extern "C" REX_FUNC(sub_8217E808) {
+extern "C" GUEST_FUNC(sub_8217E808) {
   SBX_TYPE67_FALLBACK(sub_8217E808)
   InitGarageCamera(g, At<game::GarageCamera>(ctx.r3.u32));
 }
 
 // Dialog::OpenMovies
-extern "C" REX_FUNC(sub_82184340) {
+extern "C" GUEST_FUNC(sub_82184340) {
   SBX_TYPE67_FALLBACK(sub_82184340)
   for (uint32_t i = 0; i < 4; i++) {
-    g.Call(sub_8211E9C8, kDialogMovieSlots + i, kDialogMovies + i);  // UiMovies::Open
+    game::UiMoviesOpen(g, kDialogMovieSlots + i, kDialogMovies + i);
   }
 }
 
 // ControllerOptions::OnLeft
-extern "C" REX_FUNC(sub_821B9708) {
+extern "C" GUEST_FUNC(sub_821B9708) {
   SBX_TYPE67_FALLBACK(sub_821B9708)
   u32_be* buffers = At<u32_be>(kControllerOptionBuffers);
   FreeBuffer(g, buffers[1]);
@@ -527,40 +540,40 @@ extern "C" REX_FUNC(sub_821B9708) {
 }
 
 // ControllerOptions::Open and ScreenMachine::Wait
-extern "C" REX_FUNC(sub_821BABA8) {
+extern "C" GUEST_FUNC(sub_821BABA8) {
   SBX_TYPE67_FALLBACK(sub_821BABA8)
   At<StateTable>(ctx.r3.u32)->state = kControllerOptionsOpenState;
 }
 
-extern "C" REX_FUNC(sub_82274630) {
+extern "C" GUEST_FUNC(sub_82274630) {
   SBX_TYPE67_FALLBACK(sub_82274630)
   At<StateTable>(ctx.r3.u32)->state = kScreenWaitState;
 }
 
 // Type6Dialog::Shown and Type7Dialog::Shown
-extern "C" REX_FUNC(sub_8222FA58) {
+extern "C" GUEST_FUNC(sub_8222FA58) {
   SBX_TYPE67_FALLBACK(sub_8222FA58)
   At<game::Type6Dialog>(ctx.r3.u32)->status = game::DialogStatus::kOpened;
 }
 
-extern "C" REX_FUNC(sub_8223F558) {
+extern "C" GUEST_FUNC(sub_8223F558) {
   SBX_TYPE67_FALLBACK(sub_8223F558)
   At<game::Type7Dialog>(ctx.r3.u32)->status = game::DialogStatus::kOpened;
 }
 
 // Type6Screen0::OnLeft and Type7Screen0::OnLeft
-extern "C" REX_FUNC(sub_82231C80) {
+extern "C" GUEST_FUNC(sub_82231C80) {
   SBX_TYPE67_FALLBACK(sub_82231C80)
   FreeFirstScreenBuffers(g, &At<game::Type6Screen0>(ctx.r3.u32)->screen);
 }
 
-extern "C" REX_FUNC(sub_82241948) {
+extern "C" GUEST_FUNC(sub_82241948) {
   SBX_TYPE67_FALLBACK(sub_82241948)
   FreeFirstScreenBuffers(g, &At<game::Type7Screen0>(ctx.r3.u32)->screen);
 }
 
 // PanelScreen::InitWords: the car list shows four car rows and nine colors.
-extern "C" REX_FUNC(sub_8223DDA8) {
+extern "C" GUEST_FUNC(sub_8223DDA8) {
   SBX_TYPE67_FALLBACK(sub_8223DDA8)
   game::PanelScreen* screen = At<game::PanelScreen>(ctx.r3.u32);
   screen->cars.base.rows_shown = 4;
@@ -672,9 +685,9 @@ constexpr uint32_t kControllerOnLeft = 0x821B9708;
 
 // Messages (type 6, type 7): close (28, 25, to the wait), open (27, 24),
 // leave (4, 3).
-#define SBX_TYPE67_CONTROLLER(to_wait, open, close)                                    \
+#define SBX_TYPE67_CONTROLLER(to_wait, open, close)                                      \
   {0, 1, kControllerOnEnter, 9}, {4, 1, kControllerShow, 5}, {5, 1, kControllerDraw, 0}, \
-      {5, 0, kControllerUpdate, 0}, {5, to_wait, kDoNothing, 8}, {8, 1, kScreenWait, 0},  \
+      {5, 0, kControllerUpdate, 0}, {5, to_wait, kDoNothing, 8}, {8, 1, kScreenWait, 0}, \
       {9, open, kControllerOpen, 0}, {5, close, kControllerLeave, 0},                    \
       {9, close, kControllerLeave, 0}, {7, close, kControllerOnLeft, 6}
 
@@ -712,40 +725,40 @@ void InitMachine(Guest& g, uint32_t self, const Transition (&transitions)[N], co
 }  // namespace
 
 // Type6Dialog::Init and Type7Dialog::Init
-extern "C" REX_FUNC(sub_82230638) {
+extern "C" GUEST_FUNC(sub_82230638) {
   SBX_TYPE67_FALLBACK(sub_82230638)
   InitMachine(g, ctx.r3.u32, kType6DialogTransitions, kType6DialogSlots, 1104);
 }
 
-extern "C" REX_FUNC(sub_8223FF90) {
+extern "C" GUEST_FUNC(sub_8223FF90) {
   SBX_TYPE67_FALLBACK(sub_8223FF90)
   InitMachine(g, ctx.r3.u32, kType7DialogTransitions, kType7DialogSlots, 1168);
 }
 
 // Type7Options::Init and Type6Options::Init
-extern "C" REX_FUNC(sub_821C95D0) {
+extern "C" GUEST_FUNC(sub_821C95D0) {
   SBX_TYPE67_FALLBACK(sub_821C95D0)
   InitMachine(g, ctx.r3.u32, kType7OptionsTransitions, kOptionsSlots, 976);
 }
 
-extern "C" REX_FUNC(sub_821C9C28) {
+extern "C" GUEST_FUNC(sub_821C9C28) {
   SBX_TYPE67_FALLBACK(sub_821C9C28)
   InitMachine(g, ctx.r3.u32, kType6OptionsTransitions, kOptionsSlots, 976);
 }
 
 // Type7ControllerOptions::Init and Type6ControllerOptions::Init
-extern "C" REX_FUNC(sub_821C7970) {
+extern "C" GUEST_FUNC(sub_821C7970) {
   SBX_TYPE67_FALLBACK(sub_821C7970)
   InitMachine(g, ctx.r3.u32, kType7ControllerTransitions, kControllerSlots, 800);
 }
 
-extern "C" REX_FUNC(sub_821C7E58) {
+extern "C" GUEST_FUNC(sub_821C7E58) {
   SBX_TYPE67_FALLBACK(sub_821C7E58)
   InitMachine(g, ctx.r3.u32, kType6ControllerTransitions, kControllerSlots, 800);
 }
 
 // Type6SaveScreen::Init
-extern "C" REX_FUNC(sub_821A6758) {
+extern "C" GUEST_FUNC(sub_821A6758) {
   SBX_TYPE67_FALLBACK(sub_821A6758)
   InitMachine(g, ctx.r3.u32, kType6SaveTransitions, kType6SaveSlots, 912);
 }
@@ -773,38 +786,38 @@ uint32_t TakingInput(u32_be& status) {
 }  // namespace
 
 // Type6Dialog::QueueReopen and Type7Dialog::QueueReopen
-extern "C" REX_FUNC(sub_8222FA68) {
+extern "C" GUEST_FUNC(sub_8222FA68) {
   SBX_TYPE67_FALLBACK(sub_8222FA68)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   dialog->base.reopen = 1;
   dialog->status = DialogStatus::kReopen;
 }
 
-extern "C" REX_FUNC(sub_8223F568) {
+extern "C" GUEST_FUNC(sub_8223F568) {
   SBX_TYPE67_FALLBACK(sub_8223F568)
   At<Type7Dialog>(ctx.r3.u32)->base.reopen = 1;
 }
 
 // Type6Dialog::IsTakingInput and Type7Dialog::IsTakingInput
-extern "C" REX_FUNC(sub_8222FA80) {
+extern "C" GUEST_FUNC(sub_8222FA80) {
   SBX_TYPE67_FALLBACK(sub_8222FA80)
   ctx.r3.u64 = TakingInput(At<Type6Dialog>(ctx.r3.u32)->status);
 }
 
-extern "C" REX_FUNC(sub_8223F578) {
+extern "C" GUEST_FUNC(sub_8223F578) {
   SBX_TYPE67_FALLBACK(sub_8223F578)
   ctx.r3.u64 = TakingInput(At<Type7Dialog>(ctx.r3.u32)->status);
 }
 
 // Type6Dialog::Wait and Type7Dialog::Wait: hidden until the next open.
-extern "C" REX_FUNC(sub_8222FB50) {
+extern "C" GUEST_FUNC(sub_8222FB50) {
   SBX_TYPE67_FALLBACK(sub_8222FB50)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   dialog->base.machine.state = kDialogHiddenState;
   dialog->status = DialogStatus::kHidden;
 }
 
-extern "C" REX_FUNC(sub_8223F648) {
+extern "C" GUEST_FUNC(sub_8223F648) {
   SBX_TYPE67_FALLBACK(sub_8223F648)
   Type7Dialog* dialog = At<Type7Dialog>(ctx.r3.u32);
   dialog->base.machine.state = kDialogHiddenState;
@@ -813,12 +826,12 @@ extern "C" REX_FUNC(sub_8223F648) {
 
 // Screen::Wait and Screen::Reenter (screens with a vtable before their
 // machine): reentering starts again, or reloads when the movie isn't loaded.
-extern "C" REX_FUNC(sub_8224E2D0) {
+extern "C" GUEST_FUNC(sub_8224E2D0) {
   SBX_TYPE67_FALLBACK(sub_8224E2D0)
   At<game::MachineScreen>(ctx.r3.u32)->machine.state = kScreenWaitState;
 }
 
-extern "C" REX_FUNC(sub_82239AD0) {
+extern "C" GUEST_FUNC(sub_82239AD0) {
   SBX_TYPE67_FALLBACK(sub_82239AD0)
   game::MachineScreen* screen = At<game::MachineScreen>(ctx.r3.u32);
   screen->machine.state = screen->movie_loaded != 0 ? kScreenStartState : kScreenLoadState;
@@ -886,7 +899,7 @@ constexpr uint32_t kDialogSteps[] = {0x822301C0, 0x82238EF8, 0x82230288, 0x8223F
 UiMovie* DialogMovie(uint32_t id) { return FindMovie(id); }
 
 uint32_t RunDialogMovie(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 
 // A confirm row's looping animation, from a two-word table on the caller's
@@ -1200,13 +1213,13 @@ using game::Dialog;
 using game::MessageDispatcher;
 
 // Type6Dialog::OnEnter and Type7Dialog::OnEnter
-extern "C" REX_FUNC(sub_8222FAA8) {
+extern "C" GUEST_FUNC(sub_8222FAA8) {
   SBX_TYPE67_FALLBACK(sub_8222FAA8)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   dialog->status = game::DialogEnter(&dialog->base) ? uint32_t(-1) : DialogStatus::kHidden;
 }
 
-extern "C" REX_FUNC(sub_8223F5A0) {
+extern "C" GUEST_FUNC(sub_8223F5A0) {
   SBX_TYPE67_FALLBACK(sub_8223F5A0)
   Type7Dialog* dialog = At<Type7Dialog>(ctx.r3.u32);
   dialog->status = game::DialogEnter(&dialog->base) ? uint32_t(-1) : DialogStatus::kHidden;
@@ -1214,38 +1227,38 @@ extern "C" REX_FUNC(sub_8223F5A0) {
 
 // Type6Dialog::OpenNotice and OpenConfirm (an open queued while closing
 // marked); Type7Dialog's.
-extern "C" REX_FUNC(sub_8222FB68) {
+extern "C" GUEST_FUNC(sub_8222FB68) {
   SBX_TYPE67_FALLBACK(sub_8222FB68)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   game::DialogOpenNotice(&dialog->base);
   dialog->status = DialogStatus::kReopen;
 }
 
-extern "C" REX_FUNC(sub_8222FBE8) {
+extern "C" GUEST_FUNC(sub_8222FBE8) {
   SBX_TYPE67_FALLBACK(sub_8222FBE8)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   game::DialogOpenConfirm(g, &dialog->base);
   dialog->status = DialogStatus::kReopen;
 }
 
-extern "C" REX_FUNC(sub_8223F660) {
+extern "C" GUEST_FUNC(sub_8223F660) {
   SBX_TYPE67_FALLBACK(sub_8223F660)
   game::DialogOpenNotice(&At<Type7Dialog>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_8223F6D8) {
+extern "C" GUEST_FUNC(sub_8223F6D8) {
   SBX_TYPE67_FALLBACK(sub_8223F6D8)
   game::DialogOpenConfirm(g, &At<Type7Dialog>(ctx.r3.u32)->base);
 }
 
 // Dialog::DrawWaiting
-extern "C" REX_FUNC(sub_8222FCC8) {
+extern "C" GUEST_FUNC(sub_8222FCC8) {
   SBX_TYPE67_FALLBACK(sub_8222FCC8)
   game::DialogDrawWaiting(g, At<Dialog>(ctx.r3.u32));
 }
 
 // Type6Dialog::WaitForMovies and Type7Dialog's.
-extern "C" REX_FUNC(sub_822305A0) {
+extern "C" GUEST_FUNC(sub_822305A0) {
   SBX_TYPE67_FALLBACK(sub_822305A0)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   if (game::DialogWaitForMovies(&dialog->base)) {
@@ -1253,7 +1266,7 @@ extern "C" REX_FUNC(sub_822305A0) {
   }
 }
 
-extern "C" REX_FUNC(sub_8223FEF8) {
+extern "C" GUEST_FUNC(sub_8223FEF8) {
   SBX_TYPE67_FALLBACK(sub_8223FEF8)
   Type7Dialog* dialog = At<Type7Dialog>(ctx.r3.u32);
   if (game::DialogWaitForMovies(&dialog->base)) {
@@ -1262,18 +1275,18 @@ extern "C" REX_FUNC(sub_8223FEF8) {
 }
 
 // Type6Dialog::Draw and Type7Dialog's.
-extern "C" REX_FUNC(sub_822303D0) {
+extern "C" GUEST_FUNC(sub_822303D0) {
   SBX_TYPE67_FALLBACK(sub_822303D0)
   game::DialogDraw(g, At<Dialog>(ctx.r3.u32), ctx.r4.u32, game::kType6DialogPages);
 }
 
-extern "C" REX_FUNC(sub_8223FD30) {
+extern "C" GUEST_FUNC(sub_8223FD30) {
   SBX_TYPE67_FALLBACK(sub_8223FD30)
   game::DialogDraw(g, At<Dialog>(ctx.r3.u32), ctx.r4.u32, game::kType7DialogPages);
 }
 
 // Type6Dialog::Update (a queued reopen keeps its status) and Type7Dialog's.
-extern "C" REX_FUNC(sub_82230428) {
+extern "C" GUEST_FUNC(sub_82230428) {
   SBX_TYPE67_FALLBACK(sub_82230428)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   MessageDispatcher* messages = At<MessageDispatcher>(ctx.r4.u32);
@@ -1284,7 +1297,7 @@ extern "C" REX_FUNC(sub_82230428) {
   }
 }
 
-extern "C" REX_FUNC(sub_8223FD88) {
+extern "C" GUEST_FUNC(sub_8223FD88) {
   SBX_TYPE67_FALLBACK(sub_8223FD88)
   Type7Dialog* dialog = At<Type7Dialog>(ctx.r3.u32);
   MessageDispatcher* messages = At<MessageDispatcher>(ctx.r4.u32);
@@ -1295,14 +1308,14 @@ extern "C" REX_FUNC(sub_8223FD88) {
 }
 
 // Type6Dialog::Cancel and Type7Dialog's.
-extern "C" REX_FUNC(sub_8222FD98) {
+extern "C" GUEST_FUNC(sub_8222FD98) {
   SBX_TYPE67_FALLBACK(sub_8222FD98)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   dialog->status = 2;
   game::DialogCancel(&dialog->base, At<MessageDispatcher>(ctx.r4.u32), game::kType6DialogMessages);
 }
 
-extern "C" REX_FUNC(sub_8223F7B0) {
+extern "C" GUEST_FUNC(sub_8223F7B0) {
   SBX_TYPE67_FALLBACK(sub_8223F7B0)
   Type7Dialog* dialog = At<Type7Dialog>(ctx.r3.u32);
   dialog->status = 2;
@@ -1311,21 +1324,21 @@ extern "C" REX_FUNC(sub_8223F7B0) {
 
 // Type6Dialog::ConfirmPage and NoticePage; Type7Dialog's (its status 2 once
 // answered).
-extern "C" REX_FUNC(sub_8222FF08) {
+extern "C" GUEST_FUNC(sub_8222FF08) {
   SBX_TYPE67_FALLBACK(sub_8222FF08)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   game::DialogConfirmPage(g, &dialog->base, At<MessageDispatcher>(ctx.r4.u32), game::kType6DialogMessages,
                           dialog->status);
 }
 
-extern "C" REX_FUNC(sub_822300C8) {
+extern "C" GUEST_FUNC(sub_822300C8) {
   SBX_TYPE67_FALLBACK(sub_822300C8)
   Type6Dialog* dialog = At<Type6Dialog>(ctx.r3.u32);
   game::DialogNoticePage(g, &dialog->base, At<MessageDispatcher>(ctx.r4.u32), game::kType6DialogMessages,
                          dialog->status);
 }
 
-extern "C" REX_FUNC(sub_8223F9C0) {
+extern "C" GUEST_FUNC(sub_8223F9C0) {
   SBX_TYPE67_FALLBACK(sub_8223F9C0)
   Type7Dialog* dialog = At<Type7Dialog>(ctx.r3.u32);
   if (game::DialogConfirmPage(g, &dialog->base, At<MessageDispatcher>(ctx.r4.u32), game::kType7DialogMessages,
@@ -1334,7 +1347,7 @@ extern "C" REX_FUNC(sub_8223F9C0) {
   }
 }
 
-extern "C" REX_FUNC(sub_8223FB88) {
+extern "C" GUEST_FUNC(sub_8223FB88) {
   SBX_TYPE67_FALLBACK(sub_8223FB88)
   Type7Dialog* dialog = At<Type7Dialog>(ctx.r3.u32);
   if (game::DialogNoticePage(g, &dialog->base, At<MessageDispatcher>(ctx.r4.u32), game::kType7DialogMessages,
@@ -1344,39 +1357,39 @@ extern "C" REX_FUNC(sub_8223FB88) {
 }
 
 // Dialog::Leave (type 6) and Type7Dialog::Leave
-extern "C" REX_FUNC(sub_82238B00) {
+extern "C" GUEST_FUNC(sub_82238B00) {
   SBX_TYPE67_FALLBACK(sub_82238B00)
   game::DialogLeave(g, At<Dialog>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType6DialogMessages);
 }
 
-extern "C" REX_FUNC(sub_8223F920) {
+extern "C" GUEST_FUNC(sub_8223F920) {
   SBX_TYPE67_FALLBACK(sub_8223F920)
   game::DialogLeave(g, At<Dialog>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType7DialogMessages);
 }
 
 // Dialog's steps: OpenConfirmStep, CloseConfirmStep, OpenNoticeStep,
 // CloseNoticeStep and MoveCursorStep.
-extern "C" REX_FUNC(sub_822301C0) {
+extern "C" GUEST_FUNC(sub_822301C0) {
   SBX_TYPE67_FALLBACK(sub_822301C0)
   ctx.r3.u64 = game::DialogOpenConfirmStep(g, At<Dialog>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82238EF8) {
+extern "C" GUEST_FUNC(sub_82238EF8) {
   SBX_TYPE67_FALLBACK(sub_82238EF8)
   ctx.r3.u64 = game::DialogCloseConfirmStep(g, At<Dialog>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82230288) {
+extern "C" GUEST_FUNC(sub_82230288) {
   SBX_TYPE67_FALLBACK(sub_82230288)
   ctx.r3.u64 = game::DialogOpenNoticeStep(g, At<Dialog>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223FC88) {
+extern "C" GUEST_FUNC(sub_8223FC88) {
   SBX_TYPE67_FALLBACK(sub_8223FC88)
   ctx.r3.u64 = game::DialogCloseNoticeStep(g, At<Dialog>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82230320) {
+extern "C" GUEST_FUNC(sub_82230320) {
   SBX_TYPE67_FALLBACK(sub_82230320)
   ctx.r3.u64 = game::DialogMoveCursorStep(g, At<Dialog>(ctx.r3.u32));
 }
@@ -1400,7 +1413,7 @@ void DestroyType6Screens(Guest& g, Type6Screens* screens) {
   game::DestroyType6PanelScreen(g, At<game::PanelScreen>(guest::AddressOf(screens->panel_screen)));
   game::DestroyType6NodeScreen(g, &screens->node_screen);
   game::DestroyType6ListScreen(g, At<game::Type6ListScreen>(guest::AddressOf(screens->list_screen)));
-  g.Call(sub_821611F0, &screens->screen_0);  // Type6Screen0's (does nothing)
+  game::crt::EmptyFunction();  // Type6Screen0's (does nothing)
 }
 
 void DestroyType7Screens(Guest& g, Type7Screens* screens) {
@@ -1408,40 +1421,40 @@ void DestroyType7Screens(Guest& g, Type7Screens* screens) {
   screens->screen_42352.vtable = kPowerGraphScreenBaseVtable;
   game::DestroyType7PanelScreen(g, At<game::PanelScreen>(guest::AddressOf(screens->panel_screen)));
   game::DestroyType7ListScreen(g, At<game::ColorListScreen>(guest::AddressOf(screens->list_screen)));
-  g.Call(sub_822426A0, &screens->screen_0);  // Type7Screen0's (NodeBase's destructor)
+  DestructListNode(&screens->screen_0);  // Type7Screen0's (NodeBase's destructor)
 }
 
 }  // namespace
 
 // Type6Screens::~Type6Screens and DeletingDestructor; Type7Screens'.
-extern "C" REX_FUNC(sub_82234C20) {
+extern "C" GUEST_FUNC(sub_82234C20) {
   SBX_TYPE67_FALLBACK(sub_82234C20)
   DestroyType6Screens(g, At<Type6Screens>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82234C90) {
+extern "C" GUEST_FUNC(sub_82234C90) {
   SBX_TYPE67_FALLBACK(sub_82234C90)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   DestroyType6Screens(g, At<Type6Screens>(self));
   if (flags & 1) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82244780) {
+extern "C" GUEST_FUNC(sub_82244780) {
   SBX_TYPE67_FALLBACK(sub_82244780)
   DestroyType7Screens(g, At<Type7Screens>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822447E0) {
+extern "C" GUEST_FUNC(sub_822447E0) {
   SBX_TYPE67_FALLBACK(sub_822447E0)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   DestroyType7Screens(g, At<Type7Screens>(self));
   if (flags & 1) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
   ctx.r3.u64 = self;
 }
@@ -1526,36 +1539,48 @@ void InitStandSlot(Guest& g, GarageStageHolder* slot, uint32_t argument) {
 
 }  // namespace
 
+namespace game {
+
+void GarageStageSetPlates(GarageStageHolder* holder, uint32_t plates) {
+  StageOf(holder)->plates = plates;
+}
+
+void GarageStageCameraCommand(Guest& g, GarageStageHolder* holder, uint32_t command) {
+  GarageStage* stage = StageOf(holder);
+  if (stage->camera.mode == kCameraOnlyCommandMode && command != kCameraOnlyCommand) {
+    return;
+  }
+  CommandGarageCamera(g, &stage->camera, command);
+}
+
+}  // namespace game
+
 // GarageStage::SetPlates
-extern "C" REX_FUNC(sub_82176E38) {
+extern "C" GUEST_FUNC(sub_82176E38) {
   SBX_TYPE67_FALLBACK(sub_82176E38)
-  StageOf(At<GarageStageHolder>(ctx.r3.u32))->plates = ctx.r4.u32;
+  game::GarageStageSetPlates(At<GarageStageHolder>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // GarageStage::CameraCommand: the camera's command (in mode 2 only 20).
-extern "C" REX_FUNC(sub_8217E7E0) {
+extern "C" GUEST_FUNC(sub_8217E7E0) {
   SBX_TYPE67_FALLBACK(sub_8217E7E0)
-  GarageStage* stage = StageOf(At<GarageStageHolder>(ctx.r3.u32));
-  if (stage->camera.mode == kCameraOnlyCommandMode && ctx.r4.u32 != kCameraOnlyCommand) {
-    return;
-  }
-  CommandGarageCamera(g, &stage->camera, ctx.r4.u32);
+  game::GarageStageCameraCommand(g, At<GarageStageHolder>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // GarageCamera::FreePresets
-extern "C" REX_FUNC(sub_8217B648) {
+extern "C" GUEST_FUNC(sub_8217B648) {
   SBX_TYPE67_FALLBACK(sub_8217B648)
   FreeCameraPresets(g, At<GarageCamera>(ctx.r3.u32));
 }
 
 // StandSlot::Free: the stage's presets and the stage freed.
-extern "C" REX_FUNC(sub_8217DF98) {
+extern "C" GUEST_FUNC(sub_8217DF98) {
   SBX_TYPE67_FALLBACK(sub_8217DF98)
   FreeStandSlot(g, At<GarageStageHolder>(ctx.r3.u32));
 }
 
 // StandSlot::Init: the stage made (once) and initialized.
-extern "C" REX_FUNC(sub_8217E990) {
+extern "C" GUEST_FUNC(sub_8217E990) {
   SBX_TYPE67_FALLBACK(sub_8217E990)
   InitStandSlot(g, At<GarageStageHolder>(ctx.r3.u32), ctx.r4.u32);
 }
@@ -1563,21 +1588,21 @@ extern "C" REX_FUNC(sub_8217E990) {
 // GarageStage::Init: no model, the draw word and plates set, the fit values
 // cleared, the axles at the origin; the pose, the camera and the lights set
 // up.
-extern "C" REX_FUNC(sub_8217E858) {
+extern "C" GUEST_FUNC(sub_8217E858) {
   SBX_TYPE67_FALLBACK(sub_8217E858)
   InitGarageStage(g, At<GarageStage>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // StandMode::Release: the stand scene released, the screen block freed, the
 // mode's strings and every UI movie released.
-extern "C" REX_FUNC(sub_82234018) {
+extern "C" GUEST_FUNC(sub_82234018) {
   SBX_TYPE67_FALLBACK(sub_82234018)
   game::StandMode* mode = At<game::StandMode>(ctx.r3.u32);
   ReleaseStandScene(g);
   game::FreePages(g, mode->screens);
   mode->screens = 0;
-  g.Call(sub_8210A668, *At<u32_be>(game::kStringTable), kStandStrings);  // Strings::Release
-  g.Call(sub_8211E530);  // UiMovies::DeleteAll
+  game::StringsRelease(g, At<game::StringTable>(*At<u32_be>(game::kStringTable)), kStandStrings);  // Strings::Release
+  game::UiMoviesDeleteAll(g);
 }
 
 // ---- The stand scene and the garage camera's presets
@@ -1609,7 +1634,7 @@ bool PollStandTeardown(Guest& g) {
   if (screens->tearing_down != 0) {
     screens->teardown_frames = screens->teardown_frames - 1;
     if (screens->teardown_frames > 0) {
-      g.Call(sub_820C93A8);  // CarScene::Update
+      debug::FrameStateDiff_UpdateCarScene(g);
       return false;
     }
     screens->tearing_down = 0;
@@ -1624,8 +1649,8 @@ bool PollStandTeardown(Guest& g) {
       }
       game::CarScene* scene = TheCarScene();
       At<game::SceneModel>(guest::AddressOf(game::CarScenePoolObject(scene, kStagePool, index)))->unknown_4296 = 0;
-      g.Call(sub_820C93A8);  // CarScene::Update
-      g.Call(sub_820C5BA0, scene, 0u);  // CarScene::DrawObjects
+      debug::FrameStateDiff_UpdateCarScene(g);
+      debug::FrameStateDiff_DrawCarScene(g, game::AddressOf(scene), 0u);  // CarScene::DrawObjects
     }
     return false;
   }
@@ -1695,11 +1720,11 @@ void OnCameraPresetsLoaded(Guest& g, CameraPresetsFile* file, GarageCamera* came
 
 // GarageCamera::LoadPresets: the presets' file read into a cleared buffer.
 void LoadCameraPresets(Guest& g, GarageCamera* camera) {
-  const uint32_t toc = g.Call(sub_8209D988, kCameraPresetsAsset);  // Archive::Toc
-  const uint32_t size = game::AssetSize(toc, kCameraPresetsAsset);
+  const uint32_t size = game::ArchiveAssetSize(kCameraPresetsAsset);  // Archive::GetSize
   const uint32_t buffer = game::AllocPages(g, size);
-  g.Call(sub_82293CF8, buffer, 0u, size);  // memset
-  g.Call(sub_8209DF80, kCameraPresetsAsset, buffer, kOnPresetsLoaded, camera, 0u, 0u);  // Archive::Load
+  game::xapi::FillMemory(buffer, 0u, size);  // memset
+  game::ArchiveLoad(g, kCameraPresetsAsset, buffer, kOnPresetsLoaded, game::AddressOf(camera), 0u,
+                    0u);  // Archive::Load
 }
 
 // StandScene::Create (GarageStage::SetUpCarScene, sub_8217E9F0): the
@@ -1711,7 +1736,7 @@ void LoadCameraPresets(Guest& g, GarageCamera* camera) {
 void CreateStandScene(Guest& g, uint32_t cars) {
   guest::StackFrame frame(g.ctx, 176);
   game::ViewportsInit(g);
-  g.Call(sub_820C8808);  // CarScene::Create
+  game::CarSceneCreate(g);
   if (*At<u32_be>(game::kStandScreens) != 0) {
     return;
   }
@@ -1736,48 +1761,43 @@ void CreateStandScene(Guest& g, uint32_t cars) {
   record->traffic_cars = 0;
   record->load_buffer = 0;
   record->load_buffer_size = 0;
-  g.Call(sub_820C8B88, *At<u32_be>(kCarScene), record, 0u);  // CarScene::SetUp
+  game::CarSceneSetUp(g, At<game::CarScene>(*At<u32_be>(kCarScene)), record, 0u);  // CarScene::SetUp
 }
 
 }  // namespace
 
-// StandScene::Create: r3 the cars of each kind. Called from
-// src/hooks/parking_area_wheels.cpp's wrapper.
-void hooks::NativeType67Modes_CreateStandScene(PPCContext& ctx, uint8_t* base) {
-  if (!SBX_GET(native_type67_modes)) {
-    __imp__sub_8217E9F0(ctx, base);
-    return;
-  }
-  guest::Guest g(ctx, base);
-  CreateStandScene(g, ctx.r3.u32);
-}
+void game::StandSceneCreate(guest::Guest& g, uint32_t cars) { CreateStandScene(g, cars); }
+
+bool game::StandScenePollTeardown(Guest& g) { return PollStandTeardown(g); }
+
+void game::StandSceneRelease(Guest& g) { ReleaseStandScene(g); }
 
 // StandScene::PollTeardown
-extern "C" REX_FUNC(sub_82177B38) {
+extern "C" GUEST_FUNC(sub_82177B38) {
   SBX_TYPE67_FALLBACK(sub_82177B38)
-  ctx.r3.u64 = PollStandTeardown(g) ? 1 : 0;
+  ctx.r3.u64 = game::StandScenePollTeardown(g) ? 1 : 0;
 }
 
 // StandScene::Release
-extern "C" REX_FUNC(sub_8217E628) {
+extern "C" GUEST_FUNC(sub_8217E628) {
   SBX_TYPE67_FALLBACK(sub_8217E628)
-  ReleaseStandScene(g);
+  game::StandSceneRelease(g);
 }
 
 // CameraPreset::Copy
-extern "C" REX_FUNC(sub_8217B6B8) {
+extern "C" GUEST_FUNC(sub_8217B6B8) {
   SBX_TYPE67_FALLBACK(sub_8217B6B8)
   ctx.r3.u64 = guest::AddressOf(CopyCameraPreset(g, At<CameraPreset>(ctx.r3.u32)));
 }
 
 // GarageCamera::OnPresetsLoaded: r4 the file, r6 the camera.
-extern "C" REX_FUNC(sub_8217DAD0) {
+extern "C" GUEST_FUNC(sub_8217DAD0) {
   SBX_TYPE67_FALLBACK(sub_8217DAD0)
   OnCameraPresetsLoaded(g, At<CameraPresetsFile>(ctx.r4.u32), At<GarageCamera>(ctx.r6.u32));
 }
 
 // GarageCamera::LoadPresets
-extern "C" REX_FUNC(sub_8217E1C0) {
+extern "C" GUEST_FUNC(sub_8217E1C0) {
   SBX_TYPE67_FALLBACK(sub_8217E1C0)
   LoadCameraPresets(g, At<GarageCamera>(ctx.r3.u32));
 }
@@ -1905,7 +1925,7 @@ void SetAnswer(StandModeState* state, uint32_t at, uint32_t mode) {
 uint32_t StateOf(const game::StateTable& machine) { return machine.state; }
 
 void DispatchMessages(Guest& g, StandMode* mode) {
-  g.Call(sub_82106478, Messages(mode));  // GameMessages::Dispatch (wrapped)
+  subtick::DispatchGameMessages(g, game::AddressOf(Messages(mode)));  // GameMessages::Dispatch (wrapped)
 }
 
 // Type6Mode::WaitForLoads and Type7Mode's: the loading screen until every
@@ -1934,13 +1954,14 @@ void WaitForLoads(Guest& g, NextMode* answer, StandMode* mode, bool type7) {
     const uint32_t loading = g.CallVirtual(At<u32_be>(*At<u32_be>(kSoundManager)), kBankLoadingSlot, bank);
     if (uint8_t(loading) == 0) {
       game::LoadingScreenFinish(g, -1);
-      g.Call(sub_82176B90, uint32_t(TheStandScreens()->holder.address), 0u);  // GarageStage::SetDrawWord
-      g.Call(sub_8217DD48, uint32_t(TheStandScreens()->holder.address), 0u, 0u);  // GarageStage::Step (wrapped)
+      game::GarageStageSetDrawWord(g, At<GarageStageHolder>(uint32_t(TheStandScreens()->holder.address)), 0u);  // GarageStage::SetDrawWord
+      subtick::PerFrameLogic_GarageStageStep(g, uint32_t(TheStandScreens()->holder.address), 0u,
+                                             0u);  // GarageStage::Step (wrapped)
       u32_be* play_bank = At<u32_be>(frame.Local(88));
       u32_be* play_cue = At<u32_be>(frame.Local(84));
       *play_bank = kMenuBank;
       *play_cue = kMusicCue;
-      g.Call(sub_82173710, play_bank, play_cue);  // Sound::Play
+      game::PlaySoundCue(g, play_bank, play_cue);  // Sound::Play
       ViewOf(mode, type7).state->phase = StandModeState::kRunning;
       SetModeFunction(mode, kNextModeThunk);
       message = ids.loaded;
@@ -1948,39 +1969,6 @@ void WaitForLoads(Guest& g, NextMode* answer, StandMode* mode, bool type7) {
   }
   game::QueueMessage(Messages(mode), message);
   DispatchMessages(g, mode);
-}
-
-// Temporary (until the addon course registry): F4's KD3 tab's free run
-// (hooks/kd3_test.h) from the Free Run menu (type 7): every screen settled
-// (shown or waiting) and no dialog or options page open, the race set up and
-// every screen told to leave as when the list picks a race.
-bool StartKd3FreeRun(Guest& g, StandMode* mode) {
-  constexpr uint32_t kShown = 5, kWaiting = 9;
-  const StandScreensView v = ViewOf(mode, true);
-  const auto settled = [](const game::StateTable& machine) {
-    return StateOf(machine) == kShown || StateOf(machine) == kWaiting;
-  };
-  const char* busy = nullptr;
-  if (v.state->phase != StandModeState::kRunning) {
-    busy = "the menu is loading";
-  } else if (*v.dialog_status != game::DialogStatus::kHidden) {
-    busy = "a dialog is open";
-  } else if (At<game::OptionsScreen>(*At<u32_be>(game::kOptionsScreen))->page_closing == 0) {
-    busy = "the options are open";
-  } else if (!settled(v.screen0->machine) || !settled(v.list->machine) ||
-             !settled(v.panel->machine) || !settled(v.power_graph->machine) ||
-             !settled(v.options->machine) || !settled(v.controller->machine)) {
-    busy = "a menu is opening or closing";
-  }
-  if (!kd3_test::TakeInFreeRunMenu(g, busy == nullptr, busy != nullptr ? busy : "")) {
-    return false;
-  }
-  guest::StackFrame frame(g.ctx, 96);
-  SetAnswer(ViewOf(mode, true).state, frame.Local(80), kRaceMode);
-  SetModeFunction(mode, kType7Ids.leaving);
-  *At<u32_be>(game::kTitleOpened) = 0;
-  ViewOf(mode, true).state->phase = StandModeState::kLeaving;
-  return true;
 }
 
 // Type6Mode::NextMode and Type7Mode's: a draw and an update dispatched; a
@@ -1991,9 +1979,6 @@ void NextModeStep(Guest& g, NextMode* answer, StandMode* mode, bool type7) {
   game::QueueMessage(Messages(mode), kMessageUpdate);
   DispatchMessages(g, mode);
   ClearAnswer(answer);
-  if (type7 && StartKd3FreeRun(g, mode)) {
-    return;
-  }
   const StandScreensView v = ViewOf(mode, type7);
   bool leave;
   if (type7) {
@@ -2137,15 +2122,17 @@ void ForceExit(Guest& g, StandMode* mode, int32_t reason, bool type7) {
 void InitStandMode(Guest& g, StandMode* mode, bool type7) {
   const StandModeIds& ids = type7 ? kType7Ids : kType6Ids;
   guest::StackFrame frame(g.ctx, type7 ? 144 : 160);
-  g.Call(sub_8211AED0, mode);  // UiMovies::Reset
+  game::ResetUiMovies(g);  // UiMovies::Reset
   game::StringsLoad(g, At<game::StringTable>(uint32_t(*At<u32_be>(game::kStringTable))), kStandStringFiles);  // Strings::Load
-  g.Call(sub_8217E9F0, kOneCar);  // StandScene::Create (wrapped)
+  hooks::CreateStandScene(g, kOneCar);  // StandScene::Create (wrapped)
   mode->screens = game::AllocPages(g, type7 ? kType7BlockBytes : kType6BlockBytes);
   if (mode->screens != 0) {
     if (type7) {
-      g.Call(sub_822446C8, uint32_t(mode->screens));  // Type7Screens::Type7Screens
+      ConstructType7Screens(
+          g, At<Type7Screens>(uint32_t(mode->screens)));  // Type7Screens::Type7Screens
     } else {
-      g.Call(sub_82234B50, uint32_t(mode->screens));  // Type6Screens::Type6Screens
+      ConstructType6Screens(
+          g, At<Type6Screens>(uint32_t(mode->screens)));  // Type6Screens::Type6Screens
     }
   }
   if (mode->screens != 0) {
@@ -2207,7 +2194,7 @@ void InitStandMode(Guest& g, StandMode* mode, bool type7) {
     v.state->phase = 0;
     v.state->hold = 0;
   }
-  g.Call(sub_82245470, 1u, 0u, -1);  // LoadingScreen::Show
+  game::LoadingScreenShow(g, 1u, 0u, -1);  // LoadingScreen::Show
   game::ScreenFadesFadeIn(int32_t(*At<guest::i32_be>(kFadeInPasses)), 0, 0, 0, 0);
   SetModeFunction(mode, ids.wait_for_loads);
 }
@@ -2216,11 +2203,11 @@ void InitStandMode(Guest& g, StandMode* mode, bool type7) {
 
 // Type6Mode::TearDown, WaitForLoads, Leaving, NextMode (r3 the answer, r4 the
 // mode; the answer returned) and Type7Mode's.
-#define SBX_STAND_MODE_STEP(addr, step, type7)                       \
-  extern "C" REX_FUNC(sub_##addr) {                                   \
+#define SBX_STAND_MODE_STEP(addr, step, type7)                        \
+  extern "C" GUEST_FUNC(sub_##addr) {                                 \
     SBX_TYPE67_FALLBACK(sub_##addr)                                   \
     const uint32_t answer = ctx.r3.u32;                               \
-    step(g, At<NextMode>(answer), At<StandMode>(ctx.r4.u32), type7); \
+    step(g, At<NextMode>(answer), At<StandMode>(ctx.r4.u32), type7);  \
     ctx.r3.u64 = answer;                                              \
   }
 
@@ -2235,43 +2222,43 @@ SBX_STAND_MODE_STEP(822443A0, NextModeStep, true)
 
 // Type6Mode::Interrupt, ForceExit and Resume (r3 the mode's +32 member);
 // Type7Mode's.
-extern "C" REX_FUNC(sub_822341C0) {
+extern "C" GUEST_FUNC(sub_822341C0) {
   SBX_TYPE67_FALLBACK(sub_822341C0)
   ctx.r3.u64 = Interrupt(g, ModeOfMember(ctx.r3.u32), false);
 }
 
-extern "C" REX_FUNC(sub_82243D78) {
+extern "C" GUEST_FUNC(sub_82243D78) {
   SBX_TYPE67_FALLBACK(sub_82243D78)
   ctx.r3.u64 = Interrupt(g, ModeOfMember(ctx.r3.u32), true);
 }
 
-extern "C" REX_FUNC(sub_82234A68) {
+extern "C" GUEST_FUNC(sub_82234A68) {
   SBX_TYPE67_FALLBACK(sub_82234A68)
   ForceExit(g, ModeOfMember(ctx.r3.u32), ctx.r4.s32, false);
 }
 
-extern "C" REX_FUNC(sub_822445E0) {
+extern "C" GUEST_FUNC(sub_822445E0) {
   SBX_TYPE67_FALLBACK(sub_822445E0)
   ForceExit(g, ModeOfMember(ctx.r3.u32), ctx.r4.s32, true);
 }
 
-extern "C" REX_FUNC(sub_82234370) {
+extern "C" GUEST_FUNC(sub_82234370) {
   SBX_TYPE67_FALLBACK(sub_82234370)
   ViewOf(ModeOfMember(ctx.r3.u32), false).state->hold = 0;
 }
 
-extern "C" REX_FUNC(sub_82243F10) {
+extern "C" GUEST_FUNC(sub_82243F10) {
   SBX_TYPE67_FALLBACK(sub_82243F10)
   ViewOf(ModeOfMember(ctx.r3.u32), true).state->hold = 0;
 }
 
 // Type6Mode::Init and Type7Mode::Init
-extern "C" REX_FUNC(sub_82234CE0) {
+extern "C" GUEST_FUNC(sub_82234CE0) {
   SBX_TYPE67_FALLBACK(sub_82234CE0)
   InitStandMode(g, At<StandMode>(ctx.r3.u32), false);
 }
 
-extern "C" REX_FUNC(sub_82244830) {
+extern "C" GUEST_FUNC(sub_82244830) {
   SBX_TYPE67_FALLBACK(sub_82244830)
   InitStandMode(g, At<StandMode>(ctx.r3.u32), true);
 }
@@ -2365,7 +2352,7 @@ void InitMemberMachine(Guest& g, StateTable* machine, uint32_t screen, const Tra
 }  // namespace
 
 // Type6NodeScreen::InitMachine
-extern "C" REX_FUNC(sub_82235780) {
+extern "C" GUEST_FUNC(sub_82235780) {
   SBX_TYPE67_FALLBACK(sub_82235780)
   const uint32_t self = ctx.r3.u32;
   InitMemberMachine(g, &At<game::NodeScreen>(self)->machine, self, kType6NodeScreenTransitions,
@@ -2373,7 +2360,7 @@ extern "C" REX_FUNC(sub_82235780) {
 }
 
 // Type7ListScreen::InitMachine
-extern "C" REX_FUNC(sub_822411E0) {
+extern "C" GUEST_FUNC(sub_822411E0) {
   SBX_TYPE67_FALLBACK(sub_822411E0)
   const uint32_t self = ctx.r3.u32;
   InitMemberMachine(g, &At<game::ListScreen>(self)->machine, self, kType7ListScreenTransitions,
@@ -2381,7 +2368,7 @@ extern "C" REX_FUNC(sub_822411E0) {
 }
 
 // Type6ListScreen::InitMachine (sub_82231518)
-extern "C" REX_FUNC(sub_82231518) {
+extern "C" GUEST_FUNC(sub_82231518) {
   SBX_TYPE67_FALLBACK(sub_82231518)
   const uint32_t self = ctx.r3.u32;
   InitMemberMachine(g, &At<game::ListScreen>(self)->machine, self, kType6ListScreenTransitions,
@@ -2389,7 +2376,7 @@ extern "C" REX_FUNC(sub_82231518) {
 }
 
 // Type6PanelScreen::InitMachine
-extern "C" REX_FUNC(sub_8222E9E0) {
+extern "C" GUEST_FUNC(sub_8222E9E0) {
   SBX_TYPE67_FALLBACK(sub_8222E9E0)
   const uint32_t self = ctx.r3.u32;
   InitMemberMachine(g, &At<game::MachineScreen>(self)->machine, self, kType6PanelScreenTransitions,
@@ -2397,7 +2384,7 @@ extern "C" REX_FUNC(sub_8222E9E0) {
 }
 
 // Type7PanelScreen::InitMachine
-extern "C" REX_FUNC(sub_8223E530) {
+extern "C" GUEST_FUNC(sub_8223E530) {
   SBX_TYPE67_FALLBACK(sub_8223E530)
   const uint32_t self = ctx.r3.u32;
   InitMemberMachine(g, &At<game::MachineScreen>(self)->machine, self, kType7PanelScreenTransitions,
@@ -2405,7 +2392,7 @@ extern "C" REX_FUNC(sub_8223E530) {
 }
 
 // PowerGraphScreen6::InitMachine
-extern "C" REX_FUNC(sub_82235FD8) {
+extern "C" GUEST_FUNC(sub_82235FD8) {
   SBX_TYPE67_FALLBACK(sub_82235FD8)
   const uint32_t self = ctx.r3.u32;
   InitMemberMachine(g, &At<game::MachineScreen>(self)->machine, self, kPowerGraphScreen6Transitions,
@@ -2413,7 +2400,7 @@ extern "C" REX_FUNC(sub_82235FD8) {
 }
 
 // PowerGraphScreen7::InitMachine
-extern "C" REX_FUNC(sub_82244C48) {
+extern "C" GUEST_FUNC(sub_82244C48) {
   SBX_TYPE67_FALLBACK(sub_82244C48)
   const uint32_t self = ctx.r3.u32;
   InitMemberMachine(g, &At<game::MachineScreen>(self)->machine, self, kPowerGraphScreen7Transitions,

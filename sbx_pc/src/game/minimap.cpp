@@ -1,11 +1,14 @@
-// The minimap's helpers (--native_race_hud): the racers' lookups it uses,
+// The minimap's helpers: the racers' lookups it uses,
 // the course set's points, the marker list (80 matrices on a fixed list),
 // the markers' draws, the marker triangle's set-up and records, the
 // primitives' transform and the scaling matrix, and the minimap's draw
 // (wrapped by subtick, which puts its blink clock back on render-only passes).
 
+#include "game/minimap.h"
+
 #include "base/settings.h"
 #include "game/c_runtime.h"
+#include "game/command_list.h"
 #include "game/course_options.h"
 #include "game/course_scenery.h"
 #include "game/data_tables.h"
@@ -22,9 +25,8 @@
 #include <algorithm>
 #include <iterator>
 #include "game/vehicle.h"
-#include "hooks/native_calls.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_race_hud);
 
 namespace game {
 namespace {
@@ -162,7 +164,7 @@ namespace {
 // ItemResults::Ref (sub_820F2988, shared, recompiled): the item's records,
 // into a record on the caller's guest frame (at the original's place).
 ItemResultRef ItemResultRefOf(Guest& g, uint32_t out, int32_t id) {
-  g.Call(sub_820F2988, out, SaveDataOf(0), id);
+  ItemResultsRef(g, At<RaceOpponent>(out), SaveDataOf(0), id);
   return *At<ItemResultRef>(out);
 }
 
@@ -255,7 +257,7 @@ int32_t MinimapRacerMarkerType(Guest& g, const RaceRacer* entry, uint32_t player
 void MarkerListInsert(Guest& g, MarkerList* list, const Matrix* matrix, uint32_t position) {
   list->links()->Link(int16_t(position));
   const int32_t slot = list->links()->Walk(position)->slot;
-  g.Call(sub_820A0E18, Element<Matrix>(AddressOf(list->items), uint32_t(slot)), matrix);  // Matrix::Copy
+  game::MatrixCopy(g, Element<Matrix>(AddressOf(list->items), uint32_t(slot)), matrix);  // Matrix::Copy
 }
 
 // List80::Copy (sub_820F5078): the matrix at a position copied out.
@@ -265,7 +267,8 @@ void MarkerListCopy(Guest& g, Matrix* out, MarkerList* list, uint32_t position) 
   out->up.w = kOne;
   out->forward.w = kOne;
   out->position.w = kOne;
-  g.Call(sub_8258CB90, out, Element<Matrix>(AddressOf(list->items), uint32_t(slot)), 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(out),
+                   AddressOf(Element<Matrix>(AddressOf(list->items), uint32_t(slot))), 64u);  // memcpy
 }
 
 // Triangle::Init (sub_820F3F10): an identity matrix, kind flat, three
@@ -282,10 +285,10 @@ void MapTriangleInit(MapTriangle* triangle) {
 
 namespace {
 
-uint32_t CommandList() { return At<PrimitiveLists>(kPrimitiveLists)->command_list; }
+uint32_t Commands() { return At<PrimitiveLists>(kPrimitiveLists)->command_list; }
 
 // CommandList::AllocateSlots (sub_82572638, recompiled): one slot.
-Command* NextSlot(Guest& g) { return At<Command>(g.Call(sub_82572638, CommandList(), 1u)); }
+Command* NextSlot(Guest& g) { return At<Command>(game::CommandListTake(g, At<game::CommandList>(Commands()), 1u)); }
 
 }  // namespace
 
@@ -301,7 +304,7 @@ uint32_t PrimitiveRecordTransform(Guest& g, CameraPass* pass, Matrix* world) {
   product->up.w = kOne;
   product->forward.w = kOne;
   product->position.w = kOne;
-  g.Call(sub_8209BE70, product, world, &pass->view_projection);  // Matrix::Multiply
+  game::MatrixMultiply(g, product, world, &pass->view_projection);  // Matrix::Multiply
   Command* slot = NextSlot(g);
   slot->count = 0;
   slot->command = 7;
@@ -310,7 +313,7 @@ uint32_t PrimitiveRecordTransform(Guest& g, CameraPass* pass, Matrix* world) {
   slot->unknown_12[1] = 4;
   uint32_t row = 0;
   for (const Vector& source : {product->right, product->up, product->forward, product->position}) {
-    row = g.Call(sub_82572638, CommandList(), 1u);  // CommandList::AllocateSlots
+    row = game::CommandListTake(g, At<game::CommandList>(Commands()), 1u);  // CommandList::AllocateSlots
     *At<Vector>(row) = source;
   }
   return row;
@@ -333,8 +336,8 @@ uint32_t VertexColor(const MapTriangle::Color& color) {
 void MapTriangleRecord(Guest& g, MapTriangle* triangle, CameraPass* pass, uint64_t key,
                            bool outline) {
   guest::StackFrame frame(g.ctx, 128);
-  g.Call(sub_82572568, CommandList());  // CommandList::OpenChunk
-  CommandChunkHeader* header = At<CommandChunkHeader>(g.Call(sub_82572638, CommandList(), 1u));
+  game::CommandListOpenChunk(g, At<game::CommandList>(Commands()));  // CommandList::OpenChunk
+  CommandChunkHeader* header = At<CommandChunkHeader>(game::CommandListTake(g, At<game::CommandList>(Commands()), 1u));
   PrimitiveRecordTransform(g, pass, &triangle->matrix);
   Command* draw = NextSlot(g);
   draw->command = 13;
@@ -342,7 +345,7 @@ void MapTriangleRecord(Guest& g, MapTriangle* triangle, CameraPass* pass, uint64
   draw->argument = 0;
   std::fill(std::begin(draw->unknown_12), std::end(draw->unknown_12), uint8_t(0));
   const uint32_t count = outline ? 4 : 3;
-  const uint32_t vertices = g.Call(sub_825726A0, CommandList(), count, 1u);  // AllocateVertices
+  const uint32_t vertices = game::CommandListTakeVertices(g, At<game::CommandList>(Commands()), count, 1u);  // AllocateVertices
   for (uint32_t i = 0; i < count; i++) {
     const uint32_t from = i % 3;
     PrimitiveVertex* vertex = Element<PrimitiveVertex>(vertices, i);
@@ -352,8 +355,8 @@ void MapTriangleRecord(Guest& g, MapTriangle* triangle, CameraPass* pass, uint64
     vertex->color = VertexColor(triangle->colors[from]);
   }
   NextSlot(g)->command = 15;
-  g.Call(sub_825725E8, CommandList());                              // CommandList::CloseChunk
-  const uint32_t slots = g.Call(sub_82572620, CommandList());  // CommandList::ChunkSlots
+  game::CommandListCloseChunk(At<game::CommandList>(Commands()));                              // CommandList::CloseChunk
+  const uint32_t slots = game::CommandListChunkSlots(At<game::CommandList>(Commands()));  // CommandList::ChunkSlots
   header->unknown_0 = 0;
   header->kind = 0;
   header->link = 0;
@@ -444,7 +447,7 @@ void MinimapDrawMarker(Guest& g, const MarkerShape& shape, CameraPass* pass,
     for (uint32_t i = 0; i < shape.triangles * 12; i++) {
       *Element<f32_be>(shape.table, i) = shape.words[i];
     }
-    g.Call(sub_8258C7E8, shape.cleanup);  // atexit
+    game::crt::AtExit(g, shape.cleanup);  // atexit
   }
   MapTriangle* triangle = At<MapTriangle>(frame.Local(80));
   const MapTriangle::Color black = {0, 0, 0, 255};
@@ -458,7 +461,7 @@ void MinimapDrawMarker(Guest& g, const MarkerShape& shape, CameraPass* pass,
     for (MapTriangle::Color& vertex_color : triangle->colors) {
       vertex_color = fill;
     }
-    g.Call(sub_8258CB90, triangle, matrix, 64u);  // memcpy
+    renderer::Memcpy(g, AddressOf(triangle), AddressOf(matrix), 64u);  // memcpy
     MapTriangleRecordByKind(g, triangle, pass, 104);
   }
 }
@@ -469,7 +472,7 @@ void MinimapScaling(Guest& g, Matrix* out, const Vector* scale) {
   guest::StackFrame frame(g.ctx, 176);
   Matrix* identity = At<Matrix>(frame.Local(80));
   *identity = Identity();
-  g.Call(sub_8258CB90, out, identity, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(out), AddressOf(identity), 64u);  // memcpy
   out->right.x = scale->x;
   out->up.y = scale->y;
   out->forward.z = scale->z;
@@ -480,58 +483,54 @@ void MinimapScaling(Guest& g, Matrix* out, const Vector* scale) {
 using namespace game;
 
 #define SBX_MINIMAP_FALLBACK(name)    \
-  REX_FUNC_PROLOGUE();                \
-  if (!SBX_GET(native_race_hud)) {    \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // sub_820F2B90: r3 the item.
-extern "C" REX_FUNC(sub_820F2B90) {
+extern "C" GUEST_FUNC(sub_820F2B90) {
   SBX_MINIMAP_FALLBACK(sub_820F2B90)
   ctx.r3.s64 = MinimapRivalMarkerType(g, At<ItemRecord>(ctx.r3.u32));
 }
 
 // Minimap::RacerMarkerType: r3 the racer entry, r4 the player's branch number.
-extern "C" REX_FUNC(sub_820F2C00) {
+extern "C" GUEST_FUNC(sub_820F2C00) {
   SBX_MINIMAP_FALLBACK(sub_820F2C00)
   ctx.r3.s64 = MinimapRacerMarkerType(g, At<RaceRacer>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Race::RacerVehicle: r3 the racer slot.
-extern "C" REX_FUNC(sub_8216E420) {
+extern "C" GUEST_FUNC(sub_8216E420) {
   SBX_MINIMAP_FALLBACK(sub_8216E420)
   ctx.r3.u64 = AddressOf(RaceRacerVehicle(ctx.r3.u32));
 }
 
 // Race::FindPlayerEntry: r3 the racers' manager, r4 nonzero for the first player.
-extern "C" REX_FUNC(sub_8216E4B0) {
+extern "C" GUEST_FUNC(sub_8216E4B0) {
   SBX_MINIMAP_FALLBACK(sub_8216E4B0)
   ctx.r3.u64 = AddressOf(RaceFindPlayerEntry(At<RaceRacers>(ctx.r3.u32), ctx.r4.u32 != 0));
 }
 
 // SetList::Point: r3 the list, r4 out, r5 the entry, r6 the row, r7 the column.
-extern "C" REX_FUNC(sub_821465A8) {
+extern "C" GUEST_FUNC(sub_821465A8) {
   SBX_MINIMAP_FALLBACK(sub_821465A8)
   SetListPoint(At<SetList>(ctx.r3.u32), At<Vector>(ctx.r4.u32), ctx.r5.s32, ctx.r6.s32,
                ctx.r7.s32);
 }
 
 // List80::Link: r3 the list, r4 the position.
-extern "C" REX_FUNC(sub_820F3F90) {
+extern "C" GUEST_FUNC(sub_820F3F90) {
   SBX_MINIMAP_FALLBACK(sub_820F3F90)
   At<MarkerList>(ctx.r3.u32)->links()->Link(int16_t(ctx.r4.u32));
 }
 
 // List80::Insert: r3 the list, r4 the matrix, r5 the position.
-extern "C" REX_FUNC(sub_820F5108) {
+extern "C" GUEST_FUNC(sub_820F5108) {
   SBX_MINIMAP_FALLBACK(sub_820F5108)
   MarkerListInsert(g, At<MarkerList>(ctx.r3.u32), At<Matrix>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // List80::Copy: r3 out (returned), r4 the list, r5 the position.
-extern "C" REX_FUNC(sub_820F5078) {
+extern "C" GUEST_FUNC(sub_820F5078) {
   SBX_MINIMAP_FALLBACK(sub_820F5078)
   const uint32_t out = ctx.r3.u32;
   MarkerListCopy(g, At<Matrix>(out), At<MarkerList>(ctx.r4.u32), ctx.r5.u32);
@@ -539,51 +538,51 @@ extern "C" REX_FUNC(sub_820F5078) {
 }
 
 // Triangle::Init: r3 the triangle.
-extern "C" REX_FUNC(sub_820F3F10) {
+extern "C" GUEST_FUNC(sub_820F3F10) {
   SBX_MINIMAP_FALLBACK(sub_820F3F10)
   MapTriangleInit(At<MapTriangle>(ctx.r3.u32));
 }
 
 // Minimap::Scaling: r3 out, r4 the scale.
-extern "C" REX_FUNC(sub_820F2DC8) {
+extern "C" GUEST_FUNC(sub_820F2DC8) {
   SBX_MINIMAP_FALLBACK(sub_820F2DC8)
   MinimapScaling(g, At<Matrix>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Primitive::RecordTransform: r3 the camera pass, r4 the primitive (its
 // matrix first). Returns the last slot.
-extern "C" REX_FUNC(sub_82178EF8) {
+extern "C" GUEST_FUNC(sub_82178EF8) {
   SBX_MINIMAP_FALLBACK(sub_82178EF8)
-  ctx.r3.u64 = PrimitiveRecordTransform(g, At<CameraPass>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
+  ctx.r3.u64 = game::PrimitiveRecordTransform(g, At<CameraPass>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // Triangle::RecordFlat: r3 the triangle, r4 the camera pass, r5 the sort key.
-extern "C" REX_FUNC(sub_8217A288) {
+extern "C" GUEST_FUNC(sub_8217A288) {
   SBX_MINIMAP_FALLBACK(sub_8217A288)
   MapTriangleRecord(g, At<MapTriangle>(ctx.r3.u32), At<CameraPass>(ctx.r4.u32), ctx.r5.u64, false);
 }
 
 // The kind 1 record (its outline): as Triangle::RecordFlat.
-extern "C" REX_FUNC(sub_8217A3D8) {
+extern "C" GUEST_FUNC(sub_8217A3D8) {
   SBX_MINIMAP_FALLBACK(sub_8217A3D8)
   MapTriangleRecord(g, At<MapTriangle>(ctx.r3.u32), At<CameraPass>(ctx.r4.u32), ctx.r5.u64, true);
 }
 
 // Triangle::Record: r3 the triangle, r4 the camera pass, r5 the sort key.
-extern "C" REX_FUNC(sub_8217B988) {
+extern "C" GUEST_FUNC(sub_8217B988) {
   SBX_MINIMAP_FALLBACK(sub_8217B988)
   MapTriangleRecordByKind(g, At<MapTriangle>(ctx.r3.u32), At<CameraPass>(ctx.r4.u32), ctx.r5.u64);
 }
 
 // Minimap::DrawCarMarker: r3 the camera pass, r4 the color, r5 the matrix.
-extern "C" REX_FUNC(sub_820F4758) {
+extern "C" GUEST_FUNC(sub_820F4758) {
   SBX_MINIMAP_FALLBACK(sub_820F4758)
   MinimapDrawMarker(g, kCarMarker, At<CameraPass>(ctx.r3.u32), At<MapTriangle::Color>(ctx.r4.u32),
                     At<Matrix>(ctx.r5.u32));
 }
 
 // Minimap::DrawPointMarker: as DrawCarMarker.
-extern "C" REX_FUNC(sub_820F4A78) {
+extern "C" GUEST_FUNC(sub_820F4A78) {
   SBX_MINIMAP_FALLBACK(sub_820F4A78)
   MinimapDrawMarker(g, kPointMarker, At<CameraPass>(ctx.r3.u32), At<MapTriangle::Color>(ctx.r4.u32),
                     At<Matrix>(ctx.r5.u32));
@@ -763,7 +762,7 @@ MapTriangle::Color* MarkerColors(Guest& g) {
     for (int i = 0; i < kMarkerColors; i++) {
       colors[i] = made[i];
     }
-    g.Call(sub_8258C7E8, kMarkerColorsCleanUp);  // atexit
+    game::crt::AtExit(g, kMarkerColorsCleanUp);  // atexit
   }
   return colors;
 }
@@ -808,7 +807,7 @@ void RacerMarkerMatrix(Guest& g, const guest::StackFrame& frame, const RaceRacer
   Matrix* turn = FrameMatrix(frame, f::kTurn);
   if (vehicle != nullptr) {
     Matrix* car = FrameMatrix(frame, f::kCarMatrix);
-    g.Call(sub_8258CB90, car, &vehicle->dynamics.matrix_3312, 64u);  // memcpy
+    renderer::Memcpy(g, AddressOf(car), AddressOf(&vehicle->dynamics.matrix_3312), 64u);  // memcpy
     car->position.y = 0.0f;
     MapScaling(g, frame, f::kCarScale, marker);
     g.ctx.fpscr.disableFlushMode();
@@ -905,6 +904,8 @@ void StepBlink() {
   }
 }
 
+}  // namespace
+
 // Minimap::Draw (sub_820F5610): the course from above, its points, the
 // racers' markers, then the blink clock stepped. Nothing (the clock
 // included) without models in the course set's second list. The marker
@@ -923,17 +924,4 @@ void MinimapDraw(Guest& g, SceneryManager* manager, SceneryDrawPass* draw_pass) 
   StepBlink();
 }
 
-}  // namespace
 }  // namespace game
-
-// Minimap::Draw: r3 the scenery manager, r4 the draw pass. Called from
-// subtick's wrapper.
-void hooks::NativeRaceHud_MinimapDraw(PPCContext& ctx, uint8_t* base) {
-  if (!SBX_GET(native_race_hud)) {
-    __imp__sub_820F5610(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  game::MinimapDraw(g, At<game::SceneryManager>(ctx.r3.u32),
-                    At<game::SceneryDrawPass>(ctx.r4.u32));
-}

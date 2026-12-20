@@ -1,26 +1,29 @@
-// Native car parameter tables (--native_car_specs): assets 72 to 83, loaded
+// Native car parameter tables: assets 72 to 83, loaded
 // once at boot into one block, byte-swapped by the load callbacks and read
 // by the getters; and Car::Refresh with Tire::InchUp.
 
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/archive.h"
+#include "game/car_registry.h"
 #include "game/car_spec.h"
+#include "game/garage_stage.h"
+#include "game/memory.h"
 #include "game/race_setup.h"
+#include "renderer/buffers.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
+#include <source_location>
 
-SBX_SETTING_BOOL(native_car_specs, true, "Overrides", "Cars",
-                 "Car parameter tables and Car::Refresh.");
 
 namespace {
 using game::ParamsGetWheel;
 
 using game::AeroPart;
 using game::AeroPart36;
-using game::AssetSize;
+using game::ArchiveAssetSize;
 using game::Car;
 using game::CarParams;
 using game::CarSetup;
@@ -239,18 +242,25 @@ void SwapAeroPart36(AeroPart36& part) {
   SwapBytes(part.unknown_32);
 }
 
-// sub_8209D988: the archive's TOC entry.
-uint32_t Toc(Guest& g, uint32_t id) { return g.Call(sub_8209D988, id); }
-
 // Archive::Load (sub_8209DF80): `callback` gets r6 = `context`. Returns the
 // serial.
 uint32_t Load(Guest& g, uint32_t id, uint32_t to, uint32_t callback, uint32_t context) {
-  return g.Call(sub_8209DF80, id, to, callback, context, 0u, 0u);
+  return game::ArchiveLoad(g, id, to, callback, context, 0u, 0u);
 }
 
 // --- Getters ---
 
-CarSpec* GetCarSpec(uint32_t id) { return Element<CarSpec>(Params()->specs, id); }
+// An addon car's spec is the registry's; a stock id the table's (unchecked,
+// as the original: an id past the records is logged).
+CarSpec* GetCarSpec(uint32_t id, std::source_location where = std::source_location::current()) {
+  if (int32_t(id) >= game::kStockCarIds) {
+    if (CarSpec* addon = game::car_registry::AddonSpec(int32_t(id))) {
+      return addon;
+    }
+    game::LogRawCarRead("car specs", int32_t(id), where);
+  }
+  return Element<CarSpec>(Params()->specs, id);
+}
 
 
 Tire* GetTire(CarSpec* spec, int32_t type, uint32_t grade, bool rear) {
@@ -269,7 +279,7 @@ void ReadParts(uint32_t address, uint32_t parts[CarParams::kPartTables]) {
 }
 
 void Memcpy(Guest& g, void* to, uint32_t from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);
+  renderer::Memcpy(g, AddressOf(to), from, size);
 }
 
 // AeroParts::Get74 to Get82: `level` counts from 1; with no level, the
@@ -416,7 +426,7 @@ uint32_t WheelOf(int32_t n, CarSpec* spec) {
 // the second sets each table's address. A total of 0 loops forever, as in
 // the original.
 void game::InitCarParams(Guest& g) {
-  const uint32_t object = g.Call(sub_8258C000, uint32_t(sizeof(CarParams)));  // operator new
+  const uint32_t object = memory::OperatorNew(g, uint32_t(sizeof(CarParams)));  // operator new
   *At<u32_be>(kParams) = object;
   At<CarParams>(object)->block = 0;
   Params()->spec_count = 0;
@@ -434,30 +444,30 @@ void game::InitCarParams(Guest& g) {
   uint32_t total = 0;
   for (;;) {
     if (total != 0) {
-      Params()->block = g.Call(sub_8258C0C0, total);  // operator new[]
+      Params()->block = memory::OperatorNewArray(g, total);  // operator new[]
     }
     uint32_t table = Params()->block;
     Params()->loads_pending = 0;
     Params()->loads_pending += 1;
     Params()->specs = table;
-    uint32_t size = AssetSize(Toc(g, kCarSpecsAsset), kCarSpecsAsset);
+    uint32_t size = ArchiveAssetSize(kCarSpecsAsset);
     table = after(table, size);
 
     Params()->loads_pending += 1;
     Params()->wheels = table;
-    size += AssetSize(Toc(g, kWheelsAsset), kWheelsAsset);
+    size += ArchiveAssetSize(kWheelsAsset);
     table = after(table, size);
 
     for (uint32_t k = 0; k < CarParams::kPartTables; k++) {
       Params()->loads_pending += 1;
       Params()->parts[k] = table;
-      size += AssetSize(Toc(g, kFirstPartsAsset + k), kFirstPartsAsset + k);
+      size += ArchiveAssetSize(kFirstPartsAsset + k);
       table = after(table, size);
     }
 
     Params()->loads_pending += 1;
     Params()->table_83 = table;
-    total = AssetSize(Toc(g, kAsset83), kAsset83) + size;
+    total = ArchiveAssetSize(kAsset83) + size;
     if (Params()->block != 0) {
       return;
     }
@@ -476,8 +486,8 @@ void game::LoadCarParams(Guest& g) {
 
 // Params::Free
 void game::FreeCarParams(Guest& g) {
-  g.Call(sub_8258C940, Params()->block);  // operator delete[]
-  g.Call(sub_8258C868, Params());         // operator delete
+  memory::OperatorDeleteArray(g, Params()->block);  // operator delete[]
+  memory::OperatorDelete(g, Params());              // operator delete
   *At<u32_be>(kParams) = 0;
 }
 
@@ -486,6 +496,14 @@ void game::GetCarParts(uint32_t car, uint32_t parts[CarParams::kPartTables]) {
   static constexpr uint32_t kRecordBytes[CarParams::kPartTables] = {280, 280, 280, 280, 168,
                                                                     168, 84,  108, 72};
   CarParams* params = Params();
+  // An addon car's: its base car's records (or the car its CAR.xml names).
+  if (int32_t(car) >= game::kStockCarIds) {
+    if (const game::car_registry::AddonCar* addon = game::car_registry::Find(int32_t(car))) {
+      car = uint32_t(addon->aero_id);
+    } else {
+      game::LogRawCarRead("aero parts", int32_t(car));
+    }
+  }
   for (int i = 0; i < CarParams::kPartTables; i++) {
     parts[i] = params->parts[i] + kRecordBytes[i] * car;
   }
@@ -495,6 +513,39 @@ void game::GetBodyKitPart(Guest& g, AeroPart36& out, const uint32_t parts[CarPar
                           int32_t level) {
   g.ctx.fpscr.disableFlushMode();  // As the original's float loads leave it.
   GetAeroPart(g, kGet82, out, parts, level);
+}
+
+u32_be* game::GetCarPartsInto(u32_be* out, uint32_t car) {
+  uint32_t parts[CarParams::kPartTables];
+  GetCarParts(car, parts);
+  for (int i = 0; i < CarParams::kPartTables; i++) {
+    out[i] = parts[i];
+  }
+  return out;
+}
+
+AeroPart36* game::GetAeroPartOf(Guest& g, uint32_t table, AeroPart36* out, const u32_be* parts,
+                                int32_t level) {
+  static constexpr const AeroGetter* kGetters[] = {&kGet74, &kGet75, &kGet76, &kGet77, &kGet78,
+                                                   &kGet79, &kGet80, &kGet81, &kGet82};
+  uint32_t words[CarParams::kPartTables];
+  ReadParts(AddressOf(parts), words);
+  g.ctx.fpscr.disableFlushMode();
+  GetAeroPart(g, *kGetters[table - 74], *out, words, level);
+  return out;
+}
+
+uint32_t game::CountBodyKits(Guest& g, const u32_be* parts) {
+  g.ctx.fpscr.disableFlushMode();
+  const AeroPart36* kits = At<AeroPart36>(parts[kGet82.table]);
+  uint32_t count = 0;
+  for (int i = 0; i < 2; i++) {
+    const uint32_t raw = kits[i].part.values[0].raw;  // Little-endian in the table.
+    if (std::bit_cast<float>(raw) != 0.0f) {
+      count++;
+    }
+  }
+  return count;
 }
 
 // Car::Refresh: uses car 0's parts when the spec has none of its own.
@@ -523,11 +574,7 @@ uint32_t game::FirstWheelOfModel(int32_t model) {
 CarSpec* game::CarSpecOf(uint32_t id) { return GetCarSpec(id); }
 
 #define SBX_CAR_SPECS_FALLBACK(name)     \
-  REX_FUNC_PROLOGUE();                   \
-  if (!SBX_GET(native_car_specs)) {  \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 // --- Set-up and loads (from BootData::Load) ---
@@ -544,17 +591,17 @@ SpecWheel* ParamsGetWheel(int32_t n) {
 
 }  // namespace game
 
-extern "C" REX_FUNC(sub_820C9700) {
+extern "C" GUEST_FUNC(sub_820C9700) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9700)
   game::InitCarParams(g);
 }
 
-extern "C" REX_FUNC(sub_820CC048) {
+extern "C" GUEST_FUNC(sub_820CC048) {
   SBX_CAR_SPECS_FALLBACK(sub_820CC048)
   game::LoadCarParams(g);
 }
 
-extern "C" REX_FUNC(sub_820C9B30) {
+extern "C" GUEST_FUNC(sub_820C9B30) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9B30)
   game::FreeCarParams(g);
 }
@@ -563,23 +610,24 @@ extern "C" REX_FUNC(sub_820C9B30) {
 // off, as the originals' float loads leave it.
 
 // Table 72
-extern "C" REX_FUNC(sub_820CBFE8) {
+extern "C" GUEST_FUNC(sub_820CBFE8) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBFE8)
   CarParams* object = At<CarParams>(ctx.r6.u32);
-  const uint32_t toc = Toc(g, kCarSpecsAsset);
   ctx.fpscr.disableFlushMode();
-  object->spec_count = AssetSize(toc, kCarSpecsAsset) / uint32_t(sizeof(CarSpec));
+  object->spec_count = ArchiveAssetSize(kCarSpecsAsset) / uint32_t(sizeof(CarSpec));
   SwapCarSpecs();
+  // Ids past 71 are the registry's: its addon specs are made from the stock ones.
+  object->spec_count = game::car_registry::StockSpecCount(object->spec_count);
+  game::car_registry::BuildSpecs(object->spec_count);
   object->loads_pending -= 1;
 }
 
 // Table 73: models count from 1 once loaded.
-extern "C" REX_FUNC(sub_820CBE48) {
+extern "C" GUEST_FUNC(sub_820CBE48) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBE48)
   CarParams* object = At<CarParams>(ctx.r6.u32);
-  const uint32_t toc = Toc(g, kWheelsAsset);
   ctx.fpscr.disableFlushMode();
-  object->wheel_count = AssetSize(toc, kWheelsAsset) / uint32_t(sizeof(SpecWheel));
+  object->wheel_count = ArchiveAssetSize(kWheelsAsset) / uint32_t(sizeof(SpecWheel));
   SwapWheels();
   int32_t model = 1;
   object->first_wheel_of_model[1] = 0;
@@ -596,18 +644,17 @@ extern "C" REX_FUNC(sub_820CBE48) {
 }
 
 // Tables 74 to 82: their getters swap a copy.
-extern "C" REX_FUNC(sub_820C9B90) {
+extern "C" GUEST_FUNC(sub_820C9B90) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9B90)
   At<CarParams>(ctx.r6.u32)->loads_pending -= 1;
 }
 
 // Table 83
-extern "C" REX_FUNC(sub_820CBB30) {
+extern "C" GUEST_FUNC(sub_820CBB30) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBB30)
   CarParams* object = At<CarParams>(ctx.r6.u32);
-  const uint32_t toc = Toc(g, kAsset83);
   ctx.fpscr.disableFlushMode();
-  const uint32_t count = AssetSize(toc, kAsset83) / uint32_t(sizeof(Record83));
+  const uint32_t count = ArchiveAssetSize(kAsset83) / uint32_t(sizeof(Record83));
   for (uint32_t i = 0; int32_t(count) > 0 && i < count; i++) {
     SwapRecord83(*Element<Record83>(object->table_83, i));
   }
@@ -618,7 +665,7 @@ extern "C" REX_FUNC(sub_820CBB30) {
 // which these don't touch.
 
 #define SBX_CAR_SPECS_SWAP(name, Type, swap)  \
-  extern "C" REX_FUNC(name) {                 \
+  extern "C" GUEST_FUNC(name) {               \
     SBX_CAR_SPECS_FALLBACK(name)              \
     ctx.fpscr.disableFlushMode();             \
     swap(*At<Type>(ctx.r3.u32));              \
@@ -648,13 +695,13 @@ SBX_CAR_SPECS_SWAP(sub_820CBF08, CarSpec, SwapCarSpec)
 #undef SBX_CAR_SPECS_SWAP
 
 // Params::SwapCarSpecs and Params::SwapWheels
-extern "C" REX_FUNC(sub_820CBF90) {
+extern "C" GUEST_FUNC(sub_820CBF90) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBF90)
   ctx.fpscr.disableFlushMode();
   SwapCarSpecs();
 }
 
-extern "C" REX_FUNC(sub_820CBBB0) {
+extern "C" GUEST_FUNC(sub_820CBBB0) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBBB0)
   ctx.fpscr.disableFlushMode();
   SwapWheels();
@@ -663,32 +710,32 @@ extern "C" REX_FUNC(sub_820CBBB0) {
 // --- Getters
 
 // Params::GetCarSpec: r3 the car id.
-extern "C" REX_FUNC(sub_820C9C38) {
+extern "C" GUEST_FUNC(sub_820C9C38) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9C38)
   ctx.r3.u64 = AddressOf(game::CarSpecOf(ctx.r3.u32));
 }
 
 // Params::GetWheel: 0 below 1.
-extern "C" REX_FUNC(sub_820C9C50) {
+extern "C" GUEST_FUNC(sub_820C9C50) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9C50)
   ctx.r3.u64 = AddressOf(ParamsGetWheel(ctx.r3.s32));
 }
 
 // Params::FirstWheelOfModel
-extern "C" REX_FUNC(sub_820C9C80) {
+extern "C" GUEST_FUNC(sub_820C9C80) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9C80)
   ctx.r3.u64 = game::FirstWheelOfModel(ctx.r3.s32);
 }
 
 // Params::Exists
-extern "C" REX_FUNC(sub_820C9B78) {
+extern "C" GUEST_FUNC(sub_820C9B78) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9B78)
   ctx.r3.u64 = game::CarParamsLoaded() ? 1 : 0;
 }
 
 // CarSpec::GetTire: r3 spec, r4 type, r5 grade, r6 rear. The spec isn't
 // read.
-extern "C" REX_FUNC(sub_820C96C8) {
+extern "C" GUEST_FUNC(sub_820C96C8) {
   SBX_CAR_SPECS_FALLBACK(sub_820C96C8)
   const uint32_t spec = ctx.r3.u32;
   const int32_t type = ctx.r4.s32;
@@ -699,27 +746,18 @@ extern "C" REX_FUNC(sub_820C96C8) {
 
 // Params::GetCarParts: r3 the 9 words out, left in r3 for the callers; r4
 // the car id.
-extern "C" REX_FUNC(sub_820C9BA0) {
+extern "C" GUEST_FUNC(sub_820C9BA0) {
   SBX_CAR_SPECS_FALLBACK(sub_820C9BA0)
-  uint32_t parts[CarParams::kPartTables];
-  game::GetCarParts(ctx.r4.u32, parts);
-  u32_be* out = At<u32_be>(ctx.r3.u32);
-  for (int i = 0; i < CarParams::kPartTables; i++) {
-    out[i] = parts[i];
-  }
+  game::GetCarPartsInto(At<u32_be>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Aero part getters: r3 out (returned), r4 the 9 part pointers, r5 level.
-#define SBX_AERO_GETTER(name, getter)                        \
-  extern "C" REX_FUNC(name) {                                \
-    SBX_CAR_SPECS_FALLBACK(name)                             \
-    const uint32_t out = ctx.r3.u32;                         \
-    uint32_t parts[CarParams::kPartTables];                  \
-    ReadParts(ctx.r4.u32, parts);                            \
-    const int32_t level = ctx.r5.s32;                        \
-    ctx.fpscr.disableFlushMode();                            \
-    GetAeroPart(g, getter, *At<AeroPart36>(out), parts, level); \
-    ctx.r3.u64 = out;                                        \
+#define SBX_AERO_GETTER(name, getter)                                                  \
+  extern "C" GUEST_FUNC(name) {                                                        \
+    SBX_CAR_SPECS_FALLBACK(name)                                                       \
+    ctx.r3.u64 = AddressOf(game::GetAeroPartOf(g, 74 + getter.table,                   \
+                                               At<AeroPart36>(ctx.r3.u32),             \
+                                               At<u32_be>(ctx.r4.u32), ctx.r5.s32));   \
   }
 
 SBX_AERO_GETTER(sub_820CB5E8, kGet74)
@@ -736,39 +774,29 @@ SBX_AERO_GETTER(sub_820CBA30, kGet82)
 
 // sub_820CBAC0: counts the body kits (table 82's first two records) whose
 // first float isn't 0.0. The original swaps a copy; only that float is read.
-extern "C" REX_FUNC(sub_820CBAC0) {
+extern "C" GUEST_FUNC(sub_820CBAC0) {
   SBX_CAR_SPECS_FALLBACK(sub_820CBAC0)
-  ctx.fpscr.disableFlushMode();
-  const u32_be* parts = At<u32_be>(ctx.r3.u32);
-  const AeroPart36* kits = At<AeroPart36>(parts[kGet82.table]);
-  uint32_t count = 0;
-  for (int i = 0; i < 2; i++) {
-    const uint32_t raw = kits[i].part.values[0].raw;  // Little-endian in the table.
-    if (std::bit_cast<float>(raw) != 0.0f) {
-      count++;
-    }
-  }
-  ctx.r3.u64 = count;
+  ctx.r3.u64 = game::CountBodyKits(g, At<u32_be>(ctx.r3.u32));
 }
 
 // --- Car::Refresh
 
 // Tire::InchUp: r4 the inches.
-extern "C" REX_FUNC(sub_820C44C8) {
+extern "C" GUEST_FUNC(sub_820C44C8) {
   SBX_CAR_SPECS_FALLBACK(sub_820C44C8)
   ctx.fpscr.disableFlushMode();
   InchUp(*At<Tire>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // Car::CopySpec: r4 the spec.
-extern "C" REX_FUNC(sub_820C4698) {
+extern "C" GUEST_FUNC(sub_820C4698) {
   SBX_CAR_SPECS_FALLBACK(sub_820C4698)
   ctx.fpscr.disableFlushMode();
   CopySpec(g, At<Car>(ctx.r3.u32)->setup, At<CarSpec>(ctx.r4.u32));
 }
 
 // Car::CopyAeroParts: r4 the parts from Params::GetCarParts.
-extern "C" REX_FUNC(sub_820C4378) {
+extern "C" GUEST_FUNC(sub_820C4378) {
   SBX_CAR_SPECS_FALLBACK(sub_820C4378)
   ctx.fpscr.disableFlushMode();
   uint32_t parts[CarParams::kPartTables];
@@ -777,7 +805,7 @@ extern "C" REX_FUNC(sub_820C4378) {
 }
 
 // Car::Refresh
-extern "C" REX_FUNC(sub_820C47A8) {
+extern "C" GUEST_FUNC(sub_820C47A8) {
   SBX_CAR_SPECS_FALLBACK(sub_820C47A8)
   game::RefreshCar(g, *At<Car>(ctx.r3.u32));
 }

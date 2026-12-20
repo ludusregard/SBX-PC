@@ -1,12 +1,13 @@
 // The garage's car settings screen: Update's steps (the pages' highlights,
 // cursor moves and openings, the apply row and the list's moves) and their
-// helpers (--native_tuning_pages, defined in tuning_pages.cpp). The steps
+// helpers. The steps
 // take their started word and answer true once done; step numbers are
 // Update's table's.
 
 #include "base/settings.h"
 #include "game/car_settings.h"
 #include "game/front_end_movies.h"
+#include "game/garage_stage.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
 #include "game/race_screens.h"
@@ -15,7 +16,6 @@
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 
-SBX_SETTING_DECLARE(bool, native_tuning_pages);
 
 namespace {
 
@@ -31,7 +31,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_tuning_pages); }
 
 constexpr uint32_t kMovie = 3;
 constexpr uint32_t kGarageStage = 0x826C7E88;  // The garage stage's holder.
@@ -64,16 +63,16 @@ void PlayLocked(Guest& g, UiMovie* movie, int32_t first, int32_t second) {
 
 // GarageStage::Command (sub_8217DFF0) on the garage's stand.
 void StandCommand(Guest& g, uint32_t command) {
-  g.Call(sub_8217DFF0, *At<u32_be>(*At<u32_be>(kGarageStage)), command);
+  game::GarageStageCommand(g, At<game::GarageStageHolder>(*At<u32_be>(*At<u32_be>(kGarageStage))), command);
 }
 
 // The help line (scene 9's first child): scrolled back and given a string.
 void ShowHelp(Guest& g, UiMovie* movie, uint32_t string) {
   game::SetSceneText(g, movie, 9, 0, string);
-  g.Call(sub_8211C7C8, movie, 9, 0u);  // UiMovie::RestartTextScroll
+  UiMovieRestartTextScroll(g, movie, 9, 0u);
 }
 void ResetHelp(Guest& g, UiMovie* movie, uint32_t string) {
-  g.Call(sub_8211C740, movie, 9, 0u, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 9, 0u, 1u);
   ShowHelp(g, movie, string);
 }
 
@@ -153,7 +152,7 @@ void ClearGroupTexts(Guest& g, MovieGroup* group) {
   const MovieGroup* list = reinterpret_cast<const MovieGroup*>(Child(group, 1));
   for (int32_t i = 0; i < list->child_count; i++) {
     MovieNode* node = Child(group, uint32_t(list->first_child + i));
-    g.Call(sub_8211CE18, movie, node);  // UiMovie::ClearNodeText
+    UiMovieClearNodeText(g, movie, node);
   }
 }
 
@@ -703,7 +702,7 @@ bool CloseApplyList(Guest& g, u32_be* started) {
       HideApplyChoice(g, Data()->apply_choice);
     }
     PlayNamed(g, movie, 242);
-    g.Call(sub_821B2D60);
+    SetUpCarSettingsGroup4(g);
     *started = 1;
   }
   if (Run(g, movie) == 0) {
@@ -728,36 +727,32 @@ void ResetRows(Guest& g) {
 }  // namespace
 
 #define SBX_CAR_SETTINGS_STEPS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                        \
-  if (!On()) {                                \
-    __imp__##name(ctx, base);                 \
-    return;                                   \
-  }                                           \
+  GUEST_FUNC_PROLOGUE();                      \
   Guest g(ctx, base);                         \
   (void)g;
 
 // Helpers: r3 the choice, or nothing.
-extern "C" REX_FUNC(sub_821AB828) {
+extern "C" GUEST_FUNC(sub_821AB828) {
   SBX_CAR_SETTINGS_STEPS_FALLBACK(sub_821AB828)
   game::ShowApplyChoice(g, ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_821AB8F8) {
+extern "C" GUEST_FUNC(sub_821AB8F8) {
   SBX_CAR_SETTINGS_STEPS_FALLBACK(sub_821AB8F8)
   game::HideApplyChoice(g, ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_821ACB58) {
+extern "C" GUEST_FUNC(sub_821ACB58) {
   SBX_CAR_SETTINGS_STEPS_FALLBACK(sub_821ACB58)
   game::ShowGroupLocks(g);
 }
 // r3 the group.
-extern "C" REX_FUNC(sub_821AB470) {
+extern "C" GUEST_FUNC(sub_821AB470) {
   SBX_CAR_SETTINGS_STEPS_FALLBACK(sub_821AB470)
   game::ClearGroupTexts(g, At<MovieGroup>(ctx.r3.u32));
 }
 
 // CarSettings::ResetPageRows' callers: no arguments.
 #define SBX_CAR_SETTINGS_RESET(name, ...)       \
-  extern "C" REX_FUNC(name) {                   \
+  extern "C" GUEST_FUNC(name) {                 \
     SBX_CAR_SETTINGS_STEPS_FALLBACK(name)       \
     ResetRows<__VA_ARGS__>(g);                  \
   }
@@ -779,7 +774,7 @@ SBX_CAR_SETTINGS_RESET(sub_821AB3A0, 1, 885)       // page 21
 
 // The movie fills (car_settings.cpp): no arguments, or r3 the course's times.
 #define SBX_CAR_SETTINGS_FILL(name, call)  \
-  extern "C" REX_FUNC(name) {              \
+  extern "C" GUEST_FUNC(name) {            \
     SBX_CAR_SETTINGS_STEPS_FALLBACK(name)  \
     call;                                  \
   }
@@ -796,7 +791,7 @@ SBX_CAR_SETTINGS_FILL(sub_821AD130, game::ShowCourseRows())
 
 // The steps: r3 the started word.
 #define SBX_CAR_SETTINGS_STEP(name, call)       \
-  extern "C" REX_FUNC(name) {                   \
+  extern "C" GUEST_FUNC(name) {                 \
     SBX_CAR_SETTINGS_STEPS_FALLBACK(name)       \
     u32_be* started = At<u32_be>(ctx.r3.u32);   \
     ctx.r3.u64 = (call) ? 1 : 0;                \

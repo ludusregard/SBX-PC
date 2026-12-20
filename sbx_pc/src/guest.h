@@ -1,12 +1,13 @@
 // Helpers for hand-written code that works with guest (Xbox 360) state.
 //
 // Guest memory is big-endian and addressed by 32-bit guest pointers relative
-// to `base`. Guest functions are called through their generated sub_XXXXXXXX
-// names, with arguments in ctx registers as the PowerPC ABI expects.
+// to `base`. Guest functions are SBX's native adapters, named sub_XXXXXXXX
+// after their address, with arguments in ctx registers as the PowerPC ABI
+// expects (guest/context.h; their declarations: guest/functions.h).
 
 #pragma once
 
-#include "generated/default/sbx_funcs.h"
+#include "guest/functions.h"
 
 #include <bit>
 #include <cstdint>
@@ -19,27 +20,27 @@
 namespace guest {
 
 inline uint8_t LoadU8(uint8_t* base, uint32_t address) {
-  return REX_LOAD_U8(address);
+  return GUEST_LOAD_U8(address);
 }
 
 inline void StoreU8(uint8_t* base, uint32_t address, uint8_t value) {
-  REX_STORE_U8(address, value);
+  GUEST_STORE_U8(address, value);
 }
 
 inline uint16_t LoadU16(uint8_t* base, uint32_t address) {
-  return REX_LOAD_U16(address);
+  return GUEST_LOAD_U16(address);
 }
 
 inline void StoreU16(uint8_t* base, uint32_t address, uint16_t value) {
-  REX_STORE_U16(address, value);
+  GUEST_STORE_U16(address, value);
 }
 
 inline uint32_t LoadU32(uint8_t* base, uint32_t address) {
-  return REX_LOAD_U32(address);
+  return GUEST_LOAD_U32(address);
 }
 
 inline void StoreU32(uint8_t* base, uint32_t address, uint32_t value) {
-  REX_STORE_U32(address, value);
+  GUEST_STORE_U32(address, value);
 }
 
 #if defined(__SSSE3__)
@@ -95,11 +96,11 @@ inline bool CopyU32s(uint8_t* base, uint32_t address, uint32_t* out, uint32_t co
   if (count && address < kOffsetChange &&
       uint64_t(address) + 4 * uint64_t(count - 1) >= kOffsetChange) {
     uint32_t below = (kOffsetChange - address + 3) / 4;
-    bool differ = SwapU32s(REX_RAW_ADDR(address), out, below);
+    bool differ = SwapU32s(GUEST_RAW_ADDR(address), out, below);
     uint32_t rest = address + 4 * below;
-    return SwapU32s(REX_RAW_ADDR(rest), out + below, count - below) || differ;
+    return SwapU32s(GUEST_RAW_ADDR(rest), out + below, count - below) || differ;
   }
-  return SwapU32s(REX_RAW_ADDR(address), out, count);
+  return SwapU32s(GUEST_RAW_ADDR(address), out, count);
 }
 
 // CopyU32s for floats (no comparison).
@@ -116,12 +117,12 @@ inline void CopyFloats(uint8_t* base, uint32_t address, float* out, uint32_t cou
   if (count && address < kOffsetChange &&
       uint64_t(address) + 4 * uint64_t(count - 1) >= kOffsetChange) {
     uint32_t below = (kOffsetChange - address + 3) / 4;
-    SwapFloats(REX_RAW_ADDR(address), out, below);
+    SwapFloats(GUEST_RAW_ADDR(address), out, below);
     uint32_t rest = address + 4 * below;
-    SwapFloats(REX_RAW_ADDR(rest), out + below, count - below);
+    SwapFloats(GUEST_RAW_ADDR(rest), out + below, count - below);
     return;
   }
-  SwapFloats(REX_RAW_ADDR(address), out, count);
+  SwapFloats(GUEST_RAW_ADDR(address), out, count);
 }
 
 inline void SwapStoreU32s(uint8_t* out, const uint8_t* in, uint32_t count) {
@@ -140,20 +141,20 @@ inline void StoreU32s(uint8_t* base, uint32_t address, const void* words, uint32
   if (count && address < kOffsetChange &&
       uint64_t(address) + 4 * uint64_t(count - 1) >= kOffsetChange) {
     uint32_t below = (kOffsetChange - address + 3) / 4;
-    SwapStoreU32s(REX_RAW_ADDR(address), in, below);
+    SwapStoreU32s(GUEST_RAW_ADDR(address), in, below);
     uint32_t rest = address + 4 * below;
-    SwapStoreU32s(REX_RAW_ADDR(rest), in + 4 * below, count - below);
+    SwapStoreU32s(GUEST_RAW_ADDR(rest), in + 4 * below, count - below);
     return;
   }
-  SwapStoreU32s(REX_RAW_ADDR(address), in, count);
+  SwapStoreU32s(GUEST_RAW_ADDR(address), in, count);
 }
 
 inline float LoadFloat(uint8_t* base, uint32_t address) {
-  return std::bit_cast<float>(REX_LOAD_U32(address));
+  return std::bit_cast<float>(GUEST_LOAD_U32(address));
 }
 
 inline void StoreFloat(uint8_t* base, uint32_t address, float value) {
-  REX_STORE_U32(address, std::bit_cast<uint32_t>(value));
+  GUEST_STORE_U32(address, std::bit_cast<uint32_t>(value));
 }
 
 // Reserves guest stack space for the object's lifetime, for guest functions

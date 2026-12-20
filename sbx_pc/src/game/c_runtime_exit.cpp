@@ -1,5 +1,4 @@
-// The C runtime's ends and its debugger output (--native_c_runtime_exit, off
-// by default: these change what happens, so they wait for a play test).
+// The C runtime's ends and its debugger output.
 //
 // - exit, _exit, _cexit (doexit), abort, terminate, _amsg_exit, a pure
 //   virtual call, _invoke_watson and the runtime's first exit routine: the
@@ -20,20 +19,13 @@
 #include "base/settings.h"
 #include "game/c_runtime.h"
 
-#include <rex/system.h>
-#ifdef SBX_OWN_MAIN
 #include <SDL3/SDL.h>
-#endif
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
-
-SBX_SETTING_BOOL(native_c_runtime_exit, false, "Overrides", "Runtime",
-                 "The C runtime's exits and C++ throws log and stop; its debugger output goes "
-                 "to the log.");
 
 namespace game::crt {
 
@@ -145,11 +137,7 @@ std::string What(Guest& g, uint32_t object) {
   SBX_LOG_ERROR("The game stopped: {}", text);
   std::fflush(nullptr);
   const std::string message = "The game stopped: " + text + "\n\nThe log has the details.";
-#ifdef SBX_OWN_MAIN
   SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Shutokou Battle X", message.c_str(), nullptr);
-#else
-  rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, message);
-#endif
   std::_Exit(1);
 }
 
@@ -217,21 +205,75 @@ int32_t WriteHandle(int32_t handle, uint32_t buffer, uint32_t count, uint32_t ca
   return int32_t(count);
 }
 
+// The game's calls: the caller is the return address `g` holds.
+
+void Exit(Guest& g, int32_t code) { StopGame(std::format("exit({})", code), g.ctx.lr); }
+
+void RuntimeErrorExit(Guest& g, uint32_t number) {
+  const uint32_t text = RuntimeMessageText(number);
+  StopGame(std::format("run-time error {}: {}", number,
+                       text != 0 ? std::string(At<char>(text)) : std::string()),
+           g.ctx.lr);
+}
+
+void ExitRoutine(Guest& g, int32_t code) {
+  StopGame(std::format("the C runtime's exit routine ({})", code), g.ctx.lr);
+}
+
+void InvokeWatson(Guest& g) { StopGame("invalid parameter (_invoke_watson)", g.ctx.lr); }
+
+void ThrowCxxException(Guest& g, uint32_t object, uint32_t throw_info) {
+  ThrowException(g, object, throw_info, g.ctx.lr);
+}
+
+void Throw(Guest& g, uint32_t exception) {
+  StopGame(std::format("exception: {}", What(g, exception)), g.ctx.lr);
+}
+
+uint32_t SeekHandle(Guest& g, int32_t, uint64_t, int32_t) {
+  StopGame("_lseeki64 on a file stream", g.ctx.lr);
+}
+int32_t ReadHandle(Guest& g, int32_t, uint32_t, uint32_t) {
+  StopGame("_read from a file stream", g.ctx.lr);
+}
+uint32_t PutWideChar(Guest& g, uint32_t, Stream*) {
+  StopGame("_putwc_nolock to a file stream", g.ctx.lr);
+}
+uint32_t FlushWideBuffer(Guest& g, uint32_t, Stream*) {
+  StopGame("_flswbuf on a file stream", g.ctx.lr);
+}
+
+[[noreturn]] void LengthError(Guest& g) {
+  StopGame("C++ exception length_error: " + GuestText(kStringTooLong), g.ctx.lr);
+}
+
+[[noreturn]] void RangeError(Guest& g) {
+  StopGame("C++ exception out_of_range: " + GuestText(kBadStringPosition), g.ctx.lr);
+}
+
+int32_t Write(Guest& g, int32_t handle, uint32_t buffer, uint32_t count) {
+  return WriteHandle(handle, buffer, count, g.ctx.lr);
+}
+
+int32_t PrintFromWords(Guest& g, uint32_t format, const uint64_t* words, int count) {
+  const uint32_t arguments = g.ctx.r1.u32 + 24;
+  for (int i = 0; i < count; i++) {
+    *At<guest::be<uint64_t>>(arguments + i * 8) = words[i];
+  }
+  return PrintToLog(g, format, arguments);
+}
+
 }  // namespace game::crt
 
 // The overrides
 
 #define SBX_CRT_EXIT_FALLBACK(name)      \
-  REX_FUNC_PROLOGUE();                   \
-  if (!SBX_GET(native_c_runtime_exit)) { \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }
+  GUEST_FUNC_PROLOGUE();
 
 namespace crt = game::crt;
 
 // _purecall: its handler if the game set one, then the stop.
-extern "C" REX_FUNC(sub_8258C818) {
+extern "C" GUEST_FUNC(sub_8258C818) {
   SBX_CRT_EXIT_FALLBACK(sub_8258C818)
   guest::Guest g(ctx, base);
   const uint32_t caller = ctx.lr;
@@ -243,62 +285,62 @@ extern "C" REX_FUNC(sub_8258C818) {
 }
 
 // abort
-extern "C" REX_FUNC(sub_82592AE8) {
+extern "C" GUEST_FUNC(sub_82592AE8) {
   SBX_CRT_EXIT_FALLBACK(sub_82592AE8)
   crt::StopGame("abort", ctx.lr);
 }
 
 // doexit: r3 the exit code (exit, _exit, _cexit and _c_exit come here).
-extern "C" REX_FUNC(sub_8258FC08) {
+extern "C" GUEST_FUNC(sub_8258FC08) {
   SBX_CRT_EXIT_FALLBACK(sub_8258FC08)
-  crt::StopGame(std::format("exit({})", ctx.r3.s32), ctx.lr);
+  guest::Guest g(ctx, base);
+  crt::Exit(g, ctx.r3.s32);
 }
 
 // _amsg_exit: r3 the run-time error's number.
-extern "C" REX_FUNC(sub_8258FB48) {
+extern "C" GUEST_FUNC(sub_8258FB48) {
   SBX_CRT_EXIT_FALLBACK(sub_8258FB48)
-  const uint32_t number = ctx.r3.u32;
-  const uint32_t text = crt::RuntimeMessageText(number);
-  crt::StopGame(std::format("run-time error {}: {}", number,
-                            text != 0 ? std::string(guest::At<char>(text)) : std::string()),
-                ctx.lr);
+  guest::Guest g(ctx, base);
+  crt::RuntimeErrorExit(g, ctx.r3.u32);
 }
 
 // The C runtime's first exit routine (KeBugCheck).
-extern "C" REX_FUNC(sub_8258FB90) {
+extern "C" GUEST_FUNC(sub_8258FB90) {
   SBX_CRT_EXIT_FALLBACK(sub_8258FB90)
-  crt::StopGame(std::format("the C runtime's exit routine ({})", ctx.r3.s32), ctx.lr);
+  guest::Guest g(ctx, base);
+  crt::ExitRoutine(g, ctx.r3.s32);
 }
 
 // terminate
-extern "C" REX_FUNC(sub_82598F08) {
+extern "C" GUEST_FUNC(sub_82598F08) {
   SBX_CRT_EXIT_FALLBACK(sub_82598F08)
   crt::StopGame("terminate", ctx.lr);
 }
 
 // _invoke_watson: an invalid parameter with no handler.
-extern "C" REX_FUNC(sub_82595788) {
+extern "C" GUEST_FUNC(sub_82595788) {
   SBX_CRT_EXIT_FALLBACK(sub_82595788)
-  crt::StopGame("invalid parameter (_invoke_watson)", ctx.lr);
+  guest::Guest g(ctx, base);
+  crt::InvokeWatson(g);
 }
 
 // _CxxThrowException: r3 the object, r4 its ThrowInfo.
-extern "C" REX_FUNC(sub_82592C10) {
+extern "C" GUEST_FUNC(sub_82592C10) {
   SBX_CRT_EXIT_FALLBACK(sub_82592C10)
   guest::Guest g(ctx, base);
-  crt::ThrowException(g, ctx.r3.u32, ctx.r4.u32, ctx.lr);
+  crt::ThrowCxxException(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // std::_Throw: r3 the exception (the library's no-exceptions build prints
 // what() and aborts).
-extern "C" REX_FUNC(sub_8258C158) {
+extern "C" GUEST_FUNC(sub_8258C158) {
   SBX_CRT_EXIT_FALLBACK(sub_8258C158)
   guest::Guest g(ctx, base);
-  crt::StopGame(std::format("exception: {}", crt::What(g, ctx.r3.u32)), ctx.lr);
+  crt::Throw(g, ctx.r3.u32);
 }
 
 // _Debug_message: r3 the message, r4 the file (or 0).
-extern "C" REX_FUNC(sub_8258C0C8) {
+extern "C" GUEST_FUNC(sub_8258C0C8) {
   SBX_CRT_EXIT_FALLBACK(sub_8258C0C8)
   crt::StopGame(std::format("{} {}", crt::GuestText(ctx.r3.u32),
                             ctx.r4.u32 != 0 ? crt::GuestText(ctx.r4.u32) : std::string()),
@@ -306,20 +348,21 @@ extern "C" REX_FUNC(sub_8258C0C8) {
 }
 
 // std::_Xlen: a string too long.
-extern "C" REX_FUNC(sub_8258C1A0) {
+extern "C" GUEST_FUNC(sub_8258C1A0) {
   SBX_CRT_EXIT_FALLBACK(sub_8258C1A0)
-  crt::StopGame("C++ exception length_error: " + crt::GuestText(crt::kStringTooLong), ctx.lr);
+  guest::Guest g(ctx, base);
+  crt::LengthError(g);
 }
 
 // std::_Xran: a position past a string's end.
-extern "C" REX_FUNC(sub_8258C2D8) {
+extern "C" GUEST_FUNC(sub_8258C2D8) {
   SBX_CRT_EXIT_FALLBACK(sub_8258C2D8)
-  crt::StopGame("C++ exception out_of_range: " + crt::GuestText(crt::kBadStringPosition),
-                ctx.lr);
+  guest::Guest g(ctx, base);
+  crt::RangeError(g);
 }
 
 // __CxxUnhandledExceptionFilter: r3 the exception pointers.
-extern "C" REX_FUNC(sub_8259A740) {
+extern "C" GUEST_FUNC(sub_8259A740) {
   SBX_CRT_EXIT_FALLBACK(sub_8259A740)
   guest::Guest g(ctx, base);
   ctx.r3.s64 = crt::FilterCxxException(g, ctx.r3.u32, ctx.lr);
@@ -328,47 +371,52 @@ extern "C" REX_FUNC(sub_8259A740) {
 // printf: r3 the format, its arguments in r4-r10 then on the caller's stack.
 // The arguments go to the caller's parameter area, where the stack ones
 // follow, as the original stores them.
-extern "C" REX_FUNC(sub_82591FE0) {
+extern "C" GUEST_FUNC(sub_82591FE0) {
   SBX_CRT_EXIT_FALLBACK(sub_82591FE0)
   guest::Guest g(ctx, base);
-  const PPCRegister* registers[] = {&ctx.r4, &ctx.r5, &ctx.r6, &ctx.r7,
-                                    &ctx.r8, &ctx.r9, &ctx.r10};
-  const uint32_t arguments = ctx.r1.u32 + 24;
-  for (int i = 0; i < 7; i++) {
-    *guest::At<guest::be<uint64_t>>(arguments + i * 8) = registers[i]->u64;
-  }
-  ctx.r3.s64 = crt::PrintToLog(g, ctx.r3.u32, arguments);
+  const uint64_t words[] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64,
+                            ctx.r8.u64, ctx.r9.u64, ctx.r10.u64};
+  ctx.r3.s64 = crt::PrintFromWords(g, ctx.r3.u32, words, 7);
 }
 
 // fputs: r3 the text, r4 the stream.
-extern "C" REX_FUNC(sub_82592CF8) {
+extern "C" GUEST_FUNC(sub_82592CF8) {
   SBX_CRT_EXIT_FALLBACK(sub_82592CF8)
   crt::WriteStreamText(ctx.r3.u32, ctx.r4.u32, ctx.lr);
   ctx.r3.u64 = 0;
 }
 
 // fflush: r3 the stream (0 for all).
-extern "C" REX_FUNC(sub_825929E8) {
+extern "C" GUEST_FUNC(sub_825929E8) {
   SBX_CRT_EXIT_FALLBACK(sub_825929E8)
   ctx.r3.s64 = crt::FlushStream(ctx.r3.u32, ctx.lr);
 }
 
 // _write: r3 the handle, r4 the bytes, r5 their count.
-extern "C" REX_FUNC(sub_82596C18) {
+extern "C" GUEST_FUNC(sub_82596C18) {
   SBX_CRT_EXIT_FALLBACK(sub_82596C18)
-  ctx.r3.s64 = crt::WriteHandle(ctx.r3.s32, ctx.r4.u32, ctx.r5.u32, ctx.lr);
+  guest::Guest g(ctx, base);
+  ctx.r3.s64 = crt::Write(g, ctx.r3.s32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // The file streams' other calls: none is used by the game.
-#define SBX_FILE_STREAM_STOP(name, what) \
-  extern "C" REX_FUNC(name) {            \
-    SBX_CRT_EXIT_FALLBACK(name)          \
-    crt::StopGame(what, ctx.lr);         \
-  }
-
-SBX_FILE_STREAM_STOP(sub_8259C040, "_lseeki64 on a file stream")
-SBX_FILE_STREAM_STOP(sub_8259E1E8, "_read from a file stream")
-SBX_FILE_STREAM_STOP(sub_8259D4F0, "_putwc_nolock to a file stream")
-SBX_FILE_STREAM_STOP(sub_8259F2F8, "_flswbuf on a file stream")
-
-#undef SBX_FILE_STREAM_STOP
+extern "C" GUEST_FUNC(sub_8259C040) {  // _lseeki64
+  SBX_CRT_EXIT_FALLBACK(sub_8259C040)
+  guest::Guest g(ctx, base);
+  crt::SeekHandle(g, ctx.r3.s32, ctx.r4.u64, ctx.r5.s32);
+}
+extern "C" GUEST_FUNC(sub_8259E1E8) {  // _read
+  SBX_CRT_EXIT_FALLBACK(sub_8259E1E8)
+  guest::Guest g(ctx, base);
+  crt::ReadHandle(g, ctx.r3.s32, ctx.r4.u32, ctx.r5.u32);
+}
+extern "C" GUEST_FUNC(sub_8259D4F0) {  // _putwc_nolock
+  SBX_CRT_EXIT_FALLBACK(sub_8259D4F0)
+  guest::Guest g(ctx, base);
+  crt::PutWideChar(g, ctx.r3.u32, guest::At<crt::Stream>(ctx.r4.u32));
+}
+extern "C" GUEST_FUNC(sub_8259F2F8) {  // _flswbuf
+  SBX_CRT_EXIT_FALLBACK(sub_8259F2F8)
+  guest::Guest g(ctx, base);
+  crt::FlushWideBuffer(g, ctx.r3.u32, guest::At<crt::Stream>(ctx.r4.u32));
+}

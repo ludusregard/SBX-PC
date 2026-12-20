@@ -1,23 +1,30 @@
 // The save screen: the save, load and replay questions, notes and waits, and
-// the controller pick, in the type 2, 4, 8 and 10 modes (--native_front_end,
-// defined in title_screen.cpp).
+// the controller pick, in the type 2, 4, 8 and 10 modes.
 
 #include "game/front_end_screens.h"
+#include "game/save_screen.h"
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
+#include "game/race_screens.h"
 #include "game/replay_snapshots.h"
+#include "game/save_data.h"
 #include "game/save_interface.h"
+#include "game/system_library.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
+#include "game/ui_movie_text.h"
+#include "game/xapi.h"
+#include "hooks/autosave.h"
+#include "renderer/buffers.h"
 
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_front_end);
 SBX_SETTING_BOOL(apply_saved_volumes, true, "Game", "Audio",
                  "Applies the save's music and effects volumes when it loads at the title.");
+
 
 namespace {
 
@@ -28,7 +35,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_front_end); }
 
 // The handlers (guest addresses).
 constexpr uint32_t kCreate = 0x821A0B28;      // SaveScreen::OnEnter
@@ -130,17 +136,13 @@ void game::InitType8SaveScreen(Guest& g, FrontEndScreen* screen) {
 }
 
 #define SBX_SAVE_SCREEN_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // Type2SaveScreen::Init, Type4SaveScreen::Init, Type10SaveScreen::Init and
 // Type8SaveScreen::Init
 #define SBX_SAVE_SCREEN_INIT(address, function)     \
-  extern "C" REX_FUNC(sub_##address) {              \
+  extern "C" GUEST_FUNC(sub_##address) {            \
     SBX_SAVE_SCREEN_FALLBACK(sub_##address)         \
     game::function(g, At<FrontEndScreen>(ctx.r3.u32)); \
   }
@@ -326,30 +328,34 @@ bool SystemUiShown() { return Global(kSystemUiHolds) != 0 || At<u32_be>(kSystemU
 
 // The save layer, for one player.
 int32_t SlotState(Guest& g, uint32_t player) {
-  return int32_t(g.Call(sub_8228CDD0, player));  // SaveSlots::State
+  return int32_t(hooks::SaveGameDeviceState(g, player));
 }
 int32_t SlotStatus(Guest& g, uint32_t player) {
-  return int32_t(g.Call(sub_8228CE08, player));  // SaveSlots::Status
+  return int32_t(hooks::SaveGameFailure(g, player));  // SaveSlots::Status
 }
-void PumpSlot(Guest& g, uint32_t player) { g.Call(sub_8228CE40, player); }  // SaveSlots::Pump
+// SaveSlots::Pump
+void PumpSlot(Guest& g, uint32_t player) { hooks::SaveGameAcknowledgeFailure(g, player); }
 void RequestDevice(Guest& g, uint32_t player) {
-  g.Call(sub_8228CD98, player);  // SaveSlots::RequestDevice
+  hooks::SaveGameRequestDevice(g, player);
 }
 bool SlotPending(Guest& g, uint32_t player) {
-  return g.Call(sub_8228CEB0, player) != 0;  // SaveSlots::Pending
+  return game::SaveSlotsPending(g, player) != 0;  // SaveSlots::Pending
 }
 // SaveSlots::Device (sub_8228CE78)
 bool HasDevice(Guest& g, uint32_t player) { return game::PlayerSaveDevice(g, player) != 0; }
 // GameData::Find (sub_8228D138)
 int32_t FindGameData(Guest& g, uint32_t player) { return int32_t(game::FindGameData(g, player)); }
 uint32_t CheckGameData(Guest& g, uint32_t player) {
-  return g.Call(sub_8228D038, player);  // GameData::Check
+  return game::GameDataCheck(g, player);  // GameData::Check
 }
-void SaveGameData(Guest& g) { g.Call(sub_8228CEE8); }  // SaveGame::Write, wrapped by hooks/autosave.cpp
-void LoadGameData(Guest& g, uint32_t player) { g.Call(sub_8228CFA8, player); }  // SaveGame::Read
-void ShowSignIn(Guest& g, uint32_t panes) { g.Call(sub_82292D00, panes, 1u); }  // XShowSigninUI
-uint32_t TwoPlayerBlock(Guest& g) { return g.Call(sub_821057E8); }  // SaveData::TwoPlayerBlock
-void Memcpy(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) { g.Call(sub_8258CB90, to, from, bytes); }
+void SaveGameData(Guest& g) { hooks::SaveGameWrite(g); }
+void LoadGameData(Guest& g, uint32_t player) { hooks::SaveGameRead(g, player); }
+void ShowSignIn(Guest& g, uint32_t panes) {
+  game::system_library::ShowSignIn(panes, 1u);
+}                                                                     // XShowSigninUI
+uint32_t TwoPlayerBlock(Guest& g) { return game::TwoPlayerBlock(); }  // SaveData::TwoPlayerBlock
+void Memcpy(Guest& g, uint32_t to, uint32_t from,
+            uint32_t bytes) { renderer::Memcpy(g, to, from, bytes); }
 
 // The end pages: the answer posted to the mode, the machine back to hidden.
 void Post(MessageDispatcher* mode, uint32_t message) { game::QueueMessage(mode, message); }
@@ -467,11 +473,11 @@ MovieNode* NoteTitle(UiMovie* movie) {
 
 // UiMovie::SetNodeTextV (sub_8211CDA0): `args` are the string's arguments.
 void SetTextV(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string, uint32_t args) {
-  g.Call(sub_8211CDA0, movie, node, string, args);
+  UiMovieSetNodeTextV(g, movie, node, string, args);
 }
 // UiMovie::SetNodeText (sub_8211C9B0) of a string without arguments.
 void SetPlainText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string);
+  UiMovieSetNodeText(g, movie, node, string);
 }
 
 // SaveScreen::SetText (sub_821A37E0): the question's title (`string`, its
@@ -503,7 +509,7 @@ void SetNoticeText(Guest& g, uint32_t string, uint32_t args) {
   MovieGroup* body = AsGroup(game::Child(question, 1));
   SetTextV(g, movie, game::Child(question, 0), string, args);
   SetPlainText(g, movie, game::Child(body, 3), kStringNoticeButton);
-  g.Call(sub_8211CE18, movie, game::Child(body, 4));  // UiMovie::ClearNodeText
+  UiMovieClearNodeText(g, movie, game::Child(body, 4));
   game::Child(body, 8)->visible = 0;
 }
 
@@ -528,7 +534,7 @@ void SetTexts(Guest& g, const guest::StackFrame& frame, uint32_t string, uint32_
 // The game data's size on the storage device in KB (string 66's argument).
 uint64_t SaveSizeKB(Guest& g) {
   // Its size in whole blocks (a 64-bit answer; the high word is 0 for a save).
-  return g.Call(sub_82293660, game::SaveBuffers::kGameDataBytes, 0u) >> 10;
+  return uint32_t(game::xapi::ContentSize(game::SaveBuffers::kGameDataBytes, 0u)) >> 10;
 }
 
 // The dialogs' sound, as they open (and close).
@@ -545,7 +551,7 @@ void OpenDialog(Guest& g, UiMovie* movie) {
     case 0:
       game::PlayNamed(g, movie, kAnimOpenQuestion);
       game::InitMenuList(g, List(), 2, 2, 1);
-      g.Call(sub_822099C8, List(), uint32_t(Data()->question_row));  // MenuList::SetSelection
+      game::MenuListSetSelection(List(), uint32_t(Data()->question_row));  // MenuList::SetSelection
       Data()->unknown_56 = 1;
       break;
     case 1:
@@ -681,7 +687,7 @@ uint64_t ProfileNameArgument(Guest& g, const guest::StackFrame& frame) {
   const uint32_t name = frame.Local(112);
   *At<guest::be<uint64_t>>(name) = 0;
   *At<guest::be<uint64_t>>(name + 8) = 0;
-  g.Call(sub_8228CBB8, uint32_t(Data()->player), name);  // The player's profile name
+  game::PlayerProfileName(g, uint32_t(Data()->player), name);  // The player's profile name
   return name;
 }
 
@@ -1264,7 +1270,7 @@ game::Replay* CopyReplay(Guest& g, game::Replay* to, const game::Replay* from) {
     to->race_tail[i] = uint32_t(from->race_tail[i]);
   }
   to->unknown_215372 = uint32_t(from->unknown_215372);
-  g.Call(sub_82105018, AddressOf(&to->snapshot), AddressOf(&from->snapshot));  // RaceSnapshot::Copy
+  game::RaceSnapshotCopy(g, &to->snapshot, &from->snapshot);  // RaceSnapshot::Copy
   Memcpy(g, t + offsetof(game::Replay, inputs), f + offsetof(game::Replay, inputs),
          offsetof(game::Replay, unknown_1334868) - offsetof(game::Replay, inputs));
   return to;
@@ -1302,7 +1308,7 @@ void ReplayQuestion(Guest& g) {
       case 1:
         if (yes) {
           Ask(kReplayWait, kStepMessage4, 7, 2);
-          g.Call(sub_8228D370, uint32_t(Data()->replay));  // Replays::Load
+          game::ReplaysLoad(g, uint32_t(Data()->replay));  // Replays::Load
         } else {
           Data()->answer = 3;
           Close(kReplayEnd);
@@ -1364,7 +1370,7 @@ void ReplayWait(Guest& g) {
     if (state != 3 || SlotPending(g, 0)) {
       return;
     }
-    const int32_t built = int32_t(g.Call(sub_8228D760, 0u));  // Replays::BuildList
+    const int32_t built = int32_t(game::ReplaysBuildList(g, 0u));  // Replays::BuildList
     if (built == 3) {
       Ask(kReplayNote, kStepMessage4, 9, 1);
       PumpSlot(g, 0);
@@ -1385,7 +1391,7 @@ void ReplayWait(Guest& g) {
     } else if (state == 2) {
       if (SlotStatus(g, 0) == 4) {
         const bool flagged =
-            g.Call(sub_8228DA28, uint32_t(Data()->replay)) != 0;  // Replays::SaveFlag
+            game::ReplaysSaveFlag(g, uint32_t(Data()->replay)) != 0;  // Replays::SaveFlag
         Ask(kReplayNote, kStepMessage4, flagged ? 11 : 9, 1);
       }
       PumpSlot(g, 0);
@@ -1713,7 +1719,7 @@ void Show(Guest& g) {
   guest::StackFrame frame(g.ctx, 96);  // The original's, under which the kinds' frames sit.
   const uint32_t kind = Data()->kind;
   if (kind == 0 || kind == 1 || kind == 6) {
-    g.Call(sub_8228CA98);  // SaveBuffers::Create
+    game::SaveBuffersCreate(g);  // SaveBuffers::Create
   }
   switch (kind) {
     case 0:
@@ -1877,7 +1883,7 @@ void Leave(Guest& g, FrontEndScreen* screen, MessageDispatcher* dispatcher) {
 
 // SaveScreen::OnLeft (state 7, message 4): the blocks freed.
 void OnLeft(Guest& g) {
-  g.Call(sub_82209958, List());  // MenuList::Release
+  game::ReleaseMenuList(g, List());  // MenuList::Release
   game::FreePages(g, Global(game::kSaveScreenPages));
   game::FreePages(g, Global(game::kSaveScreenList));
   game::FreePages(g, Global(game::kSaveScreenData));
@@ -1889,44 +1895,44 @@ void OnLeft(Guest& g) {
 }  // namespace
 
 // SaveScreen::OnLeft
-extern "C" REX_FUNC(sub_821A01C0) {
+extern "C" GUEST_FUNC(sub_821A01C0) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A01C0)
   OnLeft(g);
 }
 
 // SaveScreen::OpenMovie
-extern "C" REX_FUNC(sub_821A0230) {
+extern "C" GUEST_FUNC(sub_821A0230) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A0230)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::kSaveScreenMovie, kMovieAsset);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::kSaveScreenMovie, kMovieAsset);
 }
 
 // SaveScreen::Cancel
-extern "C" REX_FUNC(sub_821A0240) {
+extern "C" GUEST_FUNC(sub_821A0240) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A0240)
   Data()->cancelled = 1;
 }
 
 // SaveScreen::Page26: hidden on the next tick.
-extern "C" REX_FUNC(sub_821A0858) {
+extern "C" GUEST_FUNC(sub_821A0858) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A0858)
   Data()->next_state = kStateHidden;
 }
 
 // SaveScreen::OnEnter
-extern "C" REX_FUNC(sub_821A0B28) {
+extern "C" GUEST_FUNC(sub_821A0B28) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A0B28)
   Create(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // SaveScreen::WaitMovie
-extern "C" REX_FUNC(sub_821A0C10) {
+extern "C" GUEST_FUNC(sub_821A0C10) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A0C10)
   WaitMovie(At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // SaveScreen::OpenKind0 to 7
 #define SBX_SAVE_OPEN_KIND(address, kind)               \
-  extern "C" REX_FUNC(sub_##address) {                  \
+  extern "C" GUEST_FUNC(sub_##address) {                \
     SBX_SAVE_SCREEN_FALLBACK(sub_##address)             \
     OpenKind(At<FrontEndScreen>(ctx.r3.u32), kind);     \
   }
@@ -1940,26 +1946,26 @@ SBX_SAVE_OPEN_KIND(821A0DA0, 5)
 SBX_SAVE_OPEN_KIND(821A0DD0, 7)
 
 // SaveScreen::Leave
-extern "C" REX_FUNC(sub_821A3270) {
+extern "C" GUEST_FUNC(sub_821A3270) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A3270)
   Leave(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // SaveScreen::Update
-extern "C" REX_FUNC(sub_821A49E8) {
+extern "C" GUEST_FUNC(sub_821A49E8) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A49E8)
   Update(g);
 }
 
 // SaveScreen::Show
-extern "C" REX_FUNC(sub_821A4B50) {
+extern "C" GUEST_FUNC(sub_821A4B50) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A4B50)
   Show(g);
 }
 
 // SaveScreen::ShowKind2 to 7
-#define SBX_SAVE_SHOW_KIND(address, function) \
-  extern "C" REX_FUNC(sub_##address) {          \
+#define SBX_SAVE_SHOW_KIND(address, function)   \
+  extern "C" GUEST_FUNC(sub_##address) {        \
     SBX_SAVE_SCREEN_FALLBACK(sub_##address)     \
     function(g);                                \
   }
@@ -1971,25 +1977,25 @@ SBX_SAVE_SHOW_KIND(821A0590, ShowKind6)
 SBX_SAVE_SHOW_KIND(821A0658, ShowKind7)
 
 // SaveScreen::NextPlayer
-extern "C" REX_FUNC(sub_821A0870) {
+extern "C" GUEST_FUNC(sub_821A0870) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A0870)
   NextPlayer(g);
 }
 
 // SaveScreen::StoreSettings
-extern "C" REX_FUNC(sub_821A09D0) {
+extern "C" GUEST_FUNC(sub_821A09D0) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A09D0)
   ctx.r3.u64 = StoreSettings(g) ? 1 : 0;
 }
 
 // SaveScreen::Draw's pages (r3 the mode)
 #define SBX_SAVE_PAGE(address, function)    \
-  extern "C" REX_FUNC(sub_##address) {      \
+  extern "C" GUEST_FUNC(sub_##address) {    \
     SBX_SAVE_SCREEN_FALLBACK(sub_##address) \
     function(g);                            \
   }
 #define SBX_SAVE_END_PAGE(address, function)            \
-  extern "C" REX_FUNC(sub_##address) {                  \
+  extern "C" GUEST_FUNC(sub_##address) {                \
     SBX_SAVE_SCREEN_FALLBACK(sub_##address)             \
     function(At<MessageDispatcher>(ctx.r3.u32));        \
   }
@@ -2020,33 +2026,36 @@ SBX_SAVE_PAGE(821A30D8, PickController)     // Page24
 SBX_SAVE_END_PAGE(821A35F0, PickEnd)        // Page25
 
 // SaveScreen::Page21
-extern "C" REX_FUNC(sub_821A3510) {
+extern "C" GUEST_FUNC(sub_821A3510) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A3510)
   PlayersEnd(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
 // SaveScreen::CloseDialog
-extern "C" REX_FUNC(sub_821A3650) {
+extern "C" GUEST_FUNC(sub_821A3650) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A3650)
   ctx.r3.u64 = CloseDialog(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // SaveScreen::MoveSelection
-extern "C" REX_FUNC(sub_821A3730) {
+extern "C" GUEST_FUNC(sub_821A3730) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A3730)
   ctx.r3.u64 = MoveSelection(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Replay::CopyFrom
-extern "C" REX_FUNC(sub_821A4BF0) {
+void game::ReplayCopyFrom(Guest& g, Replay* to, const Replay* from) { CopyReplay(g, to, from); }
+
+// Returns r3.
+extern "C" GUEST_FUNC(sub_821A4BF0) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A4BF0)
   const uint32_t to = ctx.r3.u32;
-  CopyReplay(g, At<game::Replay>(to), At<game::Replay>(ctx.r4.u32));
+  game::ReplayCopyFrom(g, At<game::Replay>(to), At<game::Replay>(ctx.r4.u32));
   ctx.r3.u64 = to;
 }
 
 // SaveScreen::Draw
-extern "C" REX_FUNC(sub_821A5038) {
+extern "C" GUEST_FUNC(sub_821A5038) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A5038)
   Draw(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
@@ -2055,10 +2064,10 @@ extern "C" REX_FUNC(sub_821A5038) {
 // arguments, spilled into the caller's frame as the game's variadic setters
 // do.
 #define SBX_SAVE_SCREEN_TEXT(address, function)                                           \
-  extern "C" REX_FUNC(sub_##address) {                                                    \
+  extern "C" GUEST_FUNC(sub_##address) {                                                  \
     SBX_SAVE_SCREEN_FALLBACK(sub_##address)                                               \
     const uint32_t args = game::SpillTextArguments(                                       \
-        ctx.r1.u32 + game::kSpilledArguments,                                            \
+        ctx.r1.u32 + game::kSpilledArguments,                                             \
         {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64}); \
     function(g, ctx.r3.u32, args);                                                        \
   }
@@ -2067,11 +2076,11 @@ SBX_SAVE_SCREEN_TEXT(821A38D8, SetNoteText)
 SBX_SAVE_SCREEN_TEXT(821A3978, SetNoticeText)
 
 // SaveScreen::StartCheck and Start
-extern "C" REX_FUNC(sub_821A3A68) {
+extern "C" GUEST_FUNC(sub_821A3A68) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A3A68)
   StartCheck(g);
 }
-extern "C" REX_FUNC(sub_821A3B58) {
+extern "C" GUEST_FUNC(sub_821A3B58) {
   SBX_SAVE_SCREEN_FALLBACK(sub_821A3B58)
   Start(g);
 }
@@ -2079,9 +2088,9 @@ extern "C" REX_FUNC(sub_821A3B58) {
 // SaveScreen::ShowMessage, ShowMessage3, 4 and 5 and ShowNotice: r3 the
 // step's started word; 1 once the step has ended.
 #define SBX_SAVE_SCREEN_STEP(address, function)                          \
-  extern "C" REX_FUNC(sub_##address) {                                   \
+  extern "C" GUEST_FUNC(sub_##address) {                                 \
     SBX_SAVE_SCREEN_FALLBACK(sub_##address)                              \
-    ctx.r3.u64 = function(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;           \
+    ctx.r3.u64 = function(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;            \
   }
 SBX_SAVE_SCREEN_STEP(821A3C80, ShowMessage)
 SBX_SAVE_SCREEN_STEP(821A3F70, ShowMessage3)

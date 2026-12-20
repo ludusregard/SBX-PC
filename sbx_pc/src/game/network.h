@@ -1,4 +1,4 @@
-// The game's network layer (--native_network, network.cpp): the online
+// The game's network layer (network.cpp): the online
 // session, the linked consoles (peers), the messages they exchange, the
 // time-attack stats and the voice chat. docs/online.md has what SBX does
 // under it (the sockets and the session calls).
@@ -261,6 +261,12 @@ GUEST_OFFSET(VoiceChat, chat_length, 436);
 GUEST_OFFSET(VoiceChat, last_sent, 444);
 GUEST_OFFSET(VoiceChat, players, 456);
 
+// The network manager (0x826B6F60).
+struct NetworkManager {
+  u32_be unknown[9];
+};
+GUEST_SIZE(NetworkManager, 36);
+
 // A u64 stored as 8 big-endian bytes at any alignment.
 inline uint64_t LoadU64Bytes(const uint8_t* p) {
   uint64_t v = 0;
@@ -313,6 +319,40 @@ void SendVoice(guest::Guest& g);
 void UpdateVoiceUsers(guest::Guest& g, VoiceChat* voice);
 // VoiceChat::HasData (sub_8214E0E8): chat data to send.
 bool VoiceHasData(guest::Guest& g, VoiceChat* voice);
+
+// The game's calls (their guest addresses' adapters call these).
+// Network::SetUp (sub_8214C7F8)
+void SetUp(guest::Guest& g, uint32_t host);
+// NetworkManager::NetworkManager (sub_8214DCD0)
+void ConstructNetworkManager(NetworkManager* manager);
+// Network::CloseStreams (sub_82147280)
+void CloseStreams(guest::Guest& g);
+// Network::SetSessionDetails (sub_821473B0)
+void SetSessionDetails(guest::Guest& g);
+// Network::BeginSession (sub_82147828)
+void BeginSession(guest::Guest& g, uint32_t is_private);
+// Network::ReadRankings (sub_82147E38): from `rank`, or around `user_id`.
+void ReadRankings(guest::Guest& g, uint32_t rank, uint64_t user_id);
+// Network::WriteAllStats (sub_82148F78): true while busy.
+bool WriteAllStats(guest::Guest& g);
+// Network::SendStart (sub_82149838), Network::SendReadyCheck (sub_821498F8)
+void SendStart(guest::Guest& g);
+void SendReadyCheck(guest::Guest& g);
+// Network::AcceptInvite (sub_8214A290)
+void AcceptInvite(guest::Guest& g);
+// Network::CheckPrivilege (sub_8214DC90): whether `user` has `privilege`.
+bool CheckPrivilege(guest::Guest& g, uint32_t user, uint32_t privilege);
+// IdSet::IdSet (sub_82149268), IdSet::~IdSet (sub_8214B150)
+void Construct(guest::Guest& g, IdSet* set);
+void DestroySet(guest::Guest& g, IdSet* set);
+// NetSession::NetSession (sub_8214CC78), Close (sub_8214CCE8), Modify (sub_8214CDE8)
+void ConstructSession(NetSession* session);
+void CloseSession(guest::Guest& g, NetSession* session);
+void ModifySession(guest::Guest& g, NetSession* session, uint32_t flags);
+// VoiceChat::Shutdown (sub_8214DD00)
+void ShutDownVoice(guest::Guest& g, VoiceChat* voice);
+// NetState::Set (sub_82149B80), from online/sockets.cpp's wrapper.
+void ApplyNetState(guest::Guest& g, int32_t state);
 
 }  // namespace network
 }  // namespace game

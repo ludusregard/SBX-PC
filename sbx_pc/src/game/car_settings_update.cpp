@@ -1,6 +1,6 @@
 // The garage's car settings screen: Update and its steps for opening and
-// closing the setting groups and pages, and the group pages' set-ups
-// (--native_car_settings_update). The steps take their started word and
+// closing the setting groups and pages, and the group pages' set-ups.
+// The steps take their started word and
 // answer true once done.
 
 #include "base/settings.h"
@@ -8,6 +8,7 @@
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
+#include "game/garage_stage.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
 #include "game/race_screens.h"
@@ -16,11 +17,12 @@
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 
 #include <iterator>
 
-SBX_SETTING_BOOL(native_car_settings_update, true, "Overrides", "Menus",
-                 "Car settings screen's update and its group steps.");
 
 namespace {
 
@@ -37,7 +39,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_car_settings_update); }
 
 constexpr uint32_t kMovie = 3;
 
@@ -68,16 +69,16 @@ void PlayNamedLooped(Guest& g, UiMovie* movie, int32_t named) {
 
 // UiMovie::NamedAnimationTime (sub_8211BCE8): where a named animation is.
 double NamedTime(Guest& g, UiMovie* movie, int32_t named) {
-  g.Call(sub_8211BCE8, movie, named);
+  g.ctx.f1.f64 = game::UiMovieNamedAnimationTime(movie, named);
   return g.ctx.f1.f64;
 }
 
 // UiMovie::ScrollText (sub_8211C740) and RestartTextScroll (sub_8211C7C8) on
 // scene 9's help line, with the help text between.
 void SetHelp(Guest& g, UiMovie* movie, uint32_t string) {
-  g.Call(sub_8211C740, movie, 9, 0u, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 9, 0u, 1u);
   game::SetSceneText(g, movie, 9, 0, string);
-  g.Call(sub_8211C7C8, movie, 9, 0u);  // UiMovie::RestartTextScroll
+  UiMovieRestartTextScroll(g, movie, 9, 0u);
 }
 
 // The screen's stack of rows (the list rows that led to the page shown).
@@ -149,7 +150,7 @@ void SetUpCarSettingsTop(Guest& g) {
   SetGroupRows(g, movie, 14, int32_t(Data()->top_items), 144);
   reinterpret_cast<MoviePicture*>(UiMovieFindNode(movie, 5, 1))->texture_entry = uint32_t(row);
   reinterpret_cast<MoviePicture*>(UiMovieFindNode(movie, 5, 0))->texture_entry = uint32_t(row);
-  g.Call(sub_8211C740, movie, 9, 0u, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 9, 0u, 1u);
   const CarSettingsData* data = Data();
   uint32_t help = 0;
   if (row == 0 && data->has_gears == 0 && data->has_differential == 0) {
@@ -162,7 +163,7 @@ void SetUpCarSettingsTop(Guest& g) {
     help = uint32_t(Cursor()->row) + 867;
   }
   SetSceneText(g, movie, 9, 0, help);
-  g.Call(sub_8211C7C8, movie, 9, 0u);  // UiMovie::RestartTextScroll
+  UiMovieRestartTextScroll(g, movie, 9, 0u);
   Data()->unknown_740 = 0;
 }
 
@@ -176,7 +177,7 @@ void SetUpCarSettingsGroup1(Guest& g) {
   ResetGroupCursor(2);
   const int32_t row = PlaceGroupHighlight(movie, 15);
   CarSettingsData* data = Data();
-  g.Call(sub_8258CB90, &data->working, &data->applied, 44u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(&data->working), guest::AddressOf(&data->applied), 44u);  // memcpy
   SetGroupRows(g, movie, 15, 3, 149);
   uint32_t help = uint32_t(row) + 890;
   if (row == 1 && Data()->has_differential == 0) {
@@ -236,7 +237,8 @@ void SetUpCarSettingsGroup3(Guest& g) {
   ResetGroupCursor(3);
   const int32_t row = PlaceGroupHighlight(movie, 15);
   CarSettingsData* data = Data();
-  g.Call(sub_8258CB90, &data->working.page_13, &data->applied.page_13, 32u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(&data->working.page_13),
+                   guest::AddressOf(&data->applied.page_13), 32u);  // memcpy
   SetGroupRows(g, movie, 15, 4, 154);
   SetHelp(g, movie, uint32_t(row) + 895);
 }
@@ -263,7 +265,8 @@ void SetUpCarSettingsGroup4(Guest& g) {
   ResetGroupCursor(4);
   const int32_t row = PlaceGroupHighlight(movie, 15);
   CarSettingsData* data = Data();
-  g.Call(sub_8258CB90, &data->working.page_17, &data->applied.page_17, 24u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(&data->working.page_17),
+                   guest::AddressOf(&data->applied.page_17), 24u);  // memcpy
   SetGroupRows(g, movie, 15, 5, 158);
   SetHelp(g, movie, Group4Help(row));
 }
@@ -278,7 +281,8 @@ void SetUpCarSettingsCourses(Guest& g) {
   ResetGroupCursor(3);
   const int32_t row = PlaceGroupHighlight(movie, 14);
   CarSettingsData* data = Data();
-  g.Call(sub_8258CB90, &data->working.page_17, &data->applied.page_17, 24u);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(&data->working.page_17),
+                   guest::AddressOf(&data->applied.page_17), 24u);  // memcpy
   SetGroupRows(g, movie, 14, 4, 163);
   SetHelp(g, movie, uint32_t(row) + 904);
   if (row != 0) {
@@ -393,7 +397,7 @@ bool OpenStandGroup(Guest& g, u32_be* started, const GroupOpening& opening, uint
     if (refit) {
       Data()->unknown_740 = 1;
     }
-    g.Call(sub_8217DFF0, StandStage(), command);  // GarageStage::Command
+    game::GarageStageCommand(g, At<game::GarageStageHolder>(StandStage()), command);  // GarageStage::Command
   }
   return done;
 }
@@ -749,21 +753,22 @@ void UpdateCarSettings(Guest& g, FrontEndScreen* screen) {
   if (data->in_parking_area != 1) {
     if (data->unknown_744 == 0) {
       SavedCar& selected = SaveDataOf(0)->garage.Selected();
-      g.Call(sub_8258CB90, frame.Local(kSavedCar), &selected, uint32_t(sizeof(SavedCar)));  // memcpy
+      renderer::Memcpy(g, frame.Local(kSavedCar), guest::AddressOf(&selected),
+                       uint32_t(sizeof(SavedCar)));  // memcpy
       const Car* saved_car = At<Car>(frame.Local(kSavedCar));
-      const uint32_t block = g.Call(sub_82158AD0, uint32_t(saved_car->car_id));  // CarModels::BlockOf
-      Data()->unknown_744 = g.Call(sub_8217D768, StandStage(), block);  // GarageStage::ReloadModel
+      const uint32_t block = CarModelBlock(uint32_t(saved_car->car_id));  // CarModels::BlockOf
+      Data()->unknown_744 = GarageStageReloadModel(g, At<GarageStageHolder>(StandStage()), block);  // GarageStage::ReloadModel
       if (Data()->unknown_744 != 0) {
         Car* car = At<Car>(frame.Local(kCar));
         race_setup::InitCar(g, car);
-        g.Call(sub_8258CB90, car, frame.Local(kSavedCar), SavedCar::kCarBytes);  // memcpy
+        renderer::Memcpy(g, guest::AddressOf(car), frame.Local(kSavedCar), SavedCar::kCarBytes);  // memcpy
         car->unknown_3888 = car->unknown_3888 | 1;
         RefreshCar(g, *car);
-        g.Call(sub_8217DC40, StandStage(), car, -1);  // GarageStage::SetCar
+        GarageStageSetCar(g, At<GarageStageHolder>(StandStage()), guest::AddressOf(car), -1);  // GarageStage::SetCar
       }
     } else {
-      g.Call(sub_82176B90, StandStage(), data->unknown_740 != 0 ? 1u : 0u);  // GarageStage::SetDrawWord
-      g.Call(sub_8217DD48, StandStage(), 0u, 0u);  // GarageStage::Step
+      GarageStageSetDrawWord(g, At<GarageStageHolder>(StandStage()), data->unknown_740 != 0 ? 1u : 0u);  // GarageStage::SetDrawWord
+      subtick::PerFrameLogic_GarageStageStep(g, StandStage(), 0u, 0u);       // GarageStage::Step
     }
     data = Data();
   }
@@ -777,23 +782,19 @@ void UpdateCarSettings(Guest& g, FrontEndScreen* screen) {
 }  // namespace game
 
 #define SBX_CAR_SETTINGS_UPDATE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                         \
-  if (!On()) {                                 \
-    __imp__##name(ctx, base);                  \
-    return;                                    \
-  }                                            \
+  GUEST_FUNC_PROLOGUE();                       \
   Guest g(ctx, base);                          \
   (void)g;
 
 // CarSettings::Update: r3 the screen.
-extern "C" REX_FUNC(sub_821B4D30) {
+extern "C" GUEST_FUNC(sub_821B4D30) {
   SBX_CAR_SETTINGS_UPDATE_FALLBACK(sub_821B4D30)
   game::UpdateCarSettings(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
 
 // The group set-ups: no arguments.
 #define SBX_CAR_SETTINGS_SET_UP(name, call)      \
-  extern "C" REX_FUNC(name) {                    \
+  extern "C" GUEST_FUNC(name) {                  \
     SBX_CAR_SETTINGS_UPDATE_FALLBACK(name)       \
     call;                                        \
   }
@@ -807,7 +808,7 @@ SBX_CAR_SETTINGS_SET_UP(sub_821B2F10, game::SetUpCarSettingsCourses(g))
 
 // The steps: r3 the started word.
 #define SBX_CAR_SETTINGS_STEP(name, step)                              \
-  extern "C" REX_FUNC(name) {                                          \
+  extern "C" GUEST_FUNC(name) {                                        \
     SBX_CAR_SETTINGS_UPDATE_FALLBACK(name)                             \
     u32_be* started = At<u32_be>(ctx.r3.u32);                          \
     ctx.r3.u64 = game::RunCarSettingsStep(g, step, started) ? 1 : 0;   \

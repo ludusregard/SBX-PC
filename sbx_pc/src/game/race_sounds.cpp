@@ -1,8 +1,11 @@
 // Race sound handlers, the race's music, the scene's start and the machine's
-// set-up (--native_race_sounds). The sound manager's slots are its own. See
+// set-up. The sound manager's slots are its own. See
 // docs/audio.md.
 
+#include "game/c_runtime.h"
+#include "game/menu_sounds.h"
 #include "game/sound_layer.h"
+#include "game/c_runtime.h"
 #include "game/race_sounds.h"
 
 #include "base/settings.h"
@@ -16,11 +19,13 @@
 #include "game/car_sounds.h"
 #include "game/vehicle.h"
 #include "game/save_data.h"
+#include "game/sound_cues.h"
+#include "hooks/custom_music.h"
+#include "online/car_audio_log.h"
 
 #include <bit>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_race_sounds, true, "Overrides", "Race", "Race sound handlers.");
 
 namespace {
 
@@ -32,7 +37,6 @@ using guest::f32_be;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_race_sounds); }
 
 // Writable globals.
 constexpr uint32_t kSoundManager = 0x826B5960;     // [it] the AudioManager
@@ -61,7 +65,7 @@ void RestoreEffects() { Global(kEffectsLevel) = Global(kEffectsOption); }
 
 // CarSounds::StopAll (sub_8210FEC0) takes no argument; the rival music pick
 // is Music::RequestBattle.
-void StopCars(Guest& g, RaceSounds* sounds) { g.Call(sub_8210FEC0, sounds); }
+void StopCars(Guest& g, RaceSounds* sounds) { game::CarSoundsStopAll(g); }
 void PickMusic(Guest& g, RaceSounds* sounds) { game::MusicRequestBattle(sounds); }
 
 // ---- The music (R-audio: the sound manager's calls stay its own)
@@ -101,7 +105,7 @@ uint32_t CarSound(int i) {
 // CarSound::Stop (sub_8210E3A8) on the seven.
 void StopCarSounds(Guest& g) {
   for (int i = 0; i < kCarSoundsCount; i++) {
-    g.Call(sub_8210E3A8, CarSound(i));
+    game::CarSoundPauseAll(g, At<game::CarSound>(CarSound(i)));
   }
 }
 
@@ -110,7 +114,7 @@ void StopCarSounds(Guest& g) {
 // their update.
 void ResumeCarSounds(Guest& g) {
   for (int i = 0; i < kCarSoundsCount; i++) {
-    g.Call(sub_8210E440, Global(kCarSounds));
+    game::CarSoundResumeAll(g, At<game::CarSound>(Global(kCarSounds)));
   }
 }
 
@@ -121,8 +125,7 @@ void LoadMusic(Guest& g, const guest::StackFrame& frame, uint32_t kind_word, uin
                uint32_t name, uint32_t return_address) {
   *At<uint8_t>(frame.Local(flag_byte)) = 0;
   u32_be* kind = FrameWord(frame, kind_word, kMusicKind);
-  guest::ReturnAddress from(g, return_address);
-  g.Call(sub_82106540, kind, name, frame.Local(flag_byte));
+  custom_music::LoadBgm(g, AddressOf(kind), name, frame.Local(flag_byte), return_address);
 }
 
 }  // namespace
@@ -187,7 +190,7 @@ void RaceSoundsPause(Guest& g) {
 // seven times on slot 0, as the original; the music resumed.
 void RaceSoundsUnpause(Guest& g) {
   for (int i = 0; i < kCarSoundsCount; i++) {
-    g.Call(sub_8210E440, Global(kCarSounds));
+    CarSoundResumeAll(g, At<game::CarSound>(Global(kCarSounds)));
   }
   guest::StackFrame frame(g.ctx, 112);
   u32_be* category = MusicCategory(g, frame);
@@ -204,7 +207,7 @@ void MusicPlayRoaming(Guest& g, RaceSounds* sounds) {
     LoadMusic(g, frame, 96, 83, MusicName(0), kReturn);
   } else if (kind == 2 || (kind >= 4 && kind <= 6)) {
     static constexpr uint32_t kPicks[5] = {1, 2, 3, 4, 5};
-    const int32_t random = int32_t(g.Call(sub_8258F558));  // rand (0 to 32767)
+    const int32_t random = game::crt::Rand(g);  // rand (0 to 32767)
     LoadMusic(g, frame, 92, 82, MusicName(kPicks[random % 5]), kReturn);
   } else if (kind == 3) {
     LoadMusic(g, frame, 88, 81, MusicName(0), kReturn);
@@ -368,7 +371,7 @@ void RunMusicStep(Guest& g, RaceSounds* sounds, const MusicStepFrame& f, bool re
   }
   u32_be* cue = FrameWord(frame, f.cue_word, 0);
   u32_be* cue_kind = FrameWord(frame, f.cue_kind, kMusicKind);
-  g.Call(sub_82173710, cue_kind, cue);  // Sound::Play
+  game::PlaySoundCue(g, cue_kind, cue);  // Sound::Play
   sounds->state = sounds->state | RaceSounds::kMusicStarted;
 }
 
@@ -483,14 +486,14 @@ uint32_t SlotSound(uint32_t slot) { return CarSound(int(slot)); }
 void StartSlotSound(Guest& g, RaceSounds* sounds, uint32_t slot) {
   const uint32_t sound = SlotSound(slot);
   const uint32_t pair = kSoundHolderPairs + 8 * slot;
-  g.Call(sub_8258C950, uint32_t(*At<u32_be>(pair)), 0u, kWaveBankViewBytes);      // memset
-  g.Call(sub_8258C950, uint32_t(*At<u32_be>(pair + 4)), 0u, kWaveBankViewBytes);  // memset
-  g.Call(sub_8210CB10, uint32_t(*At<u32_be>(pair + 4)), SlotWord(kSoundBuffersA, slot));  // WaveBankView::Init
-  g.Call(sub_8210CB10, uint32_t(*At<u32_be>(pair)), SlotWord(kSoundBuffersB, slot));
+  game::crt::FillMemory(uint32_t(*At<u32_be>(pair)), 0u, kWaveBankViewBytes);      // memset
+  game::crt::FillMemory(uint32_t(*At<u32_be>(pair + 4)), 0u, kWaveBankViewBytes);  // memset
+  game::WaveBankViewInit(At<game::WaveBankView>(uint32_t(*At<u32_be>(pair + 4))), SlotWord(kSoundBuffersA, slot));  // WaveBankView::Init
+  game::WaveBankViewInit(At<game::WaveBankView>(uint32_t(*At<u32_be>(pair))), SlotWord(kSoundBuffersB, slot));
   const uint32_t banks = SlotWord(kEngineBanks, slot);
   const uint32_t tier = SlotWord(kEngineTiers, slot);
-  g.Call(sub_8210E120, sound, pair, AddressOf(sounds->effects_view));  // CarSound::Start
-  g.Call(sub_8210CEE8, sound, banks, tier);                            // CarSound::SetBanks
+  game::CarSoundStart(g, At<game::CarSound>(sound), At<u32_be>(pair), AddressOf(sounds->effects_view));  // CarSound::Start
+  game::CarSoundSetBanks(At<game::CarSound>(sound), banks, tier);                            // CarSound::SetBanks
   const uint32_t vehicle = AddressOf(game::VehicleGet(slot));
   At<game::CarSound>(sound)->gain = 1.0f;
   At<game::CarSound>(sound)->car = vehicle;
@@ -515,8 +518,8 @@ void CarSoundsBuild(Guest& g, RaceSounds* sounds) {
     if (Global(kEffectsBankLoaded) == 0 || SlotWord(kSoundLoaded, slot) == 0) {
       continue;
     }
-    g.Call(sub_8210E308, SlotSound(slot));  // CarSound::Stop
-    g.Call(sub_8210CB10, AddressOf(sounds->effects_view), uint32_t(sounds->effects_buffer));  // WaveBankView::Init
+    CarSoundStop(g, At<game::CarSound>(SlotSound(slot)));  // CarSound::Stop
+    WaveBankViewInit(At<game::WaveBankView>(AddressOf(sounds->effects_view)), uint32_t(sounds->effects_buffer));  // WaveBankView::Init
     StartSlotSound(g, sounds, slot);
     sounds->cars_set_up = 2;
     sounds->state = sounds->state | RaceSounds::kCarsBuilt;
@@ -538,14 +541,14 @@ void CarSoundsTick(Guest& g, RaceSounds* sounds) {
   for (int32_t racer = 0; racer < RaceRacerCount(); racer++) {
     const uint32_t slot = RacerSlot(racer);
     if (SlotWord(kSoundLoading, slot) != 0 && SlotWord(kSoundLoaded, slot) != 0) {
-      g.Call(sub_8210E308, SlotSound(slot));  // CarSound::Stop
+      CarSoundStop(g, At<game::CarSound>(SlotSound(slot)));  // CarSound::Stop
       StartSlotSound(g, sounds, slot);
     }
   }
   for (int32_t racer = 0; racer < RaceRacerCount(); racer++) {
     const uint32_t slot = RacerSlot(racer);
     if (SlotWord(kSoundLoading, slot) == 0) {
-      g.Call(sub_8210FFA0, SlotSound(slot));  // CarSound::Update (online/car_audio_log.cpp wraps it)
+      sbx::online::UpdateCarSound(g, SlotSound(slot));  // CarSound::Update (online/car_audio_log.cpp wraps it)
     }
   }
   if (Global(kPausedA) != 0 || Global(kPausedB) != 0) {
@@ -575,12 +578,13 @@ void RaceSoundsUnload(Guest& g, RaceSounds* sounds) {
   constexpr uint32_t kSoundBuffersA = 0x826C7E1C;  // A buffer per slot.
   constexpr uint32_t kSoundBuffersB = 0x826C7E00;
   constexpr uint32_t kSoundHolders = 0x826C7DA4;   // Two holders per slot.
-  g.Call(sub_8210FE48, sounds);  // CarSounds::Release
+  CarSoundsRelease(g);  // CarSounds::Release
   for (uint32_t i = 0; i < uint32_t(kCarSoundsCount); i++) {
     memory::FreePhysical(*guest::Element<u32_be>(kSoundBuffersA, i));
     memory::FreePhysical(*guest::Element<u32_be>(kSoundBuffersB, i));
-    g.Call(sub_82117C98, kSoundHolders + 8 * i);      // SoundBankHolder delete
-    g.Call(sub_82117C98, kSoundHolders + 8 * i + 4);
+    SoundBankHolderDelete(
+        g, At<guest::ptr<SoundBankHolder>>(kSoundHolders + 8 * i));  // SoundBankHolder delete
+    SoundBankHolderDelete(g, At<guest::ptr<SoundBankHolder>>(kSoundHolders + 8 * i + 4));
   }
   guest::StackFrame frame(g.ctx, 144);
   g.CallVirtual(Manager(), game::AudioManagerSlots::kReleaseBank, FrameWord(frame, 80, kMusicKind));
@@ -603,10 +607,10 @@ constexpr uint32_t kPhysicalAnywhere = 0xFFFFFFFF;
 constexpr uint32_t kPhysicalAlignment = 2048;
 constexpr uint32_t kPageReadWrite = 4;
 
-void Memset(Guest& g, uint32_t to, uint32_t value, uint32_t bytes) { g.Call(sub_8258C950, to, value, bytes); }
+void Memset(Guest& g, uint32_t to, uint32_t value, uint32_t bytes) { game::crt::FillMemory(to, value, bytes); }
 // Through its override, as the other sound code calls it.
 uint32_t AllocatePhysical(Guest& g, uint32_t bytes) {
-  return g.Call(sub_82293F10, bytes, kPhysicalAnywhere, kPhysicalAlignment, kPageReadWrite);  // XPhysicalAlloc
+  return game::memory::AllocatePhysical(g, bytes, kPhysicalAnywhere, kPhysicalAlignment, kPageReadWrite);  // XPhysicalAlloc
 }
 
 // RaceSounds::SetListener (sub_82173760): the listener at `position` facing
@@ -768,18 +772,17 @@ void RaceSoundsOnSceneStart(Guest& g, RaceSounds* sounds) {
   sounds->state = 0;
   FloatGlobal(kEffectsLevel) = float(FloatGlobal(kEffectsOption));
   sounds->cars_stopped = 0;
-  const uint32_t toc = g.Call(sub_8209D988, kEffectsBankAsset);  // Archive::Toc
-  const uint32_t bytes = AssetSize(toc, kEffectsBankAsset);
+  const uint32_t bytes = ArchiveAssetSize(kEffectsBankAsset);  // Archive::GetSize
   sounds->effects_buffer = 0;
   sounds->effects_buffer = AllocatePhysical(g, bytes);
   Global(kEffectsBankLoaded) = 0;
   const uint32_t buffer = sounds->effects_buffer;
   sounds->unknown_9636 = 0;
   sounds->wait_ticks = 0;
-  g.Call(sub_8209DF80, kEffectsBankAsset, buffer, kOnEffectsBankLoaded, 0u, 0u, 0u);  // Archive::Load
+  ArchiveLoad(g, kEffectsBankAsset, buffer, kOnEffectsBankLoaded, 0u, 0u, 0u);  // Archive::Load
   for (uint32_t i = 0; i < 2 * uint32_t(kCarSoundsCount); i++) {
     // The XPR constructor makes the 24-byte record; it's cleared again after.
-    const uint32_t holder = g.Call(sub_8258C000, kHolderBytes);  // operator new
+    const uint32_t holder = memory::OperatorNew(g, kHolderBytes);  // operator new
     if (holder != 0) {
       XprConstruct(At<XPR>(holder));
     }
@@ -820,7 +823,7 @@ void RaceSoundsInit(Guest& g, RaceSounds* sounds) {
     Memset(g, buffer_b, 0, kSlotBufferBBytes);
     Memset(g, *guest::Element<u32_be>(kSoundBuffersA, slot), 0, kSlotBufferABytes);
   }
-  g.Call(sub_8210FC00);  // CarSounds::Init
+  CarSoundsInit(g);  // CarSounds::Init
   StateTable* machine = reinterpret_cast<StateTable*>(sounds->machine);
   const uint32_t owner = AddressOf(sounds);
   const int32_t play_mode = sounds->course_kind;
@@ -856,33 +859,29 @@ void RaceSoundsInit(Guest& g, RaceSounds* sounds) {
 }  // namespace game
 
 #define SBX_RACE_SOUNDS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // RaceSounds::ResumeCars
-extern "C" REX_FUNC(sub_82173B18) {
+extern "C" GUEST_FUNC(sub_82173B18) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173B18)
   ResumeCarSounds(g);
 }
 
 // RaceSounds::OnEffectsBankLoaded
-extern "C" REX_FUNC(sub_82173D90) {
+extern "C" GUEST_FUNC(sub_82173D90) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173D90)
   Global(kEffectsBankLoaded) = 1;
 }
 
 // RaceSounds::SetListener: the manager is read each time.
-extern "C" REX_FUNC(sub_82173760) {
+extern "C" GUEST_FUNC(sub_82173760) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173760)
   SetListener(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // RaceSounds::OnStageCountdown
-extern "C" REX_FUNC(sub_82173BE0) {
+extern "C" GUEST_FUNC(sub_82173BE0) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173BE0)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   RestoreEffects();
@@ -891,7 +890,7 @@ extern "C" REX_FUNC(sub_82173BE0) {
 }
 
 // RaceSounds::OnAbortDone
-extern "C" REX_FUNC(sub_82173BB8) {
+extern "C" GUEST_FUNC(sub_82173BB8) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173BB8)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   sounds->cars_set_up = 1;
@@ -900,7 +899,7 @@ extern "C" REX_FUNC(sub_82173BB8) {
 }
 
 // RaceSounds::OnRollingStartDone
-extern "C" REX_FUNC(sub_82173C08) {
+extern "C" GUEST_FUNC(sub_82173C08) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173C08)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   const uint32_t state = sounds->state;
@@ -914,16 +913,16 @@ extern "C" REX_FUNC(sub_82173C08) {
 }
 
 // RaceSounds::OnCountdown: sub_8210FFA0 is CarSound::Update.
-extern "C" REX_FUNC(sub_82174828) {
+extern "C" GUEST_FUNC(sub_82174828) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174828)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
-  g.Call(sub_8210FFA0, Global(kCarSounds));
+  sbx::online::UpdateCarSound(g, Global(kCarSounds));
   RequestMusicChange(sounds, RaceSounds::kMusicChange);
   PickMusic(g, sounds);
 }
 
 // RaceSounds::OnLeaveAfterRace: sub_82173DE0 is CarSounds::Tick.
-extern "C" REX_FUNC(sub_82174D20) {
+extern "C" GUEST_FUNC(sub_82174D20) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174D20)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   CarSoundsTick(g, sounds);
@@ -932,7 +931,7 @@ extern "C" REX_FUNC(sub_82174D20) {
 }
 
 // RaceSounds::OnNextStage
-extern "C" REX_FUNC(sub_82174D88) {
+extern "C" GUEST_FUNC(sub_82174D88) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174D88)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   StopCars(g, sounds);
@@ -941,7 +940,7 @@ extern "C" REX_FUNC(sub_82174D88) {
 }
 
 // RaceSounds::OnAbort
-extern "C" REX_FUNC(sub_82173B60) {
+extern "C" GUEST_FUNC(sub_82173B60) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173B60)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   StopCars(g, sounds);
@@ -949,7 +948,7 @@ extern "C" REX_FUNC(sub_82173B60) {
 }
 
 // RaceSounds::OnRollingStart: sub_82174048 is CarSounds::Build.
-extern "C" REX_FUNC(sub_82174F80) {
+extern "C" GUEST_FUNC(sub_82174F80) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174F80)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   if (sounds->cars_set_up == 1) {
@@ -960,90 +959,90 @@ extern "C" REX_FUNC(sub_82174F80) {
 }
 
 // The music: r3 the race sounds where they take them.
-extern "C" REX_FUNC(sub_821737C8) {
+extern "C" GUEST_FUNC(sub_821737C8) {
   SBX_RACE_SOUNDS_FALLBACK(sub_821737C8)
   ctx.r3.u64 = game::RaceSoundsFadeMusic(g) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82173888) {
+extern "C" GUEST_FUNC(sub_82173888) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173888)
   game::RaceSoundsRestoreMusicLevel(g);
 }
-extern "C" REX_FUNC(sub_82173900) {
+extern "C" GUEST_FUNC(sub_82173900) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173900)
   game::RaceSoundsTickLeaving(g, At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_821739A8) {
+extern "C" GUEST_FUNC(sub_821739A8) {
   SBX_RACE_SOUNDS_FALLBACK(sub_821739A8)
   game::RaceSoundsPause(g);
 }
-extern "C" REX_FUNC(sub_82173A40) {
+extern "C" GUEST_FUNC(sub_82173A40) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173A40)
   game::RaceSoundsUnpause(g);
 }
 // RaceSounds::StopCars: the seven car sounds stopped.
-extern "C" REX_FUNC(sub_82173AC0) {
+extern "C" GUEST_FUNC(sub_82173AC0) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173AC0)
   StopCarSounds(g);
 }
-extern "C" REX_FUNC(sub_82173C70) {
+extern "C" GUEST_FUNC(sub_82173C70) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173C70)
   game::MusicPlayRoaming(g, At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_821741B8) {
+extern "C" GUEST_FUNC(sub_821741B8) {
   SBX_RACE_SOUNDS_FALLBACK(sub_821741B8)
   game::MusicPlayRequested(g, At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_821743B0) {
+extern "C" GUEST_FUNC(sub_821743B0) {
   SBX_RACE_SOUNDS_FALLBACK(sub_821743B0)
   game::MusicRequestBattle(At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82174A60) {
+extern "C" GUEST_FUNC(sub_82174A60) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174A60)
   game::RaceSoundsOnBattleOver(g, At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82174668) {
+extern "C" GUEST_FUNC(sub_82174668) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174668)
   game::RaceSoundsTickDriving(g, At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82174890) {
+extern "C" GUEST_FUNC(sub_82174890) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174890)
   game::RaceSoundsRaceTick(g, At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82174AD0) {
+extern "C" GUEST_FUNC(sub_82174AD0) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174AD0)
   game::RaceSoundsTickAfterBattle(g, At<RaceSounds>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82174DE8) {
+extern "C" GUEST_FUNC(sub_82174DE8) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174DE8)
   game::RaceSoundsBattleMusicTick(g, At<RaceSounds>(ctx.r3.u32), false);
 }
-extern "C" REX_FUNC(sub_82174FF0) {
+extern "C" GUEST_FUNC(sub_82174FF0) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174FF0)
   game::RaceSoundsBattleMusicTick(g, At<RaceSounds>(ctx.r3.u32), true);
 }
-extern "C" REX_FUNC(sub_82175198) {
+extern "C" GUEST_FUNC(sub_82175198) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82175198)
   game::RaceSoundsUnload(g, At<RaceSounds>(ctx.r3.u32));
 }
 
 // CarSounds::Build and Tick: r3 the race sounds.
-extern "C" REX_FUNC(sub_82174048) {
+extern "C" GUEST_FUNC(sub_82174048) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82174048)
   game::CarSoundsBuild(g, At<RaceSounds>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82173DE0) {
+extern "C" GUEST_FUNC(sub_82173DE0) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82173DE0)
   game::CarSoundsTick(g, At<RaceSounds>(ctx.r3.u32));
 }
 
 // RaceSounds::OnSceneStart and RaceSounds::Init: r3 the race sounds.
-extern "C" REX_FUNC(sub_821744D8) {
+extern "C" GUEST_FUNC(sub_821744D8) {
   SBX_RACE_SOUNDS_FALLBACK(sub_821744D8)
   game::RaceSoundsOnSceneStart(g, At<RaceSounds>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82175238) {
+extern "C" GUEST_FUNC(sub_82175238) {
   SBX_RACE_SOUNDS_FALLBACK(sub_82175238)
   RaceSounds* sounds = At<RaceSounds>(ctx.r3.u32);
   game::RaceSoundsInit(g, sounds);

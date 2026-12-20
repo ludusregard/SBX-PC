@@ -1,4 +1,4 @@
-// SBX's own file service (--native_files): the game's file calls over host
+// SBX's own file service: the game's file calls over host
 // files. "game:\" and "d:\" are the game data root (read-only), an open
 // content package's root name ("TXR360:\") its folder (content_packages.cpp).
 // Handles are SBX's own; a handle or path that isn't SBX's (the debug
@@ -13,7 +13,6 @@
 #include "base/text.h"
 #include "game/threads.h"
 #include "base/settings.h"
-#include "hooks/native_calls.h"
 #include "hooks/patch_loader.h"
 #include "system/notifications.h"
 
@@ -38,17 +37,12 @@
 #include <sys/stat.h>
 #endif
 
-SBX_SETTING_BOOL(native_files, true, "Overrides", "System",
-                 "File calls and saves on SBX's own file service.",
-                 sbx::kRestart);
-SBX_SETTING_DECLARE(bool, native_library_leftovers);
-
 namespace game::files {
 
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_files); }
+bool On() { return true; }
 
 namespace {
 
@@ -155,7 +149,7 @@ std::filesystem::path RootFolder(const std::string& name) {
   return it != table.roots.end() ? it->second : std::filesystem::path{};
 }
 
-void SetLastError(Guest& g, uint32_t error) { g.Call(sub_822949F8, error); }
+void SetLastError(Guest& g, uint32_t error) { threads::SetLastError(g, error); }
 
 void CompleteSystemCall(Guest& g, SystemOverlapped* overlapped, uint32_t result,
                         uint32_t extended_error, uint32_t length) {
@@ -164,7 +158,7 @@ void CompleteSystemCall(Guest& g, SystemOverlapped* overlapped, uint32_t result,
   overlapped->extended_error = extended_error;
   overlapped->length = length;
   if (overlapped->event != 0) {
-    g.Call(sub_8259F898, uint32_t(overlapped->event));  // SetEvent
+    threads::SetEvent(g, uint32_t(overlapped->event));  // SetEvent
   }
   if (overlapped->completion_routine != 0) {
     QueueThreadCall(overlapped->completion_routine, result, length, guest::AddressOf(overlapped));
@@ -554,14 +548,14 @@ void FinishOverlapped(Guest& g, FileOverlapped* overlapped, const Transfer& done
   overlapped->status = done.status;
   overlapped->bytes = IsError(done.status) ? 0 : done.bytes;
   if (!IsError(done.status) && overlapped->event != 0) {
-    g.Call(sub_8259F898, uint32_t(overlapped->event));  // SetEvent
+    game::threads::SetEvent(g, uint32_t(overlapped->event));  // SetEvent
   }
 }
 
 // ReadFile (sub_82293A10): (file, buffer, length, bytes*, overlapped). 1 when
 // it read; at the end a plain read is 1 with 0 bytes, an overlapped one 0 with
 // the last error 38.
-uint32_t ReadFile(Guest& g, HostFile& file, uint32_t buffer, uint32_t length, u32_be* bytes,
+uint32_t HostReadFile(Guest& g, HostFile& file, uint32_t buffer, uint32_t length, u32_be* bytes,
                   FileOverlapped* overlapped) {
   if (bytes != nullptr) {
     *bytes = 0;
@@ -595,7 +589,7 @@ uint32_t ReadFile(Guest& g, HostFile& file, uint32_t buffer, uint32_t length, u3
 }
 
 // WriteFile (sub_82293798): (file, buffer, length, bytes*, overlapped).
-uint32_t WriteFile(Guest& g, HostFile& file, uint32_t buffer, uint32_t length, u32_be* bytes,
+uint32_t HostWriteFile(Guest& g, HostFile& file, uint32_t buffer, uint32_t length, u32_be* bytes,
                    FileOverlapped* overlapped) {
   if (bytes != nullptr) {
     *bytes = 0;
@@ -645,7 +639,7 @@ uint32_t ReadFileEx(Guest& g, HostFile& file, uint32_t buffer, uint32_t length,
 
 // SetFilePointer (sub_8259FAA8): (file, distance, distance_high*, from). The
 // new position's low word, or -1 (the last error says whether it failed).
-uint32_t SetFilePointer(Guest& g, HostFile& file, uint32_t distance, u32_be* distance_high,
+uint32_t HostSetFilePointer(Guest& g, HostFile& file, uint32_t distance, u32_be* distance_high,
                         uint32_t from) {
   int64_t move = distance_high != nullptr
                      ? int64_t(uint64_t(uint32_t(*distance_high)) << 32 | distance)
@@ -776,54 +770,49 @@ static uint32_t CloseSystemHandle(Guest& g, uint32_t handle) {
 //
 // No path the game opens in play is outside SBX's file service ("cache:" and
 // "net:" are never built, no caller opens a folder), so a handle that isn't
-// SBX's never reaches the file calls below: their originals run only with
-// --native_files off.
+// SBX's never reaches the file calls below.
 
 // CreateFile (sub_82292F48), from its wrapper (hooks/create_file.cpp).
-void hooks::NativeFiles_CreateFile(PPCContext& ctx, uint8_t* base) {
-  if (files::On()) {
-    Guest g(ctx, base);
-    const char* text = At<char>(ctx.r3.u32);
-    if (text != nullptr) {
-      const HostPath where = Resolve(text);
-      std::error_code error;
-      const bool folder_open = (ctx.r8.u32 & kBackupSemantics) != 0 && !where.path.empty() &&
-                               std::filesystem::is_directory(where.path, error);
-      if (where.ours && !folder_open) {  // Folders open as the system's.
-        ctx.r3.u64 = CreateFile(g, text, where, ctx.r4.u32, ctx.r7.u32, ctx.r8.u32);
-        return;
-      }
+uint32_t game::files::CreateGameFile(Guest& g, uint32_t path, uint32_t access,
+                                     uint32_t disposition, uint32_t flags) {
+  const char* text = At<char>(path);
+  if (text != nullptr) {
+    const HostPath where = Resolve(text);
+    std::error_code error;
+    const bool folder_open = (flags & kBackupSemantics) != 0 && !where.path.empty() &&
+                             std::filesystem::is_directory(where.path, error);
+    if (where.ours && !folder_open) {  // Folders open as the system's.
+      return CreateFile(g, text, where, access, disposition, flags);
     }
   }
-  __imp__sub_82292F48(ctx, base);  // reach: unused with native_files
+  g.SetArguments(path, access);  // for the log
+  ::guest::NoNativeFunction(g.ctx, "sub_82292F48");
 }
 
 // CloseHandle(handle): 1 when closed. Handles are routed by owner: SBX's files,
 // SBX's notification listeners, else the system's.
-extern "C" REX_FUNC(sub_82292860) {
-  REX_FUNC_PROLOGUE();
-  if (sbx::notifications::CloseListener(ctx.r3.u32)) {
-    ctx.r3.u64 = 1;
-    return;
+uint32_t game::files::CloseAnyHandle(Guest& g, uint32_t handle) {
+  if (sbx::notifications::CloseListener(handle)) {
+    return 1;
   }
-  if (!files::CloseHandle(ctx.r3.u32)) {
-    if (!SBX_GET(native_library_leftovers)) {
-      __imp__sub_82292860(ctx, base);
-      return;
-    }
-    Guest g(ctx, base);
-    ctx.r3.u64 = CloseSystemHandle(g, ctx.r3.u32);
-    return;
+  if (!CloseHandle(handle)) {
+    return CloseSystemHandle(g, handle);
   }
-  ctx.r3.u64 = 1;
+  return 1;
+}
+
+extern "C" GUEST_FUNC(sub_82292860) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = files::CloseAnyHandle(g, ctx.r3.u32);
 }
 
 // ReadFileEx(file, buffer, length, overlapped, routine)
-extern "C" REX_FUNC(sub_82292E90) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82292E90) {
+  GUEST_FUNC_PROLOGUE();
   const auto file = FileFor(ctx.r3.u32);
   if (file == nullptr) {
-    __imp__sub_82292E90(ctx, base);  // reach: unused with native_files
+    ::guest::NoNativeFunction(ctx, "sub_82292E90");
     return;
   }
   Guest g(ctx, base);
@@ -831,71 +820,82 @@ extern "C" REX_FUNC(sub_82292E90) {
                           ctx.r7.u32);
 }
 
-// WriteFile(file, buffer, length, bytes*, overlapped)
-extern "C" REX_FUNC(sub_82293798) {
-  REX_FUNC_PROLOGUE();
-  const auto file = FileFor(ctx.r3.u32);
+// WriteFile(file, buffer, length, bytes*, overlapped). Only SBX's files.
+uint32_t game::files::WriteFile(Guest& g, uint32_t handle, uint32_t buffer, uint32_t length,
+                                u32_be* bytes, FileOverlapped* overlapped) {
+  const auto file = FileFor(handle);
   if (file == nullptr) {
-    __imp__sub_82293798(ctx, base);  // reach: unused with native_files
-    return;
+    ::guest::NoNativeFunction(g.ctx, "sub_82293798");
   }
-  Guest g(ctx, base);
-  ctx.r3.u64 = WriteFile(g, *file, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r6.u32),
-                         At<FileOverlapped>(ctx.r7.u32));
+  return HostWriteFile(g, *file, buffer, length, bytes, overlapped);
 }
 
-// ReadFile(file, buffer, length, bytes*, overlapped)
-extern "C" REX_FUNC(sub_82293A10) {
-  REX_FUNC_PROLOGUE();
-  const auto file = FileFor(ctx.r3.u32);
-  if (file == nullptr) {
-    __imp__sub_82293A10(ctx, base);  // reach: unused with native_files
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82293798) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  ctx.r3.u64 = ReadFile(g, *file, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r6.u32),
-                        At<FileOverlapped>(ctx.r7.u32));
+  ctx.r3.u64 = files::WriteFile(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r6.u32),
+                                At<FileOverlapped>(ctx.r7.u32));
 }
 
-// GetFileSizeEx(file, size*): 1.
-extern "C" REX_FUNC(sub_82294D00) {
-  REX_FUNC_PROLOGUE();
-  const auto file = FileFor(ctx.r3.u32);
+// ReadFile(file, buffer, length, bytes*, overlapped). Only SBX's files.
+uint32_t game::files::ReadFile(Guest& g, uint32_t handle, uint32_t buffer, uint32_t length,
+                               u32_be* bytes, FileOverlapped* overlapped) {
+  const auto file = FileFor(handle);
   if (file == nullptr) {
-    __imp__sub_82294D00(ctx, base);  // reach: unused with native_files
-    return;
+    ::guest::NoNativeFunction(g.ctx, "sub_82293A10");
   }
+  return HostReadFile(g, *file, buffer, length, bytes, overlapped);
+}
+
+extern "C" GUEST_FUNC(sub_82293A10) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
+  ctx.r3.u64 = files::ReadFile(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r6.u32),
+                               At<FileOverlapped>(ctx.r7.u32));
+}
+
+// GetFileSizeEx(file, size*): 1. Only SBX's files.
+uint32_t game::files::GetFileSizeEx(Guest& g, uint32_t handle, uint32_t size_out) {
+  const auto file = FileFor(handle);
+  if (file == nullptr) {
+    ::guest::NoNativeFunction(g.ctx, "sub_82294D00");
+  }
   uint64_t size;
   {
     std::lock_guard hold(file->lock);
     size = file->Size();
   }
-  Store64(ctx.r4.u32, size);
-  ctx.r3.u64 = 1;
+  Store64(size_out, size);
+  return 1;
+}
+
+extern "C" GUEST_FUNC(sub_82294D00) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = files::GetFileSizeEx(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // GetFileAttributes(path)
-extern "C" REX_FUNC(sub_8259F690) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_8259F690) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   const char* text = At<char>(ctx.r3.u32);
-  if (files::On() && text != nullptr) {
+  if (text != nullptr) {
     const HostPath where = Resolve(text);
     if (where.ours) {
       ctx.r3.u64 = GetFileAttributes(g, where);
       return;
     }
   }
-  __imp__sub_8259F690(ctx, base);  // reach: unused with native_files
+  ::guest::NoNativeFunction(ctx, "sub_8259F690");
 }
 
 // GetFileTime(file, created*, accessed*, written*): 1.
-extern "C" REX_FUNC(sub_8259F708) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_8259F708) {
+  GUEST_FUNC_PROLOGUE();
   const auto file = FileFor(ctx.r3.u32);
   if (file == nullptr) {
-    __imp__sub_8259F708(ctx, base);  // reach: unused with native_files
+    ::guest::NoNativeFunction(ctx, "sub_8259F708");
     return;
   }
   Guest g(ctx, base);
@@ -906,24 +906,28 @@ extern "C" REX_FUNC(sub_8259F708) {
   ctx.r3.u64 = 1;
 }
 
-// SetFilePointer(file, distance, distance_high*, from)
-extern "C" REX_FUNC(sub_8259FAA8) {
-  REX_FUNC_PROLOGUE();
-  const auto file = FileFor(ctx.r3.u32);
+// SetFilePointer(file, distance, distance_high*, from). Only SBX's files.
+uint32_t game::files::SetFilePointer(Guest& g, uint32_t handle, uint32_t distance,
+                                     u32_be* distance_high, uint32_t from) {
+  const auto file = FileFor(handle);
   if (file == nullptr) {
-    __imp__sub_8259FAA8(ctx, base);  // reach: unused with native_files
-    return;
+    ::guest::NoNativeFunction(g.ctx, "sub_8259FAA8");
   }
+  return HostSetFilePointer(g, *file, distance, distance_high, from);
+}
+
+extern "C" GUEST_FUNC(sub_8259FAA8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  ctx.r3.u64 = SetFilePointer(g, *file, ctx.r4.u32, At<u32_be>(ctx.r5.u32), ctx.r6.u32);
+  ctx.r3.u64 = files::SetFilePointer(g, ctx.r3.u32, ctx.r4.u32, At<u32_be>(ctx.r5.u32), ctx.r6.u32);
 }
 
 // FlushFileBuffers(file): 1.
-extern "C" REX_FUNC(sub_8259FD10) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_8259FD10) {
+  GUEST_FUNC_PROLOGUE();
   const auto file = FileFor(ctx.r3.u32);
   if (file == nullptr) {
-    __imp__sub_8259FD10(ctx, base);  // reach: unused with native_files
+    ::guest::NoNativeFunction(ctx, "sub_8259FD10");
     return;
   }
   {

@@ -1,14 +1,15 @@
-// Track zones (--native_track_zones).
+// Track zones.
 //
 // The game hardcodes each zone's ranges in its own set-up function; here they're
 // one table (kZoneRanges, checked against the image) added by SetUpZone.
 
 #include "game/track_zones.h"
 #include "base/settings.h"
+#include "game/memory.h"
 #include "game/race_setup.h"
 #include "game/vehicle.h"
-
-SBX_SETTING_BOOL(native_track_zones, true, "Overrides", "Race", "");
+#include "game/vehicle_accessors.h"
+#include "renderer/buffers.h"
 
 namespace {
 using game::RouteRangeUpdate;
@@ -37,7 +38,6 @@ constexpr uint32_t kRaceData = 0x826B580C;
 constexpr uint32_t kSecondCarModel = 0x826B72E0;  // Flags at word 1.
 constexpr uint32_t kCreateFrameBytes = 240;  // TrackZones::Create's stack frame.
 
-bool On() { return SBX_GET(native_track_zones); }
 
 using RouteSection = game::track_route::Section;
 // Links 6 to 9.
@@ -183,7 +183,7 @@ uint32_t OnPath(RouteRange* range, RoutePoint point) {
 // Zone::Update
 void UpdateZone(Guest& g, Zone* zone) {
   const game::RoutePosition* position =
-      At<game::RoutePosition>(g.Call(sub_820BFFA0, zone->vehicle));  // Vehicle::Identity
+      game::VehicleRoutePosition(At<game::Vehicle>(zone->vehicle));  // Vehicle::Identity
   const RoutePoint point{int16_t(position->section), int16_t(position->slice)};
   zone->inside = 0;
   for (uint32_t i = 0; i < uint32_t(int32_t(zone->ranges.count)); i++) {
@@ -207,7 +207,7 @@ RouteRange* InsertRange(Guest& g, FixedList<16, RouteRange>* list, const RouteRa
                         uint32_t position) {
   list->Link(int16_t(position));
   RouteRange* copy = list->ItemAtPosition(position);
-  g.Call(sub_8258CB90, copy, range, uint32_t(sizeof(RouteRange)));  // memcpy
+  renderer::Memcpy(g, AddressOf(copy), AddressOf(range), uint32_t(sizeof(RouteRange)));  // memcpy
   return copy;
 }
 
@@ -517,7 +517,8 @@ void SetUpZoneOf(Guest& g, const guest::StackFrame& frame, Zone* zone, uint32_t 
 void CreateTrackZones(Guest& g) {
   guest::StackFrame frame(g.ctx, kCreateFrameBytes);
   const int32_t word_444820 = RaceData()->racers.unknown_444768[1];
-  const uint32_t address = g.Call(sub_8258C000, uint32_t(sizeof(TrackZones)));  // operator new
+  const uint32_t address =
+      game::memory::OperatorNew(g, uint32_t(sizeof(TrackZones)));  // operator new
   TrackZones* zones = address != 0 ? ConstructTrackZones(At<TrackZones>(address)) : nullptr;
   *At<u32_be>(game::kTrackZones) = AddressOf(zones);
   if (zones == nullptr) {
@@ -536,11 +537,7 @@ void CreateTrackZones(Guest& g) {
 }  // namespace
 
 #define SBX_TRACK_ZONES_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 // --- The lists ---
@@ -551,7 +548,7 @@ namespace game {
 void TrackZonesDestroy(Guest& g) {
   u32_be* owner = At<u32_be>(game::kTrackZones);
   if (*owner != 0) {
-    g.Call(sub_8258C868, *owner);  // operator delete
+    memory::OperatorDelete(g, *owner);  // operator delete
     *owner = 0;
   }
 }
@@ -680,28 +677,28 @@ bool RouteRangeUpdate(RouteRange* range, RoutePoint point) {
 }  // namespace game
 
 // List16::Link, List64::Link, List128::Link
-extern "C" REX_FUNC(sub_82151288) {
+extern "C" GUEST_FUNC(sub_82151288) {
   SBX_TRACK_ZONES_FALLBACK(sub_82151288)
   At<FixedList<16, RouteRange>>(ctx.r3.u32)->Link(int16_t(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820FE150) {
+extern "C" GUEST_FUNC(sub_820FE150) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE150)
   At<FixedList<64, i32_be>>(ctx.r3.u32)->Link(int16_t(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82288988) {
+extern "C" GUEST_FUNC(sub_82288988) {
   SBX_TRACK_ZONES_FALLBACK(sub_82288988)
   At<FixedList<128, u32_be>>(ctx.r3.u32)->Link(int16_t(ctx.r4.u32));
 }
 
 // List64::Insert, List128::Insert
-extern "C" REX_FUNC(sub_820FE1B8) {
+extern "C" GUEST_FUNC(sub_820FE1B8) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE1B8)
   At<FixedList<64, i32_be>>(ctx.r3.u32)->Insert(*At<i32_be>(ctx.r4.u32), ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82289000) {
+extern "C" GUEST_FUNC(sub_82289000) {
   SBX_TRACK_ZONES_FALLBACK(sub_82289000)
   At<FixedList<128, u32_be>>(ctx.r3.u32)->Insert(*At<u32_be>(ctx.r4.u32), ctx.r5.u32);
 }
@@ -709,47 +706,55 @@ extern "C" REX_FUNC(sub_82289000) {
 // --- The route ranges ---
 
 // RouteRange::Init
-extern "C" REX_FUNC(sub_820FDE20) {
+extern "C" GUEST_FUNC(sub_820FDE20) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FDE20)
   const RoutePoint* ends = At<RoutePoint>(ctx.r4.u32);
   RouteRangeInit(At<RouteRange>(ctx.r3.u32), ends[0], ends[1]);
 }
 
 // RouteRange::InitAt: r4 the start's address; no end yet (-1, -1).
-extern "C" REX_FUNC(sub_820FE090) {
+void game::RouteRangeInitAt(RouteRange* range, const RoutePoint* start) {
+  RouteRangeInit(range, *start, RoutePoint{-1, -1});
+}
+
+extern "C" GUEST_FUNC(sub_820FE090) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE090)
-  RouteRangeInit(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32), RoutePoint{-1, -1});
+  game::RouteRangeInitAt(At<RouteRange>(ctx.r3.u32), At<RoutePoint>(ctx.r4.u32));
 }
 
 // RouteRange::Exclude: r4 a section that doesn't count.
-extern "C" REX_FUNC(sub_820FE988) {
+void game::RouteRangeExclude(RouteRange* range, int32_t section) {
+  range->excluded.Insert(section, uint32_t(int32_t(range->excluded.count)));
+}
+
+extern "C" GUEST_FUNC(sub_820FE988) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE988)
   RouteRange* range = At<RouteRange>(ctx.r3.u32);
-  range->excluded.Insert(int32_t(ctx.r4.u32), uint32_t(int32_t(range->excluded.count)));
+  game::RouteRangeExclude(range, int32_t(ctx.r4.u32));
   ctx.r3.u64 = AddressOf(&range->excluded);  // As List64::Insert leaves it.
 }
 
 // RouteRange::CrossedStart: r4 the point's address.
-extern "C" REX_FUNC(sub_820FE780) {
+extern "C" GUEST_FUNC(sub_820FE780) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE780)
   ctx.r3.u64 = game::RouteRangeCrossedStart(g, At<RouteRange>(ctx.r3.u32), At<RoutePoint>(ctx.r4.u32));
 }
 
 // RouteRange::UpdateCrossing: r4 the point's address.
-extern "C" REX_FUNC(sub_820FE9B8) {
+extern "C" GUEST_FUNC(sub_820FE9B8) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE9B8)
   ctx.r3.u64 =
       game::RouteRangeUpdateCrossing(g, At<RouteRange>(ctx.r3.u32), At<RoutePoint>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // RouteRange::AddBranch
-extern "C" REX_FUNC(sub_820FE750) {
+extern "C" GUEST_FUNC(sub_820FE750) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE750)
   RouteRangeAddBranch(At<RouteRange>(ctx.r3.u32), int32_t(ctx.r4.u32));
 }
 
 // RouteRange::ToNeighbor
-extern "C" REX_FUNC(sub_820FDD60) {
+extern "C" GUEST_FUNC(sub_820FDD60) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FDD60)
   RoutePoint* out = At<RoutePoint>(ctx.r3.u32);
   const RoutePoint point = *At<RoutePoint>(ctx.r5.u32);
@@ -757,22 +762,22 @@ extern "C" REX_FUNC(sub_820FDD60) {
 }
 
 // RouteRange::WithinEnds, OnPath, Test, Update
-extern "C" REX_FUNC(sub_820FDEE8) {
+extern "C" GUEST_FUNC(sub_820FDEE8) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FDEE8)
   ctx.r3.u64 = WithinEnds(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820FE220) {
+extern "C" GUEST_FUNC(sub_820FE220) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE220)
   ctx.r3.u64 = OnPath(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820FE580) {
+extern "C" GUEST_FUNC(sub_820FE580) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE580)
   ctx.r3.u64 = RouteRangeTest(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820FE700) {
+extern "C" GUEST_FUNC(sub_820FE700) {
   SBX_TRACK_ZONES_FALLBACK(sub_820FE700)
   ctx.r3.u64 = RouteRangeUpdate(At<RouteRange>(ctx.r3.u32), *At<RoutePoint>(ctx.r4.u32));
 }
@@ -780,20 +785,20 @@ extern "C" REX_FUNC(sub_820FE700) {
 // --- The zones ---
 
 // Zone::Reset
-extern "C" REX_FUNC(sub_82288928) {
+extern "C" GUEST_FUNC(sub_82288928) {
   SBX_TRACK_ZONES_FALLBACK(sub_82288928)
   const u32_be* values = At<u32_be>(ctx.r4.u32);
   ResetZone(At<Zone>(ctx.r3.u32), values[0], values[1]);
 }
 
 // Zone::IsInside
-extern "C" REX_FUNC(sub_822888E0) {
+extern "C" GUEST_FUNC(sub_822888E0) {
   SBX_TRACK_ZONES_FALLBACK(sub_822888E0)
   ctx.r3.u64 = At<Zone>(ctx.r3.u32)->inside;
 }
 
 // ZoneRanges::Insert
-extern "C" REX_FUNC(sub_82288F90) {
+extern "C" GUEST_FUNC(sub_82288F90) {
   SBX_TRACK_ZONES_FALLBACK(sub_82288F90)
   RouteRange* copy = InsertRange(g, At<FixedList<16, RouteRange>>(ctx.r3.u32),
                                  At<RouteRange>(ctx.r4.u32), ctx.r5.u32);
@@ -801,13 +806,13 @@ extern "C" REX_FUNC(sub_82288F90) {
 }
 
 // Zone::Update
-extern "C" REX_FUNC(sub_82289068) {
+extern "C" GUEST_FUNC(sub_82289068) {
   SBX_TRACK_ZONES_FALLBACK(sub_82289068)
   UpdateZone(g, At<Zone>(ctx.r3.u32));
 }
 
 // Racers::Vehicle
-extern "C" REX_FUNC(sub_820C94B8) {
+extern "C" GUEST_FUNC(sub_820C94B8) {
   SBX_TRACK_ZONES_FALLBACK(sub_820C94B8)
   ctx.r3.u64 = RacerVehicle(g, ctx.r3.u32);
 }
@@ -815,42 +820,50 @@ extern "C" REX_FUNC(sub_820C94B8) {
 // --- The zones' owner ---
 
 // TrackZones::TrackZones: returns r3 unchanged.
-extern "C" REX_FUNC(sub_822889F0) {
+extern "C" GUEST_FUNC(sub_822889F0) {
   SBX_TRACK_ZONES_FALLBACK(sub_822889F0)
   ConstructTrackZones(At<TrackZones>(ctx.r3.u32));
 }
 
 // TrackZones::Destroy
-extern "C" REX_FUNC(sub_822888E8) {
+extern "C" GUEST_FUNC(sub_822888E8) {
   SBX_TRACK_ZONES_FALLBACK(sub_822888E8)
   game::TrackZonesDestroy(g);
 }
 
 // TrackZones::Update: Zone::Update is virtual slot 1.
-extern "C" REX_FUNC(sub_82289118) {
-  SBX_TRACK_ZONES_FALLBACK(sub_82289118)
-  TrackZones* zones = At<TrackZones>(ctx.r3.u32);
+void game::TrackZonesUpdate(Guest& g, TrackZones* zones) {
   for (uint32_t i = 0; i < uint32_t(int32_t(zones->list.count)); i++) {
     g.CallVirtual(ZoneAt(zones, i), 1);
   }
 }
 
-// TrackZones::IsInside: Zone::IsInside is virtual slot 2.
-extern "C" REX_FUNC(sub_822891B8) {
+extern "C" GUEST_FUNC(sub_82289118) {
+  SBX_TRACK_ZONES_FALLBACK(sub_82289118)
+  game::TrackZonesUpdate(g, At<TrackZones>(ctx.r3.u32));
+}
+
+// TrackZones::IsInside: Zone::IsInside is virtual slot 2; its r3 given back.
+uint32_t game::TrackZonesIsInside(Guest& g, TrackZones* zones, uint32_t zone) {
+  return g.CallVirtual(ZoneAt(zones, zone), 2);
+}
+
+extern "C" GUEST_FUNC(sub_822891B8) {
   SBX_TRACK_ZONES_FALLBACK(sub_822891B8)
-  TrackZones* zones = At<TrackZones>(ctx.r3.u32);
-  g.CallVirtual(ZoneAt(zones, ctx.r4.u32), 2);
+  ctx.r3.u64 = game::TrackZonesIsInside(g, At<TrackZones>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // TrackZones::Create
-extern "C" REX_FUNC(sub_8228BB70) {
+void game::TrackZonesCreate(Guest& g) { CreateTrackZones(g); }
+
+extern "C" GUEST_FUNC(sub_8228BB70) {
   SBX_TRACK_ZONES_FALLBACK(sub_8228BB70)
-  CreateTrackZones(g);
+  game::TrackZonesCreate(g);
 }
 
 // ZoneN::Setup: virtual slot 0.
 #define SBX_ZONE_SET_UP(address)                                                \
-  extern "C" REX_FUNC(sub_##address) {                                          \
+  extern "C" GUEST_FUNC(sub_##address) {                                        \
     SBX_TRACK_ZONES_FALLBACK(sub_##address)                                     \
     const u32_be* values = At<u32_be>(ctx.r4.u32);                              \
     SetUpZone(g, At<Zone>(ctx.r3.u32), *FindSetUp(0x##address), values[0], values[1]); \

@@ -1,15 +1,17 @@
 // The user info screen: the player's record, opened from the type 2 mode's
-// hub (--native_front_end, defined in title_screen.cpp). UI movie 10.
+// hub. UI movie 10.
 
 #include "game/front_end_screens.h"
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
+#include "game/menu.h"
+#include "game/save_interface.h"
+#include "game/ui_movie_text.h"
 #include "game/units.h"
 
 #include <algorithm>
 
-SBX_SETTING_DECLARE(bool, native_front_end);
 
 namespace {
 
@@ -24,7 +26,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_front_end); }
 
 constexpr uint32_t kMovieAsset = 22551;
 constexpr uint32_t kBackSound = 2;
@@ -55,7 +56,7 @@ void SetPlayTimeText(Guest& g) {
   game::SaveData* save = game::SaveDataOf(0);
   // The sum made on the original's frame, then copied as it copies it.
   guest::StackFrame frame(g.ctx, 112);
-  const uint32_t sum = g.Call(sub_82110928, frame.Local(80), &save->stats);  // PlayTime::Add
+  const uint32_t sum = AddressOf(game::PlayTimeAdd(At<game::PlayTime>(frame.Local(80)), &save->stats));  // PlayTime::Add
   data->play_time = *At<game::PlayTime>(sum);
   const uint32_t hours = std::min<uint32_t>(data->play_time.hours, kMaxHours);
   game::SetMovieText(g, movie, 23, 530, hours, data->play_time.minutes, data->play_time.seconds);
@@ -121,10 +122,10 @@ bool Closing(Guest& g, u32_be* started) {
 // closes it.
 void MenuPage(Guest& g, game::MessageDispatcher* dispatcher) {
   guest::StackFrame frame(g.ctx, 112);  // The original's.
-  g.Call(sub_82184468, Menu());  // MenuCursor::Update
+  game::MenuCursorUpdate(g, Menu());  // MenuCursor::Update
   SetPlayTimeText(g);
-  if (g.Call(sub_821843C8, Menu(), uint32_t(game::kMenuCancel)) == 0 &&  // MenuCursor::Pressed
-      g.Call(sub_821843C8, Menu(), kOpenButton) == 0) {
+  if (!game::MenuCursorPressed(g, Menu(), uint32_t(game::kMenuCancel)) &&  // MenuCursor::Pressed
+      !game::MenuCursorPressed(g, Menu(), kOpenButton)) {
     return;
   }
   game::StartTransition(Pages(), kTransitionClosing, game::kNoPage, kPageMenu);
@@ -284,93 +285,89 @@ void game::InitUserInfoScreen(Guest& g, FrontEndScreen* screen) {
 }
 
 #define SBX_USER_INFO_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // UserInfo::Destroy
-extern "C" REX_FUNC(sub_822087C8) {
+extern "C" GUEST_FUNC(sub_822087C8) {
   SBX_USER_INFO_FALLBACK(sub_822087C8)
   Destroy(g);
 }
 
 // UserInfo::OpenMovie
-extern "C" REX_FUNC(sub_82208830) {
+extern "C" GUEST_FUNC(sub_82208830) {
   SBX_USER_INFO_FALLBACK(sub_82208830)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::kUserInfoMovie, kMovieAsset);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::kUserInfoMovie, kMovieAsset);
 }
 
 // UserInfo::Create
-extern "C" REX_FUNC(sub_82208840) {
+extern "C" GUEST_FUNC(sub_82208840) {
   SBX_USER_INFO_FALLBACK(sub_82208840)
   Create(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // UserInfo::Reenter
-extern "C" REX_FUNC(sub_82208950) {
+extern "C" GUEST_FUNC(sub_82208950) {
   SBX_USER_INFO_FALLBACK(sub_82208950)
   Reenter(At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // UserInfo::Close
-extern "C" REX_FUNC(sub_822089A8) {
+extern "C" GUEST_FUNC(sub_822089A8) {
   SBX_USER_INFO_FALLBACK(sub_822089A8)
   Close(g, At<FrontEndScreen>(ctx.r3.u32), At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // UserInfo::Closing
-extern "C" REX_FUNC(sub_82208A50) {
+extern "C" GUEST_FUNC(sub_82208A50) {
   SBX_USER_INFO_FALLBACK(sub_82208A50)
   ctx.r3.u64 = Closing(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // UserInfo::SetTexts
-extern "C" REX_FUNC(sub_82208AF8) {
+extern "C" GUEST_FUNC(sub_82208AF8) {
   SBX_USER_INFO_FALLBACK(sub_82208AF8)
   SetTexts(g);
 }
 
 // UserInfo::SetPlayTimeText
-extern "C" REX_FUNC(sub_82208D68) {
+extern "C" GUEST_FUNC(sub_82208D68) {
   SBX_USER_INFO_FALLBACK(sub_82208D68)
   SetPlayTimeText(g);
 }
 
 // UserInfo::WaitForLoad
-extern "C" REX_FUNC(sub_82208E18) {
+extern "C" GUEST_FUNC(sub_82208E18) {
   SBX_USER_INFO_FALLBACK(sub_82208E18)
   WaitForLoad(At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // UserInfo::MenuPage
-extern "C" REX_FUNC(sub_82208E80) {
+extern "C" GUEST_FUNC(sub_82208E80) {
   SBX_USER_INFO_FALLBACK(sub_82208E80)
   MenuPage(g, At<game::MessageDispatcher>(ctx.r3.u32));
 }
 
 // UserInfo::Opening
-extern "C" REX_FUNC(sub_82208F70) {
+extern "C" GUEST_FUNC(sub_82208F70) {
   SBX_USER_INFO_FALLBACK(sub_82208F70)
   ctx.r3.u64 = Opening(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // UserInfo::UpdatePage
-extern "C" REX_FUNC(sub_82209008) {
+extern "C" GUEST_FUNC(sub_82209008) {
   SBX_USER_INFO_FALLBACK(sub_82209008)
   UpdatePage(g, At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // UserInfo::Update
-extern "C" REX_FUNC(sub_82209068) {
+extern "C" GUEST_FUNC(sub_82209068) {
   SBX_USER_INFO_FALLBACK(sub_82209068)
   Update(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // UserInfo::InitStates
-extern "C" REX_FUNC(sub_822091B0) {
+extern "C" GUEST_FUNC(sub_822091B0) {
   SBX_USER_INFO_FALLBACK(sub_822091B0)
   game::InitUserInfoScreen(g, At<FrontEndScreen>(ctx.r3.u32));
 }

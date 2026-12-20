@@ -134,5 +134,15 @@ void AccessoriesRelease(guest::Guest& g, Accessories* set, uint32_t index);  // 
 void AccessoryFileReset(guest::Guest& g, AccessoryFile* file);  // sub_820F0BC0
 void AccessoryFileDestruct(guest::Guest& g, AccessoryFile* file);  // sub_820F0C48
 void StepSkeleton(guest::Guest& g, AccessorySkeleton* skeleton, uint32_t queue);
+// Accessory::SetAnchor (sub_820EF288): the skeleton moved to `matrix`, the
+// position its translation.
+void AccessorySetAnchor(guest::Guest& g, Accessory* accessory, const Matrix* matrix);
+// Accessory::SetTexture (sub_820EF3D8): `shape` -1 every shape.
+void AccessorySetTexture(guest::Guest& g, Accessory* accessory, uint32_t texture, int32_t shape);
+// Accessory::Draw (sub_820EF8F8): `pass` the camera pass (guest address).
+void AccessoryDraw(guest::Guest& g, Accessory* accessory, uint32_t pass);
+// Matrix::FromScaleRotationTranslation (sub_820EF4D0)
+void MatrixFromScaleRotationTranslation(guest::Guest& g, Matrix* out, const Vector* angles,
+                                        const Vector* position, const Vector* scale);
 
 }  // namespace game

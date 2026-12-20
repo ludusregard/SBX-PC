@@ -5,6 +5,10 @@
 
 #include "game/std_types.h"
 
+namespace game {
+struct SkinningSetUp;
+}
+
 namespace game::app {
 
 using guest::ptr;
@@ -345,6 +349,33 @@ void RequestsPushBack(guest::Guest& g, RequestVector* requests, const Request& r
 void RequestsClear(RequestVector* requests);
 void MessagesPushBack(guest::Guest& g, MessageVector* messages, uint32_t message);
 void MessagesClear(MessageVector* messages);
+// main (sub_82090108): the game's run; its exit code.
+uint32_t GameMain(guest::Guest& g);
+// TickHandler::Invoke (sub_8209A1C0): the handler's delegate invoked with the
+// run loop (frame_state_diff.cpp's wrapper).
+void TickHandlerInvoke(guest::Guest& g, uint32_t loop, uint32_t delegate);
+// Renderer::DrawFrame (sub_82091FB0) and Renderer::WaitForFrame
+// (sub_82092E60): `driver` the frame driver (subtick's wrappers).
+void RendererDrawFrame(guest::Guest& g, uint32_t driver);
+void RendererWaitForFrame(guest::Guest& g, uint32_t driver);
+// Scene::Update (sub_82098DF0) and Scene::Draw (sub_82098E68): `scene` the
+// scene, `frame_driver` the frame driver's interface (title_screen.cpp's and
+// game_messages.cpp's wrappers).
+void UpdateScene(guest::Guest& g, uint32_t scene);
+void DrawScene(guest::Guest& g, uint32_t scene, uint32_t frame_driver, uint32_t frame);
+// The release helpers (sub_82090410, sub_82090460): the object in *slot
+// deleted through its virtual 0 (the graphics service's: 4), the slot cleared.
+void DeleteAndClearSlot(guest::Guest& g, u32_be* slot);
+void DeleteGraphicsAndClearSlot(guest::Guest& g, u32_be* slot);
+// Job::Wait (sub_82095138): a posted job waits for its owner to hand it back.
+void WaitForJob(guest::Guest& g, PoolJob* job);
+// MessageVector::Allocate (sub_82118650): room for `count` words.
+uint32_t AllocateMessageWords(guest::Guest& g, uint32_t count);
+// Skinning::Run (sub_82571858).
+void SkinningRun(guest::Guest& g, SkinningSetUp* set_up);
+// DebugFont::Print (sub_82571F28): guest addresses; the variadic arguments are
+// the caller's r6 to r10 (stored in its argument area) and its stack.
+void DebugFontPrint(guest::Guest& g, uint32_t list, uint32_t queue, uint32_t format);
 
 // app_states.cpp, app_start_up.cpp
 

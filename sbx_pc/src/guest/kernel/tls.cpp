@@ -1,4 +1,4 @@
-// SBX's thread local slots (--sbx_kernel_tls): KeTlsAlloc, KeTlsFree,
+// SBX's thread local slots: KeTlsAlloc, KeTlsFree,
 // KeTlsGetValue, KeTlsSetValue on the words ReXGlue's threads keep in guest
 // memory.
 //
@@ -50,10 +50,10 @@ bool StoreSlot(game::KernelThread* thread, uint32_t slot, uint32_t value) {
   return true;
 }
 
-// KeTlsAlloc: the lowest free slot, cleared in the calling thread, or
-// TLS_OUT_OF_INDEXES.
-uint32_t AllocateSlot(const PPCContext& ctx) {
-  game::KernelThread* thread = Thread(CurrentThread(ctx));
+}  // namespace
+
+uint32_t AllocateThreadSlot(game::ProcessorBlock* processor) {
+  game::KernelThread* thread = Thread(processor->current_thread.address);
   KernelProcess* process = ProcessOf(thread);
   uint32_t slot = kTlsOutOfIndexes;
   {
@@ -75,9 +75,7 @@ uint32_t AllocateSlot(const PPCContext& ctx) {
   return slot;
 }
 
-// KeTlsFree: clears the slot in every thread of the process and frees it; 1,
-// or 0 for TLS_OUT_OF_INDEXES.
-uint32_t FreeSlot(const PPCContext& ctx, uint32_t slot) {
+uint32_t FreeThreadSlot(game::ProcessorBlock* processor, uint32_t slot) {
   if (slot == kTlsOutOfIndexes) {
     return 0;
   }
@@ -85,7 +83,7 @@ uint32_t FreeSlot(const PPCContext& ctx, uint32_t slot) {
     SBX_LOG_WARN("kernel: KeTlsFree of slot {}, past the last", slot);
     return 1;
   }
-  const uint32_t thread_address = CurrentThread(ctx);
+  const uint32_t thread_address = processor->current_thread.address;
   KernelProcess* process = ProcessOf(Thread(thread_address));
   const uint32_t word = slot / 32;
   const uint32_t bit = 1u << (31 - slot % 32);
@@ -99,47 +97,54 @@ uint32_t FreeSlot(const PPCContext& ctx, uint32_t slot) {
   // links and unlinks threads under it).
   const uint32_t list = AddressOf(&process->thread_list_next);
   const uint32_t list_lock = AddressOf(&process->thread_list_lock);
-  const uint8_t level = RaiseInterruptLevel(ctx, 2);
-  AcquireSpinLock(ctx, list_lock);
+  const uint8_t level = RaiseInterruptLevel(processor, kDispatchLevel);
+  AcquireSpinLock(processor, list_lock);
   constexpr uint32_t kLinkOffset = offsetof(game::KernelThread, process_link_next);
   for (uint32_t link = *At<u32_be>(list); link != list; link = *At<u32_be>(link)) {
     StoreSlot(Thread(link - kLinkOffset), slot, 0);
   }
   ReleaseSpinLock(list_lock);
-  if (level < 2) {
-    LowerInterruptLevel(ctx, level);
+  if (level < kDispatchLevel) {
+    LowerInterruptLevel(processor, level);
   }
   process->tls_free_slots[word] = process->tls_free_slots[word] | bit;
   return 1;
 }
 
-// KeTlsGetValue: the calling thread's slot, 0 past the end.
-uint32_t SlotValue(const PPCContext& ctx, uint32_t slot) {
-  game::KernelThread* thread = Thread(CurrentThread(ctx));
+uint32_t ThreadSlotValue(game::ProcessorBlock* processor, uint32_t slot) {
+  game::KernelThread* thread = Thread(processor->current_thread.address);
   if (slot * 4 > SlotBytes(thread)) {
     return 0;
   }
   return *At<u32_be>(thread->tls_slots + slot * 4);
 }
 
-// KeTlsSetValue: 1, or 0 past the end.
-uint32_t SetSlotValue(const PPCContext& ctx, uint32_t slot, uint32_t value) {
-  return StoreSlot(Thread(CurrentThread(ctx)), slot, value) ? 1 : 0;
+uint32_t SetThreadSlotValue(game::ProcessorBlock* processor, uint32_t slot, uint32_t value) {
+  return StoreSlot(Thread(processor->current_thread.address), slot, value) ? 1 : 0;
 }
 
-void AnswerTlsAlloc(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = AllocateSlot(ctx); }
-void AnswerTlsFree(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = FreeSlot(ctx, ctx.r3.u32); }
-void AnswerTlsGetValue(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = SlotValue(ctx, ctx.r3.u32); }
-void AnswerTlsSetValue(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = SetSlotValue(ctx, ctx.r3.u32, ctx.r4.u32);
-}
-
-}  // namespace
 }  // namespace guest::kernel
 
-using guest::kernel::Group;
+// The kernel's TLS calls by their import thunks. The C runtime keeps these
+// addresses in its slot words (_mtinit) and calls them by address, so each
+// thunk answers with SBX's slots.
+extern "C" GUEST_FUNC(sub_825C0F1C) {  // KeTlsGetValue(slot)
+  GUEST_FUNC_PROLOGUE();
+  ctx.r3.u64 = guest::kernel::ThreadSlotValue(guest::kernel::CurrentProcessor(ctx), ctx.r3.u32);
+}
 
-SBX_KERNEL_IMPORT(KeTlsAlloc, Group::kTls, guest::kernel::AnswerTlsAlloc)
-SBX_KERNEL_IMPORT(KeTlsFree, Group::kTls, guest::kernel::AnswerTlsFree)
-SBX_KERNEL_IMPORT(KeTlsGetValue, Group::kTls, guest::kernel::AnswerTlsGetValue)
-SBX_KERNEL_IMPORT(KeTlsSetValue, Group::kTls, guest::kernel::AnswerTlsSetValue)
+extern "C" GUEST_FUNC(sub_825C0F2C) {  // KeTlsSetValue(slot, value)
+  GUEST_FUNC_PROLOGUE();
+  ctx.r3.u64 = guest::kernel::SetThreadSlotValue(guest::kernel::CurrentProcessor(ctx), ctx.r3.u32,
+                                                 ctx.r4.u32);
+}
+
+extern "C" GUEST_FUNC(sub_825C0F3C) {  // KeTlsAlloc()
+  GUEST_FUNC_PROLOGUE();
+  ctx.r3.u64 = guest::kernel::AllocateThreadSlot(guest::kernel::CurrentProcessor(ctx));
+}
+
+extern "C" GUEST_FUNC(sub_825C0F4C) {  // KeTlsFree(slot)
+  GUEST_FUNC_PROLOGUE();
+  ctx.r3.u64 = guest::kernel::FreeThreadSlot(guest::kernel::CurrentProcessor(ctx), ctx.r3.u32);
+}

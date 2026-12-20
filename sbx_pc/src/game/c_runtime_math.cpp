@@ -1,4 +1,4 @@
-// The C runtime's math library (--native_c_runtime): sin, cos, tan, atan,
+// The C runtime's math library: sin, cos, tan, atan,
 // atan2, asin, acos, floor, ceil, log, log10, pow and sqrt, their
 // floating-point environment (the control word each saves and restores) and
 // their error reporting (_except1, matherr, errno).
@@ -13,14 +13,13 @@
 #include "game/c_runtime.h"
 
 #include "base/settings.h"
+#include "game/vehicle.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 
 #include <simde/x86/sse4.1.h>
-
-SBX_SETTING_DECLARE(bool, native_c_runtime);
 
 namespace game::crt {
 
@@ -167,7 +166,7 @@ constexpr int kAcos = 13, kAsin = 14, kLog = 26, kLog10 = 27, kPow = 29, kTan = 
 // The C runtime's errno codes.
 constexpr int32_t kErrnoDomain = 33, kErrnoRange = 34;
 
-void SetErrno(Guest& g, int32_t code) { *At<u32_be>(g.Call(sub_8258DA80)) = uint32_t(code); }  // _errno
+void SetErrno(Guest& g, int32_t code) { *At<u32_be>(game::crt::ErrnoAddress(g)) = uint32_t(code); }  // _errno
 
 }  // namespace
 
@@ -448,7 +447,7 @@ double CallMathErrorHook(Guest& g, uint32_t type, int function, double arg1, dou
   record->arg2 = arg2;
   record->result = result;
   SetFloatControl(g, saved_control, kMathControlMask);
-  if (g.Call(sub_82433058, record) == 0) {  // matherr
+  if (!game::DebugSwitchOff()) {  // matherr
     SetErrnoForMathError(g, type);
   }
   return record->result;
@@ -467,9 +466,6 @@ double ReportMathError(Guest& g, uint32_t flags, int function, double x, double 
     *At<f64_be>(frame.Local(280)) = value;
     *At<u32_be>(frame.Local(292)) = saved_control;
     *At<u32_be>(frame.Local(144)) &= 0x7FFFFFFFu;
-    // reach: unused with native_c_runtime
-    g.Call(sub_82595810, frame.Local(80), frame.Local(292), flags, function, frame.Local(272),
-           frame.Local(280), 0u);
     value = *At<f64_be>(frame.Local(280));
     saved_control = *At<u32_be>(frame.Local(292));
   }
@@ -493,9 +489,6 @@ double ReportMathError2(Guest& g, uint32_t flags, int function, double x, double
     *At<u32_be>(frame.Local(300)) = saved_control;
     *At<f64_be>(frame.Local(128)) = y;
     *At<u32_be>(frame.Local(144)) = (*At<u32_be>(frame.Local(144)) & 0x07FFFFFFu) | 0x88000000u;
-    // reach: unused with native_c_runtime
-    g.Call(sub_82595810, frame.Local(80), frame.Local(300), flags, function, frame.Local(272),
-           frame.Local(288), 0u);
     value = *At<f64_be>(frame.Local(288));
     saved_control = *At<u32_be>(frame.Local(300));
   }
@@ -1247,11 +1240,7 @@ double Pow(Guest& g, double x, double y) {
 // The overrides
 
 #define SBX_CRT_MATH_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();              \
-  if (!SBX_GET(native_c_runtime)) { \
-    __imp__##name(ctx, base);       \
-    return;                         \
-  }                                 \
+  GUEST_FUNC_PROLOGUE();            \
   Guest g(ctx, base);
 
 using game::crt::Guest;
@@ -1261,163 +1250,163 @@ using f64_be = guest::be<double>;
 namespace crt = game::crt;
 
 // sin
-extern "C" REX_FUNC(sub_8258E140) {
+extern "C" GUEST_FUNC(sub_8258E140) {
   SBX_CRT_MATH_FALLBACK(sub_8258E140)
   ctx.f1.f64 = crt::Sin(g, ctx.f1.f64);
 }
 
 // cos
-extern "C" REX_FUNC(sub_8258E218) {
+extern "C" GUEST_FUNC(sub_8258E218) {
   SBX_CRT_MATH_FALLBACK(sub_8258E218)
   ctx.f1.f64 = crt::Cos(g, ctx.f1.f64);
 }
 
 // tan
-extern "C" REX_FUNC(sub_8258E2F0) {
+extern "C" GUEST_FUNC(sub_8258E2F0) {
   SBX_CRT_MATH_FALLBACK(sub_8258E2F0)
   ctx.f1.f64 = crt::Tan(g, ctx.f1.f64);
 }
 
 // atan
-extern "C" REX_FUNC(sub_8258DF28) {
+extern "C" GUEST_FUNC(sub_8258DF28) {
   SBX_CRT_MATH_FALLBACK(sub_8258DF28)
   ctx.f1.f64 = crt::ArcTan(g, ctx.f1.f64);
 }
 
 // atan2(y in f1, x in f2)
-extern "C" REX_FUNC(sub_8258E010) {
+extern "C" GUEST_FUNC(sub_8258E010) {
   SBX_CRT_MATH_FALLBACK(sub_8258E010)
   ctx.f1.f64 = crt::ArcTan2(g, ctx.f1.f64, ctx.f2.f64);
 }
 
 // asin and acos's body (r4 1 for acos)
-extern "C" REX_FUNC(sub_8258D730) {
+extern "C" GUEST_FUNC(sub_8258D730) {
   SBX_CRT_MATH_FALLBACK(sub_8258D730)
   ctx.f1.f64 = crt::ArcSinCos(g, ctx.f1.f64, ctx.r4.u32 != 0);
 }
 
 // asin
-extern "C" REX_FUNC(sub_8258DA08) {
+extern "C" GUEST_FUNC(sub_8258DA08) {
   SBX_CRT_MATH_FALLBACK(sub_8258DA08)
   ctx.f1.f64 = crt::ArcSin(g, ctx.f1.f64);
 }
 
 // acos
-extern "C" REX_FUNC(sub_8258DA10) {
+extern "C" GUEST_FUNC(sub_8258DA10) {
   SBX_CRT_MATH_FALLBACK(sub_8258DA10)
   ctx.f1.f64 = crt::ArcCos(g, ctx.f1.f64);
 }
 
 // floor
-extern "C" REX_FUNC(sub_8258E540) {
+extern "C" GUEST_FUNC(sub_8258E540) {
   SBX_CRT_MATH_FALLBACK(sub_8258E540)
   ctx.f1.f64 = crt::Floor(g, ctx.f1.f64);
 }
 
 // ceil
-extern "C" REX_FUNC(sub_8258FAB0) {
+extern "C" GUEST_FUNC(sub_8258FAB0) {
   SBX_CRT_MATH_FALLBACK(sub_8258FAB0)
   ctx.f1.f64 = crt::Ceil(g, ctx.f1.f64);
 }
 
 // log and log10's body (r4 the function's number)
-extern "C" REX_FUNC(sub_8258F5A0) {
+extern "C" GUEST_FUNC(sub_8258F5A0) {
   SBX_CRT_MATH_FALLBACK(sub_8258F5A0)
   ctx.f1.f64 = crt::LogBase(g, ctx.f1.f64, ctx.r4.s32);
 }
 
 // log
-extern "C" REX_FUNC(sub_8258F7C8) {
+extern "C" GUEST_FUNC(sub_8258F7C8) {
   SBX_CRT_MATH_FALLBACK(sub_8258F7C8)
   ctx.f1.f64 = crt::Log(g, ctx.f1.f64);
 }
 
 // log10
-extern "C" REX_FUNC(sub_8258F7C0) {
+extern "C" GUEST_FUNC(sub_8258F7C0) {
   SBX_CRT_MATH_FALLBACK(sub_8258F7C0)
   ctx.f1.f64 = crt::Log10(g, ctx.f1.f64);
 }
 
 // pow
-extern "C" REX_FUNC(sub_8258E778) {
+extern "C" GUEST_FUNC(sub_8258E778) {
   SBX_CRT_MATH_FALLBACK(sub_8258E778)
   ctx.f1.f64 = crt::Pow(g, ctx.f1.f64, ctx.f2.f64);
 }
 
 // sqrt
-extern "C" REX_FUNC(sub_825962D0) {
+extern "C" GUEST_FUNC(sub_825962D0) {
   SBX_CRT_MATH_FALLBACK(sub_825962D0)
   ctx.f1.f64 = crt::SquareRoot(g, ctx.f1.f64);
 }
 
 // _ctrlfp
-extern "C" REX_FUNC(sub_825964C0) {
+extern "C" GUEST_FUNC(sub_825964C0) {
   SBX_CRT_MATH_FALLBACK(sub_825964C0)
   ctx.r3.u64 = crt::SetFloatControl(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // Raises status bits.
-extern "C" REX_FUNC(sub_82596524) {
+extern "C" GUEST_FUNC(sub_82596524) {
   SBX_CRT_MATH_FALLBACK(sub_82596524)
   crt::RaiseFloatStatus(g, ctx.r3.u32);
 }
 
 // The status and control word.
-extern "C" REX_FUNC(sub_825964F0) {
+extern "C" GUEST_FUNC(sub_825964F0) {
   SBX_CRT_MATH_FALLBACK(sub_825964F0)
   ctx.r3.u64 = crt::FloatStatus(g);
 }
 
 // The status and control word (a second copy).
-extern "C" REX_FUNC(sub_82596554) {
+extern "C" GUEST_FUNC(sub_82596554) {
   SBX_CRT_MATH_FALLBACK(sub_82596554)
   ctx.r3.u64 = crt::FloatStatus(g);
 }
 
 // _control87(0, 0)
-extern "C" REX_FUNC(sub_82590FE8) {
+extern "C" GUEST_FUNC(sub_82590FE8) {
   SBX_CRT_MATH_FALLBACK(sub_82590FE8)
   ctx.r3.u64 = crt::FloatControlWord(g);
 }
 
 // The control word in the portable form.
-extern "C" REX_FUNC(sub_82590E00) {
+extern "C" GUEST_FUNC(sub_82590E00) {
   SBX_CRT_MATH_FALLBACK(sub_82590E00)
   ctx.r3.u64 = crt::PortableControlWord(ctx.r3.u32);
 }
 
 // Infinities and NaNs.
-extern "C" REX_FUNC(sub_82596350) {
+extern "C" GUEST_FUNC(sub_82596350) {
   SBX_CRT_MATH_FALLBACK(sub_82596350)
   ctx.r3.u64 = uint64_t(crt::SpecialType(ctx.f1.f64));
 }
 
 // _fpclass
-extern "C" REX_FUNC(sub_82590CE0) {
+extern "C" GUEST_FUNC(sub_82590CE0) {
   SBX_CRT_MATH_FALLBACK(sub_82590CE0)
   ctx.r3.u64 = crt::FloatClass(ctx.f1.f64);
 }
 
 // Adds to the exponent field.
-extern "C" REX_FUNC(sub_82596318) {
+extern "C" GUEST_FUNC(sub_82596318) {
   SBX_CRT_MATH_FALLBACK(sub_82596318)
   ctx.f1.f64 = crt::AddExponent(ctx.f1.f64, ctx.r4.s32);
 }
 
 // _set_exp
-extern "C" REX_FUNC(sub_825962D8) {
+extern "C" GUEST_FUNC(sub_825962D8) {
   SBX_CRT_MATH_FALLBACK(sub_825962D8)
   ctx.f1.f64 = crt::SetExponent(ctx.f1.f64, ctx.r4.s32);
 }
 
 // _get_exp
-extern "C" REX_FUNC(sub_82596300) {
+extern "C" GUEST_FUNC(sub_82596300) {
   SBX_CRT_MATH_FALLBACK(sub_82596300)
   ctx.r3.s64 = crt::GetExponent(ctx.f1.f64);
 }
 
 // _decomp: the exponent to [r4].
-extern "C" REX_FUNC(sub_825963D8) {
+extern "C" GUEST_FUNC(sub_825963D8) {
   SBX_CRT_MATH_FALLBACK(sub_825963D8)
   int32_t exponent = 0;
   ctx.f1.f64 = crt::Decompose(ctx.f1.f64, &exponent);
@@ -1425,31 +1414,31 @@ extern "C" REX_FUNC(sub_825963D8) {
 }
 
 // Whole, odd or even.
-extern "C" REX_FUNC(sub_8258E580) {
+extern "C" GUEST_FUNC(sub_8258E580) {
   SBX_CRT_MATH_FALLBACK(sub_8258E580)
   ctx.r3.u64 = uint64_t(crt::IntegerType(ctx.f1.f64));
 }
 
 // _copysign
-extern "C" REX_FUNC(sub_82590C40) {
+extern "C" GUEST_FUNC(sub_82590C40) {
   SBX_CRT_MATH_FALLBACK(sub_82590C40)
   ctx.f1.f64 = crt::CopySign(ctx.f1.f64, ctx.f2.f64);
 }
 
 // Rounds to a whole number.
-extern "C" REX_FUNC(sub_82596650) {
+extern "C" GUEST_FUNC(sub_82596650) {
   SBX_CRT_MATH_FALLBACK(sub_82596650)
   ctx.f1.f64 = crt::RoundToWhole(ctx.f1.f64);
 }
 
 // An unsigned 64-bit value to a double.
-extern "C" REX_FUNC(sub_82590900) {
+extern "C" GUEST_FUNC(sub_82590900) {
   SBX_CRT_MATH_FALLBACK(sub_82590900)
   ctx.f1.f64 = crt::UnsignedToDouble(ctx.r3.u64);
 }
 
 // _handle_exc: the result at [r4].
-extern "C" REX_FUNC(sub_82595C18) {
+extern "C" GUEST_FUNC(sub_82595C18) {
   SBX_CRT_MATH_FALLBACK(sub_82595C18)
   f64_be* result = At<f64_be>(ctx.r4.u32);
   double value = *result;
@@ -1458,52 +1447,52 @@ extern "C" REX_FUNC(sub_82595C18) {
 }
 
 // _errcode
-extern "C" REX_FUNC(sub_82595EB8) {
+extern "C" GUEST_FUNC(sub_82595EB8) {
   SBX_CRT_MATH_FALLBACK(sub_82595EB8)
   ctx.r3.u64 = crt::MathErrorType(ctx.r3.u32);
 }
 
 // errno from a matherr type.
-extern "C" REX_FUNC(sub_82595E70) {
+extern "C" GUEST_FUNC(sub_82595E70) {
   SBX_CRT_MATH_FALLBACK(sub_82595E70)
   crt::SetErrnoForMathError(g, ctx.r3.u32);
 }
 
 // _umatherr
-extern "C" REX_FUNC(sub_82595F00) {
+extern "C" GUEST_FUNC(sub_82595F00) {
   SBX_CRT_MATH_FALLBACK(sub_82595F00)
   ctx.f1.f64 = crt::CallMathErrorHook(g, ctx.r3.u32, ctx.r4.s32, ctx.f1.f64, ctx.f2.f64,
                                       ctx.f3.f64, ctx.r8.u32);
 }
 
 // _except1
-extern "C" REX_FUNC(sub_82596110) {
+extern "C" GUEST_FUNC(sub_82596110) {
   SBX_CRT_MATH_FALLBACK(sub_82596110)
   ctx.f1.f64 = crt::ReportMathError(g, ctx.r3.u32, ctx.r4.s32, ctx.f1.f64, ctx.f2.f64,
                                     ctx.r7.u32);
 }
 
 // _except1 for two arguments.
-extern "C" REX_FUNC(sub_825961E8) {
+extern "C" GUEST_FUNC(sub_825961E8) {
   SBX_CRT_MATH_FALLBACK(sub_825961E8)
   ctx.f1.f64 = crt::ReportMathError2(g, ctx.r3.u32, ctx.r4.s32, ctx.f1.f64, ctx.f2.f64,
                                      ctx.f3.f64, ctx.r8.u32);
 }
 
 // _handle_qnan1
-extern "C" REX_FUNC(sub_82596008) {
+extern "C" GUEST_FUNC(sub_82596008) {
   SBX_CRT_MATH_FALLBACK(sub_82596008)
   ctx.f1.f64 = crt::ReportQuietNaN(g, ctx.r3.s32, ctx.f1.f64, ctx.r5.u32);
 }
 
 // _handle_qnan2
-extern "C" REX_FUNC(sub_82596090) {
+extern "C" GUEST_FUNC(sub_82596090) {
   SBX_CRT_MATH_FALLBACK(sub_82596090)
   ctx.f1.f64 = crt::ReportQuietNaN2(g, ctx.r3.s32, ctx.f1.f64, ctx.f2.f64, ctx.r6.u32);
 }
 
 // pow with an infinite argument: the result to [r5].
-extern "C" REX_FUNC(sub_8258E5F0) {
+extern "C" GUEST_FUNC(sub_8258E5F0) {
   SBX_CRT_MATH_FALLBACK(sub_8258E5F0)
   f64_be* out = At<f64_be>(ctx.r5.u32);
   double result = *out;

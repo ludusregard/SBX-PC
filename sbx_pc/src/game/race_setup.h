@@ -573,6 +573,27 @@ void ResetEntry(guest::Guest& g, RaceEntry* entry);
 void ClearCar(guest::Guest& g, Car* car);
 // Race::SetUp (sub_82115F18): a career race; `rival` -1 for none.
 void SetUp(guest::Guest& g, SaveData* save, int32_t rival);
+// RacerRecord::Init (sub_820FF958) and CourseRecord::Reset (sub_82105E20).
+void InitRecord(guest::Guest& g, RacerRecord* record);
+void ResetCourse(guest::Guest& g, CourseRecord* course);
+// Race::AddRacer (sub_82101910): the car as the next racer, `distance` and
+// `word` its record's +3920 and +3924 (flush-to-zero off first, as the game's
+// call does). Returns the racer's index.
+int32_t RaceAddRacer(guest::Guest& g, Car* car, uint32_t extra, float distance, uint32_t word);
+// Race::AddStage (sub_82101978), Race::SetRoute (sub_82101EC0) and
+// Stages::SetRoute (sub_82102018).
+void AddStage(uint32_t type);
+void RaceSetRoute(guest::Guest& g, int32_t course, int32_t number);
+void StagesSetRoute(guest::Guest& g, Stages* stages, int32_t course, int32_t number, int32_t stage);
+// Stages::Next (sub_82101A90): on to the next stage (true), or past the last
+// the stages reset (false).
+bool StagesNext(guest::Guest& g, Stages* stages);
+// Race::PlaceRacers (sub_821021D0) and RaceData::Reset (sub_82102330).
+void PlaceRacers(guest::Guest& g);
+void ResetRaceData(guest::Guest& g);
+// CourseRoutes::Get (sub_821000A0): the entry copied to `out` (returned),
+// with the original's frame and spills (see race_setup.cpp).
+CourseRouteEntry* CourseRoutesGet(guest::Guest& g, uint32_t out, int32_t index);
 
 }  // namespace race_setup
 struct RaceData {
@@ -629,5 +650,16 @@ void RaceEntryAddPart(RaceEntry* entry, uint32_t a, uint32_t b);
 game::StagePair* StagePairAt(Stage* stage, int32_t n);
 bool StagesHasNext(const Stages* stages);
 void StagesCopy(guest::Guest& g, Stage* out, Stages* stages, int32_t index);  // sub_820FFED8
+uint32_t StagesType(Stages* stages, int32_t index);  // Stages::Type (sub_820FFD38): -1 the current stage
+uint32_t StagesWord808(const Stages* stages);         // sub_820FFDB8
+void StagesSetWord808(Stages* stages, uint32_t word);  // sub_820FFC00
+// RaceData::SetWord59618 and SetWord5961C (sub_820FFA68, sub_820FFA88; 0 left
+// alone) and SetCourseVariant (sub_820FFAB8), on the race data.
+void RaceDataSetWord59618(uint32_t word);
+void RaceDataSetWord5961C(uint32_t word);
+void RaceDataSetCourseVariant(int32_t variant);
+// Pairs::Last (sub_82100000): the place before the first unused one (0xFFFF)
+// of five, or the last.
+void RoutePlacesLast(track_route::Place* out, const track_route::Place* places);
 
 }  // namespace game

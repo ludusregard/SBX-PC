@@ -1,17 +1,18 @@
-// Native rigid body (--native_car_physics, game/physics.h). The matrix and
+// Native rigid body (game/physics.h). The matrix and
 // quaternion math, memset and the other files' setters stay recompiled or go
 // through their overrides. Float steps keep the original's order and fused
 // rounding, and the library's temporaries sit in a guest frame laid out as the
 // original's, so replays play back the same.
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
 #include "game/physics.h"
 #include "game/vehicle.h"
 
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_car_physics);
 
 namespace {
 
@@ -23,7 +24,6 @@ using guest::f32_be;
 using guest::Guest;
 using guest::GuestFrame;
 
-bool On() { return SBX_GET(native_car_physics); }
 
 constexpr float kNoCap = 3.4028234663852886e+38f;  // Speed and spin caps after a reset.
 constexpr float kGravity = -9.8f;                  // m/s^2
@@ -113,26 +113,26 @@ const Vector* Rotate(Guest& g, Vector* out, const Matrix* matrix, const Vector* 
   return out;
 }
 const Vector* InverseRotate(Guest& g, Vector* out, const Matrix* matrix, const Vector* v) {
-  const Vector* result = At<Vector>(g.Call(sub_822913D8, out, matrix, v));
+  const Vector* result = game::MatrixInverseRotate(g, out, matrix, v);
   Scalar(g);
   return result;
 }
 void Multiply(Guest& g, Matrix* out, const Matrix* a, const Matrix* b) {
-  g.Call(sub_82290FD8, out, b, a);  // Matrix::Multiply, reversed
+  game::MatrixMultiplyLibrary(g, out, b, a);  // Matrix::Multiply, reversed
   Scalar(g);
 }
 void FromQuaternion(Guest& g, Matrix* matrix, const Vector* rotation) {
-  g.Call(sub_82291130, matrix, rotation);
+  game::MatrixFromQuaternion(g, matrix, rotation);
   Scalar(g);
 }
 const Vector* QuaternionFromAxisAngle(Guest& g, Vector* out, const Vector* axis, double angle) {
-  g.ctx.f1.f64 = angle;
-  const Vector* result = At<Vector>(g.Call(sub_822918A8, out, axis));
+  game::QuaternionFromAxisAngle(g, out, axis, angle);
+  const Vector* result = out;
   Scalar(g);
   return result;
 }
 const Vector* QuaternionMultiply(Guest& g, Vector* out, const Vector* a, const Vector* b) {
-  const Vector* result = At<Vector>(g.Call(sub_822917B8, out, a, b));
+  const Vector* result = game::QuaternionMultiply(g, out, a, b);
   Scalar(g);
   return result;
 }
@@ -520,7 +520,7 @@ void game::RigidBodyReset(Guest& g, RigidBody* body) {
     Vector inertia;  // +96
   };
   GuestFrame<Locals, 176> t(g);
-  g.Call(sub_8258C950, body, 0u, uint32_t(sizeof(RigidBody)));  // memset
+  game::crt::FillMemory(guest::AddressOf(body), 0u, uint32_t(sizeof(RigidBody)));  // memset
   Scalar(g);
   body->fixed = 0;
   body->unknown_48 = kNoCap;
@@ -552,22 +552,18 @@ void game::RigidBodyReset(Guest& g, RigidBody* body) {
 // --- Overrides ---
 
 #define SBX_RIGID_BODY_FALLBACK(name)  \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // RigidBody::SetPosition: r3 the body, r4 the position.
-extern "C" REX_FUNC(sub_820B65A8) {
+extern "C" GUEST_FUNC(sub_820B65A8) {
   SBX_RIGID_BODY_FALLBACK(sub_820B65A8)
   game::RigidBodySetPosition(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::EffectiveMassAt: r3 the body, r4 the three floats out, r5 the
 // point.
-extern "C" REX_FUNC(sub_820B68D8) {
+extern "C" GUEST_FUNC(sub_820B68D8) {
   SBX_RIGID_BODY_FALLBACK(sub_820B68D8)
   game::RigidBodyEffectiveMassAt(g, At<RigidBody>(ctx.r3.u32), At<f32_be>(ctx.r4.u32),
                                  At<Vector>(ctx.r5.u32));
@@ -575,7 +571,7 @@ extern "C" REX_FUNC(sub_820B68D8) {
 
 // RigidBody::ContactImpulse: r3 the body, r4 the point, r5 the normal; the
 // impulse in f1.
-extern "C" REX_FUNC(sub_820B6B18) {
+extern "C" GUEST_FUNC(sub_820B6B18) {
   SBX_RIGID_BODY_FALLBACK(sub_820B6B18)
   ctx.f1.f64 = double(game::RigidBodyContactImpulse(g, At<RigidBody>(ctx.r3.u32),
                                                     At<Vector>(ctx.r4.u32),
@@ -584,7 +580,7 @@ extern "C" REX_FUNC(sub_820B6B18) {
 
 // RigidBody::FrictionImpulse: r3 out, r4 the body, r5 the point, r6 the
 // normal, f1 and f2 the limit's two factors. Returns out.
-extern "C" REX_FUNC(sub_820B6BE8) {
+extern "C" GUEST_FUNC(sub_820B6BE8) {
   SBX_RIGID_BODY_FALLBACK(sub_820B6BE8)
   const Vector* out = game::RigidBodyFrictionImpulse(
       g, At<Vector>(ctx.r3.u32), At<RigidBody>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
@@ -594,29 +590,29 @@ extern "C" REX_FUNC(sub_820B6BE8) {
 
 // RigidBody::UpdateOrigin, UpdateOrientation, UpdateVelocity,
 // UpdateAngularVelocity: r3 the body.
-extern "C" REX_FUNC(sub_820B6D10) {
+extern "C" GUEST_FUNC(sub_820B6D10) {
   SBX_RIGID_BODY_FALLBACK(sub_820B6D10)
   game::RigidBodyUpdateOrigin(g, At<RigidBody>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820B6DD8) {
+extern "C" GUEST_FUNC(sub_820B6DD8) {
   SBX_RIGID_BODY_FALLBACK(sub_820B6DD8)
   game::RigidBodyUpdateOrientation(g, At<RigidBody>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820B6F68) {
+extern "C" GUEST_FUNC(sub_820B6F68) {
   SBX_RIGID_BODY_FALLBACK(sub_820B6F68)
   game::RigidBodyUpdateVelocity(g, At<RigidBody>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820B7318) {
+extern "C" GUEST_FUNC(sub_820B7318) {
   SBX_RIGID_BODY_FALLBACK(sub_820B7318)
   game::RigidBodyUpdateAngularVelocity(g, At<RigidBody>(ctx.r3.u32));
 }
 
 // RigidBody::ContactImpulseWith: r3 body A, r4 the point, r5 the normal, r6
 // body B; the impulse in f1.
-extern "C" REX_FUNC(sub_820B7168) {
+extern "C" GUEST_FUNC(sub_820B7168) {
   SBX_RIGID_BODY_FALLBACK(sub_820B7168)
   RigidBody* a = At<RigidBody>(ctx.r3.u32);
   RigidBody* b = At<RigidBody>(ctx.r6.u32);
@@ -625,24 +621,24 @@ extern "C" REX_FUNC(sub_820B7168) {
 }
 
 // RigidBody::SetAngularVelocity: r3 the body, r4 the angular velocity.
-extern "C" REX_FUNC(sub_820B73A0) {
+extern "C" GUEST_FUNC(sub_820B73A0) {
   SBX_RIGID_BODY_FALLBACK(sub_820B73A0)
   game::RigidBodySetAngularVelocity(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::ApplyImpulses and Integrate: r3 the body, f1 the step.
-extern "C" REX_FUNC(sub_820B7458) {
+extern "C" GUEST_FUNC(sub_820B7458) {
   SBX_RIGID_BODY_FALLBACK(sub_820B7458)
   game::RigidBodyApplyImpulses(g, At<RigidBody>(ctx.r3.u32), ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_820B74F8) {
+extern "C" GUEST_FUNC(sub_820B74F8) {
   SBX_RIGID_BODY_FALLBACK(sub_820B74F8)
   game::RigidBodyIntegrate(g, At<RigidBody>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // RigidBody::Reset: r3 the body.
-extern "C" REX_FUNC(sub_820B7670) {
+extern "C" GUEST_FUNC(sub_820B7670) {
   SBX_RIGID_BODY_FALLBACK(sub_820B7670)
   game::RigidBodyReset(g, At<RigidBody>(ctx.r3.u32));
 }

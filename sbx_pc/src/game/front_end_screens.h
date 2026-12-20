@@ -1,6 +1,5 @@
 // The front end's screens: the title screen and its loading screen, the save
-// screen, the user info screen, the options screens, and the achievements
-// (--native_front_end).
+// screen, the user info screen, the options screens, and the achievements.
 
 #pragma once
 
@@ -269,7 +268,8 @@ void InitUserInfoScreen(guest::Guest& g, FrontEndScreen* screen);
 
 // ---- Achievements (achievements.cpp)
 
-// The 27 achievements (.rdata 0x82011C88): ids 2 to 28 in order.
+// Achievements (.rdata): the 27 achievements' kinds and ids (2 to 28 in
+// order). The kinds and id ranges below are the code's.
 struct Achievement {
   static constexpr uint32_t kCount = 27;
   // Kind 0: data-table items beaten (ids 9 and 13 are lists).
@@ -284,25 +284,26 @@ struct Achievement {
   static constexpr uint32_t kFirstCount = 25;
   static constexpr uint32_t kLastCount = 28;
 
-  uint32_t kind;
-  uint32_t id;
+  u32_be kind;
+  u32_be id;
 };
-inline constexpr Achievement kAchievements[Achievement::kCount] = {
-    {0, 2},  {0, 3},  {0, 4},  {0, 5},  {0, 6},  {0, 7},  {0, 8},  {0, 9},  {0, 10},
-    {0, 11}, {0, 12}, {0, 13}, {0, 14}, {0, 15}, {0, 16}, {1, 17}, {1, 18}, {1, 19},
-    {1, 20}, {1, 21}, {1, 22}, {1, 23}, {1, 24}, {2, 25}, {2, 26}, {2, 27}, {2, 28}};
-// Kind 2's counts by the achievement's index (.rdata 0x82011D44; 23 to 26 read).
-inline constexpr uint32_t kAchievementThresholds[Achievement::kCount] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 50, 100};
+GUEST_SIZE(Achievement, 8);
+constexpr uint32_t kAchievements = 0x82011C88;
 
-// The course times to beat (.rdata 0x82011D60), time words.
+// AchievementWinCounts (.rdata): kind 2's network wins, read by the
+// achievement's index from kFirstWinCountIndex on (an index below it reads
+// the words before the table, as the original).
+constexpr uint32_t kAchievementWinCounts = 0x82011DA0;
+constexpr uint32_t kFirstWinCountIndex = 23;
+
+// AchievementCourseTimes (.rdata): the course times to beat, time words.
 struct CourseTarget {
-  int32_t course;
-  uint32_t time;
+  i32_be course;
+  u32_be time;
 };
-inline constexpr CourseTarget kCourseTargets[] = {
-    {0, 0x50000},  {1, 0x50000},  {2, 0x60000},  {3, 0x60000},
-    {4, 0x37800},  {5, 0x60000},  {6, 0x107800}, {7, 0x107800}};
+GUEST_SIZE(CourseTarget, 8);
+constexpr uint32_t kCourseTargets = 0x82011D60;
+constexpr uint32_t kCourseTargetCount = 8;
 
 // The player's network wins, a word per signed-in slot (in the user table at
 // 0x826B7130, + 364).

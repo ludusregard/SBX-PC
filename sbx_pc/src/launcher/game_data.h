@@ -4,11 +4,14 @@
 //
 //   <content>/ACHIEVEMENTS/<PREFIX>/achievements.xml, title.png, <image>.png
 //   <content>/IMAGE/SBX.image                 SBX's image data (image_map.h)
+//   <content>/IMAGE/<PREFIX>.image            or another disc's own (below)
 //   <content>/TABLES/SBX/<table>.xml          dumped from the image map
 //
-// The image map and the tables are SBX's whichever disc they come from: from
-// Import Tuner Challenge's executable they're built through its install table
-// (image_translation.h), so an install from either disc runs the same. They're
+// The tables are SBX's whichever disc they come from. From Import Tuner
+// Challenge's executable, the image map is built through its install table
+// (image_translation.h) when it's shipped; without it the image map is ITC's
+// own (IMAGE/ITC.image) and the tables are dumped through TABLES.xml's itc
+// builds (table_dump.h), which refuses when a table's data differs. They're
 // kept once (group "image"), from the disc that comes first.
 
 #pragma once
@@ -37,13 +40,21 @@ inline constexpr std::string_view kImageMapFile = "IMAGE/SBX.image";
 inline constexpr std::string_view kImageTablesFolder = "TABLES/SBX";
 inline constexpr std::string_view kImageGroup = "image";
 
+// The image map a build's install writes: SBX's image data (kImageMapFile) for
+// kImageBuild and for a build installed through its install table; another
+// build's own image data in its own layout, IMAGE/<PREFIX>.image, when its
+// tables are dumped through TABLES.xml's builds (table_dump.h).
+std::string ImageMapFile(const KnownBuild& build);
+
 // The install table a build other than kImageBuild needs:
 // <content>/REMAP/<id>_image_map.tsv.
 std::filesystem::path ImageTranslationPath(const std::filesystem::path& content, const KnownBuild& build);
 
 struct GameDataOptions {
   bool image = true;  // the image map and the tables too
-  const ImageTranslation* translation = nullptr;  // the build's install table (none for SBX's)
+  // The build's install table (none for SBX's; none for another build: its own
+  // image map and the tables through TABLES.xml's builds).
+  const ImageTranslation* translation = nullptr;
 };
 
 // The files the build's executable gives; false with `error` if it can't be

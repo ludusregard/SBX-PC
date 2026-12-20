@@ -1,15 +1,14 @@
 // Achievements: after a race, which of the game's 27 achievements it earned,
-// and their write to the system (--native_front_end, defined in
-// title_screen.cpp).
+// and their write to the system.
 
 #include "base/settings.h"
 #include "game/front_end_screens.h"
 #include "game/menu.h"
+#include "game/mode_tick.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/save_data.h"
-
-SBX_SETTING_DECLARE(bool, native_front_end);
+#include "game/system_library.h"
 
 namespace {
 
@@ -19,7 +18,6 @@ using guest::Element;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_front_end); }
 
 // Achievements::AllBeaten: every listed data-table item beaten at least once.
 template <typename Item>
@@ -36,7 +34,8 @@ bool AllBeaten(const Item* items, uint32_t count) {
 // Achievements::BeatsCourseTime: the time beats the target of the course's
 // entry (the first that matches).
 bool BeatsCourseTime(int32_t course, uint32_t time) {
-  for (const game::CourseTarget& target : game::kCourseTargets) {
+  for (uint32_t i = 0; i < game::kCourseTargetCount; i++) {
+    const game::CourseTarget& target = *Element<game::CourseTarget>(game::kCourseTargets, i);
     if (target.course == course) {
       return game::race_states::TimeLess(time, target.time);
     }
@@ -73,12 +72,14 @@ bool Earned(Guest& g, const Achievement& achievement, uint32_t index) {
     return BeatsCourseTime(route.course, progress->Result(0).time);
   }
   if (id >= Achievement::kFirstCount && id <= Achievement::kLastCount) {
-    const int32_t slot = int32_t(g.Call(sub_8209F750, 0u));  // Players::SignedInSlot
+    const int32_t slot = game::PlayersSignedInSlot(0);  // Players::SignedInSlot
     if (slot < 0) {
       return false;
     }
     const uint32_t wins = *Element<u32_be>(game::kNetworkWins, uint32_t(slot));
-    return wins + 1 >= game::kAchievementThresholds[index];
+    const uint32_t needed =
+        *Element<u32_be>(game::kAchievementWinCounts, index - game::kFirstWinCountIndex);
+    return wins + 1 >= needed;
   }
   return false;
 }
@@ -90,7 +91,7 @@ bool Earned(Guest& g, const Achievement& achievement, uint32_t index) {
 bool game::AchievementsCheck(Guest& g, uint32_t kind, u32_be* earned) {
   bool any = false;
   for (uint32_t i = 0; i < Achievement::kCount; i++) {
-    const Achievement& achievement = kAchievements[i];
+    const Achievement& achievement = *Element<Achievement>(kAchievements, i);
     earned[i] = 0;
     if (achievement.kind != kind) {
       continue;
@@ -113,46 +114,44 @@ void game::AchievementsWrite(Guest& g, const u32_be* earned) {
     }
     AchievementWrite& write = writes[i];
     write.player = *At<u32_be>(kPlayerEntryIndex);
-    write.id = kAchievements[i].id;
-    g.Call(sub_82292898, 1u, &write, kAchievementOverlapped + i * kOverlappedBytes);
+    write.id = Element<Achievement>(kAchievements, i)->id;
+    system_library::WriteAchievements(
+        g, 1u, reinterpret_cast<const AchievementUnlock*>(&write),
+        At<OverlappedRecord>(kAchievementOverlapped + i * kOverlappedBytes));
   }
 }
 
 #define SBX_ACHIEVEMENTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // Time::Less
-extern "C" REX_FUNC(sub_820FF858) {
+extern "C" GUEST_FUNC(sub_820FF858) {
   SBX_ACHIEVEMENTS_FALLBACK(sub_820FF858)
   ctx.r3.u64 = game::race_states::TimeLess(*At<u32_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Achievements::AllBeaten
-extern "C" REX_FUNC(sub_8228DA80) {
+extern "C" GUEST_FUNC(sub_8228DA80) {
   SBX_ACHIEVEMENTS_FALLBACK(sub_8228DA80)
   ctx.r3.u64 = AllBeaten(At<u32_be>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
 // Achievements::BeatsCourseTime
-extern "C" REX_FUNC(sub_8228DAF8) {
+extern "C" GUEST_FUNC(sub_8228DAF8) {
   SBX_ACHIEVEMENTS_FALLBACK(sub_8228DAF8)
   ctx.r3.u64 =
       BeatsCourseTime(*At<guest::i32_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Achievements::Check
-extern "C" REX_FUNC(sub_8228DB70) {
+extern "C" GUEST_FUNC(sub_8228DB70) {
   SBX_ACHIEVEMENTS_FALLBACK(sub_8228DB70)
   ctx.r3.u64 = game::AchievementsCheck(g, ctx.r3.u32, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Achievements::Write
-extern "C" REX_FUNC(sub_8228DE18) {
+extern "C" GUEST_FUNC(sub_8228DE18) {
   SBX_ACHIEVEMENTS_FALLBACK(sub_8228DE18)
   game::AchievementsWrite(g, At<u32_be>(ctx.r3.u32));
 }

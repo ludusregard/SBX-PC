@@ -20,29 +20,11 @@ if not exist "%settings%" (
   echo # Shutoko Battle X settings, loaded at every start.
   echo # Written by the Save button in the F4 menu; safe to edit by hand while the
   echo # game is closed. One setting per line: name = value ^(strings in quotes^).
-  echo # Launch options ^(--name=value^) and REX_^<NAME^> variables win over this file.
+  echo # Launch options ^(--name=value^) and SBX_^<NAME^> variables win over this file.
   echo.
   echo # Made by run.bat from the launcher defaults
   echo fullscreen = true
   echo mnk_mode = false
-  echo.
-  echo # Overrides: everything native ^(the ones off by default^)
-  echo native_audio_cars = true
-  echo native_audio_runtime = true
-  echo native_c_runtime_exit = true
-  echo native_device = true
-  echo native_vinyl_sheet = true
-  echo sbx_audio_output = true
-  echo sbx_input = true
-  echo sbx_kernel_handles = true
-  echo sbx_kernel_helpers = true
-  echo sbx_kernel_sync = true
-  echo sbx_kernel_threads = true
-  echo sbx_kernel_tls = true
-  echo sbx_memory = true
-  echo sbx_start_up = true
-  echo sbx_system_offline = true
-  echo sbx_image_map = "on"
 ) > "%settings%"
 
 "%root%\sbx.exe" %*

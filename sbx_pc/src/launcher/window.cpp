@@ -1,9 +1,9 @@
 // SDL3 with Dear ImGui on SDL's GPU API: a plain window in the mod
 // tools' style. Tabs: Home (the games on the left, the selected one on the
 // right: its discs, then language, the profile area and Play), the F4 menu's settings tabs
-// (settings_page.h); a log
-// with a progress bar at the bottom. Long work runs on a worker thread. The
-// text goes through text.h (LAUNCHER/LANGUAGE).
+// (settings_page.h) and Mods; a
+// log with a progress bar at the bottom. Long work runs on a worker thread.
+// The text goes through text.h (LAUNCHER/LANGUAGE).
 
 #include "launcher/window.h"
 
@@ -13,12 +13,14 @@
 #include "launcher/generated_launcher_icon.h"
 #include "launcher/identify.h"
 #include "launcher/install.h"
+#include "launcher/mods.h"
 #include "launcher/paths.h"
 #include "launcher/profiles.h"
 #include "launcher/settings_files.h"
 #include "launcher/settings_page.h"
 #include "launcher/table_dump.h"
 #include "launcher/text.h"
+#include "launcher/xml.h"
 
 #include "base/imgui_style.h"
 #include "renderer/generated_overlay_font.h"
@@ -207,6 +209,48 @@ struct App {
     }
     own_language = code;
     own_language_picked = true;
+  }
+
+  // The selected game's mod packages, as the engine would load them.
+  mods::ModSet mod_set;
+  mods::NewContent mod_content;  // the new files' and text's ids
+  std::vector<TableSchema> mod_schema;
+  std::string mod_error;    // the mod list didn't read
+  std::string mods_folder;  // the game they're for
+  int mod_selected = -1;
+
+  // Reads the packages and the mod list again when the game changed (or `force`).
+  void LoadMods(bool force) {
+    if (games.empty()) {
+      mod_set = {};
+      mod_content = {};
+      mods_folder.clear();
+      return;
+    }
+    const GameFolder& game = games[size_t(selected)];
+    if (!force && mods_folder == Utf8(game.folder)) {
+      return;
+    }
+    mods_folder = Utf8(game.folder);
+    mod_error.clear();
+    mod_set = mods::Load(ModPaths(game), mod_schema, mod_error);
+    mod_content = mods::AssignNewContent(mod_set);
+    if (mod_selected >= int(mod_set.packages.size())) {
+      mod_selected = -1;
+    }
+  }
+
+  // Writes the mod list and checks the packages again.
+  void SaveMods(const std::vector<mods::ListEntry>& list) {
+    if (games.empty()) {
+      return;
+    }
+    std::string error;
+    const std::filesystem::path file = ModListFile(games[size_t(selected)]);
+    if (!xml::WriteFile(file, mods::WriteModList(list), error)) {
+      shared.Log("Mod list not saved: " + error);
+    }
+    LoadMods(true);
   }
 
   void Refresh() {
@@ -1125,6 +1169,141 @@ void ProfileArea(App& app, SDL_Window* window, bool busy) {
   }
 }
 
+// The mod packages in ADDON_DATA: enabled or not, their order, their state.
+void ModsTab(App& app, float log_height) {
+  ImGui::BeginChild("mods", ImVec2(0, -log_height), ImGuiChildFlags_Borders);
+  if (app.games.empty()) {
+    ImGui::TextWrapped("No game folders next to the launcher (a folder with a game.xml).");
+    ImGui::EndChild();
+    return;
+  }
+  const GameFolder& game = app.games[size_t(app.selected)];
+  const mods::Paths paths = ModPaths(game);
+  if (ImGui::Button("Rescan", ImVec2(100, 0))) {
+    app.LoadMods(true);
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Open folder", ImVec2(100, 0))) {
+    std::error_code ec;
+    std::filesystem::create_directories(paths.addon_data, ec);
+    OpenFolder(paths.addon_data);
+  }
+  ImGui::SameLine();
+  ImGui::TextDisabled("Later in the list wins. Changes apply the next time the game starts.");
+  if (!app.mod_error.empty()) {
+    ImGui::TextColored(kWarning, "Mod list not read: %s", app.mod_error.c_str());
+  }
+  for (const std::string& w : app.mod_set.warnings) {
+    ImGui::TextColored(kWarning, "%s", w.c_str());
+  }
+  std::vector<mods::Package>& packages = app.mod_set.packages;
+  if (packages.empty()) {
+    ImGui::TextWrapped("No packages in %s. A package is a folder there with a MOD.xml.", Utf8(paths.addon_data).c_str());
+    ImGui::EndChild();
+    return;
+  }
+
+  std::vector<mods::ListEntry> list = mods::ListOf(app.mod_set);
+  bool changed = false;
+  // The load position of each active package.
+  std::vector<int> place(packages.size(), 0);
+  for (size_t at = 0; at < app.mod_set.order.size(); ++at) {
+    place[app.mod_set.order[at]] = int(at) + 1;
+  }
+  const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
+  if (ImGui::BeginTable("packages", 5, flags, ImVec2(0, 220))) {
+    ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, 30);
+    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Version", ImGuiTableColumnFlags_WidthFixed, 80);
+    ImGui::TableSetupColumn("Author", ImGuiTableColumnFlags_WidthFixed, 140);
+    ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableHeadersRow();
+    for (size_t i = 0; i < packages.size(); ++i) {
+      const mods::Package& p = packages[i];
+      ImGui::PushID(int(i));
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      bool on = list[i].enabled;
+      if (ImGui::Checkbox("##on", &on)) {
+        list[i].enabled = on;
+        changed = true;
+      }
+      ImGui::TableNextColumn();
+      if (ImGui::Selectable(p.manifest.name.c_str(), app.mod_selected == int(i), ImGuiSelectableFlags_SpanAllColumns |
+                                                                                  ImGuiSelectableFlags_AllowOverlap)) {
+        app.mod_selected = int(i);
+      }
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(p.manifest.version.c_str());
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(p.manifest.author.c_str());
+      ImGui::TableNextColumn();
+      size_t conflicts = 0;
+      for (const mods::Conflict& c : app.mod_set.conflicts) {
+        conflicts += c.first == p.manifest.id || c.second == p.manifest.id;
+      }
+      if (!p.errors.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), "%s", p.errors.front().c_str());
+      } else if (p.active) {
+        const std::string text = "loads " + std::to_string(place[i]) +
+                                 (conflicts ? ", " + std::to_string(conflicts) + " conflicts" : std::string());
+        if (conflicts) {
+          ImGui::TextColored(kWarning, "%s", text.c_str());
+        } else {
+          ImGui::TextUnformatted(text.c_str());
+        }
+      } else {
+        ImGui::TextDisabled("off");
+      }
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  const int selected = app.mod_selected;
+  const bool has = selected >= 0 && selected < int(packages.size());
+  ImGui::BeginDisabled(!has || selected == 0);
+  if (ImGui::Button("Up", ImVec2(100, 0))) {
+    std::swap(list[size_t(selected)], list[size_t(selected) - 1]);
+    app.mod_selected = selected - 1;
+    changed = true;
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!has || selected + 1 >= int(packages.size()));
+  if (ImGui::Button("Down", ImVec2(100, 0))) {
+    std::swap(list[size_t(selected)], list[size_t(selected) + 1]);
+    app.mod_selected = selected + 1;
+    changed = true;
+  }
+  ImGui::EndDisabled();
+
+  if (has && !changed) {
+    const mods::Package& p = packages[size_t(selected)];
+    ImGui::SeparatorText(p.manifest.name.c_str());
+    ImGui::TextDisabled("%s, ADDON_DATA/%s", p.manifest.id.c_str(), p.folder_name.c_str());
+    if (!p.manifest.description.empty()) {
+      ImGui::TextWrapped("%s", p.manifest.description.c_str());
+    }
+    for (const std::string& e : p.errors) {
+      ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), "Error: %s", e.c_str());
+    }
+    for (const std::string& n : p.notes) {
+      ImGui::TextWrapped("%s", n.c_str());
+    }
+    const std::vector<std::string> added = mods::NewContentLines(app.mod_set, app.mod_content, size_t(selected));
+    if (!added.empty() && ImGui::CollapsingHeader(("New files and text (" + std::to_string(added.size()) + ")").c_str())) {
+      for (const std::string& line : added) {
+        ImGui::TextWrapped("%s", line.c_str());
+      }
+    }
+  }
+  if (changed) {
+    app.SaveMods(list);
+  }
+  ImGui::EndChild();
+}
+
 void DrawSettingsTab(App& app, const SettingsTab& tab, float log_height) {
   ImGui::BeginChild("settings", ImVec2(0, -log_height), ImGuiChildFlags_Borders);
   ImGui::TextDisabled(L("Profile: %s"), app.profile.empty() ? L("none") : app.profile.c_str());
@@ -1317,6 +1496,11 @@ int RunWindow(const std::filesystem::path& root) {
             ImGui::EndTabItem();
           }
         }
+      }
+      if (ImGui::BeginTabItem(T("Mods"))) {
+        app.LoadMods(false);
+        ModsTab(app, log_height);
+        ImGui::EndTabItem();
       }
       ImGui::EndTabBar();
     }

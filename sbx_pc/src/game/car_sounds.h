@@ -1,5 +1,5 @@
 // The cars' sounds: raw XAudio voices from the engine and car_se wave
-// banks, seven car audio objects (car_sounds.cpp, --native_car_sounds).
+// banks, seven car audio objects (car_sounds.cpp).
 // docs/audio.md, "Car sounds".
 
 #pragma once
@@ -345,5 +345,26 @@ constexpr uint32_t kCarSounds = 0x826B591C;      // [it] the seven car audio obj
 constexpr uint32_t kCarSubmix = 0x826B5924;      // [it] the cars' submix voice.
 constexpr uint32_t kCarSoundCount = 0x826B5920;  // Set 0 by CarSounds::Init.
 constexpr int kCarSoundSlots = 7;
+
+// The car sound calls other files make (car_sounds.cpp):
+// WaveBankView::Init (sub_8210CB10: `file` the bank file), CarSounds::SetBanks
+// (sub_8210CEE8: `record` the sound record), CarSound::Start (sub_8210E120:
+// the engine banks' views and car_se's view), Stop, PauseAll and ResumeAll
+// (sub_8210E308, sub_8210E3A8, sub_8210E440), CarSounds::Init, Release and
+// StopAll (sub_8210FC00, sub_8210FE48, sub_8210FEC0), AudioSystem::Init
+// (sub_82110180: `manager` the AudioManager) and Shutdown (sub_821102B0).
+uint32_t WaveBankViewInit(WaveBankView* view, uint32_t file);
+void CarSoundSetBanks(CarSound* sound, uint32_t record, uint32_t tier);
+void CarSoundStart(guest::Guest& g, CarSound* sound, const u32_be* engine_views, uint32_t view);
+void CarSoundStop(guest::Guest& g, CarSound* sound);
+void CarSoundPauseAll(guest::Guest& g, CarSound* sound);
+void CarSoundResumeAll(guest::Guest& g, CarSound* sound);
+void CarSoundsInit(guest::Guest& g);
+void CarSoundsRelease(guest::Guest& g);
+void CarSoundsStopAll(guest::Guest& g);
+void AudioSystemInit(guest::Guest& g, uint32_t manager);
+void AudioSystemShutdown(guest::Guest& g);
+// CarSound::Update (sub_8210FFA0), from online/car_audio_log.cpp's wrapper.
+void CarSoundUpdate(guest::Guest& g, CarSound* sound);
 
 }  // namespace game

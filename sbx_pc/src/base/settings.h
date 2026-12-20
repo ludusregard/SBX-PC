@@ -5,10 +5,7 @@
 //
 // Priority, rising: default, sbx.toml, SBX_<NAME> environment variables (the
 // old REX_<NAME> still read, with a warning), the command line, the F4 menu.
-// A source never replaces a value a higher one set. These are not ReXGlue
-// cvars: main.cpp filters them off the command line before ReXGlue's parser
-// sees it, and base/log_sdk.cpp hands the value of one named like a ReXGlue
-// cvar on to the SDK. See docs/native-code.md.
+// A source never replaces a value a higher one set. See docs/native-code.md.
 
 #pragma once
 
@@ -258,11 +255,13 @@ std::vector<size_t> ApplyCommandLine(std::span<const std::string> args);
 // std::getenv unless a test passes its own.
 void ApplyEnvironment(const std::function<const char*(const char*)>& lookup = {});
 
-// The command line, then the environment. Called once, before ReXGlue sees
-// the command line.
+// The command line, then the environment. Called once, at start.
 std::vector<size_t> ApplyLaunchOptions(std::span<const std::string> args);
 
-bool LaunchOptionsApplied();
+
+// Whether `name` is a setting removed at the cut or replaced (base/retired_settings.inc):
+// logs a warning that it is ignored (once a name) and returns true.
+bool Retired(std::string_view name, std::string_view where);
 
 // SBX_ and the name in capitals.
 std::string EnvironmentName(std::string_view name);
@@ -283,15 +282,15 @@ std::string OldEnvironmentName(std::string_view name);
 #define SBX_SETTING_BOOL(name, default_val, group, subgroup, desc, ...) \
   SBX_SETTING_DEFINE_(bool, name, default_val, group, subgroup, desc __VA_OPT__(, ) __VA_ARGS__)
 #define SBX_SETTING_INT(name, default_val, group, subgroup, desc, ...)                    \
-  SBX_SETTING_DEFINE_(int32_t, name, default_val, group, subgroup, desc __VA_OPT__(, ) \
+  SBX_SETTING_DEFINE_(int32_t, name, default_val, group, subgroup, desc __VA_OPT__(, )    \
                           __VA_ARGS__)
 #define SBX_SETTING_FLOAT(name, default_val, group, subgroup, desc, ...) \
   SBX_SETTING_DEFINE_(float, name, default_val, group, subgroup, desc __VA_OPT__(, ) __VA_ARGS__)
 #define SBX_SETTING_DOUBLE(name, default_val, group, subgroup, desc, ...)                \
-  SBX_SETTING_DEFINE_(double, name, default_val, group, subgroup, desc __VA_OPT__(, ) \
+  SBX_SETTING_DEFINE_(double, name, default_val, group, subgroup, desc __VA_OPT__(, )    \
                           __VA_ARGS__)
 #define SBX_SETTING_STRING(name, default_val, group, subgroup, desc, ...)                     \
-  SBX_SETTING_DEFINE_(std::string, name, default_val, group, subgroup, desc __VA_OPT__(, ) \
+  SBX_SETTING_DEFINE_(std::string, name, default_val, group, subgroup, desc __VA_OPT__(, )    \
                           __VA_ARGS__)
 
 // A file `name` needs, relative to the game data folder, and the text shown

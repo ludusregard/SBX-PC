@@ -1,4 +1,4 @@
-// The input layer (--native_input): the input manager, the physical pads read
+// The input layer: the input manager, the physical pads read
 // from XInput, the logical pads and the input processors. A listener added to
 // a logical pad takes over from the one before it, which is reset.
 
@@ -12,13 +12,13 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/app_states.h"
 #include "game/input.h"
+#include "game/memory.h"
 #include "game/std_types.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
 #include "input/pads.h"
 
-SBX_SETTING_BOOL(native_input, true, "Overrides", "Runtime", "Input manager and controllers.");
 
 namespace {
 using game::ProcessorPressedOrRepeat;
@@ -88,7 +88,7 @@ struct XInputVibration {
   u16_be motors[2];
 };
 
-// XINPUT_CAPABILITIES, written for SBX's input (--sbx_input).
+// XINPUT_CAPABILITIES, written for SBX's input.
 struct XInputCapabilities {
   uint8_t type;
   uint8_t sub_type;
@@ -115,7 +115,6 @@ constexpr ButtonValue kButtonValues[] = {
 };
 constexpr int kFirstButtonValue = 8;
 
-bool On() { return SBX_GET(native_input); }
 
 // The scalar unit doesn't flush to zero, the vector unit does; set as the
 // original's float loads and vector steps do.
@@ -320,11 +319,8 @@ void PadMotorTick(PadMotor* motor) {
   }
 }
 
-// The XamInput calls: SBX's input with --sbx_input, else ReXGlue's.
+// The XamInput calls, answered by SBX's input (input/pads.h).
 uint32_t XInputGetCapabilities(Guest& g, uint32_t user, uint32_t flags, uint32_t capabilities) {
-  if (!input::Enabled()) {
-    return g.Call(__imp__XamInputGetCapabilities, user, flags, capabilities);
-  }
   if (capabilities == 0) {
     return input::kBadArguments;
   }
@@ -349,9 +345,6 @@ uint32_t XInputGetCapabilities(Guest& g, uint32_t user, uint32_t flags, uint32_t
 }
 
 uint32_t XInputGetState(Guest& g, uint32_t user, uint32_t state) {
-  if (!input::Enabled()) {
-    return g.Call(__imp__XamInputGetState, user, 0u, state);
-  }
   input::State read;
   const uint32_t result = input::GetState(user, 0, state != 0 ? &read : nullptr);
   if (result == input::kSuccess && state != 0) {
@@ -369,9 +362,6 @@ uint32_t XInputGetState(Guest& g, uint32_t user, uint32_t state) {
 }
 
 uint32_t XInputSetState(Guest& g, uint32_t user, uint32_t vibration) {
-  if (!input::Enabled()) {
-    return g.Call(__imp__XamInputSetState, user, 0u, vibration, 0u, 0u, 0u);
-  }
   if (vibration == 0) {
     return input::kBadArguments;
   }
@@ -586,6 +576,10 @@ void RemoveListener(Guest& g, InputManager* manager, uint32_t pad, InputProcesso
 
 }  // namespace
 
+void game::ReadPhysicalPad(Guest& g, PhysicalPad* pad, uint32_t user) { PhysicalPadRead(g, pad, user); }
+
+void game::BuildLogicalPad(Guest& g, LogicalPad* pad) { LogicalPadBuild(g, pad); }
+
 bool game::InputProcessorAllHeld(const InputProcessor* processor, uint32_t mask) {
   return (processor->held & mask) == mask;
 }
@@ -594,15 +588,8 @@ bool game::InputProcessorAnyPressed(const InputProcessor* processor, uint32_t ma
   return (processor->pressed & mask) != 0;
 }
 
-// Input::Update (sub_82099700), from subtick's wrapper: r3 the manager.
-void hooks::NativeInput_Update(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82099700(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  InputUpdate(g, At<InputManager>(ctx.r3.u32));
-}
+// Input::Update (sub_82099700), from subtick's wrapper.
+void game::InputManagerUpdate(Guest& g, InputManager* manager) { InputUpdate(g, manager); }
 
 namespace game {
 
@@ -614,11 +601,7 @@ void CopyTableEntry(Vector* out, const Vector* table, const guest::i32_be* index
 }  // namespace game
 
 #define SBX_INPUT_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();             \
-  if (!On()) {                     \
-    __imp__##name(ctx, base);      \
-    return;                        \
-  }                                \
+  GUEST_FUNC_PROLOGUE();           \
   Guest g(ctx, base);
 
 // --- Constructors and the pads' values ---
@@ -633,7 +616,7 @@ uint32_t InputProcessorConstruct(InputProcessor* processor) {
 
 // Input::Create
 InputManager* InputCreate(Guest& g, const InputSetUp* setup) {
-  auto* manager = At<InputManager>(g.Call(sub_8258C000, kInputManagerBytes));  // operator new
+  auto* manager = At<InputManager>(memory::OperatorNew(g, kInputManagerBytes));  // operator new
   if (manager != nullptr) {
     ConstructManager(g, manager, setup);
   }
@@ -657,51 +640,51 @@ bool ProcessorPressedOrRepeat(const InputProcessor* processor, uint32_t mask) {
 }  // namespace game
 
 // InputProcessor::InputProcessor
-extern "C" REX_FUNC(sub_825729F8) {
+extern "C" GUEST_FUNC(sub_825729F8) {
   SBX_INPUT_FALLBACK(sub_825729F8)
   ctx.r3.u64 = game::InputProcessorConstruct(At<InputProcessor>(ctx.r3.u32));
 }
 
 // InputProcessorBase::InputProcessorBase
-extern "C" REX_FUNC(sub_82577950) {
+extern "C" GUEST_FUNC(sub_82577950) {
   SBX_INPUT_FALLBACK(sub_82577950)
   ConstructProcessorBase(At<InputProcessor>(ctx.r3.u32));
 }
 
 // LogicalPad::LogicalPad
-extern "C" REX_FUNC(sub_82577370) {
+extern "C" GUEST_FUNC(sub_82577370) {
   SBX_INPUT_FALLBACK(sub_82577370)
   ConstructLogicalPad(At<LogicalPad>(ctx.r3.u32));
 }
 
 // PhysicalPad::PhysicalPad
-extern "C" REX_FUNC(sub_825773E8) {
+extern "C" GUEST_FUNC(sub_825773E8) {
   SBX_INPUT_FALLBACK(sub_825773E8)
   ConstructPhysicalPad(At<PhysicalPad>(ctx.r3.u32));
 }
 
 // LogicalPad::Values and PhysicalPad::Values
-extern "C" REX_FUNC(sub_82577368) {
+extern "C" GUEST_FUNC(sub_82577368) {
   SBX_INPUT_FALLBACK(sub_82577368)
   ctx.r3.u64 = AddressOf(&At<LogicalPad>(ctx.r3.u32)->values);
 }
 
 // sub_82577928: r3 the copy, r4 a table of 16-byte entries, r5 the index's
 // address: the entry four past the index, copied as it is.
-extern "C" REX_FUNC(sub_82577928) {
+extern "C" GUEST_FUNC(sub_82577928) {
   SBX_INPUT_FALLBACK(sub_82577928)
   (void)g;
   game::CopyTableEntry(At<game::Vector>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32),
                        At<guest::i32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82582398) {
+extern "C" GUEST_FUNC(sub_82582398) {
   SBX_INPUT_FALLBACK(sub_82582398)
   ctx.r3.u64 = AddressOf(&At<PhysicalPad>(ctx.r3.u32)->values);
 }
 
 // PhysicalPad::Flags: r3 the result, r4 the pad.
-extern "C" REX_FUNC(sub_82577488) {
+extern "C" GUEST_FUNC(sub_82577488) {
   SBX_INPUT_FALLBACK(sub_82577488)
   *At<u32_be>(ctx.r3.u32) = At<PhysicalPad>(ctx.r4.u32)->flags;
 }
@@ -710,23 +693,23 @@ extern "C" REX_FUNC(sub_82577488) {
 
 // InputManager::GetProcessor, GetLogicalPad and GetPhysicalPad (slots 1,
 // 2 and 5): r3 the manager, r4 an index's address.
-extern "C" REX_FUNC(sub_820991E0) {
+extern "C" GUEST_FUNC(sub_820991E0) {
   SBX_INPUT_FALLBACK(sub_820991E0)
   ctx.r3.u64 = AddressOf(&At<InputManager>(ctx.r3.u32)->processors[*At<u32_be>(ctx.r4.u32)]);
 }
 
-extern "C" REX_FUNC(sub_820991F8) {
+extern "C" GUEST_FUNC(sub_820991F8) {
   SBX_INPUT_FALLBACK(sub_820991F8)
   ctx.r3.u64 = AddressOf(&At<InputManager>(ctx.r3.u32)->logical_pads[*At<u32_be>(ctx.r4.u32)]);
 }
 
-extern "C" REX_FUNC(sub_82099530) {
+extern "C" GUEST_FUNC(sub_82099530) {
   SBX_INPUT_FALLBACK(sub_82099530)
   ctx.r3.u64 = AddressOf(&At<InputManager>(ctx.r3.u32)->physical_pads[*At<u32_be>(ctx.r4.u32)]);
 }
 
 // InputManager::InputManager: r4 the set-up's block.
-extern "C" REX_FUNC(sub_820997F0) {
+extern "C" GUEST_FUNC(sub_820997F0) {
   SBX_INPUT_FALLBACK(sub_820997F0)
   InputManager* manager = At<InputManager>(ctx.r3.u32);
   ConstructManager(g, manager, At<InputSetUp>(ctx.r4.u32));
@@ -734,7 +717,7 @@ extern "C" REX_FUNC(sub_820997F0) {
 }
 
 // Input::Create: r3 the set-up's block.
-extern "C" REX_FUNC(sub_820999F8) {
+extern "C" GUEST_FUNC(sub_820999F8) {
   SBX_INPUT_FALLBACK(sub_820999F8)
   ctx.r3.u64 = AddressOf(InputCreate(g, At<InputSetUp>(ctx.r3.u32)));
 }
@@ -742,61 +725,61 @@ extern "C" REX_FUNC(sub_820999F8) {
 // --- The input processors ---
 
 // InputProcessor::Assign: r4 the source.
-extern "C" REX_FUNC(sub_82099288) {
+extern "C" GUEST_FUNC(sub_82099288) {
   SBX_INPUT_FALLBACK(sub_82099288)
   ProcessorAssign(g, At<InputProcessor>(ctx.r3.u32), At<InputProcessor>(ctx.r4.u32));
 }
 
 // InputProcessor::Update (slot 1): r4 the logical pad.
-extern "C" REX_FUNC(sub_82577A08) {
+extern "C" GUEST_FUNC(sub_82577A08) {
   SBX_INPUT_FALLBACK(sub_82577A08)
   ProcessorUpdate(g, At<InputProcessor>(ctx.r3.u32), At<void>(ctx.r4.u32));
 }
 
 // InputProcessor::TestPressed, TestRepeat and PressedOrRepeat: r4 the mask's
 // address.
-extern "C" REX_FUNC(sub_82572A48) {
+extern "C" GUEST_FUNC(sub_82572A48) {
   SBX_INPUT_FALLBACK(sub_82572A48)
   ctx.r3.u64 = game::InputProcessorAnyPressed(At<InputProcessor>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82572A78) {
+extern "C" GUEST_FUNC(sub_82572A78) {
   SBX_INPUT_FALLBACK(sub_82572A78)
   ctx.r3.u64 = ProcessorPressedOrRepeat(At<InputProcessor>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82577DA0) {
+extern "C" GUEST_FUNC(sub_82577DA0) {
   SBX_INPUT_FALLBACK(sub_82577DA0)
   ctx.r3.u64 = ProcessorPressedOrRepeat(At<InputProcessor>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // InputProcessor::AllHeld and AnyPressed: r4 the mask's address.
-extern "C" REX_FUNC(sub_82577D60) {
+extern "C" GUEST_FUNC(sub_82577D60) {
   SBX_INPUT_FALLBACK(sub_82577D60)
   ctx.r3.u64 = game::InputProcessorAllHeld(At<InputProcessor>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82577D80) {
+extern "C" GUEST_FUNC(sub_82577D80) {
   SBX_INPUT_FALLBACK(sub_82577D80)
   ctx.r3.u64 = game::InputProcessorAnyPressed(At<InputProcessor>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // InputProcessor::Reset
-extern "C" REX_FUNC(sub_82577C80) {
+extern "C" GUEST_FUNC(sub_82577C80) {
   SBX_INPUT_FALLBACK(sub_82577C80)
   ProcessorReset(At<InputProcessor>(ctx.r3.u32));
 }
 
 // InputManager::RemoveListener (slot 4): r4 the logical pad's address, r5
 // the processor.
-extern "C" REX_FUNC(sub_82099658) {
+extern "C" GUEST_FUNC(sub_82099658) {
   SBX_INPUT_FALLBACK(sub_82099658)
   RemoveListener(g, At<InputManager>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32), At<InputProcessor>(ctx.r5.u32));
 }
 
 // InputManager::AddListener (slot 3): r4 the logical pad index's address, r5
 // the listener. Returns the listener, as the original leaves r3.
-extern "C" REX_FUNC(sub_82099B58) {
+extern "C" GUEST_FUNC(sub_82099B58) {
   SBX_INPUT_FALLBACK(sub_82099B58)
   InputProcessor* listener = At<InputProcessor>(ctx.r5.u32);
   AddListener(g, At<InputManager>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32), listener);
@@ -806,13 +789,13 @@ extern "C" REX_FUNC(sub_82099B58) {
 // --- The logical pads ---
 
 // LogicalPad::Bind: r4 the binding index's address, r5 the bound pad.
-extern "C" REX_FUNC(sub_82577128) {
+extern "C" GUEST_FUNC(sub_82577128) {
   SBX_INPUT_FALLBACK(sub_82577128)
   LogicalPadBind(At<LogicalPad>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // LogicalPad::Build: also called from subtick's render pass refresh.
-extern "C" REX_FUNC(sub_82577150) {
+extern "C" GUEST_FUNC(sub_82577150) {
   SBX_INPUT_FALLBACK(sub_82577150)
   LogicalPadBuild(g, At<LogicalPad>(ctx.r3.u32));
 }
@@ -820,35 +803,35 @@ extern "C" REX_FUNC(sub_82577150) {
 // --- The physical pads ---
 
 // PadMotor::Tick and PadMotor::Speed (returns f1).
-extern "C" REX_FUNC(sub_82586FE8) {
+extern "C" GUEST_FUNC(sub_82586FE8) {
   SBX_INPUT_FALLBACK(sub_82586FE8)
   PadMotorTick(At<PadMotor>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82586FE0) {
+extern "C" GUEST_FUNC(sub_82586FE0) {
   SBX_INPUT_FALLBACK(sub_82586FE0)
   ctx.fpscr.disableFlushMode();
   ctx.f1.f64 = double(float(At<PadMotor>(ctx.r3.u32)->speed));
 }
 
 // PhysicalPad::Read: r4 the user index's address.
-extern "C" REX_FUNC(sub_82577498) {
+extern "C" GUEST_FUNC(sub_82577498) {
   SBX_INPUT_FALLBACK(sub_82577498)
   PhysicalPadRead(g, At<PhysicalPad>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // XInputGetCapabilities, XInputGetState and XInputSetState: r3 the user index.
-extern "C" REX_FUNC(sub_8259FBF0) {
+extern "C" GUEST_FUNC(sub_8259FBF0) {
   SBX_INPUT_FALLBACK(sub_8259FBF0)
   XInputGetCapabilities(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8259FBF8) {
+extern "C" GUEST_FUNC(sub_8259FBF8) {
   SBX_INPUT_FALLBACK(sub_8259FBF8)
   XInputGetState(g, ctx.r3.u32, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8259FC08) {
+extern "C" GUEST_FUNC(sub_8259FC08) {
   SBX_INPUT_FALLBACK(sub_8259FC08)
   XInputSetState(g, ctx.r3.u32, ctx.r4.u32);
 }
@@ -870,15 +853,15 @@ void DestroyInputManager(Guest& g, InputManager* manager) {
   manager->vtable = kInputManagerVtable;
   for (int i = InputManager::kLogicalPads - 1; i >= 0; i--) {
     PtrList* list = &manager->listeners[i];
-    g.Call(sub_82118900, list);  // List::Clear
-    g.Call(sub_8258C868, list->head.address);  // operator delete
+    game::ListClear(g, list);  // List::Clear
+    game::memory::OperatorDelete(g, list->head.address);  // operator delete
     list->head = nullptr;
   }
   for (int i = InputManager::kLogicalPads - 1; i >= 0; i--) {
     game::InputProcessorDestroy(g, &manager->processors[i]);
   }
   for (int i = InputManager::kPhysicalPads - 1; i >= 0; i--) {
-    g.Call(sub_82577438, &manager->physical_pads[i]);  // PhysicalPad::~PhysicalPad
+    game::PhysicalPadDestroy(&manager->physical_pads[i]);  // PhysicalPad::~PhysicalPad
   }
   for (int i = InputManager::kLogicalPads - 1; i >= 0; i--) {
     DestroyLogicalPad(&manager->logical_pads[i]);
@@ -908,50 +891,50 @@ void InputOnMessage7(Guest& g, uint32_t dispatcher, const u32_be* event) {
 // destructor.
 void game::InputProcessorDestroy(Guest& g, InputProcessor* processor) {
   processor->vtable = kInputProcessorVtable;
-  g.Call(sub_825779F8, processor);  // InputProcessorBase::~InputProcessorBase
+  game::InputProcessorBaseDestroy(processor);  // InputProcessorBase::~InputProcessorBase
 }
 
-extern "C" REX_FUNC(sub_82572A38) {
+extern "C" GUEST_FUNC(sub_82572A38) {
   SBX_INPUT_FALLBACK(sub_82572A38)
   game::InputProcessorDestroy(g, At<InputProcessor>(ctx.r3.u32));
 }
 
 // InputProcessor's deleting destructor (vtable slot 0): r4 the flags.
-extern "C" REX_FUNC(sub_82572AD8) {
+extern "C" GUEST_FUNC(sub_82572AD8) {
   SBX_INPUT_FALLBACK(sub_82572AD8)
   const uint32_t processor = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   game::InputProcessorDestroy(g, At<InputProcessor>(processor));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, processor);  // operator delete
+    game::memory::OperatorDelete(g, processor);  // operator delete
   }
   ctx.r3.u64 = processor;
 }
 
-extern "C" REX_FUNC(sub_82577118) {
+extern "C" GUEST_FUNC(sub_82577118) {
   SBX_INPUT_FALLBACK(sub_82577118)
   DestroyLogicalPad(At<LogicalPad>(ctx.r3.u32));
 }
 
 // InputManager::~InputManager, and its deleting destructor (slot 0).
-extern "C" REX_FUNC(sub_82099480) {
+extern "C" GUEST_FUNC(sub_82099480) {
   SBX_INPUT_FALLBACK(sub_82099480)
   DestroyInputManager(g, At<InputManager>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82099608) {
+extern "C" GUEST_FUNC(sub_82099608) {
   SBX_INPUT_FALLBACK(sub_82099608)
   const uint32_t manager = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   DestroyInputManager(g, At<InputManager>(manager));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, manager);  // operator delete
+    game::memory::OperatorDelete(g, manager);  // operator delete
   }
   ctx.r3.u64 = manager;
 }
 
 // InputManager::OnMessage7: r4 the dispatcher, r5 the message's address.
-extern "C" REX_FUNC(sub_82099210) {
+extern "C" GUEST_FUNC(sub_82099210) {
   SBX_INPUT_FALLBACK(sub_82099210)
   InputOnMessage7(g, ctx.r4.u32, At<u32_be>(ctx.r5.u32));
 }
@@ -959,13 +942,13 @@ extern "C" REX_FUNC(sub_82099210) {
 // --- Destructors ---
 
 // The pads' base deleting destructor (also LogicalPad's): r4 the flags.
-extern "C" REX_FUNC(sub_825773A0) {
+extern "C" GUEST_FUNC(sub_825773A0) {
   SBX_INPUT_FALLBACK(sub_825773A0)
   const uint32_t pad = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   *At<u32_be>(pad) = kPadBaseVtable;
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, pad);  // operator delete
+    game::memory::OperatorDelete(g, pad);  // operator delete
   }
   ctx.r3.u64 = pad;
 }
@@ -978,37 +961,43 @@ void DestructPhysicalPad(PhysicalPad* pad) { pad->vtable = kPadBaseVtable; }
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82577438) {
+void game::PhysicalPadDestroy(PhysicalPad* pad) { DestructPhysicalPad(pad); }
+
+extern "C" GUEST_FUNC(sub_82577438) {
   SBX_INPUT_FALLBACK(sub_82577438)
-  DestructPhysicalPad(At<PhysicalPad>(ctx.r3.u32));
+  game::PhysicalPadDestroy(At<PhysicalPad>(ctx.r3.u32));
 }
 
 // PhysicalPad's deleting destructor: r4 the flags.
-extern "C" REX_FUNC(sub_825778D8) {
+extern "C" GUEST_FUNC(sub_825778D8) {
   SBX_INPUT_FALLBACK(sub_825778D8)
   PhysicalPad* pad = At<PhysicalPad>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
   DestructPhysicalPad(pad);
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, pad);  // operator delete
+    game::memory::OperatorDelete(g, pad);  // operator delete
   }
   ctx.r3.u64 = AddressOf(pad);
 }
 
 // InputProcessorBase::~InputProcessorBase
-extern "C" REX_FUNC(sub_825779F8) {
+void game::InputProcessorBaseDestroy(InputProcessor* processor) {
+  processor->vtable = kInputProcessorBaseVtable;
+}
+
+extern "C" GUEST_FUNC(sub_825779F8) {
   SBX_INPUT_FALLBACK(sub_825779F8)
-  At<InputProcessor>(ctx.r3.u32)->vtable = kInputProcessorBaseVtable;
+  game::InputProcessorBaseDestroy(At<InputProcessor>(ctx.r3.u32));
 }
 
 // InputProcessorBase's deleting destructor: r4 the flags.
-extern "C" REX_FUNC(sub_82577E28) {
+extern "C" GUEST_FUNC(sub_82577E28) {
   SBX_INPUT_FALLBACK(sub_82577E28)
   const uint32_t processor = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   At<InputProcessor>(processor)->vtable = kInputProcessorBaseVtable;
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, processor);  // operator delete
+    game::memory::OperatorDelete(g, processor);  // operator delete
   }
   ctx.r3.u64 = processor;
 }

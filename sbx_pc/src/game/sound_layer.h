@@ -1,6 +1,6 @@
 // The game's sound layer over XACT: the AudioManager (the cue banks, the
 // one-shot and handle sounds, the listener), its bank pairs and sounds
-// (sound_cues.cpp, --native_sound_cues). docs/audio.md, "AudioManager".
+// (sound_cues.cpp). docs/audio.md, "AudioManager".
 
 #pragma once
 

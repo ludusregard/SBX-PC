@@ -1,4 +1,4 @@
-// Native course scenery (--native_course_scenery): the scenery manager's
+// Native course scenery: the scenery manager's
 // lifetime, its object pools, the streamed area and model lists, the course
 // set and area loads, the texture animations, Scenery::Update and the
 // scenery draws. See docs/game_data.md.
@@ -9,18 +9,29 @@
 
 #include "game/course_scenery.h"
 #include "base/log.h"
+#include "game/command_list.h"
 #include "base/settings.h"
+#include "debug/frame_state_diff.h"
+#include "game/archive.h"
 #include "game/course_options.h"
 #include "game/data_file.h"
+#include "game/data_tables.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/model.h"
+#include "game/part_draws.h"
 #include "game/race_camera.h"
 #include "game/race_states.h"
 #include "game/render_services.h"
 #include "game/save_data.h"
 #include "game/scene_models.h"
 #include "game/vector_unit.h"
+#include "game/vehicle.h"
 #include "game/xapi.h"
-#include "hooks/native_calls.h"
+#include "game/sprites.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 #include "subtick/game_messages.h"
 #include "subtick/tick_tags.h"
 
@@ -33,9 +44,7 @@
 SBX_SETTING_INT(draw_distance, 0, "Graphics", "Game",
                 "How far the course is drawn, in meters (100 to 5000). 0: as the game does, its 16 "
                 "nearest models (some 800 m of highway). Farther takes memory and frame rate. A "
-                "course with a distance of its own keeps it. Needs native_course_scenery.");
-SBX_SETTING_BOOL(native_course_scenery, true, "Overrides", "Scene",
-                 "Course scenery: streaming, loads, update and draws.");
+                "course with a distance of its own keeps it.");
 
 namespace {
 using game::SceneryUpdate;
@@ -77,7 +86,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_course_scenery); }
 
 constexpr uint32_t kPoolObjectVtable = 0x82006820;
 constexpr uint32_t kPool0Vtable = 0x82006724;
@@ -123,17 +131,17 @@ uint32_t AlignUp(uint32_t value, uint32_t alignment) {
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
-uint32_t AssetSize(Guest& g, int32_t asset) { return g.Call(sub_820A0860, asset); }
-uint32_t QueueLength(Guest& g) { return g.Call(sub_8209D8D0); }
+uint32_t AssetSize(Guest& g, int32_t asset) { return game::ArchiveAssetSize(asset); }
+uint32_t QueueLength(Guest& g) { return game::ArchiveQueueLength(g); }
 void ArchiveLoad(Guest& g, int32_t asset, uint32_t destination, uint32_t callback,
                  uint32_t context) {
-  g.Call(sub_8209DF80, asset, destination, callback, context, 0u, 0u);
+  game::ArchiveLoad(g, asset, destination, callback, context, 0u, 0u);
 }
 void Memcpy(Guest& g, uint32_t destination, uint32_t source, uint32_t size) {
-  g.Call(sub_8258CB90, destination, source, size);
+  renderer::Memcpy(g, destination, source, size);
 }
 void ClearMemory(Guest& g, uint32_t address, uint32_t size) {
-  g.Call(sub_82293CF8, address, 0u, size);  // XMemSet
+  game::xapi::FillMemory(address, 0u, size);  // XMemSet
 }
 
 // --- Pool objects ---
@@ -338,7 +346,7 @@ void InitPools(Guest& g, ObjectPools* pools, int32_t count, const PoolDescriptor
     total += AlignUp(d.object_size, kPoolAlignment) * d.object_count +
              AlignUp(d.data_size, kPoolAlignment) * d.data_count;
   }
-  const uint32_t block = g.Call(sub_82293F10, total, -1, kPoolAlignment, kPageReadWrite);
+  const uint32_t block = game::memory::AllocatePhysical(g, total, -1, kPoolAlignment, kPageReadWrite);
   pools->count = count;
   pools->pools = block;
 
@@ -388,7 +396,7 @@ void ShutdownPools(Guest& g, ObjectPools* pools) {
   }
   const uint32_t block = pools->pools;
   if (block != 0) {
-    g.Call(sub_82294010, block);  // XPhysicalFree
+    game::memory::FreePhysical(block);  // XPhysicalFree
     pools->count = 0;
     pools->pools = 0;
   }
@@ -398,15 +406,15 @@ void ShutdownPools(Guest& g, ObjectPools* pools) {
 
 // Scenery::AllocPhysical
 uint32_t AllocPhysical(Guest& g, uint32_t size) {
-  const uint32_t block = g.Call(sub_82293F10, size, -1, 0u, kPageReadWrite);
-  *At<u32_be>(kPhysicalBytes) += g.Call(sub_82294008, block);  // its allocated size
+  const uint32_t block = game::memory::AllocatePhysical(g, size, -1, 0u, kPageReadWrite);
+  *At<u32_be>(kPhysicalBytes) += game::memory::PhysicalRegionSize(block);  // its allocated size
   return block;
 }
 
 // Scenery::FreePhysical
 void FreePhysical(Guest& g, uint32_t block) {
-  *At<u32_be>(kPhysicalBytes) -= g.Call(sub_82294008, block);
-  g.Call(sub_82294010, block);
+  *At<u32_be>(kPhysicalBytes) -= game::memory::PhysicalRegionSize(block);
+  game::memory::FreePhysical(block);
 }
 
 // --- The draw distance ---
@@ -967,7 +975,7 @@ void ParseCourseSet(Guest& g, CourseSet* set) {
   const uint32_t file_1 = set->set_files[0];
   if (const uint32_t xpr = EntryOf(file_1, 0, true); xpr != 0) {
     game::XprConstruct(&set->parts.xpr);
-    g.Call(sub_8257C880, &set->parts.xpr, xpr);  // XPR::Create (wrapped)
+    texture_library::CreateXpr(g, &set->parts.xpr, xpr);  // XPR::Create (wrapped)
   }
   if (const uint32_t model = EntryOf(file_1, 1, true); model != 0) {
     game::ModelConstruct(g, &set->parts.model);
@@ -1082,7 +1090,7 @@ void ParseAreaModel(Guest& g, AreaModel* area) {
     area->links.model = nullptr;
   }
   if (xpr != 0) {
-    g.Call(sub_8257C880, &area->xpr, xpr);  // XPR::Create (wrapped)
+    texture_library::CreateXpr(g, &area->xpr, xpr);  // XPR::Create (wrapped)
     area->links.xpr = &area->xpr;
   } else {
     area->links.xpr = nullptr;
@@ -1409,7 +1417,7 @@ void DrawAfterDepth(Guest& g, game::Model* model, DrawAreaFrame* f, int32_t kind
       continue;
     }
     const PostEffectHead* effect =
-        At<PostEffectHead>(g.Call(sub_821325C0, depth.effect));  // PostEffects::Get
+        At<PostEffectHead>(debug::GetPostEffect(g, depth.effect));  // PostEffects::Get
     if (effect == nullptr || effect->unknown_52 != 0) {
       continue;
     }
@@ -1458,11 +1466,11 @@ void DrawArea(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass, Sc
   f->scratch.forward = {0.0f, 0.0f, 1.0f, 0.0f};
   f->scratch.position = {0.0f, 0.0f, 0.0f, 1.0f};
   f->world = f->scratch;
-  g.Call(sub_820A0E18, &f->view_projection, &camera->view_projection);  // Matrix::Copy
+  game::MatrixCopy(g, &f->view_projection, &camera->view_projection);  // Matrix::Copy
   *At<u32_be>(kDrawKind) = kSceneryDrawKind;
   *At<u32_be>(kDrawKey) = pass->key;
   *At<u32_be>(kDrawKey2) = pass->key_2;
-  g.Call(sub_820A0E18, kSceneView, &camera->view);  // Matrix::Copy
+  game::MatrixCopy(g, At<game::Matrix>(kSceneView), &camera->view);  // Matrix::Copy
 
   for (uint32_t i = 0, count = area->model_count; i < count; i++) {
     AreaModel* area_model = At<AreaModel>(area->models[i]);
@@ -1519,7 +1527,8 @@ void DrawArea(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass, Sc
   DataFile* groups = At<DataFile>(light_set);
   for (uint32_t i = 0; i < groups->count; i++) {
     const uint32_t group = guest::AddressOf(groups->Entry(i, false));
-    g.Call(sub_82146F00, pass, group, &set->parts.xpr, set->parts.animations);  // LightGroups::Draw
+    game::LightGroupsDraw(g, guest::AddressOf(pass), group, guest::AddressOf(&set->parts.xpr),
+                          set->parts.animations.address);
   }
 }
 
@@ -1591,7 +1600,7 @@ void DrawSetLists(Guest& g, SceneryManager* manager, game::SceneryDrawPass* pass
   g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, 1, &parts.xpr);  // TextureProvider::Set
   *At<u32_be>(kDrawKey) = pass->key;
   *At<u32_be>(kDrawKey2) = pass->key_2;
-  g.Call(sub_820A0E18, kSceneView, &camera->view);  // Matrix::Copy
+  game::MatrixCopy(g, At<game::Matrix>(kSceneView), &camera->view);  // Matrix::Copy
 
   ModelList* all = &parts.lists_1532[0];
   ResetSetListsMatrices(g, f, camera);
@@ -1706,11 +1715,11 @@ game::Vector NormalizeVector(Guest& g, const game::Vector& v) {
 }
 
 void Transform(Guest& g, game::Vector* out, game::Matrix* m, game::Vector* v) {
-  g.Call(sub_820AB518, out, m, v);  // Vector::Transform
+  game::VectorTransform(g, out, m, v);  // Vector::Transform
 }
 
 // The original fetches it before every command list call.
-uint32_t CommandList(Guest& g) {
+uint32_t Commands(Guest& g) {
   const uint32_t manager = *At<u32_be>(game::kRenderManager);
   const uint32_t device = g.CallVirtual(At<uint8_t>(manager), game::RenderManagerSlots::kScene);
   return g.CallVirtual(At<uint8_t>(device), game::RenderSceneSlots::kCommandList);
@@ -1767,22 +1776,22 @@ void RecordProjector(Guest& g, HeadlightsFrame* f, game::CarSceneHeadlights* sce
     subtick::TickTags_NoteLightProjector(values, place);
   }
 
-  g.Call(sub_82572568, CommandList(g));  // CommandList::OpenChunk
-  CommandHeader5* header = At<CommandHeader5>(g.Call(sub_82572638, CommandList(g), 1u));  // CommandList::AllocateSlots
+  game::CommandListOpenChunk(g, At<game::CommandList>(Commands(g)));  // CommandList::OpenChunk
+  CommandHeader5* header = At<CommandHeader5>(game::CommandListTake(g, At<game::CommandList>(Commands(g)), 1u));  // CommandList::AllocateSlots
   header->unknown_4 = 0;
   header->kind = 5;
   VertexConstantCommand* constants =
-      At<VertexConstantCommand>(g.Call(sub_82572638, CommandList(g), 1u));
+      At<VertexConstantCommand>(game::CommandListTake(g, At<game::CommandList>(Commands(g)), 1u));
   constants->command = 7;
   constants->count = 4;
   constants->target = ((uint32_t(slot) << 10) + 0x7700) | 0x10000 | 4;
-  const uint32_t matrix = g.Call(sub_82572730, CommandList(g), 64u, 0u);  // CommandList::Allocate
-  g.Call(sub_820A0E18, matrix, &f->projector);                          // Matrix::Copy
-  EndCommand* end = At<EndCommand>(g.Call(sub_82572638, CommandList(g), 1u));
+  const uint32_t matrix = game::CommandListTakeBytes(g, At<game::CommandList>(Commands(g)), 64u, 0u);  // CommandList::Allocate
+  game::MatrixCopy(g, At<game::Matrix>(matrix), &f->projector);                          // Matrix::Copy
+  EndCommand* end = At<EndCommand>(game::CommandListTake(g, At<game::CommandList>(Commands(g)), 1u));
   end->unknown_4 = 0;
   end->unknown_8 = 0;
   end->command = 36;
-  g.Call(sub_825725E8, CommandList(g));  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(Commands(g)));  // CommandList::CloseChunk
 
   const uint32_t manager = *At<u32_be>(game::kRenderManager);
   const uint32_t device = g.CallVirtual(At<uint8_t>(manager), game::RenderManagerSlots::kScene);
@@ -1817,7 +1826,7 @@ void WriteHeadlightSlots(Guest& g, HeadlightsFrame* f, int32_t camera_pass, bool
   int next_slot = 0;
   for (uint32_t i = 0; i < uint32_t(count); i++) {
     const uint32_t list = guest::AddressOf(&At<game::CarSceneHeadlights>(*At<u32_be>(kCarScene))->models);
-    game::SceneModel* model = At<game::SceneModel>(g.Call(sub_82579570, list, i));  // List::At
+    game::SceneModel* model = At<game::SceneModel>(guest::AddressOf(game::ListAt(guest::At<game::PoolNodeList>(list), int32_t(i))));  // List::At
     if (model == nullptr || model->state != 3 || model->car_model == nullptr) {
       continue;
     }
@@ -1825,7 +1834,7 @@ void WriteHeadlightSlots(Guest& g, HeadlightsFrame* f, int32_t camera_pass, bool
     if (kind != 2 && kind != 1) {
       continue;
     }
-    g.Call(sub_820DA790, &f->car_beam, model);  // SceneModel::BeamDirection
+    game::SceneModelBeam(&f->car_beam, model);  // SceneModel::BeamDirection
     int slot = next_slot++;
     if (slot >= kLightSlots) {
       break;
@@ -1842,14 +1851,14 @@ void WriteHeadlightSlots(Guest& g, HeadlightsFrame* f, int32_t camera_pass, bool
     SetVector(f->away, -f->beam.x, -f->beam.y, -f->beam.z, -f->beam.w);
     f->extra = scene->extra;
     f->direction = NormalizeVector(g, f->away);
-    f->beam_shape = *At<game::Vector>(g.Call(sub_820DA7D8, &f->out_400, model));  // the beam shape
-    const game::Vector* color = At<game::Vector>(g.Call(sub_820DA700, &f->out_416, model));
+    f->beam_shape = *game::SceneModelBeamShape(&f->out_400, model);  // the beam shape
+    const game::Vector* color = game::SceneModelBeamColor(&f->out_416, model);
     ScalarFloats(g);
     f->color.w = 1.0f;
     f->color.x = color->x * scene->color_scale.x;
     f->color.y = scene->color_scale.y * color->y;
     f->color.z = scene->color_scale.z * color->z;
-    const game::Vector* color_2 = At<game::Vector>(g.Call(sub_820DA700, &f->out_432, model));
+    const game::Vector* color_2 = game::SceneModelBeamColor(&f->out_432, model);
     ScalarFloats(g);
     f->color_2.x = scene->color_scale_2.x * color_2->x;
     f->color_2.y = scene->color_scale_2.y * color_2->y;
@@ -1972,7 +1981,7 @@ void SetPassView(Guest& g, SceneryManager* manager, game::SceneryDrawPass& pass,
   g.CallVirtual(&manager->textures, game::XPRList::kSetSlot, 1, &manager->course_set->parts.xpr);  // TextureProvider::Set
   *At<u32_be>(kDrawKey) = pass.key;
   *At<u32_be>(kDrawKey2) = pass.key_2;
-  g.Call(sub_820A0E18, kSceneView, &camera->view);  // Matrix::Copy
+  game::MatrixCopy(g, At<game::Matrix>(kSceneView), &camera->view);  // Matrix::Copy
 }
 
 // The sky is the set's model, centered on the camera's eye.
@@ -1994,7 +2003,7 @@ void DrawSky(Guest& g, SceneryManager* manager, SceneryDrawFrame* f) {
     f->sky_world.position.x = camera->eye.x;
     f->sky_world.position.y = camera->eye.y;
     f->sky_world.position.z = camera->eye.z;
-    g.Call(sub_820A0E18, &f->sky_view_projection, &camera->view_projection);  // Matrix::Copy
+    game::MatrixCopy(g, &f->sky_view_projection, &camera->view_projection);  // Matrix::Copy
     SetPassView(g, manager, f->pass, camera);
     model->texture_provider = &manager->textures;
     for (int32_t shape = 0; shape < int32_t(uint32_t(model->shape_count)); shape++) {
@@ -2024,7 +2033,7 @@ void DrawSetModels(Guest& g, SceneryManager* manager, SceneryDrawFrame* f) {
     RecordHeadlightProjectors(g, &f->pass);
     f->identity = Identity();
     f->set_world = f->identity;
-    g.Call(sub_820A0E18, &f->set_view_projection, &camera->view_projection);  // Matrix::Copy
+    game::MatrixCopy(g, &f->set_view_projection, &camera->view_projection);  // Matrix::Copy
     SetPassView(g, manager, f->pass, camera);
     for (int32_t m = 0; m < list->count; m++) {
       SceneryModel* model = ListModel(list, uint32_t(m));
@@ -2067,11 +2076,13 @@ void DrawScenery(Guest& g, SceneryManager* manager) {
   CourseSet* set = manager->course_set;
   g.CallVirtual(&manager->textures, game::XPRList::kResetSlot);
   if ((~uint32_t(manager->pass_mask) & kNoTextureAnimations) != 0) {
-    g.Call(sub_820F1038, set);  // TextureAnimations::Advance
+    subtick::PerFrameLogic_AdvanceTextureAnimations(
+        g, guest::AddressOf(set));  // TextureAnimations::Advance
     for (uint32_t a = 0; a < manager->visible_area_count; a++) {
       SceneryArea* area = manager->VisibleArea(a);
       for (uint32_t m = 0; m < area->model_count; m++) {
-        g.Call(sub_8257A460, At<AreaModel>(area->models[m])->links.model);  // Model::Animate (wrapped)
+        subtick::PerFrameLogic_AnimateModel(
+            g, AddressOf(At<AreaModel>(area->models[m])->links.model));  // Model::Animate (wrapped)
       }
     }
   }
@@ -2110,7 +2121,8 @@ void DrawScenery(Guest& g, SceneryManager* manager) {
       DataFile* file = At<DataFile>(groups);
       for (uint32_t k = 0; k < file->count; k++) {
         const uint32_t group = guest::AddressOf(file->Entry(k, false));
-        g.Call(sub_82146F00, &f->pass, group, &set->parts.xpr, set->parts.animations);  // LightGroups::Draw
+        game::LightGroupsDraw(g, guest::AddressOf(&f->pass), group,
+                              guest::AddressOf(&set->parts.xpr), set->parts.animations.address);
       }
     }
   }
@@ -2120,13 +2132,16 @@ void DrawScenery(Guest& g, SceneryManager* manager) {
                                  *At<u32_be>(kClearDepth));
     SetPass(f->pass, minimap);
     RecordHeadlightProjectors(g, &f->pass);
-    g.Call(sub_820F5610, manager, &f->pass);  // Minimap::Draw
+    subtick::PerFrameLogic_DrawMinimap(g, guest::AddressOf(manager),
+                                       guest::AddressOf(&f->pass));  // Minimap::Draw
   }
 }
 
+}  // namespace
+
 // AnimationSet::FindByTexture: -1 for none. Skips animations without keys,
 // where the original reads guest address 4.
-int32_t FindAnimationByTexture(AnimationSet* set, uint32_t texture) {
+int32_t game::FindAnimationByTexture(AnimationSet* set, uint32_t texture) {
   const int32_t count = int32_t(uint32_t(set->count));
   for (int32_t i = 0; i < count; i++) {
     Animation* animation = set->Entry(uint32_t(i));
@@ -2137,14 +2152,8 @@ int32_t FindAnimationByTexture(AnimationSet* set, uint32_t texture) {
   return -1;
 }
 
-}  // namespace
-
 #define SBX_COURSE_SCENERY_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!On()) {                            \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   Guest g(ctx, base);
 
 // --- Pool objects ---
@@ -2160,7 +2169,7 @@ void SceneryUnload(Guest& g, SceneryManager* manager) { ::Unload(g, manager); }
 // after a pass whose scenery wrote them. Tick replay keeps its own handling.
 void SceneryPrewriteLightSlots(Guest& g) {
   constexpr uint32_t kCarSceneTearingDown = 4;  // CarScene +0
-  if (!On() || subtick::TickReplay_Mode() != subtick::TickReplayMode::kOff ||
+  if (subtick::TickReplay_Mode() != subtick::TickReplayMode::kOff ||
       g_slots_pass + 1 != subtick::GameMessages_PassNumber() || VehicleGet(0) == nullptr) {
     return;
   }
@@ -2335,11 +2344,11 @@ void SceneryUpdate(Guest& g, SceneryManager* manager) {
 // PoolObject::Load: the archive's file 0 read after the data's used bytes
 // (the used count grows by its size, 64-aligned).
 void LoadPoolObject(Guest& g, PoolObject* object) {
-  const uint32_t size = AssetSize(g, 0);
+  const uint32_t size = ArchiveAssetSize(0);
   const uint32_t destination = object->data.start + object->data.used;
   object->data.used = object->data.used + AlignUp(size, kPoolAlignment);
   ClearLoadFlags(object);
-  ArchiveLoad(g, 0, destination, kOnPoolDataRead, guest::AddressOf(object));
+  ArchiveLoad(g, 0, destination, kOnPoolDataRead, guest::AddressOf(object), 0u, 0u);
 }
 
 // Pool 0's object's Load: its data is the manager's pool 0 block.
@@ -2348,136 +2357,140 @@ void LoadPool0Object(Guest& g, SceneryPoolObject* object) {
   ClearLoadFlags(&object->object);
   object->unknown_56 = manager->pool0_block;
   ArchiveLoad(g, *manager->config.pool0_asset, manager->pool0_block, kOnPoolDataRead,
-              guest::AddressOf(object));
+              guest::AddressOf(object), 0u, 0u);
 }
 
 }  // namespace game
 
 // PoolObject::Reset: r3 the object, returned.
-extern "C" REX_FUNC(sub_820FB8B8) {
+extern "C" GUEST_FUNC(sub_820FB8B8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB8B8)
   ResetObject(At<PoolObject>(ctx.r3.u32));
 }
 
 // PoolObject::AllocData: r3 the object's data, r4 bytes.
-extern "C" REX_FUNC(sub_820FB798) {
+extern "C" GUEST_FUNC(sub_820FB798) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB798)
   ctx.r3.u64 = AllocData(At<PoolData>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PoolObject::InUse, IsLoaded, IsVisible, IsExpiring: r3 the object.
-extern "C" REX_FUNC(sub_820FB7C0) {
+extern "C" GUEST_FUNC(sub_820FB7C0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB7C0)
   ctx.r3.u64 = InUse(At<PoolObject>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_820FB7D0) {
+extern "C" GUEST_FUNC(sub_820FB7D0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB7D0)
   ctx.r3.u64 = IsLoaded(At<PoolObject>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_820FB7E8) {
+extern "C" GUEST_FUNC(sub_820FB7E8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB7E8)
   ctx.r3.u64 = IsVisible(At<PoolObject>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_820FB800) {
+extern "C" GUEST_FUNC(sub_820FB800) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB800)
   ctx.r3.u64 = IsExpiring(At<PoolObject>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // PoolObject::SetVisible and SetExpiring: r3 the object, r4 on (low word
 // not 0).
-extern "C" REX_FUNC(sub_820FB818) {
+extern "C" GUEST_FUNC(sub_820FB818) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB818)
   SetVisible(At<PoolObject>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_820FB848) {
+extern "C" GUEST_FUNC(sub_820FB848) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB848)
   SetExpiring(At<PoolObject>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // PoolObject::Load (vtable 0x82006820 slot 1): the archive's file 0 read
 // into the object's data after what it holds; ends in OnPoolDataRead.
-extern "C" REX_FUNC(sub_820FBA38) {
+extern "C" GUEST_FUNC(sub_820FBA38) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBA38)
   LoadPoolObject(g, At<PoolObject>(ctx.r3.u32));
 }
 
 // PoolObject::OnDataRead: the archive's callback, r6 the object.
-extern "C" REX_FUNC(sub_820FB8A0) {
+extern "C" GUEST_FUNC(sub_820FB8A0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB8A0)
   MarkLoaded(At<PoolObject>(ctx.r6.u32));
 }
 
 // Pool 0's object's Load (vtable 0x82006724 slot 1): the pool 0 asset read
 // into the manager's pool 0 block.
-extern "C" REX_FUNC(sub_820F0F28) {
+extern "C" GUEST_FUNC(sub_820F0F28) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F0F28)
   LoadPool0Object(g, At<SceneryPoolObject>(ctx.r3.u32));
 }
 
 // Pool 1's object's Load (vtable 0x82006730 slot 1): nothing to read.
-extern "C" REX_FUNC(sub_820F0F90) {
+extern "C" GUEST_FUNC(sub_820F0F90) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F0F90)
   PoolObject* object = At<PoolObject>(ctx.r3.u32);
   ClearLoadFlags(object);
   MarkLoaded(object);
 }
 
-// ItemResults::Ref: r3 the record to fill, r4 the save, r5 the item's id.
-// Returns the record.
-extern "C" REX_FUNC(sub_820F2988) {
-  SBX_COURSE_SCENERY_FALLBACK(sub_820F2988)
-  game::RaceOpponent* ref = At<game::RaceOpponent>(ctx.r3.u32);
+// ItemResults::Ref: the record filled for the save's item `id`. Returns the
+// record.
+game::RaceOpponent* game::ItemResultsRef(Guest& g, RaceOpponent* ref, const SaveData* save,
+                                         int32_t id) {
   // The save's item results, by guest address (an id past the array wraps
   // as the original's does).
-  const uint32_t results = ctx.r4.u32 + uint32_t(offsetof(game::SaveData, item_results));
-  const int32_t id = int32_t(ctx.r5.u32);
+  const uint32_t results = guest::AddressOf(save) + uint32_t(offsetof(SaveData, item_results));
   ref->id = id;
-  ref->item = g.Call(sub_82116F10, results, id);  // ItemRecords::Item (r3 not read)
-  ref->record.address = results + uint32_t(id) * uint32_t(sizeof(game::ItemResult));
-  ctx.r3.u64 = guest::AddressOf(ref);
+  ref->item = guest::AddressOf(game::ItemRecordOf(uint32_t(id)));  // ItemRecords::Item
+  ref->record.address = results + uint32_t(id) * uint32_t(sizeof(ItemResult));
+  return ref;
+}
+
+extern "C" GUEST_FUNC(sub_820F2988) {
+  SBX_COURSE_SCENERY_FALLBACK(sub_820F2988)
+  ctx.r3.u64 = guest::AddressOf(game::ItemResultsRef(
+      g, At<game::RaceOpponent>(ctx.r3.u32), At<game::SaveData>(ctx.r4.u32), int32_t(ctx.r5.u32)));
 }
 
 // Empty functions (no caller found).
-extern "C" REX_FUNC(sub_820F0F20) {
+extern "C" GUEST_FUNC(sub_820F0F20) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F0F20)
 }
 
-extern "C" REX_FUNC(sub_820F1048) {
+extern "C" GUEST_FUNC(sub_820F1048) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1048)
 }
 
 // PoolObject::ClearLoadFlags and MarkLoaded.
-extern "C" REX_FUNC(sub_820FB878) {
+extern "C" GUEST_FUNC(sub_820FB878) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB878)
   ClearLoadFlags(At<PoolObject>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820FB888) {
+extern "C" GUEST_FUNC(sub_820FB888) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB888)
   MarkLoaded(At<PoolObject>(ctx.r3.u32));
 }
 
 // The keys (each class's vtable slot 0): the key's size into [r4], its
 // address in r3. PoolObject::Key (shared): none.
-extern "C" REX_FUNC(sub_824A7668) {
+extern "C" GUEST_FUNC(sub_824A7668) {
   SBX_COURSE_SCENERY_FALLBACK(sub_824A7668)
   *At<u32_be>(ctx.r4.u32) = 0;
   ctx.r3.u64 = 0;
 }
 
 // AreaLights::Key
-extern "C" REX_FUNC(sub_820F1AB0) {
+extern "C" GUEST_FUNC(sub_820F1AB0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1AB0)
   *At<u32_be>(ctx.r4.u32) = uint32_t(sizeof(u32_be));
   ctx.r3.u64 = guest::AddressOf(&At<AreaLights>(ctx.r3.u32)->key);
 }
 
 // AreaModel::Key
-extern "C" REX_FUNC(sub_820F1B68) {
+extern "C" GUEST_FUNC(sub_820F1B68) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1B68)
   *At<u32_be>(ctx.r4.u32) = uint32_t(sizeof(u32_be));
   ctx.r3.u64 = guest::AddressOf(&At<AreaModel>(ctx.r3.u32)->key);
@@ -2485,19 +2498,19 @@ extern "C" REX_FUNC(sub_820F1B68) {
 
 // PoolObject::PoolObject: r3 the object, r4 its own size, r5 the data's
 // size, r6 its index.
-extern "C" REX_FUNC(sub_820FB9F0) {
+extern "C" GUEST_FUNC(sub_820FB9F0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB9F0)
   ConstructPoolObject(At<PoolObject>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // PoolObject::SetKey: r4 the key's source.
-extern "C" REX_FUNC(sub_820FB8D0) {
+extern "C" GUEST_FUNC(sub_820FB8D0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB8D0)
   SetKey(g, At<PoolObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PoolObject::KeyEquals: r4 the key to compare with; 1 or 0.
-extern "C" REX_FUNC(sub_820FB930) {
+extern "C" GUEST_FUNC(sub_820FB930) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB930)
   const uint32_t source = ctx.r4.u32;
   ctx.r3.u64 = KeyEquals(g, At<PoolObject>(ctx.r3.u32), source) ? 1 : 0;
@@ -2506,46 +2519,46 @@ extern "C" REX_FUNC(sub_820FB930) {
 // --- The pools: r3 the pool set, r4 a pool ---
 
 // ObjectPools::Pool: r4's record.
-extern "C" REX_FUNC(sub_820FB9E0) {
+extern "C" GUEST_FUNC(sub_820FB9E0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FB9E0)
   ctx.r3.u64 = guest::AddressOf(At<ObjectPools>(ctx.r3.u32)->Pool(ctx.r4.u32));
 }
 
 // ObjectPools::Object: pool r4's object r5.
-extern "C" REX_FUNC(sub_820FBFB8) {
+extern "C" GUEST_FUNC(sub_820FBFB8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBFB8)
   ctx.r3.u64 = PoolObjectAddress(At<ObjectPools>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // ObjectPools::Load: pool r4's object r5; returns it.
-extern "C" REX_FUNC(sub_820FBEA0) {
+extern "C" GUEST_FUNC(sub_820FBEA0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBEA0)
   ctx.r3.u64 = LoadObject(g, At<ObjectPools>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // ObjectPools::Acquire: r5 the key's source; the object's index, or -1.
-extern "C" REX_FUNC(sub_820FBDD8) {
+extern "C" GUEST_FUNC(sub_820FBDD8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBDD8)
   const uint32_t pool = ctx.r4.u32, key = ctx.r5.u32;
   ctx.r3.s64 = Acquire(g, At<ObjectPools>(ctx.r3.u32), pool, key);
 }
 
 // ObjectPools::Find: r5 the key; the object's index, or -1.
-extern "C" REX_FUNC(sub_820FBD50) {
+extern "C" GUEST_FUNC(sub_820FBD50) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBD50)
   const uint32_t pool = ctx.r4.u32, key = ctx.r5.u32;
   ctx.r3.s64 = Find(g, At<ObjectPools>(ctx.r3.u32), pool, key);
 }
 
 // ObjectPools::Release: pool r4's object r5; returns the next used object.
-extern "C" REX_FUNC(sub_820FBF08) {
+extern "C" GUEST_FUNC(sub_820FBF08) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBF08)
   const uint32_t pool = ctx.r4.u32, index = ctx.r5.u32;
   ctx.r3.u64 = Release(g, At<ObjectPools>(ctx.r3.u32), pool, index);
 }
 
 // ObjectPools::Init: r4 the pool count, r5 their descriptors.
-extern "C" REX_FUNC(sub_820FBAB8) {
+extern "C" GUEST_FUNC(sub_820FBAB8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBAB8)
   ObjectPools* pools = At<ObjectPools>(ctx.r3.u32);
   const int32_t count = int32_t(ctx.r4.u32);
@@ -2555,14 +2568,14 @@ extern "C" REX_FUNC(sub_820FBAB8) {
 }
 
 // ObjectPools::Shutdown.
-extern "C" REX_FUNC(sub_820FBC98) {
+extern "C" GUEST_FUNC(sub_820FBC98) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820FBC98)
   ShutdownPools(g, At<ObjectPools>(ctx.r3.u32));
 }
 
 // Scenery::MakePoolObject: r3 the pool, r4 the object, r5 its own size, r6
 // its data's, r7 its index; returns the object.
-extern "C" REX_FUNC(sub_820F24C8) {
+extern "C" GUEST_FUNC(sub_820F24C8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F24C8)
   const uint32_t pool = ctx.r3.u32, object = ctx.r4.u32;
   MakePoolObject(g, pool, object, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
@@ -2572,35 +2585,35 @@ extern "C" REX_FUNC(sub_820F24C8) {
 // --- The lists: r3 the manager, r4 the list ---
 
 // SceneryList::Clear.
-extern "C" REX_FUNC(sub_820F1418) {
+extern "C" GUEST_FUNC(sub_820F1418) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1418)
   ListClear(At<SceneryList>(ctx.r4.u32));
 }
 
 // SceneryList::Add: f1 the distance, r6 the area, r7 the model, r8 the
 // mask.
-extern "C" REX_FUNC(sub_820F1718) {
+extern "C" GUEST_FUNC(sub_820F1718) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1718)
   ctx.fpscr.disableFlushMode();
   ListAdd(At<SceneryList>(ctx.r4.u32), ctx.f1.f64, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32);
 }
 
 // SceneryList::Sort: r5 the first item, r6 the last.
-extern "C" REX_FUNC(sub_820F17C0) {
+extern "C" GUEST_FUNC(sub_820F17C0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F17C0)
   ctx.fpscr.disableFlushMode();
   ListSort(At<SceneryList>(ctx.r4.u32), int32_t(ctx.r5.u32), int32_t(ctx.r6.u32));
 }
 
 // SceneryList::LoadAll and Stream: 1 when all are in.
-extern "C" REX_FUNC(sub_820F1428) {
+extern "C" GUEST_FUNC(sub_820F1428) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1428)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   SceneryList* list = At<SceneryList>(ctx.r4.u32);
   ctx.r3.u64 = ListLoadAll(g, manager, list) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_820F1550) {
+extern "C" GUEST_FUNC(sub_820F1550) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1550)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   SceneryList* list = At<SceneryList>(ctx.r4.u32);
@@ -2608,7 +2621,7 @@ extern "C" REX_FUNC(sub_820F1550) {
 }
 
 // Scenery::DrawArea: r3 the manager, r4 the pass, r5 the visible area.
-extern "C" REX_FUNC(sub_820F3A40) {
+extern "C" GUEST_FUNC(sub_820F3A40) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F3A40)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   game::SceneryDrawPass* pass = At<game::SceneryDrawPass>(ctx.r4.u32);
@@ -2616,47 +2629,47 @@ extern "C" REX_FUNC(sub_820F3A40) {
 }
 
 // Scenery::DrawSetLists: r3 the manager, r4 the pass.
-extern "C" REX_FUNC(sub_820F5178) {
+extern "C" GUEST_FUNC(sub_820F5178) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F5178)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   DrawSetLists(g, manager, At<game::SceneryDrawPass>(ctx.r4.u32));
 }
 
 // Scenery::RecordHeadlightProjectors: r4 the pass.
-extern "C" REX_FUNC(sub_820F3398) {
+extern "C" GUEST_FUNC(sub_820F3398) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F3398)
   RecordHeadlightProjectors(g, At<game::SceneryDrawPass>(ctx.r4.u32));
 }
 
 // Scenery::Update: r3 the manager.
-extern "C" REX_FUNC(sub_820F4428) {
+extern "C" GUEST_FUNC(sub_820F4428) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F4428)
   SceneryUpdate(g, At<SceneryManager>(ctx.r3.u32));
 }
 
 // Scenery::CollectAreas and CollectModels: r3 the manager, r4 the view (its
 // player), r5 the viewport.
-extern "C" REX_FUNC(sub_820F2F68) {
+extern "C" GUEST_FUNC(sub_820F2F68) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2F68)
   const uint32_t view = ctx.r4.u32;
   CollectAreas(g, At<SceneryManager>(ctx.r3.u32), view, At<game::Viewport>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_820F31A0) {
+extern "C" GUEST_FUNC(sub_820F31A0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F31A0)
   const uint32_t view = ctx.r4.u32;
   CollectModels(g, At<SceneryManager>(ctx.r3.u32), view, At<game::Viewport>(ctx.r5.u32));
 }
 
 // Scenery::LimitLargeModels: r3 the manager.
-extern "C" REX_FUNC(sub_820F2A68) {
+extern "C" GUEST_FUNC(sub_820F2A68) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2A68)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   LimitLargeModels(manager, KeptModels(manager, DrawDistance()));
 }
 
 // SceneryList::ReleaseUnused.
-extern "C" REX_FUNC(sub_820F1650) {
+extern "C" GUEST_FUNC(sub_820F1650) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1650)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   ListReleaseUnused(g, manager, At<SceneryList>(ctx.r4.u32));
@@ -2666,7 +2679,7 @@ extern "C" REX_FUNC(sub_820F1650) {
 
 // SceneryConfig::ModelAsset: r3 the configuration, r4 the area, r5 the
 // model: the model's asset, or -1.
-extern "C" REX_FUNC(sub_820F13C0) {
+extern "C" GUEST_FUNC(sub_820F13C0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F13C0)
   const int32_t asset =
       ModelAsset(At<SceneryConfiguration>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
@@ -2675,45 +2688,45 @@ extern "C" REX_FUNC(sub_820F13C0) {
 
 // Scenery::PoolSizes: r3 the area counts, r4 the model counts, r5 the five
 // sizes, r6 the configuration.
-extern "C" REX_FUNC(sub_820F1EC0) {
+extern "C" GUEST_FUNC(sub_820F1EC0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1EC0)
   PoolSizes(g, At<u32_be>(ctx.r3.u32), At<u32_be>(ctx.r4.u32), At<u32_be>(ctx.r5.u32),
             At<SceneryConfiguration>(ctx.r6.u32));
 }
 
 // Scenery::AllocPhysical: r3 bytes; returns the block.
-extern "C" REX_FUNC(sub_820F1320) {
+extern "C" GUEST_FUNC(sub_820F1320) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1320)
   ctx.r3.u64 = AllocPhysical(g, ctx.r3.u32);
 }
 
 // Scenery::FreePhysical: r3 the block.
-extern "C" REX_FUNC(sub_820F1378) {
+extern "C" GUEST_FUNC(sub_820F1378) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1378)
   FreePhysical(g, ctx.r3.u32);
 }
 
 // Scenery::ClearGlobal: [0x826B51F4] cleared.
-extern "C" REX_FUNC(sub_820F1310) {
+extern "C" GUEST_FUNC(sub_820F1310) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1310)
   *At<u32_be>(kSceneryGlobal) = 0;
 }
 
 // Scenery::Init: r3 the manager.
-extern "C" REX_FUNC(sub_820F11F0) {
+extern "C" GUEST_FUNC(sub_820F11F0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F11F0)
   InitManager(At<SceneryManager>(ctx.r3.u32));
 }
 
 // Scenery::Create. Its callers read the manager from [0x826B51FC].
-extern "C" REX_FUNC(sub_820F2E58) {
+extern "C" GUEST_FUNC(sub_820F2E58) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2E58)
   SceneryCreate(g);
 }
 
 // Scenery::Setup: r3 the manager, r4 the configuration; returns the
 // visible areas' block.
-extern "C" REX_FUNC(sub_820F2EF0) {
+extern "C" GUEST_FUNC(sub_820F2EF0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2EF0)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   const uint32_t configuration = ctx.r4.u32;
@@ -2721,37 +2734,37 @@ extern "C" REX_FUNC(sub_820F2EF0) {
 }
 
 // Scenery::SetupPools: r3 the manager, r4 the configuration.
-extern "C" REX_FUNC(sub_820F25B0) {
+extern "C" GUEST_FUNC(sub_820F25B0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F25B0)
   SceneryManager* manager = At<SceneryManager>(ctx.r3.u32);
   SetupPools(g, manager, ctx.r4.u32);
 }
 
 // Scenery::StartLoad: r3 the manager.
-extern "C" REX_FUNC(sub_820F1C90) {
+extern "C" GUEST_FUNC(sub_820F1C90) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1C90)
   SceneryStartLoad(g, At<SceneryManager>(ctx.r3.u32));
 }
 
 // Scenery::IsLoaded: r3 the manager; 1 once the course is in.
-extern "C" REX_FUNC(sub_820F1DF8) {
+extern "C" GUEST_FUNC(sub_820F1DF8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1DF8)
   ctx.r3.u64 = SceneryIsLoaded(g, At<SceneryManager>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Scenery::Unload and UnloadPools: r3 the manager.
-extern "C" REX_FUNC(sub_820F2A20) {
+extern "C" GUEST_FUNC(sub_820F2A20) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2A20)
   Unload(g, At<SceneryManager>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820F1BB0) {
+extern "C" GUEST_FUNC(sub_820F1BB0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1BB0)
   UnloadPools(g, At<SceneryManager>(ctx.r3.u32));
 }
 
 // Scenery::Destroy.
-extern "C" REX_FUNC(sub_820F29E0) {
+extern "C" GUEST_FUNC(sub_820F29E0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F29E0)
   SceneryDestroy(g);
 }
@@ -2759,13 +2772,13 @@ extern "C" REX_FUNC(sub_820F29E0) {
 // --- The course set: r3 the set ---
 
 // ModelList::Init: r3 the list, returned.
-extern "C" REX_FUNC(sub_820F18B0) {
+extern "C" GUEST_FUNC(sub_820F18B0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F18B0)
   InitModelList(At<ModelList>(ctx.r3.u32));
 }
 
 // CourseSet::InitParts: r3 the parts, returned.
-extern "C" REX_FUNC(sub_820F20C0) {
+extern "C" GUEST_FUNC(sub_820F20C0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F20C0)
   const uint32_t parts = ctx.r3.u32;
   InitParts(g, At<CourseParts>(parts));
@@ -2774,7 +2787,7 @@ extern "C" REX_FUNC(sub_820F20C0) {
 
 // CourseSet::CourseSet: r4 its own size, r5 its data's, r6 its index;
 // returns it.
-extern "C" REX_FUNC(sub_820F2308) {
+extern "C" GUEST_FUNC(sub_820F2308) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2308)
   const uint32_t set = ctx.r3.u32;
   ConstructCourseSet(g, At<CourseSet>(set), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
@@ -2782,25 +2795,25 @@ extern "C" REX_FUNC(sub_820F2308) {
 }
 
 // CourseSet::Load
-extern "C" REX_FUNC(sub_820F23B0) {
+extern "C" GUEST_FUNC(sub_820F23B0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F23B0)
   LoadCourseSet(g, At<CourseSet>(ctx.r3.u32));
 }
 
 // CourseSet::OnLoaded: the archive's callback, r6 the set.
-extern "C" REX_FUNC(sub_820F2148) {
+extern "C" GUEST_FUNC(sub_820F2148) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2148)
   CourseSetLoaded(g, At<CourseSet>(ctx.r6.u32));
 }
 
 // CourseSet::Parse.
-extern "C" REX_FUNC(sub_820F1900) {
+extern "C" GUEST_FUNC(sub_820F1900) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1900)
   ParseCourseSet(g, At<CourseSet>(ctx.r3.u32));
 }
 
 // CourseSet::Reset: returns the set.
-extern "C" REX_FUNC(sub_820F0FC8) {
+extern "C" GUEST_FUNC(sub_820F0FC8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F0FC8)
   const uint32_t set = ctx.r3.u32;
   ResetCourseSet(g, At<CourseSet>(set));
@@ -2810,13 +2823,13 @@ extern "C" REX_FUNC(sub_820F0FC8) {
 // --- The areas' lights and models ---
 
 // AreaLights::Load: r3 the lights.
-extern "C" REX_FUNC(sub_820F2188) {
+extern "C" GUEST_FUNC(sub_820F2188) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2188)
   LoadAreaLights(g, At<AreaLights>(ctx.r3.u32));
 }
 
 // AreaLights::OnLoaded: the archive's callback, r6 the lights.
-extern "C" REX_FUNC(sub_820F1AC0) {
+extern "C" GUEST_FUNC(sub_820F1AC0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1AC0)
   AreaLights* lights = At<AreaLights>(ctx.r6.u32);
   ParseAreaLights(lights);
@@ -2824,14 +2837,14 @@ extern "C" REX_FUNC(sub_820F1AC0) {
 }
 
 // AreaLights::Parse: r3 the lights.
-extern "C" REX_FUNC(sub_820F1050) {
+extern "C" GUEST_FUNC(sub_820F1050) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1050)
   ParseAreaLights(At<AreaLights>(ctx.r3.u32));
 }
 
 // AreaModel::AreaModel: r4 its own size, r5 its data's, r6 its index;
 // returns it.
-extern "C" REX_FUNC(sub_820F1AF8) {
+extern "C" GUEST_FUNC(sub_820F1AF8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1AF8)
   const uint32_t area = ctx.r3.u32;
   ConstructAreaModel(g, At<AreaModel>(area), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
@@ -2839,13 +2852,13 @@ extern "C" REX_FUNC(sub_820F1AF8) {
 }
 
 // AreaModel::Load: r3 the area model.
-extern "C" REX_FUNC(sub_820F2250) {
+extern "C" GUEST_FUNC(sub_820F2250) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F2250)
   LoadAreaModel(g, At<AreaModel>(ctx.r3.u32));
 }
 
 // AreaModel::OnLoaded: the archive's callback, r6 the area model.
-extern "C" REX_FUNC(sub_820F1B78) {
+extern "C" GUEST_FUNC(sub_820F1B78) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1B78)
   AreaModel* area = At<AreaModel>(ctx.r6.u32);
   ParseAreaModel(g, area);
@@ -2853,13 +2866,13 @@ extern "C" REX_FUNC(sub_820F1B78) {
 }
 
 // AreaModel::Parse: r3 the area model.
-extern "C" REX_FUNC(sub_820F10E8) {
+extern "C" GUEST_FUNC(sub_820F10E8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F10E8)
   ParseAreaModel(g, At<AreaModel>(ctx.r3.u32));
 }
 
 // AreaModel::Reset: returns the area model.
-extern "C" REX_FUNC(sub_820F1188) {
+extern "C" GUEST_FUNC(sub_820F1188) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1188)
   const uint32_t area = ctx.r3.u32;
   ResetAreaModel(g, At<AreaModel>(area));
@@ -2868,12 +2881,12 @@ extern "C" REX_FUNC(sub_820F1188) {
 
 // SceneryModel's deleting destructor (vtable slot 0): r3 the model, r4 the
 // flags; returns it.
-extern "C" REX_FUNC(sub_820F1098) {
+extern "C" GUEST_FUNC(sub_820F1098) {
   SBX_COURSE_SCENERY_FALLBACK(sub_820F1098)
   const uint32_t model = ctx.r3.u32, flags = ctx.r4.u32;
   game::ModelDestruct(g, At<Model>(model));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, model);  // operator delete
+    game::memory::OperatorDelete(g, model);  // operator delete
   }
   ctx.r3.u64 = model;
 }
@@ -2881,44 +2894,31 @@ extern "C" REX_FUNC(sub_820F1098) {
 // --- Texture animations ---
 
 // Animation::Advance
-extern "C" REX_FUNC(sub_82145350) {
+extern "C" GUEST_FUNC(sub_82145350) {
   SBX_COURSE_SCENERY_FALLBACK(sub_82145350)
   AdvanceAnimation(At<Animation>(ctx.r3.u32));
 }
 
 // AnimationSet::Advance
-extern "C" REX_FUNC(sub_821453B0) {
+extern "C" GUEST_FUNC(sub_821453B0) {
   SBX_COURSE_SCENERY_FALLBACK(sub_821453B0)
   AdvanceAnimations(At<AnimationSet>(ctx.r3.u32));
 }
 
 // AnimationSet::FindByTexture: r4 the texture.
-extern "C" REX_FUNC(sub_821452C8) {
+extern "C" GUEST_FUNC(sub_821452C8) {
   SBX_COURSE_SCENERY_FALLBACK(sub_821452C8)
-  ctx.r3.s64 = FindAnimationByTexture(At<AnimationSet>(ctx.r3.u32), ctx.r4.u32);
+  ctx.r3.s64 = game::FindAnimationByTexture(At<AnimationSet>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// Scenery::Draw (sub_820F5F48): r3 the manager. Called from the frame
-// state diff's wrapper (debug/frame_state_diff.cpp).
-void hooks::NativeCourseScenery_Draw(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820F5F48(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  DrawScenery(g, At<SceneryManager>(ctx.r3.u32));
-}
+// Scenery::Draw (sub_820F5F48). Called from the frame state diff's wrapper
+// (debug/frame_state_diff.cpp).
+void game::SceneryDraw(Guest& g, SceneryManager* manager) { DrawScenery(g, manager); }
 
-// TextureAnimations::Advance (sub_820F1038): r3 the course set. Called from
-// subtick's override (subtick/per_frame_logic.cpp), which skips it on
-// render-only passes.
-void hooks::NativeCourseScenery_AdvanceTextureAnimations(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820F1038(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  AnimationSet* animations = At<CourseSet>(ctx.r3.u32)->parts.animations;
+// TextureAnimations::Advance (sub_820F1038). Called from subtick's wrapper
+// (subtick/per_frame_logic.cpp), which skips it on render-only passes.
+void game::TextureAnimationsAdvance(CourseSet* set) {
+  AnimationSet* animations = set->parts.animations;
   if (animations != nullptr) {
     AdvanceAnimations(animations);
   }

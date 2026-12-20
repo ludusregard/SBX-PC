@@ -1,5 +1,5 @@
 // Race overlays' launch shapes, the screen sprite's record and draw and the
-// opponent marker's record (--native_race_overlays).
+// opponent marker's record.
 //
 // An effect's particles start in a shape around the emitter (a cube's edges,
 // faces or volume, a sphere's surface or volume, a square's edges or area, a
@@ -10,6 +10,7 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/command_list.h"
 #include "game/math.h"
 #include "game/matrix_math.h"
@@ -17,14 +18,13 @@
 #include "game/race_overlays.h"
 #include "game/render_services.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "game/sprites.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 
-SBX_SETTING_DECLARE(bool, native_race_overlays);
 
 namespace game {
 namespace {
@@ -104,12 +104,12 @@ void Offset(Vector* position, const Vector& offset) {
 // cos and sin (sub_8258E218, sub_8258E140): the C runtime's.
 double Cosine(Guest& g, double angle) {
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E218);
+  g.ctx.f1.f64 = crt::Cos(g, g.ctx.f1.f64);
   return g.ctx.f1.f64;
 }
 double Sine(Guest& g, double angle) {
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E140);
+  g.ctx.f1.f64 = crt::Sin(g, g.ctx.f1.f64);
   return g.ctx.f1.f64;
 }
 
@@ -491,7 +491,7 @@ void RecordWorldMarker(Guest& g, Marker* marker, uint32_t pass_index, CameraPass
     StoreVector(&up, ScaledTo(g, up_axis, state.unknown_100));
   }
 
-  g.Call(sub_8211ED20, sprite);  // Sprite::Reset
+  SpriteReset(AddressOf(sprite));
   ScalarFloats(g);
   const float right_x = float(right.x) * kHalf, right_y = float(right.y) * kHalf,
               right_z = float(right.z) * kHalf;
@@ -530,8 +530,8 @@ void RecordWorldMarker(Guest& g, Marker* marker, uint32_t pass_index, CameraPass
   sprite->texture = MarkerTexture(marker);
   sprite->render_mode = 1;
   // The layer is picked by the pass index (as the original passes it).
-  const uint32_t layer = g.Call(sub_82126038, marker, pass_index);  // Overlay::LayerFor
-  g.Call(sub_82128CF8, sprite, pass, layer);                       // Sprite::Draw
+  const uint32_t layer = OverlayLayerFor(pass_index);
+  SpriteDraw(g, AddressOf(sprite), AddressOf(pass), layer);
 }
 
 // A flat direction (y 0) from `from` to `to`, w 1.
@@ -568,14 +568,7 @@ void RecordScreenMarker(Guest& g, Marker* marker, CameraPass* pass) {
   if (length == kZero) {
     facing = FlatDirection(marker->camera_position, pass->eye);
   }
-  // Vector::AngleBetween takes each vector in two registers.
-  const auto high_low = [](const f32_be& high, const f32_be& low) {
-    return (uint64_t(std::bit_cast<uint32_t>(float(high))) << 32) |
-           std::bit_cast<uint32_t>(float(low));
-  };
-  g.Call(sub_821260E0, marker, high_low(to_marker.x, to_marker.y), high_low(to_marker.z, to_marker.w),
-         high_low(facing.x, facing.y), high_low(facing.z, facing.w));
-  const double angle = g.ctx.f1.f64;
+  const double angle = double(VectorAngleBetween(g, to_marker, facing));
   ScalarFloats(g);
   float shift = float(kHalfTurnDegrees - angle) * kPerQuarterTurn * width * kHalf;
   if (TruncateToInt32(angle) < 0) {
@@ -615,6 +608,8 @@ void RecordScreenMarker(Guest& g, Marker* marker, CameraPass* pass) {
   ScreenSpriteRecord(g, &sprite, kScreenMarkerLayer);  // ScreenSprite::Draw (not hidden)
 }
 
+}  // namespace
+
 // Marker::Record (sub_8212BDA0, vtable slot 7): while shown with an alpha
 // above 0 (not NaN), mode 1 (+288) a world quad, mode 0 a screen pointer.
 // The original builds its sprites on a 640-byte frame; Vector::AngleBetween
@@ -636,7 +631,6 @@ void MarkerRecord(Guest& g, Marker* marker, uint32_t pass_index) {
   }
 }
 
-}  // namespace
 }  // namespace game
 
 namespace {
@@ -647,102 +641,90 @@ using game::Vector;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_overlays); }
 
 }  // namespace
 
 #define SBX_LAUNCH_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!On()) {                    \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }                               \
+  GUEST_FUNC_PROLOGUE();          \
   Guest g(ctx, base);
 
 // The shapes (the table's entries): r3 the effect's frame, r4 its launch
 // settings, r5 the position, r6 the velocity out, r7 nonzero in world space.
 
 // LaunchAlong: r4 the settings, r6 the velocity out, r7 the direction.
-extern "C" REX_FUNC(sub_82126C10) {
+extern "C" GUEST_FUNC(sub_82126C10) {
   SBX_LAUNCH_FALLBACK(sub_82126C10)
   game::LaunchAlong(g, At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r6.u32), At<Vector>(ctx.r7.u32));
 }
 
-extern "C" REX_FUNC(sub_82126D10) {
+extern "C" GUEST_FUNC(sub_82126D10) {
   SBX_LAUNCH_FALLBACK(sub_82126D10)
   game::LaunchFromPoint(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r6.u32), ctx.r7.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_82126EA8) {
+extern "C" GUEST_FUNC(sub_82126EA8) {
   SBX_LAUNCH_FALLBACK(sub_82126EA8)
   game::LaunchTilted(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r6.u32), ctx.r7.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_82127040) {
+extern "C" GUEST_FUNC(sub_82127040) {
   SBX_LAUNCH_FALLBACK(sub_82127040)
   game::LaunchFromCubeEdge(g, At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_821271C8) {
+extern "C" GUEST_FUNC(sub_821271C8) {
   SBX_LAUNCH_FALLBACK(sub_821271C8)
   game::LaunchFromCubeFace(g, At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_82127348) {
+extern "C" GUEST_FUNC(sub_82127348) {
   SBX_LAUNCH_FALLBACK(sub_82127348)
   game::LaunchFromCube(g, At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_82127428) {
+extern "C" GUEST_FUNC(sub_82127428) {
   SBX_LAUNCH_FALLBACK(sub_82127428)
   game::LaunchFromSphereSurface(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_821275E0) {
+extern "C" GUEST_FUNC(sub_821275E0) {
   SBX_LAUNCH_FALLBACK(sub_821275E0)
   game::LaunchFromSphere(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_821277B0) {
+extern "C" GUEST_FUNC(sub_821277B0) {
   SBX_LAUNCH_FALLBACK(sub_821277B0)
   game::LaunchFromSquareEdge(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32), ctx.r7.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_821278D8) {
+extern "C" GUEST_FUNC(sub_821278D8) {
   SBX_LAUNCH_FALLBACK(sub_821278D8)
   game::LaunchFromSquare(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32), ctx.r7.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_821279C8) {
+extern "C" GUEST_FUNC(sub_821279C8) {
   SBX_LAUNCH_FALLBACK(sub_821279C8)
   game::LaunchFromCircleEdge(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32), ctx.r7.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_82127AD0) {
+extern "C" GUEST_FUNC(sub_82127AD0) {
   SBX_LAUNCH_FALLBACK(sub_82127AD0)
   game::LaunchFromCircle(g, At<Matrix>(ctx.r3.u32), At<LaunchParameters>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32), ctx.r7.u32 != 0);
 }
 
 // ScreenSprite::Record: r3 the sprite, r5 the layer.
-extern "C" REX_FUNC(sub_821288D0) {
+extern "C" GUEST_FUNC(sub_821288D0) {
   SBX_LAUNCH_FALLBACK(sub_821288D0)
   game::ScreenSpriteRecord(g, At<game::ScreenSprite>(ctx.r3.u32), ctx.r5.u32);
 }
 
 // ScreenSprite::Draw: the record unless the sprite is hidden; r3 the
 // sprite, r5 the layer.
-extern "C" REX_FUNC(sub_82128CE0) {
+extern "C" GUEST_FUNC(sub_82128CE0) {
   SBX_LAUNCH_FALLBACK(sub_82128CE0)
   const game::ScreenSprite* sprite = At<game::ScreenSprite>(ctx.r3.u32);
   if (int32_t(uint32_t(sprite->hidden)) != 0) {
     return;
   }
   game::ScreenSpriteRecord(g, sprite, ctx.r5.u32);
-}
-
-// Marker::Record's original work, for subtick/per_frame_logic.cpp's wrapper:
-// r3 the marker, r4 the camera pass index.
-void hooks::NativeRaceOverlays_MarkerRecord(PPCContext& ctx, uint8_t* base) {
-  SBX_LAUNCH_FALLBACK(sub_8212BDA0)
-  game::MarkerRecord(g, At<game::Marker>(ctx.r3.u32), ctx.r4.u32);
 }

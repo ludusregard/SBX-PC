@@ -52,6 +52,16 @@ GUEST_OFFSET(TrackZones, zones, 1036);
 constexpr uint32_t kTrackZones = 0x8280F1F4;  // Holds the zones' owner.
 
 void TrackZonesDestroy(guest::Guest& g);  // sub_822888E8
+void TrackZonesCreate(guest::Guest& g);   // sub_8228BB70
+// TrackZones::Update (sub_82289118): each zone's virtual Update.
+void TrackZonesUpdate(guest::Guest& g, TrackZones* zones);
+// TrackZones::IsInside (sub_822891B8): the zone's virtual IsInside's answer.
+uint32_t TrackZonesIsInside(guest::Guest& g, TrackZones* zones, uint32_t zone);
+// RouteRange::InitAt (sub_820FE090): from `start`, no end yet; Exclude
+// (sub_820FE988): a section that doesn't count; UpdateCrossing (sub_820FE9B8).
+void RouteRangeInitAt(RouteRange* range, const RoutePoint* start);
+void RouteRangeExclude(RouteRange* range, int32_t section);
+bool RouteRangeUpdateCrossing(guest::Guest& g, RouteRange* range, const RoutePoint* point);
 void RouteRangeAddBranch(RouteRange* range, int32_t section);
 void RouteRangeInit(RouteRange* range, RoutePoint start, RoutePoint end);
 uint32_t RacerVehicle(guest::Guest& g, uint32_t number);

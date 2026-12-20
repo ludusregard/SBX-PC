@@ -1,19 +1,37 @@
 // The title screen, its loading screen and the title mode, and the helpers
-// the front end's screens share (--native_front_end).
+// the front end's screens share.
 
+#include "game/archive.h"
+#include "game/career.h"
 #include "game/front_end_screens.h"
+#include "game/title_screen.h"
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
 #include "game/game_modes.h"
 #include "game/input.h"
+#include "game/memory.h"
+#include "game/menu.h"
+#include "game/menu_sounds.h"
 #include "game/mode_tick.h"
 #include "game/options_load_save.h"
 #include "game/car_spec.h"
 #include "game/data_tables.h"
+#include "game/race_overlays.h"
+#include "game/race_screens.h"
 #include "game/race_setup.h"
+#include "game/save_data.h"
 #include "game/strings.h"
-#include "hooks/native_calls.h"
+#include "game/type2_screens.h"
+#include "game/ui_movie_nodes.h"
+#include "hooks/intro_movie.h"
+#include "game/car_dealer.h"
+#include "game/career.h"
+#include "game/ui_movie_text.h"
+#include "hooks/autosave.h"
+#include "hooks/title_screen.h"
+#include "hooks/unlock_cut_cars.h"
+#include "subtick/game_messages.h"
 
 #include <algorithm>
 #include <bit>
@@ -21,8 +39,6 @@
 #include <cstring>
 #include <iterator>
 
-SBX_SETTING_BOOL(native_front_end, true, "Overrides", "Menus",
-                 "Front end: title, save, user info, achievements and options screens.");
 
 namespace game {
 
@@ -71,23 +87,22 @@ void HidePage(ScreenPages* pages) { ShowPage(pages, kNoPage); }
 void InitMenuList(Guest& g, MenuList* list, uint32_t count, uint32_t shown, uint32_t r6) {
   // Down, up, left, right, accept, cancel.
   guest::StackFrame frame(g.ctx, 96);
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
-  g.Call(sub_82209868, list, count, shown, r6, uint32_t(kMenuDown), uint32_t(kMenuUp),
-         uint32_t(kMenuLeft), uint32_t(kMenuRight));  // MenuList::Init
+  InitMenuList(g, list, count, shown, r6,
+               {uint32_t(kMenuDown), uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight),
+                uint32_t(kMenuAccept), uint32_t(kMenuCancel)});  // MenuList::Init
 }
 
-void PlayMenuSound(Guest& g, uint32_t sound) { g.Call(sub_82110318, sound); }
+void PlayMenuSound(Guest& g, uint32_t sound) { PlayMenuCue(g, sound); }
 
 uint32_t AllocPages(Guest& g, uint32_t bytes) {
   constexpr uint32_t kMemCommit = 0x1000;
   constexpr uint32_t kPageReadWrite = 4;
-  return g.Call(sub_82292DD8, 0u, bytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  return memory::AllocateVirtual(g, 0u, bytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
 }
 
 void FreePages(Guest& g, uint32_t address) {
   constexpr uint32_t kMemRelease = 0x8000;
-  g.Call(sub_82292D70, address, 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, address, 0u, kMemRelease);  // VirtualFree
 }
 
 }  // namespace game
@@ -127,7 +142,6 @@ using guest::Element;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_front_end); }
 
 u32_be& Global(uint32_t address) { return *At<u32_be>(address); }
 
@@ -242,7 +256,7 @@ void DebugPage(Guest& g, int32_t index) {
 
 // TitleLoad::WaitForArchive (page 5): once the archive's queue is empty.
 void WaitForArchive(Guest& g) {
-  if (g.Call(sub_8209D8D0) == 0) {  // Archive::QueueLength
+  if (game::ArchiveQueueLength(g) == 0) {  // Archive::QueueLength
     LoadData()->page = kPagePostClose;
   }
 }
@@ -257,8 +271,7 @@ void CreateTitleLoad(Guest& g, FrontEndScreen* screen) {
 
 // TitleLoad::Start (state 4): the boot data's load, and the logo.
 void StartTitleLoad(Guest& g) {
-  constexpr uint32_t kBootData = 0x826B5840;
-  g.Call(sub_821067A0, Global(kBootData));  // BootData::Load
+  game::LoadBootData(g);  // BootData::Load (of the boot data at 0x826B5840)
   LoadData()->ticks = 0;
   LoadData()->page = game::kNoPage;
   LoadData()->transition = kTitleLoadLogo;
@@ -294,7 +307,7 @@ void UpdateTitleLoad(Guest& g) {
     return;
   }
   if (transition == kTitleLoadLogo) {
-    g.Call(sub_8221EC18, &data->started);  // TitleLoad::PlayLogo, wrapped by intro_movie.cpp
+    hooks::SplashRun(g, AddressOf(&data->started));  // TitleLoad::PlayLogo, wrapped by intro_movie.cpp
   } else if (transition >= 0 && transition <= kLastDebugStep) {
     DebugStep(transition, &data->started);
   }
@@ -324,37 +337,33 @@ void game::InitTitleLoad(Guest& g, FrontEndScreen* screen) {
 }
 
 #define SBX_FRONT_END_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // TitleLoad::Destroy
-extern "C" REX_FUNC(sub_8221DFB8) {
+extern "C" GUEST_FUNC(sub_8221DFB8) {
   SBX_FRONT_END_FALLBACK(sub_8221DFB8)
   game::FreePages(g, Global(game::kTitleLoadData));
   Global(game::kTitleLoadData) = 0;
 }
 
 // TitleLoad::OpenMovie
-extern "C" REX_FUNC(sub_8221E000) {
+extern "C" GUEST_FUNC(sub_8221E000) {
   SBX_FRONT_END_FALLBACK(sub_8221E000)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::kTitleLoadMovie, kTitleLoadAsset);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::kTitleLoadMovie, kTitleLoadAsset);
 }
 
 // TitleLoad::WaitForArchive
-extern "C" REX_FUNC(sub_8221E010) {
+extern "C" GUEST_FUNC(sub_8221E010) {
   SBX_FRONT_END_FALLBACK(sub_8221E010)
   WaitForArchive(g);
 }
 
 // TitleLoad::DebugStep0 to 11
 #define SBX_TITLE_DEBUG_STEP(address, index)                \
-  extern "C" REX_FUNC(sub_##address) {                      \
+  extern "C" GUEST_FUNC(sub_##address) {                    \
     SBX_FRONT_END_FALLBACK(sub_##address)                   \
-    DebugStep(index, At<u32_be>(ctx.r3.u32));                \
+    DebugStep(index, At<u32_be>(ctx.r3.u32));               \
   }
 SBX_TITLE_DEBUG_STEP(8221E048, 0)
 SBX_TITLE_DEBUG_STEP(8221E0D0, 1)
@@ -370,26 +379,26 @@ SBX_TITLE_DEBUG_STEP(8221E5D0, 10)
 SBX_TITLE_DEBUG_STEP(8221E660, 11)
 
 // TitleLoad::Create
-extern "C" REX_FUNC(sub_8221E6F8) {
+extern "C" GUEST_FUNC(sub_8221E6F8) {
   SBX_FRONT_END_FALLBACK(sub_8221E6F8)
   CreateTitleLoad(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // TitleLoad::WaitForMovie
-extern "C" REX_FUNC(sub_8221E768) {
+extern "C" GUEST_FUNC(sub_8221E768) {
   SBX_FRONT_END_FALLBACK(sub_8221E768)
   WaitForMovie(At<FrontEndScreen>(ctx.r3.u32), game::kTitleLoadMovie);
 }
 
 // TitleLoad::Start
-extern "C" REX_FUNC(sub_8221E7D8) {
+extern "C" GUEST_FUNC(sub_8221E7D8) {
   SBX_FRONT_END_FALLBACK(sub_8221E7D8)
   StartTitleLoad(g);
 }
 
 // TitleLoad::DebugPage0 to 3
 #define SBX_TITLE_DEBUG_PAGE(address, index) \
-  extern "C" REX_FUNC(sub_##address) {       \
+  extern "C" GUEST_FUNC(sub_##address) {     \
     SBX_FRONT_END_FALLBACK(sub_##address)    \
     DebugPage(g, index);                     \
   }
@@ -399,44 +408,44 @@ SBX_TITLE_DEBUG_PAGE(8221E938, 2)
 SBX_TITLE_DEBUG_PAGE(8221E9C0, 3)
 
 // TitleLoad::Unload
-extern "C" REX_FUNC(sub_8221EA48) {
+extern "C" GUEST_FUNC(sub_8221EA48) {
   SBX_FRONT_END_FALLBACK(sub_8221EA48)
   UnloadMovie(g, At<FrontEndScreen>(ctx.r3.u32), game::kTitleLoadMovie);
 }
 
 // TitleLoad::OpenTitle
-extern "C" REX_FUNC(sub_8221EAB0) {
+extern "C" GUEST_FUNC(sub_8221EAB0) {
   SBX_FRONT_END_FALLBACK(sub_8221EAB0)
   OpenTitle(At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // TitleLoad::Leave
-extern "C" REX_FUNC(sub_8221EB18) {
+extern "C" GUEST_FUNC(sub_8221EB18) {
   SBX_FRONT_END_FALLBACK(sub_8221EB18)
   LeaveScreen(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32),
               game::kTitleLoadMovie);
 }
 
 // TitleLoad::PostClose
-extern "C" REX_FUNC(sub_8221EBC8) {
+extern "C" GUEST_FUNC(sub_8221EBC8) {
   SBX_FRONT_END_FALLBACK(sub_8221EBC8)
   game::QueueMessage(At<MessageDispatcher>(ctx.r3.u32), ScreenMessage::kLeave);
 }
 
 // TitleLoad::Draw
-extern "C" REX_FUNC(sub_8221ECD0) {
+extern "C" GUEST_FUNC(sub_8221ECD0) {
   SBX_FRONT_END_FALLBACK(sub_8221ECD0)
   DrawTitleLoad(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // TitleLoad::Update
-extern "C" REX_FUNC(sub_8221ED60) {
+extern "C" GUEST_FUNC(sub_8221ED60) {
   SBX_FRONT_END_FALLBACK(sub_8221ED60)
   UpdateTitleLoad(g);
 }
 
 // TitleLoad::Init
-extern "C" REX_FUNC(sub_8221EE58) {
+extern "C" GUEST_FUNC(sub_8221EE58) {
   SBX_FRONT_END_FALLBACK(sub_8221EE58)
   game::InitTitleLoad(g, At<FrontEndScreen>(ctx.r3.u32));
 }
@@ -540,12 +549,12 @@ void SetSelection(MenuList* list, uint32_t row) {
 float RowY(int32_t row) { return float(int32_t(row * 40)); }
 
 // sub_8228CDD0: the player's storage check.
-bool SaveDeviceReady(Guest& g) { return g.Call(sub_8228CDD0, 0u) != 0; }
+bool SaveDeviceReady(Guest& g) { return hooks::SaveGameDeviceState(g, 0u) != 0; }
 
 // Pad::IsConnected (sub_8209F478) for the second player's pad.
 bool SecondPadConnected(Guest& g) {
   const uint32_t entry = At<u32_be>(game::kPlayerEntryIndex)[1];
-  return g.Call(sub_8209F478, Element<game::ActionMapperEntry>(game::kMapperEntries, entry)) != 0;
+  return game::PadIsConnected(g, Element<game::ActionMapperEntry>(game::kMapperEntries, entry));
 }
 
 // A grayed row picked: the flash played to its end at once.
@@ -646,7 +655,7 @@ void SetUp(Guest& g) {
 bool Intro(Guest& g, u32_be* started) {
   UiMovie* movie = Movie();
   if (*started == 0) {
-    g.Call(sub_8221F7A8);  // TitleScreen::ResetPlayer
+    game::ResetTitlePlayer(g);  // TitleScreen::ResetPlayer
     game::PlayNamed(g, movie, kAnimIntro);
     *started = 1;
   }
@@ -667,7 +676,7 @@ bool AfterPressStart(Guest& g, u32_be* started) {
   UiMovie* movie = Movie();
   if (*started == 0) {
     game::FinishNamed(g, movie, Selection(g) + kAnimMainRow);
-    g.Call(sub_8221F7A8);  // TitleScreen::ResetPlayer
+    game::ResetTitlePlayer(g);  // TitleScreen::ResetPlayer
     game::PlayNamed(g, movie, kAnimAfterPressStart);
     *started = 1;
   }
@@ -923,7 +932,7 @@ bool MoveMenu4Cursor(Guest& g, u32_be* started) {
   return true;
 }
 
-bool LeaveFade(Guest& g, u32_be* started) { return g.Call(sub_82220B28, started) != 0; }
+bool LeaveFade(Guest& g, u32_be* started) { return game::Type2HubFadeOut(g, started); }
 
 constexpr game::TransitionStep kTitleSteps[] = {
     Intro,           PressStartLoop,   AfterPressStart,  LeavePressStart, ShowMainMenu,
@@ -1001,19 +1010,19 @@ void CareerMenuPage(Guest& g) {
     }
     game::SaveData* save = game::SaveDataOf(0);
     if (row == 0) {
-      g.Call(sub_82113D28, save);  // SaveData::ClearProgress
-      g.Call(sub_82113FB0, save);  // SaveData::NewGame, wrapped by unlock_cut_cars.cpp
+      game::ClearProgress(*save);  // SaveData::ClearProgress
+      hooks::CutCars_NewGame(g, save);  // SaveData::NewGame, wrapped by unlock_cut_cars.cpp
     } else if (row == 1) {
-      g.Call(sub_82111598, save);  // PlayTime::Mark
+      PlayTimeMark(save);
     } else {
-      g.Call(sub_82114278, save);  // wrapped by unlock_cut_cars.cpp
-      g.Call(sub_82115E40, save);
-      g.Call(sub_82116C58, save);
+      hooks::CutCars_NewGameKeepCars(g, save);  // wrapped by unlock_cut_cars.cpp
+      game::CareerPickFromCar(save);
+      game::CareerNextDay(g, save);
     }
     game::StartTransition(Pages(), kLeaveFade, game::kNoPage, kPageLeave);
     game::PlayMenuSound(g, kSoundAccept);
     if (row == 2) {
-      g.Call(sub_8217EBD8);
+      game::CarDealerStartFirstRace(g);
     }
     return;
   }
@@ -1025,10 +1034,10 @@ void CareerMenuPage(Guest& g) {
 
 // TitleScreen::Menu4 (page 4)
 void Menu4Page(Guest& g) {
-  g.Call(sub_82184468, Cursor());  // MenuCursor::Update
-  if (g.Call(sub_821843C8, Cursor(), uint32_t(game::kMenuAccept)) != 0) {  // MenuCursor::Pressed
+  game::MenuCursorUpdate(g, Cursor());  // MenuCursor::Update
+  if (game::MenuCursorPressed(g, Cursor(), uint32_t(game::kMenuAccept))) {  // MenuCursor::Pressed
     game::StartTransition(Pages(), kLeaveFade, game::kNoPage, kPageLeave);
-  } else if (g.Call(sub_821843C8, Cursor(), uint32_t(game::kMenuCancel)) != 0) {
+  } else if (game::MenuCursorPressed(g, Cursor(), uint32_t(game::kMenuCancel))) {
     game::StartTransition(Pages(), kBackFromMenu4, game::kNoPage, kPageMainMenu);
   } else if (int32_t(Cursor()->moved) != 0) {
     game::StartTransition(Pages(), kMoveMenu4Cursor, game::kNoPage, kPageMenu4);
@@ -1051,7 +1060,7 @@ void LeavePage(FrontEndScreen* screen, MessageDispatcher* dispatcher) {
 void DrawTitle(Guest& g, MessageDispatcher* dispatcher, FrontEndScreen* screen) {
   switch (Pages()->page) {
     case kPagePressStart:
-      g.Call(sub_8221FC48, dispatcher, screen);  // TitleScreen::Update, wrapped
+      hooks::TitleScreenUpdate(g, guest::AddressOf(dispatcher), guest::AddressOf(screen));  // TitleScreen::Update, wrapped
       break;
     case kPageLoadGameData:
       LoadGameDataPage(dispatcher);
@@ -1121,7 +1130,7 @@ void DestroyTitle(Guest& g, FrontEndScreen* screen) {
   } else if (choice < 6 || choice == 8) {
     screen->machine.state = kStateByChoice[choice];
   }
-  g.Call(sub_82209958, List());  // MenuList::Release
+  game::ReleaseMenuList(g, List());  // MenuList::Release
   game::FreePages(g, Global(game::kTitlePages));
   game::FreePages(g, Global(game::kTitleMenuList));
   game::FreePages(g, Global(game::kTitleCursor));
@@ -1146,7 +1155,7 @@ void StartTitle(Guest& g) {
   u32_be* bank = At<u32_be>(frame.Local(84));
   *cue = 1;
   *bank = 1;
-  g.Call(sub_82173710, bank, cue);  // Sound::Play
+  game::PlaySoundCue(g, bank, cue);   // Sound::Play
   constexpr int32_t kFadePasses = 5;  // 0x82001BE4
   game::ScreenFadesFadeIn(kFadePasses, 0, 0, 0, 0);
 }
@@ -1229,36 +1238,36 @@ void game::InitTitleScreen(Guest& g, FrontEndScreen* screen) {
 }
 
 // Players::AssignController
-extern "C" REX_FUNC(sub_8209F7B0) {
+extern "C" GUEST_FUNC(sub_8209F7B0) {
   SBX_FRONT_END_FALLBACK(sub_8209F7B0)
   game::AssignController(ctx.r3.u32, ctx.r4.u32);
 }
 
 // TitleScreen::OpenMovie
-extern "C" REX_FUNC(sub_8221F438) {
+extern "C" GUEST_FUNC(sub_8221F438) {
   SBX_FRONT_END_FALLBACK(sub_8221F438)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::kTitleMovie, kTitleAsset);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::kTitleMovie, kTitleAsset);
 }
 
 // TitleScreen::OnGameDataLoaded
-extern "C" REX_FUNC(sub_8221F448) {
+extern "C" GUEST_FUNC(sub_8221F448) {
   SBX_FRONT_END_FALLBACK(sub_8221F448)
   OnGameDataLoaded();
 }
 
 // TitleScreen::OnControllerPicked
-extern "C" REX_FUNC(sub_8221F488) {
+extern "C" GUEST_FUNC(sub_8221F488) {
   SBX_FRONT_END_FALLBACK(sub_8221F488)
   OnControllerPicked(g);
 }
 
 // TitleScreen::OnInterrupt and OnResume
-extern "C" REX_FUNC(sub_8221F520) {
+extern "C" GUEST_FUNC(sub_8221F520) {
   SBX_FRONT_END_FALLBACK(sub_8221F520)
   Data()->interrupted = 1;
 }
 
-extern "C" REX_FUNC(sub_8221F538) {
+extern "C" GUEST_FUNC(sub_8221F538) {
   SBX_FRONT_END_FALLBACK(sub_8221F538)
   Data()->interrupted = 0;
   constexpr uint32_t kPlayerFlags = 0x826AA820;
@@ -1268,44 +1277,44 @@ extern "C" REX_FUNC(sub_8221F538) {
 }
 
 // TitleScreen::CareerMenu
-extern "C" REX_FUNC(sub_8221F568) {
+extern "C" GUEST_FUNC(sub_8221F568) {
   SBX_FRONT_END_FALLBACK(sub_8221F568)
   CareerMenuPage(g);
 }
 
 // TitleScreen::Create
-extern "C" REX_FUNC(sub_8221F840) {
+extern "C" GUEST_FUNC(sub_8221F840) {
   SBX_FRONT_END_FALLBACK(sub_8221F840)
   CreateTitle(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // TitleScreen::Destroy
-extern "C" REX_FUNC(sub_8221F968) {
+extern "C" GUEST_FUNC(sub_8221F968) {
   SBX_FRONT_END_FALLBACK(sub_8221F968)
   DestroyTitle(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // TitleScreen::WaitForMovie
-extern "C" REX_FUNC(sub_8221FA70) {
+extern "C" GUEST_FUNC(sub_8221FA70) {
   SBX_FRONT_END_FALLBACK(sub_8221FA70)
   WaitForMovie(At<FrontEndScreen>(ctx.r3.u32), game::kTitleMovie);
 }
 
 // TitleScreen::Menu4
-extern "C" REX_FUNC(sub_8221FE20) {
+extern "C" GUEST_FUNC(sub_8221FE20) {
   SBX_FRONT_END_FALLBACK(sub_8221FE20)
   Menu4Page(g);
 }
 
 // TitleScreen::Unload
-extern "C" REX_FUNC(sub_8221FF78) {
+extern "C" GUEST_FUNC(sub_8221FF78) {
   SBX_FRONT_END_FALLBACK(sub_8221FF78)
   UnloadMovie(g, At<FrontEndScreen>(ctx.r3.u32), game::kTitleMovie);
 }
 
 // TitleScreen::OpenNext (state 8, message 3): the sixth row's mode asks for
 // its own message first.
-extern "C" REX_FUNC(sub_8221FFE0) {
+extern "C" GUEST_FUNC(sub_8221FFE0) {
   SBX_FRONT_END_FALLBACK(sub_8221FFE0)
   FrontEndScreen* screen = At<FrontEndScreen>(ctx.r3.u32);
   MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r4.u32);
@@ -1316,39 +1325,39 @@ extern "C" REX_FUNC(sub_8221FFE0) {
 }
 
 // TitleScreen::Leave
-extern "C" REX_FUNC(sub_82220080) {
+extern "C" GUEST_FUNC(sub_82220080) {
   SBX_FRONT_END_FALLBACK(sub_82220080)
   LeaveScreen(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32),
               game::kTitleMovie);
 }
 
 // TitleScreen::LoadGameData
-extern "C" REX_FUNC(sub_82220130) {
+extern "C" GUEST_FUNC(sub_82220130) {
   SBX_FRONT_END_FALLBACK(sub_82220130)
   LoadGameDataPage(At<MessageDispatcher>(ctx.r3.u32));
 }
 
 // TitleScreen::MainMenu
-extern "C" REX_FUNC(sub_822201A8) {
+extern "C" GUEST_FUNC(sub_822201A8) {
   SBX_FRONT_END_FALLBACK(sub_822201A8)
   MainMenuPage(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
 // TitleScreen::LeavePage
-extern "C" REX_FUNC(sub_822204A8) {
+extern "C" GUEST_FUNC(sub_822204A8) {
   SBX_FRONT_END_FALLBACK(sub_822204A8)
   LeavePage(At<FrontEndScreen>(ctx.r4.u32), At<MessageDispatcher>(ctx.r3.u32));
 }
 
 // TitleScreen::SetUp
-extern "C" REX_FUNC(sub_82220528) {
+extern "C" GUEST_FUNC(sub_82220528) {
   SBX_FRONT_END_FALLBACK(sub_82220528)
   SetUp(g);
 }
 
 // The transitions: r3 their started word, r3 out 1 once ended.
-#define SBX_TITLE_TRANSITION(address, function)               \
-  extern "C" REX_FUNC(sub_##address) {                         \
+#define SBX_TITLE_TRANSITION(address, function)                \
+  extern "C" GUEST_FUNC(sub_##address) {                       \
     SBX_FRONT_END_FALLBACK(sub_##address)                      \
     ctx.r3.u64 = function(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;  \
   }
@@ -1371,41 +1380,41 @@ SBX_TITLE_TRANSITION(82221A88, ShowMenu4)
 SBX_TITLE_TRANSITION(82221B30, BackFromMenu4)
 
 // TitleScreen::SetUpMainMenu, SetUpCareerMenu and SetUpMenu4
-extern "C" REX_FUNC(sub_82221288) {
+extern "C" GUEST_FUNC(sub_82221288) {
   SBX_FRONT_END_FALLBACK(sub_82221288)
   SetUpMainMenu(g);
 }
 
-extern "C" REX_FUNC(sub_822213C8) {
+extern "C" GUEST_FUNC(sub_822213C8) {
   SBX_FRONT_END_FALLBACK(sub_822213C8)
   SetUpCareerMenu(g);
 }
 
-extern "C" REX_FUNC(sub_822214C8) {
+extern "C" GUEST_FUNC(sub_822214C8) {
   SBX_FRONT_END_FALLBACK(sub_822214C8)
   SetUpMenu4(g);
 }
 
 // TitleScreen::Draw
-extern "C" REX_FUNC(sub_822215A0) {
+extern "C" GUEST_FUNC(sub_822215A0) {
   SBX_FRONT_END_FALLBACK(sub_822215A0)
   DrawTitle(g, At<MessageDispatcher>(ctx.r4.u32), At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // TitleScreen::Start
-extern "C" REX_FUNC(sub_82221640) {
+extern "C" GUEST_FUNC(sub_82221640) {
   SBX_FRONT_END_FALLBACK(sub_82221640)
   StartTitle(g);
 }
 
 // TitleScreen::Update
-extern "C" REX_FUNC(sub_82221C08) {
+extern "C" GUEST_FUNC(sub_82221C08) {
   SBX_FRONT_END_FALLBACK(sub_82221C08)
   UpdateTitle(g);
 }
 
 // TitleScreen::Init
-extern "C" REX_FUNC(sub_82221DC8) {
+extern "C" GUEST_FUNC(sub_82221DC8) {
   SBX_FRONT_END_FALLBACK(sub_82221DC8)
   game::InitTitleScreen(g, At<FrontEndScreen>(ctx.r3.u32));
 }
@@ -1478,31 +1487,31 @@ bool Interrupt(game::Mode852* mode) {
 }  // namespace
 
 // ModeType4::MachineOf
-extern "C" REX_FUNC(sub_82222698) {
+extern "C" GUEST_FUNC(sub_82222698) {
   SBX_FRONT_END_FALLBACK(sub_82222698)
   ctx.r3.u64 = AddressOf(MachineOf(At<ModeType4Block>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // ModeType4::NextModeAnswer: the answer the title left.
-extern "C" REX_FUNC(sub_822226F0) {
+extern "C" GUEST_FUNC(sub_822226F0) {
   SBX_FRONT_END_FALLBACK(sub_822226F0)
   *At<game::NextMode>(ctx.r3.u32) = BlockOf(At<game::Mode852>(ctx.r4.u32))->next_mode;
 }
 
 // ModeType4::AllLoaded
-extern "C" REX_FUNC(sub_82222718) {
+extern "C" GUEST_FUNC(sub_82222718) {
   SBX_FRONT_END_FALLBACK(sub_82222718)
   ctx.r3.u64 = AllLoaded(At<ModeType4Block>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // ModeType4::FindShown
-extern "C" REX_FUNC(sub_82222760) {
+extern "C" GUEST_FUNC(sub_82222760) {
   SBX_FRONT_END_FALLBACK(sub_82222760)
   FindShown(At<ModeType4Block>(ctx.r3.u32));
 }
 
 // ModeType4::Interrupt
-extern "C" REX_FUNC(sub_82222970) {
+extern "C" GUEST_FUNC(sub_82222970) {
   SBX_FRONT_END_FALLBACK(sub_82222970)
   ctx.r3.u64 = Interrupt(Mode852OfMember(ctx.r3.u32)) ? 1 : 0;
 }
@@ -1537,13 +1546,13 @@ void ForceExit(game::Mode852* mode, uint32_t reason) {
 }  // namespace
 
 // ModeType4::ForceExit: r3 the mode's +32 member, r4 the reason.
-extern "C" REX_FUNC(sub_82222A20) {
+extern "C" GUEST_FUNC(sub_82222A20) {
   SBX_FRONT_END_FALLBACK(sub_82222A20)
   ForceExit(Mode852OfMember(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ModeType4::Resume
-extern "C" REX_FUNC(sub_82222B98) {
+extern "C" GUEST_FUNC(sub_82222B98) {
   SBX_FRONT_END_FALLBACK(sub_82222B98)
   constexpr uint32_t kMessageResume = 18;
   game::QueueMessage(Mode852OfMember(ctx.r3.u32)->mode.dispatcher(), kMessageResume);
@@ -1579,7 +1588,7 @@ void SetModeStep(game::Mode852* mode, uint32_t function) {
 }
 
 void Dispatch(Guest& g, game::Mode852* mode) {
-  g.Call(sub_82106478, mode->mode.dispatcher());  // GameMessages::Dispatch
+  subtick::DispatchGameMessages(g, AddressOf(mode->mode.dispatcher()));  // GameMessages::Dispatch
 }
 
 // The shown screen's machine; past the five, the words at guest 0 as the
@@ -1706,7 +1715,7 @@ void TitleLeaving(Guest& g, game::NextMode* next, game::Mode852* mode) {
 
 // The title mode's steps: r3 the answer, r4 the mode; r3 returned.
 #define SBX_TITLE_MODE_STEP(name, step)                                        \
-  extern "C" REX_FUNC(name) {                                                  \
+  extern "C" GUEST_FUNC(name) {                                                \
     SBX_FRONT_END_FALLBACK(name)                                               \
     const uint32_t answer = ctx.r3.u32;                                        \
     step(g, At<game::NextMode>(answer), At<game::Mode852>(ctx.r4.u32));        \
@@ -1727,7 +1736,7 @@ namespace {
 void InitTitleMode(Guest& g, game::Mode852* mode) {
   constexpr uint32_t kNextModeThunk = 0x8222D718;
   guest::StackFrame frame(g.ctx, 112);  // The original's: the Inits' frames sit below it.
-  g.Call(sub_8211AED0);                                // UiMovies::Reset
+  game::ResetUiMovies(g);                                // UiMovies::Reset
   game::StringsLoad(g, At<game::StringTable>(Global(game::kStringTable)), 3u);  // The string table's page 3
   mode->unknown_848 = game::AllocPages(g, sizeof(ModeType4Block));
   ModeType4Block* block = BlockOf(mode);
@@ -1760,7 +1769,7 @@ void InitTitleMode(Guest& g, game::Mode852* mode) {
 }  // namespace
 
 // ModeType4::Init
-extern "C" REX_FUNC(sub_822227C0) {
+extern "C" GUEST_FUNC(sub_822227C0) {
   SBX_FRONT_END_FALLBACK(sub_822227C0)
   InitTitleMode(g, At<game::Mode852>(ctx.r3.u32));
 }
@@ -1790,35 +1799,34 @@ void SetUpAttractRace(Guest& g) {
     entry[1] = kDemoRaces[i].variant;
     entry[2] = kDemoRaces[i].route;
   }
-  const int32_t pick = int32_t(g.Call(sub_82290FA8)) % 6;  // rand
+  const int32_t pick = game::Random() % 6;  // rand
   const guest::i32_be* demo = At<guest::i32_be>(table + uint32_t(12 * pick));
-  g.Call(sub_82102330);  // RaceData::ResetGlobal
+  game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   const auto race = [] { return At<game::RaceData>(*At<u32_be>(game::kRaceDataPointer)); };
   game::race_setup::ClearStages(g, &race()->stages);
   race()->play_mode = 0;
   race()->race_mode = 6;
-  g.Call(sub_82101EC0, uint32_t(int32_t(demo[2])), 48);  // Race::SetRoute
+  game::race_setup::RaceSetRoute(g, uint32_t(int32_t(demo[2])), 48);  // Race::SetRoute
   *At<u32_be>(frame.Local(80)) = 0;
-  g.Call(sub_821129F0, frame.Local(80));  // Bits24::SetAll
+  game::Bits24SetAll(At<u32_be>(frame.Local(80)));
   race()->course_flags = *At<u32_be>(frame.Local(80));
-  g.Call(sub_820FFA68, 3u);
+  game::RaceDataSetWord59618(3u);
   const game::ItemRecord* item = game::DataItem(demo[0]);
   game::Car* car = At<game::Car>(frame.Local(176));
   game::race_setup::InitCar(g, car);
   game::race_setup::FromBuild(g, car, &item->build);
   game::RefreshCar(g, *car);
   constexpr float kDistance = 0.0f;  // .rdata 0x82000A24
-  g.ctx.f1.f64 = double(kDistance);
-  g.Call(sub_82101910, car, 0u, 0u, 0u);  // Race::AddRacer (r4 unread; f1 the distance)
-  g.Call(sub_82101978, 4u);  // Race::AddStage: a free run
-  g.Call(sub_820FFAB8, uint32_t(int32_t(demo[1])));  // RaceData::SetCourseVariant
-  g.Call(sub_821021D0);  // Race::PlaceRacers
+  game::race_setup::RaceAddRacer(g, car, 0u, kDistance, 0u);  // Race::AddRacer
+  game::race_setup::AddStage(4u);  // Race::AddStage: a free run
+  game::RaceDataSetCourseVariant(int32_t(demo[1]));  // RaceData::SetCourseVariant
+  game::race_setup::PlaceRacers(g);  // Race::PlaceRacers
 }
 
 }  // namespace
 
 // TitleScreen::SetUpAttractRace
-extern "C" REX_FUNC(sub_8221FAE0) {
+extern "C" GUEST_FUNC(sub_8221FAE0) {
   SBX_FRONT_END_FALLBACK(sub_8221FAE0)
   SetUpAttractRace(g);
 }
@@ -1886,24 +1894,6 @@ void UpdatePressStart(Guest& g) {
 
 }  // namespace
 
-// Splash::Run: r3 the transition's started word. Called from
-// src/hooks/intro_movie.cpp's wrapper.
-void hooks::NativeFrontEnd_SplashRun(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8221EC18(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  RunSplash(g, At<u32_be>(ctx.r3.u32));
-}
+void game::SplashRun(Guest& g, u32_be* started) { RunSplash(g, started); }
 
-// TitleScreen::Update: r3 the dispatcher, r4 the screen (neither read).
-// Called from src/hooks/title_screen.cpp's wrapper.
-void hooks::NativeFrontEnd_TitleScreenUpdate(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8221FC48(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  UpdatePressStart(g);
-}
+void game::TitleScreenUpdate(Guest& g) { UpdatePressStart(g); }

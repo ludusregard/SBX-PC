@@ -1,7 +1,7 @@
-// Race screen helpers (--native_race_screens). The screens' ticks, draws and
+// Race screen helpers. The screens' ticks, draws and
 // transitions are still recompiled.
 
-// The race screens' shared helpers (--native_race_screens): the screens' pages,
+// The race screens' shared helpers: the screens' pages,
 // their UI movie calls and lists, the screens' blocks made and freed, and
 // small getters. The screens themselves are in pause_menu.cpp,
 // race_dialog.cpp, career_results.cpp and after_race_menu.cpp.
@@ -10,11 +10,14 @@
 
 #include "base/settings.h"
 #include "game/front_end_screens.h"
+#include "game/memory.h"
 #include "game/menu.h"
+#include "game/save_data.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
+#include "game/xapi.h"
 
-SBX_SETTING_BOOL(native_race_screens, true, "Overrides", "Race", "Race screens and menu lists.");
 
 namespace {
 
@@ -30,7 +33,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // [each] the object.
 constexpr uint32_t kCareerResults = 0x826C7FA8;
@@ -88,25 +90,25 @@ void ScreenPagesFinish(ScreenPages* pages, bool done) {
 }
 
 void PlayAnimation(Guest& g, uint32_t movie, int32_t scene, int32_t animation, uint32_t with_next) {
-  g.Call(sub_8211DB38, movie, scene, animation, with_next, 0u, 0u, 0u);  // UiMovie::Play
+  UiMoviePlay(g, At<UiMovie>(movie), scene, animation, with_next, 0u, 0u, 0u);
 }
 
 void LoopAnimation(Guest& g, uint32_t movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DF98, movie, scene, animation);  // UiMovie::Loop
+  UiMovieLoop(At<UiMovie>(movie), scene, animation);
 }
 
 void FinishAnimation(Guest& g, uint32_t movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, scene, animation);  // UiMovie::Finish
+  UiMovieFinish(g, At<UiMovie>(movie), scene, animation);
 }
 
-void LoopLastAnimation(Guest& g, uint32_t movie) { g.Call(sub_8211DFA8, movie); }  // UiMovie::LoopLast
+void LoopLastAnimation(Guest& g, uint32_t movie) { UiMovieLoopLast(At<UiMovie>(movie)); }
 
 uint32_t RunScreenMovie(Guest& g, uint32_t movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, At<UiMovie>(movie), 0u);
 }
 
 void SetScreenNodeText(Guest& g, uint32_t movie, MovieNode* node, uint32_t string, uint32_t value) {
-  g.Call(sub_8211C9B0, movie, node, string, value, 0u, 0u, 0u, 0u);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, At<UiMovie>(movie), node, string, value, 0u, 0u, 0u, 0u);
 }
 
 uint32_t ScreenMovieById(uint32_t id) {
@@ -121,18 +123,16 @@ void InitScreenList(Guest& g, MenuList* list, uint32_t count, uint32_t shown, ui
 
 void InitScreenListInFrame(Guest& g, MenuList* list, uint32_t count, uint32_t shown,
                            uint32_t wraps, const guest::StackFrame& frame) {
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
-  g.Call(sub_82209868, list, count, shown, wraps, uint32_t(kMenuDown), uint32_t(kMenuUp),
-         uint32_t(kMenuLeft), uint32_t(kMenuRight));  // MenuList::Init
+  InitMenuList(g, list, count, shown, wraps,
+               {uint32_t(kMenuDown), uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight),
+                uint32_t(kMenuAccept), uint32_t(kMenuCancel)});  // MenuList::Init
 }
 
-void InitMenu(Guest& g, const guest::StackFrame& frame, MenuList* list, uint32_t count,
+void InitMenu(Guest& g, const guest::StackFrame&, MenuList* list, uint32_t count,
               uint32_t shown, const uint32_t (&directions)[4]) {
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
-  g.Call(sub_82209868, list, count, shown, 1u, directions[0], directions[1], directions[2],
-         directions[3]);  // MenuList::Init
+  InitMenuList(g, list, count, shown, 1u,
+               {directions[0], directions[1], directions[2], directions[3], uint32_t(kMenuAccept),
+                uint32_t(kMenuCancel)});  // MenuList::Init
 }
 
 void RestoreScreenNode(Guest& g, uint32_t movie, int32_t group, int32_t index) {
@@ -144,8 +144,8 @@ void RestoreScreenNode(Guest& g, uint32_t movie, int32_t group, int32_t index) {
   MovieNode* file = node(m->file.get());
   MovieNode* live = node(m->live.get());
   MovieNode* saved = node(m->saved.get());
-  g.Call(sub_82119D50, movie, live, file, 0u, 0u);  // UiMovie::RestorePose
-  g.Call(sub_82119D50, movie, saved, file, 0u, 0u);
+  RestorePose(reinterpret_cast<MovieGroup*>(live), reinterpret_cast<MovieGroup*>(file), nullptr, nullptr);  // UiMovie::RestorePose
+  RestorePose(reinterpret_cast<MovieGroup*>(saved), reinterpret_cast<MovieGroup*>(file), nullptr, nullptr);
 }
 
 // ---- The screens' blocks
@@ -165,12 +165,12 @@ constexpr uint32_t kSplitPauseData = 0x826C7F8C;
 constexpr uint32_t kSplitPausePages = 0x826C7F90;
 constexpr uint32_t kSplitPauseList = 0x826C7F94;
 
-void Free(Guest& g, uint32_t pages) { g.Call(sub_82292D70, pages, 0u, kMemRelease); }  // VirtualFree
+void Free(Guest& g, uint32_t pages) { memory::FreeVirtual(g, pages, 0u, kMemRelease); }  // VirtualFree
 
 // A block freed and its global cleared; with none, the error text printed.
 void FreeBlock(Guest& g, uint32_t global, uint32_t error) {
   if (Global(global) == 0) {
-    g.Call(sub_82293CB8, error);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, error);  // OutputDebugStringA
     return;
   }
   Free(g, Global(global));
@@ -216,10 +216,10 @@ void SplitPauseCreate(Guest& g) {
 
 void SplitPauseDestroy(Guest& g) {
   if (Global(kSplitPauseMenu) == 0) {
-    g.Call(sub_82293CB8, kSplitPauseFinalizeError);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, kSplitPauseFinalizeError);  // OutputDebugStringA
     return;
   }
-  g.Call(sub_82209958, Global(kSplitPauseList));  // MenuList::Release
+  game::ReleaseMenuList(g, At<game::MenuList>(Global(kSplitPauseList)));  // MenuList::Release
   for (const uint32_t global : {kSplitPauseMenu, kSplitPauseData, kSplitPauseList, kSplitPausePages}) {
     Free(g, Global(global));
     Global(global) = 0;
@@ -229,107 +229,118 @@ void SplitPauseDestroy(Guest& g) {
 }  // namespace game
 
 #define SBX_RACE_SCREENS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // ScreenPages::Init: r4 the page. Go: r4 the page, r5 the step, r6 the step
 // after. Finish: r4 nonzero once the step has ended.
-extern "C" REX_FUNC(sub_82209840) {
+extern "C" GUEST_FUNC(sub_82209840) {
   SBX_RACE_SCREENS_FALLBACK(sub_82209840)
   game::ScreenPagesInit(At<ScreenPages>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82209810) {
+extern "C" GUEST_FUNC(sub_82209810) {
   SBX_RACE_SCREENS_FALLBACK(sub_82209810)
   game::ScreenPagesGo(At<ScreenPages>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_822097D0) {
+extern "C" GUEST_FUNC(sub_822097D0) {
   SBX_RACE_SCREENS_FALLBACK(sub_822097D0)
   game::ScreenPagesFinish(At<ScreenPages>(ctx.r3.u32), ctx.r4.s32 != 0);
 }
 
 // MenuList::Selection, SetSelection, SetEnabled and IsEnabled
-extern "C" REX_FUNC(sub_8242B828) {
-  SBX_RACE_SCREENS_FALLBACK(sub_8242B828)
-  ctx.r3.u64 = uint32_t(At<MenuList>(ctx.r3.u32)->selection);
-}
+uint32_t game::MenuListSelection(const MenuList* list) { return list->selection; }
 
-extern "C" REX_FUNC(sub_822099C8) {
-  SBX_RACE_SCREENS_FALLBACK(sub_822099C8)
-  MenuList* list = At<MenuList>(ctx.r3.u32);
+void game::MenuListSetSelection(MenuList* list, uint32_t row) {
   const uint32_t old = list->selection;
-  list->selection = ctx.r4.u32;
+  list->selection = row;
   list->previous_selection = old;
 }
 
-extern "C" REX_FUNC(sub_822099A8) {
-  SBX_RACE_SCREENS_FALLBACK(sub_822099A8)
-  *guest::Element<u32_be>(At<MenuList>(ctx.r3.u32)->enabled, ctx.r4.u32) = ctx.r5.u32;
+void game::MenuListSetEnabled(MenuList* list, uint32_t row, uint32_t enabled) {
+  *guest::Element<u32_be>(list->enabled, row) = enabled;
 }
 
-extern "C" REX_FUNC(sub_822099B8) {
+uint32_t game::MenuListIsEnabled(const MenuList* list, uint32_t row) {
+  return *guest::Element<u32_be>(list->enabled, row);
+}
+
+extern "C" GUEST_FUNC(sub_8242B828) {
+  SBX_RACE_SCREENS_FALLBACK(sub_8242B828)
+  ctx.r3.u64 = game::MenuListSelection(At<MenuList>(ctx.r3.u32));
+}
+
+extern "C" GUEST_FUNC(sub_822099C8) {
+  SBX_RACE_SCREENS_FALLBACK(sub_822099C8)
+  game::MenuListSetSelection(At<MenuList>(ctx.r3.u32), ctx.r4.u32);
+}
+
+extern "C" GUEST_FUNC(sub_822099A8) {
+  SBX_RACE_SCREENS_FALLBACK(sub_822099A8)
+  game::MenuListSetEnabled(At<MenuList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+}
+
+extern "C" GUEST_FUNC(sub_822099B8) {
   SBX_RACE_SCREENS_FALLBACK(sub_822099B8)
-  ctx.r3.u64 = uint32_t(*guest::Element<u32_be>(At<MenuList>(ctx.r3.u32)->enabled, ctx.r4.u32));
+  ctx.r3.u64 = game::MenuListIsEnabled(At<MenuList>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceScreens::RunMovie18: UI movie 18 run (r3 unused); r3 its answer.
-extern "C" REX_FUNC(sub_82209790) {
+uint32_t game::RunMovie18(Guest& g) { return RunScreenMovie(g, ScreenMovieById(18)); }
+
+extern "C" GUEST_FUNC(sub_82209790) {
   SBX_RACE_SCREENS_FALLBACK(sub_82209790)
-  ctx.r3.u64 = game::RunScreenMovie(g, game::ScreenMovieById(18));
+  ctx.r3.u64 = game::RunMovie18(g);
 }
 
 // The screens' blocks made and freed.
-extern "C" REX_FUNC(sub_82216E08) {
+extern "C" GUEST_FUNC(sub_82216E08) {
   SBX_RACE_SCREENS_FALLBACK(sub_82216E08)
   game::CareerResultsCreate(g);
 }
 
-extern "C" REX_FUNC(sub_82216E40) {
+extern "C" GUEST_FUNC(sub_82216E40) {
   SBX_RACE_SCREENS_FALLBACK(sub_82216E40)
   game::CareerResultsDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_8221CF18) {
+extern "C" GUEST_FUNC(sub_8221CF18) {
   SBX_RACE_SCREENS_FALLBACK(sub_8221CF18)
   game::RaceResultsCreate(g);
 }
 
-extern "C" REX_FUNC(sub_8221CF50) {
+extern "C" GUEST_FUNC(sub_8221CF50) {
   SBX_RACE_SCREENS_FALLBACK(sub_8221CF50)
   game::RaceResultsDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_8221D5B8) {
+extern "C" GUEST_FUNC(sub_8221D5B8) {
   SBX_RACE_SCREENS_FALLBACK(sub_8221D5B8)
   game::SplitResultsCreate(g);
 }
 
-extern "C" REX_FUNC(sub_8221D5F0) {
+extern "C" GUEST_FUNC(sub_8221D5F0) {
   SBX_RACE_SCREENS_FALLBACK(sub_8221D5F0)
   game::SplitResultsDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_82219A78) {
+extern "C" GUEST_FUNC(sub_82219A78) {
   SBX_RACE_SCREENS_FALLBACK(sub_82219A78)
   game::Kind6MenuCreate(g);
 }
 
-extern "C" REX_FUNC(sub_82219AD8) {
+extern "C" GUEST_FUNC(sub_82219AD8) {
   SBX_RACE_SCREENS_FALLBACK(sub_82219AD8)
   game::Kind6MenuDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_8220E5F0) {
+extern "C" GUEST_FUNC(sub_8220E5F0) {
   SBX_RACE_SCREENS_FALLBACK(sub_8220E5F0)
   game::SplitPauseCreate(g);
 }
 
-extern "C" REX_FUNC(sub_8220D9D0) {
+extern "C" GUEST_FUNC(sub_8220D9D0) {
   SBX_RACE_SCREENS_FALLBACK(sub_8220D9D0)
   game::SplitPauseDestroy(g);
 }

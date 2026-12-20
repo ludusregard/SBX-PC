@@ -342,6 +342,19 @@ void SkeletonCursorClear(SkeletonCursor* cursor);                   // sub_82587
 void SkeletonUpdateMatrices(guest::Guest& g, Skeleton* skeleton);  // sub_8257F058
 void SkeletonBaseDestruct(guest::Guest& g, SkeletonBase* skeleton);
 void SkeletonFreeNodeValues(guest::Guest& g, Skeleton* skeleton);
+// PrimitiveDrawer::PrimitiveDrawer (returns the drawer) and ~PrimitiveDrawer.
+PrimitiveDrawer* ConstructPrimitiveDrawer(guest::Guest& g, PrimitiveDrawer* drawer);
+void DestructPrimitiveDrawer(guest::Guest& g, PrimitiveDrawer* drawer);
+
+// DebugPrintf: `format` (a guest string) and its arguments' words, spilled
+// into the caller's frame (call it inside the caller's StackFrame) as the
+// variable arguments are. Returns what the original leaves in r3.
+uint32_t DebugPrintWords(guest::Guest& g, uint32_t format, const uint64_t* words, uint32_t count);
+template <typename... Args>
+uint32_t DebugPrintf(guest::Guest& g, uint32_t format, Args... args) {
+  const uint64_t words[] = {guest::Guest::Word(args)..., 0};
+  return DebugPrintWords(g, format, words, uint32_t(sizeof...(Args)));
+}
 void SkeletonBaseConstruct(guest::Guest& g, SkeletonBase* skeleton);
 uint32_t LargestAxis(const Vector* v);  // sub_8257F7E8
 bool Parallel(guest::Guest& g, const Vector* a, const Vector* b, double tolerance);  // sub_8257F830
@@ -353,5 +366,11 @@ Vector* QuaternionBetween(guest::Guest& g, Vector* out, const Vector* from, cons
 
 void SkeletonAimNode(guest::Guest& g, SkeletonBase* skeleton, uint32_t index);    // sub_82580E48, kind 8
 void SkeletonChainNode(guest::Guest& g, SkeletonBase* skeleton, uint32_t index);  // sub_82581540, kind 16
+
+// --- model_animation.cpp ---
+
+struct Model;  // model.h
+// Model::Animate (sub_8257A460), from subtick's wrapper.
+void AnimateModel(guest::Guest& g, Model* model);
 
 }  // namespace game

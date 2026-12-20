@@ -4,11 +4,27 @@
 
 - Windows 10 or 11, or Linux, on a 64-bit x86 CPU with SSE4.2.
 - git, clang 19 or newer (`clang`/`clang++` on `PATH`; on Linux, 20 or
-  newer, below), CMake 3.25 or newer, Ninja, Python 3. Known to work: clang
-  22.1.7 targeting MSVC 19.51, CMake 4.3.3, Ninja. The SDK's own CI uses
-  older clang, so new-compiler errors in third-party code are possible;
-  check the log first.
-- Clone with its submodules (`rexglue-sdk`, FFmpeg, xxHash, SPIRV-Cross).
+  newer, below), CMake 3.25 or newer, Ninja, Python 3 (the build runs
+  `tools/derex/call_table.py`). Known to work: clang 22.1.7 targeting MSVC
+  19.51, CMake 4.3.3, Ninja.
+- Clone with its submodules. The engine builds with these from
+  `sbx_pc/thirdparty/` (`cmake/thirdparty.cmake` stops at configure if one
+  is missing): SDL (static), Dear ImGui, Vulkan-Headers, xxHash and simde;
+  plus FFmpeg, SPIRV-Cross (D3D12), bc7enc, and for the launcher zstd and
+  libmspack. The four added when ReXGlue was taken out, at the versions
+  the SDK used:
+
+  ```powershell
+  git submodule add https://github.com/libsdl-org/SDL sbx_pc/thirdparty/SDL
+  git -C sbx_pc/thirdparty/SDL checkout 8bf3b7215ad9fc3deb583c6a3a37c6c67f2e24e4
+  git submodule add https://github.com/ocornut/imgui.git sbx_pc/thirdparty/imgui
+  git -C sbx_pc/thirdparty/imgui checkout 6d910d5487d11ca567b61c7824b0c78c569d62f0
+  git submodule add https://github.com/KhronosGroup/Vulkan-Headers.git sbx_pc/thirdparty/Vulkan-Headers
+  git -C sbx_pc/thirdparty/Vulkan-Headers checkout e3b1eec08173d6b825cd3ac88c885a63b621504a
+  git submodule add https://github.com/simd-everywhere/simde.git sbx_pc/thirdparty/simde
+  git -C sbx_pc/thirdparty/simde checkout 71fd833d9666141edcd1d3c109a80e228303d8d7
+  ```
+
 - FFmpeg is upstream n9.0.2 (`sbx_pc/thirdparty/FFmpeg`), built by
   `sbx_pc/cmake/ffmpeg.cmake` from the pre-made configs in
   `sbx_pc/thirdparty/ffmpeg-config/<platform>/` (configure never runs in the
@@ -19,12 +35,11 @@
   configure (n9.0.2, Linux) with the old and new options and carry the
   difference to both platforms (the options are in each `config.h`'s
   `FFMPEG_CONFIGURATION`). It's static with hidden symbols, and its targets
-  are named `sbx_*`, so it stays apart from the SDK's own FFmpeg in
-  `rexruntime`.
-- The game files in `assets/` (the user's copy, not committed): the
-  manifest reads the retail `assets/default.xex`; the Python tools need the
-  decrypted copy, `assets/default.xex.decrypt`. Both builds need
-  `default.xex`, since codegen reruns whenever its inputs change.
+  are named `sbx_*`.
+- The game files: the engine runs from an install the launcher makes from
+  the player's disc (`docs/launcher.md`); it reads the image map there,
+  never `default.xex`. The Python tools need the decrypted executable,
+  `assets/default.xex.decrypt`.
 - The D3D12 backend, on Windows:
   - Windows SDK 10.0.22621 or later (`d3d12.h`, `dxgi1_6.h`,
     `d3dcompiler.h`): https://developer.microsoft.com/windows/downloads/windows-sdk/
@@ -43,10 +58,13 @@
   Without SPIRV-Cross or DXC in `thirdparty/`, CMake builds without the
   D3D12 backend (its configure log says which); `SBX_HAS_D3D12` is defined
   when it finds both.
-- The Vulkan SDK isn't needed to build: the Vulkan headers are the SDK's
-  own (`rexglue-sdk/thirdparty/vulkan-headers`). Recompiling the shaders
-  (`sbx_pc/src/renderer/shaders/compile*.py`, `compile.sh`) needs its
-  `glslangValidator` and `spirv-opt`.
+- The Vulkan SDK isn't needed to build: the headers are
+  `sbx_pc/thirdparty/Vulkan-Headers`, and Vulkan is loaded at run time.
+  Recompiling the shaders (`sbx_pc/src/renderer/shaders/compile*.py`,
+  `compile.sh`) needs its `glslangValidator` and `spirv-opt`.
+- DLSS, FSR and XeSS need their SDKs in `thirdparty/dlss`, `fsr` and
+  `xess` (FSR and XeSS on Windows only; `docs/renderer.md`); without one
+  SBX builds without it.
 - Online play over the internet needs the EOS SDK at build time:
   `docs/online.md`, "Building with EOS". Without it, SBX builds without the
   EOS backend.
@@ -56,8 +74,6 @@
 From `sbx_pc/`:
 
 ```bat
-python tools\fix_symlink_stubs.py   rem after a fresh clone or a submodule update
-codegen.bat           rem configure, build rexglue, recompile the XEX, configure again
 build.bat             rem out\build\win-amd64-relwithdebinfo\, the test install, then the Linux build in WSL
 run.bat               rem the launcher in the test install (set up from a disc image, then play)
 run.bat --log_level=debug   rem the same; options go to the launcher
@@ -65,40 +81,29 @@ cleanup.bat           rem the repo's leftovers (Python caches, patch rejects, th
 py build_release.py   rem release\sbx-v<version>-*: Windows .zip, Linux .tar.gz, assets .zip
 ```
 
-- `fix_symlink_stubs.py` replaces the SDK's symlink stubs with real files
-  (`docs/codegen.md`, "Symlink stubs on Windows").
 - `build.bat [preset]` (default `win-amd64-relwithdebinfo`) configures
   every time, builds Windows, then Linux (see "Linux" below). The Linux half
-  runs only if the Windows build succeeded; `SBX_NO_LINUX=1` skips it. It
-  stops if there's no generated code yet (run `codegen.bat` first).
+  runs only if the Windows build succeeded; `SBX_NO_LINUX=1` skips it.
+- The build generates SBX's call table (`tools/derex/call_table.py`, into
+  the build folder) from `src/` whenever a source changes; it's rewritten
+  only when the table changes (`docs/native-code.md`, "The call table").
 - After the build, `build.bat` lays out the test install
   `out\install\<preset>\` as the launcher expects it (`docs/launcher.md`,
   "Layout"): `sbx.exe` at its root; `SBX\` with `sbx_pc.exe`, every DLL,
-  `eos\` and `game.xml`; `SBX\PATCH_DATA`, `SBX\ADDON_DATA` and
-  `SBX\ASSETS\REMAP` are junctions to the repo's `assets` folders, so edits
-  show without copying. Every build deletes the last runs' `sbx.toml`,
+  `eos\`, `TABLES.xml`, `itc_corrections\` and `game.xml`; `SBX\PATCH_DATA`, `SBX\ADDON_DATA`
+  and `SBX\ASSETS\REMAP` are junctions to the repo's `assets` folders, so
+  edits show without copying. Every build deletes the last runs' `sbx.toml`,
   `logs\` and `frame_dumps\` there and in the build folder (the shader
   caches stay). The disc install (`SBX\ASSETS`, `install.xml`) is kept;
   `SBX_FRESH_INSTALL=1` deletes it too, to test setting up again.
 - `run.bat` opens the launcher there (`SBX_PRESET` picks another build;
   options go to the launcher, e.g. `--verify`). The engine runs only from an
-  install: it's built with SBX's own `main()` (`SBX_OWN_MAIN`, "Settings"
-  below), which reads the installed image map, never `default.xex`.
+  install: it reads the installed image map (`ASSETS/IMAGE/SBX.image`). An
+  install made by an older launcher (no thread-slot field in the image map)
+  is refused: install the game again.
 - The renderer is the one the `renderer_api` setting picks: Vulkan by
   default, or D3D12 (next start; `docs/renderer.md`).
-- The SDK is configured with `REXGLUE_USE_VULKAN=ON` and
-  `REXGLUE_USE_D3D12=OFF` (`CMakeLists.txt`): on Windows it defaults to
-  D3D12, which leaves out the Vulkan headers. SBX's own D3D12 backend
-  doesn't use the SDK's. SDL is a DLL on Windows
-  (`patches/rexglue-sdk/0001-windows-sdl-dll.patch`), so the game and
-  `rexruntime.dll` share one SDL, with SDL's Vulkan support on. The Xenos
-  shader translator (to SPIR-V) is built from the SDK's sources into a
-  static library of SBX's own, `sbx_xenos_shaders`, linked into `sbx`.
-- The SDK patches in `patches/rexglue-sdk/` are applied by CMake, each
-  skipped if already applied. The window title, `v<version>`, is set by
-  `python set_build_number.py <version>` (from the repo root): it changes
-  the title line in `0002-title.patch`, resets the SDK's
-  `include/rex/version.h.in` and applies the patch again; then rebuild.
+- The version is `kVersion` in `src/base/version.h`.
 
 ## Linux
 
@@ -115,23 +120,10 @@ From `sbx_pc/`, on Linux or in WSL:
   matching one (`win-amd64-debug` -> `linux-amd64-debug`); that needs WSL
   with Ubuntu 24.04 and `./setup_linux.sh` run once in it.
 - WSL: the default distro, or `SBX_WSL_DISTRO=<name>`. It builds in the same
-  checkout through `/mnt/<drive>`, which is slower than the Windows build;
-  the first build compiles the SDK and generated code again for Linux.
-- Both builds share `generated/`. Codegen writes only files whose content
-  changed, and Linux and Windows codegen give the same output, so one build
-  doesn't make the other recompile the generated code.
-- Each build has its own `out/build/<preset>/` folder. The ninja
-  depfile copies live there, so `generated/default/codegen.d` being
-  rewritten with the other platform's paths does no harm.
-- A Windows checkout seen from WSL belongs to another user, and git refuses
-  to work in it. The build calls git (SDK patches, version string), so
-  `build.sh` allows every directory through `GIT_CONFIG_*` environment
-  variables for that run only; no git config is changed.
-- Run `fix_symlink_stubs.py` on Windows first, as for the Windows build: it
-  replaces the stubs both builds read (libmspack, o1heap).
+  checkout through `/mnt/<drive>`, which is slower than the Windows build.
+- Each build has its own `out/build/<preset>/` folder.
 - The compiler is the newest `clang-<version>` (20 or later) found, else a
-  plain `clang` if it's 20 or later. clang 20 is what the SDK's Linux CI
-  uses.
+  plain `clang` if it's 20 or later.
 - `build.sh` lays out `out/install/<preset>/` as `build.bat` does, with
   symbolic links in place of the junctions and the `.so` files beside
   `sbx_pc`. `build.bat` hands `SBX_FRESH_INSTALL` on to it. On a drive that
@@ -142,10 +134,10 @@ From `sbx_pc/`, on Linux or in WSL:
 
 ## Logs
 
-- Build logs, overwritten each run: `sbx_pc/out/codegen.log`,
-  `out/build.log`, `out/build_linux.log`. On a failure the scripts show the
-  last lines and every "error" line, and `codegen.bat`/`build.bat` wait for
-  a key (`SBX_NOPAUSE=1` skips that).
+- Build logs, overwritten each run: `sbx_pc/out/build.log`,
+  `out/build_linux.log`. On a failure the scripts show the last lines and
+  every "error" line, and `build.bat` waits for a key (`SBX_NOPAUSE=1`
+  skips that).
 - The game's logs go to `logs/` next to `sbx_pc.exe` (in the test install,
   `SBX\logs\`). A writer thread writes them in batches (error lines at
   once, so a crash's lines are in the file); `--log_async=false` writes and
@@ -155,11 +147,11 @@ From `sbx_pc/`, on Linux or in WSL:
 ## Settings
 
 `sbx.toml` next to `sbx_pc.exe`, flat `name = value` lines loaded at every
-start (before `SBX_<NAME>` variables and the command line, which win over
-it). No `[sections]`: the SDK reads `[Input]` + `mnk_mode` as
-`Input_mnk_mode`.
+start. Priority, rising: the default, `sbx.toml`, `SBX_<NAME>` environment
+variables, the command line (`--name=value`, `--name value`, `--no-name`
+for a boolean), the F4 menu. No `[sections]`.
 
-- Our settings are `sbx::Setting`s (`src/base/settings.h`): defined with
+- Settings are `sbx::Setting`s (`src/base/settings.h`): defined with
   `SBX_SETTING_BOOL/INT/FLOAT/DOUBLE/STRING(name, default, "Tab", "Group",
   "description"[, sbx::kRestart])` at file scope, declared elsewhere with
   `SBX_SETTING_DECLARE(type, name)`, read with `SBX_GET(name)`. The tab and
@@ -169,29 +161,18 @@ it). No `[sections]`: the SDK reads `[Input]` + `mnk_mode` as
   the setting is grayed out in F4 (and in the launcher, from the engine info's
   `Requires`), the tooltip says why, and the code reading it treats it as off
   (`SettingBase::available()`).
-- Our arguments are taken off the command line before ReXGlue sees it
-  (Linux `--wrap=main`, Windows a `.CRT$XCY` initializer). The settings
-  ReXGlue had as cvars (`fullscreen`, `log_level`, `audio_mute`,
-  `audio_maxqframes`, the input binds) are SBX settings now, handed on to
-  the SDK's cvars of the same name while it's linked (`src/base/log_sdk.*`).
-- Environment variables: `SBX_<NAME>`; the old `REX_<NAME>` names are
-  still read, with a warning, for this release.
-- The cut's measures (`log_imports`, `log_originals`, `log_recompiled`)
-  need a build configured with `-DSBX_MEASURE=ON`.
+- The old `REX_<NAME>` environment variables are still read, with a
+  warning, for this release.
+- Retired settings: the `native_*` flags, the `sbx_*` swap settings and the
+  measure and check settings of the ReXGlue build are gone; SBX always runs
+  as with them on (`sbx_image_map` as `"on"`). Their names are listed in
+  `src/base/retired_settings.inc`: in `sbx.toml`, the environment or on the
+  command line they're accepted and ignored with a warning, for one release.
+  Remove them from settings files.
+- Arguments that aren't settings are logged as not ours and ignored.
 - The engine's sources compile with a precompiled header of standard
   headers (`src/precompiled.h`, `-DSBX_PCH=OFF` without it). It holds
-  standard headers only, so each source still includes what it uses; the
-  container check (`check.py`) builds without it unless given `--pch`.
-- SBX's kernel imports (`--sbx_kernel_*`) are built unless
-  `-DSBX_KERNEL_IMPORTS=OFF`: if a build with them can't start (ReXGlue's
-  own answers not found by name), that option leaves the imports ReXGlue's.
-- `SBX_OWN_MAIN` (on, also set in `CMakePresets.json` so older build
-  folders follow) builds SBX's own `main()` (the cut's step 6: no ReXGlue
-  app, runtime or kernel made, no `default.xex` read; needs
-  `SBX_KERNEL_IMPORTS`, not with `SBX_MEASURE`). Install the game again with
-  this version's launcher first (the image map gained the thread-slot field);
-  an old install is refused. `-DSBX_OWN_MAIN=OFF` builds ReXGlue's app
-  instead, which needs `default.xex` in the assets.
+  standard headers only, so each source still includes what it uses.
 - F4's Save button writes the settings changed in the menu into the file,
   keeping its other lines and comments (`src/base/settings_file.cpp`).
   Restart-only settings changed in F4 are saved for the next start.
@@ -200,13 +181,9 @@ it). No `[sections]`: the SDK reads `[Input]` + `mnk_mode` as
   music, online name and region; not the language; `src/base/settings_scope.h`),
   F4 saves those there, and the saves and unlocks go in the profile's
   `saves/` and `achievements/` (`src/base/paths.h`; `docs/launcher.md`,
-  "Profiles"). Without it (`run.bat`, `run.sh`)
-  everything is as above.
+  "Profiles"). Without it (`run.bat`, `run.sh`) everything is as above.
 - `run.bat`/`run.sh` make the test install's `SBX\sbx.toml` when it's
-  missing, which is after every build: `fullscreen = true`,
-  `mnk_mode = true`, `new_music_roll = 1` (`run.sh` also
-  `skip_cutscenes = true`), every override that's off by default turned on
-  (`native_*`, `sbx_*`) and `sbx_image_map = "on"`.
+  missing, which is after every build.
 
 ### ITC (F4: Game / ITC)
 
@@ -257,8 +234,8 @@ game) and takes it back on the next read after they close.
 a version and packages the program only, no game files, in
 `sbx_pc/release/`, in the launcher's layout (`docs/launcher.md`, "Layout"):
 
-- `sbx-v<version>-win-amd64.zip`: the launcher `sbx.exe` and `SDL3rd.dll`
-  at the root; `SBX/` with `sbx_pc.exe`, the DLLs, `game.xml`, a starting
+- `sbx-v<version>-win-amd64.zip`: the launcher `sbx.exe` at the root
+  (SDL is linked in statically); `SBX/` with `sbx_pc.exe`, the DLLs, `game.xml`, a starting
   `sbx.toml` (`online_backend = "eos"`, `online_log = true`), and `eos/config.ini` when the build has it (else a
   notice: online play falls back to LAN without the EOS runtime, and
   `online_backend = eos` won't work without the config).
@@ -275,13 +252,39 @@ copies (not links), keeping its disc install (`SBX/ASSETS` but `REMAP`,
 `SBX/install.xml`); the first time, open `sbx.exe` there and install from a
 disc. The old flat layout's `assets/` folder there is left alone.
 
+## CI
+
+`.github/workflows/ci.yml` runs on every push and pull request (and by
+hand, `workflow_dispatch`). It needs no game data and no secrets, and
+fetches only from GitHub and the package managers.
+
+- Checks (Ubuntu): `bash -n` on every `.sh`, every `.py` compiled, the
+  presets parse, `tools/derex/call_table.py` on `src/`,
+  `check_constants.py` and `check_call_args.py` (on `generated/`), and
+  `check_function_statuses.py` as a report (it doesn't fail the run).
+- Linux: `linux-amd64-relwithdebinfo` with clang 20 from Ubuntu 24.04 and
+  SDL's X11, Wayland and audio headers; Windows:
+  `win-amd64-relwithdebinfo` with clang (19 or newer) against the MSVC
+  libraries, and DXC's latest release from GitHub for the D3D12 back end
+  (Vulkan only if the download fails). Both cache with ccache and run
+  `ctest` (the launcher tests, `tests/launcher/`).
+- The SDKs that aren't in Git (EOS, DLSS, FSR, XeSS) are left out, as on
+  any build without them.
+- Artifacts, kept 7 days: `sbx-win-amd64` and `sbx-linux-amd64` (a
+  `.tar.gz`, to keep the executable bits) in the release's layout, program
+  only: the launcher at the root, `SBX/` with the engine, its DLLs or `.so`
+  files, `TABLES.xml`, `itc_corrections/` and `game.xml`. The debug info is apart:
+  `sbx-win-amd64-pdb`, `sbx-linux-amd64-debug`.
+- Not run: `tests/online/socket_fixes_test.cpp` (its "before" half sends a
+  datagram to a public address).
+
 ## Game data in the repo
 
 - `assets/PATCH_DATA/BUILD/TXR/BUILD/` is the Restored patch's archive
-  files. The patch loader reads them at boot; `--enable_mods_patches=false`
-  runs the game without them (`docs/game_data.md`, "Patch data").
+  files. The patch loader reads them at boot; `--patches=false`
+  runs the game without them (and without the languages) (`docs/game_data.md`, "Patch data").
 - `assets/ADDON_DATA/` is new content: custom music
   (`docs/custom_music.md`), languages and fonts (`ADDON.xml`;
   `assets/ADDON_DATA/README.md`).
-- Working with the generated code and overriding functions:
-  `docs/codegen.md`, "Working with generated code".
+- `sbx_pc/generated/` is the code ReXGlue's codegen made, kept as data for
+  the tools (`tools/derex/`, `tools/native_gen/`); it isn't built.

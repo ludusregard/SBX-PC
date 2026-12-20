@@ -1,4 +1,4 @@
-// Race overlays (--native_race_overlays): the race's overlay list, each car's
+// Race overlays: the race's overlay list, each car's
 // overlays and their views, and the sprites', smoke's, particles' and
 // sparks' constructors, resets, inits, setters and destructors, and the
 // model sprites' and trails' records.
@@ -8,9 +8,15 @@
 #include "base/float_convert.h"
 #include "base/integer_ops.h"
 #include "base/settings.h"
+#include "game/car_registry.h"
+#include "game/archive.h"
+#include "game/c_runtime.h"
 #include "game/collision.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/load_poll.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/model.h"
 #include "game/physics.h"
 #include "game/race_camera.h"
@@ -25,7 +31,11 @@
 #include "game/strings.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
-#include "hooks/native_calls.h"
+#include "game/vehicle_accessors.h"
+#include "game/sprites.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 
 #include <array>
 #include <bit>
@@ -35,8 +45,6 @@
 #include <limits>
 #include <vector>
 
-SBX_SETTING_BOOL(native_race_overlays, true, "Overrides", "Race",
-                 "Race overlays: markers, sprites, smoke, particles, sparks and trails.");
 
 namespace {
 
@@ -75,7 +83,6 @@ using guest::At;
 using guest::Guest;
 using guest::ptr;
 
-bool On() { return SBX_GET(native_race_overlays); }
 
 // An empty function.
 constexpr uint32_t kParticleDestructor = 0x821611F0;
@@ -112,7 +119,7 @@ void ResetState(SpriteState& state) {
 }
 
 // Overlay::Overlay (sub_82126068). Destructors call it too, to restore the base vtable.
-void ConstructOverlay(Guest& g, void* overlay) { g.Call(sub_82126068, overlay); }
+void ConstructOverlay(Guest& g, void* overlay) { game::OverlayConstruct(static_cast<Overlay*>(overlay)); }
 
 // SmokeEmitter::SmokeEmitter (sub_8212ACC0): every point's w 1.0.
 void ConstructSmokeEmitter(SmokeEmitter* emitter) {
@@ -145,11 +152,7 @@ void DestroyArray(Guest& g, T (&array)[N], uint32_t destructor) {
 }  // namespace
 
 #define SBX_RACE_OVERLAYS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 namespace game {
@@ -224,20 +227,22 @@ void ConstructOverlayView(OverlayView* view) {
 }  // namespace game
 
 // Overlay::Overlay: r3 the overlay.
-extern "C" REX_FUNC(sub_82126068) {
+void game::OverlayConstruct(Overlay* overlay) { overlay->vtable = Overlay::kVtable; }
+
+extern "C" GUEST_FUNC(sub_82126068) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126068)
-  At<Overlay>(ctx.r3.u32)->vtable = Overlay::kVtable;
+  game::OverlayConstruct(At<Overlay>(ctx.r3.u32));
 }
 
 // CarOverlays::SetTextures: r3 the car's overlays, r4 the texture table.
 // Particle effect C shares the function (its table is at the same place).
-extern "C" REX_FUNC(sub_82123480) {
+extern "C" GUEST_FUNC(sub_82123480) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82123480)
   At<CarOverlays>(ctx.r3.u32)->textures = ctx.r4.u32;
 }
 
 // LightSprite::LightSprite: r3 the sprite. Returns it.
-extern "C" REX_FUNC(sub_8211F220) {
+extern "C" GUEST_FUNC(sub_8211F220) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F220)
   const uint32_t sprite = ctx.r3.u32;
   game::ConstructLightSprite(g, At<LightSprite>(sprite));
@@ -245,7 +250,7 @@ extern "C" REX_FUNC(sub_8211F220) {
 }
 
 // LightSprite::Reset: r3 the sprite.
-extern "C" REX_FUNC(sub_8211EBB0) {
+extern "C" GUEST_FUNC(sub_8211EBB0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211EBB0)
   LightSprite* sprite = At<LightSprite>(ctx.r3.u32);
   SetOrigin(sprite->unknown_272);
@@ -254,7 +259,7 @@ extern "C" REX_FUNC(sub_8211EBB0) {
 }
 
 // ModelSprite::ModelSprite: r3 the sprite. Returns it.
-extern "C" REX_FUNC(sub_82122A40) {
+extern "C" GUEST_FUNC(sub_82122A40) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82122A40)
   const uint32_t sprite = ctx.r3.u32;
   game::ConstructModelSprite(g, At<ModelSprite>(sprite));
@@ -262,7 +267,7 @@ extern "C" REX_FUNC(sub_82122A40) {
 }
 
 // ModelSprite::Reset: r3 the sprite.
-extern "C" REX_FUNC(sub_8211F5F0) {
+extern "C" GUEST_FUNC(sub_8211F5F0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F5F0)
   ModelSprite* sprite = At<ModelSprite>(ctx.r3.u32);
   ResetState(sprite->state);
@@ -281,7 +286,7 @@ extern "C" REX_FUNC(sub_8211F5F0) {
 }
 
 // Marker::Marker: r3 the marker. Returns it.
-extern "C" REX_FUNC(sub_8212C580) {
+extern "C" GUEST_FUNC(sub_8212C580) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212C580)
   const uint32_t marker = ctx.r3.u32;
   game::ConstructMarker(g, At<Marker>(marker));
@@ -289,7 +294,7 @@ extern "C" REX_FUNC(sub_8212C580) {
 }
 
 // Marker::Reset: r3 the marker.
-extern "C" REX_FUNC(sub_8212BB98) {
+extern "C" GUEST_FUNC(sub_8212BB98) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BB98)
   Marker* marker = At<Marker>(ctx.r3.u32);
   SetOrigin(marker->camera_position);
@@ -298,19 +303,19 @@ extern "C" REX_FUNC(sub_8212BB98) {
 }
 
 // Marker::SetCameraPosition: r3 the marker, r4 the position.
-extern "C" REX_FUNC(sub_8212BD78) {
+extern "C" GUEST_FUNC(sub_8212BD78) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BD78)
   At<Marker>(ctx.r3.u32)->camera_position = *At<Vector>(ctx.r4.u32);
 }
 
 // SmokeEmitter::SmokeEmitter: r3 the emitter.
-extern "C" REX_FUNC(sub_8212ACC0) {
+extern "C" GUEST_FUNC(sub_8212ACC0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212ACC0)
   ConstructSmokeEmitter(At<SmokeEmitter>(ctx.r3.u32));
 }
 
 // Particle::Particle: r3 the particle.
-extern "C" REX_FUNC(sub_8212AE38) {
+extern "C" GUEST_FUNC(sub_8212AE38) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212AE38)
   Particle* particle = At<Particle>(ctx.r3.u32);
   SetW(particle->position);
@@ -318,25 +323,28 @@ extern "C" REX_FUNC(sub_8212AE38) {
 }
 
 // Smoke::~Smoke: r3 the smoke. Returns it.
-extern "C" REX_FUNC(sub_8212AD18) {
-  SBX_RACE_OVERLAYS_FALLBACK(sub_8212AD18)
-  Smoke* smoke = At<Smoke>(ctx.r3.u32);
+game::Smoke* game::SmokeDestruct(Guest& g, Smoke* smoke) {
   smoke->overlay.vtable = Smoke::kVtable;
   for (int i = 44; i >= 0; i--) {
     DestroyArray(g, smoke->emitters[i].particles, kParticleDestructor);
   }
   ConstructOverlay(g, smoke);
-  ctx.r3.u64 = guest::AddressOf(smoke);
+  return smoke;
+}
+
+extern "C" GUEST_FUNC(sub_8212AD18) {
+  SBX_RACE_OVERLAYS_FALLBACK(sub_8212AD18)
+  ctx.r3.u64 = guest::AddressOf(game::SmokeDestruct(g, At<Smoke>(ctx.r3.u32)));
 }
 
 // Smoke::SetVelocity: r3 the smoke, r4 the velocity.
-extern "C" REX_FUNC(sub_8212A2D0) {
+extern "C" GUEST_FUNC(sub_8212A2D0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212A2D0)
   At<Smoke>(ctx.r3.u32)->velocity = *At<Vector>(ctx.r4.u32);
 }
 
 // ParticlesB::~ParticlesB: r3 the particles. Returns it.
-extern "C" REX_FUNC(sub_8212B9F0) {
+extern "C" GUEST_FUNC(sub_8212B9F0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212B9F0)
   const uint32_t particles = ctx.r3.u32;
   game::DestroyParticlesB(g, At<ParticlesB>(particles));
@@ -344,13 +352,13 @@ extern "C" REX_FUNC(sub_8212B9F0) {
 }
 
 // ParticlesB::SetPosition: r3 the particles, r4 the position.
-extern "C" REX_FUNC(sub_8212B4D8) {
+extern "C" GUEST_FUNC(sub_8212B4D8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212B4D8)
   At<ParticlesB>(ctx.r3.u32)->position = *At<Vector>(ctx.r4.u32);
 }
 
 // Sparks::Sparks: r3 the sparks. Returns them.
-extern "C" REX_FUNC(sub_8212D6F8) {
+extern "C" GUEST_FUNC(sub_8212D6F8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212D6F8)
   const uint32_t sparks = ctx.r3.u32;
   game::ConstructSparks(g, At<Sparks>(sparks));
@@ -358,43 +366,46 @@ extern "C" REX_FUNC(sub_8212D6F8) {
 }
 
 // Sparks::SetPosition: r3 the sparks, r4 the position.
-extern "C" REX_FUNC(sub_8212CDC0) {
+extern "C" GUEST_FUNC(sub_8212CDC0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212CDC0)
   At<Sparks>(ctx.r3.u32)->position = *At<Vector>(ctx.r4.u32);
 }
 
 // Trail::SetLastPosition: r3 the trail, r4 the position.
-extern "C" REX_FUNC(sub_82129438) {
+extern "C" GUEST_FUNC(sub_82129438) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129438)
   At<Trail>(ctx.r3.u32)->last_position = *At<Vector>(ctx.r4.u32);
 }
 
 // OverlayView::OverlayView: r3 the view.
-extern "C" REX_FUNC(sub_82126288) {
+extern "C" GUEST_FUNC(sub_82126288) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126288)
   game::ConstructOverlayView(At<OverlayView>(ctx.r3.u32));
 }
 
 // OverlayView::Set: r3 the view, r4 its description. Returns the view.
-extern "C" REX_FUNC(sub_821262A8) {
+extern "C" GUEST_FUNC(sub_821262A8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821262A8)
   At<OverlayView>(ctx.r3.u32)->desc = *At<ViewDesc>(ctx.r4.u32);
 }
 
 // OverlayView::WheelSlip: r3 the view; other arguments pass through.
-extern "C" REX_FUNC(sub_82126478) {
+extern "C" GUEST_FUNC(sub_82126478) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126478)
-  g.Call(sub_820BFFB8, At<OverlayView>(ctx.r3.u32)->desc.vehicle);
+  ctx.f1.f64 = double(game::VehicleWheelSlip(g,
+                                             &At<OverlayView>(ctx.r3.u32)->desc.vehicle->dynamics,
+                                             ctx.r4.u32, ctx.f1.f64));
 }
 
 // OverlayView::HasPoint: r3 the view; other arguments pass through.
-extern "C" REX_FUNC(sub_82126480) {
+extern "C" GUEST_FUNC(sub_82126480) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126480)
-  g.Call(sub_820D9A78, At<OverlayView>(ctx.r3.u32)->desc.model);
+  ctx.r3.u64 = game::SceneModelHasPoint(At<game::SceneModel>(At<OverlayView>(ctx.r3.u32)->desc.model),
+                                        ctx.r4.s32);
 }
 
 // ViewDesc::Clear: r3 the description.
-extern "C" REX_FUNC(sub_82126278) {
+extern "C" GUEST_FUNC(sub_82126278) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126278)
   ViewDesc* desc = At<ViewDesc>(ctx.r3.u32);
   desc->vehicle = nullptr;
@@ -402,13 +413,13 @@ extern "C" REX_FUNC(sub_82126278) {
 }
 
 // CarOverlays::ClearViews: r3 the car's overlays.
-extern "C" REX_FUNC(sub_82125F38) {
+extern "C" GUEST_FUNC(sub_82125F38) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125F38)
   ClearViews(At<CarOverlays>(ctx.r3.u32));
 }
 
 // RaceOverlays::Clear: r3 the overlay list.
-extern "C" REX_FUNC(sub_8215BDE0) {
+extern "C" GUEST_FUNC(sub_8215BDE0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215BDE0)
   ptr<game::CarOverlays>* overlays = At<ptr<game::CarOverlays>>(ctx.r3.u32);
   for (int i = 0; i < game::RaceOverlaysMachine::kOverlays; i++) {
@@ -450,7 +461,7 @@ ItemResult& ItemResultOf(uint32_t id) {
 }
 
 // VirtualFree (sub_82292D70)
-void FreePages(Guest& g, uint32_t address) { g.Call(sub_82292D70, address, 0u, kMemRelease); }
+void FreePages(Guest& g, uint32_t address) { memory::FreeVirtual(g, address, 0u, kMemRelease); }
 
 // The object's destructor (slot 0) without freeing, then its pages.
 void DeleteOverlayObject(Guest& g, u32_be& slot) {
@@ -478,8 +489,7 @@ float RandomRange(double low, double high) {
 
 // OverlayView::SpeedKmh (sub_821262C8): Vehicle::GetSpeedKmh (sub_820BFF60).
 double OverlayViewSpeedKmh(Guest& g, const OverlayView* view) {
-  g.Call(sub_820BFF60, ViewVehicle(view));
-  return g.ctx.f1.f64;
+  return double(VehicleSpeedKmh(g, ViewVehicle(view)));
 }
 
 // OverlayView::WheelContact (sub_821262D0): the wheel's ground point.
@@ -698,9 +708,9 @@ void MarkerUpdate(Marker* marker) {
 // then freed when the flags' bit 0 is set (operator delete, sub_8258C868).
 void DestroyOverlay(Guest& g, void* overlay, uint32_t vtable, uint32_t flags) {
   static_cast<Overlay*>(overlay)->vtable = vtable;
-  g.Call(sub_82126068, overlay);  // Overlay::~Overlay
+  game::OverlayConstruct(static_cast<Overlay*>(overlay));  // Overlay::~Overlay
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, overlay);
+    memory::OperatorDelete(g, overlay);
   }
 }
 
@@ -747,7 +757,7 @@ void CarOverlaysFreeView(Guest& g, CarOverlays* overlays, int32_t slot) {
 
 // CarOverlays::NewView (sub_82126078): VirtualAlloc (sub_82292DD8).
 OverlayView* CarOverlaysNewView(Guest& g, CarOverlays* overlays, int32_t slot) {
-  const uint32_t address = g.Call(sub_82292DD8, 0u, uint32_t(sizeof(OverlayView)),
+  const uint32_t address = memory::AllocateVirtual(g, 0u, uint32_t(sizeof(OverlayView)),
                                   kMemCommitTopDown, kPageReadWrite);
   guest::Element<ptr<OverlayView>>(guest::AddressOf(overlays->views), uint32_t(slot))->address =
       address;
@@ -845,218 +855,218 @@ uint32_t MachineList(uint32_t machine) {
 }  // namespace
 
 // rand: returns 0 to 32767.
-extern "C" REX_FUNC(sub_82290FA8) {
+extern "C" GUEST_FUNC(sub_82290FA8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82290FA8)
   ctx.r3.s64 = game::Random();
 }
 
 // RandomRange: f1 low, f2 high.
-extern "C" REX_FUNC(sub_8211F2D8) {
+extern "C" GUEST_FUNC(sub_8211F2D8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F2D8)
   ctx.f1.f64 = game::RandomRange(ctx.f1.f64, ctx.f2.f64);
 }
 
 // The overlay views' reads: r3 the view, r4 a wheel where there is one.
-extern "C" REX_FUNC(sub_821262C8) {
+extern "C" GUEST_FUNC(sub_821262C8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821262C8)
   ctx.f1.f64 = game::OverlayViewSpeedKmh(g, At<OverlayView>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821262D0) {
+extern "C" GUEST_FUNC(sub_821262D0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821262D0)
   ctx.r3.u64 = guest::AddressOf(game::OverlayViewWheelContact(At<OverlayView>(ctx.r3.u32), ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821262F8) {
+extern "C" GUEST_FUNC(sub_821262F8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821262F8)
   ctx.f1.f64 = game::OverlayViewWheelSpin(At<OverlayView>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82126310) {
+extern "C" GUEST_FUNC(sub_82126310) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126310)
   ctx.f1.f64 = game::OverlayViewWheelGroundDistance(At<OverlayView>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82126328) {
+extern "C" GUEST_FUNC(sub_82126328) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126328)
   ctx.f1.f64 = game::OverlayViewWheelRadius(At<OverlayView>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82126360) {
+extern "C" GUEST_FUNC(sub_82126360) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126360)
   ctx.f1.f64 = game::OverlayViewTrackWidth(At<OverlayView>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_821263A0) {
+extern "C" GUEST_FUNC(sub_821263A0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821263A0)
   ctx.r3.u64 = game::OverlayViewWheelOnGround(At<OverlayView>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_821263B8) {
+extern "C" GUEST_FUNC(sub_821263B8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821263B8)
   ctx.r3.u64 = game::OverlayViewWheelLeavesMarks(At<OverlayView>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82126408) {
+extern "C" GUEST_FUNC(sub_82126408) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126408)
   ctx.r3.u64 = game::OverlayViewWheelOnSurface8(At<OverlayView>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82126440) {
+extern "C" GUEST_FUNC(sub_82126440) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126440)
   ctx.r3.u64 = game::OverlayViewWheelOnSurface1Or2(At<OverlayView>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82126488) {
+extern "C" GUEST_FUNC(sub_82126488) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126488)
   ctx.r3.u64 = game::OverlayViewBackfire(At<OverlayView>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82126498) {
+extern "C" GUEST_FUNC(sub_82126498) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126498)
   ctx.f1.f64 = game::OverlayViewBackfireStrength(At<OverlayView>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821264A8) {
+extern "C" GUEST_FUNC(sub_821264A8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821264A8)
   ctx.r3.u64 = uint32_t(game::OverlayViewGear(At<OverlayView>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_821264B8) {
+extern "C" GUEST_FUNC(sub_821264B8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821264B8)
   ctx.r3.u64 = game::OverlayViewCollisionObject(At<OverlayView>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821264C8) {
+extern "C" GUEST_FUNC(sub_821264C8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821264C8)
   ctx.f1.f64 = game::OverlayViewOilTemperature(At<OverlayView>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821264D8) {
+extern "C" GUEST_FUNC(sub_821264D8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821264D8)
   ctx.f1.f64 = game::OverlayViewWaterTemperature(At<OverlayView>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821264E8) {
+extern "C" GUEST_FUNC(sub_821264E8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821264E8)
   ctx.r3.s64 = game::OverlayViewRacerId(At<OverlayView>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82126B88) {
+extern "C" GUEST_FUNC(sub_82126B88) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126B88)
   ctx.r3.u64 = game::OverlayViewRacerFlags(At<OverlayView>(ctx.r3.u32));
 }
 
 // The racer id checks: r3 not read, r4 the id.
-extern "C" REX_FUNC(sub_82126558) {
+extern "C" GUEST_FUNC(sub_82126558) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126558)
   ctx.r3.u64 = game::RacerInCurrentStage(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821265B8) {
+extern "C" GUEST_FUNC(sub_821265B8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821265B8)
   ctx.r3.u64 = game::RacerWon(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82126610) {
+extern "C" GUEST_FUNC(sub_82126610) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126610)
   ctx.r3.u64 = game::RacerResult0Set(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82126668) {
+extern "C" GUEST_FUNC(sub_82126668) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126668)
   ctx.r3.u64 = game::RacerResult4Set(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821266C0) {
+extern "C" GUEST_FUNC(sub_821266C0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821266C0)
   ctx.r3.u64 = game::RacerResult0Or4Set(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82126BA8) {
+extern "C" GUEST_FUNC(sub_82126BA8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126BA8)
   ctx.r3.u64 = game::RacerUnmet(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82126728) {
+extern "C" GUEST_FUNC(sub_82126728) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126728)
   ctx.r3.u64 = game::OverlaysRaceMode();
 }
 
 // An overlay method that answers 1.
-extern "C" REX_FUNC(sub_82126774) {
+extern "C" GUEST_FUNC(sub_82126774) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126774)
   ctx.r3.u64 = 1;
 }
 
-extern "C" REX_FUNC(sub_82127BF0) {
+extern "C" GUEST_FUNC(sub_82127BF0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82127BF0)
   game::SetOverlayMarkerWords(ctx.r3.u32, ctx.r4.u32);
 }
 
 // The Inits (slot 6): r3 the overlay, r4 the set-up, r5 a count.
-extern "C" REX_FUNC(sub_8211EA68) {
+extern "C" GUEST_FUNC(sub_8211EA68) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211EA68)
   game::LightSpriteInit(g, At<LightSprite>(ctx.r3.u32), At<OverlaySetUp>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8212BB28) {
+extern "C" GUEST_FUNC(sub_8212BB28) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BB28)
   game::MarkerInit(g, At<Marker>(ctx.r3.u32), At<OverlaySetUp>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8211F338) {
+extern "C" GUEST_FUNC(sub_8211F338) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F338)
   game::ModelSpriteInit(g, At<ModelSprite>(ctx.r3.u32), At<OverlaySetUp>(ctx.r4.u32),
                         ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82128D28) {
+extern "C" GUEST_FUNC(sub_82128D28) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82128D28)
   game::TrailInit(g, At<Trail>(ctx.r3.u32), At<OverlaySetUp>(ctx.r4.u32), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82129C78) {
+extern "C" GUEST_FUNC(sub_82129C78) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129C78)
   game::SmokeInit(g, At<Smoke>(ctx.r3.u32), At<OverlaySetUp>(ctx.r4.u32), ctx.r5.s32);
 }
 
 // The SetTextures: r3 the overlay, r4 the table.
-extern "C" REX_FUNC(sub_8211EB88) {
+extern "C" GUEST_FUNC(sub_8211EB88) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211EB88)
   game::SetTextureEntries(At<LightSprite>(ctx.r3.u32)->textures, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8211F5C8) {
+extern "C" GUEST_FUNC(sub_8211F5C8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F5C8)
   game::SetTextureEntries(At<ModelSprite>(ctx.r3.u32)->textures, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8212BB70) {
+extern "C" GUEST_FUNC(sub_8212BB70) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BB70)
   game::SetTextureEntries(At<Marker>(ctx.r3.u32)->textures, ctx.r4.u32);
 }
 
 // Smoke::SetTextures and the others' (r4 the table).
-extern "C" REX_FUNC(sub_82129CA0) {
+extern "C" GUEST_FUNC(sub_82129CA0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129CA0)
   At<Smoke>(ctx.r3.u32)->textures = ctx.r4.u32;
 }
 
 // LightSprite::SetPosition: r3 the sprite, r4 the position.
-extern "C" REX_FUNC(sub_8211EDA0) {
+extern "C" GUEST_FUNC(sub_8211EDA0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211EDA0)
   game::LightSpriteSetPosition(At<LightSprite>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Marker::Update (slot 4): r3 the marker.
-extern "C" REX_FUNC(sub_8212BB40) {
+extern "C" GUEST_FUNC(sub_8212BB40) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BB40)
   game::MarkerUpdate(At<Marker>(ctx.r3.u32));
 }
 
 // LightSprite::~LightSprite (slot 0): r3 the sprite, r4 the flags. Returns it.
-extern "C" REX_FUNC(sub_8211F280) {
+extern "C" GUEST_FUNC(sub_8211F280) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F280)
   const uint32_t sprite = ctx.r3.u32;
   game::DestroyOverlay(g, At<void>(sprite), LightSprite::kVtable, ctx.r4.u32);
@@ -1064,140 +1074,118 @@ extern "C" REX_FUNC(sub_8211F280) {
 }
 
 // The car overlays' views: r3 the car's overlays, r4 the slot.
-extern "C" REX_FUNC(sub_82125EB0) {
+extern "C" GUEST_FUNC(sub_82125EB0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125EB0)
   ctx.r3.u64 = guest::AddressOf(game::OverlayViewportEntry(ctx.r4.s32));
 }
 
 // CarOverlays::BindViewport: r4 the binding to fill, r5 the viewport, r6 the
 // words' entry.
-extern "C" REX_FUNC(sub_82125EC8) {
+extern "C" GUEST_FUNC(sub_82125EC8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125EC8)
   game::BindOverlayViewport(At<game::OverlayViewportBinding>(ctx.r4.u32), ctx.r5.s32,
                             ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_82125F58) {
+extern "C" GUEST_FUNC(sub_82125F58) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125F58)
   ctx.r3.u64 = guest::AddressOf(game::CarOverlaysView(At<CarOverlays>(ctx.r3.u32), ctx.r4.s32));
 }
 
-extern "C" REX_FUNC(sub_82125F78) {
+extern "C" GUEST_FUNC(sub_82125F78) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125F78)
   game::CarOverlaysFreeView(g, At<CarOverlays>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82126078) {
+extern "C" GUEST_FUNC(sub_82126078) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126078)
   ctx.r3.u64 = guest::AddressOf(game::CarOverlaysNewView(g, At<CarOverlays>(ctx.r3.u32),
                                                          ctx.r4.s32));
 }
 
 // The race's list: r3 the list (sub_8215BFA8: r3 a slot number).
-extern "C" REX_FUNC(sub_8215BFA8) {
+extern "C" GUEST_FUNC(sub_8215BFA8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215BFA8)
   ctx.r3.s64 = game::RaceOverlaysSlotOf(ctx.r3.u32);
 }
 
 // SlotOf's slot 1 (the generated code's own entry point there).
-extern "C" REX_FUNC(sub_8215BFD8) {
+extern "C" GUEST_FUNC(sub_8215BFD8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215BFD8)
   ctx.r3.u64 = 1;
 }
 
-extern "C" REX_FUNC(sub_8215BEE0) {
+extern "C" GUEST_FUNC(sub_8215BEE0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215BEE0)
   game::RaceOverlaysDeleteAll(g, OverlayList(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8215BF60) {
+extern "C" GUEST_FUNC(sub_8215BF60) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215BF60)
   game::RaceOverlaysShareTextures(OverlayList(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8215C0B0) {
+extern "C" GUEST_FUNC(sub_8215C0B0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C0B0)
   game::RaceOverlaysFreeViews(g, OverlayList(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8215C120) {
+extern "C" GUEST_FUNC(sub_8215C120) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C120)
   game::RaceOverlaysDestroy(g, OverlayList(ctx.r3.u32));
 }
 
 // The overlays' state handlers: r3 the machine. Run and Record are wrapped
 // (subtick).
-extern "C" REX_FUNC(sub_8215C0A0) {
+extern "C" GUEST_FUNC(sub_8215C0A0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C0A0)
-  g.Call(sub_8215BE00, MachineList(ctx.r3.u32));  // RaceOverlays::Run
+  subtick::PerFrameLogic_RunRaceOverlays(g, MachineList(ctx.r3.u32));  // RaceOverlays::Run
 }
 
-extern "C" REX_FUNC(sub_8215C0A8) {
+extern "C" GUEST_FUNC(sub_8215C0A8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C0A8)
-  g.Call(sub_8215BE80, MachineList(ctx.r3.u32));  // RaceOverlays::Record
+  subtick::PerFrameLogic_RecordRaceOverlays(g, MachineList(ctx.r3.u32));  // RaceOverlays::Record
 }
 
-// RaceOverlays::Run: r3 the list. Called from subtick's wrapper
-// (src/subtick/per_frame_logic.cpp) with --subtick off.
-void hooks::NativeRaceOverlays_Run(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8215BE00(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  game::RaceOverlaysRun(g, OverlayList(ctx.r3.u32));
-}
-
-// RaceOverlays::Record: r3 the list. Called from subtick's wrapper
-// (src/subtick/per_frame_logic.cpp).
-void hooks::NativeRaceOverlays_Record(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8215BE80(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  game::RaceOverlaysRecord(g, OverlayList(ctx.r3.u32));
-}
-
-extern "C" REX_FUNC(sub_8215C5D0) {
+extern "C" GUEST_FUNC(sub_8215C5D0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C5D0)
   game::RaceOverlaysCreate(g, OverlayList(MachineList(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_8215C5D8) {
+extern "C" GUEST_FUNC(sub_8215C5D8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C5D8)
   game::RaceOverlaysDestroy(g, OverlayList(MachineList(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_8215C610) {
+extern "C" GUEST_FUNC(sub_8215C610) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C610)
   game::RaceOverlaysBind(g, OverlayList(MachineList(ctx.r3.u32)));
 }
 
 // The other sprites' and effects' destructors (slot 0): r3 the overlay, r4
 // the flags. Return it.
-extern "C" REX_FUNC(sub_82122AC0) {
+extern "C" GUEST_FUNC(sub_82122AC0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82122AC0)
   const uint32_t overlay = ctx.r3.u32;
   game::DestroyOverlay(g, At<void>(overlay), ModelSprite::kVtable, ctx.r4.u32);
   ctx.r3.u64 = overlay;
 }
 
-extern "C" REX_FUNC(sub_8212C5E0) {
+extern "C" GUEST_FUNC(sub_8212C5E0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212C5E0)
   const uint32_t overlay = ctx.r3.u32;
   game::DestroyOverlay(g, At<void>(overlay), Marker::kVtable, ctx.r4.u32);
   ctx.r3.u64 = overlay;
 }
 
-extern "C" REX_FUNC(sub_8212D790) {
+extern "C" GUEST_FUNC(sub_8212D790) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212D790)
   const uint32_t overlay = ctx.r3.u32;
   game::DestroyOverlay(g, At<void>(overlay), Sparks::kVtable, ctx.r4.u32);
   ctx.r3.u64 = overlay;
 }
 
-extern "C" REX_FUNC(sub_82129C20) {
+extern "C" GUEST_FUNC(sub_82129C20) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129C20)
   const uint32_t overlay = ctx.r3.u32;
   game::DestroyOverlay(g, At<void>(overlay), Trail::kVtable, ctx.r4.u32);
@@ -1205,13 +1193,13 @@ extern "C" REX_FUNC(sub_82129C20) {
 }
 
 // ParticlesB's deleting destructor: r3 the particles, r4 the flags.
-extern "C" REX_FUNC(sub_8212BAD8) {
+extern "C" GUEST_FUNC(sub_8212BAD8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BAD8)
   const uint32_t flags = ctx.r4.u32;
   ParticlesB* particles = At<ParticlesB>(ctx.r3.u32);
   game::DestroyParticlesB(g, particles);
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, particles);  // operator delete
+    game::memory::OperatorDelete(g, particles);  // operator delete
   }
   ctx.r3.u64 = guest::AddressOf(particles);
 }
@@ -1298,37 +1286,38 @@ void OverlayViewPointPosition(Vector* out, const OverlayView* view, int32_t poin
 // memcpy (sub_8258CB90). The game first sets the w column to 1.0, which the
 // copy overwrites.
 void OverlayViewModelMatrix(Guest& g, Matrix* out, const OverlayView* view) {
-  g.Call(sub_8258CB90, out, &OverlayViewModel(view)->transform, uint32_t(sizeof(Matrix)));
+  renderer::Memcpy(g, guest::AddressOf(out), guest::AddressOf(&OverlayViewModel(view)->transform),
+                   uint32_t(sizeof(Matrix)));
 }
 
 }  // namespace game
 
-extern "C" REX_FUNC(sub_820DF068) {
+extern "C" GUEST_FUNC(sub_820DF068) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_820DF068)
   ctx.r3.u64 = game::ScenePartsHasPoint(At<game::SceneParts>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // SceneModel::HasPoint: r3 the scene model, r4 the point.
-extern "C" REX_FUNC(sub_820D9A78) {
+extern "C" GUEST_FUNC(sub_820D9A78) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_820D9A78)
   ctx.r3.u64 = game::SceneModelHasPoint(At<game::SceneModel>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // The PointPositions: r3 the vector to fill (returned), r4 the parts, model or
 // view, r5 the point.
-extern "C" REX_FUNC(sub_820E04B8) {
+extern "C" GUEST_FUNC(sub_820E04B8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_820E04B8)
   game::ScenePartsPointPosition(At<Vector>(ctx.r3.u32), At<game::SceneParts>(ctx.r4.u32),
                                  ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_820DA650) {
+extern "C" GUEST_FUNC(sub_820DA650) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_820DA650)
   game::SceneModelPointPosition(At<Vector>(ctx.r3.u32), At<game::SceneModel>(ctx.r4.u32),
                                 ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82126B50) {
+extern "C" GUEST_FUNC(sub_82126B50) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126B50)
   const uint32_t out = ctx.r3.u32;
   game::OverlayViewPointPosition(At<Vector>(out), At<OverlayView>(ctx.r4.u32), ctx.r5.s32);
@@ -1336,7 +1325,7 @@ extern "C" REX_FUNC(sub_82126B50) {
 }
 
 // OverlayView::ModelMatrix: r3 the matrix to fill (returned), r4 the view.
-extern "C" REX_FUNC(sub_82126AF8) {
+extern "C" GUEST_FUNC(sub_82126AF8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126AF8)
   const uint32_t out = ctx.r3.u32;
   game::OverlayViewModelMatrix(g, At<game::Matrix>(out), At<OverlayView>(ctx.r4.u32));
@@ -1458,7 +1447,8 @@ void SmokeSetFrame(Guest& g, Smoke* smoke, const SmokeFrame* frame) {
   for (uint32_t i = 0; i < uint32_t(int32_t(smoke->capacity)); i++) {
     SmokeEmitter& emitter = Nth(smoke->emitters, i);
     emitter.frame_point = frame->point;
-    g.Call(sub_8258CB90, &emitter.frame, frame, uint32_t(sizeof(Matrix)));
+    renderer::Memcpy(g, guest::AddressOf(&emitter.frame), guest::AddressOf(frame),
+                     uint32_t(sizeof(Matrix)));
     emitter.unknown_224 = frame->unknown_80;
   }
 }
@@ -1547,58 +1537,58 @@ void TrailReset(Trail* trail) {
 }  // namespace game
 
 // ModelSprite::PlaceHidden: r3 the sprite, r4 the position.
-extern "C" REX_FUNC(sub_82121720) {
+extern "C" GUEST_FUNC(sub_82121720) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82121720)
   game::ModelSpritePlaceHidden(At<ModelSprite>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Sprite::ResetStyle2: r3 the sprite.
-extern "C" REX_FUNC(sub_82123AE0) {
+extern "C" GUEST_FUNC(sub_82123AE0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82123AE0)
   game::SingleSpriteResetStyle2(At<game::SingleSprite>(ctx.r3.u32));
 }
 
 // SmokeEmitter::Reset and ParticlesB::ResetEntry: r3 not read, r4 the entry.
-extern "C" REX_FUNC(sub_82129CA8) {
+extern "C" GUEST_FUNC(sub_82129CA8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129CA8)
   game::SmokeEmitterReset(At<SmokeEmitter>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8212AE50) {
+extern "C" GUEST_FUNC(sub_8212AE50) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212AE50)
   game::ParticleSlotReset(At<game::ParticleSlot>(ctx.r4.u32));
 }
 
 // The Resets (slot 3): r3 the overlay.
-extern "C" REX_FUNC(sub_8212A470) {
+extern "C" GUEST_FUNC(sub_8212A470) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212A470)
   game::SmokeReset(At<Smoke>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8212B500) {
+extern "C" GUEST_FUNC(sub_8212B500) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212B500)
   game::ParticlesBReset(At<ParticlesB>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8212C638) {
+extern "C" GUEST_FUNC(sub_8212C638) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212C638)
   game::SparksReset(At<Sparks>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82128EF8) {
+extern "C" GUEST_FUNC(sub_82128EF8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82128EF8)
   game::TrailReset(At<Trail>(ctx.r3.u32));
 }
 
 // Smoke::SetRegion: r3 the smoke, r4 and r5 two points, r6 a kind.
-extern "C" REX_FUNC(sub_8212A428) {
+extern "C" GUEST_FUNC(sub_8212A428) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212A428)
   game::SmokeSetRegion(At<Smoke>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
                        ctx.r6.u32);
 }
 
 // Smoke::SetFrame: r3 the smoke, r4 the frame.
-extern "C" REX_FUNC(sub_8212AC40) {
+extern "C" GUEST_FUNC(sub_8212AC40) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212AC40)
   game::SmokeSetFrame(g, At<Smoke>(ctx.r3.u32), At<game::SmokeFrame>(ctx.r4.u32));
 }
@@ -1654,21 +1644,21 @@ void ConstructParticlesB(Guest& g, ParticlesB* particles) {
 }  // namespace game
 
 // The constructors: r3 the object. Return it.
-extern "C" REX_FUNC(sub_82129BA0) {
+extern "C" GUEST_FUNC(sub_82129BA0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129BA0)
   const uint32_t trail = ctx.r3.u32;
   game::ConstructTrail(g, At<Trail>(trail));
   ctx.r3.u64 = trail;
 }
 
-extern "C" REX_FUNC(sub_8212AD78) {
+extern "C" GUEST_FUNC(sub_8212AD78) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212AD78)
   const uint32_t smoke = ctx.r3.u32;
   game::ConstructSmoke(g, At<Smoke>(smoke));
   ctx.r3.u64 = smoke;
 }
 
-extern "C" REX_FUNC(sub_8212BA50) {
+extern "C" GUEST_FUNC(sub_8212BA50) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BA50)
   const uint32_t particles = ctx.r3.u32;
   game::ConstructParticlesB(g, At<ParticlesB>(particles));
@@ -1823,14 +1813,14 @@ uint32_t MarkerSet(Guest& g, Marker* marker, const Vector* position, double dist
 }  // namespace game
 
 // Smoke::InRegion: r3 the smoke, r4 the point.
-extern "C" REX_FUNC(sub_8212A2F8) {
+extern "C" GUEST_FUNC(sub_8212A2F8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212A2F8)
   ctx.r3.u64 = game::SmokeInRegion(g, At<Smoke>(ctx.r3.u32), At<Vector>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Marker::Set: r3 the marker, r4 the position, f1 the distance, r6 a word, r7
 // the kind.
-extern "C" REX_FUNC(sub_8212BC40) {
+extern "C" GUEST_FUNC(sub_8212BC40) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212BC40)
   ctx.r3.u64 = game::MarkerSet(g, At<Marker>(ctx.r3.u32), At<Vector>(ctx.r4.u32), ctx.f1.f64,
                                ctx.r6.u32, ctx.r7.u32);
@@ -1856,7 +1846,7 @@ constexpr uint32_t kMaxCarOverlays = 7;
 
 // VirtualAlloc (sub_82292DD8)
 uint32_t AllocPages(Guest& g, uint32_t size, uint32_t type) {
-  return g.Call(sub_82292DD8, 0u, size, type, kPageReadWrite);
+  return memory::AllocateVirtual(g, 0u, size, type, kPageReadWrite);
 }
 
 // The texture table's entry `index` (4 bytes each).
@@ -1941,7 +1931,7 @@ void DestroyCarOverlays(Guest& g, CarOverlays* overlays, uint32_t flags) {
   CarOverlaysDeleteChildren(g, overlays);
   ConstructOverlay(g, overlays);
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, overlays);  // operator delete
+    memory::OperatorDelete(g, overlays);  // operator delete
   }
 }
 
@@ -1949,24 +1939,24 @@ void DestroyCarOverlays(Guest& g, CarOverlays* overlays, uint32_t flags) {
 // pages, OnTexturesLoaded called when it is in (Archive::GetSize, sub_820A0860;
 // Archive::Load, sub_8209DF80). Returns what the load returns.
 uint32_t CarOverlaysLoadTextures(Guest& g, CarOverlays* overlays, uint32_t file) {
-  const uint32_t size = g.Call(sub_820A0860, file);
+  const uint32_t size = ArchiveAssetSize(file);
   const uint32_t buffer = AllocPages(g, size, kMemCommit);
-  return g.Call(sub_8209DF80, file, buffer, kOnTexturesLoaded, overlays, 0u, 0u);
+  return ArchiveLoad(g, file, buffer, kOnTexturesLoaded, guest::AddressOf(overlays), 0u, 0u);
 }
 
 // CarOverlays::OnTexturesLoaded (sub_82125188): the XPR made from the file
 // (operator new, sub_8258C000; XPR::Create, sub_8257C880), its 41 textures'
 // addresses into a table (XPR::Texture, sub_8257CA30), the file freed.
 void CarOverlaysOnTexturesLoaded(Guest& g, uint32_t file, CarOverlays* overlays) {
-  const uint32_t xpr = g.Call(sub_8258C000, 24u);
+  const uint32_t xpr = memory::OperatorNew(g, 24u);
   if (xpr != 0) {
     XprConstruct(At<XPR>(xpr));
   }
   overlays->xpr = xpr;
-  g.Call(sub_8257C880, xpr, file);
+  texture_library::CreateXpr(g, At<game::XPR>(xpr), file);
   overlays->textures = AllocPages(g, CarOverlays::kTextureCount * 4, kMemCommitTopDown);
   for (uint32_t i = 0; i < CarOverlays::kTextureCount; i++) {
-    const uint32_t texture = g.Call(sub_8257CA30, uint32_t(overlays->xpr), i);
+    const uint32_t texture = game::XprGetTexture(At<game::XPR>(uint32_t(overlays->xpr)), i);
     At<u32_be>(overlays->textures)[i] = texture;
   }
   FreePages(g, file);
@@ -2089,7 +2079,7 @@ void RaceOverlaysCreate(Guest& g, ptr<CarOverlays>* list) {
 }  // namespace game
 
 // CarOverlays::CarOverlays: r3 the overlays. Returns them.
-extern "C" REX_FUNC(sub_821234D8) {
+extern "C" GUEST_FUNC(sub_821234D8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821234D8)
   const uint32_t overlays = ctx.r3.u32;
   game::ConstructCarOverlays(g, At<CarOverlays>(overlays));
@@ -2097,50 +2087,50 @@ extern "C" REX_FUNC(sub_821234D8) {
 }
 
 // CarOverlays::~CarOverlays (slot 0): r3 the overlays, r4 the flags. Returns them.
-extern "C" REX_FUNC(sub_82125C00) {
+extern "C" GUEST_FUNC(sub_82125C00) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125C00)
   const uint32_t overlays = ctx.r3.u32;
   game::DestroyCarOverlays(g, At<CarOverlays>(overlays), ctx.r4.u32);
   ctx.r3.u64 = overlays;
 }
 
-extern "C" REX_FUNC(sub_821253F8) {
+extern "C" GUEST_FUNC(sub_821253F8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821253F8)
   game::CarOverlaysDeleteChildren(g, At<CarOverlays>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82125380) {
+extern "C" GUEST_FUNC(sub_82125380) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125380)
   game::CarOverlaysReleaseTextures(g, At<CarOverlays>(ctx.r3.u32));
 }
 
 // CarOverlays::LoadTextures: r3 the overlays, r4 the archive file.
-extern "C" REX_FUNC(sub_82125310) {
+extern "C" GUEST_FUNC(sub_82125310) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125310)
   ctx.r3.u64 = game::CarOverlaysLoadTextures(g, At<CarOverlays>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CarOverlays::OnTexturesLoaded (the archive's callback): r4 the file, r6 the
 // overlays.
-extern "C" REX_FUNC(sub_82125188) {
+extern "C" GUEST_FUNC(sub_82125188) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125188)
   game::CarOverlaysOnTexturesLoaded(g, ctx.r4.u32, At<CarOverlays>(ctx.r6.u32));
 }
 
 // CarOverlays::CreateChildren and Init: r3 the overlays, r4 the description.
-extern "C" REX_FUNC(sub_821235D8) {
+extern "C" GUEST_FUNC(sub_821235D8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821235D8)
   game::CarOverlaysCreateChildren(g, At<CarOverlays>(ctx.r3.u32),
                                   At<game::CarOverlaysDesc>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82125230) {
+extern "C" GUEST_FUNC(sub_82125230) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125230)
   game::CarOverlaysInit(g, At<CarOverlays>(ctx.r3.u32), At<game::CarOverlaysDesc>(ctx.r4.u32));
 }
 
 // RaceOverlays::Create: r3 the list.
-extern "C" REX_FUNC(sub_8215C158) {
+extern "C" GUEST_FUNC(sub_8215C158) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C158)
   game::RaceOverlaysCreate(g, OverlayList(ctx.r3.u32));
 }
@@ -2149,20 +2139,11 @@ extern "C" REX_FUNC(sub_8215C158) {
 
 namespace game {
 
-// CarSpriteKind (sub_82126740): the car models' sprite set for car ids 1 to
-// 71 (the game's jump table), 0 for others.
-int32_t CarSpriteKind(uint32_t car_id) {
-  static constexpr uint8_t kKinds[71] = {
-    1, 18, 19, 2, 4, 3, 10, 9, 21, 5, 8, 7,
-    6, 12, 11, 13, 14, 20, 15, 22, 17, 16, 23, 24,
-    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 35,
-    35, 35, 35, 35, 35, 35, 35, 35, 35, 35, 41, 42,
-    43, 44, 36, 37, 38, 39, 11, 12, 15, 13, 10, 5,
-    4, 6, 9, 1, 2, 3, 0, 14, 8, 7, 40,
-  };
-  const uint32_t index = car_id - 1;
-  return index <= 70 ? kKinds[index] : 0;
-}
+// CarSpriteKind (sub_82126740): the car models' sprite set for a car id: the
+// game's jump table holds the same values as CarModels::BlockOf (0 for an id
+// it doesn't know), so it's the car's model block. An addon car's: its base
+// car's (the sprite set goes with the model files).
+int32_t CarSpriteKind(uint32_t car_id) { return int32_t(ModelAssetBlock(CarModelBlock(car_id))); }
 
 // OverlayView::CarSpriteKind (sub_82126B98): the view's car's.
 int32_t OverlayViewCarSpriteKind(const OverlayView* view) {
@@ -2172,13 +2153,13 @@ int32_t OverlayViewCarSpriteKind(const OverlayView* view) {
 }  // namespace game
 
 // CarSpriteKind: r3 the car id.
-extern "C" REX_FUNC(sub_82126740) {
+extern "C" GUEST_FUNC(sub_82126740) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126740)
   ctx.r3.s64 = game::CarSpriteKind(ctx.r3.u32);
 }
 
 // OverlayView::CarSpriteKind: r3 the view.
-extern "C" REX_FUNC(sub_82126B98) {
+extern "C" GUEST_FUNC(sub_82126B98) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126B98)
   ctx.r3.s64 = game::OverlayViewCarSpriteKind(At<OverlayView>(ctx.r3.u32));
 }
@@ -2201,7 +2182,7 @@ uint32_t ViewBody(const OverlayView* view) {
 // OverlayView::BodyPosition (sub_82126990): the body's position
 // (sub_82249148, the body + 208).
 void OverlayViewBodyPosition(Guest& g, Vector* out, const OverlayView* view) {
-  *out = *At<Vector>(g.Call(sub_82249148, ViewBody(view)));
+  *out = *RigidBodyPosition(At<RigidBody>(ViewBody(view)));
 }
 
 // OverlayView::BodyMatrixCopy (sub_82126A00): the body's matrix
@@ -2212,7 +2193,7 @@ void OverlayViewBodyMatrixCopy(Guest& g, Matrix* out, const OverlayView* view) {
   out->up.w = 1.0f;
   out->forward.w = 1.0f;
   out->position.w = 1.0f;
-  *out = *At<Matrix>(g.Call(sub_820B67D0, ViewBody(view)));
+  *out = *RigidBodyMatrix(At<RigidBody>(ViewBody(view)));
 }
 
 // OverlayView::ModelPoint (sub_821268E0): the point from the vehicle's other
@@ -2239,21 +2220,21 @@ void OverlayViewModelPoint(Guest& g, Vector* out, const OverlayView* view, uint3
 }  // namespace game
 
 // r3 the vector or matrix to fill (returned), r4 the view (r5 the point).
-extern "C" REX_FUNC(sub_82126990) {
+extern "C" GUEST_FUNC(sub_82126990) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126990)
   const uint32_t out = ctx.r3.u32;
   game::OverlayViewBodyPosition(g, At<Vector>(out), At<OverlayView>(ctx.r4.u32));
   ctx.r3.u64 = out;
 }
 
-extern "C" REX_FUNC(sub_82126A00) {
+extern "C" GUEST_FUNC(sub_82126A00) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82126A00)
   const uint32_t out = ctx.r3.u32;
   game::OverlayViewBodyMatrixCopy(g, At<Matrix>(out), At<OverlayView>(ctx.r4.u32));
   ctx.r3.u64 = out;
 }
 
-extern "C" REX_FUNC(sub_821268E0) {
+extern "C" GUEST_FUNC(sub_821268E0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821268E0)
   const uint32_t out = ctx.r3.u32;
   game::OverlayViewModelPoint(g, At<Vector>(out), At<OverlayView>(ctx.r4.u32), ctx.r5.u32);
@@ -2303,7 +2284,7 @@ void LightSpriteUpdate(Guest& g, LightSprite* sprite) {
 }  // namespace game
 
 // LightSprite::Update: r3 the sprite.
-extern "C" REX_FUNC(sub_8211EA80) {
+extern "C" GUEST_FUNC(sub_8211EA80) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211EA80)
   game::LightSpriteUpdate(g, At<LightSprite>(ctx.r3.u32));
 }
@@ -2397,18 +2378,18 @@ int32_t CarOverlaysModelSpriteKind(int32_t id) {
 
 // r3 the car's overlays (not read), r4 the racer id; MarkerKind's r5 the kind
 // otherwise; TeamKind's r5 the id, r6 to r9 the members.
-extern "C" REX_FUNC(sub_82122F40) {
+extern "C" GUEST_FUNC(sub_82122F40) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82122F40)
   ctx.r3.s64 = game::CarOverlaysTeamKind(ctx.r5.u32, ctx.r6.s32, ctx.r7.s32, ctx.r8.s32,
                                          ctx.r9.s32);
 }
 
-extern "C" REX_FUNC(sub_82123030) {
+extern "C" GUEST_FUNC(sub_82123030) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82123030)
   ctx.r3.s64 = game::CarOverlaysMarkerKind(ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82123310) {
+extern "C" GUEST_FUNC(sub_82123310) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82123310)
   ctx.r3.s64 = game::CarOverlaysModelSpriteKind(ctx.r4.s32);
 }
@@ -2457,7 +2438,7 @@ void CarOverlaysReset(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // CarOverlays::Reset: r3 the overlays.
-extern "C" REX_FUNC(sub_82123988) {
+extern "C" GUEST_FUNC(sub_82123988) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82123988)
   game::CarOverlaysReset(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -2471,7 +2452,8 @@ constexpr uint32_t kCarScenePointer = 0x826B2B24;  // Holds the car scene's addr
 
 // ScenePools::FindModel (sub_820C5B28): the car scene's nth model of a type.
 uint32_t FindSceneModel(Guest& g, uint32_t type, int32_t nth) {
-  return g.Call(sub_820C5B28, *At<u32_be>(kCarScenePointer), type, nth);
+  return guest::AddressOf(game::CarSceneFindModel(guest::At<game::CarScene>(*At<u32_be>(kCarScenePointer)),
+                                                  type, nth));
 }
 
 }  // namespace
@@ -2512,7 +2494,7 @@ void CarOverlaysFindModel(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // CarOverlays::FindModel: r3 the overlays.
-extern "C" REX_FUNC(sub_82124F68) {
+extern "C" GUEST_FUNC(sub_82124F68) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82124F68)
   game::CarOverlaysFindModel(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -2531,7 +2513,7 @@ void VectorFloats(Guest& g) { g.ctx.fpscr.enableFlushMode(); }
 
 // A debug switch (sub_82433058, vehicle_accessors.cpp): always 0. The steps
 // do nothing while it's set.
-bool EffectsOff(Guest& g, const OverlayView* view) { return g.Call(sub_82433058, view) != 0; }
+bool EffectsOff(Guest& g, const OverlayView* view) { return game::DebugSwitchOff(); }
 
 // OverlayView::HasPoint (sub_82126480)
 bool OverlayViewHasPoint(const OverlayView* view, int32_t point) {
@@ -2541,9 +2523,7 @@ bool OverlayViewHasPoint(const OverlayView* view, int32_t point) {
 // OverlayView::WheelSlip (sub_82126478): Vehicle's sub_820BFFB8 for the
 // wheel, f1 `scale`; returns its f1.
 double OverlayViewWheelSlip(Guest& g, const OverlayView* view, uint32_t wheel, double scale) {
-  g.ctx.f1.f64 = scale;
-  g.Call(sub_820BFFB8, ViewVehicle(view), wheel);
-  return g.ctx.f1.f64;
+  return double(VehicleWheelSlip(g, &ViewVehicle(view)->dynamics, wheel, scale));
 }
 
 // A muffler point (4 to 7) in world space: the model point, x less 0.1,
@@ -2556,7 +2536,7 @@ void MufflerPosition(Guest& g, Vector* at, Matrix* body, const OverlayView* view
   *at = position;
   ScalarFloats(g);
   at->x = float(at->x) - Constant(kPointShift);
-  g.Call(sub_820AB518, at, body, at);
+  game::VectorTransform(g, at, body, at);
 }
 
 }  // namespace
@@ -2716,23 +2696,23 @@ void CarOverlaysUpdateTrails(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // LightSprite::Show: r3 the sprite, r4 the position.
-extern "C" REX_FUNC(sub_8211EC60) {
+extern "C" GUEST_FUNC(sub_8211EC60) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211EC60)
   ctx.r3.u64 = game::LightSpriteShow(g, At<LightSprite>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // The update steps: r3 the car's overlays.
-extern "C" REX_FUNC(sub_82124D38) {
+extern "C" GUEST_FUNC(sub_82124D38) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82124D38)
   game::CarOverlaysUpdateLightSprites(g, At<CarOverlays>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82124E48) {
+extern "C" GUEST_FUNC(sub_82124E48) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82124E48)
   game::CarOverlaysUpdateParticlesB(g, At<CarOverlays>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82124A58) {
+extern "C" GUEST_FUNC(sub_82124A58) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82124A58)
   game::CarOverlaysUpdateTrails(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -2894,7 +2874,7 @@ void CarOverlaysUpdateMarker(Guest& g, CarOverlays* overlays) {
   OverlayViewModelPoint(g, model2, view, 2);
   Vector* model6 = At<Vector>(frame.Local(128));
   OverlayViewModelPoint(g, model6, view, 6);
-  if (uint8_t(g.Call(sub_82123488, model6, model2)) != 0) {  // Vec4::Equal
+  if (uint8_t(VectorEqual(model6, model2)) != 0) {
     shown = 0;
   }
   overlays->marker_shown = shown;
@@ -2908,7 +2888,7 @@ void CarOverlaysUpdateMarker(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // CarOverlays::UpdateMarker: r3 the car's overlays.
-extern "C" REX_FUNC(sub_82123B60) {
+extern "C" GUEST_FUNC(sub_82123B60) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82123B60)
   game::CarOverlaysUpdateMarker(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -2926,8 +2906,7 @@ constexpr int32_t kMaxContactSparks = 10;
 
 // Contact::Strength (sub_820B8B98)
 double ContactStrength(Guest& g, uint32_t contact) {
-  g.Call(sub_820B8B98, contact);
-  return g.ctx.f1.f64;
+  return game::GetContactStrength(g, At<game::Contact>(contact));
 }
 
 bool StrongContact(Guest& g, uint32_t contact) {
@@ -2945,8 +2924,8 @@ int32_t ContactSparks(Guest& g, uint32_t contact) {
 // (sub_82291B20) puts it in `scratch`, then into `copy` (a signaling NaN made
 // quiet) and on to `out`.
 void ContactPoint(Guest& g, Vector* out, Vector* copy, uint32_t scratch, uint32_t contact) {
-  const uint32_t point = g.Call(sub_820B65A0, contact);
-  g.Call(sub_82291B20, scratch, point);
+  const uint32_t point = guest::AddressOf(&At<game::Contact>(contact)->point);  // Contact::Position
+  game::Vec4Copy(At<Vector>(scratch), At<Vector>(point));
   ScalarFloats(g);
   const Vector* copied = At<Vector>(scratch);
   copy->x = QuietNaN(copied->x);
@@ -2996,7 +2975,8 @@ void CarOverlaysUpdateSparks(Guest& g, CarOverlays* overlays) {
   uint32_t contact = 0;
   const uint32_t object = OverlayViewCollisionObject(view);
   if (object != 0) {
-    contact = g.Call(sub_820B7B30, object, kSparkContactGroups);  // CollisionObject::FirstContact
+    contact = guest::AddressOf(CollisionObjectFirstContact(At<CollisionObject>(object),
+                                                           kSparkContactGroups));  // CollisionObject::FirstContact
   }
   Vector* at = At<Vector>(frame.Local(160));
 
@@ -3045,7 +3025,7 @@ void CarOverlaysUpdateSparks(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // CarOverlays::UpdateSparks: r3 the car's overlays.
-extern "C" REX_FUNC(sub_82124710) {
+extern "C" GUEST_FUNC(sub_82124710) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82124710)
   game::CarOverlaysUpdateSparks(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -3080,19 +3060,19 @@ uint32_t ModelSpriteEntry(uint32_t kind, uint32_t index) {
 
 // ModelSprite::Entry: r4 the kind, r5 the index. sub_8211F4F4 is its kind 1
 // case (a separate function in the generated code, reached only from it).
-extern "C" REX_FUNC(sub_8211F4C0) {
+extern "C" GUEST_FUNC(sub_8211F4C0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F4C0)
   ctx.r3.u64 = game::ModelSpriteEntry(ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8211F4F4) {
+extern "C" GUEST_FUNC(sub_8211F4F4) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F4F4)
   ctx.r3.u64 = game::ModelSpriteEntry(1, ctx.r5.u32);
 }
 
 // ModelSprite::Entry's sprite 0 case, reached only from its jump table: r11
 // the kind's table.
-extern "C" REX_FUNC(sub_8211F574) {
+extern "C" GUEST_FUNC(sub_8211F574) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F574)
   ctx.r3.u64 = game::EntryOf(ctx.r11.u32, 0);
 }
@@ -3188,7 +3168,7 @@ void CarOverlaysUpdateModelSprites(Guest& g, CarOverlays* overlays) {
     at->y = QuietNaN(y);
     at->z = QuietNaN(z);
     at->w = 1.0f;
-    g.Call(sub_820AB518, &points[k], body, at);
+    game::VectorTransform(g, &points[k], body, at);
   };
   const float inset = Constant(kSpriteInset);
   Vector m = ModelPointOf(g, view, 6);
@@ -3272,7 +3252,7 @@ void CarOverlaysUpdateModelSprites(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // CarOverlays::UpdateModelSprites: r3 the car's overlays.
-extern "C" REX_FUNC(sub_82123F28) {
+extern "C" GUEST_FUNC(sub_82123F28) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82123F28)
   game::CarOverlaysUpdateModelSprites(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -3493,14 +3473,14 @@ void CarOverlaysUpdateSmoke(Guest& g, CarOverlays* overlays) {
 
 // CarOverlays::EmitSmoke: r3 the car's overlays, f1 the rate, f2 the speed,
 // r5 the frame, r6 the wheel, r8 a value.
-extern "C" REX_FUNC(sub_821233C8) {
+extern "C" GUEST_FUNC(sub_821233C8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821233C8)
   ctx.r3.u64 = game::CarOverlaysEmitSmoke(g, At<CarOverlays>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64,
                                           ctx.r5.u32, ctx.r6.u32, ctx.r8.u32);
 }
 
 // CarOverlays::UpdateSmoke: r3 the car's overlays.
-extern "C" REX_FUNC(sub_821255A8) {
+extern "C" GUEST_FUNC(sub_821255A8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821255A8)
   game::CarOverlaysUpdateSmoke(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -3602,7 +3582,7 @@ void CarOverlaysRecord(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // CarOverlays::Record: r3 the car's overlays.
-extern "C" REX_FUNC(sub_82122B18) {
+extern "C" GUEST_FUNC(sub_82122B18) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82122B18)
   game::CarOverlaysRecord(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -3682,12 +3662,12 @@ void CarOverlaysUpdate(Guest& g, CarOverlays* overlays) {
 }  // namespace game
 
 // CarOverlays::UpdateEffects and Update: r3 the overlays.
-extern "C" REX_FUNC(sub_82125BA0) {
+extern "C" GUEST_FUNC(sub_82125BA0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125BA0)
   game::CarOverlaysUpdateEffects(g, At<CarOverlays>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82125C60) {
+extern "C" GUEST_FUNC(sub_82125C60) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82125C60)
   game::CarOverlaysUpdate(g, At<CarOverlays>(ctx.r3.u32));
 }
@@ -3820,13 +3800,13 @@ void RaceOverlaysBind(Guest& g, ptr<CarOverlays>* list) {
 }  // namespace game
 
 // RaceOverlays::Bind: r3 the list.
-extern "C" REX_FUNC(sub_8215C230) {
+extern "C" GUEST_FUNC(sub_8215C230) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8215C230)
   game::RaceOverlaysBind(g, OverlayList(ctx.r3.u32));
 }
 
 // Trail::Update: r3 the trail.
-extern "C" REX_FUNC(sub_82128D48) {
+extern "C" GUEST_FUNC(sub_82128D48) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82128D48)
   game::TrailUpdate(At<Trail>(ctx.r3.u32));
 }
@@ -4115,7 +4095,7 @@ void SparksUpdateStreak(Guest& g, Sparks* sparks, const Vector* point, uint32_t 
 
 // Sparks::Emit: r3 the sparks, r4 the point, f1 the speed, r6 and r7 where
 // the body is (by value). r3 1 when a spark was added.
-extern "C" REX_FUNC(sub_8212C760) {
+extern "C" GUEST_FUNC(sub_8212C760) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212C760)
   game::Vector at;
   reinterpret_cast<uint64_t*>(&at)[0] = __builtin_bswap64(ctx.r6.u64);
@@ -4126,14 +4106,14 @@ extern "C" REX_FUNC(sub_8212C760) {
 }
 
 // Sparks::Update: r3 the sparks.
-extern "C" REX_FUNC(sub_8212CBF8) {
+extern "C" GUEST_FUNC(sub_8212CBF8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212CBF8)
   game::SparksUpdate(g, At<Sparks>(ctx.r3.u32));
 }
 
 // Sparks::UpdateStreak: r3 the sparks, r4 the contact point, r5 1 while
 // touching, f1 the speed.
-extern "C" REX_FUNC(sub_8212D4A0) {
+extern "C" GUEST_FUNC(sub_8212D4A0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212D4A0)
   game::SparksUpdateStreak(g, At<Sparks>(ctx.r3.u32), At<Vector>(ctx.r4.u32), ctx.r5.u32,
                            ctx.f1.f64);
@@ -4162,12 +4142,12 @@ constexpr int32_t kSmokeParticlesApart = 5;  // Puffs more than two ticks apart 
 // cos and sin (sub_8258E218, sub_8258E140): the C runtime's, recompiled.
 double Cosine(Guest& g, double angle) {
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E218);
+  g.ctx.f1.f64 = crt::Cos(g, g.ctx.f1.f64);
   return g.ctx.f1.f64;
 }
 double Sine(Guest& g, double angle) {
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E140);
+  g.ctx.f1.f64 = crt::Sin(g, g.ctx.f1.f64);
   return g.ctx.f1.f64;
 }
 
@@ -4515,7 +4495,7 @@ void SmokeUpdate(Guest& g, Smoke* smoke) {
 
 // ParticlesB::Emit: r3 the particles, r4 the point, f1 the strength. r3 1
 // when one was added.
-extern "C" REX_FUNC(sub_8212AF10) {
+extern "C" GUEST_FUNC(sub_8212AF10) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212AF10)
   ctx.r3.u64 =
       game::ParticlesBEmit(g, At<ParticlesB>(ctx.r3.u32), At<Vector>(ctx.r4.u32), ctx.f1.f64) ? 1
@@ -4523,14 +4503,14 @@ extern "C" REX_FUNC(sub_8212AF10) {
 }
 
 // ParticlesB::Update: r3 the particles.
-extern "C" REX_FUNC(sub_8212B1B0) {
+extern "C" GUEST_FUNC(sub_8212B1B0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212B1B0)
   game::ParticlesBUpdate(g, At<ParticlesB>(ctx.r3.u32));
 }
 
 // Smoke::Emit: r3 the smoke, f1 the amount, f2 the speed, r5 the puff, r7
 // 1 along the muffler, r8 a value it keeps. r3 1 when one was added.
-extern "C" REX_FUNC(sub_82129DE0) {
+extern "C" GUEST_FUNC(sub_82129DE0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129DE0)
   ctx.r3.u64 = game::SmokeEmit(g, At<Smoke>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64,
                                At<game::SmokePuff>(ctx.r5.u32), ctx.r7.u32, ctx.r8.u32)
@@ -4539,7 +4519,7 @@ extern "C" REX_FUNC(sub_82129DE0) {
 }
 
 // Smoke::Update: r3 the smoke.
-extern "C" REX_FUNC(sub_8212A508) {
+extern "C" GUEST_FUNC(sub_8212A508) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8212A508)
   game::SmokeUpdate(g, At<Smoke>(ctx.r3.u32));
 }
@@ -4640,7 +4620,7 @@ bool TrailAddPoint(Guest& g, Trail* trail, const Vector* point, double speed, do
 // Trail::AddPoint: r3 the trail, r4 the point, f1 the speed, f2 the width,
 // r5 and r6 the up vector (by value), r7 the joint, r10 1 for a rear wheel.
 // r3 1 when it added one.
-extern "C" REX_FUNC(sub_82128FF8) {
+extern "C" GUEST_FUNC(sub_82128FF8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82128FF8)
   game::Vector up;
   reinterpret_cast<uint64_t*>(&up)[0] = __builtin_bswap64(ctx.r5.u64);
@@ -5129,7 +5109,7 @@ void ModelSpriteUpdate(Guest& g, ModelSprite* sprite) {
 // ModelSprite::Show: r3 the sprite, r4 the position, r5 and r6 the facing
 // (by value), r7 the kind, r8 the position index, r9 the racer id, r10 the
 // car's sprite kind. r3 1.
-extern "C" REX_FUNC(sub_82121920) {
+extern "C" GUEST_FUNC(sub_82121920) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82121920)
   game::Vector facing;
   reinterpret_cast<uint64_t*>(&facing)[0] = __builtin_bswap64(ctx.r5.u64);
@@ -5142,49 +5122,49 @@ extern "C" REX_FUNC(sub_82121920) {
 }
 
 // ModelSprite::ColorFor: r3 where the color goes, r5 the racer id.
-extern "C" REX_FUNC(sub_82121750) {
+extern "C" GUEST_FUNC(sub_82121750) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82121750)
   *At<game::Vector>(ctx.r3.u32) = game::ModelSpriteColorFor(int32_t(ctx.r5.u32));
 }
 
 // ModelSprite::Update: r3 the sprite.
-extern "C" REX_FUNC(sub_82121E80) {
+extern "C" GUEST_FUNC(sub_82121E80) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82121E80)
   game::ModelSpriteUpdate(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::Twinkle: r3 the sprite.
-extern "C" REX_FUNC(sub_8211F388) {
+extern "C" GUEST_FUNC(sub_8211F388) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F388)
   game::ModelSpriteTwinkle(At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::Pulse: r3 the sprite.
-extern "C" REX_FUNC(sub_8211F438) {
+extern "C" GUEST_FUNC(sub_8211F438) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F438)
   game::ModelSpritePulse(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::UpdateBits: r3 the sprite.
-extern "C" REX_FUNC(sub_8211F6F0) {
+extern "C" GUEST_FUNC(sub_8211F6F0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F6F0)
   game::ModelSpriteUpdateBits(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::UpdateBits2: r3 the sprite.
-extern "C" REX_FUNC(sub_8211F8B8) {
+extern "C" GUEST_FUNC(sub_8211F8B8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211F8B8)
   game::ModelSpriteUpdateBits2(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::Orbit: r3 the sprite.
-extern "C" REX_FUNC(sub_8211FA80) {
+extern "C" GUEST_FUNC(sub_8211FA80) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_8211FA80)
   game::ModelSpriteOrbit(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::UpdateTrail: r3 the sprite.
-extern "C" REX_FUNC(sub_821200E0) {
+extern "C" GUEST_FUNC(sub_821200E0) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821200E0)
   game::ModelSpriteUpdateTrail(g, At<ModelSprite>(ctx.r3.u32));
 }
@@ -5211,7 +5191,7 @@ CameraPass* ModelSpritePass(const ModelSprite* sprite) {
 
 // Sprite::Reset (sub_8211ED20).
 void ResetSingleSprite(Guest& g, SingleSprite* sprite) {
-  g.Call(sub_8211ED20, guest::AddressOf(sprite));
+  SpriteReset(guest::AddressOf(sprite));
 }
 
 // The texture at `index` in the sprite's textures (each the address of a
@@ -5243,8 +5223,8 @@ void SetSpriteColors(SingleSprite* sprite, const u32_be* color) {
 // Draws the sprite at the sprite's view's layer (Overlay::LayerFor, then
 // Sprite::Draw).
 void DrawModelSpriteQuad(Guest& g, const ModelSprite* owner, SingleSprite* sprite, CameraPass* pass) {
-  const uint32_t layer = g.Call(sub_82126038, guest::AddressOf(owner), uint32_t(owner->view));
-  g.Call(sub_82128CF8, guest::AddressOf(sprite), guest::AddressOf(pass), layer);  // Sprite::Draw
+  const uint32_t layer = OverlayLayerFor(uint32_t(owner->view));
+  SpriteDraw(g, guest::AddressOf(sprite), guest::AddressOf(pass), layer);
 }
 
 // A quad's bottom corners and its top corners before they're moved.
@@ -5678,37 +5658,37 @@ void ModelSpriteRecord(Guest& g, ModelSprite* sprite, uint32_t view) {
 }  // namespace game
 
 // ModelSprite::Record: r3 the sprite, r4 the camera pass index.
-extern "C" REX_FUNC(sub_82122798) {
+extern "C" GUEST_FUNC(sub_82122798) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82122798)
   game::ModelSpriteRecord(g, At<ModelSprite>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ModelSprite::RecordBits (kinds 1 and 4): r3 the sprite.
-extern "C" REX_FUNC(sub_82121F38) {
+extern "C" GUEST_FUNC(sub_82121F38) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82121F38)
   game::ModelSpriteRecordBits(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::RecordBits3 (kind 2): r3 the sprite.
-extern "C" REX_FUNC(sub_821201C8) {
+extern "C" GUEST_FUNC(sub_821201C8) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_821201C8)
   game::ModelSpriteRecordBits3(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::RecordTwinkle (kinds 3-5): r3 the sprite.
-extern "C" REX_FUNC(sub_82120A28) {
+extern "C" GUEST_FUNC(sub_82120A28) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82120A28)
   game::ModelSpriteRecordTwinkle(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::RecordWide (kinds 5 and 6): r3 the sprite.
-extern "C" REX_FUNC(sub_82120D78) {
+extern "C" GUEST_FUNC(sub_82120D78) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82120D78)
   game::ModelSpriteRecordWide(g, At<ModelSprite>(ctx.r3.u32));
 }
 
 // ModelSprite::RecordTrail (kinds 7 and 8): r3 the sprite.
-extern "C" REX_FUNC(sub_82121440) {
+extern "C" GUEST_FUNC(sub_82121440) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82121440)
   game::ModelSpriteRecordTrail(g, At<ModelSprite>(ctx.r3.u32));
 }
@@ -5724,13 +5704,7 @@ constexpr uint32_t kJoinsAt = 68384;
 constexpr uint32_t kTrailTextureCoord = 4;  // Every quad's first texture coordinate word.
 
 // SpriteList::Reset (sub_82129320).
-void ResetSpriteList(Guest& g, OverlaySpriteList* list) { g.Call(sub_82129320, guest::AddressOf(list)); }
-
-// One of a vector's two doublewords as a by-value argument (ld).
-uint64_t Doubleword(const Vector& v, int half) {
-  const u32_be* words = reinterpret_cast<const u32_be*>(&v) + half * 2;
-  return (uint64_t(uint32_t(words[0])) << 32) | uint32_t(words[1]);
-}
+void ResetSpriteList(Guest& g, OverlaySpriteList* list) { SpriteListReset(guest::AddressOf(list)); }
 
 // The x, y, z dot product of two vectors on the vector unit.
 float Dot3(Guest& g, simde__m128 a, simde__m128 b) {
@@ -5812,9 +5786,7 @@ void TrailRecord(Guest& g, Trail* trail, uint32_t view) {
         Dot3(g, LoadAtBoundary(&next->step), LoadAtBoundary(&first->step)) < 0.0f) {
       continue;
     }
-    const int32_t side = int32_t(g.Call(sub_821293A0, Doubleword(next->step, 0),  // Trail::TurnSide
-                                        Doubleword(next->step, 1), Doubleword(first->step, 0),
-                                        Doubleword(first->step, 1)));
+    const int32_t side = TrailTurnSide(g, next->step, first->step);
     g.ctx.fpscr.disableFlushMode();
     Vector corners[4];
     bool joined = true;
@@ -5853,16 +5825,16 @@ void TrailRecord(Guest& g, Trail* trail, uint32_t view) {
   }
   marks->count = mark_count;
   joins->count = join_count;
-  uint32_t layer = g.Call(sub_82126038, base, view);  // Overlay::LayerFor
-  g.Call(sub_82128D10, guest::AddressOf(marks), guest::AddressOf(pass), layer);  // SpriteList::Draw
-  layer = g.Call(sub_82126038, base, view);
-  g.Call(sub_82128D10, guest::AddressOf(joins), guest::AddressOf(pass), layer);
+  uint32_t layer = OverlayLayerFor(view);
+  SpriteListDraw(g, guest::AddressOf(marks), guest::AddressOf(pass), layer);
+  layer = OverlayLayerFor(view);
+  SpriteListDraw(g, guest::AddressOf(joins), guest::AddressOf(pass), layer);
 }
 
 }  // namespace game
 
 // Trail::Record: r3 the trail, r4 the camera pass index.
-extern "C" REX_FUNC(sub_82129468) {
+extern "C" GUEST_FUNC(sub_82129468) {
   SBX_RACE_OVERLAYS_FALLBACK(sub_82129468)
   game::TrailRecord(g, At<Trail>(ctx.r3.u32), ctx.r4.u32);
 }

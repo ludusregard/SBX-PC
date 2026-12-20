@@ -1,5 +1,5 @@
-// The type 2 mode's spec sheet, license plate editor and build screen
-// (--native_type2_modes): their machines, set-ups and leaves. Each screen's
+// The type 2 mode's spec sheet, license plate editor and build screen:
+// their machines, set-ups and leaves. Each screen's
 // pages, menu and data are globals its Create allocates.
 
 #include <cmath>
@@ -8,6 +8,7 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/car_makers.h"
 #include "game/car_screens.h"
 #include "game/data_tables.h"
@@ -17,6 +18,7 @@
 #include "game/game_modes.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
+#include "game/race_overlays.h"
 #include "game/race_screens.h"
 #include "game/rival_list.h"
 #include "game/save_data.h"
@@ -25,8 +27,11 @@
 #include "game/type2_screens.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/career.h"
+#include "game/ui_movie_text.h"
+#include "game/xapi.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_type2_modes);
 
 namespace {
 
@@ -35,7 +40,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type2_modes); }
 
 constexpr uint32_t kFadeInPasses = 0x82001BE4;  // Read-only.
 
@@ -171,7 +175,7 @@ void WaitForSpecSheet(Guest& g, FrontEndScreen* machine) {
   }
   SpecData()->movie_ready = 1;
   SpecData()->graph_shown = 0;
-  g.Call(sub_8258C950, Global(kSpecData) + kClearFrom, 0u, kSpecDataBytes - kClearFrom);  // memset
+  game::crt::FillMemory(Global(kSpecData) + kClearFrom, 0u, kSpecDataBytes - kClearFrom);  // memset
   machine->machine.state = kWaiting;
 }
 
@@ -368,9 +372,9 @@ void ShowDigitCells(Guest& g) {
   for (int32_t i = 0; i < grid->child_count; i++) {
     const int32_t child = grid->first_child + i;
     if (i < 10) {
-      g.Call(sub_8211C3C8, movie, 4, child, kNumberString, uint64_t(uint32_t(i)));  // SetText
+      UiMovieSetText(g, movie, 4, child, kNumberString, uint64_t(uint32_t(i)));
     } else {
-      g.Call(sub_8211C640, movie, 4, child);  // UiMovie::ClearText
+      UiMovieClearText(g, movie, 4, child);
     }
   }
   HideArrows(movie);
@@ -388,7 +392,7 @@ void ShowCharLine(Guest& g, uint32_t kind) {
   for (int32_t i = 0; i < line->child_count; i++) {
     MovieNode* cell = GroupChild(movie, 4, line, i);
     const bool marked = kind == 0 ? i == 0 : kind == 1 ? i == 10 : (i == 10 || i == 0);
-    g.Call(sub_8211A800, movie, cell, marked ? kMarked : 0u);  // UiMovie::SetColor
+    game::UiMovieSetColor(cell, marked ? kMarked : 0u);  // UiMovie::SetColor
   }
 }
 
@@ -399,7 +403,7 @@ void ShowConfirmCells(Guest& g) {
   UiMovie* movie = PlateMovie();
   const MovieGroup* rows = FindGroup(movie, 6, 0);
   for (int32_t i = 0; i < rows->child_count; i++) {
-    g.Call(sub_8211C3C8, movie, 6, rows->first_child + i, kFirstString + uint32_t(i));  // SetText
+    UiMovieSetText(g, movie, 6, rows->first_child + i, kFirstString + uint32_t(i));
   }
   HideArrows(movie);
 }
@@ -693,7 +697,7 @@ constexpr uint32_t kConfirmHelp = 573;
 
 uint32_t PlateSelection() { return PlateMenu()->selection; }  // MenuList::Selection
 void SetPlateSelection(Guest& g, uint32_t row) {
-  g.Call(sub_822099C8, PlateMenu(), row);  // MenuList::SetSelection
+  game::MenuListSetSelection(PlateMenu(), row);  // MenuList::SetSelection
 }
 
 // The menu set up for a grid: `rows` rows (all shown when at most 3).
@@ -717,8 +721,8 @@ int8_t* RandomPlate(Guest& g, uint32_t small, int8_t* plate) {
   LocalTime* time = At<LocalTime>(frame.Local(80));
   // A pick: the milliseconds times rand.
   auto pick = [&]() {
-    g.Call(sub_82294300, time);  // The local time.
-    const uint32_t random = g.Call(sub_82290FA8);  // rand
+    game::xapi::LocalTimeNow(g, time);  // The local time.
+    const uint32_t random = uint32_t(game::Random());  // rand
     return uint32_t(time->millisecond) * random;
   };
   plate[1] = int8_t(pick() % 105);
@@ -766,7 +770,7 @@ void ShowRegionGrid(Guest& g) {
   const uint32_t names = (uint32_t(first) + kRegionNames) * 3;
   for (int32_t i = 0; i < grid->child_count; i++) {
     MovieNode* cell = UiMovieFindNode(movie, 3, grid->first_child + i);
-    g.Call(sub_8211C9B0, movie, cell, names + uint32_t(i));  // UiMovie::SetNodeText
+    UiMovieSetNodeText(g, movie, cell, names + uint32_t(i));
   }
   MovieNode* up = UiMovieFindNode(movie, -1, 8);
   MovieNode* down = UiMovieFindNode(movie, -1, 9);
@@ -782,7 +786,7 @@ void ShowRegionRow(Guest& g, int32_t row) {
   const uint32_t names = (uint32_t(row) + kRegionNames) * 3;
   for (int32_t i = 0; i < 3; i++) {
     MovieNode* cell = UiMovieFindNode(movie, 3, i + 12);
-    g.Call(sub_8211C9B0, movie, cell, names + uint32_t(i));  // UiMovie::SetNodeText
+    UiMovieSetNodeText(g, movie, cell, names + uint32_t(i));
   }
 }
 
@@ -804,7 +808,7 @@ void ColorDigitCells(Guest& g, uint32_t digit) {
     } else if (digit == 1) {
       color = i == 10 ? kGray : 0;
     }
-    g.Call(sub_8211A800, movie, cell, color);  // UiMovie::SetColor
+    game::UiMovieSetColor(cell, color);  // UiMovie::SetColor
   }
 }
 
@@ -814,7 +818,7 @@ void ShowKanaGrid(Guest& g) {
   UiMovie* movie = PlateMovie();
   const MovieGroup* grid = FindGroup(movie, 5, 0);
   for (int32_t i = 0; i < grid->child_count; i++) {
-    g.Call(sub_8211C3C8, movie, 5, grid->first_child + i, kKanaNames + uint32_t(i));  // SetText
+    UiMovieSetText(g, movie, 5, grid->first_child + i, kKanaNames + uint32_t(i));
   }
   HideArrows(movie);
 }
@@ -835,9 +839,9 @@ void ShowNumberCells(Guest& g) {
   for (int32_t i = 0; i < grid->child_count; i++) {
     const int32_t child = grid->first_child + i;
     if (i < 10) {
-      g.Call(sub_8211C3C8, movie, 4, child, kNumberString, uint64_t(uint32_t(i)));  // SetText
+      UiMovieSetText(g, movie, 4, child, kNumberString, uint64_t(uint32_t(i)));
     } else {
-      g.Call(sub_8211C3C8, movie, 4, child, kDashString);  // SetText
+      UiMovieSetText(g, movie, 4, child, kDashString);
     }
   }
   HideArrows(movie);
@@ -1566,7 +1570,7 @@ void CreateBuildScreen(Guest& g, FrontEndScreen* machine) {
 // BuildScreen::Destroy: the first list's entries freed (MenuList::Free),
 // the blocks freed; the second list's global is left.
 void DestroyBuildScreen(Guest& g) {
-  g.Call(sub_82209958, uint32_t(Global(kBuildList)));  // MenuList::Free
+  game::ReleaseMenuList(g, At<game::MenuList>(uint32_t(Global(kBuildList))));  // MenuList::Free
   for (uint32_t global : {kBuildPages, kBuildList, kBuildList2, kBuildData}) {
     FreePages(g, Global(global));
   }
@@ -1593,14 +1597,18 @@ void UnloadBuildScreen(Guest& g, FrontEndScreen* machine) {
   }
 }
 
+}  // namespace
+
 // BuildScreen::LeavePage: the stand's car hidden, the states saved, message
 // 20.
-void BuildLeavePage(Guest& g, MessageDispatcher* dispatcher) {
+void game::BuildLeavePage(Guest& g, MessageDispatcher* dispatcher) {
   constexpr uint32_t kLeft = 20;
   GarageStageSetDark(At<StandScreens>(Global(kStandScreens))->holder.get(), 0);
   SaveBuildStates();
   QueueMessage(dispatcher, kLeft);
 }
+
+namespace {
 
 // BuildScreen::Fill: the status from player 0's save; each item's build
 // from its record and the save (result, flags, the state last seen); the
@@ -1672,7 +1680,7 @@ void FillBuildScreen(Guest& g) {
       item->special = 0;
     }
     item->seen_flags = result.build_state;
-    g.Call(sub_8258CB90, AddressOf(&BuildData()->entries[i]), frame.Local(96),
+    renderer::Memcpy(g, AddressOf(&BuildData()->entries[i]), frame.Local(96),
            uint32_t(sizeof(RivalListEntry)));  // memcpy
   }
   for (RivalListGroup& group : BuildData()->groups) {
@@ -1743,7 +1751,7 @@ void FillBuildScreen(Guest& g) {
     }
   }
   // The builds past the career's level + 1 taken out.
-  const int32_t level = int32_t(g.Call(sub_82112188, save)) + 1;  // The save's career level.
+  const int32_t level = int32_t(CareerStage(save)) + 1;  // The save's career level.
   for (RivalListGroup& group : BuildData()->groups) {
     const int32_t count = group.entries.count;
     int32_t removed = 0;
@@ -1770,9 +1778,9 @@ void SetUpBuildStatus(Guest& g) {
   constexpr uint32_t kNumberString = 8;
   UiMovie* movie = FindMovie(kBuildMovie);
   ResetPose(g, movie);
-  g.Call(sub_8211DAF0, movie, 0, 6, AddressOf(BuildData()->name));  // SetChildNameText
-  g.Call(sub_8211C908, movie, 0, 9, uint64_t(uint32_t(BuildData()->money)));  // SetNumberText
-  g.Call(sub_8211C3C8, movie, 0, 13, kNumberString,
+  UiMovieSetChildNameText(g, movie, 0, 6, AddressOf(BuildData()->name));
+  UiMovieSetNumberText(g, movie, 0, 9, uint64_t(uint32_t(BuildData()->money)));
+  UiMovieSetText(g, movie, 0, 13, kNumberString,
          uint64_t(uint32_t(int32_t(BuildData()->day))));  // SetText
   MovieNode* weekday = UiMovieFindNode(movie, 0, 11);
   reinterpret_cast<MoviePicture*>(weekday)->texture_entry = uint32_t(int32_t(BuildData()->weekday));
@@ -1838,7 +1846,7 @@ bool JumpTo(Guest& g, uint32_t back, uint32_t forward, int32_t count, int32_t na
     return false;
   }
   FinishNamed(g, movie, named);
-  g.Call(sub_822099C8, BuildMenu(), found - top);  // MenuList::SetSelection
+  game::MenuListSetSelection(BuildMenu(), found - top);  // MenuList::SetSelection
   game::MenuListFit(BuildMenu(), false);
   return true;
 }
@@ -1909,8 +1917,10 @@ enum BuildPage : int32_t { kGroupsPage = 0, kBuildsPage = 1, kBuildPage = 2, kDe
 
 constexpr uint32_t kSoundAccept = 0, kSoundBack = 2, kSoundMove = 4;
 
+}  // namespace
+
 // BuildScreen::GroupsPage
-void BuildGroupsPage(Guest& g) {
+void game::BuildGroupsPage(Guest& g) {
   UpdateMenuList(g, BuildMenu());
   if (!MenuListStill(BuildMenu()) || JumpGroup(g, true) || JumpGroup(g, false)) {
     StartTransition(BuildPages(), kGroupsMoving, kNoPage, kGroupsPage);
@@ -1927,8 +1937,9 @@ void BuildGroupsPage(Guest& g) {
   }
 }
 
+
 // BuildScreen::BuildsPage
-void BuildBuildsPage(Guest& g) {
+void game::BuildBuildsPage(Guest& g) {
   UpdateMenuList(g, BuildMenu());
   UpdateMenuList(g, BuildMenu2());
   if (!MenuListStill(BuildMenu()) || JumpBuild(g, true, 61, true) || JumpBuild(g, false, 61, true)) {
@@ -1946,8 +1957,9 @@ void BuildBuildsPage(Guest& g) {
   }
 }
 
+
 // BuildScreen::BuildPage: accepting marks the build seen.
-void BuildBuildPage(Guest& g) {
+void game::BuildBuildPage(Guest& g) {
   UpdateMenuList(g, BuildMenu());
   UpdateMenuList(g, BuildMenu2());
   if (!MenuListStill(BuildMenu()) || JumpBuild(g, true, 93, false) || JumpBuild(g, false, 93, false)) {
@@ -1969,8 +1981,9 @@ void BuildBuildPage(Guest& g) {
   }
 }
 
+
 // BuildScreen::DetailsPage
-void BuildDetailsPage(Guest& g) {
+void game::BuildDetailsPage(Guest& g) {
   UpdateMenuList(g, BuildMenu());
   if (!MenuListStill(BuildMenu())) {
     StartTransition(BuildPages(), kDetailsMoving, kNoPage, kDetailsPage);
@@ -1983,6 +1996,8 @@ void BuildDetailsPage(Guest& g) {
     StartTransition(BuildPages(), kDetailsBack, kNoPage, kNoPage);
   }
 }
+
+namespace {
 
 // BuildScreen::Enter: the lists filled and the status set up; the open step
 // with the groups page queued, and the fade in.
@@ -2012,16 +2027,12 @@ constexpr Transition kBuildScreenTransitions[] = {
 }  // namespace
 
 #define SBX_TYPE2_SCREENS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 // A machine's handler: r3 the machine, r4 the mode's dispatcher.
 #define SBX_SCREEN_HANDLER(name, body)                                                   \
-  extern "C" REX_FUNC(name) {                                                            \
+  extern "C" GUEST_FUNC(name) {                                                          \
     SBX_TYPE2_SCREENS_FALLBACK(name)                                                     \
     [[maybe_unused]] FrontEndScreen* machine = At<FrontEndScreen>(ctx.r3.u32);           \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r4.u32);  \
@@ -2030,9 +2041,9 @@ constexpr Transition kBuildScreenTransitions[] = {
 
 // A movie opener: UiMovies::Open's answer in r3.
 #define SBX_SCREEN_OPEN_MOVIE(name, movie, asset)            \
-  extern "C" REX_FUNC(name) {                                \
+  extern "C" GUEST_FUNC(name) {                              \
     SBX_TYPE2_SCREENS_FALLBACK(name)                         \
-    ctx.r3.u64 = g.Call(sub_8211E9C8, movie, asset);         \
+    ctx.r3.u64 = UiMoviesOpen(g, movie, asset);         \
   }
 
 // The spec sheet.
@@ -2045,11 +2056,15 @@ SBX_SCREEN_HANDLER(sub_821B68C0, SpecSheetPage0(g, At<MessageDispatcher>(ctx.r3.
 SBX_SCREEN_HANDLER(sub_821B69E0, SpecSheetPage1(At<MessageDispatcher>(ctx.r3.u32)))
 SBX_SCREEN_HANDLER(sub_821B6DE0, DrawSpecSheet(g, dispatcher))
 SBX_SCREEN_HANDLER(sub_821B6EA0, WaitForSpecSheet(g, machine))
-SBX_SCREEN_HANDLER(sub_821B7580, AddTransitionsOnFrame(g, machine, kSpecSheetTransitions,
-                                                       kInitStatesSlots, kInitStatesFrame))
+void game::SpecSheetInitStates(Guest& g, FrontEndScreen* machine) {
+  AddTransitionsOnFrame(g, machine, kSpecSheetTransitions, kInitStatesSlots, kInitStatesFrame);
+}
+SBX_SCREEN_HANDLER(sub_821B7580, game::SpecSheetInitStates(g, machine))
 SBX_SCREEN_OPEN_MOVIE(sub_8224DCF8, kSpecMovie, kSpecAsset)
-SBX_SCREEN_HANDLER(sub_821B7B60, AddTransitionsOnFrame(g, machine, kSpecSheet12Transitions,
-                                                       kSpecSheet12Slots, kSpecSheet12Frame))
+void game::SpecSheet12InitStates(Guest& g, FrontEndScreen* machine) {
+  AddTransitionsOnFrame(g, machine, kSpecSheet12Transitions, kSpecSheet12Slots, kSpecSheet12Frame);
+}
+SBX_SCREEN_HANDLER(sub_821B7B60, game::SpecSheet12InitStates(g, machine))
 
 // The license plate editor.
 SBX_SCREEN_HANDLER(sub_82195CE8, FreeBlocks(g, {kPlatePages, kPlateMenu, kPlateEditorData}))
@@ -2057,7 +2072,7 @@ SBX_SCREEN_OPEN_MOVIE(sub_82195D50, kPlateMovie, kPlateAsset)
 // PlateEditor::OnMessage32: the step to page 5.
 SBX_SCREEN_HANDLER(sub_82195D60, StartTransition(At<ScreenPages>(Global(kPlatePages)), 4, kNoPage, 5))
 // PlateEditor::CharLineKind: r3 the line's characters.
-extern "C" REX_FUNC(sub_82195D98) {
+extern "C" GUEST_FUNC(sub_82195D98) {
   SBX_TYPE2_SCREENS_FALLBACK(sub_82195D98)
   ctx.r3.u64 = CharLineKind(At<i32_be>(ctx.r3.u32));
 }
@@ -2086,7 +2101,7 @@ SBX_SCREEN_HANDLER(sub_821961D8, PlateNumberPage(g, At<MessageDispatcher>(ctx.r3
 SBX_SCREEN_HANDLER(sub_821964A0, PlateConfirmPage(g, At<MessageDispatcher>(ctx.r3.u32)))
 // The plate's helpers.
 // PlateEditor::RandomPlate: r3 a small car, r4 the plate; returns r4.
-extern "C" REX_FUNC(sub_82195F30) {
+extern "C" GUEST_FUNC(sub_82195F30) {
   SBX_TYPE2_SCREENS_FALLBACK(sub_82195F30)
   int8_t* plate = At<int8_t>(ctx.r4.u32);
   ctx.r3.u64 = AddressOf(RandomPlate(g, ctx.r3.u32, plate));
@@ -2114,7 +2129,7 @@ SBX_SCREEN_HANDLER(sub_82198010, PlateDigitsPage(g, At<MessageDispatcher>(ctx.r3
 SBX_SCREEN_HANDLER(sub_821982B0, PlateKanaPage(g, At<MessageDispatcher>(ctx.r3.u32)))
 // The transitions: r3 the started word; answer done.
 #define SBX_PLATE_TRANSITION(name, function)                    \
-  extern "C" REX_FUNC(name) {                                   \
+  extern "C" GUEST_FUNC(name) {                                 \
     SBX_TYPE2_SCREENS_FALLBACK(name)                            \
     ctx.r3.u64 = function(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;   \
   }
@@ -2142,8 +2157,10 @@ SBX_PLATE_TRANSITION(sub_82199120, PlateNextNumberDigit)
 SBX_PLATE_TRANSITION(sub_82199200, PlateNumberBack)
 SBX_PLATE_TRANSITION(sub_82199320, PlateToConfirm)
 SBX_PLATE_TRANSITION(sub_821993E0, PlateConfirmBack)
-SBX_SCREEN_HANDLER(sub_821997B0, AddTransitionsOnFrame(g, machine, kPlateEditorTransitions,
-                                                       kInitStatesSlots, kInitStatesFrame))
+void game::PlateEditorInitStates(Guest& g, FrontEndScreen* machine) {
+  AddTransitionsOnFrame(g, machine, kPlateEditorTransitions, kInitStatesSlots, kInitStatesFrame);
+}
+SBX_SCREEN_HANDLER(sub_821997B0, game::PlateEditorInitStates(g, machine))
 
 // The build screen.
 SBX_SCREEN_HANDLER(sub_82199D90, DestroyBuildScreen(g))
@@ -2160,18 +2177,18 @@ SBX_SCREEN_HANDLER(sub_8219A7C8, QueueMessage(dispatcher, kBackToHubMessage);
                    machine->machine.state = kWaiting)
 SBX_SCREEN_HANDLER(sub_8219A820, CloseScreen(g, machine, dispatcher, kBuildMovie))
 // BuildScreen::LeavePage: r3 the dispatcher.
-SBX_SCREEN_HANDLER(sub_8219A8C8, BuildLeavePage(g, At<MessageDispatcher>(ctx.r3.u32)))
+SBX_SCREEN_HANDLER(sub_8219A8C8, game::BuildLeavePage(g, At<MessageDispatcher>(ctx.r3.u32)))
 SBX_SCREEN_HANDLER(sub_8219ED80, EnterBuildScreen(g))
 SBX_SCREEN_HANDLER(sub_8219E748, FillBuildScreen(g))
 SBX_SCREEN_HANDLER(sub_8219A958, SetUpBuildStatus(g))
 // The pages: r3 the mode (not read).
-SBX_SCREEN_HANDLER(sub_8219D3E0, BuildGroupsPage(g))
-SBX_SCREEN_HANDLER(sub_8219D568, BuildBuildsPage(g))
-SBX_SCREEN_HANDLER(sub_8219D6E8, BuildBuildPage(g))
-SBX_SCREEN_HANDLER(sub_82199E28, BuildDetailsPage(g))
+SBX_SCREEN_HANDLER(sub_8219D3E0, game::BuildGroupsPage(g))
+SBX_SCREEN_HANDLER(sub_8219D568, game::BuildBuildsPage(g))
+SBX_SCREEN_HANDLER(sub_8219D6E8, game::BuildBuildPage(g))
+SBX_SCREEN_HANDLER(sub_82199E28, game::BuildDetailsPage(g))
 // The jumps: true when the cursor jumped.
-#define SBX_BUILD_JUMP(name, call)              \
-  extern "C" REX_FUNC(name) {                    \
+#define SBX_BUILD_JUMP(name, call)               \
+  extern "C" GUEST_FUNC(name) {                  \
     SBX_TYPE2_SCREENS_FALLBACK(name)             \
     ctx.r3.u64 = (call) ? 1 : 0;                 \
   }
@@ -2181,5 +2198,7 @@ SBX_BUILD_JUMP(sub_8219C4C8, JumpBuild(g, true, 61, true))
 SBX_BUILD_JUMP(sub_8219C868, JumpBuild(g, false, 61, true))
 SBX_BUILD_JUMP(sub_8219CB20, JumpBuild(g, true, 93, false))
 SBX_BUILD_JUMP(sub_8219CEC0, JumpBuild(g, false, 93, false))
-SBX_SCREEN_HANDLER(sub_8219FBE0, AddTransitionsOnFrame(g, machine, kBuildScreenTransitions,
-                                                       kInitStatesSlots, kInitStatesFrame))
+void game::BuildScreenInitStates(Guest& g, FrontEndScreen* machine) {
+  AddTransitionsOnFrame(g, machine, kBuildScreenTransitions, kInitStatesSlots, kInitStatesFrame);
+}
+SBX_SCREEN_HANDLER(sub_8219FBE0, game::BuildScreenInitStates(g, machine))

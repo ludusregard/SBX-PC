@@ -1,27 +1,36 @@
-// The type 12 (online) mode's screens (--native_online_screens): the menu
+// The type 12 (online) mode's screens: the menu
 // (Type12Screen3, UI movie 32) over the garage stand with the player's car,
 // and the leaderboard (Type12Screen8, UI movie 42).
 
 #include "game/type12_screens.h"
+#include "game/race_states.h"
+#include "game/c_runtime.h"
 
 #include "base/settings.h"
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
+#include "game/network.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
 #include "game/stand_models.h"
+#include "game/threads.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/xapi.h"
+#include "online/sockets.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 
 #include <cstddef>
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_online_screens);
 
 namespace game {
 namespace {
@@ -30,7 +39,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_online_screens); }
 
 u32_be& Global(uint32_t address) { return *At<u32_be>(address); }
 
@@ -69,26 +77,26 @@ GarageStageHolder* StandHolder() { return At<StandScreens>(Global(kStandScreens)
 uint32_t RowHelp(int32_t row) { return *At<u32_be>(kRowHelp + 4 * uint32_t(row)); }
 
 void HideNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
 }
 void ShowNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
 }
 void SetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, node, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, node, entry);  // UiMovie::SetNodeTexture
 }
 void SetPlates(Guest& g, GarageStageHolder* holder, uint32_t plates) {
-  g.Call(sub_82176E38, holder, plates);  // GarageStage::SetPlates
+  GarageStageSetPlates(holder, plates);  // GarageStage::SetPlates
 }
 void SetDrawWord(Guest& g, GarageStageHolder* holder, uint32_t word) {
-  g.Call(sub_82176B90, holder, word);  // GarageStage::SetDrawWord
+  GarageStageSetDrawWord(g, holder, word);  // GarageStage::SetDrawWord
 }
 
 // Scene 2's help line: the row's text, scrolled from its start.
 void ShowRowHelp(Guest& g, UiMovie* movie, int32_t row) {
   SetSceneText(g, movie, 2, 0, RowHelp(row));
-  g.Call(sub_8211C740, movie, 2, 0u, 1u);  // UiMovie::ScrollText
-  g.Call(sub_8211C7C8, movie, 2, 0u);      // UiMovie::RestartTextScroll
+  UiMovieScrollText(g, movie, 2, 0u, 1u);
+  UiMovieRestartTextScroll(g, movie, 2, 0u);
 }
 
 // The garage stand's car from the menu's car (a copy built on `frame` at
@@ -99,11 +107,11 @@ void SetStandCar(Guest& g, const guest::StackFrame& frame, uint32_t saved, uint3
   GarageStageHolder* holder = StandHolder();
   Car* car = At<Car>(frame.Local(car_at));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, frame.Local(saved), SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), frame.Local(saved), SavedCar::kCarBytes);  // memcpy
   car->unknown_3888 = car->unknown_3888 | 1;
   RefreshCar(g, *car);
   SetPlates(g, holder, Global(kType12Plates));
-  g.Call(sub_8217DC40, holder, car, int32_t(pick));  // GarageStage::SetCar
+  GarageStageSetCar(g, holder, AddressOf(car), int32_t(pick));  // GarageStage::SetCar
 }
 
 }  // namespace
@@ -297,7 +305,7 @@ void Type12MenuFill(Guest& g) {
     SetSceneText(g, movie, 4, 5 + i, kRowTexts[i]);
   }
   GarageStageHolder* holder = StandHolder();
-  g.Call(sub_8258CB90, frame.Local(kSaved), kType12Car, uint32_t(sizeof(SavedCar)));  // memcpy
+  renderer::Memcpy(g, frame.Local(kSaved), kType12Car, uint32_t(sizeof(SavedCar)));  // memcpy
   SetStandCar(g, frame, kSaved, kCar, int16_t(At<Car>(frame.Local(kSaved))->unknown_0));
   SetDrawWord(g, holder, 0);
   SetNodeTexture(g, movie, 1, 4, 0);
@@ -318,10 +326,10 @@ void Type12MenuStart(Guest& g) {
   guest::StackFrame frame(g.ctx, 96);
   GarageStageHolder* holder = StandHolder();
   if (holder->stage->has_model == 0) {
-    const uint32_t block = g.Call(sub_82158AD0, uint32_t(At<Car>(kType12Car)->car_id));  // CarModels::BlockOf
-    g.Call(sub_8217DB98, holder, block, 1u);  // GarageStage::MakeModel
+    const uint32_t block = CarModelBlock(uint32_t(At<Car>(kType12Car)->car_id));  // CarModels::BlockOf
+    GarageStageMakeModel(g, holder, block, 1u);  // GarageStage::MakeModel
   }
-  g.Call(sub_8217DFF0, holder, 14u);  // GarageStage::Command
+  GarageStageCommand(g, holder, 14u);  // GarageStage::Command
   SetPlates(g, holder, 1);
   Type12MenuFill(g);
   StartTransition(MenuPages(), 0, 1, 0);
@@ -425,7 +433,7 @@ void Type12MenuDraw(Guest& g, FrontEndScreen* screen, MessageDispatcher* dispatc
       // would call a word of the original's frame.
       break;
   }
-  g.Call(sub_82290810);  // SystemRequest::AnswerPending
+  game::AnswerSystemRequest(g);  // SystemRequest::AnswerPending
 }
 
 // ---- Update's steps: the started word; true once done.
@@ -552,7 +560,7 @@ void Type12MenuUpdate(Guest& g) {
   }
 
   GarageStageHolder* holder = StandHolder();
-  const bool busy = g.Call(sub_82177C30, holder) != 0;  // GarageStage::IsBusy
+  const bool busy = GarageStageIsBusy(g, holder) != 0;  // GarageStage::IsBusy
   const uint32_t busy_shown = MenuData()->stage_busy;
   if (busy) {
     if (busy_shown == 0) {
@@ -564,21 +572,21 @@ void Type12MenuUpdate(Guest& g) {
     MenuData()->stage_busy = 0;
   }
   if (MenuData()->stand_loaded == 0) {
-    g.Call(sub_8258CB90, frame.Local(kSaved), kType12Car, uint32_t(sizeof(SavedCar)));  // memcpy
+    renderer::Memcpy(g, frame.Local(kSaved), kType12Car, uint32_t(sizeof(SavedCar)));  // memcpy
     const uint32_t car_id = At<Car>(frame.Local(kSaved))->car_id;
-    MenuData()->stand_loaded = g.Call(sub_8217D768, holder, car_id);  // GarageStage::ReloadModel
+    MenuData()->stand_loaded = GarageStageReloadModel(g, holder, car_id);  // GarageStage::ReloadModel
     if (MenuData()->stand_loaded != 0) {
       Car* car = At<Car>(frame.Local(kCar));
       race_setup::InitCar(g, car);
-      g.Call(sub_8258CB90, car, frame.Local(kSaved), SavedCar::kCarBytes);  // memcpy
+      renderer::Memcpy(g, AddressOf(car), frame.Local(kSaved), SavedCar::kCarBytes);  // memcpy
       car->unknown_3888 = car->unknown_3888 | 1;
       RefreshCar(g, *car);
       SetPlates(g, holder, Global(kType12Plates));
-      g.Call(sub_8217DC40, holder, car, int32_t(int16_t(car->unknown_0)));  // GarageStage::SetCar
+      GarageStageSetCar(g, holder, AddressOf(car), int32_t(int16_t(car->unknown_0)));  // GarageStage::SetCar
     }
   } else {
     SetDrawWord(g, holder, 1);
-    g.Call(sub_8217DD48, holder, 0u, 1u);  // GarageStage::Step
+    subtick::PerFrameLogic_GarageStageStep(g, AddressOf(holder), 0u, 1u);  // GarageStage::Step
   }
 }
 
@@ -642,7 +650,7 @@ void RedrawBoard() { StartTransition(BoardPages(), 1, kNoPage, 0); }
 }  // namespace
 
 // Type12Screen8::OpenMovie (sub_8225E320)
-void LeaderboardOpenMovie(Guest& g) { g.Call(sub_8211E9C8, kBoardMovie, kBoardMovieAsset); }
+bool LeaderboardOpenMovie(Guest& g) { return UiMoviesOpen(g, kBoardMovie, kBoardMovieAsset); }
 
 // Type12Screen8::CloseHelp (sub_8225E350): transition 3 to page 5.
 void LeaderboardCloseHelp(Type12Leaderboard* board) {
@@ -663,7 +671,7 @@ void LeaderboardReadWindow(Guest& g, Type12Leaderboard* board) {
   if (window < 0) {
     board->window = 0;
   }
-  g.Call(sub_82147E38, int32_t(board->window) + 1, 0u);
+  network::ReadRankings(g, int32_t(board->window) + 1, 0u);
   board->unknown_9656 = 0;
   ScreenPages* pages = BoardPages();
   const int32_t page = pages->page;
@@ -954,8 +962,8 @@ void LeaderboardStartRead(Guest& g, MessageDispatcher* dispatcher) {
   if (Global(kSignInState) == 997) {
     return;  // The original calls an empty function here.
   }
-  if (int32_t(g.Call(sub_82293140, kSignInState)) < 0) {  // Xbox Live: the service's state
-    g.Call(sub_82149B80, 3u);
+  if (int32_t(threads::SystemOverlappedExtendedError(g, At<OverlappedRecord>(kSignInState))) < 0) {  // Xbox Live: the service's state
+    sbx::online::NetStateSet(g, 3u);
     QueueMessage(dispatcher, 37);
     QueueMessage(dispatcher, 40);
     return;
@@ -1012,7 +1020,7 @@ uint32_t OnlinePlayerSlot(Guest& g, bool first_signed_in) {
   constexpr uint32_t kSignInCount = 0x826B6DB4;
   constexpr uint32_t kSignedInUsers = 0x826B7414;  // A bit per user.
   if (!first_signed_in) {
-    return g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+    return uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   }
   const uint32_t count = Global(kSignInCount);
   uint32_t slot = count;
@@ -1123,7 +1131,7 @@ uint32_t LeaderboardKindOf(uint32_t board) {
 void LeaderboardReadPlayerRank(Guest& g, uint32_t kind) {
   constexpr uint32_t kPlayerAverage = 0x8280F12C;
   constexpr uint32_t kPlayerFigure = 0x8280F130;
-  g.Call(sub_8209F750, 0u);  // Players::SignedInSlot (its answer unused here)
+  game::PlayersSignedInSlot(0);  // Players::SignedInSlot (its answer unused here)
   const uint32_t slot = OnlinePlayerSlot(g, kind == 1);
   u32_be& figure_a = PlayerFigure(offsetof(OnlinePlayers, figures_a), slot);
   u32_be& figure_b = PlayerFigure(offsetof(OnlinePlayers, figures_b), slot);
@@ -1161,7 +1169,7 @@ void LeaderboardReadPlayerRank(Guest& g, uint32_t kind) {
 // player's own entry (Xbox Live: sub_82147E38 with the online id).
 void LeaderboardReadAroundPlayer(Guest& g, uint32_t kind) {
   const uint32_t slot = OnlinePlayerSlot(g, kind == 1);
-  g.Call(sub_82147E38, 0u, PlayerId(slot));
+  network::ReadRankings(g, 0u, PlayerId(slot));
 }
 
 // OnlineCar::Unpack (sub_8225DE80): a car received online ([0x826B65E8],
@@ -1170,10 +1178,10 @@ void LeaderboardReadAroundPlayer(Guest& g, uint32_t kind) {
 uint32_t OnlineCarUnpack(Guest& g, Car* car) {
   guest::StackFrame frame(g.ctx, 2016);
   constexpr uint32_t kFirst = 80, kSecond = 1488, kThird = 848;
-  g.Call(sub_8258CB90, frame.Local(kFirst), 0x826B65E8u, 760u);   // memcpy
-  g.Call(sub_8258CB90, frame.Local(kSecond), 0x826B68E0u, 480u);  // memcpy
-  g.Call(sub_8258CB90, frame.Local(kThird), 0x826B6AC0u, 640u);   // memcpy
-  g.Call(sub_820CD590, car);  // Car::Clear
+  renderer::Memcpy(g, frame.Local(kFirst), 0x826B65E8u, 760u);   // memcpy
+  renderer::Memcpy(g, frame.Local(kSecond), 0x826B68E0u, 480u);  // memcpy
+  renderer::Memcpy(g, frame.Local(kThird), 0x826B6AC0u, 640u);   // memcpy
+  game::race_setup::ClearCar(g, car);  // Car::Clear
   const auto half = [&](uint32_t offset) { return uint16_t(*At<guest::u16_be>(frame.Local(offset))); };
   const auto word = [&](uint32_t offset) { return uint32_t(*At<u32_be>(frame.Local(offset))); };
   uint8_t* bytes = reinterpret_cast<uint8_t*>(car);
@@ -1188,22 +1196,22 @@ uint32_t OnlineCarUnpack(Guest& g, Car* car) {
   car->unknown_10 = uint8_t(half(88) >> 8);
   car->unknown_11 = uint8_t(half(88));
   car->car_id = word(92);
-  g.Call(sub_8258CB90, car_at + 16, frame.Local(96), 80u);    // memcpy: the settings
-  g.Call(sub_8258CB90, car_at + 96, frame.Local(176), 192u);  // memcpy: decals 96
+  renderer::Memcpy(g, car_at + 16, frame.Local(96), 80u);    // memcpy: the settings
+  renderer::Memcpy(g, car_at + 96, frame.Local(176), 192u);  // memcpy: decals 96
   copy(1568, 368, 16);
   copy(1584, 384, 60);
-  g.Call(sub_8258CB90, car_at + 1644, frame.Local(444), 236u);  // memcpy: the set-up's start
+  renderer::Memcpy(g, car_at + 1644, frame.Local(444), 236u);  // memcpy: the set-up's start
   copy(288, 680, 160);
   for (uint32_t i = 0; i < 5; i++) {
-    g.Call(sub_8258CB90, car_at + 448 + 32 * i, frame.Local(1488 + 32 * i), 32u);  // memcpy
-    g.Call(sub_8258CB90, car_at + 608 + 32 * i, frame.Local(1648 + 32 * i), 32u);  // memcpy
+    renderer::Memcpy(g, car_at + 448 + 32 * i, frame.Local(1488 + 32 * i), 32u);  // memcpy
+    renderer::Memcpy(g, car_at + 608 + 32 * i, frame.Local(1648 + 32 * i), 32u);  // memcpy
   }
   copy(768, 1808, 160);
   copy(928, 848, 160);
   copy(1088, 1008, 160);
   for (uint32_t i = 0; i < 5; i++) {
-    g.Call(sub_8258CB90, car_at + 1248 + 32 * i, frame.Local(1168 + 32 * i), 32u);  // memcpy
-    g.Call(sub_8258CB90, car_at + 1408 + 32 * i, frame.Local(1328 + 32 * i), 32u);  // memcpy
+    renderer::Memcpy(g, car_at + 1248 + 32 * i, frame.Local(1168 + 32 * i), 32u);  // memcpy
+    renderer::Memcpy(g, car_at + 1408 + 32 * i, frame.Local(1328 + 32 * i), 32u);  // memcpy
   }
   return car_at;
 }
@@ -1255,10 +1263,10 @@ bool OnlineEventsPoll(Guest& g, u32_be* out) {
   constexpr uint32_t kLastContact = 0x826B6DA8;
   constexpr uint32_t kServiceStatus = 0x826B6574;
   bool answered = false;
-  g.Call(sub_8214BFC0);
-  const uint32_t now = g.Call(sub_82293130);  // GetTickCount
+  network::Receive(g);
+  const uint32_t now = game::xapi::TickCount();  // GetTickCount
   if (now - Global(kLastContact) > 10000) {
-    g.Call(sub_82149B80, 3u);
+    sbx::online::NetStateSet(g, 3u);
     answered = true;
     *out = 0;
     Global(kEventFirst) = 0;
@@ -1286,23 +1294,24 @@ void SystemLinkEndSession(Guest& g) {
   SystemLinkMode* session = At<SystemLinkMode>(kSystemLinkMode);
   if (session->ended == 0) {
     At<uint8_t>(frame.Local(kMessage))[2] = 9;
-    g.Call(sub_82147280);
+    network::CloseStreams(g);
     if (session->list_in_use != 0) {
       LinkPeers* peers = At<LinkPeers>(kLinkPeers);
       for (uint32_t peer = peers->begin; peer != peers->end; peer += sizeof(LinkPeer)) {
-        g.Call(sub_821492C0, frame.Local(kMessage), uint32_t(At<LinkPeer>(peer)->connection));
+        network::Send(g, At<NetMessage>(frame.Local(kMessage)),
+                      uint32_t(At<LinkPeer>(peer)->connection));
       }
     } else {
       const uint32_t connection = At<LinkPeer>(kLinkPeerDefault)->connection;
       if (connection != 0) {
-        g.Call(sub_821492C0, frame.Local(kMessage), connection);
+        network::Send(g, At<NetMessage>(frame.Local(kMessage)), connection);
       }
     }
   }
-  g.Call(sub_8258C950, AddressOf(session->session), 0u, 60u);  // memset
+  game::crt::FillMemory(AddressOf(session->session), 0u, 60u);  // memset
   session->ended = 0;
   Global(kSessionCleared) = 0;
-  g.Call(sub_82149B80, 4108u);
+  sbx::online::NetStateSet(g, 4108u);
   At<LinkPeer>(kLinkPeerDefault)->connection = 0;
 }
 
@@ -1315,17 +1324,13 @@ using guest::Guest;
 using guest::u32_be;
 
 #define SBX_TYPE12_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!game::On()) {              \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }                               \
+  GUEST_FUNC_PROLOGUE();          \
   Guest g(ctx, base);             \
   (void)g;
 
 // The machine's handlers: r3 the screen, r4 the mode's dispatcher.
 #define SBX_TYPE12_HANDLER(name, body)                                                  \
-  extern "C" REX_FUNC(name) {                                                           \
+  extern "C" GUEST_FUNC(name) {                                                         \
     SBX_TYPE12_FALLBACK(name)                                                           \
     [[maybe_unused]] FrontEndScreen* screen = At<FrontEndScreen>(ctx.r3.u32);           \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r4.u32); \
@@ -1333,7 +1338,7 @@ using guest::u32_be;
   }
 
 // Type12Screen3::OpenMovie
-SBX_TYPE12_HANDLER(sub_8225BA00, g.Call(sub_8211E9C8, game::kMenuMovie, game::kMenuMovieAsset))
+SBX_TYPE12_HANDLER(sub_8225BA00, ctx.r3.u64 = game::UiMoviesOpen(g, game::kMenuMovie, game::kMenuMovieAsset) ? 1 : 0)
 SBX_TYPE12_HANDLER(sub_8225BA10, game::Type12MenuCreate(g, screen))
 SBX_TYPE12_HANDLER(sub_8225BB28, game::Type12MenuDestroy(g, screen))
 SBX_TYPE12_HANDLER(sub_8225BBD8, game::Type12MenuWaitForMovie(screen))
@@ -1354,26 +1359,26 @@ SBX_TYPE12_HANDLER(sub_8225C4C0, game::Type12MenuShowBusy(g))
 SBX_TYPE12_HANDLER(sub_8225C558, game::Type12MenuHideBusy(g))
 
 // Draw's page 3: r3 the dispatcher, r4 the screen.
-extern "C" REX_FUNC(sub_8225BD20) {
+extern "C" GUEST_FUNC(sub_8225BD20) {
   SBX_TYPE12_FALLBACK(sub_8225BD20)
   At<FrontEndScreen>(ctx.r4.u32)->machine.state = game::kStatePicked;
 }
 
 // Draw's page 0: r3 the dispatcher.
-extern "C" REX_FUNC(sub_8225C688) {
+extern "C" GUEST_FUNC(sub_8225C688) {
   SBX_TYPE12_FALLBACK(sub_8225C688)
   game::Type12MenuPage(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
 // Type12Screen3::PlaceHighlight: r3 the y.
-extern "C" REX_FUNC(sub_8225C450) {
+extern "C" GUEST_FUNC(sub_8225C450) {
   SBX_TYPE12_FALLBACK(sub_8225C450)
   game::Type12MenuPlaceHighlight(ctx.r3.u32);
 }
 
 // Update's steps: r3 the started word.
 #define SBX_TYPE12_STEP(name, step)                          \
-  extern "C" REX_FUNC(name) {                                \
+  extern "C" GUEST_FUNC(name) {                              \
     SBX_TYPE12_FALLBACK(name)                                \
     ctx.r3.u64 = step(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;    \
   }
@@ -1384,7 +1389,7 @@ SBX_TYPE12_STEP(sub_8225C2F0, game::Type12MenuClose)
 #undef SBX_TYPE12_STEP
 
 // Type12Screen3::InitStates: r3 the screen.
-extern "C" REX_FUNC(sub_8225CD48) {
+extern "C" GUEST_FUNC(sub_8225CD48) {
   SBX_TYPE12_FALLBACK(sub_8225CD48)
   game::Type12MenuInitStates(g, At<FrontEndScreen>(ctx.r3.u32));
 }
@@ -1393,7 +1398,7 @@ extern "C" REX_FUNC(sub_8225CD48) {
 
 using game::Type12Leaderboard;
 
-SBX_TYPE12_HANDLER(sub_8225E320, game::LeaderboardOpenMovie(g))
+SBX_TYPE12_HANDLER(sub_8225E320, ctx.r3.u64 = game::LeaderboardOpenMovie(g) ? 1 : 0)
 SBX_TYPE12_HANDLER(sub_8225EB58, game::LeaderboardWaitForMovie(screen))
 SBX_TYPE12_HANDLER(sub_8225EBB0, game::LeaderboardReenter(screen))
 SBX_TYPE12_HANDLER(sub_8225EC00, game::LeaderboardUnload(g))
@@ -1408,7 +1413,7 @@ SBX_TYPE12_HANDLER(sub_8225E390, game::LeaderboardReadWindow(g, At<Type12Leaderb
 
 // The moves: r3 the board; 1 when the window has to be read again.
 #define SBX_TYPE12_BOARD_MOVE(name, move)                                 \
-  extern "C" REX_FUNC(name) {                                             \
+  extern "C" GUEST_FUNC(name) {                                           \
     SBX_TYPE12_FALLBACK(name)                                             \
     ctx.r3.u64 = move(At<Type12Leaderboard>(ctx.r3.u32)) ? 1 : 0;         \
   }
@@ -1423,16 +1428,16 @@ SBX_TYPE12_BOARD_MOVE(sub_8225E8B8, game::LeaderboardToPlayer)
 
 // ---- The online records' adapters
 
-extern "C" REX_FUNC(sub_8225D5A0) {
+extern "C" GUEST_FUNC(sub_8225D5A0) {
   SBX_TYPE12_FALLBACK(sub_8225D5A0)
   game::LeaderboardRowIds(At<uint8_t>(ctx.r3.u32), ctx.r4.u32);
 }
-extern "C" REX_FUNC(sub_8225D6D0) {
+extern "C" GUEST_FUNC(sub_8225D6D0) {
   SBX_TYPE12_FALLBACK(sub_8225D6D0)
   ctx.r3.u64 = game::LeaderboardRowValue64(ctx.r3.u32);
 }
 #define SBX_TYPE12_ROW_WORD(name, id)                                       \
-  extern "C" REX_FUNC(name) {                                               \
+  extern "C" GUEST_FUNC(name) {                                             \
     SBX_TYPE12_FALLBACK(name)                                               \
     ctx.r3.u64 = game::LeaderboardRowWord(ctx.r3.u32, id);                  \
   }
@@ -1441,7 +1446,7 @@ SBX_TYPE12_ROW_WORD(sub_8225D7E8, 0x1000000Au)
 SBX_TYPE12_ROW_WORD(sub_8225D980, 0x10000007u)
 #undef SBX_TYPE12_ROW_WORD
 #define SBX_TYPE12_ROW_LOW(name, id)                                        \
-  extern "C" REX_FUNC(name) {                                               \
+  extern "C" GUEST_FUNC(name) {                                             \
     SBX_TYPE12_FALLBACK(name)                                               \
     ctx.r3.s64 = game::LeaderboardRowLow(ctx.r3.u32, id);                   \
   }
@@ -1449,52 +1454,52 @@ SBX_TYPE12_ROW_LOW(sub_8225D848, 0x20000008u)
 SBX_TYPE12_ROW_LOW(sub_8225D8B0, 0x20000004u)
 SBX_TYPE12_ROW_LOW(sub_8225D918, 0x20000005u)
 #undef SBX_TYPE12_ROW_LOW
-extern "C" REX_FUNC(sub_8225D790) {
+extern "C" GUEST_FUNC(sub_8225D790) {
   SBX_TYPE12_FALLBACK(sub_8225D790)
   ctx.r3.u64 = game::LeaderboardRowColumn2(ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_8225D9E0) {
+extern "C" GUEST_FUNC(sub_8225D9E0) {
   SBX_TYPE12_FALLBACK(sub_8225D9E0)
   ctx.r3.u64 = game::LeaderboardCarLogo(ctx.r3.s32);
 }
-extern "C" REX_FUNC(sub_8225DB88) {
+extern "C" GUEST_FUNC(sub_8225DB88) {
   SBX_TYPE12_FALLBACK(sub_8225DB88)
   ctx.r3.u64 = game::LeaderboardBoardOf(ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_8225DBC8) {
+extern "C" GUEST_FUNC(sub_8225DBC8) {
   SBX_TYPE12_FALLBACK(sub_8225DBC8)
   ctx.r3.u64 = game::LeaderboardKindOf(ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_8225DC08) {
+extern "C" GUEST_FUNC(sub_8225DC08) {
   SBX_TYPE12_FALLBACK(sub_8225DC08)
   game::LeaderboardReadPlayerRank(g, ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_8225DDF0) {
+extern "C" GUEST_FUNC(sub_8225DDF0) {
   SBX_TYPE12_FALLBACK(sub_8225DDF0)
   game::LeaderboardReadAroundPlayer(g, ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_8225DE80) {
+extern "C" GUEST_FUNC(sub_8225DE80) {
   SBX_TYPE12_FALLBACK(sub_8225DE80)
   ctx.r3.u64 = game::OnlineCarUnpack(g, At<game::Car>(ctx.r3.u32));
 }
 // r3 the 16 bytes, r4 the id (64 bits), r5 the word.
-extern "C" REX_FUNC(sub_8225E098) {
+extern "C" GUEST_FUNC(sub_8225E098) {
   SBX_TYPE12_FALLBACK(sub_8225E098)
   game::OnlineSessionSet(At<uint8_t>(ctx.r3.u32), ctx.r4.u64, ctx.r5.u32);
 }
-extern "C" REX_FUNC(sub_8225E0D0) {
+extern "C" GUEST_FUNC(sub_8225E0D0) {
   SBX_TYPE12_FALLBACK(sub_8225E0D0)
   game::OnlineSessionGet(At<uint8_t>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8225E100) {
+extern "C" GUEST_FUNC(sub_8225E100) {
   SBX_TYPE12_FALLBACK(sub_8225E100)
   game::OnlineEventsNote(ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_8225E170) {
+extern "C" GUEST_FUNC(sub_8225E170) {
   SBX_TYPE12_FALLBACK(sub_8225E170)
   ctx.r3.u64 = game::OnlineEventsPoll(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_8225E218) {
+extern "C" GUEST_FUNC(sub_8225E218) {
   SBX_TYPE12_FALLBACK(sub_8225E218)
   game::SystemLinkEndSession(g);
 }

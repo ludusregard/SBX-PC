@@ -1,5 +1,4 @@
-// Positional audio (the audio library's X3DAudio, --native_positional_audio,
-// positional_audio.cpp): a sound's levels on the six speakers, its filters,
+// Positional audio (the audio library's X3DAudio, positional_audio.cpp): a sound's levels on the six speakers, its filters,
 // reverb send and Doppler factor from a listener and an emitter. The cars'
 // 3D step (sub_8210E4D8) and the 3D cues (XLAudio, sub_82582860) call it.
 // docs/audio.md, "Car sounds" and "SBX's car voices".
@@ -115,9 +114,14 @@ struct PositionalFlags {
 // speed of sound (f1, a double rounded to float as the library stores it).
 void PositionalInit(PositionalAudio* audio, uint32_t speakers, double speed_of_sound);
 
-// X3DAudioCalculate (sub_82465CB8).
+// X3DAudioCalculate's work (sub_82465CB8).
 void PositionalCalculate(guest::Guest& g, const PositionalAudio* audio,
                          const PositionalListener* listener, const PositionalEmitter* emitter,
                          uint32_t flags, PositionalResult* result);
+// X3DAudioCalculate (sub_82465CB8) for any handle: a matrix for a speaker
+// count other than 2 or 6 has no native version.
+void X3DAudioCalculate(guest::Guest& g, const PositionalAudio* audio,
+                       const PositionalListener* listener, const PositionalEmitter* emitter,
+                       uint32_t flags, PositionalResult* result);
 
 }  // namespace game

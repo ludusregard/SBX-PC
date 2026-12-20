@@ -1,4 +1,4 @@
-// The online mode's two message dialogs (--native_online_screens):
+// The online mode's two message dialogs:
 // Type12Dialog13, a message with yes / no (UI movie 16), and Type12Dialog12,
 // a message with OK (UI movie 17). The screen that opens one sets its kind
 // (the message shown); the answer goes back as messages 39 (yes or OK), 40
@@ -10,6 +10,7 @@
 #include "game/online_screens.h"
 #include "game/save_data.h"
 #include "game/type2_screens.h"
+#include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 
 namespace game {
@@ -77,7 +78,7 @@ void Leave(Guest& g, FrontEndScreen* screen, MessageDispatcher* dispatcher, uint
 // The window's closing has ended: its closing animation (named) not running.
 bool ClosingEnded(Guest& g, uint32_t movie, int32_t named) {
   guest::StackFrame frame(g.ctx, 112);  // The original's, so callees' frames sit as they did.
-  return g.Call(sub_8211BDE8, online_mode::Movie(movie), named) == 0;  // UiMovie::IsNamedActive
+  return UiMovieIsNamedActive(online_mode::Movie(movie), named) == 0;  // UiMovie::IsNamedActive
 }
 
 // The dialogs' Tick (state 5, message 0): the running transition (`steps`
@@ -626,281 +627,281 @@ MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>
 }  // namespace
 
 // Type12Dialog13's handlers: r3 the screen, r4 the dispatcher.
-extern "C" REX_FUNC(sub_8227B3B0) {  // OpenMovie
+extern "C" GUEST_FUNC(sub_8227B3B0) {  // OpenMovie
   SBX_ONLINE_MODE_FALLBACK(sub_8227B3B0)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::Type12DialogWords::kDialog13Movie,
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::Type12DialogWords::kDialog13Movie,
                       game::Type12DialogWords::kDialog13Asset);  // UiMovies::Open
 }
 
-extern "C" REX_FUNC(sub_8227B3C0) {  // Create
+extern "C" GUEST_FUNC(sub_8227B3C0) {  // Create
   SBX_ONLINE_MODE_FALLBACK(sub_8227B3C0)
   game::Create13(g, Screen13(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227B4A0) {  // Destroy
+extern "C" GUEST_FUNC(sub_8227B4A0) {  // Destroy
   SBX_ONLINE_MODE_FALLBACK(sub_8227B4A0)
   game::Destroy13(g, Screen13(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227B520) {  // WaitForMovie
+extern "C" GUEST_FUNC(sub_8227B520) {  // WaitForMovie
   SBX_ONLINE_MODE_FALLBACK(sub_8227B520)
   game::WaitForMovie(&Screen13(ctx.r3.u32)->base, game::Type12DialogWords::kDialog13Movie);
 }
 
-extern "C" REX_FUNC(sub_8227B578) {  // Open
+extern "C" GUEST_FUNC(sub_8227B578) {  // Open
   SBX_ONLINE_MODE_FALLBACK(sub_8227B578)
   game::Open(&Screen13(ctx.r3.u32)->base, game::Type12DialogWords::kDialog13Pages);
 }
 
-extern "C" REX_FUNC(sub_8227B5C8) {  // Close
+extern "C" GUEST_FUNC(sub_8227B5C8) {  // Close
   SBX_ONLINE_MODE_FALLBACK(sub_8227B5C8)
   game::Close(g, game::Type12DialogWords::kDialog13Movie);
 }
 
-extern "C" REX_FUNC(sub_8227B608) {  // Leave
+extern "C" GUEST_FUNC(sub_8227B608) {  // Leave
   SBX_ONLINE_MODE_FALLBACK(sub_8227B608)
   game::Leave(g, &Screen13(ctx.r3.u32)->base, DispatcherAt(ctx.r4.u32),
               game::Type12DialogWords::kDialog13Movie);
 }
 
-extern "C" REX_FUNC(sub_8227B6C8) {  // Cancel
+extern "C" GUEST_FUNC(sub_8227B6C8) {  // Cancel
   SBX_ONLINE_MODE_FALLBACK(sub_8227B6C8)
   game::Cancel13(Screen13(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227B738) {  // AnswerPage
+extern "C" GUEST_FUNC(sub_8227B738) {  // AnswerPage
   SBX_ONLINE_MODE_FALLBACK(sub_8227B738)
   game::AnswerPage13(g, Screen13(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227B938) {  // ClosedPage
+extern "C" GUEST_FUNC(sub_8227B938) {  // ClosedPage
   SBX_ONLINE_MODE_FALLBACK(sub_8227B938)
   game::ClosedPage(DispatcherAt(ctx.r4.u32), 33);
 }
 
 // The transitions: r3 the screen, r4 the pages' started word; r3 returned.
-extern "C" REX_FUNC(sub_8227B9E0) {
+extern "C" GUEST_FUNC(sub_8227B9E0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227B9E0)
   ctx.r3.u64 = game::Open13(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8227BB78) {
+extern "C" GUEST_FUNC(sub_8227BB78) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227BB78)
   ctx.r3.u64 = game::ShowCursor13(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8227BC28) {
+extern "C" GUEST_FUNC(sub_8227BC28) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227BC28)
   ctx.r3.u64 = game::Closing13(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8227BCB8) {  // Interruptible
+extern "C" GUEST_FUNC(sub_8227BCB8) {  // Interruptible
   SBX_ONLINE_MODE_FALLBACK(sub_8227BCB8)
   ctx.r3.u64 = game::Type12Dialog13Interruptible(g, Screen13(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8227BD20) {  // PageInput
+extern "C" GUEST_FUNC(sub_8227BD20) {  // PageInput
   SBX_ONLINE_MODE_FALLBACK(sub_8227BD20)
   game::PageInput13(g, Screen13(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227BD48) {  // Tick
+extern "C" GUEST_FUNC(sub_8227BD48) {  // Tick
   SBX_ONLINE_MODE_FALLBACK(sub_8227BD48)
   game::Tick13(g);
 }
 
-extern "C" REX_FUNC(sub_8227BE60) {  // Start
+extern "C" GUEST_FUNC(sub_8227BE60) {  // Start
   SBX_ONLINE_MODE_FALLBACK(sub_8227BE60)
   game::Start13(g, Screen13(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227BF40) {  // InitStates
+extern "C" GUEST_FUNC(sub_8227BF40) {  // InitStates
   SBX_ONLINE_MODE_FALLBACK(sub_8227BF40)
   game::InitType12Dialog13(g, Screen13(ctx.r3.u32));
 }
 
 // Type12Dialog12's handlers.
-extern "C" REX_FUNC(sub_8227C1D8) {  // OpenMovie
+extern "C" GUEST_FUNC(sub_8227C1D8) {  // OpenMovie
   SBX_ONLINE_MODE_FALLBACK(sub_8227C1D8)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::Type12DialogWords::kDialog12Movie, 22559u);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::Type12DialogWords::kDialog12Movie, 22559u);
 }
 
-extern "C" REX_FUNC(sub_8227C1E8) {  // CloseIfAnswered (page 3)
+extern "C" GUEST_FUNC(sub_8227C1E8) {  // CloseIfAnswered (page 3)
   SBX_ONLINE_MODE_FALLBACK(sub_8227C1E8)
   game::CloseIfAnswered(g, Screen12(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227C248) {  // Create
+extern "C" GUEST_FUNC(sub_8227C248) {  // Create
   SBX_ONLINE_MODE_FALLBACK(sub_8227C248)
   game::Create12(g, Screen12(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227C330) {  // Destroy
+extern "C" GUEST_FUNC(sub_8227C330) {  // Destroy
   SBX_ONLINE_MODE_FALLBACK(sub_8227C330)
   game::Destroy12(g, Screen12(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227C3B0) {  // WaitForMovie
+extern "C" GUEST_FUNC(sub_8227C3B0) {  // WaitForMovie
   SBX_ONLINE_MODE_FALLBACK(sub_8227C3B0)
   game::WaitForMovie(&Screen12(ctx.r3.u32)->base, game::Type12DialogWords::kDialog12Movie);
 }
 
-extern "C" REX_FUNC(sub_8227C408) {  // Open
+extern "C" GUEST_FUNC(sub_8227C408) {  // Open
   SBX_ONLINE_MODE_FALLBACK(sub_8227C408)
   game::Open(&Screen12(ctx.r3.u32)->base, game::Type12DialogWords::kDialog12Pages);
 }
 
-extern "C" REX_FUNC(sub_8227C458) {  // Close
+extern "C" GUEST_FUNC(sub_8227C458) {  // Close
   SBX_ONLINE_MODE_FALLBACK(sub_8227C458)
   game::Close(g, game::Type12DialogWords::kDialog12Movie);
 }
 
-extern "C" REX_FUNC(sub_8227C498) {  // AnswerFromOutside
+extern "C" GUEST_FUNC(sub_8227C498) {  // AnswerFromOutside
   SBX_ONLINE_MODE_FALLBACK(sub_8227C498)
   game::AnswerFromOutside12(Screen12(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227C528) {  // Leave
+extern "C" GUEST_FUNC(sub_8227C528) {  // Leave
   SBX_ONLINE_MODE_FALLBACK(sub_8227C528)
   game::Leave(g, &Screen12(ctx.r3.u32)->base, DispatcherAt(ctx.r4.u32),
               game::Type12DialogWords::kDialog12Movie);
 }
 
-extern "C" REX_FUNC(sub_8227C5E8) {  // Cancel
+extern "C" GUEST_FUNC(sub_8227C5E8) {  // Cancel
   SBX_ONLINE_MODE_FALLBACK(sub_8227C5E8)
   game::Cancel12(Screen12(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227C640) {  // AnswerPage
+extern "C" GUEST_FUNC(sub_8227C640) {  // AnswerPage
   SBX_ONLINE_MODE_FALLBACK(sub_8227C640)
   game::AnswerPage12(g, Screen12(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227C728) {  // ClosedPage
+extern "C" GUEST_FUNC(sub_8227C728) {  // ClosedPage
   SBX_ONLINE_MODE_FALLBACK(sub_8227C728)
   game::ClosedPage(DispatcherAt(ctx.r4.u32), 32);
 }
 
-extern "C" REX_FUNC(sub_8227C7D0) {
+extern "C" GUEST_FUNC(sub_8227C7D0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227C7D0)
   ctx.r3.u64 = game::Open12(g, Screen12(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8227C8F0) {
+extern "C" GUEST_FUNC(sub_8227C8F0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227C8F0)
   ctx.r3.u64 = game::Closing12(g, Screen12(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8227C970) {  // Interruptible
+extern "C" GUEST_FUNC(sub_8227C970) {  // Interruptible
   SBX_ONLINE_MODE_FALLBACK(sub_8227C970)
   ctx.r3.u64 = game::Type12Dialog12Interruptible(g, Screen12(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8227C9D8) {  // PageInput
+extern "C" GUEST_FUNC(sub_8227C9D8) {  // PageInput
   SBX_ONLINE_MODE_FALLBACK(sub_8227C9D8)
   game::PageInput12(g, Screen12(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227CA08) {  // Tick
+extern "C" GUEST_FUNC(sub_8227CA08) {  // Tick
   SBX_ONLINE_MODE_FALLBACK(sub_8227CA08)
   game::Tick12(g, Screen12(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227CB08) {  // Start
+extern "C" GUEST_FUNC(sub_8227CB08) {  // Start
   SBX_ONLINE_MODE_FALLBACK(sub_8227CB08)
   game::Start12(g, Screen12(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227CBB8) {  // InitStates
+extern "C" GUEST_FUNC(sub_8227CBB8) {  // InitStates
   SBX_ONLINE_MODE_FALLBACK(sub_8227CBB8)
   game::InitType12Dialog12(g, Screen12(ctx.r3.u32));
 }
 
 // Type12Dialog10's handlers: r3 the screen, r4 the dispatcher.
-extern "C" REX_FUNC(sub_82285028) {  // OpenMovie
+extern "C" GUEST_FUNC(sub_82285028) {  // OpenMovie
   SBX_ONLINE_MODE_FALLBACK(sub_82285028)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::Type12DialogWords::kDialog10Movie,
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::Type12DialogWords::kDialog10Movie,
                       game::Type12DialogWords::kDialog10Asset);  // UiMovies::Open
 }
 
-extern "C" REX_FUNC(sub_82285038) {  // WaitPage (page 0)
+extern "C" GUEST_FUNC(sub_82285038) {  // WaitPage (page 0)
   SBX_ONLINE_MODE_FALLBACK(sub_82285038)
   game::WaitPage10(g, Screen10(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822850C8) {  // ClosePage (page 2)
+extern "C" GUEST_FUNC(sub_822850C8) {  // ClosePage (page 2)
   SBX_ONLINE_MODE_FALLBACK(sub_822850C8)
   game::ClosePage10(g, Screen10(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82285130) {  // Create
+extern "C" GUEST_FUNC(sub_82285130) {  // Create
   SBX_ONLINE_MODE_FALLBACK(sub_82285130)
   game::Create10(g, Screen10(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82285218) {  // Destroy
+extern "C" GUEST_FUNC(sub_82285218) {  // Destroy
   SBX_ONLINE_MODE_FALLBACK(sub_82285218)
   game::Destroy10(g, Screen10(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82285298) {  // WaitForMovie
+extern "C" GUEST_FUNC(sub_82285298) {  // WaitForMovie
   SBX_ONLINE_MODE_FALLBACK(sub_82285298)
   game::WaitForMovie(&Screen10(ctx.r3.u32)->base, game::Type12DialogWords::kDialog10Movie);
 }
 
-extern "C" REX_FUNC(sub_822852F0) {  // Open
+extern "C" GUEST_FUNC(sub_822852F0) {  // Open
   SBX_ONLINE_MODE_FALLBACK(sub_822852F0)
   game::Open(&Screen10(ctx.r3.u32)->base, game::Type12DialogWords::kDialog10Pages);
 }
 
-extern "C" REX_FUNC(sub_82285340) {  // Close
+extern "C" GUEST_FUNC(sub_82285340) {  // Close
   SBX_ONLINE_MODE_FALLBACK(sub_82285340)
   game::Close(g, game::Type12DialogWords::kDialog10Movie);
 }
 
-extern "C" REX_FUNC(sub_82285380) {  // Leave
+extern "C" GUEST_FUNC(sub_82285380) {  // Leave
   SBX_ONLINE_MODE_FALLBACK(sub_82285380)
   game::Leave(g, &Screen10(ctx.r3.u32)->base, DispatcherAt(ctx.r4.u32),
               game::Type12DialogWords::kDialog10Movie);
 }
 
-extern "C" REX_FUNC(sub_82285440) {  // ClosedPage (page 1)
+extern "C" GUEST_FUNC(sub_82285440) {  // ClosedPage (page 1)
   SBX_ONLINE_MODE_FALLBACK(sub_82285440)
   game::ClosedPage10(DispatcherAt(ctx.r4.u32));
 }
 
 // The transitions: r4 the started word; return r3.
-extern "C" REX_FUNC(sub_822854E8) {  // Open
+extern "C" GUEST_FUNC(sub_822854E8) {  // Open
   SBX_ONLINE_MODE_FALLBACK(sub_822854E8)
   ctx.r3.u64 = game::Open10(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822855E8) {  // Wait
+extern "C" GUEST_FUNC(sub_822855E8) {  // Wait
   SBX_ONLINE_MODE_FALLBACK(sub_822855E8)
   ctx.r3.u64 = game::Wait10(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82285680) {  // Closing
+extern "C" GUEST_FUNC(sub_82285680) {  // Closing
   SBX_ONLINE_MODE_FALLBACK(sub_82285680)
   ctx.r3.u64 = game::Closing10(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82285710) {  // PageInput
+extern "C" GUEST_FUNC(sub_82285710) {  // PageInput
   SBX_ONLINE_MODE_FALLBACK(sub_82285710)
   game::PageInput10(g, Screen10(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82285740) {  // Tick
+extern "C" GUEST_FUNC(sub_82285740) {  // Tick
   SBX_ONLINE_MODE_FALLBACK(sub_82285740)
   game::Tick10(g);
 }
 
-extern "C" REX_FUNC(sub_82285858) {  // Start
+extern "C" GUEST_FUNC(sub_82285858) {  // Start
   SBX_ONLINE_MODE_FALLBACK(sub_82285858)
   game::Start10(g, Screen10(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822858F8) {  // InitStates
+extern "C" GUEST_FUNC(sub_822858F8) {  // InitStates
   SBX_ONLINE_MODE_FALLBACK(sub_822858F8)
   game::InitType12Dialog10(g, Screen10(ctx.r3.u32));
 }

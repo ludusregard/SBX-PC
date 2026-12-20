@@ -1,9 +1,10 @@
-// Front-end car license plates (--native_front_end_car_draw).
+// Front-end car license plates.
+
+#include "game/front_end_car_draw.h"
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_front_end_car_draw, true, "Overrides", "Cars", "Front-end car plates.");
 
 namespace {
 
@@ -15,32 +16,27 @@ struct FrontEndCar {
 };
 GUEST_OFFSET(FrontEndCar, rear_plate_shown, 4576);
 
-void SetPlates(PPCContext& ctx, uint8_t* base, bool shown) {
-  guest::Guest g(ctx, base);
-  FrontEndCar* car = guest::At<FrontEndCar>(ctx.r3.u32);
+void SetPlates(uint32_t address, bool shown) {
+  FrontEndCar* car = guest::At<FrontEndCar>(address);
   car->front_plate_shown = shown;
   car->rear_plate_shown = shown;
 }
 
-bool On() { return SBX_GET(native_front_end_car_draw); }
 
 }  // namespace
 
+void game::PlatesShow(uint32_t car) { SetPlates(car, true); }
+void game::PlatesHide(uint32_t car) { SetPlates(car, false); }
+
 // Plates::Show and Plates::Hide: r3 the car. Return r3.
-extern "C" REX_FUNC(sub_820DEF48) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820DEF48(ctx, base);
-    return;
-  }
-  SetPlates(ctx, base, true);
+extern "C" GUEST_FUNC(sub_820DEF48) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  game::PlatesShow(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_820DEF58) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820DEF58(ctx, base);
-    return;
-  }
-  SetPlates(ctx, base, false);
+extern "C" GUEST_FUNC(sub_820DEF58) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  game::PlatesHide(ctx.r3.u32);
 }

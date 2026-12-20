@@ -1,16 +1,21 @@
 // The type 6 and 7 modes' panel screens (the car pick over the car list) and
-// their panel groups (--native_type67_modes). The car list itself (PanelSet)
+// their panel groups. The car list itself (PanelSet)
 // is called through its vtable.
 
+#include "game/car_screens.h"
 #include "game/career.h"
+#include "game/car_makers.h"
 #include "game/front_end_movies.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
+#include "game/memory.h"
 #include "game/mode_tick.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
 #include "game/type67_screens.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "renderer/buffers.h"
 
 #include <utility>
 
@@ -79,14 +84,14 @@ uint32_t CallGroups(Guest& g, PanelScreen* screen, uint32_t slot) {
 
 void DestroyPanelGroup(Guest& g, PanelGroup* group) {
   group->vtable = kPanelGroupVtable;
-  g.Call(sub_8224C8E8, group);  // PanelGroupBase::~PanelGroupBase
+  DestructPanelGroupBase(g, reinterpret_cast<NodeBase*>(group));  // PanelGroupBase::~PanelGroupBase
 }
 
 // Type6PanelScreen::~Type6PanelScreen and Type7PanelScreen's.
 void DestroyPanelScreen(Guest& g, PanelScreen* screen, uint32_t vtable) {
   screen->base.vtable = vtable;
   screen->groups.vtable = kGroupHolderVtable;
-  g.Call(sub_82249158, &screen->cars);  // PanelSet::~PanelSet
+  DestructSinglePanelSet(g, &screen->cars);  // PanelSet::~PanelSet
   DestroyPanelGroup(g, &screen->group_b);
   DestroyPanelGroup(g, &screen->group_a);
   screen->base.vtable = kMachineScreenBaseVtable;
@@ -138,7 +143,7 @@ void DestroyType7PanelScreen(Guest& g, PanelScreen* screen) {
 UiMovie* PanelGroupMovie(PanelGroup* group) { return FindMovie(group->unknown_4); }
 
 uint32_t PanelGroupRun(Guest& g, PanelGroup* group) {
-  return g.Call(sub_8211E378, PanelGroupMovie(group), 0u);  // UiMovie::Run
+  return UiMovieRun(g, PanelGroupMovie(group), 0u);
 }
 
 void PanelFadeIn(int32_t passes) {
@@ -194,38 +199,40 @@ using guest::At;
 }  // namespace
 
 // GroupPair::WaitForFade
-extern "C" REX_FUNC(sub_82247760) {
+extern "C" GUEST_FUNC(sub_82247760) {
   SBX_TYPE67_FALLBACK(sub_82247760)
   game::PanelFadeWait();
 }
 
 // GroupPair::Run: the current group's movie.
-extern "C" REX_FUNC(sub_82247798) {
+extern "C" GUEST_FUNC(sub_82247798) {
   SBX_TYPE67_FALLBACK(sub_82247798)
   ctx.r3.u64 = game::PanelGroupRun(g, At<PanelGroup>(At<GroupPair>(ctx.r3.u32)->current));
 }
 
 // PanelFade::In
-extern "C" REX_FUNC(sub_822477A0) {
+extern "C" GUEST_FUNC(sub_822477A0) {
   SBX_TYPE67_FALLBACK(sub_822477A0)
   game::PanelFadeIn(ctx.r3.s32);
 }
 
 // GroupPair::~GroupPair
-extern "C" REX_FUNC(sub_822477D8) {
+void game::GroupPairDestroy(GroupPair* holder) { holder->vtable = kGroupHolderVtable; }
+
+extern "C" GUEST_FUNC(sub_822477D8) {
   SBX_TYPE67_FALLBACK(sub_822477D8)
-  At<GroupPair>(ctx.r3.u32)->vtable = game::kGroupHolderVtable;
+  game::GroupPairDestroy(At<GroupPair>(ctx.r3.u32));
 }
 
 // GroupPair::SelectA
-extern "C" REX_FUNC(sub_822477E8) {
+extern "C" GUEST_FUNC(sub_822477E8) {
   SBX_TYPE67_FALLBACK(sub_822477E8)
   GroupPair* pair = At<GroupPair>(ctx.r3.u32);
   pair->current = pair->first;
 }
 
 // GroupPair::Reset: the first group current, its movie back to its pose.
-extern "C" REX_FUNC(sub_822477F8) {
+extern "C" GUEST_FUNC(sub_822477F8) {
   SBX_TYPE67_FALLBACK(sub_822477F8)
   GroupPair* pair = At<GroupPair>(ctx.r3.u32);
   pair->current = pair->first;
@@ -233,7 +240,7 @@ extern "C" REX_FUNC(sub_822477F8) {
 }
 
 // GroupPair::FinishAll
-extern "C" REX_FUNC(sub_82247828) {
+extern "C" GUEST_FUNC(sub_82247828) {
   SBX_TYPE67_FALLBACK(sub_82247828)
   GroupPair* pair = At<GroupPair>(ctx.r3.u32);
   game::UiMovieFinishAll(g, game::PanelGroupMovie(At<PanelGroup>(pair->first)));
@@ -241,74 +248,79 @@ extern "C" REX_FUNC(sub_82247828) {
 }
 
 // SingleGroup::SingleGroup: its group at +4 (GroupPair's current).
-extern "C" REX_FUNC(sub_82247868) {
+void game::SingleGroupConstruct(GroupPair* holder, uint32_t group) {
+  holder->current = group;
+  holder->vtable = kSingleGroupVtable;
+}
+
+extern "C" GUEST_FUNC(sub_82247868) {
   SBX_TYPE67_FALLBACK(sub_82247868)
-  GroupPair* holder = At<GroupPair>(ctx.r3.u32);
-  holder->current = ctx.r4.u32;
-  holder->vtable = game::kSingleGroupVtable;
+  game::SingleGroupConstruct(At<GroupPair>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SingleGroup::Reset
-extern "C" REX_FUNC(sub_82247880) {
+extern "C" GUEST_FUNC(sub_82247880) {
   SBX_TYPE67_FALLBACK(sub_82247880)
   game::ResetPose(g, game::PanelGroupMovie(At<PanelGroup>(At<GroupPair>(ctx.r3.u32)->current)));
 }
 
 // GroupPair::DeletingDestructor
-extern "C" REX_FUNC(sub_82248728) {
+extern "C" GUEST_FUNC(sub_82248728) {
   SBX_TYPE67_FALLBACK(sub_82248728)
   const uint32_t self = ctx.r3.u32;
   At<GroupPair>(self)->vtable = game::kGroupHolderVtable;
   if (ctx.r4.u32 & 1) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
   ctx.r3.u64 = self;
 }
 
 // PanelGroup::Movie
-extern "C" REX_FUNC(sub_82256940) {
+extern "C" GUEST_FUNC(sub_82256940) {
   SBX_TYPE67_FALLBACK(sub_82256940)
   ctx.r3.u64 = guest::AddressOf(game::PanelGroupMovie(At<PanelGroup>(ctx.r3.u32)));
 }
 
 // PanelGroup::Run
-extern "C" REX_FUNC(sub_82256980) {
+extern "C" GUEST_FUNC(sub_82256980) {
   SBX_TYPE67_FALLBACK(sub_82256980)
   ctx.r3.u64 = game::PanelGroupRun(g, At<PanelGroup>(ctx.r3.u32));
 }
 
 // PanelGroup::~PanelGroup
-extern "C" REX_FUNC(sub_8222F720) {
+extern "C" GUEST_FUNC(sub_8222F720) {
   SBX_TYPE67_FALLBACK(sub_8222F720)
   game::DestroyPanelGroup(g, At<PanelGroup>(ctx.r3.u32));
 }
 
 // MachineScreen::~MachineScreen
-extern "C" REX_FUNC(sub_8224A568) {
+void game::MachineScreenDestroy(MachineScreen* screen) { screen->vtable = kMachineScreenBaseVtable; }
+
+extern "C" GUEST_FUNC(sub_8224A568) {
   SBX_TYPE67_FALLBACK(sub_8224A568)
-  At<game::MachineScreen>(ctx.r3.u32)->vtable = game::kMachineScreenBaseVtable;
+  game::MachineScreenDestroy(At<game::MachineScreen>(ctx.r3.u32));
 }
 
 // --- PanelScreen ---
 
 // PanelScreen::OnBack, OnNo and OnYes: the quit dialog's answer.
-extern "C" REX_FUNC(sub_8222E1E8) {
+extern "C" GUEST_FUNC(sub_8222E1E8) {
   SBX_TYPE67_FALLBACK(sub_8222E1E8)
   At<PanelScreen>(ctx.r3.u32)->answer = game::kAnswerBack;
 }
 
-extern "C" REX_FUNC(sub_8225E330) {
+extern "C" GUEST_FUNC(sub_8225E330) {
   SBX_TYPE67_FALLBACK(sub_8225E330)
   At<PanelScreen>(ctx.r3.u32)->answer = game::kAnswerNo;
 }
 
-extern "C" REX_FUNC(sub_8225E340) {
+extern "C" GUEST_FUNC(sub_8225E340) {
   SBX_TYPE67_FALLBACK(sub_8225E340)
   At<PanelScreen>(ctx.r3.u32)->answer = game::kAnswerYes;
 }
 
 // PanelScreen::IsLoaded: both group movies.
-extern "C" REX_FUNC(sub_8222E230) {
+extern "C" GUEST_FUNC(sub_8222E230) {
   SBX_TYPE67_FALLBACK(sub_8222E230)
   const bool a = game::UiMoviesIsLoaded(game::kGroupMovieA);
   const bool b = game::UiMoviesIsLoaded(game::kGroupMovieB);
@@ -316,7 +328,7 @@ extern "C" REX_FUNC(sub_8222E230) {
 }
 
 // PanelScreen::OnDialogClosed: a yes fades out (then Draw leaves the mode).
-extern "C" REX_FUNC(sub_8223DD48) {
+extern "C" GUEST_FUNC(sub_8223DD48) {
   SBX_TYPE67_FALLBACK(sub_8223DD48)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   if (screen->answer != game::kAnswerYes) {
@@ -328,7 +340,7 @@ extern "C" REX_FUNC(sub_8223DD48) {
 }
 
 // PanelScreen::DeleteMovies
-extern "C" REX_FUNC(sub_8223DDF8) {
+extern "C" GUEST_FUNC(sub_8223DDF8) {
   SBX_TYPE67_FALLBACK(sub_8223DDF8)
   game::UiMoviesDelete(g, game::kGroupMovieA);
   game::UiMoviesDelete(g, game::kGroupMovieB);
@@ -336,7 +348,7 @@ extern "C" REX_FUNC(sub_8223DDF8) {
 
 // PanelScreen::OpenEmpty and Open: shown at once when the movie's in, the car
 // list opened on its rows (0) or its tabs (1); else the movie is opened first.
-extern "C" REX_FUNC(sub_8223E070) {
+extern "C" GUEST_FUNC(sub_8223E070) {
   SBX_TYPE67_FALLBACK(sub_8223E070)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   if (screen->base.movie_loaded == 0) {
@@ -347,7 +359,7 @@ extern "C" REX_FUNC(sub_8223E070) {
   g.CallVirtual(At<game::PanelSet>(screen->base.car_list), PanelSetSlots::kSetOpenKind, 0u);
 }
 
-extern "C" REX_FUNC(sub_82247988) {
+extern "C" GUEST_FUNC(sub_82247988) {
   SBX_TYPE67_FALLBACK(sub_82247988)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   if (screen->base.movie_loaded == 0) {
@@ -359,7 +371,7 @@ extern "C" REX_FUNC(sub_82247988) {
 }
 
 // PanelScreen::OnLeft
-extern "C" REX_FUNC(sub_822466C0) {
+extern "C" GUEST_FUNC(sub_822466C0) {
   SBX_TYPE67_FALLBACK(sub_822466C0)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   game::CallSet(g, screen, PanelSetSlots::kOnLeft);
@@ -367,13 +379,13 @@ extern "C" REX_FUNC(sub_822466C0) {
 }
 
 // PanelScreen::DrawList
-extern "C" REX_FUNC(sub_82246710) {
+extern "C" GUEST_FUNC(sub_82246710) {
   SBX_TYPE67_FALLBACK(sub_82246710)
   game::PanelScreenDrawList(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // PanelScreen::Update: the fade, the car list, the current group's movie.
-extern "C" REX_FUNC(sub_82246800) {
+extern "C" GUEST_FUNC(sub_82246800) {
   SBX_TYPE67_FALLBACK(sub_82246800)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   if (screen->base.groups != 0) {
@@ -388,16 +400,14 @@ extern "C" REX_FUNC(sub_82246800) {
 }
 
 // PanelScreen::OpenMovie
-extern "C" REX_FUNC(sub_82246888) {
+extern "C" GUEST_FUNC(sub_82246888) {
   SBX_TYPE67_FALLBACK(sub_82246888)
   g.CallVirtual(At<PanelScreen>(ctx.r3.u32), PanelScreenSlots::kOpenMovies);
 }
 
 // PanelScreen::Show: the car list told the car's tab, entry and color (unless
 // it keeps its own), opened and built; the groups reset.
-extern "C" REX_FUNC(sub_82246898) {
-  SBX_TYPE67_FALLBACK(sub_82246898)
-  PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
+void game::PanelScreenShow(Guest& g, PanelScreen* screen) {
   if (screen->base.unknown_9652 == 0) {
     const std::pair<uint32_t, uint32_t> picks[] = {
         {PanelScreenSlots::kCarTab, PanelSetSlots::kSetPreviousTab},
@@ -409,19 +419,24 @@ extern "C" REX_FUNC(sub_82246898) {
       g.CallVirtual(At<game::PanelSet>(screen->base.car_list), set, value);
     }
   }
-  game::CallSet(g, screen, PanelSetSlots::kOpen);
-  game::CallSet(g, screen, PanelSetSlots::kBuild);
-  game::CallGroups(g, screen, GroupPairSlots::kReset);
+  CallSet(g, screen, PanelSetSlots::kOpen);
+  CallSet(g, screen, PanelSetSlots::kBuild);
+  CallGroups(g, screen, GroupPairSlots::kReset);
+}
+
+extern "C" GUEST_FUNC(sub_82246898) {
+  SBX_TYPE67_FALLBACK(sub_82246898)
+  game::PanelScreenShow(g, At<PanelScreen>(ctx.r3.u32));
 }
 
 // PanelScreen::Suspend
-extern "C" REX_FUNC(sub_82246998) {
+extern "C" GUEST_FUNC(sub_82246998) {
   SBX_TYPE67_FALLBACK(sub_82246998)
   game::CallGroups(g, At<PanelScreen>(ctx.r3.u32), GroupPairSlots::kFinishAll);
 }
 
 // PanelScreen::OnMessage24
-extern "C" REX_FUNC(sub_822469B0) {
+extern "C" GUEST_FUNC(sub_822469B0) {
   SBX_TYPE67_FALLBACK(sub_822469B0)
   g.CallVirtual(At<game::PanelSet>(At<PanelScreen>(ctx.r3.u32)->base.car_list), PanelSetSlots::kOnMessage24, 0u);
 }
@@ -432,13 +447,13 @@ void game::InitPanelScreen(Guest& g, PanelScreen* screen) {
   g.CallVirtual(screen, PanelScreenSlots::kInitMachine);
 }
 
-extern "C" REX_FUNC(sub_822469C8) {
+extern "C" GUEST_FUNC(sub_822469C8) {
   SBX_TYPE67_FALLBACK(sub_822469C8)
   game::InitPanelScreen(g, At<PanelScreen>(ctx.r3.u32));
 }
 
 // PanelScreen::OnEnter
-extern "C" REX_FUNC(sub_822478A8) {
+extern "C" GUEST_FUNC(sub_822478A8) {
   SBX_TYPE67_FALLBACK(sub_822478A8)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   screen->base.movie_loaded = 0;
@@ -448,7 +463,7 @@ extern "C" REX_FUNC(sub_822478A8) {
 }
 
 // PanelScreen::WaitForMovie
-extern "C" REX_FUNC(sub_82247918) {
+extern "C" GUEST_FUNC(sub_82247918) {
   SBX_TYPE67_FALLBACK(sub_82247918)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   const uint32_t loaded = g.CallVirtual(screen, PanelScreenSlots::kIsLoaded);
@@ -464,7 +479,7 @@ extern "C" REX_FUNC(sub_82247918) {
 }
 
 // PanelScreen::Leave
-extern "C" REX_FUNC(sub_822479C8) {
+extern "C" GUEST_FUNC(sub_822479C8) {
   SBX_TYPE67_FALLBACK(sub_822479C8)
   PanelScreen* screen = At<PanelScreen>(ctx.r3.u32);
   const uint32_t messages = ctx.r4.u32;
@@ -476,119 +491,119 @@ extern "C" REX_FUNC(sub_822479C8) {
 
 // --- Type6PanelScreen and Type7PanelScreen ---
 
-extern "C" REX_FUNC(sub_8222E180) {
+extern "C" GUEST_FUNC(sub_8222E180) {
   SBX_TYPE67_FALLBACK(sub_8222E180)
   game::DestroyPanelScreen(g, At<PanelScreen>(ctx.r3.u32), game::kType6PanelScreenVtable);
 }
 
-extern "C" REX_FUNC(sub_8223DCE0) {
+extern "C" GUEST_FUNC(sub_8223DCE0) {
   SBX_TYPE67_FALLBACK(sub_8223DCE0)
   game::DestroyPanelScreen(g, At<PanelScreen>(ctx.r3.u32), game::kType7PanelScreenVtable);
 }
 
 // Type6PanelScreen::DeletingDestructor
-extern "C" REX_FUNC(sub_8222E5B8) {
+extern "C" GUEST_FUNC(sub_8222E5B8) {
   SBX_TYPE67_FALLBACK(sub_8222E5B8)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   game::DestroyPanelScreen(g, At<PanelScreen>(ctx.r3.u32), game::kType6PanelScreenVtable);
   if (flags & 1) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
   ctx.r3.u64 = self;
 }
 
 // The mode's car's tab, entry and color (the car list's picks before).
-extern "C" REX_FUNC(sub_8222E270) {
+extern "C" GUEST_FUNC(sub_8222E270) {
   SBX_TYPE67_FALLBACK(sub_8222E270)
   ctx.r3.u64 = uint32_t(game::CarOf(game::kType6Car)->tab);
 }
 
-extern "C" REX_FUNC(sub_8222E280) {
+extern "C" GUEST_FUNC(sub_8222E280) {
   SBX_TYPE67_FALLBACK(sub_8222E280)
   ctx.r3.u64 = uint32_t(game::CarOf(game::kType6Car)->entry);
 }
 
-extern "C" REX_FUNC(sub_8222E290) {
+extern "C" GUEST_FUNC(sub_8222E290) {
   SBX_TYPE67_FALLBACK(sub_8222E290)
   ctx.r3.u64 = uint32_t(game::CarOf(game::kType6Car)->color);
 }
 
-extern "C" REX_FUNC(sub_8223DE28) {
+extern "C" GUEST_FUNC(sub_8223DE28) {
   SBX_TYPE67_FALLBACK(sub_8223DE28)
   ctx.r3.u64 = uint32_t(game::CarOf(game::kType7Car)->tab);
 }
 
-extern "C" REX_FUNC(sub_8223DE38) {
+extern "C" GUEST_FUNC(sub_8223DE38) {
   SBX_TYPE67_FALLBACK(sub_8223DE38)
   ctx.r3.u64 = uint32_t(game::CarOf(game::kType7Car)->entry);
 }
 
-extern "C" REX_FUNC(sub_8223DE48) {
+extern "C" GUEST_FUNC(sub_8223DE48) {
   SBX_TYPE67_FALLBACK(sub_8223DE48)
   ctx.r3.u64 = uint32_t(game::CarOf(game::kType7Car)->color);
 }
 
 // Type7PanelScreen::OpenMovies
-extern "C" REX_FUNC(sub_8223DDC0) {
+extern "C" GUEST_FUNC(sub_8223DDC0) {
   SBX_TYPE67_FALLBACK(sub_8223DDC0)
-  g.Call(sub_8211E9C8, game::kGroupMovieA, game::kType7GroupAssets[0]);  // UiMovies::Open
-  g.Call(sub_8211E9C8, game::kGroupMovieB, game::kType7GroupAssets[1]);
+  game::UiMoviesOpen(g, game::kGroupMovieA, game::kType7GroupAssets[0]);
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::kGroupMovieB, game::kType7GroupAssets[1]) ? 1 : 0;
 }
 
 // Type6PanelScreen::AskQuit and Type7PanelScreen's.
-extern "C" REX_FUNC(sub_8222E608) {
+extern "C" GUEST_FUNC(sub_8222E608) {
   SBX_TYPE67_FALLBACK(sub_8222E608)
   game::AskQuit(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType6Messages.ask_quit);
 }
 
-extern "C" REX_FUNC(sub_8223E0B0) {
+extern "C" GUEST_FUNC(sub_8223E0B0) {
   SBX_TYPE67_FALLBACK(sub_8223E0B0)
   game::AskQuit(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType7Messages.ask_quit);
 }
 
 // Type6PanelScreen::DrawList and Type7PanelScreen's.
-extern "C" REX_FUNC(sub_8222E950) {
+extern "C" GUEST_FUNC(sub_8222E950) {
   SBX_TYPE67_FALLBACK(sub_8222E950)
   game::DrawPanelScreen(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType6Messages.ask_quit);
 }
 
-extern "C" REX_FUNC(sub_8223E4A0) {
+extern "C" GUEST_FUNC(sub_8223E4A0) {
   SBX_TYPE67_FALLBACK(sub_8223E4A0)
   game::DrawPanelScreen(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType7Messages.ask_quit);
 }
 
 // Type6PanelScreen::Draw and Type7PanelScreen's.
-extern "C" REX_FUNC(sub_8222E9A0) {
+extern "C" GUEST_FUNC(sub_8222E9A0) {
   SBX_TYPE67_FALLBACK(sub_8222E9A0)
   game::Draw(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType6Messages.ask_quit);
 }
 
-extern "C" REX_FUNC(sub_8223E4F0) {
+extern "C" GUEST_FUNC(sub_8223E4F0) {
   SBX_TYPE67_FALLBACK(sub_8223E4F0)
   game::Draw(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType7Messages.ask_quit);
 }
 
 // Type6PanelScreen::Back and Type7PanelScreen's: back to the mode's menu.
-extern "C" REX_FUNC(sub_8223CA48) {
+extern "C" GUEST_FUNC(sub_8223CA48) {
   SBX_TYPE67_FALLBACK(sub_8223CA48)
   At<PanelScreen>(ctx.r3.u32)->base.machine.state = game::kWaitState;
   game::QueueMessage(At<MessageDispatcher>(ctx.r4.u32), game::kType6Messages.back);
 }
 
-extern "C" REX_FUNC(sub_8223E3F8) {
+extern "C" GUEST_FUNC(sub_8223E3F8) {
   SBX_TYPE67_FALLBACK(sub_8223E3F8)
   At<PanelScreen>(ctx.r3.u32)->base.machine.state = game::kWaitState;
   game::QueueMessage(At<MessageDispatcher>(ctx.r4.u32), game::kType7Messages.back);
 }
 
 // Type6PanelScreen::OpenPowerGraph and Type7PanelScreen's.
-extern "C" REX_FUNC(sub_82244BF8) {
+extern "C" GUEST_FUNC(sub_82244BF8) {
   SBX_TYPE67_FALLBACK(sub_82244BF8)
   game::QueueMessage(At<MessageDispatcher>(ctx.r4.u32), game::kType6Messages.power_graph);
 }
 
-extern "C" REX_FUNC(sub_8223E450) {
+extern "C" GUEST_FUNC(sub_8223E450) {
   SBX_TYPE67_FALLBACK(sub_8223E450)
   game::QueueMessage(At<MessageDispatcher>(ctx.r4.u32), game::kType7Messages.power_graph);
 }
@@ -642,11 +657,13 @@ void PickCar(Guest& g, PanelScreen* screen, game::MessageDispatcher* messages, u
              uint32_t back) {
   game::Type67Car* car = At<game::Type67Car>(car_address);
   game::Car* made = At<game::Car>(car_address);
-  g.Call(sub_82110370, car);  // GarageCar::Reset
+  game::GarageCarReset(g, reinterpret_cast<game::GarageCar*>(car));  // GarageCar::Reset
   if (Pick(g, screen)->tab == kGarageTab) {
     game::SaveData* save = game::SaveDataOf(0);
     const int32_t entry = PickedEntry(g, screen);
-    g.Call(sub_8258CB90, car, &save->garage.CarAt(uint32_t(entry)), uint32_t(sizeof(game::SavedCar)));  // memcpy
+    renderer::Memcpy(g, guest::AddressOf(car),
+                     guest::AddressOf(&save->garage.CarAt(uint32_t(entry))),
+                     uint32_t(sizeof(game::SavedCar)));  // memcpy
   } else {
     const int32_t entry = PickedEntry(g, screen);
     const uint32_t entries = Pick(g, screen)->entries;
@@ -671,13 +688,13 @@ void PickCar(Guest& g, PanelScreen* screen, game::MessageDispatcher* messages, u
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_8222E6E8) {
+extern "C" GUEST_FUNC(sub_8222E6E8) {
   SBX_TYPE67_FALLBACK(sub_8222E6E8)
   PickCar(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType6Car,
           game::kType6Messages.back);
 }
 
-extern "C" REX_FUNC(sub_8223E190) {
+extern "C" GUEST_FUNC(sub_8223E190) {
   SBX_TYPE67_FALLBACK(sub_8223E190)
   PickCar(g, At<PanelScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32), game::kType7Car,
           game::kType7Messages.back);

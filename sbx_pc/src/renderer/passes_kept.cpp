@@ -71,7 +71,6 @@ struct KeptMotion {
   struct Projector {
     Mat4 p, inverse;
     Mat4d inverse_d;
-    bool valid = true;  // invertible
   };
   std::vector<Projector> projectors;
   // The view-projections the cars' depth draws into the projectors' passes
@@ -630,7 +629,6 @@ KeptMotion KeptMotionAt(const KeptFrame& kept, float amount) {
     }
     if (!tick_math::Invert(pr.p, pr.inverse) || !tick_math::Invert(pr.p, pr.inverse_d)) {
       pr.p = pr.inverse = Mat4{};  // kept in place: draws name casters by index
-      pr.valid = false;
       shadow_counts.rejected += shadow ? 1 : 0;
     }
     shadow_counts.noted++;
@@ -1132,7 +1130,7 @@ bool MoveThroughProjector(const KeptDraw& draw, const KeptMotion& motion, const 
   }
   if (caster >= 0 && size_t(caster) < motion.casters.size()) {
     const KeptMotion::Projector& pr = motion.casters[size_t(caster)];
-    if (!pr.valid) {
+    if (pr.p.m[15] == 0.0f && pr.inverse.m[15] == 0.0f && pr.p.m[0] == 0.0f) {
       g_projector_counts.rejected++;  // noted but not invertible
       return false;
     }

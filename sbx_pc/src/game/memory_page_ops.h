@@ -1,5 +1,5 @@
 // The page calls' rules (memory_pages.cpp) over either guest memory's page
-// tables: SBX's (guest/memory.h, with --sbx_memory) or ReXGlue's. A `Space`
+// tables: SBX's (guest/memory.h). A `Space`
 // gives the tables and the memory:
 //   using Heap; using Info;          the table and its region description
 //   Heap* HeapAt(uint32_t address);  the table an address is in, or null

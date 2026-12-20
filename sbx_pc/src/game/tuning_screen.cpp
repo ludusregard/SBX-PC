@@ -1,17 +1,18 @@
-// The tuning shop screen (--native_tuning_screen): the menus' helpers, the stand's
+// The tuning shop screen: the menus' helpers, the stand's
 // setters it uses, and the debug overlay's steps.
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
+#include "game/garage_stage.h"
 #include "game/race_screens.h"
 #include "game/scene.h"
 #include "game/scene_models.h"
 #include "game/tuning_screen.h"
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
+#include "game/ui_movie_text.h"
 #include "game/units.h"
 
-SBX_SETTING_BOOL(native_tuning_screen, true, "Overrides", "Menus", "Tuning shop screen.");
 
 namespace game {
 namespace {
@@ -20,7 +21,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_tuning_screen); }
 
 constexpr uint32_t kCarScene = 0x826B2B24;  // Holds the car scene.
 constexpr uint32_t kStageModelPool = 7;
@@ -37,7 +37,7 @@ GarageStageHolder* Stand() { return At<StandScreens>(*At<u32_be>(kStandScreens))
 // UiMovie::SetText with one argument word (the rest passed as 0).
 void SetText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child, uint32_t string,
              uint64_t argument) {
-  g.Call(sub_8211C3C8, movie, scene, child, string, argument, 0u, 0u, 0u);  // UiMovie::SetText
+  UiMovieSetText(g, movie, scene, child, string, argument, 0u, 0u, 0u);
 }
 
 // TuningScreen::CategoryItemCount
@@ -105,7 +105,7 @@ uint32_t SetStandAccessory(Guest& g, uint32_t slot, uint32_t word) {
   } else if (slot == 2) {
     accessory = 1;
   }
-  return g.Call(sub_82177300, Stand(), accessory, word);  // GarageStage::SetAccessory
+  return GarageStageSetAccessory(g, Stand(), accessory, word);  // GarageStage::SetAccessory
 }
 
 // TuningScreen::SetInteriorPair: the interior slot's choice as the stand's pair word.
@@ -124,7 +124,7 @@ uint32_t SetStandInteriorPair(Guest& g, uint32_t slot, uint32_t choice) {
       word = 3;
     }
   }
-  return g.Call(sub_821772A0, Stand(), part, word);  // GarageStage::SetInteriorPair
+  return GarageStageSetInteriorPair(g, Stand(), part, word);  // GarageStage::SetInteriorPair
 }
 
 // TuningScreen::SetCaliper: the calipers' choice as the stand's texture; choice 0 is the
@@ -151,7 +151,7 @@ uint32_t SetStandCaliper(Guest& g, const TuningScreen* screen, uint32_t word, ui
       texture = 5;
       break;
   }
-  return g.Call(sub_82177120, Stand(), word, texture);  // GarageStage::SetWheelExtras
+  return GarageStageSetWheelExtras(g, Stand(), word, texture);  // GarageStage::SetWheelExtras
 }
 
 // TuningScreen::ApplyDecalWord: a pending stand action 9 or 10 sets the stand's word to 1
@@ -159,7 +159,7 @@ uint32_t SetStandCaliper(Guest& g, const TuningScreen* screen, uint32_t word, ui
 void ApplyDecalWord(Guest& g, TuningScreen* screen) {
   const int32_t action = screen->stand_action;
   if (action == 9 || action == 10) {
-    g.Call(sub_82177420, Stand(), action == 9 ? 1u : 0u);  // GarageStage::SetDecalWord
+    GarageStageSetDecalWord(g, Stand(), action == 9 ? 1u : 0u);  // GarageStage::SetDecalWord
   }
   screen->stand_action = -1;
 }
@@ -194,17 +194,13 @@ void SetCarStats(Guest& g, TuningScreen* screen) {
 }  // namespace game
 
 #define SBX_TUNING_SCREEN_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!game::On()) {                     \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   guest::Guest g(ctx, base);
 
 // The debug overlay's steps only lay out arguments for a text print that does nothing
 // (sub_821611F0): nothing to do.
 #define SBX_TUNING_DEBUG_STEP(address)  \
-  extern "C" REX_FUNC(sub_##address) {  \
+  extern "C" GUEST_FUNC(sub_##address) { \
     SBX_TUNING_SCREEN_FALLBACK(sub_##address) \
     (void)g;                            \
   }
@@ -253,76 +249,76 @@ SBX_TUNING_DEBUG_STEP(821FC410)  // TuningScreen::DebugPaintRemoveConfirm
 #undef SBX_TUNING_DEBUG_STEP
 
 // TuningScreen::CategoryItemCount: r3 the screen.
-extern "C" REX_FUNC(sub_821CABF8) {
+extern "C" GUEST_FUNC(sub_821CABF8) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821CABF8)
   ctx.r3.u64 = game::CategoryItemCount(guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::WheelNumber: r4 the group, r5 the index (r3 not read).
-extern "C" REX_FUNC(sub_821CC410) {
+extern "C" GUEST_FUNC(sub_821CC410) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821CC410)
   ctx.r3.s64 = game::WheelNumber(ctx.r4.u32, ctx.r5.s32);
 }
 
 // WheelNumber's group 0 (a table target only): the index.
-extern "C" REX_FUNC(sub_821CC444) {
+extern "C" GUEST_FUNC(sub_821CC444) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821CC444)
   ctx.r3.u64 = ctx.r5.u64;
 }
 
 // TuningScreen::Command53: r3 the screen.
-extern "C" REX_FUNC(sub_821F5C68) {
+extern "C" GUEST_FUNC(sub_821F5C68) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821F5C68)
   game::FinishCommand(guest::At<game::TuningScreen>(ctx.r3.u32)->pages);
 }
 
 // GarageStage::SetColor: r3 the stand's holder, r4 the piece, f1 to f3 the color.
-extern "C" REX_FUNC(sub_8217A5E0) {
+extern "C" GUEST_FUNC(sub_8217A5E0) {
   SBX_TUNING_SCREEN_FALLBACK(sub_8217A5E0)
   game::StandSetColor(g, guest::At<game::GarageStageHolder>(ctx.r3.u32), ctx.r4.u32,
                       float(ctx.f1.f64), float(ctx.f2.f64), float(ctx.f3.f64));
 }
 
 // r3 the stand's holder, r4 the word.
-extern "C" REX_FUNC(sub_82177598) {
+extern "C" GUEST_FUNC(sub_82177598) {
   SBX_TUNING_SCREEN_FALLBACK(sub_82177598)
   ctx.r3.u64 =
       game::SetStandRecordWord(g, guest::At<game::GarageStageHolder>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // TuningScreen::SetAccessory: r4 the slot, r5 the word (r3 not read).
-extern "C" REX_FUNC(sub_821CB120) {
+extern "C" GUEST_FUNC(sub_821CB120) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821CB120)
   ctx.r3.u64 = game::SetStandAccessory(g, ctx.r4.u32, ctx.r5.u32);
 }
 
 // TuningScreen::SetInteriorPair: r4 the slot, r5 the choice (r3 not read).
-extern "C" REX_FUNC(sub_821CB188) {
+extern "C" GUEST_FUNC(sub_821CB188) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821CB188)
   ctx.r3.u64 = game::SetStandInteriorPair(g, ctx.r4.u32, ctx.r5.u32);
 }
 
 // TuningScreen::SetCaliper: r3 the screen, r4 the stand's word, r5 the choice.
-extern "C" REX_FUNC(sub_821D8770) {
+extern "C" GUEST_FUNC(sub_821D8770) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821D8770)
   ctx.r3.u64 = game::SetStandCaliper(g, guest::At<game::TuningScreen>(ctx.r3.u32), ctx.r4.u32,
                                      ctx.r5.u32);
 }
 
 // TuningScreen::ApplyDecalWord: r3 the screen.
-extern "C" REX_FUNC(sub_821FC620) {
+extern "C" GUEST_FUNC(sub_821FC620) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821FC620)
   game::ApplyDecalWord(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // TuningScreen::SetCarStats: r3 the screen.
-extern "C" REX_FUNC(sub_821DDBC8) {
+extern "C" GUEST_FUNC(sub_821DDBC8) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821DDBC8)
   game::SetCarStats(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // UiNode::SetRgb: r4 the node, r5 to r7 its red, green and blue (r3 not read).
-extern "C" REX_FUNC(sub_821E6160) {
+extern "C" GUEST_FUNC(sub_821E6160) {
   SBX_TUNING_SCREEN_FALLBACK(sub_821E6160)
   game::MovieNode* node = guest::At<game::MovieNode>(ctx.r4.u32);
   node->red = ctx.r5.u32;

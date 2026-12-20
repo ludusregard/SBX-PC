@@ -1,4 +1,4 @@
-// The type 12 front-end mode (--native_online_screens): the mode's screen
+// The type 12 front-end mode: the mode's screen
 // lookups and its notice dialog (screen 11, UI movie 41: a session's card
 // with yes and no). The car pick is in type12_car_pick.cpp, the session
 // room's helpers in online_room.cpp.
@@ -8,12 +8,16 @@
 #include "base/settings.h"
 #include "game/front_end_movies.h"
 #include "game/menu.h"
+#include "game/system_library.h"
+#include "game/type12_screens.h"
+#include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/online_mode.h"
+#include "renderer/buffers.h"
 
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_online_screens);
 
 namespace game {
 namespace {
@@ -22,7 +26,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_online_screens); }
 
 
 // ---- The dialog
@@ -50,12 +53,12 @@ MenuCursor* DialogCursor() { return At<MenuCursor>(*At<u32_be>(kType12DialogCurs
 UiMovie* DialogMovie() { return FindMovie(kDialogMovie); }
 
 uint32_t Run(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 
 void SetText(Guest& g, UiMovie* movie, int32_t scene, int32_t child, uint32_t string,
              uint64_t a = 0, uint64_t b = 0) {
-  g.Call(sub_8211C3C8, movie, scene, child, string, a, b, 0u, 0u);  // UiMovie::SetText
+  UiMovieSetText(g, movie, scene, child, string, a, b, 0u, 0u);
 }
 
 // Type12Dialog::Create (sub_82274428)
@@ -140,10 +143,9 @@ void CardPage(Guest& g, Type12Dialog* dialog, MessageDispatcher* dispatcher) {
     QueueMessage(dispatcher, Type12DialogMessage::kNo);
     dialog->closed = 1;
   } else if (MenuCursorPressed(g, DialogCursor(), kProfileButton)) {
-    g.Call(sub_8225D6D0, *At<u32_be>(kShownSession));  // The session owner's id.
-    const uint64_t owner = g.ctx.r3.u64;
+    const uint64_t owner = LeaderboardRowValue64(*At<u32_be>(kShownSession));  // The session owner's id.
     // Xbox Live: XShowGamerCardUI
-    g.Call(sub_82292D10, *At<u32_be>(kProfileCardPlayer), owner);
+    system_library::ShowProfileCard(*At<u32_be>(kProfileCardPlayer), owner);
   }
   if (dialog->closed == 1) {
     PlayMenuSound(g, 5);
@@ -186,19 +188,20 @@ bool OpenCardStep(Guest& g, u32_be* started) {
     SetText(g, movie, 8, 10, 317);
     SetText(g, movie, 8, 11, 318);
     SetText(g, movie, 8, 12, 319);
-    const uint32_t name = g.Call(sub_8225D5A0, frame.Local(112), session);
-    g.Call(sub_8258CB90, frame.Local(96), name, 16u);              // memcpy
-    g.Call(sub_8211C498, movie, 8, 3, frame.Local(96));            // UiMovie::SetCharText
-    const uint32_t picture = g.Call(sub_8225D9E0, g.Call(sub_8225D730, session));
-    g.Call(sub_8211A8D8, movie, 7, 0, picture);  // UiMovie::SetNodeTexture
-    const uint32_t total = g.Call(sub_8225D848, session);
-    const uint32_t count = g.Call(sub_8225D918, session);
+    LeaderboardRowIds(At<uint8_t>(frame.Local(112)), session);  // Leaderboard::RowIds
+    const uint32_t name = frame.Local(112);
+    renderer::Memcpy(g, frame.Local(96), name, 16u);              // memcpy
+    UiMovieSetCharText(g, movie, 8, 3, frame.Local(96));
+    const uint32_t picture = LeaderboardCarLogo(LeaderboardRowWord(session, 0x10000002u));
+    UiMovieSetNodeTexture(movie, 7, 0, picture);  // UiMovie::SetNodeTexture
+    const uint32_t total = LeaderboardRowLow(session, 0x20000008u);
+    const uint32_t count = LeaderboardRowLow(session, 0x20000005u);
     constexpr uint32_t kMostShown = 9999999;
     const uint32_t shown_total = total > kMostShown ? kMostShown : total;
     const uint32_t average = count != 0 ? total / count : 0;
-    const int32_t rank = int32_t(g.Call(sub_8225D8B0, session)) > 9999
+    const int32_t rank = int32_t(LeaderboardRowLow(session, 0x20000004u)) > 9999
                              ? 9999
-                             : int32_t(g.Call(sub_8225D8B0, session));
+                             : int32_t(LeaderboardRowLow(session, 0x20000004u));
     const uint32_t shown_count = count > 9999 ? 9999 : count;
     constexpr uint32_t kNumber = 8;
     SetText(g, movie, 8, 7, kNumber, shown_total);
@@ -209,11 +212,11 @@ bool OpenCardStep(Guest& g, u32_be* started) {
     for (size_t i = 0; i < std::size(kKindStrings); i++) {
       kinds[i] = kKindStrings[i];
     }
-    const uint32_t kind = g.Call(sub_8225D790, session);
+    const uint32_t kind = LeaderboardRowColumn2(session);
     SetText(g, movie, -1, 30, *At<u32_be>(frame.Local(112) + kind * 4));
-    const uint32_t level = g.Call(sub_8225DBC8, g.Call(sub_8225D7E8, session));
+    const uint32_t level = LeaderboardKindOf(LeaderboardRowWord(session, 0x1000000Au));
     SetText(g, movie, -1, 31, kNumber, level + 1);
-    const uint32_t flag = g.Call(sub_8225D980, session);
+    const uint32_t flag = LeaderboardRowWord(session, 0x10000007u);
     SetText(g, movie, -1, 32, flag != 0 ? 1 : 0);
     PlayNamed(g, movie, 0);
     *started = 1;
@@ -280,7 +283,7 @@ bool DialogClosed(Type12Dialog* dialog, Guest& g) {
   if (dialog->closed == 0) {
     return false;
   }
-  return g.Call(sub_8211BDE8, movie, 1) == 0;  // UiMovie::IsNamedActive
+  return UiMovieIsNamedActive(movie, 1) == 0;  // UiMovie::IsNamedActive
 }
 
 }  // namespace
@@ -354,7 +357,7 @@ void InitDialog(Guest& g, Type12Dialog* dialog) {
   // The original's frame: the base set-up (sub_822788D0, the screens'
   // shared transitions for screen 11) runs below it, then the dialog's own.
   guest::StackFrame frame(g.ctx, 464);
-  g.Call(sub_822788D0, dialog, 11u, dialog);
+  AddType12CommonTransitions(g, &dialog->screen.machine, 11u, AddressOf(dialog));
   constexpr Transition kTransitions[] = {
       {5, 31, 0x82274640, 8},  // Movie 41's finish
       {8, 3, 0x82274630, 0},   // ScreenMachine::Wait
@@ -373,11 +376,7 @@ void InitDialog(Guest& g, Type12Dialog* dialog) {
 using namespace game;
 
 #define SBX_TYPE12_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!On()) {                    \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }                               \
+  GUEST_FUNC_PROLOGUE();          \
   Guest g(ctx, base);             \
   (void)g;
 
@@ -388,100 +387,108 @@ MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>
 
 // ---- ModeType12: r3 the block.
 
-extern "C" REX_FUNC(sub_82275308) {  // MachineOf: r4 the index.
+extern "C" GUEST_FUNC(sub_82275308) {  // MachineOf: r4 the index.
   SBX_TYPE12_FALLBACK(sub_82275308)
   ctx.r3.u64 = AddressOf(Type12MachineOf(At<ModeType12Block>(ctx.r3.u32), ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822753D8) {  // AllLoaded
+bool game::Type12AllLoaded(ModeType12Block* block) { return AllLoaded(block); }
+
+extern "C" GUEST_FUNC(sub_822753D8) {  // AllLoaded
   SBX_TYPE12_FALLBACK(sub_822753D8)
-  ctx.r3.u64 = AllLoaded(At<ModeType12Block>(ctx.r3.u32)) ? 1 : 0;
+  ctx.r3.u64 = Type12AllLoaded(At<ModeType12Block>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822754E0) {  // FindShown
+void game::Type12FindShown(ModeType12Block* block) { FindShown(block); }
+
+extern "C" GUEST_FUNC(sub_822754E0) {  // FindShown
   SBX_TYPE12_FALLBACK(sub_822754E0)
-  FindShown(At<ModeType12Block>(ctx.r3.u32));
+  Type12FindShown(At<ModeType12Block>(ctx.r3.u32));
 }
 
 // ---- The dialog: r3 the dialog, r4 the dispatcher.
 
-extern "C" REX_FUNC(sub_82274408) {  // OpenMovie
+extern "C" GUEST_FUNC(sub_82274408) {  // OpenMovie
   SBX_TYPE12_FALLBACK(sub_82274408)
   UiMovieLoad(g, kDialogMovie, kDialogAsset);
 }
 
-extern "C" REX_FUNC(sub_82274418) {  // Close (message 37)
+extern "C" GUEST_FUNC(sub_82274418) {  // Close (message 37)
   SBX_TYPE12_FALLBACK(sub_82274418)
   DialogAt(ctx.r3.u32)->closed = 1;
 }
 
-extern "C" REX_FUNC(sub_82274428) {
+extern "C" GUEST_FUNC(sub_82274428) {
   SBX_TYPE12_FALLBACK(sub_82274428)
   CreateDialog(g, DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82274508) {
+extern "C" GUEST_FUNC(sub_82274508) {
   SBX_TYPE12_FALLBACK(sub_82274508)
   DestroyDialog(g, DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82274588) {
+extern "C" GUEST_FUNC(sub_82274588) {
   SBX_TYPE12_FALLBACK(sub_82274588)
   WaitForDialogMovie(DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82274680) {
+extern "C" GUEST_FUNC(sub_82274680) {
   SBX_TYPE12_FALLBACK(sub_82274680)
   LeaveDialog(g, DialogAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82274F50) {
+extern "C" GUEST_FUNC(sub_82274F50) {
   SBX_TYPE12_FALLBACK(sub_82274F50)
   EnterDialog(g, DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82274E20) {  // Draw
+extern "C" GUEST_FUNC(sub_82274E20) {  // Draw
   SBX_TYPE12_FALLBACK(sub_82274E20)
   DrawDialog(g, DialogAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82274740) {
+extern "C" GUEST_FUNC(sub_82274740) {
   SBX_TYPE12_FALLBACK(sub_82274740)
   CardPage(g, DialogAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82274908) {
+extern "C" GUEST_FUNC(sub_82274908) {
   SBX_TYPE12_FALLBACK(sub_82274908)
   ClosedPage(DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82274E48) {  // Update
+extern "C" GUEST_FUNC(sub_82274E48) {  // Update
   SBX_TYPE12_FALLBACK(sub_82274E48)
   UpdateDialog(g);
 }
 
 // The steps: r3 the dialog, r4 the started word.
-extern "C" REX_FUNC(sub_822749B0) {
+extern "C" GUEST_FUNC(sub_822749B0) {
   SBX_TYPE12_FALLBACK(sub_822749B0)
   ctx.r3.u64 = OpenCardStep(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82274C78) {
+extern "C" GUEST_FUNC(sub_82274C78) {
   SBX_TYPE12_FALLBACK(sub_82274C78)
   ctx.r3.u64 = CursorStep(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82274D28) {
+extern "C" GUEST_FUNC(sub_82274D28) {
   SBX_TYPE12_FALLBACK(sub_82274D28)
   ctx.r3.u64 = CloseCardStep(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82274DB8) {  // r3 the dialog.
+bool game::Type12DialogClosed(Guest& g, Type12Dialog* dialog) { return DialogClosed(dialog, g); }
+
+extern "C" GUEST_FUNC(sub_82274DB8) {  // r3 the dialog.
   SBX_TYPE12_FALLBACK(sub_82274DB8)
-  ctx.r3.u64 = DialogClosed(DialogAt(ctx.r3.u32), g) ? 1 : 0;
+  ctx.r3.u64 = Type12DialogClosed(g, DialogAt(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82275010) {  // InitStates
+void game::Type12DialogInitStates(Guest& g, Type12Dialog* dialog) { InitDialog(g, dialog); }
+
+extern "C" GUEST_FUNC(sub_82275010) {  // InitStates
   SBX_TYPE12_FALLBACK(sub_82275010)
-  InitDialog(g, DialogAt(ctx.r3.u32));
+  Type12DialogInitStates(g, DialogAt(ctx.r3.u32));
 }

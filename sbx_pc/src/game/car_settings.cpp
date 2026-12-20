@@ -1,12 +1,14 @@
 // The garage's car settings screen: the gear ratios and the setting pages
-// for the selected car, and the test run (--native_tuning_pages).
+// for the selected car, and the test run.
 
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/car_settings.h"
+#include "game/car_registry.h"
 #include "game/car_spec.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/menu.h"
 #include "game/physics.h"
 #include "game/race_screens.h"
@@ -15,6 +17,8 @@
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
+#include "renderer/buffers.h"
 #include "game/units.h"
 
 #include <bit>
@@ -23,7 +27,6 @@
 #include <cstring>
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_tuning_pages);
 
 namespace game {
 namespace {
@@ -33,7 +36,6 @@ using guest::At;
 using guest::Guest;
 using guest::i16_be;
 
-bool On() { return SBX_GET(native_tuning_pages); }
 
 constexpr uint32_t kMovie = 3;
 constexpr uint32_t kMovieAsset = 22553;
@@ -95,11 +97,11 @@ float BarPosition(int32_t value, int32_t min, int32_t max) {
 }
 
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, node, string);
 }
 
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string, uint32_t value) {
-  g.Call(sub_8211C9B0, movie, node, string, value);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, node, string, value);
 }
 
 MovieNode* Child(MovieNode* node, uint32_t index) {
@@ -125,7 +127,7 @@ void PostByMode(MessageDispatcher* dispatcher, uint32_t garage, uint32_t parking
 
 // CarSettings::OpenMovie (sub_821A7318)
 void OpenCarSettingsMovie(Guest& g) {
-  g.Call(sub_8211E9C8, kMovie, kMovieAsset);  // UiMovies::Open
+  UiMoviesOpen(g, kMovie, kMovieAsset);
 }
 
 // CarSettings::OnYes and OnNo (sub_821A7328, sub_821A7370): the test run
@@ -270,7 +272,7 @@ void SetBar(Guest& g, MovieNode* row, int32_t value, int32_t min, int32_t max) {
 // rear split in percent.
 void SetBarPercent(Guest& g, MovieNode* row, int32_t value, int32_t min, int32_t max) {
   UiMovie* movie = FindMovie(kMovie);
-  g.Call(sub_8211C9B0, movie, Child(row, 7), 444u, uint32_t(100 - value),
+  UiMovieSetNodeText(g, movie, Child(row, 7), 444u, uint32_t(100 - value),
          uint32_t(value));  // UiMovie::SetNodeText
   Child(row, 5)->x = BarPosition(value, min, max);
 }
@@ -622,7 +624,7 @@ void ShowGearBars(Guest& g) {
     MovieNode* row = UiMovieFindNode(movie, 20, i + 5);
     const float ratio = ratios[i];
     g.ctx.f1.f64 = double(ratio);
-    g.Call(sub_8211C9B0, movie, Child(row, 21), 443u,
+    UiMovieSetNodeText(g, movie, Child(row, 21), 443u,
            std::bit_cast<uint64_t>(double(ratio)));  // UiMovie::SetNodeText
     if (i != 6) {
       data = Data();
@@ -660,7 +662,7 @@ void ShowGearMarks() {
 constexpr uint32_t kGearBytes = offsetof(CarSettingValues, page_9);
 
 void CopyGears(Guest& g, CarSettingValues* to, const CarSettingValues* from) {
-  g.Call(sub_8258CB90, to, from, kGearBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(to), AddressOf(from), kGearBytes);  // memcpy
 }
 
 // CarSettings::GearPage (sub_821AE290)
@@ -912,9 +914,9 @@ void CoursePage(Guest& g, MessageDispatcher* dispatcher) {
     const int32_t course = Cursor()->row;
     Data()->course = uint32_t(course);
     UiMovie* dialog = FindMovie(kDialogMovie);
-    g.Call(sub_8211C3C8, dialog, -1, 0u, 10u);  // UiMovie::SetText
-    g.Call(sub_8211C3C8, dialog, 1, 3u, 0u);
-    g.Call(sub_8211C3C8, dialog, 1, 4u, 1u);
+    UiMovieSetText(g, dialog, -1, 0u, 10u);
+    UiMovieSetText(g, dialog, 1, 3u, 0u);
+    UiMovieSetText(g, dialog, 1, 4u, 1u);
     dialog->cursor = SaveDataOf(0)->options.unknown_0[5] != 0 ? 0 : 1;
     HidePage(Pages());
     PostByMode(dispatcher, 34, 10);
@@ -938,7 +940,7 @@ uint32_t CourseRecordEntry(Guest& g, uint32_t out, const CourseRecord* record, u
   }
   const uint32_t entry = guest::AddressOf(record->entries) +
                          uint32_t(sizeof(CourseEntry)) * uint32_t(int32_t(int16_t(slot->index)));
-  g.Call(sub_8258CB90, out, entry, uint32_t(sizeof(CourseEntry)));  // memcpy
+  renderer::Memcpy(g, out, entry, uint32_t(sizeof(CourseEntry)));  // memcpy
   return out;
 }
 
@@ -1036,7 +1038,7 @@ bool HasWing(Guest& g, const guest::StackFrame& frame, const Car& car, const Sav
   for (int i = 0; i < CarParams::kPartTables; i++) {
     words[i] = parts[i];
   }
-  g.Call(sub_8258CB90, frame.Local(SetUpFrame::kCarPartsCopy), frame.Local(SetUpFrame::kCarParts),
+  renderer::Memcpy(g, frame.Local(SetUpFrame::kCarPartsCopy), frame.Local(SetUpFrame::kCarParts),
          uint32_t(sizeof(parts)));  // memcpy
   const u32_be* copy = At<u32_be>(frame.Local(SetUpFrame::kCarPartsCopy));
   for (int i = 0; i < CarParams::kPartTables; i++) {
@@ -1075,7 +1077,7 @@ void SetUpCarSettings(Guest& g) {
   Car* car = At<Car>(frame.Local(SetUpFrame::kCar));
   const SpecBlock2& block2 = car->setup.block2;  // Read once the car is refreshed.
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, saved.car, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(saved.car), SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
   Car* stock = At<Car>(frame.Local(SetUpFrame::kStockCar));
   race_setup::InitCar(g, stock);
@@ -1167,9 +1169,9 @@ void FillCarSettings(Guest& g) {
   UiMovie* movie = FindMovie(kMovie);
   ResetPose(g, movie);
   CarSettingsData* data = Data();
-  g.Call(sub_8211DAF0, movie, 8, 6, data->player_name);  // UiMovie::SetChildNameText
-  g.Call(sub_8211C908, movie, 8, 9, uint32_t(Data()->money));  // UiMovie::SetNumberText
-  g.Call(sub_8211C3C8, movie, 8, 13, 8u, uint32_t(Data()->day));  // UiMovie::SetText
+  UiMovieSetChildNameText(g, movie, 8, 6, AddressOf(data->player_name));
+  UiMovieSetNumberText(g, movie, 8, 9, uint32_t(Data()->money));
+  UiMovieSetText(g, movie, 8, 13, 8u, uint32_t(Data()->day));
   Picture(movie, 8, 11)->texture_entry = uint32_t(Data()->weekday);
   Picture(movie, 10, 4)->texture_entry = 0;
   Picture(movie, 10, 5)->texture_entry = 0;
@@ -1187,7 +1189,7 @@ void FillCarSettings(Guest& g) {
   } else if (data->in_parking_area == 1) {
     data->top_items = 4;
     UiMovieFindNode(movie, -1, 17)->visible = 1;
-    g.Call(sub_8211C3C8, movie, -1, 29, 370 + uint32_t(Data()->location));  // UiMovie::SetText
+    UiMovieSetText(g, movie, -1, 29, 370 + uint32_t(Data()->location));
   }
   data = Data();
   data->stack_count = 0;
@@ -1229,13 +1231,13 @@ void SetUpTestRun(Guest& g, uint32_t course) {
     route = 10;
     stage_kind = 3;
   }
-  g.Call(sub_82102330);  // RaceData::ResetGlobal
+  game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   const auto race = [] { return At<RaceData>(*At<u32_be>(kRaceDataPointer)); };
   race_setup::ClearStages(g, &race()->stages);
   race()->play_mode = RaceData::kPlayCareer;
   race()->race_mode = 2;
-  g.Call(sub_82101EC0, route, 48);  // Race::SetRoute
-  g.Call(sub_820FFA68, 0u);
+  game::race_setup::RaceSetRoute(g, route, 48);  // Race::SetRoute
+  game::RaceDataSetWord59618(0u);
   SaveData* save = SaveDataOf(0);
   Car* car = At<Car>(frame.Local(80));
   race_setup::InitCar(g, car);
@@ -1243,22 +1245,21 @@ void SetUpTestRun(Guest& g, uint32_t course) {
   const uint32_t answered_yes = Data()->answer == 0 ? 1 : 0;
   garage.Selected().unknown_1960 = answered_yes;
   car->unknown_3892 = answered_yes;
-  g.Call(sub_8258CB90, car, garage.Selected().car, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(garage.Selected().car), SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
-  g.ctx.f1.f64 = double(float(garage.Selected().distance));
-  g.Call(sub_82101910, car, 0u, 0u, 0u);  // Race::AddRacer (r4 unread; f1 the distance)
+  game::race_setup::RaceAddRacer(g, car, 0u, float(garage.Selected().distance), 0u);  // Race::AddRacer
   if (stage_kind != 4) {
-    g.Call(sub_82102018, &race()->stages, route, 48, -1);  // Stages::SetRoute
+    game::race_setup::StagesSetRoute(g, &race()->stages, route, 48, -1);  // Stages::SetRoute
     race_setup::StagesAddRacer(&race()->stages, 0, 2, -1);
     race()->race_mode = 0;
   } else {
     race()->race_mode = 1;
   }
-  g.Call(sub_82101978, stage_kind);  // Race::AddStage
-  g.Call(sub_820FFAB8, 0u);
+  game::race_setup::AddStage(stage_kind);  // Race::AddStage
+  game::RaceDataSetCourseVariant(0);
   race()->camera_flags |= 8;
-  g.Call(sub_820FFC00, &race()->stages, 1u);
-  g.Call(sub_821021D0);  // Race::PlaceRacers
+  game::StagesSetWord808(&race()->stages, 1u);
+  game::race_setup::PlaceRacers(g);  // Race::PlaceRacers
 }
 
 // CarSettings::RefitStandCar (sub_821AD460): the stand's car rebuilt with a
@@ -1269,7 +1270,8 @@ void RefitStandCar(Guest& g, uint32_t pair) {
   }
   guest::StackFrame frame(g.ctx, 6016);
   SavedCar* copy = At<SavedCar>(frame.Local(112));
-  g.Call(sub_8258CB90, copy, &SaveDataOf(0)->garage.Selected(), uint32_t(sizeof(SavedCar)));  // memcpy
+  renderer::Memcpy(g, AddressOf(copy), AddressOf(&SaveDataOf(0)->garage.Selected()),
+                   uint32_t(sizeof(SavedCar)));  // memcpy
   const CarSettingsData* data = Data();
   const i32_be* page_11 = data->applied.page_11;
   const i32_be* page_12 = data->applied.page_12;
@@ -1291,10 +1293,10 @@ void RefitStandCar(Guest& g, uint32_t pair) {
   levels[17] = uint8_t(values[5]);
   Car* car = At<Car>(frame.Local(2080));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, copy, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(copy), SavedCar::kCarBytes);  // memcpy
   car->unknown_3888 |= 1;
   RefreshCar(g, *car);
-  g.Call(sub_82176C90, *At<u32_be>(*At<u32_be>(kGarageStage)), car);  // GarageStage::FitCar
+  GarageStageFitCar(g, At<GarageStageHolder>(*At<u32_be>(*At<u32_be>(kGarageStage))), AddressOf(car));  // GarageStage::FitCar
 }
 
 // CarSettings::Leave (sub_821AE1A0): back to the mode's hub with the
@@ -1510,7 +1512,7 @@ void FillDriveRows(Guest& g) {
   if (Data()->has_differential != 0) {
     SetNodeText(g, movie, differential_name, Data()->differential_type + 525);
   } else {
-    g.Call(sub_8211CE18, movie, differential_name);  // UiMovie::ClearNodeText
+    UiMovieClearNodeText(g, movie, differential_name);
   }
   MovieNode* first = UiMovieFindNode(movie, 21, 8);
   MovieNode* second = UiMovieFindNode(movie, 21, 9);
@@ -1547,10 +1549,10 @@ void ShowCourseTimes(Guest& g, const CarSettingsTime* times) {
     const uint32_t child = 19 + uint32_t(i);
     if (entry.shown != 0) {
       const uint32_t time = entry.time;
-      g.Call(sub_8211C3C8, movie, 19, child, kTimeText, (time >> 16) & 0x7FFF, (time >> 10) & 0x3F,
+      UiMovieSetText(g, movie, 19, child, kTimeText, (time >> 16) & 0x7FFF, (time >> 10) & 0x3F,
              time & 0x3FF);  // UiMovie::SetText
-      SetSceneText(g, movie, 19, child + 5, entry.unknown_4 + 1647);
-      SetSceneText(g, movie, 19, child + 10, entry.unknown_4 + 1719);
+      SetSceneText(g, movie, 19, child + 5, CarString(CarText::kMaker, int32_t(uint32_t(entry.unknown_4))));
+      SetSceneText(g, movie, 19, child + 10, CarString(CarText::kName, int32_t(uint32_t(entry.unknown_4))));
     } else {
       SetSceneText(g, movie, 19, child, kNoTime);
       SetSceneText(g, movie, 19, child + 5, kNoName);
@@ -1581,6 +1583,14 @@ void ShowCourseRows() {
   }
 }
 
+void CarSettingsInit(Guest& g, CarSettingsScreen* screen) {
+  AddTransitionsOnFrame(g, screen, kGarageTransitions, kGarageSlots, 1296);
+}
+
+void CarSettingsInitType5(Guest& g, CarSettingsScreen* screen) {
+  AddTransitionsOnFrame(g, screen, kParkingAreaTransitions, kParkingAreaSlots, 1232);
+}
+
 }  // namespace game
 
 using game::CarSettingsScreen;
@@ -1589,16 +1599,12 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_CAR_SETTINGS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!game::On()) {                    \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // The state machine's handlers: r3 the screen, r4 the mode's dispatcher.
 #define SBX_CAR_SETTINGS_HANDLER(address, body)              \
-  extern "C" REX_FUNC(sub_##address) {                       \
+  extern "C" GUEST_FUNC(sub_##address) {                     \
     SBX_CAR_SETTINGS_FALLBACK(sub_##address)                 \
     [[maybe_unused]] CarSettingsScreen* screen = At<CarSettingsScreen>(ctx.r3.u32); \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r4.u32); \
@@ -1623,7 +1629,7 @@ SBX_CAR_SETTINGS_HANDLER(821B30B8, game::DrawCarSettings(g, dispatcher))  // Dra
 
 // The pages: r3 the mode's dispatcher.
 #define SBX_CAR_SETTINGS_PAGE(address, body)                 \
-  extern "C" REX_FUNC(sub_##address) {                       \
+  extern "C" GUEST_FUNC(sub_##address) {                     \
     SBX_CAR_SETTINGS_FALLBACK(sub_##address)                 \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r3.u32); \
     body;                                                    \
@@ -1654,7 +1660,7 @@ SBX_CAR_SETTINGS_PAGE(821AF9F0, game::RunSettingPage(g, game::SettingPageOf(21))
 
 // Helpers with no arguments.
 #define SBX_CAR_SETTINGS_STEP(address, body) \
-  extern "C" REX_FUNC(sub_##address) {       \
+  extern "C" GUEST_FUNC(sub_##address) {     \
     SBX_CAR_SETTINGS_FALLBACK(sub_##address) \
     body;                                    \
   }
@@ -1666,7 +1672,7 @@ SBX_CAR_SETTINGS_STEP(821ABD88, game::ShowGearBars(g))  // GearBars
 SBX_CAR_SETTINGS_STEP(821ABF20, game::ShowGearMarks())  // GearBarsApplied
 
 // SettingBars9 to 21 and SettingMarks9 to 21.
-#define SBX_CAR_SETTINGS_BARS(bars, marks, page)                                                 \
+#define SBX_CAR_SETTINGS_BARS(bars, marks, page)                                                \
   SBX_CAR_SETTINGS_STEP(bars,                                                                   \
                         game::ShowSettingBars(g, game::SettingPageOf(page), game::BarKind::kBar)) \
   SBX_CAR_SETTINGS_STEP(marks,                                                                  \
@@ -1687,13 +1693,13 @@ SBX_CAR_SETTINGS_BARS(821ACEA0, 821ACF20, 20)
 SBX_CAR_SETTINGS_BARS(821ACFA0, 821AD000, 21)
 
 // GearAdjust and SettingAdjust9 to 21: 1 when a value or the apply choice changed.
-extern "C" REX_FUNC(sub_821A7440) {
+extern "C" GUEST_FUNC(sub_821A7440) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821A7440)
   ctx.r3.u64 = game::AdjustGear() ? 1 : 0;
 }
 
 #define SBX_CAR_SETTINGS_ADJUST(address, page)                                   \
-  extern "C" REX_FUNC(sub_##address) {                                           \
+  extern "C" GUEST_FUNC(sub_##address) {                                         \
     SBX_CAR_SETTINGS_FALLBACK(sub_##address)                                     \
     ctx.r3.u64 = game::AdjustSetting(game::SettingPageOf(page)) ? 1 : 0;         \
   }
@@ -1713,52 +1719,50 @@ SBX_CAR_SETTINGS_ADJUST(821A85B8, 20)
 SBX_CAR_SETTINGS_ADJUST(821A86F8, 21)
 
 // CarSettings::SetMark and SetMarkSingle: r3 the row, r4 the value, r5 and r6 the bounds.
-extern "C" REX_FUNC(sub_821AB4F8) {
+extern "C" GUEST_FUNC(sub_821AB4F8) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821AB4F8)
   game::SetMark(At<game::MovieNode>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, 9);
 }
-extern "C" REX_FUNC(sub_821AB770) {
+extern "C" GUEST_FUNC(sub_821AB770) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821AB770)
   game::SetMark(At<game::MovieNode>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, 8);
 }
 
 // CarSettings::SetBar and SetBarPercent: the same arguments.
-extern "C" REX_FUNC(sub_821AB5B0) {
+extern "C" GUEST_FUNC(sub_821AB5B0) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821AB5B0)
   game::SetBar(g, At<game::MovieNode>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
-extern "C" REX_FUNC(sub_821AB690) {
+extern "C" GUEST_FUNC(sub_821AB690) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821AB690)
   game::SetBarPercent(g, At<game::MovieNode>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
 // CourseRecord::Entry: r3 out, r4 the record, r5 the rank; returns r3.
-extern "C" REX_FUNC(sub_821A93D8) {
+extern "C" GUEST_FUNC(sub_821A93D8) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821A93D8)
   const uint32_t out = ctx.r3.u32;
   ctx.r3.u64 = game::CourseRecordEntry(g, out, At<game::CourseRecord>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // CarSettings::SetUpTestRun: r3 the course.
-extern "C" REX_FUNC(sub_821AD230) {
+extern "C" GUEST_FUNC(sub_821AD230) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821AD230)
   game::SetUpTestRun(g, ctx.r3.u32);
 }
 
 // CarSettings::RefitStandCar: r3 the pair.
-extern "C" REX_FUNC(sub_821AD460) {
+extern "C" GUEST_FUNC(sub_821AD460) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821AD460)
   game::RefitStandCar(g, ctx.r3.u32);
 }
 
 // CarSettings::Init and InitType5: r3 the screen.
-extern "C" REX_FUNC(sub_821B54D8) {
+extern "C" GUEST_FUNC(sub_821B54D8) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821B54D8)
-  game::AddTransitionsOnFrame(g, At<CarSettingsScreen>(ctx.r3.u32), game::kGarageTransitions,
-                              game::kGarageSlots, 1296);
+  game::CarSettingsInit(g, At<CarSettingsScreen>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_821B5D90) {
+extern "C" GUEST_FUNC(sub_821B5D90) {
   SBX_CAR_SETTINGS_FALLBACK(sub_821B5D90)
-  game::AddTransitionsOnFrame(g, At<CarSettingsScreen>(ctx.r3.u32), game::kParkingAreaTransitions,
-                              game::kParkingAreaSlots, 1232);
+  game::CarSettingsInitType5(g, At<CarSettingsScreen>(ctx.r3.u32));
 }

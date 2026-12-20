@@ -4,6 +4,7 @@
 #pragma once
 
 #include "launcher/manifests.h"
+#include "launcher/mods.h"
 
 #include <filesystem>
 #include <functional>
@@ -30,9 +31,20 @@ struct LaunchOptions {
   std::filesystem::path settings, profile;   // empty: the engine's defaults
 };
 
-// The engine's command line for a game folder: --game-root, --assets and the
-// content layers (the shipped PATCH_DATA and ADDON_DATA folders when present).
+// The engine's command line for a game folder: --game-root, --assets, the
+// content layers (the shipped PATCH_DATA and ADDON_DATA folders when present)
+// and --mod-list.
 std::vector<std::string> EngineArguments(const GameFolder& game, const LaunchOptions& options);
+
+// The folder the engine reads ADDON_DATA from: the game folder's, else the
+// one in its content.
+std::filesystem::path AddonDataFolder(const GameFolder& game);
+
+// The mod list (mods.xml) beside the PC's settings (sbx.toml beside the engine).
+std::filesystem::path ModListFile(const GameFolder& game);
+
+// The game folder's packages, mod list and tables (mods::Load).
+mods::Paths ModPaths(const GameFolder& game);
 
 // Starts the engine and calls `done` with its exit code on another thread.
 // False with `error` if it couldn't start.

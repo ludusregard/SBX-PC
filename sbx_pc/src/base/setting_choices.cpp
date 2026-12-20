@@ -10,7 +10,6 @@ std::vector<Choice> Choices(std::string_view name) {
   if (name == "renderer_api") {
     return {{"vulkan", "Vulkan"}, {"d3d12", "D3D12"}};
   }
-  // ReXGlue's allowed values when log_level was its cvar.
   if (name == "log_level") {
     return {{"trace", "Trace"}, {"debug", "Debug"}, {"info", "Info"}, {"warn", "Warn"},
             {"error", "Error"}, {"critical", "Critical"}, {"off", "Off"}};
@@ -34,6 +33,9 @@ std::vector<Choice> Choices(std::string_view name) {
   if (name == "online_backend") {
     return {{"eos", "EOS (internet)"}, {"lan", "LAN"}, {"off", "Off"}};
   }
+  if (name == "storage_backend") {
+    return {{"hdd", "Hard drive"}};
+  }
   if (name == "online_region") {
     std::vector<Choice> regions;
     for (const online::Region& region : online::kRegions) {
@@ -47,6 +49,9 @@ std::vector<Choice> Choices(std::string_view name) {
   }
   if (name == "ao_method") {
     return {{"cortao", "CORTAO"}, {"xegtao", "XeGTAO"}};
+  }
+  if (name == "sbx_image_source") {
+    return {{"image", "SBX.image"}, {"tables", "Tables only"}};
   }
   if (name == "tone_mapping") {
     return {{"off", "Off"}, {"gt7", "GT7"}};

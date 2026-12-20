@@ -1,22 +1,14 @@
-// The audio output's side of the kernel (--sbx_audio_output, output_driver.cpp):
-// the five render driver imports XAudio calls, answered by SBX's output as
-// ReXGlue v0.10.0 answers them, and the output's mixer on a guest thread of
-// SBX's kernel (with --sbx_kernel_threads). Built with SBX's kernel imports
-// only (CMake SBX_KERNEL_IMPORTS); without them the setting is absent and
-// On() is false.
+// The audio output's side of the kernel (output_driver.cpp): the five render
+// driver imports XAudio calls, answered by SBX's output, and the output's
+// mixer on a guest thread of SBX's kernel. No native code calls the render
+// driver answers now: the game's XAudio isn't started (SBX's cues, cars and
+// voice chat drive the output).
 
 #pragma once
 
 #include <cstdint>
 
 namespace audio::driver {
-
-// --sbx_audio_output, read once.
-bool On();
-// On(), and SBX makes the game's threads: the mixer runs on SBX's guest
-// thread, made at the first registration. Otherwise the SDK's host thread
-// runs it (native_audio.cpp).
-bool MixerOnGuestThread();
 
 // The handles the render driver calls give and take: the client's index in
 // the low half.
@@ -36,10 +28,8 @@ uint32_t VoiceCategoryVolumeChangeMask(uint32_t handle, uint32_t* mask);
 // XAudioGetVoiceCategoryVolume: every category at full volume.
 float VoiceCategoryVolume(uint32_t category);
 
-// The output's start and end with the setting on (native_audio.cpp's runtime
-// hook calls them): opens the output (the guest thread starts at the first
-// registration) and stops it, the thread's handle released.
+// Opens the output (app/main.cpp); the mixer's guest thread starts at the
+// first registration.
 void OpenWithGuestThread();
-void CloseGuestThread();
 
 }  // namespace audio::driver

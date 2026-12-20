@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Eclipse (a cut car: its models are on the disc) with the Z33's aero part records, the
+     Z33's picture in the car lists, and its name from string keys of its own choosing (no help
+     line given: the base car's shows). -->
+<Car Unlocked="true">
+  <Spec>
+    <Field Name="final_drive" Value="4.1"/>
+  </Spec>
+  <Aero Car="Z33"/>
+  <Picture Frame="7"/>
+  <Names Maker="sample.gsx.maker" Name="sample.gsx.name" Class="sample.gsx.class"/>
+</Car>

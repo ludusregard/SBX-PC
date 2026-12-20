@@ -9,7 +9,6 @@
 
 #include "renderer/buffers.h"
 #include "renderer/gpu_memory.h"
-#include "renderer/app_window.h"
 #include "renderer/overlay.h"
 #include "renderer/state.h"
 

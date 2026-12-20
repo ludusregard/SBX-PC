@@ -1,9 +1,10 @@
-// The split screen race's pause menu (race kind 4, PauseMenu4, UI movie 5;
-// --native_race_screens): a list of up to six items by the pause's kind, the
+// The split screen race's pause menu (race kind 4, PauseMenu4, UI movie 5): a
+// list of up to six items by the pause's kind, the
 // music and effects volume page, the confirm dialog and the answer the race HUD
 // machine reads.
 
 #include "base/settings.h"
+#include "game/menu_sounds.h"
 #include "game/options_pages.h"
 #include "game/race_screens.h"
 #include "game/save_data.h"
@@ -11,8 +12,7 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
-
-SBX_SETTING_DECLARE(bool, native_race_screens);
+#include "game/xact.h"
 
 namespace game {
 namespace {
@@ -20,7 +20,6 @@ namespace {
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // [each] the object.
 constexpr uint32_t kSplitPauseMenu = 0x826C7F88;
@@ -84,14 +83,14 @@ MovieNode* FindNode(uint32_t movie, int32_t scene, int32_t index) {
 MovieGroup* Group(MovieNode* node) { return reinterpret_cast<MovieGroup*>(node); }
 
 // MenuList::Selection and PreviousSelection.
-uint32_t Selection(Guest& g) { return g.Call(sub_8242B828, List()); }
-uint32_t PreviousSelection(Guest& g) { return g.Call(sub_8242B820, List()); }
+uint32_t Selection(Guest& g) { return game::MenuListSelection(guest::At<game::MenuList>(List())); }
+uint32_t PreviousSelection(Guest& g) { return MenuListPreviousSelection(At<MenuList>(List())); }
 
 void Go(Guest& g, int32_t page, int32_t step, int32_t after) {
-  g.Call(sub_82209810, Global(kSplitPausePages), page, step, after);  // ScreenPages::Go
+  game::ScreenPagesGo(At<game::ScreenPages>(Global(kSplitPausePages)), page, step, after);  // ScreenPages::Go
 }
 
-void PlaySound(Guest& g, uint32_t sound) { g.Call(sub_82110318, sound); }  // MenuSound::Play
+void PlaySound(Guest& g, uint32_t sound) { PlayMenuCue(g, sound); }  // MenuSound::Play
 
 // A volume row's loop animation on the volume scene: rows 1 and 2, the last
 // item's 4 (defaults chosen) or 3; none past it.
@@ -111,10 +110,9 @@ int32_t VolumeRowAnimation(uint32_t row) {
 // the game passes them).
 void InitList(Guest& g, uint32_t count) {
   guest::StackFrame frame(g.ctx, 128);
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
-  g.Call(sub_82209868, List(), count, count, 1u, uint32_t(kMenuDown), uint32_t(kMenuUp),
-         uint32_t(kMenuLeft), uint32_t(kMenuRight));
+  InitMenuList(g, At<MenuList>(List()), count, count, 1u,
+               {uint32_t(kMenuDown), uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight),
+                uint32_t(kMenuAccept), uint32_t(kMenuCancel)});
 }
 
 }  // namespace
@@ -239,7 +237,7 @@ void SplitPauseShowItems(Guest& g) {
     const int32_t id = ItemId(Data()->kind, uint32_t(i));
     const int32_t child = group->first_child + i;
     if (id != -1 && i < int32_t(kItemsPerKind)) {
-      g.Call(sub_8211C3C8, movie, kItemScene, child, kItemString + id, 0u, 0u, 0u, 0u);  // UiMovie::SetText
+      UiMovieSetText(g, At<UiMovie>(movie), kItemScene, child, kItemString + id, 0u, 0u, 0u, 0u);
     } else {
       FindNode(movie, kItemScene, child)->visible = 0;
     }
@@ -251,7 +249,7 @@ void SplitPauseColorItems(Guest& g) {
   const uint32_t movie = Movie();
   MovieGroup* group = Group(FindNode(movie, kItemScene, 0));
   for (int32_t i = 0; i < group->child_count; i++) {
-    const bool enabled = g.Call(sub_822099B8, List(), i) != 0;  // MenuList::IsEnabled
+    const bool enabled = game::MenuListIsEnabled(guest::At<game::MenuList>(List()), i) != 0;  // MenuList::IsEnabled
     MovieNode* node = FindNode(movie, kItemScene, group->first_child + i);
     node->red = enabled ? 205 : 255;
     node->green = enabled ? 235 : 255;
@@ -271,7 +269,7 @@ void SplitPauseSetUpMain(Guest& g) {
     }
   }
   InitList(g, uint32_t(Data()->item_count));
-  g.Call(sub_822099C8, List(), uint32_t(Data()->main_selection));  // MenuList::SetSelection
+  game::MenuListSetSelection(guest::At<game::MenuList>(List()), uint32_t(Data()->main_selection));  // MenuList::SetSelection
   SplitPauseShowItems(g);
 }
 
@@ -410,7 +408,7 @@ bool SplitPauseMoveVolume(Guest& g, u32_be* started) {
     if (previous != kLastRow && row != kLastRow) {
       const int32_t moved = int32_t(At<MenuList>(List())->unknown_24[0]);
       if (moved == 1 || moved == -1) {
-        g.Call(sub_8211DC88, movie, moved == 1 ? 20 : 19, 0u, 0u, 0u, 0u);  // UiMovie::PlayNamed
+        UiMoviePlayNamed(g, At<UiMovie>(movie), moved == 1 ? 20 : 19, 0u, 0u, 0u, 0u);
       }
     }
     *started = 1;
@@ -520,14 +518,14 @@ uint32_t SplitPauseMainPage(Guest& g) {
       return 0;
   }
   data->answer = answer;
-  g.Call(sub_82216828, message, uint32_t(Data()->second_player), 0u, 0u, 0u, 0u, 0u, 0u);  // RaceDialog::Open
+  RaceDialogOpen(g, message, uint32_t(Data()->second_player));  // RaceDialog::Open
   Go(g, kConfirmPage, -1, -1);
   return 0;
 }
 
 void SetVolumes(Guest& g, int32_t effects, int32_t music) {
-  g.Call(sub_821B80C8, uint32_t(int8_t(effects)));  // SoundOptions::SetEffectsVolume
-  g.Call(sub_821B8198, uint32_t(int8_t(music)));    // SoundOptions::SetMusicVolume
+  SetEffectsVolumeSetting(g, uint32_t(int8_t(effects)));  // SoundOptions::SetEffectsVolume
+  SetMusicVolumeSetting(g, uint32_t(int8_t(music)));      // SoundOptions::SetMusicVolume
 }
 
 // Page 1: a move animates the rows; left and right change the selected volume
@@ -561,7 +559,7 @@ uint32_t SplitPauseVolumePage(Guest& g) {
       SplitPauseShowVolumes(g);
       SetVolumes(g, Data()->effects_edit, Data()->music_edit);
     } else {
-      g.Call(sub_822099C8, List(), kLastRow);  // MenuList::SetSelection
+      game::MenuListSetSelection(guest::At<game::MenuList>(List()), kLastRow);  // MenuList::SetSelection
       Data()->defaults_chosen = 0;
       Go(g, kVolumePage, kMoveVolume, -1);
     }
@@ -582,7 +580,7 @@ uint32_t SplitPauseVolumePage(Guest& g) {
 
 // Page 2: the confirm dialog; yes closes the menu, no goes back to the list.
 uint32_t SplitPauseConfirmPage(Guest& g) {
-  const uint32_t answer = g.Call(sub_822162A8);  // RaceDialog::Update
+  const uint32_t answer = RaceDialogUpdate(g);  // RaceDialog::Update
   if (answer == 1) {
     Go(g, kAnswerPage, kCloseMain, -1);
   } else if (answer == 2) {
@@ -642,20 +640,20 @@ void SplitPauseDraw(Guest& g, SplitPauseMenu* menu) {
   if (step == -1) {
     RunScreenMovie(g, menu->movie);
   } else if (step < 0) {
-    g.Call(sub_822097D0, pages, 1u);  // ScreenPages::Finish
+    game::ScreenPagesFinish(pages, true);  // ScreenPages::Finish
   } else {
     const bool done = RunStep(g, step, &pages->unknown_24);
-    g.Call(sub_822097D0, Global(kSplitPausePages), done ? 1u : 0u);
+    game::ScreenPagesFinish(At<game::ScreenPages>(Global(kSplitPausePages)), done);
   }
   if (Pages()->page == kConfirmPage) {
-    g.Call(sub_82216C00);  // RaceDialog::Draw
+    RaceDialogDraw(g);  // RaceDialog::Draw
   }
 }
 
 // r4 the player who paused, r5 the pause's kind.
 void SplitPauseOpen(Guest& g, SplitPauseMenu* menu, uint32_t player, uint32_t kind) {
   menu->movie = *At<u32_be>(FindPair(At<MoviePairs>(kUiMovieTable), kPauseMovie));
-  g.Call(sub_8211AD78, uint32_t(menu->movie));  // UiMovie::ResetPose
+  UiMovieResetPose(At<UiMovie>(uint32_t(menu->movie)));  // UiMovie::ResetPose
   MoviePicture* first = reinterpret_cast<MoviePicture*>(FindNode(menu->movie, kLiveScene, 3));
   MoviePicture* second = reinterpret_cast<MoviePicture*>(FindNode(menu->movie, kLiveScene, 5));
   second->texture_entry = player;
@@ -675,168 +673,164 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_SPLIT_PAUSE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!game::On()) {                   \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // The transitions: r3 the step's started word; r3 = 1 when done.
-extern "C" REX_FUNC(sub_8220DCC0) {
+extern "C" GUEST_FUNC(sub_8220DCC0) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220DCC0)
   ctx.r3.u64 = game::SplitPauseRunTen(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220EE20) {
+extern "C" GUEST_FUNC(sub_8220EE20) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220EE20)
   ctx.r3.u64 = game::SplitPauseOpenMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220DD48) {
+extern "C" GUEST_FUNC(sub_8220DD48) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220DD48)
   ctx.r3.u64 = game::SplitPauseShowMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220DE10) {
+extern "C" GUEST_FUNC(sub_8220DE10) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220DE10)
   ctx.r3.u64 = game::SplitPauseBackToMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220DF60) {
+extern "C" GUEST_FUNC(sub_8220DF60) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220DF60)
   ctx.r3.u64 = game::SplitPauseMoveMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220DEA8) {
+extern "C" GUEST_FUNC(sub_8220DEA8) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220DEA8)
   ctx.r3.u64 = game::SplitPauseCloseMain(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220F260) {
+extern "C" GUEST_FUNC(sub_8220F260) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220F260)
   ctx.r3.u64 = game::SplitPauseOpenVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220E010) {
+extern "C" GUEST_FUNC(sub_8220E010) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E010)
   ctx.r3.u64 = game::SplitPauseShowVolumeRow(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220E6C8) {
+extern "C" GUEST_FUNC(sub_8220E6C8) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E6C8)
   ctx.r3.u64 = game::SplitPauseMoveVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220E890) {
+extern "C" GUEST_FUNC(sub_8220E890) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E890)
   ctx.r3.u64 = game::SplitPauseSetVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8220EEC0) {
+extern "C" GUEST_FUNC(sub_8220EEC0) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220EEC0)
   ctx.r3.u64 = game::SplitPauseCloseVolume(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // The pages: r3 the answer (0 none).
-extern "C" REX_FUNC(sub_8220DA80) {
+extern "C" GUEST_FUNC(sub_8220DA80) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220DA80)
   ctx.r3.u64 = game::SplitPauseMainPage(g);
 }
 
-extern "C" REX_FUNC(sub_8220EBE0) {
+extern "C" GUEST_FUNC(sub_8220EBE0) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220EBE0)
   ctx.r3.u64 = game::SplitPauseVolumePage(g);
 }
 
-extern "C" REX_FUNC(sub_8220DC68) {
+extern "C" GUEST_FUNC(sub_8220DC68) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220DC68)
   ctx.r3.u64 = game::SplitPauseConfirmPage(g);
 }
 
-extern "C" REX_FUNC(sub_8220E698) {
+extern "C" GUEST_FUNC(sub_8220E698) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E698)
   ctx.r3.u64 = game::SplitPauseAnswerPage();
 }
 
 // Update: r3 the page's answer. Draw and Open: r3 the menu (Open: r4 the
 // player who paused, r5 the pause's kind).
-extern "C" REX_FUNC(sub_8220F1E0) {
+extern "C" GUEST_FUNC(sub_8220F1E0) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220F1E0)
   ctx.r3.u64 = game::SplitPauseUpdate(g);
 }
 
-extern "C" REX_FUNC(sub_8220F318) {
+extern "C" GUEST_FUNC(sub_8220F318) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220F318)
   game::SplitPauseDraw(g, At<game::SplitPauseMenu>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8220F118) {
+extern "C" GUEST_FUNC(sub_8220F118) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220F118)
   game::SplitPauseOpen(g, At<game::SplitPauseMenu>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // The helpers: no arguments unless noted.
-extern "C" REX_FUNC(sub_8220E540) {
+extern "C" GUEST_FUNC(sub_8220E540) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E540)
   game::SplitPauseLoadVolumes();
 }
 
-extern "C" REX_FUNC(sub_8220E5A8) {
+extern "C" GUEST_FUNC(sub_8220E5A8) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E5A8)
   game::SplitPauseSaveVolumes();
 }
 
 // r3 the volume node, r4 the volume.
-extern "C" REX_FUNC(sub_8220E330) {
+extern "C" GUEST_FUNC(sub_8220E330) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E330)
   game::SplitPauseShowVolume(g, At<game::MovieGroup>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8220E3A8) {
+extern "C" GUEST_FUNC(sub_8220E3A8) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E3A8)
   game::SplitPauseShowVolumes(g);
 }
 
-extern "C" REX_FUNC(sub_8220EB68) {
+extern "C" GUEST_FUNC(sub_8220EB68) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220EB68)
   game::SplitPauseShowVolumeBars();
 }
 
 // r3 = 1 when something changed.
-extern "C" REX_FUNC(sub_8220E1C0) {
+extern "C" GUEST_FUNC(sub_8220E1C0) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E1C0)
   ctx.r3.u64 = game::SplitPauseStepVolume(g) ? 1 : 0;
 }
 
 // r3 the arrow's y.
-extern "C" REX_FUNC(sub_8220E158) {
+extern "C" GUEST_FUNC(sub_8220E158) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E158)
   game::SplitPauseSetArrow(ctx.r3.s32);
 }
 
 // r3 the group child (-1 none), r4 the node.
-extern "C" REX_FUNC(sub_8220E470) {
+extern "C" GUEST_FUNC(sub_8220E470) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E470)
   game::RestoreScreenNode(g, game::Movie(), ctx.r3.s32, ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8220EFD8) {
+extern "C" GUEST_FUNC(sub_8220EFD8) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220EFD8)
   game::SplitPauseSetUpVolume(g);
 }
 
-extern "C" REX_FUNC(sub_8220E098) {
+extern "C" GUEST_FUNC(sub_8220E098) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E098)
   game::SplitPauseShowItems(g);
 }
 
-extern "C" REX_FUNC(sub_8220EA58) {
+extern "C" GUEST_FUNC(sub_8220EA58) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220EA58)
   game::SplitPauseColorItems(g);
 }
 
-extern "C" REX_FUNC(sub_8220E988) {
+extern "C" GUEST_FUNC(sub_8220E988) {
   SBX_SPLIT_PAUSE_FALLBACK(sub_8220E988)
   game::SplitPauseSetUpMain(g);
 }

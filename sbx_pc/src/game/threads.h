@@ -1,7 +1,6 @@
 // The system library's threads, events, waits, last error and exception
-// filter (--native_threads, threads.cpp), and the kernel calls under it and
-// under the rest of the system library (threads_system.cpp, the one link to
-// the SDK's kernel: the cut swaps that file).
+// filter (threads.cpp), and the kernel calls under it and under the rest of
+// the system library (threads_system.cpp, over SBX's kernel).
 //
 // The objects the game sees stay as the kernel makes them: handles, the
 // thread's control blocks, the critical section and list of the thread
@@ -190,7 +189,15 @@ struct ExceptionRecord {
 };
 GUEST_SIZE(ExceptionRecord, 80);
 
+struct OverlappedRecord;
+namespace files {
+struct FileOverlapped;
+}
+
 namespace threads {
+
+// CreateThread's processor for any.
+constexpr uint32_t kAnyProcessor = 0xFFFFFFFF;
 
 // Win32 answers.
 constexpr uint32_t kErrorNone = 0;
@@ -217,6 +224,30 @@ uint32_t Sleep(guest::Guest& g, uint32_t milliseconds, uint32_t alertable);
 // SetEvent and ResetEvent: 1, or 0 with the last error set.
 uint32_t SetEvent(guest::Guest& g, uint32_t handle);
 uint32_t ResetEvent(guest::Guest& g, uint32_t handle);
+// CreateEvent: the handle, or 0 with the last error set.
+uint32_t CreateEvent(guest::Guest& g, uint32_t manual_reset, uint32_t initial_state, uint32_t name);
+
+// GetOverlappedResult (a file's) and XGetOverlappedResult (the system's),
+// and XGetOverlappedExtendedError.
+uint32_t GetOverlappedResult(guest::Guest& g, uint32_t file, files::FileOverlapped* overlapped,
+                             u32_be* bytes, uint32_t wait);
+uint32_t GetSystemOverlappedResult(guest::Guest& g, OverlappedRecord* overlapped, u32_be* result,
+                                   uint32_t wait);
+uint32_t SystemOverlappedExtendedError(guest::Guest& g, OverlappedRecord* overlapped);
+
+// CreateThread (`processor` kAnyProcessor for any), ResumeThread,
+// SetThreadPriority, XSetThreadProcessor, GetCurrentThreadId.
+uint32_t CreateThread(guest::Guest& g, uint32_t stack_size, uint32_t start, uint32_t parameter,
+                      uint32_t creation_flags, uint32_t processor, uint32_t thread_id_out);
+uint32_t ResumeThread(guest::Guest& g, uint32_t handle);
+uint32_t SetThreadPriority(guest::Guest& g, uint32_t handle, int32_t priority);
+uint32_t SetThreadProcessor(guest::Guest& g, uint32_t handle, uint32_t processor);
+uint32_t CurrentThreadId(guest::Guest& g);
+
+// XRegisterThreadNotifyRoutine (`add` 0 to remove) and
+// SetUnhandledExceptionFilter (the previous filter back).
+void RegisterThreadNotifyRoutine(guest::Guest& g, ThreadNotifyRecord* record, uint32_t add);
+uint32_t SetUnhandledExceptionFilter(uint32_t filter);
 
 // The thread notify routines, with 1 as a thread starts and 0 as it ends.
 void CallThreadNotifyRoutines(guest::Guest& g, uint32_t starting);
@@ -255,6 +286,9 @@ uint32_t GraphicsMonitorRoutine();
 
 // The calling thread's processor block.
 ProcessorBlock* CurrentProcessor(guest::Guest& g);
+// The return address the kernel's answers log for a call from SBX's code:
+// the guest caller's (lr).
+uint32_t Caller(guest::Guest& g);
 
 // Xbox kernel: RtlNtStatusToDosError.
 uint32_t StatusToError(guest::Guest& g, uint32_t status);

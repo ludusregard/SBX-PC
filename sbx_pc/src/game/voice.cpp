@@ -7,10 +7,10 @@
 #include "game/voice.h"
 
 #include "base/settings.h"
+#include "game/memory.h"
+#include "game/threads.h"
 #include "hooks/guest_call.h"
-
-SBX_SETTING_BOOL(native_voice, true, "Overrides", "System",
-                 "Voice chat's engine: a null engine in place of the voice library (nothing played).");
+#include "renderer/buffers.h"
 
 namespace game::voice {
 namespace {
@@ -31,14 +31,6 @@ constexpr uint32_t kEngineMethods[VoiceEngineSlots::kCount] = {
 
 // XMemAlloc's attributes for the engine (zeroed, from the heap).
 constexpr uint32_t kEngineAttributes = 0x618A800C;
-// XMemAlloc's attributes for the effect tables.
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice (only from sub_8255E910)
-constexpr uint32_t kEffectAttributes = 0x608A2002;
-
-// The library's effects (writable), added to the audio engine's when XAudio
-// starts (CreateAudioEngine, sub_8255E910, from XAudio's initialize).
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice (only from sub_8255E910)
-constexpr uint32_t kVoiceEffects = 0x8264D1BC;
 
 // The chat processing mode's word (read-only): chat data goes through it.
 constexpr uint32_t kChatModeWord = 0x82064308;
@@ -58,12 +50,14 @@ bool Failed(uint32_t result) { return int32_t(result) < 0; }
 
 // XMemAlloc (sub_82295118) and XMemFree (sub_822951B0).
 uint32_t Allocate(Guest& g, uint32_t bytes, uint32_t attributes) {
-  return g.Call(sub_82295118, bytes, attributes);
+  return memory::AllocateByAttributes(g, bytes, attributes);
 }
-void Free(Guest& g, uint32_t block, uint32_t attributes) { g.Call(sub_822951B0, block, attributes); }
+void Free(Guest& g, uint32_t block, uint32_t attributes) {
+  memory::FreeByAttributes(g, block, attributes);
+}
 
 // memcpy (sub_8258CB90, wrapped).
-void Copy(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) { g.Call(sub_8258CB90, to, from, bytes); }
+void Copy(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) { renderer::Memcpy(g, to, from, bytes); }
 
 // --- The null engine ---
 
@@ -310,103 +304,6 @@ uint32_t CreateEngineFull(Guest& g, const VoiceEngineParams* params, uint32_t wo
 
 // --- The audio engine's set-up ---
 
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice (only from sub_8255E910)
-const AudioEffectEntry* EffectAt(uint32_t entries, uint32_t index) {
-  return Element<AudioEffectEntry>(entries, index);
-}
-
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice (only from sub_8255E910)
-bool InTable(const AudioEffectTable* table, uint8_t id) {
-  if (table == nullptr) {
-    return false;
-  }
-  bool found = false;
-  for (uint32_t i = 0; i < table->count; i++) {
-    if (EffectAt(table->entries, i)->id == id) {
-      found = true;
-    }
-  }
-  return found;
-}
-
-// sub_8255E6E0: a new effect table, the game's effects then the library's
-// that the game's lacks (by id); nullptr when out of memory.
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice (only from sub_8255E910)
-AudioEffectTable* AddVoiceEffects(Guest& g, const AudioEffectTable* effects) {
-  const AudioEffectTable* voice = At<AudioEffectTable>(kVoiceEffects);
-  uint8_t added = 0;
-  for (uint32_t i = 0; i < voice->count; i++) {
-    if (!InTable(effects, EffectAt(voice->entries, i)->id)) {
-      added = uint8_t(added + 1);
-    }
-  }
-  AudioEffectTable* table = At<AudioEffectTable>(Allocate(g, 8, kEffectAttributes));
-  if (table == nullptr) {
-    return nullptr;
-  }
-  if (effects != nullptr) {
-    table->count = effects->count;
-  }
-  table->count = uint8_t(table->count + added);
-  table->entries = Allocate(g, table->count * 12u, kEffectAttributes);
-  if (table->entries == 0) {
-    Free(g, AddressOf(table), kEffectAttributes);
-    return nullptr;
-  }
-  uint8_t next = 0;
-  if (effects != nullptr) {
-    next = effects->count;
-    if (effects->entries != 0) {
-      Copy(g, table->entries, effects->entries, next * 12u);
-    }
-  }
-  const uint32_t voice_count = voice->count;
-  const uint32_t voice_entries = voice->entries;
-  for (uint32_t i = 0; i < voice_count; i++) {
-    if (!InTable(effects, EffectAt(voice_entries, i)->id)) {
-      Copy(g, table->entries + next * 12u, voice_entries + i * 12u, 12);
-      next = uint8_t(next + 1);
-    }
-  }
-  return table;
-}
-
-// sub_8255E910: the first audio engine maker in XAudio's table after this
-// one (`slot`, up to `end`) run with the library's effects added and the two
-// counts the voice library needs; the table freed if that fails.
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice (only from sub_8255E910)
-uint32_t CreateAudioEngine(Guest& g, uint32_t slot, uint32_t end, const AudioEngineParams* params,
-                           uint32_t engine) {
-  StackFrame frame(g.ctx, 128);
-  AudioEngineParams* own = At<AudioEngineParams>(frame.Local(80));
-  const AudioEffectTable* effects = params->effects;
-  *own = *params;
-  own->effects = AddVoiceEffects(g, effects);
-  if (own->effects.address == 0) {
-    return kOutOfMemory;
-  }
-  if (own->unknown_0 < 4) {
-    own->unknown_0 = 4;
-  }
-  if (own->unknown_1 < 3) {
-    own->unknown_1 = 3;
-  }
-  uint32_t next = slot + 4;
-  while (next < end && *At<u32_be>(next) == 0) {
-    next += 4;
-  }
-  const uint32_t result = g.CallAddress(*At<u32_be>(next), next, end, own, engine);
-  if (Failed(result) && own->effects.address != 0) {
-    AudioEffectTable* table = own->effects;
-    if (table->entries != 0) {
-      Free(g, table->entries, kEffectAttributes);
-      table->entries = 0;
-    }
-    Free(g, own->effects.address, kEffectAttributes);
-  }
-  return result;
-}
-
 }  // namespace
 
 uint32_t CreateEngine(Guest& g, const VoiceEngineParams* params, uint32_t worker_thread, u32_be* engine) {
@@ -424,69 +321,49 @@ using guest::Guest;
 using guest::u32_be;
 namespace voice = game::voice;
 
-bool On() { return SBX_GET(native_voice); }
-
 }  // namespace
 
 #define SBX_VOICE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!On()) {                   \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);
 
 // --- The library's entry points ---
 
-// The audio engine maker in XAudio's table (XAudio's initialize).
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice
-extern "C" REX_FUNC(sub_8255E910) {
-  SBX_VOICE_FALLBACK(sub_8255E910)
-  ctx.r3.u64 = voice::CreateAudioEngine(g, ctx.r3.u32, ctx.r4.u32, At<game::AudioEngineParams>(ctx.r5.u32),
-                                        ctx.r6.u32);
-}
-
-// reach: unused with native_audio_cars, native_audio_runtime, native_voice
-extern "C" REX_FUNC(sub_8255E6E0) {
-  SBX_VOICE_FALLBACK(sub_8255E6E0)
-  ctx.r3.u64 = guest::AddressOf(voice::AddVoiceEffects(g, At<game::AudioEffectTable>(ctx.r3.u32)));
-}
-
 // XHVCreateEngine's wrapper
-extern "C" REX_FUNC(sub_8255EA98) {
+extern "C" GUEST_FUNC(sub_8255EA98) {
   SBX_VOICE_FALLBACK(sub_8255EA98)
   ctx.r3.u64 =
       voice::CreateEngine(g, At<game::VoiceEngineParams>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32));
 }
 
 // XHVCreateEngine
-extern "C" REX_FUNC(sub_8255EA18) {
+extern "C" GUEST_FUNC(sub_8255EA18) {
   SBX_VOICE_FALLBACK(sub_8255EA18)
   ctx.r3.u64 = voice::CreateEngineFull(g, At<game::VoiceEngineParams>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                                        At<u32_be>(ctx.r6.u32));
 }
 
 // Voice::Init: r3 the creation record (the parameters first).
-extern "C" REX_FUNC(sub_825615C8) {
+extern "C" GUEST_FUNC(sub_825615C8) {
   SBX_VOICE_FALLBACK(sub_825615C8)
   const uint32_t params = *At<u32_be>(ctx.r3.u32);
   ctx.r3.u64 = voice::InitEngine(g, At<game::VoiceEngineParams>(params), At<u32_be>(ctx.r4.u32));
 }
 
 // The engine's vtable filled
-extern "C" REX_FUNC(sub_825614A8) {
+extern "C" GUEST_FUNC(sub_825614A8) {
   SBX_VOICE_FALLBACK(sub_825614A8)
   voice::FillEngineVtable(At<u32_be>(ctx.r3.u32));
 }
 
 // The library's worker thread (r3 the engine), with the flag off: its
 // started event signaled, then it returns without running.
-extern "C" REX_FUNC(sub_825613F8) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_825613F8) {
+  GUEST_FUNC_PROLOGUE();
   game::VoiceLibraryEngine* engine = At<game::VoiceLibraryEngine>(ctx.r3.u32);
   guest_call::InFrame(ctx, base, 112, 0x82561470, [&](uint32_t) {
     Guest g(ctx, base);
-    g.Call(sub_8259F898, uint32_t(engine->started_event));  // SetEvent
+    game::threads::SetEvent(g, uint32_t(engine->started_event));  // SetEvent
   });
   ctx.r3.u64 = 0;
 }
@@ -494,27 +371,27 @@ extern "C" REX_FUNC(sub_825613F8) {
 // --- The engine's methods (vtable slots 0-21) ---
 
 // 0 AddRef
-extern "C" REX_FUNC(sub_825602B8) {
+extern "C" GUEST_FUNC(sub_825602B8) {
   SBX_VOICE_FALLBACK(sub_825602B8)
   (void)g;
   ctx.r3.u64 = voice::AddRef(At<NullVoiceEngine>(ctx.r3.u32));
 }
 
 // 1 Release
-extern "C" REX_FUNC(sub_82560CF8) {
+extern "C" GUEST_FUNC(sub_82560CF8) {
   SBX_VOICE_FALLBACK(sub_82560CF8)
   ctx.r3.u64 = voice::Release(g, At<NullVoiceEngine>(ctx.r3.u32));
 }
 
 // 2 Lock: r4 the kind
-extern "C" REX_FUNC(sub_825602E0) {
+extern "C" GUEST_FUNC(sub_825602E0) {
   SBX_VOICE_FALLBACK(sub_825602E0)
   (void)g;
   ctx.r3.u64 = voice::Lock(ctx.r4.u32);
 }
 
 // 3 StartLocalModes: r4 the user, r5 the modes, r6 their count
-extern "C" REX_FUNC(sub_82560368) {
+extern "C" GUEST_FUNC(sub_82560368) {
   SBX_VOICE_FALLBACK(sub_82560368)
   (void)g;
   ctx.r3.u64 = voice::ChangeLocalModes(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32),
@@ -522,7 +399,7 @@ extern "C" REX_FUNC(sub_82560368) {
 }
 
 // 4 StopLocalModes
-extern "C" REX_FUNC(sub_825603D8) {
+extern "C" GUEST_FUNC(sub_825603D8) {
   SBX_VOICE_FALLBACK(sub_825603D8)
   (void)g;
   ctx.r3.u64 = voice::ChangeLocalModes(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32),
@@ -530,7 +407,7 @@ extern "C" REX_FUNC(sub_825603D8) {
 }
 
 // 5 StartRemoteModes: r4 the talker's id, r5 the modes, r6 their count
-extern "C" REX_FUNC(sub_82560EC8) {
+extern "C" GUEST_FUNC(sub_82560EC8) {
   SBX_VOICE_FALLBACK(sub_82560EC8)
   (void)g;
   ctx.r3.u64 = voice::ChangeRemoteModes(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64, At<u32_be>(ctx.r5.u32),
@@ -538,7 +415,7 @@ extern "C" REX_FUNC(sub_82560EC8) {
 }
 
 // 6 StopRemoteModes
-extern "C" REX_FUNC(sub_82560F38) {
+extern "C" GUEST_FUNC(sub_82560F38) {
   SBX_VOICE_FALLBACK(sub_82560F38)
   (void)g;
   ctx.r3.u64 = voice::ChangeRemoteModes(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64, At<u32_be>(ctx.r5.u32),
@@ -546,42 +423,42 @@ extern "C" REX_FUNC(sub_82560F38) {
 }
 
 // 7 SetMaxDecodePackets
-extern "C" REX_FUNC(sub_82560448) {
+extern "C" GUEST_FUNC(sub_82560448) {
   SBX_VOICE_FALLBACK(sub_82560448)
   (void)g;
   ctx.r3.u64 = voice::SetMaxDecodePackets(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // 8 RegisterLocalTalker: r4 the user
-extern "C" REX_FUNC(sub_82560470) {
+extern "C" GUEST_FUNC(sub_82560470) {
   SBX_VOICE_FALLBACK(sub_82560470)
   (void)g;
   ctx.r3.u64 = voice::RegisterLocalTalker(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // 9 UnregisterLocalTalker
-extern "C" REX_FUNC(sub_82560528) {
+extern "C" GUEST_FUNC(sub_82560528) {
   SBX_VOICE_FALLBACK(sub_82560528)
   (void)g;
   ctx.r3.u64 = voice::UnregisterLocalTalker(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // 10 RegisterRemoteTalker: r4 the id, r5 and r6 effect chains, r7 the output voice
-extern "C" REX_FUNC(sub_82560FA8) {
+extern "C" GUEST_FUNC(sub_82560FA8) {
   SBX_VOICE_FALLBACK(sub_82560FA8)
   (void)g;
   ctx.r3.u64 = voice::RegisterRemoteTalker(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64, ctx.r7.u32);
 }
 
 // 11 UnregisterRemoteTalker
-extern "C" REX_FUNC(sub_825610B0) {
+extern "C" GUEST_FUNC(sub_825610B0) {
   SBX_VOICE_FALLBACK(sub_825610B0)
   (void)g;
   ctx.r3.u64 = voice::UnregisterRemoteTalker(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64);
 }
 
 // 12 RemoteTalkers: r4 the count, r5 the ids
-extern "C" REX_FUNC(sub_82561110) {
+extern "C" GUEST_FUNC(sub_82561110) {
   SBX_VOICE_FALLBACK(sub_82561110)
   (void)g;
   ctx.r3.u64 =
@@ -589,49 +466,49 @@ extern "C" REX_FUNC(sub_82561110) {
 }
 
 // 13 IsHeadsetPresent: no headset.
-extern "C" REX_FUNC(sub_825605B0) {
+extern "C" GUEST_FUNC(sub_825605B0) {
   SBX_VOICE_FALLBACK(sub_825605B0)
   (void)g;
   ctx.r3.u64 = 0;
 }
 
 // 14 IsLocalTalking
-extern "C" REX_FUNC(sub_82560608) {
+extern "C" GUEST_FUNC(sub_82560608) {
   SBX_VOICE_FALLBACK(sub_82560608)
   (void)g;
   ctx.r3.u64 = 0;
 }
 
 // 15 IsRemoteTalking: nothing received is played.
-extern "C" REX_FUNC(sub_825611D0) {
+extern "C" GUEST_FUNC(sub_825611D0) {
   SBX_VOICE_FALLBACK(sub_825611D0)
   (void)g;
   ctx.r3.u64 = 0;
 }
 
 // 16 SetRemoteOutputVoice: r4 the id, r5 the voice
-extern "C" REX_FUNC(sub_82561228) {
+extern "C" GUEST_FUNC(sub_82561228) {
   SBX_VOICE_FALLBACK(sub_82561228)
   (void)g;
   ctx.r3.u64 = voice::SetRemoteOutputVoice(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64, ctx.r5.u32);
 }
 
 // 17 SetRemoteEffectParameter: r4 the id
-extern "C" REX_FUNC(sub_82561290) {
+extern "C" GUEST_FUNC(sub_82561290) {
   SBX_VOICE_FALLBACK(sub_82561290)
   (void)g;
   ctx.r3.u64 = voice::RemoteTalkerCall(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64);
 }
 
 // 18 DataReady: the users with chat data, none.
-extern "C" REX_FUNC(sub_82560638) {
+extern "C" GUEST_FUNC(sub_82560638) {
   SBX_VOICE_FALLBACK(sub_82560638)
   (void)g;
   ctx.r3.u64 = 0;
 }
 
 // 19 LocalChatData: r4 the user, r5 the buffer, r6 its size, r7 the packet count
-extern "C" REX_FUNC(sub_82560640) {
+extern "C" GUEST_FUNC(sub_82560640) {
   SBX_VOICE_FALLBACK(sub_82560640)
   (void)g;
   ctx.r3.u64 = voice::LocalChatData(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r6.u32),
@@ -639,14 +516,14 @@ extern "C" REX_FUNC(sub_82560640) {
 }
 
 // 20 SetPlaybackPriority: r4 the id, r5 the user, r6 the priority
-extern "C" REX_FUNC(sub_82561318) {
+extern "C" GUEST_FUNC(sub_82561318) {
   SBX_VOICE_FALLBACK(sub_82561318)
   (void)g;
   ctx.r3.u64 = voice::RemoteTalkerCall(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64);
 }
 
 // 21 SubmitChatData: r4 the id, r5 the data, r6 its size
-extern "C" REX_FUNC(sub_82561388) {
+extern "C" GUEST_FUNC(sub_82561388) {
   SBX_VOICE_FALLBACK(sub_82561388)
   (void)g;
   ctx.r3.u64 = voice::SubmitChatData(At<NullVoiceEngine>(ctx.r3.u32), ctx.r4.u64);

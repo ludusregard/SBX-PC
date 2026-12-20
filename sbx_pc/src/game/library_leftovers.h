@@ -1,5 +1,4 @@
-// The last library functions as native code (library_leftovers.cpp,
-// --native_library_leftovers).
+// The last library functions as native code (library_leftovers.cpp).
 
 #pragma once
 
@@ -24,5 +23,11 @@ uint32_t MatrixMultiply(guest::Guest& g, uint32_t out, uint32_t a, uint32_t b);
 // The graphics library's transpose (sub_822B38C0): out = m transposed, the
 // same way.
 uint32_t MatrixTranspose(guest::Guest& g, uint32_t out, uint32_t m);
+
+// The movie library's release (sub_82465EA8): the player's slot 2.
+uint32_t ReleaseMoviePlayer(guest::Guest& g, uint32_t player);
+// The shared getter of the word at +12 (sub_822B8A88: File::Size and
+// XmdFile::Count among its users).
+uint32_t WordAt12(uint32_t object);
 
 }  // namespace game::library

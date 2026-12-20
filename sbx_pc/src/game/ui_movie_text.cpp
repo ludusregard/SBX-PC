@@ -1,19 +1,30 @@
 // UI movie text setters, animation starts and finishes, the draw, and the
-// movie table (--native_ui_movies, defined in ui_movies.cpp). UiMovie::Update
+// movie table. UiMovie::Update
 // and the ticker text's step and offset go through Guest::Call because
 // subtick wraps them. Nothing is kept between calls.
 
 #include "base/float_convert.h"
+#include "game/archive.h"
+#include "game/c_runtime.h"
+#include "game/library_leftovers.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
+#include "game/model.h"
 #include "game/race_camera.h"
+#include "game/strings.h"
 #include "game/ui_movie_text.h"
 
 #include "base/settings.h"
+#include "game/memory.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/std_types.h"
 #include "game/ui_movies.h"
 #include "hooks/intro_movie.h"
-#include "hooks/native_calls.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "renderer/resource_hooks.h"
+#include "subtick/per_frame_logic.h"
 #include "subtick/ui_samples.h"
 
 #include <bit>
@@ -21,9 +32,9 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <thread>
 
-SBX_SETTING_DECLARE(bool, native_ui_movies);
 
 namespace game {
 namespace {
@@ -42,7 +53,6 @@ using guest::Element;
 using guest::Guest;
 using guest::StackFrame;
 
-bool On() { return SBX_GET(native_ui_movies); }
 
 // The read-only float the starts and finishes load (0x82000A24).
 constexpr float kZero = 0.0f;
@@ -75,7 +85,7 @@ MovieTextNode* FindNode(UiMovie* movie, int32_t scene, uint32_t child) {
 
 MovieTextRecord* ClearedText(Guest& g, UiMovie* movie, MovieTextNode* node) {
   MovieTextRecord* text = GetText(g, movie, &node->text_id);
-  g.Call(sub_8258C950, text->buffer, 0u, MovieTextRecord::kBufferSize);  // memset
+  game::crt::FillMemory(text->buffer, 0u, MovieTextRecord::kBufferSize);  // memset
   return text;
 }
 
@@ -280,7 +290,8 @@ uint32_t Count(const AnimationList& list) { return uint32_t(int32_t(int16_t(list
 // slot must be on the guest stack.
 void Queue(Guest& g, UiMovie* movie, AnimationSlot* slot) {
   InsertSlot(&movie->queue, slot, Count(movie->queue));
-  g.Call(sub_8258CB90, &movie->last_started, slot, uint32_t(sizeof(AnimationSlot)));  // memcpy
+  renderer::Memcpy(g, AddressOf(&movie->last_started), AddressOf(slot),
+                   uint32_t(sizeof(AnimationSlot)));  // memcpy
 }
 
 // UiMovie::Play (sub_8211DB38): scene -1 is the live scene itself.
@@ -440,7 +451,7 @@ bool OpenMovie(Guest& g, uint32_t id, uint32_t asset) {
   if (FindMovie(id) != 0) {
     return false;
   }
-  const uint32_t movie = g.Call(sub_8258C000, uint32_t(sizeof(UiMovie)));  // operator new
+  const uint32_t movie = memory::OperatorNew(g, uint32_t(sizeof(UiMovie)));  // operator new
   if (movie != 0) {
     ConstructMovie(g, At<UiMovie>(movie));
   }
@@ -473,13 +484,13 @@ using game::String;
 // The game's recompiled std::string functions. The allocator arguments'
 // bytes are never read.
 void StringMake(Guest& g, String* text, uint32_t allocator) {
-  g.Call(sub_82578268, text, allocator);  // std::string::string(allocator)
+  game::ConstructEmptyString(g, text);  // std::string::string(allocator)
 }
 void StringAppend(Guest& g, String* text, uint32_t chars, uint32_t count) {
-  g.Call(sub_820A6F18, text, chars, count);  // std::string::append(chars, count)
+  game::StringAppend(g, text, At<char>(chars), count);  // std::string::append(chars, count)
 }
 void StringAssign(Guest& g, uint32_t to, String* from, uint32_t allocator) {
-  g.Call(sub_825788C0, to, from, 0u, 0xFFFFFFFFu, allocator);  // std::string::assign(from, 0, npos)
+  game::ConstructStringFrom(g, At<String>(to), from, 0u, 0xFFFFFFFFu);  // std::string::assign(from, 0, npos)
 }
 void StringDestroy(Guest& g, uint32_t text) {
   game::StringTidy(g, At<game::String>(text), true, 0);
@@ -535,7 +546,7 @@ void MakeNamedAnimations(Guest& g, UiMovie* movie, MovieGroup* scene) {
     frame->named.scene = AddressOf(scene);
     frame->named.animation.address = AddressOf(animation);
     movie->named_count = index + 1;
-    g.Call(sub_8211E4D8, &movie->named[index], &frame->named);  // NamedAnimation::Assign
+    NamedAnimationAssign(g, &movie->named[index], &frame->named);
     StringDestroy(g, AddressOf(&frame->named));
     StringDestroy(g, AddressOf(&frame->path));
   }
@@ -553,10 +564,10 @@ void OnLoaded(Guest& g, uint32_t archive, UiMovie* movie) {
   MovieChunk* end_chunk = FindChunk(file, kTagEnd);
   const uint32_t size = end_chunk->next - AddressOf(file) + AddressOf(end_chunk);
   for (u32_be& copy : movie->file_copies) {
-    copy = g.Call(sub_82292DD8, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
+    copy = memory::AllocateVirtual(g, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
   }
   for (u32_be& copy : movie->file_copies) {
-    g.Call(sub_8258CB90, copy, file, size);  // memcpy
+    renderer::Memcpy(g, copy, AddressOf(file), size);  // memcpy
   }
   for (u32_be& copy : movie->file_copies) {
     FixUpFile(At<MovieFile>(copy));
@@ -572,28 +583,31 @@ void OnLoaded(Guest& g, uint32_t archive, UiMovie* movie) {
   movie->named_count = 0;
   MakeNamedAnimations(g, movie, movie->live.get());
 
-  if (g.Call(sub_822B8A88, archive) != 1) {  // XmdFile::Count
+  if (game::library::WordAt12(archive) != 1) {  // XmdFile::Count
     const uint32_t records = At<TextureSetFile>(XmdEntry(xmd, 1))->record_count;
-    uint32_t set = g.Call(sub_8258C000, 24u);  // operator new
+    uint32_t set = memory::OperatorNew(g, 24u);  // operator new
     if (set != 0) {
       game::XprConstruct(At<game::XPR>(set));
     }
     movie->texture_set = set;
-    g.Call(sub_8257C880, movie->texture_set, XmdEntry(xmd, 1));  // XPR::Create
+    texture_library::CreateXpr(g, At<game::XPR>(movie->texture_set), XmdEntry(xmd, 1));  // XPR::Create
     LevelDescription* description = At<LevelDescription>(frame.Local(96));
     for (uint32_t i = 0; i < records; i++) {
-      MovieTexture* texture = At<MovieTexture>(g.Call(sub_8258C000, 12u));  // operator new
+      MovieTexture* texture = At<MovieTexture>(memory::OperatorNew(g, 12u));  // operator new
       texture->texture = 0;
       texture->width = 0;
       texture->height = 0;
-      texture->texture = g.Call(sub_8257CA30, movie->texture_set, i);  // XPR::GetTexture
-      g.Call(sub_822A3160, texture->texture, 0u, description);        // Texture::GetLevelDesc
+      texture->texture = game::XprGetTexture(At<game::XPR>(movie->texture_set), i);  // XPR::GetTexture
+      renderer::device::GetTextureLevelDesc(At<renderer::device::TextureHeader>(texture->texture),
+                                            0u,
+                                            reinterpret_cast<renderer::device::SurfaceDescription*>(
+                                                description));  // Texture::GetLevelDesc
       texture->width = description->width;
       texture->height = description->height;
       AppendWord(g, &movie->textures, AddressOf(texture));
     }
   }
-  g.Call(sub_82292D70, archive, 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, archive, 0u, kMemRelease);  // VirtualFree
   movie->loaded = 1;
 }
 
@@ -654,15 +668,22 @@ uint32_t FontPageFor(uint32_t flags, TextStyle* style) {
   return 2;
 }
 
-// Spills r`first` to r10 into the caller's parameter area (rN at r1 + 8N - 8)
-// as a variadic original does. Returns the va_list.
-uint32_t SpillArguments(PPCContext& ctx, int first) {
-  const PPCRegister* registers[] = {&ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
-  for (int n = first; n <= 10; n++) {
-    *At<guest::be<uint64_t>>(ctx.r1.u32 + 8 * n - 8) = registers[n - 6]->u64;
+// A text node: its node is its first member.
+MovieTextNode* TextNodeOf(MovieNode* node) { return reinterpret_cast<MovieTextNode*>(node); }
+
+// Spills a variadic original's arguments from register r`first` to r10 into
+// the caller's parameter area (rN at r1 + 8N - 8). Returns the va_list.
+uint32_t SpillArguments(Guest& g, int first, std::initializer_list<uint64_t> words) {
+  const uint32_t args = g.ctx.r1.u32 + 8 * first - 8;
+  uint32_t at = args;
+  for (const uint64_t word : words) {
+    *At<guest::be<uint64_t>>(at) = word;
+    at += 8;
   }
-  return ctx.r1.u32 + 8 * first - 8;
+  return args;
 }
+
+}  // namespace
 
 // TickerText::Offset (sub_8211B9D0): a scrolling text's x. It holds at the
 // draw's x for its delay, then moves left at its speed; once its end has
@@ -670,13 +691,14 @@ uint32_t SpillArguments(PPCContext& ctx, int first) {
 // text's width.
 float TickerTextOffset(Guest& g, UiMovie* movie, UiMovieTextDraw* draw) {
   constexpr double kOneScale = 1.0;  // 0x82002210 (read-only)
+  g.ctx.fpscr.disableFlushMode();
   const TextStyle& style = draw->style;
   const double scaled_by = double(float(style.scale_x)) - kOneScale;
   const float start = float(-std::fma(scaled_by, double(float(int32_t(style.scale_origin_x))),
                                       -double(float(int32_t(style.x)))));
   const uint32_t text = TextString(movie, draw->text_id);
-  g.Call(sub_82108C50, *At<u32_be>(kFont), draw, text);  // Font::TextWidth
-  const float width = float(g.ctx.f1.f64);
+  const float width = game::FontTextWidth(g, At<game::Font>(*At<u32_be>(kFont)), &draw->style,
+                                          At<guest::u16_be>(text));  // Font::TextWidth
   const uint32_t slot = FindTextSlot(&movie->text_map, int32_t(uint32_t(draw->text_id)));
   const MovieTextRecord* record = At<MovieTextRecord>(*At<u32_be>(slot));
   if (int32_t(uint32_t(record->scroll_frames)) < record->scroll_delay) {
@@ -702,8 +724,6 @@ void TickerTextStep(UiMovie* movie, int32_t text_id) {
   SetText(map, text_id, record);
 }
 
-}  // namespace
-
 // The text setters' assert: on a node that isn't a text the original spins
 // in place for good, so the calling thread stops here.
 void UiMovieRequireTextNode(const MovieTextNode* node) {
@@ -726,7 +746,7 @@ void DrawQueuedText(Guest& g, UiMovie* movie, MovieTextList* list, uint32_t draw
   Matrix* matrix = At<Matrix>(frame.Local(304));
   const uint32_t buffer = frame.Local(496);
   while (list->count != 0) {
-    g.Call(sub_8258C950, buffer, 0u, kTextBufferSize);  // memset
+    game::crt::FillMemory(buffer, 0u, kTextBufferSize);  // memset
     const uint32_t last = list->count - 1;
     list->count = last;
     MovieTextItem item;
@@ -737,7 +757,7 @@ void DrawQueuedText(Guest& g, UiMovie* movie, MovieTextList* list, uint32_t draw
     origin->y = kZero;
     origin->z = kZero;
     origin->w = kOne;
-    g.Call(sub_820AB518, origin, matrix, origin);  // Vec4::Transform
+    game::VectorTransform(g, origin, matrix, origin);  // Vec4::Transform
     node->node.scale_y = matrix->up.y;
     node->node.scale_x = matrix->right.x;
     node->node.clip = item.clip;
@@ -778,10 +798,10 @@ void DrawQueuedText(Guest& g, UiMovie* movie, MovieTextList* list, uint32_t draw
     style->page = FontPageFor(node->node.size_flags, style);
 
     if (TextScrolls(movie, node->text_id) != 0) {
-      g.Call(sub_8211B9D0, movie, draw);  // TickerText::Offset
-      style->x = TruncateToInt32(g.ctx.f1.f64);
+      style->x = TruncateToInt32(subtick::PerFrameLogic_TickerOffset(
+          g, AddressOf(movie), AddressOf(draw)));  // TickerText::Offset
       if (draw_only == 0) {
-        g.Call(sub_8211BB10, movie, node->text_id);  // TickerText::Step
+        subtick::PerFrameLogic_TickerStep(g, AddressOf(movie), node->text_id);  // TickerText::Step
       }
     }
     const uint32_t id = node->text_id;
@@ -811,7 +831,7 @@ void UiMoviesDelete(Guest& g, uint32_t id) {
   }
   Unload(g, At<UiMovie>(movie));
   UiMovieDestruct(g, At<UiMovie>(movie));
-  g.Call(sub_8258C868, movie);  // operator delete
+  memory::OperatorDelete(g, movie);  // operator delete
   SetMoviePair(g, MovieTable(), int32_t(id), 0);
 }
 
@@ -821,7 +841,7 @@ void UiMovieDestruct(Guest& g, UiMovie* movie) {
   if (movie->texts.items != nullptr) {
     DeleteTextItems(g, movie->texts.items, 3);
   }
-  g.Call(sub_8258C940, movie->textures.data);  // operator delete[]
+  memory::OperatorDeleteArray(g, movie->textures.data);  // operator delete[]
 }
 
 // The HUD's rear-view mirror (sub_8211C0B8): a primitive textured with
@@ -845,7 +865,9 @@ void UiMovieDrawMirror(Guest& g, MoviePrimitive* node) {
                   {kZero, kZero, kOne, kZero},
                   {kZero, kZero, kZero, kOne}};
   const uint32_t texture = (game::CameraPassesRenderTarget(0));  // CameraPasses::RenderTarget
-  g.Call(sub_822A3160, texture, 0u, description);     // Texture::GetLevelDesc
+  renderer::device::GetTextureLevelDesc(At<renderer::device::TextureHeader>(texture), 0u,
+                                        reinterpret_cast<renderer::device::SurfaceDescription*>(
+                                            description));  // Texture::GetLevelDesc
   quad->texture = texture;
   quad->positions = positions;
   quad->colors = colors;
@@ -861,7 +883,7 @@ void UiMovieDrawMirror(Guest& g, MoviePrimitive* node) {
       position->y = float(vertex->y) + float(node->node.y);
       position->z = kZero;
       position->w = kOne;
-      g.Call(sub_820AB518, position, scale, position);  // Vec4::Transform
+      game::VectorTransform(g, position, scale, position);  // Vec4::Transform
       texcoords[i].x = float(int32_t(vertex->u)) / width;
       texcoords[i].y = float(int32_t(vertex->v)) / height;
       colors[i].r = uint32_t(int32_t(node->node.red));
@@ -885,12 +907,14 @@ void UiMovieFinishAll(Guest& g, UiMovie* movie) {
   AnimationList& queue = movie->queue;
   AnimationList& looping = movie->looping;
   for (uint32_t n = Count(looping); n != 0; n--) {
-    g.Call(sub_8258CB90, copy, looping.ItemAtPosition(0), uint32_t(sizeof(AnimationSlot)));
+    renderer::Memcpy(g, AddressOf(copy), AddressOf(looping.ItemAtPosition(0)),
+                     uint32_t(sizeof(AnimationSlot)));
     TakeFirst(looping);
     InsertSlot(&queue, copy, Count(queue));
   }
   for (uint32_t n = Count(queue); n != 0; n--) {
-    g.Call(sub_8258CB90, copy, queue.ItemAtPosition(0), uint32_t(sizeof(AnimationSlot)));
+    renderer::Memcpy(g, AddressOf(copy), AddressOf(queue.ItemAtPosition(0)),
+                     uint32_t(sizeof(AnimationSlot)));
     ApplyAtEnd(g, copy);
     TakeFirst(queue);
   }
@@ -908,10 +932,10 @@ bool UiMoviesIsLoaded(uint32_t id) { return MovieAt(FindMovie(id))->loaded != 0;
 
 // UiMovie::Load (sub_8211E958)
 void UiMovieLoad(Guest& g, uint32_t movie, uint32_t asset) {
-  const uint32_t size = g.Call(sub_820A0860, asset);  // Archive::GetSize
+  const uint32_t size = ArchiveAssetSize(asset);  // Archive::GetSize
   const uint32_t buffer =
-      g.Call(sub_82292DD8, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
-  g.Call(sub_8209DF80, asset, buffer, kOnLoaded, movie, 0u, 0u);   // Archive::Load
+      memory::AllocateVirtual(g, 0u, size, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  ArchiveLoad(g, asset, buffer, kOnLoaded, movie, 0u, 0u);         // Archive::Load
 }
 
 // UiMovie::UiMovieMoveNamedAnimation (sub_8211DEA8)
@@ -933,11 +957,7 @@ void UiMoviePlayNamed(Guest& g, UiMovie* movie, int32_t named, uint32_t with_nex
 using namespace game;
 
 #define SBX_UI_MOVIE_TEXT_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 
@@ -945,357 +965,436 @@ using namespace game;
 
 // Adapters: r4 is a scene's index or -1, r5 a child's index.
 
-// UiMovie::SetText: r7 on are the arguments. Returns the text map; a caller
-// reads it.
-extern "C" REX_FUNC(sub_8211C3C8) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C3C8)
-  const uint32_t string_id = ctx.r6.u32;
-  const uint32_t args = SpillArguments(ctx, 7);
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  MovieTextNode* node = FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32);
+// UiMovie::SetText: the arguments go in r7 on. Returns the text map; a
+// caller reads it.
+MovieTextMap* game::UiMovieSetText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child,
+                                   uint32_t string_id, uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                                   uint64_t arg3) {
+  const uint32_t args = SpillArguments(g, 7, {arg0, arg1, arg2, arg3});
+  MovieTextNode* node = FindNode(movie, scene, child);
   UiMovieRequireTextNode(node);
   FormatText(g, movie, node, string_id, args);
-  ctx.r3.u64 = AddressOf(&movie->text_map);
+  return &movie->text_map;
+}
+
+extern "C" GUEST_FUNC(sub_8211C3C8) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C3C8)
+  ctx.r3.u64 =
+      AddressOf(UiMovieSetText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32,
+                               ctx.r6.u32, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64));
 }
 
 // UiMovie::SetCharText
-extern "C" REX_FUNC(sub_8211C498) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C498)
-  const uint32_t string = ctx.r6.u32;
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  MovieTextNode* node = FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32);
+void game::UiMovieSetCharText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child,
+                              uint32_t string) {
+  MovieTextNode* node = FindNode(movie, scene, child);
   UiMovieRequireTextNode(node);
   SetCharText(g, movie, node, string);
 }
 
-// UiMovie::ClearText
-extern "C" REX_FUNC(sub_8211C640) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C640)
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  ClearText(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32));
+extern "C" GUEST_FUNC(sub_8211C498) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C498)
+  UiMovieSetCharText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
 }
 
-// r6 the delay in frames, f1 the speed.
-extern "C" REX_FUNC(sub_8211C6C0) {
+// UiMovie::ClearText
+void game::UiMovieClearText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
+  ClearText(g, movie, FindNode(movie, scene, child));
+}
+
+extern "C" GUEST_FUNC(sub_8211C640) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C640)
+  UiMovieClearText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32);
+}
+
+// UiMovie::SetTextScroll: the delay in frames and the speed (f1).
+void game::UiMovieSetTextScroll(Guest& g, UiMovie* movie, int32_t scene, uint32_t child,
+                                uint32_t delay, float speed) {
+  SetScrollSpeed(g, movie, FindNode(movie, scene, child), delay, speed);
+}
+
+extern "C" GUEST_FUNC(sub_8211C6C0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C6C0)
-  const uint32_t delay = ctx.r6.u32;
-  const float speed = float(ctx.f1.f64);
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  SetScrollSpeed(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32), delay, speed);
+  UiMovieSetTextScroll(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32,
+                       float(ctx.f1.f64));
 }
 
 // UiMovie::ScrollText: returns the text map; a caller may read it.
-extern "C" REX_FUNC(sub_8211C740) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C740)
-  const uint32_t scrolling = ctx.r6.u32;
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  ScrollText(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32), scrolling);
-  ctx.r3.u64 = AddressOf(&movie->text_map);
+MovieTextMap* game::UiMovieScrollText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child,
+                                      uint32_t scrolling) {
+  ScrollText(g, movie, FindNode(movie, scene, child), scrolling);
+  return &movie->text_map;
 }
 
-// Restarts the scroll.
-extern "C" REX_FUNC(sub_8211C7C8) {
+extern "C" GUEST_FUNC(sub_8211C740) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C740)
+  ctx.r3.u64 = AddressOf(
+      UiMovieScrollText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32));
+}
+
+// UiMovie::RestartTextScroll
+void game::UiMovieRestartTextScroll(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
+  RestartScroll(g, movie, FindNode(movie, scene, child));
+}
+
+extern "C" GUEST_FUNC(sub_8211C7C8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C7C8)
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  RestartScroll(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32));
+  UiMovieRestartTextScroll(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32);
 }
 
 // UiMovie::SetNumberText
-extern "C" REX_FUNC(sub_8211C908) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C908)
-  const uint64_t value = ctx.r6.u64;
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  SetNumberText(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32), value);
+void game::UiMovieSetNumberText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child,
+                                uint64_t value) {
+  SetNumberText(g, movie, FindNode(movie, scene, child), value);
 }
 
-// UiMovie::SetNodeText: r4 a text node, r6 on its arguments.
-extern "C" REX_FUNC(sub_8211C9B0) {
+extern "C" GUEST_FUNC(sub_8211C908) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C908)
+  UiMovieSetNumberText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u64);
+}
+
+// UiMovie::SetNodeText: the arguments go in r6 on.
+void game::UiMovieSetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string_id,
+                              uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3,
+                              uint64_t arg4) {
+  const uint32_t args = SpillArguments(g, 6, {arg0, arg1, arg2, arg3, arg4});
+  MovieTextNode* text = TextNodeOf(node);
+  UiMovieRequireTextNode(text);
+  FormatText(g, movie, text, string_id, args);
+}
+
+extern "C" GUEST_FUNC(sub_8211C9B0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C9B0)
-  MovieTextNode* node = At<MovieTextNode>(ctx.r4.u32);
-  const uint32_t string_id = ctx.r5.u32;
-  const uint32_t args = SpillArguments(ctx, 6);
-  UiMovieRequireTextNode(node);
-  FormatText(g, At<UiMovie>(ctx.r3.u32), node, string_id, args);
+  UiMovieSetNodeText(g, At<UiMovie>(ctx.r3.u32), At<MovieNode>(ctx.r4.u32), ctx.r5.u32,
+                     ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64);
 }
 
 // UiMovie::SetNodeCharText
-extern "C" REX_FUNC(sub_8211CA68) {
+void game::UiMovieSetNodeCharText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
+  MovieTextNode* text = TextNodeOf(node);
+  UiMovieRequireTextNode(text);
+  SetCharText(g, movie, text, string);
+}
+
+extern "C" GUEST_FUNC(sub_8211CA68) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CA68)
-  MovieTextNode* node = At<MovieTextNode>(ctx.r4.u32);
-  UiMovieRequireTextNode(node);
-  SetCharText(g, At<UiMovie>(ctx.r3.u32), node, ctx.r5.u32);
+  UiMovieSetNodeCharText(g, At<UiMovie>(ctx.r3.u32), At<MovieNode>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // Shows the next page; 1 when there was one.
-extern "C" REX_FUNC(sub_8211CAF8) {
+extern "C" GUEST_FUNC(sub_8211CAF8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CAF8)
   ctx.r3.u64 = ShowNextPage(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Whether there's a next page.
-extern "C" REX_FUNC(sub_8211CB88) {
+extern "C" GUEST_FUNC(sub_8211CB88) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CB88)
   ctx.r3.u64 = HasMorePages(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // UiMovie::SetNodeNumberText
-extern "C" REX_FUNC(sub_8211CBE0) {
+void game::UiMovieSetNodeNumberText(Guest& g, UiMovie* movie, MovieNode* node, uint64_t value) {
+  SetNumberText(g, movie, TextNodeOf(node), value);
+}
+
+extern "C" GUEST_FUNC(sub_8211CBE0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CBE0)
-  const uint64_t value = ctx.r5.u64;
-  SetNumberText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32), value);
+  UiMovieSetNodeNumberText(g, At<UiMovie>(ctx.r3.u32), At<MovieNode>(ctx.r4.u32), ctx.r5.u64);
 }
 
 // UiMovie::SetNameText
-extern "C" REX_FUNC(sub_8211CC68) {
+extern "C" GUEST_FUNC(sub_8211CC68) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CC68)
   SetNameText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32),
               At<NameRecord>(ctx.r5.u32));
 }
 
-// UiMovie::SetNodeTextV: r6 a va_list.
-extern "C" REX_FUNC(sub_8211CDA0) {
+// UiMovie::SetNodeTextV: args a va_list.
+void game::UiMovieSetNodeTextV(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string_id,
+                               uint32_t args) {
+  FormatTextV(g, movie, TextNodeOf(node), string_id, args);
+}
+
+extern "C" GUEST_FUNC(sub_8211CDA0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CDA0)
-  FormatTextV(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
+  UiMovieSetNodeTextV(g, At<UiMovie>(ctx.r3.u32), At<MovieNode>(ctx.r4.u32), ctx.r5.u32,
+                      ctx.r6.u32);
 }
 
 // UiMovie::ClearNodeText
-extern "C" REX_FUNC(sub_8211CE18) {
+void game::UiMovieClearNodeText(Guest& g, UiMovie* movie, MovieNode* node) {
+  ClearNodeText(g, movie, TextNodeOf(node));
+}
+
+extern "C" GUEST_FUNC(sub_8211CE18) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CE18)
-  ClearNodeText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextNode>(ctx.r4.u32));
+  UiMovieClearNodeText(g, At<UiMovie>(ctx.r3.u32), At<MovieNode>(ctx.r4.u32));
 }
 
-// UiMovie::RevealText: 1 when there was a next page.
-extern "C" REX_FUNC(sub_8211DA40) {
+// UiMovie::RevealText: true when there was a next page.
+bool game::UiMovieRevealText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
+  return ShowNextPage(g, movie, FindNode(movie, scene, child));
+}
+
+extern "C" GUEST_FUNC(sub_8211DA40) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DA40)
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  ctx.r3.u64 = ShowNextPage(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32)) ? 1 : 0;
+  ctx.r3.u64 =
+      UiMovieRevealText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32) ? 1 : 0;
 }
 
-// Whether there's a next page.
-extern "C" REX_FUNC(sub_8211DA98) {
+// UiMovie::HasMoreText: whether there's a next page.
+bool game::UiMovieHasMoreText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
+  return HasMorePages(g, movie, FindNode(movie, scene, child));
+}
+
+extern "C" GUEST_FUNC(sub_8211DA98) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DA98)
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  ctx.r3.u64 = HasMorePages(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32)) ? 1 : 0;
+  ctx.r3.u64 =
+      UiMovieHasMoreText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32) ? 1 : 0;
 }
 
-// UiMovie::SetChildNameText
-extern "C" REX_FUNC(sub_8211DAF0) {
+// UiMovie::SetChildNameText: name a name record's address.
+void game::UiMovieSetChildNameText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child,
+                                   uint32_t name) {
+  SetNameText(g, movie, FindNode(movie, scene, child), At<NameRecord>(name));
+}
+
+extern "C" GUEST_FUNC(sub_8211DAF0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DAF0)
-  const NameRecord* name = At<NameRecord>(ctx.r6.u32);
-  UiMovie* movie = At<UiMovie>(ctx.r3.u32);
-  SetNameText(g, movie, FindNode(movie, int32_t(ctx.r4.u32), ctx.r5.u32), name);
+  UiMovieSetChildNameText(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
 }
 
 // --- Animations ---
 
 // UiMovie::Draw
-extern "C" REX_FUNC(sub_8211D440) {
+void game::UiMovieDraw(Guest& g, UiMovie* movie) { Draw(g, movie); }
+
+extern "C" GUEST_FUNC(sub_8211D440) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211D440)
-  Draw(g, At<UiMovie>(ctx.r3.u32));
+  UiMovieDraw(g, At<UiMovie>(ctx.r3.u32));
 }
 
-// UiMovie::Play: r5 an animation's index, r6 to r9 with_next, backwards,
-// remove_at_end and hold.
-extern "C" REX_FUNC(sub_8211DB38) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DB38)
-  if (ctx.r3.u32 != 0) {
-    hooks::IntroMovie_OnUiMovieStarted(At<UiMovie>(ctx.r3.u32)->id);
+// UiMovie::Play, with SBX's intro movie told which movie starts.
+void game::UiMoviePlay(Guest& g, UiMovie* movie, int32_t scene, int32_t animation,
+                       uint32_t with_next, uint32_t backwards, uint32_t remove_at_end,
+                       uint32_t hold) {
+  if (movie != nullptr) {
+    hooks::IntroMovie_OnUiMovieStarted(movie->id);
   }
-  Play(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32), ctx.r6.u32,
-       ctx.r7.u32, ctx.r8.u32, ctx.r9.u32);
+  Play(g, movie, scene, animation, with_next, backwards, remove_at_end, hold);
+}
+
+// r5 an animation's index, r6 to r9 with_next, backwards, remove_at_end and
+// hold.
+extern "C" GUEST_FUNC(sub_8211DB38) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DB38)
+  UiMoviePlay(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32), ctx.r6.u32,
+              ctx.r7.u32, ctx.r8.u32, ctx.r9.u32);
 }
 
 // UiMovie::LoopNamed: MoveNamedAnimation to the looping list.
-extern "C" REX_FUNC(sub_8211DFA0) {
+extern "C" GUEST_FUNC(sub_8211DFA0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DFA0)
   UiMovieMoveNamedAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), true);
 }
 
 // UiMovie::FinishNamed
-extern "C" REX_FUNC(sub_8211E0E0) {
+extern "C" GUEST_FUNC(sub_8211E0E0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E0E0)
   UiMovieFinishNamed(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32));
 }
 
 // UiMovie::Run: a jump to UiMovie::Update (sub_8211D4B8), through
 // Guest::Call for subtick's override.
-extern "C" REX_FUNC(sub_8211E378) {
+uint32_t game::UiMovieRun(Guest& g, UiMovie* movie, uint32_t draw_only) {
+  return subtick::PerFrameLogic_UpdateUiMovie(g, AddressOf(movie), draw_only);
+}
+
+extern "C" GUEST_FUNC(sub_8211E378) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E378)
-  ctx.r3.u64 = g.Call(sub_8211D4B8, ctx.r3.u32, ctx.r4.u32);
+  ctx.r3.u64 = UiMovieRun(g, At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // UiMovie::DrawQueuedText
-extern "C" REX_FUNC(sub_8211CF58) {
+extern "C" GUEST_FUNC(sub_8211CF58) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211CF58)
   DrawQueuedText(g, At<UiMovie>(ctx.r3.u32), At<MovieTextList>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // The HUD's rear-view mirror
-extern "C" REX_FUNC(sub_8211C0B8) {
+extern "C" GUEST_FUNC(sub_8211C0B8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C0B8)
   UiMovieDrawMirror(g, At<MoviePrimitive>(ctx.r3.u32));
 }
 
 // UiMovie::PlayNamed: r5 to r8 as Play's r6 to r9.
-extern "C" REX_FUNC(sub_8211DC88) {
+extern "C" GUEST_FUNC(sub_8211DC88) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DC88)
   UiMoviePlayNamed(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
                    ctx.r8.u32);
 }
 
-// UiMovie::MoveAnimation: r6 nonzero moves queue to looping list, 0 back.
-extern "C" REX_FUNC(sub_8211DDA0) {
+// UiMovie::MoveAnimation: to_looping moves it from the queue to the looping
+// list, otherwise back.
+void game::UiMovieMoveAnimation(UiMovie* movie, int32_t scene, int32_t animation, bool to_looping) {
+  MoveAnimation(movie, scene, animation, to_looping);
+}
+
+extern "C" GUEST_FUNC(sub_8211DDA0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DDA0)
-  MoveAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32),
-                ctx.r6.u32 != 0);
+  UiMovieMoveAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32),
+                       ctx.r6.u32 != 0);
 }
 
 // UiMovie::MoveNamedAnimation: r5 as MoveAnimation's r6.
-extern "C" REX_FUNC(sub_8211DEA8) {
+extern "C" GUEST_FUNC(sub_8211DEA8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DEA8)
   UiMovieMoveNamedAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32 != 0);
 }
 
 // UiMovie::Loop and Unloop: MoveAnimation to the looping list, and back.
-extern "C" REX_FUNC(sub_8211DF98) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DF98)
-  MoveAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32), true);
+void game::UiMovieLoop(UiMovie* movie, int32_t scene, int32_t animation) {
+  MoveAnimation(movie, scene, animation, true);
 }
 
-extern "C" REX_FUNC(sub_8211DFE8) {
+extern "C" GUEST_FUNC(sub_8211DF98) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DF98)
+  UiMovieLoop(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32));
+}
+
+void game::UiMovieUnloop(UiMovie* movie, int32_t scene, int32_t animation) {
+  MoveAnimation(movie, scene, animation, false);
+}
+
+extern "C" GUEST_FUNC(sub_8211DFE8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DFE8)
-  MoveAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32), false);
+  UiMovieUnloop(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32));
 }
 
 // UiMovie::UnloopNamed: MoveNamedAnimation back to the queue.
-extern "C" REX_FUNC(sub_8211DFF0) {
+extern "C" GUEST_FUNC(sub_8211DFF0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DFF0)
   UiMovieMoveNamedAnimation(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), false);
 }
 
 // UiMovie::LoopLast
-extern "C" REX_FUNC(sub_8211DFA8) {
+void game::UiMovieLoopLast(UiMovie* movie) { LoopLast(movie); }
+
+extern "C" GUEST_FUNC(sub_8211DFA8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DFA8)
-  LoopLast(At<UiMovie>(ctx.r3.u32));
+  UiMovieLoopLast(At<UiMovie>(ctx.r3.u32));
 }
 
 // UiMovie::Finish
-extern "C" REX_FUNC(sub_8211DFF8) {
+void game::UiMovieFinish(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
+  Finish(g, movie, scene, animation);
+}
+
+extern "C" GUEST_FUNC(sub_8211DFF8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211DFF8)
-  Finish(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32));
+  UiMovieFinish(g, At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32), int32_t(ctx.r5.u32));
 }
 
 // UiMovie::FinishAll
-extern "C" REX_FUNC(sub_8211E1B8) {
+extern "C" GUEST_FUNC(sub_8211E1B8) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E1B8)
   UiMovieFinishAll(g, At<UiMovie>(ctx.r3.u32));
 }
 
 // NamedAnimation::NamedAnimation
-extern "C" REX_FUNC(sub_8211D3D0) {
+NamedAnimation* game::NamedAnimationConstruct(Guest& g, NamedAnimation* named) {
+  MakeNamedAnimation(g, named);
+  return named;
+}
+
+extern "C" GUEST_FUNC(sub_8211D3D0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211D3D0)
-  const uint32_t named = ctx.r3.u32;
-  MakeNamedAnimation(g, At<NamedAnimation>(named));
-  ctx.r3.u64 = named;
+  ctx.r3.u64 = AddressOf(NamedAnimationConstruct(g, At<NamedAnimation>(ctx.r3.u32)));
 }
 
 // UiMovie::MakeNamedAnimations
-extern "C" REX_FUNC(sub_8211E538) {
+extern "C" GUEST_FUNC(sub_8211E538) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E538)
   MakeNamedAnimations(g, At<UiMovie>(ctx.r3.u32), At<MovieGroup>(ctx.r4.u32));
 }
 
 // NamedAnimation::Assign
-extern "C" REX_FUNC(sub_8211E4D8) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E4D8)
-  const uint32_t to_address = ctx.r3.u32;
-  NamedAnimation* to = At<NamedAnimation>(to_address);
-  const NamedAnimation* from = At<NamedAnimation>(ctx.r4.u32);
-  g.Call(sub_820917E8, to, from, 0u, -1);
+NamedAnimation* game::NamedAnimationAssign(Guest& g, NamedAnimation* to,
+                                           const NamedAnimation* from) {
+  game::StringAssignFrom(g, &to->name, const_cast<String*>(&from->name), 0u, 0xFFFFFFFFu);
   to->scene = from->scene;
   to->animation = from->animation;
-  ctx.r3.u64 = to_address;
+  return to;
+}
+
+extern "C" GUEST_FUNC(sub_8211E4D8) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E4D8)
+  ctx.r3.u64 = AddressOf(
+      NamedAnimationAssign(g, At<NamedAnimation>(ctx.r3.u32), At<NamedAnimation>(ctx.r4.u32)));
 }
 
 // --- The movie table ---
 
 // UiMovies::IsLoaded
-extern "C" REX_FUNC(sub_8211C068) {
+extern "C" GUEST_FUNC(sub_8211C068) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C068)
   ctx.r3.u64 = UiMoviesIsLoaded(ctx.r3.u32) ? 1 : 0;
 }
 
 // The table set: r4 and r5 point at the key and value.
-extern "C" REX_FUNC(sub_8211C338) {
+extern "C" GUEST_FUNC(sub_8211C338) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211C338)
   SetMoviePair(g, At<MoviePairs>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32), *At<u32_be>(ctx.r5.u32));
 }
 
 // UiMovie::~UiMovie
-extern "C" REX_FUNC(sub_8211E320) {
+extern "C" GUEST_FUNC(sub_8211E320) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E320)
   UiMovieDestruct(g, At<UiMovie>(ctx.r3.u32));
 }
 
 // UiMovies::Delete
-extern "C" REX_FUNC(sub_8211E418) {
+extern "C" GUEST_FUNC(sub_8211E418) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E418)
   UiMoviesDelete(g, ctx.r3.u32);
 }
 
 // UiMovies::DeleteAll, and the jump to it (sub_8211E530).
-extern "C" REX_FUNC(sub_8211E488) {
+extern "C" GUEST_FUNC(sub_8211E488) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E488)
   DeleteAllMovies(g);
 }
 
-extern "C" REX_FUNC(sub_8211E530) {
+void game::UiMoviesDeleteAll(Guest& g) { DeleteAllMovies(g); }
+
+extern "C" GUEST_FUNC(sub_8211E530) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E530)
-  DeleteAllMovies(g);
+  UiMoviesDeleteAll(g);
 }
 
 // UiMovie::OnLoaded: r4 the archive, r6 the movie.
-extern "C" REX_FUNC(sub_8211E6C0) {
+extern "C" GUEST_FUNC(sub_8211E6C0) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E6C0)
   OnLoaded(g, ctx.r4.u32, At<UiMovie>(ctx.r6.u32));
 }
 
-// TickerText::Offset (r3 the movie, r4 the draw; f1 back) and Step (r3 the
-// movie, r4 the text id), called from subtick's wrappers
-// (src/subtick/per_frame_logic.cpp).
-void hooks::NativeUiMovies_TickerOffset(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8211B9D0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.fpscr.disableFlushMode();
-  const float x = TickerTextOffset(g, At<UiMovie>(ctx.r3.u32), At<UiMovieTextDraw>(ctx.r4.u32));
-  ctx.f1.f64 = double(x);
-}
-
-void hooks::NativeUiMovies_TickerStep(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8211BB10(ctx, base);
-    return;
-  }
-  TickerTextStep(At<UiMovie>(ctx.r3.u32), int32_t(ctx.r4.u32));
-}
-
 // UiMovie::Load
-extern "C" REX_FUNC(sub_8211E958) {
+extern "C" GUEST_FUNC(sub_8211E958) {
   SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E958)
   UiMovieLoad(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // UiMovies::Open
-extern "C" REX_FUNC(sub_8211E9C8) {
-  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E9C8)
-  const uint32_t id = ctx.r3.u32;
-  const uint32_t asset = ctx.r4.u32;
+bool game::UiMoviesOpen(Guest& g, uint32_t id, uint32_t asset) {
   const bool opened = OpenMovie(g, id, asset);
   if (opened) {
     hooks::IntroMovie_OnUiMovieOpened(id, asset);
   }
-  ctx.r3.u64 = opened ? 1 : 0;
+  return opened;
+}
+
+extern "C" GUEST_FUNC(sub_8211E9C8) {
+  SBX_UI_MOVIE_TEXT_FALLBACK(sub_8211E9C8)
+  ctx.r3.u64 = UiMoviesOpen(g, ctx.r3.u32, ctx.r4.u32) ? 1 : 0;
 }

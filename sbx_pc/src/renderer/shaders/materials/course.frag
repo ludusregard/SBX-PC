@@ -5,7 +5,7 @@
 //   ENV_CUBE      cubetx0 reflection by MatParam.y, masked by tx1's alpha
 //   POINT_LIGHTS  course point lights, diffuse only, added to the shade
 //   STREAM_NORMAL_REG  without NORMAL_REG: the mesh normal model.vert passes
-//                 through, unread by the game's shader; AO normals only
+//                 through, unread by the game's shader; not used (see the end)
 #include "common.glsl"
 
 // passes_state.h's ShaderFamily, read from the SPIR-V.
@@ -83,6 +83,10 @@ void main() {
 #ifdef NORMAL_REG
   write_normal(v_normal.xyz);
 #elif defined(STREAM_NORMAL_REG)
-  write_normal(v_stream_normal.xyz);
+  // No normal from the stream (the AO takes the depth's): the game's unlit
+  // shaders never read these meshes' normals, and some are smooth-shaded
+  // boxes (the test course's windowed buildings) whose corner normals make
+  // the AO shade whole faces. The distance is still written.
+  write_normal(vec3(0.0));
 #endif
 }

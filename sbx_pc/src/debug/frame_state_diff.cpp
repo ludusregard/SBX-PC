@@ -1,8 +1,14 @@
 #include "debug/frame_state_diff.h"
 
 #include "base/settings.h"
+#include "game/app.h"
+#include "game/cameras.h"
+#include "game/course_scenery.h"
+#include "game/guest_types.h"
+#include "game/post_effect_objects.h"
+#include "game/scene.h"
+#include "game/screen_objects.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "subtick/game_messages.h"
 #include "base/log.h"
 
@@ -410,50 +416,152 @@ void FrameStateDiff_After(uint8_t* base, const char* kind, uint32_t id) {
 
 // TickHandler::Invoke (sub_8209A1C0): r3 = the app, r4 = the handler (vtable
 // slot 1 is its tick; the target at +8).
-extern "C" REX_FUNC(sub_8209A1C0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_8209A1C0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  const uint32_t loop = ctx.r3.u32;
+  const uint32_t handler = ctx.r4.u32;
   if (!SBX_GET(find_per_frame_state)) {
-    hooks::NativeFramework_TickHandlerInvoke(ctx, base);
+    game::app::TickHandlerInvoke(g, loop, handler);
     return;
   }
-  uint32_t target = guest::LoadU32(base, ctx.r4.u32 + 8);
+  uint32_t target = guest::LoadU32(base, handler + 8);
   debug::FrameStateDiff_Before(base);
-  hooks::NativeFramework_TickHandlerInvoke(ctx, base);
+  game::app::TickHandlerInvoke(g, loop, handler);
   debug::FrameStateDiff_After(base, "tick handler", target);
 }
 
-// Race::DrawStep's parts (called by sub_82159540), wrapped to name which one
-// advances watched state: the cars' draws, camera passes and CarScene::Update.
-#define SBX_FRAME_STATE_WRAP_NATIVE(address, native)                   \
-  extern "C" REX_FUNC(sub_##address) {                                 \
-    REX_FUNC_PROLOGUE();                                               \
-    if (!SBX_GET(find_per_frame_state)) {                              \
-      hooks::native(ctx, base);                                        \
-      return;                                                          \
-    }                                                                  \
-    debug::FrameStateDiff_Before(base);                                \
-    hooks::native(ctx, base);                                          \
-    debug::FrameStateDiff_After(base, "draw step part", 0x##address);  \
-  }
-SBX_FRAME_STATE_WRAP_NATIVE(820C5BA0, NativeScene_DrawObjects)  // draws the cars
-SBX_FRAME_STATE_WRAP_NATIVE(820A0B40, NativeCameras_Disable)  // per camera pass
-SBX_FRAME_STATE_WRAP_NATIVE(820AA160, NativeCameras_EnableForView)
-SBX_FRAME_STATE_WRAP_NATIVE(8209F998, NativeCameras_RecordBegins)
-SBX_FRAME_STATE_WRAP_NATIVE(8209F9F8, NativeCameras_RecordEnds)
-SBX_FRAME_STATE_WRAP_NATIVE(820C93A8, NativeScene_CarSceneUpdate)
-SBX_FRAME_STATE_WRAP_NATIVE(8212F5D8, NativeScreenObjects_Record)
-SBX_FRAME_STATE_WRAP_NATIVE(82132438, NativePostEffects_Record)
-SBX_FRAME_STATE_WRAP_NATIVE(821325C0, NativePostEffects_Get)
-#undef SBX_FRAME_STATE_WRAP_NATIVE
+namespace {
 
-// Scenery::Draw (sub_820F5F48), native.
-extern "C" REX_FUNC(sub_820F5F48) {
-  REX_FUNC_PROLOGUE();
+// A draw step part's native code, compared around when the setting is on (as
+// the adapters above).
+template <typename Run>
+void WatchDrawStepPart(uint8_t* base, uint32_t address, Run run) {
   if (!SBX_GET(find_per_frame_state)) {
-    hooks::NativeCourseScenery_Draw(ctx, base);
+    run();
     return;
   }
   debug::FrameStateDiff_Before(base);
-  hooks::NativeCourseScenery_Draw(ctx, base);
-  debug::FrameStateDiff_After(base, "draw step part", 0x820F5F48);
+  run();
+  debug::FrameStateDiff_After(base, "draw step part", address);
+}
+
+}  // namespace
+
+// Race::DrawStep's parts, wrapped to name which one advances watched state;
+// native callers come here as the adapters do. CameraPasses::EnableForView
+// (sub_820AA160) and ::RecordBegins (sub_8209F998), CarScene::Update
+// (sub_820C93A8).
+void debug::FrameStateDiff_EnableCameraPassesForView(guest::Guest& g) {
+  WatchDrawStepPart(g.base, 0x820AA160, [] { game::CameraPassesEnableForView(); });
+}
+
+void debug::FrameStateDiff_RecordCameraPassBegins(guest::Guest& g) {
+  WatchDrawStepPart(g.base, 0x8209F998, [&] { game::CameraPassesRecordBegins(g); });
+}
+
+void debug::FrameStateDiff_UpdateCarScene(guest::Guest& g) {
+  WatchDrawStepPart(g.base, 0x820C93A8, [&] { game::CarSceneUpdate(g); });
+}
+
+extern "C" GUEST_FUNC(sub_820AA160) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::FrameStateDiff_EnableCameraPassesForView(g);
+}
+
+extern "C" GUEST_FUNC(sub_8209F998) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::FrameStateDiff_RecordCameraPassBegins(g);
+}
+
+extern "C" GUEST_FUNC(sub_820C93A8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::FrameStateDiff_UpdateCarScene(g);
+}
+
+// CarScene::DrawObjects (draws the cars): `view` 0, or the mirror's. Returns
+// what the original leaves in r3.
+uint32_t debug::FrameStateDiff_DrawCarScene(guest::Guest& g, uint32_t scene, uint32_t view) {
+  uint32_t result = 0;
+  WatchDrawStepPart(g.base, 0x820C5BA0, [&] {
+    result = game::CarSceneDrawObjects(g, guest::At<game::CarScene>(scene),
+                                       guest::At<game::Matrix>(view));
+  });
+  return result;
+}
+
+extern "C" GUEST_FUNC(sub_820C5BA0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = debug::FrameStateDiff_DrawCarScene(g, ctx.r3.u32, ctx.r4.u32);
+}
+
+// PostEffects::Record
+void debug::FrameStateDiff_RecordPostEffects(guest::Guest& g) {
+  WatchDrawStepPart(g.base, 0x82132438, [&] { game::PostEffectsRecord(g); });
+}
+
+extern "C" GUEST_FUNC(sub_82132438) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::FrameStateDiff_RecordPostEffects(g);
+}
+
+void debug::RecordScreenObject(guest::Guest& g, uint32_t object) {
+  WatchDrawStepPart(g.base, 0x8212F5D8,
+                    [&] { game::ScreenObjectRecord(g, guest::At<game::ScreenObject>(object)); });
+}
+
+uint32_t debug::GetPostEffect(guest::Guest& g, uint32_t number) {
+  uint32_t effect = 0;
+  WatchDrawStepPart(g.base, 0x821325C0, [&] { effect = game::PostEffectsGet(number); });
+  return effect;
+}
+
+extern "C" GUEST_FUNC(sub_8212F5D8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::RecordScreenObject(g, ctx.r3.u32);
+}
+
+extern "C" GUEST_FUNC(sub_821325C0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = debug::GetPostEffect(g, ctx.r3.u32);
+}
+
+// CameraPass::Disable (sub_820A0B40), per camera pass.
+void debug::CameraPassDisable(guest::Guest& g, game::CameraPass* pass) {
+  WatchDrawStepPart(g.base, 0x820A0B40, [&] { game::CameraPassDisable(pass); });
+}
+
+extern "C" GUEST_FUNC(sub_820A0B40) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::CameraPassDisable(g, guest::At<game::CameraPass>(ctx.r3.u32));
+}
+
+// CameraPasses::RecordEnds (sub_8209F9F8)
+void debug::CameraPassesRecordEnds(guest::Guest& g) {
+  WatchDrawStepPart(g.base, 0x8209F9F8, [&] { game::CameraPassesRecordEnds(g); });
+}
+
+extern "C" GUEST_FUNC(sub_8209F9F8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::CameraPassesRecordEnds(g);
+}
+
+// Scenery::Draw (sub_820F5F48), native.
+void debug::SceneryDraw(guest::Guest& g, game::SceneryManager* manager) {
+  WatchDrawStepPart(g.base, 0x820F5F48, [&] { game::SceneryDraw(g, manager); });
+}
+
+extern "C" GUEST_FUNC(sub_820F5F48) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  debug::SceneryDraw(g, guest::At<game::SceneryManager>(ctx.r3.u32));
 }

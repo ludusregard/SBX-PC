@@ -1,5 +1,5 @@
 // The rival list (the build screen, TXR_MenuRivalList) and the UI movie text
-// helpers only it uses (--native_car_screens). Its data is car_makers.h's
+// helpers only it uses. Its data is car_makers.h's
 // RivalListScreen.
 
 #pragma once

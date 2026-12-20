@@ -1,6 +1,6 @@
 // The system library's calls the game makes for system services (notification
 // listeners, the system screens, achievements, the console's video region),
-// answered by SBX's own services (src/system/) under --native_system.
+// answered by SBX's own services (src/system/).
 
 #pragma once
 
@@ -71,8 +71,6 @@ void LaunchNewImage(uint32_t name, uint32_t flags);
 // completes at once.
 uint32_t WriteAchievements(guest::Guest& g, uint32_t count, const AchievementUnlock* unlocks,
                            OverlappedRecord* request);
-// Whether a PAL console at 50 Hz must refuse the game (the boot's check).
-bool CheckPal50();
 
 // The request completed with success, as the system completes one at once.
 void CompleteRequest(guest::Guest& g, OverlappedRecord* request);

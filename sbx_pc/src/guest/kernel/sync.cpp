@@ -1,4 +1,4 @@
-// SBX's kernel sync (--sbx_kernel_sync, sync.h).
+// SBX's kernel sync (sync.h).
 
 #include "guest/kernel/sync.h"
 
@@ -20,9 +20,6 @@
 namespace guest::kernel {
 
 namespace {
-
-// The interrupt level spin locks raise to.
-constexpr uint8_t kDispatchLevel = 2;
 
 std::condition_variable& Signalled() {
   static std::condition_variable signalled;
@@ -102,11 +99,9 @@ bool IsSyncObject(uint32_t object) {
     case kNotificationEvent:
     case kSynchronizationEvent:
     case kSemaphoreObject: return true;
-    case kThreadObject: return threads::On() && threads::FromObject(object) != nullptr;
-    // Only SBX's timers have an object in guest memory (ReXGlue's are host
-    // timers).
+    case kThreadObject: return threads::FromObject(object) != nullptr;
     case kNotificationTimer:
-    case kSynchronizationTimer: return Answers(Group::kHandles);
+    case kSynchronizationTimer: return true;
     default: return false;
   }
 }
@@ -208,20 +203,19 @@ uint32_t ReleaseSemaphore(uint32_t semaphore, int32_t adjustment, uint32_t calle
   return uint32_t(previous);
 }
 
-uint8_t RaiseInterruptLevel(const PPCContext& ctx, uint8_t level) {
-  game::ProcessorBlock* processor = CurrentProcessor(ctx);
+uint8_t RaiseInterruptLevel(game::ProcessorBlock* processor, uint8_t level) {
   const uint8_t previous = processor->interrupt_level;
   processor->interrupt_level = level;
   return previous;
 }
 
-void LowerInterruptLevel(const PPCContext& ctx, uint8_t level) {
-  CurrentProcessor(ctx)->interrupt_level = level;
+void LowerInterruptLevel(game::ProcessorBlock* processor, uint8_t level) {
+  processor->interrupt_level = level;
 }
 
-void AcquireSpinLock(const PPCContext& ctx, uint32_t lock) {
+void AcquireSpinLock(game::ProcessorBlock* processor, uint32_t lock) {
   std::atomic_ref<uint32_t> owner(At<u32_be>(lock)->raw);
-  const uint32_t self = std::byteswap(ctx.r13.u32);
+  const uint32_t self = std::byteswap(AddressOf(processor));
   uint32_t free = 0;
   while (!owner.compare_exchange_weak(free, self)) {
     free = 0;
@@ -229,14 +223,28 @@ void AcquireSpinLock(const PPCContext& ctx, uint32_t lock) {
   }
 }
 
-bool TryToAcquireSpinLock(const PPCContext& ctx, uint32_t lock) {
+bool TryToAcquireSpinLock(game::ProcessorBlock* processor, uint32_t lock) {
   std::atomic_ref<uint32_t> owner(At<u32_be>(lock)->raw);
   uint32_t free = 0;
-  return owner.compare_exchange_strong(free, std::byteswap(ctx.r13.u32));
+  return owner.compare_exchange_strong(free, std::byteswap(AddressOf(processor)));
 }
 
 void ReleaseSpinLock(uint32_t lock) {
   std::atomic_ref<uint32_t>(At<u32_be>(lock)->raw).store(0, std::memory_order_release);
+}
+
+uint8_t AcquireSpinLockAtDispatchLevel(game::ProcessorBlock* processor, uint32_t lock) {
+  const uint8_t previous = RaiseInterruptLevel(processor, kDispatchLevel);
+  AcquireSpinLock(processor, lock);
+  return previous;
+}
+
+void ReleaseSpinLockToLevel(game::ProcessorBlock* processor, uint32_t lock,
+                            uint32_t previous_level) {
+  ReleaseSpinLock(lock);
+  if (previous_level < kDispatchLevel) {
+    LowerInterruptLevel(processor, uint8_t(previous_level));
+  }
 }
 
 void InitializeCriticalSection(uint32_t section) {
@@ -249,9 +257,9 @@ void InitializeCriticalSection(uint32_t section) {
   object->owner = 0;
 }
 
-void EnterCriticalSection(const PPCContext& ctx, uint32_t section) {
+void EnterCriticalSection(game::ProcessorBlock* processor, uint32_t section) {
   CriticalSection* object = At<CriticalSection>(section);
-  const uint32_t thread = CurrentThread(ctx);
+  const uint32_t thread = processor->current_thread.address;
   if (object->owner == thread) {
     AtomicAdd(object->lock_count, 1);
     object->recursion_count += 1;
@@ -271,9 +279,9 @@ void EnterCriticalSection(const PPCContext& ctx, uint32_t section) {
   object->recursion_count = 1;
 }
 
-bool TryToEnterCriticalSection(const PPCContext& ctx, uint32_t section) {
+bool TryToEnterCriticalSection(game::ProcessorBlock* processor, uint32_t section) {
   CriticalSection* object = At<CriticalSection>(section);
-  const uint32_t thread = CurrentThread(ctx);
+  const uint32_t thread = processor->current_thread.address;
   if (AtomicReplace(object->lock_count, -1, 0)) {
     object->owner = thread;
     object->recursion_count = 1;
@@ -287,7 +295,7 @@ bool TryToEnterCriticalSection(const PPCContext& ctx, uint32_t section) {
   return false;
 }
 
-void LeaveCriticalSection(const PPCContext&, uint32_t section) {
+void LeaveCriticalSection(uint32_t section) {
   CriticalSection* object = At<CriticalSection>(section);
   object->recursion_count -= 1;
   if (object->recursion_count != 0) {
@@ -301,9 +309,9 @@ void LeaveCriticalSection(const PPCContext&, uint32_t section) {
   }
 }
 
-// Alertable waits on SBX's objects from a thread ReXGlue made can't run
-// ReXGlue's queued calls; nothing in SBX makes one, so the first is logged and
-// the wait goes on unalertable. On SBX's own threads they're alertable.
+// An alertable wait from a thread SBX didn't make (nothing in SBX makes one)
+// has no queued calls to run: the first is logged and the wait goes on
+// unalertable. On SBX's own threads they're alertable.
 bool AlertableWait(const char* import, uint32_t alertable) {
   if (alertable == 0) {
     return false;
@@ -315,30 +323,6 @@ bool AlertableWait(const char* import, uint32_t alertable) {
   if (!noted.exchange(true)) {
     SBX_LOG_WARN("kernel: alertable {} on an SBX object: waited without queued calls", import);
   }
-  return false;
-}
-
-// ReXGlue's wait on its own object from one of SBX's threads: ReXGlue can't run
-// this thread's queued calls (its alertable path wants its own thread), so the
-// calls already queued run first and ReXGlue's wait isn't alertable. `alertable`
-// is the import's alertable register; true when the calls ran (the answer is
-// STATUS_USER_APC).
-bool PrepareSdkWait(PPCRegister& alertable, const char* import) {
-  threads::Thread* self = threads::Current();
-  if (self == nullptr || alertable.u32 == 0) {
-    return false;
-  }
-  if (threads::HasUserCalls(*self)) {
-    threads::RunUserCalls(*self);
-    return true;
-  }
-  static std::atomic<bool> noted{false};
-  if (!noted.exchange(true)) {
-    SBX_LOG_WARN("kernel: alertable {} on a ReXGlue object from an SBX thread: waited without "
-                 "queued calls",
-                 import);
-  }
-  alertable.u64 = 0;
   return false;
 }
 
@@ -373,165 +357,42 @@ uint32_t Delay(int64_t interval, bool alertable) {
 
 namespace {
 
-// --- The imports: arguments from the guest registers, answers in r3 ---
-
 int64_t TimeoutAt(uint32_t address) { return int64_t(uint64_t(*At<be<uint64_t>>(address))); }
 
-// KeWaitForSingleObject (object, reason, mode, alertable, timeout*).
-void AnswerWaitForSingleObject(PPCContext& ctx, uint8_t* base) {
-  const uint32_t object = ctx.r3.u32;
-  if (!IsSyncObject(object)) {
-    // One of ReXGlue's threads (or another object of its).
-    if (PrepareSdkWait(ctx.r6, "KeWaitForSingleObject")) {
-      ctx.r3.u64 = kStatusUserApc;
-      return;
-    }
-    static constinit SdkImport sdk{"KeWaitForSingleObject"};
-    sdk.Get()(ctx, base);
-    return;
+}  // namespace
+
+uint32_t DelayThread(uint32_t alertable, uint32_t interval_address, uint32_t caller) {
+  if (alertable != 0 && threads::Current() == nullptr) {
+    Unanswered("KeDelayExecutionThread", caller);
   }
-  const bool alertable = AlertableWait("KeWaitForSingleObject", ctx.r6.u32);
-  const uint32_t timeout_address = ctx.r7.u32;
-  const int64_t timeout = timeout_address ? TimeoutAt(timeout_address) : 0;
-  ctx.r3.u64 = WaitForObjects(&object, 1, true, timeout_address ? &timeout : nullptr, alertable);
+  return Delay(TimeoutAt(interval_address), alertable != 0);
 }
 
-// KeWaitForMultipleObjects (count, objects, wait type (1 any), reason, mode,
-// alertable, timeout*, wait blocks).
-void AnswerWaitForMultipleObjects(PPCContext& ctx, uint8_t* base) {
-  const uint32_t count = ctx.r3.u32;
-  std::vector<uint32_t> objects(count);
+uint32_t WaitForObject(uint32_t object, uint32_t alertable, uint32_t timeout_address,
+                       uint32_t caller) {
+  if (!IsSyncObject(object)) {
+    Unanswered("KeWaitForSingleObject", caller);
+  }
+  const bool alertable_wait = AlertableWait("KeWaitForSingleObject", alertable);
+  const int64_t timeout = timeout_address ? TimeoutAt(timeout_address) : 0;
+  return WaitForObjects(&object, 1, true, timeout_address ? &timeout : nullptr, alertable_wait);
+}
+
+uint32_t WaitForObjectList(uint32_t count, uint32_t objects, bool wait_any, uint32_t alertable,
+                           uint32_t timeout_address, uint32_t caller) {
+  std::vector<uint32_t> list(count);
   uint32_t ours = 0;
   for (uint32_t i = 0; i < count; ++i) {
-    objects[i] = *At<u32_be>(ctx.r4.u32 + 4 * i);
-    ours += IsSyncObject(objects[i]) ? 1 : 0;
-  }
-  if (ours == 0) {
-    if (PrepareSdkWait(ctx.r8, "KeWaitForMultipleObjects")) {
-      ctx.r3.u64 = kStatusUserApc;
-      return;
-    }
-    static constinit SdkImport sdk{"KeWaitForMultipleObjects"};
-    sdk.Get()(ctx, base);
-    return;
+    list[i] = *At<u32_be>(objects + 4 * i);
+    ours += IsSyncObject(list[i]) ? 1 : 0;
   }
   if (ours != count) {
-    SBX_LOG_ERROR("kernel: KeWaitForMultipleObjects from 0x{:08X} mixes SBX's objects with "
-                  "ReXGlue's threads; the game can't go on",
-                  uint32_t(ctx.lr));
-    std::abort();
+    Unanswered("KeWaitForMultipleObjects", caller);
   }
-  const bool alertable = AlertableWait("KeWaitForMultipleObjects", ctx.r8.u32);
-  const uint32_t timeout_address = ctx.r9.u32;
+  const bool alertable_wait = AlertableWait("KeWaitForMultipleObjects", alertable);
   const int64_t timeout = timeout_address ? TimeoutAt(timeout_address) : 0;
-  ctx.r3.u64 = WaitForObjects(objects.data(), count, ctx.r5.u32 != 0,
-                              timeout_address ? &timeout : nullptr, alertable);
+  return WaitForObjects(list.data(), count, wait_any, timeout_address ? &timeout : nullptr,
+                        alertable_wait);
 }
 
-// KeSetEvent (event, increment, wait), KeResetEvent (event).
-void AnswerSetEvent(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = SetEvent(ctx.r3.u32); }
-void AnswerResetEvent(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = ResetEvent(ctx.r3.u32); }
-
-// KeInitializeSemaphore (semaphore, count, limit).
-void AnswerInitializeSemaphore(PPCContext& ctx, uint8_t*) {
-  InitializeSemaphore(ctx.r3.u32, int32_t(ctx.r4.u32), int32_t(ctx.r5.u32));
-}
-
-// KeReleaseSemaphore (semaphore, increment, adjustment, wait).
-void AnswerReleaseSemaphore(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = ReleaseSemaphore(ctx.r3.u32, int32_t(ctx.r5.u32), uint32_t(ctx.lr));
-}
-
-// KeRaiseIrqlToDpcLevel (), KfLowerIrql (level).
-void AnswerRaiseIrqlToDpcLevel(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = RaiseInterruptLevel(ctx, kDispatchLevel);
-}
-void AnswerLowerIrql(PPCContext& ctx, uint8_t*) { LowerInterruptLevel(ctx, uint8_t(ctx.r3.u32)); }
-
-// KfAcquireSpinLock (lock): raises to the dispatch level; the previous level.
-void AnswerKfAcquireSpinLock(PPCContext& ctx, uint8_t*) {
-  const uint8_t previous = RaiseInterruptLevel(ctx, kDispatchLevel);
-  AcquireSpinLock(ctx, ctx.r3.u32);
-  ctx.r3.u64 = previous;
-}
-
-// KfReleaseSpinLock (lock, previous level).
-void AnswerKfReleaseSpinLock(PPCContext& ctx, uint8_t*) {
-  ReleaseSpinLock(ctx.r3.u32);
-  const uint32_t previous = ctx.r4.u32;
-  if (previous < kDispatchLevel) {
-    LowerInterruptLevel(ctx, uint8_t(previous));
-  }
-}
-
-// KeAcquireSpinLockAtRaisedIrql, KeTryToAcquireSpinLockAtRaisedIrql (1 when
-// taken), KeReleaseSpinLockFromRaisedIrql (lock).
-void AnswerAcquireSpinLockAtRaisedIrql(PPCContext& ctx, uint8_t*) {
-  AcquireSpinLock(ctx, ctx.r3.u32);
-}
-void AnswerTryToAcquireSpinLockAtRaisedIrql(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = TryToAcquireSpinLock(ctx, ctx.r3.u32) ? 1 : 0;
-}
-void AnswerReleaseSpinLockFromRaisedIrql(PPCContext& ctx, uint8_t*) {
-  ReleaseSpinLock(ctx.r3.u32);
-}
-
-// The critical section calls (section).
-void AnswerInitializeCriticalSection(PPCContext& ctx, uint8_t*) {
-  InitializeCriticalSection(ctx.r3.u32);
-}
-void AnswerEnterCriticalSection(PPCContext& ctx, uint8_t*) {
-  EnterCriticalSection(ctx, ctx.r3.u32);
-}
-void AnswerTryEnterCriticalSection(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = TryToEnterCriticalSection(ctx, ctx.r3.u32) ? 1 : 0;
-}
-void AnswerLeaveCriticalSection(PPCContext& ctx, uint8_t*) {
-  LeaveCriticalSection(ctx, ctx.r3.u32);
-}
-
-// KeDelayExecutionThread (mode, alertable, interval*). An alertable delay
-// runs the thread's queued calls: SBX's on SBX's threads, else ReXGlue's.
-void AnswerDelayExecutionThread(PPCContext& ctx, uint8_t* base) {
-  const bool alertable = ctx.r4.u32 != 0;
-  if (alertable && threads::Current() == nullptr) {
-    static constinit SdkImport sdk{"KeDelayExecutionThread"};
-    sdk.Get()(ctx, base);
-    return;
-  }
-  ctx.r3.u64 = Delay(TimeoutAt(ctx.r5.u32), alertable);
-}
-
-}  // namespace
 }  // namespace guest::kernel
-
-using guest::kernel::Group;
-
-SBX_KERNEL_IMPORT(KeWaitForSingleObject, Group::kSync,
-                  guest::kernel::AnswerWaitForSingleObject)
-SBX_KERNEL_IMPORT(KeWaitForMultipleObjects, Group::kSync,
-                  guest::kernel::AnswerWaitForMultipleObjects)
-SBX_KERNEL_IMPORT(KeSetEvent, Group::kSync, guest::kernel::AnswerSetEvent)
-SBX_KERNEL_IMPORT(KeResetEvent, Group::kSync, guest::kernel::AnswerResetEvent)
-SBX_KERNEL_IMPORT(KeInitializeSemaphore, Group::kSync, guest::kernel::AnswerInitializeSemaphore)
-SBX_KERNEL_IMPORT(KeReleaseSemaphore, Group::kSync, guest::kernel::AnswerReleaseSemaphore)
-SBX_KERNEL_IMPORT(KeRaiseIrqlToDpcLevel, Group::kSync, guest::kernel::AnswerRaiseIrqlToDpcLevel)
-SBX_KERNEL_IMPORT(KfLowerIrql, Group::kSync, guest::kernel::AnswerLowerIrql)
-SBX_KERNEL_IMPORT(KfAcquireSpinLock, Group::kSync, guest::kernel::AnswerKfAcquireSpinLock)
-SBX_KERNEL_IMPORT(KfReleaseSpinLock, Group::kSync, guest::kernel::AnswerKfReleaseSpinLock)
-SBX_KERNEL_IMPORT(KeAcquireSpinLockAtRaisedIrql, Group::kSync,
-                  guest::kernel::AnswerAcquireSpinLockAtRaisedIrql)
-SBX_KERNEL_IMPORT(KeTryToAcquireSpinLockAtRaisedIrql, Group::kSync,
-                  guest::kernel::AnswerTryToAcquireSpinLockAtRaisedIrql)
-SBX_KERNEL_IMPORT(KeReleaseSpinLockFromRaisedIrql, Group::kSync,
-                  guest::kernel::AnswerReleaseSpinLockFromRaisedIrql)
-SBX_KERNEL_IMPORT(RtlInitializeCriticalSection, Group::kSync,
-                  guest::kernel::AnswerInitializeCriticalSection)
-SBX_KERNEL_IMPORT(RtlEnterCriticalSection, Group::kSync,
-                  guest::kernel::AnswerEnterCriticalSection)
-SBX_KERNEL_IMPORT(RtlTryEnterCriticalSection, Group::kSync,
-                  guest::kernel::AnswerTryEnterCriticalSection)
-SBX_KERNEL_IMPORT(RtlLeaveCriticalSection, Group::kSync,
-                  guest::kernel::AnswerLeaveCriticalSection)
-SBX_KERNEL_IMPORT(KeDelayExecutionThread, Group::kSync,
-                  guest::kernel::AnswerDelayExecutionThread)

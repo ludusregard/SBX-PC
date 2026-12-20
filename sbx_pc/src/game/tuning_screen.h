@@ -1,4 +1,4 @@
-// The tuning shop screen (--native_tuning_screen): its machine's handlers and the
+// The tuning shop screen: its machine's handlers and the
 // helpers its menus share. The screen object is car_makers.h's TuningScreen.
 
 #pragma once
@@ -106,8 +106,28 @@ void ApplyDecalWord(guest::Guest& g, TuningScreen* screen);
 bool RefreshTuningScreen(guest::Guest& g, TuningScreen* screen);
 // TuningMachine::StickerDialogNo (sub_821F5CA8): the sticker editor's questions answered no.
 void StickerDialogNo(guest::Guest& g, TuningScreen* screen);
+// TuningScreen::SetLightKind1Bar (sub_821E9370) and SetPaintGradients
+// (sub_821E7990; tuning_menu_pages.cpp).
+void SetLightKind1Bar(TuningScreen* screen);
+void SetPaintGradients(guest::Guest& g, TuningScreen* screen);
+// TuningScreen::ShowStickerPicker (sub_821F9CA0; sticker_editor.cpp)
+void ShowStickerPicker(guest::Guest& g, TuningScreen* screen, bool show);
 
 // The selected garage car.
 SavedCar& TuningGarageCar(const TuningScreen* screen);
+// WheelShop::MaxInchUp (sub_821ED5D8; wrapped by src/hooks/cut_car_wheels.cpp):
+// the inches the wheel shop offers for the garage's car shown.
+uint32_t WheelShopMaxInchUp(const TuningScreen* screen);
+
+// The tuning interior page's meter marks for a car (InteriorMarks, by car id;
+// game/table_refs.h): seven (x, y) pairs.
+struct InteriorMarks {
+  struct Mark {
+    i32_be x;
+    i32_be y;
+  };
+  Mark marks[7];
+};
+GUEST_SIZE(InteriorMarks, 56);
 
 }  // namespace game

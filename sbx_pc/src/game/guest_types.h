@@ -19,7 +19,7 @@ inline uint8_t* memory_base = nullptr;
 
 inline uint8_t* Host(uint32_t address) {
   uint8_t* base = memory_base;
-  return REX_RAW_ADDR(address);
+  return GUEST_RAW_ADDR(address);
 }
 
 // A big-endian field. A copy from another be<T> keeps the bits as they are.
@@ -113,7 +113,7 @@ struct Guest {
   template <typename... Args>
   uint32_t CallAddress(uint32_t address, Args... args) {
     SetArguments(args...);
-    REX_CALL_INDIRECT_FUNC(address);
+    GUEST_CALL_INDIRECT(address);
     return ctx.r3.u32;
   }
 

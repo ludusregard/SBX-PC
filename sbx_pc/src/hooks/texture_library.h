@@ -9,6 +9,13 @@
 #include <string>
 #include <vector>
 
+namespace guest {
+struct Guest;
+}
+namespace game {
+struct XPR;
+}
+
 namespace texture_library {
 
 // Each 2D texture's content hash, of the XPR2 as stored (big-endian, from the
@@ -34,12 +41,17 @@ void Scan(const std::vector<Source>& sources);
 std::vector<uint32_t> Ids();
 
 // At Archive::Init, once per id: `base` is the file the id is served from.
-// Returns the file to serve instead when textures are added (`can_add`: the
-// native loader can serve it from memory), else nothing.
+// Returns the file to serve instead when textures are added (the archive
+// serves it from memory), else nothing.
 std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
-                             const std::string& base_label, bool can_add);
+                             const std::string& base_label);
 
 // address >> 12, as the GPU sees it.
 uint32_t PhysicalPage(uint32_t address);
+
+// XPR::Create (sub_8257C880) with the library's replacements: the file's
+// textures hashed before the game relocates them, and registered after.
+// Returns XPR::Create's answer (0, or E_FAIL when the file isn't an XPR2).
+uint32_t CreateXpr(guest::Guest& g, game::XPR* xpr, uint32_t file);
 
 }  // namespace texture_library

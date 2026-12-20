@@ -1,5 +1,7 @@
 # Codegen
 
+> History: the tree is now fully native. No recompiled code is generated or built; `sbx_pc/generated/` is kept only as data for the tools in `tools/derex/` and `tools/native_gen/`. How the code works now: `docs/native-code.md`.
+
 How the recompiled code in `sbx_pc/generated/default` is made. All
 commands from `sbx_pc/`.
 

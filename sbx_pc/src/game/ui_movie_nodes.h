@@ -388,4 +388,32 @@ MovieNode* UiMovieFindNode(UiMovie* movie, int32_t sub_scene, int32_t index);
 
 uint32_t UiMovieSwapTexture(UiMovie* movie, uint32_t index, uint32_t texture);  // sub_8211AD60
 
+// UiMovie's node calls on a node of the live scene (`sub_scene` -1 for none):
+// ResetNodeFields, ResetNode (sub_8211A300, sub_8211A3B0), SetNodeColor,
+// SetNodeTexture, ShowNode, HideNode (sub_8211A788, sub_8211A8D8,
+// sub_8211ADD0, sub_8211AE18: the node back), SetPictureTexture (the old
+// texture back) and GetPictureTexture (sub_8211AC78, sub_8211ACF8).
+void UiMovieResetNodeFields(UiMovie* movie, int32_t sub_scene, int32_t index);
+void UiMovieResetNode(UiMovie* movie, int32_t sub_scene, int32_t index);
+MovieNode* UiMovieSetNodeColor(UiMovie* movie, int32_t sub_scene, int32_t index, uint32_t color);
+MovieNode* UiMovieSetNodeTexture(UiMovie* movie, int32_t sub_scene, int32_t index,
+                                 uint32_t entry);
+MovieNode* UiMovieShowNode(UiMovie* movie, int32_t sub_scene, int32_t index);
+MovieNode* UiMovieHideNode(UiMovie* movie, int32_t sub_scene, int32_t index);
+uint32_t UiMovieSetPictureTexture(UiMovie* movie, int32_t sub_scene, int32_t index,
+                                  uint32_t texture);
+uint32_t UiMovieGetPictureTexture(UiMovie* movie, int32_t sub_scene, int32_t index);
+// UiMovie::SetColor (sub_8211A800): a node's color.
+void UiMovieSetColor(MovieNode* node, uint32_t color);
+// UiMovie::ResetPose (sub_8211AD78): the live and saved scenes back to the file's.
+void UiMovieResetPose(UiMovie* movie);
+// UiMovies::Reset (sub_8211AED0) and MoviePairs::MoviePairs (sub_8211B2B8).
+void ResetUiMovies(guest::Guest& g);
+void MakeMoviePairs(guest::Guest& g, MoviePairs* pairs);
+// UiMovie::AnimationTime and NamedAnimationTime (sub_8211BBD0, sub_8211BCE8:
+// -1.0 when not running) and IsNamedActive (sub_8211BDE8).
+float UiMovieAnimationTime(UiMovie* movie, int32_t scene, int32_t animation);
+float UiMovieNamedAnimationTime(UiMovie* movie, int32_t named);
+bool UiMovieIsNamedActive(UiMovie* movie, int32_t named);
+
 }  // namespace game

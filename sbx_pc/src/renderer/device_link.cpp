@@ -4,11 +4,16 @@
 
 #include "renderer/device_link.h"
 
+#include "renderer/buffers.h"
 #include "renderer/device_object.h"
 
 #include "game/threads.h"
+#include "guest/kernel/imports.h"
+#include "guest/kernel/sync.h"
 
 #include "base/log.h"
+#include "renderer/draw_packets.h"
+#include "renderer/gpu_link.h"
 
 #include <algorithm>
 #include <bit>
@@ -118,7 +123,7 @@ uint32_t ThreadClock(Guest& g) {
 }
 
 uint32_t CurrentThreadId(Guest& g) {
-  return g.Call(sub_8259F4D0);  // GetCurrentThreadId
+  return game::threads::CurrentThreadId(g);  // GetCurrentThreadId
 }
 
 // The ring's allocator through the device's pointer (the library's, unless
@@ -226,7 +231,7 @@ void GpuHung(Guest& g, uint32_t device) {
   }
   SBX_LOG_ERROR("renderer: gpu: the GPU is hung and can't be recovered (the graphics "
                 "library's debugger break)");
-  ppc_trap(g.ctx, g.base, 22);  // the library's trap: logged, and the wait ends
+  ::guest::Trap(g.ctx, g.base, 22);  // the library's trap: logged, and the wait ends
 }
 
 void WaitForFence(Guest& g, uint32_t device, uint32_t fence, uint32_t reason) {
@@ -248,7 +253,7 @@ void WaitForFence(Guest& g, uint32_t device, uint32_t fence, uint32_t reason) {
     if (d.recorded_start != 0) {
       return;
     }
-    g.Call(sub_8229C8D8, device);  // ends the segment (wrapped: renderer/draw_packets.cpp)
+    renderer::EndCommandSegment(g, device);  // ends the segment (wrapped: renderer/draw_packets.cpp)
   }
   if (passed()) {
     return;
@@ -258,7 +263,7 @@ void WaitForFence(Guest& g, uint32_t device, uint32_t fence, uint32_t reason) {
   GpuWait& wait = Object<GpuWait>(wait_address);
   BeginWait(g, wait, device, reason);
   while (!passed()) {
-    if (g.Call(sub_8229B2A0, wait_address) == 0) {  // the wait's poll (wrapped: renderer/gpu_link.cpp)
+    if (renderer::PollGpuWait(g, wait_address) == 0) {  // the wait's poll (wrapped: renderer/gpu_link.cpp)
       break;
     }
   }
@@ -281,7 +286,7 @@ void RingWait(Guest& g, uint32_t device, uint32_t address, uint32_t wraps) {
   const uint32_t wait_address = frame.Local(80);
   GpuWait& wait = Object<GpuWait>(wait_address);
   BeginWait(g, wait, device, wait_reason::kRingRoom);
-  while (g.Call(sub_8229B2A0, wait_address) != 0 && !free()) {  // the poll (wrapped)
+  while (renderer::PollGpuWait(g, wait_address) != 0 && !free()) {  // the poll (wrapped)
   }
   EndWait(g, wait);
 }
@@ -312,8 +317,8 @@ uint32_t AllocateRing(Guest& g, uint32_t device, uint32_t kind, uint32_t& bytes,
         }
       }
       ring.data_end = end;
-      guest::ReturnAddress at(g, kDataRoomWaitReturn);
-      g.Call(sub_8229B600, device, end, wraps);  // the ring wait (wrapped: renderer/gpu_link.cpp)
+      renderer::WaitForRing(g, device, end, wraps,
+                            kDataRoomWaitReturn);  // the ring wait (wrapped: renderer/gpu_link.cpp)
       return start;
     }
     start = (uint32_t(ring.low_end) + alignment - 1) & ~mask;
@@ -328,8 +333,7 @@ uint32_t AllocateRing(Guest& g, uint32_t device, uint32_t kind, uint32_t& bytes,
       return 0;
     }
     ring.low_end = end;
-    guest::ReturnAddress at(g, kDataRoomWaitReturn);
-    g.Call(sub_8229B600, device, end, wraps + 1);  // the ring wait (wrapped)
+    renderer::WaitForRing(g, device, end, wraps + 1, kDataRoomWaitReturn);  // the ring wait (wrapped)
     return start;
   }
 
@@ -361,10 +365,8 @@ uint32_t AllocateRing(Guest& g, uint32_t device, uint32_t kind, uint32_t& bytes,
       }
     }
   }
-  {
-    guest::ReturnAddress at(g, kSegmentWaitReturn);
-    g.Call(sub_8229B600, device, end, uint32_t(ring.wraps));  // the ring wait (wrapped)
-  }
+  renderer::WaitForRing(g, device, end, uint32_t(ring.wraps),
+                        kSegmentWaitReturn);  // the ring wait (wrapped)
   bytes = uint32_t(int32_t(end - start) >> 2) << 2;
   return start;
 }
@@ -400,8 +402,8 @@ uint32_t EndSegment(Guest& g, uint32_t device) {
     const CacheFlushes flushes = WriteCacheFlushes(g, device);
     if (flushes.words != 0) {
       if (const uint32_t room = Room(g, device, 4, 4); room != 0) {
-        g.Call(sub_8229C1F8, device, room, flushes.address, flushes.words, 0u,
-               AddressOf(&d.tiling_list));  // the deferred kick (renderer/gpu_link.cpp)
+        renderer::KickDeferred(g, device, room, flushes.address, flushes.words, 0u,
+                               AddressOf(&d.tiling_list));  // the deferred kick (renderer/gpu_link.cpp)
       }
     }
   }
@@ -484,9 +486,9 @@ void CloseSegment(Guest& g, uint32_t device) {
       }
     } else {
       const uint32_t fenced_end = WriteFences(d, end);
-      end = g.Call(sub_8229C1F8, device, fenced_end, GpuAddress(start),
-                   uint32_t(int32_t(fenced_end - start) >> 2), 0u,
-                   AddressOf(&d.tiling_list));  // the kick (renderer/gpu_link.cpp)
+      end = renderer::KickDeferred(g, device, fenced_end, GpuAddress(start),
+                                   uint32_t(int32_t(fenced_end - start) >> 2), 0u,
+                                   AddressOf(&d.tiling_list));  // the kick (renderer/gpu_link.cpp)
     }
   }
   const uint32_t next = (end + 31) & ~31u;
@@ -570,7 +572,7 @@ uint32_t CommandRoom(Guest& g, uint32_t device, uint32_t words) {
   DeviceObject& d = Device(device);
   const uint32_t bytes = words * 4;
   if (uint32_t(d.command_write) + bytes > d.command_end) {
-    g.Call(sub_8229C8D8, device);  // ends the segment (wrapped: renderer/draw_packets.cpp)
+    renderer::EndCommandSegment(g, device);  // ends the segment (wrapped: renderer/draw_packets.cpp)
     if (uint32_t(d.command_write) + bytes > d.command_end &&
         BeginSegment(g, device, words) == 0) {
       return 0;
@@ -583,7 +585,7 @@ void FinishCommands(Guest& g, uint32_t device) {
   DeviceObject& d = Device(device);
   uint32_t write = d.command_write;
   if (write > d.command_limit) {
-    write = g.Call(sub_8229C8D8, device);  // ends the segment (wrapped)
+    write = renderer::EndCommandSegment(g, device);  // ends the segment (wrapped)
   }
   CommandWriter commands(write);
   commands.Put(kWaitUntilRegister);
@@ -713,7 +715,7 @@ void Interrupt(Guest& g, uint32_t device, uint32_t processors, uint32_t callback
   DeviceObject& d = Device(device);
   uint32_t write = d.command_write;
   if (write > d.command_limit) {
-    write = g.Call(sub_8229C8D8, device);  // ends the segment (wrapped)
+    write = renderer::EndCommandSegment(g, device);  // ends the segment (wrapped)
   }
   d.command_write = WriteInterrupt(d, write, processors, callback, argument);
 }
@@ -747,14 +749,14 @@ uint32_t KickTiling(Guest& g, uint32_t device, uint32_t tile_count, uint32_t pro
   CloseList(d.predicated_draws);
   const uint32_t saved_list = AddressOf(&d.saved_tiling_list);
   if (flushes.words != 0) {
-    kick_room = g.Call(sub_8229C1F8, device, kick_room, flushes.address, flushes.words, 0u,
-                       saved_list);  // the deferred kick (renderer/gpu_link.cpp)
+    kick_room = renderer::KickDeferred(g, device, kick_room, flushes.address, flushes.words, 0u,
+                                       saved_list);  // the deferred kick (renderer/gpu_link.cpp)
   }
   if (d.capture_object != 0 || (d.flags_10929 & device_flags_10929::kNoGpu) == 0) {
     const uint32_t interrupts = tile_count <= 1 ? 1 : 2;
-    g.Call(sub_8229C1F8, device, kick_room, GpuAddress(interrupt),
-           uint32_t(int32_t(interrupt_end - interrupt) >> 2), interrupts,
-           saved_list);  // the deferred kick
+    renderer::KickDeferred(g, device, kick_room, GpuAddress(interrupt),
+                           uint32_t(int32_t(interrupt_end - interrupt) >> 2), interrupts,
+                           saved_list);  // the deferred kick
   }
   return 0;
 }
@@ -773,7 +775,7 @@ uint32_t WakeTilingWorker(Guest& g, uint32_t list) {
   DeviceObject& d = Device(LibraryDevice());
   d.link.queued_list = list;
   const uint32_t processor = game::kernel::CurrentProcessor(g)->processor_number;
-  return g.Call(__imp__KeSetEvent, AddressOf(d.workers[processor].event), 1u, 0u);
+  return guest::kernel::SetEvent(AddressOf(d.workers[processor].event));
 }
 
 void RunTilingJob(Guest& g, uint32_t worker) {
@@ -801,7 +803,7 @@ void RunTilingJob(Guest& g, uint32_t worker) {
     state.busy = 1;
     state.queued_list = 0;
     state.list = list;
-    g.Call(sub_8258CB90, AddressOf(&state.begin), record,
+    renderer::Memcpy(g, AddressOf(&state.begin), record,
            uint32_t(sizeof(TilingBeginRecord)));  // memcpy (wrapped)
     at = record + uint32_t(sizeof(TilingBeginRecord));
     if (state.tile_index == 1) {
@@ -956,7 +958,7 @@ uint32_t RunTilingCommands(Guest& g, uint32_t at, LinkState& state) {
         const uint32_t pair = frame.Local(80);
         Word(pair) = word & 0x00FFFFFF;
         Word(pair + 4) = uint32_t(Word(at + 4));
-        g.Call(sub_8229BDA8, device, pair, 1u);  // the kick (renderer/gpu_link.cpp)
+        renderer::KickGpu(g, device, pair, 1u);  // the kick (renderer/gpu_link.cpp)
         at += 8;
         break;
       }
@@ -1021,7 +1023,7 @@ uint32_t RunTilingCommands(Guest& g, uint32_t at, LinkState& state) {
         break;
       case 0x89000000:  // the tiling processors waited for, the cache unlocked
         WaitForTilingWorkers(g);
-        g.Call(__imp__KeUnlockL2, 0u);
+        guest::kernel::UnlockCache();
         at += 4;
         break;
       default:
@@ -1043,26 +1045,27 @@ uint32_t RunTilingCommands(Guest& g, uint32_t at, LinkState& state) {
 
 uint32_t NextTilingBlock(Guest& g, LinkState& state, uint32_t at) {
   const uint32_t lock = AddressOf(&state.spin_lock);
-  const uint32_t level = g.Call(__imp__KfAcquireSpinLock, lock);
+  game::ProcessorBlock* processor = game::kernel::CurrentProcessor(g);
+  const uint32_t level = guest::kernel::AcquireSpinLockAtDispatchLevel(processor, lock);
   const uint32_t next = Word(at);
   if (next != kListEnd) {
-    g.Call(__imp__KfReleaseSpinLock, lock, level);
+    guest::kernel::ReleaseSpinLockToLevel(processor, lock, level);
     return next;
   }
   // The list ended: the worker waits for the next.
   const uint32_t event = AddressOf(state.event);
   state.depth = uint32_t(state.depth) - 1;
   if (state.depth != 0) {
-    g.Call(__imp__KeResetEvent, event);
+    guest::kernel::ResetEvent(event);
   } else {
     state.pending_kicks = uint32_t(state.pending_kicks) - 1;
-    g.Call(__imp__KeSetEvent, event, 1u, 0u);
+    guest::kernel::SetEvent(event);
     state.busy = 0;
   }
   state.resume = at;
-  g.Call(__imp__KfReleaseSpinLock, lock, level);
+  guest::kernel::ReleaseSpinLockToLevel(processor, lock, level);
   state.lock = 0;
-  g.Call(__imp__KeWaitForSingleObject, event, 3u, 1u, 0u, 0u);
+  guest::kernel::WaitForObject(event, 0u, 0u, game::kernel::Caller(g));
   return 0;
 }
 
@@ -1078,7 +1081,7 @@ void WaitForTilingWorkers(Guest& g) {
     const uint32_t wait_address = frame.Local(80);
     GpuWait& wait = Object<GpuWait>(wait_address);
     BeginWait(g, wait, device, wait_reason::kNone);
-    while (g.Call(sub_8229B2A0, wait_address) != 0 &&  // the poll (wrapped)
+    while (renderer::PollGpuWait(g, wait_address) != 0 &&  // the poll (wrapped)
            LoadShared(Word(worker.fence_word)) != value) {
     }
     EndWait(g, wait);
@@ -1088,7 +1091,7 @@ void WaitForTilingWorkers(Guest& g) {
 void ClearLockedCache(Guest& g) {
   constexpr uint32_t kLockedCache = 0x7F100000;
   constexpr uint32_t kLockedBytes = 0x20000;
-  g.Call(__imp__KeLockL2, 0u, kLockedCache, kLockedBytes, 1u, 1u);
+  guest::kernel::LockCache();
   std::memset(guest::Host(kLockedCache), 0, kLockedBytes);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
@@ -1114,7 +1117,7 @@ uint32_t PrimaryRoom(Guest& g, uint32_t device, uint32_t write, uint32_t words) 
   const uint32_t wait_address = frame.Local(80);
   GpuWait& wait = Object<GpuWait>(wait_address);
   BeginWait(g, wait, device, wait_reason::kPrimaryRing);
-  while (g.Call(sub_8229B2A0, wait_address) != 0 && full()) {  // the poll (wrapped)
+  while (renderer::PollGpuWait(g, wait_address) != 0 && full()) {  // the poll (wrapped)
   }
   EndWait(g, wait);
   return end;

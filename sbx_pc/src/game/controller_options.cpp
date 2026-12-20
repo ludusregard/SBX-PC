@@ -1,9 +1,10 @@
 // The controller options (player 1's pad: sliders, buttons and analog
-// pages on the options' movie), shown by the type 2, 4, 6, 7 and 8 modes
-// (--native_front_end, defined in title_screen.cpp). Their page set-ups and
+// pages on the options' movie), shown by the type 2, 4, 6, 7 and 8 modes.
+// Their page set-ups and
 // list helpers are the options screen's (options_pages.cpp).
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
@@ -13,16 +14,12 @@
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_front_end);
 
 // An override's flag check: with the flag off the recompiled function runs.
 #define SBX_CONTROLLER_FALLBACK(name)  \
-  REX_FUNC_PROLOGUE();                 \
-  if (!SBX_GET(native_front_end)) {    \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   guest::Guest g(ctx, base);
 
 namespace {
@@ -272,11 +269,11 @@ uint32_t ChangeButton(Guest& g, u32_be* started) {
     const uint32_t step = settings->unknown_720;
     int32_t code;
     if (row == 0 || row == 11) {
-      code = int32_t(g.Call(sub_821B8B50, uint32_t(old_code), step));  // Controls::CycleButtonPair
+      code = game::CycleButtonPair(old_code, int32_t(step));  // Controls::CycleButtonPair
     } else if (row < 3) {
-      code = int32_t(g.Call(sub_821B8BC0, uint32_t(old_code), step));  // CycleButtonWide
+      code = int32_t(game::CycleButtonWide(uint32_t(old_code), step));  // CycleButtonWide
     } else {
-      code = int32_t(g.Call(sub_821B8A98, uint32_t(old_code), step));  // CycleButton
+      code = game::CycleButton(old_code, step);  // CycleButton
     }
     if (old_code != -1 && code != -1) {
       *slot = code;
@@ -300,7 +297,7 @@ uint32_t ChangeAnalog(Guest& g, u32_be* started) {
   if (row >= 0 && row <= 6 && row != 4) {
     i32_be* slot = slots[row];
     const int32_t old_code = *slot;
-    const int32_t code = int32_t(g.Call(sub_821B9258, uint32_t(old_code), settings->unknown_728));  // CycleAnalog
+    const int32_t code = game::CycleAnalog(old_code, int32_t(settings->unknown_728));  // CycleAnalog
     if (old_code != -1 && code != -1) {
       *slot = code;
       game::ShowControllerAnalogList(g);
@@ -359,7 +356,7 @@ void ButtonsPage(Guest& g) {
     game::PlayMenuSound(g, kSoundAccept);
     if (Cursor()->row == kButtonRows) {
       OptionsScreen* settings = Settings();
-      g.Call(sub_8258CB90, AddressOf(settings->buttons_2p), DefaultOf(settings, offsetof(OptionsScreen, buttons_2p)),
+      renderer::Memcpy(g, AddressOf(settings->buttons_2p), DefaultOf(settings, offsetof(OptionsScreen, buttons_2p)),
              uint32_t(sizeof(settings->buttons_2p)));  // memcpy
       game::ShowControllerButtonList(g);
       game::ShowControllerButtonClashes(g);
@@ -379,7 +376,7 @@ void AnalogPage(Guest& g) {
     game::PlayMenuSound(g, kSoundAccept);
     if (Cursor()->row == kAnalogRows) {
       OptionsScreen* settings = Settings();
-      g.Call(sub_8258CB90, AddressOf(settings->analog_2p), DefaultOf(settings, offsetof(OptionsScreen, analog_2p)),
+      renderer::Memcpy(g, AddressOf(settings->analog_2p), DefaultOf(settings, offsetof(OptionsScreen, analog_2p)),
              uint32_t(sizeof(settings->analog_2p)));  // memcpy
       game::ShowControllerAnalogList(g);
       game::ShowControllerAnalogClashes(g);
@@ -391,7 +388,7 @@ void AnalogPage(Guest& g) {
 
 // ControllerOptions::OnEnter: the cursor (rows 0 to 6, player 1's) and the
 // pages allocated; the movie counts as loaded (it's the options').
-extern "C" REX_FUNC(sub_821B9630) {
+extern "C" GUEST_FUNC(sub_821B9630) {
   SBX_CONTROLLER_FALLBACK(sub_821B9630)
   FrontEndScreen* screen = At<FrontEndScreen>(ctx.r3.u32);
   screen->movie_loaded = 1;
@@ -423,30 +420,30 @@ extern "C" REX_FUNC(sub_821B9630) {
 }
 
 // ControllerOptions::Show: no page, no step.
-extern "C" REX_FUNC(sub_821B9770) {
+extern "C" GUEST_FUNC(sub_821B9770) {
   SBX_CONTROLLER_FALLBACK(sub_821B9770)
   game::HidePage(Pages());
 }
 
 // ControllerOptions::StepSliders, StepButtons and StepAnalog: true when the
 // left or right asked was taken.
-extern "C" REX_FUNC(sub_821B97A0) {
+extern "C" GUEST_FUNC(sub_821B97A0) {
   SBX_CONTROLLER_FALLBACK(sub_821B97A0)
   ctx.r3.u64 = StepSliders() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821B98C8) {
+extern "C" GUEST_FUNC(sub_821B98C8) {
   SBX_CONTROLLER_FALLBACK(sub_821B98C8)
   ctx.r3.u64 = StepList(&OptionsScreen::unknown_720, kButtonRows) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821B9AB0) {
+extern "C" GUEST_FUNC(sub_821B9AB0) {
   SBX_CONTROLLER_FALLBACK(sub_821B9AB0)
   ctx.r3.u64 = StepList(&OptionsScreen::unknown_728, kAnalogRows) ? 1 : 0;
 }
 
 // ControllerOptions::Leave: closing; the mode told.
-extern "C" REX_FUNC(sub_821BE080) {
+extern "C" GUEST_FUNC(sub_821BE080) {
   SBX_CONTROLLER_FALLBACK(sub_821BE080)
   At<FrontEndScreen>(ctx.r3.u32)->machine.state = kStateClosing;
   const uint32_t message = LeaveMessage();
@@ -456,93 +453,93 @@ extern "C" REX_FUNC(sub_821BE080) {
 }
 
 // The steps: r3 the step's started word.
-extern "C" REX_FUNC(sub_821BE110) {
+extern "C" GUEST_FUNC(sub_821BE110) {
   SBX_CONTROLLER_FALLBACK(sub_821BE110)
   ctx.r3.u64 = OpenPage(g, At<u32_be>(ctx.r3.u32), kSliderRowNamed[0]);
 }
 
-extern "C" REX_FUNC(sub_821BE1A0) {
+extern "C" GUEST_FUNC(sub_821BE1A0) {
   SBX_CONTROLLER_FALLBACK(sub_821BE1A0)
   ctx.r3.u64 = CloseSlidersPage(g, At<u32_be>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821BE240) {
+extern "C" GUEST_FUNC(sub_821BE240) {
   SBX_CONTROLLER_FALLBACK(sub_821BE240)
   ctx.r3.u64 = OpenPage(g, At<u32_be>(ctx.r3.u32), kButtonRowNamed);
 }
 
-extern "C" REX_FUNC(sub_821BE2D0) {
+extern "C" GUEST_FUNC(sub_821BE2D0) {
   SBX_CONTROLLER_FALLBACK(sub_821BE2D0)
   ctx.r3.u64 = MoveListCursor(g, At<u32_be>(ctx.r3.u32), kButtonRows, kButtonRowNamed, kButtonBottomNamed,
                               kButtonBottomLeave, kButtonMarks);
 }
 
-extern "C" REX_FUNC(sub_821BE458) {
+extern "C" GUEST_FUNC(sub_821BE458) {
   SBX_CONTROLLER_FALLBACK(sub_821BE458)
   ctx.r3.u64 = CloseList(g, At<u32_be>(ctx.r3.u32), kButtonRows, kButtonRowNamed, kButtonBottomNamed);
 }
 
-extern "C" REX_FUNC(sub_821BE4D8) {
+extern "C" GUEST_FUNC(sub_821BE4D8) {
   SBX_CONTROLLER_FALLBACK(sub_821BE4D8)
   ctx.r3.u64 = OpenPage(g, At<u32_be>(ctx.r3.u32), kAnalogRowNamed);
 }
 
-extern "C" REX_FUNC(sub_821BE568) {
+extern "C" GUEST_FUNC(sub_821BE568) {
   SBX_CONTROLLER_FALLBACK(sub_821BE568)
   ctx.r3.u64 = MoveListCursor(g, At<u32_be>(ctx.r3.u32), kAnalogRows, kAnalogRowNamed, kAnalogBottomNamed,
                               kAnalogBottomLeave, kAnalogMarks);
 }
 
-extern "C" REX_FUNC(sub_821BE6F0) {
+extern "C" GUEST_FUNC(sub_821BE6F0) {
   SBX_CONTROLLER_FALLBACK(sub_821BE6F0)
   ctx.r3.u64 = CloseList(g, At<u32_be>(ctx.r3.u32), kAnalogRows, kAnalogRowNamed, kAnalogBottomNamed);
 }
 
 // ControllerOptions::SetMarkY: r3 the y.
-extern "C" REX_FUNC(sub_821BE770) {
+extern "C" GUEST_FUNC(sub_821BE770) {
   SBX_CONTROLLER_FALLBACK(sub_821BE770)
   SetMarkY(ctx.r3.s32);
 }
 
 // ControllerOptions::Page0 to Page2
-extern "C" REX_FUNC(sub_821C3FC0) {
+extern "C" GUEST_FUNC(sub_821C3FC0) {
   SBX_CONTROLLER_FALLBACK(sub_821C3FC0)
   SlidersPage(g);
 }
 
-extern "C" REX_FUNC(sub_821C4110) {
+extern "C" GUEST_FUNC(sub_821C4110) {
   SBX_CONTROLLER_FALLBACK(sub_821C4110)
   ButtonsPage(g);
 }
 
-extern "C" REX_FUNC(sub_821C4210) {
+extern "C" GUEST_FUNC(sub_821C4210) {
   SBX_CONTROLLER_FALLBACK(sub_821C4210)
   AnalogPage(g);
 }
 
-extern "C" REX_FUNC(sub_821C4308) {
+extern "C" GUEST_FUNC(sub_821C4308) {
   SBX_CONTROLLER_FALLBACK(sub_821C4308)
   ctx.r3.u64 = MoveSlidersCursor(g, At<u32_be>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821C44D8) {
+extern "C" GUEST_FUNC(sub_821C44D8) {
   SBX_CONTROLLER_FALLBACK(sub_821C44D8)
   ctx.r3.u64 = RefreshSlidersPage(g, At<u32_be>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821C4520) {
+extern "C" GUEST_FUNC(sub_821C4520) {
   SBX_CONTROLLER_FALLBACK(sub_821C4520)
   ctx.r3.u64 = ChangeButton(g, At<u32_be>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821C4678) {
+extern "C" GUEST_FUNC(sub_821C4678) {
   SBX_CONTROLLER_FALLBACK(sub_821C4678)
   ctx.r3.u64 = ChangeAnalog(g, At<u32_be>(ctx.r3.u32));
 }
 
 // ControllerOptions::Draw: the page from the table on its frame (an index
 // past it reads the frame's words, as the original).
-extern "C" REX_FUNC(sub_821C6468) {
+extern "C" GUEST_FUNC(sub_821C6468) {
   SBX_CONTROLLER_FALLBACK(sub_821C6468)
   const uint32_t messages = ctx.r4.u32;
   guest::StackFrame frame(g.ctx, 112);
@@ -559,10 +556,10 @@ extern "C" REX_FUNC(sub_821C6468) {
 
 // ControllerOptions::Update: the step from the table on its frame to its
 // end.
-extern "C" REX_FUNC(sub_821C64D8) {
+extern "C" GUEST_FUNC(sub_821C64D8) {
   SBX_CONTROLLER_FALLBACK(sub_821C64D8)
   guest::StackFrame frame(g.ctx, 176);
-  g.Call(sub_821611F0, 100u, 30u, 0u, 0x8200A5D0u);  // Does nothing.
+  game::crt::EmptyFunction();  // Does nothing.
   const uint32_t table = frame.Local(80);
   constexpr uint32_t kSteps[] = {0x821BE110, 0x821C4308, 0x821C44D8, 0x821BE1A0, 0x821BE240, 0x821BE2D0,
                                  0x821C4520, 0x821BE458, 0x821BE4D8, 0x821BE568, 0x821C4678, 0x821BE6F0};

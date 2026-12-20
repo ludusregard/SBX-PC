@@ -1,4 +1,4 @@
-// Native car physics set-ups and accessors (--native_car_physics):
+// Native car physics set-ups and accessors:
 // constructors, collision surface values, vehicle input setters, wheel
 // surface values and wheel record copies. The flag also covers
 // vehicle_step.cpp, vehicle_setup.cpp, rigid_body.cpp and collision_world.cpp.
@@ -9,14 +9,14 @@
 #include "base/settings.h"
 #include "game/collision.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
 #include "game/physics.h"
+#include "game/vehicle.h"
 
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_car_physics, true, "Overrides", "Cars",
-                 "Car physics: rigid body, collision world, vehicle step.");
 
 namespace {
 using game::SetCarDataDefaults;
@@ -37,7 +37,6 @@ using guest::Guest;
 
 constexpr uint32_t kCollisionObjectVtable = 0x82002A74;
 
-bool On() { return SBX_GET(native_car_physics); }
 
 float Clamp01(float v) {
   // A NaN is kept as it is.
@@ -222,11 +221,7 @@ int GearIndex(int32_t gear) {
 }  // namespace
 
 #define SBX_CAR_PHYSICS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 namespace game {
@@ -317,7 +312,7 @@ void VehicleRefreshFromBody(Guest& g, VehicleDynamics* d) {
 // RigidBody::SetOrientation
 void RigidBodySetOrientation(Guest& g, RigidBody* body, Vector* rotation) {
   body->rotation = *rotation;
-  g.Call(sub_82291950, &body->rotation, rotation);  // Quaternion::Normalize
+  game::QuaternionNormalizeSelf(g, &body->rotation);  // Quaternion::Normalize
   game::RigidBodyUpdateOrientation(g, body);
   game::RigidBodyUpdateOrigin(g, body);
 }
@@ -399,66 +394,73 @@ void SetCarDataDefaults(CarData* data) {
   }
 }
 
+void MatrixCopy(Matrix* to, const Matrix* from) { *to = *from; }
+
+void RigidBodySetFloat48(RigidBody* body, const f32_be* value) { body->unknown_48 = *value; }
+
+RigidBody* RigidBodyConstruct(Guest& g, RigidBody* body) {
+  ::ConstructRigidBody(g, body);
+  return body;
+}
+
 }  // namespace game
 
 // CarData::SetDefaults
-extern "C" REX_FUNC(sub_820AEBA0) {
+extern "C" GUEST_FUNC(sub_820AEBA0) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820AEBA0)
   SetCarDataDefaults(At<CarData>(ctx.r3.u32));
 }
 
 // CarData::CarData
-extern "C" REX_FUNC(sub_820AEE68) {
+extern "C" GUEST_FUNC(sub_820AEE68) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820AEE68)
   ctx.r3.u64 = game::CarDataConstruct(g, At<CarData>(ctx.r3.u32));
 }
 
 // Vehicle::Vehicle
-extern "C" REX_FUNC(sub_820B4160) {
+extern "C" GUEST_FUNC(sub_820B4160) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B4160)
   ctx.r3.u64 = game::VehicleConstruct(g, At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // CollisionSurfaces::Reset: r3 the table's owner. Returns it.
-extern "C" REX_FUNC(sub_820BC280) {
+extern "C" GUEST_FUNC(sub_820BC280) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820BC280)
   CollisionSurfacesReset();
 }
 
 // CollisionWorld::ResetSurfaces
-extern "C" REX_FUNC(sub_820BC398) {
+extern "C" GUEST_FUNC(sub_820BC398) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820BC398)
   game::CollisionSurfacesReset();  // CollisionSurfaces::Reset
 }
 
 // CollisionShape::Init: returns r3.
-extern "C" REX_FUNC(sub_820BA8D0) {
+extern "C" GUEST_FUNC(sub_820BA8D0) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820BA8D0)
   InitCollisionShape(At<game::CollisionShape>(ctx.r3.u32));
 }
 
 // CollisionObject::CollisionObject: returns r3.
-extern "C" REX_FUNC(sub_820B7988) {
+extern "C" GUEST_FUNC(sub_820B7988) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B7988)
   ConstructCollisionObject(At<CollisionObject>(ctx.r3.u32));
 }
 
 // CollisionObject::~CollisionObject
-extern "C" REX_FUNC(sub_820B79E0) {
+extern "C" GUEST_FUNC(sub_820B79E0) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B79E0)
   game::CollisionObjectDestruct(g, At<CollisionObject>(ctx.r3.u32));
 }
 
 // RigidBody::RigidBody: returns r3.
-extern "C" REX_FUNC(sub_820B77C8) {
+extern "C" GUEST_FUNC(sub_820B77C8) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B77C8)
-  RigidBody* body = At<RigidBody>(ctx.r3.u32);
-  ConstructRigidBody(g, body);
-  ctx.r3.u64 = guest::AddressOf(body);
+  ctx.r3.u64 = guest::AddressOf(game::RigidBodyConstruct(g, At<RigidBody>(ctx.r3.u32)));
 }
 
 // Vehicle::RefreshFromBody
-extern "C" REX_FUNC(sub_820B6180) {
+extern "C" GUEST_FUNC(sub_820B6180) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B6180)
   game::VehicleRefreshFromBody(g, At<VehicleDynamics>(ctx.r3.u32));
 }
@@ -466,12 +468,12 @@ extern "C" REX_FUNC(sub_820B6180) {
 // Collision surface getters (r3 bits, value in f1) and setters (r4 bits, f1
 // value). OfA to OfD are the getters again.
 #define SBX_SURFACE_GET(address, value)                       \
-  extern "C" REX_FUNC(sub_##address) {                        \
+  extern "C" GUEST_FUNC(sub_##address) {                      \
     SBX_CAR_PHYSICS_FALLBACK(sub_##address)                   \
     ctx.f1.f64 = double(SurfaceGet(value, ctx.r3.u32));       \
   }
 #define SBX_SURFACE_SET(address, value)                       \
-  extern "C" REX_FUNC(sub_##address) {                        \
+  extern "C" GUEST_FUNC(sub_##address) {                      \
     SBX_CAR_PHYSICS_FALLBACK(sub_##address)                   \
     SurfaceSet(value, ctx.r4.u32, float(ctx.f1.f64));         \
   }
@@ -495,7 +497,7 @@ SBX_SURFACE_GET(820BC390, kSurfaceB)  // CollisionSurface::OfB
 // Vehicle::SetBrake, SetHandbrake and SetThrottle: the clamped input is left
 // in f1.
 #define SBX_INPUT_SETTER(address, field)                                  \
-  extern "C" REX_FUNC(sub_##address) {                                    \
+  extern "C" GUEST_FUNC(sub_##address) {                                  \
     SBX_CAR_PHYSICS_FALLBACK(sub_##address)                               \
     const float input = Clamp01(float(ctx.f1.f64));                       \
     At<VehicleDynamics>(ctx.r3.u32)->field = input;                       \
@@ -503,46 +505,58 @@ SBX_SURFACE_GET(820BC390, kSurfaceB)  // CollisionSurface::OfB
   }
 
 SBX_INPUT_SETTER(820B3CA0, brake)
-SBX_INPUT_SETTER(820B3CD0, handbrake)
+
+float game::VehicleSetHandbrake(VehicleDynamics* vehicle, float input) {
+  input = Clamp01(input);
+  vehicle->handbrake = input;
+  return input;
+}
+
+extern "C" GUEST_FUNC(sub_820B3CD0) {
+  SBX_CAR_PHYSICS_FALLBACK(sub_820B3CD0)
+  ctx.f1.f64 = double(game::VehicleSetHandbrake(At<VehicleDynamics>(ctx.r3.u32),
+                                                float(ctx.f1.f64)));
+}
+
 SBX_INPUT_SETTER(820B3D00, throttle)
 
 #undef SBX_INPUT_SETTER
 
 // Vehicle::SetValue2388: f1 value, r4 flag.
-extern "C" REX_FUNC(sub_820B3AB8) {
+extern "C" GUEST_FUNC(sub_820B3AB8) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B3AB8)
   game::VehicleSetValue2388(At<VehicleDynamics>(ctx.r3.u32), ctx.f1.f64, uint8_t(ctx.r4.u32));
 }
 
 // Vehicle::SetGearValues
-extern "C" REX_FUNC(sub_820B3B28) {
+extern "C" GUEST_FUNC(sub_820B3B28) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B3B28)
   game::VehicleSetGearValues(At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // Vehicle::RampReverseThrottle and RampHandbrake: r4 held, f1 step length.
-extern "C" REX_FUNC(sub_820B0360) {
+extern "C" GUEST_FUNC(sub_820B0360) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B0360)
   VehicleDynamics* d = At<VehicleDynamics>(ctx.r3.u32);
   Ramp(d->reverse_throttle, d->car_data->reverse_throttle_rate, (ctx.r4.u32 & 0xFF) != 0,
        ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_820B03A8) {
+extern "C" GUEST_FUNC(sub_820B03A8) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B03A8)
   VehicleDynamics* d = At<VehicleDynamics>(ctx.r3.u32);
   Ramp(d->handbrake, d->car_data->handbrake_rate, (ctx.r4.u32 & 0xFF) != 0, ctx.f1.f64);
 }
 
 // Vehicle::SurfaceValue: r4 the wheel.
-extern "C" REX_FUNC(sub_820B03F0) {
+extern "C" GUEST_FUNC(sub_820B03F0) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B03F0)
   ctx.f1.f64 = double(game::VehicleSurfaceValue(At<VehicleDynamics>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // Surface values a wheel keeps; also returned in f1.
 #define SBX_SURFACE_VALUE(address, index, fallback, field)                     \
-  extern "C" REX_FUNC(sub_##address) {                                         \
+  extern "C" GUEST_FUNC(sub_##address) {                                       \
     SBX_CAR_PHYSICS_FALLBACK(sub_##address)                                    \
     VehicleDynamics* d = At<VehicleDynamics>(ctx.r3.u32);                      \
     const uint32_t wheel = ctx.r4.u32;                                         \
@@ -559,13 +573,13 @@ SBX_SURFACE_VALUE(820B04F8, 4, 1.0f, surface_value_16)  // Vehicle::SurfaceValue
 #undef SBX_SURFACE_VALUE
 
 // Wheel::Copy: r4 into r3. Returns r3.
-extern "C" REX_FUNC(sub_820B0938) {
+extern "C" GUEST_FUNC(sub_820B0938) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B0938)
   CopyWheel(At<Wheel>(ctx.r3.u32), At<Wheel>(ctx.r4.u32));
 }
 
 // WheelRecord2::Copy: r4's 120 bytes into r3. Returns r3.
-extern "C" REX_FUNC(sub_820B0BA8) {
+extern "C" GUEST_FUNC(sub_820B0BA8) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B0BA8)
   struct WheelRecord2 {
     guest::u32_be words[30];
@@ -574,19 +588,19 @@ extern "C" REX_FUNC(sub_820B0BA8) {
 }
 
 // RigidBody::SetCenterOfMassPosition
-extern "C" REX_FUNC(sub_820B7050) {
+extern "C" GUEST_FUNC(sub_820B7050) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B7050)
   game::RigidBodySetCenterOfMassPosition(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::SetOrientation
-extern "C" REX_FUNC(sub_820B7088) {
+extern "C" GUEST_FUNC(sub_820B7088) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B7088)
   game::RigidBodySetOrientation(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // RigidBody::SetVelocity: stored as momentum.
-extern "C" REX_FUNC(sub_820B70D8) {
+extern "C" GUEST_FUNC(sub_820B70D8) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B70D8)
   RigidBody* body = At<RigidBody>(ctx.r3.u32);
   ctx.f1.f64 = double(float(body->mass));  // Left in f1, as the original.
@@ -594,19 +608,19 @@ extern "C" REX_FUNC(sub_820B70D8) {
 }
 
 // RigidBody::SetInertia
-extern "C" REX_FUNC(sub_820B7120) {
+extern "C" GUEST_FUNC(sub_820B7120) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B7120)
   game::RigidBodySetInertia(g, At<RigidBody>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Matrix::Copy, the physics' own: r4 into r3. Returns r3.
-extern "C" REX_FUNC(sub_820AFA60) {
+extern "C" GUEST_FUNC(sub_820AFA60) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820AFA60)
-  *At<Matrix>(ctx.r3.u32) = *At<Matrix>(ctx.r4.u32);
+  game::MatrixCopy(At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // RigidBody::SetFloat48: r4 the value's address. Returns r3.
-extern "C" REX_FUNC(sub_820B6730) {
+extern "C" GUEST_FUNC(sub_820B6730) {
   SBX_CAR_PHYSICS_FALLBACK(sub_820B6730)
-  At<RigidBody>(ctx.r3.u32)->unknown_48 = *At<f32_be>(ctx.r4.u32);
+  game::RigidBodySetFloat48(At<RigidBody>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
 }

@@ -13,9 +13,11 @@
 #include "hooks/unlock_cut_cars.h"
 
 #include "base/settings.h"
+#include "game/archive.h"
+#include "game/car_registry.h"
 #include "game/guest_types.h"
+#include "game/save_data.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "base/log.h"
 
 
@@ -66,7 +68,7 @@ constexpr int kRearSpoilerWord = 4;
 constexpr uint32_t kNoRearSpoiler = 13;
 
 // Archive::AssetSize: 0 for an empty asset. Patched files count.
-uint32_t AssetSize(guest::Guest& g, uint32_t id) { return g.Call(sub_820A0860, id); }
+uint32_t AssetSize(guest::Guest& g, uint32_t id) { return game::ArchiveAssetSize(id); }
 
 void UnlockCutCars(uint8_t* base, uint32_t save) {
   if (!SBX_GET(unlock_cut_cars) || save == 0) {
@@ -81,24 +83,42 @@ void UnlockCutCars(uint8_t* base, uint32_t save) {
 
 }  // namespace
 
-// SaveData::NewGame (sub_82113FB0): r3 = the save. Also run at boot on empty saves.
-extern "C" REX_FUNC(sub_82113FB0) {
-  uint32_t save = ctx.r3.u32;
-  hooks::NativeSaveData_NewGame(ctx, base);
-  UnlockCutCars(base, save);
+// SaveData::NewGame (sub_82113FB0). Also run at boot on empty saves.
+void hooks::CutCars_NewGame(guest::Guest& g, game::SaveData* save) {
+  game::SaveDataNewGame(g, save);
+  UnlockCutCars(g.base, guest::AddressOf(save));
+  // A new career on player 0's save: the addon cars' unlocks back to their defaults.
+  if (save == game::SaveDataOf(0)) {
+    game::car_registry::ResetUnlocks();
+  }
 }
 
-// SaveData::NewGameKeepCars (sub_82114278): r3 = the save. Runs NewGame, then
-// copies the old unlock bits back.
-extern "C" REX_FUNC(sub_82114278) {
-  uint32_t save = ctx.r3.u32;
-  hooks::NativeSaveData_NewGameKeepCars(ctx, base);
-  UnlockCutCars(base, save);
+extern "C" GUEST_FUNC(sub_82113FB0) {
+  guest::Guest g(ctx, base);
+  hooks::CutCars_NewGame(g, guest::At<game::SaveData>(ctx.r3.u32));
+}
+
+// SaveData::NewGameKeepCars (sub_82114278): runs NewGame, then copies the old
+// unlock bits back.
+void hooks::CutCars_NewGameKeepCars(guest::Guest& g, game::SaveData* save) {
+  // The addon cars' unlocks are kept too (NewGame, inside, resets them).
+  const auto unlocks = game::car_registry::UnlockStates();
+  game::SaveDataNewGameKeepCars(g, save);
+  UnlockCutCars(g.base, guest::AddressOf(save));
+  game::car_registry::SetUnlockStates(unlocks);
+}
+
+extern "C" GUEST_FUNC(sub_82114278) {
+  guest::Guest g(ctx, base);
+  hooks::CutCars_NewGameKeepCars(g, guest::At<game::SaveData>(ctx.r3.u32));
 }
 
 namespace hooks {
 
+bool CutCars_Unlocked() { return SBX_GET(unlock_cut_cars); }
+
 bool CutCars_IsCutCarBlock(int32_t block) {
+  block = int32_t(game::ModelAssetBlock(uint32_t(block)));  // an addon car's: its base's
   return SBX_GET(unlock_cut_cars) && block >= kFirstCutCarBlock && block <= kLastCutCarBlock;
 }
 
@@ -115,7 +135,7 @@ uint32_t CutCars_PartWord(guest::Guest& g, int32_t block, int index, uint32_t wo
     return stock;
   }
   const uint32_t asset =
-      kPartsSetAFirst + kPartsSetABlock * uint32_t(block) + uint32_t(slots.first) + word;
+      game::CarModelAsset(kPartsSetAFirst, kPartsSetABlock, uint32_t(block), uint32_t(slots.first) + word);
   return AssetSize(g, asset) != 0 ? word : stock;
 }
 

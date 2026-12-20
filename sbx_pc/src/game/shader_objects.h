@@ -128,4 +128,10 @@ struct ShaderPairLoad {
 };
 GUEST_SIZE(ShaderPairLoad, 12);
 
+struct Model;
+
+// Mesh::LoadShaders (sub_8257A620): the model's shader pairs from its
+// shader section.
+void MeshLoadShaders(guest::Guest& g, Model* model, const ShaderSection* section);
+
 }  // namespace game

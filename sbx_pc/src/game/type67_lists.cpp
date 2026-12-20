@@ -1,10 +1,13 @@
 // The type 6 and 7 modes' list parts: the node tables that show, mark and
-// color a list's items (--native_type67_modes).
+// color a list's items.
 
 #include "base/integer_ops.h"
+#include "game/car_registry.h"
 #include "game/front_end_movies.h"
 #include "game/car_spec.h"
 #include "game/front_end_screens.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
 #include "game/mode_tick.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
@@ -15,6 +18,7 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "renderer/buffers.h"
 
 #include <initializer_list>
 
@@ -68,11 +72,11 @@ constexpr int kPlainColor = 4;
 constexpr uint32_t kHeaderStrings[] = {403, 402, 408, 409};
 
 void ShowNode(Guest& g, UiMovie* movie, int32_t set, int32_t node) {
-  g.Call(sub_8211ADD0, movie, set, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, set, node);  // UiMovie::ShowNode
 }
 
 void HideNode(Guest& g, UiMovie* movie, int32_t set, int32_t node) {
-  g.Call(sub_8211AE18, movie, set, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, set, node);  // UiMovie::HideNode
 }
 
 MovieNode* MarkChild(MovieNode* node, int32_t child) {
@@ -472,11 +476,11 @@ int32_t SelectionAnimation(uint32_t selection) {
 }
 
 uint32_t RunAnimations(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 
 void LoopLast(Guest& g, UiMovie* movie) {
-  g.Call(sub_8211DFA8, movie);  // UiMovie::LoopLast
+  UiMovieLoopLast(movie);
 }
 
 }  // namespace
@@ -549,7 +553,7 @@ void ListPartInnerOpen(Guest& g, ListPartInner* inner, uint32_t movie_id) {
   InitMenuList(g, PromptMenu(inner), 2, 2, 1);
   const uint8_t* save = reinterpret_cast<const uint8_t*>(SaveDataOf(0));
   const uint32_t option = *reinterpret_cast<const u32_be*>(save + kPromptDefaultOption);
-  g.Call(sub_822099C8, PromptMenu(inner), option == 0 ? 1u : 0u);  // MenuList::Select
+  game::MenuListSetSelection(PromptMenu(inner), option == 0 ? 1u : 0u);  // MenuList::Select
   inner->unknown_112 = kPromptOpening;
   inner->unknown_116 = 0;
 }
@@ -661,7 +665,7 @@ int32_t Word9712(const ListScreen* s, int i) { return s->unknown_9712[i]; }
 int32_t Word9792(const ListScreen* s, int i) { return s->unknown_9792[i]; }
 
 void SetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, node, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, node, entry);  // UiMovie::SetNodeTexture
 }
 
 MoviePicture* FindPicture(UiMovie* movie, int32_t scene, int32_t node) {
@@ -764,10 +768,11 @@ void ListScreenSetScrollText(Guest& g, ListScreen* screen, int32_t string, uint3
   UiMovie* movie = ListScreenMovie(screen);
   const int32_t scene = Word9712(screen, kScrollScene);
   if (scene >= 0 && Word9792(screen, kScrollNode) >= 0 && string >= 0) {
-    g.Call(sub_8211C7C8, movie, scene, Word9792(screen, kScrollNode));  // UiMovie::RestartScroll
+    UiMovieRestartTextScroll(g, movie, scene,
+                             Word9792(screen, kScrollNode));  // UiMovie::RestartScroll
     SetSceneText(g, movie, Word9712(screen, kScrollScene), uint32_t(Word9792(screen, kScrollNode)),
                  uint32_t(string));
-    g.Call(sub_8211C740, movie, Word9712(screen, kScrollScene), Word9792(screen, kScrollNode),
+    UiMovieScrollText(g, movie, Word9712(screen, kScrollScene), Word9792(screen, kScrollNode),
            scrolling);  // UiMovie::ScrollText
   }
   screen->unknown_10140 = string;
@@ -777,7 +782,7 @@ void ListScreenClearScrollText(Guest& g, ListScreen* screen) {
   UiMovie* movie = ListScreenMovie(screen);
   const int32_t scene = Word9712(screen, kScrollScene);
   if (scene >= 0 && Word9792(screen, kScrollNode) >= 0) {
-    g.Call(sub_8211C640, movie, scene, Word9792(screen, kScrollNode));  // UiMovie::ClearText
+    UiMovieClearText(g, movie, scene, Word9792(screen, kScrollNode));
   }
   screen->unknown_10136 = 0;
   screen->unknown_10140 = -1;
@@ -1175,108 +1180,108 @@ constexpr uint32_t kNodeBaseVtable = 0x82010CA4;
 }  // namespace
 
 // NodeTable::~NodeTable
-extern "C" REX_FUNC(sub_82245870) {
+extern "C" GUEST_FUNC(sub_82245870) {
   SBX_TYPE67_FALLBACK(sub_82245870)
   At<NodeTable>(ctx.r3.u32)->vtable = kNodeBaseVtable;
 }
 
 // NodeTable::SetPairs
-extern "C" REX_FUNC(sub_82245880) {
+extern "C" GUEST_FUNC(sub_82245880) {
   SBX_TYPE67_FALLBACK(sub_82245880)
   game::PairedNodeTableSetPairs(At<PairedNodeTable>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
 // PairedNodeTable::SavePairs
-extern "C" REX_FUNC(sub_822458A8) {
+extern "C" GUEST_FUNC(sub_822458A8) {
   SBX_TYPE67_FALLBACK(sub_822458A8)
   game::PairedNodeTableSavePairs(At<PairedNodeTable>(ctx.r3.u32));
 }
 
 // ColorNodeTable::Clear
-extern "C" REX_FUNC(sub_82245988) {
+extern "C" GUEST_FUNC(sub_82245988) {
   SBX_TYPE67_FALLBACK(sub_82245988)
   game::ColorNodeTableClear(At<ColorNodeTable>(ctx.r3.u32));
 }
 
 // ColorNodeTable::Set
-extern "C" REX_FUNC(sub_822459B8) {
+extern "C" GUEST_FUNC(sub_822459B8) {
   SBX_TYPE67_FALLBACK(sub_822459B8)
   game::ColorNodeTableSet(At<ColorNodeTable>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
 // ColorNodeTable::SavePairs
-extern "C" REX_FUNC(sub_82245A08) {
+extern "C" GUEST_FUNC(sub_82245A08) {
   SBX_TYPE67_FALLBACK(sub_82245A08)
   game::ColorNodeTableSavePairs(At<ColorNodeTable>(ctx.r3.u32));
 }
 
 // NodeTable::DeletingDestructor
-extern "C" REX_FUNC(sub_82245A40) {
+extern "C" GUEST_FUNC(sub_82245A40) {
   SBX_TYPE67_FALLBACK(sub_82245A40)
   const uint32_t self = ctx.r3.u32;
   At<NodeTable>(self)->vtable = kNodeBaseVtable;
   if (ctx.r4.u32 & 1) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
   ctx.r3.u64 = self;
 }
 
 // NodeTable::ShowNode
-extern "C" REX_FUNC(sub_82245A88) {
+extern "C" GUEST_FUNC(sub_82245A88) {
   SBX_TYPE67_FALLBACK(sub_82245A88)
   game::NodeTableShowNode(g, At<NodeTable>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32 != 0, ctx.r6.u32);
 }
 
 // NodeScreen::SetUpTexts
-extern "C" REX_FUNC(sub_82245B98) {
+extern "C" GUEST_FUNC(sub_82245B98) {
   SBX_TYPE67_FALLBACK(sub_82245B98)
   game::NodeTableSetUpTexts(g, At<NodeTable>(ctx.r3.u32));
 }
 
 // NodeTable::SetMarks
-extern "C" REX_FUNC(sub_82245CA8) {
+extern "C" GUEST_FUNC(sub_82245CA8) {
   SBX_TYPE67_FALLBACK(sub_82245CA8)
   game::NodeTableSetMarks(At<NodeTable>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // ColorNodeTable::SetColors
-extern "C" REX_FUNC(sub_82245D50) {
+extern "C" GUEST_FUNC(sub_82245D50) {
   SBX_TYPE67_FALLBACK(sub_82245D50)
   game::ColorNodeTableSetColors(At<ColorNodeTable>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
 // ColorNodeTable::ClearColors
-extern "C" REX_FUNC(sub_82245E18) {
+extern "C" GUEST_FUNC(sub_82245E18) {
   SBX_TYPE67_FALLBACK(sub_82245E18)
   game::ColorNodeTableClearColors(At<ColorNodeTable>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // NodeTable::Show
-extern "C" REX_FUNC(sub_82245EB8) {
+extern "C" GUEST_FUNC(sub_82245EB8) {
   SBX_TYPE67_FALLBACK(sub_82245EB8)
   game::NodeTableShow(g, At<NodeTable>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32 != 0);
 }
 
 // ColorNodeTable::Refresh
-extern "C" REX_FUNC(sub_82245F68) {
+extern "C" GUEST_FUNC(sub_82245F68) {
   SBX_TYPE67_FALLBACK(sub_82245F68)
   game::ColorNodeTableRefresh(g, At<ColorNodeTable>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // ColorNodeTable::Reset
-extern "C" REX_FUNC(sub_82246208) {
+extern "C" GUEST_FUNC(sub_82246208) {
   SBX_TYPE67_FALLBACK(sub_82246208)
   game::ColorNodeTableReset(g, At<ColorNodeTable>(ctx.r3.u32));
 }
 
 // ColorNodeTable::MarkSelected
-extern "C" REX_FUNC(sub_82246370) {
+extern "C" GUEST_FUNC(sub_82246370) {
   SBX_TYPE67_FALLBACK(sub_82246370)
   game::ColorNodeTableMarkSelected(At<ColorNodeTable>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // PairedNodeTable::Refresh
-extern "C" REX_FUNC(sub_822463B8) {
+extern "C" GUEST_FUNC(sub_822463B8) {
   SBX_TYPE67_FALLBACK(sub_822463B8)
   game::PairedNodeTableRefresh(g, At<PairedNodeTable>(ctx.r3.u32));
 }
@@ -1293,7 +1298,7 @@ using game::ListPartSlots;
 
 void DestroyInner(guest::Guest& g, ListPartInner* inner) {
   inner->vtable = game::kInnerVtable;
-  g.Call(sub_82209958, game::PromptMenu(inner));  // MenuList::Release
+  game::ReleaseMenuList(g, game::PromptMenu(inner));  // MenuList::Release
   inner->vtable = game::kInnerBaseVtable;
 }
 
@@ -1305,20 +1310,22 @@ void DestroyPart(guest::Guest& g, ListPart* part) {
 
 void DeleteIf(guest::Guest& g, uint32_t self, uint32_t flags) {
   if (flags & 1) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
 }
 
 }  // namespace
 
 // ListPartBase::~ListPartBase
-extern "C" REX_FUNC(sub_8224FD98) {
+void game::ListPartBaseDestroy(ListPart* part) { part->vtable = kPartBaseVtable; }
+
+extern "C" GUEST_FUNC(sub_8224FD98) {
   SBX_TYPE67_FALLBACK(sub_8224FD98)
-  At<ListPart>(ctx.r3.u32)->vtable = game::kPartBaseVtable;
+  game::ListPartBaseDestroy(At<ListPart>(ctx.r3.u32));
 }
 
 // ListPartBase::Open: the inner opened on the part's movie.
-extern "C" REX_FUNC(sub_8224FDA8) {
+extern "C" GUEST_FUNC(sub_8224FDA8) {
   SBX_TYPE67_FALLBACK(sub_8224FDA8)
   ListPart* part = At<ListPart>(ctx.r3.u32);
   if (part->inner_address != 0) {
@@ -1329,7 +1336,7 @@ extern "C" REX_FUNC(sub_8224FDA8) {
 
 // ListPartBase::Pick: 1 with no inner; else the inner's pick, and once it
 // answers, its yes and back copied.
-extern "C" REX_FUNC(sub_8224FE08) {
+extern "C" GUEST_FUNC(sub_8224FE08) {
   SBX_TYPE67_FALLBACK(sub_8224FE08)
   ListPart* part = At<ListPart>(ctx.r3.u32);
   const uint32_t argument = ctx.r4.u32;
@@ -1347,7 +1354,7 @@ extern "C" REX_FUNC(sub_8224FE08) {
 }
 
 // ListPartBase::Input
-extern "C" REX_FUNC(sub_8224FE78) {
+extern "C" GUEST_FUNC(sub_8224FE78) {
   SBX_TYPE67_FALLBACK(sub_8224FE78)
   ListPart* part = At<ListPart>(ctx.r3.u32);
   if (part->inner_address == 0) {
@@ -1358,7 +1365,7 @@ extern "C" REX_FUNC(sub_8224FE78) {
 }
 
 // ListPartBase::Close
-extern "C" REX_FUNC(sub_8224FEA8) {
+extern "C" GUEST_FUNC(sub_8224FEA8) {
   SBX_TYPE67_FALLBACK(sub_8224FEA8)
   ListPart* part = At<ListPart>(ctx.r3.u32);
   if (part->inner_address != 0) {
@@ -1368,7 +1375,7 @@ extern "C" REX_FUNC(sub_8224FEA8) {
 }
 
 // ListPartBase::IsIdle and CanLeave: 1 with no inner.
-extern "C" REX_FUNC(sub_8224FF08) {
+extern "C" GUEST_FUNC(sub_8224FF08) {
   SBX_TYPE67_FALLBACK(sub_8224FF08)
   ListPart* part = At<ListPart>(ctx.r3.u32);
   ctx.r3.u64 = part->inner_address != 0
@@ -1376,7 +1383,7 @@ extern "C" REX_FUNC(sub_8224FF08) {
                    : 1;
 }
 
-extern "C" REX_FUNC(sub_8224FF30) {
+extern "C" GUEST_FUNC(sub_8224FF30) {
   SBX_TYPE67_FALLBACK(sub_8224FF30)
   ListPart* part = At<ListPart>(ctx.r3.u32);
   ctx.r3.u64 = part->inner_address != 0
@@ -1385,13 +1392,15 @@ extern "C" REX_FUNC(sub_8224FF30) {
 }
 
 // ListPartInnerBase::~ListPartInnerBase
-extern "C" REX_FUNC(sub_8224FF78) {
+void game::ListPartInnerBaseDestroy(ListPartInner* inner) { inner->vtable = kInnerBaseVtable; }
+
+extern "C" GUEST_FUNC(sub_8224FF78) {
   SBX_TYPE67_FALLBACK(sub_8224FF78)
-  At<ListPartInner>(ctx.r3.u32)->vtable = game::kInnerBaseVtable;
+  game::ListPartInnerBaseDestroy(At<ListPartInner>(ctx.r3.u32));
 }
 
 // ListPartBase::DeletingDestructor and ListPartInnerBase's.
-extern "C" REX_FUNC(sub_8224FF88) {
+extern "C" GUEST_FUNC(sub_8224FF88) {
   SBX_TYPE67_FALLBACK(sub_8224FF88)
   const uint32_t self = ctx.r3.u32;
   At<ListPart>(ctx.r3.u32)->vtable = game::kPartBaseVtable;
@@ -1399,7 +1408,7 @@ extern "C" REX_FUNC(sub_8224FF88) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_8224FFD0) {
+extern "C" GUEST_FUNC(sub_8224FFD0) {
   SBX_TYPE67_FALLBACK(sub_8224FFD0)
   const uint32_t self = ctx.r3.u32;
   At<ListPartInner>(ctx.r3.u32)->vtable = game::kInnerBaseVtable;
@@ -1408,53 +1417,58 @@ extern "C" REX_FUNC(sub_8224FFD0) {
 }
 
 // ListPartInner::~ListPartInner
-extern "C" REX_FUNC(sub_82250070) {
+extern "C" GUEST_FUNC(sub_82250070) {
   SBX_TYPE67_FALLBACK(sub_82250070)
   DestroyInner(g, At<ListPartInner>(ctx.r3.u32));
 }
 
 // ListPartInner::Close
-extern "C" REX_FUNC(sub_822500B8) {
+extern "C" GUEST_FUNC(sub_822500B8) {
   SBX_TYPE67_FALLBACK(sub_822500B8)
-  ctx.r3.u64 = g.Call(sub_82209958, game::PromptMenu(At<ListPartInner>(ctx.r3.u32)));  // MenuList::Release
+  // MenuList::Release; answers the r3 it leaves (the list, or VirtualFree's answer), as
+  // the original does.
+  game::MenuList* menu = game::PromptMenu(At<ListPartInner>(ctx.r3.u32));
+  ctx.r3.u64 = guest::AddressOf(menu);
+  game::ReleaseMenuList(g, menu);
+  ctx.r3.u64 = ctx.r3.u32;
 }
 
 // ListPartInner::IsIdle: answers whether the prompt's first item is selected.
-extern "C" REX_FUNC(sub_822500C0) {
+extern "C" GUEST_FUNC(sub_822500C0) {
   SBX_TYPE67_FALLBACK(sub_822500C0)
   ctx.r3.u64 = game::MenuSelection(At<ListPartInner>(ctx.r3.u32)) == 0 ? 1 : 0;
 }
 
 // ListPartInner::Page0, Page1 and Page2.
-extern "C" REX_FUNC(sub_822500F0) {
+extern "C" GUEST_FUNC(sub_822500F0) {
   SBX_TYPE67_FALLBACK(sub_822500F0)
   ctx.r3.u64 = game::ListPartInnerPrompt(g, At<ListPartInner>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822501F0) {
+extern "C" GUEST_FUNC(sub_822501F0) {
   SBX_TYPE67_FALLBACK(sub_822501F0)
   ctx.r3.u64 = game::ListPartInnerYes(At<ListPartInner>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82250220) {
+extern "C" GUEST_FUNC(sub_82250220) {
   SBX_TYPE67_FALLBACK(sub_82250220)
   ctx.r3.u64 = game::ListPartInnerBack(At<ListPartInner>(ctx.r3.u32));
 }
 
 // ListPartInner::CanLeave
-extern "C" REX_FUNC(sub_82250240) {
+extern "C" GUEST_FUNC(sub_82250240) {
   SBX_TYPE67_FALLBACK(sub_82250240)
   ctx.r3.u64 = game::ListPartInnerCanLeave(At<ListPartInner>(ctx.r3.u32));
 }
 
 // ListPart::~ListPart
-extern "C" REX_FUNC(sub_822502E0) {
+extern "C" GUEST_FUNC(sub_822502E0) {
   SBX_TYPE67_FALLBACK(sub_822502E0)
   DestroyPart(g, At<ListPart>(ctx.r3.u32));
 }
 
 // ListPartInner::DeletingDestructor and ListPart's.
-extern "C" REX_FUNC(sub_82250328) {
+extern "C" GUEST_FUNC(sub_82250328) {
   SBX_TYPE67_FALLBACK(sub_82250328)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1463,7 +1477,7 @@ extern "C" REX_FUNC(sub_82250328) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_822503B0) {
+extern "C" GUEST_FUNC(sub_822503B0) {
   SBX_TYPE67_FALLBACK(sub_822503B0)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1473,7 +1487,7 @@ extern "C" REX_FUNC(sub_822503B0) {
 }
 
 // ListPartInner::Pick: the page's answer (0 while a step runs).
-extern "C" REX_FUNC(sub_82250378) {
+extern "C" GUEST_FUNC(sub_82250378) {
   SBX_TYPE67_FALLBACK(sub_82250378)
   ListPartInner* inner = At<ListPartInner>(ctx.r3.u32);
   const int32_t page = inner->pages.page;
@@ -1485,29 +1499,29 @@ extern "C" REX_FUNC(sub_82250378) {
 }
 
 // ListPartInner::Open
-extern "C" REX_FUNC(sub_82250400) {
+extern "C" GUEST_FUNC(sub_82250400) {
   SBX_TYPE67_FALLBACK(sub_82250400)
   game::ListPartInnerOpen(g, At<ListPartInner>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ListPartInner::Step0, Step1 and Step2.
-extern "C" REX_FUNC(sub_82250530) {
+extern "C" GUEST_FUNC(sub_82250530) {
   SBX_TYPE67_FALLBACK(sub_82250530)
   ctx.r3.u64 = game::ListPartInnerOpenStep(g, At<ListPartInner>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82250610) {
+extern "C" GUEST_FUNC(sub_82250610) {
   SBX_TYPE67_FALLBACK(sub_82250610)
   ctx.r3.u64 = game::ListPartInnerCloseStep(g, At<ListPartInner>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822506B0) {
+extern "C" GUEST_FUNC(sub_822506B0) {
   SBX_TYPE67_FALLBACK(sub_822506B0)
   ctx.r3.u64 = game::ListPartInnerMoveStep(g, At<ListPartInner>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ListPartInner::Input
-extern "C" REX_FUNC(sub_82250768) {
+extern "C" GUEST_FUNC(sub_82250768) {
   SBX_TYPE67_FALLBACK(sub_82250768)
   ctx.r3.u64 = game::ListPartInnerInput(g, At<ListPartInner>(ctx.r3.u32), ctx.r4.u32);
 }
@@ -1532,7 +1546,7 @@ constexpr uint32_t kRaceState = 11;
 }  // namespace
 
 // ListScreen::OpenMovie
-extern "C" REX_FUNC(sub_8224EE80) {
+extern "C" GUEST_FUNC(sub_8224EE80) {
   SBX_TYPE67_FALLBACK(sub_8224EE80)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   screen->movie_loaded = 0;
@@ -1540,7 +1554,7 @@ extern "C" REX_FUNC(sub_8224EE80) {
 }
 
 // ListScreen::Draw: the page, then the screen's after-draw.
-extern "C" REX_FUNC(sub_8224EE98) {
+extern "C" GUEST_FUNC(sub_8224EE98) {
   SBX_TYPE67_FALLBACK(sub_8224EE98)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   const uint32_t messages = ctx.r4.u32;
@@ -1550,12 +1564,12 @@ extern "C" REX_FUNC(sub_8224EE98) {
 }
 
 // ListScreen::Suspend and Resume.
-extern "C" REX_FUNC(sub_8224EEF8) {
+extern "C" GUEST_FUNC(sub_8224EEF8) {
   SBX_TYPE67_FALLBACK(sub_8224EEF8)
   g.CallVirtual(At<ListScreen>(ctx.r3.u32), ListScreenSlots::kOnSuspend);
 }
 
-extern "C" REX_FUNC(sub_8224EF08) {
+extern "C" GUEST_FUNC(sub_8224EF08) {
   SBX_TYPE67_FALLBACK(sub_8224EF08)
   g.CallVirtual(At<ListScreen>(ctx.r3.u32), ListScreenSlots::kOnResume);
 }
@@ -1574,13 +1588,13 @@ void game::InitListScreen(Guest& g, ListScreen* screen) {
   screen->machine.state = kStartState;
 }
 
-extern "C" REX_FUNC(sub_8224EF18) {
+extern "C" GUEST_FUNC(sub_8224EF18) {
   SBX_TYPE67_FALLBACK(sub_8224EF18)
   game::InitListScreen(g, At<ListScreen>(ctx.r3.u32));
 }
 
 // ListScreen::OnEnter
-extern "C" REX_FUNC(sub_8224EF90) {
+extern "C" GUEST_FUNC(sub_8224EF90) {
   SBX_TYPE67_FALLBACK(sub_8224EF90)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   screen->movie_loaded = 0;
@@ -1590,7 +1604,7 @@ extern "C" REX_FUNC(sub_8224EF90) {
 }
 
 // ListScreen::WaitForMovie
-extern "C" REX_FUNC(sub_8224EFF0) {
+extern "C" GUEST_FUNC(sub_8224EFF0) {
   SBX_TYPE67_FALLBACK(sub_8224EFF0)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   const uint32_t messages = ctx.r4.u32;
@@ -1605,7 +1619,7 @@ extern "C" REX_FUNC(sub_8224EFF0) {
 }
 
 // ListScreen::OnLeft: done, or the race when one was set.
-extern "C" REX_FUNC(sub_8224F088) {
+extern "C" GUEST_FUNC(sub_8224F088) {
   SBX_TYPE67_FALLBACK(sub_8224F088)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   g.CallVirtual(screen, ListScreenSlots::kOnLeft);
@@ -1613,7 +1627,7 @@ extern "C" REX_FUNC(sub_8224F088) {
 }
 
 // ListScreen::Leave
-extern "C" REX_FUNC(sub_8224F0D8) {
+extern "C" GUEST_FUNC(sub_8224F0D8) {
   SBX_TYPE67_FALLBACK(sub_8224F0D8)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   g.CallVirtual(screen, ListScreenSlots::kRelease);
@@ -1621,7 +1635,7 @@ extern "C" REX_FUNC(sub_8224F0D8) {
 }
 
 // ListScreen::Open
-extern "C" REX_FUNC(sub_8224F118) {
+extern "C" GUEST_FUNC(sub_8224F118) {
   SBX_TYPE67_FALLBACK(sub_8224F118)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   screen->machine.state = kShowState;
@@ -1630,7 +1644,7 @@ extern "C" REX_FUNC(sub_8224F118) {
 
 // ListScreen::Update: the running step to its end, else the movie run and the
 // list part's input.
-extern "C" REX_FUNC(sub_8224F130) {
+extern "C" GUEST_FUNC(sub_8224F130) {
   SBX_TYPE67_FALLBACK(sub_8224F130)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   const uint32_t messages = ctx.r4.u32;
@@ -1651,56 +1665,56 @@ extern "C" REX_FUNC(sub_8224F130) {
 }
 
 // ListScreen::ShowSelection, LoopItemNode, LoopThirdNode and LoopSecondNode.
-extern "C" REX_FUNC(sub_8224F228) {
+extern "C" GUEST_FUNC(sub_8224F228) {
   SBX_TYPE67_FALLBACK(sub_8224F228)
   game::ListScreenShowSelection(g, At<ListScreen>(ctx.r3.u32), At<MenuList>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8224F398) {
+extern "C" GUEST_FUNC(sub_8224F398) {
   SBX_TYPE67_FALLBACK(sub_8224F398)
   game::ListScreenLoopItem(g, At<ListScreen>(ctx.r3.u32), At<MenuList>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8224F448) {
+extern "C" GUEST_FUNC(sub_8224F448) {
   SBX_TYPE67_FALLBACK(sub_8224F448)
   game::ListScreenLoopThird(g, At<ListScreen>(ctx.r3.u32), At<MenuList>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8224F4F8) {
+extern "C" GUEST_FUNC(sub_8224F4F8) {
   SBX_TYPE67_FALLBACK(sub_8224F4F8)
   game::ListScreenLoopSecond(g, At<ListScreen>(ctx.r3.u32), At<MenuList>(ctx.r4.u32));
 }
 
 // ListScreen::SetIcons
-extern "C" REX_FUNC(sub_8224F5A8) {
+extern "C" GUEST_FUNC(sub_8224F5A8) {
   SBX_TYPE67_FALLBACK(sub_8224F5A8)
   game::ListScreenSetIcons(g, At<ListScreen>(ctx.r3.u32));
 }
 
 // ListScreen::SetScrollText and ClearScrollText
-extern "C" REX_FUNC(sub_8224F678) {
+extern "C" GUEST_FUNC(sub_8224F678) {
   SBX_TYPE67_FALLBACK(sub_8224F678)
   game::ListScreenSetScrollText(g, At<ListScreen>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8224F718) {
+extern "C" GUEST_FUNC(sub_8224F718) {
   SBX_TYPE67_FALLBACK(sub_8224F718)
   game::ListScreenClearScrollText(g, At<ListScreen>(ctx.r3.u32));
 }
 
 // ListScreen::SetArrows
-extern "C" REX_FUNC(sub_8224F788) {
+extern "C" GUEST_FUNC(sub_8224F788) {
   SBX_TYPE67_FALLBACK(sub_8224F788)
   game::ListScreenSetArrow(At<ListScreen>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32 != 0);
 }
 
 // ListScreen::~ListScreen and DeletingDestructor.
-extern "C" REX_FUNC(sub_8224F830) {
+extern "C" GUEST_FUNC(sub_8224F830) {
   SBX_TYPE67_FALLBACK(sub_8224F830)
   At<ListScreen>(ctx.r3.u32)->vtable = game::kListScreenVtable;
 }
 
-extern "C" REX_FUNC(sub_8224FBC0) {
+extern "C" GUEST_FUNC(sub_8224FBC0) {
   SBX_TYPE67_FALLBACK(sub_8224FBC0)
   const uint32_t self = ctx.r3.u32;
   At<ListScreen>(ctx.r3.u32)->vtable = game::kListScreenVtable;
@@ -1709,29 +1723,29 @@ extern "C" REX_FUNC(sub_8224FBC0) {
 }
 
 // ListScreen::SetUpMovie and Show.
-extern "C" REX_FUNC(sub_8224F840) {
+extern "C" GUEST_FUNC(sub_8224F840) {
   SBX_TYPE67_FALLBACK(sub_8224F840)
   game::ListScreenSetUpMovie(g, At<ListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224F910) {
+extern "C" GUEST_FUNC(sub_8224F910) {
   SBX_TYPE67_FALLBACK(sub_8224F910)
   game::ListScreenShow(g, At<ListScreen>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ListScreen::OnToggleMoved and ShowToggle.
-extern "C" REX_FUNC(sub_8224F9E0) {
+extern "C" GUEST_FUNC(sub_8224F9E0) {
   SBX_TYPE67_FALLBACK(sub_8224F9E0)
   game::ListScreenOnToggleMoved(g, At<ListScreen>(ctx.r3.u32), At<MenuList>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8224FB10) {
+extern "C" GUEST_FUNC(sub_8224FB10) {
   SBX_TYPE67_FALLBACK(sub_8224FB10)
   game::ListScreenShowToggle(g, At<ListScreen>(ctx.r3.u32), At<MenuList>(ctx.r4.u32));
 }
 
 // ListScreen::LeavePage: the race set up, or back.
-extern "C" REX_FUNC(sub_82253190) {
+extern "C" GUEST_FUNC(sub_82253190) {
   SBX_TYPE67_FALLBACK(sub_82253190)
   ListScreen* screen = At<ListScreen>(ctx.r3.u32);
   g.CallVirtual(screen, screen->race_set != 0 ? ListScreenSlots::kSetUpRace : ListScreenSlots::kBack);
@@ -1748,7 +1762,7 @@ void DestroyNodeList(guest::Guest& g, NodeListScreen* screen) {
   screen->screen.vtable = game::kNodeListScreenVtable;
   screen->nodes.table.vtable = 0x82010CA4;  // NodeTable::~NodeTable
   for (game::MenuList* menu : {game::ToggleMenu(screen), game::ListMenu(screen), game::ItemsMenu(screen)}) {
-    g.Call(sub_82209958, menu);  // MenuList::Release
+    game::ReleaseMenuList(g, menu);  // MenuList::Release
   }
   screen->screen.vtable = game::kListScreenVtable;
 }
@@ -1756,7 +1770,7 @@ void DestroyNodeList(guest::Guest& g, NodeListScreen* screen) {
 }  // namespace
 
 // NodeListScreen::ItemInfo: no item (three words -1).
-extern "C" REX_FUNC(sub_82254A30) {
+extern "C" GUEST_FUNC(sub_82254A30) {
   SBX_TYPE67_FALLBACK(sub_82254A30)
   u32_be* record = At<u32_be>(ctx.r5.u32);
   record[0] = uint32_t(-1);
@@ -1765,52 +1779,54 @@ extern "C" REX_FUNC(sub_82254A30) {
 }
 
 // NodeListScreen::~NodeListScreen and TitledListScreen's.
-extern "C" REX_FUNC(sub_82254A48) {
+void game::NodeListScreenDestroy(Guest& g, NodeListScreen* screen) { DestroyNodeList(g, screen); }
+
+extern "C" GUEST_FUNC(sub_82254A48) {
   SBX_TYPE67_FALLBACK(sub_82254A48)
-  DestroyNodeList(g, At<NodeListScreen>(ctx.r3.u32));
+  game::NodeListScreenDestroy(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82254B80) {
+extern "C" GUEST_FUNC(sub_82254B80) {
   SBX_TYPE67_FALLBACK(sub_82254B80)
   At<NodeListScreen>(ctx.r3.u32)->screen.vtable = game::kTitledListScreenVtable;
   DestroyNodeList(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
 // NodeListScreen::LoadItem
-extern "C" REX_FUNC(sub_82254AA8) {
+extern "C" GUEST_FUNC(sub_82254AA8) {
   SBX_TYPE67_FALLBACK(sub_82254AA8)
   game::NodeListScreenLoadItem(g, At<NodeListScreen>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // TitledListScreen::Page2, Page3, Page4 and Page7.
-extern "C" REX_FUNC(sub_82254B90) {
+extern "C" GUEST_FUNC(sub_82254B90) {
   SBX_TYPE67_FALLBACK(sub_82254B90)
   game::TitledListScreenItemsPage(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82254D38) {
+extern "C" GUEST_FUNC(sub_82254D38) {
   SBX_TYPE67_FALLBACK(sub_82254D38)
   game::TitledListScreenPartPage(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82254DA8) {
+extern "C" GUEST_FUNC(sub_82254DA8) {
   SBX_TYPE67_FALLBACK(sub_82254DA8)
   game::TitledListScreenPartWaitPage(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82254ED8) {
+extern "C" GUEST_FUNC(sub_82254ED8) {
   SBX_TYPE67_FALLBACK(sub_82254ED8)
   game::TitledListScreenFadePage(At<NodeListScreen>(ctx.r3.u32));
 }
 
 // TitledListScreen::Reset: the opening step, then the item list.
-extern "C" REX_FUNC(sub_82254FA0) {
+extern "C" GUEST_FUNC(sub_82254FA0) {
   SBX_TYPE67_FALLBACK(sub_82254FA0)
   game::StartTransition(&At<NodeListScreen>(ctx.r3.u32)->screen.pages, game::kOpeningStep, game::kNoPage, game::kItemsPage);
 }
 
 // NodeListScreen::DeletingDestructor and TitledListScreen's.
-extern "C" REX_FUNC(sub_82255388) {
+extern "C" GUEST_FUNC(sub_82255388) {
   SBX_TYPE67_FALLBACK(sub_82255388)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1819,7 +1835,7 @@ extern "C" REX_FUNC(sub_82255388) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_822553D8) {
+extern "C" GUEST_FUNC(sub_822553D8) {
   SBX_TYPE67_FALLBACK(sub_822553D8)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1830,7 +1846,7 @@ extern "C" REX_FUNC(sub_822553D8) {
 }
 
 // TitledListScreen::Draw: the page from its table.
-extern "C" REX_FUNC(sub_82255430) {
+extern "C" GUEST_FUNC(sub_82255430) {
   SBX_TYPE67_FALLBACK(sub_82255430)
   NodeListScreen* screen = At<NodeListScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 208);  // The original's (its pages' records sit below it).
@@ -1845,23 +1861,23 @@ extern "C" REX_FUNC(sub_82255430) {
 }
 
 // TitledListScreen::OnItemMoved
-extern "C" REX_FUNC(sub_822555C0) {
+extern "C" GUEST_FUNC(sub_822555C0) {
   SBX_TYPE67_FALLBACK(sub_822555C0)
   game::TitledListScreenOnItemMoved(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
 // TitledListScreen::Step0, Step1 and Step2.
-extern "C" REX_FUNC(sub_82255790) {
+extern "C" GUEST_FUNC(sub_82255790) {
   SBX_TYPE67_FALLBACK(sub_82255790)
   ctx.r3.u64 = game::TitledListScreenOpeningStep(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82255A40) {
+extern "C" GUEST_FUNC(sub_82255A40) {
   SBX_TYPE67_FALLBACK(sub_82255A40)
   ctx.r3.u64 = game::TitledListScreenLeavingStep(g, At<NodeListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822560C8) {
+extern "C" GUEST_FUNC(sub_822560C8) {
   SBX_TYPE67_FALLBACK(sub_822560C8)
   NodeListScreen* screen = At<NodeListScreen>(ctx.r3.u32);
   game::UiMovie* movie = game::ListScreenMovie(&screen->screen);
@@ -1874,7 +1890,7 @@ extern "C" REX_FUNC(sub_822560C8) {
 }
 
 // TitledListScreen::Update: the step from its table.
-extern "C" REX_FUNC(sub_82256310) {
+extern "C" GUEST_FUNC(sub_82256310) {
   SBX_TYPE67_FALLBACK(sub_82256310)
   NodeListScreen* screen = At<NodeListScreen>(ctx.r3.u32);
   const int32_t step = screen->screen.pages.pending;
@@ -1919,7 +1935,7 @@ constexpr uint32_t kListBackMessages[] = {6, 5};  // Type 6, type 7.
 using game::InitMenu;
 
 void SelectMenu(guest::Guest& g, game::MenuList* menu, uint32_t item) {
-  g.Call(sub_822099C8, menu, item);  // MenuList::Select
+  game::MenuListSetSelection(menu, item);  // MenuList::Select
 }
 
 constexpr uint32_t kUpDown[4] = {game::kMenuDown, game::kMenuUp, game::kMenuLeft, game::kMenuRight};
@@ -1944,7 +1960,7 @@ void ListBack(guest::Guest& g, ListScreen* screen, game::MessageDispatcher* mess
                 &locals->stop_bank, &locals->stop_cue);
   locals->play_bank = kMenuBank;
   locals->play_cue = kBackCue;
-  g.Call(sub_82173710, &locals->play_bank, &locals->play_cue);  // Sound::Play
+  game::PlaySoundCue(g, &locals->play_bank, &locals->play_cue);  // Sound::Play
 }
 
 // Shows node 17 when `marks` is set and node 18 unless it's 2 (type 6), or
@@ -1963,12 +1979,12 @@ void game::DestroyType6ListScreen(guest::Guest& g, Type6ListScreen* screen) {
   DestroyNodeList(g, &screen->base);
 }
 
-extern "C" REX_FUNC(sub_82230F68) {
+extern "C" GUEST_FUNC(sub_82230F68) {
   SBX_TYPE67_FALLBACK(sub_82230F68)
   game::DestroyType6ListScreen(g, At<game::Type6ListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82231120) {
+extern "C" GUEST_FUNC(sub_82231120) {
   SBX_TYPE67_FALLBACK(sub_82231120)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1982,38 +1998,38 @@ extern "C" REX_FUNC(sub_82231120) {
 }
 
 // Type6ListScreen::OpenMovie and Type7ListScreen's.
-extern "C" REX_FUNC(sub_82230FB0) {
+extern "C" GUEST_FUNC(sub_82230FB0) {
   SBX_TYPE67_FALLBACK(sub_82230FB0)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, At<ListScreen>(ctx.r3.u32)->unknown_9680[0], kType6ListAsset);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, At<ListScreen>(ctx.r3.u32)->unknown_9680[0], kType6ListAsset);
 }
 
-extern "C" REX_FUNC(sub_82240A80) {
+extern "C" GUEST_FUNC(sub_82240A80) {
   SBX_TYPE67_FALLBACK(sub_82240A80)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, At<ListScreen>(ctx.r3.u32)->unknown_9680[0], kType7ListAsset);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, At<ListScreen>(ctx.r3.u32)->unknown_9680[0], kType7ListAsset);
 }
 
 // Type6ListScreen::Release and Type7ListScreen's: the movie and the menus.
-extern "C" REX_FUNC(sub_82230FC0) {
+extern "C" GUEST_FUNC(sub_82230FC0) {
   SBX_TYPE67_FALLBACK(sub_82230FC0)
   NodeListScreen* screen = At<NodeListScreen>(ctx.r3.u32);
   game::UiMoviesDelete(g, screen->screen.unknown_9680[0]);
   for (game::MenuList* menu : {game::ListMenu(screen), game::ToggleMenu(screen), game::ItemsMenu(screen)}) {
-    g.Call(sub_82209958, menu);  // MenuList::Release
+    game::ReleaseMenuList(g, menu);  // MenuList::Release
   }
 }
 
-extern "C" REX_FUNC(sub_82240A90) {
+extern "C" GUEST_FUNC(sub_82240A90) {
   SBX_TYPE67_FALLBACK(sub_82240A90)
   game::ColorListScreen* screen = At<game::ColorListScreen>(ctx.r3.u32);
   game::UiMoviesDelete(g, screen->base.unknown_9680[0]);
   for (game::MenuList* menu : {&screen->items, &screen->toggle, &screen->colors, &screen->list}) {
-    g.Call(sub_82209958, menu);  // MenuList::Release
+    game::ReleaseMenuList(g, menu);  // MenuList::Release
   }
 }
 
 // Type6ListScreen::SetUpMenus: the item list (8, 6 shown), the toggle (on
 // item 1) and the items (3, on item 0), then item 0's texts and record.
-extern "C" REX_FUNC(sub_82231008) {
+extern "C" GUEST_FUNC(sub_82231008) {
   SBX_TYPE67_FALLBACK(sub_82231008)
   NodeListScreen* screen = At<NodeListScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 144);  // The original's: LoadItem's record sits where its does.
@@ -2027,7 +2043,7 @@ extern "C" REX_FUNC(sub_82231008) {
 }
 
 // Type6ListScreen::SetItemTexts: seven items' strings from `first` on.
-extern "C" REX_FUNC(sub_82231368) {
+extern "C" GUEST_FUNC(sub_82231368) {
   SBX_TYPE67_FALLBACK(sub_82231368)
   game::UiMovie* movie = game::ListScreenMovie(At<ListScreen>(ctx.r3.u32));
   const uint32_t strings = guest::AddressOf(guest::Element<u32_be>(kType6ItemStrings, ctx.r4.u32));
@@ -2037,31 +2053,31 @@ extern "C" REX_FUNC(sub_82231368) {
 }
 
 // Type6ListScreen::ShowMarks and Type7ListScreen's.
-extern "C" REX_FUNC(sub_822313D8) {
+extern "C" GUEST_FUNC(sub_822313D8) {
   SBX_TYPE67_FALLBACK(sub_822313D8)
   const uint32_t marks = ctx.r4.u32;
   ShowMarkNodes(game::ListScreenMovie(At<ListScreen>(ctx.r3.u32)), 17, marks != 0, marks + 6 - 8 != 0);
 }
 
-extern "C" REX_FUNC(sub_82240F88) {
+extern "C" GUEST_FUNC(sub_82240F88) {
   SBX_TYPE67_FALLBACK(sub_82240F88)
   const uint32_t marks = ctx.r4.u32;
   ShowMarkNodes(game::ListScreenMovie(At<ListScreen>(ctx.r3.u32)), 18, marks != 0, marks + 3 - 9 != 0);
 }
 
 // Type6ListScreen::Back and Type7ListScreen's.
-extern "C" REX_FUNC(sub_82231458) {
+extern "C" GUEST_FUNC(sub_82231458) {
   SBX_TYPE67_FALLBACK(sub_82231458)
   ListBack(g, At<ListScreen>(ctx.r3.u32), At<game::MessageDispatcher>(ctx.r4.u32), kListBackMessages[0]);
 }
 
-extern "C" REX_FUNC(sub_82241008) {
+extern "C" GUEST_FUNC(sub_82241008) {
   SBX_TYPE67_FALLBACK(sub_82241008)
   ListBack(g, At<ListScreen>(ctx.r3.u32), At<game::MessageDispatcher>(ctx.r4.u32), kListBackMessages[1]);
 }
 
 // Type7ListScreen::ItemInfo: item (0 to 8)'s 28-byte record copied out.
-extern "C" REX_FUNC(sub_82240AE0) {
+extern "C" GUEST_FUNC(sub_82240AE0) {
   SBX_TYPE67_FALLBACK(sub_82240AE0)
   const uint32_t item = ctx.r4.u32;
   const uint32_t record = ctx.r5.u32;
@@ -2069,12 +2085,12 @@ extern "C" REX_FUNC(sub_82240AE0) {
   if (item > 8) {
     return;
   }
-  ctx.r3.u64 = g.Call(sub_8258CB90, record, guest::Element<Type7Item>(kType7Items, item),
+  ctx.r3.u64 = renderer::Memcpy(g, record, guest::AddressOf(guest::Element<Type7Item>(kType7Items, item)),
                       uint32_t(sizeof(Type7Item)));  // memcpy
 }
 
 // Type7ListScreen::SetItemText: four strings of a row from `first` on.
-extern "C" REX_FUNC(sub_82240D78) {
+extern "C" GUEST_FUNC(sub_82240D78) {
   SBX_TYPE67_FALLBACK(sub_82240D78)
   game::UiMovie* movie = game::ListScreenMovie(At<ListScreen>(ctx.r3.u32));
   const uint32_t strings = guest::AddressOf(guest::Element<u32_be>(kType7ItemStrings, ctx.r4.u32));
@@ -2084,53 +2100,56 @@ extern "C" REX_FUNC(sub_82240D78) {
 }
 
 // Type7ListScreen::ClearItemText: rows 0 to 2 cleared but `kept`.
-extern "C" REX_FUNC(sub_82240DE8) {
+extern "C" GUEST_FUNC(sub_82240DE8) {
   SBX_TYPE67_FALLBACK(sub_82240DE8)
   game::UiMovie* movie = game::ListScreenMovie(At<ListScreen>(ctx.r3.u32));
   const int32_t kept = ctx.r4.s32;
   for (int32_t i = 0; i < 3; i++) {
     if (i != kept) {
-      g.Call(sub_8211C640, movie, 21, 5 + i);  // UiMovie::ClearText
+      UiMovieClearText(g, movie, 21, 5 + i);
     }
   }
 }
 
 // Type7ListScreen::SetDetails: the item's color list (its count from the
 // record) and its two detail texts (cleared past the count).
-extern "C" REX_FUNC(sub_82240E48) {
+extern "C" GUEST_FUNC(sub_82240E48) {
   SBX_TYPE67_FALLBACK(sub_82240E48)
   game::ColorListScreen* screen = At<game::ColorListScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 160);
   game::UiMovie* movie = game::ListScreenMovie(&screen->base);
   const Type7Item* item = guest::Element<Type7Item>(kType7Items, ctx.r4.u32);
   const int32_t count = item->detail_count;
-  *At<u32_be>(frame.Local(84)) = uint32_t(game::kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(game::kMenuCancel);
-  g.Call(sub_82209868, &screen->list, count, 2u, 1u, kUpDown[0], kUpDown[1], kUpDown[2],
-         kUpDown[3]);  // MenuList::Init
+  InitMenuList(g, &screen->list, count, 2u, 1u,
+               {kUpDown[0], kUpDown[1], kUpDown[2], kUpDown[3], uint32_t(game::kMenuAccept),
+                uint32_t(game::kMenuCancel)});  // MenuList::Init
   for (int32_t i = 0; i < 2; i++) {
     if (i < count) {
       const uint32_t detail = item->details[i];
       game::SetSceneText(g, movie, 9, uint32_t(5 + i), *guest::Element<u32_be>(kType7DetailStrings, detail));
     } else {
-      g.Call(sub_8211C640, movie, 9, 5 + i);  // UiMovie::ClearText
+      UiMovieClearText(g, movie, 9, 5 + i);
     }
   }
 }
 
 // Type7ListScreen::SetTitle: three title strings.
-extern "C" REX_FUNC(sub_82240F18) {
-  SBX_TYPE67_FALLBACK(sub_82240F18)
-  game::UiMovie* movie = game::ListScreenMovie(At<ListScreen>(ctx.r3.u32));
+void game::Type7ListScreenSetTitle(Guest& g, ListScreen* screen) {
+  UiMovie* movie = ListScreenMovie(screen);
   for (uint32_t i = 0; i < 3; i++) {
-    game::SetSceneText(g, movie, 20, 5 + i, *guest::Element<u32_be>(kType7TitleStrings, i));
+    SetSceneText(g, movie, 20, 5 + i, *guest::Element<u32_be>(kType7TitleStrings, i));
   }
+}
+
+extern "C" GUEST_FUNC(sub_82240F18) {
+  SBX_TYPE67_FALLBACK(sub_82240F18)
+  game::Type7ListScreenSetTitle(g, At<ListScreen>(ctx.r3.u32));
 }
 
 // Type7ListScreen::SetUpMenus: the first list (9, 3 shown), the toggle (on
 // item 1), the color list (3, on item 0), the item list (2), the title, then
 // the first list's item loaded.
-extern "C" REX_FUNC(sub_822410C8) {
+extern "C" GUEST_FUNC(sub_822410C8) {
   SBX_TYPE67_FALLBACK(sub_822410C8)
   game::ColorListScreen* screen = At<game::ColorListScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 144);  // The original's.
@@ -2140,7 +2159,7 @@ extern "C" REX_FUNC(sub_822410C8) {
   InitMenu(g, frame, &screen->colors, 3, 3, kUpDown);
   SelectMenu(g, &screen->colors, 0);
   InitMenu(g, frame, &screen->list, 2, 2, kUpDown);
-  g.Call(sub_82240F18, screen);  // Type7ListScreen::SetTitle
+  game::Type7ListScreenSetTitle(g, guest::At<game::ListScreen>(guest::AddressOf(screen)));  // Type7ListScreen::SetTitle
   game::ColorListScreenLoadItem(g, screen, screen->items.selection, -1);
 }
 
@@ -2753,7 +2772,7 @@ void DestroyColorList(guest::Guest& g, ColorListScreen* screen) {
   screen->base.vtable = game::kColorListScreenVtable;
   screen->nodes.paired.table.vtable = kNodeBaseVtable;  // NodeTable::~NodeTable
   for (game::MenuList* menu : {&screen->colors, &screen->toggle, &screen->list, &screen->items}) {
-    g.Call(sub_82209958, menu);  // MenuList::Release
+    game::ReleaseMenuList(g, menu);  // MenuList::Release
   }
   screen->base.vtable = game::kListScreenVtable;
 }
@@ -2761,12 +2780,15 @@ void DestroyColorList(guest::Guest& g, ColorListScreen* screen) {
 }  // namespace
 
 // ColorListScreen::~ColorListScreen and DeletingDestructor.
-extern "C" REX_FUNC(sub_82252B10) {
+void game::ColorListScreenDestroy(Guest& g,
+                                  ColorListScreen* screen) { DestroyColorList(g, screen); }
+
+extern "C" GUEST_FUNC(sub_82252B10) {
   SBX_TYPE67_FALLBACK(sub_82252B10)
-  DestroyColorList(g, At<ColorListScreen>(ctx.r3.u32));
+  game::ColorListScreenDestroy(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822531B8) {
+extern "C" GUEST_FUNC(sub_822531B8) {
   SBX_TYPE67_FALLBACK(sub_822531B8)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -2777,7 +2799,7 @@ extern "C" REX_FUNC(sub_822531B8) {
 
 // ColorListScreen::Reset: the opening step to the colors, the node table
 // cleared.
-extern "C" REX_FUNC(sub_82252B78) {
+extern "C" GUEST_FUNC(sub_82252B78) {
   SBX_TYPE67_FALLBACK(sub_82252B78)
   ColorListScreen* screen = At<ColorListScreen>(ctx.r3.u32);
   game::StartTransition(&screen->base.pages, game::kColorOpeningStep, game::kNoPage, game::kColorsPage);
@@ -2785,119 +2807,122 @@ extern "C" REX_FUNC(sub_82252B78) {
 }
 
 // ColorListScreen::LoadItem
-extern "C" REX_FUNC(sub_82252BB0) {
+extern "C" GUEST_FUNC(sub_82252BB0) {
   SBX_TYPE67_FALLBACK(sub_82252BB0)
   game::ColorListScreenLoadItem(g, At<ColorListScreen>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
 // ColorListScreen's pages: 2, 3, 4, 5, 6, 7 and 9.
-extern "C" REX_FUNC(sub_82252C30) {
+extern "C" GUEST_FUNC(sub_82252C30) {
   SBX_TYPE67_FALLBACK(sub_82252C30)
   game::ColorListScreenColorsPage(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82252E08) {
+extern "C" GUEST_FUNC(sub_82252E08) {
   SBX_TYPE67_FALLBACK(sub_82252E08)
   game::ColorListScreenItemsPage(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82252FD0) {
+extern "C" GUEST_FUNC(sub_82252FD0) {
   SBX_TYPE67_FALLBACK(sub_82252FD0)
   game::ColorListScreenListPage(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82253F50) {
+extern "C" GUEST_FUNC(sub_82253F50) {
   SBX_TYPE67_FALLBACK(sub_82253F50)
   game::ColorListScreenPartPage(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82253FE8) {
+extern "C" GUEST_FUNC(sub_82253FE8) {
   SBX_TYPE67_FALLBACK(sub_82253FE8)
   game::ColorListScreenPartWaitPage(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
 // Page7: leaves at once.
-extern "C" REX_FUNC(sub_82253168) {
+extern "C" GUEST_FUNC(sub_82253168) {
   SBX_TYPE67_FALLBACK(sub_82253168)
   game::ShowPage(&At<ColorListScreen>(ctx.r3.u32)->base.pages, game::kColorLeavePage);
 }
 
-extern "C" REX_FUNC(sub_82253D28) {
+extern "C" GUEST_FUNC(sub_82253D28) {
   SBX_TYPE67_FALLBACK(sub_82253D28)
   game::ColorListScreenFadePage(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
 // ColorListScreen::PlaceItemCursor and PlaceColorCursor.
-extern "C" REX_FUNC(sub_82253C18) {
+extern "C" GUEST_FUNC(sub_82253C18) {
   SBX_TYPE67_FALLBACK(sub_82253C18)
   game::PlaceCursor(At<ColorListScreen>(ctx.r3.u32), game::kItemListNode, game::kItemCursorChild, ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82253CA0) {
+void game::ColorListScreenPlaceColorCursor(ColorListScreen* screen, int32_t row) {
+  PlaceCursor(screen, kColorListNode, kColorListCursorChild, row);
+}
+
+extern "C" GUEST_FUNC(sub_82253CA0) {
   SBX_TYPE67_FALLBACK(sub_82253CA0)
-  game::PlaceCursor(At<ColorListScreen>(ctx.r3.u32), game::kColorListNode, game::kColorListCursorChild,
-                    ctx.r4.s32);
+  game::ColorListScreenPlaceColorCursor(At<ColorListScreen>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // ColorListScreen::ShowPartNodes
-extern "C" REX_FUNC(sub_82253DA8) {
+extern "C" GUEST_FUNC(sub_82253DA8) {
   SBX_TYPE67_FALLBACK(sub_82253DA8)
   game::ColorListScreenShowPartNodes(g, At<ColorListScreen>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // ColorListScreen's steps: 0, 1, 2, 3, 4, RunMovie (5 and 9), 6, 7, 8 and 10.
-extern "C" REX_FUNC(sub_822534D0) {
+extern "C" GUEST_FUNC(sub_822534D0) {
   SBX_TYPE67_FALLBACK(sub_822534D0)
   ctx.r3.u64 = game::ColorListScreenLeavingStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82253208) {
+extern "C" GUEST_FUNC(sub_82253208) {
   SBX_TYPE67_FALLBACK(sub_82253208)
   ctx.r3.u64 = game::ColorListScreenOpeningStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82254188) {
+extern "C" GUEST_FUNC(sub_82254188) {
   SBX_TYPE67_FALLBACK(sub_82254188)
   ctx.r3.u64 = game::ColorListScreenToItemsStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822535A0) {
+extern "C" GUEST_FUNC(sub_822535A0) {
   SBX_TYPE67_FALLBACK(sub_822535A0)
   ctx.r3.u64 = game::ColorListScreenToColorsStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82254350) {
+extern "C" GUEST_FUNC(sub_82254350) {
   SBX_TYPE67_FALLBACK(sub_82254350)
   ctx.r3.u64 = game::ColorListScreenToListStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822536D0) {
+extern "C" GUEST_FUNC(sub_822536D0) {
   SBX_TYPE67_FALLBACK(sub_822536D0)
   ctx.r3.u64 = game::RunAnimations(g, game::ListScreenMovie(&At<ColorListScreen>(ctx.r3.u32)->base));
 }
 
-extern "C" REX_FUNC(sub_82253718) {
+extern "C" GUEST_FUNC(sub_82253718) {
   SBX_TYPE67_FALLBACK(sub_82253718)
   ctx.r3.u64 = game::ColorListScreenBackToItemsStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82254508) {
+extern "C" GUEST_FUNC(sub_82254508) {
   SBX_TYPE67_FALLBACK(sub_82254508)
   ctx.r3.u64 = game::ColorListScreenItemMovedStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82253A78) {
+extern "C" GUEST_FUNC(sub_82253A78) {
   SBX_TYPE67_FALLBACK(sub_82253A78)
   ctx.r3.u64 = game::ColorListScreenListMovedStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822538F8) {
+extern "C" GUEST_FUNC(sub_822538F8) {
   SBX_TYPE67_FALLBACK(sub_822538F8)
   ctx.r3.u64 = game::ColorListScreenColorMovedStep(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
 // ColorListScreen::Draw: the page from its table.
-extern "C" REX_FUNC(sub_822546E8) {
+extern "C" GUEST_FUNC(sub_822546E8) {
   SBX_TYPE67_FALLBACK(sub_822546E8)
   ColorListScreen* screen = At<ColorListScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 240);  // The original's (its pages' records sit below it).
@@ -2913,7 +2938,7 @@ extern "C" REX_FUNC(sub_822546E8) {
 }
 
 // ColorListScreen::Update: the step from its table.
-extern "C" REX_FUNC(sub_82254850) {
+extern "C" GUEST_FUNC(sub_82254850) {
   SBX_TYPE67_FALLBACK(sub_82254850)
   ColorListScreen* screen = At<ColorListScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 240);  // The original's.
@@ -2939,12 +2964,12 @@ void game::DestroyType7ListScreen(guest::Guest& g, ColorListScreen* screen) {
   DestroyColorList(g, screen);
 }
 
-extern "C" REX_FUNC(sub_82240A38) {
+extern "C" GUEST_FUNC(sub_82240A38) {
   SBX_TYPE67_FALLBACK(sub_82240A38)
   game::DestroyType7ListScreen(g, At<ColorListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82240B08) {
+extern "C" GUEST_FUNC(sub_82240B08) {
   SBX_TYPE67_FALLBACK(sub_82240B08)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -2994,8 +3019,6 @@ constexpr int kRecordsCursorChild = 68;
 
 constexpr uint32_t kRecordCount = 10;
 constexpr uint32_t kTimeString = 529;  // Minutes, seconds, milliseconds.
-constexpr uint32_t kCarStrings = 1647;    // By the record's car.
-constexpr uint32_t kMakerStrings = 1719;  // By the record's car.
 constexpr uint32_t kRecordsTitleString = 322;
 constexpr int32_t kCursorStep = 40;  // The cursor's y per row.
 
@@ -3031,7 +3054,7 @@ const CourseEntry* RankedEntry(const CourseRecord* record, uint32_t rank) {
 }
 
 void ClearSceneText(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211C640, movie, scene, node);  // UiMovie::ClearText
+  UiMovieClearText(g, movie, scene, node);
 }
 
 void PlayLooped(Guest& g, UiMovie* movie, int32_t named) {
@@ -3062,9 +3085,9 @@ void NodeScreenShowRecords(Guest& g, NodeScreen* screen, uint32_t course, uint32
       }
       SetMovieText(g, movie, uint32_t(time_text), kTimeString, minutes, seconds, milliseconds);
       SetSceneText(g, movie, -1, uint32_t(RecordsWord(screen, kRecordsCarTexts + int(i))),
-                   kCarStrings + RankedEntry(record, i)->words[0]);
+                   CarString(CarText::kMaker, int32_t(uint32_t(RankedEntry(record, i)->words[0]))));
       SetSceneText(g, movie, -1, uint32_t(RecordsWord(screen, kRecordsMakerTexts + int(i))),
-                   kMakerStrings + RankedEntry(record, i)->words[0]);
+                   CarString(CarText::kName, int32_t(uint32_t(RankedEntry(record, i)->words[0]))));
     } else {
       ClearSceneText(g, movie, -1, time_text);
       ClearSceneText(g, movie, -1, RecordsWord(screen, kRecordsCarTexts + int(i)));
@@ -3226,7 +3249,7 @@ uint32_t NodeScreenOpeningStep(Guest& g, NodeScreen* screen) {
     PlayLoopIf(g, movie, RecordsWord(screen, kRecordsOpenLoopB));
     PlayIf(g, movie, RecordsWord(screen, kRecordsOpenSecond), 1);
     const int32_t restart = RecordsWord(screen, kRecordsOpenRestart);
-    if (restart >= 0 && g.Call(sub_8211BDE8, movie, restart) == 0) {  // UiMovie::IsNamedActive
+    if (restart >= 0 && UiMovieIsNamedActive(movie, restart) == 0) {  // UiMovie::IsNamedActive
       PlayLooped(g, movie, RecordsWord(screen, kRecordsOpenRestart));
     }
     g.CallVirtual(screen, NodeScreenSlots::kShowMarks, CourseMenu(screen)->unknown_4[0]);
@@ -3308,8 +3331,8 @@ uint32_t NodeScreenMoveStep(Guest& g, NodeScreen* screen) {
 
 void NodeScreenDestroy(Guest& g, NodeScreen* screen) {
   screen->nodes.table.vtable = kNodeScreenVtable;
-  g.Call(sub_82209958, TrafficMenu(screen));  // MenuList::Release
-  g.Call(sub_82209958, CourseMenu(screen));
+  game::ReleaseMenuList(g, TrafficMenu(screen));  // MenuList::Release
+  game::ReleaseMenuList(g, CourseMenu(screen));
   screen->nodes.table.vtable = kNodeBaseVtable;
 }
 
@@ -3359,13 +3382,13 @@ constexpr uint32_t kType6RecordsBack = 6;  // The message Back queues.
 }  // namespace
 
 // NodeScreen::LoadItem
-extern "C" REX_FUNC(sub_822569C8) {
+extern "C" GUEST_FUNC(sub_822569C8) {
   SBX_TYPE67_FALLBACK(sub_822569C8)
   game::NodeScreenLoadItem(g, At<NodeScreen>(ctx.r3.u32));
 }
 
 // NodeScreen::OpenMovie
-extern "C" REX_FUNC(sub_82256A48) {
+extern "C" GUEST_FUNC(sub_82256A48) {
   SBX_TYPE67_FALLBACK(sub_82256A48)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   screen->movie_loaded = 0;
@@ -3373,12 +3396,12 @@ extern "C" REX_FUNC(sub_82256A48) {
 }
 
 // NodeScreen::Page4 and Page5: the fade waited for, then Back and the wait.
-extern "C" REX_FUNC(sub_82256A60) {
+extern "C" GUEST_FUNC(sub_82256A60) {
   SBX_TYPE67_FALLBACK(sub_82256A60)
   game::NodeScreenFadePage(At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82256CA0) {
+extern "C" GUEST_FUNC(sub_82256CA0) {
   SBX_TYPE67_FALLBACK(sub_82256CA0)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   g.CallVirtual(screen, NodeScreenSlots::kBack, ctx.r4.u32);  // The draw's messages.
@@ -3402,13 +3425,13 @@ void game::InitNodeScreen(Guest& g, NodeScreen* screen) {
   screen->machine.state = kStartState;
 }
 
-extern "C" REX_FUNC(sub_82256AA0) {
+extern "C" GUEST_FUNC(sub_82256AA0) {
   SBX_TYPE67_FALLBACK(sub_82256AA0)
   game::InitNodeScreen(g, At<NodeScreen>(ctx.r3.u32));
 }
 
 // NodeScreen::OnEnter
-extern "C" REX_FUNC(sub_82256B28) {
+extern "C" GUEST_FUNC(sub_82256B28) {
   SBX_TYPE67_FALLBACK(sub_82256B28)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   screen->movie_loaded = 0;
@@ -3417,7 +3440,7 @@ extern "C" REX_FUNC(sub_82256B28) {
 }
 
 // NodeScreen::WaitForMovie
-extern "C" REX_FUNC(sub_82256B80) {
+extern "C" GUEST_FUNC(sub_82256B80) {
   SBX_TYPE67_FALLBACK(sub_82256B80)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   const uint32_t messages = ctx.r4.u32;
@@ -3431,60 +3454,60 @@ extern "C" REX_FUNC(sub_82256B80) {
 }
 
 // NodeScreen::OnLeft, Leave and Open.
-extern "C" REX_FUNC(sub_82256C10) {
+extern "C" GUEST_FUNC(sub_82256C10) {
   SBX_TYPE67_FALLBACK(sub_82256C10)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   g.CallVirtual(screen, NodeScreenSlots::kOnLeft);
   screen->machine.state = kDoneState;
 }
 
-extern "C" REX_FUNC(sub_82256C50) {
+extern "C" GUEST_FUNC(sub_82256C50) {
   SBX_TYPE67_FALLBACK(sub_82256C50)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   g.CallVirtual(screen, NodeScreenSlots::kRelease);
   screen->machine.state = kLeavingState;
 }
 
-extern "C" REX_FUNC(sub_82256C90) {
+extern "C" GUEST_FUNC(sub_82256C90) {
   SBX_TYPE67_FALLBACK(sub_82256C90)
   At<NodeScreen>(ctx.r3.u32)->machine.state = kShowState;
 }
 
 // NodeScreen::SetArrows
-extern "C" REX_FUNC(sub_82256CE0) {
+extern "C" GUEST_FUNC(sub_82256CE0) {
   SBX_TYPE67_FALLBACK(sub_82256CE0)
   game::NodeScreenSetArrow(At<NodeScreen>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32 != 0);
 }
 
 // NodeScreen::ShowRecords: r4 the course, r5 the toggle (traffic).
-extern "C" REX_FUNC(sub_82256D88) {
+extern "C" GUEST_FUNC(sub_82256D88) {
   SBX_TYPE67_FALLBACK(sub_82256D88)
   game::NodeScreenShowRecords(g, At<NodeScreen>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // NodeScreen::Step0, Step1 and Step2.
-extern "C" REX_FUNC(sub_82257838) {
+extern "C" GUEST_FUNC(sub_82257838) {
   SBX_TYPE67_FALLBACK(sub_82257838)
   ctx.r3.u64 = game::NodeScreenOpeningStep(g, At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82256FF8) {
+extern "C" GUEST_FUNC(sub_82256FF8) {
   SBX_TYPE67_FALLBACK(sub_82256FF8)
   ctx.r3.u64 = game::NodeScreenLeavingStep(g, At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822570C8) {
+extern "C" GUEST_FUNC(sub_822570C8) {
   SBX_TYPE67_FALLBACK(sub_822570C8)
   ctx.r3.u64 = game::NodeScreenMoveStep(g, At<NodeScreen>(ctx.r3.u32));
 }
 
 // NodeScreen::~NodeScreen and its deleting destructor.
-extern "C" REX_FUNC(sub_822572C0) {
+extern "C" GUEST_FUNC(sub_822572C0) {
   SBX_TYPE67_FALLBACK(sub_822572C0)
   game::NodeScreenDestroy(g, At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82257AE0) {
+extern "C" GUEST_FUNC(sub_82257AE0) {
   SBX_TYPE67_FALLBACK(sub_82257AE0)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3494,7 +3517,7 @@ extern "C" REX_FUNC(sub_82257AE0) {
 }
 
 // NodeScreen::ItemInfo: no record set (all -1).
-extern "C" REX_FUNC(sub_82257310) {
+extern "C" GUEST_FUNC(sub_82257310) {
   SBX_TYPE67_FALLBACK(sub_82257310)
   u32_be* record = At<u32_be>(ctx.r5.u32);
   for (int i = 0; i < 4; i++) {
@@ -3503,34 +3526,34 @@ extern "C" REX_FUNC(sub_82257310) {
 }
 
 // NodeScreen::Refresh, ShowSelection, OnToggleMoved and Show.
-extern "C" REX_FUNC(sub_82257328) {
+extern "C" GUEST_FUNC(sub_82257328) {
   SBX_TYPE67_FALLBACK(sub_82257328)
   game::NodeScreenRefresh(g, At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822573F0) {
+extern "C" GUEST_FUNC(sub_822573F0) {
   SBX_TYPE67_FALLBACK(sub_822573F0)
   game::NodeScreenShowSelection(g, At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822574E8) {
+extern "C" GUEST_FUNC(sub_822574E8) {
   SBX_TYPE67_FALLBACK(sub_822574E8)
   game::NodeScreenOnToggleMoved(g, At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82257618) {
+extern "C" GUEST_FUNC(sub_82257618) {
   SBX_TYPE67_FALLBACK(sub_82257618)
   game::NodeScreenShow(g, At<NodeScreen>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // NodeScreen::Page2
-extern "C" REX_FUNC(sub_822576F8) {
+extern "C" GUEST_FUNC(sub_822576F8) {
   SBX_TYPE67_FALLBACK(sub_822576F8)
   game::NodeScreenCoursesPage(g, At<NodeScreen>(ctx.r3.u32));
 }
 
 // NodeScreen::Draw: the page from its table (r4, the messages, passed on).
-extern "C" REX_FUNC(sub_82257B30) {
+extern "C" GUEST_FUNC(sub_82257B30) {
   SBX_TYPE67_FALLBACK(sub_82257B30)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 160);  // The original's (its pages' records sit below it).
@@ -3544,7 +3567,7 @@ extern "C" REX_FUNC(sub_82257B30) {
 }
 
 // NodeScreen::Update: the running step to its end, else the movie run.
-extern "C" REX_FUNC(sub_82257C38) {
+extern "C" GUEST_FUNC(sub_82257C38) {
   SBX_TYPE67_FALLBACK(sub_82257C38)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   const int32_t step = screen->pages.pending;
@@ -3565,12 +3588,12 @@ extern "C" REX_FUNC(sub_82257C38) {
 
 // --- Type6NodeScreen ---
 
-extern "C" REX_FUNC(sub_82235300) {
+extern "C" GUEST_FUNC(sub_82235300) {
   SBX_TYPE67_FALLBACK(sub_82235300)
   game::DestroyType6NodeScreen(g, At<NodeScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822354A8) {
+extern "C" GUEST_FUNC(sub_822354A8) {
   SBX_TYPE67_FALLBACK(sub_822354A8)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3580,35 +3603,35 @@ extern "C" REX_FUNC(sub_822354A8) {
 }
 
 // Type6NodeScreen::OpenMovie
-extern "C" REX_FUNC(sub_82235310) {
+extern "C" GUEST_FUNC(sub_82235310) {
   SBX_TYPE67_FALLBACK(sub_82235310)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, At<NodeScreen>(ctx.r3.u32)->unknown_10100, kType6NodeAsset);  // UiMovies::Open
+  ctx.r3.u64 = game::UiMoviesOpen(g, At<NodeScreen>(ctx.r3.u32)->unknown_10100, kType6NodeAsset);
 }
 
 // Type6NodeScreen::Release: the movie and the menus.
-extern "C" REX_FUNC(sub_82235320) {
+extern "C" GUEST_FUNC(sub_82235320) {
   SBX_TYPE67_FALLBACK(sub_82235320)
   NodeScreen* screen = At<NodeScreen>(ctx.r3.u32);
   game::UiMoviesDelete(g, screen->unknown_10100);
-  g.Call(sub_82209958, game::CourseMenu(screen));  // MenuList::Release
-  g.Call(sub_82209958, game::TrafficMenu(screen));
+  game::ReleaseMenuList(g, game::CourseMenu(screen));  // MenuList::Release
+  game::ReleaseMenuList(g, game::TrafficMenu(screen));
 }
 
 // Type6NodeScreen::SetUpMenus
-extern "C" REX_FUNC(sub_82235360) {
+extern "C" GUEST_FUNC(sub_82235360) {
   SBX_TYPE67_FALLBACK(sub_82235360)
   game::Type6NodeScreenSetUpMenus(g, At<NodeScreen>(ctx.r3.u32));
 }
 
 // Type6NodeScreen::IsLoaded
-extern "C" REX_FUNC(sub_82235438) {
+extern "C" GUEST_FUNC(sub_82235438) {
   SBX_TYPE67_FALLBACK(sub_82235438)
   ctx.r3.u64 = game::UiMoviesIsLoaded(At<NodeScreen>(ctx.r3.u32)->unknown_10100) ? 1 : 0;
 }
 
 // Type6NodeScreen::ItemInfo: the course's record set from the .data table
 // (none written past the eighth).
-extern "C" REX_FUNC(sub_82235468) {
+extern "C" GUEST_FUNC(sub_82235468) {
   SBX_TYPE67_FALLBACK(sub_82235468)
   const uint32_t course = ctx.r4.u32;
   if (course >= kType6CourseCount) {
@@ -3622,7 +3645,7 @@ extern "C" REX_FUNC(sub_82235468) {
 }
 
 // Type6NodeScreen::SetText: seven courses' strings from `first` on.
-extern "C" REX_FUNC(sub_82235500) {
+extern "C" GUEST_FUNC(sub_82235500) {
   SBX_TYPE67_FALLBACK(sub_82235500)
   game::UiMovie* movie = game::RecordsMovie(At<NodeScreen>(ctx.r3.u32));
   const uint32_t strings = guest::AddressOf(guest::Element<u32_be>(kType6CourseStrings, ctx.r4.u32));
@@ -3632,14 +3655,14 @@ extern "C" REX_FUNC(sub_82235500) {
 }
 
 // Type6NodeScreen::Back
-extern "C" REX_FUNC(sub_82235570) {
+extern "C" GUEST_FUNC(sub_82235570) {
   SBX_TYPE67_FALLBACK(sub_82235570)
   game::QueueMessage(At<game::MessageDispatcher>(ctx.r4.u32), kType6RecordsBack);
 }
 
 // Type6NodeScreen::SetIcons: icons 4 and 5 to entries 0 and 1, the rest
 // hidden (scene 2 of movie 15).
-extern "C" REX_FUNC(sub_822355C0) {
+extern "C" GUEST_FUNC(sub_822355C0) {
   SBX_TYPE67_FALLBACK(sub_822355C0)
   game::UiMovie* movie = game::FindMovie(kType6RecordsMovie);
   game::SetNodeTexture(g, movie, 2, 4, 0);
@@ -3650,17 +3673,17 @@ extern "C" REX_FUNC(sub_822355C0) {
 }
 
 // Type6NodeScreen::SetScrollText: string 935 scrolling on scene 1's text 0.
-extern "C" REX_FUNC(sub_82235688) {
+extern "C" GUEST_FUNC(sub_82235688) {
   SBX_TYPE67_FALLBACK(sub_82235688)
   game::UiMovie* movie = game::FindMovie(kType6RecordsMovie);
-  g.Call(sub_8211C7C8, movie, 1, 0);  // UiMovie::RestartScroll
+  UiMovieRestartTextScroll(g, movie, 1, 0);  // UiMovie::RestartScroll
   game::SetSceneText(g, movie, 1, 0, 935);
-  g.Call(sub_8211C740, movie, 1, 0, 1);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 1, 0, 1);
 }
 
 // Type6NodeScreen::ShowMarks: node 13 when `marks` is set, node 14 unless
 // it's 2.
-extern "C" REX_FUNC(sub_82235700) {
+extern "C" GUEST_FUNC(sub_82235700) {
   SBX_TYPE67_FALLBACK(sub_82235700)
   const uint32_t marks = ctx.r4.u32;
   ShowMarkNodes(game::FindMovie(kType6RecordsMovie), 13, marks != 0, marks + 6 - 8 != 0);
@@ -3695,13 +3718,12 @@ uint32_t MenuEntry(const MenuList* menu) { return menu->unknown_4[0] + menu->sel
 // the list part's pick, built on the original's frame at `record`.
 void AddPlayerRacer(Guest& g, uint32_t record, uint32_t car_address, uint32_t pick) {
   Car* car = At<Car>(record);
-  g.Call(sub_820FF958, record);  // RacerRecord::Init
+  game::race_setup::InitRecord(g, At<game::RacerRecord>(record));  // RacerRecord::Init
   game::race_setup::SetModel(g, car, At<game::Car>(car_address)->car_id);
   car->unknown_3892 = pick;
-  g.Call(sub_8258CB90, record, car_address, 1880u);  // memcpy: a SavedCar's car bytes
+  renderer::Memcpy(g, record, car_address, 1880u);  // memcpy: a SavedCar's car bytes
   game::RefreshCar(g, *car);
-  g.ctx.f1.f64 = double(float(*At<guest::f32_be>(kAddRacerDistance)));
-  g.Call(sub_82101910, record, 0u, 0u, 0u);  // Race::AddRacer
+  game::race_setup::RaceAddRacer(g, At<game::Car>(record), 0u, float(*At<guest::f32_be>(kAddRacerDistance)), 0u);  // Race::AddRacer
   game::race_setup::StagesAddRacer(&Race()->stages, 0, 2, kStageBuilt);
 }
 
@@ -3710,25 +3732,25 @@ void AddPlayerRacer(Guest& g, uint32_t record, uint32_t car_address, uint32_t pi
 void SetUpType6Race(Guest& g, game::Type6ListScreen* screen) {
   guest::StackFrame frame(g.ctx, 4080);
   game::NodeListScreen* list = &screen->base;
-  g.Call(sub_82102330);  // RaceData::ResetGlobal
+  game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   game::race_setup::ClearStages(g, &Race()->stages);
-  g.Call(sub_820FFAB8, uint32_t(MenuAt(list->unknown_10144)->selection));
+  game::RaceDataSetCourseVariant(int32_t(MenuAt(list->unknown_10144)->selection));
   Race()->play_mode = 2;
   Race()->race_mode = 4;
   const uint32_t entry = MenuEntry(MenuAt(list->unknown_10216));
   // Entries past 7 take the frame's word (the original's switch default).
   const uint32_t route = entry <= 7 ? entry : uint32_t(*At<u32_be>(frame.Local(80)));
-  g.Call(sub_82102018, &Race()->stages, route, kRaceRoute, -1);  // Stages::SetRoute
-  g.Call(sub_82101EC0, route, kRaceRoute);  // Race::SetRoute
+  game::race_setup::StagesSetRoute(g, &Race()->stages, route, kRaceRoute, -1);  // Stages::SetRoute
+  game::race_setup::RaceSetRoute(g, route, kRaceRoute);  // Race::SetRoute
   if (MenuAt(list->unknown_10288)->selection == 0) {
     const uint32_t kind = MenuAt(list->unknown_10144)->selection;
-    g.Call(sub_820FFA68, kind == 1 ? 2u : kind == 2 ? 1u : 3u);
+    game::RaceDataSetWord59618(kind == 1 ? 2u : kind == 2 ? 1u : 3u);
   }
   const uint32_t pick = g.CallVirtual(At<u32_be>(list->screen.unknown_9676), kListPartPickSlot);
   AddPlayerRacer(g, frame.Local(96), game::kType6Car, pick);
   game::SaveDataOf(0)->options.unknown_0[5] = pick;
-  g.Call(sub_82101978, 1u);  // Race::AddStage
-  g.Call(sub_821021D0);      // Race::PlaceRacers
+  game::race_setup::AddStage(1u);  // Race::AddStage
+  game::race_setup::PlaceRacers(g);      // Race::PlaceRacers
   list->screen.machine.state = kRaceSetState;
 }
 
@@ -3736,9 +3758,9 @@ void SetUpType6Race(Guest& g, game::Type6ListScreen* screen) {
 // entries by the second menu's selection), the player's racer.
 void SetUpType7Race(Guest& g, game::ColorListScreen* screen) {
   guest::StackFrame frame(g.ctx, 4064);
-  g.Call(sub_82102330);  // RaceData::ResetGlobal
+  game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   game::race_setup::ClearStages(g, &Race()->stages);
-  g.Call(sub_820FFAB8, uint32_t(screen->colors.selection));
+  game::RaceDataSetCourseVariant(int32_t(screen->colors.selection));
   Race()->play_mode = 3;
   Race()->race_mode = 6;
   const uint32_t entry = MenuEntry(&screen->items);
@@ -3758,31 +3780,31 @@ void SetUpType7Race(Guest& g, game::ColorListScreen* screen) {
       }
       break;
   }
-  g.Call(sub_82101EC0, 0u, route);  // Race::SetRoute
-  g.Call(sub_820FFA68, screen->toggle.selection == 0 ? 4u : 0u);
-  g.Call(sub_820FFA88, 0u);
+  game::race_setup::RaceSetRoute(g, 0u, route);  // Race::SetRoute
+  game::RaceDataSetWord59618(screen->toggle.selection == 0 ? 4u : 0u);
+  game::RaceDataSetWord5961C(0u);
   const uint32_t pick = g.CallVirtual(At<u32_be>(screen->base.unknown_9676), kListPartPickSlot);
   AddPlayerRacer(g, frame.Local(80), game::kType7Car, pick);
   game::SaveDataOf(0)->options.unknown_0[5] = pick;
-  g.Call(sub_82101978, 4u);  // Race::AddStage
-  g.Call(sub_821021D0);      // Race::PlaceRacers
+  game::race_setup::AddStage(4u);  // Race::AddStage
+  game::race_setup::PlaceRacers(g);      // Race::PlaceRacers
   screen->base.machine.state = kRaceSetState;
 }
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82231170) {
+extern "C" GUEST_FUNC(sub_82231170) {
   SBX_TYPE67_FALLBACK(sub_82231170)
   SetUpType6Race(g, At<game::Type6ListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82240B58) {
+extern "C" GUEST_FUNC(sub_82240B58) {
   SBX_TYPE67_FALLBACK(sub_82240B58)
   SetUpType7Race(g, At<game::ColorListScreen>(ctx.r3.u32));
 }
 
 // Empty functions (a lone return; nothing in the image refers to them).
-extern "C" REX_FUNC(sub_82240B04) {
+extern "C" GUEST_FUNC(sub_82240B04) {
   SBX_TYPE67_FALLBACK(sub_82240B04)
   (void)g;
 }

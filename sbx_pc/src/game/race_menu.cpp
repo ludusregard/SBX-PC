@@ -1,9 +1,13 @@
-// The garage's race menu ("course in": the race kinds, events and variants;
-// --native_race_screens).
+// The garage's race menu ("course in": the race kinds, events and variants).
+
+#include "game/race_menu.h"
 
 #include "base/settings.h"
+#include "game/career.h"
 #include "game/front_end_movies.h"
+#include "game/memory.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
 #include "game/save_data.h"
 #include "game/mode_tick.h"
 #include "game/input.h"
@@ -19,7 +23,6 @@
 #include <array>
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -28,7 +31,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // One of the event page's events.
 struct RaceMenuEvent {
@@ -140,9 +142,10 @@ constexpr uint32_t kStarting = 10;
 constexpr uint32_t kDormant = 9;
 
 // RaceMenu::OpenMovie (sub_82186848)
-void OpenRaceMenuMovie(Guest& g, RaceMenu* menu) {
-  g.Call(sub_8211E9C8, uint32_t(kRaceMenuMovie), kRaceMenuAsset);  // UiMovies::Open
+bool OpenRaceMenuMovie(Guest& g, RaceMenu* menu) {
+  const bool opened = UiMoviesOpen(g, uint32_t(kRaceMenuMovie), kRaceMenuAsset);
   menu->movie_loaded = 0;
+  return opened;
 }
 
 // RaceMenu::Back (sub_82186888): one page back; the dialog's pages closed.
@@ -251,7 +254,7 @@ void RaceMenuDialogClosed(Guest& g, RaceMenu* menu) {
   UiMovie* movie = FindMovie(kRaceMenuMovie);
   if (menu->answered != 0) {
     ScreenFadesFadeOut(int32_t(*At<i32_be>(kFadeOutPasses)), 0, 0, 0, 0);
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+    UiMovieRun(g, movie, 0u);
     menu->page = 10;
     ScreenPages* pages = ListPages();
     if (pages->page != 10) {
@@ -268,9 +271,9 @@ void RaceMenuDialogClosed(Guest& g, RaceMenu* menu) {
 // finished at once.
 void RaceMenuTransition12(Guest& g) {
   UiMovie* movie = FindMovie(kRaceMenuMovie);
-  g.Call(sub_8211DFF8, movie, 10, 0);                  // UiMovie::Finish
-  g.Call(sub_8211DB38, movie, 10, 0, 0u, 0u, 0u, 0u);  // UiMovie::Play
-  g.Call(sub_8211DF98, movie, 10, 0);                  // UiMovie::Loop
+  UiMovieFinish(g, movie, 10, 0);
+  UiMoviePlay(g, movie, 10, 0, 0u, 0u, 0u, 0u);
+  UiMovieLoop(movie, 10, 0);
   FinishTransition(ListPages());
 }
 
@@ -278,7 +281,7 @@ void RaceMenuTransition12(Guest& g) {
 // it was left (a movie first: the boot mode, then the garage or mode 5).
 void DestroyRaceMenu(Guest& g, RaceMenu* menu) {
   for (uint32_t block : {kListPages, kDialogPages, kRaceMenuCursor}) {
-    g.Call(sub_82292D70, uint32_t(*At<u32_be>(block)), 0u, kMemRelease);  // VirtualFree
+    memory::FreeVirtual(g, uint32_t(*At<u32_be>(block)), 0u, kMemRelease);  // VirtualFree
   }
   if (menu->day == 2) {
     i32_be* list = At<i32_be>(kBootMovies);
@@ -303,7 +306,7 @@ MenuCursor* Cursor() { return At<MenuCursor>(*At<u32_be>(kRaceMenuCursor)); }
 // ---- Movie calls (recompiled)
 
 void MovieFinish(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, scene, animation);  // UiMovie::Finish
+  UiMovieFinish(g, movie, scene, animation);
 }
 
 // Finished, then played again.
@@ -314,7 +317,7 @@ void MovieRestart(Guest& g, UiMovie* movie, int32_t scene, int32_t animation,
 }
 
 void MovieLoop(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DF98, movie, scene, animation);  // UiMovie::Loop
+  UiMovieLoop(movie, scene, animation);
 }
 
 void MovieRestartLooping(Guest& g, UiMovie* movie, int32_t scene, int32_t animation,
@@ -324,7 +327,7 @@ void MovieRestartLooping(Guest& g, UiMovie* movie, int32_t scene, int32_t animat
 }
 
 double AnimationTime(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211BBD0, movie, scene, animation);  // UiMovie::AnimationTime
+  g.ctx.f1.f64 = UiMovieAnimationTime(movie, scene, animation);  // UiMovie::AnimationTime
   return g.ctx.f1.f64;
 }
 
@@ -338,7 +341,7 @@ bool Pressed(Guest& g, ActionMapperEntry* entry, uint32_t action) {
 }
 
 void PlayMenuSound(Guest& g, uint32_t sound) {
-  g.Call(sub_82110318, sound);  // MenuSound::Play
+  PlayMenuCue(g, sound);  // MenuSound::Play
 }
 
 constexpr uint32_t kAcceptSound = 0;
@@ -371,20 +374,20 @@ constexpr uint32_t kConfirmMessage = 34;
 // ---- Refresh
 
 void MovieShowNode(Guest& g, UiMovie* movie, int32_t scene, int32_t index) {
-  g.Call(sub_8211ADD0, movie, scene, index);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, index);  // UiMovie::ShowNode
 }
 
 void MovieHideNode(Guest& g, UiMovie* movie, int32_t scene, int32_t index) {
-  g.Call(sub_8211AE18, movie, scene, index);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, index);  // UiMovie::HideNode
 }
 
 // A text with no format arguments.
 void MovieSetText(Guest& g, UiMovie* movie, int32_t scene, int32_t index, int32_t text) {
-  g.Call(sub_8211C3C8, movie, scene, index, text);  // UiMovie::SetText
+  UiMovieSetText(g, movie, scene, index, text);
 }
 
 void MovieSetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t index, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, index, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, index, entry);  // UiMovie::SetNodeTexture
 }
 
 void SetMarkVisible(MovieNode* row, uint32_t child, bool visible) {
@@ -450,7 +453,7 @@ void ShowKindMarks(Guest& g, UiMovie* movie, int32_t marks, bool first) {
 // The page's title, scrolling.
 void SetRaceMenuTitle(Guest& g, UiMovie* movie, int32_t text) {
   MovieSetText(g, movie, 1, 0, text);
-  g.Call(sub_8211C740, movie, 1, 0, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 1, 0, 1u);
 }
 
 // The event list's texts (361 plus the event's kind, as SetUpEvents lists
@@ -573,9 +576,9 @@ bool RefreshRaceMenu(Guest& g, RaceMenu* menu) {
   guest::StackFrame frame(g.ctx, 224);
   *At<i32_be>(frame.Local(80)) = kRaceMenuMovie;
   UiMovie* movie = FindMovie(kRaceMenuMovie);
-  g.Call(sub_8211DAF0, movie, 0, 6, menu->save_bytes_8);  // UiMovie::SetChildNameText
-  g.Call(sub_8211C908, movie, 0, 9, uint32_t(menu->unknown_10132));  // UiMovie::SetNumberText
-  g.Call(sub_8211C3C8, movie, 0, 13, 8, uint32_t(menu->day));  // UiMovie::SetText, the day
+  UiMovieSetChildNameText(g, movie, 0, 6, AddressOf(menu->save_bytes_8));
+  UiMovieSetNumberText(g, movie, 0, 9, uint32_t(menu->unknown_10132));
+  UiMovieSetText(g, movie, 0, 13, 8, uint32_t(menu->day));  // UiMovie::SetText, the day
   MovieSetNodeTexture(g, movie, 0, 11, uint32_t(menu->weekday));
   MovieHideNode(g, movie, 2, 2);
   MovieHideNode(g, movie, 2, 10);
@@ -702,9 +705,9 @@ void RaceMenuTransition5(Guest& g, RaceMenu* menu) {
 void RaceMenuAskConfirm(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) {
   menu->input_enabled = 0;
   UiMovie* dialog = FindMovie(kRaceMenuMovie2);
-  g.Call(sub_8211C3C8, dialog, -1, 0, 10);  // UiMovie::SetText
-  g.Call(sub_8211C3C8, dialog, 1, 3, 0);
-  g.Call(sub_8211C3C8, dialog, 1, 4, 1);
+  UiMovieSetText(g, dialog, -1, 0, 10);
+  UiMovieSetText(g, dialog, 1, 3, 0);
+  UiMovieSetText(g, dialog, 1, 4, 1);
   dialog->cursor = SaveDataOf(0)->options.unknown_0[5] != 0 ? 0 : 1;
   ShowPage(ListPages(), kConfirmPage);
   QueueMessage(dispatcher, kConfirmMessage);
@@ -719,13 +722,13 @@ void AnimateKindPage(Guest& g, RaceMenu* menu) {
   ActionMapperEntry* player = PlayerMapper();
   UiMovie* movie = FindMovie(kRaceMenuMovie);
   auto jump = [&] {
-    g.Call(sub_8211C7C8, movie, 1, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 1, 0);
     MovieFinish(g, movie, 19, 12);
     MovieFinish(g, movie, 19, 13);
     UiMovieFindNode(movie, 19, 0)->y = float(double(int64_t(menu->kind * 40)));
   };
   auto slide = [&](int32_t animation) {
-    g.Call(sub_8211C7C8, movie, 1, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 1, 0);
     MovieRestart(g, movie, 19, animation, 1);
   };
   bool moved = true;
@@ -744,7 +747,7 @@ void AnimateKindPage(Guest& g, RaceMenu* menu) {
   } else {
     moved = false;
     if (Pressed(g, player, kMenuAccept)) {
-      g.Call(sub_8211C7C8, movie, 1, 0);  // UiMovie::RestartTextScroll
+      UiMovieRestartTextScroll(g, movie, 1, 0);
       MovieFinish(g, movie, 19, menu->kind + 2);
       MovieFinish(g, movie, -1, 0);
     } else {
@@ -763,7 +766,7 @@ void AnimateKindPage(Guest& g, RaceMenu* menu) {
 // accept opens its events, back leaves the menu.
 void RaceMenuKindPage(Guest& g, RaceMenu* menu) {
   ActionMapperEntry* player = PlayerMapper();
-  g.Call(sub_82184468, Cursor());  // MenuCursor::Update
+  game::MenuCursorUpdate(g, Cursor());  // MenuCursor::Update
   auto move = [&](int32_t by) {
     PlayMenuSound(g, kMoveSound);
     menu->refresh = 1;
@@ -847,7 +850,7 @@ void RaceMenuLeavePage(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) 
                      &locals->leave_cue) & 0xFF) == 0) {
     locals->play_cue = kLeaveCue;
     locals->play_bank = kMenuSoundBank;
-    g.Call(sub_82173710, &locals->play_bank, &locals->play_cue);  // Sound::Play
+    PlaySoundCue(g, &locals->play_bank, &locals->play_cue);  // Sound::Play
   }
   QueueMessage(dispatcher, kLeaveToHubMessage);
   menu->leave_message = kHubLeaveMessage;
@@ -879,7 +882,7 @@ void RaceMenuStartEvent(Guest& g, RaceMenu* menu) {
     case 14: race = 19; break;
     default: race = *At<i32_be>(frame.Local(80)); break;
   }
-  g.Call(sub_821143B8, uint32_t(menu->save), int32_t(menu->kind), race);
+  game::CareerSetUpEvent(g, At<game::SaveData>(uint32_t(menu->save)), int32_t(menu->kind), race);
   if (uint32_t(race - 14) <= 5) {
     menu->leave_kind = 0;
   } else {
@@ -917,7 +920,7 @@ void CreateRaceMenu(Guest& g, RaceMenu* menu) {
   menu->unknown_9656[1] = 8;
   menu->unknown_9720 = 2;
   auto allocate = [&](uint32_t size) {
-    return g.Call(sub_82292DD8, 0u, size, 0x1000u, 4u);  // VirtualAlloc
+    return memory::AllocateVirtual(g, 0u, size, 0x1000u, 4u);  // VirtualAlloc
   };
   *At<u32_be>(kListPages) = allocate(sizeof(ScreenPages));
   *At<u32_be>(kDialogPages) = allocate(sizeof(ScreenPages));
@@ -1068,7 +1071,7 @@ void AnimateEventPage(Guest& g, RaceMenu* menu) {
     MoveEventHighlight(g, menu, movie, true);
   } else if (Pressed(g, player, kMenuAccept)) {
     const bool to_variants = menu->unknown_9848 > menu->unknown_9716;
-    g.Call(sub_8211C7C8, movie, 1, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 1, 0);
     MovieFinish(g, movie, 20, menu->event_row + 2);
     if (to_variants) {
       MovieFinish(g, movie, -1, 1);
@@ -1080,7 +1083,7 @@ void AnimateEventPage(Guest& g, RaceMenu* menu) {
       MovieFinish(g, movie, 11, 12);
     }
   } else if (Pressed(g, player, kMenuCancel)) {
-    g.Call(sub_8211C7C8, movie, 1, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 1, 0);
     MovieFinish(g, movie, 20, menu->event_row + 2);
     MovieFinish(g, movie, 10, 0);
     MovieFinish(g, movie, -1, 1);
@@ -1093,7 +1096,7 @@ void AnimateEventPage(Guest& g, RaceMenu* menu) {
   if (scroll == 1 || scroll == 2) {
     const int32_t named = scroll == 1 ? 148 : 149;
     UiMovieFinishNamed(g, movie, named);
-    g.Call(sub_8211DC88, movie, named, 1, 0u, 0u, 0u);  // UiMovie::PlayNamed
+    UiMoviePlayNamed(g, movie, named, 1, 0u, 0u, 0u);
   }
 }
 
@@ -1102,7 +1105,7 @@ void AnimateEventPage(Guest& g, RaceMenu* menu) {
 // confirmation, back returns to the kinds.
 void RaceMenuEventPage(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) {
   ActionMapperEntry* player = PlayerMapper();
-  g.Call(sub_82184468, Cursor());  // MenuCursor::Update
+  game::MenuCursorUpdate(g, Cursor());  // MenuCursor::Update
   if (Fired(g, player, kMenuUp) || Fired(g, player, kMenuUpAlternate)) {
     PlayMenuSound(g, kMoveSound);
     const int32_t row = menu->event_row;
@@ -1160,9 +1163,9 @@ void RaceMenuEventPage(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) 
       menu->refresh = 1;
       menu->input_enabled = 0;
       UiMovie* dialog = FindMovie(kRaceMenuMovie2);
-      g.Call(sub_8211C3C8, dialog, -1, 0, 10);  // UiMovie::SetText
-      g.Call(sub_8211C3C8, dialog, 1, 3, 0);
-      g.Call(sub_8211C3C8, dialog, 1, 4, 1);
+      UiMovieSetText(g, dialog, -1, 0, 10);
+      UiMovieSetText(g, dialog, 1, 3, 0);
+      UiMovieSetText(g, dialog, 1, 4, 1);
       dialog->cursor = SaveDataOf(0)->options.unknown_0[5] != 0 ? 0 : 1;
       ShowPage(ListPages(), kConfirmPage);
       QueueMessage(dispatcher, kConfirmMessage);
@@ -1210,7 +1213,7 @@ void AnimateVariantPage(Guest& g, RaceMenu* menu) {
     MovieFinish(g, movie, 11, 12);
     MovieFinish(g, movie, 10, 0);
   } else if (Pressed(g, player, kMenuCancel)) {
-    g.Call(sub_8211C7C8, movie, 1, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 1, 0);
     MovieFinish(g, movie, 8, 2);
     MovieFinish(g, movie, 8, 3);
     MovieFinish(g, movie, 10, 0);
@@ -1232,7 +1235,7 @@ void AnimateVariantPage(Guest& g, RaceMenu* menu) {
 // to the events.
 void RaceMenuVariantPage(Guest& g, RaceMenu* menu) {
   ActionMapperEntry* player = PlayerMapper();
-  g.Call(sub_82184468, Cursor());  // MenuCursor::Update
+  game::MenuCursorUpdate(g, Cursor());  // MenuCursor::Update
   if (Fired(g, player, kMenuUp) || Fired(g, player, kMenuUpAlternate)) {
     menu->refresh = 1;
     const int32_t variant = menu->variant;
@@ -1339,7 +1342,7 @@ void StartRaceMenu(Guest& g, RaceMenu* menu) {
   SetEventRange(menu);
 
   UiMovie* movie = FindMovie(kRaceMenuMovie);
-  g.Call(sub_8211AD78, movie);    // UiMovie::ResetPose
+  UiMovieResetPose(movie);    // UiMovie::ResetPose
   RefreshRaceMenu(g, menu);
   UiMovieFindNode(movie, 19, 0)->y = 0.0f;
   UiMovieFindNode(movie, 20, 0)->y = 0.0f;
@@ -1357,7 +1360,7 @@ void StartRaceMenu(Guest& g, RaceMenu* menu) {
   node->y = 0.0f;
   // The kinds' events: 20 to 23, those the flags open shown.
   for (int32_t index : {20, 21, 22, 23}) {
-    g.Call(sub_8211AE18, movie, 11, index);  // UiMovie::HideNode
+    UiMovieHideNode(movie, 11, index);  // UiMovie::HideNode
   }
   const uint32_t flags = menu->event_flags;
   int32_t first_shown = 22;
@@ -1372,7 +1375,7 @@ void StartRaceMenu(Guest& g, RaceMenu* menu) {
     first_shown = 21;
   }
   for (int32_t index = first_shown; index <= last_shown; index++) {
-    g.Call(sub_8211ADD0, movie, 11, index);  // UiMovie::ShowNode
+    UiMovieShowNode(movie, 11, index);  // UiMovie::ShowNode
   }
   node = UiMovieFindNode(movie, 10, 0);
   node->x = 0.0f;
@@ -1423,7 +1426,7 @@ void StartRaceMenu(Guest& g, RaceMenu* menu) {
                      &locals->music_cue) & 0xFF) == 0) {
     locals->play_cue = kMenuMusicCue;
     locals->play_bank = kMenuSoundBank;
-    g.Call(sub_82173710, &locals->play_bank, &locals->play_cue);  // Sound::Play
+    PlaySoundCue(g, &locals->play_bank, &locals->play_cue);  // Sound::Play
   }
   ScreenFadesFadeIn(int32_t(*At<i32_be>(kFadeInPasses)), 0, 0, 0, 0);
 }
@@ -1466,7 +1469,7 @@ void UpdateRaceMenu(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) {
     MovieRestartLooping(g, movie, -1, 6, 0);
   }
   if (AnimationTime(g, movie, -1, 2) == 10.0 || (menu->backed_out == 1 && menu->page == kVariantPage)) {
-    g.Call(sub_8211ADD0, movie, 8, 0);  // UiMovie::ShowNode
+    UiMovieShowNode(movie, 8, 0);  // UiMovie::ShowNode
     MovieRestartLooping(g, movie, 8, menu->variant + 2, 0);
   }
   if (menu->refresh == 1) {
@@ -1484,11 +1487,11 @@ void UpdateRaceMenu(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) {
   const int32_t step = ListPages()->pending;
   movie = FindMovie(kRaceMenuMovie);
   if (step == -1) {
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+    UiMovieRun(g, movie, 0u);
     return;
   }
   if (step > kLastStep || step < 0) {
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+    UiMovieRun(g, movie, 0u);
     FinishTransition(ListPages());
     return;
   }
@@ -1519,7 +1522,7 @@ void UpdateRaceMenu(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) {
         break;
     }
   }
-  if (g.Call(sub_8211E378, movie, 0u) == 0) {  // UiMovie::Run
+  if (UiMovieRun(g, movie, 0u) == 0) {
     FinishTransition(ListPages());
   }
 }
@@ -1530,222 +1533,221 @@ void UpdateRaceMenu(Guest& g, RaceMenu* menu, MessageDispatcher* dispatcher) {
 using namespace game;
 
 #define SBX_RACE_MENU_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // RaceMenu::OpenMovie: r3 the menu.
-extern "C" REX_FUNC(sub_82186848) {
+extern "C" GUEST_FUNC(sub_82186848) {
   SBX_RACE_MENU_FALLBACK(sub_82186848)
-  OpenRaceMenuMovie(g, At<RaceMenu>(ctx.r3.u32));
+  ctx.r3.u64 = OpenRaceMenuMovie(g, At<RaceMenu>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // RaceMenu::Back
-extern "C" REX_FUNC(sub_82186888) {
+extern "C" GUEST_FUNC(sub_82186888) {
   SBX_RACE_MENU_FALLBACK(sub_82186888)
   RaceMenuBack(At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::OnYes
-extern "C" REX_FUNC(sub_82187458) {
+extern "C" GUEST_FUNC(sub_82187458) {
   SBX_RACE_MENU_FALLBACK(sub_82187458)
   AnswerRaceMenu(At<RaceMenu>(ctx.r3.u32), true);
 }
 
 // RaceMenu::OnNo
-extern "C" REX_FUNC(sub_821874B0) {
+extern "C" GUEST_FUNC(sub_821874B0) {
   SBX_RACE_MENU_FALLBACK(sub_821874B0)
   AnswerRaceMenu(At<RaceMenu>(ctx.r3.u32), false);
 }
 
 // RaceMenu::LeaveToHub: r4 the dispatcher.
-extern "C" REX_FUNC(sub_82188DE8) {
+extern "C" GUEST_FUNC(sub_82188DE8) {
   SBX_RACE_MENU_FALLBACK(sub_82188DE8)
   LeaveRaceMenuToHub(At<RaceMenu>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // RaceMenu::StartPage
-extern "C" REX_FUNC(sub_82189980) {
+extern "C" GUEST_FUNC(sub_82189980) {
   SBX_RACE_MENU_FALLBACK(sub_82189980)
   RaceMenuStartPage(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::OnBack
-extern "C" REX_FUNC(sub_821867A0) {
+extern "C" GUEST_FUNC(sub_821867A0) {
   SBX_RACE_MENU_FALLBACK(sub_821867A0)
   RaceMenuOnBack(At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::WaitForMovie
-extern "C" REX_FUNC(sub_82186F40) {
+extern "C" GUEST_FUNC(sub_82186F40) {
   SBX_RACE_MENU_FALLBACK(sub_82186F40)
   WaitForRaceMenuMovie(At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::SetEventRange
-extern "C" REX_FUNC(sub_82186FC0) {
+extern "C" GUEST_FUNC(sub_82186FC0) {
   SBX_RACE_MENU_FALLBACK(sub_82186FC0)
   SetEventRange(At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Unload
-extern "C" REX_FUNC(sub_82188D70) {
+extern "C" GUEST_FUNC(sub_82188D70) {
   SBX_RACE_MENU_FALLBACK(sub_82188D70)
   UnloadRaceMenu(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::OnDialogClosed
-extern "C" REX_FUNC(sub_82187508) {
+extern "C" GUEST_FUNC(sub_82187508) {
   SBX_RACE_MENU_FALLBACK(sub_82187508)
   RaceMenuDialogClosed(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Transition12
-extern "C" REX_FUNC(sub_82188CB0) {
+extern "C" GUEST_FUNC(sub_82188CB0) {
   SBX_RACE_MENU_FALLBACK(sub_82188CB0)
   RaceMenuTransition12(g);
 }
 
 // RaceMenu::Destroy
-extern "C" REX_FUNC(sub_82186E48) {
+extern "C" GUEST_FUNC(sub_82186E48) {
   SBX_RACE_MENU_FALLBACK(sub_82186E48)
   DestroyRaceMenu(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::DebugEventPage and DebugKindPage: they only print (the print does
 // nothing).
-extern "C" REX_FUNC(sub_82186900) {
+extern "C" GUEST_FUNC(sub_82186900) {
   SBX_RACE_MENU_FALLBACK(sub_82186900)
   (void)g;
 }
 
-extern "C" REX_FUNC(sub_821899D0) {
+extern "C" GUEST_FUNC(sub_821899D0) {
   SBX_RACE_MENU_FALLBACK(sub_821899D0)
   (void)g;
 }
 
 // RaceMenu::DebugVariantPage
-extern "C" REX_FUNC(sub_82186A68) {
+extern "C" GUEST_FUNC(sub_82186A68) {
   SBX_RACE_MENU_FALLBACK(sub_82186A68)
   RaceMenuDebugVariantPage();
 }
 
 // RaceMenu::Transition0
-extern "C" REX_FUNC(sub_821875A8) {
+extern "C" GUEST_FUNC(sub_821875A8) {
   SBX_RACE_MENU_FALLBACK(sub_821875A8)
   RaceMenuTransition0(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Transition5
-extern "C" REX_FUNC(sub_82188658) {
+extern "C" GUEST_FUNC(sub_82188658) {
   SBX_RACE_MENU_FALLBACK(sub_82188658)
   RaceMenuTransition5(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::AskConfirm: r4 the garage's dispatcher.
-extern "C" REX_FUNC(sub_82188B50) {
+extern "C" GUEST_FUNC(sub_82188B50) {
   SBX_RACE_MENU_FALLBACK(sub_82188B50)
   RaceMenuAskConfirm(g, At<RaceMenu>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // RaceMenu::AnimateKindPage
-extern "C" REX_FUNC(sub_82187728) {
+extern "C" GUEST_FUNC(sub_82187728) {
   SBX_RACE_MENU_FALLBACK(sub_82187728)
   AnimateKindPage(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::KindPage
-extern "C" REX_FUNC(sub_82188E40) {
+extern "C" GUEST_FUNC(sub_82188E40) {
   SBX_RACE_MENU_FALLBACK(sub_82188E40)
   RaceMenuKindPage(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::LeavePage: r4 the garage's dispatcher.
-extern "C" REX_FUNC(sub_82189858) {
+extern "C" GUEST_FUNC(sub_82189858) {
   SBX_RACE_MENU_FALLBACK(sub_82189858)
   RaceMenuLeavePage(g, At<RaceMenu>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // RaceMenu::StartEvent
-extern "C" REX_FUNC(sub_82186B50) {
+extern "C" GUEST_FUNC(sub_82186B50) {
   SBX_RACE_MENU_FALLBACK(sub_82186B50)
   RaceMenuStartEvent(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Create
-extern "C" REX_FUNC(sub_82186C88) {
+extern "C" GUEST_FUNC(sub_82186C88) {
   SBX_RACE_MENU_FALLBACK(sub_82186C88)
   CreateRaceMenu(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Draw: r4 the garage's dispatcher.
-extern "C" REX_FUNC(sub_8218A3E0) {
+extern "C" GUEST_FUNC(sub_8218A3E0) {
   SBX_RACE_MENU_FALLBACK(sub_8218A3E0)
   DrawRaceMenu(g, At<RaceMenu>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // RaceMenu::Update: r4 the garage's dispatcher.
-extern "C" REX_FUNC(sub_8218A4E0) {
+extern "C" GUEST_FUNC(sub_8218A4E0) {
   SBX_RACE_MENU_FALLBACK(sub_8218A4E0)
   UpdateRaceMenu(g, At<RaceMenu>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // RaceMenu::SetUpEvents
-extern "C" REX_FUNC(sub_82187030) {
+extern "C" GUEST_FUNC(sub_82187030) {
   SBX_RACE_MENU_FALLBACK(sub_82187030)
   SetUpEvents(At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::EventPage: r4 the garage's dispatcher.
-extern "C" REX_FUNC(sub_82189130) {
+extern "C" GUEST_FUNC(sub_82189130) {
   SBX_RACE_MENU_FALLBACK(sub_82189130)
   RaceMenuEventPage(g, At<RaceMenu>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // RaceMenu::VariantPage
-extern "C" REX_FUNC(sub_821895B8) {
+extern "C" GUEST_FUNC(sub_821895B8) {
   SBX_RACE_MENU_FALLBACK(sub_821895B8)
   RaceMenuVariantPage(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Init: r3 the menu.
-extern "C" REX_FUNC(sub_8218AC78) {
-  SBX_RACE_MENU_FALLBACK(sub_8218AC78)
-  RaceMenu* menu = At<RaceMenu>(ctx.r3.u32);
+void game::RaceMenuInit(Guest& g, FrontEndScreen* screen) {
+  RaceMenu* menu = At<RaceMenu>(AddressOf(screen));
   static_assert(std::size(kRaceMenuTransitions) == std::size(kRaceMenuSlots));
   AddTransitionsOnFrame(g, &menu->machine, AddressOf(menu), kRaceMenuTransitions, kRaceMenuSlots,
                         std::size(kRaceMenuSlots), 1232);
 }
+extern "C" GUEST_FUNC(sub_8218AC78) {
+  SBX_RACE_MENU_FALLBACK(sub_8218AC78)
+  game::RaceMenuInit(g, At<FrontEndScreen>(ctx.r3.u32));
+}
 
 // RaceMenu::Start
-extern "C" REX_FUNC(sub_8218A830) {
+extern "C" GUEST_FUNC(sub_8218A830) {
   SBX_RACE_MENU_FALLBACK(sub_8218A830)
   StartRaceMenu(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::AnimateVariantPage
-extern "C" REX_FUNC(sub_82188790) {
+extern "C" GUEST_FUNC(sub_82188790) {
   SBX_RACE_MENU_FALLBACK(sub_82188790)
   AnimateVariantPage(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Transition3
-extern "C" REX_FUNC(sub_82187A90) {
+extern "C" GUEST_FUNC(sub_82187A90) {
   SBX_RACE_MENU_FALLBACK(sub_82187A90)
   RaceMenuTransition3(g, At<RaceMenu>(ctx.r3.u32));
 }
 
 // RaceMenu::Refresh: r3 1 when the page was refreshed.
-extern "C" REX_FUNC(sub_82189A80) {
+extern "C" GUEST_FUNC(sub_82189A80) {
   SBX_RACE_MENU_FALLBACK(sub_82189A80)
   ctx.r3.u64 = RefreshRaceMenu(g, At<RaceMenu>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // RaceMenu::AnimateEventPage
-extern "C" REX_FUNC(sub_82187E50) {
+extern "C" GUEST_FUNC(sub_82187E50) {
   SBX_RACE_MENU_FALLBACK(sub_82187E50)
   AnimateEventPage(g, At<RaceMenu>(ctx.r3.u32));
 }

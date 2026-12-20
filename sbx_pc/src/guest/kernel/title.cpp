@@ -11,6 +11,7 @@
 #include "launcher/game_data.h"
 #include "launcher/image_map.h"
 #include "system/call_table.h"
+#include "system/content_arena.h"
 #include "system/image_map.h"
 #include "system/tables.h"
 
@@ -36,15 +37,10 @@ namespace {
 using guest::kProtectRead;
 using guest::kProtectWrite;
 
-constexpr uint32_t kImageBase = uint32_t(REX_IMAGE_BASE);
-constexpr uint32_t kImageSize = uint32_t(REX_IMAGE_SIZE);
-constexpr uint32_t kCodeBase = uint32_t(REX_CODE_BASE);
-constexpr uint32_t kCodeSize = uint32_t(REX_CODE_SIZE);
-constexpr uint32_t kThunkReserve = uint32_t(REX_THUNK_RESERVE_SIZE);
-// The function table the indirect calls read: a host pointer per 4 bytes of
-// code, right after the image (REX_LOOKUP_FUNC).
-constexpr uint32_t kFunctionTable = kImageBase + kImageSize;
-constexpr uint32_t kFunctionTableBytes = (kCodeSize + kThunkReserve) * 2;
+constexpr uint32_t kImageBase = uint32_t(GUEST_IMAGE_BASE);
+constexpr uint32_t kImageSize = uint32_t(GUEST_IMAGE_SIZE);
+constexpr uint32_t kCodeBase = uint32_t(GUEST_CODE_BASE);
+constexpr uint32_t kCodeSize = uint32_t(GUEST_CODE_SIZE);
 
 constexpr uint32_t kImageMagic = 0x58455832;  // "XEX2"
 // The header fields SBX knows from the image map's own header.
@@ -139,86 +135,6 @@ void ProtectImage(Memory& memory, const launcher::ImageMap& map) {
   }
 }
 
-// The function table: every recompiled function's original, the generated
-// code's named functions (xstart, the register save and restore helpers, the
-// import thunks: as ReXGlue's table registers them), then SBX's native
-// functions over them (the call table). While ReXGlue's runtime is made the
-// result is checked against ReXGlue's table: a slot only ReXGlue's has, or
-// where ReXGlue's dispatches elsewhere, takes ReXGlue's (logged), so the
-// game's indirect calls go where they went.
-bool FillFunctionTable(Memory& memory) {
-  if (!memory.LookupHeap(kFunctionTable)
-           ->AllocFixed(kFunctionTable, kFunctionTableBytes, 0x10000,
-                        kPageReserved | kPageCommitted, kProtectRead | kProtectWrite)) {
-    SBX_LOG_ERROR("memory: no room for the function table at 0x{:08X}", kFunctionTable);
-    return false;
-  }
-  uint8_t* table = memory.Translate(kFunctionTable);
-  std::memset(table, 0, kFunctionTableBytes);
-  auto set = [table](uint32_t address, PPCFunc* function) {
-    std::memcpy(table + uint64_t(address - kCodeBase) * 2, &function, sizeof(function));
-  };
-  auto in_table = [](uint32_t address) {
-    return address - kCodeBase < kCodeSize + kThunkReserve && address % 4 == 0;
-  };
-  for (size_t i = 0; i < sbx::call_table::kOriginalCount; ++i) {
-    const sbx::call_table::Original& original = sbx::call_table::kOriginals[i];
-    if (in_table(original.address)) {
-      set(original.address, original.function);
-    }
-  }
-  size_t named = 0;
-  for (size_t i = 0; i < sbx::call_table::kGeneratedNamedCount; ++i) {
-    const sbx::call_table::Entry& entry = sbx::call_table::kGeneratedNamed[i];
-    if (entry.function != nullptr && in_table(entry.address)) {
-      set(entry.address, entry.function);
-      ++named;
-    }
-  }
-  for (size_t i = 0; i < sbx::call_table::kEntryCount; ++i) {
-    const sbx::call_table::Entry& entry = sbx::call_table::kEntries[i];
-    if (in_table(entry.address)) {
-      set(entry.address, entry.function);
-    }
-  }
-#ifdef SBX_OWN_MAIN
-  SBX_LOG_INFO("memory: the function table holds {} recompiled functions, {} named ones of the "
-               "generated code and {} native",
-               sbx::call_table::kOriginalCount, named, sbx::call_table::kEntryCount);
-#else
-  auto get = [table](uint32_t address) {
-    PPCFunc* function = nullptr;
-    std::memcpy(&function, table + uint64_t(address - kCodeBase) * 2, sizeof(function));
-    return function;
-  };
-  size_t same = 0;
-  size_t only_sdk = 0;
-  size_t differ = 0;
-  for (uint32_t address = kCodeBase; address < kCodeBase + kCodeSize + kThunkReserve;
-       address += 4) {
-    PPCFunc* sdk = memory_link::SdkDispatch(address);
-    PPCFunc* ours = get(address);
-    if (sdk == ours) {
-      same += sdk != nullptr ? 1 : 0;
-      continue;
-    }
-    if (ours == nullptr) {
-      if (only_sdk++ < 16) {
-        SBX_LOG_WARN("memory: the function table's 0x{:08X} is only in ReXGlue's; ReXGlue's "
-                     "taken", address);
-      }
-    } else if (differ++ < 16) {
-      SBX_LOG_WARN("memory: the function table's 0x{:08X} differs from ReXGlue's; ReXGlue's taken",
-                   address);
-    }
-    set(address, sdk);
-  }
-  SBX_LOG_INFO("memory: the function table holds {} functions ({} named ones of the generated "
-               "code); {} only in ReXGlue's table taken, {} differing",
-               same + only_sdk + differ, named, only_sdk, differ);
-#endif
-  return true;
-}
 
 // --- The kernel's records ---
 
@@ -259,9 +175,8 @@ void SetProcessTls(KernelProcess* process, uint32_t slots, uint32_t raw_data_add
   }
 }
 
-// The image's thread local slots: from the image map's header fields when it
-// has them (key 0x00020104), else as ReXGlue's loader read them from
-// default.xex (none without ReXGlue's runtime: an older map, logged).
+// The image's thread local slots: from the image map's header fields (key
+// 0x00020104); false for a map that has none (an older launcher's).
 bool ImageTls(const launcher::ImageMap& map, memory_link::ImageTls* tls) {
   for (const launcher::ImageField& field : map.fields) {
     if (field.key == kTlsField && field.value.size() >= 16) {
@@ -276,12 +191,8 @@ bool ImageTls(const launcher::ImageMap& map, memory_link::ImageTls* tls) {
       return true;
     }
   }
-#ifdef SBX_OWN_MAIN
   (void)tls;
   return false;
-#else
-  return memory_link::SdkImageTls(tls);
-#endif
 }
 
 uint32_t MakeObjectType(Memory& memory, uint32_t pool_tag) {
@@ -477,7 +388,7 @@ uint32_t MakeVariable(Memory& memory, uint16_t ordinal, const launcher::ImageMap
 bool BindVariables(Memory& memory, const launcher::ImageMap& map) {
   for (const launcher::ImageImport& import : map.imports) {
     if (import.thunk != 0) {
-      continue;  // a function: the generated code calls SBX's or ReXGlue's answer by name
+      continue;  // a function: native code calls SBX's answer directly
     }
     if (import.library != "xboxkrnl.exe") {
       SBX_LOG_ERROR("memory: a variable from {} (ordinal {}) isn't one SBX has", import.library,
@@ -495,33 +406,55 @@ bool BindVariables(Memory& memory, const launcher::ImageMap& map) {
   return true;
 }
 
-// Needs: --sbx_memory with its groups (imports.cpp), the image map file.
-bool Make(const std::filesystem::path& assets) {
-  const std::filesystem::path path = assets / launcher::kImageMapFile;
-  std::vector<uint8_t> data;
-  launcher::ImageMap map;
+// The image map: from its file (sbx_image_source = image, the tables over it)
+// or made from SBX's sources (tables). `from` names where it came from.
+bool LoadImage(const std::filesystem::path& assets, launcher::ImageMap& map, std::string& from) {
   std::string error;
-  if (!ReadFile(path, data)) {
-    SBX_LOG_ERROR("memory: can't read {}", path.string());
+  if (sbx::tables::FromTables()) {
+    from = "SBX's layout and tables";
+    if (!sbx::tables::BuildImage(map, assets)) {
+      return false;
+    }
+  } else {
+    const std::filesystem::path path = assets / launcher::kImageMapFile;
+    from = path.string();
+    std::vector<uint8_t> data;
+    if (!ReadFile(path, data)) {
+      SBX_LOG_ERROR("memory: can't read {}", from);
+      return false;
+    }
+    if (!launcher::ReadImageMap(data, map, error)) {
+      SBX_LOG_ERROR("memory: {}: {}", from, error);
+      return false;
+    }
+  }
+  if (!sbx::image_map::Fits(map, kImageBase, kImageSize, kCodeBase, kCodeSize, error)) {
+    SBX_LOG_ERROR("memory: {}: {}", from, error);
     return false;
   }
-  if (!launcher::ReadImageMap(data, map, error) ||
-      !sbx::image_map::Fits(map, kImageBase, kImageSize, kCodeBase, kCodeSize, error)) {
-    SBX_LOG_ERROR("memory: {}: {}", path.string(), error);
+  return true;
+}
+
+// Needs the image map file (or the table files with sbx_image_source =
+// tables).
+bool Make(const std::filesystem::path& assets) {
+  launcher::ImageMap map;
+  std::string path;
+  if (!LoadImage(assets, map, path)) {
     return false;
   }
-#ifdef SBX_OWN_MAIN
-  // Nothing else knows the title's thread local slots without ReXGlue's
-  // loader: a map made before the launcher wrote them is refused here.
+  // Nothing else knows the title's thread local slots: a map made before the
+  // launcher wrote them is refused here.
   memory_link::ImageTls tls;
   if (!ImageTls(map, &tls)) {
     SBX_LOG_ERROR("memory: {} is from an older launcher (no thread local slots); install the "
                   "game again",
-                  path.string());
+                  path);
     return false;
   }
-#endif
-  sbx::tables::ApplyTo(map, assets);  // the installed tables over the image
+  if (!sbx::tables::FromTables()) {
+    sbx::tables::ApplyTo(map, assets);  // the installed tables over the image
+  }
   SetHostProtection(SBX_GET(sbx_memory_host_protection));
   if (!MakeSbxMemory()) {
     return false;
@@ -529,7 +462,11 @@ bool Make(const std::filesystem::path& assets) {
   Memory& memory = *SbxMemory();
   // From here every guest pointer SBX's code makes is into SBX's memory.
   guest::memory_base = memory.base();
-  if (!MapImage(memory, map) || !FillFunctionTable(memory)) {
+  // The content arena (the tables' added rows) before the title is mapped.
+  if (!sbx::content_arena::Map(memory)) {
+    return false;
+  }
+  if (!MapImage(memory, map)) {
     return false;
   }
   g_records.thread_type = MakeObjectType(memory, FourCC('T', 'h', 'r', 'd'));
@@ -544,24 +481,17 @@ bool Make(const std::filesystem::path& assets) {
   g_records.entry_point = map.entry;
   SBX_LOG_INFO("memory: the title is in SBX's memory ({}, {} sections, entry 0x{:08X}, stack "
                "0x{:X})",
-               path.string(), map.sections.size(), map.entry, map.stack_size);
+               path, map.sections.size(), map.entry, map.stack_size);
   return true;
 }
 
 }  // namespace
 
 bool Start(const std::filesystem::path& assets) {
-  if (!MemoryWanted()) {
-    return false;
-  }
   if (!Make(assets)) {
     // Half-made memory can't be handed back: the game can't run on either.
-    if (SbxMemory() != nullptr) {
-      SBX_LOG_ERROR("memory: SBX's memory couldn't be finished; the game can't go on");
-      std::abort();
-    }
-    SBX_LOG_ERROR("memory: the game stays on ReXGlue's memory (sbx_memory refused)");
-    return false;
+    SBX_LOG_ERROR("memory: SBX's memory couldn't be finished; the game can't go on");
+    std::abort();
   }
   return true;
 }
@@ -573,16 +503,5 @@ uint32_t EventObjectType() { return g_records.event_type; }
 uint32_t TimerObjectType() { return g_records.timer_type; }
 uint32_t StackSize() { return g_records.stack_size; }
 uint32_t EntryPoint() { return g_records.entry_point; }
-
-PPCFunc* TableFunction(uint32_t address) {
-  Memory* memory = SbxMemory();
-  if (memory == nullptr || address - kCodeBase >= kCodeSize + kThunkReserve || address % 4 != 0) {
-    return nullptr;
-  }
-  PPCFunc* function = nullptr;
-  std::memcpy(&function, memory->Translate(kFunctionTable) + uint64_t(address - kCodeBase) * 2,
-              sizeof(function));
-  return function;
-}
 
 }  // namespace guest::kernel::title

@@ -1,4 +1,4 @@
-// The type 10 mode's replay theater (--native_type2_modes): its machine,
+// The type 10 mode's replay theater: its machine,
 // set-up, answers to the mode's messages and leave. Its pages, list and data
 // are globals its Create allocates.
 
@@ -6,6 +6,7 @@
 #include <iterator>
 
 #include "base/settings.h"
+#include "game/car_registry.h"
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
@@ -15,13 +16,17 @@
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/replay_snapshots.h"
+#include "game/replay_theater.h"
+#include "game/save_data.h"
 #include "game/save_interface.h"
 #include "game/type2_screens.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
+#include "hooks/autosave.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_type2_modes);
 
 namespace {
 
@@ -30,7 +35,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type2_modes); }
 
 constexpr uint32_t kTheaterPages = 0x8280F1E8;
 constexpr uint32_t kTheaterList = 0x8280F1EC;
@@ -126,7 +130,7 @@ void UnloadTheater(Guest& g, FrontEndScreen* machine) {
 // deleted, every screen told to leave.
 void LeaveTheater(Guest& g, FrontEndScreen* machine, MessageDispatcher* dispatcher) {
   machine->machine.state = kLeaving;
-  g.Call(sub_8228CCE0);  // ReplayList::Free
+  game::DestroySaveBuffers(g);  // ReplayList::Free
   FinishMovie(g, FindMovie(kTheaterMovie));
   DeleteMovie(g, kTheaterMovie);
   QueueMessage(dispatcher, kLeaveMessage);
@@ -222,7 +226,7 @@ void StartPage() {
 // ReplayTheater::Start: the replays listed, the start page set up, the
 // open step to page 1.
 void StartTheater(Guest& g) {
-  g.Call(sub_8228CA98);  // ReplayList::Load
+  game::SaveBuffersCreate(g);  // ReplayList::Load
   StartPage();
   StartTransition(Pages(), 0, kNoPage, 1);
 }
@@ -237,7 +241,7 @@ MovieGroup* RowsGroup(UiMovie* movie) {
 }
 // UiMovie::SetNodeText (sub_8211C9B0) with the replay's number.
 void SetRowNumber(Guest& g, UiMovie* movie, MovieNode* row, int32_t number) {
-  g.Call(sub_8211C9B0, movie, row, kNumberString, uint64_t(uint32_t(number)));
+  UiMovieSetNodeText(g, movie, row, kNumberString, uint64_t(uint32_t(number)));
 }
 
 // ReplayTheater::ShowListPage: the nine rows' texts cleared, the shown
@@ -251,7 +255,7 @@ void ShowListPage(Guest& g) {
   const int32_t shown = count < kRows ? count : kRows;
   MovieGroup* rows = RowsGroup(movie);
   for (uint32_t i = 0; i < uint32_t(kRows); i++) {
-    g.Call(sub_8211CE18, movie, Child(rows, kFirstRowChild + i));  // UiMovie::ClearNodeText
+    UiMovieClearNodeText(g, movie, Child(rows, kFirstRowChild + i));
   }
   for (int32_t i = 0; i < shown; i++) {
     const ReplayRecord* record = guest::Element<ReplayRecord>(records, uint32_t(top + i));
@@ -273,7 +277,7 @@ void ShowRecord(Guest& g, uint32_t address) {
   constexpr uint32_t kDateString = 531;
   constexpr uint32_t kModeString = 474;
   constexpr uint32_t kTimeString = 529;
-  constexpr uint32_t kCarStrings[3] = {1647, 1791, 1719};
+  constexpr CarText kCarTexts[3] = {CarText::kMaker, CarText::kClass, CarText::kName};
   constexpr uint32_t kUnlockTitleString = 4651;
   constexpr uint32_t kKind2String = 478;
   constexpr uint32_t kMaxTime = 0x003BEFE7;  // 59:59.999
@@ -284,10 +288,10 @@ void ShowRecord(Guest& g, uint32_t address) {
   const ReplayRecord* record = At<ReplayRecord>(address);
   if (address == 0 || record->number == 0) {
     for (uint32_t child : {9u, 10u, 13u, 19u, 20u, 21u}) {
-      g.Call(sub_8211C640, movie, kListScene, child);  // UiMovie::ClearText
+      UiMovieClearText(g, movie, kListScene, child);
     }
     SetPictureFrame(UiMovieFindNode(movie, kListScene, 17), 0);
-    g.Call(sub_8211C640, movie, kListScene, 12u);
+    UiMovieClearText(g, movie, kListScene, 12u);
     return;
   }
   uint32_t time = record->time;
@@ -296,15 +300,15 @@ void ShowRecord(Guest& g, uint32_t address) {
   }
   // The minute goes on the stack, the date's fifth argument.
   *At<u32_be>(frame.Local(84)) = uint32_t(record->minute);
-  g.Call(sub_8211C3C8, movie, kListScene, 9, kDateString, uint64_t(uint32_t(record->year)),
+  UiMovieSetText(g, movie, kListScene, 9, kDateString, uint64_t(uint32_t(record->year)),
          uint64_t(uint32_t(record->month)), uint64_t(uint32_t(record->day)),
          uint64_t(uint32_t(record->hour)));  // SetText
-  g.Call(sub_8211C3C8, movie, kListScene, 10, kModeString + uint32_t(record->mode));
-  g.Call(sub_8211C3C8, movie, kListScene, 13, kTimeString, uint64_t((time >> 16) & 0x7FFF),
+  UiMovieSetText(g, movie, kListScene, 10, kModeString + uint32_t(record->mode));
+  UiMovieSetText(g, movie, kListScene, 13, kTimeString, uint64_t((time >> 16) & 0x7FFF),
          uint64_t((time >> 10) & 0x3F), uint64_t(time & 0x3FF));
   for (uint32_t i = 0; i < 3; i++) {
-    g.Call(sub_8211C3C8, movie, kListScene, 19 + i,
-           kCarStrings[i] + uint32_t(At<ReplayRecord>(address)->unknown_24));
+    UiMovieSetText(g, movie, kListScene, 19 + i,
+           CarString(kCarTexts[i], int32_t(uint32_t(At<ReplayRecord>(address)->unknown_24))));
   }
   const uint32_t mode = record->mode;
   if (mode < 4) {
@@ -323,7 +327,7 @@ void ShowRecord(Guest& g, uint32_t address) {
       SetPictureFrame(UiMovieFindNode(movie, kListScene, 17), 1);
       kind_string = *guest::Element<u32_be>(frame.Local(112), uint32_t(record->unknown_32));
     }
-    g.Call(sub_8211C3C8, movie, kListScene, 12, kind_string);
+    UiMovieSetText(g, movie, kListScene, 12, kind_string);
   }
   MovieNode* tens = UiMovieFindNode(movie, kListScene, 5);
   MovieNode* ones = UiMovieFindNode(movie, kListScene, 6);
@@ -343,11 +347,10 @@ void BuildList(Guest& g) {
   SaveBuffers* buffers = Buffers();
   const int32_t count = buffers->count;
   const uint32_t records = buffers->records;
-  // Down, up, left, right; accept and cancel on the stack.
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
-  g.Call(sub_82209868, List(), count, count < kRows ? count : kRows, 1u, uint32_t(kMenuDown),
-         uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight));  // MenuList::Init
+  // Down, up, left, right, accept and cancel.
+  InitMenuList(g, List(), count, count < kRows ? count : kRows, 1u,
+               {uint32_t(kMenuDown), uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight),
+                uint32_t(kMenuAccept), uint32_t(kMenuCancel)});  // MenuList::Init
   const int32_t row = Row();
   MovieGroup* rows = RowsGroup(movie);
   g.ctx.fpscr.disableFlushMode();
@@ -377,7 +380,7 @@ constexpr int32_t kQuestionPage = 5;
 // the cursor; accept picks the replay (the save screen's replay); back asks
 // to leave.
 void ListPage(Guest& g, MessageDispatcher* mode) {
-  if (g.Call(sub_8228CDD0, 0u) == 1) {  // The player's storage check.
+  if (hooks::SaveGameDeviceState(g, 0u) == 1) {  // The player's storage check.
     HidePage(Pages());
     Data()->dialog = 2;
     QueueMessage(mode, kAskMessage);
@@ -648,7 +651,7 @@ namespace {
 void StagesAdd(Guest& g, Stages* stages, const Stage* stage, int32_t index) {
   const bool append = index == -1;
   const uint32_t at = append ? uint32_t(stages->unknown_800) : uint32_t(index);
-  g.Call(sub_8258CB90, guest::Element<Stage>(AddressOf(stages->stages), at), stage,
+  renderer::Memcpy(g, AddressOf(guest::Element<Stage>(AddressOf(stages->stages), at)), AddressOf(stage),
          uint32_t(sizeof(Stage)));  // memcpy
   if (append) {
     stages->unknown_800 = stages->unknown_800 + 1;
@@ -672,25 +675,26 @@ bool ReplaySetUpRace(Guest& g, Replay* replay, RaceData* race, InputRecordings* 
   // The original's frame: the car rebuilt at +128 (each record takes 3,904
   // bytes from there: the car and the frame's next 8), the entry at +4032.
   guest::StackFrame frame(g.ctx, 8048);
-  g.Call(sub_82102330);  // RaceData::Reset
+  game::race_setup::ResetRaceData(g);  // RaceData::Reset
   race_setup::ClearStages(g, &race->stages);
   for (int i = 0; i < 3; i++) {
     race->unknown_827876[i] = replay->race_tail[i];
   }
   race->play_mode = replay->race_tail[3];
   race->race_mode = replay->race_tail[4];
-  g.Call(sub_8258CB90, &race->course, replay->race_head, uint32_t(sizeof(replay->race_head)));  // memcpy
+  renderer::Memcpy(g, AddressOf(&race->course), AddressOf(replay->race_head),
+                   uint32_t(sizeof(replay->race_head)));  // memcpy
   race->unknown_827864[2] = replay->unknown_215348;
 
   Car* car = At<Car>(frame.Local(128));
   for (int i = 0; i < Racers::kRecords; i++) {
     const ReplayRacer& kept = replay->racers[i];
-    g.Call(sub_8258CB90, car, &kept.car, uint32_t(sizeof(kept.car)));  // memcpy
+    renderer::Memcpy(g, AddressOf(car), AddressOf(&kept.car), uint32_t(sizeof(kept.car)));  // memcpy
     car->unknown_3888 = kept.car_flags;
     car->unknown_3892 = kept.unknown_4;
     RefreshCar(g, *car);
     RacerRecord& record = race->racers.records[i];
-    g.Call(sub_8258CB90, &record, car, uint32_t(offsetof(RacerRecord, start)));  // memcpy
+    renderer::Memcpy(g, AddressOf(&record), AddressOf(car), uint32_t(offsetof(RacerRecord, start)));  // memcpy
     record.start = kept.start;
     record.start_speed = kept.start_speed;
     record.unknown_3912 = kept.unknown_1896;
@@ -713,8 +717,8 @@ bool ReplaySetUpRace(Guest& g, Replay* replay, RaceData* race, InputRecordings* 
   *At<guest::u32_be>(AddressOf(entry->unknown_3928)) = replay->entry_words[3];
   RaceEntriesAdd(g, &race->entries, AddressOf(entry));
 
-  g.Call(sub_82105018, &recordings->start, &replay->snapshot);  // Replay::CopySnapshot
-  g.Call(sub_8258CB90, &recordings->players[0], &replay->inputs,
+  game::RaceSnapshotCopy(g, &recordings->start, &replay->snapshot);  // Replay::CopySnapshot
+  renderer::Memcpy(g, AddressOf(&recordings->players[0]), AddressOf(&replay->inputs),
          uint32_t(sizeof(InputRecording)));  // memcpy
   At<RaceData>(*At<guest::u32_be>(kRaceDataPointer))->play_mode = RaceData::kPlayReplay;
   return true;
@@ -723,16 +727,12 @@ bool ReplaySetUpRace(Guest& g, Replay* replay, RaceData* race, InputRecordings* 
 }  // namespace game
 
 #define SBX_THEATER_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();             \
-  if (!On()) {                     \
-    __imp__##name(ctx, base);      \
-    return;                        \
-  }                                \
+  GUEST_FUNC_PROLOGUE();           \
   Guest g(ctx, base);
 
 // A machine's handler: r3 the machine, r4 the mode's dispatcher.
 #define SBX_THEATER_HANDLER(name, body)                                                  \
-  extern "C" REX_FUNC(name) {                                                            \
+  extern "C" GUEST_FUNC(name) {                                                          \
     SBX_THEATER_FALLBACK(name)                                                           \
     [[maybe_unused]] FrontEndScreen* machine = At<FrontEndScreen>(ctx.r3.u32);           \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r4.u32);  \
@@ -740,9 +740,9 @@ bool ReplaySetUpRace(Guest& g, Replay* replay, RaceData* race, InputRecordings* 
   }
 
 // ReplayTheater::OpenMovie: UiMovies::Open's answer in r3.
-extern "C" REX_FUNC(sub_82286600) {
+extern "C" GUEST_FUNC(sub_82286600) {
   SBX_THEATER_FALLBACK(sub_82286600)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, kTheaterMovie, kTheaterAsset);
+  ctx.r3.u64 = UiMoviesOpen(g, kTheaterMovie, kTheaterAsset);
 }
 
 SBX_THEATER_HANDLER(sub_82286610, OnFailed())
@@ -754,7 +754,7 @@ SBX_THEATER_HANDLER(sub_82286760, OnInterrupt())
 SBX_THEATER_HANDLER(sub_822867B0, OnResume())
 
 // ReplayTheater::OnList: 1 while the list page shows.
-extern "C" REX_FUNC(sub_822867F0) {
+extern "C" GUEST_FUNC(sub_822867F0) {
   SBX_THEATER_FALLBACK(sub_822867F0)
   ctx.r3.u64 = Pages()->page == 0 ? 1 : 0;
 }
@@ -790,7 +790,7 @@ SBX_THEATER_HANDLER(sub_82287CE0, UpdateTheater(g))
 SBX_THEATER_HANDLER(sub_82287E98, OnDone(g))
 // The steps: r3 the started word; answer done.
 #define SBX_THEATER_STEP(name, function)                       \
-  extern "C" REX_FUNC(name) {                                  \
+  extern "C" GUEST_FUNC(name) {                                \
     SBX_THEATER_FALLBACK(name)                                 \
     ctx.r3.u64 = function(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;  \
   }
@@ -807,19 +807,23 @@ SBX_THEATER_HANDLER(sub_82287FC8, if (Data()->dialog == 1) {
   BuildList(g);
   StartTransition(Pages(), 3, kNoPage, 0);
 })
-SBX_THEATER_HANDLER(sub_82288030, AddTransitionsOnFrame(g, machine, kTheaterTransitions,
-                                                        kTheaterSlots, 1296))
+// ReplayTheater::InitStates
+void game::InitReplayTheaterStates(Guest& g, FrontEndScreen* machine) {
+  AddTransitionsOnFrame(g, machine, kTheaterTransitions, kTheaterSlots, 1296);
+}
+
+SBX_THEATER_HANDLER(sub_82288030, game::InitReplayTheaterStates(g, machine))
 
 // Stages::Add: r3 the stages; the 80-byte stage by value, its first 56 bytes
 // in r4 to r10, which the original stores to the caller's parameter area
 // (+32) where the last 24 already are; the index the word after it (+116).
-extern "C" REX_FUNC(sub_820FFCB0) {
+extern "C" GUEST_FUNC(sub_820FFCB0) {
   SBX_THEATER_FALLBACK(sub_820FFCB0)
   const uint32_t stage = ctx.r1.u32 + 32;
   const uint64_t words[7] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64,
                              ctx.r8.u64, ctx.r9.u64, ctx.r10.u64};
   for (int i = 0; i < 7; i++) {
-    REX_STORE_U64(stage + 8 * i, words[i]);
+    GUEST_STORE_U64(stage + 8 * i, words[i]);
   }
   const int32_t index = *At<guest::i32_be>(ctx.r1.u32 + 116);
   StagesAdd(g, At<Stages>(ctx.r3.u32), At<Stage>(stage), index);
@@ -827,7 +831,7 @@ extern "C" REX_FUNC(sub_820FFCB0) {
 
 // Replay::SetUpRace: r3 the replay, r4 the race data, r5 the recordings; r3
 // 1 when set up.
-extern "C" REX_FUNC(sub_82105398) {
+extern "C" GUEST_FUNC(sub_82105398) {
   SBX_THEATER_FALLBACK(sub_82105398)
   ctx.r3.u64 = ReplaySetUpRace(g, At<Replay>(ctx.r3.u32), At<RaceData>(ctx.r4.u32),
                                At<InputRecordings>(ctx.r5.u32))

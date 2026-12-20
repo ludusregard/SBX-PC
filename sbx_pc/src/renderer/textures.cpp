@@ -1114,7 +1114,7 @@ void TextureCache::BeginFrame(uint32_t frame_index) {
   if (!registered.empty()) {
     SBX_LOG_INFO_IF(log_texture_library,
                     "texture library: the texture cache sees {} game textures registered "
-                    "(--enable_mods_patches {})",
+                    "(redraws {})",
                     registered.size(), replaced::Enabled() ? "on" : "off");
   }
   for (uint32_t page : registered) {

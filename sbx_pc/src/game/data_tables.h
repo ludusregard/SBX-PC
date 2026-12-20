@@ -133,4 +133,14 @@ void InitDataTables(guest::Guest& g);
 void LoadDataTables(guest::Guest& g);
 DataTables* TheDataTables();
 
+// The lookups (unchecked): ItemRecords::Item (sub_82116F10), DataTables::Entry56
+// (sub_821172F8: `table` 0 to 7), Entry20 and Entry40 (sub_82117378,
+// sub_82117390), and Find20 (sub_82117318: the first entry with both keys,
+// or -1).
+ItemRecord* ItemRecordOf(uint32_t item);
+DataEntry56* DataTableEntry56(uint32_t table, uint32_t entry);
+DataEntry20* DataTableEntry20(uint32_t entry);
+DataEntry40* DataTableEntry40(uint32_t entry);
+int32_t FindDataEntry20(int32_t key_8, int32_t key_0);
+
 }  // namespace game

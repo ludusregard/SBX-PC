@@ -74,6 +74,14 @@ HAND = {
 # Constructors that register their destructor before other steps (in their body).
 REGISTERS_ITSELF = {'825BFFF8': 'SetCxxExceptionFilter'}
 
+# Initializers native in other files, called through their typed entry points.
+NATIVE_CALLS = {
+    '825BE990': 'game::SetFontShaderSources()',
+    '825BF238': 'game::StaticInitReplay826D8520(g)',
+    '825BF2C8': 'InitGarageCars(g)',
+    '825BF340': 'game::StaticInitReplay82816E50(g)',
+}
+
 HAND_DESTRUCTORS = {
     '825C0048': 'DestroyThreadOwner825F0328', 
     
@@ -103,7 +111,7 @@ def elsewhere():
             if not f.endswith('.cpp') or f == 'static_init.cpp':
                 continue
             text = open(os.path.join(root, f), encoding='utf-8', errors='replace').read()
-            for m in re.finditer(r'REX_FUNC\(sub_([0-9A-F]{8})\)', text):
+            for m in re.finditer(r'GUEST_FUNC\(sub_([0-9A-F]{8})\)', text):
                 if RANGE <= int(m.group(1), 16) < RANGE_END:
                     found[m.group(1)] = f
     return found
@@ -234,7 +242,8 @@ def generate():
     print()
     print('// Initializers native in other files (they register their own destructors).')
     for name, a, f in others:
-        print('void %s(Guest& g) { g.Call(sub_%s); }  // %s' % (name, a, f))
+        call = NATIVE_CALLS.get(a, 'g.Call(sub_%s)' % a)
+        print('void %s(Guest& g) { %s; }  // %s' % (name, call, f))
     print()
     print('// Constructors that store a float times itself times a scale.')
     for name, (value, scale, result) in squares:

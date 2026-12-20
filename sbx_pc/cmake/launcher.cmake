@@ -1,6 +1,6 @@
 # The launcher and installer (src/launcher/, docs/launcher.md): sbx.exe, which
 # installs the game's content from the player's disc and starts the engine
-# (sbx_pc.exe). Standalone: no ReXGlue, no renderer.
+# (sbx_pc.exe). Standalone: no renderer, no game code.
 
 enable_language(C)
 
@@ -27,6 +27,8 @@ target_compile_definitions(sbx_mspack PRIVATE HAVE_STDLIB_H HAVE_STRING_H HAVE_L
 
 add_library(sbx_install STATIC
     src/launcher/aes128.cpp
+    src/launcher/car_addons.cpp
+    src/launcher/car_saves.cpp
     src/launcher/engine_info.cpp
     src/launcher/game_data.cpp
     src/launcher/games.cpp
@@ -39,10 +41,13 @@ add_library(sbx_install STATIC
     src/launcher/known_builds.cpp
     src/launcher/known_files.cpp
     src/launcher/manifests.cpp
+    src/launcher/mods.cpp
+    src/launcher/overlay_files.cpp
     src/launcher/profiles.cpp
     src/launcher/settings_files.cpp
     src/launcher/source.cpp
     src/launcher/table_dump.cpp
+    src/launcher/table_patch.cpp
     src/launcher/xex_identity.cpp
     src/launcher/xex_loader.cpp
     src/launcher/xdbf.cpp
@@ -67,8 +72,8 @@ endif()
 # The window: SDL3 and Dear ImGui, the copies the engine builds with
 # (SBX_LAUNCHER_IMGUI_DIR: Dear ImGui's source folder, its backends inside).
 # Without them sbx is the command line only.
-if(NOT DEFINED SBX_LAUNCHER_IMGUI_DIR AND DEFINED REXSDK_DIR)
-    set(SBX_LAUNCHER_IMGUI_DIR "${REXSDK_DIR}/thirdparty/imgui")
+if(NOT DEFINED SBX_LAUNCHER_IMGUI_DIR)
+    set(SBX_LAUNCHER_IMGUI_DIR "${SBX_IMGUI_DIR}")
 endif()
 if(TARGET SDL3::SDL3 AND EXISTS "${SBX_LAUNCHER_IMGUI_DIR}/imgui.cpp")
     add_library(sbx_launcher_window STATIC

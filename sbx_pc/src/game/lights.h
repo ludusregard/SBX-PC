@@ -79,10 +79,17 @@ GUEST_OFFSET(LightSetOwner, area_count, 216);
 GUEST_OFFSET(LightSetOwner, areas, 224);
 
 // A nearest-lights list entry.
-struct NearLight {
+struct FoundLight {
   f32_be x, y, z, w;
   uint8_t unknown_16[16];
 };
-GUEST_SIZE(NearLight, 32);
+GUEST_SIZE(FoundLight, 32);
+
+// Lights::FindNearest (sub_820F3FF8): up to `most` (at most 32) lights near
+// `point` written to `out`, merged within `merge`, at most `farthest`
+// (squared) away and with at least `least_dot` along `direction`; the count.
+int32_t LightsFindNearest(guest::Guest& g, LightSetOwner* owner, FoundLight* out,
+                          const Vector* point, int32_t most, const Vector* direction,
+                          double merge, double farthest, double least_dot);
 
 }  // namespace game

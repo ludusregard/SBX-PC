@@ -1,10 +1,12 @@
-// The type 12 (online) mode (--native_online_screens): its Init, the delegate
+// The type 12 (online) mode: its Init, the delegate
 // steps Modes::Tick runs each tick, its +32 member's Interrupt, ForceExit and
 // Resume, the screens' common transitions (by screen id), and the helpers the
 // mode's screens share.
 
 #include "game/online_mode.h"
+#include "game/archive.h"
 #include "game/game_modes.h"
+#include "game/menu_sounds.h"
 #include "game/online_screens.h"
 
 #include "base/settings.h"
@@ -15,14 +17,20 @@
 #include "game/car_spec.h"
 #include "game/sound_layer.h"
 #include "game/strings.h"
+#include "game/type12_mode.h"
+#include "game/type12_screens.h"
 #include "game/type2_screens.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/type12_mode.h"
+#include "game/ui_movie_text.h"
+#include "hooks/parking_area_wheels.h"
+#include "renderer/buffers.h"
 
 #include <iterator>
 
-SBX_SETTING_DECLARE(bool, native_online_screens);
 
 namespace game::online_mode {
 
@@ -39,7 +47,7 @@ void ShowPageAfter(ScreenPages* pages, int32_t page, int32_t transition) {
   }
 }
 
-uint32_t RunUiMovie(Guest& g, UiMovie* movie) { return g.Call(sub_8211E378, movie, 0u); }
+uint32_t RunUiMovie(Guest& g, UiMovie* movie) { return UiMovieRun(g, movie, 0u); }
 
 void PlayLooping(Guest& g, UiMovie* movie, int32_t named) {
   PlayNamed(g, movie, named);
@@ -51,25 +59,25 @@ void SetText(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t str
 }
 
 void ShowNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
 }
 
 void HideNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
 }
 
 void SetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t node, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, node, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, node, entry);  // UiMovie::SetNodeTexture
 }
 
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string, uint32_t a, uint32_t b,
                  uint32_t c) {
-  g.Call(sub_8211C9B0, movie, node, string, a, b, c);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, node, string, a, b, c);
 }
 
 void ScrollText(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211C740, movie, scene, node, 1u);  // UiMovie::ScrollText
-  g.Call(sub_8211C7C8, movie, scene, node);      // UiMovie::RestartTextScroll
+  UiMovieScrollText(g, movie, scene, node, 1u);
+  UiMovieRestartTextScroll(g, movie, scene, node);
 }
 
 uint32_t StringOf(uint32_t table, uint32_t index) { return *guest::Element<u32_be>(table, index); }
@@ -270,12 +278,13 @@ OnlineMatch* Match() { return online_mode::Object<OnlineMatch>(OnlineModeWords::
 // ModeType12::MachineOf (sub_82275308): the screen by index; address 0's
 // words for an index with none, as the game writes them.
 FrontEndScreen* MachineOf(Guest& g, ModeType12Block* block, int32_t index) {
-  return reinterpret_cast<FrontEndScreen*>(guest::Host(g.Call(sub_82275308, block, index)));
+  return reinterpret_cast<FrontEndScreen*>(
+      guest::Host(guest::AddressOf(Type12MachineOf(block, uint32_t(index)))));
 }
 FrontEndScreen* Shown(Guest& g, ModeType12Block* block) { return MachineOf(g, block, block->shown); }
 // ModeType12::AllLoaded (sub_822753D8) and FindShown (sub_822754E0).
-uint32_t AllLoaded(Guest& g, ModeType12Block* block) { return g.Call(sub_822753D8, block); }
-void FindShown(Guest& g, ModeType12Block* block) { g.Call(sub_822754E0, block); }
+uint32_t AllLoaded(Guest& g, ModeType12Block* block) { return Type12AllLoaded(block); }
+void FindShown(Guest& g, ModeType12Block* block) { Type12FindShown(block); }
 
 void ClearAnswer(NextMode* answer) {
   answer->mode = 0;
@@ -328,12 +337,12 @@ void PlayCue(Guest& g, guest::StackFrame& frame, uint32_t bank_at, uint32_t cue_
              uint32_t cue) {
   *Word(frame, cue_at) = cue;
   *Word(frame, bank_at) = bank;
-  g.Call(sub_82173710, frame.Local(bank_at), frame.Local(cue_at));
+  PlaySoundCue(g, At<guest::u32_be>(frame.Local(bank_at)), At<guest::u32_be>(frame.Local(cue_at)));
 }
 
 // Session::Leave (sub_8225E218) and OnlineMatchFree, the
 // online layer's.
-void LeaveSession(Guest& g) { g.Call(sub_8225E218); }
+void LeaveSession(Guest& g) { SystemLinkEndSession(g); }
 void FreeSession(Guest& g) { OnlineMatchFree(g); }
 
 // The screen the mode opens first: after a race the time attack (4) or
@@ -362,27 +371,27 @@ int32_t FirstScreen() {
 // with its 14 screens added to the dispatcher in order, and the first screen.
 void Init(Guest& g, Mode852* mode) {
   guest::StackFrame frame(g.ctx, 224);  // The original's: the Inits' frames sit below it.
-  g.Call(sub_8211AED0);  // UiMovies::Reset
+  ResetUiMovies(g);  // UiMovies::Reset
   StringsLoad(g, At<StringTable>(Global(kStringTable)), kStrings);
-  g.Call(sub_8209D850);               // Archive::WaitIdle
-  g.Call(sub_8217E9F0, kStandScene);  // StandScene::Create (wrapped)
+  ArchiveWaitIdle(g);                 // Archive::WaitIdle
+  hooks::CreateStandScene(g, kStandScene);  // StandScene::Create (wrapped)
   mode->unknown_848 = AllocPages(g, sizeof(ModeType12Block));
   ScreenFadesFadeIn(int32_t(*At<i32_be>(kFadeInPasses)), 0, 0, 0, 0);
   ModeType12Block* block = Block(mode);
   ModeSelectInitStates(g, &block->mode_select);
-  g.Call(sub_82273AD8, &block->car_pick);         // Type12Screen1::InitStates
-  g.Call(sub_8225CD48, &block->screen3);         // Type12Screen3::InitStates
+  InitType12CarPick(g, &block->car_pick);        // Type12Screen1::InitStates
+  Type12MenuInitStates(g, &block->screen3);         // Type12Screen3::InitStates
   InitRanking(g, &block->ranking);  // NetRanking::InitStates
   TimeAttackInitStates(g, &block->time_attack);
-  g.Call(sub_82265D28, &block->online_menu);     // Type12Screen6::InitStates
+  LobbyInitStates(g, &block->online_menu);  // Type12Screen6::InitStates
   InitSessionRoom(g, reinterpret_cast<SessionRoomScreen*>(&block->session_room));  // Type12Screen7::InitStates
   InitType12Dialog10(g, &block->dialog10);
-  g.Call(sub_82275010, &block->dialog11);        // Type12Dialog11::InitStates
-  g.Call(sub_822603F0, &block->session_list);    // Type12Screen8::InitStates
-  g.Call(sub_82262010, &block->online_results);  // Type12Screen9::InitStates
+  Type12DialogInitStates(g, reinterpret_cast<Type12Dialog*>(&block->dialog11));
+  SessionListInitStates(g, &block->session_list);      // Type12Screen8::InitStates
+  OnlineResultsInitStates(g, &block->online_results);  // Type12Screen9::InitStates
   InitType12Dialog12(g, &block->dialog12);
   InitType12Dialog13(g, &block->dialog13);
-  g.Call(sub_821B7B60, &block->power_graph);     // PowerGraph::InitStates (type 12's)
+  game::SpecSheet12InitStates(g, &block->power_graph);     // PowerGraph::InitStates (type 12's)
 
   FrontEndScreen* const screens[] = {
       &block->mode_select,  &block->car_pick,      &block->screen3,        &block->ranking,
@@ -399,7 +408,7 @@ void Init(Guest& g, Mode852* mode) {
     screen->open_at_start = 1;
     screen->deletes_movie = 0;
   }
-  g.Call(sub_82245470, 1u, 0u, -1);  // LoadingScreen::Show
+  game::LoadingScreenShow(g, 1u, 0u, -1);  // LoadingScreen::Show
   ScreenFadesFadeIn(int32_t(*At<i32_be>(kFadeInPasses)), 0, 0, 0, 0);
   SetStepOnFrame(frame, mode, ModeSlotThunks::kSlot8, 112);
   block->quitting = 0;
@@ -428,7 +437,8 @@ uint32_t Interrupt(Guest& g, Mode852* mode, uint32_t reason) {
       allowed = Type12Dialog13Interruptible(g, &block->dialog13) ? 1 : 0;
     } else if (block->dialog11.machine.state == Type12State::kRunning) {
       Queue(mode, Type12Message::kDialogCancel);
-      allowed = g.Call(sub_82274DB8, &block->dialog11);  // Type12Dialog11::Interruptible
+      allowed = Type12DialogClosed(
+          g, reinterpret_cast<Type12Dialog*>(&block->dialog11));  // Type12Dialog11::Interruptible
     } else if (block->dialog12.base.machine.state != Type12State::kDormant) {
       Queue(mode, Type12Message::kDialogCancel);
       allowed = Type12Dialog12Interruptible(g, &block->dialog12) ? 1 : 0;
@@ -561,33 +571,32 @@ void SetUpTimeAttackRace(Guest& g, guest::StackFrame& frame) {
   constexpr uint32_t kRouteByCourse = 48;
   constexpr uint32_t kCarBytes = 1880;
   constexpr uint32_t kStartSpeed = 0x82000A24;  // Read-only float.
-  g.Call(sub_82102330);  // RaceData::ResetGlobal
+  game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   RaceData* race = At<RaceData>(Global(kRaceDataPointer));
   race->play_mode = kPlayOnline;
   race->race_mode = kRaceModeTimeAttack;
   const uint32_t course = Global(OnlineModeWords::kTimeAttackCourse);
-  g.Call(sub_82101EC0, course, kRouteByCourse);  // Race::SetRoute
+  game::race_setup::RaceSetRoute(g, course, kRouteByCourse);  // Race::SetRoute
   race = At<RaceData>(Global(kRaceDataPointer));
-  g.Call(sub_82102018, &race->stages, Global(OnlineModeWords::kTimeAttackCourse), kRouteByCourse,
+  game::race_setup::StagesSetRoute(g, &race->stages, Global(OnlineModeWords::kTimeAttackCourse), kRouteByCourse,
          -1);  // Stages::SetRoute
   // With the toggle set, the setting (0 to 2) picks the race's word (3, 2, 1).
   if (Global(OnlineModeWords::kTimeAttackVariant) != 0) {
     const uint32_t setting = Global(OnlineModeWords::kTimeAttackSetting);
     const uint32_t word = setting == 1 ? 2 : setting == 2 ? 1 : 3;
-    g.Call(sub_820FFA68, word);  // RaceData::SetWord59618
+    game::RaceDataSetWord59618(word);  // RaceData::SetWord59618
   }
   Car* car = At<Car>(frame.Local(96));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, OnlineModeWords::kTimeAttackCar, kCarBytes);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(car), OnlineModeWords::kTimeAttackCar, kCarBytes);  // memcpy
   car->unknown_3892 = uint32_t(Global(OnlineModeWords::kTimeAttackAnswer));
   RefreshCar(g, *car);
-  g.ctx.f1.f64 = double(float(*At<guest::f32_be>(kStartSpeed)));
-  g.Call(sub_82101910, car, 0u, 0u, 0u);  // Race::AddRacer
+  game::race_setup::RaceAddRacer(g, car, 0u, float(*At<guest::f32_be>(kStartSpeed)), 0u);  // Race::AddRacer
   race = At<RaceData>(Global(kRaceDataPointer));
   race_setup::StagesAddRacer(&race->stages, 0, 2, -1);
-  g.Call(sub_82101978, 1u);                                           // Race::AddStage
-  g.Call(sub_820FFAB8, Global(OnlineModeWords::kTimeAttackSetting));  // RaceData::SetWord32
-  g.Call(sub_821021D0);                                               // Race::PlaceRacers
+  game::race_setup::AddStage(1u);                                           // Race::AddStage
+  game::RaceDataSetCourseVariant(int32_t(Global(OnlineModeWords::kTimeAttackSetting)));  // RaceData::SetWord32
+  game::race_setup::PlaceRacers(g);                                               // Race::PlaceRacers
 }
 
 // ModeType12::NextMode (slot 6): each tick the screens drawn and updated; the
@@ -660,7 +669,7 @@ void TearDown(Guest& g, NextMode* answer, Mode852* mode) {
   Queue(mode, Type12Message::kDraw);
   Queue(mode, Type12Message::kTick);
   DispatchMode(g, &mode->mode);
-  if (g.Call(sub_82177B38) == 0) {  // StandScene::PollTeardown
+  if (StandScenePollTeardown(g) == 0) {  // StandScene::PollTeardown
     return;
   }
   block = Block(mode);
@@ -681,32 +690,32 @@ using game::StateTable;
 using guest::At;
 
 // ModeType12::Init: r3 the mode.
-extern "C" REX_FUNC(sub_82275548) {
+extern "C" GUEST_FUNC(sub_82275548) {
   SBX_ONLINE_MODE_FALLBACK(sub_82275548)
   game::Init(g, At<Mode852>(ctx.r3.u32));
 }
 
 // ModeType12::Interrupt: r3 the mode's +32 member, r4 the reason.
-extern "C" REX_FUNC(sub_82275AD0) {
+extern "C" GUEST_FUNC(sub_82275AD0) {
   SBX_ONLINE_MODE_FALLBACK(sub_82275AD0)
   ctx.r3.u64 = game::Interrupt(g, game::Mode852OfMember(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ModeType12::ForceExit: r3 the mode's +32 member.
-extern "C" REX_FUNC(sub_82275DC8) {
+extern "C" GUEST_FUNC(sub_82275DC8) {
   SBX_ONLINE_MODE_FALLBACK(sub_82275DC8)
   game::ForceExit(g, game::Mode852OfMember(ctx.r3.u32));
 }
 
 // ModeType12::Resume: r3 the mode's +32 member.
-extern "C" REX_FUNC(sub_82276088) {
+extern "C" GUEST_FUNC(sub_82276088) {
   SBX_ONLINE_MODE_FALLBACK(sub_82276088)
   game::Resume(g, game::Mode852OfMember(ctx.r3.u32));
 }
 
 // The InitBases: r3 the machine, r4 the handlers' owner.
 #define SBX_TYPE12_COMMON(name, id)                                                  \
-  extern "C" REX_FUNC(name) {                                                        \
+  extern "C" GUEST_FUNC(name) {                                                      \
     SBX_ONLINE_MODE_FALLBACK(name)                                                   \
     game::AddType12CommonTransitions(g, At<StateTable>(ctx.r3.u32), id, ctx.r4.u32); \
   }
@@ -723,14 +732,14 @@ SBX_TYPE12_COMMON(sub_822783D8, 13)  // Type12Dialog13::InitBase
 
 // OnlineScreens::AddCommonTransitions: r3 the machine, r4 the screen id, r5
 // the owner.
-extern "C" REX_FUNC(sub_822788D0) {
+extern "C" GUEST_FUNC(sub_822788D0) {
   SBX_ONLINE_MODE_FALLBACK(sub_822788D0)
   game::AddType12CommonTransitions(g, At<StateTable>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // The mode's steps: r3 the answer, r4 the mode; r3 returned.
 #define SBX_TYPE12_STEP(name, step)                               \
-  extern "C" REX_FUNC(name) {                                     \
+  extern "C" GUEST_FUNC(name) {                                   \
     SBX_ONLINE_MODE_FALLBACK(name)                                \
     const uint32_t answer = ctx.r3.u32;                           \
     game::step(g, At<NextMode>(answer), At<Mode852>(ctx.r4.u32)); \

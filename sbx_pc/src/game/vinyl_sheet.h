@@ -1,4 +1,4 @@
-// The vinyl sheet's host path (--native_vinyl_sheet): the sheet drawn again on
+// The vinyl sheet's host path: the sheet drawn again on
 // the host at sheet_resolution times its size, and compressed on the host:
 // BC7 for what the renderer draws (renderer/host_textures.h), and DXT5 for
 // the game's own texture in place of the texture library's compressor. The
@@ -15,9 +15,6 @@
 #include <vector>
 
 namespace game::vinyl_sheet {
-
-// --native_vinyl_sheet.
-bool On();
 
 // A host copy of a sheet, `scale` times its size each way: ARGB words (as
 // the sheet's), rows packed.

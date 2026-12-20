@@ -1,6 +1,6 @@
 // The type 2 mode's garage screen, where the player's cars are looked at,
-// used, sold and plated: its state machine's handlers, pages and transitions
-// (--native_car_screens, set in car_list.cpp). Its blocks are found through
+// used, sold and plated: its state machine's handlers, pages and transitions.
+// Its blocks are found through
 // globals on every call: the pages ([kGaragePages], a ScreenPages), its two
 // menus and its data (car_screens.h's GarageScreenData).
 
@@ -9,12 +9,15 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/car_registry.h"
+#include "game/c_runtime.h"
 #include "game/car_screens.h"
 #include "game/car_spec.h"
 #include "game/career.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/input.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
@@ -24,14 +27,15 @@
 #include "game/save_data.h"
 #include "game/stand_models.h"
 #include "game/tuning_screen.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
-#include "game/units.h"
-
-SBX_SETTING_DECLARE(bool, native_car_screens);
+#include "game/xact.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 
 namespace game {
 namespace {
@@ -41,7 +45,6 @@ using guest::At;
 using guest::Guest;
 using base::TruncateToInt32;
 
-bool On() { return SBX_GET(native_car_screens); }
 
 // [each] the screen's blocks.
 constexpr uint32_t kGaragePages = 0x826C7EC8;  // ScreenPages
@@ -115,12 +118,12 @@ GarageScreenData* Data() { return At<GarageScreenData>(*At<u32_be>(kGarageScreen
 uint32_t StandStage() { return At<u32_be>(*At<u32_be>(kStandScreens))[0]; }
 // The stand's holder (the commands' argument) and its stage.
 GarageStageHolder* StandHolder() { return At<GarageStageHolder>(StandStage()); }
-void StandCommand(Guest& g, uint32_t command) { g.Call(sub_8217DFF0, StandStage(), command); }
+void StandCommand(Guest& g, uint32_t command) { GarageStageCommand(g, At<GarageStageHolder>(StandStage()), command); }
 
 UiMovie* Movie() { return FindMovie(kGarageMovie); }
 
 // UiMovie::Run (sub_8211E378): 0 once the animation playing has ended.
-uint32_t RunGarageMovie(Guest& g, UiMovie* movie) { return g.Call(sub_8211E378, movie, 0u); }
+uint32_t RunGarageMovie(Guest& g, UiMovie* movie) { return UiMovieRun(g, movie, 0u); }
 
 void Play(Guest& g, UiMovie* movie, int32_t named) { UiMoviePlayNamed(g, movie, named, 0, 0, 0, 0); }
 // Plays a named animation and moves it to the looping list (LoopNamed,
@@ -131,7 +134,7 @@ void PlayLooped(Guest& g, UiMovie* movie, int32_t named) {
 }
 
 // MenuList::Selection (sub_8242B828) of the menu at a global.
-int32_t Selection(Guest& g, uint32_t menu) { return int32_t(g.Call(sub_8242B828, *At<u32_be>(menu))); }
+int32_t Selection(Guest& g, uint32_t menu) { return int32_t(game::MenuListSelection(guest::At<game::MenuList>(*At<u32_be>(menu)))); }
 
 // The player's garage (the save ReadSave keeps).
 SaveGarage& Garage() { return At<SaveData>(Data()->save)->garage; }
@@ -157,9 +160,9 @@ void Toggle(Guest& g, u32_be& toggle, uint32_t on, uint32_t off) {
 // its spec record (Vehicle::GetRecord1888, sub_820C4360).
 const SpecBlock2* RebuildCar(Guest& g, Car* car, const SavedCar* saved) {
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, saved, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(saved), SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
-  return At<SpecBlock2>(g.Call(sub_820C4360, car));
+  return game::CarSpecSheet(car);
 }
 
 const Car* CarOf(const SavedCar* saved) { return At<Car>(AddressOf(saved->car)); }
@@ -173,7 +176,9 @@ const Car* CarOf(const SavedCar* saved) { return At<Car>(AddressOf(saved->car));
 
 // GarageScreen::OpenMovie (sub_8218F220): UiMovies::Open (sub_8211E9C8) of
 // movie 5; its answer.
-uint32_t GarageScreenOpenMovie(Guest& g) { return g.Call(sub_8211E9C8, kGarageMovie, kGarageMovieAsset); }
+uint32_t GarageScreenOpenMovie(Guest& g) {
+  return UiMoviesOpen(g, kGarageMovie, kGarageMovieAsset);
+}
 
 // GarageScreen::ToggleTurn, ToggleDoors and ToggleDoors2 (sub_8218F4E0,
 // sub_8218F530, sub_8218F580): the stand's toggles.
@@ -194,7 +199,7 @@ void GarageScreenTurn(Guest& g, uint32_t command) {
 void GarageScreenCamera(Guest& g, uint32_t camera) {
   Data()->turn_toggle = 0;
   StandCommand(g, kTurnOff);
-  g.Call(sub_8217E7E0, StandStage(), camera);
+  GarageStageCameraCommand(g, At<GarageStageHolder>(StandStage()), camera);
 }
 
 // GarageScreen::Destroy (sub_8218F1B8): the pages, the first menu and the
@@ -314,20 +319,20 @@ void GarageScreenOnYes(Guest& g, MessageDispatcher* mode) {
     for (int i = 0; i < 5; i++) {
       Data()->player_name[i] = name[i];
     }
-    g.Call(sub_8211DAF0, Movie(), 15, 6, AddressOf(Data()->player_name));  // UiMovie::SetChildNameText
+    UiMovieSetChildNameText(g, Movie(), 15, 6, AddressOf(Data()->player_name));
   } else if (question == 2) {
     UiMovie* movie = Movie();
     SaveData* save = At<SaveData>(data->save);
     const int32_t count = save->garage.list.count;
-    g.Call(sub_82116EF0, save, uint32_t(data->first_row + data->row));
+    GarageSell(save, uint32_t(data->first_row + data->row));
     save = At<SaveData>(Data()->save);
     const uint32_t price = uint32_t(Data()->sale_price);
     const int32_t money = int32_t(uint32_t(save->unknown_6116) + price);
     save->unknown_6116 = uint32_t(money > kMostMoney ? kMostMoney : money);
-    g.Call(sub_82110A88, &save->stats, price);  // Stats::AddPoints
+    StatsAddPoints(&save->stats, price);
     data = Data();
     data->money = int32_t(At<SaveData>(data->save)->unknown_6116);
-    g.Call(sub_8211C908, movie, 15, 9, uint32_t(Data()->money));  // UiMovie::SetNumberText
+    UiMovieSetNumberText(g, movie, 15, 9, uint32_t(Data()->money));
     data = Data();
     if (count - 1 == data->first_row + data->row) {
       data->row = data->row - 1;
@@ -407,9 +412,9 @@ bool GarageScreenOnDialogDone(uint32_t* answer) {
 // scroll restarted.
 void GarageScreenSetHelpLine(Guest& g, uint32_t string) {
   UiMovie* movie = Movie();
-  g.Call(sub_8211C3C8, movie, 17, 0, string);  // UiMovie::SetText
-  g.Call(sub_8211C740, movie, 17, 0, 1);       // UiMovie::SetTextScroll
-  g.Call(sub_8211C7C8, movie, 17, 0);          // UiMovie::RestartTextScroll
+  UiMovieSetText(g, movie, 17, 0, string);
+  UiMovieScrollText(g, movie, 17, 0, 1);       // UiMovie::SetTextScroll
+  UiMovieRestartTextScroll(g, movie, 17, 0);
 }
 
 // GarageScreen::SetUpView (sub_82192698): the stand's view command, the
@@ -426,9 +431,9 @@ void GarageScreenSetUpView(Guest& g) {
 void GarageScreenSetHeader(Guest& g) {
   UiMovie* movie = Movie();
   ResetPose(g, movie);
-  g.Call(sub_8211DAF0, movie, 15, 6, AddressOf(Data()->player_name));  // UiMovie::SetChildNameText
-  g.Call(sub_8211C908, movie, 15, 9, uint32_t(Data()->money));          // UiMovie::SetNumberText
-  g.Call(sub_8211C3C8, movie, 15, 13, 8, uint32_t(Data()->day));        // UiMovie::SetText
+  UiMovieSetChildNameText(g, movie, 15, 6, AddressOf(Data()->player_name));
+  UiMovieSetNumberText(g, movie, 15, 9, uint32_t(Data()->money));
+  UiMovieSetText(g, movie, 15, 13, 8, uint32_t(Data()->day));
   MovieTextNode* weekday = reinterpret_cast<MovieTextNode*>(UiMovieFindNode(movie, 15, 11));
   weekday->text_id = uint32_t(Data()->weekday);
   Data()->stand_shown = 0;
@@ -475,9 +480,9 @@ void GarageScreenSetOptionMarker(int32_t y) {
 // 1935 + it) and the car's two names (1647 + id, 1719 + id).
 void GarageScreenShowCarNames(Guest& g, uint64_t car_id, uint64_t maker) {
   UiMovie* movie = Movie();
-  g.Call(sub_8211C3C8, movie, -1, 19, maker + 1935);  // UiMovie::SetText
-  g.Call(sub_8211C3C8, movie, -1, 20, car_id + 1647);
-  g.Call(sub_8211C3C8, movie, -1, 21, car_id + 1719);
+  UiMovieSetText(g, movie, -1, 19, maker + 1935);
+  UiMovieSetText(g, movie, -1, 20, CarString(CarText::kMaker, int32_t(uint32_t(car_id))));
+  UiMovieSetText(g, movie, -1, 21, CarString(CarText::kName, int32_t(uint32_t(car_id))));
 }
 
 // GarageScreen::SetScrollArrows (sub_82190E98): scene 6's arrows (children 3
@@ -504,9 +509,9 @@ void GarageScreenSetPlateQuestion(Guest& g) {
   MovieNode* question = UiMovieFindNode(movie, -1, 0);
   MovieNode* yes = UiMovieFindNode(movie, 1, 3);
   MovieNode* no = UiMovieFindNode(movie, 1, 4);
-  g.Call(sub_8211C9B0, movie, question, 96);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, yes, 2);
-  g.Call(sub_8211C9B0, movie, no, 3);
+  UiMovieSetNodeText(g, movie, question, 96);
+  UiMovieSetNodeText(g, movie, yes, 2);
+  UiMovieSetNodeText(g, movie, no, 3);
 }
 
 // GarageScreen::OnPlateDone (sub_82191A50): the plate editor's plate made:
@@ -521,7 +526,7 @@ void GarageScreenOnPlateDone(Guest& g, MessageDispatcher* mode) {
 // GarageScreen::CopyGarageCar (sub_82190380): the car at `place` in a save
 // garage's list (or a frame's copy of one), 1,964 bytes, into `out`.
 void GarageScreenCopyGarageCar(Guest& g, SavedCar* out, const SaveGarage* garage, uint32_t place) {
-  g.Call(sub_8258CB90, out, &garage->CarAt(place), uint32_t(sizeof(SavedCar)));  // memcpy
+  renderer::Memcpy(g, AddressOf(out), AddressOf(&garage->CarAt(place)), uint32_t(sizeof(SavedCar)));  // memcpy
 }
 
 namespace {
@@ -529,7 +534,7 @@ namespace {
 // The save's garage copied onto the frame (`copy`), and the car shown
 // copied out of it.
 void CopyShownCar(Guest& g, SavedCar* out, SaveGarage* copy) {
-  g.Call(sub_8258CB90, copy, &Garage(), kGarageCopyBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(copy), AddressOf(&Garage()), kGarageCopyBytes);  // memcpy
   const GarageScreenData* data = Data();
   GarageScreenCopyGarageCar(g, out, copy, uint32_t(data->first_row + data->row));
 }
@@ -544,8 +549,8 @@ void GarageScreenReloadStandCar(Guest& g) {
   guest::StackFrame frame(g.ctx, 100496);
   SavedCar* car = At<SavedCar>(frame.Local(80));
   CopyShownCar(g, car, At<SaveGarage>(frame.Local(2048)));
-  const uint32_t block = g.Call(sub_82158AD0, uint32_t(CarOf(car)->car_id));
-  Data()->stand_loaded = g.Call(sub_8217D768, StandStage(), block);
+  const uint32_t block = CarModelBlock(uint32_t(CarOf(car)->car_id));
+  Data()->stand_loaded = GarageStageReloadModel(g, At<GarageStageHolder>(StandStage()), block);
 }
 
 // GarageScreen::PutCarOnStand (sub_82191778): the car shown made into a car
@@ -558,10 +563,10 @@ void GarageScreenPutCarOnStand(Guest& g) {
   CopyShownCar(g, saved, At<SaveGarage>(frame.Local(5952)));
   Car* car = At<Car>(frame.Local(80));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, saved, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(saved), SavedCar::kCarBytes);  // memcpy
   car->unknown_3888 = car->unknown_3888 | 1;
   RefreshCar(g, *car);
-  g.Call(sub_8217DC40, StandStage(), car, uint32_t(-1));
+  GarageStageSetCar(g, At<GarageStageHolder>(StandStage()), AddressOf(car), uint32_t(-1));
 }
 
 // GarageScreen::SetUpPlateEditor (sub_8218F420): the plate editor's data for
@@ -594,8 +599,8 @@ void GarageScreenSetUpSpecSheet(Guest& g, const SavedCar* saved) {
   CarData* data = At<CarData>(AddressOf(sheet->car_data));
   SetUpCarData(g, data, car);
   PowerCurve* curve = At<PowerCurve>(frame.Local(80));
-  g.Call(sub_820CE598, curve, &data->drivetrain);  // PowerCurve::FromEngine
-  g.Call(sub_820CDF98, curve, 0);                  // PowerCurve::ShiftPeak
+  PowerCurveForEngine(g, curve, data->drivetrain);  // PowerCurve::FromEngine
+  ShiftPowerCurvePeak(g, curve, 0);                 // PowerCurve::ShiftPeak
   const Car* saved_car = CarOf(saved);
   sheet->opened_by = 2;
   std::memcpy(sheet->parts, &saved_car->options, sizeof(sheet->parts));
@@ -634,43 +639,51 @@ void GarageScreenSetUseQuestion(Guest& g, const SavedCar* saved) {
   MovieNode* question = UiMovieFindNode(movie, -1, 0);
   MovieNode* yes = UiMovieFindNode(movie, 1, 3);
   MovieNode* no = UiMovieFindNode(movie, 1, 4);
-  g.Call(sub_8211C9B0, movie, question, 97, 24, maker, car_id + 1647, car_id + 1719);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, yes, 2);
-  g.Call(sub_8211C9B0, movie, no, 3);
+  UiMovieSetNodeText(g, movie, question, 97, 24, maker, CarString(CarText::kMaker, int32_t(uint32_t(car_id))), CarString(CarText::kName, int32_t(uint32_t(car_id))));
+  UiMovieSetNodeText(g, movie, yes, 2);
+  UiMovieSetNodeText(g, movie, no, 3);
 }
 
 // ---- The sale
 
 namespace {
 
-// CarValue's weights by part bit: a range of bits, each its own weight
-// (.rdata floats from `first_weight` on), or one weight for the range.
-struct PartWeights {
+// PartValueShares (.rdata): a part's value as a share of the car's base
+// price, by row.
+constexpr uint32_t kPartValueShares = 0x8200A154;
+float PartValueShare(uint32_t row) { return *guest::Element<f32_be>(kPartValueShares, row); }
+
+// CarValue's part bits, in the code: a range of bits, each its own row of
+// PartValueShares from `first_row` on, or one row for the whole range. Bits
+// 96 to 99 (the first tire type's grades, rows 74 to 77) add nothing: the
+// original's test for them (bit >= 96 and bit < 20) never holds.
+struct PartShareRange {
   uint32_t first, last;
-  uint32_t first_weight;
+  uint32_t first_row;
   bool shared;
 };
-constexpr PartWeights kPartWeights[] = {
-    {1, 9, 0x8200A154, false},     {11, 19, 0x8200A154, false},   {21, 26, 0x8200A178, false},
-    {28, 33, 0x8200A178, false},   {35, 40, 0x8200A190, false},   {42, 47, 0x8200A1A8, false},
-    {49, 54, 0x8200A1C0, false},   {56, 61, 0x8200A1D8, false},   {63, 68, 0x8200A1F0, false},
-    {70, 75, 0x8200A208, false},   {77, 79, 0x8200A220, false},   {81, 83, 0x8200A22C, false},
-    {85, 87, 0x8200A238, false},   {89, 94, 0x8200A244, false},   {100, 107, 0x8200A28C, false},
-    {109, 118, 0x8200A25C, true},  {120, 129, 0x8200A25C, true},  {131, 140, 0x8200A25C, true},
-    {142, 151, 0x8200A25C, true},  {153, 157, 0x8200A25C, true},  {159, 163, 0x8200A264, true},
-    {165, 169, 0x8200A264, true},  {171, 173, 0x8200A25C, true},  {175, 177, 0x8200A25C, true},
-    {179, 181, 0x8200A25C, true},  {183, 185, 0x8200A25C, true},  {187, 188, 0x8200A278, true},
+constexpr PartShareRange kPartShareRanges[] = {
+    {1, 9, 0, false},      {11, 19, 0, false},    {21, 26, 9, false},    {28, 33, 9, false},
+    {35, 40, 15, false},   {42, 47, 21, false},   {49, 54, 27, false},   {56, 61, 33, false},
+    {63, 68, 39, false},   {70, 75, 45, false},   {77, 79, 51, false},   {81, 83, 54, false},
+    {85, 87, 57, false},   {89, 94, 60, false},   {100, 107, 78, false}, {109, 118, 66, true},
+    {120, 129, 66, true},  {131, 140, 66, true},  {142, 151, 66, true},  {153, 157, 66, true},
+    {159, 163, 68, true},  {165, 169, 68, true},  {171, 173, 66, true},  {175, 177, 66, true},
+    {179, 181, 66, true},  {183, 185, 66, true},  {187, 188, 73, true},
 };
 constexpr uint32_t kPartBits = 454;
 constexpr uint32_t kZero = 0x82000A24;  // .rdata 0.0
 
-// SalePrice's figures (.rdata): half the base price back, a fifth of the
-// parts' value, and the factor by distance: the first of eight distances
-// (km) the car hasn't passed picks the factor beside it, else the ninth.
-constexpr uint32_t kBasePriceShare = 0x8200A278;
+// SalePrice's figures: the share of the base price a sale gives back
+// (PartValueShares row 73, a half; also bits 187 and 188's share), a fifth of the parts' value
+// (GarageConstants), and the factor by distance: the first of eight
+// SaleDistances (km) the car hasn't passed picks the SaleFactors row beside
+// it, else the ninth.
+constexpr uint32_t kBasePriceShareRow = 73;
 constexpr uint32_t kPartsShare = 0x820021C8;
 constexpr uint32_t kSaleDistances = 0x8200A2AC;
 constexpr uint32_t kSaleFactors = 0x8200A2CC;
+constexpr uint32_t kSaleFactorCount = 9;
 constexpr int32_t kLeastSalePrice = 50;
 
 float ReadFloat(uint32_t address) { return *At<f32_be>(address); }
@@ -678,8 +691,8 @@ float ReadFloat(uint32_t address) { return *At<f32_be>(address); }
 }  // namespace
 
 // GarageScreen::CarValue (sub_8218FF88): the parts' value: for each part bit
-// set, the base price times the part's weight, summed (fused, as the
-// original).
+// set, the base price times the part's PartValueShares share, summed (fused,
+// as the original).
 float GarageScreenCarValue(Guest& g, const SavedCar* saved) {
   g.ctx.fpscr.disableFlushMode();
   const double price = double(float(double(int64_t(int32_t(saved->value)))));
@@ -688,10 +701,10 @@ float GarageScreenCarValue(Guest& g, const SavedCar* saved) {
     if ((uint32_t(saved->owned_parts[bit >> 5]) & (1u << (bit & 31))) == 0) {
       continue;
     }
-    for (const PartWeights& range : kPartWeights) {
+    for (const PartShareRange& range : kPartShareRanges) {
       if (bit >= range.first && bit <= range.last) {
-        const uint32_t weight = range.shared ? range.first_weight : range.first_weight + 4 * (bit - range.first);
-        value = double(float(std::fma(price, double(ReadFloat(weight)), value)));
+        const uint32_t row = range.shared ? range.first_row : range.first_row + (bit - range.first);
+        value = double(float(std::fma(price, double(PartValueShare(row)), value)));
         break;
       }
     }
@@ -704,15 +717,15 @@ float GarageScreenCarValue(Guest& g, const SavedCar* saved) {
 int32_t GarageScreenSalePrice(Guest& g, const SavedCar* saved) {
   double factor = double(ReadFloat(kZero));
   const double price = double(float(double(int64_t(int32_t(saved->value)))));
-  const double base_share = double(float(price * double(ReadFloat(kBasePriceShare))));
+  const double base_share = double(float(price * double(PartValueShare(kBasePriceShareRow))));
   const double parts = double(GarageScreenCarValue(g, saved));
   const double distance = double(float(saved->distance));
   const double parts_share = double(float(parts * double(ReadFloat(kPartsShare))));
   // As the branch reads: a distance not below the car's (a NaN picks the
   // first factor).
-  for (uint32_t i = 0; i < 9; i++) {
-    if (!(double(ReadFloat(kSaleDistances + 4 * i)) < distance) || i == 8) {
-      factor = double(ReadFloat(kSaleFactors + 4 * i));
+  for (uint32_t i = 0; i < kSaleFactorCount; i++) {
+    if (i == kSaleFactorCount - 1 || !(double(*guest::Element<f32_be>(kSaleDistances, i)) < distance)) {
+      factor = double(*guest::Element<f32_be>(kSaleFactors, i));
       break;
     }
   }
@@ -741,15 +754,15 @@ void GarageScreenSetSaleQuestion(Guest& g, const SavedCar* saved) {
   MovieNode* unit = UiMovieFindNode(movie, 1, 3);
   MovieNode* yes = UiMovieFindNode(movie, 2, 3);
   MovieNode* no = UiMovieFindNode(movie, 2, 4);
-  g.Call(sub_8211C9B0, movie, title, 25);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, maker, uint64_t(spec->unknown_129) + 1935);
-  g.Call(sub_8211C9B0, movie, name, car_id + 1647);
-  g.Call(sub_8211C9B0, movie, name2, car_id + 1719);
-  g.Call(sub_8211CBE0, movie, price, uint32_t(Data()->sale_price));  // UiMovie::SetNodeNumberText
-  g.Call(sub_8211C9B0, movie, label, 528);
-  g.Call(sub_8211C9B0, movie, unit, 436);
-  g.Call(sub_8211C9B0, movie, yes, 2);
-  g.Call(sub_8211C9B0, movie, no, 3);
+  UiMovieSetNodeText(g, movie, title, 25);
+  UiMovieSetNodeText(g, movie, maker, uint64_t(spec->unknown_129) + 1935);
+  UiMovieSetNodeText(g, movie, name, CarString(CarText::kMaker, int32_t(uint32_t(car_id))));
+  UiMovieSetNodeText(g, movie, name2, CarString(CarText::kName, int32_t(uint32_t(car_id))));
+  UiMovieSetNodeNumberText(g, movie, price, uint32_t(Data()->sale_price));
+  UiMovieSetNodeText(g, movie, label, 528);
+  UiMovieSetNodeText(g, movie, unit, 436);
+  UiMovieSetNodeText(g, movie, yes, 2);
+  UiMovieSetNodeText(g, movie, no, 3);
 }
 
 // ---- Pages: each reads its menus once a tick.
@@ -910,10 +923,10 @@ bool Held(Guest& g, ActionMapperEntry* entry, uint32_t action) {
 // turns and the two camera buttons.
 void ViewButtons(Guest& g, ActionMapperEntry* entry) {
   if (Held(g, entry, kCameraNear)) {
-    g.Call(sub_8217E7E0, StandStage(), 4u);
+    GarageStageCameraCommand(g, At<GarageStageHolder>(StandStage()), 4u);
   }
   if (Held(g, entry, kCameraFar)) {
-    g.Call(sub_8217E7E0, StandStage(), 5u);
+    GarageStageCameraCommand(g, At<GarageStageHolder>(StandStage()), 5u);
   }
   if (Held(g, entry, kViewTurnLeft)) {
     GarageScreenTurn(g, kTurnLeft);
@@ -1086,22 +1099,12 @@ void GarageScreenSetCarRow(Guest& g, MovieGroup* row, const SavedCar* saved) {
   UiMovie* movie = Movie();
   const int32_t id = int32_t(CarOf(saved)->car_id);
   MoviePicture* picture = reinterpret_cast<MoviePicture*>(Child(row, 3));
-  int32_t entry = -1;
-  if (id < 35) {
-    entry = id == 2 ? 35 : id;
-  } else if (id == 43) {
-    entry = 35;
-  } else if (uint32_t(id - 47) <= 9) {
-    entry = id - 11;
-  } else if (id == 71) {
-    entry = 44;
-  }
-  picture->texture_entry = uint32_t(entry);
+  picture->texture_entry = uint32_t(CarPictureFrame(id));
   MovieNode* maker = Child(row, 5);
   const uint64_t maker_string = uint64_t(CarSpecOf(uint32_t(id))->block2.unknown_129) + 1935;
-  g.Call(sub_8211C9B0, movie, maker, maker_string);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, Child(row, 6), uint64_t(uint32_t(id)) + 1647);
-  g.Call(sub_8211C9B0, movie, Child(row, 7), uint64_t(uint32_t(id)) + 1719);
+  UiMovieSetNodeText(g, movie, maker, maker_string);
+  UiMovieSetNodeText(g, movie, Child(row, 6), CarString(CarText::kMaker, int32_t(uint32_t(id))));
+  UiMovieSetNodeText(g, movie, Child(row, 7), CarString(CarText::kName, int32_t(uint32_t(id))));
 }
 
 // GarageScreen::FillRows (sub_821928A8): the four rows (scene 6, children 5
@@ -1131,8 +1134,8 @@ void GarageScreenShowCarSpecs(Guest& g, const SavedCar* saved) {
   CarDataConstruct(g, data);
   SetUpCarData(g, data, At<Car>(frame.Local(3040)));
   PowerCurve* curve = At<PowerCurve>(frame.Local(112));
-  g.Call(sub_820CE598, curve, &data->drivetrain);  // PowerCurve::FromEngine
-  g.Call(sub_820CDF98, curve, 0);                  // PowerCurve::ShiftPeak
+  PowerCurveForEngine(g, curve, data->drivetrain);  // PowerCurve::FromEngine
+  ShiftPowerCurvePeak(g, curve, 0);                 // PowerCurve::ShiftPeak
   DealerSpecTexts* texts = At<DealerSpecTexts>(frame.Local(80));
   texts->layout = spec->unknown_130;
   texts->turbo = spec->turbo != 0 ? 1 : 0;
@@ -1304,8 +1307,8 @@ bool GarageScreenTransition12(Guest& g, u32_be* started) {
   const bool done = RunGarageMovie(g, movie) == 0;
   if (done && Data()->unknown_80 != 0) {
     MovieGroup* row = reinterpret_cast<MovieGroup*>(UiMovieFindNode(movie, 2, 1));
-    g.Call(sub_8211A800, movie, Child(row, 6), 2);
-    g.Call(sub_8211A800, movie, Child(row, 7), 2);
+    UiMovieSetColor(Child(row, 6), 2);
+    UiMovieSetColor(Child(row, 7), 2);
   }
   return done;
 }
@@ -1372,9 +1375,7 @@ void GarageScreenSetUpOptions(Guest& g) {
   guest::StackFrame frame(g.ctx, 2160);
   UiMovie* movie = Movie();
   const uint32_t menu = *At<u32_be>(kGarageMenu);
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, menu, 4, 4, 1, 153, 154, 155, 156);  // MenuList::Init
+  InitMenuList(g, At<MenuList>(menu), 4, 4, 1, {153, 154, 155, 156, 159, 158});  // MenuList::Init
   GarageScreenSetOptionMarker(Selection(g, kGarageMenu) * 40);
   u32_be* rows = At<u32_be>(frame.Local(96));
   rows[0] = 131;
@@ -1383,7 +1384,7 @@ void GarageScreenSetUpOptions(Guest& g) {
   rows[3] = 115;
   MovieGroup* options = reinterpret_cast<MovieGroup*>(UiMovieFindNode(movie, 2, 1));
   for (uint32_t i = 0; i < 4; i++) {
-    g.Call(sub_8211C9B0, movie, Child(options, i + 5), uint32_t(rows[i]));  // UiMovie::SetNodeText
+    UiMovieSetNodeText(g, movie, Child(options, i + 5), uint32_t(rows[i]));
   }
   SavedCar* car = At<SavedCar>(frame.Local(144));
   Data()->unknown_80 = ShownCarUsesCar0Parts(g, car) ? 1 : 0;
@@ -1430,14 +1431,12 @@ void GarageScreenSetUpLists(Guest& g) {
   UiMovie* movie = Movie();
   const int32_t count = Garage().list.count;
   const int32_t shown = count < 4 ? count : 4;
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, *At<u32_be>(kGarageMenu), count, shown, 1, 154, 153, 155, 156);  // MenuList::Init
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, *At<u32_be>(kGarageMenu2), count, shown, 1, 162, 161, 153, 154);
+  InitMenuList(g, At<MenuList>(*At<u32_be>(kGarageMenu)), count, shown, 1,
+               {154, 153, 155, 156, 159, 158});  // MenuList::Init
+  InitMenuList(g, At<MenuList>(*At<u32_be>(kGarageMenu2)), count, shown, 1,
+               {162, 161, 153, 154, 159, 158});
   MenuList* menu = At<MenuList>(*At<u32_be>(kGarageMenu));
-  g.Call(sub_822099C8, menu, uint32_t(Data()->row));  // MenuList::SetSelection
+  game::MenuListSetSelection(menu, uint32_t(Data()->row));  // MenuList::SetSelection
   menu = At<MenuList>(*At<u32_be>(kGarageMenu));
   menu->unknown_4[0] = uint32_t(Data()->first_row);
   game::MenuListFit(GlobalMenu(kGarageMenu), true);
@@ -1472,13 +1471,14 @@ void GarageScreenSetUpActions(Guest& g) {
   // UiMovies::Find's key word (+116), which the help table read can reach.
   *At<u32_be>(frame.Local(116)) = kGarageMovie;
   UiMovie* movie = Movie();
-  *At<u32_be>(frame.Local(92)) = 158;
-  *At<u32_be>(frame.Local(84)) = 159;
-  g.Call(sub_82209868, *At<u32_be>(kGarageMenu), 5, 5, 1, 154, 153, 155, 156);  // MenuList::Init
-  g.Call(sub_822099C8, *At<u32_be>(kGarageMenu2), uint32_t(Data()->row));  // MenuList::SetSelection
+  InitMenuList(g, At<MenuList>(*At<u32_be>(kGarageMenu)), 5, 5, 1,
+               {154, 153, 155, 156, 159, 158});                            // MenuList::Init
+  game::MenuListSetSelection(guest::At<game::MenuList>(*At<u32_be>(kGarageMenu2)),
+                             uint32_t(Data()->row));  // MenuList::SetSelection
   At<MenuList>(*At<u32_be>(kGarageMenu2))->unknown_4[0] = uint32_t(Data()->first_row);
   game::MenuListFit(GlobalMenu(kGarageMenu2), true);
-  g.Call(sub_822099C8, *At<u32_be>(kGarageMenu), uint32_t(Data()->unknown_52));
+  game::MenuListSetSelection(guest::At<game::MenuList>(*At<u32_be>(kGarageMenu)),
+                             uint32_t(Data()->unknown_52));
   GarageScreenSetActionMarker(Selection(g, kGarageMenu) * 40);
   u32_be* table = At<u32_be>(frame.Local(96));
   static constexpr uint32_t kActions[5] = {134, 135, 136, 137, 112};
@@ -1486,7 +1486,7 @@ void GarageScreenSetUpActions(Guest& g) {
     table[i] = kActions[i];
   }
   for (uint32_t i = 0; i < 5; i++) {
-    g.Call(sub_8211C3C8, movie, 7, i + 5, uint32_t(table[i]));  // UiMovie::SetText
+    UiMovieSetText(g, movie, 7, i + 5, uint32_t(table[i]));
   }
   SavedCar* car = At<SavedCar>(frame.Local(160));
   const GarageScreenData* data = Data();
@@ -1542,7 +1542,9 @@ bool GarageScreenTransition6(Guest& g, u32_be* started) {
   UiMovie* movie = Movie();
   if (*started == 0) {
     const int32_t action = Selection(g, kGarageMenu);
-    UiMovieFinishNamed(g, movie, int32_t(g.Call(sub_8242B820, *At<u32_be>(kGarageMenu))) + 80);  // MenuList::PreviousSelection
+    UiMovieFinishNamed(g, movie,
+                       int32_t(MenuListPreviousSelection(At<MenuList>(*At<u32_be>(kGarageMenu)))) +
+                           80);  // MenuList::PreviousSelection
     if (ShownCarIsCurrent() && (action == 0 || action == 1)) {
       Play(g, movie, 104);
       UiMovieFinishNamed(g, movie, 104);
@@ -1580,7 +1582,8 @@ bool GarageScreenTransition14(Guest& g, u32_be* started) {
   UiMovie* movie = Movie();
   if (*started == 0) {
     const int32_t option = Selection(g, kGarageMenu);
-    const int32_t previous = int32_t(g.Call(sub_8242B820, *At<u32_be>(kGarageMenu)));  // MenuList::PreviousSelection
+    const int32_t previous = int32_t(MenuListPreviousSelection(
+        At<MenuList>(*At<u32_be>(kGarageMenu))));  // MenuList::PreviousSelection
     const uint32_t marker_moves = At<MenuList>(*At<u32_be>(kGarageMenu))->unknown_32;
     UiMovieFinishNamed(g, movie, previous + 2);
     if (Data()->unknown_80 != 0 && (option == 1 || option == 2)) {
@@ -1627,7 +1630,8 @@ bool GarageScreenTransition2(Guest& g, u32_be* started) {
   UiMovie* movie = Movie();
   if (*started == 0) {
     const int32_t row = Selection(g, kGarageMenu);
-    const int32_t previous = int32_t(g.Call(sub_8242B820, *At<u32_be>(kGarageMenu)));  // MenuList::PreviousSelection
+    const int32_t previous = int32_t(MenuListPreviousSelection(
+        At<MenuList>(*At<u32_be>(kGarageMenu))));  // MenuList::PreviousSelection
     const MenuList* menu = At<MenuList>(*At<u32_be>(kGarageMenu));
     const uint32_t first = menu->unknown_4[0];
     const int32_t scrolled = int32_t(first - uint32_t(menu->unknown_4[1]));
@@ -1751,7 +1755,7 @@ constexpr int32_t kClosingPage = 4;
 // once.
 void GarageScreenUpdate(Guest& g) {
   guest::StackFrame frame(g.ctx, 272);
-  g.Call(sub_821611F0, 100u, 30u, 0u, 0x8200A2F8u);  // Does nothing.
+  game::crt::EmptyFunction();  // Does nothing.
   UiMovie* movie = Movie();
   u32_be* table = At<u32_be>(frame.Local(96));
   for (size_t i = 0; i < std::size(kTransitionAddresses); i++) {
@@ -1773,7 +1777,7 @@ void GarageScreenUpdate(Guest& g) {
     }
     return;
   }
-  const bool loading = g.Call(sub_82177C30, StandStage()) != 0;
+  const bool loading = GarageStageIsBusy(g, At<GarageStageHolder>(StandStage())) != 0;
   if (loading) {
     if (Data()->busy_shown == 0) {
       GarageScreenShowBusy(g);
@@ -1785,14 +1789,14 @@ void GarageScreenUpdate(Guest& g) {
   }
   if (Data()->stand_loaded == 0) {
     const SavedCar* shown = ShownCar();
-    const uint32_t block = g.Call(sub_82158AD0, uint32_t(CarOf(shown)->car_id));  // CarModels::BlockOf
-    Data()->stand_loaded = g.Call(sub_8217D768, StandStage(), block);  // GarageStage::ReloadModel
+    const uint32_t block = CarModelBlock(uint32_t(CarOf(shown)->car_id));  // CarModels::BlockOf
+    Data()->stand_loaded = GarageStageReloadModel(g, At<GarageStageHolder>(StandStage()), block);  // GarageStage::ReloadModel
     if (Data()->stand_loaded != 0) {
       GarageScreenPutCarOnStand(g);
       StandCommand(g, kStandReset);
     }
   } else {
-    g.Call(sub_8217DD48, StandStage(), 0u, 0u);  // GarageStage::Step
+    subtick::PerFrameLogic_GarageStageStep(g, StandStage(), 0u, 0u);  // GarageStage::Step
   }
 }
 
@@ -1881,123 +1885,119 @@ void GarageScreenInitStates(Guest& g, FrontEndScreen* screen) {
 }  // namespace game
 
 #define SBX_GARAGE_SCREEN_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!game::On()) {                     \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   guest::Guest g(ctx, base);
 
 using namespace game;
 
-extern "C" REX_FUNC(sub_8218F220) {
+extern "C" GUEST_FUNC(sub_8218F220) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F220)
   ctx.r3.u64 = GarageScreenOpenMovie(g);
 }
 
 // The stand's buttons: no arguments; r3 is left as the stand's call leaves it.
-extern "C" REX_FUNC(sub_8218F4E0) {
+extern "C" GUEST_FUNC(sub_8218F4E0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F4E0)
   GarageScreenToggleTurn(g);
 }
 
-extern "C" REX_FUNC(sub_8218F530) {
+extern "C" GUEST_FUNC(sub_8218F530) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F530)
   GarageScreenToggleDoors(g);
 }
 
-extern "C" REX_FUNC(sub_8218F580) {
+extern "C" GUEST_FUNC(sub_8218F580) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F580)
   GarageScreenToggleDoors2(g);
 }
 
-extern "C" REX_FUNC(sub_8218F5D0) {
+extern "C" GUEST_FUNC(sub_8218F5D0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F5D0)
   GarageScreenTurn(g, kTurnLeft);
 }
 
-extern "C" REX_FUNC(sub_8218F628) {
+extern "C" GUEST_FUNC(sub_8218F628) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F628)
   GarageScreenTurn(g, kTurnRight);
 }
 
-extern "C" REX_FUNC(sub_8218F680) {
+extern "C" GUEST_FUNC(sub_8218F680) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F680)
   GarageScreenCamera(g, 0);
 }
 
-extern "C" REX_FUNC(sub_8218F6D8) {
+extern "C" GUEST_FUNC(sub_8218F6D8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F6D8)
   GarageScreenCamera(g, 1);
 }
 
-extern "C" REX_FUNC(sub_8218F1B8) {
+extern "C" GUEST_FUNC(sub_8218F1B8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F1B8)
   GarageScreenDestroy(g);
 }
 
-extern "C" REX_FUNC(sub_8218F730) {
+extern "C" GUEST_FUNC(sub_8218F730) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F730)
   GarageScreenResetStand(g);
 }
 
-extern "C" REX_FUNC(sub_8218F7C0) {
+extern "C" GUEST_FUNC(sub_8218F7C0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F7C0)
   ctx.r3.u64 = GarageScreenReadSave();
 }
 
 // r3 the screen (r4 the mode where a handler takes it).
-extern "C" REX_FUNC(sub_8218F980) {
+extern "C" GUEST_FUNC(sub_8218F980) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F980)
   GarageScreenWaitForLoad(At<FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821903F8) {
+extern "C" GUEST_FUNC(sub_821903F8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821903F8)
   GarageScreenUnload(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82190460) {
+extern "C" GUEST_FUNC(sub_82190460) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190460)
   GarageScreenClose(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82190508) {
+extern "C" GUEST_FUNC(sub_82190508) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190508)
   GarageScreenOnPlateCancelled(At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82190568) {
+extern "C" GUEST_FUNC(sub_82190568) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190568)
   GarageScreenOnYes(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821907B8) {
+extern "C" GUEST_FUNC(sub_821907B8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821907B8)
   GarageScreenOnNo(At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // r3 the mode (the page's argument).
-extern "C" REX_FUNC(sub_82190828) {
+extern "C" GUEST_FUNC(sub_82190828) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190828)
   GarageScreenLeavePage(At<MessageDispatcher>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82191570) {
+extern "C" GUEST_FUNC(sub_82191570) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191570)
   const int32_t icons[3] = {ctx.r3.s32, ctx.r5.s32, ctx.r7.s32};
   const int32_t labels[3] = {ctx.r4.s32, ctx.r6.s32, ctx.r8.s32};
   ctx.r3.u64 = GarageScreenSetPrompts(icons, labels);
 }
 
-extern "C" REX_FUNC(sub_82191A08) {
+extern "C" GUEST_FUNC(sub_82191A08) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191A08)
   ctx.r3.u64 = GarageScreenOnSpecSheetClosed();
 }
 
 // r3 is left as it came when the plate question is open.
 // r3 is left as it came after a yes.
-extern "C" REX_FUNC(sub_82191B50) {
+extern "C" GUEST_FUNC(sub_82191B50) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191B50)
   uint32_t answer = 0;
   if (GarageScreenOnDialogDone(&answer)) {
@@ -2005,7 +2005,7 @@ extern "C" REX_FUNC(sub_82191B50) {
   }
 }
 
-extern "C" REX_FUNC(sub_82191AE8) {
+extern "C" GUEST_FUNC(sub_82191AE8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191AE8)
   uint32_t answer = 0;
   if (GarageScreenOnPlateEditorLeft(&answer)) {
@@ -2013,288 +2013,288 @@ extern "C" REX_FUNC(sub_82191AE8) {
   }
 }
 
-extern "C" REX_FUNC(sub_82191660) {
+extern "C" GUEST_FUNC(sub_82191660) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191660)
   GarageScreenSetHelpLine(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_82192698) {
+extern "C" GUEST_FUNC(sub_82192698) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192698)
   GarageScreenSetUpView(g);
 }
 
-extern "C" REX_FUNC(sub_82190890) {
+extern "C" GUEST_FUNC(sub_82190890) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190890)
   GarageScreenSetHeader(g);
 }
 
-extern "C" REX_FUNC(sub_82191990) {
+extern "C" GUEST_FUNC(sub_82191990) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191990)
   GarageScreenStart(g);
 }
 
-extern "C" REX_FUNC(sub_82191828) {
+extern "C" GUEST_FUNC(sub_82191828) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191828)
   GarageScreenShowBusy(g);
 }
 
-extern "C" REX_FUNC(sub_821918B0) {
+extern "C" GUEST_FUNC(sub_821918B0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821918B0)
   GarageScreenHideBusy(g, false);
 }
 
-extern "C" REX_FUNC(sub_82191918) {
+extern "C" GUEST_FUNC(sub_82191918) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191918)
   GarageScreenHideBusy(g, true);
 }
 
-extern "C" REX_FUNC(sub_821912C0) {
+extern "C" GUEST_FUNC(sub_821912C0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821912C0)
   GarageScreenSetActionMarker(ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_82191330) {
+extern "C" GUEST_FUNC(sub_82191330) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191330)
   GarageScreenSetOptionMarker(ctx.r3.s32);
 }
 
 // r3 the car id, r4 the maker byte (whole registers, as the originals add).
-extern "C" REX_FUNC(sub_821914E0) {
+extern "C" GUEST_FUNC(sub_821914E0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821914E0)
   GarageScreenShowCarNames(g, ctx.r3.u64, ctx.r4.u64);
 }
 
-extern "C" REX_FUNC(sub_82190E98) {
+extern "C" GUEST_FUNC(sub_82190E98) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190E98)
   GarageScreenSetScrollArrows(ctx.r3.s32, ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82190F30) {
+extern "C" GUEST_FUNC(sub_82190F30) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190F30)
   GarageScreenSetPlateQuestion(g);
 }
 
-extern "C" REX_FUNC(sub_82191A50) {
+extern "C" GUEST_FUNC(sub_82191A50) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191A50)
   GarageScreenOnPlateDone(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // r3 the copy (answered), r4 the garage, r5 the place.
-extern "C" REX_FUNC(sub_82190380) {
+extern "C" GUEST_FUNC(sub_82190380) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190380)
   const uint32_t out = ctx.r3.u32;
   GarageScreenCopyGarageCar(g, At<SavedCar>(out), At<SaveGarage>(ctx.r4.u32), ctx.r5.u32);
   ctx.r3.u64 = out;
 }
 
-extern "C" REX_FUNC(sub_821916E0) {
+extern "C" GUEST_FUNC(sub_821916E0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821916E0)
   GarageScreenReloadStandCar(g);
 }
 
-extern "C" REX_FUNC(sub_82191778) {
+extern "C" GUEST_FUNC(sub_82191778) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191778)
   GarageScreenPutCarOnStand(g);
 }
 
 // r3 a saved car.
-extern "C" REX_FUNC(sub_8218F420) {
+extern "C" GUEST_FUNC(sub_8218F420) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F420)
   GarageScreenSetUpPlateEditor(g, At<SavedCar>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8218F230) {
+extern "C" GUEST_FUNC(sub_8218F230) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F230)
   GarageScreenSetUpSpecSheet(g, At<SavedCar>(ctx.r3.u32));
 }
 
 // r3 a saved car; the value in f1 (r3 left as it came).
-extern "C" REX_FUNC(sub_8218FF88) {
+extern "C" GUEST_FUNC(sub_8218FF88) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218FF88)
   ctx.f1.f64 = double(GarageScreenCarValue(g, At<SavedCar>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_821902A0) {
+extern "C" GUEST_FUNC(sub_821902A0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821902A0)
   ctx.r3.u64 = uint32_t(GarageScreenSalePrice(g, At<SavedCar>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_821910E0) {
+extern "C" GUEST_FUNC(sub_821910E0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821910E0)
   GarageScreenSetSaleQuestion(g, At<SavedCar>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82191C48) {
+extern "C" GUEST_FUNC(sub_82191C48) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191C48)
   GarageScreenCarListPage(g);
 }
 
 // r3 the mode.
-extern "C" REX_FUNC(sub_82191D78) {
+extern "C" GUEST_FUNC(sub_82191D78) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82191D78)
   GarageScreenActionsPage(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8218F9F0) {
+extern "C" GUEST_FUNC(sub_8218F9F0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F9F0)
   GarageScreenViewPage(g);
 }
 
-extern "C" REX_FUNC(sub_8218FC40) {
+extern "C" GUEST_FUNC(sub_8218FC40) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218FC40)
   GarageScreenViewOptionsPage(g);
 }
 
-extern "C" REX_FUNC(sub_82190FE0) {
+extern "C" GUEST_FUNC(sub_82190FE0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190FE0)
   GarageScreenSetUseQuestion(g, At<SavedCar>(ctx.r3.u32));
 }
 
 // The transitions: r3 their started word; the answer in r3.
-extern "C" REX_FUNC(sub_82190970) {
+extern "C" GUEST_FUNC(sub_82190970) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190970)
   ctx.r3.u64 = GarageScreenTransition1(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82193100) {
+extern "C" GUEST_FUNC(sub_82193100) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193100)
   ctx.r3.u64 = GarageScreenTransition10(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82190CE8) {
+extern "C" GUEST_FUNC(sub_82190CE8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190CE8)
   ctx.r3.u64 = GarageScreenTransition16(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8218F868) {
+extern "C" GUEST_FUNC(sub_8218F868) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_8218F868)
   GarageScreenCreate(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // r3 the row's group, r4 a saved car.
-extern "C" REX_FUNC(sub_82190D90) {
+extern "C" GUEST_FUNC(sub_82190D90) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190D90)
   GarageScreenSetCarRow(g, At<MovieGroup>(ctx.r3.u32), At<SavedCar>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821928A8) {
+extern "C" GUEST_FUNC(sub_821928A8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821928A8)
   GarageScreenFillRows(g);
 }
 
-extern "C" REX_FUNC(sub_821913A8) {
+extern "C" GUEST_FUNC(sub_821913A8) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821913A8)
   ShowSpecTexts(g, Movie(), At<DealerSpecTexts>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82192960) {
+extern "C" GUEST_FUNC(sub_82192960) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192960)
   GarageScreenShowCarSpecs(g, At<SavedCar>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82190A30) {
+extern "C" GUEST_FUNC(sub_82190A30) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190A30)
   ctx.r3.u64 = GarageScreenTransition3(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82190B08) {
+extern "C" GUEST_FUNC(sub_82190B08) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190B08)
   ctx.r3.u64 = GarageScreenTransition5(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82193D40) {
+extern "C" GUEST_FUNC(sub_82193D40) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193D40)
   ctx.r3.u64 = GarageScreenTransition17(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82193A00) {
+extern "C" GUEST_FUNC(sub_82193A00) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193A00)
   ctx.r3.u64 = GarageScreenTransition8(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82192FE0) {
+extern "C" GUEST_FUNC(sub_82192FE0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192FE0)
   ctx.r3.u64 = GarageScreenTransition9(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82193AE0) {
+extern "C" GUEST_FUNC(sub_82193AE0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193AE0)
   ctx.r3.u64 = GarageScreenTransition11(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82193C00) {
+extern "C" GUEST_FUNC(sub_82193C00) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193C00)
   ctx.r3.u64 = GarageScreenTransition15(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821931B0) {
+extern "C" GUEST_FUNC(sub_821931B0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821931B0)
   ctx.r3.u64 = GarageScreenTransition12(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82190BE0) {
+extern "C" GUEST_FUNC(sub_82190BE0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82190BE0)
   ctx.r3.u64 = GarageScreenTransition13(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82193770) {
+extern "C" GUEST_FUNC(sub_82193770) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193770)
   ctx.r3.u64 = GarageScreenTransition0(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821926F0) {
+extern "C" GUEST_FUNC(sub_821926F0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821926F0)
   GarageScreenSetUpOptions(g);
 }
 
-extern "C" REX_FUNC(sub_82193290) {
+extern "C" GUEST_FUNC(sub_82193290) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193290)
   GarageScreenSetUpLists(g);
 }
 
-extern "C" REX_FUNC(sub_821934A0) {
+extern "C" GUEST_FUNC(sub_821934A0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821934A0)
   GarageScreenSetUpActions(g);
 }
 
-extern "C" REX_FUNC(sub_821938E0) {
+extern "C" GUEST_FUNC(sub_821938E0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821938E0)
   ctx.r3.u64 = GarageScreenTransition4(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82192250) {
+extern "C" GUEST_FUNC(sub_82192250) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192250)
   ctx.r3.u64 = GarageScreenTransition6(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82192480) {
+extern "C" GUEST_FUNC(sub_82192480) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192480)
   ctx.r3.u64 = GarageScreenTransition14(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // r4 the mode.
-extern "C" REX_FUNC(sub_82192A78) {
+extern "C" GUEST_FUNC(sub_82192A78) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192A78)
   GarageScreenUpdatePage(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82192B00) {
+extern "C" GUEST_FUNC(sub_82192B00) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192B00)
   ctx.r3.u64 = GarageScreenTransition2(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82192D78) {
+extern "C" GUEST_FUNC(sub_82192D78) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82192D78)
   ctx.r3.u64 = GarageScreenTransition7(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82193E00) {
+extern "C" GUEST_FUNC(sub_82193E00) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_82193E00)
   GarageScreenUpdate(g);
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821940F0) {
+extern "C" GUEST_FUNC(sub_821940F0) {
   SBX_GARAGE_SCREEN_FALLBACK(sub_821940F0)
   GarageScreenInitStates(g, At<FrontEndScreen>(ctx.r3.u32));
 }

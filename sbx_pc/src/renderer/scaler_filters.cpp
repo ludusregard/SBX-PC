@@ -10,6 +10,7 @@
 #include "renderer/scaler_filters.h"
 
 #include "base/float_convert.h"
+#include "guest/kernel/video.h"
 #include "renderer/device_object.h"
 
 #include <simde/x86/sse4.1.h>
@@ -733,7 +734,7 @@ uint32_t MakeFilters(Guest& g, uint32_t device, uint32_t source_xy, uint32_t sou
 
   // The library's frame: the kernel's video mode at +112.
   StackFrame frame(g.ctx, 336);
-  g.Call(__imp__VdQueryVideoMode, frame.Local(112));
+  guest::kernel::WriteVideoMode(frame.Local(112));  // VdQueryVideoMode
   const QueriedVideoMode& mode = *At<QueriedVideoMode>(frame.Local(112));
   const DeviceObject& d = *At<DeviceObject>(device);
   u32_be& height_filter = *At<u32_be>(height_filter_address);
@@ -785,7 +786,7 @@ uint32_t MakeFilters(Guest& g, uint32_t device, uint32_t source_xy, uint32_t sou
   // taps they allow.
   const uint32_t pixel_clock = mode.pixel_clock;
   if (pixel_clock == 0) {
-    ppc_trap(g.ctx, g.base, 0);  // the library's divide check
+    ::guest::Trap(g.ctx, g.base, 0);  // the library's divide check
   }
   const uint32_t gpu_clock = *At<u32_be>(*At<u32_be>(kGpuClockSlot));
   const uint32_t clocks = pixel_clock != 0 ? gpu_clock / pixel_clock : 0;
@@ -797,7 +798,7 @@ uint32_t MakeFilters(Guest& g, uint32_t device, uint32_t source_xy, uint32_t sou
     width_taps = kMaxWidthTaps;
   }
   if (source_width == 0) {
-    ppc_trap(g.ctx, g.base, 0);  // the library's divide check
+    ::guest::Trap(g.ctx, g.base, 0);  // the library's divide check
   }
   uint32_t height_taps = (source_width != 0 ? kSourceClockScale / source_width : 0) - 1;
   const uint32_t height_taps_limit = height_taps > kMaxHeightTaps ? kMaxHeightTaps : height_taps;

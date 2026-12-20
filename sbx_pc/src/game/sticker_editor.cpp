@@ -1,4 +1,4 @@
-// The sticker editor (--native_tuning_pages): the car's eight areas of five
+// The sticker editor: the car's eight areas of five
 // sticker slots, a placed sticker's operations, and its edit, move, rotate,
 // scale, order and pick pages. Their movie is movie 14.
 
@@ -7,22 +7,26 @@
 #include <cstring>
 
 #include "base/float_convert.h"
+#include "game/sticker_editor.h"
 #include "base/settings.h"
 #include "game/car_makers.h"
 #include "game/career.h"
 #include "game/front_end_screens.h"
+#include "game/garage_stage.h"
 #include "game/input.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/stand_models.h"
+#include "game/table_refs.h"
 #include "game/tuning_pages.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_tuning_pages);
 
 namespace game {
 namespace {
@@ -45,8 +49,7 @@ struct StickerGroup {
 };
 constexpr uint32_t kStickerGroups = 0x8200B508;
 constexpr int32_t kGroups = 6;
-// The areas' layouts by car id and area.
-constexpr uint32_t kAreaLayouts = 0x8200B648;
+// The areas' layouts by car id and area (AreaLayouts).
 constexpr int32_t kAreas = 8;
 // The areas' bounds for a sticker's position.
 constexpr uint32_t kAreaBounds = 0x8200C1C8;
@@ -119,18 +122,17 @@ enum Action : uint32_t {
   kZoomOut = 174,
 };
 
-bool On() { return SBX_GET(native_tuning_pages); }
 
 UiMovie* StickerMovie() {
   return MovieAt(*At<u32_be>(FindPair(At<MoviePairs>(kUiMovieTable), kStickerMovie)));
 }
 
 void Show(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
 }
 
 void Hide(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
 }
 
 void Finish(Guest& g, UiMovie* movie, int32_t named) {
@@ -145,9 +147,9 @@ void PlayLooped(Guest& g, UiMovie* movie, int32_t named) {
 
 // The scrolling help line (sub-scene 2's node 0) shows text `text`.
 void SetHelpText(Guest& g, UiMovie* movie, uint32_t text) {
-  g.Call(sub_8211C7C8, movie, 2, 0);  // UiMovie::RestartScroll
-  g.Call(sub_8211C3C8, movie, 2, 0, text);  // UiMovie::SetText
-  g.Call(sub_8211C740, movie, 2, 0, 1u);  // UiMovie::ScrollText
+  UiMovieRestartTextScroll(g, movie, 2, 0);  // UiMovie::RestartScroll
+  UiMovieSetText(g, movie, 2, 0, text);
+  UiMovieScrollText(g, movie, 2, 0, 1u);
 }
 
 uint32_t StandStage() { return At<StandScreens>(*At<u32_be>(kStandScreens))->holder.address; }
@@ -181,7 +183,7 @@ const StickerGroup* Group(int32_t group) {
 }
 
 void Copy(Guest& g, void* to, const void* from) {
-  g.Call(sub_8258CB90, to, from, uint32_t(sizeof(TuningDecal)));  // memcpy
+  renderer::Memcpy(g, AddressOf(to), AddressOf(from), uint32_t(sizeof(TuningDecal)));  // memcpy
 }
 
 // A new sticker sits at the area's middle, unturned, at full size.
@@ -288,8 +290,8 @@ void PlaceStickerNode(Guest& g, TuningScreen* screen, int32_t sticker, int32_t s
                       const TuningDecal* decal) {
   UiMovie* movie = StickerMovie();
   const Car* car = At<Car>(AddressOf(screen->save->garage.Selected().car));
-  const TuningLayout layout = *Element<TuningLayout>(
-      kAreaLayouts, uint32_t(car->car_id) * kAreas + uint32_t(int32_t(screen->editor_page)));
+  const TuningLayout layout =
+      tables::kAreaLayouts[uint32_t(car->car_id) * kAreas + uint32_t(int32_t(screen->editor_page))];
   const bool second = SecondNode(sticker);
   const int32_t node_index = second ? 2 * (slot + 10) : 2 * slot + 19;
   const int32_t base_x = second ? 816 : 824;
@@ -466,19 +468,19 @@ void SetStickerEditTexts(Guest& g, TuningScreen* screen) {
   constexpr uint32_t kNumber = 8;
   constexpr uint32_t kScale = 453;
   UiMovie* movie = StickerMovie();
-  g.Call(sub_8211C3C8, movie, -1, 41, 463u);  // UiMovie::SetText
-  g.Call(sub_8211C3C8, movie, -1, 43, 464u);
-  g.Call(sub_8211C3C8, movie, -1, 45, 458u);
-  g.Call(sub_8211C3C8, movie, -1, 46, 459u);
-  g.Call(sub_8211C3C8, movie, -1, 47, 460u);
-  g.Call(sub_8211C3C8, movie, -1, 36, kNumber, uint32_t(screen->decal.x));
-  g.Call(sub_8211C3C8, movie, -1, 37, kNumber, uint32_t(screen->decal.y));
-  g.Call(sub_8211C3C8, movie, -1, 38, kNumber,
+  UiMovieSetText(g, movie, -1, 41, 463u);
+  UiMovieSetText(g, movie, -1, 43, 464u);
+  UiMovieSetText(g, movie, -1, 45, 458u);
+  UiMovieSetText(g, movie, -1, 46, 459u);
+  UiMovieSetText(g, movie, -1, 47, 460u);
+  UiMovieSetText(g, movie, -1, 36, kNumber, uint32_t(screen->decal.x));
+  UiMovieSetText(g, movie, -1, 37, kNumber, uint32_t(screen->decal.y));
+  UiMovieSetText(g, movie, -1, 38, kNumber,
          uint32_t(TruncateToInt32(double(float(screen->decal.angle)))));
   const double scale = double(float(screen->decal.scale));
   g.ctx.f1.f64 = scale;
-  g.Call(sub_8211C3C8, movie, -1, 39, kScale, std::bit_cast<uint64_t>(scale));
-  g.Call(sub_8211C3C8, movie, -1, 40, screen->decal.flip == 0 ? 1u : 0u);
+  UiMovieSetText(g, movie, -1, 39, kScale, std::bit_cast<uint64_t>(scale));
+  UiMovieSetText(g, movie, -1, 40, screen->decal.flip == 0 ? 1u : 0u);
 }
 
 // TuningScreen::AnimateStickerOperate (sub_821F5838): the operations list's
@@ -491,7 +493,7 @@ void AnimateStickerOperate(Guest& g, TuningScreen* screen, bool show) {
   }
   if (!show) {
     UiMovieFinishNamed(g, movie, screen->editor_slot + 173);
-    g.Call(sub_8211DFE8, movie, screen->editor_slot + 173, 1u);  // UiMovie::MoveAnimation
+    UiMovieUnloop(movie, screen->editor_slot + 173, 1u);  // UiMovie::MoveAnimation
     return;
   }
   PlayLooped(g, movie, row + 49);
@@ -567,7 +569,7 @@ void AnimateStickerEditMenu(Guest& g, TuningScreen* screen, bool show) {
 void AnimateStickerAreas(Guest& g, TuningScreen* screen, bool show) {
   UiMovie* movie = StickerMovie();
   const int32_t row = screen->editor_menu->row;
-  g.Call(sub_8217DFF0, StandStage(), row + 42);  // GarageStage::Command
+  GarageStageCommand(g, At<GarageStageHolder>(StandStage()), row + 42);  // GarageStage::Command
   for (int32_t named = 6; named < 14; named++) {
     Finish(g, movie, named);
   }
@@ -633,7 +635,7 @@ void ShowStickerPicker(Guest& g, TuningScreen* screen, bool show) {
                        SecondNode(sticker) ? 0 : 1);
   }
   const int32_t row = screen->editor_menu->row;
-  g.Call(sub_8211C3C8, movie, 29, 1, uint32_t(row) + 1448);  // UiMovie::SetText: its name
+  UiMovieSetText(g, movie, 29, 1, uint32_t(row) + 1448);  // UiMovie::SetText: its name
   screen->image_group = kGroups - 1;
   for (int32_t group = 0; group < kGroups; group++) {
     if (row <= Group(group)->last) {
@@ -641,10 +643,10 @@ void ShowStickerPicker(Guest& g, TuningScreen* screen, bool show) {
       break;
     }
   }
-  g.Call(sub_8211C3C8, movie, 29, 9, uint32_t(screen->image_group) + 1243);
-  g.Call(sub_8211C3C8, movie, 29, 6, 450u);
-  g.Call(sub_8211C3C8, movie, 29, 7, 8u, uint32_t(row) + 1);
-  g.Call(sub_8211C3C8, movie, 29, 8, 8u, uint32_t(kStickers));
+  UiMovieSetText(g, movie, 29, 9, uint32_t(screen->image_group) + 1243);
+  UiMovieSetText(g, movie, 29, 6, 450u);
+  UiMovieSetText(g, movie, 29, 7, 8u, uint32_t(row) + 1);
+  UiMovieSetText(g, movie, 29, 8, 8u, uint32_t(kStickers));
 }
 
 namespace {
@@ -674,10 +676,10 @@ void InputStickerView(Guest& g, TuningScreen* screen) {
     screen->stand_action = kStandEditView;
   }
   const auto camera = [&](uint32_t step) {
-    g.Call(sub_8217E7E0, StandStage(), step);  // GarageStage's camera step
+    GarageStageCameraCommand(g, At<GarageStageHolder>(StandStage()), step);  // GarageStage's camera step
   };
   const auto command = [&](uint32_t step) {
-    g.Call(sub_8217DFF0, StandStage(), step);  // GarageStage::Command
+    GarageStageCommand(g, At<GarageStageHolder>(StandStage()), step);  // GarageStage::Command
   };
   if (MapperReads(g, mapper, ActionMapperSlots::kHeld, kPreviewHold)) {
     camera(4);
@@ -1253,16 +1255,12 @@ void OnStickerDialogYes(Guest& g, TuningScreen* screen) {
 using game::TuningScreen;
 using guest::At;
 
-#define SBX_STICKER_EDITOR(address, body)                            \
-  extern "C" REX_FUNC(sub_##address) {                               \
-    REX_FUNC_PROLOGUE();                                             \
-    if (!game::On()) {                                               \
-      __imp__sub_##address(ctx, base);                               \
-      return;                                                        \
-    }                                                                \
-    guest::Guest g(ctx, base);                                       \
+#define SBX_STICKER_EDITOR(address, body)                                 \
+  extern "C" GUEST_FUNC(sub_##address) {                                  \
+    GUEST_FUNC_PROLOGUE();                                                \
+    guest::Guest g(ctx, base);                                            \
     [[maybe_unused]] TuningScreen* screen = At<TuningScreen>(ctx.r3.u32); \
-    body;                                                            \
+    body;                                                                 \
   }
 
 // r3 the screen throughout; r4 a sticker or a show flag, r5 a slot.

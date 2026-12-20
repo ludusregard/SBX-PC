@@ -1,22 +1,28 @@
-// The kind 6 race's results menu (Kind6Menu, --native_kind6_menu): the
+// The kind 6 race's results menu (Kind6Menu): the
 // time's online ranking (Xbox Live: the stats upload and the board around
 // the player), saving the replay, and quitting. Its main pages run the menu
 // and its steps; its dialog pages a question, a message or a wait beside
 // them. The stats calls themselves are still recompiled.
 
+#include "game/kind6_menu.h"
+#include "game/car_registry.h"
+
 #include "base/settings.h"
+#include "game/ai_drivers.h"
 #include "game/front_end_movies.h"
 #include "game/menu.h"
 #include "game/race_screens.h"
+#include "game/race_setup.h"
 #include "game/save_interface.h"
 #include "game/type12_screens.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/xapi.h"
+#include "hooks/autosave.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_BOOL(native_kind6_menu, true, "Overrides", "Race",
-                 "The kind 6 race's results menu (online ranking, replay saving).");
 
 namespace game {
 namespace {
@@ -25,7 +31,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_kind6_menu); }
 
 u32_be& Global(uint32_t address) { return *At<u32_be>(address); }
 
@@ -141,21 +146,21 @@ void GoDialog(int32_t page, int32_t step = kNoPage, int32_t after = kNoPage) {
 }
 
 void ShowNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
 }
 void HideNode(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
 }
 // UiMovie::SetNodeText with up to three of the string's arguments.
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string);
+  UiMovieSetNodeText(g, movie, node, string);
 }
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string, uint32_t a) {
-  g.Call(sub_8211C9B0, movie, node, string, a);
+  UiMovieSetNodeText(g, movie, node, string, a);
 }
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string, uint32_t a,
                  uint32_t b, uint32_t c) {
-  g.Call(sub_8211C9B0, movie, node, string, a, b, c);
+  UiMovieSetNodeText(g, movie, node, string, a, b, c);
 }
 MovieNode* ChildOf(MovieNode* node, uint32_t index) {
   return Child(reinterpret_cast<MovieGroup*>(node), index);
@@ -166,8 +171,8 @@ MoviePicture* PictureOf(MovieNode* node) { return reinterpret_cast<MoviePicture*
 // line: the main row's help.
 void ShowRowHelp(Guest& g, UiMovie* movie) {
   const uint32_t text = *At<u32_be>(kRowHelp + 4 * uint32_t(int32_t(Menu()->cursor.row)));
-  g.Call(sub_8211C498, movie, 2, 0u, text);
-  g.Call(sub_8211C7C8, movie, 2, 0u);  // UiMovie::RestartTextScroll
+  UiMovieSetCharText(g, movie, 2, 0u, text);
+  UiMovieRestartTextScroll(g, movie, 2, 0u);
 }
 
 // Xbox Live: the board read's own row.
@@ -249,10 +254,9 @@ void Kind6MenuShowPanelB(Guest& g) {
 void Kind6MenuShowHelp(Guest& g) {
   guest::StackFrame frame(g.ctx, 96);
   UiMovie* movie = MainMovie();
-  g.Call(sub_8211C498, movie, 2, 0u, uint32_t(Global(kRowHelp)));  // UiMovie::SetCharText
-  g.ctx.f1.f64 = double(*At<guest::f32_be>(kHelpScrollSpeed));
-  g.Call(sub_8211C6C0, movie, 2, 0u, 300u);  // UiMovie::SetScrollSpeed (f1 the speed)
-  g.Call(sub_8211C740, movie, 2, 0u, 1u);    // UiMovie::ScrollText
+  UiMovieSetCharText(g, movie, 2, 0u, uint32_t(Global(kRowHelp)));
+  UiMovieSetTextScroll(g, movie, 2, 0u, 300u, float(*At<guest::f32_be>(kHelpScrollSpeed)));
+  UiMovieScrollText(g, movie, 2, 0u, 1u);
 }
 
 // Kind6Menu::ShowCourse (sub_8221AEF0): scene 9's labels, the course's map
@@ -292,19 +296,19 @@ void Kind6MenuShowReplay(Guest& g, const ReplaySlot* slot) {
   if (slot == nullptr || slot->number == 0) {
     UiMovieFindNode(movie, 14, 0)->visible = 0;
     for (uint32_t child : {9u, 10u, 19u, 20u, 21u, 12u, 13u}) {
-      g.Call(sub_8211C640, movie, 14, child);  // UiMovie::ClearText
+      UiMovieClearText(g, movie, 14, child);
     }
     return;
   }
   *At<u32_be>(frame.Local(84)) = uint32_t(slot->date[5]);
-  g.Call(sub_8211C3C8, movie, 14, 9u, 531u, uint32_t(slot->date[0]), uint32_t(slot->date[1]),
+  UiMovieSetText(g, movie, 14, 9u, 531u, uint32_t(slot->date[0]), uint32_t(slot->date[1]),
          uint32_t(slot->date[3]), uint32_t(slot->date[4]));  // UiMovie::SetText
   SetSceneText(g, movie, 14, 10, uint32_t(slot->kind) + 474);
-  SetSceneText(g, movie, 14, 19, uint32_t(slot->car) + 1647);
-  SetSceneText(g, movie, 14, 20, uint32_t(slot->car) + 1791);
-  SetSceneText(g, movie, 14, 21, uint32_t(slot->car) + 1719);
+  SetSceneText(g, movie, 14, 19, CarString(CarText::kMaker, int32_t(uint32_t(slot->car))));
+  SetSceneText(g, movie, 14, 20, CarString(CarText::kClass, int32_t(uint32_t(slot->car))));
+  SetSceneText(g, movie, 14, 21, CarString(CarText::kName, int32_t(uint32_t(slot->car))));
   const uint32_t time = slot->time;
-  g.Call(sub_8211C3C8, movie, 14, 13u, 529u, (time >> 16) & 0x7FFF, (time >> 10) & 63,
+  UiMovieSetText(g, movie, 14, 13u, 529u, (time >> 16) & 0x7FFF, (time >> 10) & 63,
          time & 1023);  // UiMovie::SetText
   uint32_t item_text = 0;
   bool has_item = true;
@@ -376,7 +380,7 @@ void Kind6MenuShowList(Guest& g) {
   const int32_t shown = count < 9 ? count : 9;
   MovieNode* group = UiMovieFindNode(movie, 14, 2);
   for (uint32_t i = 0; i < 9; i++) {
-    g.Call(sub_8211CE18, movie, ChildOf(group, i + 5));  // UiMovie::ClearNodeText
+    UiMovieClearNodeText(g, movie, ChildOf(group, i + 5));
   }
   for (int32_t i = 0; i < shown; i++) {
     const ReplaySlot* slot = guest::Element<ReplaySlot>(entries, uint32_t(first + i));
@@ -412,16 +416,16 @@ void Kind6MenuSaveReplay(Guest& g) {
   const uint32_t selection = Menu()->replay_list.selection;
   const uint32_t stages = race + kStages;
   const uint32_t slot = uint32_t(Menu()->replay_list.unknown_4[0]) + selection;
-  const auto stage = [&] { return g.Call(sub_820FFFA8, stages, -1); };  // Stages::Get
+  const auto stage = [&] { return guest::AddressOf(game::RaceEntriesAt(At<game::RaceEntries>(stages), -1)); };  // Stages::Get
   stage();
   u32_be* record = At<u32_be>(frame.Local(kRecord));
   for (int i = 0; i < 9; i++) {
     record[i] = 0;
   }
   const uint32_t replay = Global(kReplayBuffer);
-  g.Call(sub_82294300, frame.Local(kRecord));  // The system time into the record's date
+  game::xapi::LocalTimeNow(g, At<game::LocalTime>(frame.Local(kRecord)));  // The system time into the record's date
   record[6] = *At<u32_be>(race + 60);
-  record[4] = g.Call(sub_821018B0, uint32_t(*At<u32_be>(stage() + 3932)));
+  record[4] = RaceTimeFromTicks(uint32_t(*At<u32_be>(stage() + 3932)));
   switch (int32_t(*At<u32_be>(race + kRaceKind))) {
     case 1:
       record[8] = *At<u32_be>(stage() + 980);
@@ -493,7 +497,7 @@ void Kind6MenuShowRanking(Guest& g) {
   }
   ShowNode(g, movie, -1, 17);
   const uint32_t time = Menu()->record.time;
-  g.Call(sub_8211C3C8, movie, -1, 17u, 529u, (time >> 16) & 0x7FFF, (time >> 10) & 63,
+  UiMovieSetText(g, movie, -1, 17u, 529u, (time >> 16) & 0x7FFF, (time >> 10) & 63,
          time & 1023);  // UiMovie::SetText
   for (uint32_t row = first_row; row < 5; row++) {
     if (position == 0 ? (row == 0 || row == 1) : (position == 1 && row == 0)) {
@@ -507,7 +511,7 @@ void Kind6MenuShowRanking(Guest& g) {
     const bool read = Global(kRankRead) != 0;
     const LeaderboardRow* rank_entry = read ? RankRowOf(uint32_t(entry)) : nullptr;
     SetNodeText(g, movie, ChildOf(line, 0), 8, read ? uint32_t(rank_entry->rank) : 0xFFFFFFFFu);
-    g.Call(sub_8211CA68, movie, ChildOf(line, 1),
+    UiMovieSetNodeCharText(g, movie, ChildOf(line, 1),
            read ? AddressOf(rank_entry->name) : 0u);  // UiMovie::SetNameText
     MovieNode* logo = ChildOf(ChildOf(line, 2), 0);
     const int32_t car = read ? int32_t(rank_entry->columns->column[1].Word()) : -1;
@@ -894,7 +898,7 @@ uint32_t Kind6MenuMainPage(Guest& g) {
       case 2:
         GoMain(kSavePage);
         GoDialog(kNoDialogPage);
-        g.Call(sub_8228CA98);
+        game::SaveBuffersCreate(g);
         RaceDialogStartSave(g);
         break;
       case 3:
@@ -941,7 +945,7 @@ uint32_t Kind6MenuAnswerPage() {
 // saving); accept saves to the slot, back returns to the menu.
 uint32_t Kind6MenuSlotPage(Guest& g) {
   guest::StackFrame frame(g.ctx, 96);
-  if (g.Call(sub_8228CDD0, 0u) == 1) {  // SaveDevice::Missing (hooked by the autosave)
+  if (hooks::SaveGameDeviceState(g, 0u) == 1) {  // SaveDevice::Missing (hooked by the autosave)
     RaceDialogShowSaving(g);
     GoMain(kSavingPage);
   }
@@ -971,7 +975,7 @@ uint32_t Kind6MenuSavePage(Guest& g) {
   } else if (answer == 2) {
     Menu()->ready = 1;
     GoMain(kMainPage);
-    g.Call(sub_8228CCE0);  // SaveBuffers::Destroy
+    game::DestroySaveBuffers(g);  // SaveBuffers::Destroy
   }
   return 0;
 }
@@ -984,7 +988,7 @@ uint32_t Kind6MenuOverwritePage(Guest& g) {
     GoMain(kSlotPage);
     Kind6MenuSetUpList(g);
   } else if (answer == 2) {
-    g.Call(sub_8228CCE0);  // SaveBuffers::Destroy
+    game::DestroySaveBuffers(g);  // SaveBuffers::Destroy
     GoMain(kMainPage, kCloseListStep);
   }
   return 0;
@@ -994,7 +998,7 @@ uint32_t Kind6MenuOverwritePage(Guest& g) {
 uint32_t Kind6MenuSavingPage(Guest& g) {
   guest::StackFrame frame(g.ctx, 96);
   if (RaceDialogUpdate(g) != 0) {
-    g.Call(sub_8228CCE0);  // SaveBuffers::Destroy
+    game::DestroySaveBuffers(g);  // SaveBuffers::Destroy
     GoMain(kMainPage, kCloseListStep);
   }
   return 0;
@@ -1291,7 +1295,7 @@ void Kind6MenuClose(Guest& g) {
 void Kind6MenuOpen(Guest& g, Kind6Menu* menu, uint32_t record) {
   guest::StackFrame frame(g.ctx, 160);
   constexpr uint32_t kTimeLimit = 0x003BEFE7;  // 59:59.999
-  g.Call(sub_8258CB90, menu, record, uint32_t(sizeof(Kind6Record)));  // memcpy
+  renderer::Memcpy(g, AddressOf(menu), record, uint32_t(sizeof(Kind6Record)));  // memcpy
   uint32_t time = menu->record.time;
   if ((time & 0x7FFF0000) >= 0x003C0000) {
     time = (time & 0x80000000) | kTimeLimit;
@@ -1518,17 +1522,13 @@ using guest::Guest;
 using guest::u32_be;
 
 #define SBX_KIND6_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!game::On()) {             \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);            \
   (void)g;
 
 // No arguments, nothing returned.
 #define SBX_KIND6_CALL(name, call) \
-  extern "C" REX_FUNC(name) {      \
+  extern "C" GUEST_FUNC(name) {    \
     SBX_KIND6_FALLBACK(name)       \
     call;                          \
   }
@@ -1547,7 +1547,7 @@ SBX_KIND6_CALL(sub_8221BFB8, game::Kind6MenuShowRanking(g))
 
 // The dialog pages: 0 in r3.
 #define SBX_KIND6_DIALOG_PAGE(name, call) \
-  extern "C" REX_FUNC(name) {             \
+  extern "C" GUEST_FUNC(name) {           \
     SBX_KIND6_FALLBACK(name)              \
     call;                                 \
     ctx.r3.u64 = 0;                       \
@@ -1560,7 +1560,7 @@ SBX_KIND6_DIALOG_PAGE(sub_8221A150, game::Kind6MenuWaitingPage())
 
 // The main pages: their answer in r3.
 #define SBX_KIND6_PAGE(name, call)  \
-  extern "C" REX_FUNC(name) {       \
+  extern "C" GUEST_FUNC(name) {     \
     SBX_KIND6_FALLBACK(name)        \
     ctx.r3.u64 = call;              \
   }
@@ -1582,7 +1582,7 @@ SBX_KIND6_PAGE(sub_8221B7D8, game::Kind6MenuMessageBackPage(g))
 
 // The steps: r3 the started word.
 #define SBX_KIND6_STEP(name, step)                          \
-  extern "C" REX_FUNC(name) {                               \
+  extern "C" GUEST_FUNC(name) {                             \
     SBX_KIND6_FALLBACK(name)                                \
     ctx.r3.u64 = step(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;   \
   }
@@ -1604,45 +1604,45 @@ SBX_KIND6_STEP(sub_8221A768, game::Kind6MenuCloseWaiting)
 #undef SBX_KIND6_STEP
 
 // Kind6Menu::SetCursorX: r3 the y.
-extern "C" REX_FUNC(sub_8221B4E0) {
+extern "C" GUEST_FUNC(sub_8221B4E0) {
   SBX_KIND6_FALLBACK(sub_8221B4E0)
   game::Kind6MenuPlaceHighlight(ctx.r3.u32);
 }
 
 // Kind6Menu::ShowReplay: r3 the slot (0 none).
-extern "C" REX_FUNC(sub_8221A920) {
+extern "C" GUEST_FUNC(sub_8221A920) {
   SBX_KIND6_FALLBACK(sub_8221A920)
   game::Kind6MenuShowReplay(g, At<game::ReplaySlot>(ctx.r3.u32));
 }
 
 // Kind6Menu::RankingTime: r3 the row, r4 to r6 the minutes, seconds and
 // thousandths.
-extern "C" REX_FUNC(sub_8221B538) {
+extern "C" GUEST_FUNC(sub_8221B538) {
   SBX_KIND6_FALLBACK(sub_8221B538)
   game::Kind6MenuRankingTime(ctx.r3.u32, At<u32_be>(ctx.r4.u32), At<u32_be>(ctx.r5.u32),
                              At<u32_be>(ctx.r6.u32));
 }
 
 // Kind6Menu::SetUpTexts: r3 the menu.
-extern "C" REX_FUNC(sub_8221BE50) {
+extern "C" GUEST_FUNC(sub_8221BE50) {
   SBX_KIND6_FALLBACK(sub_8221BE50)
   game::Kind6MenuSetUpTexts(g, At<Kind6Menu>(ctx.r3.u32));
 }
 
 // Kind6Menu::Open: r3 the menu, r4 the record.
-extern "C" REX_FUNC(sub_8221C7D0) {
+extern "C" GUEST_FUNC(sub_8221C7D0) {
   SBX_KIND6_FALLBACK(sub_8221C7D0)
   game::Kind6MenuOpen(g, At<Kind6Menu>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Kind6Menu::Draw: r3 the menu.
-extern "C" REX_FUNC(sub_8221CAE8) {
+extern "C" GUEST_FUNC(sub_8221CAE8) {
   SBX_KIND6_FALLBACK(sub_8221CAE8)
   game::Kind6MenuDraw(g, At<Kind6Menu>(ctx.r3.u32));
 }
 
 // Kind6Menu::Update: r3 the menu; the main page's answer.
-extern "C" REX_FUNC(sub_8221CD70) {
+extern "C" GUEST_FUNC(sub_8221CD70) {
   SBX_KIND6_FALLBACK(sub_8221CD70)
   ctx.r3.u64 = game::Kind6MenuUpdate(g, At<Kind6Menu>(ctx.r3.u32));
 }

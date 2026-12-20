@@ -20,4 +20,7 @@ GUEST_SIZE(RaceHudMachine, 9620);
 GUEST_OFFSET(RaceHudMachine, screens, 9608);
 GUEST_OFFSET(RaceHudMachine, paused_30, 9616);
 
+// RaceHudMachine::Init (sub_8216C590)
+void RaceHudMachineInit(guest::Guest& g, RaceHudMachine* m);
+
 }  // namespace game

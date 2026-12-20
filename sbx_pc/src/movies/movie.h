@@ -12,7 +12,7 @@
 
 namespace movies::movie {
 
-// The folder containing DATA. Set once at start-up (SbxApp::OnPostSetup).
+// The folder containing DATA. Set once at start-up (app/main.cpp).
 void SetDataRoot(const std::filesystem::path& root);
 
 // The cutscenes' language code (--movie_language, else --language), or empty for the disc's.

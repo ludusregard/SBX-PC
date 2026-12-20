@@ -1,9 +1,11 @@
-// Race set-up (--native_race_setup): car records, racer records, stages,
+// Race set-up: car records, racer records, stages,
 // routes and start positions, the race data reset, the course routes table,
 // and Race::SetUp / SetUpRival.
 
 #include "base/float_convert.h"
+#include "game/c_runtime.h"
 #include "game/physics.h"
+#include "game/race_overlays.h"
 #include "game/race_setup.h"
 
 #include <climits>
@@ -13,11 +15,12 @@
 
 #include "base/settings.h"
 #include "game/data_tables.h"
+#include "game/garage_stage.h"
 #include "game/race_event.h"
 #include "game/race_states.h"
 #include "game/save_data.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_BOOL(native_race_setup, true, "Overrides", "Race", "Race set-up records.");
 
 namespace game::race_setup {
 namespace {
@@ -28,8 +31,6 @@ using guest::Guest;
 
 // RaceEntryPart::RaceEntryPart
 constexpr uint32_t kRaceEntryPartConstructor = 0x82101EA8;
-// Car ids Racers::Add takes.
-constexpr int32_t kCarIds = 72;
 // Route::Set: route 48 is the course's own, course + 20.
 constexpr int32_t kOwnRoute = 48;
 constexpr int32_t kOwnRouteOffset = 20;
@@ -37,11 +38,11 @@ constexpr uint32_t kNoStage = 4;
 constexpr int16_t kCountCap = 9999;
 
 void Memset(Guest& g, void* to, uint32_t value, uint32_t size) {
-  g.Call(sub_8258C950, to, value, size);  // memset
+  game::crt::FillMemory(guest::AddressOf(to), value, size);  // memset
 }
 
 void Memcpy(Guest& g, uint32_t to, uint32_t from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);  // memcpy (wrapped by the renderer)
+  renderer::Memcpy(g, to, from, size);  // memcpy (wrapped by the renderer)
 }
 
 RaceData* Data() { return At<RaceData>(*At<u32_be>(kRaceDataPointer)); }
@@ -177,7 +178,7 @@ static_assert(std::size(kCourseRoutes) == kCourseRouteCount);
 
 }  // namespace
 
-bool On() { return SBX_GET(native_race_setup); }
+bool On() { return true; }
 
 // --- Car records ---
 
@@ -278,7 +279,7 @@ void ClearCar(Guest& g, Car* car) {
   (void)g;
 }
 
-int32_t Random(Guest& g) { return int32_t(g.Call(sub_82290FA8)); }  // rand
+int32_t Random(Guest& g) { return game::Random(); }  // rand
 
 // 1 to 9, or 0 to 9 after a 10; a 0 is stored as 10.
 uint8_t PlateDigit(Guest& g, uint8_t before) {
@@ -499,16 +500,18 @@ void DecalFromBuild(Guest& g, Decal* decal, const DecalBuild* build) {
     decal->unknown_28 = 0;
   }
   decal->scale[1] = build->scale_y;
-  g.ctx.f1.f64 = double(float(build->unknown_8[2]));
-  g.Call(sub_820CC210, decal);  // Decal::SetScaleZ (vehicle_accessors.cpp)
-  g.Call(sub_820DC710, decal, build->image);  // Decal::SetImage (scene_models.cpp)
+  // Decal::SetScaleZ and SetImage: the shapes' and scene objects' setters of
+  // the same words (vehicle_accessors.cpp, scene_models.cpp).
+  g.ctx.fpscr.disableFlushMode();
+  decal->unknown_8[2] = float(build->unknown_8[2]);
+  decal->image = build->image;
 }
 
 // --- Racers and stages ---
 
 // Racers::Add: returns the index, else -1.
 int32_t AddRecord(Guest& g, Racers* racers, const Car* car, float f, uint32_t word) {
-  if (car->car_id >= uint32_t(kCarIds)) {  // Negative ids too.
+  if (!IsCarId(int32_t(uint32_t(car->car_id)))) {
     return -1;
   }
   u32_be& count = racers->unknown_444768[0];
@@ -624,11 +627,11 @@ void ClearStages(Guest& g, Stages* stages) {
 void SetRouteEnds(Guest& g, CourseRoute* route, int32_t course) {
   guest::StackFrame frame(g.ctx, 496);
   const uint32_t table_entry = frame.Local(288), copy = frame.Local(96), last_out = frame.Local(80);
-  const uint32_t entry = g.Call(sub_821000A0, table_entry, course);  // CourseRoutes::Get
+  const uint32_t entry = AddressOf(CourseRoutesGet(g, table_entry, course));  // CourseRoutes::Get
   Memcpy(g, copy, entry, 184);
   route->first = *At<track_route::Place>(copy);
-  const uint32_t last = g.Call(sub_82100000, last_out, copy);  // Pairs::Last
-  route->last = *At<track_route::Place>(last);
+  RoutePlacesLast(At<track_route::Place>(last_out), At<track_route::Place>(copy));  // Pairs::Last
+  route->last = *At<track_route::Place>(last_out);
 }
 
 // --- Start positions ---
@@ -923,8 +926,14 @@ constexpr int32_t kCourseByLocation = 48;
 constexpr int32_t kLocationCourses[10] = {20, 22, 24, 25, 31, 33, 35, 37, 39, 41};  // 0x820080E0's jumps
 // Race kinds 4 and 5.
 constexpr uint32_t kRivalRaceMode = 3;
-// Two per weekday, -1 for none (0x820080B4).
-constexpr int16_t kDayRouteBits[7][2] = {{10, 6}, {8, 2}, {5, 9}, {7, 11}, {0, 3}, {1, 4}, {-1, -1}};
+// DayRouteBits (.rdata): the route bits a weekday sets, two a day, -1 for
+// none.
+struct DayRouteBits {
+  i16_be bits[2];
+};
+GUEST_SIZE(DayRouteBits, 4);
+constexpr uint32_t kDayRouteBits = 0x820080B4;
+constexpr int32_t kWeekdays = 7;
 // Day 1.
 constexpr uint32_t kRollingStartModel = 11;
 
@@ -1069,7 +1078,7 @@ void SetUp(Guest& g, SaveData* save, int32_t rival) {
   guest::StackFrame frame(g.ctx, 11984);
   save->unknown_6112 = kCourseByLocation;
   ResetRaceData(g);
-  const int32_t random = int32_t(g.Call(sub_82290FA8));  // rand
+  const int32_t random = game::Random();  // rand
   RaceData* data = Data();
   data->unknown_827864[2] = uint32_t(random % 10);
   data->play_mode = 1;
@@ -1144,9 +1153,11 @@ void SetUp(Guest& g, SaveData* save, int32_t rival) {
   // Routes 14 to 19 count on 0 to 5's count.
   data->course_flags = save->unknown_104728;
   data->route_bits = 0;
-  for (const int16_t bit : kDayRouteBits[save->day % 7]) {
+  const DayRouteBits* today = guest::Element<DayRouteBits>(kDayRouteBits, uint32_t(save->day % kWeekdays));
+  for (const int16_t bit : today->bits) {
     if (bit >= 0) {
-      data->route_bits |= 1u << bit;
+      // A bit array from route_bits on: a bit past 31 sets a word after it.
+      *guest::Element<u32_be>(AddressOf(&data->route_bits), uint32_t(bit) >> 5) |= 1u << (bit & 31);
     }
   }
   PlaceRacers(g);
@@ -1181,11 +1192,7 @@ namespace rs = game::race_setup;
 }  // namespace
 
 #define SBX_RACE_SETUP_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!rs::On()) {                    \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 namespace game {
@@ -1202,88 +1209,88 @@ uint32_t RaceDataConstruct(Guest& g, game::RaceData* data) {
 }  // namespace game
 
 // Car::ResetDecals40: r3 the car +288.
-extern "C" REX_FUNC(sub_820CC248) {
+extern "C" GUEST_FUNC(sub_820CC248) {
   SBX_RACE_SETUP_FALLBACK(sub_820CC248)
   rs::ResetDecals(At<Decal>(ctx.r3.u32), 40);
 }
 
 // Car::ResetDecals6: r3 the car +96.
-extern "C" REX_FUNC(sub_820CC998) {
+extern "C" GUEST_FUNC(sub_820CC998) {
   SBX_RACE_SETUP_FALLBACK(sub_820CC998)
   rs::ResetDecals(At<Decal>(ctx.r3.u32), 6);
 }
 
 // Car::Reset1568
-extern "C" REX_FUNC(sub_820CCA18) {
+extern "C" GUEST_FUNC(sub_820CCA18) {
   SBX_RACE_SETUP_FALLBACK(sub_820CCA18)
   rs::ResetOptions(At<game::CarOptions>(ctx.r3.u32));
 }
 
 // Car::ResetSettings
-extern "C" REX_FUNC(sub_820CD500) {
+extern "C" GUEST_FUNC(sub_820CD500) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD500)
   rs::ResetSettings(At<game::CarSettings>(ctx.r3.u32));
 }
 
 // Decal setters
-extern "C" REX_FUNC(sub_820CC1F0) {  // Decal::SetScaleX
+extern "C" GUEST_FUNC(sub_820CC1F0) {  // Decal::SetScaleX
   SBX_RACE_SETUP_FALLBACK(sub_820CC1F0)
   ctx.fpscr.disableFlushMode();
   rs::SetDecalScaleX(At<Decal>(ctx.r3.u32), float(ctx.f1.f64));
 }
-extern "C" REX_FUNC(sub_820CC1F8) {  // Decal::SetScaleY
+extern "C" GUEST_FUNC(sub_820CC1F8) {  // Decal::SetScaleY
   SBX_RACE_SETUP_FALLBACK(sub_820CC1F8)
   ctx.fpscr.disableFlushMode();
   At<Decal>(ctx.r3.u32)->scale[1] = float(ctx.f1.f64);
 }
-extern "C" REX_FUNC(sub_820CC200) {  // Decal::Set8
+extern "C" GUEST_FUNC(sub_820CC200) {  // Decal::Set8
   SBX_RACE_SETUP_FALLBACK(sub_820CC200)
   ctx.fpscr.disableFlushMode();
   At<Decal>(ctx.r3.u32)->unknown_8[0] = float(ctx.f1.f64);
 }
-extern "C" REX_FUNC(sub_820CC208) {  // Decal::Set12
+extern "C" GUEST_FUNC(sub_820CC208) {  // Decal::Set12
   SBX_RACE_SETUP_FALLBACK(sub_820CC208)
   ctx.fpscr.disableFlushMode();
   At<Decal>(ctx.r3.u32)->unknown_8[1] = float(ctx.f1.f64);
 }
-extern "C" REX_FUNC(sub_820CC218) {  // Decal::Set20
+extern "C" GUEST_FUNC(sub_820CC218) {  // Decal::Set20
   SBX_RACE_SETUP_FALLBACK(sub_820CC218)
   Decal* decal = At<Decal>(ctx.r3.u32);
   decal->unknown_20 = uint16_t(ctx.r4.u32 >> 16);
   decal->unknown_22 = uint8_t(ctx.r4.u32 >> 8);
   decal->unknown_23 = uint8_t(ctx.r4.u32);
 }
-extern "C" REX_FUNC(sub_820CC220) {  // Decal::SetFlipped
+extern "C" GUEST_FUNC(sub_820CC220) {  // Decal::SetFlipped
   SBX_RACE_SETUP_FALLBACK(sub_820CC220)
   At<Decal>(ctx.r3.u32)->unknown_28 = ctx.r4.u32;
 }
 
 // CarDecal::FromBuild
-extern "C" REX_FUNC(sub_820CD9D0) {
+extern "C" GUEST_FUNC(sub_820CD9D0) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD9D0)
   rs::DecalFromBuild(g, At<Decal>(ctx.r3.u32), At<game::DecalBuild>(ctx.r4.u32));
 }
 
 // Car::SetModel
-extern "C" REX_FUNC(sub_820CD648) {
+extern "C" GUEST_FUNC(sub_820CD648) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD648)
   rs::SetModel(g, At<Car>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Car::FromBuild
-extern "C" REX_FUNC(sub_820CDA98) {
+extern "C" GUEST_FUNC(sub_820CDA98) {
   SBX_RACE_SETUP_FALLBACK(sub_820CDA98)
   rs::FromBuild(g, At<Car>(ctx.r3.u32), At<game::CarBuild>(ctx.r4.u32));
 }
 
 // CarTuning::Reset
-extern "C" REX_FUNC(sub_820CD3B8) {
+extern "C" GUEST_FUNC(sub_820CD3B8) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD3B8)
   rs::ResetTuning(At<game::CarSetup>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // Car::SetupVehicle
-extern "C" REX_FUNC(sub_820CD368) {
+extern "C" GUEST_FUNC(sub_820CD368) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD368)
   const uint32_t car = ctx.r3.u32;
   const uint32_t vehicle = ctx.r4.u32;
@@ -1291,49 +1298,49 @@ extern "C" REX_FUNC(sub_820CD368) {
 }
 
 // Car::Clear, Car::Init
-extern "C" REX_FUNC(sub_820CD590) {
+extern "C" GUEST_FUNC(sub_820CD590) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD590)
   rs::ClearCar(g, At<Car>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_820CD378) {
+extern "C" GUEST_FUNC(sub_820CD378) {
   SBX_RACE_SETUP_FALLBACK(sub_820CD378)
   rs::InitCar(g, At<Car>(ctx.r3.u32));
 }
 
 // Race::StartPosition: returns the place as one word.
-extern "C" REX_FUNC(sub_82101C20) {
+extern "C" GUEST_FUNC(sub_82101C20) {
   SBX_RACE_SETUP_FALLBACK(sub_82101C20)
   const game::track_route::Place place = rs::StartPosition(g, ctx.r3.s32);
   ctx.r3.u64 = uint32_t(uint16_t(int16_t(place.section))) << 16 | uint16_t(int16_t(place.slice));
 }
 
 // Racers::SetStart
-extern "C" REX_FUNC(sub_82101ED8) {
+extern "C" GUEST_FUNC(sub_82101ED8) {
   SBX_RACE_SETUP_FALLBACK(sub_82101ED8)
   rs::SetStart(g, At<game::Racers>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
   ctx.r3.u64 = 1;
 }
 
 // Race::PlaceRacers
-extern "C" REX_FUNC(sub_821021D0) {
+extern "C" GUEST_FUNC(sub_821021D0) {
   SBX_RACE_SETUP_FALLBACK(sub_821021D0)
   rs::PlaceRacers(g);
 }
 
 // RacerRecord::Init
-extern "C" REX_FUNC(sub_820FF958) {
+extern "C" GUEST_FUNC(sub_820FF958) {
   SBX_RACE_SETUP_FALLBACK(sub_820FF958)
   rs::InitRecord(g, At<game::RacerRecord>(ctx.r3.u32));
 }
 
 // Racers::Reset
-extern "C" REX_FUNC(sub_820FFAC8) {
+extern "C" GUEST_FUNC(sub_820FFAC8) {
   SBX_RACE_SETUP_FALLBACK(sub_820FFAC8)
   rs::ResetRacers(g, At<game::Racers>(ctx.r3.u32));
 }
 
 // Racers::Add: f1 and r6 the record's +3920 and +3924.
-extern "C" REX_FUNC(sub_820FF9B0) {
+extern "C" GUEST_FUNC(sub_820FF9B0) {
   SBX_RACE_SETUP_FALLBACK(sub_820FF9B0)
   ctx.fpscr.disableFlushMode();
   ctx.r3.s64 = rs::AddRecord(g, At<game::Racers>(ctx.r3.u32), At<Car>(ctx.r4.u32), float(ctx.f1.f64),
@@ -1341,91 +1348,94 @@ extern "C" REX_FUNC(sub_820FF9B0) {
 }
 
 // Race::SetUpRival
-extern "C" REX_FUNC(sub_82112F00) {
+extern "C" GUEST_FUNC(sub_82112F00) {
   SBX_RACE_SETUP_FALLBACK(sub_82112F00)
   ctx.r3.s64 = rs::SetUpRival(g, ctx.r3.s32, ctx.r4.s32, ctx.r5.s32 != 0);
 }
 
 // Race::SetUp
-extern "C" REX_FUNC(sub_82115F18) {
+extern "C" GUEST_FUNC(sub_82115F18) {
   SBX_RACE_SETUP_FALLBACK(sub_82115F18)
   rs::SetUp(g, At<game::SaveData>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // Race::AddRacer: f1 and r6 as Racers::Add.
-extern "C" REX_FUNC(sub_82101910) {
+int32_t rs::RaceAddRacer(Guest& g, Car* car, uint32_t extra, float distance, uint32_t word) {
+  g.ctx.fpscr.disableFlushMode();
+  return AddRacer(g, car, extra, distance, word);
+}
+extern "C" GUEST_FUNC(sub_82101910) {
   SBX_RACE_SETUP_FALLBACK(sub_82101910)
-  const double f = ctx.f1.f64;
-  ctx.fpscr.disableFlushMode();
-  ctx.r3.s64 = rs::AddRacer(g, At<Car>(ctx.r3.u32), ctx.r5.u32, float(f), ctx.r6.u32);
+  ctx.r3.s64 = rs::RaceAddRacer(g, At<Car>(ctx.r3.u32), ctx.r5.u32, float(ctx.f1.f64), ctx.r6.u32);
 }
 
 // Stages::SetWord4
-extern "C" REX_FUNC(sub_820FFBD8) {
+extern "C" GUEST_FUNC(sub_820FFBD8) {
   SBX_RACE_SETUP_FALLBACK(sub_820FFBD8)
   rs::StagesSetWord4(At<Stages>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
 // RaceData::RivalCourse
-extern "C" REX_FUNC(sub_820FFAA8) {
+extern "C" GUEST_FUNC(sub_820FFAA8) {
   SBX_RACE_SETUP_FALLBACK(sub_820FFAA8)
   ctx.r3.u64 = uint32_t(rs::Data()->rival_course);
 }
 
 // Stages::AddRacer
-extern "C" REX_FUNC(sub_820FFC08) {
+extern "C" GUEST_FUNC(sub_820FFC08) {
   SBX_RACE_SETUP_FALLBACK(sub_820FFC08)
   rs::StagesAddRacer(At<Stages>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32, ctx.r6.s32);
 }
 
 // Race::AddStage
-extern "C" REX_FUNC(sub_82101978) {
+extern "C" GUEST_FUNC(sub_82101978) {
   SBX_RACE_SETUP_FALLBACK(sub_82101978)
   rs::AddStage(ctx.r3.u32);
 }
 
 // LapRecord::Clear
-extern "C" REX_FUNC(sub_820FF6A8) {
+extern "C" GUEST_FUNC(sub_820FF6A8) {
   SBX_RACE_SETUP_FALLBACK(sub_820FF6A8)
   rs::ClearLapRecord(g, At<game::LapRecord>(ctx.r3.u32));
 }
 
 // CourseRecord::Reset
-extern "C" REX_FUNC(sub_82105E20) {
+extern "C" GUEST_FUNC(sub_82105E20) {
   SBX_RACE_SETUP_FALLBACK(sub_82105E20)
   rs::ResetCourse(g, At<game::CourseRecord>(ctx.r3.u32));
 }
 
 // Stages::Reset, Stages::Clear
-extern "C" REX_FUNC(sub_821019B0) {
+extern "C" GUEST_FUNC(sub_821019B0) {
   SBX_RACE_SETUP_FALLBACK(sub_821019B0)
   rs::ResetStages(g, At<Stages>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82101A50) {
+extern "C" GUEST_FUNC(sub_82101A50) {
   SBX_RACE_SETUP_FALLBACK(sub_82101A50)
   rs::ClearStages(g, At<Stages>(ctx.r3.u32));
 }
 
 // Stages::Next: on to the next stage (true), or past the last the stages
 // reset (false). unknown_800 is the count, unknown_804 the current one.
-extern "C" REX_FUNC(sub_82101A90) {
-  SBX_RACE_SETUP_FALLBACK(sub_82101A90)
-  Stages* stages = At<Stages>(ctx.r3.u32);
+bool rs::StagesNext(Guest& g, Stages* stages) {
   if (int32_t(stages->unknown_804) < int32_t(stages->unknown_800) - 1) {
     stages->unknown_804 = stages->unknown_804 + 1;
-    ctx.r3.u64 = 1;
-    return;
+    return true;
   }
-  rs::ResetStages(g, stages);
-  ctx.r3.u64 = 0;
+  ResetStages(g, stages);
+  return false;
+}
+extern "C" GUEST_FUNC(sub_82101A90) {
+  SBX_RACE_SETUP_FALLBACK(sub_82101A90)
+  ctx.r3.u64 = rs::StagesNext(g, At<Stages>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Route::Reset, Route::Set
-extern "C" REX_FUNC(sub_82101B18) {
+extern "C" GUEST_FUNC(sub_82101B18) {
   SBX_RACE_SETUP_FALLBACK(sub_82101B18)
   rs::ResetRoute(g, At<CourseRoute>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82101B98) {
+extern "C" GUEST_FUNC(sub_82101B98) {
   SBX_RACE_SETUP_FALLBACK(sub_82101B98)
   const uint32_t route = ctx.r3.u32;
   const int32_t course = ctx.r4.s32, number = ctx.r5.s32;
@@ -1433,14 +1443,14 @@ extern "C" REX_FUNC(sub_82101B98) {
 }
 
 // Race::SetRoute
-extern "C" REX_FUNC(sub_82101EC0) {
+extern "C" GUEST_FUNC(sub_82101EC0) {
   SBX_RACE_SETUP_FALLBACK(sub_82101EC0)
   const int32_t course = ctx.r3.s32, number = ctx.r4.s32;
   rs::RaceSetRoute(g, course, number);
 }
 
 // Stages::SetRoute
-extern "C" REX_FUNC(sub_82102018) {
+extern "C" GUEST_FUNC(sub_82102018) {
   SBX_RACE_SETUP_FALLBACK(sub_82102018)
   const uint32_t stages = ctx.r3.u32;
   const int32_t course = ctx.r4.s32, number = ctx.r5.s32, stage = ctx.r6.s32;
@@ -1448,31 +1458,31 @@ extern "C" REX_FUNC(sub_82102018) {
 }
 
 // RunningMean::Add
-extern "C" REX_FUNC(sub_821017E8) {
+extern "C" GUEST_FUNC(sub_821017E8) {
   SBX_RACE_SETUP_FALLBACK(sub_821017E8)
   rs::RunningMeanAdd(g, At<game::RunningMean>(ctx.r3.u32), ctx.f1.f64, ctx.r5.s32);
 }
 
 // Time::Pack
-extern "C" REX_FUNC(sub_82101850) {
+extern "C" GUEST_FUNC(sub_82101850) {
   SBX_RACE_SETUP_FALLBACK(sub_82101850)
   ctx.r3.u64 = rs::PackTime(ctx.r3.s32);
 }
 
 // Race::RivalLocation
-extern "C" REX_FUNC(sub_82101780) {
+extern "C" GUEST_FUNC(sub_82101780) {
   SBX_RACE_SETUP_FALLBACK(sub_82101780)
   ctx.r3.s64 = rs::RivalLocation(ctx.r3.s32, ctx.r4.s32);
 }
 
 // SaveStats::CountMode
-extern "C" REX_FUNC(sub_82110A30) {
+extern "C" GUEST_FUNC(sub_82110A30) {
   SBX_RACE_SETUP_FALLBACK(sub_82110A30)
   rs::CountMode(At<game::SaveStats>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // RaceEntryPart::RaceEntryPart
-extern "C" REX_FUNC(sub_82101EA8) {
+extern "C" GUEST_FUNC(sub_82101EA8) {
   SBX_RACE_SETUP_FALLBACK(sub_82101EA8)
   game::RaceEntryPart* part = At<game::RaceEntryPart>(ctx.r3.u32);
   part->unknown_792 = 0.0f;
@@ -1480,35 +1490,35 @@ extern "C" REX_FUNC(sub_82101EA8) {
 }
 
 // RaceEntryPart::Reset
-extern "C" REX_FUNC(sub_82102038) {
+extern "C" GUEST_FUNC(sub_82102038) {
   SBX_RACE_SETUP_FALLBACK(sub_82102038)
   rs::ResetEntryPart(g, At<game::RaceEntryPart>(ctx.r3.u32));
 }
 
 // RaceEntry::Reset
-extern "C" REX_FUNC(sub_821020F0) {
+extern "C" GUEST_FUNC(sub_821020F0) {
   SBX_RACE_SETUP_FALLBACK(sub_821020F0)
   rs::ResetEntry(g, At<game::RaceEntry>(ctx.r3.u32));
 }
 
 // RaceEntries::Reset
-extern "C" REX_FUNC(sub_82102158) {
+extern "C" GUEST_FUNC(sub_82102158) {
   SBX_RACE_SETUP_FALLBACK(sub_82102158)
   rs::ResetEntries(g, At<game::RaceEntries>(ctx.r3.u32));
 }
 
 // RaceData::Reset, RaceData::ResetGlobal
-extern "C" REX_FUNC(sub_82102278) {
+extern "C" GUEST_FUNC(sub_82102278) {
   SBX_RACE_SETUP_FALLBACK(sub_82102278)
   rs::ResetRaceData(g);
 }
-extern "C" REX_FUNC(sub_82102330) {
+extern "C" GUEST_FUNC(sub_82102330) {
   SBX_RACE_SETUP_FALLBACK(sub_82102330)
   rs::ResetRaceData(g);
 }
 
 // RaceData::RaceData
-extern "C" REX_FUNC(sub_82102340) {
+extern "C" GUEST_FUNC(sub_82102340) {
   SBX_RACE_SETUP_FALLBACK(sub_82102340)
   ctx.r3.u64 = game::RaceDataConstruct(g, At<game::RaceData>(ctx.r3.u32));
 }
@@ -1520,14 +1530,12 @@ extern "C" REX_FUNC(sub_82102340) {
 // of the out address (+4312), the caller's r14-r31 and return address it saves
 // at the frame's top, the index it stores in the caller's frame, the stack
 // around them. Those are stored as it does.
-extern "C" REX_FUNC(sub_821000A0) {
-  SBX_RACE_SETUP_FALLBACK(sub_821000A0)
+game::CourseRouteEntry* rs::CourseRoutesGet(Guest& g, uint32_t out, int32_t index) {
   constexpr uint32_t kFrameBytes = 4480;
   constexpr uint32_t kTableAt = 80;
   constexpr uint32_t kOutSpill = 4312;
   constexpr uint32_t kIndexSpill = 28;  // In the caller's frame.
-  const uint32_t out = ctx.r3.u32;
-  const int32_t index = ctx.r4.s32;
+  PPCContext& ctx = g.ctx;
   const uint32_t caller = ctx.r1.u32;
   const PPCRegister* saved[] = {&ctx.r14, &ctx.r15, &ctx.r16, &ctx.r17, &ctx.r18, &ctx.r19,
                                 &ctx.r20, &ctx.r21, &ctx.r22, &ctx.r23, &ctx.r24, &ctx.r25,
@@ -1538,12 +1546,16 @@ extern "C" REX_FUNC(sub_821000A0) {
   *At<guest::u32_be>(caller - 8) = uint32_t(ctx.lr);
   guest::StackFrame frame(ctx, kFrameBytes);
   *At<guest::u32_be>(frame.Local(0)) = caller;
-  *At<guest::u32_be>(caller + kIndexSpill) = ctx.r4.u32;
-  *At<guest::be<uint64_t>>(frame.Local(kOutSpill)) = ctx.r3.u64;
+  *At<guest::u32_be>(caller + kIndexSpill) = uint32_t(index);
+  *At<guest::be<uint64_t>>(frame.Local(kOutSpill)) = uint64_t(out);
   const uint32_t entry = frame.Local(kTableAt) + uint32_t(index) * uint32_t(sizeof(game::CourseRouteEntry));
   if (index >= 0 && index < game::kCourseRouteCount) {
     *At<game::CourseRouteEntry>(entry) = rs::CourseRouteOf(index);
   }
-  g.Call(sub_8258CB90, out, entry, uint32_t(sizeof(game::CourseRouteEntry)));  // memcpy
-  ctx.r3.u64 = out;
+  renderer::Memcpy(g, out, entry, uint32_t(sizeof(game::CourseRouteEntry)));  // memcpy
+  return At<game::CourseRouteEntry>(out);
+}
+extern "C" GUEST_FUNC(sub_821000A0) {
+  SBX_RACE_SETUP_FALLBACK(sub_821000A0)
+  ctx.r3.u64 = guest::AddressOf(rs::CourseRoutesGet(g, ctx.r3.u32, ctx.r4.s32));
 }

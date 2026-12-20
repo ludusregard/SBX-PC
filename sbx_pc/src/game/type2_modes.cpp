@@ -1,8 +1,15 @@
-// The type 2, 5 and 10 modes (--native_type2_modes): their Inits, the
+// The type 2, 5 and 10 modes: their Inits, the
 // delegate steps Modes::Tick runs each tick, their +32 members' Interrupt,
 // ForceExit and Resume, and the modes' slot thunks.
 
 #include "base/settings.h"
+#include "game/archive.h"
+#include "game/car_screens.h"
+#include "game/car_settings.h"
+#include "game/career.h"
+#include "game/menu_sounds.h"
+#include "game/race_menu.h"
+#include "game/replay_theater.h"
 #include "game/strings.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
@@ -13,13 +20,16 @@
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/save_data.h"
+#include "game/type2_dialog.h"
 #include "game/type2_screens.h"
-#include "hooks/kd3_test.h"
+#include "game/car_dealer.h"
+#include "game/tuning_screen.h"
+#include "game/type67_modes.h"
+#include "game/ui_movie_nodes.h"
+#include "hooks/parking_area_wheels.h"
 
 #include <algorithm>
 
-SBX_SETTING_BOOL(native_type2_modes, true, "Overrides", "Menus",
-                 "The type 2, 5 and 10 modes, the type 2 screens and dialogs.");
 
 namespace {
 
@@ -28,7 +38,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type2_modes); }
 
 constexpr uint32_t kStringTable = 0x826B5914;     // Holds the string table's address.
 constexpr uint32_t kFadeInPasses = 0x82001BE4;    // Read-only.
@@ -70,7 +79,7 @@ void SetModeStepOnFrame(guest::StackFrame& frame, Mode* mode, uint32_t thunk) {
 void PlayCue(Guest& g, guest::StackFrame& frame, uint32_t bank, uint32_t cue) {
   *At<u32_be>(frame.Local(80)) = cue;
   *At<u32_be>(frame.Local(88)) = bank;
-  g.Call(sub_82173710, frame.Local(88), frame.Local(80));
+  PlaySoundCue(g, At<guest::u32_be>(frame.Local(88)), At<guest::u32_be>(frame.Local(80)));
 }
 
 // ---- The type 2 mode
@@ -152,7 +161,7 @@ void FindShown2(ModeType2Block* block) {
 // scene is torn down.
 void TearDown2(Guest& g, NextMode* answer, Mode852* mode) {
   ClearAnswer(answer);
-  if (g.Call(sub_82177B38) != 0) {  // StandScene::PollTeardown
+  if (game::StandScenePollTeardown(g) != 0) {  // StandScene::PollTeardown
     *answer = Block2(mode)->next_mode;
   }
 }
@@ -166,25 +175,25 @@ void InitMode2(Guest& g, Mode852* mode) {
   constexpr uint32_t kStrings = 0x100BB;
   constexpr uint32_t kStandScene = 3;
   guest::StackFrame frame(g.ctx, 224);  // The original's: the Inits' frames sit below it.
-  g.Call(sub_8211AED0);  // UiMovies::Reset
+  game::ResetUiMovies(g);  // UiMovies::Reset
   game::StringsLoad(g, At<game::StringTable>(uint32_t(Global(kStringTable))), kStrings);  // Strings::Load
-  g.Call(sub_8209D850);                // Archive::WaitIdle
-  g.Call(sub_8217E9F0, kStandScene);   // StandScene::Create
+  ArchiveWaitIdle(g);                  // Archive::WaitIdle
+  hooks::CreateStandScene(g, kStandScene);   // StandScene::Create
   mode->unknown_848 = AllocPages(g, sizeof(ModeType2Block));
   InitType2Hub(g, &Block2(mode)->hub);
-  g.Call(sub_8218AC78, &Block2(mode)->race_menu);    // RaceMenu::Init
-  g.Call(sub_821E5928, &Block2(mode)->tuning);       // TuningMachine::Init
-  g.Call(sub_821B7580, &Block2(mode)->power_graph);  // PowerGraphScreen2::InitStates
+  game::RaceMenuInit(g, &Block2(mode)->race_menu);    // RaceMenu::Init
+  InitTuningMachine(g, reinterpret_cast<TuningScreen*>(&Block2(mode)->tuning));
+  game::SpecSheetInitStates(g, &Block2(mode)->power_graph);  // PowerGraphScreen2::InitStates
   InitUserInfoScreen(g, &Block2(mode)->user_info);
   InitType2Options(g, &Block2(mode)->options);
   InitType2ControllerOptions(g, &Block2(mode)->controller_options);
-  g.Call(sub_821B54D8, &Block2(mode)->car_settings);  // CarSettings::Init
-  g.Call(sub_821837D0, &Block2(mode)->car_dealer);    // CarDealer::InitStates
-  g.Call(sub_8219FBE0, &Block2(mode)->build_screen);  // BuildScreen::InitStates
-  g.Call(sub_821940F0, &Block2(mode)->garage_screen); // GarageScreen::InitStates
+  game::CarSettingsInit(g, &Block2(mode)->car_settings);  // CarSettings::Init
+  CarDealerInitStates(g, &Block2(mode)->car_dealer);
+  game::BuildScreenInitStates(g, &Block2(mode)->build_screen);  // BuildScreen::InitStates
+  game::GarageScreenInitStates(g, &Block2(mode)->garage_screen); // GarageScreen::InitStates
   InitType2SaveScreen(g, &Block2(mode)->save_screen);
-  g.Call(sub_82185FE0, &Block2(mode)->dialog);        // Type2Dialog::Init
-  g.Call(sub_821997B0, &Block2(mode)->plate_editor);  // PlateEditor::InitStates
+  game::Type2DialogInit(g, &Block2(mode)->dialog);        // Type2Dialog::Init
+  game::PlateEditorInitStates(g, &Block2(mode)->plate_editor);  // PlateEditor::InitStates
   ScreenFadesFadeIn(int32_t(*At<i32_be>(kFadeInPasses)), 0, 0, 0, 0);
 
   ModeType2Block* block = Block2(mode);
@@ -199,10 +208,10 @@ void InitMode2(Guest& g, Mode852* mode) {
   SaveData* save = SaveDataOf(0);
   const int32_t garage_cars = save->garage.list.count;
   if (std::min(int32_t(save->day), 999) == 0) {
-    g.Call(sub_82116C58, save);  // Career::NextDay
+    game::CareerNextDay(g, save);  // Career::NextDay
   }
   if (Global(kPreviousModeType) != ModeTypes::kTitle && save->day <= 999 && save->day == 1) {
-    g.Call(sub_82116C58, save);
+    game::CareerNextDay(g, save);
   }
   int32_t first = 0;
   if (garage_cars <= 0) {
@@ -224,7 +233,7 @@ void InitMode2(Guest& g, Mode852* mode) {
     screen->open_at_start = 1;
     screen->deletes_movie = 0;
   }
-  g.Call(sub_82245470, 1u, 0u, -1);  // LoadingScreen::Show
+  game::LoadingScreenShow(g, 1u, 0u, -1);  // LoadingScreen::Show
   SetModeStep(&mode->mode, ModeSlotThunks::kSlot9);
 }
 
@@ -289,31 +298,6 @@ void Restart2(Guest& g, NextMode* answer, Mode852* mode) {
   DispatchMode(g, &mode->mode);
 }
 
-NextMode ExitAnswer(uint32_t thunk, uint32_t mode);
-
-// Temporary (until the addon course registry): F4's KD3 tab's free run
-// (hooks/kd3_test.h) from the garage's top menu, settled, with no save
-// running, no options page and no dialog: the race set up and the garage left
-// as ForceExit leaves it, answering the race instead of the title.
-bool StartKd3FreeRun2(Guest& g, Mode852* mode) {
-  ModeType2Block* block = Block2(mode);
-  const char* busy = nullptr;
-  if (block->shown != 0 || Shown2(block)->machine.state != ScreenState::kRunning) {
-    busy = "open the garage's top menu";
-  } else if (block->save_screen.machine.state == ScreenState::kRunning ||
-             At<OptionsScreen>(Global(kOptionsScreen))->page_closing == 0) {
-    busy = "the save or the options are open";
-  } else if (Global(kDialogStatus) != kDialogHidden) {
-    busy = "a dialog is open";
-  }
-  if (!kd3_test::TakeInGarage(g, busy == nullptr, busy != nullptr ? busy : "")) {
-    return false;
-  }
-  SetModeStep(&mode->mode, ModeSlotThunks::kSlot13);
-  block->next_mode = ExitAnswer(ModeSlotThunks::kSlot13, ModeTypes::kRace);
-  return true;
-}
-
 // ModeType2::NextMode (slot 6): each tick the screens drawn (unless the pad
 // reader is held) and updated; the shown screen's state picks what comes
 // next: 8 its leave, 10 every screen's, 11 the race, 12 the parking area,
@@ -322,9 +306,6 @@ void NextMode2(Guest& g, NextMode* answer, Mode852* mode) {
   guest::StackFrame frame(g.ctx, 144);
   ClearAnswer(answer);
   FindShown2(Block2(mode));
-  if (StartKd3FreeRun2(g, mode)) {
-    return;
-  }
   if (Shown2(Block2(mode))->machine.state == ScreenState::kLeaveAsked) {
     SetModeStepOnFrame(frame, &mode->mode, ModeSlotThunks::kSlot10);
   }
@@ -387,7 +368,7 @@ void Leaving2(Guest& g, NextMode* answer, Mode852* mode) {
 }
 
 // Type2Dialog::TakesInput (sub_821843A0)
-bool DialogTakesInput(Guest& g) { return g.Call(sub_821843A0) != 0; }
+bool DialogTakesInput(Guest& g) { return game::Type2DialogTakesInput(); }
 
 // ModeType2::Interrupt (+32 slot 0): 0 until the movies are in; with the save
 // screen running or no options page closing, the dialog's cancel (message
@@ -483,13 +464,13 @@ void FindShown5(ModeType5Block* block) {
 void InitMode5(Guest& g, Mode852* mode) {
   constexpr uint32_t kStrings = 32763;
   guest::StackFrame frame(g.ctx, 128);
-  g.Call(sub_8211AED0);  // UiMovies::Reset
+  game::ResetUiMovies(g);  // UiMovies::Reset
   game::StringsLoad(g, At<game::StringTable>(uint32_t(Global(kStringTable))), kStrings);  // Strings::Load
-  g.Call(sub_8209D850);  // Archive::WaitIdle
+  ArchiveWaitIdle(g);  // Archive::WaitIdle
   mode->unknown_848 = AllocPages(g, sizeof(ModeType5Block));
-  g.Call(sub_8222CD00, &Block5(mode)->location);      // LocationScreen::InitStates
-  g.Call(sub_821B5D90, &Block5(mode)->car_settings);  // CarSettings::InitType5
-  g.Call(sub_82224508, &Block5(mode)->dialog);        // Type5Dialog::Init
+  game::LocationScreenInitStates(g, &Block5(mode)->location);      // LocationScreen::InitStates
+  game::CarSettingsInitType5(g, &Block5(mode)->car_settings);  // CarSettings::InitType5
+  game::Type5DialogInit(g, &Block5(mode)->dialog);        // Type5Dialog::Init
   ModeType5Block* block = Block5(mode);
   for (FrontEndScreen* screen : {&block->location, &block->car_settings, &block->dialog}) {
     AddMessageHandler(mode->mode.dispatcher(), &screen->machine);
@@ -501,7 +482,7 @@ void InitMode5(Guest& g, Mode852* mode) {
     screen->deletes_movie = 0;
   }
   ScreenFadesFadeIn(int32_t(*At<i32_be>(kFadeInPasses)), 0, 0, 0, 0);
-  g.Call(sub_82245470, 1u, 0u, -1);  // LoadingScreen::Show
+  game::LoadingScreenShow(g, 1u, 0u, -1);  // LoadingScreen::Show
   SetModeStepOnFrame(frame, &mode->mode, ModeSlotThunks::kSlot8);
 }
 
@@ -670,10 +651,11 @@ void FindShown10(ModeType10Block* block) {
 void InitMode10(Guest& g, Mode852* mode) {
   constexpr uint32_t kStrings = 11;
   guest::StackFrame frame(g.ctx, 112);
-  g.Call(sub_8211AED0);  // UiMovies::Reset
+  game::ResetUiMovies(g);  // UiMovies::Reset
   game::StringsLoad(g, At<game::StringTable>(uint32_t(Global(kStringTable))), kStrings);  // Strings::Load
   mode->unknown_848 = AllocPages(g, sizeof(ModeType10Block));
-  g.Call(sub_82288030, Block10(mode));  // ReplayTheater::InitStates
+  InitReplayTheaterStates(
+      g, reinterpret_cast<FrontEndScreen*>(Block10(mode)));  // ReplayTheater::InitStates
   InitType10SaveScreen(g, &Block10(mode)->save_screen);
   ScreenFadesFadeIn(int32_t(*At<i32_be>(kFadeInPasses)), 0, 0, 0, 0);
   ModeType10Block* block = Block10(mode);
@@ -792,16 +774,12 @@ void Leaving10(Guest& g, NextMode* answer, Mode852* mode) {
 }  // namespace
 
 #define SBX_TYPE2_MODES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // A delegate step: r3 the answer, r4 the mode; returns the answer.
 #define SBX_MODE_STEP(name, function)                                 \
-  extern "C" REX_FUNC(name) {                                         \
+  extern "C" GUEST_FUNC(name) {                                       \
     SBX_TYPE2_MODES_FALLBACK(name)                                    \
     const uint32_t answer = ctx.r3.u32;                               \
     function(g, At<NextMode>(answer), At<Mode852>(ctx.r4.u32));       \
@@ -811,7 +789,7 @@ void Leaving10(Guest& g, NextMode* answer, Mode852* mode) {
 // Mode::SlotNThunk: the mode's (r4) vtable slot with the answer (r3) and the
 // mode, as the original's jump.
 #define SBX_MODE_SLOT_THUNK(name, slot)                                  \
-  extern "C" REX_FUNC(name) {                                            \
+  extern "C" GUEST_FUNC(name) {                                          \
     SBX_TYPE2_MODES_FALLBACK(name)                                       \
     const uint32_t answer = ctx.r3.u32, mode = ctx.r4.u32;               \
     const u32_be* vtable = At<u32_be>(*At<u32_be>(mode));                \
@@ -827,19 +805,19 @@ SBX_MODE_SLOT_THUNK(sub_8222D738, 13)
 SBX_MODE_SLOT_THUNK(sub_8222D6F8, 14)
 
 // ModeType2::MachineOf
-extern "C" REX_FUNC(sub_82194B90) {
+extern "C" GUEST_FUNC(sub_82194B90) {
   SBX_TYPE2_MODES_FALLBACK(sub_82194B90)
   ctx.r3.u64 = AddressOf(MachineOf2(At<ModeType2Block>(ctx.r3.u32), ctx.r4.s32));
 }
 
 // ModeType2::MachineOf's case 0 (the hub: the block itself), split off by the
 // recompiler at the jump table's first target.
-extern "C" REX_FUNC(sub_82194BD0) {
+extern "C" GUEST_FUNC(sub_82194BD0) {
   SBX_TYPE2_MODES_FALLBACK(sub_82194BD0)
 }
 
 // ModeType2::Resume (+32 slot 2): the hub's.
-extern "C" REX_FUNC(sub_82194C88) {
+extern "C" GUEST_FUNC(sub_82194C88) {
   SBX_TYPE2_MODES_FALLBACK(sub_82194C88)
   Type2HubResume();
 }
@@ -847,19 +825,19 @@ extern "C" REX_FUNC(sub_82194C88) {
 SBX_MODE_STEP(sub_82194C90, TearDown2)
 
 // ModeType2::AllLoaded
-extern "C" REX_FUNC(sub_82194D00) {
+extern "C" GUEST_FUNC(sub_82194D00) {
   SBX_TYPE2_MODES_FALLBACK(sub_82194D00)
   ctx.r3.u64 = AllLoaded2(At<ModeType2Block>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // ModeType2::FindShown
-extern "C" REX_FUNC(sub_82194DE8) {
+extern "C" GUEST_FUNC(sub_82194DE8) {
   SBX_TYPE2_MODES_FALLBACK(sub_82194DE8)
   FindShown2(At<ModeType2Block>(ctx.r3.u32));
 }
 
 // ModeType2::Init
-extern "C" REX_FUNC(sub_82194E48) {
+extern "C" GUEST_FUNC(sub_82194E48) {
   SBX_TYPE2_MODES_FALLBACK(sub_82194E48)
   InitMode2(g, At<Mode852>(ctx.r3.u32));
 }
@@ -867,13 +845,13 @@ extern "C" REX_FUNC(sub_82194E48) {
 SBX_MODE_STEP(sub_821953B0, AfterLeaveScreen2)
 
 // ModeType2::Interrupt: r3 the mode's +32 member.
-extern "C" REX_FUNC(sub_82195428) {
+extern "C" GUEST_FUNC(sub_82195428) {
   SBX_TYPE2_MODES_FALLBACK(sub_82195428)
   ctx.r3.u64 = Interrupt2(g, Mode852OfMember(ctx.r3.u32)) ? 1 : 0;
 }
 
 // ModeType2::ForceExit: r3 the mode's +32 member, r4 the reason.
-extern "C" REX_FUNC(sub_82195500) {
+extern "C" GUEST_FUNC(sub_82195500) {
   SBX_TYPE2_MODES_FALLBACK(sub_82195500)
   ForceExit2(Mode852OfMember(ctx.r3.u32), ctx.r4.u32);
 }
@@ -885,31 +863,31 @@ SBX_MODE_STEP(sub_82195920, NextMode2)
 SBX_MODE_STEP(sub_82195BD8, Leaving2)
 
 // ModeType5::Resume (+32 slot 2): the location screen told it resumed.
-extern "C" REX_FUNC(sub_8222D6E0) {
+extern "C" GUEST_FUNC(sub_8222D6E0) {
   SBX_TYPE2_MODES_FALLBACK(sub_8222D6E0)
   TheLocationScreen()->resumed = 1;
 }
 
 // ModeType5::FindShown
-extern "C" REX_FUNC(sub_8222D7C0) {
+extern "C" GUEST_FUNC(sub_8222D7C0) {
   SBX_TYPE2_MODES_FALLBACK(sub_8222D7C0)
   FindShown5(At<ModeType5Block>(ctx.r3.u32));
 }
 
 // ModeType5::Init
-extern "C" REX_FUNC(sub_8222D820) {
+extern "C" GUEST_FUNC(sub_8222D820) {
   SBX_TYPE2_MODES_FALLBACK(sub_8222D820)
   InitMode5(g, At<Mode852>(ctx.r3.u32));
 }
 
 // ModeType5::Interrupt
-extern "C" REX_FUNC(sub_8222D988) {
+extern "C" GUEST_FUNC(sub_8222D988) {
   SBX_TYPE2_MODES_FALLBACK(sub_8222D988)
   ctx.r3.u64 = Interrupt5(Mode852OfMember(ctx.r3.u32)) ? 1 : 0;
 }
 
 // ModeType5::ForceExit
-extern "C" REX_FUNC(sub_8222DA18) {
+extern "C" GUEST_FUNC(sub_8222DA18) {
   SBX_TYPE2_MODES_FALLBACK(sub_8222DA18)
   ForceExit5(Mode852OfMember(ctx.r3.u32), ctx.r4.u32);
 }
@@ -921,37 +899,37 @@ SBX_MODE_STEP(sub_8222DDE0, Leaving5)
 SBX_MODE_STEP(sub_8222DF10, NextMode5)
 
 // The type 9 and 10 modes' slot 12: the answer their block holds.
-extern "C" REX_FUNC(sub_82285BE8) {
+extern "C" GUEST_FUNC(sub_82285BE8) {
   SBX_TYPE2_MODES_FALLBACK(sub_82285BE8)
   *At<NextMode>(ctx.r3.u32) = Block10(At<Mode852>(ctx.r4.u32))->next_mode;
 }
 
 // ModeType10::FindShown
-extern "C" REX_FUNC(sub_82285C08) {
+extern "C" GUEST_FUNC(sub_82285C08) {
   SBX_TYPE2_MODES_FALLBACK(sub_82285C08)
   FindShown10(At<ModeType10Block>(ctx.r3.u32));
 }
 
 // ModeType10::Init
-extern "C" REX_FUNC(sub_82285C58) {
+extern "C" GUEST_FUNC(sub_82285C58) {
   SBX_TYPE2_MODES_FALLBACK(sub_82285C58)
   InitMode10(g, At<Mode852>(ctx.r3.u32));
 }
 
 // ModeType10::Interrupt
-extern "C" REX_FUNC(sub_82285D80) {
+extern "C" GUEST_FUNC(sub_82285D80) {
   SBX_TYPE2_MODES_FALLBACK(sub_82285D80)
   ctx.r3.u64 = Interrupt10(Mode852OfMember(ctx.r3.u32)) ? 1 : 0;
 }
 
 // ModeType9::ForceExit and ModeType10::ForceExit: r3 the mode's +32 member, r4 the reason.
-extern "C" REX_FUNC(sub_82285E38) {
+extern "C" GUEST_FUNC(sub_82285E38) {
   SBX_TYPE2_MODES_FALLBACK(sub_82285E38)
   ForceExit9And10(Mode852OfMember(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ModeType10::Resume (+32 slot 2): message 16.
-extern "C" REX_FUNC(sub_82285F28) {
+extern "C" GUEST_FUNC(sub_82285F28) {
   SBX_TYPE2_MODES_FALLBACK(sub_82285F28)
   constexpr uint32_t kResume = 16;
   Queue(Mode852OfMember(ctx.r3.u32), kResume);

@@ -1,4 +1,4 @@
-// Native career progress (--native_career): the item tests the day's end runs,
+// Native career progress: the item tests the day's end runs,
 // the 56-byte entries' tests, the picks, the prize stickers and the items'
 // result tallies.
 
@@ -9,15 +9,20 @@
 
 #include "base/integer_ops.h"
 #include "base/settings.h"
+#include "game/car_registry.h"
+#include "game/c_runtime.h"
 #include "game/career.h"
 #include "game/car_spec.h"
+#include "game/course_scenery.h"
 #include "game/data_tables.h"
 #include "game/guest_types.h"
+#include "game/race_event.h"
+#include "game/race_overlays.h"
 #include "game/race_setup.h"
 #include "game/race_world.h"
 #include "game/save_data.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_career);
 
 namespace {
 
@@ -27,7 +32,6 @@ using guest::Element;
 using guest::Guest;
 using guest::StackFrame;
 
-bool On() { return SBX_GET(native_career); }
 
 }  // namespace
 
@@ -98,7 +102,7 @@ bool ItemsAllWon(Guest& g, SaveData* save) {
   StackFrame frame(g.ctx, 3120);
   const ItemRecord* copy = At<ItemRecord>(frame.Local(80));
   for (int32_t id = 0; id < int32_t(DataTables::kItemCount); id++) {
-    g.Call(sub_8258CB90, copy, DataItem(id), uint32_t(sizeof(ItemRecord)));  // memcpy
+    renderer::Memcpy(g, AddressOf(copy), AddressOf(DataItem(id)), uint32_t(sizeof(ItemRecord)));  // memcpy
     const bool skipped =
         copy->kind == 5 || (copy->kind == 4 && uint16_t(copy->unlock.level) == 4);
     if (!skipped && ResultOf(save, id).wins == 0) {
@@ -203,7 +207,7 @@ int32_t CountItemsWon(Guest& g, SaveData* save, uint32_t frame_at, ItemsCounted 
   const ItemRecord* copy = At<ItemRecord>(frame_at);
   int32_t won = 0;
   for (int32_t id = 0; id < ItemCount(); id++) {
-    g.Call(sub_8258CB90, copy, DataItem(id), uint32_t(sizeof(ItemRecord)));  // memcpy
+    renderer::Memcpy(g, AddressOf(copy), AddressOf(DataItem(id)), uint32_t(sizeof(ItemRecord)));  // memcpy
     if (which == ItemsCounted::kKinds3To5 && copy->kind != 3 && copy->kind != 4 &&
         copy->kind != 5) {
       continue;
@@ -327,7 +331,15 @@ void RewardsGrant(SaveData* save, int32_t notice, uint32_t kind, int32_t arg) {
       SetBitOf(parts, 187);
       SetBitOf(parts, 188);
       break;
-    case 38:  // A car: only a new one is noted.
+    case 38:  // A car: only a new one is noted. An addon car's unlock is kept by key.
+      if (IsAddonCar(arg)) {
+        if (CarUnlocked(save, arg)) {
+          return;
+        }
+        UnlockCar(save, arg);
+        fresh = true;
+        break;
+      }
       if (arg >= 0 && BitOf(&save->car_unlocks, arg)) {
         return;
       }
@@ -477,7 +489,7 @@ namespace {
 // ItemResults::Ref (sub_820F2988, shared, recompiled): the opponent record of
 // an item, built on the caller's frame.
 const RaceOpponent* OpponentRecord(Guest& g, uint32_t out, SaveData* save, int32_t id) {
-  g.Call(sub_820F2988, out, save, id);
+  ItemResultsRef(g, At<RaceOpponent>(out), save, id);
   return At<RaceOpponent>(out);
 }
 
@@ -552,7 +564,7 @@ void ResultRecordFill(ResultRecord* record, RaceData* race) {
 // the race's result filled in first; at most 15 counted.
 void ResultsPush(Guest& g, StatRecords* results, RaceData* race) {
   for (int32_t i = 14; i > 0; i--) {
-    g.Call(sub_8258CB90, ResultAt(results, i), ResultAt(results, i - 1),
+    renderer::Memcpy(g, AddressOf(ResultAt(results, i)), AddressOf(ResultAt(results, i - 1)),
            uint32_t(sizeof(ResultRecord)));  // memcpy
   }
   ResultRecordFill(ResultAt(results, 0), race);
@@ -580,7 +592,7 @@ void DayLogPush(DayLog* log, const SaveStats* stats) {
 // logged, then its records, distance, streaks and day sums cleared.
 void StatsStartDay(Guest& g, SaveStats* stats, bool keep_week) {
   if (!keep_week) {
-    g.Call(sub_8258C950, &stats->week, 0u, uint32_t(sizeof(ResultCounter)));  // memset
+    game::crt::FillMemory(guest::AddressOf(&stats->week), 0u, uint32_t(sizeof(ResultCounter)));  // memset
     stats->unknown_4888[0] = 0.0f;
     stats->unknown_4888[1] = 0.0f;
     stats->unknown_4896 = 0;
@@ -594,7 +606,7 @@ void StatsStartDay(Guest& g, SaveStats* stats, bool keep_week) {
   }
   DayLogPush(&stats->day_log, stats);
   // The day block up to its streaks.
-  g.Call(sub_8258C950, &stats->day_block, 0u, uint32_t(offsetof(DayResults, win_streak)));  // memset
+  game::crt::FillMemory(guest::AddressOf(&stats->day_block), 0u, uint32_t(offsetof(DayResults, win_streak)));  // memset
   stats->distance_4860 = 0.0f;
   stats->day_block.best_streak = 0;
   stats->day_block.win_streak = 0;
@@ -706,7 +718,7 @@ void StatsAddRaceResult(Guest& g, SaveData* save, RaceData* race) {
     }
     if (entry->unknown_3924 == 1) {
       ItemResultsAddWin(g, save, id);
-      g.Call(sub_8258CB90, copy, DataItem(id), uint32_t(sizeof(ItemRecord)));  // memcpy
+      renderer::Memcpy(g, AddressOf(copy), AddressOf(DataItem(id)), uint32_t(sizeof(ItemRecord)));  // memcpy
       if (uint8_t(copy->kind) == 5) {
         stats->unknown_6000 = 1;
       }
@@ -733,7 +745,7 @@ namespace {
 
 // DataTables::Entry56 (sub_821172F8): a 56-byte table's entry.
 const DataEntry56* Entry56(Guest& g, int32_t table, int32_t entry) {
-  return At<DataEntry56>(g.Call(sub_821172F8, table, entry));
+  return DataTableEntry56(table, entry);
 }
 
 }  // namespace
@@ -824,7 +836,7 @@ void UnlockTable0(Guest& g, SaveData* save, Allows allows) {
 // item counts' levels) are granted: kind +4, argument +8.
 void GrantRewards(Guest& g, SaveData* save) {
   for (int32_t n = 0;; n++) {
-    const DataEntry40* reward = At<DataEntry40>(g.Call(sub_82117390, n));  // DataTables::Entry40
+    const DataEntry40* reward = DataTableEntry40(n);  // DataTables::Entry40
     const CareerCondition* conditions = At<CareerCondition>(AddressOf(&reward->unknown_8[2]));
     if (conditions[0].kind == -1) {
       return;
@@ -1141,7 +1153,7 @@ void FillLocationLists(Guest& g, SaveData* save, SetUpEventFrame* frame) {
       while (listed < kListedPerLocation) {
         int32_t pick;
         do {
-          pick = int32_t(g.Call(sub_82290FA8)) % found;  // rand
+          pick = game::Random() % found;  // rand
         } while (*FrameWord(frame->taken, pick) != 0);
         *FrameWord(frame->taken, pick) = 1;
         const FoundEntry* entry = Element<FoundEntry>(
@@ -1184,7 +1196,7 @@ void CareerSetUpEvent(Guest& g, SaveData* save, int32_t mode, int32_t route) {
   save->mode = uint32_t(mode);
   save->unknown_6108 = uint32_t(route);
   save->unknown_6112 = kNoRoute;
-  g.Call(sub_82102330);  // RaceData::Reset
+  game::race_setup::ResetRaceData(g);  // RaceData::Reset
   if (save->day == 1) {
     return;
   }
@@ -1204,61 +1216,58 @@ void CareerSetUpEvent(Guest& g, SaveData* save, int32_t mode, int32_t route) {
   FillLocationLists(g, save, frame);
 
   frame->route_mask[0] = 0xFFFFFFFF;
-  g.Call(sub_821437E8, AddressOf(&parameters->mode), AddressOf(&parameters->route),
-         AddressOf(frame->route_mask));  // Event::Make
+  race_event::Make(g, At<guest::i32_be>(AddressOf(&parameters->mode)),
+                   At<guest::i32_be>(AddressOf(&parameters->route)),
+                   At<guest::i32_be>(AddressOf(frame->route_mask)));  // Event::Make
 }
 
 }  // namespace game
 
 #define SBX_CAREER_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!On()) {                    \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }                               \
+  GUEST_FUNC_PROLOGUE();          \
   Guest g(ctx, base);
 
 using namespace game;
 
 // The item tests: r3 the save (Items::AllWon only).
-extern "C" REX_FUNC(sub_82110AB0) {  // Items::AllWon
+extern "C" GUEST_FUNC(sub_82110AB0) {  // Items::AllWon
   SBX_CAREER_FALLBACK(sub_82110AB0)
   ctx.r3.u64 = ItemsAllWon(g, At<SaveData>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82111710) {  // Items::Level1Kind3Won
+extern "C" GUEST_FUNC(sub_82111710) {  // Items::Level1Kind3Won
   SBX_CAREER_FALLBACK(sub_82111710)
   ctx.r3.u64 = ItemsLevel1Kind3Won() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821117A8) {  // Items::Level2Kind3Won
+extern "C" GUEST_FUNC(sub_821117A8) {  // Items::Level2Kind3Won
   SBX_CAREER_FALLBACK(sub_821117A8)
   ctx.r3.u64 = ItemsLevel2Kind3Won() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82111840) {  // Items::AllLevel1Kind3Won
+extern "C" GUEST_FUNC(sub_82111840) {  // Items::AllLevel1Kind3Won
   SBX_CAREER_FALLBACK(sub_82111840)
   ctx.r3.u64 = ItemsAllLevel1Kind3Won() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821118D0) {  // Items::AllLevel2Kind4Won
+extern "C" GUEST_FUNC(sub_821118D0) {  // Items::AllLevel2Kind4Won
   SBX_CAREER_FALLBACK(sub_821118D0)
   ctx.r3.u64 = ItemsAllLevel2Kind4Won() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82111960) {  // Items::AllLevel3Kind4Won
+extern "C" GUEST_FUNC(sub_82111960) {  // Items::AllLevel3Kind4Won
   SBX_CAREER_FALLBACK(sub_82111960)
   ctx.r3.u64 = ItemsAllLevel3Kind4Won() ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821119F0) {  // Items::AllKind5Won
+extern "C" GUEST_FUNC(sub_821119F0) {  // Items::AllKind5Won
   SBX_CAREER_FALLBACK(sub_821119F0)
   ctx.r3.u64 = ItemsAllKind5Won() ? 1 : 0;
 }
 
 // Entry56::Allows: r3 the entry, r4 the mode, r5 the route, r6 the stage, r7
 // nonzero to test the route.
-extern "C" REX_FUNC(sub_82111B38) {
+extern "C" GUEST_FUNC(sub_82111B38) {
   SBX_CAREER_FALLBACK(sub_82111B38)
   ctx.r3.u64 = Entry56Allows(At<DataEntry56>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32, ctx.r6.s32,
                              ctx.r7.u32 != 0)
@@ -1268,7 +1277,7 @@ extern "C" REX_FUNC(sub_82111B38) {
 
 // Pick::IsSpecial: the 20-byte pick by value: its first word and first entry
 // in r3, its second entry in r4, its last word in r5's upper half.
-extern "C" REX_FUNC(sub_82111538) {
+extern "C" GUEST_FUNC(sub_82111538) {
   SBX_CAREER_FALLBACK(sub_82111538)
   SaveEntry first{};
   SaveEntry second{};
@@ -1279,137 +1288,137 @@ extern "C" REX_FUNC(sub_82111538) {
   ctx.r3.u64 = PickIsSpecial(first, second) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821103D8) {  // Car::SpecValue: r3 the car
+extern "C" GUEST_FUNC(sub_821103D8) {  // Car::SpecValue: r3 the car
   SBX_CAREER_FALLBACK(sub_821103D8)
   ctx.r3.u64 = CarSpecValue(At<Car>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820CC228) {  // Decal::IsPrizeSticker
+extern "C" GUEST_FUNC(sub_820CC228) {  // Decal::IsPrizeSticker
   SBX_CAREER_FALLBACK(sub_820CC228)
   ctx.r3.u64 = IsPrizeSticker(At<Decal>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Decals::At: r3 the decals, r4 the group, r5 the slot.
-extern "C" REX_FUNC(sub_820CC448) {
+extern "C" GUEST_FUNC(sub_820CC448) {
   SBX_CAREER_FALLBACK(sub_820CC448)
   ctx.r3.u64 = AddressOf(DecalAt(At<Decal>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32));
 }
 
 // Decals::At for group 0 (r4 unread).
-extern "C" REX_FUNC(sub_820CC478) {
+extern "C" GUEST_FUNC(sub_820CC478) {
   SBX_CAREER_FALLBACK(sub_820CC478)
   ctx.r3.u64 = AddressOf(DecalAt(At<Decal>(ctx.r3.u32), 0, ctx.r5.s32));
 }
 
 // Decals::CountPrizeStickers: r4 the slot, -1 for all.
-extern "C" REX_FUNC(sub_820CC520) {
+extern "C" GUEST_FUNC(sub_820CC520) {
   SBX_CAREER_FALLBACK(sub_820CC520)
   ctx.r3.s64 = CountPrizeStickers(At<Decal>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // The items' tallies: r3 the save, r4 the item.
-extern "C" REX_FUNC(sub_82114BD8) {  // ItemResults::AddOutcome3
+extern "C" GUEST_FUNC(sub_82114BD8) {  // ItemResults::AddOutcome3
   SBX_CAREER_FALLBACK(sub_82114BD8)
   ItemResultsAddOutcome3(g, At<SaveData>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82114C68) {  // ItemResults::AddLoss
+extern "C" GUEST_FUNC(sub_82114C68) {  // ItemResults::AddLoss
   SBX_CAREER_FALLBACK(sub_82114C68)
   ItemResultsAddLoss(g, At<SaveData>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82114CF8) {  // ItemResults::AddWin
+extern "C" GUEST_FUNC(sub_82114CF8) {  // ItemResults::AddWin
   SBX_CAREER_FALLBACK(sub_82114CF8)
   ItemResultsAddWin(g, At<SaveData>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // Results::AllCourseVariantAre: r3 the records, r4 the variant.
-extern "C" REX_FUNC(sub_821106C0) {
+extern "C" GUEST_FUNC(sub_821106C0) {
   SBX_CAREER_FALLBACK(sub_821106C0)
   ctx.r3.u64 = ResultsAllCourseVariantAre(At<StatRecords>(ctx.r3.u32), ctx.r4.s32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821107C0) {  // ResultRecord::Fill: r3 the record, r4 the race data
+extern "C" GUEST_FUNC(sub_821107C0) {  // ResultRecord::Fill: r3 the record, r4 the race data
   SBX_CAREER_FALLBACK(sub_821107C0)
   ResultRecordFill(At<ResultRecord>(ctx.r3.u32), At<RaceData>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82111F58) {  // Results::Push: r3 the records, r4 the race data
+extern "C" GUEST_FUNC(sub_82111F58) {  // Results::Push: r3 the records, r4 the race data
   SBX_CAREER_FALLBACK(sub_82111F58)
   ResultsPush(g, At<StatRecords>(ctx.r3.u32), At<RaceData>(ctx.r4.u32));
 }
 
 // DayLog::Push: r3 the log, r4 the stats' day block (+24).
-extern "C" REX_FUNC(sub_82111FB8) {
+extern "C" GUEST_FUNC(sub_82111FB8) {
   SBX_CAREER_FALLBACK(sub_82111FB8)
   DayLogPush(At<DayLog>(ctx.r3.u32),
              At<SaveStats>(ctx.r4.u32 - uint32_t(offsetof(SaveStats, day_block))));
 }
 
-extern "C" REX_FUNC(sub_82112018) {  // Stats::StartDay: r3 the stats, r4 nonzero keeps the week
+extern "C" GUEST_FUNC(sub_82112018) {  // Stats::StartDay: r3 the stats, r4 nonzero keeps the week
   SBX_CAREER_FALLBACK(sub_82112018)
   StatsStartDay(g, At<SaveStats>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_821139E8) {  // Stats::CloseDay: r3 the stats
+extern "C" GUEST_FUNC(sub_821139E8) {  // Stats::CloseDay: r3 the stats
   SBX_CAREER_FALLBACK(sub_821139E8)
   StatsCloseDay(g, At<SaveStats>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82115310) {  // Stats::AddRaceResult: r3 the save, r4 the race data
+extern "C" GUEST_FUNC(sub_82115310) {  // Stats::AddRaceResult: r3 the save, r4 the race data
   SBX_CAREER_FALLBACK(sub_82115310)
   StatsAddRaceResult(g, At<SaveData>(ctx.r3.u32), At<RaceData>(ctx.r4.u32));
 }
 
 // Condition::Test: r3 the condition, r4 the source, r5 the stage bits.
-extern "C" REX_FUNC(sub_82112AA0) {
+extern "C" GUEST_FUNC(sub_82112AA0) {
   SBX_CAREER_FALLBACK(sub_82112AA0)
   ctx.r3.u64 = CareerConditionMet(g, At<CareerCondition>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32) ? 1 : 0;
 }
 
 // Rewards::Grant: r3 the save, r4 the notice's entry, r5 the kind, r6 the
 // argument.
-extern "C" REX_FUNC(sub_82114D88) {
+extern "C" GUEST_FUNC(sub_82114D88) {
   SBX_CAREER_FALLBACK(sub_82114D88)
   RewardsGrant(At<SaveData>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_82111650) {  // Career::AddRivalWin: r3 the save, r4 the item
+extern "C" GUEST_FUNC(sub_82111650) {  // Career::AddRivalWin: r3 the save, r4 the item
   SBX_CAREER_FALLBACK(sub_82111650)
   CareerAddRivalWin(At<SaveData>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82115E40) {  // Career::PickFromCar: r3 the save
+extern "C" GUEST_FUNC(sub_82115E40) {  // Career::PickFromCar: r3 the save
   SBX_CAREER_FALLBACK(sub_82115E40)
   CareerPickFromCar(At<SaveData>(ctx.r3.u32));
 }
 
 // Progress::TablesDoneAtLeast: r3 the save, r4 the percent.
-extern "C" REX_FUNC(sub_82110B58) {
+extern "C" GUEST_FUNC(sub_82110B58) {
   SBX_CAREER_FALLBACK(sub_82110B58)
   ctx.r3.u64 = ProgressTablesDoneAtLeast(g, At<SaveData>(ctx.r3.u32), ctx.r4.s32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82116C58) {  // Career::NextDay: r3 the save
+extern "C" GUEST_FUNC(sub_82116C58) {  // Career::NextDay: r3 the save
   SBX_CAREER_FALLBACK(sub_82116C58)
   CareerNextDay(g, At<SaveData>(ctx.r3.u32));
 }
 
 // Progress::CheckUnlocks: r3 the save; returns 0.
-extern "C" REX_FUNC(sub_82116418) {
+extern "C" GUEST_FUNC(sub_82116418) {
   SBX_CAREER_FALLBACK(sub_82116418)
   ProgressCheckUnlocks(g, At<SaveData>(ctx.r3.u32));
   ctx.r3.u64 = 0;
 }
 
 // Progress::AfterRace: r3 the save; returns the event (-1 none).
-extern "C" REX_FUNC(sub_821166F0) {
+extern "C" GUEST_FUNC(sub_821166F0) {
   SBX_CAREER_FALLBACK(sub_821166F0)
   ctx.r3.s64 = ProgressAfterRace(g, At<SaveData>(ctx.r3.u32));
 }
 
 // Career::SetUpEvent: r3 the save, r4 the mode, r5 the route.
-extern "C" REX_FUNC(sub_821143B8) {
+extern "C" GUEST_FUNC(sub_821143B8) {
   SBX_CAREER_FALLBACK(sub_821143B8)
   CareerSetUpEvent(g, At<SaveData>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }

@@ -2,9 +2,14 @@
 
 #include "guest.h"
 
+namespace guest {
+struct Guest;
+}
+
 namespace renderer {
 
-// DrawIndexedVertices (sub_825A3ED0), without its GPU packets in exclusive mode.
-void DrawPackets_IndexedDraw(PPCContext& ctx, uint8_t* base);
+// The command segment ended when full (GpuLink::EndSegment, sub_8229C8D8, the
+// kick): the command write position back.
+uint32_t EndCommandSegment(guest::Guest& g, uint32_t device);
 
 }  // namespace renderer

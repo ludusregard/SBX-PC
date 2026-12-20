@@ -1,9 +1,0 @@
-# Facts the reach check can't see in the code. One per line, tab-separated:
-#   data	<address>	<reason>   A data word (or object) native or recompiled code reads but never
-#                                calls through: its code pointers aren't followed.
-# Each line says where the fact comes from.
-data	82064308	XHV chat processing mode word: passed to the voice engine and compared, never called (V1, game/voice.cpp)
-data	8206430C	XHV loopback processing mode word: as above (V1)
-data	82628848	the render states' table {getter, setter, default} (D10, renderer/device_create.cpp SetDefaultStates): every setter is native (overridden); the getters are copied into the device and nothing reads them back (no GetRenderState)
-data	82628CD8	the sampler states' table: as the render states' (every setter native, the getters never read)
-data	82016B24	the capture recorder's vtable (D11, renderer/device_present.cpp): called only at slots 4, 9, 10 (its `reach: slots` marker); slot 4 (sub_822B26F0, the destructor) only stores it back, and none of the recorder's functions calls through it

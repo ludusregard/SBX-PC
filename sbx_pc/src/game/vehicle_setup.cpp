@@ -1,4 +1,4 @@
-// The vehicle's set-ups (--native_car_physics): the car data from a car and
+// The vehicle's set-ups: the car data from a car and
 // the vehicle's physics body, box and gearing.
 //
 // Every tick runs on these numbers, so every float step is the original's, in
@@ -11,14 +11,19 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/physics.h"
 #include "game/race_setup.h"
+#include "game/vehicle.h"
+#include "game/vehicle_accessors.h"
+#include "renderer/buffers.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_car_physics);
 
 namespace {
 
@@ -52,7 +57,6 @@ using guest::i32_be;
 using guest::u32_be;
 using u64_be = guest::be<uint64_t>;
 
-bool On() { return SBX_GET(native_car_physics); }
 
 // --- Helpers ---
 
@@ -72,46 +76,37 @@ float Clamp01(float v) {
   return v > 1.0f ? 1.0f : v;
 }
 
-// Flush to zero off after a recompiled call, as the original sets it.
+// Flush to zero off after a call, as the original sets it.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
-
-template <typename... Args>
-uint32_t Call(Guest& g, Guest::Function* function, Args... args) {
-  const uint32_t r3 = g.Call(function, args...);
-  Scalar(g);
-  return r3;
-}
 
 double FloatResult(Guest& g) { return g.ctx.f1.f64; }
 
-template <typename... Args>
-double CallFloat(Guest& g, Guest::Function* function, Args... args) {
-  Call(g, function, args...);
-  return FloatResult(g);
-}
-
-// Float arguments go in f1 and f2 as doubles.
-template <typename... Args>
-uint32_t CallWithFloat(Guest& g, Guest::Function* function, double f1, Args... args) {
+// A float function: `f1` in f1, its result left in f1 and flush to zero off
+// after, as the original's calls.
+template <typename Run>
+double FloatCall(Guest& g, double f1, Run run) {
   g.ctx.f1.f64 = f1;
-  return Call(g, function, args...);
-}
-template <typename... Args>
-double CallF(Guest& g, Guest::Function* function, double f1, Args... args) {
-  CallWithFloat(g, function, f1, args...);
-  return FloatResult(g);
-}
-template <typename... Args>
-double CallF2(Guest& g, Guest::Function* function, double f1, double f2, Args... args) {
-  g.ctx.f2.f64 = f2;
-  return CallF(g, function, f1, args...);
+  g.ctx.f1.f64 = run(f1);
+  Scalar(g);
+  return g.ctx.f1.f64;
 }
 
-double Sin(Guest& g, float angle) { return CallF(g, sub_8258E140, double(angle)); }  // sin
-double Cos(Guest& g, float angle) { return CallF(g, sub_8258E218, double(angle)); }  // cos
+double Sin(Guest& g, float angle) {
+  g.ctx.f1.f64 = double(angle);
+  g.ctx.f1.f64 = game::crt::Sin(g, g.ctx.f1.f64);
+  Scalar(g);
+  return FloatResult(g);
+}
+double Cos(Guest& g, float angle) {
+  g.ctx.f1.f64 = double(angle);
+  g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);
+  Scalar(g);
+  return FloatResult(g);
+}
 
 void VectorCopy(Guest& g, Vector* to, const Vector* from) {
-  Call(g, sub_82291B20, to, from);  // Vec4::Copy
+  game::Vec4Copy(to, from);  // Vec4::Copy
+  Scalar(g);
 }
 
 VehicleDynamics& View(VehicleDynamics* d) { return *reinterpret_cast<VehicleDynamics*>(d); }
@@ -128,7 +123,9 @@ float SettingOffset(const CarSettings& settings, int index) {
 
 // Vehicle::GetRecord1888 (sub_820C4360): the car's spec block 2.
 SpecBlock2* SpecBlock2Of(Guest& g, Car& car) {
-  return At<SpecBlock2>(Call(g, sub_820C4360, &car));  // Car::Record1888
+  SpecBlock2* spec = game::CarSpecSheet(&car);  // Car::Record1888
+  Scalar(g);
+  return spec;
 }
 
 constexpr float kDegreesToRadians = 0.0174532924f;
@@ -228,7 +225,8 @@ struct DeriveTemporaries {
 
 // A quaternion about kWheelAxis.
 void CamberRotation(Guest& g, Vector* out, Vector* rotation, float angle) {
-  CallF(g, sub_822918A8, double(angle), rotation, kWheelAxis);  // Quaternion::FromAxisAngle
+  game::QuaternionFromAxisAngle(g, rotation, At<Vector>(kWheelAxis), double(angle));  // Quaternion::FromAxisAngle
+  Scalar(g);
   *out = *rotation;
 }
 
@@ -287,7 +285,8 @@ void SetUpWheels(Guest& g, CarData& data, DeriveTemporaries* t, float front_camb
 
 // Per axis.
 void EffectiveMassAt(Guest& g, uint32_t body, f32_be* out, Vector* point) {
-  Call(g, sub_820B68D8, body, out, point);  // RigidBody::EffectiveMassAt
+  game::RigidBodyEffectiveMassAt(g, At<RigidBody>(body), out, point);  // RigidBody::EffectiveMassAt
+  Scalar(g);
 }
 
 void Derive(Guest& g, CarData& data) {
@@ -322,10 +321,15 @@ void Derive(Guest& g, CarData& data) {
   // The wheels' center plus the center of mass offset.
   VectorCopy(g, &data.wheels_center, &wheels[0].point);
   for (int i = 1; i < 4; i++) {
-    Call(g, sub_82291DF8, &data.wheels_center, &wheels[i].point);  // Vec3::AddTo
+    game::Vec3AddTo(g, &data.wheels_center, &wheels[i].point);  // Vec3::AddTo
+    Scalar(g);
   }
-  CallF(g, sub_82291D70, double(0.25f), &data.wheels_center);  // Vec3::Scale
-  Call(g, sub_82291DF8, &data.wheels_center, &data.center_of_mass_offset);  // Vec3::AddTo
+  FloatCall(g, double(0.25f), [&](double scale) {  // Vec3::Scale
+    game::vec::ScaleBy(data.wheels_center, scale);
+    return scale;
+  });
+  game::Vec3AddTo(g, &data.wheels_center, &data.center_of_mass_offset);  // Vec3::AddTo
+  Scalar(g);
 
   const float total_mass = MulAdd(rear.wheel_mass + front.wheel_mass, 2.0f, data.mass);
   const float front_track = std::fabs(wheels[0].point.z - wheels[1].point.z);
@@ -383,14 +387,22 @@ void Derive(Guest& g, CarData& data) {
   t->rear_mount.w = 0.0f;
   t->front_mount.w = 0.0f;
   VectorCopy(g, &t->center_to_front_unit, &t->center_to_front);
-  Call(g, sub_82291CD8, &t->center_to_front_unit);  // Vec3::NormalizeSelf
+  game::Vec3NormalizeSelf(g, &t->center_to_front_unit);  // Vec3::NormalizeSelf
+  Scalar(g);
   VectorCopy(g, &t->wheelbase_line, &t->axle_line);
-  Call(g, sub_82291CD8, &t->wheelbase_line);  // Vec3::NormalizeSelf
-  const double along = CallFloat(g, sub_82292048, &t->center_to_front, &t->wheelbase_line);  // Vec3::Dot
-  const uint32_t scaled =
-      CallWithFloat(g, sub_82291EB0, along, &t->along, nullptr, &t->wheelbase_line);  // Vec3::ScaledFrom
-  const uint32_t across = Call(g, sub_82291D20, &t->across, scaled, &t->center_to_front);  // Vec3::Difference
-  VectorCopy(g, &t->roll_line, At<Vector>(across));
+  game::Vec3NormalizeSelf(g, &t->wheelbase_line);  // Vec3::NormalizeSelf
+  Scalar(g);
+  const double along = FloatCall(g, g.ctx.f1.f64, [&](double) {  // Vec3::Dot
+    return double(game::vec::Dot(t->center_to_front, t->wheelbase_line));
+  });
+  FloatCall(g, along, [&](double scale) {  // Vec3::ScaledFrom
+    game::vec::Scaled(t->along, t->wheelbase_line, scale);
+    return scale;
+  });
+  const uint32_t scaled = AddressOf(&t->along);
+  const Vector* across = game::Vec3Difference(g, &t->across, At<Vector>(scaled), &t->center_to_front);  // Vec3::Difference
+  Scalar(g);
+  VectorCopy(g, &t->roll_line, across);
   data.roll_axis.x = t->roll_line.x;
   data.roll_axis.y = -t->roll_line.y;
   VectorCopy(g, &data.center_of_mass, &data.wheels_center);
@@ -398,11 +410,18 @@ void Derive(Guest& g, CarData& data) {
 
   // A rigid body set up as the car's, to measure the effective masses.
   const uint32_t body = AddressOf(t->body);
-  Call(g, sub_820B77C8, body);  // RigidBody::RigidBody
-  Call(g, sub_820B7670, body);  // RigidBody::Reset
-  CallF(g, sub_820B6530, double(float(data.mass)), body);  // RigidBody::SetMass
-  Call(g, sub_820B7120, body, &data.inertia);  // RigidBody::SetInertia
-  Call(g, sub_820B6670, body, &data.center_of_mass);  // RigidBody::SetCenterOfMass
+  game::RigidBodyConstruct(g, At<RigidBody>(body));  // RigidBody::RigidBody
+  Scalar(g);
+  game::RigidBodyReset(g, At<RigidBody>(body));  // RigidBody::Reset
+  Scalar(g);
+  FloatCall(g, double(float(data.mass)), [&](double mass) {  // RigidBody::SetMass
+    game::RigidBodySetMass(g, At<RigidBody>(body), mass);
+    return g.ctx.f1.f64;
+  });
+  game::RigidBodySetInertia(g, At<RigidBody>(body), &data.inertia);  // RigidBody::SetInertia
+  Scalar(g);
+  game::RigidBodySetCenterOfMass(g, At<RigidBody>(body), &data.center_of_mass);  // RigidBody::SetCenterOfMass
+  Scalar(g);
   t->front_x = Vector{front.position.x, 0.0f, 0.0f, 0.0f};
   t->rear_x = Vector{rear.position.x, 0.0f, 0.0f, 0.0f};
   EffectiveMassAt(g, body, front.effective_masses, &t->front_x);
@@ -426,13 +445,17 @@ void Derive(Guest& g, CarData& data) {
   rear_suspension.load = rear.weight;
   const float front_spring = data.front_spring * kSpringScale;
   front_suspension.spring = front_spring;
-  const double front_damping = CallF(g, sub_82290FD0, double(front_spring * front_mass * 4.0f));  // sqrtf
+  const double front_damping = FloatCall(g, double(front_spring * front_mass * 4.0f), [](double x) {
+    return double(game::vec::Sqrt(x));
+  });  // sqrtf
   const float rear_spring = data.rear_spring * kSpringScale;
   front_suspension.damping_bump = Product(data.front_damping_bump, front_damping);
   front_suspension.damping_rebound = Product(data.front_damping_rebound, front_damping);
   front_suspension.anti_roll = data.front_anti_roll * kSpringScale;
   rear_suspension.spring = rear_spring;
-  const double rear_damping = CallF(g, sub_82290FD0, double(rear_spring * rear_mass * 4.0f));  // sqrtf
+  const double rear_damping = FloatCall(g, double(rear_spring * rear_mass * 4.0f), [](double x) {
+    return double(game::vec::Sqrt(x));
+  });  // sqrtf
   rear_suspension.anti_roll = data.rear_anti_roll * kSpringScale;
   front_suspension.spring_rate = front_suspension.spring;
   rear_suspension.damping_bump = Product(data.rear_damping_bump, rear_damping);
@@ -814,7 +837,8 @@ void TuneAero(Guest& g, ApplyTuningFrame& frame, CarData& data, Car& car, const 
   // The kit's record, copied over the frame's last table.
   AeroPart36& kit = frame.kit;
   const bool has_kit = tuning.aero_levels[10] != 0;
-  Call(g, sub_8258CB90, &kit, &tuning.body_kits[has_kit ? 1 : 0], 36);  // memcpy
+  renderer::Memcpy(g, AddressOf(&kit), AddressOf(&tuning.body_kits[has_kit ? 1 : 0]), 36);  // memcpy
+  Scalar(g);
   const AeroPart* parts = tuning.aero_parts;
   if (!has_kit) {
     AddAeroPart(data, parts[0], mass, true);
@@ -934,7 +958,8 @@ void ApplyTuning(Guest& g, CarData& data, Car& car, const SetupKept& kept) {
 
   CarSetup& tuning = Tuning(car);
   const SpecBlock2& spec2 = *SpecBlock2Of(g, car);
-  const int32_t stage = int32_t(Call(g, sub_822B8A90, &car.setup));  // Object::WordAt8
+  const int32_t stage = int32_t(game::WordAt8(AddressOf(&car.setup)));  // Object::WordAt8
+  Scalar(g);
   const float torque = data.torque;
   const bool turbo = spec2.turbo != 0;
   MassChange mass;
@@ -989,7 +1014,11 @@ void ApplyTuning(Guest& g, CarData& data, Car& car, const SetupKept& kept) {
 // pow(2^0.2, offset).
 float DamperFactor(Guest& g, const CarSettings& settings, int index) {
   constexpr double kDamperStep = 1.148698329925537;
-  return float(CallF2(g, sub_8258E778, kDamperStep, double(SettingOffset(settings, index))));  // pow
+  g.ctx.f1.f64 = kDamperStep;
+  g.ctx.f2.f64 = double(SettingOffset(settings, index));
+  g.ctx.f1.f64 = game::crt::Pow(g, g.ctx.f1.f64, g.ctx.f2.f64);  // pow
+  Scalar(g);
+  return float(FloatResult(g));
 }
 
 // Each at most 1.0.
@@ -1097,11 +1126,11 @@ void ApplySettings(Guest& g, CarData& data, Car& car, const SpecBlock2& spec2,
   }
 
   // Toe is an angle from the offset over the wheel's size.
-  const double front_toe = CallF(g, sub_8258DA08, double(offset(kFrontToe) * 0.5f /
-                                                         (front.radius * kToeScale)));  // asin
+  const double front_toe = FloatCall(g, double(offset(kFrontToe) * 0.5f / (front.radius * kToeScale)),
+                                   [&](double x) { return game::crt::ArcSin(g, x); });  // asin
   front.toe = MulAdd(float(front_toe), kRadiansToDegrees, front.toe);
-  const double rear_toe = CallF(g, sub_8258DA08, double(offset(kRearToe) * 0.5f /
-                                                        (rear.radius * kToeScale)));  // asin
+  const double rear_toe = FloatCall(g, double(offset(kRearToe) * 0.5f / (rear.radius * kToeScale)),
+                                  [&](double x) { return game::crt::ArcSin(g, x); });  // asin
   rear.toe = MulAdd(float(rear_toe), kRadiansToDegrees, rear.toe);
   const float front_angle = front.camber_angle;
   const float rear_angle = rear.camber_angle;
@@ -1514,8 +1543,9 @@ void Reset(Guest& g, VehicleDynamics& v) {
   v.ground_up.z = 0.0f;
   VectorCopy(g, &v.ground_forward, zero);
   VectorCopy(g, &v.ground_side, zero);
-  Call(g, sub_82291120, &v.ground_matrix);  // Matrix::SetIdentity
-  Call(g, sub_82291120, &v.body_matrix);    // Matrix::SetIdentity
+  game::MatrixSetIdentity(&v.ground_matrix);  // Matrix::SetIdentity
+  game::MatrixSetIdentity(&v.body_matrix);    // Matrix::SetIdentity
+  Scalar(g);
 
   v.car_data = nullptr;
   v.steering_by_speed = 0;
@@ -1528,19 +1558,22 @@ void Reset(Guest& g, VehicleDynamics& v) {
   VectorCopy(g, &v.ground_velocity, zero);
   VectorCopy(g, &v.unknown_400, zero);
 
-  Call(g, sub_8258C950, v.wheels, 0, 1472);  // memset
-  Call(g, sub_8258C950, &v.axles[0], 0, 128);  // memset
-  Call(g, sub_8258C950, &v.axles[1], 0, 128);  // memset
+  game::crt::FillMemory(guest::AddressOf(v.wheels), 0, 1472);  // memset
+  game::crt::FillMemory(guest::AddressOf(&v.axles[0]), 0, 128);  // memset
+  game::crt::FillMemory(guest::AddressOf(&v.axles[1]), 0, 128);  // memset
+  Scalar(g);
   for (int w = 0; w < 4; w++) {
     v.wheel_axles[w] = nullptr;
     v.wheel_axle_data[w] = nullptr;
     v.wheels_by_load[w] = 0;
-    CallF(g, sub_822918A8, 1.0, &v.wheels[w].rotation, kWheelAxis);  // Quaternion::FromAxisAngle
+    game::QuaternionFromAxisAngle(g, &v.wheels[w].rotation, At<Vector>(kWheelAxis), 1.0);  // Quaternion::FromAxisAngle
+    Scalar(g);
   }
   v.driven_axle_spin = 0.0f;
   v.engine_spin = 0.0f;
   v.engine_spin_previous = 0.0f;
-  Call(g, sub_8258C950, &v.unknown_2204, 0, 144);  // memset
+  game::crt::FillMemory(guest::AddressOf(&v.unknown_2204), 0, 144);  // memset
+  Scalar(g);
 
   constexpr float kStepLength = 0.0166666675f;  // 1/60 s.
   constexpr float kStepRate = 60.0f;
@@ -1592,7 +1625,8 @@ void Reset(Guest& g, VehicleDynamics& v) {
   v.unknown_2524 = 0;
   VectorCopy(g, &v.unknown_axis, At<Vector>(kWheelAxis));
   // The wheels' and the body's force sums.
-  Call(g, sub_8258C950, v.wheel_forces, 0, 80);  // memset
+  game::crt::FillMemory(guest::AddressOf(v.wheel_forces), 0, 80);  // memset
+  Scalar(g);
 
   v.grip_blend = 0.0f;
   v.unknown_2624 = 1;
@@ -1667,7 +1701,8 @@ void Reset(Guest& g, VehicleDynamics& v) {
                              {0.0f, 1.0f, 0.0f, 0.0f},
                              {0.0f, 0.0f, 1.0f, 0.0f},
                              {0.0f, 0.0f, 0.0f, 1.0f}};
-    Call(g, sub_8258CB90, matrix, identity.get(), 64);  // memcpy
+    renderer::Memcpy(g, AddressOf(matrix), AddressOf(identity.get()), 64);  // memcpy
+    Scalar(g);
   }
   v.engine_shake = 0.0f;
   v.engine_shake_count = 0;
@@ -1699,9 +1734,10 @@ void PlaceWheelMounts(Guest& g, VehicleDynamics& v, SyncTemporaries* t, bool wit
     t->mounts[w].z = offset;
   }
   for (int w = 0; w < 4; w++) {
-    const uint32_t placed = Call(g, sub_82291330, &t->transformed, &v.body_matrix,
-                                 &t->mounts[w]);  // Matrix::TransformPoint
-    VectorCopy(g, &t->placed[w], At<Vector>(placed));
+    const Vector* placed = game::MatrixTransformPoint(g, &t->transformed, &v.body_matrix,
+                                                      &t->mounts[w]);  // Matrix::TransformPoint
+    Scalar(g);
+    VectorCopy(g, &t->placed[w], placed);
   }
   for (int w = 0; w < 4; w++) {
     VectorCopy(g, &(v.wheels[w].*out), &t->placed[w]);
@@ -1712,9 +1748,14 @@ void SyncAxle(Guest& g, VehicleDynamics& v, SyncTemporaries* t, int axle) {
   Wheel& left = v.wheels[2 * axle];
   Wheel& right = v.wheels[2 * axle + 1];
   v.axles[axle].track = left.lateral_offset - right.lateral_offset;
-  const uint32_t sum = Call(g, sub_82291CE0, &t->back, &left.mount_point,
-                            &right.mount_point);  // Vec3::Sum
-  const uint32_t half = CallWithFloat(g, sub_82291E70, double(0.5f), &t->position, sum);  // Vec3::Scaled
+  const Vector* sum = game::Vec3Sum(g, &t->back, &left.mount_point,
+                                    &right.mount_point);  // Vec3::Sum
+  Scalar(g);
+  FloatCall(g, double(0.5f), [&](double scale) {  // Vec3::Scaled
+    game::vec::Scaled(t->position, *sum, scale);
+    return scale;
+  });
+  const uint32_t half = AddressOf(&t->position);
   VectorCopy(g, &v.axles[axle].mounts_midpoint, At<Vector>(half));
 }
 
@@ -1722,15 +1763,17 @@ void SyncFromBody(Guest& g, VehicleDynamics& v) {
   GuestFrame<SyncTemporaries> t(g);
   RigidBody* body = v.body;
   for (int row = 0; row < 3; row++) {
-    const Matrix& matrix = *At<Matrix>(Call(g, sub_820B67D0, body));  // RigidBody::Matrix
+    const Matrix& matrix = *RigidBodyMatrix(body);  // RigidBody::Matrix
+    Scalar(g);
     const Vector& axis = row == 0 ? matrix.right : row == 1 ? matrix.up : matrix.forward;
     t->rows[row] = Vector{axis.x, axis.y, axis.z, 0.0f};
     VectorCopy(g, &v.body_rows[row], &t->rows[row]);
   }
-  v.speed = *At<f32_be>(Call(g, sub_820B6728, body));  // RigidBody::Speed
-  VectorCopy(g, &v.angular_velocity,
-             At<Vector>(Call(g, sub_820B67E8, body)));  // RigidBody::AngularVelocity
-  Call(g, sub_820AFA60, &v.body_matrix, Call(g, sub_820B67D0, body));  // Matrix::CopyRows
+  v.speed = game::RigidBodyField160(body)->x;  // RigidBody::Speed
+  Scalar(g);
+  VectorCopy(g, &v.angular_velocity, &body->angular_velocity);
+  game::MatrixCopy(&v.body_matrix, RigidBodyMatrix(body));  // Matrix::CopyRows
+  Scalar(g);
   for (int w = 0; w < 4; w++) {
     t->mounts[w].w = 0.0f;
     t->placed[w].w = 0.0f;
@@ -1742,11 +1785,13 @@ void SyncFromBody(Guest& g, VehicleDynamics& v) {
 
   // The draw matrix: matrix_3248 about the body's position.
   t->position = Vector{0.0f, 0.0f, 0.0f, 1.0f};
-  t->position = *At<Vector>(Call(g, sub_82249148, body));  // RigidBody::Position
+  t->position = *game::RigidBodyPosition(body);  // RigidBody::Position
+  Scalar(g);
   t->back = Vector{-t->position.x, -t->position.y, -t->position.z, -t->position.w};
   game::MatrixMultiplyTranslation(g, &v.matrix_3312, &v.body_matrix, &t->back);
   Scalar(g);
-  Call(g, sub_8209BE70, &v.matrix_3312, &v.matrix_3312, &v.matrix_3248);  // Matrix::Multiply
+  game::MatrixMultiply(g, &v.matrix_3312, &v.matrix_3312, &v.matrix_3248);  // Matrix::Multiply
+  Scalar(g);
   game::MatrixMultiplyTranslation(g, &v.matrix_3312, &v.matrix_3312, &t->position);
   Scalar(g);
   reinterpret_cast<game::RigidBody*>(v.body.get())->draw_matrix = AddressOf(&v.matrix_3312);
@@ -1780,7 +1825,8 @@ void SetUpGearing(Guest& g, VehicleDynamics& v, VehicleDynamics* d) {
     v.driven_wheel_inertia = inertia;
   }
   v.engine_inertia = data.unknown_1540 * data.final_drive_copy * data.final_drive_copy;
-  Call(g, sub_820B3B28, d);  // Vehicle::SetGearValues
+  game::VehicleSetGearValues(d);  // Vehicle::SetGearValues
+  Scalar(g);
 
   const float rev_limit = data.rev_limit_normalized;
   const float inverse_radius = 1.0f / v.driven_wheel_radius;
@@ -1806,9 +1852,9 @@ void SetUpGearing(Guest& g, VehicleDynamics& v, VehicleDynamics* d) {
           *guest::Element<f32_be>(speeds, gear) = wheel_spin;
           break;
         }
-        const double torque = CallF(g, sub_820AFFB0, double(engine), d);  // Vehicle::EngineTorque
+        const double torque = FloatCall(g, double(engine), [&](double rpm) { return double(game::VehicleEngineTorque(*d, float(rpm))); });  // Vehicle::EngineTorque
         const double next_torque =
-            CallF(g, sub_820AFFB0, double(rpm * next_ratio), d);  // Vehicle::EngineTorque
+            FloatCall(g, double(rpm * next_ratio), [&](double rpm) { return double(game::VehicleEngineTorque(*d, float(rpm))); });  // Vehicle::EngineTorque
         const float next = Product(next_pull, next_torque) * next_ratio * kNextGearPull;
         const float now = Product(pull, torque) * ratio;
         if (now < next) {
@@ -1845,50 +1891,85 @@ void SetGroups(Guest& g, uint32_t object, uint32_t groups) {
   constexpr uint32_t kAll = 0xFFFFFFFF;
   constexpr uint32_t kSharedGroups = 0x07000000;
   constexpr uint32_t kGroup24 = 0x01000000;
-  Call(g, sub_820B7B90, object, kAll);  // CollisionObject::RemoveGroups
-  Call(g, sub_820B7BD8, object, kAll);  // CollisionObject::RemoveResponseGroups
-  Call(g, sub_820B7BF8, object, kAll);  // CollisionObject::RemovePushOutGroups
-  Call(g, sub_820B7BB8, object, kAll);  // CollisionObject::RemoveGroups4
+  game::CollisionObjectRemoveGroups(g, At<game::CollisionObject>(object), kAll);  // CollisionObject::RemoveGroups
+  // CollisionObject::RemoveResponseGroups
+  At<game::CollisionObject>(object)->response_groups &= ~kAll;
+  game::CollisionObjectRemovePushOutGroups(At<game::CollisionObject>(object), kAll);  // CollisionObject::RemovePushOutGroups
+  At<game::CollisionObject>(object)->unknown_252 &= ~kAll;  // CollisionObject::RemoveGroups4 (sub_820B7BB8)
+  Scalar(g);
   const uint32_t bits = groups | kSharedGroups;
-  Call(g, sub_820B7B68, object, bits);  // CollisionObject::AddGroups
-  Call(g, sub_820B7BC8, object, bits);  // CollisionObject::AddResponseGroups
-  Call(g, sub_820B7BE8, object, bits);  // CollisionObject::AddPushOutGroups
-  Call(g, sub_820B7BB8, object, kGroup24);  // CollisionObject::RemoveGroups4
+  game::CollisionObjectAddGroups(g, At<game::CollisionObject>(object), bits);  // CollisionObject::AddGroups
+  game::AddResponseGroups(At<game::CollisionObject>(object),
+                          bits);  // CollisionObject::AddResponseGroups
+  Scalar(g);
+  game::CollisionObjectAddPushOutGroups(At<game::CollisionObject>(object), bits);  // CollisionObject::AddPushOutGroups
+  Scalar(g);
+  At<game::CollisionObject>(object)->unknown_252 &= ~kGroup24;  // CollisionObject::RemoveGroups4
+  Scalar(g);
 }
 
 void SetUpBody(Guest& g, VehicleDynamics& v) {
   constexpr float kSpinCap = 4.0f;
   constexpr float kGravityY = -9.8f;
-  Call(g, sub_820B7670, v.body.get());  // RigidBody::Reset
-  CallF(g, sub_820B6530, double(float(v.total_mass)), v.body.get());  // RigidBody::SetMass
-  Call(g, sub_820B7120, v.body.get(), &v.car_data->inertia);  // RigidBody::SetInertia
-  Call(g, sub_820B6670, v.body.get(), &v.car_data->center_of_mass);  // RigidBody::SetCenterOfMass
-  Call(g, sub_820B6730, v.body.get(), kBodySpeedCap);  // RigidBody::SetFloat48
-  CallF(g, sub_820B67F0, double(kSpinCap), v.body.get());  // RigidBody::SetSpinCap
+  game::RigidBodyReset(g, v.body.get());  // RigidBody::Reset
+  Scalar(g);
+  FloatCall(g, double(float(v.total_mass)), [&](double mass) {  // RigidBody::SetMass
+    game::RigidBodySetMass(g, v.body.get(), mass);
+    return g.ctx.f1.f64;
+  });
+  game::RigidBodySetInertia(g, v.body.get(), &v.car_data->inertia);  // RigidBody::SetInertia
+  Scalar(g);
+  game::RigidBodySetCenterOfMass(g, v.body.get(), &v.car_data->center_of_mass);  // RigidBody::SetCenterOfMass
+  Scalar(g);
+  game::RigidBodySetFloat48(v.body.get(), At<f32_be>(kBodySpeedCap));  // RigidBody::SetFloat48
+  Scalar(g);
+  FloatCall(g, double(kSpinCap), [&](double value) {  // RigidBody::SetSpinCap
+    v.body.get()->spin_cap = float(value);
+    return value;
+  });
   GuestFrame<Vector> gravity(g);
   *gravity.get() = Vector{0.0f, kGravityY, 0.0f, 0.0f};
-  Call(g, sub_820B64D8, v.body.get(), gravity.get());  // RigidBody::SetGravity
+  game::RigidBodySetGravity(g, v.body.get(), gravity.get());  // RigidBody::SetGravity
+  Scalar(g);
 }
 
 void SetUpCollision(Guest& g, VehicleDynamics& v, uint32_t groups) {
   constexpr float kFriction = 0.2f;
-  uint32_t box = Call(g, sub_8258C000, 496);  // operator new
+  uint32_t box = game::memory::OperatorNew(g, 496);  // operator new
+  Scalar(g);
   if (box != 0) {
-    box = Call(g, sub_820BAFD0, box, &v.car_data->unknown_1760,
-               &v.car_data->unknown_1776);  // BoxShape::BoxShape
+    box = AddressOf(game::BoxShapeConstruct(g, At<game::BoxShape>(box),
+                                            &v.car_data->unknown_1760,
+                                            &v.car_data->unknown_1776));  // BoxShape::BoxShape
+    Scalar(g);
   }
   v.other_object = box;
-  CallF(g, sub_820CC210, double(float(v.car_data->box_1792)), box);  // Shape::SetValue16
-  CallF(g, sub_820B94E8, double(float(v.car_data->box_1796)), At<game::Shape>(v.other_object));  // Shape::SetValue20
-  CallF(g, sub_820B9500, double(float(v.car_data->box_1792)), At<game::Shape>(v.other_object));  // Shape::SetValue24
-  CallF(g, sub_820B94F8, double(float(v.car_data->box_1796)), At<game::Shape>(v.other_object));  // Shape::SetFriction
-  const uint32_t object = Call(g, sub_820B9400, v.body.get(), At<game::Shape>(v.other_object),
-                               groups);  // CollisionWorld::AddObject
+  g.ctx.fpscr.disableFlushMode();  // Shape::SetValue16
+  At<game::BoxShape>(box)->shape.unknown_16 = float(v.car_data->box_1792);
+  FloatCall(g, double(float(v.car_data->box_1796)), [&](double value) {  // Shape::SetValue20
+    At<game::BoxShape>(v.other_object)->shape.unknown_20 = float(value);
+    return value;
+  });
+  FloatCall(g, double(float(v.car_data->box_1792)), [&](double value) {  // Shape::SetValue24
+    At<game::BoxShape>(v.other_object)->shape.unknown_24 = float(value);
+    return value;
+  });
+  FloatCall(g, double(float(v.car_data->box_1796)), [&](double value) {  // Shape::SetFriction
+    At<game::BoxShape>(v.other_object)->shape.unknown_28 = float(value);
+    return value;
+  });
+  const uint32_t object = AddressOf(game::CollisionWorldAddObject(
+      g, v.body.get(), At<game::Shape>(v.other_object), groups));  // CollisionWorld::AddObject
+  Scalar(g);
   v.collision_object = At<game::CollisionObject>(object);
   GuestFrame<Vector> size(g);
   *size.get() = Vector{1.0f, 0.25f, 1.0f, 0.0f};
-  Call(g, sub_820B7C08, object, size.get());  // CollisionObject::SetSize
-  CallF(g, sub_820A88B0, double(kFriction), v.collision_object.get());  // CollisionObject::SetValue224
+  game::CollisionObjectSetSize(v.collision_object.get(), size.get());  // CollisionObject::SetSize
+  Scalar(g);
+  FloatCall(g, double(kFriction), [&](double value) {  // CollisionObject::SetValue224
+    v.collision_object.get()->torque_scale = float(value);
+    return value;
+  });
   SetGroups(g, v.collision_object.address, groups);
 }
 
@@ -1910,7 +1991,8 @@ void SetUpPhysics(Guest& g, VehicleDynamics* d, CarData* data, uint8_t automatic
                   uint32_t groups, bool keep_body) {
   VehicleDynamics& v = View(d);
   Reset(g, v);
-  Call(g, sub_8258C950, v.wheels, 0, 1472);  // memset
+  game::crt::FillMemory(guest::AddressOf(v.wheels), 0, 1472);  // memset
+  Scalar(g);
   v.car_data = data;
   v.unknown_2624 = 1;
   for (int w = 0; w < 4; w++) {
@@ -1923,16 +2005,19 @@ void SetUpPhysics(Guest& g, VehicleDynamics* d, CarData* data, uint8_t automatic
                         car_data.mass);
 
   if (!keep_body) {
-    uint32_t body = Call(g, sub_8258C000, 528);  // operator new
+    uint32_t body = game::memory::OperatorNew(g, 528);  // operator new
+    Scalar(g);
     if (body != 0) {
-      body = Call(g, sub_820B77C8, body);  // RigidBody::RigidBody
+      body = AddressOf(game::RigidBodyConstruct(g, At<RigidBody>(body)));  // RigidBody::RigidBody
+      Scalar(g);
     }
     v.body = At<RigidBody>(body);
   }
   SetUpBody(g, v);
   if (keep_body) {
     if (v.collision_object.address != 0) {
-      Call(g, sub_820B92D8, v.collision_object.get());  // CollisionWorld::RemoveObject
+      game::CollisionWorldRemoveObject(g, v.collision_object.get());  // CollisionWorld::RemoveObject
+      Scalar(g);
     }
     v.collision_object = nullptr;
     if (v.other_object != 0) {
@@ -1955,10 +2040,11 @@ void SetUpPhysics(Guest& g, VehicleDynamics* d, CarData* data, uint8_t automatic
     VectorCopy(g, &v.unknown_352_0, At<Vector>(kZeroVector));
     VectorCopy(g, &v.ground_velocity, At<Vector>(kZeroVector));
   }
-  Call(g, sub_8258C950, v.wheels, 0, 1472);  // memset
-  Call(g, sub_8258C950, &v.axles[0], 0, 128);  // memset
-  Call(g, sub_8258C950, &v.axles[1], 0, 128);  // memset
-  Call(g, sub_8258C950, &v.unknown_2204, 0, 144);  // memset
+  game::crt::FillMemory(guest::AddressOf(v.wheels), 0, 1472);  // memset
+  game::crt::FillMemory(guest::AddressOf(&v.axles[0]), 0, 128);  // memset
+  game::crt::FillMemory(guest::AddressOf(&v.axles[1]), 0, 128);  // memset
+  game::crt::FillMemory(guest::AddressOf(&v.unknown_2204), 0, 144);  // memset
+  Scalar(g);
   for (Wheel& wheel : v.wheels) {
     wheel.unknown_224[1] = 1.0f;
     wheel.wear = 0.0f;
@@ -2001,7 +2087,8 @@ void SetUpPhysics(Guest& g, VehicleDynamics* d, CarData* data, uint8_t automatic
 
 void DestroyPhysics(Guest& g, VehicleDynamics& v) {
   if (v.collision_object.address != 0) {
-    Call(g, sub_820B92D8, v.collision_object.get());  // CollisionWorld::RemoveObject
+    game::CollisionWorldRemoveObject(g, v.collision_object.get());  // CollisionWorld::RemoveObject
+    Scalar(g);
     v.collision_object = nullptr;
   }
   if (v.other_object != 0) {
@@ -2010,7 +2097,8 @@ void DestroyPhysics(Guest& g, VehicleDynamics& v) {
     v.other_object = 0;
   }
   if (RigidBody* body = v.body) {
-    Call(g, sub_8258C868, body);  // operator delete
+    game::memory::OperatorDelete(g, body);  // operator delete
+    Scalar(g);
     v.body = nullptr;
   }
 }
@@ -2039,16 +2127,12 @@ void game::DestroyVehiclePhysics(Guest& g, VehicleDynamics* d) { DestroyPhysics(
 // --- The adapters ---
 
 #define SBX_VEHICLE_SETUP_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);                    \
   Scalar(g);
 
 // Vehicle::SetupFromCar: r3 the car data, r4 the car.
-extern "C" REX_FUNC(sub_820C2608) {
+extern "C" GUEST_FUNC(sub_820C2608) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820C2608)
   // What the original's frames save of the caller.
   const PPCRegister* words[9] = {&ctx.r23, &ctx.r24, &ctx.r25, &ctx.r26, &ctx.r27,
@@ -2068,26 +2152,26 @@ extern "C" REX_FUNC(sub_820C2608) {
 }
 
 // Vehicle::Reset: r3 the vehicle's physics part.
-extern "C" REX_FUNC(sub_820B0DD0) {
+extern "C" GUEST_FUNC(sub_820B0DD0) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820B0DD0)
   game::ResetVehicle(g, At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // Vehicle::SyncFromBody: r3 the vehicle's physics part.
-extern "C" REX_FUNC(sub_820B12B0) {
+extern "C" GUEST_FUNC(sub_820B12B0) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820B12B0)
   game::SyncVehicleFromBody(g, At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // Vehicle::SetUpGearing: r3 the vehicle's physics part.
-extern "C" REX_FUNC(sub_820B4940) {
+extern "C" GUEST_FUNC(sub_820B4940) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820B4940)
   game::SetUpVehicleGearing(g, At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // Vehicle::SetUpPhysics: r3 the vehicle's physics part, r4 its car data, r5
 // automatic, r6 its collision groups.
-extern "C" REX_FUNC(sub_820B5508) {
+extern "C" GUEST_FUNC(sub_820B5508) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820B5508)
   game::SetUpVehiclePhysics(g, At<VehicleDynamics>(ctx.r3.u32), At<CarData>(ctx.r4.u32),
                             uint8_t(ctx.r5.u32), ctx.r6.u32);
@@ -2095,14 +2179,14 @@ extern "C" REX_FUNC(sub_820B5508) {
 
 // Vehicle::ResetPhysics: r3 the vehicle's physics part, r4 its car data, r5
 // its collision groups.
-extern "C" REX_FUNC(sub_820B59A0) {
+extern "C" GUEST_FUNC(sub_820B59A0) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820B59A0)
   game::ResetVehiclePhysics(g, At<VehicleDynamics>(ctx.r3.u32), At<CarData>(ctx.r4.u32),
                             ctx.r5.u32);
 }
 
 // Vehicle::DestroyPhysics: r3 the vehicle's physics part.
-extern "C" REX_FUNC(sub_820B0D58) {
+extern "C" GUEST_FUNC(sub_820B0D58) {
   SBX_VEHICLE_SETUP_FALLBACK(sub_820B0D58)
   game::DestroyVehiclePhysics(g, At<VehicleDynamics>(ctx.r3.u32));
 }

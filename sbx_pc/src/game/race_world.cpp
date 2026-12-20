@@ -1,4 +1,4 @@
-// Native race world and race manager (--native_race_world): world load and
+// Native race world and race manager: world load and
 // unload, racer vehicles, opponent and traffic streaming, start placement.
 
 #include "base/float_convert.h"
@@ -16,6 +16,9 @@
 
 #include "base/settings.h"
 #include "game/game_modes.h"
+#include "game/memory.h"
+#include "game/network.h"
+#include "game/physics.h"
 #include "game/race_event.h"
 #include "game/race_screens.h"
 #include "game/race_states.h"
@@ -23,8 +26,8 @@
 #include "game/track_collision.h"
 #include "game/track_route.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_BOOL(native_race_world, true, "Overrides", "Race", "Race world and racer manager.");
 
 namespace {
 using game::RaceManagerResetWorld;
@@ -55,6 +58,7 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 using guest::f32_be;
+using guest::i16_be;
 using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
@@ -77,7 +81,6 @@ void StreamTraffic(Guest& g, RaceRacers& manager, const RaceRacer& leader, float
                    const RaceRacer* second);
 void MoveUnseen(Guest& g, RaceRacers& manager, const RaceRacer& human);
 
-bool On() { return SBX_GET(native_race_world); }
 
 RaceData* TheRaceData() { return At<RaceData>(*At<u32_be>(kRaceData)); }
 const route::Route* TheRoute() { return At<route::Route>(route::kRoute); }
@@ -143,7 +146,7 @@ void FreeWorld(Guest& g) {
 }
 
 void FreeManager(Guest& g) {
-  g.Call(sub_8258C868, *At<u32_be>(game::kRaceRacers));  // operator delete
+  game::memory::OperatorDelete(g, *At<u32_be>(game::kRaceRacers));  // operator delete
   *At<u32_be>(game::kRaceRacers) = 0;
 }
 
@@ -210,7 +213,7 @@ void KeepItemCarPosition(Guest& g) {
     const RaceRacer* racer = game::TheRaceManager()->racers[i];
     const game::RacerRecord& record = racers.records[racer->record];
     Vehicle* vehicle = game::VehicleGet(racer->vehicle);
-    const uint32_t at = g.Call(sub_82249148, vehicle->dynamics.body);  // RigidBody::Position
+    const uint32_t at = AddressOf(game::RigidBodyPosition(vehicle->dynamics.body));  // RigidBody::Position
     *position = *At<Vector>(at);                                 // Vec4::Copy
     if (record.car.unknown_3888 & kHasItem) {
       f32_be* kept = At<f32_be>(kItemCarPosition);
@@ -224,7 +227,8 @@ void KeepItemCarPosition(Guest& g) {
 
 // RaceManager::Create: stored at [0x826C7D9C].
 void CreateManager(Guest& g) {
-  const uint32_t memory = g.Call(sub_8258C000, uint32_t(sizeof(RaceRacers)));  // operator new
+  const uint32_t memory =
+      game::memory::OperatorNew(g, uint32_t(sizeof(RaceRacers)));  // operator new
   *At<u32_be>(game::kRaceRacers) = memory;
   RaceRacers* manager = At<RaceRacers>(memory);
   if (manager == nullptr) {
@@ -504,7 +508,7 @@ uint32_t RaceClock() {
 }
 
 void Memcpy(Guest& g, void* to, uint32_t from, uint32_t bytes) {
-  g.Call(sub_8258CB90, to, from, bytes);  // memcpy (wrapped)
+  renderer::Memcpy(g, AddressOf(to), from, bytes);  // memcpy (wrapped)
 }
 
 game::CarInput* InputOf(const RaceRacer& racer) {
@@ -712,13 +716,14 @@ void StageStep(Guest& g, game::RaceWorldMachine* world) {
   const uint32_t message = frame.Local(kMessageAt);
   if (*At<u32_be>(kLinkWord) == 0) {
     const uint32_t connection = At<game::LinkPeer>(game::kLinkPeerDefault)->connection;
-    g.Call(sub_821492C0, message, connection);  // Net::Send
+    game::network::Send(g, At<game::NetMessage>(message), connection);  // Net::Send
     return;
   }
   // Read again after each send; the game's iterator checks only log.
   game::LinkPeers* peers = At<game::LinkPeers>(game::kLinkPeers);
   for (uint32_t peer = peers->begin; peer != peers->end; peer += sizeof(game::LinkPeer)) {
-    g.Call(sub_821492C0, message, At<game::LinkPeer>(peer)->connection);  // Net::Send
+    game::network::Send(g, At<game::NetMessage>(message),
+                        At<game::LinkPeer>(peer)->connection);  // Net::Send
   }
 }
 
@@ -808,17 +813,24 @@ int32_t Neighbors(Guest& g, RaceRacers* manager, const i32_be* index) {
 // Groups 0-3 start at their own sections; the one picked by the start kind is
 // placed around the player's start instead.
 constexpr int kStartGroups = 4;
-// Group 0's two, group 1's two, group 2's, group 3's (0x82008D30).
-constexpr int16_t kGroupSections[] = {284, 218, 153, 107, 44, 66};
-// Per mode: kGroupSections index for the second half, or -1 for both ways
-// from the player (0x82008D5C).
-constexpr int16_t kSplitSection[] = {1, 0, 3, 2, -1, -1};
+// EventStartSections (.rdata): group 0's two start sections, group 1's two,
+// group 2's, group 3's. The split start reads them.
+constexpr uint32_t kStartSections = 0x82008D30;
+// EventSplitStarts (.rdata): per mode, the EventStartSections row the second
+// half starts at, or -1 for both ways from the player.
+constexpr uint32_t kSplitStarts = 0x82008D5C;
+// The groups' own starts: numbers in the code (EventStartSections' values),
+// not read from the table.
+constexpr int16_t kOwnStartSections[] = {284, 218, 153, 107, 44, 66};
 // Start kind (0-19) -> mode, from the original's jump table; mode -> group.
 constexpr int32_t kStartModes[] = {0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 4, 5, 0, 1, 2, 3, 4, 5};
 constexpr int32_t kModeGroups[] = {0, 0, 1, 1, 2, 3};
 // Meters (0x82008D80, 0x82001FAC).
 constexpr float kBackMeters = -40.0f;
 constexpr float kSpacingMeters = 2000.0f;
+
+int16_t StartSection(int32_t row) { return *guest::Element<i16_be>(kStartSections, uint32_t(row)); }
+int16_t SplitStart(int32_t mode) { return *guest::Element<i16_be>(kSplitStarts, uint32_t(mode)); }
 
 // RaceEvent::PlaceEntry
 void PlaceEntry(const route::Route* route, RaceEvent* event, int16_t list_index,
@@ -860,7 +872,7 @@ void PlaceGroupSplit(Guest& g, RaceEvent* event, route::Place place, int16_t ste
   for (int32_t i = 0; i < half; i++) {
     PlaceEntry(TheRoute(), event, entries[i].list_index, &place, step, masks);
   }
-  place.section = kGroupSections[kSplitSection[mode]];
+  place.section = StartSection(SplitStart(mode));
   place.slice = 0;
   route::ToMainRoad(TheRoute(), &place, false);
   PlaceEntries(event, group, half > 0 ? half : 0, 1, &place, step, masks);
@@ -905,7 +917,7 @@ void PlaceGroupAlternating(Guest& g, RaceEvent* event, route::Place first, route
 void PlaceGroupDefault(Guest& g, RaceEvent* event, uint16_t step, int32_t index) {
   auto section_start = [](int which) {
     route::Place place;
-    place.section = kGroupSections[which];
+    place.section = kOwnStartSections[which];
     place.slice = 0;
     return place;
   };
@@ -950,7 +962,7 @@ void PlaceStarts(Guest& g, RaceEvent* event, int32_t start_kind, route::Place st
   for (int32_t i = 0; i < kStartGroups; i++) {
     if (i != own_group) {
       PlaceGroupDefault(g, event, step, i);
-    } else if (kSplitSection[mode] < 0) {
+    } else if (SplitStart(mode) < 0) {
       PlaceGroupAt(g, event, place, step, i, true);
     } else if (flags_set > 0) {
       PlaceGroupSplit(g, event, place, int16_t(step), i, mode);
@@ -1054,9 +1066,9 @@ int32_t FreeVehicle(RaceRacers& manager) {
 void SetUpVehicle(Guest& g, RaceRacers& manager, uint32_t vehicle, game::Car* car) {
   Vehicle* v = game::VehicleGet(vehicle);
   if (SlotOf(manager, vehicle) == -1) {
-    g.Call(sub_820C2F70, v, car);  // Vehicle::SetUp
+    VehicleSetUp(g, v, car);  // Vehicle::SetUp
   } else {
-    g.Call(sub_820C31D0, v, car);  // Vehicle::ResetForCar
+    VehicleResetForCar(g, v, car);  // Vehicle::ResetForCar
   }
 }
 
@@ -1096,15 +1108,14 @@ void StartVehicle(Guest& g, uint32_t handle, Vehicle* vehicle, uint32_t input) {
   game::VehicleSpeedAndPlace(g, reinterpret_cast<game::VehicleSpeedRecord*>(&vehicle->track_state),
                              vehicle);
   g.ctx.f1.f64 = double(float(*At<f32_be>(kTickLength)));
-  g.Call(sub_820B6330, vehicle);  // Vehicle::PhysicsStep
+  game::VehiclePhysicsStep(g, reinterpret_cast<game::VehicleDynamics*>(vehicle), float(g.ctx.f1.f64));  // Vehicle::PhysicsStep
   game::VehicleStatusUpdate(g, &vehicle->track_state, vehicle, nullptr, true);
 }
 
 // Vehicle::PlaceOnRoute, no lateral offset.
 void PlaceVehicle(Guest& g, Vehicle* vehicle, route::Place* place, float speed_kmh, int32_t lane) {
-  g.ctx.f1.f64 = double(speed_kmh);
-  g.ctx.f2.f64 = 0.0;
-  g.Call(sub_820C3418, vehicle, place, 0u, lane, 1u);  // Vehicle::PlaceOnRoute
+  game::PlaceVehicleOnRoute(g, vehicle, place, double(speed_kmh), 0.0, lane,
+                            true);  // Vehicle::PlaceOnRoute
 }
 
 // Only a vehicle in use (slot ticks > 0) is taken.
@@ -1479,9 +1490,9 @@ void StreamTraffic(Guest& g, RaceRacers& manager, const RaceRacer& leader, float
     behind = false;
   } else {
     constexpr float kSpeedFactor = 1.5f;  // 0x82002760
-    g.Call(sub_820BFF60, lead);  // Vehicle::GetSpeedKmh
+    const float lead_speed = game::VehicleSpeedKmh(g, lead);  // Vehicle::GetSpeedKmh
     g.ctx.fpscr.disableFlushMode();
-    behind = float(g.ctx.f1.f64) * kSpeedFactor < kPlacingSpeed;
+    behind = lead_speed * kSpeedFactor < kPlacingSpeed;
     if (behind) {
       *place = other_place;
     }
@@ -1941,7 +1952,7 @@ void OnLoaded(Guest& g) {
   game::VehiclesCreate(g);  // Vehicles::Create
   for (uint32_t i = 0; i < uint32_t(game::kRaceVehicles); i++) {
     Vehicle* vehicle = game::VehicleGet(i);
-    g.Call(sub_820C2F70, vehicle, &race->racers.records[0].car);  // Vehicle::SetUp
+    VehicleSetUp(g, vehicle, &race->racers.records[0].car);  // Vehicle::SetUp
     game::VehicleRemoveFromWorld(g, vehicle);
   }
   game::AiDriversCreate(g);  // AiDrivers::Create
@@ -1953,7 +1964,8 @@ void OnLoaded(Guest& g) {
   AddRacers(g, *manager, race->racers);
   for (int32_t i = 0; i < manager->count; i++) {
     const RaceRacer* entry = manager->racers[i];
-    g.Call(sub_820C31D0, game::VehicleGet(entry->vehicle), &RecordOf(entry->record).car);  // Vehicle::ResetForCar
+    VehicleResetForCar(g, game::VehicleGet(entry->vehicle),
+                       &RecordOf(entry->record).car);  // Vehicle::ResetForCar
   }
   for (int32_t i = 0; i < manager->count; i++) {
     const RaceRacer* entry = manager->racers[i];
@@ -2402,67 +2414,63 @@ void RaceManagerResetWorld(Guest& g, RaceRacers& manager) {
 }  // namespace game
 
 #define SBX_RACE_WORLD_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   guest::Guest g(ctx, base);
 
 // RoutePosition::ToMainRoad: r3 position, r4 keep slice.
-extern "C" REX_FUNC(sub_82141F90) {
+extern "C" GUEST_FUNC(sub_82141F90) {
   SBX_RACE_WORLD_FALLBACK(sub_82141F90)
   ctx.r3.u64 = route::ToMainRoad(TheRoute(), At<route::Place>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // RaceWorld::Tick: r3 machine.
-extern "C" REX_FUNC(sub_82172A80) {
+extern "C" GUEST_FUNC(sub_82172A80) {
   SBX_RACE_WORLD_FALLBACK(sub_82172A80)
   Tick(g, At<game::RaceWorldMachine>(ctx.r3.u32));
 }
 
 // RaceManager::StreamNear, StreamCruise, StreamTwoPlayers: r3 manager.
-extern "C" REX_FUNC(sub_82170D20) {
+extern "C" GUEST_FUNC(sub_82170D20) {
   SBX_RACE_WORLD_FALLBACK(sub_82170D20)
   StreamNear(g, At<RaceRacers>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821720C0) {
+extern "C" GUEST_FUNC(sub_821720C0) {
   SBX_RACE_WORLD_FALLBACK(sub_821720C0)
   StreamCruise(g, At<RaceRacers>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82170BE0) {
+extern "C" GUEST_FUNC(sub_82170BE0) {
   SBX_RACE_WORLD_FALLBACK(sub_82170BE0)
   StreamTwoPlayers(g, At<RaceRacers>(ctx.r3.u32));
 }
 
 // RaceManager::Create
-extern "C" REX_FUNC(sub_8216F478) {
+extern "C" GUEST_FUNC(sub_8216F478) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F478)
   CreateManager(g);
 }
 
 // RaceWorld::ReleaseForStage, RaceManager::KeepItemCarPosition (r3 unread).
-extern "C" REX_FUNC(sub_8216F280) {
+extern "C" GUEST_FUNC(sub_8216F280) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F280)
   ReleaseForStage();
 }
 
-extern "C" REX_FUNC(sub_82170E50) {
+extern "C" GUEST_FUNC(sub_82170E50) {
   SBX_RACE_WORLD_FALLBACK(sub_82170E50)
   KeepItemCarPosition(g);
 }
 
 // RaceManager::BranchesMeet: r3, r4 branch bytes.
-extern "C" REX_FUNC(sub_8216E708) {
+extern "C" GUEST_FUNC(sub_8216E708) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E708)
   ctx.r3.u64 = BranchesMeet(uint8_t(ctx.r3.u32), uint8_t(ctx.r4.u32)) ? 1 : 0;
 }
 
 // BranchesMeet's branch 1 case, reached only from its jump table: r11 the
 // other branch. Answers 1 in r3 when they meet, else leaves BranchesMeet's 0.
-extern "C" REX_FUNC(sub_8216E75C) {
+extern "C" GUEST_FUNC(sub_8216E75C) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E75C)
   if (MeetsBranch1(uint8_t(ctx.r11.u32))) {
     ctx.r3.u64 = 1;
@@ -2470,26 +2478,26 @@ extern "C" REX_FUNC(sub_8216E75C) {
 }
 
 // RaceManager::Neighbors: r3 manager, r4 &entry index.
-extern "C" REX_FUNC(sub_8216E7C8) {
+extern "C" GUEST_FUNC(sub_8216E7C8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E7C8)
   ctx.r3.s64 = Neighbors(g, At<RaceRacers>(ctx.r3.u32), At<i32_be>(ctx.r4.u32));
 }
 
 // RaceEvent::PlaceStartsCurrent: r3 &start kind, r4 &start place.
-extern "C" REX_FUNC(sub_821433C0) {
+extern "C" GUEST_FUNC(sub_821433C0) {
   SBX_RACE_WORLD_FALLBACK(sub_821433C0)
   PlaceStarts(g, At<RaceEvent>(*At<u32_be>(kRaceEvent)), *At<i32_be>(ctx.r3.u32),
               *At<route::Place>(ctx.r4.u32));
 }
 
 // RaceEvent::PlaceStarts: r3 event, r4 &start kind, r5 &start place.
-extern "C" REX_FUNC(sub_82143120) {
+extern "C" GUEST_FUNC(sub_82143120) {
   SBX_RACE_WORLD_FALLBACK(sub_82143120)
   PlaceStarts(g, At<RaceEvent>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32), *At<route::Place>(ctx.r5.u32));
 }
 
 // RaceEvent::PlaceGroupDefault: r3 event, r4 &step, r5 &group.
-extern "C" REX_FUNC(sub_82142D38) {
+extern "C" GUEST_FUNC(sub_82142D38) {
   SBX_RACE_WORLD_FALLBACK(sub_82142D38)
   PlaceGroupDefault(g, At<RaceEvent>(ctx.r3.u32), *At<guest::u16_be>(ctx.r4.u32),
                     *At<i32_be>(ctx.r5.u32));
@@ -2497,7 +2505,7 @@ extern "C" REX_FUNC(sub_82142D38) {
 
 // RaceEvent::PlaceGroupAlternating: r3 event, r4/r5 places as words, r6 &step,
 // r7 &group.
-extern "C" REX_FUNC(sub_82142500) {
+extern "C" GUEST_FUNC(sub_82142500) {
   SBX_RACE_WORLD_FALLBACK(sub_82142500)
   PlaceGroupAlternating(g, At<RaceEvent>(ctx.r3.u32), route::Unpack(ctx.r4.u32),
                         route::Unpack(ctx.r5.u32), *At<guest::i16_be>(ctx.r6.u32),
@@ -2505,14 +2513,14 @@ extern "C" REX_FUNC(sub_82142500) {
 }
 
 // RaceEvent::PlaceGroupAt: r3 event, r4 &place, r5 step, r6 &group, r7 &both ways.
-extern "C" REX_FUNC(sub_821423C8) {
+extern "C" GUEST_FUNC(sub_821423C8) {
   SBX_RACE_WORLD_FALLBACK(sub_821423C8)
   PlaceGroupAt(g, At<RaceEvent>(ctx.r3.u32), *At<route::Place>(ctx.r4.u32), uint16_t(ctx.r5.u32),
                *At<i32_be>(ctx.r6.u32), *At<u32_be>(ctx.r7.u32) != 0);
 }
 
 // RaceEvent::PlaceGroupSplit: r3 event, r4 place word, r5 &step, r6 &group, r7 &mode.
-extern "C" REX_FUNC(sub_821422A8) {
+extern "C" GUEST_FUNC(sub_821422A8) {
   SBX_RACE_WORLD_FALLBACK(sub_821422A8)
   PlaceGroupSplit(g, At<RaceEvent>(ctx.r3.u32), route::Unpack(ctx.r4.u32),
                   *At<guest::i16_be>(ctx.r5.u32), *At<i32_be>(ctx.r6.u32),
@@ -2521,7 +2529,7 @@ extern "C" REX_FUNC(sub_821422A8) {
 
 // RaceEvent::PlaceEntry: r3 event, r4 route, r5 &list index, r6 place, r7 &step,
 // r8 branch masks.
-extern "C" REX_FUNC(sub_82141AD8) {
+extern "C" GUEST_FUNC(sub_82141AD8) {
   SBX_RACE_WORLD_FALLBACK(sub_82141AD8)
   PlaceEntry(At<route::Route>(ctx.r4.u32), At<RaceEvent>(ctx.r3.u32),
              *At<guest::i16_be>(ctx.r5.u32), At<route::Place>(ctx.r6.u32),
@@ -2529,7 +2537,7 @@ extern "C" REX_FUNC(sub_82141AD8) {
 }
 
 // RaceEvent::Entry: r3 &list index, current event.
-extern "C" REX_FUNC(sub_82141E90) {
+extern "C" GUEST_FUNC(sub_82141E90) {
   SBX_RACE_WORLD_FALLBACK(sub_82141E90)
   const RaceEvent* event = At<RaceEvent>(*At<u32_be>(kRaceEvent));
   ctx.r3.u64 = guest::AddressOf(
@@ -2537,135 +2545,135 @@ extern "C" REX_FUNC(sub_82141E90) {
 }
 
 // RaceWorld::OnPausedTick.
-extern "C" REX_FUNC(sub_8216E408) {
+extern "C" GUEST_FUNC(sub_8216E408) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E408)
   ctx.r3.u64 = kPausedTickResult;
 }
 
 // SortedList::Clear: r3 list, returned.
-extern "C" REX_FUNC(sub_8216E930) {
+extern "C" GUEST_FUNC(sub_8216E930) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E930)
   guest::At<SortedList>(ctx.r3.u32)->Clear();
 }
 
 // SortedList::Insert: r3 list, r4 value, f1 key.
-extern "C" REX_FUNC(sub_8216E948) {
+extern "C" GUEST_FUNC(sub_8216E948) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E948)
   SortedListInsert(g, *At<SortedList>(ctx.r3.u32), ctx.r4.u32, ctx.f1.f64);
 }
 
 // SaveData::FirstUnsetFlag: r3 save data.
-extern "C" REX_FUNC(sub_82112120) {
+extern "C" GUEST_FUNC(sub_82112120) {
   SBX_RACE_WORLD_FALLBACK(sub_82112120)
   ctx.r3.s64 = SaveDataFirstUnsetFlag(*At<SaveData>(ctx.r3.u32));
 }
 
 // SaveData::AddDistance: r3 save data, f1 new distance (r4 unread).
-extern "C" REX_FUNC(sub_82116DA0) {
+extern "C" GUEST_FUNC(sub_82116DA0) {
   SBX_RACE_WORLD_FALLBACK(sub_82116DA0)
   AddDistance(g, *At<SaveData>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // RoutePosition::StepToMainRoad: r3 position, r4 slices, r5 branch kind.
-extern "C" REX_FUNC(sub_8216EDC0) {
+extern "C" GUEST_FUNC(sub_8216EDC0) {
   SBX_RACE_WORLD_FALLBACK(sub_8216EDC0)
   ctx.r3.u64 = StepToMainRoad(g, At<route::Place>(ctx.r3.u32), int16_t(ctx.r4.u32),
                               int16_t(ctx.r5.u32));
 }
 
 // RaceWorld::OnLoad (r3 unread).
-extern "C" REX_FUNC(sub_8216E3F8) {
+extern "C" GUEST_FUNC(sub_8216E3F8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E3F8)
   game::TrackCollisionLoad(g);
 }
 
 // RaceManager::EntryOfRecord: r3 record index.
-extern "C" REX_FUNC(sub_8216E450) {
+extern "C" GUEST_FUNC(sub_8216E450) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E450)
   ctx.r3.u64 = guest::AddressOf(RaceManagerEntryOfRecord(ctx.r3.s32));
 }
 
 // RaceManager::ResetWorld: r3 manager.
-extern "C" REX_FUNC(sub_8216E510) {
+extern "C" GUEST_FUNC(sub_8216E510) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E510)
   RaceManagerResetWorld(g, *At<RaceRacers>(ctx.r3.u32));
 }
 
 // RaceWorld::Unload, Abort (r3 machine), Release.
-extern "C" REX_FUNC(sub_8216F110) {
+extern "C" GUEST_FUNC(sub_8216F110) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F110)
   Unload(g);
 }
 
-extern "C" REX_FUNC(sub_8216F1C8) {
+extern "C" GUEST_FUNC(sub_8216F1C8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F1C8)
   Abort(g, *At<game::StateTable>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8216F220) {
+extern "C" GUEST_FUNC(sub_8216F220) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F220)
   ReleaseRacers();
 }
 
 // RaceManager::TickVehicles, RefreshVehicles (r3 unread).
-extern "C" REX_FUNC(sub_8216F398) {
+extern "C" GUEST_FUNC(sub_8216F398) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F398)
   TickVehicles(g);
 }
 
-extern "C" REX_FUNC(sub_8216F420) {
+extern "C" GUEST_FUNC(sub_8216F420) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F420)
   RefreshVehicles(g);
 }
 
 // RaceManager::Stream: r3 manager.
-extern "C" REX_FUNC(sub_821721F8) {
+extern "C" GUEST_FUNC(sub_821721F8) {
   SBX_RACE_WORLD_FALLBACK(sub_821721F8)
   Stream(g, At<RaceRacers>(ctx.r3.u32));
 }
 
 // RaceWorld::StageStep: r3 the world.
-extern "C" REX_FUNC(sub_82172268) {
+extern "C" GUEST_FUNC(sub_82172268) {
   SBX_RACE_WORLD_FALLBACK(sub_82172268)
   StageStep(g, At<game::RaceWorldMachine>(ctx.r3.u32));
 }
 
 // One of Stream's StreamNear cases, reached only from its jump table: r3 manager.
-extern "C" REX_FUNC(sub_8217223C) {
+extern "C" GUEST_FUNC(sub_8217223C) {
   SBX_RACE_WORLD_FALLBACK(sub_8217223C)
   StreamNear(g, At<RaceRacers>(ctx.r3.u32));
 }
 
 // Empty race world transition handler.
-extern "C" REX_FUNC(sub_82172260) {
+extern "C" GUEST_FUNC(sub_82172260) {
   SBX_RACE_WORLD_FALLBACK(sub_82172260)
 }
 
 // RaceManager::GiveVehicle: r3 manager, r4 entry.
-extern "C" REX_FUNC(sub_8216E590) {
+extern "C" GUEST_FUNC(sub_8216E590) {
   SBX_RACE_WORLD_FALLBACK(sub_8216E590)
   ctx.r3.u64 = GiveVehicle(g, *At<RaceRacers>(ctx.r3.u32), *At<RaceRacer>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // RaceManager::ResetVehicles: r3 manager, r4 mark reset.
-extern "C" REX_FUNC(sub_8216F5D8) {
+extern "C" GUEST_FUNC(sub_8216F5D8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F5D8)
   RaceManagerResetVehicles(g, *At<RaceRacers>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // RaceManager::ListRacers, Refresh: r3 manager.
-extern "C" REX_FUNC(sub_8216FD10) {
+extern "C" GUEST_FUNC(sub_8216FD10) {
   SBX_RACE_WORLD_FALLBACK(sub_8216FD10)
   RaceManagerListRacers(g, *At<RaceRacers>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8216F838) {
+extern "C" GUEST_FUNC(sub_8216F838) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F838)
   RaceManagerRefresh(g, *At<RaceRacers>(ctx.r3.u32));
 }
 
 // RaceManager::StreamOpponents: r3 manager, r4 entry, f1 give, f2 keep.
-extern "C" REX_FUNC(sub_8216FFD8) {
+extern "C" GUEST_FUNC(sub_8216FFD8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216FFD8)
   StreamOpponents(g, *At<RaceRacers>(ctx.r3.u32), *At<RaceRacer>(ctx.r4.u32), float(ctx.f1.f64),
                   float(ctx.f2.f64));
@@ -2673,71 +2681,71 @@ extern "C" REX_FUNC(sub_8216FFD8) {
 
 // RaceManager::StreamTraffic: r3 manager, r4 leader, r5 other player or 0,
 // f1 spawn distance, f2 drop distance.
-extern "C" REX_FUNC(sub_821703B8) {
+extern "C" GUEST_FUNC(sub_821703B8) {
   SBX_RACE_WORLD_FALLBACK(sub_821703B8)
   StreamTraffic(g, *At<RaceRacers>(ctx.r3.u32), *At<RaceRacer>(ctx.r4.u32), float(ctx.f1.f64),
                 float(ctx.f2.f64), At<RaceRacer>(ctx.r5.u32));
 }
 
 // RaceManager::MoveUnseen: r3 manager, r4 human entry.
-extern "C" REX_FUNC(sub_82171CE8) {
+extern "C" GUEST_FUNC(sub_82171CE8) {
   SBX_RACE_WORLD_FALLBACK(sub_82171CE8)
   MoveUnseen(g, *At<RaceRacers>(ctx.r3.u32), *At<RaceRacer>(ctx.r4.u32));
 }
 
 // RaceManager::JumpSections: r3 entry, r4 &human position, r5 &human branch,
 // r6 &jump2 flag, r7 &jump3 flag.
-extern "C" REX_FUNC(sub_821716B8) {
+extern "C" GUEST_FUNC(sub_821716B8) {
   SBX_RACE_WORLD_FALLBACK(sub_821716B8)
   JumpSections(g, *At<RaceRacer>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), *At<u32_be>(ctx.r5.u32),
                *At<u32_be>(ctx.r6.u32), *At<u32_be>(ctx.r7.u32));
 }
 
 // RaceManager::AddRacers: r3 manager, r4 race data racers.
-extern "C" REX_FUNC(sub_82170F10) {
+extern "C" GUEST_FUNC(sub_82170F10) {
   SBX_RACE_WORLD_FALLBACK(sub_82170F10)
   AddRacers(g, *At<RaceRacers>(ctx.r3.u32), *At<game::Racers>(ctx.r4.u32));
 }
 
 // RaceManager::BuildNeighbors: r3 &manager->neighbor_lists.
-extern "C" REX_FUNC(sub_8216EB60) {
+extern "C" GUEST_FUNC(sub_8216EB60) {
   SBX_RACE_WORLD_FALLBACK(sub_8216EB60)
   BuildNeighbors(g, *At<RaceRacers>(ctx.r3.u32 - uint32_t(offsetof(RaceRacers, neighbor_lists))));
 }
 
 // RaceManager::NearSegment: r3 line, f1 radius, r4 point.
-extern "C" REX_FUNC(sub_8216EA68) {
+extern "C" GUEST_FUNC(sub_8216EA68) {
   SBX_RACE_WORLD_FALLBACK(sub_8216EA68)
   ctx.r3.u64 =
       NearSegment(g, *At<GroundLine>(ctx.r3.u32), float(ctx.f1.f64), *At<Vector>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Traffic::PickModel: r3 pick, r4 branch.
-extern "C" REX_FUNC(sub_8216EF18) {
+extern "C" GUEST_FUNC(sub_8216EF18) {
   SBX_RACE_WORLD_FALLBACK(sub_8216EF18)
   ctx.r3.s64 = PickTrafficModel(ctx.r3.s32, ctx.r4.u32);
 }
 
 // RaceWorld::OnLoaded (r3 unread).
-extern "C" REX_FUNC(sub_82171950) {
+extern "C" GUEST_FUNC(sub_82171950) {
   SBX_RACE_WORLD_FALLBACK(sub_82171950)
   OnLoaded(g);
 }
 
 // RaceStart::Place: r3 race states, r4 settle, r5 main road.
-extern "C" REX_FUNC(sub_82163CC8) {
+extern "C" GUEST_FUNC(sub_82163CC8) {
   SBX_RACE_WORLD_FALLBACK(sub_82163CC8)
   RaceStartPlace(g, At<game::RaceStates>(ctx.r3.u32), ctx.r4.u32 != 0, ctx.r5.u32 != 0);
 }
 
 // RaceStart::PlaceRolling: r3 race states, r4 settle.
-extern "C" REX_FUNC(sub_82164188) {
+extern "C" GUEST_FUNC(sub_82164188) {
   SBX_RACE_WORLD_FALLBACK(sub_82164188)
   RaceStartPlaceRolling(g, At<game::RaceStates>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // RaceWorld::Init: r3 machine.
-extern "C" REX_FUNC(sub_82172BE8) {
+extern "C" GUEST_FUNC(sub_82172BE8) {
   SBX_RACE_WORLD_FALLBACK(sub_82172BE8)
   RaceWorldInit(g, At<game::RaceWorldMachine>(ctx.r3.u32));
 }
@@ -2745,7 +2753,7 @@ extern "C" REX_FUNC(sub_82172BE8) {
 // MemberFunctor::Call (sub_8216F0F8): slot 0 of the member functors' vtable
 // (0x820116F0, HandlerVtables::kMember; also in the table at 0x820028D8): the
 // function on the object, r4 on passed as they came.
-extern "C" REX_FUNC(sub_8216F0F8) {
+extern "C" GUEST_FUNC(sub_8216F0F8) {
   SBX_RACE_WORLD_FALLBACK(sub_8216F0F8)
   const game::MessageFunctor* functor = At<game::MessageFunctor>(ctx.r3.u32);
   g.CallAddress(functor->target, uint32_t(functor->object));

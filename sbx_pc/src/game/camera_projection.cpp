@@ -1,5 +1,5 @@
 // The graphics library's camera (vtable 0x82001E98): its field of view and
-// projection (--native_cameras).
+// projection.
 
 #include "base/float_convert.h"
 #include "base/settings.h"
@@ -10,7 +10,6 @@
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_cameras);
 
 namespace game {
 
@@ -75,27 +74,22 @@ using guest::At;
 using guest::f32_be;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_cameras); }
 
 }  // namespace
 
 #define SBX_CAMERA_PROJECTION_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                       \
-  if (!On()) {                               \
-    __imp__##name(ctx, base);                \
-    return;                                  \
-  }                                          \
+  GUEST_FUNC_PROLOGUE();                     \
   Guest g(ctx, base);
 
 // Camera::SetFieldOfView: f1 the degrees.
-extern "C" REX_FUNC(sub_82578A80) {
+extern "C" GUEST_FUNC(sub_82578A80) {
   SBX_CAMERA_PROJECTION_FALLBACK(sub_82578A80)
   game::CameraSetFieldOfView(g, At<CameraPass>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // Camera::BuildProjection: r4 the field of view, r5 the aspect, r6 the far
 // plane, r7 the near plane (by address).
-extern "C" REX_FUNC(sub_82578AF0) {
+extern "C" GUEST_FUNC(sub_82578AF0) {
   SBX_CAMERA_PROJECTION_FALLBACK(sub_82578AF0)
   game::CameraBuildProjection(g, At<CameraPass>(ctx.r3.u32), At<f32_be>(ctx.r4.u32),
                               At<f32_be>(ctx.r5.u32), At<f32_be>(ctx.r6.u32),

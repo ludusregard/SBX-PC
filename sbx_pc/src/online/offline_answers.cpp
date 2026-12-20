@@ -1,6 +1,6 @@
 // The system's answers to the game's profile and session calls without Xbox
-// Live: see offline_answers.h. Each answer is what the call returned and
-// wrote with ReXGlue's system apps under the recompiled session layer.
+// Live: see offline_answers.h. Each answer is what ReXGlue's system apps
+// returned and wrote for the call (the answers the game was tested against).
 
 #include "online/offline_answers.h"
 
@@ -9,16 +9,14 @@
 #include "guest.h"
 #include "online/host_net.h"
 #include "online/online.h"
+#include "online/stats.h"
+#include "renderer/buffers.h"
 
 #include <algorithm>
 #include <cstring>
 #include <memory>
 #include <string_view>
 
-SBX_SETTING_BOOL(sbx_system_offline, false, "Overrides", "System",
-                 "SBX answers the profile, sign-in and session calls (one local profile, no "
-                 "Xbox Live) in place of ReXGlue's system apps and the recompiled session layer.",
-                 sbx::kRestart);
 SBX_SETTING_BOOL(online_socket_fixes, false, "Online", "General",
                  "With online off, the game's sockets work as on the Xbox (system link). Off: "
                  "as ReXGlue answered them.");
@@ -187,7 +185,7 @@ constexpr uint32_t kHeaderBytes = 44;
 
 // sub_8255D3A0: the table's header copied from the data, its parts placed.
 bool SetUpMessageTable(Guest& g, MessageTable* table, uint32_t data) {
-  g.Call(sub_8258CB90, guest::AddressOf(table), data, kHeaderBytes);  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(table), data, kHeaderBytes);  // memcpy
   if ((table->flags & 1) != 0) {
     return false;
   }
@@ -421,7 +419,7 @@ uint32_t CreateSession(Guest& g, uint32_t flags, uint32_t user, uint32_t nonce, 
   const uint32_t result = SendRequest(g, true, request);
   if (result != kSuccess && result != kIoPending) {
     // Never taken: the system always makes the session.
-    g.Call(sub_82292860, uint32_t(*handle));  // CloseHandle
+    game::files::CloseAnyHandle(g, uint32_t(*handle));  // CloseHandle
     *handle = 0;
   }
   return result;
@@ -863,15 +861,9 @@ uint32_t StartNetwork(Guest& g) {
   return SetUpMessageTable(g, At<MessageTable>(kMessageTable), data) ? kSuccess : kFunctionFailed;
 }
 
-// --- The calls online/sessions.cpp and online/stats.cpp override ---
-
-// The recompiled original with --sbx_system_offline off.
+// An adapter's start.
 #define SBX_SYSTEM_OFFLINE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!SBX_GET(sbx_system_offline)) {     \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   [[maybe_unused]] Guest g(ctx, base);
 
 namespace {
@@ -881,114 +873,6 @@ OverlappedRecord* Request(uint32_t address) { return At<OverlappedRecord>(addres
 
 }  // namespace
 
-// XUserSetContextEx(user, id, value, request)
-void AnswerSetContext(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292918)
-  ctx.r3.u64 = SetContext(g, Request(ctx.r6.u32));
-}
-
-// XUserSetPropertyEx(user, id, size, value, request)
-void AnswerSetProperty(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_822929B8)
-  ctx.r3.u64 = SetProperty(g, Request(ctx.r7.u32));
-}
-
-// XUserGetName(user, buffer, size)
-void AnswerGetProfileName(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292A60)
-  ctx.r3.u64 = GetProfileName(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
-}
-
-// XUserGetSigninState(user)
-void AnswerSignInState(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292A68)
-  ctx.r3.u64 = SignInState(ctx.r3.u32);
-}
-
-// XUserCheckPrivilege(user, privilege, result*)
-void AnswerCheckPrivilege(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292A70)
-  ctx.r3.u64 = CheckPrivilege(ctx.r3.u32, ctx.r4.u32, At<u32_be>(ctx.r5.u32));
-}
-
-// XUserReadStats(title, user count, user ids, spec count, specs, size*,
-// results, request)
-void AnswerReadStats(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292B00)
-  ctx.r3.u64 = ReadStats(g, ctx.r4.u32, ctx.r6.u32, At<StatsSpec>(ctx.r7.u32),
-                         At<u32_be>(ctx.r8.u32), Request(ctx.r10.u32));
-}
-
-// XUserCreateStatsEnumeratorByRank(title, rank, rows, spec count, specs,
-// size*, handle*)
-void AnswerCreateStatsEnumerator(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292BE8)
-  ctx.r3.u64 = CreateStatsEnumerator(ctx.r3.u32);
-}
-
-// XUserCreateStatsEnumeratorByXuid(title, user id, rows, spec count, specs,
-// size*, handle*)
-void AnswerCreateStatsEnumeratorByXuid(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292C48)
-  ctx.r3.u64 = CreateStatsEnumerator(ctx.r3.u32);
-}
-
-// XUserGetXUID(user, id*)
-void AnswerGetProfileId(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_82292CA8)
-  ctx.r3.u64 = GetProfileId(ctx.r3.u32, At<u64_be>(ctx.r4.u32));
-}
-
-// XSessionCreate(flags, user, public slots, private slots, nonce*, info*,
-// request, handle*)
-void AnswerCreateSession(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255BC88)
-  ctx.r3.u64 = CreateSession(g, ctx.r3.u32, ctx.r4.u32, ctx.r7.u32, ctx.r8.u32,
-                             Request(ctx.r9.u32), At<u32_be>(ctx.r10.u32));
-}
-
-// XSessionModify(handle, flags, public slots, private slots, request)
-void AnswerModifySession(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255BE18)
-  ctx.r3.u64 = UpdateSession(g, Request(ctx.r7.u32));
-}
-
-// XSessionDelete(handle, request)
-void AnswerDeleteSession(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255BEB8)
-  ctx.r3.u64 = UpdateSession(g, Request(ctx.r4.u32));
-}
-
-// XSessionArbitrationRegister(handle, flags, nonce, size*, results, request)
-void AnswerRegisterArbitration(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C208)
-  ctx.r3.u64 = RegisterArbitration(g, At<u32_be>(ctx.r6.u32), ctx.r7.u32, Request(ctx.r8.u32));
-}
-
-// XSessionStart(handle, flags, request)
-void AnswerStartSession(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C2E0)
-  ctx.r3.u64 = UpdateSession(g, Request(ctx.r5.u32));
-}
-
-// XSessionSearchEx(procedure, user, max results, users, property count,
-// context count, properties, contexts, [stack] size*, results, request)
-void AnswerSearchSessions(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C428)
-  const uint32_t size = guest::LoadU32(base, ctx.r1.u32 + 84);
-  const uint32_t results = guest::LoadU32(base, ctx.r1.u32 + 92);
-  const uint32_t request = guest::LoadU32(base, ctx.r1.u32 + 100);
-  ctx.r3.u64 = SearchSessions(g, ctx.r5.u32, At<u32_be>(size), At<SessionSearchResults>(results),
-                              Request(request));
-}
-
-// XUserReadProfileSettings(title, user, count, ids, size*, results, request)
-void AnswerReadProfileSettings(PPCContext& ctx, uint8_t* base) {
-  SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255CCB8)
-  ctx.r3.u64 = ReadProfileSettings(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r6.u32),
-                                   At<u32_be>(ctx.r7.u32), ctx.r8.u32, Request(ctx.r9.u32));
-}
-
 }  // namespace sbx::online::offline
 
 using namespace sbx::online::offline;
@@ -996,82 +880,85 @@ using namespace sbx::online::offline;
 // --- The session layer's other entry points ---
 
 // The network start-up (Network::StartUp's first step)
-extern "C" REX_FUNC(sub_8255B950) {
+extern "C" GUEST_FUNC(sub_8255B950) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255B950)
   ctx.r3.u64 = StartNetwork(g);
 }
 
 // XSessionJoinLocal(handle, user count, users, private slots, request)
-extern "C" REX_FUNC(sub_8255BF68) {
+extern "C" GUEST_FUNC(sub_8255BF68) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255BF68)
   ctx.r3.u64 = UpdateSession(g, Request(ctx.r7.u32));
 }
 
 // XSessionJoinRemote(handle, user count, user ids, private slots, request)
-extern "C" REX_FUNC(sub_8255C010) {
+extern "C" GUEST_FUNC(sub_8255C010) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C010)
   ctx.r3.u64 = UpdateSession(g, Request(ctx.r7.u32));
 }
 
 // XSessionLeaveLocal(handle, user count, users, request)
-extern "C" REX_FUNC(sub_8255C0B8) {
+extern "C" GUEST_FUNC(sub_8255C0B8) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C0B8)
   ctx.r3.u64 = LeaveSession(g, Request(ctx.r6.u32));
 }
 
 // XSessionLeaveRemote(handle, user count, user ids, request)
-extern "C" REX_FUNC(sub_8255C160) {
+extern "C" GUEST_FUNC(sub_8255C160) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C160)
   ctx.r3.u64 = LeaveSession(g, Request(ctx.r6.u32));
 }
 
 // XSessionEnd(handle, request)
-extern "C" REX_FUNC(sub_8255C378) {
+extern "C" GUEST_FUNC(sub_8255C378) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C378)
   ctx.r3.u64 = UpdateSession(g, Request(ctx.r4.u32));
 }
 
 // XSessionWriteStats(handle, user id, view count, views, request)
-extern "C" REX_FUNC(sub_8255C520) {
+extern "C" GUEST_FUNC(sub_8255C520) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C520)
-  ctx.r3.u64 = WriteSessionStats(g, ctx.r4.u64, Request(ctx.r7.u32));
+  ctx.r3.u64 = sbx::online::SessionWriteStats(g, ctx.r3.u32, ctx.r4.u64, ctx.r5.u32, ctx.r6.u32,
+                                              ctx.r7.u32);
 }
 
 // XInviteGetAcceptedInfo(user, info*)
-extern "C" REX_FUNC(sub_8255C610) {
+extern "C" GUEST_FUNC(sub_8255C610) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C610)
   ctx.r3.u64 = GetAcceptedInvite(g);
 }
 
 // XStorageDownloadToMemory(user, path, bytes, buffer, header bytes, results*,
 // request)
-extern "C" REX_FUNC(sub_8255C740) {
+extern "C" GUEST_FUNC(sub_8255C740) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255C740)
   ctx.r3.u64 = TransferStorage(g, false, ctx.r4.u32, Request(ctx.r9.u32));
 }
 
 // XStorageUploadFromMemory(user, path, bytes, buffer, request)
-extern "C" REX_FUNC(sub_8255CA20) {
+extern "C" GUEST_FUNC(sub_8255CA20) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255CA20)
   ctx.r3.u64 = TransferStorage(g, true, ctx.r4.u32, Request(ctx.r7.u32));
 }
 
 // XUserMuteListQuery(user, user id, muted*)
-extern "C" REX_FUNC(sub_8255CD20) {
+extern "C" GUEST_FUNC(sub_8255CD20) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255CD20)
   ctx.r3.u64 = QueryMuteList();
 }
 
 // XStorageBuildServerPath(user, storage, name, name length, item, path,
 // length*)
-extern "C" REX_FUNC(sub_8255CD70) {
+extern "C" GUEST_FUNC(sub_8255CD70) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255CD70)
-  ctx.r3.u64 = BuildStoragePath();
+  ctx.r3.u64 = sbx::online::StorageBuildServerPath(g, sbx::online::LocalXuid(), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
+                                                   ctx.r8.u32, ctx.r9.u32);
 }
 
 // XStorageBuildServerPathByXuid(user id, storage, name, name length, item,
 // path, length*)
-extern "C" REX_FUNC(sub_8255CE28) {
+extern "C" GUEST_FUNC(sub_8255CE28) {
   SBX_SYSTEM_OFFLINE_FALLBACK(sub_8255CE28)
-  ctx.r3.u64 = BuildStoragePath();
+  ctx.r3.u64 = sbx::online::StorageBuildServerPath(g, ctx.r3.u64, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                                   ctx.r7.u32, ctx.r8.u32, ctx.r9.u32);
 }

@@ -1,5 +1,7 @@
 # Porting from ITC-Recomp
 
+> History: the tree is now fully native (no recompiled code, no ReXGlue); this doc describes the port as it was done. How the code works now: `docs/native-code.md`.
+
 [ITC-Recomp](https://github.com/Spooky098529/ITC-Recomp) recompiles Import
 Tuner Challenge, the US release of the same game, with the same SDK. This
 project started from it: the layout, the build, the codegen loop and the
@@ -437,7 +439,7 @@ only 125 of those at 0.95 or more):
   heap.
 
 Where SBX already had a wrapper at an address ITC's C++ covers, SBX's
-wrapper stays and calls SBX's C++ (`src/hooks/native_calls.h`). ITC's
+wrapper stays and calls SBX's C++ (a typed function in its file's header). ITC's
 version of each of these is the function's own work as C++ and adds no
 behavior:
 

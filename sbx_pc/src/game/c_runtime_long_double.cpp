@@ -1,4 +1,4 @@
-// The C runtime's extended-precision arithmetic (--native_c_runtime): the
+// The C runtime's extended-precision arithmetic: the
 // 12-byte floats the library converts doubles to text and text to doubles
 // with. A value is a sign and 15-bit exponent word, then an 80-bit fraction
 // with its leading bit explicit; the multiply keeps the top 96 bits of the
@@ -6,6 +6,7 @@
 // library does, so every conversion gives the console's digits.
 
 #include "game/c_runtime.h"
+#include "renderer/buffers.h"
 
 namespace game::crt {
 
@@ -30,7 +31,7 @@ constexpr uint32_t kPowerEntrySize = 12;
 
 // memcpy, wrapped (renderer/buffers.cpp).
 void CopyBytes(Guest& g, uint32_t destination, uint32_t source, uint32_t size) {
-  g.Call(sub_8258CB90, destination, source, size);
+  renderer::Memcpy(g, destination, source, size);
 }
 
 void SetOverflow(LongDouble12& x, uint16_t sign) {

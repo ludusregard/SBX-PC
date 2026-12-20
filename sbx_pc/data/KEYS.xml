@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SBX's short labels for stock ids, for modders: the table dumps and patches show a row's label as a comment
+     (src/launcher/table_dump.h, "Keys"; tools/derex/table_files.py). Labels and ids only, no game data. A <Set>
+     names its ids (<Key Id Label>; an id without one stays a number) and the tables whose rows go by them
+     (<Rows Table>; Per: rows an id, row = First + id x Per + k; First defaults to 0, Per to 1). -->
+<Keys Schema="1">
+  <!-- Car ids: the order of the car specs' records (BUILD 72; docs/game_data.md, "Car ids"). 23-46 are the
+       rivals (BOSS12-19 and 21-23 unused), 55-70 traffic. -->
+  <Set Name="car">
+    <Key Id="0" Label="RX7"/>
+    <Key Id="1" Label="RX8"/>
+    <Key Id="2" Label="CON_X"/>
+    <Key Id="3" Label="ECLI"/>
+    <Key Id="4" Label="EVO9"/>
+    <Key Id="5" Label="N180"/>
+    <Key Id="6" Label="CIMA"/>
+    <Key Id="7" Label="Z33"/>
+    <Key Id="8" Label="Z32"/>
+    <Key Id="9" Label="S30"/>
+    <Key Id="10" Label="SIL15"/>
+    <Key Id="11" Label="SKY35"/>
+    <Key Id="12" Label="SKY34"/>
+    <Key Id="13" Label="SKY32"/>
+    <Key Id="14" Label="IMP_GDB"/>
+    <Key Id="15" Label="IMP_GC8"/>
+    <Key Id="16" Label="ARISTO"/>
+    <Key Id="17" Label="CEL"/>
+    <Key Id="18" Label="L86"/>
+    <Key Id="19" Label="CROWN"/>
+    <Key Id="20" Label="T86"/>
+    <Key Id="21" Label="SUPRA80"/>
+    <Key Id="22" Label="SUPRA70"/>
+    <Key Id="23" Label="BOSS00"/>
+    <Key Id="24" Label="BOSS01"/>
+    <Key Id="25" Label="BOSS02"/>
+    <Key Id="26" Label="BOSS03"/>
+    <Key Id="27" Label="BOSS04"/>
+    <Key Id="28" Label="BOSS05"/>
+    <Key Id="29" Label="BOSS06"/>
+    <Key Id="30" Label="BOSS07"/>
+    <Key Id="31" Label="BOSS08"/>
+    <Key Id="32" Label="BOSS09"/>
+    <Key Id="33" Label="BOSS10"/>
+    <Key Id="34" Label="BOSS11"/>
+    <Key Id="35" Label="BOSS12"/>
+    <Key Id="36" Label="BOSS13"/>
+    <Key Id="37" Label="BOSS14"/>
+    <Key Id="38" Label="BOSS15"/>
+    <Key Id="39" Label="BOSS16"/>
+    <Key Id="40" Label="BOSS17"/>
+    <Key Id="41" Label="BOSS18"/>
+    <Key Id="42" Label="BOSS19"/>
+    <Key Id="43" Label="BOSS20"/>
+    <Key Id="44" Label="BOSS21"/>
+    <Key Id="45" Label="BOSS22"/>
+    <Key Id="46" Label="BOSS23"/>
+    <Key Id="47" Label="LEAD01"/>
+    <Key Id="48" Label="LEAD02"/>
+    <Key Id="49" Label="LEAD04"/>
+    <Key Id="50" Label="LEAD06"/>
+    <Key Id="51" Label="WON01"/>
+    <Key Id="52" Label="WON02"/>
+    <Key Id="53" Label="WON03"/>
+    <Key Id="54" Label="WON04"/>
+    <Key Id="55" Label="MK100"/>
+    <Key Id="56" Label="MK110"/>
+    <Key Id="57" Label="VITZ"/>
+    <Key Id="58" Label="TOWN"/>
+    <Key Id="59" Label="ESTIMA"/>
+    <Key Id="60" Label="CEFIRO"/>
+    <Key Id="61" Label="AD"/>
+    <Key Id="62" Label="MARCH"/>
+    <Key Id="63" Label="REGACY"/>
+    <Key Id="64" Label="TRACK01"/>
+    <Key Id="65" Label="TRACK02"/>
+    <Key Id="66" Label="BUS"/>
+    <Key Id="67" Label="LORRY"/>
+    <Key Id="68" Label="TRAILER"/>
+    <Key Id="69" Label="FORESTER"/>
+    <Key Id="70" Label="QUON"/>
+    <Key Id="71" Label="WON06"/>
+    <Rows Table="TachFaces"/>
+    <Rows Table="SplitTachFaces"/>
+    <Rows Table="AltTachFaces"/>
+    <Rows Table="PageLayouts" Per="2"/>
+    <Rows Table="AreaLayouts" Per="8"/>
+    <Rows Table="InteriorMarks"/>
+  </Set>
+  <!-- Model blocks: the order of the car models' sets a, b and c (each node file's root node; docs/game_data.md,
+       "Car models: sets a, b and c"). Rows 45 and up of CarTires and CarWheels are the traffic cars'. -->
+  <Set Name="model_block">
+    <Key Id="0" Label="RX7"/>
+    <Key Id="1" Label="RX8"/>
+    <Key Id="2" Label="EVO9"/>
+    <Key Id="3" Label="CIMA"/>
+    <Key Id="4" Label="N180"/>
+    <Key Id="5" Label="SIL15"/>
+    <Key Id="6" Label="SKY32"/>
+    <Key Id="7" Label="SKY34"/>
+    <Key Id="8" Label="SKY35"/>
+    <Key Id="9" Label="Z32"/>
+    <Key Id="10" Label="Z33"/>
+    <Key Id="11" Label="IMP_GC8"/>
+    <Key Id="12" Label="IMP_GDB"/>
+    <Key Id="13" Label="ARISTO"/>
+    <Key Id="14" Label="CEL"/>
+    <Key Id="15" Label="CROWN"/>
+    <Key Id="16" Label="SUPRA70"/>
+    <Key Id="17" Label="SUPRA80"/>
+    <Key Id="18" Label="CON_X"/>
+    <Key Id="19" Label="ECLI"/>
+    <Key Id="20" Label="L86"/>
+    <Key Id="21" Label="S30"/>
+    <Key Id="22" Label="T86"/>
+    <Key Id="23" Label="BOSS00"/>
+    <Key Id="24" Label="BOSS01"/>
+    <Key Id="25" Label="BOSS02"/>
+    <Key Id="26" Label="BOSS03"/>
+    <Key Id="27" Label="BOSS04"/>
+    <Key Id="28" Label="BOSS05"/>
+    <Key Id="29" Label="BOSS06"/>
+    <Key Id="30" Label="BOSS07"/>
+    <Key Id="31" Label="BOSS08"/>
+    <Key Id="32" Label="BOSS09"/>
+    <Key Id="33" Label="BOSS10"/>
+    <Key Id="34" Label="BOSS11"/>
+    <Key Id="35" Label="BOSS20"/>
+    <Key Id="36" Label="WON01"/>
+    <Key Id="37" Label="WON02"/>
+    <Key Id="38" Label="WON03"/>
+    <Key Id="39" Label="WON04"/>
+    <Key Id="40" Label="WON06"/>
+    <Key Id="41" Label="LEAD01"/>
+    <Key Id="42" Label="LEAD02"/>
+    <Key Id="43" Label="LEAD04"/>
+    <Key Id="44" Label="LEAD06"/>
+    <Rows Table="CarTires"/>
+    <Rows Table="CarWheels"/>
+    <Rows Table="PaintRecords"/>
+    <Rows Table="CockpitPoints"/>
+    <Rows Table="BodyKits" Per="2"/>
+    <Rows Table="AeroSets" Per="2"/>
+    <Rows Table="PaintVectors"/>
+    <Rows Table="CarModelNameList"/>
+    <Rows Table="GarageCameraPresets"/>
+  </Set>
+  <!-- Course table entries: place x 3 + variant (docs/game_data.md, "The course table"). Place 0 is the race
+       map (variants Night, Midnight, Dawn), place 1 race modes 8-10, places 2-7 the front end's scenes 0-5. -->
+  <Set Name="course">
+    <Key Id="0" Label="map night"/>
+    <Key Id="1" Label="map midnight"/>
+    <Key Id="2" Label="map dawn"/>
+    <Key Id="3" Label="modes 8-10 v0"/>
+    <Key Id="4" Label="modes 8-10 v1"/>
+    <Key Id="5" Label="modes 8-10 v2"/>
+    <Key Id="6" Label="front end 0 v0"/>
+    <Key Id="7" Label="front end 0 v1"/>
+    <Key Id="8" Label="front end 0 v2"/>
+    <Key Id="9" Label="front end 1 v0"/>
+    <Key Id="10" Label="front end 1 v1"/>
+    <Key Id="11" Label="front end 1 v2"/>
+    <Key Id="12" Label="front end 2 v0"/>
+    <Key Id="13" Label="front end 2 v1"/>
+    <Key Id="14" Label="front end 2 v2"/>
+    <Key Id="15" Label="front end 3 v0"/>
+    <Key Id="16" Label="front end 3 v1"/>
+    <Key Id="17" Label="front end 3 v2"/>
+    <Key Id="18" Label="front end 4 v0"/>
+    <Key Id="19" Label="front end 4 v1"/>
+    <Key Id="20" Label="front end 4 v2"/>
+    <Key Id="21" Label="front end 5 v0"/>
+    <Key Id="22" Label="front end 5 v1"/>
+    <Key Id="23" Label="front end 5 v2"/>
+    <Rows Table="Courses"/>
+  </Set>
+</Keys>

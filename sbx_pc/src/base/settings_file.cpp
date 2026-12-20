@@ -247,7 +247,8 @@ int LoadFile(const std::filesystem::path& path, bool profile) {
     }
     sbx::SettingBase* setting = sbx::settings::Find(key->name);
     if (!setting) {
-      continue;  // one of ReXGlue's cvars or an old name
+      sbx::settings::Retired(key->name, path.filename().string());
+      continue;  // a removed setting, or nobody's
     }
     if (profile && !InProfile(key->name)) {
       SBX_LOG_WARN("settings: {} line {}: {} is the PC's setting, not the profile's; ignored",

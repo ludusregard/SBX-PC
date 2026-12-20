@@ -3,7 +3,7 @@
 // where the music's XMA is decoded (src/hooks/xma.cpp). See docs/custom_music.md.
 //
 // Every music change goes through Bgm::Load (sub_82106540, r4 the bank's
-// name); its return address gives the category:
+// name); its return address (passed by its native callers) gives the category:
 //
 //   (menu)    0x82107B38  sub_82107A38: the front end's BGM_SYSTEM, which
 //                         holds four songs (below) and is loaded once
@@ -34,8 +34,8 @@
 #include "audio/music/track.h"
 #include "base/launch.h"
 #include "base/settings.h"
+#include "game/game_modes.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 
 #include "base/log.h"
 
@@ -494,11 +494,18 @@ bool Logging() {
 }  // namespace custom_music
 
 // Bgm::Load (sub_82106540): r4 the bank's name, swapped when the game's pick is blocked.
-extern "C" REX_FUNC(sub_82106540) {
-  REX_FUNC_PROLOGUE();
-  const uint32_t other = Choose(base, uint32_t(ctx.lr), GuestString(base, ctx.r4.u32, 32));
+uint32_t custom_music::LoadBgm(guest::Guest& g, uint32_t kind, uint32_t name, uint32_t flag,
+                               uint32_t caller) {
+  uint8_t* base = g.base;
+  const uint32_t other = Choose(base, caller, GuestString(base, name, 32));
   if (other) {
-    ctx.r4.u64 = other;
+    name = other;
   }
-  hooks::NativeGameModes_BgmLoad(ctx, base);
+  return game::BgmLoadBanks(g, kind, name, flag);
+}
+
+extern "C" GUEST_FUNC(sub_82106540) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = custom_music::LoadBgm(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
 }

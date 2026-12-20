@@ -1,20 +1,30 @@
-// The constructors of the type 6 and 7 menus' screens and their parts
-// (--native_screen_constructors). -1 means no node.
+// The constructors of the type 6 and 7 menus' screens and their parts.
+// -1 means no node.
 
 #include "game/screen_constructors.h"
 
 #include "game/app.h"
 #include "game/car_screens.h"
+#include "game/memory.h"
 #include "game/type67_screens.h"
 
 #include "base/settings.h"
 
-SBX_SETTING_BOOL(native_screen_constructors, true, "Overrides", "Menus and UI",
-                 "Front-end screen constructors.");
 
 namespace {
-using game::ConstructPanelGroupBase;
+using game::ConstructColorListScreen;
+using game::ConstructListPartBase;
+using game::ConstructListPartInnerBase;
+using game::ConstructNodeListScreen;
 using game::ConstructPairedNodeTable;
+using game::ConstructPanelCBase;
+using game::ConstructPanelDBase;
+using game::ConstructPanelEBase;
+using game::ConstructPanelFBase;
+using game::ConstructPanelGroupBase;
+using game::ConstructPanelSetBase;
+using game::ConstructType6ListScreen;
+using game::ConstructType7ListScreen;
 
 using game::ColorNodeTable;
 using game::GroupPair;
@@ -43,7 +53,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_screen_constructors); }
 
 constexpr uint32_t kNodeBaseVtable = 0x82000A40;
 constexpr uint32_t kPanelGroupVtable = 0x82010630;
@@ -104,8 +113,10 @@ void ConstructPanelGroup(Guest& g, PanelGroup* group, uint32_t unknown_4, int32_
   group->words[6] = 0;
 }
 
+}  // namespace
+
 // PanelCBase: words 3, 34 and 60 to 62 are left as they were.
-void ConstructPanelCBase(PanelC* panel) {
+void game::ConstructPanelCBase(PanelC* panel) {
   panel->unknown_4 = 1;
   panel->vtable = kPanelCBaseVtable;
   panel->words[0] = -1;
@@ -116,6 +127,8 @@ void ConstructPanelCBase(PanelC* panel) {
   Fill(panel->words, -1, 63, 67);
   Fill(panel->unknown_276, 0);
 }
+
+namespace {
 
 // Panel6C and Panel7C: the same nodes but for words 3, 4 and 6.
 struct PanelCNodes {
@@ -162,12 +175,16 @@ void ConstructPanelC(PanelC* panel, uint32_t r4, const PanelCNodes& nodes) {
   panel->unknown_276[1] = 0x70;
 }
 
-void ConstructPanelDBase(PanelD* panel) {
+}  // namespace
+
+void game::ConstructPanelDBase(PanelD* panel) {
   panel->unknown_4 = 0;
   panel->vtable = kNodeBaseVtable;
   Fill(panel->words, -1);
   panel->unknown_88 = 0;
 }
+
+namespace {
 
 struct PanelDNodes {
   int32_t word_1, word_4, word_5;
@@ -193,19 +210,23 @@ void ConstructPanelD(PanelD* panel, uint32_t r4, const PanelDNodes& nodes) {
   w[18] = 2;
 }
 
-void ConstructPanelEBase(PanelE* panel) {
+}  // namespace
+
+void game::ConstructPanelEBase(PanelE* panel) {
   panel->unknown_0 = 0;
   panel->unknown_4 = 0;
   Fill(panel->words, -1);
   Fill(panel->unknown_152, 0);
 }
 
-void ConstructPanelFBase(PanelF* panel) {
+void game::ConstructPanelFBase(PanelF* panel) {
   panel->unknown_4 = 0;
   panel->vtable = kNodeBaseVtable;
   Fill(panel->words, -1);
   panel->unknown_140 = 0;
 }
+
+namespace {
 
 void ConstructNodeTable(NodeTable* table, uint32_t vtable) {
   table->vtable = vtable;
@@ -214,8 +235,9 @@ void ConstructNodeTable(NodeTable* table, uint32_t vtable) {
   Fill(table->unknown_420, -1);
 }
 
+}  // namespace
 
-void ConstructListPartBase(ListPart* part) {
+void game::ConstructListPartBase(ListPart* part) {
   part->vtable = kListPartBaseVtable;
   part->unknown_12 = 0;
   part->unknown_4[0] = 0;
@@ -223,20 +245,14 @@ void ConstructListPartBase(ListPart* part) {
   part->inner_address = 0;
 }
 
-void ConstructListPartInnerBase(ListPartInner* inner) {
+void game::ConstructListPartInnerBase(ListPartInner* inner) {
   inner->unknown_32[0] = 0;
   inner->vtable = kListPartInnerBaseVtable;
   inner->unknown_32[1] = 0;
 }
 
-}  // namespace
-
 #define SBX_SCREEN_CONSTRUCTORS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                         \
-  if (!On()) {                                 \
-    __imp__##name(ctx, base);                  \
-    return;                                    \
-  }                                            \
+  GUEST_FUNC_PROLOGUE();                       \
   Guest g(ctx, base);                          \
   const uint32_t self = ctx.r3.u32;
 
@@ -261,7 +277,7 @@ void ConstructPanelGroupBase(PanelGroup* group) {
 }  // namespace game
 
 // NodeBase::NodeBase.
-extern "C" REX_FUNC(sub_82256928) {
+extern "C" GUEST_FUNC(sub_82256928) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82256928)
   NodeBase* node = At<NodeBase>(self);
   node->unknown_4 = 0;
@@ -269,25 +285,25 @@ extern "C" REX_FUNC(sub_82256928) {
 }
 
 // PanelGroupBase::PanelGroupBase.
-extern "C" REX_FUNC(sub_8224C888) {
+extern "C" GUEST_FUNC(sub_8224C888) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224C888)
   ConstructPanelGroupBase(At<PanelGroup>(self));
 }
 
 // PanelCBase::PanelCBase.
-extern "C" REX_FUNC(sub_8224B148) {
+extern "C" GUEST_FUNC(sub_8224B148) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224B148)
   ConstructPanelCBase(At<PanelC>(self));
 }
 
 // PanelDBase::PanelDBase.
-extern "C" REX_FUNC(sub_8224A9F0) {
+extern "C" GUEST_FUNC(sub_8224A9F0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224A9F0)
   ConstructPanelDBase(At<PanelD>(self));
 }
 
 // PanelEBase::PanelEBase.
-extern "C" REX_FUNC(sub_8224C958) {
+extern "C" GUEST_FUNC(sub_8224C958) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224C958)
   ConstructPanelEBase(At<PanelE>(self));
 }
@@ -326,35 +342,35 @@ void ConstructPanelE(PanelE* panel, uint32_t group) {
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_8222E2A0) {
+extern "C" GUEST_FUNC(sub_8222E2A0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222E2A0)
   ConstructPanelE(At<PanelE>(self), ctx.r4.u32);
 }
 
 // PanelFBase::PanelFBase.
-extern "C" REX_FUNC(sub_8224D468) {
+extern "C" GUEST_FUNC(sub_8224D468) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224D468)
   ConstructPanelFBase(At<PanelF>(self));
 }
 
 // Panel6C::Panel6C and Panel7C::Panel7C: r4 into words[1].
-extern "C" REX_FUNC(sub_8222F730) {
+extern "C" GUEST_FUNC(sub_8222F730) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222F730)
   ConstructPanelC(At<PanelC>(self), ctx.r4.u32, kPanel6C);
 }
 
-extern "C" REX_FUNC(sub_8223F270) {
+extern "C" GUEST_FUNC(sub_8223F270) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8223F270)
   ConstructPanelC(At<PanelC>(self), ctx.r4.u32, kPanel7C);
 }
 
 // Panel6D::Panel6D and Panel7D::Panel7D: r4 into +4.
-extern "C" REX_FUNC(sub_8222F8A0) {
+extern "C" GUEST_FUNC(sub_8222F8A0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222F8A0)
   ConstructPanelD(At<PanelD>(self), ctx.r4.u32, kPanel6D);
 }
 
-extern "C" REX_FUNC(sub_8223F450) {
+extern "C" GUEST_FUNC(sub_8223F450) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8223F450)
   ConstructPanelD(At<PanelD>(self), ctx.r4.u32, kPanel7D);
 }
@@ -387,40 +403,38 @@ void ConstructPanelF(PanelF* panel, uint32_t r4) {
   w[28] = 0x53;
 }
 
-extern "C" REX_FUNC(sub_8222E388) {
+extern "C" GUEST_FUNC(sub_8222E388) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222E388)
   ConstructPanelF(At<PanelF>(self), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8223DE58) {
+extern "C" GUEST_FUNC(sub_8223DE58) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8223DE58)
   ConstructPanelF(At<PanelF>(self), ctx.r4.u32);
 }
 
 // PanelGroup::PanelGroup, PanelGroup6B::PanelGroup6B and
 // PanelGroup7B::PanelGroup7B.
-extern "C" REX_FUNC(sub_8222E128) {
+extern "C" GUEST_FUNC(sub_8222E128) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222E128)
   ConstructPanelGroup(g, At<PanelGroup>(self), 4, 1);
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_8222F6C8) {
+extern "C" GUEST_FUNC(sub_8222F6C8) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222F6C8)
   ConstructPanelGroup(g, At<PanelGroup>(self), 28, 4);
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_8223F218) {
+extern "C" GUEST_FUNC(sub_8223F218) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8223F218)
   ConstructPanelGroup(g, At<PanelGroup>(self), 28, 2);
   ctx.r3.u64 = self;
 }
 
-namespace {
-
 // PanelSetBase::PanelSetBase.
-void ConstructPanelSetBase(PanelSet* set) {
+void game::ConstructPanelSetBase(PanelSet* set) {
   set->vtable = kPanelSetBaseVtable;
   set->menu.enabled = 0;
   set->menu.unknown_60 = 0;
@@ -467,6 +481,8 @@ void ConstructPanelSetBase(PanelSet* set) {
   set->rows_shown = 0;
 }
 
+namespace {
+
 void ConstructGroupPair(GroupPair* pair, uint32_t first, uint32_t second) {
   pair->first = first;
   pair->second = second;
@@ -475,29 +491,32 @@ void ConstructGroupPair(GroupPair* pair, uint32_t first, uint32_t second) {
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82248770) {
+extern "C" GUEST_FUNC(sub_82248770) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82248770)
   ConstructPanelSetBase(At<PanelSet>(self));
 }
 
 // GroupPair::GroupPair: r4 and r5 its two.
-extern "C" REX_FUNC(sub_822477C0) {
+extern "C" GUEST_FUNC(sub_822477C0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822477C0)
   ConstructGroupPair(At<GroupPair>(self), ctx.r4.u32, ctx.r5.u32);
 }
 
 // MachineScreen::MachineScreen.
-extern "C" REX_FUNC(sub_8224A9A8) {
-  SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224A9A8)
-  MachineScreen* screen = At<MachineScreen>(self);
+void game::ConstructMachineScreen(Guest& g, MachineScreen* screen) {
   ConstructMachine(g, screen->machine);
   screen->unknown_9652 = 0;
   screen->vtable = kMachineScreenVtable;
+}
+
+extern "C" GUEST_FUNC(sub_8224A9A8) {
+  SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224A9A8)
+  game::ConstructMachineScreen(g, At<MachineScreen>(self));
   ctx.r3.u64 = self;
 }
 
 // Type6Screen0::Type6Screen0
-extern "C" REX_FUNC(sub_82233FE8) {
+extern "C" GUEST_FUNC(sub_82233FE8) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82233FE8)
   ConstructMachine(g, *At<StateTable>(self));
   ctx.r3.u64 = self;
@@ -514,7 +533,7 @@ void ConstructType7Screen0(Guest& g, VtableMachine* screen) {
 }  // namespace
 
 // Type7Screen0::Type7Screen0.
-extern "C" REX_FUNC(sub_82243B48) {
+extern "C" GUEST_FUNC(sub_82243B48) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82243B48)
   ConstructType7Screen0(g, At<VtableMachine>(self));
   ctx.r3.u64 = self;
@@ -535,17 +554,17 @@ void ConstructColorNodeTable(ColorNodeTable* table) {
 
 // NodeTable::NodeTable, PairedNodeTable::PairedNodeTable and
 // ColorNodeTable::ColorNodeTable.
-extern "C" REX_FUNC(sub_822457A0) {
+extern "C" GUEST_FUNC(sub_822457A0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822457A0)
   ConstructNodeTable(At<NodeTable>(self), kNodeTableVtable);
 }
 
-extern "C" REX_FUNC(sub_82245818) {
+extern "C" GUEST_FUNC(sub_82245818) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82245818)
   ConstructPairedNodeTable(At<PairedNodeTable>(self), kPairedNodeTableVtable);
 }
 
-extern "C" REX_FUNC(sub_822458D0) {
+extern "C" GUEST_FUNC(sub_822458D0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822458D0)
   ConstructColorNodeTable(At<ColorNodeTable>(self));
 }
@@ -568,7 +587,7 @@ void ConstructListScreen(Guest& g, ListScreen* screen) {
   screen->unknown_10140 = -1;
 }
 
-extern "C" REX_FUNC(sub_8224FC08) {
+extern "C" GUEST_FUNC(sub_8224FC08) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224FC08)
   ConstructListScreen(g, At<ListScreen>(self));
   ctx.r3.u64 = self;
@@ -576,12 +595,12 @@ extern "C" REX_FUNC(sub_8224FC08) {
 
 // ListPartBase::ListPartBase, ListPartInnerBase::ListPartInnerBase and
 // ListPartInner::ListPartInner.
-extern "C" REX_FUNC(sub_8224FD70) {
+extern "C" GUEST_FUNC(sub_8224FD70) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224FD70)
   ConstructListPartBase(At<ListPart>(self));
 }
 
-extern "C" REX_FUNC(sub_8224FF58) {
+extern "C" GUEST_FUNC(sub_8224FF58) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8224FF58)
   ConstructListPartInnerBase(At<ListPartInner>(self));
 }
@@ -598,7 +617,7 @@ void ConstructListPartInner(Guest& g, ListPartInner* inner) {
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82250018) {
+extern "C" GUEST_FUNC(sub_82250018) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82250018)
   ConstructListPartInner(g, At<ListPartInner>(self));
 }
@@ -616,16 +635,14 @@ void ConstructListPart(Guest& g, ListPart* part) {
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82250280) {
+extern "C" GUEST_FUNC(sub_82250280) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82250280)
   ConstructListPart(g, At<ListPart>(self));
   ctx.r3.u64 = self;
 }
 
-namespace {
-
 // NodeListScreen::NodeListScreen
-void ConstructNodeListScreen(Guest& g, NodeListScreen* screen) {
+void game::ConstructNodeListScreen(Guest& g, NodeListScreen* screen) {
   ConstructListScreen(g, &screen->screen);
   screen->screen.vtable = kNodeListScreenVtable;
   screen->unknown_10212 = 0;
@@ -640,10 +657,8 @@ void ConstructNodeListScreen(Guest& g, NodeListScreen* screen) {
   screen->nodes.table.movie = kNodeListMovie;
 }
 
-}  // namespace
-
 // NodeListScreen::NodeListScreen
-extern "C" REX_FUNC(sub_822549B0) {
+extern "C" GUEST_FUNC(sub_822549B0) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822549B0)
   ConstructNodeListScreen(g, At<NodeListScreen>(self));
   ctx.r3.u64 = self;
@@ -660,7 +675,7 @@ void ConstructTitledListScreen(Guest& g, NodeListScreen* screen) {
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82254B38) {
+extern "C" GUEST_FUNC(sub_82254B38) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82254B38)
   ConstructTitledListScreen(g, At<NodeListScreen>(self));
   ctx.r3.u64 = self;
@@ -688,7 +703,7 @@ void ConstructNodeScreen(Guest& g, NodeScreen* screen) {
 }  // namespace
 
 // NodeScreen::NodeScreen.
-extern "C" REX_FUNC(sub_82257D50) {
+extern "C" GUEST_FUNC(sub_82257D50) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82257D50)
   ConstructNodeScreen(g, At<NodeScreen>(self));
   ctx.r3.u64 = self;
@@ -755,22 +770,20 @@ void ConstructType6NodeScreen(Guest& g, NodeScreen* screen) {
 }  // namespace
 
 // Type6NodeScreen::Type6NodeScreen
-extern "C" REX_FUNC(sub_82235090) {
+extern "C" GUEST_FUNC(sub_82235090) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82235090)
   ConstructType6NodeScreen(g, At<NodeScreen>(self));
   ctx.r3.u64 = self;
 }
 
 // Type6Screens::Type6Screens
-extern "C" REX_FUNC(sub_82234B50) {
-  SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82234B50)
-  Type6Screens* screens = At<Type6Screens>(self);
+void game::ConstructType6Screens(Guest& g, Type6Screens* screens) {
   screens->vtable = kType6ScreensVtable;
   ConstructMachine(g, screens->screen_0);
   ConstructMachine(g, screens->machine_9672);
-  g.Call(sub_82230D80, screens->list_screen);
+  ConstructType6ListScreen(g, reinterpret_cast<Type6ListScreen*>(screens->list_screen));
   ConstructType6NodeScreen(g, &screens->node_screen);
-  g.Call(sub_8222E480, screens->panel_screen);
+  ConstructType6PanelScreen(g, reinterpret_cast<PanelScreen*>(screens->panel_screen));
   ConstructMachine(g, screens->screen_52692.slot.machine);
   screens->screen_52692.vtable = kType6Screen52692Vtable;
   for (auto& screen : screens->screens) {
@@ -779,18 +792,21 @@ extern "C" REX_FUNC(sub_82234B50) {
   screens->unknown_91260[0] = 0;
   screens->unknown_91256 = 0;
   screens->unknown_91260[1] = 0;
+}
+
+extern "C" GUEST_FUNC(sub_82234B50) {
+  SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82234B50)
+  game::ConstructType6Screens(g, At<Type6Screens>(self));
   ctx.r3.u64 = self;
 }
 
 // Type7Screens::Type7Screens
-extern "C" REX_FUNC(sub_822446C8) {
-  SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822446C8)
-  Type7Screens* screens = At<Type7Screens>(self);
+void game::ConstructType7Screens(Guest& g, Type7Screens* screens) {
   screens->vtable = kType7ScreensVtable;
   ConstructType7Screen0(g, &screens->screen_0);
   ConstructMachine(g, screens->machine_9664);
-  g.Call(sub_82240758, screens->list_screen);
-  g.Call(sub_8223DF38, screens->panel_screen);
+  ConstructType7ListScreen(g, reinterpret_cast<ColorListScreen*>(screens->list_screen));
+  ConstructType7PanelScreen(g, reinterpret_cast<PanelScreen*>(screens->panel_screen));
   ConstructMachine(g, screens->screen_42352.slot.machine);
   screens->screen_42352.vtable = kType7Screen42352Vtable;
   for (auto& screen : screens->screens) {
@@ -799,6 +815,11 @@ extern "C" REX_FUNC(sub_822446C8) {
   screens->unknown_71280[0] = 0;
   screens->unknown_71276 = 0;
   screens->unknown_71280[1] = 0;
+}
+
+extern "C" GUEST_FUNC(sub_822446C8) {
+  SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822446C8)
+  game::ConstructType7Screens(g, At<Type7Screens>(self));
   ctx.r3.u64 = self;
 }
 
@@ -858,7 +879,7 @@ const PanelScreenKind kType7PanelScreen = {kType7PanelScreenVtable, 2, kPanel7C,
 // operator new; each panel is built when it got memory, else left 0.
 template <typename Panel>
 Panel* NewPanel(Guest& g, uint32_t size) {
-  return At<Panel>(g.Call(sub_8258C000, size));
+  return At<Panel>(game::memory::OperatorNew(g, size));
 }
 
 // Type6PanelScreen::Type6PanelScreen and Type7PanelScreen::Type7PanelScreen: the car
@@ -907,8 +928,10 @@ uint32_t ConstructPanelScreen(Guest& g, PanelScreen* screen, const PanelScreenKi
   return guest::AddressOf(screen);
 }
 
+}  // namespace
+
 // Type6ListScreen::Type6ListScreen: the titled list with its list part and node numbers.
-uint32_t ConstructType6ListScreen(Guest& g, Type6ListScreen* screen) {
+uint32_t game::ConstructType6ListScreen(Guest& g, Type6ListScreen* screen) {
   ListScreen& s = screen->base.screen;
   ConstructTitledListScreen(g, &screen->base);
   s.vtable = kType6ListScreenVtable;
@@ -955,7 +978,7 @@ uint32_t ConstructType6ListScreen(Guest& g, Type6ListScreen* screen) {
 }
 
 // ColorListScreen::ColorListScreen: four menus over a color node table.
-uint32_t ConstructColorListScreen(Guest& g, ColorListScreen* screen) {
+uint32_t game::ConstructColorListScreen(Guest& g, ColorListScreen* screen) {
   ListScreen& s = screen->base;
   ConstructListScreen(g, &s);
   s.vtable = kColorListScreenVtable;
@@ -972,6 +995,8 @@ uint32_t ConstructColorListScreen(Guest& g, ColorListScreen* screen) {
   screen->texts[5] = -1;
   return guest::AddressOf(screen);
 }
+
+namespace {
 
 // One of Type7ListScreen's color rows.
 struct ColorRow {
@@ -992,9 +1017,11 @@ uint32_t ColorRowBits(const ColorRow* row) {
   return marks != 0 ? bit(row->mark_bits[0]) : 0u;
 }
 
+}  // namespace
+
 // Type7ListScreen::Type7ListScreen: the color list with its list part, node numbers and
 // the color rows' marks.
-uint32_t ConstructType7ListScreen(Guest& g, ColorListScreen* screen) {
+uint32_t game::ConstructType7ListScreen(Guest& g, ColorListScreen* screen) {
   ListScreen& s = screen->base;
   ConstructColorListScreen(g, screen);
   s.vtable = kType7ListScreenVtable;
@@ -1053,61 +1080,67 @@ uint32_t ConstructType7ListScreen(Guest& g, ColorListScreen* screen) {
   return guest::AddressOf(screen);
 }
 
-}  // namespace
-
-extern "C" REX_FUNC(sub_822490A8) {  // PanelSet::PanelSet: r4 to r7 panels F, E, D, C; r8 group B
+extern "C" GUEST_FUNC(sub_822490A8) {  // PanelSet::PanelSet: r4 to r7 panels F, E, D, C; r8 group B
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_822490A8)
   ctx.r3.u64 = ConstructSinglePanelSet(At<SinglePanelSet>(self), At<PanelF>(ctx.r4.u32),
                                        At<PanelE>(ctx.r5.u32), At<PanelD>(ctx.r6.u32),
                                        At<PanelC>(ctx.r7.u32), ctx.r8.u32);
 }
 
-extern "C" REX_FUNC(sub_8222E480) {  // Type6PanelScreen::Type6PanelScreen
+// Type6PanelScreen::Type6PanelScreen and Type7PanelScreen::Type7PanelScreen
+uint32_t game::ConstructType6PanelScreen(Guest& g, PanelScreen* screen) {
+  return ConstructPanelScreen(g, screen, kType6PanelScreen);
+}
+uint32_t game::ConstructType7PanelScreen(Guest& g, PanelScreen* screen) {
+  return ConstructPanelScreen(g, screen, kType7PanelScreen);
+}
+
+extern "C" GUEST_FUNC(sub_8222E480) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222E480)
-  ctx.r3.u64 = ConstructPanelScreen(g, At<PanelScreen>(self), kType6PanelScreen);
+  ctx.r3.u64 = game::ConstructType6PanelScreen(g, At<PanelScreen>(self));
 }
 
-extern "C" REX_FUNC(sub_8223DF38) {  // Type7PanelScreen::Type7PanelScreen
+extern "C" GUEST_FUNC(sub_8223DF38) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8223DF38)
-  ctx.r3.u64 = ConstructPanelScreen(g, At<PanelScreen>(self), kType7PanelScreen);
+  ctx.r3.u64 = game::ConstructType7PanelScreen(g, At<PanelScreen>(self));
 }
 
-extern "C" REX_FUNC(sub_82230D80) {  // Type6ListScreen::Type6ListScreen
+extern "C" GUEST_FUNC(sub_82230D80) {  // Type6ListScreen::Type6ListScreen
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82230D80)
   ctx.r3.u64 = ConstructType6ListScreen(g, At<Type6ListScreen>(self));
 }
 
-extern "C" REX_FUNC(sub_82252A70) {  // ColorListScreen::ColorListScreen
+extern "C" GUEST_FUNC(sub_82252A70) {  // ColorListScreen::ColorListScreen
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82252A70)
   ctx.r3.u64 = ConstructColorListScreen(g, At<ColorListScreen>(self));
 }
 
-extern "C" REX_FUNC(sub_82240758) {  // Type7ListScreen::Type7ListScreen
+extern "C" GUEST_FUNC(sub_82240758) {  // Type7ListScreen::Type7ListScreen
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_82240758)
   ctx.r3.u64 = ConstructType7ListScreen(g, At<ColorListScreen>(self));
 }
 
 // PanelGroup's deleting destructors (vtables 0x82010630 and 0x82010634):
 // their destructors (car_list.cpp's C++) through Guest::Call.
-extern "C" REX_FUNC(sub_8222F950) {
+extern "C" GUEST_FUNC(sub_8222F950) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222F950)
   const uint32_t flags = ctx.r4.u32;
   *At<u32_be>(self) = kPanelGroupVtable;
-  g.Call(sub_8224C8E8, self);
+  DestructPanelGroupBase(g, At<NodeBase>(self));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_8222F9A8) {
+extern "C" GUEST_FUNC(sub_8222F9A8) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222F9A8)
   constexpr uint32_t kVtable = 0x82010634;
   const uint32_t flags = ctx.r4.u32;
   *At<u32_be>(self) = kVtable;
-  g.Call(sub_8224B258, self);
+  DestructCarPanelBase(At<PanelC>(self));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, self);  // operator delete
+    game::memory::OperatorDelete(g, self);  // operator delete
   }
   ctx.r3.u64 = self;
 }
@@ -1116,7 +1149,7 @@ extern "C" REX_FUNC(sub_8222F9A8) {
 // the state machines' adjusted handler vtable 0x820092D4): the member function
 // called on the object plus its adjustment, every other argument passed on as
 // it came (a tail call).
-extern "C" REX_FUNC(sub_8222E468) {
+extern "C" GUEST_FUNC(sub_8222E468) {
   SBX_SCREEN_CONSTRUCTORS_FALLBACK(sub_8222E468)
   const game::app::MemberDelegate* delegate = At<game::app::MemberDelegate>(self);
   ctx.r3.u64 = g.CallAddress(delegate->function, delegate->object + delegate->adjustment);

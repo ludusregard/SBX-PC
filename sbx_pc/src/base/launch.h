@@ -8,6 +8,9 @@
 //                         repeatable
 //   --settings=FILE       the settings file (default sbx.toml next to the exe)
 //   --profile=DIR         the player's profile folder (saves, achievements)
+//   --mod-list=FILE       the mod packages to load, in order (mods.xml beside the
+//                         PC's settings; default: that file next to the settings
+//                         file; launcher/mods.h)
 //   --course-source=ID    whose course archives and movies to use: sbx or itc
 //   --engine-info=FILE    writes the engine's name, version, schemas and every
 //                         setting to FILE ("-": standard output) and exits
@@ -29,6 +32,7 @@ struct Options {
   std::vector<std::filesystem::path> content;
   std::filesystem::path settings;
   std::filesystem::path profile;
+  std::filesystem::path mod_list;
   std::string course_source;  // "" = whatever the install has, SBX's first
 };
 

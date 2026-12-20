@@ -11,7 +11,9 @@ Back-ends (`online_backend` in `sbx.toml`):
   without them SBX logs why and falls back to `lan`.
 - `lan`: matches on the local network, found by broadcast (like System
   Link), or by asking hosts directly by IP. Nothing to sign up for.
-- `off`: the game as before; every call goes to the recompiled code.
+- `off`: no online play: one local profile, signed in but not to Live,
+  and the session, stats and socket calls answered as without Xbox Live
+  (`src/online/offline_answers.cpp`).
 
 F4's Online tab picks it from a list (it applies at the next start).
 
@@ -71,19 +73,169 @@ the template) to `eos/` next to the exe. Without the SDK, SBX builds without
 the EOS back-end.
 
 The credentials are for a client with a player policy (Peer2Peer, User
-required); never put a trusted-server client in the game.
+required); never put a trusted-server client in the game. For the
+leaderboards the policy also needs Stats (ingest the user's own, find) and
+Leaderboards (find ranks and user scores).
+
+## Leaderboards and time records
+
+With the EOS back-end and `online_stats` on (the default; F4 Online >
+General, per profile), the game's stats go to EOS Stats and its rankings
+are read from EOS Leaderboards (`src/online/stats.cpp` over
+`stats_boards.cpp`, the back-end's `StatsService` in `eos_link.cpp`). With
+the LAN back-end, online off, `online_stats` off or before the EOS login,
+the calls are answered as before: empty reads, writes nowhere.
+
+**Writes.** The game writes stats with XSessionWriteStats (`sub_8255C520`),
+a list of views (XSESSION_VIEW_PROPERTIES), each a list of properties:
+
+- the time attack (`OnlineMatch::WriteStats`, `sub_8228FEC8`, after a time
+  is set): its board's view (1 to 16, a course each, `[0x826B6DB0]`) with
+  the time in ms (`0x20000006`, int64), the time left of 60 minutes
+  (`0x20000009`, int64: Live's rating), the region (`0x1000000B`, int32)
+  and the car (`0x1000000C`, int32);
+- an online race (`Network::WriteStats`, `sub_82147C80`, for each player):
+  the skill view (`0xFFFF0000`: the relative score `0x1000800A` and the team
+  `0x1000800B`, which Live turned into the TrueSkill columns) and, in a
+  ranked match or for this PC's player, view 18 with the race (`0x20000005`,
+  1), the win (`0x20000004`, 1 or 0), the points (`0x20000008`) and the
+  region (`0x1000000B`);
+- players leaving a started ranked session (`NetSession::LeaveLocal` and
+  `LeaveRemote`, `sub_8214D038`, `sub_8214D198`): the skill view alone.
+
+Each view's properties go to the stats below with `EOS_Stats_IngestStat`,
+as the player's EOS product user (a player client may only ingest its own
+user's stats, so the other players' writes are skipped; each PC writes its
+own). The time left isn't kept (it is the time's other side); the skill view
+isn't kept (no TrueSkill on EOS: its reads give null columns, which the game
+reads as a new player's 3 and 1). A time attack's region and car go in only
+with a better time (or the first), so the board's row keeps its best time's
+car; the time goes in every time (MIN keeps the best). Values are clamped to
+32 bits (EOS stats are int32).
+
+**Reads.** The game reads with:
+
+- `XUserCreateStatsEnumeratorByRank` (`sub_82292BE8`) or `ByXuid`
+  (`sub_82292C48`), then `XEnumerate` (`sub_82293778`) with its request
+  record: the ranking screen's boards (by rank, 100 rows), the time
+  attack's results menu (around the player, 100 rows), the lobby's view 18
+  rankings (from rank 1);
+- `XUserReadStats` (`sub_82292B00`): the time attack's session player's
+  row before and after the race (its rank decides the top-20 ghost
+  question), and the lobby's skill read (no request record: answered at
+  once, null columns).
+
+A read with a request record is answered from EOS: the record stays pending
+(997) while `EOS_Leaderboards_QueryLeaderboardRanks` (the board's top 1000)
+and then `EOS_Leaderboards_QueryLeaderboardUserScores` (the page's players'
+other columns) run on the pump, then the results are written and the record
+completed (InternalLow 0; InternalHigh 1 for XEnumerate, 0 for
+XUserReadStats). The results are the Xbox's XUSER_STATS_READ_RESULTS:
+views, 48-byte rows (XUID, rank from 1, rating, name, columns), 24-byte
+columns (id, XUSER_DATA: int64 for times and counts, int32 for the region
+and car, null for a column without a value), big-endian, each view's rows
+after the views and each row's columns after its view's rows. An
+enumerator's size is the Xbox's: the views and `rows` rows of their columns.
+
+- Rows: by rank, from the first rank asked; around a player, from rank 1
+  when they're in the first `rows`, else with them in the middle; no rows
+  when they aren't on the board (the results menu then uploads the time).
+  XUserReadStats gives a row for each player asked about, rank 0 and their
+  stats from the user scores when they're off the top 1000, null columns
+  when EOS doesn't know them.
+- The rating: a time board's time left (60 minutes less the time), view 18's
+  points. The total rows: the records EOS gave (at most 1000).
+- XUIDs: this PC's player is their own XUID (`LocalXuid`); another EOS
+  user gets `0x0009` and 48 bits of a hash of their product user id, the
+  same on every PC. Names: the EOS display name (the profile's name given at
+  login), cut to 15 characters.
+- A time written this run that EOS's board doesn't show yet (ingesting
+  takes a moment) is put in its place on the board read, so the read right
+  after the race has the new rank.
+- A leaderboard EOS can't read (not made on Epic's side, or the policy
+  refuses) gives an empty board, logged once.
+- The answer is dropped if the game has moved on before EOS answered (the
+  request record no longer pending, or the results buffer at
+  `[0x826B65A0]` freed or replaced); a newer read on the same record
+  replaces an older one.
+
+**What's ranked.** A write goes to EOS only when the run is ranked
+(`launcher::cars::RankedRun`, checked in `SessionWriteStats` and before a
+ghost upload in `OnlineMatch::UploadGhost`):
+
+- the game is stock as SBX ships it: `patches` on and the gameplay
+  fingerprint equal to the stock + `PATCH_DATA` baseline (no mod package
+  changes a gameplay table or file; `docs/modding.md`, "The gameplay
+  fingerprint"; addon cars' own rows don't count; the installed table files
+  are taken as stock);
+- on a time board, the car is a stock car; of the cut cars (ECLI, S30, L86,
+  T86) only while `unlock_cut_cars` is on; addon cars never.
+
+Otherwise nothing is written (the board's other views of the same write
+too), no ghost goes up, and a notice says why ("Not ranked"). The time is
+still the game's own: its records in the save are kept as always.
+
+**Ghosts.** A time in the top 20 is followed by a ghost upload; picking a
+row on the ranking screen downloads its ghost. Ghosts aren't stored
+anywhere yet: online, `XStorageBuildServerPath(ByXuid)` (`sub_8255CD70`,
+`sub_8255CE28`) now make a path (they failed before, which left the time
+attack's session waiting on the upload for good once a time was in the top
+20), and the transfers fail as requests: the upload ends the session as a
+failed request (the menu still says sent), a download shows the game's
+"no ghost" notice.
+
+Every stats step is logged at debug level (`online: stats:` and
+`online: EOS`).
+
+### What to make on Epic's side (Developer Portal)
+
+Under the product's Game Services, in the deployment's sandbox: Stats
+first, then the Leaderboards on them. Names are the view (`V` and its
+number), then `_C` and the column the game reads (or `_R` for a stat that
+only gives the rating).
+
+Stats (16 time boards, `n` = 1 to 16, one per course):
+
+| Stat | Aggregation | From property | Column |
+|---|---|---|---|
+| `V<n>_C1` | MIN | `0x20000006` the time (ms) | 1, and the board's rank |
+| `V<n>_C2` | LATEST | `0x1000000B` the region | 2 |
+| `V<n>_C3` | LATEST | `0x1000000C` the car | 3 |
+| `V18_C1` | SUM | `0x20000004` wins | 1 |
+| `V18_C2` | SUM | `0x20000005` races | 2 |
+| `V18_C3` | LATEST | `0x1000000B` the region | 3 |
+| `V18_R` | SUM | `0x20000008` points | the rating, and the board's rank |
+
+That is 48 stats for the time boards (`V1_C1` ... `V16_C3`) and 4 for view
+18: 52 in all.
+
+Leaderboards (no start or end date):
+
+| Leaderboard ID | Stat | Aggregation | Order |
+|---|---|---|---|
+| `V1` ... `V16` | `V<n>_C1` | MIN | lowest time first |
+| `V18` | `V18_R` | SUM | most points first |
+
+Which course or night variant each of boards 1 to 16 is hasn't been
+worked out; the mapping above doesn't depend on it. Property to column was
+worked out from the game's own reads and writes (the title data that
+defined the views on Live isn't in the repo).
+
+`sbx_pc/tests/online/stats_boards_test.cpp` checks the mapping, what a write
+ingests, the pages and the results' bytes from fake EOS records (the build
+line is at its top).
 
 ## How it works
 
 **Profile.** The online menus and the stats code ask `XUserGetSigninState`
-for 2 (signed in to Live); ReXGlue always answers 1 (signed in locally), and
-`XUserCheckPrivilege` refuses local profiles, so the menus never opened.
+for 2 (signed in to Live); offline the answer is 1 (signed in locally), and
+`XUserCheckPrivilege` refuses local profiles, so the menus don't open.
 With a back-end on, SBX answers as signed in to Live, grants the
 privileges, and gives each PC its own XUID (made from its host name and
 online name) and gamertag (the launcher profile's name, else the PC's user name).
 
-**Sessions.** ReXGlue answers every session message with "success" and
-fills nothing in, so a search never found anyone. SBX lets each of the
+**Sessions.** Offline, every session message is answered with "success"
+and nothing is filled in, so a search finds no one. With a back-end, SBX lets each of the
 game's wrappers complete its request as before, then fills in what Live
 would have:
 
@@ -118,10 +270,10 @@ back-end carries their traffic:
 A peer's address is the `ina` of its XNADDR (`XNetXnAddrToInAddr`); sends to
 this PC (the game sends to itself at 127.0.0.1) loop back locally.
 
-**Sockets with online off.** With `online_backend = "off"` and
-`sbx_system_offline` on, the game's socket calls go to plain sockets of
-this PC (`offline_answers.cpp` over `host_net.cpp`), answered as ReXGlue
-answered them, quirks included: sendto sends to the port and address
+**Sockets with online off.** With `online_backend = "off"`, the game's
+socket calls go to plain sockets of this PC (`offline_answers.cpp` over
+`host_net.cpp`), answered by default as the ReXGlue builds answered them,
+quirks included: sendto sends to the port and address
 byte-swapped, recvfrom gives the sender's port byte-swapped, the Xbox's
 ioctl codes (FIONBIO, FIONREAD) fail on Linux (the sockets stay blocking)
 and FIONREAD's count comes back byte-swapped on Windows, select passes the
@@ -164,6 +316,27 @@ big-endian). A host broadcasts a beacon every second while it advertises
 and answers queries with one; a search broadcasts a query (and sends one to
 each direct host), waits `online_lan_search_ms`, and lists the beacons
 heard in the last 3 seconds.
+
+## Addon cars
+
+An addon car (`docs/modding.md`, "Adding a car") has an id this PC gave it;
+another PC may not have it, or have it at another id. So the car messages
+carry the key:
+
+- Before part A (message 13), SBX sends its own message, type 40 (the car
+  key, reliable): the 16 header bytes of the car messages, the key's length
+  and 32 bytes, its content hash (8 bytes) and the base car's id (4). A
+  stock car sends an empty key. Part A carries an addon car as its base
+  car's id, so no PC ever reads an id past its tables.
+- The receiver (`hooks/online_cars.h`) puts its own id for the key in the
+  peer's car (`0x826B65F4`) once both messages are in, in either order.
+- The peer's addon car not installed here, or with another content hash
+  (its CAR.xml differs): the guest can't ready up (`SessionRoom::
+  GuestReadyTick`), and the host doesn't take the guest's ready
+  (`HostRoomTick`); a notice names the car ("Can't ready up"). The other
+  player sees the room wait.
+- The LAN and EOS protocol versions are 2 (they were 1): an older SBX
+  doesn't know message 40, so the two never see each other's lobbies.
 
 ## Game messages (observed)
 
@@ -230,12 +403,17 @@ What the 2026-11-23 logs showed:
   top 20: then XStorageBuildServerPath, XLiveBase `0x58035`, and an upload
   or download) or 3. Only the results screen (`sub_8221B5C0`, after
   `sub_8228E860` gives the rank) sets it. The read's caller is logged now
-  to see which path the leaderboard screen takes.
+  to see which path the leaderboard screen takes. Since then the reads are
+  answered from EOS and a top-20 time's ghost upload fails as a request
+  instead of leaving the session waiting ("Leaderboards and time
+  records").
 
 ## The game's calls SBX answers
 
 The game's one-line wrappers around the Xbox imports, overridden in
-`src/online/`:
+`src/online/`. Native code calls the typed entries by their Xbox names
+(`online/sockets.h`, `sessions.h`, `stats.h`); the adapters only unpack
+the registers:
 
 | Function | Call | File |
 |---|---|---|
@@ -270,22 +448,30 @@ The game's one-line wrappers around the Xbox imports, overridden in
 | `sub_82292C48` | XUserCreateStatsEnumeratorByXuid | stats.cpp |
 | `sub_82293778` | XEnumerate (our stats handles only) | stats.cpp |
 | `sub_82292B00` | XUserReadStats | stats.cpp |
+| `sub_8255C520` | XSessionWriteStats | stats.cpp |
+| `sub_8255CD70` | XStorageBuildServerPath | stats.cpp |
+| `sub_8255CE28` | XStorageBuildServerPathByXuid | stats.cpp |
 | `sub_8255C208` | XSessionArbitrationRegister | stats.cpp |
 
 **Stats.** Signed in to Live, the game reads its time-attack rankings when
 it opens a lobby (`sub_82149B80` -> `sub_82147E38`), on the ranking screens
-and for ranked matches. ReXGlue answers those reads with success and writes
-nothing, and the game, which never checks, read results that weren't there
-(a crash reading guest 0x8). SBX answers them with empty but well-formed
-results: a stats enumerator gets a handle of ours and its buffer size, and
-`XEnumerate` on it returns one XUSER_STATS_READ_RESULTS with a view per
-spec and no rows (completing the caller's XOVERLAPPED); `XUserReadStats`
-gets the same empty views; `XSessionArbitrationRegister` lists this PC as
-the one registrant.
+and for ranked matches. Answered with success and nothing written (as
+the ReXGlue builds did), the game, which never checks, would read results
+that aren't there (a crash reading guest 0x8). Over EOS they are answered
+from its leaderboards ("Leaderboards and time records" above); otherwise
+with empty but well-formed results: a stats enumerator gets a handle of
+ours and its buffer size, and `XEnumerate` on it returns one
+XUSER_STATS_READ_RESULTS with a view per spec and no rows (completing the
+caller's XOVERLAPPED); `XUserReadStats` gets the same views with a row per
+player and null columns; `XSessionArbitrationRegister` lists this PC as the
+one registrant.
 
-Still answered by ReXGlue: `WSAStartup` (`sub_82442B78`), the other
-session messages (join, leave, end, write stats), the XLiveBase service
-messages (app `0xFC`: logon ID, presence, friends, invites) and voice.
+Answered as offline (`offline_answers.cpp`): `WSAStartup`
+(`sub_82442B78`), the other session messages (join, leave, end), the
+storage transfers (`XStorageUploadFromMemory`, `XStorageDownloadToMemory`)
+and the XLiveBase service messages (app `0xFC`: logon ID,
+presence, friends, invites). Voice chat is a null engine
+(`src/game/voice.cpp`).
 
 **Name and region.** The name is the launcher profile's (its folder's name),
 else the PC's user name (`online_name` was replaced by it); the XUID is made
@@ -294,7 +480,7 @@ at the first call. The lobby's flags come from the profile's gamercard region
 settings (`sub_821479C8`, ids at `0x82008DE0`) and keeps the region as the
 local player's (`sub_8214C8D0`: `0x826B6D50`, the player's +316). SBX
 answers it from `online_region`, an Xbox Live country code (0, none, as
-ReXGlue's profile). The game doesn't read the console's country
+the offline profile). The game doesn't read the console's country
 (`ExGetXConfigSetting` only for the time zone and video settings). The
 lobby (`sub_8225F368`) turns the local region into a flag with
 `sub_8225D9E0`, a switch over 25 codes (the Xbox Live launch countries:
@@ -325,8 +511,12 @@ line when the gap changes by a tick (at most one a second).
 
 ## Not done yet
 
-- Leaderboards and time records: reads come back empty, writes go
-  nowhere (stats through EOS is next).
+- Addon cars online: written, not yet played between two PCs.
+- Leaderboards and time records over EOS: written, not yet tried against
+  EOS (the stats and leaderboards have to be made first: "What to make on
+  Epic's side"). Not yet: the ghosts (stored nowhere), the skill view
+  (TrueSkill), the other players' stats in a ranked race (each PC writes
+  its own), boards past EOS's top 1000, a second XEnumerate page.
 - Invites and friends: EOS sessions are found by search only (no Epic
   account, so no friends list).
 - Arbitration lists only this PC, not the opponent.

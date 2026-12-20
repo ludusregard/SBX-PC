@@ -1,4 +1,4 @@
-// Native archive (--native_archive): Archive::Init and Shutdown, TOC lookups,
+// Native archive: Archive::Init and Shutdown, TOC lookups,
 // Archive::Load, the request queue, UCL unpacking and the loader thread.
 //
 // The queue's state stays in guest memory (ArchiveState, ArchiveQueue): the
@@ -11,15 +11,21 @@
 #include "base/settings.h"
 #include "game/app.h"
 #include "game/critical_section.h"
+#include "game/memory.h"
+#include "game/platform_objects.h"
+#include "game/std_types.h"
+#include "game/threads.h"
 #include "game/toc_remap.h"
 #include "game/ucl.h"
-#include "hooks/native_calls.h"
+#include "hooks/create_file.h"
 #include "base/log.h"
+#include "game/app_start_up.h"
+#include "game/file_layer.h"
+#include "game/files.h"
+#include "hooks/patch_loader.h"
+#include "renderer/buffers.h"
 
-#include <rex/system.h>
-#ifdef SBX_OWN_MAIN
 #include <SDL3/SDL.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -38,13 +44,11 @@
 #include <unordered_map>
 #include <vector>
 
-SBX_SETTING_BOOL(native_archive, true, "Overrides", "Data and Saves",
-                 "Archive loads, request queue and loader thread.");
 SBX_SETTING_BOOL(log_archive, false, "Logging", "Debugging",
                  "Each archive load: id, source, size and timings.");
 SBX_SETTING_INT(archive_shared_buffer_kb, game::kGameSharedBufferSize / 1024, "Game", "Patches",
-                "Car and scenery load buffer in KiB, for mods with bigger files. Minimum 12800. "
-                "Needs native_archive.", sbx::kRestart);
+                "Car and scenery load buffer in KiB, for mods with bigger files. Minimum 12800.",
+                sbx::kRestart);
 
 namespace {
 
@@ -66,15 +70,11 @@ std::shared_ptr<const std::vector<uint8_t>> HostFile(uint32_t id) {
 
 namespace game {
 
-bool NativeArchive() { return SBX_GET(native_archive); }
-
 // With the native archive the game's data is checked here, at start-up: the
 // game can't run without it.
 void SetArchiveDataRoot(const std::filesystem::path& root) {
   g_data_root = root;
-  if (NativeArchive()) {
-    RequireGameData();
-  }
+  RequireGameData();
 }
 
 }  // namespace game
@@ -85,6 +85,7 @@ using game::ArchiveQueue;
 using game::ArchiveState;
 using game::GuestSemaphore;
 using game::kFirstCrsId;
+using game::kFirstNewFileId;
 using game::List;
 using game::ListNode;
 using game::LoadRequest;
@@ -110,13 +111,33 @@ constexpr uint32_t kLoadFlags =
 ArchiveState& State() { return *At<ArchiveState>(kArchiveState); }
 ArchiveQueue& Queue() { return *At<ArchiveQueue>(kArchiveQueue); }
 
+// The new files' TOC (ArchiveAddNewFiles), in guest memory as the game's
+// two are; 0 without new files.
+uint32_t g_new_files_toc = 0;
+
 uint32_t TocFor(uint32_t id) {
-  return id < kFirstCrsId ? State().build_toc : State().crs_toc;
+  if (id < kFirstCrsId) {
+    return State().build_toc;
+  }
+  return id < kFirstNewFileId ? uint32_t(State().crs_toc) : g_new_files_toc;
 }
 
-TocEntry& EntryFor(uint32_t id) {
-  const uint32_t index = id < kFirstCrsId ? id : id - kFirstCrsId;
-  return *guest::Element<TocEntry>(TocFor(id) + uint32_t(sizeof(TocHeader)), index);
+// The id within its archive.
+uint32_t IndexIn(uint32_t id) {
+  if (id < kFirstCrsId) {
+    return id;
+  }
+  return id < kFirstNewFileId ? id - kFirstCrsId : id - kFirstNewFileId;
+}
+
+// Stock ids as the game reads them, unchecked; a new file's id past the new
+// files has none.
+TocEntry* EntryFor(uint32_t id) {
+  const uint32_t toc = TocFor(id);
+  if (id >= kFirstNewFileId && (toc == 0 || IndexIn(id) >= At<TocHeader>(toc)->count)) {
+    return nullptr;
+  }
+  return guest::Element<TocEntry>(toc + uint32_t(sizeof(TocHeader)), IndexIn(id));
 }
 
 // The list
@@ -191,7 +212,7 @@ void DestroyList(Guest& g, List& list) {
 // A deleting destructor's flag (bit 0).
 void DeleteIf(Guest& g, void* object, uint32_t flags) {
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, object);  // operator delete
+    game::memory::OperatorDelete(g, object);  // operator delete
   }
 }
 
@@ -202,7 +223,7 @@ void DeleteIf(Guest& g, void* object, uint32_t flags) {
 
 // Semaphore::Init (sub_82577E70)
 void InitSemaphore(Guest& g, GuestSemaphore& semaphore) {
-  g.Call(sub_82573858, &semaphore);  // Event::Event
+  game::EventCreate(g, At<game::GameEvent>(AddressOf(&semaphore)));  // Event::Event
   game::CriticalSectionInit(g, AddressOf(&semaphore.lock));
   semaphore.count = 1;
   semaphore.unknown_36 = 1;
@@ -213,15 +234,15 @@ void Wait(Guest& g, GuestSemaphore& semaphore) {
   const uint32_t lock = AddressOf(&semaphore.lock);
   game::CriticalSectionEnter(g, lock);
   while (semaphore.count <= 0) {
-    g.Call(sub_8258C4A8, lock);  // LeaveCriticalSection
+    game::kernel::LeaveCriticalSection(g, lock);  // LeaveCriticalSection
     // The timeout (-1, none) is a word on the original's frame.
     guest::StackFrame frame(g.ctx, 128);
     *At<u32_be>(frame.Local(80)) = 0xFFFFFFFFu;
-    g.Call(sub_82573920, &semaphore, frame.Local(80));  // Event::Wait
+    game::EventWait(g, At<game::GameEvent>(AddressOf(&semaphore)), At<guest::u32_be>(frame.Local(80)));  // Event::Wait
     game::CriticalSectionEnter(g, lock);
   }
   semaphore.count = semaphore.count - 1;
-  g.Call(sub_8258C4A8, lock);
+  game::kernel::LeaveCriticalSection(g, lock);
 }
 
 // Semaphore::Signal (sub_82577F68)
@@ -229,8 +250,8 @@ void Signal(Guest& g, GuestSemaphore& semaphore) {
   const uint32_t lock = AddressOf(&semaphore.lock);
   game::CriticalSectionEnter(g, lock);
   semaphore.count = semaphore.count + 1;
-  g.Call(sub_8258C4A8, lock);  // LeaveCriticalSection
-  g.Call(sub_82573908, &semaphore);  // Event::Set
+  game::kernel::LeaveCriticalSection(g, lock);  // LeaveCriticalSection
+  game::EventSignal(g, At<game::GameEvent>(AddressOf(&semaphore)));  // Event::Set
 }
 
 class QueueLock {
@@ -613,7 +634,7 @@ void CopyStoredBlock(Guest& g, uint8_t* to, const uint8_t* from, size_t size) {
   while (size != 0) {
     const uint32_t part = uint32_t(std::min<size_t>(size, ring_size));
     std::memcpy(At<uint8_t>(ring), from, part);
-    g.Call(sub_8258CB90, to, ring, part);  // memcpy
+    renderer::Memcpy(g, AddressOf(to), ring, part);  // memcpy
     to += part;
     from += part;
     size -= part;
@@ -740,6 +761,8 @@ void LoadQueued(Guest& g, Loader& loader) {
       if (Compressed(*slot)) {
         SBX_LOG_ERROR("archive: id {} is a compressed loose file; not supported",
                       uint32_t(slot->request.id));
+      } else if (slot->request.loose_path == 0) {
+        // An id with no entry (ArchiveLoad logged it): nothing to read.
       } else if (auto host = HostFile(slot->request.id)) {
         // A texture library XPR built at start-up: copied as the loose read
         // would.
@@ -749,7 +772,7 @@ void LoadQueued(Guest& g, Loader& loader) {
           std::memcpy(At<uint8_t>(slot->data), host->data() + from, size_t(size));
         }
       } else if (Fits(*slot)) {
-        g.Call(sub_8209E0E0, slot);  // the loose read
+        ArchiveReadLooseFile(g, slot);  // the loose read
         Wait(g, Queue().read_done);
       }
       times.waited_ms = MillisecondsSince(wait_start);
@@ -815,11 +838,11 @@ uint32_t FindLooseFile(uint32_t id) {
 
 bool ReadOriginal(uint32_t id, std::vector<uint8_t>& out, std::string& error) {
   const uint32_t toc = TocFor(id);
-  if (!toc || (id < kFirstCrsId ? id : id - kFirstCrsId) >= At<TocHeader>(toc)->count) {
+  if (id >= kFirstNewFileId || !toc || IndexIn(id) >= At<TocHeader>(toc)->count) {
     error = "not an id of the archives";
     return false;
   }
-  const TocEntry& entry = EntryFor(id);
+  const TocEntry& entry = *EntryFor(id);
   const uint32_t stored = entry.stored_size, unpacked = entry.unpacked_size;
   if (entry.start_sector == 0) {
     error = stored ? "a loose file on the disc" : "an empty entry";
@@ -862,6 +885,23 @@ ArchiveCallbackHold::~ArchiveCallbackHold() {
   }
 }
 
+TocEntry* ArchiveEntry(uint32_t id) { return EntryFor(id); }
+
+void ArchiveAddNewFiles(Guest& g, uint32_t count) {
+  if (count == 0 || g_new_files_toc != 0) {
+    return;
+  }
+  const uint32_t size = (count + 1) * uint32_t(sizeof(TocEntry));
+  const uint32_t toc = memory::OperatorNew(g, size);  // operator new; never freed
+  if (toc == 0) {
+    SBX_LOG_ERROR("archive: no memory for the {} new files' TOC; they aren't served", count);
+    return;
+  }
+  std::memset(At<uint8_t>(toc), 0, size);
+  At<TocHeader>(toc)->count = count;
+  g_new_files_toc = toc;
+}
+
 void ServeFromHost(uint32_t id, std::shared_ptr<const std::vector<uint8_t>> bytes) {
   std::lock_guard lock(g_host_files_mutex);
   g_host_files[id] = std::move(bytes);
@@ -870,66 +910,68 @@ void ServeFromHost(uint32_t id, std::shared_ptr<const std::vector<uint8_t>> byte
 }  // namespace game
 
 #define SBX_ARCHIVE_FALLBACK(name)     \
-  REX_FUNC_PROLOGUE();                 \
-  if (!game::NativeArchive()) {        \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // The list
 
 // ListNode::ListNode
-extern "C" REX_FUNC(sub_822925A8) {
-  SBX_ARCHIVE_FALLBACK(sub_822925A8)
-  ListNode* node = At<ListNode>(ctx.r3.u32);
-  node->next = ctx.r4.u32;
+void game::ConstructListNode(ListNode* node, uint32_t next) {
+  node->next = next;
   node->vtable = kListNodeVtable;
 }
 
-// List::List: r4 whether it deletes its nodes.
-extern "C" REX_FUNC(sub_822925C0) {
-  SBX_ARCHIVE_FALLBACK(sub_822925C0)
-  List* list = At<List>(ctx.r3.u32);
-  list->deletes_nodes = ctx.r4.u32;
+extern "C" GUEST_FUNC(sub_822925A8) {
+  SBX_ARCHIVE_FALLBACK(sub_822925A8)
+  game::ConstructListNode(At<ListNode>(ctx.r3.u32), ctx.r4.u32);
+}
+
+// List::List: whether it deletes its nodes.
+void game::ConstructList(List* list, uint32_t deletes_nodes) {
+  list->deletes_nodes = deletes_nodes;
   list->vtable = kListVtable;
   list->count = 0;
   list->head = 0;
   list->tail = 0;
 }
 
+extern "C" GUEST_FUNC(sub_822925C0) {
+  SBX_ARCHIVE_FALLBACK(sub_822925C0)
+  game::ConstructList(At<List>(ctx.r3.u32), ctx.r4.u32);
+}
+
 // List::Append
-extern "C" REX_FUNC(sub_822925E8) {
+extern "C" GUEST_FUNC(sub_822925E8) {
   SBX_ARCHIVE_FALLBACK(sub_822925E8)
   ctx.r3.u64 = Append(*At<List>(ctx.r3.u32), At<ListNode>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // List::Remove
-extern "C" REX_FUNC(sub_82292640) {
+extern "C" GUEST_FUNC(sub_82292640) {
   SBX_ARCHIVE_FALLBACK(sub_82292640)
   ctx.r3.u64 = Remove(*At<List>(ctx.r3.u32), At<ListNode>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // List::DeleteNodes
-extern "C" REX_FUNC(sub_822926C8) {
+extern "C" GUEST_FUNC(sub_822926C8) {
   SBX_ARCHIVE_FALLBACK(sub_822926C8)
   DeleteNodes(g, ctx.r3.u32, ctx.r4.u32 != 0);
 }
 
 // List::Clear
-extern "C" REX_FUNC(sub_82292730) {
+extern "C" GUEST_FUNC(sub_82292730) {
   SBX_ARCHIVE_FALLBACK(sub_82292730)
   Clear(g, *At<List>(ctx.r3.u32));
 }
 
 // List::~List, also the request queue's.
-extern "C" REX_FUNC(sub_82292778) {
+extern "C" GUEST_FUNC(sub_82292778) {
   SBX_ARCHIVE_FALLBACK(sub_82292778)
   DestroyList(g, *At<List>(ctx.r3.u32));
 }
 
 // List::~List (deleting)
-extern "C" REX_FUNC(sub_82292788) {
+extern "C" GUEST_FUNC(sub_82292788) {
   SBX_ARCHIVE_FALLBACK(sub_82292788)
   const uint32_t list = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -939,7 +981,7 @@ extern "C" REX_FUNC(sub_82292788) {
 }
 
 // RequestQueue::~RequestQueue (deleting)
-extern "C" REX_FUNC(sub_8209D9A8) {
+extern "C" GUEST_FUNC(sub_8209D9A8) {
   SBX_ARCHIVE_FALLBACK(sub_8209D9A8)
   const uint32_t queue = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -948,14 +990,19 @@ extern "C" REX_FUNC(sub_8209D9A8) {
   ctx.r3.u64 = queue;
 }
 
-// ListNode::~ListNode
-extern "C" REX_FUNC(sub_822426A0) {
+// ListNode::~ListNode, also NodeBase's and other classes' on it: the
+// object's vtable (its first word) set back to ListNode's.
+void game::DestructListNode(void* object) {
+  static_cast<ListNode*>(object)->vtable = kListNodeVtable;
+}
+
+extern "C" GUEST_FUNC(sub_822426A0) {
   SBX_ARCHIVE_FALLBACK(sub_822426A0)
-  At<ListNode>(ctx.r3.u32)->vtable = kListNodeVtable;
+  game::DestructListNode(At<ListNode>(ctx.r3.u32));
 }
 
 // RequestSlot::~RequestSlot (deleting)
-extern "C" REX_FUNC(sub_82238758) {
+extern "C" GUEST_FUNC(sub_82238758) {
   SBX_ARCHIVE_FALLBACK(sub_82238758)
   const uint32_t slot = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -965,11 +1012,11 @@ extern "C" REX_FUNC(sub_82238758) {
 }
 
 // The archive's exit handlers.
-extern "C" REX_FUNC(sub_825C0058) {
+extern "C" GUEST_FUNC(sub_825C0058) {
   SBX_ARCHIVE_FALLBACK(sub_825C0058)
   DestroyList(g, Queue().requests);
 }
-extern "C" REX_FUNC(sub_825C00D8) {
+extern "C" GUEST_FUNC(sub_825C00D8) {
   SBX_ARCHIVE_FALLBACK(sub_825C00D8)
   for (uint32_t i = ArchiveState::kSlotCount; i-- > 0;) {
     State().slots[i].node.vtable = kListNodeVtable;
@@ -983,49 +1030,57 @@ namespace {
 // Semaphore::~Semaphore (sub_82577EB8):
 // sub_825738F0 closes the handle unless -1.
 void DestroySemaphore(Guest& g, GuestSemaphore& semaphore) {
-  g.Call(sub_825738F0, &semaphore);
+  game::EventClose(g, At<game::GameEvent>(AddressOf(&semaphore)));
 }
 
 }  // namespace
 
 // Semaphore::Init: returns the semaphore.
-extern "C" REX_FUNC(sub_82577E70) {
-  SBX_ARCHIVE_FALLBACK(sub_82577E70)
-  GuestSemaphore* semaphore = At<GuestSemaphore>(ctx.r3.u32);
+GuestSemaphore* game::SemaphoreInit(Guest& g, GuestSemaphore* semaphore) {
   InitSemaphore(g, *semaphore);
-  ctx.r3.u64 = AddressOf(semaphore);
+  return semaphore;
+}
+void game::SemaphoreAcquire(Guest& g, GuestSemaphore* semaphore) { Wait(g, *semaphore); }
+void game::SemaphoreRelease(Guest& g, GuestSemaphore* semaphore) { Signal(g, *semaphore); }
+void game::SemaphoreDestruct(Guest& g, GuestSemaphore* semaphore) {
+  DestroySemaphore(g, *semaphore);
 }
 
-extern "C" REX_FUNC(sub_82577EF0) {
+extern "C" GUEST_FUNC(sub_82577E70) {
+  SBX_ARCHIVE_FALLBACK(sub_82577E70)
+  ctx.r3.u64 = AddressOf(game::SemaphoreInit(g, At<GuestSemaphore>(ctx.r3.u32)));
+}
+
+extern "C" GUEST_FUNC(sub_82577EF0) {
   SBX_ARCHIVE_FALLBACK(sub_82577EF0)
-  Wait(g, *At<GuestSemaphore>(ctx.r3.u32));
+  game::SemaphoreAcquire(g, At<GuestSemaphore>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82577F68) {
+extern "C" GUEST_FUNC(sub_82577F68) {
   SBX_ARCHIVE_FALLBACK(sub_82577F68)
-  Signal(g, *At<GuestSemaphore>(ctx.r3.u32));
+  game::SemaphoreRelease(g, At<GuestSemaphore>(ctx.r3.u32));
 }
 
 // Semaphore::~Semaphore
-extern "C" REX_FUNC(sub_82577EB8) {
+extern "C" GUEST_FUNC(sub_82577EB8) {
   SBX_ARCHIVE_FALLBACK(sub_82577EB8)
-  DestroySemaphore(g, *At<GuestSemaphore>(ctx.r3.u32));
+  game::SemaphoreDestruct(g, At<GuestSemaphore>(ctx.r3.u32));
 }
 
 // The queue semaphores' exit handlers.
-extern "C" REX_FUNC(sub_825C0068) {
+extern "C" GUEST_FUNC(sub_825C0068) {
   SBX_ARCHIVE_FALLBACK(sub_825C0068)
   DestroySemaphore(g, Queue().lock);
 }
-extern "C" REX_FUNC(sub_825C0078) {
+extern "C" GUEST_FUNC(sub_825C0078) {
   SBX_ARCHIVE_FALLBACK(sub_825C0078)
   DestroySemaphore(g, Queue().idle);
 }
-extern "C" REX_FUNC(sub_825C0088) {
+extern "C" GUEST_FUNC(sub_825C0088) {
   SBX_ARCHIVE_FALLBACK(sub_825C0088)
   DestroySemaphore(g, Queue().work);
 }
-extern "C" REX_FUNC(sub_825C0098) {
+extern "C" GUEST_FUNC(sub_825C0098) {
   SBX_ARCHIVE_FALLBACK(sub_825C0098)
   DestroySemaphore(g, Queue().read_done);
 }
@@ -1033,39 +1088,47 @@ extern "C" REX_FUNC(sub_825C0098) {
 // The TOCs
 
 // Archive::GetToc
-extern "C" REX_FUNC(sub_8209D988) {
+uint32_t game::ArchiveToc(uint32_t id) { return TocFor(id); }
+
+extern "C" GUEST_FUNC(sub_8209D988) {
   SBX_ARCHIVE_FALLBACK(sub_8209D988)
-  ctx.r3.u64 = TocFor(ctx.r3.u32);
+  ctx.r3.u64 = game::ArchiveToc(ctx.r3.u32);
 }
 
 // Archive::GetSize
-extern "C" REX_FUNC(sub_820A0860) {
+uint32_t game::ArchiveAssetSize(uint32_t id) {
+  const TocEntry* entry = EntryFor(id);
+  if (entry == nullptr) {
+    return 0;
+  }
+  return entry->unpacked_size != 0 ? uint32_t(entry->unpacked_size) : uint32_t(entry->stored_size);
+}
+
+extern "C" GUEST_FUNC(sub_820A0860) {
   SBX_ARCHIVE_FALLBACK(sub_820A0860)
-  const TocEntry& entry = EntryFor(ctx.r3.u32);
-  ctx.r3.u64 = entry.unpacked_size != 0 ? uint32_t(entry.unpacked_size)
-                                        : uint32_t(entry.stored_size);
+  ctx.r3.u64 = game::ArchiveAssetSize(ctx.r3.u32);
 }
 
 // Loading
 
-// Archive::Load: r7 (loose file offset) and r8 (size override) are 0 in play.
+// Archive::Load: loose_offset and size_override are 0 in play.
 // Returns the serial, or -1 when the queue is full.
-extern "C" REX_FUNC(sub_8209DF80) {
-  SBX_ARCHIVE_FALLBACK(sub_8209DF80)
-  const uint32_t id = ctx.r3.u32;
-  const uint32_t destination = ctx.r4.u32;
-  const uint32_t callback = ctx.r5.u32;
-  const uint32_t context = ctx.r6.u32;
-  const uint32_t loose_offset = ctx.r7.u32;
-  const uint32_t size_override = ctx.r8.u32;
-
-  const TocEntry& entry = EntryFor(id);
+int32_t game::ArchiveLoad(Guest& g, uint32_t id, uint32_t destination, uint32_t callback,
+                          uint32_t context, uint32_t loose_offset, uint32_t size_override) {
+  // A new file's id no package gives: an empty load, so its callback still runs.
+  static const TocEntry kNoEntry{};
+  const TocEntry* found = EntryFor(id);
+  if (found == nullptr) {
+    SBX_LOG_ERROR("archive: id {} is past the new files ({}); loaded as empty", id,
+                  g_new_files_toc != 0 ? uint32_t(At<TocHeader>(g_new_files_toc)->count) : 0u);
+  }
+  const TocEntry& entry = found != nullptr ? *found : kNoEntry;
   const bool compressed = entry.unpacked_size != 0;
 
   LoadRequest request;
   request.id = id;
   // The patch loader's files come first (its wrapper of FindLooseFile).
-  request.loose_path = g.Call(sub_8209D9F8, id, 0u);  // Archive::FindLooseFile
+  request.loose_path = found != nullptr ? patch_loader::FindLooseFile(id) : 0u;  // Archive::FindLooseFile
   request.offset = uint32_t(entry.start_sector) * 2048;
   request.loose_offset = loose_offset;
   if (compressed) {
@@ -1083,7 +1146,7 @@ extern "C" REX_FUNC(sub_8209DF80) {
   if (compressed) {
     flags |= LoadRequest::kCompressed;
   }
-  flags |= request.loose_path != 0 ? LoadRequest::kLooseFile : LoadRequest::kFromDat;
+  flags |= request.loose_path != 0 || found == nullptr ? LoadRequest::kLooseFile : LoadRequest::kFromDat;
   if (callback != 0) {
     flags |= LoadRequest::kHasCallback;
   }
@@ -1092,25 +1155,29 @@ extern "C" REX_FUNC(sub_8209DF80) {
   }
   request.flags = flags;
 
-  ctx.r3.u64 = uint64_t(int64_t(QueueRequest(g, request)));
+  return QueueRequest(g, request);
+}
+
+extern "C" GUEST_FUNC(sub_8209DF80) {
+  SBX_ARCHIVE_FALLBACK(sub_8209DF80)
+  ctx.r3.u64 = uint64_t(int64_t(game::ArchiveLoad(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                                  ctx.r7.u32, ctx.r8.u32)));
 }
 
 // Archive::Queue
-extern "C" REX_FUNC(sub_8209DD38) {
+extern "C" GUEST_FUNC(sub_8209DD38) {
   SBX_ARCHIVE_FALLBACK(sub_8209DD38)
   ctx.r3.u64 = uint64_t(int64_t(QueueRequest(g, *At<LoadRequest>(ctx.r3.u32))));
 }
 
 // Archive::FindSlot
-extern "C" REX_FUNC(sub_8209D938) {
+extern "C" GUEST_FUNC(sub_8209D938) {
   SBX_ARCHIVE_FALLBACK(sub_8209D938)
   ctx.r3.u64 = AddressOf(FindSlot(int32_t(ctx.r3.u32)));
 }
 
-// Archive::Cancel: 1 also when there's no such request; 0 once loading.
-extern "C" REX_FUNC(sub_8209DC40) {
-  SBX_ARCHIVE_FALLBACK(sub_8209DC40)
-  const int32_t serial = int32_t(ctx.r3.u32);
+// Archive::Cancel: true also when there's no such request; false once loading.
+bool game::ArchiveCancel(Guest& g, int32_t serial) {
   bool cancelled = true;
   {
     QueueLock lock(g);
@@ -1123,13 +1190,16 @@ extern "C" REX_FUNC(sub_8209DC40) {
       }
     }
   }
-  ctx.r3.u64 = cancelled ? 1 : 0;
+  return cancelled;
+}
+
+extern "C" GUEST_FUNC(sub_8209DC40) {
+  SBX_ARCHIVE_FALLBACK(sub_8209DC40)
+  ctx.r3.u64 = game::ArchiveCancel(g, int32_t(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Archive::CancelQueued
-extern "C" REX_FUNC(sub_8209DCB0) {
-  SBX_ARCHIVE_FALLBACK(sub_8209DCB0)
-  const bool wait = ctx.r3.u32 != 0;
+void game::ArchiveCancelQueued(Guest& g, bool wait) {
   {
     QueueLock lock(g);
     List& requests = Queue().requests;
@@ -1147,28 +1217,35 @@ extern "C" REX_FUNC(sub_8209DCB0) {
   }
 }
 
+extern "C" GUEST_FUNC(sub_8209DCB0) {
+  SBX_ARCHIVE_FALLBACK(sub_8209DCB0)
+  game::ArchiveCancelQueued(g, ctx.r3.u32 != 0);
+}
+
 // Archive::QueueLength: queued or loading.
-extern "C" REX_FUNC(sub_8209D8D0) {
+uint32_t game::ArchiveQueueLength(Guest& g) {
+  QueueLock lock(g);
+  return Queue().requests.count;
+}
+
+extern "C" GUEST_FUNC(sub_8209D8D0) {
   SBX_ARCHIVE_FALLBACK(sub_8209D8D0)
-  uint32_t count;
-  {
-    QueueLock lock(g);
-    count = Queue().requests.count;
-  }
-  ctx.r3.u64 = count;
+  ctx.r3.u64 = game::ArchiveQueueLength(g);
 }
 
 // Archive::WaitIdle
-extern "C" REX_FUNC(sub_8209D850) {
+void game::ArchiveWaitIdle(Guest& g) { WaitIdle(g); }
+
+extern "C" GUEST_FUNC(sub_8209D850) {
   SBX_ARCHIVE_FALLBACK(sub_8209D850)
-  WaitIdle(g);
+  game::ArchiveWaitIdle(g);
 }
 
 // Unpacking
 
 // Ucl::Unpack: stored blocks go through the game's memcpy, which the renderer
 // watches for copies into GPU memory.
-extern "C" REX_FUNC(sub_82292050) {
+extern "C" GUEST_FUNC(sub_82292050) {
   SBX_ARCHIVE_FALLBACK(sub_82292050)
   uint8_t* destination = At<uint8_t>(ctx.r3.u32);
   const uint8_t* stream = At<uint8_t>(ctx.r4.u32);
@@ -1181,7 +1258,7 @@ extern "C" REX_FUNC(sub_82292050) {
       length != 0 &&
       ucl::Unpack({stream, length}, {destination, expected},
                   [&g](uint8_t* to, const uint8_t* from, size_t size) {
-                    g.Call(sub_8258CB90, to, from, uint32_t(size));  // memcpy
+                    renderer::Memcpy(g, AddressOf(to), AddressOf(from), uint32_t(size));  // memcpy
                   });
   ctx.r3.u64 = ok ? 1 : 0;
 }
@@ -1277,11 +1354,7 @@ std::filesystem::path ArchiveFolder() { return g_data_root / "DATA" / "BUILD" / 
   SBX_LOG_ERROR("archive: {}", reason);
   const std::string text =
       reason + "\n\nThe game data folder is the launcher's --assets (or assets beside sbx.exe).";
-#ifdef SBX_OWN_MAIN
   SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Shutokou Battle X", text.c_str(), nullptr);
-#else
-  rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, text);
-#endif
   std::fflush(nullptr);
   std::_Exit(1);
 }
@@ -1312,11 +1385,11 @@ bool ReadTocFile(const char* name, uint32_t to, uint32_t size) {
 }
 
 uint32_t VirtualAlloc(Guest& g, uint32_t size, uint32_t type) {
-  return g.Call(sub_82292DD8, 0u, size, type, kPageReadWrite);
+  return game::memory::AllocateVirtual(g, 0u, size, type, kPageReadWrite);
 }
 
 void VirtualFree(Guest& g, uint32_t address, uint32_t size) {
-  g.Call(sub_82292D70, address, size, kMemDecommit);
+  game::memory::FreeVirtual(g, address, size, kMemDecommit);
 }
 
 // The course archive's path for the game's own open: the image's
@@ -1339,10 +1412,10 @@ uint32_t CrsDatPath(Guest& g) {
 
 // Opened for the game's own loader and closed by Archive::Shutdown.
 uint32_t OpenDat(Guest& g, uint32_t path) {
-  const uint32_t handle = g.Call(sub_82292F48, path, kGenericRead, 1u, 0u, kOpenExisting,
-                                 kOverlappedNoBuffering, 0u);  // CreateFile
+  const uint32_t handle = hooks::CreateGuestFile(g, path, kGenericRead, 1u, 0u, kOpenExisting,
+                                                 kOverlappedNoBuffering, 0u);  // CreateFile
   if (int32_t(handle) == -1) {
-    g.Call(sub_8209AD48);  // the read error (the dirty-disc screen)
+    game::ReportReadError(g);  // the read error (the dirty-disc screen)
   }
   return handle;
 }
@@ -1459,8 +1532,8 @@ void Shutdown(Guest& g) {
     state.staging_halves[1] = 0;
   }
   for (uint32_t handle : {kBuildDatHandle, kCrsDatHandle}) {
-    if (g.Call(sub_82292860, uint32_t(*At<u32_be>(handle))) == 0) {  // CloseHandle
-      g.Call(sub_8209AD48);  // the read error
+    if (game::files::CloseAnyHandle(g, uint32_t(*At<u32_be>(handle))) == 0) {  // CloseHandle
+      game::ReportReadError(g);  // the read error
     }
   }
   VirtualFree(g, state.build_toc, state.build_toc_size);
@@ -1473,33 +1546,26 @@ void Shutdown(Guest& g) {
 // applies the TOC overrides after it.
 // The game data was checked at start-up; a TOC that can't be read now ends
 // the game the same way.
-void hooks::NativeArchive_Init(PPCContext& ctx, uint8_t* base) {
-  if (!game::NativeArchive()) {
-    __imp__sub_8209E348(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  if (!Init(g, ctx.r3.u32, ctx.r4.u32)) {
+void game::ArchiveInit(Guest& g, uint32_t worker_pool, uint32_t shared_size) {
+  if (!Init(g, worker_pool, shared_size)) {
     GameDataError("BUILD.TOC or BUILD_CRS.TOC can't be read in " + ArchiveFolder().string() + ".");
   }
 }
 
 // Archive::Shutdown
-extern "C" REX_FUNC(sub_8209D4D0) {
+void game::ArchiveShutdown(Guest& g) { Shutdown(g); }
+
+extern "C" GUEST_FUNC(sub_8209D4D0) {
   SBX_ARCHIVE_FALLBACK(sub_8209D4D0)
-  Shutdown(g);
+  game::ArchiveShutdown(g);
 }
 
 // The loader thread
 
 // The loader thread's body: never returns. DAT files that don't open (checked
 // at start-up already) end the game.
-extern "C" REX_FUNC(sub_8209E250) {
-  REX_FUNC_PROLOGUE();
-  if (!game::NativeArchive()) {
-    __imp__sub_8209E250(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8209E250) {
+  GUEST_FUNC_PROLOGUE();
   // Never destroyed: the reader thread waits on it until the process ends.
   static Loader& loader = *new Loader;
   if (!loader.dats.Open()) {
@@ -1513,17 +1579,18 @@ extern "C" REX_FUNC(sub_8209E250) {
 // The loader thread's functor
 
 // ThreadCall::Invoke (slot 1)
-extern "C" REX_FUNC(sub_8209DEA0) {
+extern "C" GUEST_FUNC(sub_8209DEA0) {
   SBX_ARCHIVE_FALLBACK(sub_8209DEA0)
   const ThreadCall* call = At<ThreadCall>(ctx.r3.u32);
   ctx.r3.u64 = g.CallAddress(call->function, ctx.r4.u32);
 }
 
 // ThreadCall::Clone (slot 2)
-extern "C" REX_FUNC(sub_8209E088) {
+extern "C" GUEST_FUNC(sub_8209E088) {
   SBX_ARCHIVE_FALLBACK(sub_8209E088)
   const uint32_t from = ctx.r3.u32;
-  ThreadCall* copy = At<ThreadCall>(g.Call(sub_8258C000, uint32_t(sizeof(ThreadCall))));  // operator new
+  ThreadCall* copy =
+      At<ThreadCall>(game::memory::OperatorNew(g, uint32_t(sizeof(ThreadCall))));  // operator new
   if (copy != nullptr) {
     copy->vtable = ThreadCall::kVtable;
     copy->function = At<ThreadCall>(from)->function;
@@ -1541,9 +1608,6 @@ namespace {
 // read error. Then read_done is signaled.
 void ReadLooseFile(Guest& g, RequestSlot* slot) {
   constexpr uint32_t kOpenFlag = 80;
-  constexpr uint32_t kAllocator1 = 81;  // The strings' allocators: bytes never written.
-  constexpr uint32_t kAllocator2 = 82;
-  constexpr uint32_t kAllocator3 = 83;
   constexpr uint32_t kOffsetLow = 84;
   constexpr uint32_t kOffsetHigh = 88;
   constexpr uint32_t kFile = 96;
@@ -1556,44 +1620,49 @@ void ReadLooseFile(Guest& g, RequestSlot* slot) {
   guest::StackFrame frame(g.ctx, 240);
   const uint32_t file = frame.Local(kFile);
   const uint32_t path = frame.Local(kPath);
-  g.Call(sub_820A69B8, file);                                    // GameFile::GameFile
-  g.Call(sub_82578268, path, frame.Local(kAllocator1));          // string::string()
-  g.Call(sub_82578A50, frame.Local(kName), uint32_t(slot->request.loose_path),
-         frame.Local(kAllocator2));                              // string::string(text)
-  g.Call(sub_820917E8, path, frame.Local(kName), 0u, kToEnd);   // assign
-  game::StringTidy(g, At<game::String>(frame.Local(kName)), true, 0);
-  const uint32_t fixed = g.Call(sub_82578908, path, kSlash, kBackslash, 0u);  // ReplaceAll
-  g.Call(sub_82578A50, frame.Local(kFixed), fixed, frame.Local(kAllocator3));
-  g.Call(sub_820917E8, path, frame.Local(kFixed), 0u, kToEnd);
-  game::StringTidy(g, At<game::String>(frame.Local(kFixed)), true, 0);
+  game::GameFileConstruct(file);
+  game::String* path_string = At<game::String>(path);
+  game::String* name = At<game::String>(frame.Local(kName));
+  game::String* fixed_string = At<game::String>(frame.Local(kFixed));
+  game::ConstructEmptyString(g, path_string);                                  // string::string()
+  game::ConstructString(g, name, At<char>(slot->request.loose_path));          // string::string(text)
+  game::StringAssignFrom(g, path_string, name, 0u, kToEnd);                   // assign
+  game::StringTidy(g, name, true, 0);
+  const char* fixed = game::StringReplaceAll(g, path_string, At<char>(kSlash), At<char>(kBackslash), 0u);
+  game::ConstructString(g, fixed_string, fixed);
+  game::StringAssignFrom(g, path_string, fixed_string, 0u, kToEnd);
+  game::StringTidy(g, fixed_string, true, 0);
   const char* text = At<game::String>(path)->Text();
   *At<uint8_t>(frame.Local(kOpenFlag)) = 1;
-  if (uint8_t(g.Call(sub_820A6A70, file, text, frame.Local(kOpenFlag))) != 0) {  // GameFile::OpenRead
+  if (uint8_t(game::GameFileOpenRead(g, file, AddressOf(text), frame.Local(kOpenFlag))) != 0) {
     *At<u32_be>(frame.Local(kOffsetLow)) = slot->loose_offset;
     *At<u32_be>(frame.Local(kOffsetHigh)) = 0;
-    g.Call(sub_825722A0, file, frame.Local(kOffsetLow), frame.Local(kOffsetHigh));  // File::Seek
-    if (g.Call(sub_82572370, file, uint32_t(slot->data), &slot->read_size) == 0) {  // File::ReadAll
-      g.Call(sub_8209AD48);  // ReportReadError
+    game::FileSeek(g, file, At<u32_be>(frame.Local(kOffsetLow)),
+                   At<u32_be>(frame.Local(kOffsetHigh)));
+    if (game::FileRead(g, file, uint32_t(slot->data), &slot->read_size) == 0) {  // File::ReadAll
+      game::ReportReadError(g);
     }
-    g.Call(sub_82572250, file);  // File::Close
+    game::FileClose(g, file);
   } else {
-    g.Call(sub_8209AD48);  // ReportReadError
+    game::ReportReadError(g);
   }
   Signal(g, Queue().read_done);
   game::StringTidy(g, At<game::String>(path), true, 0);
-  g.Call(sub_820A69F8, file);  // GameFile::~GameFile
+  game::GameFileDestruct(file);  // GameFile::~GameFile
 }
 
 }  // namespace
 
-// The loose read: r3 the slot.
-extern "C" REX_FUNC(sub_8209E0E0) {
+// The loose read.
+void game::ArchiveReadLooseFile(Guest& g, RequestSlot* slot) { ReadLooseFile(g, slot); }
+
+extern "C" GUEST_FUNC(sub_8209E0E0) {
   SBX_ARCHIVE_FALLBACK(sub_8209E0E0)
-  ReadLooseFile(g, At<RequestSlot>(ctx.r3.u32));
+  game::ArchiveReadLooseFile(g, At<RequestSlot>(ctx.r3.u32));
 }
 
 // Signals read_done (the original loader's).
-extern "C" REX_FUNC(sub_8209D928) {
+extern "C" GUEST_FUNC(sub_8209D928) {
   SBX_ARCHIVE_FALLBACK(sub_8209D928)
   Signal(g, Queue().read_done);
 }

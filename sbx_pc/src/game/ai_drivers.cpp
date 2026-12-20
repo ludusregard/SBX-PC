@@ -9,11 +9,14 @@
 #include "base/float_convert.h"
 #include "base/integer_ops.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
+#include "game/memory.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/track_route.h"
+#include "game/vehicle.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_BOOL(native_ai_drivers, true, "Overrides", "Race", "");
 
 namespace game {
 namespace {
@@ -59,7 +62,6 @@ constexpr float kPi = 3.14159274f;
 constexpr float kTwoPi = 6.28318548f;
 constexpr float kHalfPi = 1.57079637f;
 
-bool On() { return SBX_GET(native_ai_drivers); }
 
 // Flush-to-zero off, as the original sets it before scalar float steps.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
@@ -118,19 +120,19 @@ AiPathEntry* EntryIfAny(AiPath* path, int32_t index) {
 double Atan2(Guest& g, float y, float x) {
   g.ctx.f1.f64 = double(y);
   g.ctx.f2.f64 = double(x);
-  g.Call(sub_8258E010);  // atan2
+  g.ctx.f1.f64 = crt::ArcTan2(g, g.ctx.f1.f64, g.ctx.f2.f64);  // atan2
   Scalar(g);
   return g.ctx.f1.f64;
 }
 double Sin(Guest& g, float x) {
   g.ctx.f1.f64 = double(x);
-  g.Call(sub_8258E140);  // sin
+  g.ctx.f1.f64 = crt::Sin(g, g.ctx.f1.f64);  // sin
   Scalar(g);
   return g.ctx.f1.f64;
 }
 double Cos(Guest& g, float x) {
   g.ctx.f1.f64 = double(x);
-  g.Call(sub_8258E218);  // cos
+  g.ctx.f1.f64 = crt::Cos(g, g.ctx.f1.f64);  // cos
   Scalar(g);
   return g.ctx.f1.f64;
 }
@@ -550,9 +552,9 @@ void ReadVehicle(Guest& g, AiDriver* driver, const Slice* slice) {
   const Vector& spin = body->angular_velocity;
   driver->point = position->point;
   driver->point.w = 1.0f;
-  g.Call(sub_820BFF60, vehicle);  // Vehicle::GetSpeedKmh
+  const float speed = game::VehicleSpeedKmh(g, vehicle);  // Vehicle::GetSpeedKmh
   Scalar(g);
-  driver->speed = float(g.ctx.f1.f64);
+  driver->speed = speed;
   vehicle = driver->vehicle;
   driver->speed_limit_ahead = 500.0f;
   driver->speed_limit = 500.0f;
@@ -1963,7 +1965,8 @@ void AdvanceCorners(Guest& g, AiPath* path, const u16_be* passed) {
     }
     int32_t j = k;
     for (; j < path->corner_count - 1; j++) {
-      g.Call(sub_8258CB90, &path->corners[j], &path->corners[j + 1], uint32_t(sizeof(AiCorner)));  // memcpy
+      renderer::Memcpy(g, AddressOf(&path->corners[j]), AddressOf(&path->corners[j + 1]),
+                       uint32_t(sizeof(AiCorner)));  // memcpy
     }
     Scalar(g);
     ClearCorner(path->corners[j]);
@@ -4124,7 +4127,7 @@ bool AiDriversAllSettled(Guest& g) {
       if ((racer->flags & kAiRacer) == 0 || RacerIndex(racer) < 0) {
         continue;
       }
-      g.Call(sub_8258CB90, copy, RacerDriver(RacerIndex(racer)), 6128u);  // memcpy
+      renderer::Memcpy(g, copy, AddressOf(RacerDriver(RacerIndex(racer))), 6128u);  // memcpy
       Scalar(g);
       found++;
       AiDriver* driver = At<AiDriver>(copy);
@@ -4201,7 +4204,8 @@ void ClearCarInput(CarInput* input) {
 
 // AiDrivers::Create
 void AiDriversCreate(Guest& g) {
-  const uint32_t table = g.Call(sub_8258C000, uint32_t(kAiDriverCount * sizeof(AiDriver)));  // operator new
+  const uint32_t table =
+      memory::OperatorNew(g, uint32_t(kAiDriverCount * sizeof(AiDriver)));  // operator new
   Scalar(g);
   if (table != 0) {
     for (int i = 0; i < kAiDriverCount; i++) {
@@ -4212,7 +4216,7 @@ void AiDriversCreate(Guest& g) {
   if (table == 0) {
     return;
   }
-  g.Call(sub_8258C950, table, 0u, uint32_t(kAiDriverCount * sizeof(AiDriver)));  // memset
+  game::crt::FillMemory(table, 0u, uint32_t(kAiDriverCount * sizeof(AiDriver)));  // memset
   for (int32_t i = 0; i < kAiDriverCount; i++) {
     const uint32_t vehicle = AddressOf(game::VehicleGet(i));
     Scalar(g);
@@ -4232,7 +4236,7 @@ void AiDriversDestroy(Guest& g) {
   const uint32_t table = DriverTable();
   if (table != 0) {
     DestroyRings(g, table);
-    g.Call(sub_8258C868, table);  // operator delete
+    memory::OperatorDelete(g, table);  // operator delete
   }
   *At<u32_be>(kAiDrivers) = 0u;
 }
@@ -4396,19 +4400,14 @@ AiDriver* AiDriverOf(int32_t index) {
 
 }  // namespace game
 
-// --- Overrides --------------------------------------------------------------------
-// Each falls back to the recompiled function with --native_ai_drivers off.
+// --- Adapters --------------------------------------------------------------------
 
 using namespace game;
 using guest::At;
 using guest::Guest;
 
 #define SBX_AI_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();          \
-  if (!On()) {                  \
-    __imp__##name(ctx, base);   \
-    return;                     \
-  }                             \
+  GUEST_FUNC_PROLOGUE();        \
   Guest g(ctx, base);           \
   Scalar(g);
 
@@ -4418,463 +4417,463 @@ AiPath* PathIn(const PPCRegister& r) { return At<AiPath>(r.u32); }
 }  // namespace
 
 // CarInput::Clear: returns r3 as passed.
-extern "C" REX_FUNC(sub_820C9488) {
+extern "C" GUEST_FUNC(sub_820C9488) {
   SBX_AI_FALLBACK(sub_820C9488)
   ClearCarInput(At<CarInput>(ctx.r3.u32));
 }
 
 // RaceTime::FromTicks
-extern "C" REX_FUNC(sub_821018B0) {
+extern "C" GUEST_FUNC(sub_821018B0) {
   SBX_AI_FALLBACK(sub_821018B0)
   ctx.r3.u64 = RaceTimeFromTicks(ctx.r3.s32);
 }
 
 // AiDriver::Stop, Resume, ResetControl and StopAndClear
-extern "C" REX_FUNC(sub_82137ED0) {
+extern "C" GUEST_FUNC(sub_82137ED0) {
   SBX_AI_FALLBACK(sub_82137ED0)
   StopDriving(DriverIn(ctx.r3));
 }
 
-extern "C" REX_FUNC(sub_82137F58) {
+extern "C" GUEST_FUNC(sub_82137F58) {
   SBX_AI_FALLBACK(sub_82137F58)
   ResumeDriving(DriverIn(ctx.r3));
 }
 
-extern "C" REX_FUNC(sub_82137FD8) {
+extern "C" GUEST_FUNC(sub_82137FD8) {
   SBX_AI_FALLBACK(sub_82137FD8)
   ResetControl(DriverIn(ctx.r3));
 }
 
-extern "C" REX_FUNC(sub_82138A68) {
+extern "C" GUEST_FUNC(sub_82138A68) {
   SBX_AI_FALLBACK(sub_82138A68)
   StopAndClear(DriverIn(ctx.r3));
 }
 
 // Steering into a corner (kind 2) and through one (kind 3)
-extern "C" REX_FUNC(sub_821395E0) {
+extern "C" GUEST_FUNC(sub_821395E0) {
   SBX_AI_FALLBACK(sub_821395E0)
   SteerIntoCorner(g, DriverIn(ctx.r3), At<AiCorner>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82138438) {
+extern "C" GUEST_FUNC(sub_82138438) {
   SBX_AI_FALLBACK(sub_82138438)
   SteerThroughCorner(DriverIn(ctx.r3), At<AiCorner>(ctx.r4.u32));
 }
 
 // AiDriver::SteerToCornerEntry
-extern "C" REX_FUNC(sub_82138CA0) {
+extern "C" GUEST_FUNC(sub_82138CA0) {
   SBX_AI_FALLBACK(sub_82138CA0)
   SteerToCornerEntry(g, DriverIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
 // AiDriver::SteerTowardApex
-extern "C" REX_FUNC(sub_82137A28) {
+extern "C" GUEST_FUNC(sub_82137A28) {
   SBX_AI_FALLBACK(sub_82137A28)
   ctx.r3.u64 = SteerTowardApex(DriverIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<f32_be>(ctx.r5.u32)) ? 1 : 0;
 }
 
 // AiDriver::LimitInCorner
-extern "C" REX_FUNC(sub_82137D58) {
+extern "C" GUEST_FUNC(sub_82137D58) {
   SBX_AI_FALLBACK(sub_82137D58)
   LimitInCorner(DriverIn(ctx.r3), At<AiCorner>(ctx.r4.u32), *At<i32_be>(ctx.r5.u32) != 0);
 }
 
 // State 6's limit
-extern "C" REX_FUNC(sub_82144B30) {
+extern "C" GUEST_FUNC(sub_82144B30) {
   SBX_AI_FALLBACK(sub_82144B30)
   LimitBehindState6(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
 // AiPath::JoinCornersByExit and ByEntry
-extern "C" REX_FUNC(sub_8213A870) {
+extern "C" GUEST_FUNC(sub_8213A870) {
   SBX_AI_FALLBACK(sub_8213A870)
   JoinCornersByExit(At<AiCorner>(ctx.r4.u32), At<AiCorner>(ctx.r5.u32), *At<i32_be>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_8213A900) {
+extern "C" GUEST_FUNC(sub_8213A900) {
   SBX_AI_FALLBACK(sub_8213A900)
   JoinCornersByEntry(At<AiCorner>(ctx.r4.u32), At<AiCorner>(ctx.r5.u32), *At<i32_be>(ctx.r6.u32));
 }
 
 // A skill trigger's measures. The route distance in r3, the SP percent in f1.
-extern "C" REX_FUNC(sub_8213E0E8) {
+extern "C" GUEST_FUNC(sub_8213E0E8) {
   SBX_AI_FALLBACK(sub_8213E0E8)
   ctx.r3.u64 = uint32_t(RouteDistanceMeasure(DriverIn(ctx.r3)));
 }
 
-extern "C" REX_FUNC(sub_8213E170) {
+extern "C" GUEST_FUNC(sub_8213E170) {
   SBX_AI_FALLBACK(sub_8213E170)
   ctx.f1.f64 = double(SpMeasure(DriverIn(ctx.r3)));
 }
 
 // AiDriver::SetParams
-extern "C" REX_FUNC(sub_821377D8) {
+extern "C" GUEST_FUNC(sub_821377D8) {
   SBX_AI_FALLBACK(sub_821377D8)
   SetParams(DriverIn(ctx.r3), ctx.r4.u32);
 }
 
 // AiDriver::SteerToTarget
-extern "C" REX_FUNC(sub_821377F8) {
+extern "C" GUEST_FUNC(sub_821377F8) {
   SBX_AI_FALLBACK(sub_821377F8)
   ctx.r3.u64 = SteerToTarget(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::AccumulateSteer
-extern "C" REX_FUNC(sub_82137980) {
+extern "C" GUEST_FUNC(sub_82137980) {
   SBX_AI_FALLBACK(sub_82137980)
   AccumulateSteer(DriverIn(ctx.r3));
 }
 
 // AiDriver::LimitByCurve
-extern "C" REX_FUNC(sub_82137B50) {
+extern "C" GUEST_FUNC(sub_82137B50) {
   SBX_AI_FALLBACK(sub_82137B50)
   LimitByCurve(DriverIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<f32_be>(ctx.r5.u32),
                At<i32_be>(ctx.r6.u32), At<AiPathEntry>(ctx.r7.u32));
 }
 
 // AiDriver::ThrottleForSpeed
-extern "C" REX_FUNC(sub_82137BE8) {
+extern "C" GUEST_FUNC(sub_82137BE8) {
   SBX_AI_FALLBACK(sub_82137BE8)
   ThrottleForSpeed(DriverIn(ctx.r3));
 }
 
 // AiDriver::LimitSpeed
-extern "C" REX_FUNC(sub_82137CC8) {
+extern "C" GUEST_FUNC(sub_82137CC8) {
   SBX_AI_FALLBACK(sub_82137CC8)
   LimitSpeed(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32),
              At<f32_be>(ctx.r6.u32), At<i32_be>(ctx.r7.u32));
 }
 
 // AiDriver::SetSkill
-extern "C" REX_FUNC(sub_82137E58) {
+extern "C" GUEST_FUNC(sub_82137E58) {
   SBX_AI_FALLBACK(sub_82137E58)
   SetSkill(DriverIn(ctx.r3), *At<u32_be>(ctx.r4.u32));
 }
 
 // AiDriver::Restart
-extern "C" REX_FUNC(sub_82137FF0) {
+extern "C" GUEST_FUNC(sub_82137FF0) {
   SBX_AI_FALLBACK(sub_82137FF0)
   Restart(g, DriverIn(ctx.r3), At<i32_be>(ctx.r4.u32));
 }
 
 // AiDrivers::UpdateAll.
-extern "C" REX_FUNC(sub_82138058) {
+extern "C" GUEST_FUNC(sub_82138058) {
   SBX_AI_FALLBACK(sub_82138058)
   AiDriversUpdateAll(g);
 }
 
 // AiDriver::Of
-extern "C" REX_FUNC(sub_82138158) {
+extern "C" GUEST_FUNC(sub_82138158) {
   SBX_AI_FALLBACK(sub_82138158)
   ctx.r3.u64 = AddressOf(AiDriverOf(*At<i32_be>(ctx.r3.u32)));
 }
 
 // AiDrivers::ResetAll.
-extern "C" REX_FUNC(sub_82138180) {
+extern "C" GUEST_FUNC(sub_82138180) {
   SBX_AI_FALLBACK(sub_82138180)
   ResetAll(g);
 }
 
 // AiDriver::ClearPlan
-extern "C" REX_FUNC(sub_82138250) {
+extern "C" GUEST_FUNC(sub_82138250) {
   SBX_AI_FALLBACK(sub_82138250)
   ClearPlan(DriverIn(ctx.r3));
 }
 
 // AiDriver::UpdateTrack: a tick function.
-extern "C" REX_FUNC(sub_821382F0) {
+extern "C" GUEST_FUNC(sub_821382F0) {
   SBX_AI_FALLBACK(sub_821382F0)
   UpdateTrack(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::UpdateIdle
-extern "C" REX_FUNC(sub_821383D8) {
+extern "C" GUEST_FUNC(sub_821383D8) {
   SBX_AI_FALLBACK(sub_821383D8)
   UpdateIdle(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::UpdateState
-extern "C" REX_FUNC(sub_821384F8) {
+extern "C" GUEST_FUNC(sub_821384F8) {
   SBX_AI_FALLBACK(sub_821384F8)
   UpdateState(g, DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
 // AiDriver::LimitSpeedBlend
-extern "C" REX_FUNC(sub_82138570) {
+extern "C" GUEST_FUNC(sub_82138570) {
   SBX_AI_FALLBACK(sub_82138570)
   LimitSpeedBlend(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32), At<RouteCornerPoint>(ctx.r5.u32),
                   At<f32_be>(ctx.r6.u32), At<f32_be>(ctx.r7.u32), At<i32_be>(ctx.r8.u32));
 }
 
 // AiDriver::EaseThrottleForSteer
-extern "C" REX_FUNC(sub_821385C8) {
+extern "C" GUEST_FUNC(sub_821385C8) {
   SBX_AI_FALLBACK(sub_821385C8)
   EaseThrottleForSteer(DriverIn(ctx.r3));
 }
 
 // AiDriver::EaseThrottleForSlide
-extern "C" REX_FUNC(sub_82138618) {
+extern "C" GUEST_FUNC(sub_82138618) {
   SBX_AI_FALLBACK(sub_82138618)
   EaseThrottleForSlide(DriverIn(ctx.r3), At<i32_be>(ctx.r4.u32));
 }
 
 // AiDriver::LimitThrottle
-extern "C" REX_FUNC(sub_821386E0) {
+extern "C" GUEST_FUNC(sub_821386E0) {
   SBX_AI_FALLBACK(sub_821386E0)
   LimitThrottle(DriverIn(ctx.r3));
 }
 
 // AiDriver::StartRace
-extern "C" REX_FUNC(sub_821387D0) {
+extern "C" GUEST_FUNC(sub_821387D0) {
   SBX_AI_FALLBACK(sub_821387D0)
   StartRace(DriverIn(ctx.r3));
 }
 
 // AiDriver::SetState2or3
-extern "C" REX_FUNC(sub_82138878) {
+extern "C" GUEST_FUNC(sub_82138878) {
   SBX_AI_FALLBACK(sub_82138878)
   SetState2or3(g, DriverIn(ctx.r3), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
 // AiDriver::SetStateFromList
-extern "C" REX_FUNC(sub_821388F0) {
+extern "C" GUEST_FUNC(sub_821388F0) {
   SBX_AI_FALLBACK(sub_821388F0)
   SetStateFromList(g, DriverIn(ctx.r3), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32),
                    At<i32_be>(ctx.r6.u32));
 }
 
 // AiDriver::SetState4
-extern "C" REX_FUNC(sub_821389F8) {
+extern "C" GUEST_FUNC(sub_821389F8) {
   SBX_AI_FALLBACK(sub_821389F8)
   SetState4(g, DriverIn(ctx.r3), At<i32_be>(ctx.r4.u32));
 }
 
 // AiDrivers::StartGroup and StartRanked.
-extern "C" REX_FUNC(sub_82138AB0) {
+extern "C" GUEST_FUNC(sub_82138AB0) {
   SBX_AI_FALLBACK(sub_82138AB0)
   AiDriversStartGroup(g);
 }
 
-extern "C" REX_FUNC(sub_82139350) {
+extern "C" GUEST_FUNC(sub_82139350) {
   SBX_AI_FALLBACK(sub_82139350)
   AiDriversStartRanked(g);
 }
 
 // AiDrivers::ClearAll.
-extern "C" REX_FUNC(sub_82138BF0) {
+extern "C" GUEST_FUNC(sub_82138BF0) {
   SBX_AI_FALLBACK(sub_82138BF0)
   AiDriversClearAll(g);
 }
 
 // AiDriver::UpdateStarting: a tick function.
-extern "C" REX_FUNC(sub_82138C58) {
+extern "C" GUEST_FUNC(sub_82138C58) {
   SBX_AI_FALLBACK(sub_82138C58)
   UpdateStarting(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::UpdatePedals
-extern "C" REX_FUNC(sub_82138EC8) {
+extern "C" GUEST_FUNC(sub_82138EC8) {
   SBX_AI_FALLBACK(sub_82138EC8)
   UpdatePedals(DriverIn(ctx.r3));
 }
 
 // AiDriver::LimitForCorner
-extern "C" REX_FUNC(sub_821390C0) {
+extern "C" GUEST_FUNC(sub_821390C0) {
   SBX_AI_FALLBACK(sub_821390C0)
   LimitForCorner(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32), At<AiCorner>(ctx.r5.u32));
 }
 
 // AiDriver::UpdateTargetSpeed
-extern "C" REX_FUNC(sub_82139638) {
+extern "C" GUEST_FUNC(sub_82139638) {
   SBX_AI_FALLBACK(sub_82139638)
   UpdateTargetSpeed(g, DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
 // AiDriver::UpdateSteerInput
-extern "C" REX_FUNC(sub_82139710) {
+extern "C" GUEST_FUNC(sub_82139710) {
   SBX_AI_FALLBACK(sub_82139710)
   UpdateSteerInput(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::UpdateSpeed
-extern "C" REX_FUNC(sub_82139770) {
+extern "C" GUEST_FUNC(sub_82139770) {
   SBX_AI_FALLBACK(sub_82139770)
   UpdateSpeed(g, DriverIn(ctx.r3));
 }
 
 // AiDrivers::AllSettled
-extern "C" REX_FUNC(sub_82139898) {
+extern "C" GUEST_FUNC(sub_82139898) {
   SBX_AI_FALLBACK(sub_82139898)
   ctx.r3.u64 = AiDriversAllSettled(g);
 }
 
 // AiDriver::UpdateSteering
-extern "C" REX_FUNC(sub_82139990) {
+extern "C" GUEST_FUNC(sub_82139990) {
   SBX_AI_FALLBACK(sub_82139990)
   UpdateSteering(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::Drive
-extern "C" REX_FUNC(sub_82139AF8) {
+extern "C" GUEST_FUNC(sub_82139AF8) {
   SBX_AI_FALLBACK(sub_82139AF8)
   Drive(g, DriverIn(ctx.r3), At<CarInput>(ctx.r4.u32));
 }
 
 // AiDrivers::Create.
-extern "C" REX_FUNC(sub_82139C80) {
+extern "C" GUEST_FUNC(sub_82139C80) {
   SBX_AI_FALLBACK(sub_82139C80)
   AiDriversCreate(g);
 }
 
 // AiDrivers::Destroy.
-extern "C" REX_FUNC(sub_82139D58) {
+extern "C" GUEST_FUNC(sub_82139D58) {
   SBX_AI_FALLBACK(sub_82139D58)
   AiDriversDestroy(g);
 }
 
 // AiDriver::Update
-extern "C" REX_FUNC(sub_82139DB0) {
+extern "C" GUEST_FUNC(sub_82139DB0) {
   SBX_AI_FALLBACK(sub_82139DB0)
   UpdateDriver(g, DriverIn(ctx.r3), At<CarInput>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
 // AiPathEntry::SetLaneOffset
-extern "C" REX_FUNC(sub_82139E40) {
+extern "C" GUEST_FUNC(sub_82139E40) {
   SBX_AI_FALLBACK(sub_82139E40)
   SetLaneOffset(At<AiPathEntry>(ctx.r3.u32));
 }
 
 // AiPath::NormalizeByLane (a normalizer)
-extern "C" REX_FUNC(sub_82139ED8) {
+extern "C" GUEST_FUNC(sub_82139ED8) {
   SBX_AI_FALLBACK(sub_82139ED8)
   ctx.r3.u64 = NormalizeByLane(At<AiPathEntry>(ctx.r4.u32), At<Place>(ctx.r5.u32),
                                At<i16_be>(ctx.r6.u32), At<u32_be>(ctx.r7.u32));
 }
 
 // AiPath::TargetPoint
-extern "C" REX_FUNC(sub_82139F88) {
+extern "C" GUEST_FUNC(sub_82139F88) {
   SBX_AI_FALLBACK(sub_82139F88)
   ctx.r3.u64 = TargetPoint(PathIn(ctx.r3), At<Vector>(ctx.r4.u32), float(ctx.f1.f64));
 }
 
 // AiPath::RefreshPoints
-extern "C" REX_FUNC(sub_8213A088) {
+extern "C" GUEST_FUNC(sub_8213A088) {
   SBX_AI_FALLBACK(sub_8213A088)
   RefreshPoints(PathIn(ctx.r3));
 }
 
 // AiPath::MeasureOthers
-extern "C" REX_FUNC(sub_8213A100) {
+extern "C" GUEST_FUNC(sub_8213A100) {
   SBX_AI_FALLBACK(sub_8213A100)
   MeasureOthers(g, PathIn(ctx.r3), At<OtherOnPath>(ctx.r4.u32));
 }
 
 // AiPath::SpreadOffset
-extern "C" REX_FUNC(sub_8213A310) {
+extern "C" GUEST_FUNC(sub_8213A310) {
   SBX_AI_FALLBACK(sub_8213A310)
   SpreadOffset(PathIn(ctx.r3), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32), At<f32_be>(ctx.r6.u32));
 }
 
 // AiPath::DropPassedSections
-extern "C" REX_FUNC(sub_8213A4C8) {
+extern "C" GUEST_FUNC(sub_8213A4C8) {
   SBX_AI_FALLBACK(sub_8213A4C8)
   DropPassedSections(PathIn(ctx.r3));
 }
 
 // AiPath::ApplyCornerLine
-extern "C" REX_FUNC(sub_8213A5D8) {
+extern "C" GUEST_FUNC(sub_8213A5D8) {
   SBX_AI_FALLBACK(sub_8213A5D8)
   ApplyCornerLine(PathIn(ctx.r3), *At<i32_be>(ctx.r4.u32));
 }
 
 // AiPath::JoinCorners
-extern "C" REX_FUNC(sub_8213A750) {
+extern "C" GUEST_FUNC(sub_8213A750) {
   SBX_AI_FALLBACK(sub_8213A750)
   JoinCorners(At<AiCorner>(ctx.r4.u32), At<AiCorner>(ctx.r5.u32), At<i32_be>(ctx.r6.u32));
 }
 
 // AiPath::NoteFixedSections
-extern "C" REX_FUNC(sub_8213ACC8) {
+extern "C" GUEST_FUNC(sub_8213ACC8) {
   SBX_AI_FALLBACK(sub_8213ACC8)
   NoteFixedSections(g, PathIn(ctx.r3));
 }
 
 // AiPath::PreferredSections
-extern "C" REX_FUNC(sub_8213ADD8) {
+extern "C" GUEST_FUNC(sub_8213ADD8) {
   SBX_AI_FALLBACK(sub_8213ADD8)
   ctx.r3.u64 = AddressOf(PreferredSections(At<int8_t>(ctx.r3.u32), At<int8_t>(ctx.r4.u32)));
 }
 
 // AiPath::CompareBranches
-extern "C" REX_FUNC(sub_8213B208) {
+extern "C" GUEST_FUNC(sub_8213B208) {
   SBX_AI_FALLBACK(sub_8213B208)
   ctx.r3.s64 = CompareBranches(PathIn(ctx.r3), At<route::Section>(ctx.r4.u32), At<route::Section>(ctx.r5.u32),
                                At<i16_be>(ctx.r6.u32), At<i16_be>(ctx.r7.u32), At<u32_be>(ctx.r8.u32));
 }
 
 // AiPath::LeaderBranchKind
-extern "C" REX_FUNC(sub_8213BC70) {
+extern "C" GUEST_FUNC(sub_8213BC70) {
   SBX_AI_FALLBACK(sub_8213BC70)
   LeaderBranchKind(PathIn(ctx.r3), At<i32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
 }
 
 // AiPath::RaceAllowsSides
-extern "C" REX_FUNC(sub_8213BD98) {
+extern "C" GUEST_FUNC(sub_8213BD98) {
   SBX_AI_FALLBACK(sub_8213BD98)
   ctx.r3.u64 = RaceAllowsSides();
 }
 
 // AiPath::BranchMasksFor
-extern "C" REX_FUNC(sub_8213BDF8) {
+extern "C" GUEST_FUNC(sub_8213BDF8) {
   SBX_AI_FALLBACK(sub_8213BDF8)
   ctx.r3.u64 = BranchMasksFor(*At<i32_be>(ctx.r3.u32));
 }
 
 // AiSkill::TriggerStarts
-extern "C" REX_FUNC(sub_8213E260) {
+extern "C" GUEST_FUNC(sub_8213E260) {
   SBX_AI_FALLBACK(sub_8213E260)
   ctx.r3.u64 = TriggerStarts(g, DriverIn(ctx.r4), At<AiTriggerSource>(ctx.r5.u32));
 }
 
 // AiSkill::TriggerEnds
-extern "C" REX_FUNC(sub_8213E450) {
+extern "C" GUEST_FUNC(sub_8213E450) {
   SBX_AI_FALLBACK(sub_8213E450)
   ctx.r3.u64 = TriggerEnds(g, At<AiTrigger>(ctx.r3.u32), DriverIn(ctx.r4), At<AiTriggerSource>(ctx.r5.u32));
 }
 
 // AiPath::JoinCornersShort
-extern "C" REX_FUNC(sub_8213A9A8) {
+extern "C" GUEST_FUNC(sub_8213A9A8) {
   SBX_AI_FALLBACK(sub_8213A9A8)
   JoinCornersShort(At<AiCorner>(ctx.r4.u32), At<AiCorner>(ctx.r5.u32), At<i32_be>(ctx.r6.u32));
 }
 
 // AiPath::SharesSections
-extern "C" REX_FUNC(sub_8213AA90) {
+extern "C" GUEST_FUNC(sub_8213AA90) {
   SBX_AI_FALLBACK(sub_8213AA90)
   ctx.r3.u64 = SharesSections(PathIn(ctx.r3), At<RouteCorner>(ctx.r4.u32));
 }
 
 // AiPath::WithinRoadAt
-extern "C" REX_FUNC(sub_8213AC20) {
+extern "C" GUEST_FUNC(sub_8213AC20) {
   SBX_AI_FALLBACK(sub_8213AC20)
   ctx.r3.u64 = WithinRoadAt(PathIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
 // AiPathEntry::Widen
-extern "C" REX_FUNC(sub_8213AE28) {
+extern "C" GUEST_FUNC(sub_8213AE28) {
   SBX_AI_FALLBACK(sub_8213AE28)
   WidenEntry(At<AiPathEntry>(ctx.r3.u32), At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
 }
 
 // AiPathEntry::NarrowToOther
-extern "C" REX_FUNC(sub_8213AEA0) {
+extern "C" GUEST_FUNC(sub_8213AEA0) {
   SBX_AI_FALLBACK(sub_8213AEA0)
   NarrowToOther(At<AiPathEntry>(ctx.r3.u32), At<AiPathEntry>(ctx.r4.u32), At<f32_be>(ctx.r5.u32),
                 At<f32_be>(ctx.r6.u32));
 }
 
 // AiPathEntry::NarrowToOtherEx
-extern "C" REX_FUNC(sub_8213AF40) {
+extern "C" GUEST_FUNC(sub_8213AF40) {
   SBX_AI_FALLBACK(sub_8213AF40)
   ctx.r3.u64 = NarrowToOtherEx(At<AiPathEntry>(ctx.r3.u32), At<AiPathEntry>(ctx.r4.u32), At<f32_be>(ctx.r5.u32),
                                At<f32_be>(ctx.r6.u32), At<f32_be>(ctx.r7.u32), At<f32_be>(ctx.r8.u32),
@@ -4882,472 +4881,472 @@ extern "C" REX_FUNC(sub_8213AF40) {
 }
 
 // AiPathEntry::BlockLeft and BlockRight
-extern "C" REX_FUNC(sub_8213B048) {
+extern "C" GUEST_FUNC(sub_8213B048) {
   SBX_AI_FALLBACK(sub_8213B048)
   BlockLeft(At<AiPathEntry>(ctx.r3.u32), At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32), At<f32_be>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_8213B0B0) {
+extern "C" GUEST_FUNC(sub_8213B0B0) {
   SBX_AI_FALLBACK(sub_8213B0B0)
   BlockRight(At<AiPathEntry>(ctx.r3.u32), At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32), At<f32_be>(ctx.r6.u32));
 }
 
 // AiCorner::Init
-extern "C" REX_FUNC(sub_8213B118) {
+extern "C" GUEST_FUNC(sub_8213B118) {
   SBX_AI_FALLBACK(sub_8213B118)
   InitCorner(At<AiCorner>(ctx.r3.u32), At<RouteCorner>(ctx.r4.u32), At<u16_be>(ctx.r5.u32), *At<u16_be>(ctx.r6.u32));
 }
 
 // AiPath::NormalizeByBranch (a normalizer)
-extern "C" REX_FUNC(sub_8213B388) {
+extern "C" GUEST_FUNC(sub_8213B388) {
   SBX_AI_FALLBACK(sub_8213B388)
   ctx.r3.u64 = NormalizeByBranch(PathIn(ctx.r3), At<AiPathEntry>(ctx.r4.u32), At<Place>(ctx.r5.u32),
                                  At<i16_be>(ctx.r6.u32), At<u32_be>(ctx.r7.u32));
 }
 
 // AiPath::KeepToCornerSide
-extern "C" REX_FUNC(sub_8213B498) {
+extern "C" GUEST_FUNC(sub_8213B498) {
   SBX_AI_FALLBACK(sub_8213B498)
   KeepToCornerSide(PathIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<i32_be>(ctx.r5.u32), At<f32_be>(ctx.r6.u32),
                    At<f32_be>(ctx.r7.u32));
 }
 
 // AiPath::AvoidOnLeft and AvoidOnRight
-extern "C" REX_FUNC(sub_8213B5B0) {
+extern "C" GUEST_FUNC(sub_8213B5B0) {
   SBX_AI_FALLBACK(sub_8213B5B0)
   AvoidOnLeft(PathIn(ctx.r3), At<OtherOnPath>(ctx.r4.u32), At<AiOther>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_8213B7D0) {
+extern "C" GUEST_FUNC(sub_8213B7D0) {
   SBX_AI_FALLBACK(sub_8213B7D0)
   AvoidOnRight(PathIn(ctx.r3), At<OtherOnPath>(ctx.r4.u32), At<AiOther>(ctx.r5.u32));
 }
 
 // AiPath::ClampOffset
-extern "C" REX_FUNC(sub_8213B9D8) {
+extern "C" GUEST_FUNC(sub_8213B9D8) {
   SBX_AI_FALLBACK(sub_8213B9D8)
   ClampOffset(PathIn(ctx.r3), At<AiPathEntry>(ctx.r4.u32), At<i32_be>(ctx.r5.u32), At<i32_be>(ctx.r6.u32));
 }
 
 // AiPath::ApplyCornerLines
-extern "C" REX_FUNC(sub_8213BA48) {
+extern "C" GUEST_FUNC(sub_8213BA48) {
   SBX_AI_FALLBACK(sub_8213BA48)
   ApplyCornerLines(PathIn(ctx.r3));
 }
 
 // AiPath::AdvanceCorners
-extern "C" REX_FUNC(sub_8213BAA0) {
+extern "C" GUEST_FUNC(sub_8213BAA0) {
   SBX_AI_FALLBACK(sub_8213BAA0)
   AdvanceCorners(g, PathIn(ctx.r3), At<u16_be>(ctx.r4.u32));
 }
 
 // AiPath::NarrowBehind
-extern "C" REX_FUNC(sub_8213BBC0) {
+extern "C" GUEST_FUNC(sub_8213BBC0) {
   SBX_AI_FALLBACK(sub_8213BBC0)
   NarrowBehind(PathIn(ctx.r3), At<AiPathEntry>(ctx.r4.u32), At<AiPathEntry>(ctx.r5.u32), At<f32_be>(ctx.r6.u32),
                At<f32_be>(ctx.r7.u32));
 }
 
 // AiPath::ChooseSideForOther
-extern "C" REX_FUNC(sub_8213C1F8) {
+extern "C" GUEST_FUNC(sub_8213C1F8) {
   SBX_AI_FALLBACK(sub_8213C1F8)
   ChooseSideForOther(PathIn(ctx.r3), At<OtherOnPath>(ctx.r4.u32), At<AiOther>(ctx.r5.u32));
 }
 
 // AiPath::AvoidOthers
-extern "C" REX_FUNC(sub_8213CFC0) {
+extern "C" GUEST_FUNC(sub_8213CFC0) {
   SBX_AI_FALLBACK(sub_8213CFC0)
   AvoidOthers(g, PathIn(ctx.r3));
 }
 
 // AiPath::FindSideSection
-extern "C" REX_FUNC(sub_8213BFC0) {
+extern "C" GUEST_FUNC(sub_8213BFC0) {
   SBX_AI_FALLBACK(sub_8213BFC0)
   FindSideSection(g, PathIn(ctx.r3), At<u32_be>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<u32_be>(ctx.r6.u32));
 }
 
 // AiPath::SetRanges
-extern "C" REX_FUNC(sub_8213C0E0) {
+extern "C" GUEST_FUNC(sub_8213C0E0) {
   SBX_AI_FALLBACK(sub_8213C0E0)
   SetRanges(PathIn(ctx.r3), At<i32_be>(ctx.r4.u32));
 }
 
 // AiPath::FollowTargets
-extern "C" REX_FUNC(sub_8213C308) {
+extern "C" GUEST_FUNC(sub_8213C308) {
   SBX_AI_FALLBACK(sub_8213C308)
   FollowTargets(PathIn(ctx.r3));
 }
 
 // AiPath::ContinueLine
-extern "C" REX_FUNC(sub_8213C438) {
+extern "C" GUEST_FUNC(sub_8213C438) {
   SBX_AI_FALLBACK(sub_8213C438)
   ContinueLine(PathIn(ctx.r3), At<AiPathEntry>(ctx.r4.u32), At<i32_be>(ctx.r5.u32), At<i32_be>(ctx.r6.u32));
 }
 
 // AiPath::DropOffRouteCorners
-extern "C" REX_FUNC(sub_8213C538) {
+extern "C" GUEST_FUNC(sub_8213C538) {
   SBX_AI_FALLBACK(sub_8213C538)
   DropOffRouteCorners(PathIn(ctx.r3));
 }
 
 // AiPath::JoinCornerPair
-extern "C" REX_FUNC(sub_8213C670) {
+extern "C" GUEST_FUNC(sub_8213C670) {
   SBX_AI_FALLBACK(sub_8213C670)
   JoinCornerPair(g, PathIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<AiCorner>(ctx.r5.u32));
 }
 
 // AiPath::ApproachCorner, CornerToEntry, CornerToApex and CornerToExit
-extern "C" REX_FUNC(sub_8213C760) {
+extern "C" GUEST_FUNC(sub_8213C760) {
   SBX_AI_FALLBACK(sub_8213C760)
   ctx.r3.u64 = ApproachCorner(PathIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<i32_be>(ctx.r5.u32),
                               At<ptr<AiPathEntry>>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_8213C948) {
+extern "C" GUEST_FUNC(sub_8213C948) {
   SBX_AI_FALLBACK(sub_8213C948)
   ctx.r3.u64 = CornerToEntry(PathIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<i32_be>(ctx.r5.u32),
                              At<ptr<AiPathEntry>>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_8213CB00) {
+extern "C" GUEST_FUNC(sub_8213CB00) {
   SBX_AI_FALLBACK(sub_8213CB00)
   ctx.r3.u64 = CornerToApex(PathIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<i32_be>(ctx.r5.u32),
                             At<ptr<AiPathEntry>>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_8213CC90) {
+extern "C" GUEST_FUNC(sub_8213CC90) {
   SBX_AI_FALLBACK(sub_8213CC90)
   ctx.r3.u64 = CornerToExit(PathIn(ctx.r3), At<AiCorner>(ctx.r4.u32), At<i32_be>(ctx.r5.u32),
                             At<ptr<AiPathEntry>>(ctx.r6.u32));
 }
 
 // AiPath::BranchMasks
-extern "C" REX_FUNC(sub_8213CE30) {
+extern "C" GUEST_FUNC(sub_8213CE30) {
   SBX_AI_FALLBACK(sub_8213CE30)
   ctx.r3.u64 = BranchMasks(PathIn(ctx.r3));
 }
 
 // AiPath::PlanCorners
-extern "C" REX_FUNC(sub_8213D0C0) {
+extern "C" GUEST_FUNC(sub_8213D0C0) {
   SBX_AI_FALLBACK(sub_8213D0C0)
   PlanCorners(PathIn(ctx.r3), At<AiPathEntry>(ctx.r4.u32), At<i32_be>(ctx.r5.u32), At<i32_be>(ctx.r6.u32));
 }
 
 // AiPath::AddCornersAt
-extern "C" REX_FUNC(sub_8213D278) {
+extern "C" GUEST_FUNC(sub_8213D278) {
   SBX_AI_FALLBACK(sub_8213D278)
   AddCornersAt(g, PathIn(ctx.r3), At<AiPathEntry>(ctx.r4.u32));
 }
 
 // AiPath::KeepBranch
-extern "C" REX_FUNC(sub_8213D3B8) {
+extern "C" GUEST_FUNC(sub_8213D3B8) {
   SBX_AI_FALLBACK(sub_8213D3B8)
   ctx.r3.u64 = KeepBranch(g, PathIn(ctx.r3), At<Place>(ctx.r4.u32), At<Place>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
 
 // AiPath::FollowLeaderBranch
-extern "C" REX_FUNC(sub_8213D450) {
+extern "C" GUEST_FUNC(sub_8213D450) {
   SBX_AI_FALLBACK(sub_8213D450)
   FollowLeaderBranch(g, PathIn(ctx.r3));
 }
 
 // AiPath::Extend
-extern "C" REX_FUNC(sub_8213D600) {
+extern "C" GUEST_FUNC(sub_8213D600) {
   SBX_AI_FALLBACK(sub_8213D600)
   Extend(g, PathIn(ctx.r3), At<Vector>(ctx.r4.u32));
 }
 
 // AiPath::LeftEntry
-extern "C" REX_FUNC(sub_8213DA48) {
+extern "C" GUEST_FUNC(sub_8213DA48) {
   SBX_AI_FALLBACK(sub_8213DA48)
   ctx.r3.u64 = LeftEntry(g, PathIn(ctx.r3), At<Vector>(ctx.r4.u32), At<AiPathEntry>(ctx.r5.u32));
 }
 
 // AiPath::DropPassed
-extern "C" REX_FUNC(sub_8213DBE8) {
+extern "C" GUEST_FUNC(sub_8213DBE8) {
   SBX_AI_FALLBACK(sub_8213DBE8)
   DropPassed(g, PathIn(ctx.r3), At<Vector>(ctx.r4.u32));
 }
 
 // AiPath::PlanLine and AiPath::Update
-extern "C" REX_FUNC(sub_8213DDB8) {
+extern "C" GUEST_FUNC(sub_8213DDB8) {
   SBX_AI_FALLBACK(sub_8213DDB8)
   PlanLine(PathIn(ctx.r3));
 }
 
-extern "C" REX_FUNC(sub_8213DE38) {
+extern "C" GUEST_FUNC(sub_8213DE38) {
   SBX_AI_FALLBACK(sub_8213DE38)
   UpdatePath(g, PathIn(ctx.r3));
 }
 
 // AiPath::IsSlow
-extern "C" REX_FUNC(sub_8213AB68) {
+extern "C" GUEST_FUNC(sub_8213AB68) {
   SBX_AI_FALLBACK(sub_8213AB68)
   ctx.r3.u64 = PathIsSlow(PathIn(ctx.r3));
 }
 
 // AiPath::HasKind2Ahead
-extern "C" REX_FUNC(sub_8213ABC8) {
+extern "C" GUEST_FUNC(sub_8213ABC8) {
   SBX_AI_FALLBACK(sub_8213ABC8)
   ctx.r3.u64 = PathHasKind2(PathIn(ctx.r3));
 }
 
 // AiCorner::ClearKind: returns r3 as passed.
-extern "C" REX_FUNC(sub_8213B190) {
+extern "C" GUEST_FUNC(sub_8213B190) {
   SBX_AI_FALLBACK(sub_8213B190)
   At<AiCorner>(ctx.r3.u32)->kind = 0;
 }
 
 // AiPath::ClearCorners: returns r3 as passed.
-extern "C" REX_FUNC(sub_8213B1A0) {
+extern "C" GUEST_FUNC(sub_8213B1A0) {
   SBX_AI_FALLBACK(sub_8213B1A0)
   ClearCorners(PathIn(ctx.r3));
 }
 
 // AiPath::Reset
-extern "C" REX_FUNC(sub_8213BEB8) {
+extern "C" GUEST_FUNC(sub_8213BEB8) {
   SBX_AI_FALLBACK(sub_8213BEB8)
   ResetPath(PathIn(ctx.r3));
 }
 
 // AiPath::SetMode
-extern "C" REX_FUNC(sub_8213BF78) {
+extern "C" GUEST_FUNC(sub_8213BF78) {
   SBX_AI_FALLBACK(sub_8213BF78)
   SetPathMode(PathIn(ctx.r3), *At<u32_be>(ctx.r4.u32));
 }
 
 // AiPath::ResetFor
-extern "C" REX_FUNC(sub_8213CF88) {
+extern "C" GUEST_FUNC(sub_8213CF88) {
   SBX_AI_FALLBACK(sub_8213CF88)
   ResetPathFor(PathIn(ctx.r3), DriverIn(ctx.r4));
 }
 
 // AiSkill::Reset and AiSkill::Clear: returns r3 as passed.
-extern "C" REX_FUNC(sub_8213DFA0) {
+extern "C" GUEST_FUNC(sub_8213DFA0) {
   SBX_AI_FALLBACK(sub_8213DFA0)
   ResetSkill(At<AiSkill>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8213E008) {
+extern "C" GUEST_FUNC(sub_8213E008) {
   SBX_AI_FALLBACK(sub_8213E008)
   ClearSkill(At<AiSkill>(ctx.r3.u32));
 }
 
 // AiSkill::Load
-extern "C" REX_FUNC(sub_8213E038) {
+extern "C" GUEST_FUNC(sub_8213E038) {
   SBX_AI_FALLBACK(sub_8213E038)
   LoadSkill(At<AiSkill>(ctx.r3.u32));
 }
 
 // AiSkill::SetSource
-extern "C" REX_FUNC(sub_8213E208) {
+extern "C" GUEST_FUNC(sub_8213E208) {
   SBX_AI_FALLBACK(sub_8213E208)
   SetSkillSource(At<AiSkill>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // AiSkill::Update
-extern "C" REX_FUNC(sub_8213E600) {
+extern "C" GUEST_FUNC(sub_8213E600) {
   SBX_AI_FALLBACK(sub_8213E600)
   ctx.r3.u64 = UpdateSkill(g, At<AiSkill>(ctx.r3.u32), DriverIn(ctx.r4));
 }
 
 // AiDriver::Reset
-extern "C" REX_FUNC(sub_82139548) {
+extern "C" GUEST_FUNC(sub_82139548) {
   SBX_AI_FALLBACK(sub_82139548)
   ResetDriver(DriverIn(ctx.r3));
 }
 
 // AiDriver::InitPath: returns r3 as passed.
-extern "C" REX_FUNC(sub_821397E8) {
+extern "C" GUEST_FUNC(sub_821397E8) {
   SBX_AI_FALLBACK(sub_821397E8)
   InitDriver(DriverIn(ctx.r3));
 }
 
 // AiDrivers::DestroyRings
-extern "C" REX_FUNC(sub_82139838) {
+extern "C" GUEST_FUNC(sub_82139838) {
   SBX_AI_FALLBACK(sub_82139838)
   DestroyRings(g, ctx.r3.u32);
 }
 
 // AiDriver::UpdateLane
-extern "C" REX_FUNC(sub_82143868) {
+extern "C" GUEST_FUNC(sub_82143868) {
   SBX_AI_FALLBACK(sub_82143868)
   UpdateLane(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::ReadCar
-extern "C" REX_FUNC(sub_821438C0) {
+extern "C" GUEST_FUNC(sub_821438C0) {
   SBX_AI_FALLBACK(sub_821438C0)
   ctx.r3.u64 = ReadCar(DriverIn(ctx.r3));
 }
 
 // AiDriver::KeepsGapFrom
-extern "C" REX_FUNC(sub_821439B8) {
+extern "C" GUEST_FUNC(sub_821439B8) {
   SBX_AI_FALLBACK(sub_821439B8)
   ctx.r3.u64 = KeepsGapFrom(DriverIn(ctx.r3), *At<i32_be>(ctx.r4.u32));
 }
 
 // AiDriver::SpeedOverDistance
-extern "C" REX_FUNC(sub_82143A50) {
+extern "C" GUEST_FUNC(sub_82143A50) {
   SBX_AI_FALLBACK(sub_82143A50)
   const float distance = *At<f32_be>(ctx.r4.u32);
   ctx.f1.f64 = double(SpeedOverDistance(DriverIn(ctx.r3), &distance));
 }
 
 // AiDriver::PickTarget and PickTargetBehind
-extern "C" REX_FUNC(sub_82143A88) {
+extern "C" GUEST_FUNC(sub_82143A88) {
   SBX_AI_FALLBACK(sub_82143A88)
   PickTarget(DriverIn(ctx.r3));
 }
 
-extern "C" REX_FUNC(sub_82143B28) {
+extern "C" GUEST_FUNC(sub_82143B28) {
   SBX_AI_FALLBACK(sub_82143B28)
   PickTargetBehind(DriverIn(ctx.r3));
 }
 
 // AiDriver::UpdateHalfWidth
-extern "C" REX_FUNC(sub_82143BA0) {
+extern "C" GUEST_FUNC(sub_82143BA0) {
   SBX_AI_FALLBACK(sub_82143BA0)
   UpdateHalfWidth(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::AdjustForOther
-extern "C" REX_FUNC(sub_82143C10) {
+extern "C" GUEST_FUNC(sub_82143C10) {
   SBX_AI_FALLBACK(sub_82143C10)
   AdjustForOther(DriverIn(ctx.r3), At<AiOther>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
 // AiDriver::CornerFactor
-extern "C" REX_FUNC(sub_82143D10) {
+extern "C" GUEST_FUNC(sub_82143D10) {
   SBX_AI_FALLBACK(sub_82143D10)
   ctx.f1.f64 = double(CornerFactor(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32)));
 }
 
 // Angle::Wrap
-extern "C" REX_FUNC(sub_82143D78) {
+extern "C" GUEST_FUNC(sub_82143D78) {
   SBX_AI_FALLBACK(sub_82143D78)
   WrapAngle(At<f32_be>(ctx.r3.u32));
 }
 
 // AiOther::UpdateFlags
-extern "C" REX_FUNC(sub_82143DC0) {
+extern "C" GUEST_FUNC(sub_82143DC0) {
   SBX_AI_FALLBACK(sub_82143DC0)
   UpdateOtherFlags(At<AiOther>(ctx.r3.u32));
 }
 
 // AiOther::Update
-extern "C" REX_FUNC(sub_82143E38) {
+extern "C" GUEST_FUNC(sub_82143E38) {
   SBX_AI_FALLBACK(sub_82143E38)
   UpdateOther(At<AiOther>(ctx.r3.u32), At<f32_be>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
 }
 
 // AiOther::Mirror
-extern "C" REX_FUNC(sub_82143F80) {
+extern "C" GUEST_FUNC(sub_82143F80) {
   SBX_AI_FALLBACK(sub_82143F80)
   MirrorOther(At<AiOther>(ctx.r3.u32), At<AiOther>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
 }
 
 // AiOther::PlanReaction
-extern "C" REX_FUNC(sub_82144010) {
+extern "C" GUEST_FUNC(sub_82144010) {
   SBX_AI_FALLBACK(sub_82144010)
   PlanReaction(At<AiOther>(ctx.r3.u32), At<AiSkill>(ctx.r4.u32), At<f32_be>(ctx.r5.u32), ctx.r6.u32 != 0);
 }
 
 // AiDriver::ClearOthers: returns r3 as passed.
-extern "C" REX_FUNC(sub_82144298) {
+extern "C" GUEST_FUNC(sub_82144298) {
   SBX_AI_FALLBACK(sub_82144298)
   ClearOthers(DriverIn(ctx.r3));
 }
 
 // AiDriver::ResetOthers
-extern "C" REX_FUNC(sub_82144330) {
+extern "C" GUEST_FUNC(sub_82144330) {
   SBX_AI_FALLBACK(sub_82144330)
   ResetOthers(DriverIn(ctx.r3));
 }
 
 // AiDriver::CompareWith
-extern "C" REX_FUNC(sub_821443F0) {
+extern "C" GUEST_FUNC(sub_821443F0) {
   SBX_AI_FALLBACK(sub_821443F0)
   CompareWith(g, DriverIn(ctx.r3), *At<i32_be>(ctx.r4.u32));
 }
 
 // AiDriver::ReactToOthers
-extern "C" REX_FUNC(sub_82144558) {
+extern "C" GUEST_FUNC(sub_82144558) {
   SBX_AI_FALLBACK(sub_82144558)
   ReactToOthers(g, DriverIn(ctx.r3), At<i32_be>(ctx.r4.u32));
 }
 
 // AiDriver::UpdateState2 to 5
-extern "C" REX_FUNC(sub_821447D8) {
+extern "C" GUEST_FUNC(sub_821447D8) {
   SBX_AI_FALLBACK(sub_821447D8)
   UpdateState2(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82144958) {
+extern "C" GUEST_FUNC(sub_82144958) {
   SBX_AI_FALLBACK(sub_82144958)
   UpdateState3(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82144AB0) {
+extern "C" GUEST_FUNC(sub_82144AB0) {
   SBX_AI_FALLBACK(sub_82144AB0)
   UpdateState4(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82144C18) {
+extern "C" GUEST_FUNC(sub_82144C18) {
   SBX_AI_FALLBACK(sub_82144C18)
   UpdateState5(DriverIn(ctx.r3), At<f32_be>(ctx.r4.u32));
 }
 
 // AiDriver::IsSettled
-extern "C" REX_FUNC(sub_82144C98) {
+extern "C" GUEST_FUNC(sub_82144C98) {
   SBX_AI_FALLBACK(sub_82144C98)
   ctx.r3.u64 = IsSettled(DriverIn(ctx.r3));
 }
 
 // AiDriver::IsFree
-extern "C" REX_FUNC(sub_82144D48) {
+extern "C" GUEST_FUNC(sub_82144D48) {
   SBX_AI_FALLBACK(sub_82144D48)
   ctx.r3.u64 = IsFree(DriverIn(ctx.r3));
 }
 
 // AiDriver::ClearFollow
-extern "C" REX_FUNC(sub_82144D98) {
+extern "C" GUEST_FUNC(sub_82144D98) {
   SBX_AI_FALLBACK(sub_82144D98)
   ClearFollow(DriverIn(ctx.r3));
 }
 
 // AiDriver::ClearCarState: returns r3 as passed.
-extern "C" REX_FUNC(sub_82144E18) {
+extern "C" GUEST_FUNC(sub_82144E18) {
   SBX_AI_FALLBACK(sub_82144E18)
   ClearCarState(DriverIn(ctx.r3));
 }
 
 // AiDriver::UpdateAgainstPlayer
-extern "C" REX_FUNC(sub_82144E98) {
+extern "C" GUEST_FUNC(sub_82144E98) {
   SBX_AI_FALLBACK(sub_82144E98)
   UpdateAgainstPlayer(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::ResetFollow
-extern "C" REX_FUNC(sub_82145048) {
+extern "C" GUEST_FUNC(sub_82145048) {
   SBX_AI_FALLBACK(sub_82145048)
   ResetFollow(DriverIn(ctx.r3));
 }
 
 // AiDriver::ReadVehicle
-extern "C" REX_FUNC(sub_82145080) {
+extern "C" GUEST_FUNC(sub_82145080) {
   SBX_AI_FALLBACK(sub_82145080)
   ReadVehicle(g, DriverIn(ctx.r3), At<Slice>(ctx.r4.u32));
 }
 
 // AiDriver::ReadVehicleOwnSlice
-extern "C" REX_FUNC(sub_82145260) {
+extern "C" GUEST_FUNC(sub_82145260) {
   SBX_AI_FALLBACK(sub_82145260)
   ReadVehicleOwnSlice(g, DriverIn(ctx.r3));
 }
 
 // AiDriver::DriveCar
-extern "C" REX_FUNC(sub_8215D5C8) {
+extern "C" GUEST_FUNC(sub_8215D5C8) {
   SBX_AI_FALLBACK(sub_8215D5C8)
   const uint32_t input = ctx.r3.u32;
   DriveCar(g, At<CarInput>(input), ctx.r4.s32, ctx.r5.s32);

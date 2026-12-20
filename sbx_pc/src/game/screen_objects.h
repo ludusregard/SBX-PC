@@ -206,5 +206,9 @@ void ScreenObjectDestroy(guest::Guest& g, ScreenObject* object);
 ScreenObject* ScreenObjectConstruct(guest::Guest& g, ScreenObject* object, uint32_t width,
                                     uint32_t height, uint32_t x, uint32_t y, int32_t camera_pass,
                                     uint32_t sort_key);
+// ScreenObject::ToggleHidden (sub_8212DB30).
+void ScreenObjectToggleHidden(ScreenObject* object);
+// ScreenObject::Record (sub_8212F5D8; wrapped by frame_state_diff.cpp).
+void ScreenObjectRecord(guest::Guest& g, ScreenObject* object);
 
 }  // namespace game

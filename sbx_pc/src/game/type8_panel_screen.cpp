@@ -1,8 +1,13 @@
-// The type 8 mode's panel screen (--native_type8_mode): both players' car
+// The type 8 mode's panel screen: both players' car
 // pick, built as the type 6 and 7 panel screens with a player's panels each.
 
+#include "game/archive.h"
+#include "game/car_screens.h"
 #include "game/career.h"
+#include "game/c_runtime.h"
 #include "game/memory.h"
+#include "game/screen_constructors.h"
+#include "game/type67_screens.h"
 #include "game/type8_mode.h"
 
 #include "base/settings.h"
@@ -13,8 +18,8 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_type8_mode);
 
 namespace game {
 namespace {
@@ -24,7 +29,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type8_mode); }
 
 constexpr uint32_t kPanelMovie = 4;
 constexpr uint32_t kPanelAsset = 22585;
@@ -46,7 +50,7 @@ enum PanelPage : int32_t { kListsPage = 0, kQuestionPage = 1, kLeavingPage = 2 }
 constexpr uint32_t kWaitingState = 9;
 
 UiMovie* GroupMovie(Guest& g, PanelGroup8* group) {
-  return At<UiMovie>(g.Call(sub_82256940, group));  // PanelGroup::Movie
+  return game::PanelGroupMovie(guest::At<game::PanelGroup>(guest::AddressOf(group)));  // PanelGroup::Movie
 }
 
 // ---- The panels
@@ -62,7 +66,7 @@ void ConstructPanelGroup8(PanelGroup8* group, uint32_t movie) {
 
 // Panel8F::Panel8F (sub_822380D0)
 void ConstructPanel8F(Guest& g, Panel8F* panel, uint32_t player, uint32_t group) {
-  g.Call(sub_8224D468, panel);  // PanelFBase::PanelFBase
+  ConstructPanelFBase(reinterpret_cast<PanelF*>(panel));  // PanelFBase::PanelFBase
   PanelF& p = panel->panel;
   i32_be* w = p.words;
   panel->player = player;
@@ -91,7 +95,7 @@ void ConstructPanel8F(Guest& g, Panel8F* panel, uint32_t player, uint32_t group)
 
 // Panel8E::Panel8E (sub_822381B8)
 void ConstructPanel8E(Guest& g, Panel8E* panel, uint32_t player, uint32_t group) {
-  g.Call(sub_8224C958, panel);  // PanelEBase::PanelEBase
+  ConstructPanelEBase(reinterpret_cast<PanelE*>(panel));  // PanelEBase::PanelEBase
   PanelE& p = panel->panel;
   i32_be* w = p.words;  // From +8.
   panel->player = player;
@@ -124,7 +128,7 @@ void ConstructPanel8E(Guest& g, Panel8E* panel, uint32_t player, uint32_t group)
 
 // Panel8C::Panel8C (sub_822382D8)
 void ConstructPanel8C(Guest& g, Panel8C* panel, uint32_t player, uint32_t group) {
-  g.Call(sub_8224B148, panel);  // PanelCBase::PanelCBase
+  ConstructPanelCBase(reinterpret_cast<PanelC*>(panel));  // PanelCBase::PanelCBase
   PanelC& p = panel->panel;
   i32_be* w = p.words;  // From +8.
   struct Node {
@@ -169,18 +173,18 @@ void ShowPanel8CArrows(Guest& g, Panel8C* panel, bool show) {
   if (node < 0) {
     return;
   }
-  UiMovie* movie = At<UiMovie>(g.Call(sub_82256940, uint32_t(panel->panel.words[1])));
+  UiMovie* movie = game::PanelGroupMovie(guest::At<game::PanelGroup>(uint32_t(panel->panel.words[1])));
   const int32_t scene = panel->panel.words[2];
   if (show) {
-    g.Call(sub_8211ADD0, movie, scene, int32_t(panel->panel.words[37]));  // UiMovie::ShowNode
+    UiMovieShowNode(movie, scene, int32_t(panel->panel.words[37]));  // UiMovie::ShowNode
   } else {
-    g.Call(sub_8211AE18, movie, scene, int32_t(panel->panel.words[37]));  // UiMovie::HideNode
+    UiMovieHideNode(movie, scene, int32_t(panel->panel.words[37]));  // UiMovie::HideNode
   }
 }
 
 // Panel8D::Panel8D (sub_82238560)
 void ConstructPanel8D(Guest& g, Panel8D* panel, uint32_t player, uint32_t group) {
-  g.Call(sub_8224A9F0, panel);  // PanelDBase::PanelDBase
+  ConstructPanelDBase(reinterpret_cast<PanelD*>(panel));  // PanelDBase::PanelDBase
   PanelD& p = panel->panel;
   i32_be* w = p.words;  // From +8.
   panel->player = player;
@@ -208,7 +212,8 @@ void ConstructPanel8D(Guest& g, Panel8D* panel, uint32_t player, uint32_t group)
 
 // ConfirmPanel8::ConfirmPanel8 (sub_82238668)
 void ConstructConfirmPanel8(Guest& g, ConfirmPanel8* panel, uint32_t player, uint32_t group) {
-  g.Call(sub_8224C590, panel);  // ConfirmPanelBase::ConfirmPanelBase
+  ConstructConfirmPanel(
+      reinterpret_cast<ConfirmPanel*>(panel));  // ConfirmPanelBase::ConfirmPanelBase
   panel->player = player;
   panel->group = group;
   panel->words[3] = 3;
@@ -228,7 +233,8 @@ using game::memory::DeleteIfFlagged;
 
 // Type8PanelScreen::Type8PanelScreen (sub_82236B50)
 void ConstructPanelScreen(Guest& g, Type8PanelScreen* screen) {
-  g.Call(sub_8224A9A8, screen);  // MachineScreen::MachineScreen
+  ConstructMachineScreen(g,
+                         reinterpret_cast<MachineScreen*>(screen));  // MachineScreen::MachineScreen
   const uint32_t group = AddressOf(&screen->group);
   screen->screen.vtable = Type8PanelScreen::kVtable;
   for (uint32_t player = 0; player < 2; player++) {
@@ -241,17 +247,18 @@ void ConstructPanelScreen(Guest& g, Type8PanelScreen* screen) {
   }
   ConstructPanelGroup8(&screen->group, kPanelMovie);
   {
-    // Its last four arguments on the stack.
+    // The original's frame (its last four arguments were on the stack).
     guest::StackFrame frame(g.ctx, 224);
     Type8PanelScreen::Player* p = screen->players;
-    *At<u32_be>(frame.Local(84)) = AddressOf(&p[1].c);
-    *At<u32_be>(frame.Local(92)) = AddressOf(&p[0].confirm);
-    *At<u32_be>(frame.Local(100)) = AddressOf(&p[1].confirm);
-    *At<u32_be>(frame.Local(108)) = group;
-    g.Call(sub_822491A0, &screen->car_lists_vtable, &p[0].f, &p[1].f, &p[0].e, &p[1].e, &p[0].d,
-           &p[1].d, &p[0].c);  // PanelSetPair::PanelSetPair
+    game::PairPanels panels[2];
+    for (int i = 0; i < 2; i++) {
+      panels[i] = {AddressOf(&p[i].f), AddressOf(&p[i].e), AddressOf(&p[i].d), AddressOf(&p[i].c),
+                   AddressOf(&p[i].confirm)};
+    }
+    game::ConstructPanelSetPair(g, reinterpret_cast<game::PanelSetPair*>(&screen->car_lists_vtable),
+                                panels, group);  // PanelSetPair::PanelSetPair
   }
-  g.Call(sub_82247868, &screen->holder, group);  // SingleGroup::SingleGroup
+  game::SingleGroupConstruct(guest::At<game::GroupPair>(guest::AddressOf(&screen->holder)), group);  // SingleGroup::SingleGroup
   screen->group.scene = 11;
   screen->group.first_node = 4;
   screen->screen.car_list = AddressOf(&screen->car_lists_vtable);
@@ -283,18 +290,20 @@ void ConstructPanelScreen(Guest& g, Type8PanelScreen* screen) {
 // Type8PanelScreen::~Type8PanelScreen (sub_822367C8)
 void DestroyPanelScreen(Guest& g, Type8PanelScreen* screen) {
   screen->screen.vtable = Type8PanelScreen::kVtable;
-  g.Call(sub_822477D8, &screen->holder);  // SingleGroup::~SingleGroup
-  g.Call(sub_82249280, &screen->car_lists_vtable);  // PanelSetPair::~PanelSetPair
-  g.Call(sub_8224C8E8, &screen->group);  // PanelGroupBase::~PanelGroupBase
+  game::GroupPairDestroy(guest::At<game::GroupPair>(guest::AddressOf(&screen->holder)));  // SingleGroup::~SingleGroup
+  DestructPanelSetPair(g, reinterpret_cast<PanelSetPair*>(
+                              &screen->car_lists_vtable));  // PanelSetPair::~PanelSetPair
+  DestructPanelGroupBase(
+      g, reinterpret_cast<NodeBase*>(&screen->group));  // PanelGroupBase::~PanelGroupBase
   for (int player = 1; player >= 0; player--) {
     Type8PanelScreen::Player& panels = screen->players[player];
     panels.confirm.vtable = kNodeVtable;
-    g.Call(sub_822426A0, &panels.d);  // PanelD::~PanelD
-    g.Call(sub_8224B258, &panels.c);  // PanelCBase::~PanelCBase
-    g.Call(sub_821611F0, &panels.e);  // (PanelE's destructor does nothing)
-    g.Call(sub_822426A0, &panels.f);
+    DestructListNode(&panels.d);                                 // PanelD::~PanelD
+    DestructCarPanelBase(reinterpret_cast<PanelC*>(&panels.c));  // PanelCBase::~PanelCBase
+    game::crt::EmptyFunction();  // (PanelE's destructor does nothing)
+    DestructListNode(&panels.f);
   }
-  g.Call(sub_8224A568, screen);  // MachineScreen::~MachineScreen
+  game::MachineScreenDestroy(guest::At<game::MachineScreen>(guest::AddressOf(screen)));  // MachineScreen::~MachineScreen
 }
 
 // Type8PanelScreen::InitWords (sub_82236880)
@@ -311,11 +320,11 @@ void FadeInPanelGroup(Guest& g, Type8PanelScreen* screen) {
   if (screen->opened == 0 || screen->faded_in != 0) {
     return;
   }
-  g.Call(sub_822477A0, kType8FadeInPasses);  // SingleGroup::FadeIn
+  game::PanelFadeIn(kType8FadeInPasses);  // SingleGroup::FadeIn
   UiMovie* movie = GroupMovie(g, &screen->group);
   UiMovieFinishNamed(g, movie, screen->group.opening_animation);
   PlayNamed(g, movie, screen->group.opening_animation, 1, 0, 1);
-  if (g.Call(sub_8211BDE8, movie, int32_t(screen->group.loop_animation)) == 0) {  // IsNamedActive
+  if (UiMovieIsNamedActive(movie, int32_t(screen->group.loop_animation)) == 0) {  // IsNamedActive
     PlayNamed(g, movie, screen->group.loop_animation, 1, 0, 1);
     LoopNamed(movie, screen->group.loop_animation);
   }
@@ -327,10 +336,10 @@ void FadeInPanelGroup(Guest& g, Type8PanelScreen* screen) {
 void ShowPanelNodes(Guest& g, Type8PanelScreen* screen, bool with_arrows, bool with_question) {
   PanelGroup8& group = screen->group;
   UiMovie* movie = GroupMovie(g, &group);
-  auto hide = [&](int32_t scene, int32_t node) { g.Call(sub_8211AE18, movie, scene, node); };
-  auto show = [&](int32_t scene, int32_t node) { g.Call(sub_8211ADD0, movie, scene, node); };
+  auto hide = [&](int32_t scene, int32_t node) { UiMovieHideNode(movie, scene, node); };
+  auto show = [&](int32_t scene, int32_t node) { UiMovieShowNode(movie, scene, node); };
   auto texture = [&](int32_t node, uint32_t entry) {
-    g.Call(sub_8211A8D8, movie, int32_t(group.scene), node, entry);  // UiMovie::SetNodeTexture
+    UiMovieSetNodeTexture(movie, int32_t(group.scene), node, entry);  // UiMovie::SetNodeTexture
   };
   if (!with_arrows && !with_question) {
     hide(-1, group.scene);
@@ -361,7 +370,7 @@ void ShowPanelNodes(Guest& g, Type8PanelScreen* screen, bool with_arrows, bool w
 
 // Type8PanelScreen::Show (sub_82236D88)
 void ShowPanelScreen(Guest& g, Type8PanelScreen* screen, uint32_t dispatcher) {
-  g.Call(sub_82246898, screen, dispatcher);  // PanelScreen::Show
+  game::PanelScreenShow(g, guest::At<game::PanelScreen>(guest::AddressOf(screen)));  // PanelScreen::Show
   if (screen->asks_quit == 0) {
     ScreenFadesFadeIn(kType8FadeInPasses, 0, 0, 0, 0);
   }
@@ -392,7 +401,7 @@ void UpdatePanelOpening(Guest& g, Type8PanelScreen* screen, MessageDispatcher* d
     return;
   }
   UiMovie* movie = GroupMovie(g, &screen->group);
-  if (g.Call(sub_8211BDE8, movie, int32_t(screen->group.opening_animation)) != 0 ||
+  if (UiMovieIsNamedActive(movie, int32_t(screen->group.opening_animation)) != 0 ||
       *At<u32_be>(kGroupOpened) != 0) {
     return;
   }
@@ -445,14 +454,15 @@ void PickCars(Guest& g, Type8PanelScreen* screen) {
     const uint32_t row = uint32_t(set.first_row) + uint32_t(set.row);
     const uint32_t entry = *Element<u32_be>(uint32_t(set.current_list), row);
     const uint32_t car_id = At<CarDealerEntry>(entry)->car_id;
-    g.Call(sub_82110370, car);  // GarageCar::Reset
+    GarageCarReset(g, car);  // GarageCar::Reset
     const uint32_t tab = set.unknown_232;
     if (tab == 2) {
       // The player's garage in the two-player block.
-      const uint32_t block = g.Call(sub_821057E8);  // SaveData::TwoPlayerBlock
+      const uint32_t block = TwoPlayerBlock();  // SaveData::TwoPlayerBlock
       TwoPlayerSave* two = At<TwoPlayerSave>(block);
       SaveData* save = At<SaveData>(AddressOf(two->players[player]));
-      g.Call(sub_8258CB90, car, &save->garage.CarAt(row), uint32_t(sizeof(SavedCar)));  // memcpy
+      renderer::Memcpy(g, AddressOf(car), AddressOf(&save->garage.CarAt(row)),
+                       uint32_t(sizeof(SavedCar)));  // memcpy
       car->from_garage = 1;
     } else if (tab < 2) {
       const int16_t picked = int16_t(set.unknown_248 + set.unknown_244);
@@ -476,7 +486,7 @@ void PickCars(Guest& g, Type8PanelScreen* screen) {
 // Type8PanelScreen::DrawList (sub_82237228): the lists; a player backing out
 // asks to quit (or fades out before the save was loaded).
 void DrawPanelLists(Guest& g, Type8PanelScreen* screen, MessageDispatcher* dispatcher) {
-  g.Call(sub_82246710, screen, dispatcher);  // PanelScreen::DrawList
+  game::PanelScreenDrawList(g, guest::At<game::PanelScreen>(guest::AddressOf(screen)), dispatcher);  // PanelScreen::DrawList
   for (uint32_t player = 0; player < 2; player++) {
     if (screen->car_lists[player].backed_out == 0) {
       continue;
@@ -552,11 +562,7 @@ void InitType8PanelScreen(Guest& g, Type8PanelScreen* screen) {
 using namespace game;
 
 #define SBX_TYPE8_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!On()) {                   \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);
 
 namespace {
@@ -566,82 +572,88 @@ MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>
 
 // ---- Type8PanelScreen: r3 the screen, r4 the dispatcher.
 
-extern "C" REX_FUNC(sub_822367C8) {
+void game::Type8PanelScreenDestroy(Guest& g,
+                                   Type8PanelScreen* screen) { DestroyPanelScreen(g, screen); }
+
+extern "C" GUEST_FUNC(sub_822367C8) {
   SBX_TYPE8_FALLBACK(sub_822367C8)
-  DestroyPanelScreen(g, ScreenAt(ctx.r3.u32));
+  game::Type8PanelScreenDestroy(g, ScreenAt(ctx.r3.u32));
 }
 
 // Type8PanelScreen::IsLoaded
-extern "C" REX_FUNC(sub_82236878) {
+extern "C" GUEST_FUNC(sub_82236878) {
   SBX_TYPE8_FALLBACK(sub_82236878)
-  ctx.r3.u64 = g.Call(sub_8211C068, kPanelMovie);  // UiMovies::IsLoaded
+  ctx.r3.u64 = UiMoviesIsLoaded(kPanelMovie);
 }
 
-extern "C" REX_FUNC(sub_82236880) {
+extern "C" GUEST_FUNC(sub_82236880) {
   SBX_TYPE8_FALLBACK(sub_82236880)
   InitPanelScreenWords(ScreenAt(ctx.r3.u32));
 }
 
 // Type8PanelScreen::OpenMovies
-extern "C" REX_FUNC(sub_822368A0) {
+extern "C" GUEST_FUNC(sub_822368A0) {
   SBX_TYPE8_FALLBACK(sub_822368A0)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, kPanelMovie, kPanelAsset);  // UiMovies::Open
+  ctx.r3.u64 = UiMoviesOpen(g, kPanelMovie, kPanelAsset);
 }
 
 // Type8PanelScreen::DeleteMovies
-extern "C" REX_FUNC(sub_822368B0) {
+extern "C" GUEST_FUNC(sub_822368B0) {
   SBX_TYPE8_FALLBACK(sub_822368B0)
   DeleteMovie(g, kPanelMovie);
 }
 
 // Type8PanelScreen::OnMessage2: the mode has loaded.
-extern "C" REX_FUNC(sub_822368B8) {
+extern "C" GUEST_FUNC(sub_822368B8) {
   SBX_TYPE8_FALLBACK(sub_822368B8)
   ScreenAt(ctx.r3.u32)->opened = 1;
 }
 
-extern "C" REX_FUNC(sub_822368C8) {
+extern "C" GUEST_FUNC(sub_822368C8) {
   SBX_TYPE8_FALLBACK(sub_822368C8)
   FadeInPanelGroup(g, ScreenAt(ctx.r3.u32));
 }
 
 // Type8PanelScreen::OnSaveLoaded
-extern "C" REX_FUNC(sub_82236990) {
+extern "C" GUEST_FUNC(sub_82236990) {
   SBX_TYPE8_FALLBACK(sub_82236990)
   ScreenAt(ctx.r3.u32)->save_loaded = 0;
 }
 
 // Type8PanelScreen::OnAnswer0 to 2: the question's answer.
-extern "C" REX_FUNC(sub_822369A0) {
+extern "C" GUEST_FUNC(sub_822369A0) {
   SBX_TYPE8_FALLBACK(sub_822369A0)
   ScreenAt(ctx.r3.u32)->answer = 0;
 }
 
-extern "C" REX_FUNC(sub_822369B0) {
+extern "C" GUEST_FUNC(sub_822369B0) {
   SBX_TYPE8_FALLBACK(sub_822369B0)
   ScreenAt(ctx.r3.u32)->answer = 1;
 }
 
-extern "C" REX_FUNC(sub_822369C0) {
+extern "C" GUEST_FUNC(sub_822369C0) {
   SBX_TYPE8_FALLBACK(sub_822369C0)
   ScreenAt(ctx.r3.u32)->answer = 2;
 }
 
 // Type8PanelScreen::ShowPlayerNodes: r4 the arrows, r5 the question.
-extern "C" REX_FUNC(sub_822369D0) {
+extern "C" GUEST_FUNC(sub_822369D0) {
   SBX_TYPE8_FALLBACK(sub_822369D0)
   ShowPanelNodes(g, ScreenAt(ctx.r3.u32), ctx.r4.u32 != 0, ctx.r5.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_82236B50) {
+game::Type8PanelScreen* game::Type8PanelScreenConstruct(Guest& g, Type8PanelScreen* screen) {
+  ConstructPanelScreen(g, screen);
+  return screen;
+}
+
+extern "C" GUEST_FUNC(sub_82236B50) {
   SBX_TYPE8_FALLBACK(sub_82236B50)
-  const uint32_t screen = ctx.r3.u32;
-  ConstructPanelScreen(g, ScreenAt(screen));
-  ctx.r3.u64 = screen;
+  ctx.r3.u64 = AddressOf(game::Type8PanelScreenConstruct(g, ScreenAt(ctx.r3.u32)));
 }
 
 // Type8PanelScreen::DeletingDestructor
-extern "C" REX_FUNC(sub_82236D38) {
+extern "C" GUEST_FUNC(sub_82236D38) {
   SBX_TYPE8_FALLBACK(sub_82236D38)
   const uint32_t screen = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -649,74 +661,74 @@ extern "C" REX_FUNC(sub_82236D38) {
   ctx.r3.u64 = DeleteIfFlagged(g, screen, flags);
 }
 
-extern "C" REX_FUNC(sub_82236D88) {
+extern "C" GUEST_FUNC(sub_82236D88) {
   SBX_TYPE8_FALLBACK(sub_82236D88)
   ShowPanelScreen(g, ScreenAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82236DF0) {
+extern "C" GUEST_FUNC(sub_82236DF0) {
   SBX_TYPE8_FALLBACK(sub_82236DF0)
   PanelDialogClosed(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82236E60) {
+extern "C" GUEST_FUNC(sub_82236E60) {
   SBX_TYPE8_FALLBACK(sub_82236E60)
   UpdatePanelOpening(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82236F70) {
+extern "C" GUEST_FUNC(sub_82236F70) {
   SBX_TYPE8_FALLBACK(sub_82236F70)
   LeavePanelScreen(ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
 // Type8PanelScreen::AskQuit: r5 the asking player.
-extern "C" REX_FUNC(sub_82237000) {
+extern "C" GUEST_FUNC(sub_82237000) {
   SBX_TYPE8_FALLBACK(sub_82237000)
   AskPanelQuit(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32), ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_822370E8) {
+extern "C" GUEST_FUNC(sub_822370E8) {
   SBX_TYPE8_FALLBACK(sub_822370E8)
   PickCars(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82237228) {
+extern "C" GUEST_FUNC(sub_82237228) {
   SBX_TYPE8_FALLBACK(sub_82237228)
   DrawPanelLists(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822372D8) {
+extern "C" GUEST_FUNC(sub_822372D8) {
   SBX_TYPE8_FALLBACK(sub_822372D8)
   DrawPanelScreen(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822372F8) {
+extern "C" GUEST_FUNC(sub_822372F8) {
   SBX_TYPE8_FALLBACK(sub_822372F8)
   InitType8PanelScreen(g, ScreenAt(ctx.r3.u32));
 }
 
 // ---- The panels: r3 the panel, r4 the player, r5 the panel group.
 
-extern "C" REX_FUNC(sub_82238070) {
+extern "C" GUEST_FUNC(sub_82238070) {
   SBX_TYPE8_FALLBACK(sub_82238070)
   ConstructPanelGroup8(At<PanelGroup8>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822380D0) {
+extern "C" GUEST_FUNC(sub_822380D0) {
   SBX_TYPE8_FALLBACK(sub_822380D0)
   const uint32_t panel = ctx.r3.u32;
   ConstructPanel8F(g, At<Panel8F>(panel), ctx.r4.u32, ctx.r5.u32);
   ctx.r3.u64 = panel;
 }
 
-extern "C" REX_FUNC(sub_822381B8) {
+extern "C" GUEST_FUNC(sub_822381B8) {
   SBX_TYPE8_FALLBACK(sub_822381B8)
   const uint32_t panel = ctx.r3.u32;
   ConstructPanel8E(g, At<Panel8E>(panel), ctx.r4.u32, ctx.r5.u32);
   ctx.r3.u64 = panel;
 }
 
-extern "C" REX_FUNC(sub_822382D8) {
+extern "C" GUEST_FUNC(sub_822382D8) {
   SBX_TYPE8_FALLBACK(sub_822382D8)
   const uint32_t panel = ctx.r3.u32;
   ConstructPanel8C(g, At<Panel8C>(panel), ctx.r4.u32, ctx.r5.u32);
@@ -724,25 +736,25 @@ extern "C" REX_FUNC(sub_822382D8) {
 }
 
 // Panel8C::SetStats: PanelCBase's (r4 passed on).
-extern "C" REX_FUNC(sub_822384F0) {
+extern "C" GUEST_FUNC(sub_822384F0) {
   SBX_TYPE8_FALLBACK(sub_822384F0)
-  ctx.r3.u64 = g.Call(sub_8224BEC0, ctx.r3.u32, ctx.r4.u32);
+  game::Panel6CSetStats(g, At<game::PanelC>(ctx.r3.u32), At<game::CarStats>(ctx.r4.u32));
 }
 
 // Panel8C::ShowArrows: r4 shown.
-extern "C" REX_FUNC(sub_822384F8) {
+extern "C" GUEST_FUNC(sub_822384F8) {
   SBX_TYPE8_FALLBACK(sub_822384F8)
   ShowPanel8CArrows(g, At<Panel8C>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_82238560) {
+extern "C" GUEST_FUNC(sub_82238560) {
   SBX_TYPE8_FALLBACK(sub_82238560)
   const uint32_t panel = ctx.r3.u32;
   ConstructPanel8D(g, At<Panel8D>(panel), ctx.r4.u32, ctx.r5.u32);
   ctx.r3.u64 = panel;
 }
 
-extern "C" REX_FUNC(sub_82238668) {
+extern "C" GUEST_FUNC(sub_82238668) {
   SBX_TYPE8_FALLBACK(sub_82238668)
   const uint32_t panel = ctx.r3.u32;
   ConstructConfirmPanel8(g, At<ConfirmPanel8>(panel), ctx.r4.u32, ctx.r5.u32);
@@ -750,25 +762,25 @@ extern "C" REX_FUNC(sub_82238668) {
 }
 
 // PanelGroup8::DeletingDestructor: PanelGroupBase's destructor.
-extern "C" REX_FUNC(sub_82238708) {
+extern "C" GUEST_FUNC(sub_82238708) {
   SBX_TYPE8_FALLBACK(sub_82238708)
   const uint32_t group = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
-  g.Call(sub_8224C8E8, group);  // PanelGroupBase::~PanelGroupBase
+  DestructPanelGroupBase(g, At<NodeBase>(group));  // PanelGroupBase::~PanelGroupBase
   ctx.r3.u64 = DeleteIfFlagged(g, group, flags);
 }
 
 // Panel8C::DeletingDestructor: PanelCBase's destructor.
-extern "C" REX_FUNC(sub_822387A8) {
+extern "C" GUEST_FUNC(sub_822387A8) {
   SBX_TYPE8_FALLBACK(sub_822387A8)
   const uint32_t panel = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
-  g.Call(sub_8224B258, panel);  // PanelCBase::~PanelCBase
+  DestructCarPanelBase(At<PanelC>(panel));  // PanelCBase::~PanelCBase
   ctx.r3.u64 = DeleteIfFlagged(g, panel, flags);
 }
 
 // Empty functions (a lone return; nothing in the image refers to them).
-extern "C" REX_FUNC(sub_822372F4) {
+extern "C" GUEST_FUNC(sub_822372F4) {
   SBX_TYPE8_FALLBACK(sub_822372F4)
   (void)g;
 }

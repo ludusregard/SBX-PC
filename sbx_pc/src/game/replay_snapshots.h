@@ -531,4 +531,8 @@ void RaceReplayRestoreSnapshot(guest::Guest& g, RaceSnapshot InputRecordings::*w
 void RaceReplaySaveEnd(guest::Guest& g);
 void RaceReplaySaveStart(guest::Guest& g);
 
+// RaceSnapshot::~RaceSnapshot (sub_821047A0) and Copy (sub_82105018: returns `to`).
+void RaceSnapshotDestroy(guest::Guest& g, RaceSnapshot* snapshot);
+RaceSnapshot* RaceSnapshotCopy(guest::Guest& g, RaceSnapshot* to, const RaceSnapshot* from);
+
 }  // namespace game

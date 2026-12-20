@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Z33's spec with these fields changed; its rows in the growable tables are copies of the Z33's
+     (car 7, block 10) but the tachometer, which is the RX7's. -->
+<Car Unlocked="true">
+  <Spec>
+    <Field Name="mass" Value="1150"/>
+    <Field Name="stages[0].max_rpm" Value="8200"/>
+    <Field Name="stages[0].rev_limit" Value="8000"/>
+  </Spec>
+  <Row Table="TachFaces" From="0"/>
+</Car>

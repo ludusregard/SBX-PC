@@ -1,6 +1,5 @@
 // The graphics library's resolves, clears and tiling, answered by
-// renderer::device (--native_device, with --device_compare off): Resolve,
-// Clear, BeginTiling and EndTiling. The device writes what the library's
+// renderer::device: Resolve, Clear, BeginTiling and EndTiling. The device writes what the library's
 // calls write outside their GPU commands, exactly as they did: the register
 // words a resolve or clear sets (the copy registers, the clear values), the
 // dirty masks, the flags, the destination's fence or pending entry, tiling's

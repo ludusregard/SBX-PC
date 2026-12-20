@@ -1,6 +1,5 @@
-// ImGui itself lives in the SDK's runtime DLL (rexruntime); the SDL3 and
-// API back-ends are built into the game. The SDK makes no ImGui context of
-// its own, so this one is the only one in use.
+// The F4 overlay: Dear ImGui (cmake/thirdparty.cmake) with its SDL3 and API
+// back ends built into the engine; this is its only ImGui context.
 
 #include "renderer/overlay.h"
 
@@ -15,7 +14,6 @@
 #include "renderer/gpu_memory.h"
 #include "renderer/system_stats.h"
 #include "renderer/window.h"
-#include "hooks/kd3_test.h"
 #include "hooks/patch_loader.h"
 #include "input/pads.h"
 #include "online/regions.h"
@@ -30,7 +28,6 @@ SBX_SETTING_DECLARE(std::string, tick_replay);    // subtick/tick_tags.cpp
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 
-#include "base/log_sdk.h"
 
 SBX_SETTING_STRING(hud, "off", "Graphics", "Debugging", "");
 
@@ -110,8 +107,6 @@ constexpr ImVec4 kError{1.0f, 0.4f, 0.35f, 1.0f};
 // Only settings changed in this menu are saved, so launch-option values
 // aren't written unless changed here.
 std::set<std::string> g_changed;
-// ReXGlue's init-only cvars: saved and used from the next start.
-std::map<std::string, std::string> g_next_start;
 // --width and --height as typed, until "Apply resolution".
 std::map<std::string, int, std::less<>> g_typed_size;
 bool g_unsaved = false;
@@ -119,8 +114,8 @@ std::string g_save_status;
 bool g_save_failed = false;
 
 // Unlisted tabs come after these.
-constexpr std::array<const char*, 6> kTabs = {"Graphics", "Game",    "Overrides",
-                                              "Logging",  "ReXGlue", "Renderer"};
+constexpr std::array<const char*, 5> kTabs = {"Graphics", "Game", "Overrides", "Logging",
+                                              "Renderer"};
 
 // Notify: set from any thread.
 std::mutex g_notice_mutex;
@@ -225,71 +220,20 @@ struct Place {
   std::string group;
 };
 
-// One of our settings (base/settings.h) or one of ReXGlue's cvars (base/log_sdk.h).
+// One of our settings (base/settings.h).
 struct Row {
   sbx::SettingBase* ours = nullptr;
-  std::shared_ptr<const base::SdkFlag> sdk;
   Place place;
 };
 
-std::string_view RowName(const Row& row) {
-  return row.ours ? row.ours->name() : std::string_view(row.sdk->name);
-}
+std::string_view RowName(const Row& row) { return row.ours->name(); }
 
-std::string_view RowDescription(const Row& row) {
-  return row.ours ? row.ours->description() : std::string_view(row.sdk->description);
-}
+std::string_view RowDescription(const Row& row) { return row.ours->description(); }
 
-std::string RowDefault(const Row& row) {
-  return row.ours ? row.ours->DefaultText() : row.sdk->default_value;
-}
+std::string RowDefault(const Row& row) { return row.ours->DefaultText(); }
 
-std::string RowValue(const Row& row) {
-  if (row.ours) {
-    return row.ours->ValueText();
-  }
-  return row.sdk->value ? row.sdk->value() : std::string();
-}
+std::string RowValue(const Row& row) { return row.ours->ValueText(); }
 
-// ReXGlue cvars our code reads, shown with ours. The rest go in the ReXGlue tab.
-const std::map<std::string, Place, std::less<>>& SdkPlaces() {
-  static const std::map<std::string, Place, std::less<>> kPlaces = {
-      {"fullscreen", {"Graphics", "Window"}},
-      {"audio_maxqframes", {"Game", "Audio"}},
-      {"audio_mute", {"Game", "Audio"}},
-      {"dump_shaders", {"Logging", "Renderer"}},
-      {"log_bgm", {"Logging", "Game"}},
-  };
-  return kPlaces;
-}
-
-// ReXGlue cvars read once at startup whose lifecycle doesn't say so.
-const std::set<std::string, std::less<>>& SdkStartOnly() {
-  static const std::set<std::string, std::less<>> kStartOnly = {
-      "gpu_plugin", "overlay_font"};
-  return kStartOnly;
-}
-
-Place PlaceSdkFlag(const base::SdkFlag& entry) {
-  if (auto it = SdkPlaces().find(entry.name); it != SdkPlaces().end()) {
-    return it->second;
-  }
-  // Parts our renderer and audio replace: these change nothing, so hidden.
-  static const std::set<std::string> kUnused = {
-      "UI/Window", "Display",    "UI/Presenter", "UI/Vulkan", "UI/D3D12",
-      "GPU",       "GPU/Vulkan", "GPU/D3D12",    "GPU/Shader", "Audio",
-  };
-  if (kUnused.count(entry.category)) {
-    return {};
-  }
-  if (entry.category == "SBX") {
-    // Ours, still defined through the SDK.
-    return {"Game", "Other"};
-  }
-  return {"ReXGlue", entry.category};
-}
-
-// Ours, then ReXGlue's. Commands and SDK cvars named like ours are left out.
 std::vector<Row> AllRows() {
   std::vector<Row> rows;
   for (sbx::SettingBase* setting : sbx::settings::All()) {
@@ -303,55 +247,21 @@ std::vector<Row> AllRows() {
       row.place.group = "Other";
     }
   }
-  for (base::SdkFlag& entry : base::SdkFlags()) {
-    if (sbx::settings::Find(entry.name)) {
-      continue;
-    }
-    Place place = PlaceSdkFlag(entry);
-    if (place.tab.empty()) {
-      continue;
-    }
-    Row& row = rows.emplace_back();
-    row.sdk = std::make_shared<const base::SdkFlag>(std::move(entry));
-    row.place = std::move(place);
-  }
   return rows;
 }
 
-bool AppliesOnRestart(const Row& row) {
-  if (row.ours) {
-    return row.ours->restart();
-  }
-  return SdkStartOnly().count(row.sdk->name) || row.sdk->restart;
-}
-
-bool InitOnly(const Row& row) {
-  return row.sdk && row.sdk->init_only;
-}
+bool AppliesOnRestart(const Row& row) { return row.ours->restart(); }
 
 // Launch options win over the file.
 bool FromLaunchOption(const Row& row) {
-  sbx::SettingSource source = row.ours ? row.ours->source() : row.sdk->source;
+  sbx::SettingSource source = row.ours->source();
   return source == sbx::SettingSource::kCommandLine ||
          source == sbx::SettingSource::kEnvironment;
 }
 
-// Init-only SDK cvars keep it for the next start; the rest are set now.
 void Apply(const Row& row, const std::string& value) {
   std::string name(RowName(row));
-  if (row.ours) {
-    if (!row.ours->SetText(value, sbx::SettingSource::kRuntime)) {
-      SBX_LOG_WARN("settings: {} = {} wasn't accepted", name, value);
-      return;
-    }
-  } else if (InitOnly(row)) {
-    std::string current = row.sdk->value ? row.sdk->value() : std::string();
-    if (value == current) {
-      g_next_start.erase(name);
-    } else {
-      g_next_start[name] = value;
-    }
-  } else if (!base::SetSdkFlag(name, value)) {
+  if (!row.ours->SetText(value, sbx::SettingSource::kRuntime)) {
     SBX_LOG_WARN("settings: {} = {} wasn't accepted", name, value);
     return;
   }
@@ -361,9 +271,7 @@ void Apply(const Row& row, const std::string& value) {
 
 enum class Editor { kBool, kInt, kNumber, kText };
 
-sbx::SettingType RowType(const Row& row) {
-  return row.ours ? row.ours->type() : row.sdk->type;
-}
+sbx::SettingType RowType(const Row& row) { return row.ours->type(); }
 
 Editor EditorFor(const Row& row) {
   switch (RowType(row)) {
@@ -417,17 +325,11 @@ bool TickReplaySetting(std::string_view name) {
 void FlagRow(const Row& row) {
   const std::string name(RowName(row));
   bool restart = AppliesOnRestart(row);
-  bool init_only = InitOnly(row);
-  auto next = g_next_start.find(name);
-  bool pending = next != g_next_start.end();
   ImGui::PushID(name.c_str());
   ImGui::TableNextRow();
   ImGui::TableNextColumn();
   if (restart) {
-    ImGui::TextColored(kWarning, "%s%s", name.c_str(),
-                       pending    ? " (next start)"
-                       : init_only ? " (startup only)"
-                                   : " (restart)");
+    ImGui::TextColored(kWarning, "%s (restart)", name.c_str());
   } else {
     ImGui::TextUnformatted(name.c_str());
   }
@@ -439,9 +341,6 @@ void FlagRow(const Row& row) {
     tip += "Default: " + RowDefault(row);
     if (FromLaunchOption(row)) {
       tip += "\nSet by a launch option, which wins over the settings file.";
-    }
-    if (init_only) {
-      tip += "\nRead once at startup: a change here is saved for the next start.";
     }
     if (row.ours && !row.ours->available()) {
       tip += "\nNot available: " + std::string(row.ours->required_text());
@@ -458,7 +357,7 @@ void FlagRow(const Row& row) {
   }
   ImGui::TableNextColumn();
   ImGui::SetNextItemWidth(-1.0f);
-  std::string value = pending ? next->second : RowValue(row);
+  std::string value = RowValue(row);
   // At 100% render scale the upscaler isn't used (--anti_aliasing is);
   // otherwise --anti_aliasing isn't. --msaa only with MSAA.
   const bool native_scale = SBX_GET(render_scale) == 100;
@@ -543,12 +442,6 @@ void FlagRow(const Row& row) {
         break;
       }
       if (ImGui::InputInt("##v", &number, 1, 10, ImGuiInputTextFlags_EnterReturnsTrue)) {
-        if (row.sdk && row.sdk->min) {
-          number = std::max(number, int(*row.sdk->min));
-        }
-        if (row.sdk && row.sdk->max) {
-          number = std::min(number, int(*row.sdk->max));
-        }
         Apply(row, std::to_string(number));
       }
       break;
@@ -635,17 +528,6 @@ void FlagRow(const Row& row) {
           }
           break;
         }
-      }
-      if (row.sdk && !row.sdk->allowed.empty()) {
-        if (ImGui::BeginCombo("##v", value.c_str())) {
-          for (const std::string& option : row.sdk->allowed) {
-            if (ImGui::Selectable(option.c_str(), option == value)) {
-              Apply(row, option);
-            }
-          }
-          ImGui::EndCombo();
-        }
-        break;
       }
       // Strings and float settings kept as text: applied on Enter.
       char buffer[256];
@@ -811,8 +693,7 @@ void SaveSettings() {
     if (!g_changed.count(name)) {
       continue;
     }
-    auto next = g_next_start.find(name);
-    std::string value = next != g_next_start.end() ? next->second : RowValue(row);
+    std::string value = RowValue(row);
     settings_file::Entry& saved = entries.emplace_back();
     saved.name = name;
     saved.value = settings_file::TOMLValue(RowType(row), value);
@@ -1278,10 +1159,6 @@ void Panels(const FrameInfo& frame) {
           GroupedFlags(tab, groups);
           ImGui::EndTabItem();
         }
-      }
-      if (ImGui::BeginTabItem("KD3")) {  // temporary, until addon courses load on their own
-        kd3_test::DrawTab();
-        ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem("Achievements")) {
         system::AchievementsTab();

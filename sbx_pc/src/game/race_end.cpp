@@ -1,4 +1,4 @@
-// Race end (--native_race_states): results, course records, stats,
+// Race end: results, course records, stats,
 // achievements and the replay's input recordings. Also RaceMode::ModeAfterRace.
 //
 // A course record keeps ten slots in a linked list ordered by total time:
@@ -7,16 +7,20 @@
 // Achievements, stats, the save data look-up and replay keep stay recompiled.
 
 #include "base/integer_ops.h"
+#include "game/career.h"
+#include "game/front_end_screens.h"
 #include "game/race_states.h"
 
 #include "base/settings.h"
 #include "game/mode_tick.h"
+#include "game/online_requests.h"
 #include "game/race_event.h"
+#include "game/race_setup.h"
 #include "game/replay_snapshots.h"
 #include "game/save_data.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_race_states);
 
 namespace game::race_states {
 
@@ -103,7 +107,7 @@ void CourseRecordUnlink(CourseRecord* record, uint32_t position) {
 void CourseRecordInsert(Guest& g, CourseRecord* record, uint32_t entry, uint32_t position) {
   CourseRecordLink(record, int16_t(position));
   const CourseSlot* slot = SlotAtPosition(record, position);
-  g.Call(sub_8258CB90, EntryAddress(record, int16_t(slot->index)), entry,
+  renderer::Memcpy(g, EntryAddress(record, int16_t(slot->index)), entry,
          uint32_t(sizeof(CourseEntry)));  // memcpy
 }
 
@@ -134,7 +138,7 @@ int32_t CourseRecordAdd(Guest& g, CourseRecord* record, uint32_t entry, uint32_t
   const uint32_t total = TimeAdd(g, added->times[0], added->times[1]);
   const int32_t place = int32_t(CourseRecordPlace(g, record, total));
   if (place == 0) {
-    g.Call(sub_8258CB90, &record->block, best, uint32_t(sizeof(LapRecord)));  // memcpy
+    renderer::Memcpy(g, AddressOf(&record->block), best, uint32_t(sizeof(LapRecord)));  // memcpy
   }
   if (place < kRecordSlots) {
     if (record->unknown_48 == kRecordSlots) {
@@ -154,7 +158,7 @@ void CourseRecordsSave(Guest& g, CourseRecords* records, RaceData* race) {
   if (type == 1 || type == 3) {
     const uint32_t to = AddressOf(records->records) +
                         uint32_t(sizeof(CourseRecord)) * (uint32_t(course) * 2 + no_traffic);
-    g.Call(sub_8258CB90, to, &At<Stages>(stages)->course, uint32_t(sizeof(CourseRecord)));  // memcpy
+    renderer::Memcpy(g, to, AddressOf(&At<Stages>(stages)->course), uint32_t(sizeof(CourseRecord)));  // memcpy
   }
 }
 
@@ -162,7 +166,7 @@ void CourseRecordsSave(Guest& g, CourseRecords* records, RaceData* race) {
 void OnRaceEnd(Guest& g, RaceStates* states) {
   RaceData* race = TheRaceData();
   if ((race->camera_flags & RaceFlags::kReplay) == 0) {
-    g.Call(sub_820FFF58, &race->entries, &states->progress->entry);  // RaceEntries::Add
+    game::RaceEntriesAdd(g, &race->entries, guest::AddressOf(&states->progress->entry));  // RaceEntries::Add
     const int32_t mode = int32_t(TheRaceData()->race_mode);
     // Passed to recompiled functions, so on the guest stack.
     guest::StackFrame frame(g.ctx, 272);
@@ -192,7 +196,7 @@ void OnRaceEnd(Guest& g, RaceStates* states) {
       kind = 1;
     } else if (mode == 2 || mode == 3) {
       const uint32_t save = SaveDataOf(g, 0);
-      g.Call(sub_82115310, save, uint32_t(*At<u32_be>(kRaceData)));  // Stats::AddRaceResult
+      game::StatsAddRaceResult(g, At<game::SaveData>(save), At<game::RaceData>(uint32_t(*At<u32_be>(kRaceData))));  // Stats::AddRaceResult
       kind = 0;
     } else if (mode == 7) {
       kind = 1;
@@ -204,8 +208,8 @@ void OnRaceEnd(Guest& g, RaceStates* states) {
       place[1] = vehicle->route_position.slice;
     }
     if (kind != -1) {
-      if (g.Call(sub_8228DB70, kind, achievements) == 1) {  // Achievements::Check
-        g.Call(sub_8228DE18, achievements);                  // Achievements::Write
+      if (game::AchievementsCheck(g, kind, At<guest::u32_be>(achievements)) == 1) {  // Achievements::Check
+        game::AchievementsWrite(g, At<guest::u32_be>(achievements));                  // Achievements::Write
       }
     }
     const uint32_t save = TheRaceData()->play_mode == game::RaceData::kPlayCareer ? SaveDataOf(g, 0) : 0;
@@ -278,7 +282,7 @@ void ModeAfterRace(Guest& g, NextMode* answer) {
     return;
   }
   if ((flags & RaceFlags::kSession) != 0) {
-    g.Call(sub_8228FAB0);  // Session::Free (probably)
+    OnlineMatchFree(g);  // Session::Free (probably)
     change_to(ModeTypes::kType12);
     return;
   }
@@ -324,13 +328,13 @@ void ModeAfterRace(Guest& g, NextMode* answer) {
       change_to(ModeTypes::kParkingArea);
     }
   };
-  const int32_t event = int32_t(g.Call(sub_821166F0, save));  // Career::NextEvent (probably)
+  const int32_t event = int32_t(game::ProgressAfterRace(g, save));  // Career::NextEvent (probably)
   // Ending A plays unless the save's +117168 is set; ending B always.
   if (event == kEndingB || (event == kEndingA && save->unknown_117168 == 0)) {
     PlayEnding(uint32_t(event), uint32_t(event + 1));
     change_to(ModeTypes::kBoot);
     game::ScreenFadesFadeIn(kFadeInPasses, 0, 0, 0, 0);
-    g.Call(sub_82116418, save);
+    game::ProgressCheckUnlocks(g, save);
     return;
   }
   if (event == kEndingA) {
@@ -367,14 +371,6 @@ void ModeAfterRace(Guest& g, NextMode* answer) {
   }
   change_to(ModeTypes::kType9);
 }
-
-// The race-end tally the money reward goes into.
-struct RewardTally {
-  i32_be money;
-  u32_be unknown_4;
-  i32_be races;  // The entries counted, added to.
-};
-GUEST_SIZE(RewardTally, 12);
 
 // The reward band for a money gap (have - target): a lead pays less, a
 // deficit more. In percent.
@@ -451,16 +447,12 @@ namespace rs = game::race_states;
 }  // namespace
 
 #define SBX_RACE_END_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                \
-  if (!SBX_GET(native_race_states)) { \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // RaceMode::ModeAfterRace: r3 the answer (r4 the mode, not read). Returns
 // the answer.
-extern "C" REX_FUNC(sub_8214F490) {
+extern "C" GUEST_FUNC(sub_8214F490) {
   SBX_RACE_END_FALLBACK(sub_8214F490)
   const uint32_t answer = ctx.r3.u32;
   rs::ModeAfterRace(g, At<game::NextMode>(answer));
@@ -468,65 +460,65 @@ extern "C" REX_FUNC(sub_8214F490) {
 }
 
 // Career::UpdateLocation (probably): r3 the save.
-extern "C" REX_FUNC(sub_821115C0) {
+extern "C" GUEST_FUNC(sub_821115C0) {
   SBX_RACE_END_FALLBACK(sub_821115C0)
   rs::UpdateSaveLocation(g, At<game::SaveData>(ctx.r3.u32));
 }
 
 // RaceEnd::AddReward: r3 the tally, r4 the race entries, r5 the side
 // (not 0: side 1), r6 the target money. Returns the reward.
-extern "C" REX_FUNC(sub_82105B60) {
+extern "C" GUEST_FUNC(sub_82105B60) {
   SBX_RACE_END_FALLBACK(sub_82105B60)
   ctx.r3.s64 = rs::AddReward(At<rs::RewardTally>(ctx.r3.u32), At<game::RaceEntries>(ctx.r4.u32),
                              ctx.r5.u32 != 0, ctx.r6.s32);
 }
 
 // CourseEntry::Clear: r3 the entry.
-extern "C" REX_FUNC(sub_82105D58) {
+extern "C" GUEST_FUNC(sub_82105D58) {
   SBX_RACE_END_FALLBACK(sub_82105D58)
   rs::CourseEntryClear(At<game::CourseEntry>(ctx.r3.u32));
 }
 
 // CourseRecords::Save: r3 the save's records, r4 the race data.
-extern "C" REX_FUNC(sub_82105DA8) {
+extern "C" GUEST_FUNC(sub_82105DA8) {
   SBX_RACE_END_FALLBACK(sub_82105DA8)
   rs::CourseRecordsSave(g, At<game::CourseRecords>(ctx.r3.u32), At<game::RaceData>(ctx.r4.u32));
 }
 
 // CourseRecord::Link: r3 the record, r4 the position.
-extern "C" REX_FUNC(sub_82105EF0) {
+extern "C" GUEST_FUNC(sub_82105EF0) {
   SBX_RACE_END_FALLBACK(sub_82105EF0)
   rs::CourseRecordLink(At<game::CourseRecord>(ctx.r3.u32), int16_t(ctx.r4.u32));
 }
 
 // CourseRecord::Unlink: r3 the record, r4 the position.
-extern "C" REX_FUNC(sub_82105F58) {
+extern "C" GUEST_FUNC(sub_82105F58) {
   SBX_RACE_END_FALLBACK(sub_82105F58)
   rs::CourseRecordUnlink(At<game::CourseRecord>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CourseRecord::Insert: r3 the record, r4 the entry, r5 the position.
-extern "C" REX_FUNC(sub_82105FC0) {
+extern "C" GUEST_FUNC(sub_82105FC0) {
   SBX_RACE_END_FALLBACK(sub_82105FC0)
   rs::CourseRecordInsert(g, At<game::CourseRecord>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // CourseRecord::Place: r3 the record, r4 a total time. Returns the place.
-extern "C" REX_FUNC(sub_82106030) {
+extern "C" GUEST_FUNC(sub_82106030) {
   SBX_RACE_END_FALLBACK(sub_82106030)
   ctx.r3.u64 = rs::CourseRecordPlace(g, At<game::CourseRecord>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CourseRecord::Add: r3 the record, r4 the entry, r5 the best's laps.
 // Returns the place.
-extern "C" REX_FUNC(sub_821060E0) {
+extern "C" GUEST_FUNC(sub_821060E0) {
   SBX_RACE_END_FALLBACK(sub_821060E0)
   ctx.r3.u64 = uint64_t(int64_t(
       rs::CourseRecordAdd(g, At<game::CourseRecord>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32)));
 }
 
 // RaceStates::OnRaceEnd: r3 the race states.
-extern "C" REX_FUNC(sub_821623A8) {
+extern "C" GUEST_FUNC(sub_821623A8) {
   SBX_RACE_END_FALLBACK(sub_821623A8)
   rs::OnRaceEnd(g, At<game::RaceStates>(ctx.r3.u32));
 }

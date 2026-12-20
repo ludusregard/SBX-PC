@@ -29,16 +29,10 @@ if not exist out mkdir out
 set "LOG=%CD%\out\build.log"
 echo build.bat %PRESET% - %DATE% %TIME% > "%LOG%"
 
-if not exist "generated\default\sources.cmake" (
-  echo No generated code yet: run codegen.bat first.
-  echo No generated code yet: run codegen.bat first. >> "%LOG%"
-  goto :failed
-)
-
 echo === Windows: configuring ^(%PRESET%, %B%^)
 cmake --preset %PRESET% -B "%B%" >> "%LOG%" 2>&1 || goto :failed
 
-echo === Windows: building ^(the first build compiles the SDK and generated code: slow^)
+echo === Windows: building ^(the first build compiles the third-party libraries: slower^)
 cmake --build "%B%" >> "%LOG%" 2>&1 || goto :failed
 if not exist "%B%\sbx_pc.exe" (
   echo The build reported success but %B%\sbx_pc.exe is missing. >> "%LOG%"
@@ -101,14 +95,15 @@ for %%D in ("%I%" "%G%") do (
 )
 rem The launcher at the root; the engine with every DLL and eos\ in SBX\.
 copy /y "%B%\sbx.exe" "%I%\" >nul || exit /b 1
-copy /y "%B%\SDL3rd.dll" "%I%\" >nul || exit /b 1
 rem The launcher's text (data\LAUNCHER), as the build copied it.
 if exist "%I%\LAUNCHER\" rmdir /s /q "%I%\LAUNCHER"
 xcopy /e /i /y /q "%B%\LAUNCHER" "%I%\LAUNCHER" >nul || exit /b 1
 copy /y "%B%\sbx_pc.exe" "%G%\" >nul || exit /b 1
-rem The table schema (addresses only) beside the engine, as a release has it.
+rem The table schema (addresses only) and its corrections beside the engine, as a release has them.
 copy /y "%B%\TABLES.xml" "%G%\" >nul || exit /b 1
-copy /y "%B%\*.dll" "%G%\" >nul || exit /b 1
+xcopy /e /i /y /q "%B%\itc_corrections" "%G%\itc_corrections" >nul || exit /b 1
+rem The DLLs (DXC, EOS, the upscalers) only when the build has them.
+if exist "%B%\*.dll" (copy /y "%B%\*.dll" "%G%\" >nul || exit /b 1)
 if exist "%B%\eos\" xcopy /e /i /y /q "%B%\eos" "%G%\eos" >nul
 rem Our content from the repo, linked so edits show without copying.
 if not exist "%G%\PATCH_DATA" mklink /J "%G%\PATCH_DATA" "%REPO_ASSETS%\PATCH_DATA" >nul || exit /b 1

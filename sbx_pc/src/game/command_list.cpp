@@ -1,10 +1,11 @@
-// The command list (--native_memory): its set-up and release, the chunks
+// The command list: its set-up and release, the chunks
 // draws are recorded in, and the allocations: slots taken in order from the
 // list's buffer; a full list prints a debug message and gives 0.
 
 #include "game/command_list.h"
 
 #include "game/memory.h"
+#include "game/model_animation.h"
 #include "game/render_services.h"
 
 namespace game {
@@ -32,7 +33,7 @@ void PutCommand(Guest& g, CommandList* list, uint32_t kind, uint32_t count) {
 }
 
 void DeleteArray(Guest& g, uint32_t block) {
-  g.Call(sub_8258C940, block);  // operator delete[]
+  memory::OperatorDeleteArray(g, block);  // operator delete[]
 }
 
 }  // namespace
@@ -71,7 +72,7 @@ bool CommandListInit(Guest& g, CommandList* list, uint32_t slots) {
   }
   // operator new[]'s size check: too many slots asks for 0xFFFFFFFF bytes.
   const uint32_t bytes = slots > 0x0FFFFFFF ? 0xFFFFFFFF : slots * kSlotBytes;
-  const uint32_t buffer = g.Call(sub_8258C0C0, bytes);  // operator new[]
+  const uint32_t buffer = memory::OperatorNewArray(g, bytes);  // operator new[]
   const uint32_t half_slots = slots / 2;
   list->slot_limit = half_slots;
   list->buffer = buffer;
@@ -96,7 +97,7 @@ void CommandListOpenChunk(Guest& g, CommandList* list) {
   list->chunk_end = start;
   u32_be* open_chunks = At<u32_be>(kOpenChunks);
   if (*open_chunks != 0) {
-    g.Call(sub_82586A00, kChunkOpenMessage);  // the debug print
+    DebugPrintf(g, kChunkOpenMessage);  // the debug print
   }
   list->chunk_open = 1;
   *open_chunks += 1;
@@ -119,7 +120,7 @@ int32_t CommandListChunkSlots(const CommandList* list) {
 uint32_t CommandListTake(Guest& g, CommandList* list, uint32_t count) {
   const uint32_t used = list->slots_used + count;
   if (used >= list->slot_limit) {
-    g.Call(sub_82586A00, kListFullMessage);  // the debug print
+    DebugPrintf(g, kListFullMessage);  // the debug print
     return 0;
   }
   const uint32_t slot = list->next_slot;
@@ -178,100 +179,96 @@ using guest::Guest;
 }  // namespace
 
 #define SBX_COMMAND_LIST_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // CommandList::AllocateSlots: r3 the list, r4 the count
-extern "C" REX_FUNC(sub_82572638) {
+extern "C" GUEST_FUNC(sub_82572638) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572638)
   ctx.r3.u64 = game::CommandListTake(g, At<CommandList>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CommandList::AllocateVertices: r3 the list, r4 the count, r5 (a byte) with the command
-extern "C" REX_FUNC(sub_825726A0) {
+extern "C" GUEST_FUNC(sub_825726A0) {
   SBX_COMMAND_LIST_FALLBACK(sub_825726A0)
   ctx.r3.u64 = game::CommandListTakeVertices(g, At<CommandList>(ctx.r3.u32), ctx.r4.u32,
                                              uint8_t(ctx.r5.u32) != 0);
 }
 
 // CommandList::AllocateBytes: r3 the list, r4 the bytes, r5 (a byte) with the command
-extern "C" REX_FUNC(sub_82572730) {
+extern "C" GUEST_FUNC(sub_82572730) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572730)
   ctx.r3.u64 = game::CommandListTakeBytes(g, At<CommandList>(ctx.r3.u32), ctx.r4.u32,
                                           uint8_t(ctx.r5.u32) != 0);
 }
 
 // CommandList::AllocateResolve: r3 the list, r4 (a byte) with the command
-extern "C" REX_FUNC(sub_825727C8) {
+extern "C" GUEST_FUNC(sub_825727C8) {
   SBX_COMMAND_LIST_FALLBACK(sub_825727C8)
   ctx.r3.u64 = game::CommandListTakeResolve(g, At<CommandList>(ctx.r3.u32),
                                             uint8_t(ctx.r4.u32) != 0);
 }
 
 // CommandList::CommandList: r3 the list, left as is.
-extern "C" REX_FUNC(sub_825724F8) {
+extern "C" GUEST_FUNC(sub_825724F8) {
   SBX_COMMAND_LIST_FALLBACK(sub_825724F8)
   game::CommandListConstruct(At<CommandList>(ctx.r3.u32));
 }
 
 // CommandList::~CommandList: r3 the list.
-extern "C" REX_FUNC(sub_82572860) {
+extern "C" GUEST_FUNC(sub_82572860) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572860)
   game::CommandListRelease(g, At<CommandList>(ctx.r3.u32));
 }
 
 // CommandList's deleting destructor (vtable slot 0): r3 the list, r4 the flags.
-extern "C" REX_FUNC(sub_82572998) {
+extern "C" GUEST_FUNC(sub_82572998) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572998)
   CommandList* list = At<CommandList>(ctx.r3.u32);
   game::CommandListRelease(g, list);
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, list);  // operator delete
+    game::memory::OperatorDelete(g, list);  // operator delete
   }
   ctx.r3.u64 = guest::AddressOf(list);
 }
 
 // CommandList::Init: r3 the list, r4 the slots; 1.
-extern "C" REX_FUNC(sub_825728C0) {
+extern "C" GUEST_FUNC(sub_825728C0) {
   SBX_COMMAND_LIST_FALLBACK(sub_825728C0)
   ctx.r3.u64 = game::CommandListInit(g, At<CommandList>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }
 
 // CommandList::OpenChunk: r3 the list.
-extern "C" REX_FUNC(sub_82572568) {
+extern "C" GUEST_FUNC(sub_82572568) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572568)
   game::CommandListOpenChunk(g, At<CommandList>(ctx.r3.u32));
 }
 
 // CommandList::CloseChunk: r3 the list.
-extern "C" REX_FUNC(sub_825725E8) {
+extern "C" GUEST_FUNC(sub_825725E8) {
   SBX_COMMAND_LIST_FALLBACK(sub_825725E8)
   game::CommandListCloseChunk(At<CommandList>(ctx.r3.u32));
 }
 
 // CommandList::ChunkSlots: r3 the list.
-extern "C" REX_FUNC(sub_82572620) {
+extern "C" GUEST_FUNC(sub_82572620) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572620)
   ctx.r3.u64 = uint64_t(int64_t(game::CommandListChunkSlots(At<CommandList>(ctx.r3.u32))));
 }
 
 // CommandList::Flip and Reset: r3 the list.
-extern "C" REX_FUNC(sub_82572558) {
+extern "C" GUEST_FUNC(sub_82572558) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572558)
   game::CommandListFlip(At<CommandList>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82572530) {
+extern "C" GUEST_FUNC(sub_82572530) {
   SBX_COMMAND_LIST_FALLBACK(sub_82572530)
   game::CommandListReset(At<CommandList>(ctx.r3.u32));
 }
 
 // The buffer index flip.
-extern "C" REX_FUNC(sub_825770B8) {
+extern "C" GUEST_FUNC(sub_825770B8) {
   SBX_COMMAND_LIST_FALLBACK(sub_825770B8)
   game::CommandListFlipBufferIndex();
 }

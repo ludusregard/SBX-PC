@@ -5,15 +5,19 @@
 
 #include "base/settings.h"
 #include "game/c_runtime.h"
+#include "game/memory.h"
+#include "game/start_up.h"
 #include "game/std_types.h"
 
 #include <algorithm>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_std_string, true, "Overrides", "Runtime", "std::string.");
 
 namespace {
 
+using game::Exception;
+using game::LocaleFacet;
+using game::LogicError;
 using game::String;
 using guest::AddressOf;
 using guest::At;
@@ -22,17 +26,15 @@ using guest::Guest;
 
 constexpr uint32_t kToEnd = 0xFFFFFFFF;  // npos
 
-bool On() { return SBX_GET(native_std_string); }
-
-void OperatorDelete(Guest& g, void* block) { g.Call(sub_8258C868, block); }
+void OperatorDelete(Guest& g, void* block) { game::memory::OperatorDelete(g, block); }
 void MemcpyS(Guest& g, char* to, uint32_t room, const char* from, uint32_t count) {
-  g.Call(sub_8258C9F0, to, room, from, count);
+  game::crt::CopyMemoryChecked(g, guest::AddressOf(to), room, guest::AddressOf(from), count);
 }
-void ThrowLengthError(Guest& g) { sub_8258C1A0(g.ctx, g.base); }
+void ThrowLengthError(Guest& g) { game::crt::LengthError(g); }
 void MemmoveS(Guest& g, char* to, uint32_t room, const char* from, uint32_t count) {
-  g.Call(sub_8258CAC8, to, room, from, count);
+  game::crt::MoveMemoryChecked(g, guest::AddressOf(to), room, guest::AddressOf(from), count);
 }
-void ThrowRangeError(Guest& g) { sub_8258C2D8(g.ctx, g.base); }
+void ThrowRangeError(Guest& g) { game::crt::RangeError(g); }
 
 // string::erase: `count` bytes from `at`, clipped to the end. Past the end throws
 // out_of_range.
@@ -46,7 +48,7 @@ String* StringErase(Guest& g, String* string, uint32_t at, uint32_t count) {
   }
   if (count != 0) {
     char* text = string->Text();
-    g.Call(sub_8258CAC8, text + at, string->capacity - at, text + at + count,
+    game::crt::MoveMemoryChecked(g, guest::AddressOf(text + at), string->capacity - at, guest::AddressOf(text + at + count),
            after - count);  // memmove_s
     string->SetLength(string->length - count);
   }
@@ -57,19 +59,18 @@ void EraseText(Guest& g, String* string, uint32_t at, int32_t count) {
   StringErase(g, string, at, uint32_t(count));
 }
 
-// Called through their overrides so the flag and any hook still apply.
-char* Allocate(Guest& g, uint32_t bytes) { return At<char>(g.Call(sub_82091378, bytes, 0u)); }
+char* Allocate(Guest& g, uint32_t bytes) { return game::AllocateChars(g, bytes); }
 void Reallocate(Guest& g, String* string, uint32_t capacity, uint32_t keep) {
-  g.Call(sub_82091520, string, capacity, keep);
+  game::StringReallocate(g, string, capacity, keep);
 }
 bool Grow(Guest& g, String* string, uint32_t length, bool trim = false) {
-  return (g.Call(sub_82091608, string, length, trim) & 0xFF) != 0;
+  return game::StringGrow(g, string, length, trim);
 }
 void Assign(Guest& g, String* string, String* other, uint32_t at, uint32_t count) {
-  g.Call(sub_820917E8, string, other, at, count);
+  game::StringAssignFrom(g, string, other, at, count);
 }
 void Assign(Guest& g, String* string, const char* text, uint32_t count) {
-  g.Call(sub_820918D0, string, text, count);
+  game::StringAssign(g, string, text, count);
 }
 
 // string::append(other, at, count): `count` bytes of `other` from `at`, clipped to its
@@ -223,36 +224,22 @@ void StringTidy(Guest& g, String* string, bool built, uint32_t keep) {
 }  // namespace game
 
 // string::_Tidy
-extern "C" REX_FUNC(sub_820913F0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820913F0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820913F0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::StringTidy(g, At<String>(ctx.r3.u32), (ctx.r4.u32 & 0xFF) != 0, ctx.r5.u32);
 }
 
-// allocator<char>::allocate
-extern "C" REX_FUNC(sub_82091378) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82091378(ctx, base);
-    return;
-  }
-  sub_8258C000(ctx, base);
+// allocator<char>::allocate: operator new.
+char* game::AllocateChars(Guest& g, uint32_t count) { return At<char>(memory::OperatorNew(g, count)); }
+extern "C" GUEST_FUNC(sub_82091378) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = AddressOf(game::AllocateChars(g, ctx.r3.u32));
 }
 
 // string::_Copy
-extern "C" REX_FUNC(sub_82091520) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82091520(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  const uint32_t wanted = ctx.r4.u32, keep = ctx.r5.u32;
+void game::StringReallocate(Guest& g, String* string, uint32_t wanted, uint32_t keep) {
   uint32_t capacity = wanted | 15;
   if (capacity > String::kMaxLength) {
     capacity = wanted;
@@ -271,18 +258,14 @@ extern "C" REX_FUNC(sub_82091520) {
   string->block = block;
   string->SetLength(keep);
 }
+extern "C" GUEST_FUNC(sub_82091520) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  game::StringReallocate(g, At<String>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
+}
 
 // string::_Grow
-extern "C" REX_FUNC(sub_82091608) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82091608(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  const uint32_t wanted = ctx.r4.u32;
-  const bool trim = (ctx.r5.u32 & 0xFF) != 0;
+bool game::StringGrow(Guest& g, String* string, uint32_t wanted, bool trim) {
   if (wanted > String::kMaxLength) {
     ThrowLengthError(g);
   }
@@ -293,20 +276,17 @@ extern "C" REX_FUNC(sub_82091608) {
   } else if (wanted == 0) {
     string->SetLength(0);
   }
-  ctx.r3.u64 = wanted != 0;
+  return wanted != 0;
+}
+extern "C" GUEST_FUNC(sub_82091608) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = game::StringGrow(g, At<String>(ctx.r3.u32), ctx.r4.u32, (ctx.r5.u32 & 0xFF) != 0);
 }
 
 // string::assign(const string&, pos, count)
-extern "C" REX_FUNC(sub_820917E8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820917E8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  String* other = At<String>(ctx.r4.u32);
-  const uint32_t at = ctx.r5.u32, asked = ctx.r6.u32;
+String* game::StringAssignFrom(Guest& g, String* string, String* other, uint32_t at,
+                               uint32_t asked) {
   if (other->length < at) {
     ThrowRangeError(g);
   }
@@ -319,46 +299,37 @@ extern "C" REX_FUNC(sub_820917E8) {
     MemcpyS(g, string->Text(), string->capacity, other->Text() + at, count);
     string->SetLength(count);
   }
-  ctx.r3.u64 = AddressOf(string);
+  return string;
+}
+extern "C" GUEST_FUNC(sub_820917E8) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = AddressOf(game::StringAssignFrom(g, At<String>(ctx.r3.u32), At<String>(ctx.r4.u32),
+                                                ctx.r5.u32, ctx.r6.u32));
 }
 
 // string::assign(const char*, count)
-extern "C" REX_FUNC(sub_820918D0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820918D0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  const char* text = At<char>(ctx.r4.u32);
-  const uint32_t count = ctx.r5.u32;
+String* game::StringAssign(Guest& g, String* string, const char* text, uint32_t count) {
   if (string->Contains(text)) {
-    Assign(g, string, string, uint32_t(text - string->Text()), count);
-    return;
+    return StringAssignFrom(g, string, string, uint32_t(text - string->Text()), count);
   }
   if (Grow(g, string, count)) {
     MemcpyS(g, string->Text(), string->capacity, text, count);
     string->SetLength(count);
   }
-  ctx.r3.u64 = AddressOf(string);
+  return string;
+}
+extern "C" GUEST_FUNC(sub_820918D0) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = AddressOf(game::StringAssign(g, At<String>(ctx.r3.u32), At<char>(ctx.r4.u32), ctx.r5.u32));
 }
 
 // string::append(const char*, count)
-extern "C" REX_FUNC(sub_820A6F18) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820A6F18(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  const char* text = At<char>(ctx.r4.u32);
-  const uint32_t count = ctx.r5.u32;
+String* game::StringAppend(Guest& g, String* string, const char* text, uint32_t count) {
   if (string->Contains(text)) {
     // append(const string&, pos, count)
-    ctx.r3.u64 = AddressOf(StringAppendFrom(g, string, string, uint32_t(text - string->Text()), count));
-    return;
+    return StringAppendFrom(g, string, string, uint32_t(text - string->Text()), count);
   }
   const uint32_t old_length = string->length;
   if (kToEnd - old_length <= count) {
@@ -368,63 +339,55 @@ extern "C" REX_FUNC(sub_820A6F18) {
     MemcpyS(g, string->Text() + old_length, string->capacity - old_length, text, count);
     string->SetLength(old_length + count);
   }
-  ctx.r3.u64 = AddressOf(string);
+  return string;
+}
+extern "C" GUEST_FUNC(sub_820A6F18) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = AddressOf(game::StringAppend(g, At<String>(ctx.r3.u32), At<char>(ctx.r4.u32), ctx.r5.u32));
 }
 
 // string::string()
-extern "C" REX_FUNC(sub_82578268) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82578268(ctx, base);
-    return;
-  }
+String* game::ConstructEmptyString(Guest& g, String* string) {
+  StringTidy(g, string, false, 0);
+  return string;
+}
+extern "C" GUEST_FUNC(sub_82578268) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  game::StringTidy(g, string, false, 0);
-  ctx.r3.u64 = AddressOf(string);
+  ctx.r3.u64 = AddressOf(game::ConstructEmptyString(g, At<String>(ctx.r3.u32)));
 }
 
-// string::string(const char*)
-extern "C" REX_FUNC(sub_82091AD8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82091AD8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  const char* text = At<char>(ctx.r4.u32);
-  game::StringTidy(g, string, false, 0);
-  Assign(g, string, text, uint32_t(std::strlen(text)));
-  ctx.r3.u64 = AddressOf(string);
+// string::string(const char*), and string::string(const char*, const allocator&)
+// (sub_82578A50).
+String* game::ConstructString(Guest& g, String* string, const char* text) {
+  StringTidy(g, string, false, 0);
+  StringAssign(g, string, text, uint32_t(std::strlen(text)));
+  return string;
 }
-
-// string::string(const char*, const allocator&)
-extern "C" REX_FUNC(sub_82578A50) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82578A50(ctx, base);
-    return;
-  }
-  const uint32_t string = ctx.r3.u32;
-  sub_82091AD8(ctx, base);
-  ctx.r3.u64 = string;
+extern "C" GUEST_FUNC(sub_82091AD8) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = AddressOf(game::ConstructString(g, At<String>(ctx.r3.u32), At<char>(ctx.r4.u32)));
+}
+extern "C" GUEST_FUNC(sub_82578A50) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = AddressOf(game::ConstructString(g, At<String>(ctx.r3.u32), At<char>(ctx.r4.u32)));
 }
 
 // string::string(const string&, pos, count)
-extern "C" REX_FUNC(sub_825788C0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_825788C0(ctx, base);
-    return;
-  }
+String* game::ConstructStringFrom(Guest& g, String* string, String* other, uint32_t at,
+                                  uint32_t count) {
+  StringTidy(g, string, false, 0);
+  StringAssignFrom(g, string, other, at, count);
+  return string;
+}
+extern "C" GUEST_FUNC(sub_825788C0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  String* other = At<String>(ctx.r4.u32);
-  const uint32_t at = ctx.r5.u32, count = ctx.r6.u32;
-  game::StringTidy(g, string, false, 0);
-  Assign(g, string, other, at, count);
-  ctx.r3.u64 = AddressOf(string);
+  ctx.r3.u64 = AddressOf(game::ConstructStringFrom(g, At<String>(ctx.r3.u32), At<String>(ctx.r4.u32),
+                                                   ctx.r5.u32, ctx.r6.u32));
 }
 
 namespace {
@@ -562,41 +525,26 @@ uint32_t StringFind(String* string, uint32_t pattern, u32_be* position, u32_be* 
 
 // String::WildcardSearch: r3 the text, r4 the pattern, r5 (may be 0) and r6
 // (may be 0) get the match's position and length.
-extern "C" REX_FUNC(sub_82577FC0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82577FC0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82577FC0) {
+  GUEST_FUNC_PROLOGUE();
   [[maybe_unused]] Guest g(ctx, base);
   ctx.r3.u64 = WildcardSearch(ctx.r3.u32, ctx.r4.u32, At<u32_be>(ctx.r5.u32), At<u32_be>(ctx.r6.u32));
 }
 
 // String::Find: r4 the pattern, r5 (may be 0) and r6 get the match's position
 // and length, r7 is where to start.
-extern "C" REX_FUNC(sub_825781F0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_825781F0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_825781F0) {
+  GUEST_FUNC_PROLOGUE();
   [[maybe_unused]] Guest g(ctx, base);
   ctx.r3.u64 = StringFind(At<String>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32),
                           At<u32_be>(ctx.r6.u32), ctx.r7.u32);
 }
 
-// String::ReplaceAll: r6 is the most matches to replace, 0 for all.
-extern "C" REX_FUNC(sub_82578908) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82578908(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  String* string = At<String>(ctx.r3.u32);
-  const char* pattern = At<char>(ctx.r4.u32);
-  const char* replacement = At<char>(ctx.r5.u32);
-  uint32_t matches_left = ctx.r6.u32;
+// String::ReplaceAll: `most` is the most matches to replace, 0 for all.
+// Returns the text.
+char* game::StringReplaceAll(Guest& g, String* string, const char* pattern,
+                             const char* replacement, uint32_t most) {
+  uint32_t matches_left = most;
   const bool all = matches_left == 0;
   const uint32_t replacement_length = uint32_t(std::strlen(replacement));
 
@@ -614,26 +562,24 @@ extern "C" REX_FUNC(sub_82578908) {
       break;
     }
   }
-  ctx.r3.u64 = AddressOf(string->Text());
+  return string->Text();
+}
+extern "C" GUEST_FUNC(sub_82578908) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = AddressOf(game::StringReplaceAll(g, At<String>(ctx.r3.u32), At<char>(ctx.r4.u32),
+                                                At<char>(ctx.r5.u32), ctx.r6.u32));
 }
 
 // string::erase(at, count) and string::append(other, at, count). Return r3.
-extern "C" REX_FUNC(sub_82091460) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82091460(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82091460) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = AddressOf(StringErase(g, At<String>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_820A6E18) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820A6E18(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820A6E18) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = AddressOf(StringAppendFrom(g, At<String>(ctx.r3.u32), At<String>(ctx.r4.u32),
                                           ctx.r5.u32, ctx.r6.u32));
@@ -670,12 +616,8 @@ int64_t StringCompare(Guest& g, String* string, uint32_t pos, uint32_t n, uint32
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_820A6CE0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820A6CE0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820A6CE0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = uint64_t(StringCompare(g, At<String>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
                                       ctx.r7.u32));
@@ -685,33 +627,9 @@ extern "C" REX_FUNC(sub_820A6CE0) {
 
 namespace {
 
-// std::exception (vtable 0x82000CD0; 0x82000CDC for one that raises itself),
-// logic_error with its message as a string (0x82000CE8), and the length and
-// range errors over it (0x82000CF4). Slot 0 the deleting destructor, 1
-// what(), 2 _Doraise.
-struct Exception {
-  static constexpr uint32_t kVtable = 0x82000CD0;
-  static constexpr uint32_t kDoRaiseSlot = 2;
-
-  u32_be vtable;
-  u32_be what;  // "unknown exception" for logic_error.
-};
-GUEST_SIZE(Exception, 8);
-
-struct LogicError {
-  static constexpr uint32_t kVtable = 0x82000CE8;
-  static constexpr uint32_t kRangeErrorVtable = 0x82000CF4;
-  static constexpr uint32_t kUnknownMessage = 0x82000D04;  // "unknown exception"
-
-  Exception base;
-  String message;
-};
-GUEST_SIZE(LogicError, 36);
-GUEST_OFFSET(LogicError, message, 8);
-
 constexpr uint32_t kRaiseHandler = 0x82973468;  // std::_Raise_handler, 0 for none.
 
-void Throw(Guest& g) { sub_8258C158(g.ctx, g.base); }  // _CxxThrowException of r3
+void Throw(Guest& g) { game::crt::Throw(g, g.ctx.r3.u32); }  // _CxxThrowException of r3
 
 // string::~string (sub_820915F8): its block freed.
 void DestroyString(Guest& g, String* string) {
@@ -735,19 +653,23 @@ void ConstructLogicError(Guest& g, LogicError* error, String* message) {
   CopyString(g, &error->message, message);
 }
 
+uint32_t DeleteIfFlagged(Guest& g, void* object, uint32_t flags) {
+  if ((flags & 1) != 0) {
+    OperatorDelete(g, object);
+  }
+  return AddressOf(object);
+}
+
+}  // namespace
+
+namespace game {
+
 // logic_error::~logic_error (sub_820916C0)
 void DestroyLogicError(Guest& g, LogicError* error) {
   guest::StackFrame frame(g.ctx, 96);
   error->base.vtable = LogicError::kVtable;
   DestroyString(g, &error->message);
   error->base.vtable = Exception::kVtable;
-}
-
-uint32_t DeleteIfFlagged(Guest& g, void* object, uint32_t flags) {
-  if ((flags & 1) != 0) {
-    OperatorDelete(g, object);
-  }
-  return AddressOf(object);
 }
 
 // exception::_Raise (sub_820912C8): the raise handler if one is set, then
@@ -759,33 +681,36 @@ void RaiseException(Guest& g, Exception* exception) {
     g.CallAddress(handler, exception);
   }
   g.CallVirtual(exception, Exception::kDoRaiseSlot);
-  g.Call(sub_8258C158, exception);  // _CxxThrowException
+  game::crt::Throw(g, AddressOf(exception));  // _CxxThrowException
 }
 
-}  // namespace
+// The range error's constructor (sub_82091A80): logic_error's, then its vtable.
+LogicError* ConstructRangeError(Guest& g, LogicError* error, String* message) {
+  ConstructLogicError(g, error, message);
+  error->base.vtable = LogicError::kRangeErrorVtable;
+  return error;
+}
+
+}  // namespace game
 
 #define SBX_STD_STRING_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!On()) {                        \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // exception::~exception
-extern "C" REX_FUNC(sub_820912B8) {
+extern "C" GUEST_FUNC(sub_820912B8) {
   SBX_STD_STRING_FALLBACK(sub_820912B8)
   At<Exception>(ctx.r3.u32)->vtable = Exception::kVtable;
 }
 
 // exception::_Raise: r3 the exception.
-extern "C" REX_FUNC(sub_820912C8) {
+extern "C" GUEST_FUNC(sub_820912C8) {
   SBX_STD_STRING_FALLBACK(sub_820912C8)
-  RaiseException(g, At<Exception>(ctx.r3.u32));
+  game::RaiseException(g, At<Exception>(ctx.r3.u32));
 }
 
 // exception's deleting destructor (slot 0): r4 the flags.
-extern "C" REX_FUNC(sub_82091328) {
+extern "C" GUEST_FUNC(sub_82091328) {
   SBX_STD_STRING_FALLBACK(sub_82091328)
   Exception* exception = At<Exception>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
@@ -795,24 +720,24 @@ extern "C" REX_FUNC(sub_82091328) {
 }
 
 // _Doraise (slot 2): throws the exception in r3.
-extern "C" REX_FUNC(sub_82091370) {
+extern "C" GUEST_FUNC(sub_82091370) {
   SBX_STD_STRING_FALLBACK(sub_82091370)
   Throw(g);
 }
 
 // string::~string
-extern "C" REX_FUNC(sub_820915F8) {
+extern "C" GUEST_FUNC(sub_820915F8) {
   SBX_STD_STRING_FALLBACK(sub_820915F8)
   DestroyString(g, At<String>(ctx.r3.u32));
 }
 
 // logic_error::~logic_error, and the range error's (its vtable first).
-extern "C" REX_FUNC(sub_820916C0) {
+extern "C" GUEST_FUNC(sub_820916C0) {
   SBX_STD_STRING_FALLBACK(sub_820916C0)
-  DestroyLogicError(g, At<LogicError>(ctx.r3.u32));
+  game::DestroyLogicError(g, At<LogicError>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82091780) {
+extern "C" GUEST_FUNC(sub_82091780) {
   SBX_STD_STRING_FALLBACK(sub_82091780)
   LogicError* error = At<LogicError>(ctx.r3.u32);
   error->base.vtable = LogicError::kRangeErrorVtable;
@@ -820,14 +745,14 @@ extern "C" REX_FUNC(sub_82091780) {
 }
 
 // logic_error::what (slot 1): the message's text.
-extern "C" REX_FUNC(sub_82091710) {
+extern "C" GUEST_FUNC(sub_82091710) {
   SBX_STD_STRING_FALLBACK(sub_82091710)
   ctx.r3.u64 = AddressOf(At<LogicError>(ctx.r3.u32)->message.Text());
 }
 
 // The deleting destructors (slot 0) of logic_error and the range error: r4
 // the flags.
-extern "C" REX_FUNC(sub_82091730) {
+extern "C" GUEST_FUNC(sub_82091730) {
   SBX_STD_STRING_FALLBACK(sub_82091730)
   LogicError* error = At<LogicError>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
@@ -836,7 +761,7 @@ extern "C" REX_FUNC(sub_82091730) {
   ctx.r3.u64 = DeleteIfFlagged(g, error, flags);
 }
 
-extern "C" REX_FUNC(sub_82091790) {
+extern "C" GUEST_FUNC(sub_82091790) {
   SBX_STD_STRING_FALLBACK(sub_82091790)
   LogicError* error = At<LogicError>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
@@ -847,42 +772,31 @@ extern "C" REX_FUNC(sub_82091790) {
 }
 
 // string::string(const string&): r4 the string copied.
-extern "C" REX_FUNC(sub_820919D8) {
+extern "C" GUEST_FUNC(sub_820919D8) {
   SBX_STD_STRING_FALLBACK(sub_820919D8)
   ctx.r3.u64 = AddressOf(CopyString(g, At<String>(ctx.r3.u32), At<String>(ctx.r4.u32)));
 }
 
 // logic_error::logic_error(const string&), and the range error's (its vtable
 // last): r4 the message.
-extern "C" REX_FUNC(sub_82091A30) {
+extern "C" GUEST_FUNC(sub_82091A30) {
   SBX_STD_STRING_FALLBACK(sub_82091A30)
   LogicError* error = At<LogicError>(ctx.r3.u32);
   ConstructLogicError(g, error, At<String>(ctx.r4.u32));
   ctx.r3.u64 = AddressOf(error);
 }
 
-extern "C" REX_FUNC(sub_82091A80) {
+extern "C" GUEST_FUNC(sub_82091A80) {
   SBX_STD_STRING_FALLBACK(sub_82091A80)
-  LogicError* error = At<LogicError>(ctx.r3.u32);
-  ConstructLogicError(g, error, At<String>(ctx.r4.u32));
-  error->base.vtable = LogicError::kRangeErrorVtable;
-  ctx.r3.u64 = AddressOf(error);
+  ctx.r3.u64 = AddressOf(game::ConstructRangeError(g, At<LogicError>(ctx.r3.u32), At<String>(ctx.r4.u32)));
 }
 
 // --- Locale facets ---
 
-namespace {
-
-// A locale facet: its vtable and reference count (-1: never freed).
-struct LocaleFacet {
-  u32_be vtable;
-  u32_be references;
-};
-
 // std::locale::facet::_Decref (sub_82578180): the count taken down under
 // the locale lock; returns the facet once nothing refers to it, else 0.
 // The lock's record is on the original's frame.
-uint32_t FacetRelease(Guest& g, LocaleFacet* facet) {
+uint32_t game::FacetRelease(Guest& g, LocaleFacet* facet) {
   guest::StackFrame frame(g.ctx, 112);
   const uint32_t lock = frame.Local(80);
   game::crt::LockLibrary(g, lock, 0);  // std::_Lockit::_Lockit
@@ -894,56 +808,38 @@ uint32_t FacetRelease(Guest& g, LocaleFacet* facet) {
   return result;
 }
 
-}  // namespace
-
-extern "C" REX_FUNC(sub_82578180) {
+extern "C" GUEST_FUNC(sub_82578180) {
   SBX_STD_STRING_FALLBACK(sub_82578180)
-  ctx.r3.u64 = FacetRelease(g, At<LocaleFacet>(ctx.r3.u32));
+  ctx.r3.u64 = game::FacetRelease(g, At<LocaleFacet>(ctx.r3.u32));
 }
 
 #undef SBX_STD_STRING_FALLBACK
 
-namespace {
-
 // string == text (sub_820A6DB8): compare() over the whole string.
-bool StringEquals(Guest& g, String* string, const char* text) {
+bool game::StringEquals(Guest& g, String* string, const char* text) {
   guest::StackFrame frame(g.ctx, 96);
   const uint32_t count = uint32_t(std::strlen(text));
   return uint32_t(StringCompare(g, string, 0, string->length, AddressOf(text), count)) == 0;
 }
 
-}  // namespace
-
 // string == const char*: r4 the text.
-extern "C" REX_FUNC(sub_820A6DB8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820A6DB8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820A6DB8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  ctx.r3.u64 = StringEquals(g, At<String>(ctx.r3.u32), At<char>(ctx.r4.u32));
+  ctx.r3.u64 = game::StringEquals(g, At<String>(ctx.r3.u32), At<char>(ctx.r4.u32));
 }
 
 // string::replace(at, count, other, other_at, other_count) and
 // string::replace(at, count, text, text_count); r3 the string.
-extern "C" REX_FUNC(sub_825782A0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_825782A0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_825782A0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = AddressOf(StringReplaceFrom(g, At<String>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, At<String>(ctx.r6.u32),
                                            ctx.r7.u32, ctx.r8.u32));
 }
 
-extern "C" REX_FUNC(sub_82578698) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82578698(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82578698) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = AddressOf(StringReplace(g, At<String>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, At<char>(ctx.r6.u32),
                                        ctx.r7.u32));

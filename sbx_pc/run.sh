@@ -27,31 +27,13 @@ if [ ! -f "$settings" ]; then
 # Shutoko Battle X settings, loaded at every start.
 # Written by the Save button in the F4 menu; safe to edit by hand while the
 # game is closed. One setting per line: name = value (strings in quotes).
-# Launch options (--name=value) and REX_<NAME> variables win over this file.
+# Launch options (--name=value) and SBX_<NAME> variables win over this file.
 
 # Made by run.sh from the launcher defaults
 fullscreen = true
 mnk_mode = true
 skip_cutscenes = true
 new_music_roll = 1
-
-# Overrides: everything native (the ones off by default)
-native_audio_cars = true
-native_audio_runtime = true
-native_c_runtime_exit = true
-native_device = true
-native_vinyl_sheet = true
-sbx_audio_output = true
-sbx_input = true
-sbx_kernel_handles = true
-sbx_kernel_helpers = true
-sbx_kernel_sync = true
-sbx_kernel_threads = true
-sbx_kernel_tls = true
-sbx_memory = true
-sbx_start_up = true
-sbx_system_offline = true
-sbx_image_map = "on"
 TOML
 fi
 

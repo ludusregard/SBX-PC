@@ -1,8 +1,8 @@
 // The type 2 mode's spec sheet: its Draw and pages, its two steps and the
-// license plate it shows (--native_race_screens, defined in
-// race_screens.cpp). Update is power_graph.cpp's.
+// license plate it shows. Update is power_graph.cpp's.
 
 #include "base/settings.h"
+#include "game/car_registry.h"
 #include "game/front_end_movies.h"
 #include "game/game_modes.h"
 #include "game/menu.h"
@@ -10,9 +10,9 @@
 #include "game/spec_sheet.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
 #include "game/units.h"
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace {
 
@@ -29,7 +29,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // The spec sheet's blocks.
 constexpr uint32_t kSpecSheetPages = 0x826C7F0C;
@@ -176,9 +175,9 @@ void SpecSheetFill(Guest& g) {
     SetMovieText(g, movie, 10 + i, kNumber, figure);
   }
   SetMovieText(g, movie, 20, uint32_t(Data()->maker) + 1935);
-  SetMovieText(g, movie, 21, uint32_t(Data()->car) + 1647);
-  SetMovieText(g, movie, 22, uint32_t(Data()->car) + 1791);
-  SetMovieText(g, movie, 29, uint32_t(Data()->car) + 1719);
+  SetMovieText(g, movie, 21, CarString(CarText::kMaker, int32_t(uint32_t(Data()->car))));
+  SetMovieText(g, movie, 22, CarString(CarText::kClass, int32_t(uint32_t(Data()->car))));
+  SetMovieText(g, movie, 29, CarString(CarText::kName, int32_t(uint32_t(Data()->car))));
   SetMovieText(g, movie, 30, uint32_t(Data()->layout) + 422);
   SetMovieText(g, movie, 31, uint32_t(Data()->engine_icon) + 429);
   SetMovieText(g, movie, 32, uint32_t(Data()->turbo) + 427);
@@ -210,7 +209,7 @@ bool SpecSheetOpen(Guest& g, u32_be* started) {
   UiMovie* movie = Movie();
   if (*started == 0) {
     SpecSheetFill(g);
-    g.Call(sub_8211DB38, movie, -1, 0u, 0u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMoviePlay(g, movie, -1, 0u, 0u, 0u, 0u, 0u);
     *started = 1;
   }
   const bool done = RunMovie(g, movie) == 0;
@@ -225,7 +224,7 @@ bool SpecSheetOpen(Guest& g, u32_be* started) {
 bool SpecSheetClose(Guest& g, u32_be* started) {
   UiMovie* movie = Movie();
   if (*started == 0) {
-    g.Call(sub_8211DB38, movie, -1, 1u, 0u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMoviePlay(g, movie, -1, 1u, 0u, 0u, 0u, 0u);
     Data()->graph_shown = 0;
     *started = 1;
   }
@@ -235,62 +234,58 @@ bool SpecSheetClose(Guest& g, u32_be* started) {
 }  // namespace game
 
 #define SBX_SPEC_SHEET_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!On()) {                        \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);                 \
   (void)g;
 
 // SpecSheet::Fill
-extern "C" REX_FUNC(sub_821B6F28) {
+extern "C" GUEST_FUNC(sub_821B6F28) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6F28)
   game::SpecSheetFill(g);
 }
 // r3 the picture.
-extern "C" REX_FUNC(sub_821B6B48) {
+extern "C" GUEST_FUNC(sub_821B6B48) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6B48)
   game::SpecSheetShowRegion(ctx.r3.s32);
 }
-extern "C" REX_FUNC(sub_821B6C40) {
+extern "C" GUEST_FUNC(sub_821B6C40) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6C40)
   game::SpecSheetShowKana(ctx.r3.s32);
 }
 // r3 the digits (words).
-extern "C" REX_FUNC(sub_821B6BA0) {
+extern "C" GUEST_FUNC(sub_821B6BA0) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6BA0)
   game::SpecSheetShowThreeDigits(At<i32_be>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_821B6C98) {
+extern "C" GUEST_FUNC(sub_821B6C98) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6C98)
   game::SpecSheetShowFourDigits(At<i32_be>(ctx.r3.u32));
 }
 // r3 the plate's bytes.
-extern "C" REX_FUNC(sub_821B6D40) {
+extern "C" GUEST_FUNC(sub_821B6D40) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6D40)
   game::SpecSheetShowPlate(g, At<int8_t>(ctx.r3.u32));
 }
 // Draw's pages: r3 unread for page 0, the dispatcher for page 1.
-extern "C" REX_FUNC(sub_821B67A8) {
+extern "C" GUEST_FUNC(sub_821B67A8) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B67A8)
   game::SpecSheetPage(g);
 }
-extern "C" REX_FUNC(sub_821B6A40) {
+extern "C" GUEST_FUNC(sub_821B6A40) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6A40)
   game::SpecSheetLeave(At<MessageDispatcher>(ctx.r3.u32));
 }
 // SpecSheet::Draw: r4 the dispatcher.
-extern "C" REX_FUNC(sub_821B6E40) {
+extern "C" GUEST_FUNC(sub_821B6E40) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6E40)
   game::SpecSheetDraw(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 // The steps: r3 the started word.
-extern "C" REX_FUNC(sub_821B7378) {
+extern "C" GUEST_FUNC(sub_821B7378) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B7378)
   ctx.r3.u64 = game::SpecSheetOpen(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_821B6AA0) {
+extern "C" GUEST_FUNC(sub_821B6AA0) {
   SBX_SPEC_SHEET_FALLBACK(sub_821B6AA0)
   ctx.r3.u64 = game::SpecSheetClose(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }

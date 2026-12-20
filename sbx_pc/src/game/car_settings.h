@@ -160,4 +160,10 @@ void SetUpCarSettingsCourses(guest::Guest& g);
 bool RunCarSettingsStep(guest::Guest& g, int32_t step, u32_be* started);
 void UpdateCarSettings(guest::Guest& g, FrontEndScreen* screen);
 
+// CarSettings::Init and InitType5 (sub_821B54D8, sub_821B5D90): the
+// screen's state transitions (the garage's, the parking area's).
+struct FrontEndScreen;
+void CarSettingsInit(guest::Guest& g, FrontEndScreen* screen);
+void CarSettingsInitType5(guest::Guest& g, FrontEndScreen* screen);
+
 }  // namespace game

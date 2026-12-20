@@ -1,5 +1,4 @@
-// The race HUD machine and the HUD's movie runs (--native_race_hud, the flag
-// for race_hud_object.cpp too): the machine's set-up (its transitions), its
+// The race HUD machine and the HUD's movie runs: the machine's set-up (its transitions), its
 // handlers by state and play mode, the prize money after a career race,
 // RaceHud::RunMovie and RivalLogo::Draw. The other in-race screens (the
 // pause menus, results, the menu after the race) stay recompiled.
@@ -7,24 +6,29 @@
 // calls ours below.
 
 #include "game/race_hud_machine.h"
+#include "game/c_runtime.h"
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/data_tables.h"
 #include "game/front_end_movies.h"
+#include "game/kind6_menu.h"
 #include "game/race_camera.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/save_data.h"
+#include "game/ui_movie_nodes.h"
 #include "game/vehicle.h"
-#include "hooks/native_calls.h"
+#include "game/career.h"
+#include "game/ui_movie_text.h"
+#include "subtick/per_frame_logic.h"
 
 #include <cmath>
 #include <iterator>
 #include <climits>
 
-SBX_SETTING_BOOL(native_race_hud, true, "Overrides", "Menus", "Race HUD, its machine, the minimap's and sprites' helpers.");
 
 namespace game {
 namespace {
@@ -76,10 +80,10 @@ bool RaceHudMode(int32_t mode) { return (mode >= 1 && mode <= 3) || mode == 6; }
 // RaceEntries::At(-1): the race progress's entry.
 RaceEntry* CurrentEntry() { return RaceEntriesAt(&Race()->entries, -1); }
 // Stages::Type (sub_820FFD38) of the current stage.
-uint32_t StageType(Guest& g) { return g.Call(sub_820FFD38, &Race()->stages, -1); }
+uint32_t StageType(Guest& g) { return game::StagesType(&Race()->stages, -1); }
 
 // RaceScreens::RunMovie18 (sub_82209790): the attract race's movie.
-void RunMovie18(Guest& g, RaceHudMachine* m) { g.Call(sub_82209790, &m->screens->unknown_12); }
+void RunMovie18(Guest& g, RaceHudMachine* m) { game::RunMovie18(g); }
 
 // The split screen's HUD (recompiled).
 void SplitTick(Guest& g, RaceHudMachine* m) { SplitHudTick(g, Split(m)); }
@@ -92,27 +96,27 @@ void SplitTickPanel(Guest& g, RaceHudMachine* m) { SplitHudTickPanel(g, Split(m)
 
 // The other in-race screens (recompiled).
 void OpenPauseMenu(Guest& g, RaceHudMachine* m, uint32_t page, uint32_t mode) {
-  g.Call(sub_8220D7C0, m->screens->pause_menu, page, mode);  // PauseMenu::Open
+  game::PauseMenuOpen(g, guest::At<game::PauseMenu>(m->screens->pause_menu), page, mode);  // PauseMenu::Open
 }
 void OpenSplitPause(Guest& g, RaceHudMachine* m) {
   SplitPauseOpen(g, At<SplitPauseMenu>(m->screens->split_pause_menu), m->paused_30 != 0 ? 1u : 0u,
                  ReplayHud(m) ? 1u : 0u);
 }
 void DrawPauseMenu(Guest& g, RaceHudMachine* m) {
-  g.Call(sub_8220D848, m->screens->pause_menu);  // PauseMenu::Draw
+  game::PauseMenuDraw(g, guest::At<game::PauseMenu>(m->screens->pause_menu));  // PauseMenu::Draw
 }
 void DrawSplitPause(Guest& g, RaceHudMachine* m) {
   SplitPauseDraw(g, At<SplitPauseMenu>(m->screens->split_pause_menu));
 }
 void ShowAfterRaceMenu(Guest& g, RaceHudMachine* m, uint32_t page, uint32_t link) {
-  g.Call(sub_82219710, m->screens->after_race_menu, page, link);  // AfterRaceMenu::Open
+  AfterRaceMenuOpen(g, At<AfterRaceScreen>(m->screens->after_race_menu), page, link);
 }
 // sub_821611F0 does nothing; the game calls it on the screens it closes.
-void Nothing(Guest& g, uint32_t screen) { g.Call(sub_821611F0, screen); }
+void Nothing(Guest& g, uint32_t screen) { game::crt::EmptyFunction(); }
 
 // RaceTimer movie (sub_82210690): the timer's movie run.
 void RunTimerMovie(Guest& g, RaceHud* hud, uint32_t draw_only) {
-  g.Call(sub_8211E378, hud->timer_movie, draw_only);  // UiMovie::Run
+  UiMovieRun(g, At<UiMovie>(hud->timer_movie), draw_only);
 }
 
 }  // namespace
@@ -123,9 +127,9 @@ void RaceHudRunMovie(Guest& g, RaceHud* hud, uint32_t draw_only) {
   switch (hud->mode) {
     case RaceHud::kRacersPanel:
       if (hud->racers_running != 0) {
-        g.Call(sub_8211E378, hud->racers_movie, draw_only);  // UiMovie::Run
+        UiMovieRun(g, At<UiMovie>(hud->racers_movie), draw_only);
       } else {
-        g.Call(sub_8211D440, hud->racers_movie);  // UiMovie::Draw
+        UiMovieDraw(g, At<UiMovie>(hud->racers_movie));
       }
       return;
     case RaceHud::kTimerPanel:
@@ -133,15 +137,15 @@ void RaceHudRunMovie(Guest& g, RaceHud* hud, uint32_t draw_only) {
       return;
     case RaceHud::kSplitsPanel:
     case RaceHud::kMode4:
-      g.Call(sub_8211E378, hud->splits_movie, draw_only);  // UiMovie::Run
+      UiMovieRun(g, At<UiMovie>(hud->splits_movie), draw_only);
       return;
     case RaceHud::kTwoBarsPanel:  // sub_822106E0
       if (hud->racers_running != 0) {
-        g.Call(sub_8211E378, hud->racers_movie, draw_only);  // UiMovie::Run
+        UiMovieRun(g, At<UiMovie>(hud->racers_movie), draw_only);
       } else {
-        g.Call(sub_8211D440, hud->racers_movie);  // UiMovie::Draw
+        UiMovieDraw(g, At<UiMovie>(hud->racers_movie));
       }
-      g.Call(sub_8211D440, hud->movie_636);  // UiMovie::Draw
+      UiMovieDraw(g, At<UiMovie>(hud->movie_636));
       return;
     default:
       return;
@@ -162,8 +166,9 @@ uint32_t HudTimeSub(Guest& g, uint32_t a, uint32_t b) { return race_states::Time
 void RaceHudUpdateCountdown(Guest& g, RaceHud* hud) {
   constexpr uint32_t kBeepSound = 8;
   constexpr uint32_t kStartSound = 9;
-  hud->counting_down = g.Call(sub_8211E378, hud->countdown_movie, 0u);  // UiMovie::Run
-  g.Call(sub_8211BBD0, hud->countdown_movie, -1, 0u);  // UiMovie::AnimationTime
+  g.ctx.fpscr.disableFlushMode();
+  hud->counting_down = UiMovieRun(g, At<UiMovie>(hud->countdown_movie), 0u);
+  g.ctx.f1.f64 = UiMovieAnimationTime(At<UiMovie>(hud->countdown_movie), -1, 0u);  // UiMovie::AnimationTime
   const double time = g.ctx.f1.f64;
   const int32_t frame = TruncateToInt32(time);
   if (frame == 60 || frame == 120 || frame == 180) {
@@ -211,7 +216,8 @@ void CountdownDraw(Guest& g, RaceHudMachine* m) {
     RaceHud* hud = Hud(m);
     RaceHudDraw(g, hud);
     RaceHudRunMovie(g, hud, 0);
-    g.Call(sub_82210730, hud);  // RaceHud::UpdateCountdown (subtick's wrapper)
+    subtick::PerFrameLogic_UpdateCountdown(
+        g, AddressOf(hud));  // RaceHud::UpdateCountdown (subtick's wrapper)
     RaceHudRunWarning(g, hud);
   } else if (mode == 4) {
     SplitDraw(g, m, 0);
@@ -269,7 +275,7 @@ void IntroDraw(Guest& g, RaceHudMachine* m) {
 void ClosePause(Guest& g, RaceHudMachine* m) {
   const int32_t mode = m->play_mode;
   if (RaceHudMode(mode)) {
-    g.Call(sub_8220B5C8, m->screens->pause_menu);  // PauseMenu::Close
+    game::PauseMenuSaveOptions();  // PauseMenu::Close
     RaceHudApplyOptions(Hud(m));
   } else if (mode == 4) {
     Nothing(g, m->screens->split_pause_menu);
@@ -288,9 +294,9 @@ void AfterRaceDraw(Guest& g, RaceHudMachine* m) {
     } else {
       RaceHudDraw(g, Hud(m));
     }
-    g.Call(sub_822197F0, m->screens->after_race_menu);  // AfterRaceMenu::Draw
+    AfterRaceMenuDraw(g, At<AfterRaceScreen>(m->screens->after_race_menu));
   } else if (mode == 6 && (entry->wall_mode == 1 || entry->wall_mode == 3)) {
-    g.Call(sub_8221CAE8, m->screens->system_link_menu);
+    game::Kind6MenuDraw(g, guest::At<game::Kind6Menu>(m->screens->system_link_menu));
   }
 }
 
@@ -597,12 +603,12 @@ void CloseResults(Guest& g, RaceHudMachine* m) {
       break;
     case 6:
       Nothing(g, m->screens->split_results);
-      g.Call(sub_82219EC8, m->screens->system_link_menu);
+      game::Kind6MenuClose(g);
       break;
     default:
       break;
   }
-  g.Call(sub_82218140, m->screens->after_race_menu);  // AfterRaceMenu::Close
+  AfterRaceMenuClose(g);
   m->screens->hud.signs_on = 1;
 }
 
@@ -618,7 +624,7 @@ void ShowResults(Guest& g, RaceHudMachine* m, uint32_t career) {
     record->shown = 1;
     record->car_id = Race()->racers.records[0].car.car_id;
     record->place = uint32_t(int32_t(At<RaceProgress>(Global(kRaceProgress))->entry.parts[0].place));
-    g.Call(sub_8221D518, m->screens->race_results, record);  // RaceResults::Show
+    RaceResultsOpen(g, At<RaceResults>(m->screens->race_results), record);  // RaceResults::Show
   }
   ShowAfterRaceMenu(g, m, career != 0 ? 4 : 5, entry->unknown_3920 == 3 ? 1 : 0);
 }
@@ -645,7 +651,8 @@ void ShowSplitResults(Guest& g, RaceHudMachine* m) {
       default:
         break;
     }
-    g.Call(sub_8221DBA0, m->screens->split_results, winner, 0u);  // SplitResults::Show
+    SplitResultsOpen(g, At<SplitResults>(m->screens->split_results), winner,
+                     0u);  // SplitResults::Show
   }
   ShowAfterRaceMenu(g, m, 6, entry->unknown_3920 == 3 ? 1 : 0);
 }
@@ -733,12 +740,12 @@ void ResultsDraw(Guest& g, RaceHudMachine* m) {
     RunMovie18(g, m);
   } else if (mode == 1 && race->race_mode != 0) {
     if (!IsFirstDay()) {
-      g.Call(sub_82217FA0, m->screens->career_results);  // CareerResults::Draw
+      CareerResultsDraw(g, At<CareerResults>(m->screens->career_results));  // CareerResults::Draw
     }
   } else if (mode == 1 || mode == 2) {
-    g.Call(sub_8221D358, m->screens->race_results);  // RaceResults::Draw
+    RaceResultsDraw(g, At<RaceResults>(m->screens->race_results));  // RaceResults::Draw
   } else if (mode == 4 || mode == 6) {
-    g.Call(sub_8221DC30, m->screens->split_results);  // SplitResults::Draw
+    SplitResultsDraw(g, At<SplitResults>(m->screens->split_results));  // SplitResults::Draw
   }
   if (m->play_mode == 4) {
     SplitDraw(g, m, 0);
@@ -778,7 +785,8 @@ void ShowLinkResults(Guest& g, RaceHudMachine* m) {
       kind = 0;
     }
     if (kind != 0) {
-      g.Call(sub_8221DBA0, m->screens->split_results, winner, kind);  // SplitResults::Show
+      SplitResultsOpen(g, At<SplitResults>(m->screens->split_results), winner,
+                       kind);  // SplitResults::Show
     }
   }
   if (stage_type == 1 || stage_type == 3) {
@@ -794,7 +802,8 @@ void ShowLinkResults(Guest& g, RaceHudMachine* m) {
     LinkRecord* record = At<LinkRecord>(frame.Local(80));
     record->time = entry->parts[0].time;
     record->unknown_12 = entry->parts[0].unknown_0;
-    g.Call(sub_8221C7D0, m->screens->system_link_menu, record);
+    game::Kind6MenuOpen(g, guest::At<game::Kind6Menu>(m->screens->system_link_menu),
+                        AddressOf(record));
   }
 }
 
@@ -880,7 +889,7 @@ void PauseUpdate(Guest& g, RaceHudMachine* m, MessageDispatcher* d) {
       RaceHudUpdateWarning(g, hud);
       RaceHudTickPanel(g, hud);
     }
-    answer = g.Call(sub_8220D370, At<RaceScreens>(Global(kRaceScreens))->pause_menu);  // PauseMenu::Update
+    answer = game::PauseMenuUpdate(g);  // PauseMenu::Update
   }
   switch (answer) {
     case 1:
@@ -930,7 +939,7 @@ void AfterRaceUpdate(Guest& g, RaceHudMachine* m, MessageDispatcher* d) {
   RaceScreens* screens = m->screens;
   auto replay_off = [&]() { m->screens->flags = m->screens->flags & ~RaceScreens::kReplayHud; };
   if (int32_t(mode) >= 1 && mode <= 4) {
-    switch (g.Call(sub_822199C8, screens->after_race_menu)) {  // AfterRaceMenu::Update
+    switch (AfterRaceMenuUpdate(g)) {
       case 1:
       case 8:
         QueueMessage(d, kPostContinue);
@@ -966,7 +975,7 @@ void AfterRaceUpdate(Guest& g, RaceHudMachine* m, MessageDispatcher* d) {
   if (stage_type != 1 && stage_type != 3) {
     return;
   }
-  switch (g.Call(sub_8221CD70, screens->system_link_menu)) {
+  switch (game::Kind6MenuUpdate(g, guest::At<game::Kind6Menu>(screens->system_link_menu))) {
     case 1:
       QueueMessage(d, kPostAbort);
       replay_off();
@@ -999,12 +1008,14 @@ void ResultsUpdate(Guest& g, RaceHudMachine* m, MessageDispatcher* d) {
   uint32_t done = 0;
   if (play_mode == 1 && race->race_mode != 0) {
     if (!IsFirstDay()) {
-      done = g.Call(sub_82217D38, m->screens->career_results);  // CareerResults::Update
+      done = CareerResultsUpdate(
+          g, At<CareerResults>(m->screens->career_results));  // CareerResults::Update
     }
   } else if (play_mode == 1 || play_mode == 2) {
-    done = g.Call(sub_8221D4B8, m->screens->race_results);  // RaceResults::Update
+    done = RaceResultsUpdate(g, At<RaceResults>(m->screens->race_results));  // RaceResults::Update
   } else if (play_mode == 4 || play_mode == 6) {
-    done = g.Call(sub_8221DB40, m->screens->split_results);  // SplitResults::Update
+    done =
+        SplitResultsUpdate(g, At<SplitResults>(m->screens->split_results));  // SplitResults::Update
   }
   if (IsFirstDay()) {
     QueueMessage(d, kPostMenu);
@@ -1047,7 +1058,7 @@ void AwardPrize(Guest& g, RaceHudMachine* m) {
     };
     guest::StackFrame frame(g.ctx, 336);
     PrizeRecord* prize = At<PrizeRecord>(frame.Local(96));
-    g.Call(sub_8258C950, prize, 0u, 168u);  // memset
+    game::crt::FillMemory(guest::AddressOf(prize), 0u, 168u);  // memset
     if (entry->unknown_3920 == 1) {
       switch (int32_t(entry->unknown_3924)) {
         case 1:
@@ -1083,7 +1094,7 @@ void AwardPrize(Guest& g, RaceHudMachine* m) {
       bonus = 1.0f;
       const uint32_t days = AddressOf(&save->stats.day_block);
       for (int i = 0; i < 6; i++) {
-        if (int16_t(g.Call(sub_821104A8, days)) >= kWinStreaks[i]) {  // DayResults::WinStreak
+        if (int16_t(DayResultsWinStreak(At<DayResults>(days))) >= kWinStreaks[i]) {
           bonus = kWinStreakBonus[i];
           break;
         }
@@ -1114,28 +1125,29 @@ void AwardPrize(Guest& g, RaceHudMachine* m) {
     }
     SaveData* money_owner = reinterpret_cast<SaveData*>(guest::Host(AddressOf(save)));
     prize->money = money_owner->unknown_6116;
-    g.Call(sub_82217E98, m->screens->career_results, prize);  // CareerResults::SetPrize
+    CareerResultsOpen(g, At<CareerResults>(m->screens->career_results),
+                      reinterpret_cast<const CareerPrize*>(prize));  // CareerResults::SetPrize
     int32_t total = prize->with_bonus + prize->penalty + prize->items;
     for (uint32_t i = 0; i < prize->penalty_count; i++) {
       total += prize->penalties[i].money;
     }
-    g.Call(sub_821104B8, &money_owner->stats.day_block, total);  // DayResults::AddMoney
+    DayResultsAddWord4832(&money_owner->stats.day_block, total);  // DayResults::AddMoney
     int32_t money = int32_t(money_owner->unknown_6116) + total;
     if (money > kMaxMoney) {
       money = kMaxMoney;
     }
     money_owner->unknown_6116 = uint32_t(money);
-    g.Call(sub_82110A88, &money_owner->stats, total);  // SaveStats::AddMoney
+    StatsAddPoints(&money_owner->stats, total);  // SaveStats::AddMoney
   }
   const uint32_t link = entry->unknown_3920 == 3 ? 1 : 0;
   RaceData* race = Race();
   uint32_t page;
   if (race->race_mode == 0) {
     page = 4;
-  } else if (g.Call(sub_820FFB80, &race->stages) != 0 && entry->unknown_3924 == 1) {
+  } else if (game::StagesHasNext(&race->stages) && entry->unknown_3924 == 1) {
     page = 3;
   } else {
-    page = g.Call(sub_820FFDB8, &race->stages) != 0 ? 1 : 0;
+    page = game::StagesWord808(&race->stages) != 0 ? 1 : 0;
   }
   ShowAfterRaceMenu(g, m, page, link);
 }
@@ -1276,11 +1288,7 @@ void RaceHudMachineInit(Guest& g, RaceHudMachine* m) {
 using namespace game;
 
 #define SBX_RACE_HUD_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                \
-  if (!SBX_GET(native_race_hud)) {    \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 namespace {
@@ -1290,62 +1298,44 @@ MessageDispatcher* DispatcherArg(PPCContext& ctx) {
 }
 }  // namespace
 
-// RaceHud::UpdateCountdown: r3 the HUD. Called from subtick's wrapper
-// (src/subtick/per_frame_logic.cpp).
-void hooks::NativeRaceHud_UpdateCountdown(PPCContext& ctx, uint8_t* base) {
-  if (!SBX_GET(native_race_hud)) {
-    __imp__sub_82210730(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.fpscr.disableFlushMode();
-  RaceHudUpdateCountdown(g, guest::At<RaceHud>(ctx.r3.u32));
-}
-
 // RaceHud::RunMovie: r3 the HUD, r4 passed to UiMovie::Run (0 advance, else
 // draw only).
-extern "C" REX_FUNC(sub_82211F50) {
+extern "C" GUEST_FUNC(sub_82211F50) {
   SBX_RACE_HUD_FALLBACK(sub_82211F50)
   RaceHudRunMovie(g, guest::At<RaceHud>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceHud::RunTimerMovie: r3 the HUD, r4 as RunMovie's.
-extern "C" REX_FUNC(sub_82210690) {
+extern "C" GUEST_FUNC(sub_82210690) {
   SBX_RACE_HUD_FALLBACK(sub_82210690)
   RunTimerMovie(g, guest::At<RaceHud>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceHud::RunTwoBarsMovie: r3 the HUD, r4 as RunMovie's.
-extern "C" REX_FUNC(sub_822106E0) {
+extern "C" GUEST_FUNC(sub_822106E0) {
   SBX_RACE_HUD_FALLBACK(sub_822106E0)
   RaceHud* hud = guest::At<RaceHud>(ctx.r3.u32);
   if (hud->racers_running != 0) {
-    g.Call(sub_8211E378, hud->racers_movie, ctx.r4.u32);  // UiMovie::Run
+    UiMovieRun(g, At<UiMovie>(hud->racers_movie), ctx.r4.u32);
   } else {
-    g.Call(sub_8211D440, hud->racers_movie);  // UiMovie::Draw
+    UiMovieDraw(g, At<UiMovie>(hud->racers_movie));
   }
-  g.Call(sub_8211D440, hud->movie_636);  // UiMovie::Draw
+  UiMovieDraw(g, At<UiMovie>(hud->movie_636));
 }
 
-// RivalLogo::Draw: r3 the logo.
-void hooks::NativeRaceHud_RivalLogoDraw(PPCContext& ctx, uint8_t* base) {
-  if (!SBX_GET(native_race_hud)) {
-    __imp__sub_8220F7B0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  RivalLogo* logo = At<RivalLogo>(ctx.r3.u32);
+// RivalLogo::Draw
+void game::RivalLogoDraw(Guest& g, RivalLogo* logo) {
   if ((logo->flags & RivalLogo::kShown) == 0) {
     return;
   }
   // The table look-up takes the key by address.
-  guest::StackFrame frame(ctx, 112);
+  guest::StackFrame frame(g.ctx, 112);
   u32_be* key = At<u32_be>(frame.Local(80));
   *key = logo->movie_key;
-  const uint32_t movie = *At<u32_be>(g.Call(sub_8211B5C0, kMovieTable, key));
-  const bool running = g.Call(sub_8211E378, movie, 0u) != 0;  // UiMovie::Run
+  const uint32_t movie = *At<u32_be>(game::FindPair(At<MoviePairs>(kMovieTable), int32_t(*key)));
+  const bool running = UiMovieRun(g, At<UiMovie>(movie), 0u) != 0;
   if (!running) {
-    g.Call(sub_8211E0E0, movie, logo->movie_key);  // UiMovie::FinishNamed
+    UiMovieFinishNamed(g, At<UiMovie>(movie), logo->movie_key);
     logo->flags |= RivalLogo::kFinished;
   }
 }
@@ -1353,7 +1343,7 @@ void hooks::NativeRaceHud_RivalLogoDraw(PPCContext& ctx, uint8_t* base) {
 // --- The machine's handlers: r3 the machine, r4 the dispatcher.
 
 #define SBX_HUD_HANDLER(address, call)        \
-  extern "C" REX_FUNC(sub_##address) {        \
+  extern "C" GUEST_FUNC(sub_##address) {      \
     SBX_RACE_HUD_FALLBACK(sub_##address)      \
     [[maybe_unused]] RaceHudMachine* m = MachineArg(ctx); \
     [[maybe_unused]] MessageDispatcher* d = DispatcherArg(ctx); \
@@ -1408,23 +1398,23 @@ SBX_HUD_HANDLER(8216BA10, (void)m)
 SBX_HUD_HANDLER(8216B118, ShowResults(g, m, ctx.r4.u32))
 
 // RaceHudMachine::IsFirstDay
-extern "C" REX_FUNC(sub_8216B298) {
+extern "C" GUEST_FUNC(sub_8216B298) {
   SBX_RACE_HUD_FALLBACK(sub_8216B298)
   ctx.r3.u64 = IsFirstDay() ? 1 : 0;
 }
 
 // RaceHudMachine::OpponentPrize and ItemBonus: r4 the item.
-extern "C" REX_FUNC(sub_8216A6B8) {
+extern "C" GUEST_FUNC(sub_8216A6B8) {
   SBX_RACE_HUD_FALLBACK(sub_8216A6B8)
   ctx.r3.s64 = OpponentPrize(ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8216A7D0) {
+extern "C" GUEST_FUNC(sub_8216A7D0) {
   SBX_RACE_HUD_FALLBACK(sub_8216A7D0)
   ctx.r3.s64 = ItemBonus(ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8216C590) {
+extern "C" GUEST_FUNC(sub_8216C590) {
   SBX_RACE_HUD_FALLBACK(sub_8216C590)
   RaceHudMachineInit(g, MachineArg(ctx));
 }

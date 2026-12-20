@@ -1,5 +1,5 @@
 // The last library functions the game still ran recompiled with every other
-// setting on (--native_library_leftovers): the C runtime's memcpy (for its
+// setting on: the C runtime's memcpy (for its
 // wrapper, renderer/buffers.cpp), the graphics library's matrix multiply and
 // transpose, the movie library's release call, and the small getters and a
 // destructor the linker shares between the libraries' classes and the game's
@@ -8,7 +8,7 @@
 #include "game/library_leftovers.h"
 
 #include "base/settings.h"
-#include "hooks/native_calls.h"
+#include "game/memory.h"
 
 #include <bit>
 #include <cstring>
@@ -16,9 +16,6 @@
 
 #include <simde/x86/sse4.1.h>
 
-SBX_SETTING_BOOL(native_library_leftovers, true, "Overrides", "System",
-                 "The C runtime's memcpy, the graphics library's matrix multiply and transpose, "
-                 "the heap's failure paths and the last shared getters.");
 SBX_SETTING_BOOL(memcpy_host_copy, true, "Overrides", "System",
                  "The C runtime's memcpy as one host copy where it gives the same bytes "
                  "(ranges that don't overlap, or the destination below the source); off: "
@@ -311,7 +308,7 @@ uint32_t MatrixTranspose(Guest& g, uint32_t out, uint32_t m) {
   return DestinationWord(g);
 }
 
-bool On() { return SBX_GET(native_library_leftovers); }
+bool On() { return true; }
 
 }  // namespace game::library
 
@@ -334,70 +331,55 @@ GUEST_OFFSET(WordAt220Object, word, 220);
 
 }  // namespace
 
-// memcpy (sub_8258CB90), from its wrapper (renderer/buffers.cpp): r3 the
-// destination, r4 the source, r5 the count; r3 given back as it came. The
-// library keeps r3 in the word below the stack pointer and reads it back.
-void hooks::NativeLibrary_Memcpy(PPCContext& ctx, uint8_t* base) {
-  if (!library::On()) {
-    __imp__sub_8258CB90(ctx, base);
-    return;
-  }
-  guest::Guest g(ctx, base);
-  const uint32_t saved = ctx.r1.u32 - 8;
-  *guest::At<guest::be<uint64_t>>(saved) = ctx.r3.u64;
-  library::CopyMemory(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
-  ctx.r3.u64 = *guest::At<guest::be<uint64_t>>(saved);
-}
-
 #define SBX_LIBRARY_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();             \
-  if (!library::On()) {            \
-    __imp__##name(ctx, base);      \
-    return;                        \
-  }                                \
+  GUEST_FUNC_PROLOGUE();           \
   guest::Guest g(ctx, base);
 
 // The graphics library's matrix multiply: r3 = r4 x r5, any alignment.
-extern "C" REX_FUNC(sub_822B36E0) {
+extern "C" GUEST_FUNC(sub_822B36E0) {
   SBX_LIBRARY_FALLBACK(sub_822B36E0)
   ctx.r3.u64 = library::MatrixMultiply(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // The graphics library's transpose: r3 = r4 transposed.
-extern "C" REX_FUNC(sub_822B38C0) {
+extern "C" GUEST_FUNC(sub_822B38C0) {
   SBX_LIBRARY_FALLBACK(sub_822B38C0)
   ctx.r3.u64 = library::MatrixTranspose(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // The movie library's release: its player's slot 2, the call handed on.
-extern "C" REX_FUNC(sub_82465EA8) {
-  SBX_LIBRARY_FALLBACK(sub_82465EA8)
+uint32_t library::ReleaseMoviePlayer(Guest& g, uint32_t player) {
   constexpr uint32_t kReleaseSlot = 2;
-  g.CallVirtual(guest::At<void>(ctx.r3.u32), kReleaseSlot);
+  return g.CallVirtual(guest::At<void>(player), kReleaseSlot);
+}
+extern "C" GUEST_FUNC(sub_82465EA8) {
+  SBX_LIBRARY_FALLBACK(sub_82465EA8)
+  library::ReleaseMoviePlayer(g, ctx.r3.u32);
 }
 
 // The shared getters. The word at +12 (File::Size and XmdFile::Count among
 // its users).
-extern "C" REX_FUNC(sub_822B8A88) {
+uint32_t library::WordAt12(uint32_t object) { return guest::At<WordAt12Object>(object)->word; }
+extern "C" GUEST_FUNC(sub_822B8A88) {
   SBX_LIBRARY_FALLBACK(sub_822B8A88)
-  ctx.r3.u64 = guest::At<WordAt12Object>(ctx.r3.u32)->word;
+  ctx.r3.u64 = library::WordAt12(ctx.r3.u32);
 }
 
 // The word at +220.
-extern "C" REX_FUNC(sub_82473DF0) {
+extern "C" GUEST_FUNC(sub_82473DF0) {
   SBX_LIBRARY_FALLBACK(sub_82473DF0)
   ctx.r3.u64 = guest::At<WordAt220Object>(ctx.r3.u32)->word;
 }
 
 // 2, as a constant answer (a type or kind slot).
-extern "C" REX_FUNC(sub_82432A70) {
+extern "C" GUEST_FUNC(sub_82432A70) {
   SBX_LIBRARY_FALLBACK(sub_82432A70)
   (void)g;
   ctx.r3.u64 = 2;
 }
 
 // 4, as a constant answer.
-extern "C" REX_FUNC(sub_8250D748) {
+extern "C" GUEST_FUNC(sub_8250D748) {
   SBX_LIBRARY_FALLBACK(sub_8250D748)
   (void)g;
   ctx.r3.u64 = 4;
@@ -405,13 +387,13 @@ extern "C" REX_FUNC(sub_8250D748) {
 
 // The deleting destructor of a class with no members of its own (vtable
 // 0x82000AB8): r4 bit 0 frees it. Returns the object.
-extern "C" REX_FUNC(sub_822B2CC0) {
+extern "C" GUEST_FUNC(sub_822B2CC0) {
   SBX_LIBRARY_FALLBACK(sub_822B2CC0)
   constexpr uint32_t kVtable = 0x82000AB8;
   const uint32_t object = ctx.r3.u32;
   *guest::At<u32_be>(object) = kVtable;
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, object);  // operator delete
+    game::memory::OperatorDelete(g, object);  // operator delete
   }
   ctx.r3.u64 = object;
 }

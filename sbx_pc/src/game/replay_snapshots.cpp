@@ -1,19 +1,20 @@
-// Native replay snapshots (--native_replay_snapshots): race state saved and
+// Native replay snapshots: race state saved and
 // restored for the replay. Each save/restore pair is one field copy list run
 // either way (types in game/replay_snapshots.h). The original's memcpys stay
 // guest calls.
 
+#include "game/memory.h"
 #include "game/physics.h"
 #include "game/replay_snapshots.h"
 
 #include "base/settings.h"
 #include "game/race_world.h"
 #include "game/vehicle.h"
+#include "game/vehicle_accessors.h"
+#include "renderer/buffers.h"
 
 #include <cstring>
 
-SBX_SETTING_BOOL(native_replay_snapshots, true, "Overrides", "Race",
-                 "Race snapshots and replay saves.");
 
 namespace {
 using game::RaceReplaySaveStart;
@@ -43,7 +44,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_replay_snapshots); }
 
 // Floats by their bits.
 template <typename T>
@@ -54,7 +54,7 @@ void Copy(T& to, const T& from) {
 // Through the game's memcpy (sub_8258CB90), as the original.
 template <typename T>
 void Memcpy(Guest& g, T& to, const T& from) {
-  g.Call(sub_8258CB90, &to, &from, uint32_t(sizeof(T)));
+  renderer::Memcpy(g, guest::AddressOf(&to), guest::AddressOf(&from), uint32_t(sizeof(T)));
 }
 
 // --- Track positions ---
@@ -362,7 +362,8 @@ void DestroySnapshot(Guest& g, RaceSnapshot& snapshot) {
 
 // RaceSnapshot::Copy
 void CopySnapshot(Guest& g, RaceSnapshot& to, const RaceSnapshot& from) {
-  g.Call(sub_8258CB90, &to, &from, uint32_t(offsetof(RaceSnapshot, unknown_2852)));  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(&to), guest::AddressOf(&from),
+                   uint32_t(offsetof(RaceSnapshot, unknown_2852)));  // memcpy
   to.unknown_2852 = from.unknown_2852;
   for (int i = 0; i < RaceSnapshot::kVehicles; i++) {
     CopyRecord(g, to.records[i], from.records[i]);
@@ -388,12 +389,12 @@ void PlaceRestoredVehicle(Guest& g, Vehicle& vehicle) {
   }
   g.ctx.fpscr.disableFlushMode();
   const uint32_t right_side = vehicle.track_state.across > 0.0f ? 1 : 0;
-  g.Call(sub_820BFF60, &vehicle);  // Vehicle::GetSpeedKmh
-  const double speed = g.ctx.f1.f64;
-  const uint32_t identity = g.Call(sub_820BFFA0, &vehicle);  // Vehicle::Identity
-  g.ctx.f1.f64 = speed;
-  g.ctx.f2.f64 = 0.0;  // No lateral offset.
-  g.Call(sub_820C3418, &vehicle, identity + 4, 0u, right_side, 1u);  // Vehicle::PlaceOnRoute
+  const double speed = double(game::VehicleSpeedKmh(g, &vehicle));  // Vehicle::GetSpeedKmh
+  const uint32_t identity =
+      guest::AddressOf(game::VehicleRoutePosition(&vehicle));  // Vehicle::Identity
+  // No lateral offset.
+  game::PlaceVehicleOnRoute(g, &vehicle, At<game::track_route::Place>(identity + 4), speed, 0.0,
+                            int32_t(right_side), true);  // Vehicle::PlaceOnRoute
 }
 
 
@@ -403,7 +404,7 @@ void DestroyRecordings(Guest& g, InputRecordings& recordings, bool free) {
   DestroySnapshot(g, recordings.end);
   DestroySnapshot(g, recordings.start);
   if (free) {
-    g.Call(sub_8258C868, &recordings);  // operator delete
+    game::memory::OperatorDelete(g, &recordings);  // operator delete
   }
 }
 
@@ -416,7 +417,8 @@ namespace game {
 
 void KeepReplay(Guest& g, Replay& replay, RaceData& race, const InputRecordings& recordings,
                 const SaveData* save, bool previous_stage) {
-  g.Call(sub_8258CB90, replay.race_head, &race.course, uint32_t(sizeof(replay.race_head)));  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(replay.race_head), guest::AddressOf(&race.course),
+                   uint32_t(sizeof(replay.race_head)));  // memcpy
   for (int i = 0; i < 4; i++) {
     replay.racers_counts[i] = race.racers.unknown_444768[i];
   }
@@ -425,7 +427,8 @@ void KeepReplay(Guest& g, Replay& replay, RaceData& race, const InputRecordings&
   for (int i = 0; i < Racers::kRecords; i++) {
     const RacerRecord& record = race.racers.records[i];
     ReplayRacer& racer = replay.racers[i];
-    g.Call(sub_8258CB90, &racer.car, &record.car, uint32_t(sizeof(racer.car)));  // memcpy
+    renderer::Memcpy(g, guest::AddressOf(&racer.car), guest::AddressOf(&record.car),
+                     uint32_t(sizeof(racer.car)));  // memcpy
     racer.start = record.start;
     racer.start_speed = record.start_speed;
     racer.unknown_1896 = record.unknown_3912;
@@ -437,7 +440,8 @@ void KeepReplay(Guest& g, Replay& replay, RaceData& race, const InputRecordings&
   // Last race entry words come from the race data at [0x826B580C]; with no
   // entries the original reads guest address 3916.
   const Stage& stage = race.stages.StageAt(previous_stage ? int32_t(race.stages.unknown_804) - 1 : -1);
-  g.Call(sub_8258CB90, &replay.stage, &stage, uint32_t(sizeof(Stage)));  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(&replay.stage), guest::AddressOf(&stage),
+                   uint32_t(sizeof(Stage)));  // memcpy
   const RaceEntries& entries = At<RaceData>(*At<u32_be>(kRaceDataPointer))->entries;
   const int32_t count = int32_t(entries.unknown_381792);
   const uint32_t entry =
@@ -446,7 +450,8 @@ void KeepReplay(Guest& g, Replay& replay, RaceData& race, const InputRecordings&
   std::memcpy(replay.race_tail, race.unknown_827876, sizeof(replay.race_tail));  // Through race_mode.
 
   CopySnapshot(g, replay.snapshot, recordings.start);
-  g.Call(sub_8258CB90, &replay.inputs, &recordings.players[0], uint32_t(sizeof(InputRecording)));  // memcpy
+  renderer::Memcpy(g, guest::AddressOf(&replay.inputs), guest::AddressOf(&recordings.players[0]),
+                   uint32_t(sizeof(InputRecording)));  // memcpy
 
   replay.course = race.course;
   std::memcpy(&replay.unknown_4, race.unknown_28, 4);
@@ -484,7 +489,7 @@ void ReplayDestroy(Guest& g) {
   const uint32_t address = *At<u32_be>(game::kReplay);
   if (address != 0) {
     DestroySnapshot(g, At<game::Replay>(address)->snapshot);
-    g.Call(sub_8258C868, address);  // operator delete
+    memory::OperatorDelete(g, address);  // operator delete
   }
 }
 
@@ -564,29 +569,25 @@ void RaceReplaySaveStart(Guest& g) {
 }  // namespace game
 
 #define SBX_SNAPSHOTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // r3 snapshot or copy destination, r4 live object or copy source. Copies
 // return the destination; saves/restores don't keep r3 (no caller reads it).
 
 // Record5232::RestoreTrack, SaveTrack: r4 vehicle.
-extern "C" REX_FUNC(sub_82104480) {
+extern "C" GUEST_FUNC(sub_82104480) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104480)
   RestoreTrack(g, *At<TrackSnapshot>(ctx.r3.u32), *At<Vehicle>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821044F0) {
+extern "C" GUEST_FUNC(sub_821044F0) {
   SBX_SNAPSHOTS_FALLBACK(sub_821044F0)
   SaveTrack(g, *At<TrackSnapshot>(ctx.r3.u32), *At<Vehicle>(ctx.r4.u32));
 }
 
 // Record5232::CopyTrack
-extern "C" REX_FUNC(sub_82104560) {
+extern "C" GUEST_FUNC(sub_82104560) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104560)
   const uint32_t to = ctx.r3.u32;
   CopyTrack(g, *At<TrackSnapshot>(to), *At<TrackSnapshot>(ctx.r4.u32));
@@ -594,33 +595,33 @@ extern "C" REX_FUNC(sub_82104560) {
 }
 
 // BodyState::Restore, Save, Copy
-extern "C" REX_FUNC(sub_82103320) {
+extern "C" GUEST_FUNC(sub_82103320) {
   SBX_SNAPSHOTS_FALLBACK(sub_82103320)
   CopyBody(*At<BodyState>(ctx.r4.u32), *At<BodyState>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82103B68) {
+extern "C" GUEST_FUNC(sub_82103B68) {
   SBX_SNAPSHOTS_FALLBACK(sub_82103B68)
   CopyBody(*At<BodyState>(ctx.r3.u32), *At<BodyState>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82103CC8) {
+extern "C" GUEST_FUNC(sub_82103CC8) {
   SBX_SNAPSHOTS_FALLBACK(sub_82103CC8)
   CopyBody(*At<BodyState>(ctx.r3.u32), *At<BodyState>(ctx.r4.u32));
 }
 
 // Member1136::Restore, Save, Copy
-extern "C" REX_FUNC(sub_82102DE8) {
+extern "C" GUEST_FUNC(sub_82102DE8) {
   SBX_SNAPSHOTS_FALLBACK(sub_82102DE8)
   TransferMember(g, *At<Member1136>(ctx.r4.u32), *At<Member1136Snapshot>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82103638) {
+extern "C" GUEST_FUNC(sub_82103638) {
   SBX_SNAPSHOTS_FALLBACK(sub_82103638)
   TransferMember(g, *At<Member1136Snapshot>(ctx.r3.u32), *At<Member1136>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82103E30) {
+extern "C" GUEST_FUNC(sub_82103E30) {
   SBX_SNAPSHOTS_FALLBACK(sub_82103E30)
   const uint32_t to = ctx.r3.u32;
   TransferMember(g, *At<Member1136Snapshot>(to), *At<Member1136Snapshot>(ctx.r4.u32));
@@ -628,55 +629,55 @@ extern "C" REX_FUNC(sub_82103E30) {
 }
 
 // Part464::Restore, Save, Copy
-extern "C" REX_FUNC(sub_82102C30) {
+extern "C" GUEST_FUNC(sub_82102C30) {
   SBX_SNAPSHOTS_FALLBACK(sub_82102C30)
   TransferPart(*At<Part464>(ctx.r4.u32), *At<PartSnapshot>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82103480) {
+extern "C" GUEST_FUNC(sub_82103480) {
   SBX_SNAPSHOTS_FALLBACK(sub_82103480)
   TransferPart(*At<PartSnapshot>(ctx.r3.u32), *At<Part464>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82104330) {
+extern "C" GUEST_FUNC(sub_82104330) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104330)
   CopyPartSnapshot(*At<PartSnapshot>(ctx.r3.u32), *At<PartSnapshot>(ctx.r4.u32));
 }
 
 // Member4080::CopyShapes, Copy
-extern "C" REX_FUNC(sub_821045D0) {
+extern "C" GUEST_FUNC(sub_821045D0) {
   SBX_SNAPSHOTS_FALLBACK(sub_821045D0)
   CopyShapes(*At<PartShapes>(ctx.r3.u32), *At<PartShapes>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82104708) {
+extern "C" GUEST_FUNC(sub_82104708) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104708)
   CopyMember4080(*At<Member4080>(ctx.r3.u32), *At<Member4080>(ctx.r4.u32));
 }
 
 // Member4080::Restore, Save: r4 collision object or 0.
-extern "C" REX_FUNC(sub_82102D20) {
+extern "C" GUEST_FUNC(sub_82102D20) {
   SBX_SNAPSHOTS_FALLBACK(sub_82102D20)
   RestoreMember4080(g, *At<Member4080>(ctx.r3.u32), At<CollisionObject>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82103570) {
+extern "C" GUEST_FUNC(sub_82103570) {
   SBX_SNAPSHOTS_FALLBACK(sub_82103570)
   SaveMember4080(g, *At<Member4080>(ctx.r3.u32), At<CollisionObject>(ctx.r4.u32));
 }
 
 // Record5232::Restore, Save: r4 vehicle. Copy.
-extern "C" REX_FUNC(sub_82104648) {
+extern "C" GUEST_FUNC(sub_82104648) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104648)
   RestoreRecord(g, *At<Record5232>(ctx.r3.u32), *At<Vehicle>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821046A8) {
+extern "C" GUEST_FUNC(sub_821046A8) {
   SBX_SNAPSHOTS_FALLBACK(sub_821046A8)
   SaveRecord(g, *At<Record5232>(ctx.r3.u32), *At<Vehicle>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82104D30) {
+extern "C" GUEST_FUNC(sub_82104D30) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104D30)
   const uint32_t to = ctx.r3.u32;
   CopyRecord(g, *At<Record5232>(to), *At<Record5232>(ctx.r4.u32));
@@ -684,26 +685,32 @@ extern "C" REX_FUNC(sub_82104D30) {
 }
 
 // RaceSnapshot::Save, Destroy, Copy
-extern "C" REX_FUNC(sub_82104C28) {
+extern "C" GUEST_FUNC(sub_82104C28) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104C28)
   SaveSnapshot(g, *At<RaceSnapshot>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821047A0) {
-  SBX_SNAPSHOTS_FALLBACK(sub_821047A0)
-  DestroySnapshot(g, *At<RaceSnapshot>(ctx.r3.u32));
+void game::RaceSnapshotDestroy(Guest& g, RaceSnapshot* snapshot) { DestroySnapshot(g, *snapshot); }
+
+game::RaceSnapshot* game::RaceSnapshotCopy(Guest& g, RaceSnapshot* to, const RaceSnapshot* from) {
+  CopySnapshot(g, *to, *from);
+  return to;
 }
 
-extern "C" REX_FUNC(sub_82105018) {
+extern "C" GUEST_FUNC(sub_821047A0) {
+  SBX_SNAPSHOTS_FALLBACK(sub_821047A0)
+  game::RaceSnapshotDestroy(g, At<RaceSnapshot>(ctx.r3.u32));
+}
+
+extern "C" GUEST_FUNC(sub_82105018) {
   SBX_SNAPSHOTS_FALLBACK(sub_82105018)
-  const uint32_t to = ctx.r3.u32;
-  CopySnapshot(g, *At<RaceSnapshot>(to), *At<RaceSnapshot>(ctx.r4.u32));
-  ctx.r3.u64 = to;
+  ctx.r3.u64 = guest::AddressOf(game::RaceSnapshotCopy(g, At<RaceSnapshot>(ctx.r3.u32),
+                                                       At<RaceSnapshot>(ctx.r4.u32)));
 }
 
 // Replay::Keep: r3 replay, r4 race data, r5 recordings, r6 save or 0,
 // r7 previous stage.
-extern "C" REX_FUNC(sub_821050D8) {
+extern "C" GUEST_FUNC(sub_821050D8) {
   SBX_SNAPSHOTS_FALLBACK(sub_821050D8)
   game::KeepReplay(g, *At<game::Replay>(ctx.r3.u32), *At<game::RaceData>(ctx.r4.u32),
                    *At<InputRecordings>(ctx.r5.u32), ctx.r6.u32 != 0 ? At<game::SaveData>(ctx.r6.u32) : nullptr,
@@ -711,28 +718,28 @@ extern "C" REX_FUNC(sub_821050D8) {
 }
 
 // RaceReplay::SaveStart, SaveEnd, RestoreStart, RestoreEnd
-extern "C" REX_FUNC(sub_82104EB0) {
+extern "C" GUEST_FUNC(sub_82104EB0) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104EB0)
   RaceReplaySaveStart(g);
 }
 
-extern "C" REX_FUNC(sub_82104FD8) {
+extern "C" GUEST_FUNC(sub_82104FD8) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104FD8)
   RaceReplaySaveEnd(g);
 }
 
-extern "C" REX_FUNC(sub_82104868) {
+extern "C" GUEST_FUNC(sub_82104868) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104868)
   RaceReplayRestoreSnapshot(g, &InputRecordings::start, false);
 }
 
-extern "C" REX_FUNC(sub_82104A08) {
+extern "C" GUEST_FUNC(sub_82104A08) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104A08)
   RaceReplayRestoreSnapshot(g, &InputRecordings::end, true);
 }
 
 // InputRecordings::~InputRecordings: r4 bit 0 frees. Returns r3.
-extern "C" REX_FUNC(sub_82104E50) {
+extern "C" GUEST_FUNC(sub_82104E50) {
   SBX_SNAPSHOTS_FALLBACK(sub_82104E50)
   const uint32_t address = ctx.r3.u32;
   DestroyRecordings(g, *At<InputRecordings>(address), (ctx.r4.u32 & 1) != 0);
@@ -740,18 +747,18 @@ extern "C" REX_FUNC(sub_82104E50) {
 }
 
 // InputRecordings::Destroy
-extern "C" REX_FUNC(sub_82105070) {
+extern "C" GUEST_FUNC(sub_82105070) {
   SBX_SNAPSHOTS_FALLBACK(sub_82105070)
   game::InputRecordingsDestroy(g);
 }
 
 // An empty function (no caller found).
-extern "C" REX_FUNC(sub_82105088) {
+extern "C" GUEST_FUNC(sub_82105088) {
   SBX_SNAPSHOTS_FALLBACK(sub_82105088)
 }
 
 // Replay::Destroy
-extern "C" REX_FUNC(sub_82105090) {
+extern "C" GUEST_FUNC(sub_82105090) {
   SBX_SNAPSHOTS_FALLBACK(sub_82105090)
   game::ReplayDestroy(g);
 }

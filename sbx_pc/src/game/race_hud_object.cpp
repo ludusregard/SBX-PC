@@ -1,32 +1,50 @@
-// The race HUD object and the in-race screens' holder (--native_race_hud):
+// The race HUD object and the in-race screens' holder:
 // the holder's set-up and teardown, the HUD's movies, gauges, bars, signs,
 // panels and ticks. The UI movies' calls go to their native C++ where it is
 // declared (FindNode, FinishNamed, LoopNamed, FinishAll), else through their
 // overrides.
 
 #include "base/float_convert.h"
+#include "game/c_runtime.h"
+#include "game/input.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
+#include "game/online_requests.h"
+#include "game/physics.h"
+#include "game/race_camera.h"
+#include "game/race_states.h"
 #include "game/strings.h"
+#include "game/c_runtime.h"
+#include "game/memory.h"
+#include "game/mode_tick.h"
 #include "game/race_hud.h"
 
 #include "base/settings.h"
 #include "game/ai_drivers.h"
+#include "game/course_scenery.h"
 #include "game/data_tables.h"
 #include "game/input.h"
+#include "game/online_requests.h"
+#include "game/physics.h"
+#include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
 #include "game/sound_layer.h"
+#include "game/table_refs.h"
 #include "game/track_zones.h"
 #include "game/ui_movie_text.h"
 #include "game/units.h"
 #include "game/vehicle.h"
+#include "game/vehicle_accessors.h"
+#include "game/xapi.h"
+#include "renderer/buffers.h"
+#include "renderer/resource_hooks.h"
 
 #include <cmath>
 #include <climits>
 #include <utility>
-
-SBX_SETTING_DECLARE(bool, native_race_hud);
 
 namespace game {
 namespace {
@@ -38,7 +56,6 @@ using guest::Guest;
 
 // Read-only image data.
 constexpr uint32_t kTachCurves = 0x8200CEB0;      // Three 112-byte curves.
-constexpr uint32_t kTachFaces = 0x8200D070;       // By car id, 16 bytes: the curve, then a face by stage.
 constexpr uint32_t kBoostCurve = 0x8200D000;      // 112 bytes.
 constexpr uint32_t kSignColors = 0x8200D4F0;      // Two 12-byte colors (red, green, blue).
 constexpr uint32_t kSignPanels = 0x8200D508;      // Per zone: three panels' pictures, -1 none.
@@ -122,11 +139,6 @@ constexpr uint32_t kWarningSound = 10;
 u32_be& Global(uint32_t address) { return *At<u32_be>(address); }
 
 // The image's tables.
-struct TachFaces {
-  u32_be curve;     // Which of the three curves.
-  u32_be faces[3];  // The dial's picture by class.
-};
-GUEST_SIZE(TachFaces, 16);
 struct SignPanels {
   i32_be pictures[3];  // The sign's panels, first to third; -1 none.
 };
@@ -147,13 +159,9 @@ GUEST_SIZE(ProfileName, 32);
 
 // Vehicle::GetSpeedKmh and TachRpm (sub_820BFF60, sub_820BFF78) answer in f1.
 double SpeedKmh(Guest& g, Vehicle* vehicle) {
-  g.Call(sub_820BFF60, vehicle);
-  return g.ctx.f1.f64;
+  return double(game::VehicleSpeedKmh(g, vehicle));
 }
-float TachRpm(Guest& g, Vehicle* vehicle) {
-  g.Call(sub_820BFF78, vehicle);
-  return float(g.ctx.f1.f64);
-}
+float TachRpm(Guest& g, Vehicle* vehicle) { return float(game::VehicleRevs(g, vehicle)); }
 
 using base::TruncateToInt32;
 
@@ -172,7 +180,7 @@ void SetPicture(MovieNode* node, uint32_t picture) {
 }
 // UiMovie::PlayNamed (sub_8211DC88)
 void PlayNamed(Guest& g, uint32_t movie, int32_t named, uint32_t with_next = 0) {
-  g.Call(sub_8211DC88, movie, named, with_next, 0u, 0u, 0u);
+  UiMoviePlayNamed(g, At<UiMovie>(movie), named, with_next, 0u, 0u, 0u);
 }
 void FinishNamed(Guest& g, uint32_t movie, int32_t named) {
   UiMovieFinishNamed(g, MovieAt(movie), named);
@@ -183,22 +191,28 @@ void LoopNamed(uint32_t movie, int32_t named) {
 // UiMovie::Play, Loop and Finish (sub_8211DB38, sub_8211DF98, sub_8211DFF8)
 // on an animation of the movie's root.
 void Play(Guest& g, uint32_t movie, int32_t animation) {
-  g.Call(sub_8211DB38, movie, -1, animation, 0u, 0u, 0u, 0u);
+  UiMoviePlay(g, At<UiMovie>(movie), -1, animation, 0u, 0u, 0u, 0u);
 }
-void Loop(Guest& g, uint32_t movie, int32_t animation) { g.Call(sub_8211DF98, movie, -1, animation); }
+void Loop(Guest& g, uint32_t movie, int32_t animation) {
+  UiMovieLoop(At<UiMovie>(movie), -1, animation);
+}
 void Finish(Guest& g, uint32_t movie, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, -1, animation);
+  UiMovieFinish(g, At<UiMovie>(movie), -1, animation);
 }
 // UiMovie::Run (sub_8211E378): draw_only 1 draws without advancing.
-void Run(Guest& g, uint32_t movie, uint32_t draw_only) { g.Call(sub_8211E378, movie, draw_only); }
+void Run(Guest& g, uint32_t movie, uint32_t draw_only) {
+  UiMovieRun(g, At<UiMovie>(movie), draw_only);
+}
 // UiMovie::SetText and ClearText (sub_8211C3C8, sub_8211C640).
 void SetText(Guest& g, uint32_t movie, int32_t index, uint32_t string) {
-  g.Call(sub_8211C3C8, movie, -1, index, string);
+  UiMovieSetText(g, At<UiMovie>(movie), -1, index, string);
 }
-void ClearText(Guest& g, uint32_t movie, int32_t index) { g.Call(sub_8211C640, movie, -1, index); }
+void ClearText(Guest& g, uint32_t movie, int32_t index) {
+  UiMovieClearText(g, At<UiMovie>(movie), -1, index);
+}
 // UiMovie::SetChildNameText (sub_8211DAF0) with player 0's name.
 void SetPlayerName(Guest& g, uint32_t movie, int32_t index) {
-  g.Call(sub_8211DAF0, movie, -1, index, &SaveDataOf(0)->unknown_8);
+  UiMovieSetChildNameText(g, At<UiMovie>(movie), -1, index, AddressOf(&SaveDataOf(0)->unknown_8));
 }
 // UiMovies::Find (sub_8211B5C0)
 uint32_t MovieById(int32_t id) { return *At<u32_be>(FindPair(At<MoviePairs>(kUiMovieTable), id)); }
@@ -213,7 +227,7 @@ RaceData* Race() { return At<RaceData>(Global(kRaceDataPointer)); }
 uint32_t ZoneOwner() { return Global(kTrackZones); }
 
 // TrackZones::IsInside (sub_822891B8)
-bool ZoneInside(Guest& g, int32_t zone) { return g.Call(sub_822891B8, ZoneOwner(), zone) != 0; }
+bool ZoneInside(Guest& g, int32_t zone) { return game::TrackZonesIsInside(g, guest::At<game::TrackZones>(ZoneOwner()), zone) != 0; }
 
 // Whether the AudioManager is playing a cue of bank 0 (slot 14 takes both by
 // address, on the guest stack).
@@ -227,7 +241,7 @@ bool CuePlaying(Guest& g, uint32_t cue) {
   return (g.CallVirtual(manager, AudioManagerSlots::kIsCuePlaying, bank_word, cue_word) & 0xFF) != 0;
 }
 // MenuSound::Play (sub_82110318)
-void PlaySound(Guest& g, uint32_t cue) { g.Call(sub_82110318, cue); }
+void PlaySound(Guest& g, uint32_t cue) { PlayMenuCue(g, cue); }
 
 // The digits of `value` on a group's children (the last child the ones);
 // leading zeros show nothing (0). `offset` is added to each digit.
@@ -314,7 +328,7 @@ void SetArrow(MovieNode* arrow, MovieNode* highlight, bool second) {
 // --- Time words (LapRecord)
 
 // Time::Clamp (sub_820FF8E0)
-uint32_t ClampTime(Guest& g, uint32_t time) { return g.Call(sub_820FF8E0, time); }
+uint32_t ClampTime(Guest& g, uint32_t time) { return game::TimeClamp(time); }
 
 // LapRecord::Sum (sub_820FF620): its times, each clamped.
 uint32_t LapSum(Guest& g, const LapRecord* lap) {
@@ -328,7 +342,7 @@ uint32_t LapSum(Guest& g, const LapRecord* lap) {
 // LapRecord::Clear (sub_820FF6F0): 15 times of 10:00.000, the best
 // -9:59.999 and 99 hits.
 void LapClear(Guest& g, LapRecord* lap) {
-  g.Call(sub_8258C950, lap, 0u, 64u);  // memset
+  game::crt::FillMemory(guest::AddressOf(lap), 0u, 64u);  // memset
   lap->count = 0;
   lap->unknown_64 = 0;
   lap->car_hits = 0;
@@ -449,7 +463,7 @@ bool RaceHudTouching(Guest& g, uint32_t player) {
   if (object == nullptr) {
     return false;
   }
-  return g.Call(sub_820B7B30, object, kWallContacts) != 0;  // CollisionObject::FirstContact
+  return CollisionObjectFirstContact(object, kWallContacts) != nullptr;  // CollisionObject::FirstContact
 }
 
 // --- Set-up
@@ -487,9 +501,9 @@ void RaceHudClearWarning(RaceHud* hud) { hud->warning = 0; }
 // then the car's from there into the HUD's curve.
 void CopyTachCurve(Guest& g, uint32_t frame_copies, uint32_t curves, HudCurve* to, uint32_t curve) {
   for (uint32_t i = 0; i < 3; i++) {
-    g.Call(sub_8258CB90, frame_copies + 112 * i, curves + 112 * i, 112u);  // memcpy
+    renderer::Memcpy(g, frame_copies + 112 * i, curves + 112 * i, 112u);  // memcpy
   }
-  g.Call(sub_8258CB90, to, frame_copies + 112 * curve, 112u);  // memcpy
+  renderer::Memcpy(g, AddressOf(to), frame_copies + 112 * curve, 112u);  // memcpy
 }
 
 // The tachometer's curve and face by the player's car and engine stage, and
@@ -499,12 +513,12 @@ void RaceHudSetUpGauges(Guest& g, RaceHud* hud) {
   const Car& car = Race()->racers.records[hud->player].car;
   const int32_t stage = car.setup.engine_stage;
   const uint32_t kind = stage < 3 ? 0 : stage < 7 ? 1 : 2;
-  const TachFaces* faces = Element<TachFaces>(kTachFaces, car.car_id);
+  const TachFaces* faces = &tables::kTachFaces[car.car_id];
   const uint32_t face = faces->faces[kind];
   CopyTachCurve(g, frame.Local(80), kTachCurves, &hud->tach_curve, faces->curve);
   HudCurveEval(&hud->tach_curve, 0.0f);
   SetPicture(Node(hud->dashboard_movie, 0, 8), face);
-  g.Call(sub_8258CB90, &hud->boost_curve, kBoostCurve, 112u);  // memcpy
+  renderer::Memcpy(g, AddressOf(&hud->boost_curve), kBoostCurve, 112u);  // memcpy
   HudCurveEval(&hud->boost_curve, 0.0f);
 }
 
@@ -579,9 +593,9 @@ void RaceHudSetUpExtraGauges(RaceHud* hud) {
 // dashboard's texture 56 (the one swapped out put back first).
 void RaceHudSetUpMirror(Guest& g, RaceHud* hud) {
   if (hud->mirror_texture != 0) {
-    g.Call(sub_8211AD60, hud->dashboard_movie, kMirrorTexture, hud->mirror_texture);  // UiMovie::SwapTexture
+    UiMovieSwapTexture(At<UiMovie>(hud->dashboard_movie), kMirrorTexture, hud->mirror_texture);  // UiMovie::SwapTexture
   }
-  hud->mirror_target = g.Call(sub_8209F8A0, kMirrorTarget);  // CameraPasses::RenderTarget
+  hud->mirror_target = game::CameraPassesRenderTarget(kMirrorTarget);  // CameraPasses::RenderTarget
   struct LevelDesc {
     uint8_t unknown_0[24];
     u32_be width;
@@ -589,11 +603,13 @@ void RaceHudSetUpMirror(Guest& g, RaceHud* hud) {
   };
   guest::StackFrame frame(g.ctx, 144);
   LevelDesc* desc = At<LevelDesc>(frame.Local(80));
-  g.Call(sub_822A3160, hud->mirror_target, 0u, desc);  // Texture::GetLevelDesc
+  renderer::device::GetTextureLevelDesc(
+      At<renderer::device::TextureHeader>(hud->mirror_target), 0u,
+      reinterpret_cast<renderer::device::SurfaceDescription*>(desc));  // Texture::GetLevelDesc
   hud->mirror_width = desc->width;
   hud->mirror_height = desc->height;
   hud->mirror_texture =
-      g.Call(sub_8211AD60, hud->dashboard_movie, kMirrorTexture, &hud->mirror_target);
+      UiMovieSwapTexture(At<UiMovie>(hud->dashboard_movie), kMirrorTexture, AddressOf(&hud->mirror_target));
 }
 
 // The HUD options from player 0's save data, and the nodes they show.
@@ -624,11 +640,11 @@ void RaceHudSetUpSigns(Guest& g, RaceHud* hud) {
   for (uint32_t i = 0; i < 24; i++) {
     *Element<u32_be>(tables, i) = uint32_t(int32_t(kCourseSignFlags) + kCourseSignTables[i]);
   }
-  const int32_t layout = int32_t(g.Call(sub_8228C7F0));  // Race::CourseLayout
+  const int32_t layout = int32_t(RaceCourseLayout(g));  // Race::CourseLayout
   hud->sign_flags =
       layout == -1 ? uint32_t(int32_t(kCourseSignFlags) + kCourseSignTables[kNoLayoutTable])
                    : uint32_t(*Element<u32_be>(tables, uint32_t(layout)));
-  g.Call(sub_8228BB70);  // TrackZones::Create
+  game::TrackZonesCreate(g);  // TrackZones::Create
   hud->sign_zone = -1;
   hud->place_zone = -1;
   hud->signs_on = 1;
@@ -639,14 +655,14 @@ void RaceHudTearDown(Guest& g, RaceHud* hud) {
   if (hud->mirror_texture == 0) {
     return;
   }
-  g.Call(sub_8211AD60, hud->dashboard_movie, kMirrorTexture, hud->mirror_texture);  // UiMovie::SwapTexture
+  UiMovieSwapTexture(At<UiMovie>(hud->dashboard_movie), kMirrorTexture, hud->mirror_texture);  // UiMovie::SwapTexture
 }
 
 // --- Movies
 
 void RaceHudStartCountdown(Guest& g, RaceHud* hud) {
   hud->counting_down = 1;
-  g.Call(sub_8211DB38, hud->countdown_movie, -1, 0u, 0u, 0u, 0u, 0u);  // UiMovie::Play
+  UiMoviePlay(g, At<UiMovie>(hud->countdown_movie), -1, 0u, 0u, 0u, 0u, 0u);
 }
 
 void RaceHudStopCountdown(Guest& g, RaceHud* hud) {
@@ -676,7 +692,7 @@ void RaceHudDraw(Guest& g, RaceHud* hud) {
   if (hud->mirror_shown == 0 || hud->show_mirror == 0) {
     return;
   }
-  g.Call(sub_8211C0B8, Node(hud->dashboard_movie, -1, 19));  // RaceHud::DrawMirror
+  UiMovieDrawMirror(g, reinterpret_cast<MoviePrimitive*>(Node(hud->dashboard_movie, -1, 19)));
 }
 
 // The wrong way warning: its sound unless it's already playing.
@@ -703,7 +719,7 @@ void RaceHudRunItem(Guest& g, RaceHud* hud) {
     return;
   }
   Run(g, hud->racers_movie, 0);
-  g.Call(sub_821611F0, 200u, 500u, 0u, kItemDebugText, hud->item);
+  game::crt::EmptyFunction();
 }
 
 // RaceHud::ShowItem (sub_822113A0): -1 shows the racers' pictures and texts,
@@ -731,7 +747,7 @@ static void ShowItem(Guest& g, RaceHud* hud, int32_t item) {
   name->visible = 1;
   Node(movie, -1, 5)->visible = 1;
   picture->visible = 1;
-  g.Call(sub_8211C9B0, movie, name, uint32_t(item) + kItemNames);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, At<UiMovie>(movie), name, uint32_t(item) + kItemNames);
   SetPicture(picture, ItemPicture(item));
 }
 
@@ -1001,7 +1017,7 @@ static void UpdateSigns(Guest& g, RaceHud* hud, uint32_t highlight) {
   if (course == 8 || course == 9 || course == 10) {
     return;
   }
-  g.Call(sub_82289118, ZoneOwner());  // TrackZones::Update
+  game::TrackZonesUpdate(g, guest::At<game::TrackZones>(ZoneOwner()));  // TrackZones::Update
   UpdateSign(g, hud, highlight);
   UpdatePlaceName(g, hud);
 }
@@ -1175,13 +1191,13 @@ static void ShowLinkCounts(RaceHud* hud) {
 // A name converted to multibyte (WideCharToMultiByte, sub_82294168) into a
 // 256-byte guest buffer.
 static uint32_t ConvertName(Guest& g, uint32_t name, uint32_t buffer) {
-  g.Call(sub_82294168, 0u, 0u, name, -1, buffer, 256u, 0u, 0u);
+  game::xapi::WideCharToMultiByte(g, 0u, name, -1, buffer, 256u, nullptr);
   return buffer;
 }
 
 // RaceHud::PlayerName (sub_822117D8): the signed-in profile's name.
 static uint32_t PlayerName(Guest& g, uint32_t buffer) {
-  const uint32_t profile = g.Call(sub_8209F750, 0u);
+  const uint32_t profile = uint32_t(game::PlayersSignedInSlot(0));
   return ConvertName(g, AddressOf(Element<ProfileName>(kPlayerNames, profile)->name), buffer);
 }
 
@@ -1278,7 +1294,7 @@ void SetUpSplits(Guest& g, RaceHud* hud) {
   Stages* stages = &Race()->stages;
   UiMovieFinishAll(g, MovieAt(hud->splits_movie));
   if (stages->course.unknown_48 != 0) {
-    g.Call(sub_8258CB90, &hud->best_lap, &stages->course.block, 76u);  // memcpy
+    renderer::Memcpy(g, AddressOf(&hud->best_lap), AddressOf(&stages->course.block), 76u);  // memcpy
   } else {
     LapClear(g, &hud->best_lap);
   }
@@ -1306,7 +1322,7 @@ void SetUpTwoBars(Guest& g, RaceHud* hud) {
   for (int32_t i = 0; i < 2; i++) {
     MovieGroup* racer = Group(movie, -1, i + 1);
     const uint32_t name = i == 0 ? PlayerName(g, buffer) : LinkPlayerName(g, buffer);
-    g.Call(sub_8211C498, movie, -1, racer->first_child + 5, name);  // UiMovie::SetCharText
+    UiMovieSetCharText(g, At<UiMovie>(movie), -1, racer->first_child + 5, name);
     uint32_t player = hud->player;
     if (i != 0) {
       player ^= 1;
@@ -1390,7 +1406,7 @@ static void TickSplits(Guest& g, RaceHud* hud) {
   ShowSplits(g, hud, &result->laps[result->lap]);
   // The original copies the entry's result to its frame and reads it there.
   const uint32_t copy = frame.Local(96);
-  g.Call(sub_8258CB90, copy, &hud->entry->parts[0], 972u);  // memcpy
+  renderer::Memcpy(g, copy, AddressOf(&hud->entry->parts[0]), 972u);  // memcpy
   const RaceEntryPart& part = *At<RaceEntryPart>(copy);
   Stages* stages = &Race()->stages;
   if (hud->split_counting == 1) {
@@ -1487,7 +1503,7 @@ void RaceHudTickPanel(Guest& g, RaceHud* hud) {
     default:
       break;
   }
-  UpdateRecordingFull(g, hud, g.Call(sub_82102AF0, 0u));  // InputRecording::HasRoom
+  UpdateRecordingFull(g, hud, game::RecordingHasRoom(0u) ? 1 : 0);  // InputRecording::HasRoom
 }
 
 // The dashboard from the player's car: speed, extra gauges, gear, needles,
@@ -1565,7 +1581,6 @@ namespace {
 constexpr int32_t kAltHudMovie = 22;
 constexpr int32_t kAltGauges = 7;  // The gauges' sub-scene.
 constexpr uint32_t kAltTachCurves = 0x8200F9E0;  // Three 112-byte curves.
-constexpr uint32_t kAltTachFaces = 0x8200FBA0;   // By car id, 16 bytes: the curve, then a face by class.
 constexpr uint32_t kAltBoostCurve = 0x8200FB30;
 constexpr float kPowerClass1 = 1.3f;    // 0x820029D0
 constexpr float kPowerClass2 = 1.6f;    // 0x82002C20
@@ -1580,14 +1595,18 @@ constexpr uint32_t kPadPressedSlot = 10;
 
 uint32_t AltMovie() { return MovieById(kAltHudMovie); }
 
+}  // namespace
+
 // MenuList::Release (sub_82209958): its enabled flags freed.
-void ReleaseMenuList(Guest& g, MenuList* list) {
+void game::ReleaseMenuList(Guest& g, MenuList* list) {
   if (list->enabled == 0) {
     return;
   }
-  g.Call(sub_82292D70, list->enabled, 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, list->enabled, 0u, kMemRelease);  // VirtualFree
   list->enabled = 0;
 }
+
+namespace {
 
 // MenuList::PressedX (sub_82209C98): the list's player pressed X while the
 // list isn't busy.
@@ -1612,10 +1631,11 @@ bool MenuListPressedX(Guest& g, MenuList* list) {
 // on the guest stack for the recompiled callees.
 uint32_t PowerClass(Guest& g, uint32_t record) {
   guest::StackFrame frame(g.ctx, 3040);
-  const uint32_t spec = g.Call(sub_820C4360, record);  // Car::Spec
-  g.Call(sub_820AEE68, frame.Local(1152));             // CarData::CarData
-  g.Call(sub_820CD368, record, frame.Local(1152));     // CarData::FromRecord
-  g.Call(sub_820CE598, frame.Local(80), frame.Local(2420));  // PowerCurve::Build
+  const uint32_t spec = AddressOf(game::CarSpecSheet(At<game::Car>(record)));  // Car::Spec
+  CarDataConstruct(g, At<CarData>(frame.Local(1152)));             // CarData::CarData
+  game::SetUpCarData(g, At<game::CarData>(frame.Local(1152)), At<game::Car>(record));  // CarData::FromRecord
+  PowerCurveForEngine(g, At<PowerCurve>(frame.Local(80)),
+                      At<guest::f32_be>(frame.Local(2420)));  // PowerCurve::Build
   const float stock = At<f32_be>(spec)[3];
   const float power = *At<f32_be>(frame.Local(1136));
   if (power < stock * kPowerClass1) {
@@ -1632,12 +1652,12 @@ void AltSetUpGauges(Guest& g, AltHudSlot* slot) {
   RacerRecord* record = &Race()->racers.records[slot->hud->player];
   const uint32_t car_id = record->car.car_id;
   const uint32_t kind = PowerClass(g, AddressOf(record));
-  const TachFaces* faces = Element<TachFaces>(kAltTachFaces, car_id);
+  const TachFaces* faces = &tables::kAltTachFaces[car_id];
   const uint32_t face = faces->faces[kind];
   CopyTachCurve(g, frame.Local(96), kAltTachCurves, &slot->hud->tach_curve, faces->curve);
   HudCurveEval(&slot->hud->tach_curve, 0.0f);
   SetPicture(Node(movie, kAltGauges, 8), face);
-  g.Call(sub_8258CB90, &slot->hud->boost_curve, kAltBoostCurve, 112u);  // memcpy
+  renderer::Memcpy(g, AddressOf(&slot->hud->boost_curve), kAltBoostCurve, 112u);  // memcpy
   HudCurveEval(&slot->hud->boost_curve, 0.0f);
 }
 
@@ -1750,35 +1770,33 @@ bool AltHudTick(Guest& g, AltHudSlot* slot) {
 
 void AltHudDestroy(Guest& g, AltHudSlot* slot) {
   ReleaseMenuList(g, reinterpret_cast<MenuList*>(guest::Host(slot->menu.address)));
-  g.Call(sub_8258C868, slot->hud);  // operator delete
+  memory::OperatorDelete(g, slot->hud);  // operator delete
   MenuList* menu = slot->menu;
   if (menu == nullptr) {
     return;
   }
   ReleaseMenuList(g, menu);
-  g.Call(sub_8258C868, menu);  // operator delete
+  memory::OperatorDelete(g, menu);  // operator delete
 }
 
 // RaceScreens::MakeAltHud (sub_82214818): the HUD cleared, its menu list
 // toggling it.
 void MakeAltHud(Guest& g, AltHudSlot* slot) {
-  const uint32_t hud = g.Call(sub_8258C000, 264u);  // operator new
+  const uint32_t hud = memory::OperatorNew(g, 264u);  // operator new
   if (hud != 0) {
-    g.Call(sub_8258C950, hud, 0u, 264u);  // memset
+    game::crt::FillMemory(hud, 0u, 264u);  // memset
   }
   slot->hud.address = hud;
-  const uint32_t menu = g.Call(sub_8258C000, 72u);  // operator new
+  const uint32_t menu = memory::OperatorNew(g, 72u);  // operator new
   if (menu != 0) {
     At<MenuList>(menu)->enabled = 0;
     At<MenuList>(menu)->unknown_60 = 0;
   }
   slot->menu.address = menu;
-  // MenuList::Init: one entry, one shown, text ids 154, 153, 155, 156 and,
-  // on the stack, 159 and 158.
+  // MenuList::Init: one entry, one shown, text ids 154, 153, 155, 156, 159
+  // and 158, on the original's frame.
   guest::StackFrame frame(g.ctx, 128);
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, menu, 1u, 1u, 0u, 154u, 153u, 155u, 156u);
+  InitMenuList(g, At<MenuList>(menu), 1u, 1u, 0u, {154u, 153u, 155u, 156u, 159, 158});
   AltHud* made = reinterpret_cast<AltHud*>(guest::Host(slot->hud.address));
   made->shown = 0;
   made->view = 0;
@@ -1801,7 +1819,6 @@ namespace {
 constexpr int32_t kSplitMovie = 15;
 constexpr int32_t kSplitCountdownMovie = 16;
 constexpr uint32_t kSplitTachCurves = 0x8200F408;  // Three 112-byte curves.
-constexpr uint32_t kSplitTachFaces = 0x8200F558;
 constexpr int32_t kPlayerScenes[2] = {2, 3};     // Each player's dashboard sub-scene.
 constexpr int32_t kBarNodes[2] = {7, 8};         // Each player's bar group.
 constexpr int32_t kPlaceNodes[2] = {11, 14};
@@ -1972,7 +1989,7 @@ void SplitHudSetUpGauges(Guest& g, SplitHud* hud, int32_t player, RacerRecord* r
   const uint32_t movie = SplitMovie();
   const uint32_t car_id = record->car.car_id;
   const uint32_t kind = PowerClass(g, AddressOf(record));
-  const TachFaces* faces = Element<TachFaces>(kSplitTachFaces, car_id);
+  const TachFaces* faces = &tables::kSplitTachFaces[car_id];
   const uint32_t face = faces->faces[kind];
   HudCurve* curve = &hud->players[player].tach_curve;
   CopyTachCurve(g, frame.Local(96), kSplitTachCurves, curve, faces->curve);
@@ -2040,8 +2057,8 @@ void SplitHudRun(Guest& g, uint32_t draw_only) { Run(g, SplitMovie(), draw_only)
 // The countdown movie: its sounds by the animation's frame.
 void SplitHudRunCountdown(Guest& g, SplitHud* hud, uint32_t draw_only) {
   const uint32_t movie = MovieById(kSplitCountdownMovie);
-  hud->counting_down = g.Call(sub_8211E378, movie, draw_only);  // UiMovie::Run
-  g.Call(sub_8211BCE8, movie, 0u);  // UiMovie::NamedAnimationTime
+  hud->counting_down = UiMovieRun(g, At<UiMovie>(movie), draw_only);
+  g.ctx.f1.f64 = UiMovieNamedAnimationTime(At<UiMovie>(movie), 0u);  // UiMovie::NamedAnimationTime
   const int32_t frame = TruncateToInt32(g.ctx.f1.f64);
   if (frame == 60 || frame == 120 || frame == 180) {
     PlaySound(g, kCountdownSound);
@@ -2064,12 +2081,12 @@ uint32_t MovieMask(uint32_t kind) {
 
 // RaceScreens::Init (sub_8220FB28)
 void InitScreens(Guest& g, RaceScreens* screens, uint32_t kind) {
-  g.Call(sub_8211AED0);  // UiMovies::Begin
+  ResetUiMovies(g);  // UiMovies::Begin
   game::StringsLoad(g, At<game::StringTable>(Global(kStringTable)), kRaceStrings);  // Strings::Load
   const uint32_t mask = MovieMask(kind);
   for (int i = 0; i < kRaceMovies; i++) {
     if ((mask >> i) & 1) {
-      g.Call(sub_8211E9C8, uint32_t(i), *Element<u32_be>(kMovieAssets, i));  // UiMovies::Open
+      UiMoviesOpen(g, uint32_t(i), *Element<u32_be>(kMovieAssets, i));
     }
   }
   screens->pause_menu = Global(kPauseMenu);
@@ -2088,43 +2105,43 @@ void InitScreens(Guest& g, RaceScreens* screens, uint32_t kind) {
 void DestructScreens(Guest& g, RaceScreens* screens) {
   RaceHudTearDown(g, &screens->hud);
   AltHudDestroy(g, &screens->alt_hud);
-  g.Call(sub_8210A668, Global(kStringTable), kRaceStrings);  // Strings::Release
-  g.Call(sub_8211E530);  // UiMovies::End
+  game::StringsRelease(g, At<game::StringTable>(Global(kStringTable)), kRaceStrings);  // Strings::Release
+  UiMoviesDeleteAll(g);  // UiMovies::End
 }
 
 }  // namespace
 
 // RaceScreens::Create (sub_8220FCC8): the holder and the other in-race screens.
 void RaceScreensCreate(Guest& g, uint32_t kind) {
-  Global(kRaceScreens) = g.Call(sub_82292DD8, 0u, 1040u, kMemCommit, kPageReadWrite);  // VirtualAlloc
-  g.Call(sub_8220B520);  // PauseMenu::Create
-  g.Call(sub_8220E5F0);
-  g.Call(sub_82218E98);
-  g.Call(sub_82216E08);
-  g.Call(sub_8221CF18);
-  g.Call(sub_8221D5B8);
-  g.Call(sub_82215A68);
-  g.Call(sub_82219A78);
+  Global(kRaceScreens) = memory::AllocateVirtual(g, 0u, 1040u, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  game::PauseMenuCreate(g);  // PauseMenu::Create
+  game::SplitPauseCreate(g);
+  AfterRaceMenuCreate(g);
+  game::CareerResultsCreate(g);
+  game::RaceResultsCreate(g);
+  game::SplitResultsCreate(g);
+  RaceDialogCreate(g);
+  game::Kind6MenuCreate(g);
   InitScreens(g, At<RaceScreens>(Global(kRaceScreens)), kind);
 }
 
 // RaceScreens::Destroy (sub_8220FAA0)
 void RaceScreensDestroy(Guest& g) {
-  g.Call(sub_8220A260);  // PauseMenu::Destroy
-  g.Call(sub_8220D9D0);
-  g.Call(sub_82218090);
-  g.Call(sub_82216E40);
-  g.Call(sub_8221CF50);
-  g.Call(sub_8221D5F0);
-  g.Call(sub_822159C8);
-  g.Call(sub_82219AD8);
+  game::PauseMenuDestroy(g);  // PauseMenu::Destroy
+  game::SplitPauseDestroy(g);
+  AfterRaceMenuDestroy(g);
+  game::CareerResultsDestroy(g);
+  game::RaceResultsDestroy(g);
+  game::SplitResultsDestroy(g);
+  RaceDialogDestroy(g);
+  game::Kind6MenuDestroy(g);
   // Its own teardown runs on address 0 too, as the original's does.
   DestructScreens(g, reinterpret_cast<RaceScreens*>(guest::Host(Global(kRaceScreens))));
   if (Global(kRaceScreens) == 0) {
-    g.Call(sub_82293CB8, kFinalizeError);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, kFinalizeError);  // OutputDebugStringA
     return;
   }
-  g.Call(sub_82292D70, Global(kRaceScreens), 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, Global(kRaceScreens), 0u, kMemRelease);  // VirtualFree
   Global(kRaceScreens) = 0;
 }
 
@@ -2133,11 +2150,7 @@ void RaceScreensDestroy(Guest& g) {
 using namespace game;
 
 #define SBX_RACE_HUD_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                \
-  if (!SBX_GET(native_race_hud)) {    \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 namespace {
@@ -2146,196 +2159,196 @@ RaceHud* HudArg(PPCContext& ctx) { return guest::At<RaceHud>(ctx.r3.u32); }
 
 // --- Adapters: r3 the HUD unless said.
 
-extern "C" REX_FUNC(sub_8220FEA0) {
+extern "C" GUEST_FUNC(sub_8220FEA0) {
   SBX_RACE_HUD_FALLBACK(sub_8220FEA0)
   HudCurveEval(guest::At<HudCurve>(ctx.r3.u32), float(ctx.f1.f64));
 }
 
 // HudBar::Step: r4 the target.
-extern "C" REX_FUNC(sub_8220FD40) {
+extern "C" GUEST_FUNC(sub_8220FD40) {
   SBX_RACE_HUD_FALLBACK(sub_8220FD40)
   HudBarStep(guest::At<HudBar>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8220FE88) {
+extern "C" GUEST_FUNC(sub_8220FE88) {
   SBX_RACE_HUD_FALLBACK(sub_8220FE88)
   HudBarSnap(guest::At<HudBar>(ctx.r3.u32));
 }
 
 // PowInt: f1 to the integer power r4.
-extern "C" REX_FUNC(sub_822119A8) {
+extern "C" GUEST_FUNC(sub_822119A8) {
   SBX_RACE_HUD_FALLBACK(sub_822119A8)
   ctx.f1.f64 = PowInt(ctx.f1.f64, ctx.r4.s32);
 }
 
 // RaceHud::Touching: r4 the player.
-extern "C" REX_FUNC(sub_82213608) {
+extern "C" GUEST_FUNC(sub_82213608) {
   SBX_RACE_HUD_FALLBACK(sub_82213608)
   ctx.r3.u64 = RaceHudTouching(g, ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82212FB8) {
+extern "C" GUEST_FUNC(sub_82212FB8) {
   SBX_RACE_HUD_FALLBACK(sub_82212FB8)
   RaceHudInit(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_8220FF48) {
+extern "C" GUEST_FUNC(sub_8220FF48) {
   SBX_RACE_HUD_FALLBACK(sub_8220FF48)
   RaceHudReset(HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210418) {
+extern "C" GUEST_FUNC(sub_82210418) {
   SBX_RACE_HUD_FALLBACK(sub_82210418)
   RaceHudSetPlayer(g, HudArg(ctx), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82210028) {
+extern "C" GUEST_FUNC(sub_82210028) {
   SBX_RACE_HUD_FALLBACK(sub_82210028)
   RaceHudClearWarning(HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822119F8) {
+extern "C" GUEST_FUNC(sub_822119F8) {
   SBX_RACE_HUD_FALLBACK(sub_822119F8)
   RaceHudSetUpGauges(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822103F0) {
+extern "C" GUEST_FUNC(sub_822103F0) {
   SBX_RACE_HUD_FALLBACK(sub_822103F0)
   RaceHudResetNitrous(HudArg(ctx));
 }
 
 // RaceHud::ShowGauge: r4 the slot, r5 shown.
-extern "C" REX_FUNC(sub_82210A90) {
+extern "C" GUEST_FUNC(sub_82210A90) {
   SBX_RACE_HUD_FALLBACK(sub_82210A90)
   ShowGauge(HudArg(ctx)->dashboard_movie, 0, ctx.r4.s32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82211B18) {
+extern "C" GUEST_FUNC(sub_82211B18) {
   SBX_RACE_HUD_FALLBACK(sub_82211B18)
   RaceHudSetUpExtraGauges(HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82211318) {
+extern "C" GUEST_FUNC(sub_82211318) {
   SBX_RACE_HUD_FALLBACK(sub_82211318)
   RaceHudSetUpMirror(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822104F0) {
+extern "C" GUEST_FUNC(sub_822104F0) {
   SBX_RACE_HUD_FALLBACK(sub_822104F0)
   RaceHudApplyOptions(HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210038) {
+extern "C" GUEST_FUNC(sub_82210038) {
   SBX_RACE_HUD_FALLBACK(sub_82210038)
   RaceHudSetUpSigns(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82211F08) {
+extern "C" GUEST_FUNC(sub_82211F08) {
   SBX_RACE_HUD_FALLBACK(sub_82211F08)
   RaceHudTearDown(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_8220FFF8) {
+extern "C" GUEST_FUNC(sub_8220FFF8) {
   SBX_RACE_HUD_FALLBACK(sub_8220FFF8)
   RaceHudStartCountdown(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210610) {
+extern "C" GUEST_FUNC(sub_82210610) {
   SBX_RACE_HUD_FALLBACK(sub_82210610)
   RaceHudStopCountdown(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822107C0) {
+extern "C" GUEST_FUNC(sub_822107C0) {
   SBX_RACE_HUD_FALLBACK(sub_822107C0)
   RaceHudRunCountdown(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822104A0) {
+extern "C" GUEST_FUNC(sub_822104A0) {
   SBX_RACE_HUD_FALLBACK(sub_822104A0)
   RaceHudStartIntro(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210600) {
+extern "C" GUEST_FUNC(sub_82210600) {
   SBX_RACE_HUD_FALLBACK(sub_82210600)
   RaceHudFinishIntro(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210880) {
+extern "C" GUEST_FUNC(sub_82210880) {
   SBX_RACE_HUD_FALLBACK(sub_82210880)
   RaceHudRunIntro(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210450) {
+extern "C" GUEST_FUNC(sub_82210450) {
   SBX_RACE_HUD_FALLBACK(sub_82210450)
   RaceHudStartMovie2(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822105F0) {
+extern "C" GUEST_FUNC(sub_822105F0) {
   SBX_RACE_HUD_FALLBACK(sub_822105F0)
   RaceHudFinishMovie2(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210870) {
+extern "C" GUEST_FUNC(sub_82210870) {
   SBX_RACE_HUD_FALLBACK(sub_82210870)
   RaceHudRunMovie2(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210630) {
+extern "C" GUEST_FUNC(sub_82210630) {
   SBX_RACE_HUD_FALLBACK(sub_82210630)
   RaceHudDraw(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822107D0) {
+extern "C" GUEST_FUNC(sub_822107D0) {
   SBX_RACE_HUD_FALLBACK(sub_822107D0)
   RaceHudRunWarning(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210850) {
+extern "C" GUEST_FUNC(sub_82210850) {
   SBX_RACE_HUD_FALLBACK(sub_82210850)
   RaceHudDrawWarning(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210890) {
+extern "C" GUEST_FUNC(sub_82210890) {
   SBX_RACE_HUD_FALLBACK(sub_82210890)
   RaceHudRunItem(g, HudArg(ctx));
 }
 
 // RaceHud::ShowItem: r4 the item, -1 none.
-extern "C" REX_FUNC(sub_822113A0) {
+extern "C" GUEST_FUNC(sub_822113A0) {
   SBX_RACE_HUD_FALLBACK(sub_822113A0)
   ShowItem(g, HudArg(ctx), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82211FA0) {
+extern "C" GUEST_FUNC(sub_82211FA0) {
   SBX_RACE_HUD_FALLBACK(sub_82211FA0)
   RaceHudUpdateItem(g, HudArg(ctx));
 }
 
 // RaceHud::SetSpeed: r4 the speed.
-extern "C" REX_FUNC(sub_82211FC8) {
+extern "C" GUEST_FUNC(sub_82211FC8) {
   SBX_RACE_HUD_FALLBACK(sub_82211FC8)
   SetSpeed(HudArg(ctx), ctx.r4.u32);
 }
 
 // RaceHud::GaugeFloat: f1 the value, r5 the slot.
-extern "C" REX_FUNC(sub_82212098) {
+extern "C" GUEST_FUNC(sub_82212098) {
   SBX_RACE_HUD_FALLBACK(sub_82212098)
   GaugeFloat(HudArg(ctx)->dashboard_movie, 0, float(ctx.f1.f64), ctx.r5.s32);
 }
 
 // RaceHud::GaugeInt119 and GaugeInt149: r4 the value, r5 the slot.
-extern "C" REX_FUNC(sub_82212218) {
+extern "C" GUEST_FUNC(sub_82212218) {
   SBX_RACE_HUD_FALLBACK(sub_82212218)
   GaugeInt(HudArg(ctx)->dashboard_movie, 0, ctx.r4.u32, ctx.r5.s32, 119, 1);
 }
 
-extern "C" REX_FUNC(sub_82212308) {
+extern "C" GUEST_FUNC(sub_82212308) {
   SBX_RACE_HUD_FALLBACK(sub_82212308)
   GaugeInt(HudArg(ctx)->dashboard_movie, 0, ctx.r4.u32, ctx.r5.s32, 149, 2);
 }
 
 // RaceHud::UpdateExtraGauges: f1, r5 and r6 the gauges' values.
-extern "C" REX_FUNC(sub_82212EB8) {
+extern "C" GUEST_FUNC(sub_82212EB8) {
   SBX_RACE_HUD_FALLBACK(sub_82212EB8)
   RaceHud* hud = HudArg(ctx);
   UpdateExtraGauges(hud->dashboard_movie, 0, hud->gauge_slots, float(ctx.f1.f64), ctx.r5.u32,
@@ -2343,191 +2356,191 @@ extern "C" REX_FUNC(sub_82212EB8) {
 }
 
 // RaceHud::SetGear: r4 the gear.
-extern "C" REX_FUNC(sub_82210B38) {
+extern "C" GUEST_FUNC(sub_82210B38) {
   SBX_RACE_HUD_FALLBACK(sub_82210B38)
   SetGear(Node(HudArg(ctx)->dashboard_movie, -1, 11), ctx.r4.s32);
 }
 
 // RaceHud::SetTach, SetBoost and SetNitrous: f1 the value.
-extern "C" REX_FUNC(sub_82210AE0) {
+extern "C" GUEST_FUNC(sub_82210AE0) {
   SBX_RACE_HUD_FALLBACK(sub_82210AE0)
   SetTach(HudArg(ctx), float(ctx.f1.f64));
 }
 
-extern "C" REX_FUNC(sub_82210BA0) {
+extern "C" GUEST_FUNC(sub_82210BA0) {
   SBX_RACE_HUD_FALLBACK(sub_82210BA0)
   SetBoost(HudArg(ctx), float(ctx.f1.f64));
 }
 
-extern "C" REX_FUNC(sub_82212400) {
+extern "C" GUEST_FUNC(sub_82212400) {
   SBX_RACE_HUD_FALLBACK(sub_82212400)
   SetNitrous(HudArg(ctx), float(ctx.f1.f64));
 }
 
 // RaceHud::UpdateSign: r4 the highlight.
-extern "C" REX_FUNC(sub_82210C88) {
+extern "C" GUEST_FUNC(sub_82210C88) {
   SBX_RACE_HUD_FALLBACK(sub_82210C88)
   UpdateSign(g, HudArg(ctx), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82211278) {
+extern "C" GUEST_FUNC(sub_82211278) {
   SBX_RACE_HUD_FALLBACK(sub_82211278)
   UpdatePlaceName(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82212480) {
+extern "C" GUEST_FUNC(sub_82212480) {
   SBX_RACE_HUD_FALLBACK(sub_82212480)
   UpdateSigns(g, HudArg(ctx), ctx.r4.u32);
 }
 
 // RaceHud::SetTime: r4 the time word's address.
-extern "C" REX_FUNC(sub_822114B8) {
+extern "C" GUEST_FUNC(sub_822114B8) {
   SBX_RACE_HUD_FALLBACK(sub_822114B8)
   SetTime(HudArg(ctx), *guest::At<u32_be>(ctx.r4.u32));
 }
 
 // The splits' times: r4 the time word's address, r5 the first node.
-extern "C" REX_FUNC(sub_822115C8) {
+extern "C" GUEST_FUNC(sub_822115C8) {
   SBX_RACE_HUD_FALLBACK(sub_822115C8)
   SetSplitTime(HudArg(ctx), *guest::At<u32_be>(ctx.r4.u32), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_822116D0) {
+extern "C" GUEST_FUNC(sub_822116D0) {
   SBX_RACE_HUD_FALLBACK(sub_822116D0)
   SetSplitLapTime(HudArg(ctx), *guest::At<u32_be>(ctx.r4.u32), ctx.r5.s32);
 }
 
 // RaceHud::SetDistance: f1 the distance.
-extern "C" REX_FUNC(sub_822127B8) {
+extern "C" GUEST_FUNC(sub_822127B8) {
   SBX_RACE_HUD_FALLBACK(sub_822127B8)
   SetDistance(HudArg(ctx), ctx.f1.f64);
 }
 
 // RaceHud::UpdateRacerBar: r4 the bar, r5 the racer.
-extern "C" REX_FUNC(sub_822124F8) {
+extern "C" GUEST_FUNC(sub_822124F8) {
   SBX_RACE_HUD_FALLBACK(sub_822124F8)
   UpdateRacerBar(g, HudArg(ctx), ctx.r4.s32, ctx.r5.s32);
 }
 
 // RaceHud::ShowSplits: r4 the lap record.
-extern "C" REX_FUNC(sub_82212910) {
+extern "C" GUEST_FUNC(sub_82212910) {
   SBX_RACE_HUD_FALLBACK(sub_82212910)
   ShowSplits(g, HudArg(ctx), guest::At<LapRecord>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82211848) {
+extern "C" GUEST_FUNC(sub_82211848) {
   SBX_RACE_HUD_FALLBACK(sub_82211848)
   ShowLinkCounts(HudArg(ctx));
 }
 
 // The players' names: r4 the buffer, returned.
-extern "C" REX_FUNC(sub_822117D8) {
+extern "C" GUEST_FUNC(sub_822117D8) {
   SBX_RACE_HUD_FALLBACK(sub_822117D8)
   ctx.r3.u64 = PlayerName(g, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82213268) {
+extern "C" GUEST_FUNC(sub_82213268) {
   SBX_RACE_HUD_FALLBACK(sub_82213268)
   ctx.r3.u64 = LinkPlayerName(g, ctx.r4.u32);
 }
 
 // The panels' set-ups.
-extern "C" REX_FUNC(sub_82211C88) {
+extern "C" GUEST_FUNC(sub_82211C88) {
   SBX_RACE_HUD_FALLBACK(sub_82211C88)
   SetUpRacers(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210150) {
+extern "C" GUEST_FUNC(sub_82210150) {
   SBX_RACE_HUD_FALLBACK(sub_82210150)
   SetUpTimer(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822129F0) {
+extern "C" GUEST_FUNC(sub_822129F0) {
   SBX_RACE_HUD_FALLBACK(sub_822129F0)
   SetUpSplits(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82213308) {
+extern "C" GUEST_FUNC(sub_82213308) {
   SBX_RACE_HUD_FALLBACK(sub_82213308)
   SetUpTwoBars(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82210340) {
+extern "C" GUEST_FUNC(sub_82210340) {
   SBX_RACE_HUD_FALLBACK(sub_82210340)
   SetUpMode4(HudArg(ctx));
 }
 
 // RaceHud::SetMode: r4 the mode.
-extern "C" REX_FUNC(sub_822134F0) {
+extern "C" GUEST_FUNC(sub_822134F0) {
   SBX_RACE_HUD_FALLBACK(sub_822134F0)
   RaceHudSetMode(g, HudArg(ctx), ctx.r4.u32);
 }
 
 // The panels' ticks.
-extern "C" REX_FUNC(sub_82212F50) {
+extern "C" GUEST_FUNC(sub_82212F50) {
   SBX_RACE_HUD_FALLBACK(sub_82212F50)
   TickRacers(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82212AE0) {
+extern "C" GUEST_FUNC(sub_82212AE0) {
   SBX_RACE_HUD_FALLBACK(sub_82212AE0)
   TickTimer(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82212BD0) {
+extern "C" GUEST_FUNC(sub_82212BD0) {
   SBX_RACE_HUD_FALLBACK(sub_82212BD0)
   TickSplits(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82212E00) {
+extern "C" GUEST_FUNC(sub_82212E00) {
   SBX_RACE_HUD_FALLBACK(sub_82212E00)
   TickTwoBars(g, HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82212E50) {
+extern "C" GUEST_FUNC(sub_82212E50) {
   SBX_RACE_HUD_FALLBACK(sub_82212E50)
   TickMode4(g, HudArg(ctx));
 }
 
 // RaceHud::UpdateRecordingFull: r4 InputRecording::HasRoom's answer.
-extern "C" REX_FUNC(sub_82210BE8) {
+extern "C" GUEST_FUNC(sub_82210BE8) {
   SBX_RACE_HUD_FALLBACK(sub_82210BE8)
   UpdateRecordingFull(g, HudArg(ctx), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822131D0) {
+extern "C" GUEST_FUNC(sub_822131D0) {
   SBX_RACE_HUD_FALLBACK(sub_822131D0)
   RaceHudTickPanel(g, HudArg(ctx));
 }
 
 // RaceHud::Tick: r4 the signs' highlight.
-extern "C" REX_FUNC(sub_822130F8) {
+extern "C" GUEST_FUNC(sub_822130F8) {
   SBX_RACE_HUD_FALLBACK(sub_822130F8)
   RaceHudTick(g, HudArg(ctx), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822108F0) {
+extern "C" GUEST_FUNC(sub_822108F0) {
   SBX_RACE_HUD_FALLBACK(sub_822108F0)
   RaceHudUpdateView(HudArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822109D8) {
+extern "C" GUEST_FUNC(sub_822109D8) {
   SBX_RACE_HUD_FALLBACK(sub_822109D8)
   RaceHudUpdateWarning(g, HudArg(ctx));
 }
 
 // Two empty functions of the HUD's.
-extern "C" REX_FUNC(sub_82210868) {
+extern "C" GUEST_FUNC(sub_82210868) {
   SBX_RACE_HUD_FALLBACK(sub_82210868)
 }
 
-extern "C" REX_FUNC(sub_82211FC0) {
+extern "C" GUEST_FUNC(sub_82211FC0) {
   SBX_RACE_HUD_FALLBACK(sub_82211FC0)
 }
 
 // --- The lap records' times: r3 the result's word, r4 the record.
 
-extern "C" REX_FUNC(sub_820FF620) {
+extern "C" GUEST_FUNC(sub_820FF620) {
   SBX_RACE_HUD_FALLBACK(sub_820FF620)
   const uint32_t out = ctx.r3.u32;
   *guest::At<u32_be>(out) = LapSum(g, guest::At<LapRecord>(ctx.r4.u32));
@@ -2535,12 +2548,12 @@ extern "C" REX_FUNC(sub_820FF620) {
 }
 
 // LapRecord::Clear: r3 the record.
-extern "C" REX_FUNC(sub_820FF6F0) {
+extern "C" GUEST_FUNC(sub_820FF6F0) {
   SBX_RACE_HUD_FALLBACK(sub_820FF6F0)
   LapClear(g, guest::At<LapRecord>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820FF778) {
+extern "C" GUEST_FUNC(sub_820FF778) {
   SBX_RACE_HUD_FALLBACK(sub_820FF778)
   const uint32_t out = ctx.r3.u32;
   *guest::At<u32_be>(out) = LapTotal(g, guest::At<LapRecord>(ctx.r4.u32));
@@ -2550,73 +2563,75 @@ extern "C" REX_FUNC(sub_820FF778) {
 // --- The holder: r3 the holder unless said.
 
 // RaceScreens::MovieMask: r4 the play mode.
-extern "C" REX_FUNC(sub_8220F970) {
+extern "C" GUEST_FUNC(sub_8220F970) {
   SBX_RACE_HUD_FALLBACK(sub_8220F970)
   ctx.r3.u64 = MovieMask(ctx.r4.u32);
 }
 
 // MovieMask's case 0, which the recompiler made a function.
-extern "C" REX_FUNC(sub_8220F9A4) {
+extern "C" GUEST_FUNC(sub_8220F9A4) {
   SBX_RACE_HUD_FALLBACK(sub_8220F9A4)
   ctx.r3.u64 = MovieMask(0);
 }
 
 // RaceScreens::Init: r4 the play mode.
-extern "C" REX_FUNC(sub_8220FB28) {
+extern "C" GUEST_FUNC(sub_8220FB28) {
   SBX_RACE_HUD_FALLBACK(sub_8220FB28)
   InitScreens(g, guest::At<RaceScreens>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8220F920) {
+extern "C" GUEST_FUNC(sub_8220F920) {
   SBX_RACE_HUD_FALLBACK(sub_8220F920)
   DestructScreens(g, reinterpret_cast<RaceScreens*>(guest::Host(ctx.r3.u32)));
 }
 
 // RaceScreens::Create: r3 the play mode.
-extern "C" REX_FUNC(sub_8220FCC8) {
+extern "C" GUEST_FUNC(sub_8220FCC8) {
   SBX_RACE_HUD_FALLBACK(sub_8220FCC8)
   RaceScreensCreate(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8220FAA0) {
+extern "C" GUEST_FUNC(sub_8220FAA0) {
   SBX_RACE_HUD_FALLBACK(sub_8220FAA0)
   RaceScreensDestroy(g);
 }
 
 // RaceScreens::DrawPauseMenu and DrawAfterRaceMenu.
-extern "C" REX_FUNC(sub_8220FA90) {
+extern "C" GUEST_FUNC(sub_8220FA90) {
   SBX_RACE_HUD_FALLBACK(sub_8220FA90)
-  g.Call(sub_8220D848, guest::At<RaceScreens>(ctx.r3.u32)->pause_menu);  // PauseMenu::Draw
+  game::PauseMenuDraw(g,
+                      guest::At<game::PauseMenu>(guest::At<RaceScreens>(ctx.r3.u32)->pause_menu));  // PauseMenu::Draw
 }
 
-extern "C" REX_FUNC(sub_8220FA98) {
+extern "C" GUEST_FUNC(sub_8220FA98) {
   SBX_RACE_HUD_FALLBACK(sub_8220FA98)
-  g.Call(sub_822197F0, guest::At<RaceScreens>(ctx.r3.u32)->after_race_menu);  // AfterRaceMenu::Draw
+  AfterRaceMenuDraw(g, At<AfterRaceScreen>(guest::At<RaceScreens>(ctx.r3.u32)->after_race_menu));
 }
 
 // RaceScreens::StopCountdown
-extern "C" REX_FUNC(sub_8220FA88) {
+extern "C" GUEST_FUNC(sub_8220FA88) {
   SBX_RACE_HUD_FALLBACK(sub_8220FA88)
   RaceHudStopCountdown(g, &guest::At<RaceScreens>(ctx.r3.u32)->hud);
 }
 
 // The race dialog's +36 set (no arguments).
-extern "C" REX_FUNC(sub_8220FA68) {
+void game::RaceDialogSetConfirmed() { At<DialogFlags>(Global(kRaceDialog))->confirmed = 1; }
+extern "C" GUEST_FUNC(sub_8220FA68) {
   SBX_RACE_HUD_FALLBACK(sub_8220FA68)
-  At<DialogFlags>(Global(kRaceDialog))->confirmed = 1;
+  game::RaceDialogSetConfirmed();
 }
 
-// A jump to sub_8228FAB0, the registers as they came.
-extern "C" REX_FUNC(sub_8220FA80) {
+// A jump to sub_8228FAB0 (OnlineMatch::Free, reading no registers).
+void game::RaceFreeOnlineMatch(Guest& g) { OnlineMatchFree(g); }
+extern "C" GUEST_FUNC(sub_8220FA80) {
   SBX_RACE_HUD_FALLBACK(sub_8220FA80)
-  sub_8228FAB0(ctx, base);
+  game::RaceFreeOnlineMatch(g);
 }
 
 // The system link's results: 1 unless the dialog is up (+32 1), the link
 // menu's +340 is 0 (then its +344 = 1) or sub_82218888 says no (then the
 // results dialog's +20 = 1).
-extern "C" REX_FUNC(sub_8220FC18) {
-  SBX_RACE_HUD_FALLBACK(sub_8220FC18)
+uint32_t game::SystemLinkResultsReady(Guest& g) {
   uint32_t ready = 1;
   if (At<DialogFlags>(Global(kRaceDialog))->busy == 1) {
     ready = 0;
@@ -2626,22 +2641,29 @@ extern "C" REX_FUNC(sub_8220FC18) {
     ready = 0;
     link->waiting = 1;
   }
-  if (g.Call(sub_82218888) == 0) {
+  if (AfterRaceMenuNotOnList() == 0) {
     ready = 0;
     At<ResultsDialogFlags>(Global(kResultsDialog))->waiting = 1;
   }
-  ctx.r3.u64 = ready;
+  return ready;
+}
+extern "C" GUEST_FUNC(sub_8220FC18) {
+  SBX_RACE_HUD_FALLBACK(sub_8220FC18)
+  ctx.r3.u64 = game::SystemLinkResultsReady(g);
 }
 
-extern "C" REX_FUNC(sub_8220FCA0) {
-  SBX_RACE_HUD_FALLBACK(sub_8220FCA0)
+void game::SystemLinkResultsDone() {
   At<ResultsDialogFlags>(Global(kResultsDialog))->waiting = 0;
   At<SystemLinkFlags>(Global(kSystemLinkMenu))->done = 1;
+}
+extern "C" GUEST_FUNC(sub_8220FCA0) {
+  SBX_RACE_HUD_FALLBACK(sub_8220FCA0)
+  game::SystemLinkResultsDone();
 }
 
 // --- The alternate HUD: r3 its slot (the holder's +1004) unless said.
 
-extern "C" REX_FUNC(sub_82214918) {
+extern "C" GUEST_FUNC(sub_82214918) {
   SBX_RACE_HUD_FALLBACK(sub_82214918)
   AltHudRunMovie(g);
 }
@@ -2650,102 +2672,102 @@ namespace {
 AltHudSlot* SlotArg(PPCContext& ctx) { return guest::At<AltHudSlot>(ctx.r3.u32); }
 }  // namespace
 
-extern "C" REX_FUNC(sub_82214A90) {
+extern "C" GUEST_FUNC(sub_82214A90) {
   SBX_RACE_HUD_FALLBACK(sub_82214A90)
   AltHudShowPanels(SlotArg(ctx));
 }
 
 // AltHud::SetUp: r4 the player.
-extern "C" REX_FUNC(sub_82215968) {
+extern "C" GUEST_FUNC(sub_82215968) {
   SBX_RACE_HUD_FALLBACK(sub_82215968)
   AltHudSetUp(g, SlotArg(ctx), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82215490) {
+extern "C" GUEST_FUNC(sub_82215490) {
   SBX_RACE_HUD_FALLBACK(sub_82215490)
   AltHudToggleView(g, SlotArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822157D0) {
+extern "C" GUEST_FUNC(sub_822157D0) {
   SBX_RACE_HUD_FALLBACK(sub_822157D0)
   ctx.r3.u64 = AltHudTick(g, SlotArg(ctx)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822148C0) {
+extern "C" GUEST_FUNC(sub_822148C0) {
   SBX_RACE_HUD_FALLBACK(sub_822148C0)
   AltHudDestroy(g, SlotArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82214818) {
+extern "C" GUEST_FUNC(sub_82214818) {
   SBX_RACE_HUD_FALLBACK(sub_82214818)
   MakeAltHud(g, SlotArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82214958) {
+extern "C" GUEST_FUNC(sub_82214958) {
   SBX_RACE_HUD_FALLBACK(sub_82214958)
   AltSetUpGauges(g, SlotArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822155A8) {
+extern "C" GUEST_FUNC(sub_822155A8) {
   SBX_RACE_HUD_FALLBACK(sub_822155A8)
   AltSetUpExtraGauges(SlotArg(ctx));
 }
 
 // AltHud::PowerClass: r4 the racer record.
-extern "C" REX_FUNC(sub_82213568) {
+extern "C" GUEST_FUNC(sub_82213568) {
   SBX_RACE_HUD_FALLBACK(sub_82213568)
   ctx.r3.u64 = PowerClass(g, ctx.r4.u32);
 }
 
 // AltHud::SetSpeed and SetBigSpeed: r4 the speed.
-extern "C" REX_FUNC(sub_82214B18) {
+extern "C" GUEST_FUNC(sub_82214B18) {
   SBX_RACE_HUD_FALLBACK(sub_82214B18)
   AltSetSpeed(ctx.r4.u32, 21);
 }
 
-extern "C" REX_FUNC(sub_82214C00) {
+extern "C" GUEST_FUNC(sub_82214C00) {
   SBX_RACE_HUD_FALLBACK(sub_82214C00)
   AltSetSpeed(ctx.r4.u32, 4);
 }
 
 // The gauges: f1 or r4 the value, r5 the slot.
-extern "C" REX_FUNC(sub_82214CE8) {
+extern "C" GUEST_FUNC(sub_82214CE8) {
   SBX_RACE_HUD_FALLBACK(sub_82214CE8)
   GaugeFloat(AltMovie(), kAltGauges, float(ctx.f1.f64), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82214E80) {
+extern "C" GUEST_FUNC(sub_82214E80) {
   SBX_RACE_HUD_FALLBACK(sub_82214E80)
   GaugeInt(AltMovie(), kAltGauges, ctx.r4.u32, ctx.r5.s32, 119, 1);
 }
 
-extern "C" REX_FUNC(sub_82214F88) {
+extern "C" GUEST_FUNC(sub_82214F88) {
   SBX_RACE_HUD_FALLBACK(sub_82214F88)
   GaugeInt(AltMovie(), kAltGauges, ctx.r4.u32, ctx.r5.s32, 149, 2);
 }
 
 // AltHud::ShowGauge: r4 the slot, r5 shown.
-extern "C" REX_FUNC(sub_82215098) {
+extern "C" GUEST_FUNC(sub_82215098) {
   SBX_RACE_HUD_FALLBACK(sub_82215098)
   ShowGauge(AltMovie(), kAltGauges, ctx.r4.s32, ctx.r5.u32);
 }
 
 // AltHud::UpdateExtraGauges: f1, r5 and r6.
-extern "C" REX_FUNC(sub_82215738) {
+extern "C" GUEST_FUNC(sub_82215738) {
   SBX_RACE_HUD_FALLBACK(sub_82215738)
   UpdateExtraGauges(AltMovie(), kAltGauges, SlotArg(ctx)->hud->gauge_slots, float(ctx.f1.f64),
                     ctx.r5.u32, ctx.r6.u32);
 }
 
 // AltHud::SetTach and SetBoost: f1 the value.
-extern "C" REX_FUNC(sub_82215100) {
+extern "C" GUEST_FUNC(sub_82215100) {
   SBX_RACE_HUD_FALLBACK(sub_82215100)
   AltHud* hud = SlotArg(ctx)->hud;
   HudCurveEval(&hud->tach_curve, float(ctx.f1.f64));
   Node(AltMovie(), kAltGauges, 7)->rotation = hud->tach_curve.output + kNeedleOffset;
 }
 
-extern "C" REX_FUNC(sub_82215250) {
+extern "C" GUEST_FUNC(sub_82215250) {
   SBX_RACE_HUD_FALLBACK(sub_82215250)
   AltHud* hud = SlotArg(ctx)->hud;
   HudCurveEval(&hud->boost_curve, float(ctx.f1.f64));
@@ -2753,45 +2775,45 @@ extern "C" REX_FUNC(sub_82215250) {
 }
 
 // AltHud::SetGear: r4 the gear.
-extern "C" REX_FUNC(sub_82215178) {
+extern "C" GUEST_FUNC(sub_82215178) {
   SBX_RACE_HUD_FALLBACK(sub_82215178)
   SetGear(Node(AltMovie(), -1, 23), ctx.r4.s32);
 }
 
 // AltHud::SetNode25: r4 shown.
-extern "C" REX_FUNC(sub_822151F8) {
+extern "C" GUEST_FUNC(sub_822151F8) {
   SBX_RACE_HUD_FALLBACK(sub_822151F8)
   Node(AltMovie(), -1, 25)->visible = ctx.r4.u32;
 }
 
 // AltHud::SetNitrous, SetThrottle, SetBrake, SetSteering: f1 the value.
-extern "C" REX_FUNC(sub_822152B8) {
+extern "C" GUEST_FUNC(sub_822152B8) {
   SBX_RACE_HUD_FALLBACK(sub_822152B8)
   AltSetNitrous(SlotArg(ctx), float(ctx.f1.f64));
 }
 
-extern "C" REX_FUNC(sub_82215350) {
+extern "C" GUEST_FUNC(sub_82215350) {
   SBX_RACE_HUD_FALLBACK(sub_82215350)
   Node(AltMovie(), -1, 16)->scale_x = float(ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_822153A8) {
+extern "C" GUEST_FUNC(sub_822153A8) {
   SBX_RACE_HUD_FALLBACK(sub_822153A8)
   Node(AltMovie(), -1, 17)->scale_x = float(ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_82215400) {
+extern "C" GUEST_FUNC(sub_82215400) {
   SBX_RACE_HUD_FALLBACK(sub_82215400)
   AltSetSteering(float(ctx.f1.f64));
 }
 
 // MenuList::Release and PressedX: r3 the list.
-extern "C" REX_FUNC(sub_82209958) {
+extern "C" GUEST_FUNC(sub_82209958) {
   SBX_RACE_HUD_FALLBACK(sub_82209958)
-  ReleaseMenuList(g, guest::At<MenuList>(ctx.r3.u32));
+  game::ReleaseMenuList(g, guest::At<MenuList>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82209C98) {
+extern "C" GUEST_FUNC(sub_82209C98) {
   SBX_RACE_HUD_FALLBACK(sub_82209C98)
   ctx.r3.u64 = MenuListPressedX(g, guest::At<MenuList>(ctx.r3.u32)) ? 1 : 0;
 }
@@ -2802,158 +2824,158 @@ namespace {
 SplitHud* SplitArg(PPCContext& ctx) { return guest::At<SplitHud>(ctx.r3.u32); }
 }  // namespace
 
-extern "C" REX_FUNC(sub_82213658) {
+extern "C" GUEST_FUNC(sub_82213658) {
   SBX_RACE_HUD_FALLBACK(sub_82213658)
   SplitHudReset(SplitArg(ctx));
 }
 
 // r5 the racer record.
-extern "C" REX_FUNC(sub_822136D0) {
+extern "C" GUEST_FUNC(sub_822136D0) {
   SBX_RACE_HUD_FALLBACK(sub_822136D0)
   SplitHudSetUpGauges(g, SplitArg(ctx), ctx.r4.s32, guest::At<RacerRecord>(ctx.r5.u32));
 }
 
 // r5 the full nitrous.
-extern "C" REX_FUNC(sub_82213530) {
+extern "C" GUEST_FUNC(sub_82213530) {
   SBX_RACE_HUD_FALLBACK(sub_82213530)
   SplitHudResetNitrous(SplitArg(ctx), ctx.r4.s32, ctx.r5.s32);
 }
 
 // SplitHud::SetMode: r4 the mode.
-extern "C" REX_FUNC(sub_822145F8) {
+extern "C" GUEST_FUNC(sub_822145F8) {
   SBX_RACE_HUD_FALLBACK(sub_822145F8)
   SplitHudSetMode(g, SplitArg(ctx), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82213838) {
+extern "C" GUEST_FUNC(sub_82213838) {
   SBX_RACE_HUD_FALLBACK(sub_82213838)
   SplitSetUpBars(g, SplitArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82213930) {
+extern "C" GUEST_FUNC(sub_82213930) {
   SBX_RACE_HUD_FALLBACK(sub_82213930)
   SplitSetUpPlaces(g, SplitArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82214618) {
+extern "C" GUEST_FUNC(sub_82214618) {
   SBX_RACE_HUD_FALLBACK(sub_82214618)
   SplitHudFinish(SplitArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82213A50) {
+extern "C" GUEST_FUNC(sub_82213A50) {
   SBX_RACE_HUD_FALLBACK(sub_82213A50)
   Node(SplitMovie(), -1, 1)->visible = 0;
 }
 
-extern "C" REX_FUNC(sub_82213AA0) {
+extern "C" GUEST_FUNC(sub_82213AA0) {
   SBX_RACE_HUD_FALLBACK(sub_82213AA0)
   Node(SplitMovie(), -1, 0)->visible = 0;
 }
 
-extern "C" REX_FUNC(sub_822137D8) {
+extern "C" GUEST_FUNC(sub_822137D8) {
   SBX_RACE_HUD_FALLBACK(sub_822137D8)
   SplitHudStartCountdown(g, SplitArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82213AF0) {
+extern "C" GUEST_FUNC(sub_82213AF0) {
   SBX_RACE_HUD_FALLBACK(sub_82213AF0)
   SplitHudStopCountdown(g, SplitArg(ctx));
 }
 
 // SplitHud::Run and RunCountdown: r4 draw only.
-extern "C" REX_FUNC(sub_82213B40) {
+extern "C" GUEST_FUNC(sub_82213B40) {
   SBX_RACE_HUD_FALLBACK(sub_82213B40)
   SplitHudRun(g, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82213B90) {
+extern "C" GUEST_FUNC(sub_82213B90) {
   SBX_RACE_HUD_FALLBACK(sub_82213B90)
   SplitHudRunCountdown(g, SplitArg(ctx), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82214638) {
+extern "C" GUEST_FUNC(sub_82214638) {
   SBX_RACE_HUD_FALLBACK(sub_82214638)
   SplitHudTick(g, SplitArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822147F8) {
+extern "C" GUEST_FUNC(sub_822147F8) {
   SBX_RACE_HUD_FALLBACK(sub_822147F8)
   SplitHudTickPanel(g, SplitArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_822146D8) {
+extern "C" GUEST_FUNC(sub_822146D8) {
   SBX_RACE_HUD_FALLBACK(sub_822146D8)
   SplitTickBars(g, SplitArg(ctx));
 }
 
-extern "C" REX_FUNC(sub_82214720) {
+extern "C" GUEST_FUNC(sub_82214720) {
   SBX_RACE_HUD_FALLBACK(sub_82214720)
   SplitTickTimer(g, SplitArg(ctx));
 }
 
 // r5 the speed, the gear, or shown; f1 the tachometer's or nitrous's value.
-extern "C" REX_FUNC(sub_82213C40) {
+extern "C" GUEST_FUNC(sub_82213C40) {
   SBX_RACE_HUD_FALLBACK(sub_82213C40)
   SplitSetSpeed(ctx.r4.s32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82213DE0) {
+extern "C" GUEST_FUNC(sub_82213DE0) {
   SBX_RACE_HUD_FALLBACK(sub_82213DE0)
   SetGear(Node(SplitMovie(), kPlayerScenes[ctx.r4.s32], 4), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82213E88) {
+extern "C" GUEST_FUNC(sub_82213E88) {
   SBX_RACE_HUD_FALLBACK(sub_82213E88)
   Node(SplitMovie(), kPlayerScenes[ctx.r4.s32], 6)->visible = ctx.r5.u32;
 }
 
-extern "C" REX_FUNC(sub_82213D48) {
+extern "C" GUEST_FUNC(sub_82213D48) {
   SBX_RACE_HUD_FALLBACK(sub_82213D48)
   SplitSetTach(SplitArg(ctx), ctx.r4.s32, float(ctx.f1.f64));
 }
 
-extern "C" REX_FUNC(sub_82213F00) {
+extern "C" GUEST_FUNC(sub_82213F00) {
   SBX_RACE_HUD_FALLBACK(sub_82213F00)
   SplitSetNitrous(SplitArg(ctx), ctx.r4.s32, float(ctx.f1.f64));
 }
 
 // SplitHud::UpdateBar: r5 the target.
-extern "C" REX_FUNC(sub_82213FB8) {
+extern "C" GUEST_FUNC(sub_82213FB8) {
   SBX_RACE_HUD_FALLBACK(sub_82213FB8)
   SplitUpdateBar(g, SplitArg(ctx), ctx.r4.s32, ctx.r5.s32);
 }
 
 // SplitHud::SetTime: r5 the time word's address.
-extern "C" REX_FUNC(sub_82214210) {
+extern "C" GUEST_FUNC(sub_82214210) {
   SBX_RACE_HUD_FALLBACK(sub_82214210)
   SplitSetTime(ctx.r4.s32, *guest::At<u32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82214360) {
+extern "C" GUEST_FUNC(sub_82214360) {
   SBX_RACE_HUD_FALLBACK(sub_82214360)
   SplitSetDistance(ctx.r4.s32, ctx.f1.f64);
 }
 
 // SplitHud::SetPlace: r5 the place.
-extern "C" REX_FUNC(sub_822144F0) {
+extern "C" GUEST_FUNC(sub_822144F0) {
   SBX_RACE_HUD_FALLBACK(sub_822144F0)
   SplitSetPlace(g, SplitArg(ctx), ctx.r4.s32, ctx.r5.s32);
 }
 
 // Empty functions (a lone return; nothing in the image refers to them).
-extern "C" REX_FUNC(sub_82213528) {
+extern "C" GUEST_FUNC(sub_82213528) {
   SBX_RACE_HUD_FALLBACK(sub_82213528)
   (void)g;
 }
-extern "C" REX_FUNC(sub_82214610) {
+extern "C" GUEST_FUNC(sub_82214610) {
   SBX_RACE_HUD_FALLBACK(sub_82214610)
   (void)g;
 }
-extern "C" REX_FUNC(sub_82214630) {
+extern "C" GUEST_FUNC(sub_82214630) {
   SBX_RACE_HUD_FALLBACK(sub_82214630)
   (void)g;
 }
-extern "C" REX_FUNC(sub_82214810) {
+extern "C" GUEST_FUNC(sub_82214810) {
   SBX_RACE_HUD_FALLBACK(sub_82214810)
   (void)g;
 }

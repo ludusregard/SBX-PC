@@ -1,4 +1,4 @@
-// MenuCursor::Update and Pressed (--native_menu_helpers; docs/menus.md).
+// MenuCursor::Update and Pressed (docs/menus.md).
 // The action mapper is called through its vtable, so it stays recompiled
 // and subtick's once-a-tick mapper update still applies.
 
@@ -8,7 +8,6 @@
 
 #include <algorithm>
 
-SBX_SETTING_BOOL(native_menu_helpers, true, "Overrides", "Menus and UI", "Menu cursors.");
 
 namespace {
 
@@ -165,23 +164,15 @@ bool game::MenuCursorPressed(Guest& g, const MenuCursor* cursor, uint32_t action
 }
 
 // MenuCursor::Update
-extern "C" REX_FUNC(sub_82184468) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_menu_helpers)) {
-    __imp__sub_82184468(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82184468) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = uint32_t(Update(g, At<MenuCursor>(ctx.r3.u32)));
 }
 
 // MenuCursor::Pressed
-extern "C" REX_FUNC(sub_821843C8) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_menu_helpers)) {
-    __imp__sub_821843C8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821843C8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = Pressed(g, At<MenuCursor>(ctx.r3.u32), ctx.r4.u32);
 }

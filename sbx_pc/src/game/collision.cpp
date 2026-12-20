@@ -1,4 +1,4 @@
-// Native collision shapes and pair solver (--native_collision): shapes and
+// Native collision shapes and pair solver: shapes and
 // shape records, the box-box test, and the pair response.
 //
 // Still recompiled: matrix math, memcpy and operator new/delete. Every float
@@ -9,14 +9,17 @@
 #include "game/collision.h"
 #include "base/settings.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/physics.h"
 #include "game/track_collision.h"
+#include "game/vehicle.h"
+#include "renderer/buffers.h"
 
 #include <cfloat>
 #include <cmath>
 #include <vector>
 
-SBX_SETTING_BOOL(native_collision, true, "Overrides", "Cars", "Collision shapes and pair solver.");
 
 namespace {
 
@@ -76,7 +79,6 @@ enum BoxFaceIndex : uint32_t {
   kFaceMinusZ = 5,
 };
 
-bool On() { return SBX_GET(native_collision); }
 
 // Flush-to-zero off for scalar float steps, as the original sets it.
 void Scalar(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
@@ -169,26 +171,26 @@ void TransformPoint(Guest& g, Vector* out, const Matrix* matrix, const Vector* p
 }
 void SetIdentity(Guest& g, Matrix* matrix) { game::MatrixSetIdentity(matrix); }
 void Memcpy(Guest& g, void* to, const void* from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);
+  renderer::Memcpy(g, AddressOf(to), AddressOf(from), size);
 }
 
 // Rigid body accessors (vehicle_accessors.cpp).
 float Mass(Guest& g, RigidBody* body) {
-  g.Call(sub_825741C0, body);
+  g.ctx.f1.f64 = double(game::RigidBodyMass(g, body));
   Scalar(g);
   return float(g.ctx.f1.f64);
 }
 bool IsFixed(Guest& g, RigidBody* body) { return (body->fixed & 0xFF) != 0; }
 // 0.0 when fixed.
 float MaxSpeed(Guest& g, RigidBody* body) {
-  g.Call(sub_820B6740, body);
+  const float speed = RigidBodyMaxSpeed(g, body);
   Scalar(g);
-  return float(g.ctx.f1.f64);
+  return speed;
 }
 const Vector* InverseHalfExtents(Guest& g, BoxShape* box) {
-  return At<Vector>(g.Call(sub_820B6720, box));
+  return &box->inverse_half_extents;
 }
-const Vector* HalfExtents(Guest& g, BoxShape* box) { return At<Vector>(g.Call(sub_8236FD40, box)); }
+const Vector* HalfExtents(Guest& g, BoxShape* box) { return &box->half_extents; }  // RigidBody::Torque's +128
 
 // --- Shape virtuals
 
@@ -268,14 +270,14 @@ void ConstructBox(Guest& g, BoxShape* box, const Vector* low, const Vector* high
 void DeleteShape(Guest& g, Shape* shape, uint32_t flags) {
   shape->vtable = kShapeVtable;
   if (flags & 1) {
-    g.Call(sub_8258C868, shape);  // operator delete
+    game::memory::OperatorDelete(g, shape);  // operator delete
   }
 }
 
 // BoxShape::Clone: memory 0 allocates.
 uint32_t CloneBox(Guest& g, BoxShape* box, uint32_t memory) {
   if (memory == 0) {
-    memory = g.Call(sub_8258C000, uint32_t(sizeof(BoxShape)), memory);  // operator new
+    memory = game::memory::OperatorNew(g, uint32_t(sizeof(BoxShape)));  // operator new
     if (memory == 0) {
       return 0;
     }
@@ -1625,11 +1627,11 @@ void BoxMoveCenter(Guest& g, BoxShape* box, game::ScaledPose* pose) {
   Vector* turned_y = frame.Local<Vector>(144);
   Vector* turned_z = frame.Local<Vector>(160);
   *along_x = Vector{box->half_extents.x, 0.0f, 0.0f, 0.0f};
-  g.Call(sub_82291A10, turned_x, pose, along_x);  // ScaledPose::Rotate
+  game::PoseRotatePoint(g, turned_x, pose, along_x);  // ScaledPose::Rotate
   *along_y = Vector{0.0f, box->half_extents.y, 0.0f, 0.0f};
-  g.Call(sub_82291A10, turned_y, pose, along_y);
+  game::PoseRotatePoint(g, turned_y, pose, along_y);
   *along_z = Vector{0.0f, 0.0f, box->half_extents.z, 0.0f};
-  g.Call(sub_82291A10, turned_z, pose, along_z);
+  game::PoseRotatePoint(g, turned_z, pose, along_z);
   Scalar(g);
   Vector extents;
   extents.w = 0.0f;
@@ -1855,12 +1857,9 @@ void FaceCrossings(Guest& g, Query* query, Shape* previous_b, Shape* current_b,
         continue;
       }
       // FaceGapAt (sub_82292038) is asked about this face's gaps each time.
-      g.ctx.f1.f64 = double(time);
-      g.ctx.f2.f64 = double(before);
-      g.ctx.f3.f64 = double(after);
-      g.Call(sub_82292038);
+      const float gap = game::LerpScalar(g, double(time), double(before), double(after));
       Scalar(g);
-      if (float(g.ctx.f1.f64) > 0.0f) {
+      if (gap > 0.0f) {
         behind_all = false;
       }
     }
@@ -2189,11 +2188,7 @@ void SphereBoxPushOut(Guest& g, Query* query, bool flip) {
 }  // namespace
 
 #define SBX_COLLISION_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 namespace game {
@@ -2220,31 +2215,37 @@ Shape* CollisionShapeCurrent(Guest& g, CollisionShape* record) {
   return record->current.get();
 }
 
+BoxShape* BoxShapeConstruct(Guest& g, BoxShape* box, const Vector* low, const Vector* high) {
+  ::ConstructBox(g, box, low, high);
+  return box;
+}
+
+uint32_t WordAt8(uint32_t object) { return *At<u32_be>(object + 8); }
+
 }  // namespace game
 
 // Query::Query
-extern "C" REX_FUNC(sub_820BD000) {
+extern "C" GUEST_FUNC(sub_820BD000) {
   SBX_COLLISION_FALLBACK(sub_820BD000)
   ConstructQuery(At<Query>(ctx.r3.u32));
 }
 
 // Shape::Shape
-extern "C" REX_FUNC(sub_820BAE70) {
+extern "C" GUEST_FUNC(sub_820BAE70) {
   SBX_COLLISION_FALLBACK(sub_820BAE70)
   ConstructShape(At<Shape>(ctx.r3.u32));
 }
 
 // BoxShape::BoxShape: r4, r5 the low and high corners.
-extern "C" REX_FUNC(sub_820BAFD0) {
+extern "C" GUEST_FUNC(sub_820BAFD0) {
   SBX_COLLISION_FALLBACK(sub_820BAFD0)
-  BoxShape* box = At<BoxShape>(ctx.r3.u32);
-  ConstructBox(g, box, At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
-  ctx.r3.u64 = AddressOf(box);
+  ctx.r3.u64 = AddressOf(
+      game::BoxShapeConstruct(g, At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32)));
 }
 
 // BoxShape::SetCorners: r4, r5 the low and high corners. r3 is left as the
 // original leaves it (axes[2]) for its virtual callers.
-extern "C" REX_FUNC(sub_820B9840) {
+extern "C" GUEST_FUNC(sub_820B9840) {
   SBX_COLLISION_FALLBACK(sub_820B9840)
   BoxShape* box = At<BoxShape>(ctx.r3.u32);
   game::BoxSetCorners(g, box, At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
@@ -2253,7 +2254,7 @@ extern "C" REX_FUNC(sub_820B9840) {
 
 // BoxShape::Place (slot 9): r4 the matrix, r5 the box to place. r3 as
 // SetCorners leaves it.
-extern "C" REX_FUNC(sub_820B9AB0) {
+extern "C" GUEST_FUNC(sub_820B9AB0) {
   SBX_COLLISION_FALLBACK(sub_820B9AB0)
   BoxShape* box = At<BoxShape>(ctx.r3.u32);
   game::BoxPlace(g, box, At<Matrix>(ctx.r4.u32), At<BoxShape>(ctx.r5.u32));
@@ -2261,13 +2262,13 @@ extern "C" REX_FUNC(sub_820B9AB0) {
 }
 
 // BoxShape::FaceDirection (slot 16): r4 the edge.
-extern "C" REX_FUNC(sub_820B9D60) {
+extern "C" GUEST_FUNC(sub_820B9D60) {
   SBX_COLLISION_FALLBACK(sub_820B9D60)
   ctx.r3.u64 = AddressOf(BoxFaceDirection(g, At<BoxShape>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // BoxShape::BoxShape(const&)
-extern "C" REX_FUNC(sub_820BB4D0) {
+extern "C" GUEST_FUNC(sub_820BB4D0) {
   SBX_COLLISION_FALLBACK(sub_820BB4D0)
   BoxShape* box = At<BoxShape>(ctx.r3.u32);
   game::BoxCopy(g, box, At<BoxShape>(ctx.r4.u32));
@@ -2275,13 +2276,13 @@ extern "C" REX_FUNC(sub_820BB4D0) {
 }
 
 // BoxShape::Clone (slot 5): r4 memory or 0.
-extern "C" REX_FUNC(sub_820BB060) {
+extern "C" GUEST_FUNC(sub_820BB060) {
   SBX_COLLISION_FALLBACK(sub_820BB060)
   ctx.r3.u64 = CloneBox(g, At<BoxShape>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Shape::DeletingDestructor (slot 0): r4 the flags.
-extern "C" REX_FUNC(sub_820BAF88) {
+extern "C" GUEST_FUNC(sub_820BAF88) {
   SBX_COLLISION_FALLBACK(sub_820BAF88)
   Shape* shape = At<Shape>(ctx.r3.u32);
   DeleteShape(g, shape, ctx.r4.u32);
@@ -2291,12 +2292,8 @@ extern "C" REX_FUNC(sub_820BAF88) {
 // Box counts; the linker shares these with other classes' getters of the
 // same constant.
 #define SBX_CONSTANT_GETTER(address, value) \
-  extern "C" REX_FUNC(sub_##address) {      \
-    REX_FUNC_PROLOGUE();                    \
-    if (!On()) {                            \
-      __imp__sub_##address(ctx, base);      \
-      return;                               \
-    }                                       \
+  extern "C" GUEST_FUNC(sub_##address) {    \
+    GUEST_FUNC_PROLOGUE();                  \
     ctx.r3.u64 = value;                     \
   }
 
@@ -2307,25 +2304,21 @@ SBX_CONSTANT_GETTER(820B9D58, BoxShape::kEdges)    // BoxShape::EdgeCount
 #undef SBX_CONSTANT_GETTER
 
 // BoxShape::Corner
-extern "C" REX_FUNC(sub_820B9D38) {
+extern "C" GUEST_FUNC(sub_820B9D38) {
   SBX_COLLISION_FALLBACK(sub_820B9D38)
   ctx.r3.u64 = ctx.r3.u32 + offsetof(BoxShape, corners) + ctx.r4.u32 * sizeof(Vector);
 }
 
 // BoxShape::Face
-extern "C" REX_FUNC(sub_820B9D48) {
+extern "C" GUEST_FUNC(sub_820B9D48) {
   SBX_COLLISION_FALLBACK(sub_820B9D48)
   ctx.r3.u64 = ctx.r3.u32 + offsetof(BoxShape, faces) + ctx.r4.u32 * sizeof(BoxFace);
 }
 
 // Edge corner getters: the edge in r4 (BoxShape) or r3 (BoxEdges).
 #define SBX_EDGE_GETTER(address, table, reg)                    \
-  extern "C" REX_FUNC(sub_##address) {                          \
-    REX_FUNC_PROLOGUE();                                        \
-    if (!On()) {                                                \
-      __imp__sub_##address(ctx, base);                          \
-      return;                                                   \
-    }                                                           \
+  extern "C" GUEST_FUNC(sub_##address) {                        \
+    GUEST_FUNC_PROLOGUE();                                      \
     guest::Guest g(ctx, base);                                  \
     ctx.r3.u64 = *guest::Element<u32_be>(table, ctx.reg.u32);   \
   }
@@ -2338,19 +2331,19 @@ SBX_EDGE_GETTER(820B9E40, kEdgeEnds, r3)    // BoxEdges::End
 #undef SBX_EDGE_GETTER
 
 // BoxShape::SetCacheWord
-extern "C" REX_FUNC(sub_820BA4C8) {
+extern "C" GUEST_FUNC(sub_820BA4C8) {
   SBX_COLLISION_FALLBACK(sub_820BA4C8)
   *guest::Element<u32_be>(ctx.r3.u32 + offsetof(BoxShape, cache), ctx.r4.u32) = ctx.r5.u32;
 }
 
 // BoxShape::CacheWord
-extern "C" REX_FUNC(sub_820BA4D8) {
+extern "C" GUEST_FUNC(sub_820BA4D8) {
   SBX_COLLISION_FALLBACK(sub_820BA4D8)
   ctx.r3.u64 = *guest::Element<u32_be>(ctx.r3.u32 + offsetof(BoxShape, cache), ctx.r4.u32);
 }
 
 // BoxShape::CopyCache
-extern "C" REX_FUNC(sub_820BA8A8) {
+extern "C" GUEST_FUNC(sub_820BA8A8) {
   SBX_COLLISION_FALLBACK(sub_820BA8A8)
   BoxShape* to = At<BoxShape>(ctx.r3.u32);
   const BoxShape* from = At<BoxShape>(ctx.r4.u32);
@@ -2360,26 +2353,26 @@ extern "C" REX_FUNC(sub_820BA8A8) {
 }
 
 // Shape::Radius
-extern "C" REX_FUNC(sub_820BA998) {
+extern "C" GUEST_FUNC(sub_820BA998) {
   SBX_COLLISION_FALLBACK(sub_820BA998)
   ctx.f1.f64 = double(float(At<Shape>(ctx.r3.u32)->radius));
 }
 
 // BoxShape::LowerCorner: the axis' corner that's lower in y.
-extern "C" REX_FUNC(sub_820BA1C8) {
+extern "C" GUEST_FUNC(sub_820BA1C8) {
   SBX_COLLISION_FALLBACK(sub_820BA1C8)
   ctx.r3.u64 = AddressOf(game::BoxLowerCorner(At<BoxShape>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // BoxShape::FaceDistance
-extern "C" REX_FUNC(sub_820BA210) {
+extern "C" GUEST_FUNC(sub_820BA210) {
   SBX_COLLISION_FALLBACK(sub_820BA210)
   ctx.f1.f64 = double(game::BoxFaceDistance(g, At<BoxShape>(ctx.r3.u32), ctx.r4.u32,
                                             At<Vector>(ctx.r5.u32)));
 }
 
 // BoxShape::Translate
-extern "C" REX_FUNC(sub_820BA150) {
+extern "C" GUEST_FUNC(sub_820BA150) {
   SBX_COLLISION_FALLBACK(sub_820BA150)
   BoxShape* box = At<BoxShape>(ctx.r3.u32);
   const Vector* offset = At<Vector>(ctx.r4.u32);
@@ -2394,72 +2387,72 @@ extern "C" REX_FUNC(sub_820BA150) {
 }
 
 // WordAt8 (linker-shared)
-extern "C" REX_FUNC(sub_822B8A90) {
+extern "C" GUEST_FUNC(sub_822B8A90) {
   SBX_COLLISION_FALLBACK(sub_822B8A90)
-  ctx.r3.u64 = *At<u32_be>(ctx.r3.u32 + 8);
+  ctx.r3.u64 = game::WordAt8(ctx.r3.u32);
 }
 
 // CollisionShape::CurrentCenter, PreviousCenter
-extern "C" REX_FUNC(sub_820BA978) {
+extern "C" GUEST_FUNC(sub_820BA978) {
   SBX_COLLISION_FALLBACK(sub_820BA978)
   ctx.r3.u64 = At<CollisionShape>(ctx.r3.u32)->current.address + offsetof(Shape, center);
 }
 
-extern "C" REX_FUNC(sub_820BA988) {
+extern "C" GUEST_FUNC(sub_820BA988) {
   SBX_COLLISION_FALLBACK(sub_820BA988)
   ctx.r3.u64 = At<CollisionShape>(ctx.r3.u32)->previous.address + offsetof(Shape, center);
 }
 
 // CollisionShape::Type: tail call to slot 4.
-extern "C" REX_FUNC(sub_820BAB08) {
+extern "C" GUEST_FUNC(sub_820BAB08) {
   SBX_COLLISION_FALLBACK(sub_820BAB08)
   ShapeType(g, At<CollisionShape>(ctx.r3.u32));
 }
 
 // CollisionShape::Previous
-extern "C" REX_FUNC(sub_820BAC48) {
+extern "C" GUEST_FUNC(sub_820BAC48) {
   SBX_COLLISION_FALLBACK(sub_820BAC48)
   ctx.r3.u64 = game::CollisionShapePrevious(g, At<CollisionShape>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820BAC88) {
+extern "C" GUEST_FUNC(sub_820BAC88) {
   SBX_COLLISION_FALLBACK(sub_820BAC88)
   ctx.r3.u64 = AddressOf(game::CollisionShapeCurrent(g, At<CollisionShape>(ctx.r3.u32)));
 }
 
 // CollisionShape::UpdateBounds
-extern "C" REX_FUNC(sub_820BAA50) {
+extern "C" GUEST_FUNC(sub_820BAA50) {
   SBX_COLLISION_FALLBACK(sub_820BAA50)
   game::CollisionShapeUpdateBounds(At<CollisionShape>(ctx.r3.u32));
 }
 
 // CollisionShape::~CollisionShape
-extern "C" REX_FUNC(sub_820BA8F8) {
+extern "C" GUEST_FUNC(sub_820BA8F8) {
   SBX_COLLISION_FALLBACK(sub_820BA8F8)
   game::CollisionShapeDestruct(g, At<CollisionShape>(ctx.r3.u32));
 }
 
 // CollisionShape::SetUp
-extern "C" REX_FUNC(sub_820BB3C8) {
+extern "C" GUEST_FUNC(sub_820BB3C8) {
   SBX_COLLISION_FALLBACK(sub_820BB3C8)
   game::CollisionShapeSetUp(g, At<CollisionShape>(ctx.r3.u32), At<Shape>(ctx.r4.u32),
                             At<Matrix>(ctx.r5.u32), ctx.r6.u32);
 }
 
 // CollisionShape::Place
-extern "C" REX_FUNC(sub_820BB5A0) {
+extern "C" GUEST_FUNC(sub_820BB5A0) {
   SBX_COLLISION_FALLBACK(sub_820BB5A0)
   game::CollisionShapePlace(g, At<CollisionShape>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // CollisionShape::Translate
-extern "C" REX_FUNC(sub_820BAB20) {
+extern "C" GUEST_FUNC(sub_820BAB20) {
   SBX_COLLISION_FALLBACK(sub_820BAB20)
   game::CollisionShapeTranslate(g, At<CollisionShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Query::SetShapes (linker-shared)
-extern "C" REX_FUNC(sub_822DF518) {
+extern "C" GUEST_FUNC(sub_822DF518) {
   SBX_COLLISION_FALLBACK(sub_822DF518)
   Query* query = At<Query>(ctx.r3.u32);
   query->shape_a.address = ctx.r4.u32;
@@ -2467,48 +2460,48 @@ extern "C" REX_FUNC(sub_822DF518) {
 }
 
 // Contact::Set: f1 depth, f2 time.
-extern "C" REX_FUNC(sub_820BC740) {
+extern "C" GUEST_FUNC(sub_820BC740) {
   SBX_COLLISION_FALLBACK(sub_820BC740)
   SetContact(g, At<QueryContact>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
              ctx.f1.f64, ctx.f2.f64);
 }
 
 // Contact::Flip
-extern "C" REX_FUNC(sub_820BC690) {
+extern "C" GUEST_FUNC(sub_820BC690) {
   SBX_COLLISION_FALLBACK(sub_820BC690)
   FlipContact(g, At<QueryContact>(ctx.r3.u32));
 }
 
 // BoxBox::SwapForImpact, SwapForPushOut
-extern "C" REX_FUNC(sub_820BE2C8) {
+extern "C" GUEST_FUNC(sub_820BE2C8) {
   SBX_COLLISION_FALLBACK(sub_820BE2C8)
   SwapForImpact(g, At<Query>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820BEA28) {
+extern "C" GUEST_FUNC(sub_820BEA28) {
   SBX_COLLISION_FALLBACK(sub_820BEA28)
   SwapForPushOut(g, At<Query>(ctx.r3.u32));
 }
 
 // BoxBox::FindImpact, FindPushOut (reached through the query's tables)
-extern "C" REX_FUNC(sub_820BEE70) {
+extern "C" GUEST_FUNC(sub_820BEE70) {
   SBX_COLLISION_FALLBACK(sub_820BEE70)
   BoxBoxFindImpact(g, At<Query>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820BF960) {
+extern "C" GUEST_FUNC(sub_820BF960) {
   SBX_COLLISION_FALLBACK(sub_820BF960)
   BoxBoxFindPushOut(g, At<Query>(ctx.r3.u32));
 }
 
 // CollisionPair::NextCheckTime
-extern "C" REX_FUNC(sub_820BB968) {
+extern "C" GUEST_FUNC(sub_820BB968) {
   SBX_COLLISION_FALLBACK(sub_820BB968)
   ctx.f1.f64 = double(game::CollisionPairNextCheckTime(g, At<CollisionPair>(ctx.r3.u32)));
 }
 
 // CollisionPair::Solve
-extern "C" REX_FUNC(sub_820BBC78) {
+extern "C" GUEST_FUNC(sub_820BBC78) {
   SBX_COLLISION_FALLBACK(sub_820BBC78)
   CollisionPair* pair = At<CollisionPair>(ctx.r3.u32);
   ctx.r3.u64 = game::CollisionPairSolve(g, pair) ? 1 : 0;
@@ -2556,25 +2549,25 @@ void CopyShapeCache(Guest& g, Shape* shape, Shape* from) {
 }  // namespace
 
 // Shape::Shape: the vtable.
-extern "C" REX_FUNC(sub_820B9AA0) {
+extern "C" GUEST_FUNC(sub_820B9AA0) {
   SBX_COLLISION_FALLBACK(sub_820B9AA0)
   At<Shape>(ctx.r3.u32)->vtable = kShapeVtable;
 }
 
 // Shape::Center: its address.
-extern "C" REX_FUNC(sub_820B9648) {
+extern "C" GUEST_FUNC(sub_820B9648) {
   SBX_COLLISION_FALLBACK(sub_820B9648)
   ctx.r3.u64 = AddressOf(&At<Shape>(ctx.r3.u32)->center);
 }
 
 // Shape::SetRadius (slot 1): f1.
-extern "C" REX_FUNC(sub_820B9658) {
+extern "C" GUEST_FUNC(sub_820B9658) {
   SBX_COLLISION_FALLBACK(sub_820B9658)
   At<Shape>(ctx.r3.u32)->radius = float(ctx.f1.f64);
 }
 
 // Shape::SetCenter (slot 2): r4 the point.
-extern "C" REX_FUNC(sub_820B9650) {
+extern "C" GUEST_FUNC(sub_820B9650) {
   SBX_COLLISION_FALLBACK(sub_820B9650)
   Shape* shape = At<Shape>(ctx.r3.u32);
   shape->center = *At<Vector>(ctx.r4.u32);
@@ -2582,7 +2575,7 @@ extern "C" REX_FUNC(sub_820B9650) {
 }
 
 // Shape::MoveCenter (slot 3): its center through the pose at r4.
-extern "C" REX_FUNC(sub_820B97F8) {
+extern "C" GUEST_FUNC(sub_820B97F8) {
   SBX_COLLISION_FALLBACK(sub_820B97F8)
   ctx.fpscr.disableFlushMode();
   Shape* shape = At<Shape>(ctx.r3.u32);
@@ -2593,7 +2586,7 @@ extern "C" REX_FUNC(sub_820B97F8) {
 }
 
 // Shape::Contains (slot 8): r4 the point.
-extern "C" REX_FUNC(sub_820B9488) {
+extern "C" GUEST_FUNC(sub_820B9488) {
   SBX_COLLISION_FALLBACK(sub_820B9488)
   ctx.fpscr.disableFlushMode();
   float dot = 0.0f;
@@ -2602,7 +2595,7 @@ extern "C" REX_FUNC(sub_820B9488) {
 }
 
 // Shape::Place (slot 9): r4 the matrix, r5 the source shape.
-extern "C" REX_FUNC(sub_820B9660) {
+extern "C" GUEST_FUNC(sub_820B9660) {
   SBX_COLLISION_FALLBACK(sub_820B9660)
   ctx.fpscr.disableFlushMode();
   Shape* shape = At<Shape>(ctx.r3.u32);
@@ -2611,7 +2604,7 @@ extern "C" REX_FUNC(sub_820B9660) {
 }
 
 // Shape::Translate (slot 10): r4 the offset.
-extern "C" REX_FUNC(sub_820B94E0) {
+extern "C" GUEST_FUNC(sub_820B94E0) {
   SBX_COLLISION_FALLBACK(sub_820B94E0)
   ctx.fpscr.disableFlushMode();
   Shape* shape = At<Shape>(ctx.r3.u32);
@@ -2621,18 +2614,18 @@ extern "C" REX_FUNC(sub_820B94E0) {
 
 // Shape::Corner and the edges' corners (slots 12, 16, 18), Shape::Face
 // (slot 14): a shape without them answers fixed addresses.
-extern "C" REX_FUNC(sub_820B97D8) {
+extern "C" GUEST_FUNC(sub_820B97D8) {
   SBX_COLLISION_FALLBACK(sub_820B97D8)
   ctx.r3.u64 = kShapeNoCorner;
 }
 
-extern "C" REX_FUNC(sub_820B97E8) {
+extern "C" GUEST_FUNC(sub_820B97E8) {
   SBX_COLLISION_FALLBACK(sub_820B97E8)
   ctx.r3.u64 = kShapeNoFace;
 }
 
 // Shape::CopyCache (slot 22): r4 the shape the cache comes from.
-extern "C" REX_FUNC(sub_820B9738) {
+extern "C" GUEST_FUNC(sub_820B9738) {
   SBX_COLLISION_FALLBACK(sub_820B9738)
   CopyShapeCache(g, At<Shape>(ctx.r3.u32), At<Shape>(ctx.r4.u32));
 }
@@ -2640,7 +2633,7 @@ extern "C" REX_FUNC(sub_820B9738) {
 // --- Spheres, the other shapes' tests and the flat ground ---
 
 // Shape::SegmentHits (slot 7): r4 the hit, r5 and r6 the segment's ends.
-extern "C" REX_FUNC(sub_820B9508) {
+extern "C" GUEST_FUNC(sub_820B9508) {
   SBX_COLLISION_FALLBACK(sub_820B9508)
   Scalar(g);
   ctx.r3.u64 = SphereSegmentHits(At<Shape>(ctx.r3.u32), At<SegmentHit>(ctx.r4.u32),
@@ -2648,7 +2641,7 @@ extern "C" REX_FUNC(sub_820B9508) {
 }
 
 // BoxShape::SegmentHits (slot 7)
-extern "C" REX_FUNC(sub_820B9E58) {
+extern "C" GUEST_FUNC(sub_820B9E58) {
   SBX_COLLISION_FALLBACK(sub_820B9E58)
   Scalar(g);
   ctx.r3.u64 = BoxSegmentHits(At<BoxShape>(ctx.r3.u32), At<SegmentHit>(ctx.r4.u32),
@@ -2656,117 +2649,117 @@ extern "C" REX_FUNC(sub_820B9E58) {
 }
 
 // BoxShape::Contains (slot 8): r4 the point.
-extern "C" REX_FUNC(sub_820BA030) {
+extern "C" GUEST_FUNC(sub_820BA030) {
   SBX_COLLISION_FALLBACK(sub_820BA030)
   Scalar(g);
   ctx.r3.u64 = BoxContains(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // BoxShape::Bounds: r4 the low corner, r5 the high one.
-extern "C" REX_FUNC(sub_820BA088) {
+extern "C" GUEST_FUNC(sub_820BA088) {
   SBX_COLLISION_FALLBACK(sub_820BA088)
   Scalar(g);
   BoxBounds(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // BoxShape::SetHalfExtents: r4 the extents.
-extern "C" REX_FUNC(sub_820BA4E8) {
+extern "C" GUEST_FUNC(sub_820BA4E8) {
   SBX_COLLISION_FALLBACK(sub_820BA4E8)
   Scalar(g);
   BoxSetHalfExtents(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // BoxShape::SetCenter (slot 2): r4 the center.
-extern "C" REX_FUNC(sub_820BA6E8) {
+extern "C" GUEST_FUNC(sub_820BA6E8) {
   SBX_COLLISION_FALLBACK(sub_820BA6E8)
   Scalar(g);
   BoxSetCenter(At<BoxShape>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // BoxShape::SetScaledFrom (slot 6): r4 the other box, f1 the scale.
-extern "C" REX_FUNC(sub_820BB0B8) {
+extern "C" GUEST_FUNC(sub_820BB0B8) {
   SBX_COLLISION_FALLBACK(sub_820BB0B8)
   Scalar(g);
   BoxSetScaledFrom(g, At<BoxShape>(ctx.r3.u32), At<BoxShape>(ctx.r4.u32), ctx.f1.f64);
 }
 
 // BoxShape::SetSize (slot 1): f1 the half size.
-extern "C" REX_FUNC(sub_820BB258) {
+extern "C" GUEST_FUNC(sub_820BB258) {
   SBX_COLLISION_FALLBACK(sub_820BB258)
   Scalar(g);
   BoxSetSize(At<BoxShape>(ctx.r3.u32), float(ctx.f1.f64));
 }
 
 // BoxShape::MoveCenter (slot 3): r4 the pose.
-extern "C" REX_FUNC(sub_820BB298) {
+extern "C" GUEST_FUNC(sub_820BB298) {
   SBX_COLLISION_FALLBACK(sub_820BB298)
   BoxMoveCenter(g, At<BoxShape>(ctx.r3.u32), At<game::ScaledPose>(ctx.r4.u32));
 }
 
 // FlatGround::Ground: r3 the ground, r4 the result, r5 the point, r6 the
 // point's route position (not read).
-extern "C" REX_FUNC(sub_820BBFE0) {
+extern "C" GUEST_FUNC(sub_820BBFE0) {
   SBX_COLLISION_FALLBACK(sub_820BBFE0)
   ctx.r3.u64 = FlatGroundProbe(At<game::GroundResult>(ctx.r4.u32), At<Vector>(ctx.r5.u32)) ? 1 : 0;
 }
 
 // FlatGround::GroundWithoutKind: r3 the result, r4 the point, r5 its route position.
-extern "C" REX_FUNC(sub_820BC318) {
+extern "C" GUEST_FUNC(sub_820BC318) {
   SBX_COLLISION_FALLBACK(sub_820BC318)
   ctx.r3.u64 = FlatGroundProbeBare(At<game::GroundResult>(ctx.r3.u32), At<Vector>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // FlatGround::PushOut: r3 the ground, r4 the hit, r5 the shape.
-extern "C" REX_FUNC(sub_820BC3A8) {
+extern "C" GUEST_FUNC(sub_820BC3A8) {
   SBX_COLLISION_FALLBACK(sub_820BC3A8)
   ctx.r3.u64 = FlatGroundPushOut(g, At<game::CollisionHit>(ctx.r4.u32), At<Shape>(ctx.r5.u32)) ? 1 : 0;
 }
 
 // FlatGround::PushOutShape: r3 the hit, r4 the shape (the world's flat ground).
-extern "C" REX_FUNC(sub_820BC670) {
+extern "C" GUEST_FUNC(sub_820BC670) {
   SBX_COLLISION_FALLBACK(sub_820BC670)
   ctx.r3.u64 = FlatGroundPushOut(g, At<game::CollisionHit>(ctx.r3.u32), At<Shape>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Contact::SetWithPush: r4 the position, r5 the normal, r6 the push, f1 the
 // depth, f2 the time.
-extern "C" REX_FUNC(sub_820BC6E0) {
+extern "C" GUEST_FUNC(sub_820BC6E0) {
   SBX_COLLISION_FALLBACK(sub_820BC6E0)
   SetContactWithPush(At<QueryContact>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
                      At<Vector>(ctx.r6.u32), float(ctx.f1.f64), float(ctx.f2.f64));
 }
 
 // Query::SpheresSeparatedAfterMove
-extern "C" REX_FUNC(sub_820BCD60) {
+extern "C" GUEST_FUNC(sub_820BCD60) {
   SBX_COLLISION_FALLBACK(sub_820BCD60)
   ctx.r3.u64 = SpheresSeparatedAfterMove(g, At<Query>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Query::SpheresImpact, SpheresPushOut (the tables' sphere and sphere)
-extern "C" REX_FUNC(sub_820BD578) {
+extern "C" GUEST_FUNC(sub_820BD578) {
   SBX_COLLISION_FALLBACK(sub_820BD578)
   SpheresImpact(g, At<Query>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820BD730) {
+extern "C" GUEST_FUNC(sub_820BD730) {
   SBX_COLLISION_FALLBACK(sub_820BD730)
   SpheresPushOut(g, At<Query>(ctx.r3.u32));
 }
 
 // Query::EdgesPushOut, CornersPushOut
-extern "C" REX_FUNC(sub_820BD880) {
+extern "C" GUEST_FUNC(sub_820BD880) {
   SBX_COLLISION_FALLBACK(sub_820BD880)
   EdgesPushOut(g, At<Query>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820BDC78) {
+extern "C" GUEST_FUNC(sub_820BDC78) {
   SBX_COLLISION_FALLBACK(sub_820BDC78)
   CornersPushOut(g, At<Query>(ctx.r3.u32));
 }
 
 // BoxBox::PushOutAlong: r3 the smallest push, r4 its face, f1 the direction
 // along the axis, f2 the position on it, r7 and r8 the axis' faces.
-extern "C" REX_FUNC(sub_820BDF10) {
+extern "C" GUEST_FUNC(sub_820BDF10) {
   SBX_COLLISION_FALLBACK(sub_820BDF10)
   Scalar(g);
   PushOutAlong(At<f32_be>(ctx.r3.u32), At<guest::i32_be>(ctx.r4.u32), float(ctx.f1.f64),
@@ -2774,13 +2767,13 @@ extern "C" REX_FUNC(sub_820BDF10) {
 }
 
 // Query::CornersFacesImpact: A's corners against B's faces.
-extern "C" REX_FUNC(sub_820BE328) {
+extern "C" GUEST_FUNC(sub_820BE328) {
   SBX_COLLISION_FALLBACK(sub_820BE328)
   CornersFacesImpact(g, At<Query>(ctx.r3.u32));
 }
 
 // The impact tables' shapes with corners: each against the other's faces.
-extern "C" REX_FUNC(sub_820BE698) {
+extern "C" GUEST_FUNC(sub_820BE698) {
   SBX_COLLISION_FALLBACK(sub_820BE698)
   guest::StackFrame frame(ctx, 96);  // The original's, so the tests' frames sit where they did.
   Query* query = At<Query>(ctx.r3.u32);
@@ -2791,13 +2784,13 @@ extern "C" REX_FUNC(sub_820BE698) {
 }
 
 // Query::SphereFacesImpact: sphere A against B's faces.
-extern "C" REX_FUNC(sub_820BE6E0) {
+extern "C" GUEST_FUNC(sub_820BE6E0) {
   SBX_COLLISION_FALLBACK(sub_820BE6E0)
   SphereFacesImpact(g, At<Query>(ctx.r3.u32));
 }
 
 // The impact tables' faces and sphere: B the sphere.
-extern "C" REX_FUNC(sub_820BE9E8) {
+extern "C" GUEST_FUNC(sub_820BE9E8) {
   SBX_COLLISION_FALLBACK(sub_820BE9E8)
   guest::StackFrame frame(ctx, 96);  // The original's, so the tests' frames sit where they did.
   Query* query = At<Query>(ctx.r3.u32);
@@ -2807,7 +2800,7 @@ extern "C" REX_FUNC(sub_820BE9E8) {
 }
 
 // The push-out tables' shapes with corners: corners both ways, then edges.
-extern "C" REX_FUNC(sub_820BEA88) {
+extern "C" GUEST_FUNC(sub_820BEA88) {
   SBX_COLLISION_FALLBACK(sub_820BEA88)
   guest::StackFrame frame(ctx, 96);  // The original's, so the tests' frames sit where they did.
   Query* query = At<Query>(ctx.r3.u32);
@@ -2819,18 +2812,18 @@ extern "C" REX_FUNC(sub_820BEA88) {
 }
 
 // Query::SphereBoxPushOut: r4 1 when the sphere is B.
-extern "C" REX_FUNC(sub_820BF4C8) {
+extern "C" GUEST_FUNC(sub_820BF4C8) {
   SBX_COLLISION_FALLBACK(sub_820BF4C8)
   SphereBoxPushOut(g, At<Query>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // The push-out tables' sphere and box, box and sphere.
-extern "C" REX_FUNC(sub_820BF9E0) {
+extern "C" GUEST_FUNC(sub_820BF9E0) {
   SBX_COLLISION_FALLBACK(sub_820BF9E0)
   SphereBoxPushOut(g, At<Query>(ctx.r3.u32), false);
 }
 
-extern "C" REX_FUNC(sub_820BF9E8) {
+extern "C" GUEST_FUNC(sub_820BF9E8) {
   SBX_COLLISION_FALLBACK(sub_820BF9E8)
   SphereBoxPushOut(g, At<Query>(ctx.r3.u32), true);
 }

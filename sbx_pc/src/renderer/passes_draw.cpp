@@ -12,7 +12,6 @@
 
 SBX_SETTING_DECLARE(bool, native_renderer_log_details);  // renderer/renderer.cpp
 SBX_SETTING_DECLARE(bool, log_shader_ports);  // renderer/renderer.cpp
-SBX_SETTING_DECLARE(bool, native_gpu_defs);  // renderer/shaders.cpp
 SBX_SETTING_DECLARE(bool, half_pixel_offset);  // renderer/passes.cpp
 
 namespace renderer {
@@ -48,70 +47,24 @@ uint64_t DistanceFieldFont(uint32_t physical) {
   return 0;
 }
 
-}  // namespace
-
-// The SDK's reading of the draw state (renderer/sdk_gpu.cpp), for
-// --native_gpu_defs off, until the cut.
-// reach: unused with native_gpu_defs
-guest_gpu::DepthControl SdkNormalizedDepthControl(const guest_gpu::RegisterFile& regs);
-// reach: unused with native_gpu_defs
-guest_gpu::HostViewport SdkHostViewport(const guest_gpu::RegisterFile& regs);
-// reach: unused with native_gpu_defs
-void SdkPreferredFacePolygonOffset(const guest_gpu::RegisterFile& regs, bool primitive_polygonal,
-                                   float& scale, float& offset);
-// reach: unused with native_gpu_defs
-uint32_t SdkNormalizedColorMask(const guest_gpu::RegisterFile& regs,
-                                uint32_t pixel_shader_writes_color_targets);
-
-namespace {
-
-// With --native_gpu_defs off: the SDK's draw state, with a warning (the first
-// 32) where SBX's differs.
-// reach: unused with native_gpu_defs
-std::atomic<uint32_t> g_draw_state_differences = 0;
-// reach: unused with native_gpu_defs
-template <typename T>
-T SdkDrawState(const char* what, const T& ours, const T& theirs) {
-  if (std::memcmp(&ours, &theirs, sizeof(T)) != 0 && g_draw_state_differences++ < 32) {
-    SBX_LOG_WARN("renderer: gpu_defs: SBX's {} differs from the SDK's", what);
-  }
-  return theirs;
-}
-
 guest_gpu::DepthControl DrawDepthControl(const guest_gpu::RegisterFile& regs) {
   guest_gpu::DepthControl depth = guest_gpu::NormalizedDepthControl(regs);
-  if (!SBX_GET(native_gpu_defs)) {
-    depth = SdkDrawState("depth control", depth, SdkNormalizedDepthControl(regs));
-  }
   return depth;
 }
 
 guest_gpu::HostViewport DrawViewport(const guest_gpu::RegisterFile& regs) {
   guest_gpu::HostViewport viewport =
       guest_gpu::GetHostViewport(regs, SBX_GET(half_pixel_offset));
-  if (!SBX_GET(native_gpu_defs)) {
-    viewport = SdkDrawState("viewport", viewport, SdkHostViewport(regs));
-  }
   return viewport;
 }
 
 void DrawPolygonOffset(const guest_gpu::RegisterFile& regs, bool primitive_polygonal,
                        float& slope, float& constant) {
   guest_gpu::PreferredFacePolygonOffset(regs, primitive_polygonal, slope, constant);
-  if (!SBX_GET(native_gpu_defs)) {
-    float sdk[2], ours[2] = {slope, constant};
-    SdkPreferredFacePolygonOffset(regs, primitive_polygonal, sdk[0], sdk[1]);
-    SdkDrawState("polygon offset", std::to_array(ours), std::to_array(sdk));
-    slope = sdk[0];
-    constant = sdk[1];
-  }
 }
 
 uint32_t DrawColorMask(const guest_gpu::RegisterFile& regs, uint32_t writes_color_targets) {
   uint32_t mask = guest_gpu::NormalizedColorMask(regs, writes_color_targets);
-  if (!SBX_GET(native_gpu_defs)) {
-    mask = SdkDrawState("color mask", mask, SdkNormalizedColorMask(regs, writes_color_targets));
-  }
   return mask;
 }
 

@@ -20,8 +20,7 @@
 #include <unistd.h>
 #endif
 
-// The name and place ReXGlue's cvar had; log_sdk.cpp hands it on to the SDK.
-SBX_SETTING_STRING(log_level, "info", "ReXGlue", "Log",
+SBX_SETTING_STRING(log_level, "info", "Logging", "Log",
                    "Global log level: trace, debug, info, warn, error, critical, off");
 SBX_SETTING_BOOL(log_async, true, "Logging", "Debugging",
                  "Write the log on a thread of its own (error lines at once, the rest in "

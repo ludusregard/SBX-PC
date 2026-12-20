@@ -6,17 +6,24 @@
 // called as guest functions.
 
 #include "game/scene_models.h"
+#include "game/car_registry.h"
+#include "game/c_runtime.h"
+#include "game/matrix_math.h"
 
 #include "base/settings.h"
 #include "game/accessories.h"
+#include "game/archive.h"
+#include "game/c_runtime.h"
 #include "game/car_models.h"
+#include "game/memory.h"
 #include "game/scene.h"
+#include "game/table_refs.h"
 #include "game/vehicle.h"
 #include "hooks/unlock_cut_cars.h"
+#include "renderer/buffers.h"
 
 #include <optional>
 
-SBX_SETTING_BOOL(native_scene_models, true, "Overrides", "Scene", "Scene models.");
 
 namespace {
 using game::SetCarModel;
@@ -59,7 +66,6 @@ using guest::Guest;
 using guest::f32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_scene_models); }
 
 constexpr uint32_t kAccessories = 0x826B51F0;
 constexpr uint32_t kSoundLoadsDone = 0x826C7DF8;  // A byte per slot.
@@ -69,7 +75,7 @@ constexpr uint32_t kMemCommit = 0x1000;
 constexpr uint32_t kPageReadWrite = 4;
 
 void Memcpy(Guest& g, const void* to, const void* from, uint32_t bytes) {
-  g.Call(sub_8258CB90, to, from, bytes);
+  renderer::Memcpy(g, AddressOf(to), AddressOf(from), bytes);
 }
 
 template <typename T>
@@ -312,8 +318,8 @@ void Update(Guest& g, SceneModel* model) {
   Set(anchor->up, 0.0f, 1.0f, 0.0f, 0.0f);
   Set(anchor->forward, 0.0f, 0.0f, 1.0f, 0.0f);
   anchor->position = model->car_model->model->accessory_node;
-  g.Call(sub_8209BE70, anchor, anchor, &model->transform);  // Matrix::Multiply
-  g.Call(sub_820EF288, accessory, anchor);                  // Accessory::SetAnchor
+  game::MatrixMultiply(g, anchor, anchor, &model->transform);  // Matrix::Multiply
+  game::AccessorySetAnchor(g, guest::At<game::Accessory>(accessory), anchor);  // Accessory::SetAnchor
   game::StepSkeleton(g, &At<game::Accessory>(accessory)->skeleton, 0);                      // Accessory::Step
 }
 
@@ -359,7 +365,7 @@ uint32_t GetB(Guest& g, CarScene* scene, uint32_t pool, uint32_t index) {
   return (AddressOf(game::CarScenePoolObject(scene, pool, index)));
 }
 void ReleaseB(Guest& g, CarScene* scene, uint32_t pool, uint32_t object) {
-  g.Call(sub_820C5A40, scene, pool, uint32_t(At<ScenePoolObjectHeader>(object)->index));
+  ScenePoolsReleaseB(g, scene, pool, uint32_t(At<ScenePoolObjectHeader>(object)->index));
 }
 
 uint32_t SetUpB(Guest& g, CarScene* scene, uint32_t pool, uint32_t index, const void* record);
@@ -627,7 +633,7 @@ uint32_t ApplyRecord(Guest& g, SceneModel* model) {
     return 0;
   }
   SceneModelRecord& record = model->record;
-  if (int32_t(record.car.unknown_0) == kBlock5) {
+  if (int32_t(game::ModelAssetBlock(uint32_t(record.car.unknown_0))) == kBlock5) {
     record.interior.unknown_0[6] = 0;
     record.interior.unknown_0[5] = 1;
   }
@@ -671,7 +677,6 @@ uint32_t ApplyRecord(Guest& g, SceneModel* model) {
 
 constexpr uint32_t kGameMode = 0x825F3264;
 constexpr int32_t kNoSoundsMode = 5;
-constexpr uint32_t kCarSounds = 0x826062A0;      // CarSoundIds by block.
 constexpr uint32_t kSoundLoading = 0x826C7E38;   // A word per slot.
 constexpr uint32_t kSoundBuffersA = 0x826C7E1C;  // A buffer per slot, first load.
 constexpr uint32_t kSoundBuffersB = 0x826C7E00;  // Second load.
@@ -701,7 +706,9 @@ void LoadEngineSounds(Guest& g, SceneModel* model) {
   if (kind == 1 || kind == 2) {
     block = record.car.unknown_0;
     const uint32_t word = record.parts.unknown_0[11];
-    if (block < kSoundBlocksWithVariants && word <= 9) {
+    // The variants go by the model files' block (an addon car's base's); the
+    // sound record by the block itself (an addon car's own row).
+    if (int32_t(game::ModelAssetBlock(uint32_t(block))) < kSoundBlocksWithVariants && word <= 9) {
       variant = kSoundVariantOf[word];
     }
   } else if (kind == kTrafficKind) {
@@ -710,20 +717,20 @@ void LoadEngineSounds(Guest& g, SceneModel* model) {
   SlotWord(kSoundLoaded, model->slot) = 0;
   SlotWord(kSoundLoading, model->slot) = 1;
   *guest::Element<uint8_t>(kSoundLoadsDone, model->slot) = 0;
-  g.Call(sub_8258C950, SlotWord(kSoundBuffersA, model->slot), 0u, kSoundBufferABytes);  // memset
-  g.Call(sub_8258C950, SlotWord(kSoundBuffersB, model->slot), 0u, kSoundBufferBBytes);  // memset
-  const CarSoundIds* ids = guest::Element<CarSoundIds>(kCarSounds, uint32_t(block));
+  game::crt::FillMemory(SlotWord(kSoundBuffersA, model->slot), 0u, kSoundBufferABytes);  // memset
+  game::crt::FillMemory(SlotWord(kSoundBuffersB, model->slot), 0u, kSoundBufferBBytes);  // memset
+  const CarSoundIds* ids = &game::tables::kEngineSoundRecords[uint32_t(block)];
   const uint32_t second = SlotWord(ids->second, uint32_t(variant));
-  const uint32_t first = int32_t(record.car.unknown_0) < kSoundBlocksWithVariants
+  const uint32_t first = int32_t(game::ModelAssetBlock(uint32_t(record.car.unknown_0))) < kSoundBlocksWithVariants
                              ? uint32_t(SlotWord(ids->first, uint32_t(variant)))
                              : uint32_t(SlotWord(ids->first, 0));
   SlotWord(kSoundBlocks, model->slot) = uint32_t(block);
   SlotWord(kSoundVariants, model->slot) = uint32_t(variant);
   const uint32_t context = AddressOf(&SlotWord(kSoundContexts, model->slot));
-  g.Call(sub_8209DF80, first, SlotWord(kSoundBuffersA, model->slot), kOnSoundLoaded, context, 0u,
-         0u);  // Archive::Load
-  g.Call(sub_8209DF80, second, SlotWord(kSoundBuffersB, model->slot), kOnSoundLoaded, context,
-         0u, 0u);  // Archive::Load
+  game::ArchiveLoad(g, first, SlotWord(kSoundBuffersA, model->slot), kOnSoundLoaded, context, 0u,
+                    0u);  // Archive::Load
+  game::ArchiveLoad(g, second, SlotWord(kSoundBuffersB, model->slot), kOnSoundLoaded, context, 0u,
+                    0u);  // Archive::Load
 }
 
 // SceneModel::SetUp (pool 7): loads engine sounds in a race (not mode 5). A held-back build
@@ -733,7 +740,7 @@ void SetUp(Guest& g, SceneModel* model, const SceneModelRecord* from) {
   CopySceneModelRecord(g, model->record, *from);
   SceneModelRecord& record = model->record;
   record.wheels.unknown_0 = record.kind;
-  if (int32_t(record.car.unknown_0) == kBlock5) {
+  if (int32_t(game::ModelAssetBlock(uint32_t(record.car.unknown_0))) == kBlock5) {
     record.interior.unknown_0[5] = 1;
     record.interior.unknown_0[6] = 0;
   }
@@ -774,11 +781,12 @@ void LoadShared(Guest& g, game::LoadSlot* slot, uint32_t id, uint32_t context,
 
 // CarParts::LoadSetA
 void LoadPartsSetA(Guest& g, CarParts* parts) {
-  const uint32_t first = CarBlockOf(parts->head) * kPartsSetABlock + kPartsSetAFirst;
+  const uint32_t block = CarBlockOf(parts->head);
   for (uint32_t i = 0; i < uint32_t(game::CarPartsLoads::kParts); i++) {
     game::LoadSlot& slot = parts->loads.slots[i];
-    slot.unknown_0 = first + i;
-    LoadShared(g, &slot, first + i, AddressOf(parts), kOnPartLoadedA);
+    const uint32_t id = game::CarModelAsset(kPartsSetAFirst, kPartsSetABlock, block, i);
+    slot.unknown_0 = id;
+    LoadShared(g, &slot, id, AddressOf(parts), kOnPartLoadedA);
   }
 }
 
@@ -787,8 +795,8 @@ void LoadPool4(Guest& g, Pool4Object* object, const Pool4Record* record) {
   Memcpy(g, &object->record, record, uint32_t(sizeof(Pool4Record)));
   const uint32_t set = object->first_set->model_set;
   const uint32_t block = CarBlockOf(object->head);
-  const uint32_t id = set == ScenePoolSet::kSetA ? block * kPartsSetABlock + kPool4SetAFirst
-                                                     : block * kPartsSetBBlock + kPool4SetBFirst;
+  const uint32_t id = set == ScenePoolSet::kSetA ? game::CarModelAsset(kPool4SetAFirst, kPartsSetABlock, block)
+                                                     : game::CarModelAsset(kPool4SetBFirst, kPartsSetBBlock, block);
   LoadShared(g, &object->slot, id, AddressOf(object), kOnPool4Loaded);
 }
 
@@ -824,15 +832,15 @@ std::optional<uint32_t> SetBAsset(const PartsRecord& record, uint32_t first, uin
 
 void LoadPartsSetB(Guest& g, CarParts* parts) {
   const uint32_t block = CarBlockOf(parts->head);
-  const uint32_t first = block * kPartsSetBBlock + kPartsSetBFirst;
   // A cut car's missing variants made stock; the record itself is left as it is.
   PartsRecord record = parts->record;
   for (int i = 0; i < 13; i++) {
     record.unknown_0[i] = hooks::CutCars_PartWord(g, int32_t(block), i, record.unknown_0[i]);
   }
   for (uint32_t i = 0; i < uint32_t(kPartSlotsB); i++) {
-    if (const std::optional<uint32_t> id = SetBAsset(record, first, i)) {
-      LoadShared(g, &parts->loads.slots[i], *id, AddressOf(parts), kOnPartLoadedB);
+    if (const std::optional<uint32_t> index = SetBAsset(record, 0, i)) {
+      const uint32_t id = game::CarModelAsset(kPartsSetBFirst, kPartsSetBBlock, block, *index);
+      LoadShared(g, &parts->loads.slots[i], id, AddressOf(parts), kOnPartLoadedB);
     }
   }
 }
@@ -870,7 +878,7 @@ void LoadTrafficCar(Guest& g, game::TrafficCarObject* car, const SceneCarRecord*
   if (game::LoadSlotLoad(g, slot, number + kTrafficFilesFirst, AddressOf(car),
                          kOnTrafficFileLoaded) == 0) {
     TrafficLoadFrame* locals = At<TrafficLoadFrame>(frame.Local(0));
-    g.Call(sub_8258ED70, locals->message, kTrafficLoadError, number);  // sprintf
+    game::crt::Sprintf(g, locals->message, kTrafficLoadError, number);  // sprintf
   }
   game::TexturePair& sheet = car->loads.head.sheet;
   game::TextureCreate(g, kBlankTextureFormat, kBlankTextureSize, kBlankTextureSize, &sheet.header,
@@ -972,7 +980,7 @@ uint32_t AccessoriesGet() { return *At<u32_be>(kAccessories); }
 
 // CarModel::AllocPages: VirtualAlloc.
 uint32_t CarModelAllocPages(Guest& g, u32_be* out, uint32_t bytes) {
-  *out = g.Call(sub_82292DD8, 0u, bytes, kMemCommit, kPageReadWrite);
+  *out = memory::AllocateVirtual(g, 0u, bytes, kMemCommit, kPageReadWrite);
   return *out;
 }
 
@@ -1000,131 +1008,127 @@ void SetCarModel(CarSceneObjectHead* object, uint32_t car_model) {
 }  // namespace game
 
 #define SBX_SCENE_MODELS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // Accessories::Get
-extern "C" REX_FUNC(sub_820F0CE0) {
+extern "C" GUEST_FUNC(sub_820F0CE0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820F0CE0)
   ctx.r3.u64 = game::AccessoriesGet();
 }
 
 // SceneModel::Accessory: r3 the first set's interior.
-extern "C" REX_FUNC(sub_820D9480) {
+extern "C" GUEST_FUNC(sub_820D9480) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D9480)
   ctx.r3.u64 = Accessory(At<InteriorObject>(ctx.r3.u32));
 }
 
 // SceneModel::OnSoundLoaded: Archive::Load's callback, r6 the context.
-extern "C" REX_FUNC(sub_82173DA0) {
+extern "C" GUEST_FUNC(sub_82173DA0) {
   SBX_SCENE_MODELS_FALLBACK(sub_82173DA0)
   OnSoundLoaded(At<u32_be>(ctx.r6.u32));
 }
 
 // SceneWheels::SetRecord: r3 the wheels, r4 a traffic car's record.
-extern "C" REX_FUNC(sub_820E6F60) {
+extern "C" GUEST_FUNC(sub_820E6F60) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E6F60)
   At<SceneWheels>(ctx.r3.u32)->traffic_record = ctx.r4.u32;
 }
 
 // SetCarModel: r3 a second-set object, r4 the car model.
-extern "C" REX_FUNC(sub_820DC710) {
+extern "C" GUEST_FUNC(sub_820DC710) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DC710)
   SetCarModel(At<CarSceneObjectHead>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SceneParts::Link: r3 the parts, r4 the car model.
-extern "C" REX_FUNC(sub_820DEF70) {
+extern "C" GUEST_FUNC(sub_820DEF70) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DEF70)
   LinkParts(At<SceneParts>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SceneParts::SetRecord: r3 the parts, r4 the scene model's record.
-extern "C" REX_FUNC(sub_820DEF88) {
+extern "C" GUEST_FUNC(sub_820DEF88) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DEF88)
   At<SceneParts>(ctx.r3.u32)->model_record = ctx.r4.u32;
 }
 
 // SceneInterior::Link: r3 the interior, r4 the car model.
-extern "C" REX_FUNC(sub_820E3398) {
+extern "C" GUEST_FUNC(sub_820E3398) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E3398)
   LinkInterior(At<SceneInterior>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // InteriorPoints::SetCockpit: r3 an interior's points, r4 the flag.
-extern "C" REX_FUNC(sub_820E3220) {
+extern "C" GUEST_FUNC(sub_820E3220) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E3220)
   InteriorOfPoints(ctx.r3.u32)->cockpit_points = ctx.r4.u32;
 }
 
 // CarModel::SetRecord: r3 the first set's car model, r4 the car record.
-extern "C" REX_FUNC(sub_820D3910) {
+extern "C" GUEST_FUNC(sub_820D3910) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D3910)
   SetCarModelRecord(g, At<CarModel>(ctx.r3.u32), At<SceneCarRecord>(ctx.r4.u32));
 }
 
 // Record defaults: r3 the record. Each leaves r3 as the original does where a recompiled
 // caller reads it.
-extern "C" REX_FUNC(sub_820D3780) {
+extern "C" GUEST_FUNC(sub_820D3780) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D3780)
   game::Record12Reset(*At<Record12>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D07D0) {
+extern "C" GUEST_FUNC(sub_820D07D0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D07D0)
   ResetLayer(*At<RecordLayer>(ctx.r3.u32));
 }
 
 // CarRecord::Reset: r3 left at its last layer (CarModel::Release's
 // recompiled callers hand it on).
-extern "C" REX_FUNC(sub_820D0848) {
+extern "C" GUEST_FUNC(sub_820D0848) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D0848)
   SceneCarRecord* record = At<SceneCarRecord>(ctx.r3.u32);
   game::CarRecordReset(*record);
   ctx.r3.u64 = guest::AddressOf(&record->layers[SceneCarRecord::kLayers - 1]);
 }
 
-extern "C" REX_FUNC(sub_820D31A0) {
+extern "C" GUEST_FUNC(sub_820D31A0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D31A0)
   game::PartsRecordReset(*At<PartsRecord>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D3488) {
+extern "C" GUEST_FUNC(sub_820D3488) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D3488)
   game::InteriorRecordReset(*At<InteriorRecord>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D3100) {
+extern "C" GUEST_FUNC(sub_820D3100) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D3100)
   game::CockpitRecordReset(*At<CockpitRecord>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D3548) {
+extern "C" GUEST_FUNC(sub_820D3548) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D3548)
   game::WheelsRecordReset(*At<WheelsRecord>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D3128) {
+extern "C" GUEST_FUNC(sub_820D3128) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D3128)
   game::Pool4RecordReset(*At<Pool4Record>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D4250) {
+extern "C" GUEST_FUNC(sub_820D4250) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D4250)
   game::CarRecordSetW(*At<SceneCarRecord>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D94D8) {
+extern "C" GUEST_FUNC(sub_820D94D8) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D94D8)
   game::SceneModelRecordReset(*At<SceneModelRecord>(ctx.r3.u32));
 }
 
 // SceneModelRecord::SceneModelRecord: r3 the record, returned.
-extern "C" REX_FUNC(sub_820DAF08) {
+extern "C" GUEST_FUNC(sub_820DAF08) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DAF08)
   const uint32_t address = ctx.r3.u32;
   game::SceneModelRecordInit(*At<SceneModelRecord>(address));
@@ -1132,14 +1136,14 @@ extern "C" REX_FUNC(sub_820DAF08) {
 }
 
 // The copies: r3 to, r4 from; each returns `to`.
-extern "C" REX_FUNC(sub_820D7B98) {
+extern "C" GUEST_FUNC(sub_820D7B98) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D7B98)
   const uint32_t to = ctx.r3.u32;
   CopyCarRecord(g, *At<SceneCarRecord>(to), *At<SceneCarRecord>(ctx.r4.u32));
   ctx.r3.u64 = to;
 }
 
-extern "C" REX_FUNC(sub_820DAF58) {
+extern "C" GUEST_FUNC(sub_820DAF58) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DAF58)
   const uint32_t to = ctx.r3.u32;
   CopySceneModelRecord(g, *At<SceneModelRecord>(to), *At<SceneModelRecord>(ctx.r4.u32));
@@ -1147,140 +1151,142 @@ extern "C" REX_FUNC(sub_820DAF58) {
 }
 
 // CarModel::AllocPages: r4 the out address, r5 the bytes.
-extern "C" REX_FUNC(sub_820C3AB0) {
+extern "C" GUEST_FUNC(sub_820C3AB0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820C3AB0)
   ctx.r3.u64 = game::CarModelAllocPages(g, At<u32_be>(ctx.r4.u32), ctx.r5.u32);
 }
 
-// SceneModel::Update: r3 the scene model.
-extern "C" REX_FUNC(sub_820D9E48) {
+// SceneModel::Update
+void game::SceneModelUpdate(Guest& g, SceneModel* model) { Update(g, model); }
+
+extern "C" GUEST_FUNC(sub_820D9E48) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D9E48)
-  Update(g, At<SceneModel>(ctx.r3.u32));
+  game::SceneModelUpdate(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // SceneParts::Apply: r3 the parts, r4 the parts record.
-extern "C" REX_FUNC(sub_820E0458) {
+extern "C" GUEST_FUNC(sub_820E0458) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E0458)
   ApplyParts(g, At<SceneParts>(ctx.r3.u32), At<PartsRecord>(ctx.r4.u32));
 }
 
 // SceneInterior::Apply: r3 the interior, r4 the interior record.
-extern "C" REX_FUNC(sub_820E3E20) {
+extern "C" GUEST_FUNC(sub_820E3E20) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E3E20)
   ApplyInterior(g, At<SceneInterior>(ctx.r3.u32), At<InteriorRecord>(ctx.r4.u32));
 }
 
 // SceneModel::ReloadDecals: r3 the scene model.
-extern "C" REX_FUNC(sub_820D9A10) {
+extern "C" GUEST_FUNC(sub_820D9A10) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D9A10)
   game::SceneModelReloadDecals(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // SceneModel::AddSecondWheels: r3 the scene model.
-extern "C" REX_FUNC(sub_820D9AC8) {
+extern "C" GUEST_FUNC(sub_820D9AC8) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D9AC8)
   ctx.r3.u64 = game::SceneModelAddSecondWheels(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // ScenePools::SetUpB: r3 the car scene, r4 the pool, r5 the index, r6 the record.
-extern "C" REX_FUNC(sub_820C58E0) {
+extern "C" GUEST_FUNC(sub_820C58E0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820C58E0)
   ctx.r3.u64 =
       game::ScenePoolsSetUpB(g, At<CarScene>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // Car scene pool set-ups: r3 the object, r4 the record.
-extern "C" REX_FUNC(sub_820DB488) {
+extern "C" GUEST_FUNC(sub_820DB488) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DB488)
   ctx.r3.u64 = SetUpCarModel(g, At<SceneCarModel>(ctx.r3.u32), At<SceneCarRecord>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820DEF98) {
+extern "C" GUEST_FUNC(sub_820DEF98) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DEF98)
   ctx.r3.u64 = SetUpParts(g, At<SceneParts>(ctx.r3.u32), At<PartsRecord>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820DBAF0) {
+extern "C" GUEST_FUNC(sub_820DBAF0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DBAF0)
   ctx.r3.u64 = SetUpCockpit(g, At<SceneCockpit>(ctx.r3.u32), At<CockpitRecord>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820E33B8) {
+extern "C" GUEST_FUNC(sub_820E33B8) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E33B8)
   ctx.r3.u64 = SetUpInterior(g, At<SceneInterior>(ctx.r3.u32), At<InteriorRecord>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820DC718) {
+extern "C" GUEST_FUNC(sub_820DC718) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DC718)
   ctx.r3.u64 = SetUpPool4(g, At<SceneLights>(ctx.r3.u32), At<Pool4Record>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820E5588) {
+extern "C" GUEST_FUNC(sub_820E5588) {
   SBX_SCENE_MODELS_FALLBACK(sub_820E5588)
   ctx.r3.u64 = SetUpTraffic(g, At<SceneTraffic>(ctx.r3.u32), At<SceneCarRecord>(ctx.r4.u32));
 }
 
 // SceneModel::SetUp: r3 the scene model, r4 its record.
-extern "C" REX_FUNC(sub_820DB0C8) {
+extern "C" GUEST_FUNC(sub_820DB0C8) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DB0C8)
   SetUp(g, At<SceneModel>(ctx.r3.u32), At<SceneModelRecord>(ctx.r4.u32));
 }
 
 // SceneModel::Build: r3 the scene model.
-extern "C" REX_FUNC(sub_820D9538) {
+extern "C" GUEST_FUNC(sub_820D9538) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D9538)
   Build(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // SceneModel::ApplyRecord: r3 the scene model.
-extern "C" REX_FUNC(sub_820DA420) {
+extern "C" GUEST_FUNC(sub_820DA420) {
   SBX_SCENE_MODELS_FALLBACK(sub_820DA420)
   ctx.r3.u64 = game::SceneModelApplyRecord(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // CarParts::OnPartLoadedA and B: r3 the finished request, r6 the parts.
-extern "C" REX_FUNC(sub_820D68C0) {
+extern "C" GUEST_FUNC(sub_820D68C0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D68C0)
   OnPartLoaded(g, At<CarParts>(ctx.r6.u32), ctx.r3.u32, kPartSlotsA);
 }
 
-extern "C" REX_FUNC(sub_820D6938) {
+extern "C" GUEST_FUNC(sub_820D6938) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D6938)
   OnPartLoaded(g, At<CarParts>(ctx.r6.u32), ctx.r3.u32, kPartSlotsB);
 }
 
 // Pool4Object::OnLoaded: r3 the finished request, r4 its data, r6 the object.
-extern "C" REX_FUNC(sub_820D6668) {
+extern "C" GUEST_FUNC(sub_820D6668) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D6668)
   OnPool4Loaded(g, At<Pool4Object>(ctx.r6.u32), ctx.r3.u32, ctx.r4.u32);
 }
 
 // CarParts::LoadSetA: r3 the parts.
-extern "C" REX_FUNC(sub_820D6D40) {
+extern "C" GUEST_FUNC(sub_820D6D40) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D6D40)
   LoadPartsSetA(g, At<CarParts>(ctx.r3.u32));
 }
 
 // Pool4Object::Load: r3 the object, r4 its record.
-extern "C" REX_FUNC(sub_820D67F8) {
+extern "C" GUEST_FUNC(sub_820D67F8) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D67F8)
   LoadPool4(g, At<Pool4Object>(ctx.r3.u32), At<Pool4Record>(ctx.r4.u32));
 }
 
 // CarParts::Load: r3 the parts, r4 their record.
-extern "C" REX_FUNC(sub_820D71C0) {
+extern "C" GUEST_FUNC(sub_820D71C0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D71C0)
   LoadParts(g, At<CarParts>(ctx.r3.u32), At<PartsRecord>(ctx.r4.u32));
 }
 
 // CarParts::LoadSetB: r3 the parts.
-extern "C" REX_FUNC(sub_820D6DA0) {
+extern "C" GUEST_FUNC(sub_820D6DA0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D6DA0)
   LoadPartsSetB(g, At<CarParts>(ctx.r3.u32));
 }
 
 // TrafficCar::Load: r3 the traffic car, r4 its record.
-extern "C" REX_FUNC(sub_820D86C0) {
+extern "C" GUEST_FUNC(sub_820D86C0) {
   SBX_SCENE_MODELS_FALLBACK(sub_820D86C0)
   LoadTrafficCar(g, At<game::TrafficCarObject>(ctx.r3.u32), At<SceneCarRecord>(ctx.r4.u32));
 }

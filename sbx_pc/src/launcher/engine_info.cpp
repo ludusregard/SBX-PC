@@ -149,8 +149,8 @@ bool LoadEngineInfo(const GameFolder& game, EngineInfo& info, std::string& error
 std::vector<SettingsTab> Layout(const EngineInfo& info) {
   // F4's order (renderer/overlay.cpp): these tabs first, the rest by name;
   // the Graphics tab's sections in this order, the rest by name.
-  static constexpr std::array<const char*, 6> kTabs = {"Graphics", "Game",    "Overrides",
-                                                       "Logging",  "ReXGlue", "Renderer"};
+  static constexpr std::array<const char*, 5> kTabs = {"Graphics", "Game", "Overrides",
+                                                       "Logging", "Renderer"};
   static constexpr std::array<const char*, 6> kGraphicsOrder = {
       "Window", "Graphics API", "Renderer", "Enhancements", "Game", "Debugging"};
   std::map<std::string, std::map<std::string, std::vector<const SettingInfo*>>> tabs;

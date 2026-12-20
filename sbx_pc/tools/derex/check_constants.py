@@ -3,17 +3,28 @@
     python tools/derex/check_constants.py [--out FILE] [--all]
 
 Run from sbx_pc/. Every `constexpr uint32_t kName = 0x82xxxxxx` (or 0x83xxxxxx) in src/ (not
-src/launcher/) is looked up in generated/default/sbx_recomp.*.cpp, where each recompiled function
-builds addresses with lis (+ addis) + addi/ori, or lis + a load's or store's offset. A constant is:
-  here       built by a function its own file overrides (REX_FUNC(sub_X) in that file)
+src/launcher/) is looked up in the old recompiled code (generated/default/sbx_recomp.*.cpp, kept as
+data), where each original function builds addresses with lis (+ addis) + addi/ori, or lis + a
+load's or store's offset. A constant is:
+  here       built by the original of a function its own file defines (GUEST_FUNC(sub_X), directly
+             or through a macro: call_table.py's scan)
   elsewhere  built by some other function
   function   a function's start (sbx_init.cpp's table)
   return     a return address (ctx.lr = 0x...)
+  pointed    a word in the image (--image) holds it
   missing    none of these: check it. Built addresses one hex digit away (nearest first) are listed
              as candidates.
 A constant built only through other arithmetic (a computed index, a table's base plus a register)
 shows as missing too. The report (default: stdout) lists missing ones; --all lists every constant.
 The generated code is parsed once and cached in the temp folder.
+
+    python tools/derex/check_constants.py --grow [--schema data/TABLES.xml]
+
+The growable tables' check: every image address written in src/ (not src/launcher/, not the
+generated src/system/image_constants.cpp, comments left out) that falls inside a growable table's
+rows (Grow="extend" in TABLES.xml) outside src/game/table_refs.cpp is listed, and the exit code is
+1. Native code reads those tables through their refs (game/table_refs.h), so rows mods add are
+found; a literal address there would read the stock rows only. Needs no generated code.
 """
 
 import argparse
@@ -25,6 +36,9 @@ import re
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import call_table  # noqa: E402
+
 RX_DEFINE = re.compile(r'^DEFINE_REX_FUNC\((sub_[0-9A-F]{8})\)')
 RX_MAPPING = re.compile(r'\{\s*0x([0-9A-Fa-f]+),\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}')
 RX_LIS = re.compile(r'^\s*// lis (r\d+),(-?\d+)')
@@ -33,7 +47,6 @@ RX_MEM = re.compile(r'^\s*// ([a-z]+) ([rfv]\d+),(-?\d+)\((r\d+)\)')
 RX_WRITES = re.compile(r'^\s*// [a-z.]+ (r\d+),')
 RX_LR = re.compile(r'ctx\.lr = 0x([0-9A-Fa-f]{8});')
 RX_CONST = re.compile(r'\bconstexpr\s+(?:guest::)?(?:uint32_t|u32)\s+(k\w+)\s*=\s*0x(8[23][0-9A-Fa-f]{6})u?\b')
-RX_OVERRIDE = re.compile(r'REX_FUNC\(\s*(sub_[0-9A-F]{8})\s*\)')
 
 
 def parse_generated(gen_dir):
@@ -132,14 +145,60 @@ def one_digit_away(value, candidates):
     return sorted(out, key=lambda v: abs(v - value))
 
 
+RX_ADDRESS = re.compile(r'\b0x(8[23][0-9A-Fa-f]{6})u?\b')
+# Files a growable table's address may be written in: the refs, and the generated layout list.
+GROW_ALLOWED = ('src/game/table_refs.cpp', 'src/system/image_constants.cpp')
+
+
+def check_grow(root, schema_path):
+    """Literal addresses inside growable tables' rows outside the refs: (file, line, address, table)."""
+    import xml.etree.ElementTree as ElementTree
+    spans = []
+    for t in ElementTree.parse(schema_path).getroot().iter('Table'):
+        if t.get('Grow') != 'extend':
+            continue
+        build = next((b for b in t.iter('Build') if b.get('Id') == 'sbx'), None)
+        if build is None or not build.get('Address'):
+            continue
+        address = int(build.get('Address'), 16)
+        size = int(t.get('Size', '0')) if t.get('Kind') == 'strings' else \
+            int(t.get('Count', '0')) * int(t.get('Stride', '0'))
+        spans.append((address, address + size, t.get('Name')))
+    found = []
+    src_dir = os.path.join(root, 'src')
+    for path in sorted(glob.glob(os.path.join(src_dir, '**', '*.*'), recursive=True)):
+        rel = os.path.relpath(path, root).replace('\\', '/')
+        if not rel.endswith(('.cpp', '.h', '.inc')) or rel.startswith('src/launcher/') or rel in GROW_ALLOWED:
+            continue
+        text = strip_comments(open(path, encoding='utf-8', errors='replace').read())
+        for m in RX_ADDRESS.finditer(text):
+            value = int(m.group(1), 16)
+            for start, end, name in spans:
+                if start <= value < end:
+                    found.append((rel, text.count('\n', 0, m.start()) + 1, value, name))
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--out', help='report file (default: stdout)')
     parser.add_argument('--all', action='store_true', help='list every constant, not just missing')
     parser.add_argument('--image', default=os.path.join('..', 'assets', 'default.xex.decrypt'),
                         help='the decrypted image, for pointed-to values (skipped if absent)')
+    parser.add_argument('--grow', action='store_true',
+                        help='check for literal addresses inside the growable tables (exit 1 if any)')
+    parser.add_argument('--schema', default=os.path.join('data', 'TABLES.xml'), help='TABLES.xml, for --grow')
     args = parser.parse_args()
     root = os.getcwd()
+    if args.grow:
+        if not os.path.isdir(os.path.join(root, 'src')):
+            sys.exit('run from sbx_pc/ (src/ needed)')
+        found = check_grow(root, args.schema)
+        for rel, line, value, name in found:
+            print(f'{rel}:{line}: 0x{value:08X} is inside the growable table {name}: read it through its ref '
+                  '(game/table_refs.h)')
+        print(f'# {len(found)} literal addresses inside growable tables')
+        sys.exit(1 if found else 0)
     gen_dir = os.path.join(root, 'generated', 'default')
     src_dir = os.path.join(root, 'src')
     if not os.path.isdir(gen_dir) or not os.path.isdir(src_dir):
@@ -147,6 +206,9 @@ def main():
     built, returns, starts = load_generated(gen_dir)
     everywhere = set().union(*built.values())
     image = open(args.image, 'rb').read() if os.path.exists(args.image) else b''
+    defined = {}  # file -> the functions it defines
+    for address, (rel, _) in call_table.scan(src_dir).items():
+        defined.setdefault(rel, set()).add('sub_%08X' % address)
 
     rows = []
     for path in sorted(glob.glob(os.path.join(src_dir, '**', '*.*'), recursive=True)):
@@ -154,9 +216,8 @@ def main():
         if not rel.endswith(('.cpp', '.h', '.inc')) or rel.startswith('src/launcher/'):
             continue
         text = strip_comments(open(path, encoding='utf-8', errors='replace').read())
-        overrides = set(RX_OVERRIDE.findall(text))
         here = set()
-        for name in overrides:
+        for name in defined.get(rel, ()):
             here |= built.get(name, set())
         for m in RX_CONST.finditer(text):
             name, value = m.group(1), int(m.group(2), 16)

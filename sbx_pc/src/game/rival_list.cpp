@@ -1,26 +1,30 @@
 // The rival list (the build screen, UI movie 6, TXR_MenuRivalList): the
 // groups of rival builds filtered by a category, a group's builds, one build
-// on the stand and its details (--native_car_screens). Its transitions run from
+// on the stand and its details. Its transitions run from
 // the table in car_makers.cpp's RivalListUpdate, each called with its started
 // word. Everything is read from guest memory on every call.
 
 #include "game/rival_list.h"
+#include "game/car_registry.h"
+#include "game/c_runtime.h"
 
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
+#include "game/garage_stage.h"
 #include "game/mode_tick.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
+#include "game/save_data.h"
 #include "game/strings.h"
+#include "game/type2_screens.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_text.h"
 
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_car_screens);
 
 namespace game {
 namespace {
@@ -32,7 +36,6 @@ using guest::Guest;
 using guest::StackFrame;
 using guest::u16_be;
 
-bool On() { return SBX_GET(native_car_screens); }
 
 // [each] the object.
 constexpr uint32_t kRivalPages = 0x826C7EE4;
@@ -115,15 +118,15 @@ void PlayLooped(Guest& g, UiMovie* movie, int32_t named) {
 // UiMovie::SetText (sub_8211C3C8) with no arguments of its own: the words
 // after the string are left as they are, as the originals leave them.
 void SetText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child, uint32_t string) {
-  g.Call(sub_8211C3C8, movie, scene, child, string);
+  UiMovieSetText(g, movie, scene, child, string);
 }
 // UiMovie::SetNodeText (sub_8211C9B0), the same.
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string);
+  UiMovieSetNodeText(g, movie, node, string);
 }
 // UiMovie::ClearText (sub_8211C640)
 void ClearText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
-  g.Call(sub_8211C640, movie, scene, child);
+  UiMovieClearText(g, movie, scene, child);
 }
 
 MovieTextNode* TextChild(UiMovie* movie, int32_t scene, uint32_t child) {
@@ -180,7 +183,7 @@ uint32_t UiMovieLineCount(Guest& g, UiMovie* movie, int32_t scene, uint32_t chil
     return 0;
   }
   const uint32_t buffer = frame.Local(80);
-  g.Call(sub_8258C950, buffer, 0u, MovieTextRecord::kBufferSize);  // memset
+  game::crt::FillMemory(buffer, 0u, MovieTextRecord::kBufferSize);  // memset
   GetText(g, movie, &node->text_id);
   const uint32_t id = node->text_id;
   const uint32_t page = TextPage(movie, id);
@@ -281,21 +284,21 @@ float PowI(Guest& g, float base, int32_t exponent) {
   return result;
 }
 
-// MenuList::Init (sub_82209868) on `frame` (the caller's, as the original):
-// wraps r6, then its down, up, left and right actions, accept and cancel (the
-// last two on the stack).
+// MenuList::Init (sub_82209868) inside `frame` (the caller's, as the
+// original): wraps, then its down, up, left and right actions, accept and
+// cancel.
 void InitMenu(Guest& g, const StackFrame& frame, MenuList* list, uint32_t count, uint32_t shown,
               uint32_t wraps, bool sideways = false) {
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
   if (sideways) {
     // Right and left step it.
-    g.Call(sub_82209868, list, count, shown, wraps, uint32_t(kMenuRight), uint32_t(kMenuLeft),
-           uint32_t(kMenuUp), uint32_t(kMenuDown));
+    InitMenuList(g, list, count, shown, wraps,
+                 {uint32_t(kMenuRight), uint32_t(kMenuLeft), uint32_t(kMenuUp), uint32_t(kMenuDown),
+                  uint32_t(kMenuAccept), uint32_t(kMenuCancel)});
     return;
   }
-  g.Call(sub_82209868, list, count, shown, wraps, uint32_t(kMenuDown), uint32_t(kMenuUp),
-         uint32_t(kMenuLeft), uint32_t(kMenuRight));
+  InitMenuList(g, list, count, shown, wraps,
+               {uint32_t(kMenuDown), uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight),
+                uint32_t(kMenuAccept), uint32_t(kMenuCancel)});
 }
 
 // BuildScreen::KeepGroupList, KeepBuildList and KeepStandList (sub_82199F18,
@@ -426,7 +429,7 @@ void ShowGroup(Guest& g, const RivalListGroup* group) {
   SetText(g, movie, -1, 20, uint32_t(group->mode) + 341);
   SetText(g, movie, -1, 22, ValueText(g, group->location));
   SetText(g, movie, -1, 30, uint32_t(group->index) + 5300);
-  g.Call(sub_8211C3C8, movie, -1, 28u, 445u, uint32_t(group->won),
+  UiMovieSetText(g, movie, -1, 28u, 445u, uint32_t(group->won),
          uint32_t(group->count));  // UiMovie::SetText: won of count
   const uint32_t special = uint32_t(group->special);
   if (special == 0) {
@@ -509,7 +512,7 @@ void DrawEntryRow(Guest& g, UiMovie* movie, MovieGroup* rows, const EntryRow& ch
     return;
   }
   const RivalListEntry* entry = ShownEntry(position);
-  g.Call(sub_8211C9B0, movie, number, 446u, uint32_t(entry->id));  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, number, 446u, uint32_t(entry->id));
   SetNodeText(g, movie, name, uint32_t(entry->id) + 4651);
   SetNodeText(g, movie, location, ValueText(g, entry->location));
   Show(fresh, entry->flags != entry->seen_flags);
@@ -568,8 +571,8 @@ void PutOnStand(Guest& g, uint32_t index, uint32_t lit) {
   const RivalListEntry* entry = Element<RivalListEntry>(AddressOf(screen->entries), index);
   const uint32_t car_id = At<CarBuild>(entry->build)->car_id;
   screen->car_shown = 0;
-  const uint32_t block = g.Call(sub_82158AD0, car_id);  // CarModels::BlockOf
-  g.Call(sub_8217D768, StandHolder(), block);          // GarageStage::ReloadModel
+  const uint32_t block = CarModelBlock(car_id);  // CarModels::BlockOf
+  GarageStageReloadModel(g, StandHolder(), block);          // GarageStage::ReloadModel
   const int32_t dark = lit == 0 ? 1 : 0;
   GarageStageSetDark(StandHolder(), dark);
   UiMovieFindNode(movie, -1, 11)->visible = uint32_t(dark);
@@ -600,9 +603,9 @@ void ShowDetails(Guest& g, const RivalListEntry* entry) {
   const bool told = entry->result == 2 || entry->bit_set != 0;
   SetText(g, movie, 9, 17, told ? id + 3353 : kNoText);
   if (entry->result == 2 || entry->result == 1) {
-    SetText(g, movie, 9, 6, car_id + 1647);
-    SetText(g, movie, 9, 7, car_id + 1719);
-    SetText(g, movie, 9, 8, car_id + 1791);
+    SetText(g, movie, 9, 6, CarString(CarText::kMaker, int32_t(uint32_t(car_id))));
+    SetText(g, movie, 9, 7, CarString(CarText::kName, int32_t(uint32_t(car_id))));
+    SetText(g, movie, 9, 8, CarString(CarText::kClass, int32_t(uint32_t(car_id))));
   } else {
     SetText(g, movie, 9, 6, kNoText);
     ClearText(g, movie, 9, 7);
@@ -1212,11 +1215,11 @@ void UpdatePage(Guest& g, uint32_t mode) {
   }
   const int32_t page = Pages()->page;
   switch (page) {
-    case 0: g.Call(sub_8219D3E0, mode); break;  // BuildScreen::GroupsPage
-    case 1: g.Call(sub_8219D568, mode); break;  // BuildsPage
-    case 2: g.Call(sub_8219D6E8, mode); break;  // BuildPage
-    case 3: g.Call(sub_82199E28, mode); break;  // DetailsPage
-    case 4: g.Call(sub_8219A8C8, mode); break;  // LeavePage
+    case 0: game::BuildGroupsPage(g); break;  // BuildScreen::GroupsPage (the mode not read)
+    case 1: game::BuildBuildsPage(g); break;  // BuildsPage
+    case 2: game::BuildBuildPage(g); break;   // BuildPage
+    case 3: game::BuildDetailsPage(g); break;  // DetailsPage
+    case 4: game::BuildLeavePage(g, At<game::MessageDispatcher>(mode)); break;  // LeavePage: the mode as the dispatcher
     default: break;
   }
 }
@@ -1229,16 +1232,12 @@ using guest::At;
 using guest::u32_be;
 
 #define SBX_RIVAL_LIST_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!game::On()) {                  \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   guest::Guest g(ctx, base);
 
 // A function with no arguments.
 #define SBX_RIVAL_LIST_CALL(name, call) \
-  extern "C" REX_FUNC(name) {           \
+  extern "C" GUEST_FUNC(name) {         \
     SBX_RIVAL_LIST_FALLBACK(name)       \
     (void)g;                            \
     call;                               \
@@ -1246,14 +1245,14 @@ using guest::u32_be;
 
 // A transition: r3 its started word; answers whether it's done.
 #define SBX_RIVAL_TRANSITION(name, call)                  \
-  extern "C" REX_FUNC(name) {                             \
+  extern "C" GUEST_FUNC(name) {                           \
     SBX_RIVAL_LIST_FALLBACK(name)                         \
     [[maybe_unused]] u32_be* started = At<u32_be>(ctx.r3.u32); \
     ctx.r3.u64 = (call) ? 1 : 0;                          \
   }
 
 // Strings::CountLines: r4 the text (r3 not read).
-extern "C" REX_FUNC(sub_821088F8) {
+extern "C" GUEST_FUNC(sub_821088F8) {
   SBX_RIVAL_LIST_FALLBACK(sub_821088F8)
   (void)g;
   ctx.r3.u64 = game::CountLines(At<guest::u16_be>(ctx.r4.u32));
@@ -1261,44 +1260,44 @@ extern "C" REX_FUNC(sub_821088F8) {
 
 // UiMovie::SetFirstLine: r3 the movie, r4 the scene or -1, r5 the child, r6
 // the line.
-extern "C" REX_FUNC(sub_8211C540) {
+extern "C" GUEST_FUNC(sub_8211C540) {
   SBX_RIVAL_LIST_FALLBACK(sub_8211C540)
   game::UiMovieSetFirstLine(g, At<game::UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32, ctx.r6.u32);
 }
 
-extern "C" REX_FUNC(sub_8211C5C8) {
+extern "C" GUEST_FUNC(sub_8211C5C8) {
   SBX_RIVAL_LIST_FALLBACK(sub_8211C5C8)
   ctx.r3.u64 = game::UiMovieFirstLine(g, At<game::UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32);
 }
 
 // UiMovie::LineCount
-extern "C" REX_FUNC(sub_8211C850) {
+extern "C" GUEST_FUNC(sub_8211C850) {
   SBX_RIVAL_LIST_FALLBACK(sub_8211C850)
   ctx.r3.u64 = game::UiMovieLineCount(g, At<game::UiMovie>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32);
 }
 
 // UiMovie::ScrollNodeText: r4 the node, r5 the ticker on or off.
-extern "C" REX_FUNC(sub_8211CE88) {
+extern "C" GUEST_FUNC(sub_8211CE88) {
   SBX_RIVAL_LIST_FALLBACK(sub_8211CE88)
   game::UiMovieScrollNodeText(g, At<game::UiMovie>(ctx.r3.u32),
                               At<game::MovieTextNode>(ctx.r4.u32), ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8211CEF0) {
+extern "C" GUEST_FUNC(sub_8211CEF0) {
   SBX_RIVAL_LIST_FALLBACK(sub_8211CEF0)
   game::UiMovieResetNodeTextScroll(g, At<game::UiMovie>(ctx.r3.u32),
                                    At<game::MovieTextNode>(ctx.r4.u32));
 }
 
 // GarageLights::SetMode: r3 the lights, r4 the mode.
-extern "C" REX_FUNC(sub_82179818) {
+extern "C" GUEST_FUNC(sub_82179818) {
   SBX_RIVAL_LIST_FALLBACK(sub_82179818)
   (void)g;
   game::GarageLightsSetMode(At<game::GarageLights>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // GarageStage::SetDark: r3 the holder, r4 1 dark.
-extern "C" REX_FUNC(sub_8217AFB0) {
+extern "C" GUEST_FUNC(sub_8217AFB0) {
   SBX_RIVAL_LIST_FALLBACK(sub_8217AFB0)
   (void)g;
   game::GarageStageSetDark(At<game::GarageStageHolder>(ctx.r3.u32), ctx.r4.s32);
@@ -1306,13 +1305,13 @@ extern "C" REX_FUNC(sub_8217AFB0) {
 
 // BuildList::InsertNode (r3 the list, r4 the position) and Insert (r4 the
 // entry's address, r5 the position).
-extern "C" REX_FUNC(sub_8219A690) {
+extern "C" GUEST_FUNC(sub_8219A690) {
   SBX_RIVAL_LIST_FALLBACK(sub_8219A690)
   (void)g;
   At<game::RivalEntryList>(ctx.r3.u32)->Link(int16_t(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8219A6F8) {
+extern "C" GUEST_FUNC(sub_8219A6F8) {
   SBX_RIVAL_LIST_FALLBACK(sub_8219A6F8)
   (void)g;
   At<game::RivalEntryList>(ctx.r3.u32)->Insert(*At<u32_be>(ctx.r4.u32), ctx.r5.u32);
@@ -1326,13 +1325,13 @@ SBX_RIVAL_LIST_CALL(sub_8219A0B8, game::KeepList(&game::Screen()->kept_stand))
 SBX_RIVAL_LIST_CALL(sub_8219A118, game::RestoreList(g, &game::Screen()->kept_stand))
 
 // BuildScreen::ValueText: r3 the value.
-extern "C" REX_FUNC(sub_8219A188) {
+extern "C" GUEST_FUNC(sub_8219A188) {
   SBX_RIVAL_LIST_FALLBACK(sub_8219A188)
   ctx.r3.u64 = game::ValueText(g, ctx.r3.s32);
 }
 
 // BuildScreen::PowI: f1 the base, r4 the power.
-extern "C" REX_FUNC(sub_8219A1F8) {
+extern "C" GUEST_FUNC(sub_8219A1F8) {
   SBX_RIVAL_LIST_FALLBACK(sub_8219A1F8)
   ctx.f1.f64 = double(game::PowI(g, float(ctx.f1.f64), ctx.r4.s32));
 }
@@ -1350,7 +1349,7 @@ SBX_RIVAL_LIST_CALL(sub_8219E580, game::SetUpGroups(g))
 SBX_RIVAL_LIST_CALL(sub_8219F528, game::SetUpBuilds(g))
 
 // BuildScreen::FilterGroups: answers whether any group is shown.
-extern "C" REX_FUNC(sub_8219B190) {
+extern "C" GUEST_FUNC(sub_8219B190) {
   SBX_RIVAL_LIST_FALLBACK(sub_8219B190)
   (void)g;
   ctx.r3.u64 = game::FilterGroups() ? 1 : 0;
@@ -1380,7 +1379,7 @@ SBX_RIVAL_LIST_CALL(sub_8219DE00, game::SetUpDetails(g))
 
 // BuildScreen::SetPrompts: r3, r5, r7 the prompts' first pictures, r4, r6, r8
 // their second.
-extern "C" REX_FUNC(sub_8219BF78) {
+extern "C" GUEST_FUNC(sub_8219BF78) {
   SBX_RIVAL_LIST_FALLBACK(sub_8219BF78)
   (void)g;
   const int32_t prompts[3][2] = {{ctx.r3.s32, ctx.r4.s32},
@@ -1412,7 +1411,7 @@ SBX_RIVAL_TRANSITION(sub_8219DBB0, game::ScrollDetails(g, started))
 SBX_RIVAL_TRANSITION(sub_8219E498, game::BackToStand(g, started))
 
 // r4 the mode.
-extern "C" REX_FUNC(sub_8219DFA0) {
+extern "C" GUEST_FUNC(sub_8219DFA0) {
   SBX_RIVAL_LIST_FALLBACK(sub_8219DFA0)
   game::UpdatePage(g, ctx.r4.u32);
 }

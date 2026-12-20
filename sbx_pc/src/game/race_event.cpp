@@ -1,4 +1,4 @@
-// Race event (--native_race_event): the opponents a career race offers.
+// Race event: the opponents a career race offers.
 // RaceEvent::Make sorts the 400 data-table items that fit the mode and level
 // into per-location pools by unlock state, capped, then copies them into ten
 // groups. EventCondition::Met tests one of 68 condition kinds. Car kinds
@@ -8,6 +8,7 @@
 #include "base/float_convert.h"
 #include "base/integer_ops.h"
 #include "game/ai_drivers.h"
+#include "game/c_runtime.h"
 #include "game/data_tables.h"
 #include "game/race_event.h"
 
@@ -16,13 +17,15 @@
 
 #include "base/settings.h"
 #include "game/car_spec.h"
+#include "game/memory.h"
+#include "game/race_overlays.h"
 #include "game/race_setup.h"
 #include "game/race_world.h"
 #include "game/save_data.h"
 #include "game/track_route.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_BOOL(native_race_event, true, "Overrides", "Race", "Career race opponents.");
 
 namespace game::race_event {
 namespace {
@@ -138,7 +141,7 @@ void PutBehind(Guest& g, Place* racer, const Place* place) {
 
 }  // namespace
 
-bool On() { return SBX_GET(native_race_event); }
+bool On() { return true; }
 
 // --- Conditions ---
 
@@ -525,7 +528,7 @@ int32_t MostPowerAtLeast(Guest& g, const EventCondition* c) {
   PowerCurve* curve = At<PowerCurve>(frame.Local(kCurveAt));
   Car* car = At<Car>(frame.Local(kCarAt));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, saved->car, SavedCar::kCarBytes);  // memcpy (wrapped by the renderer)
+  renderer::Memcpy(g, AddressOf(car), AddressOf(saved->car), SavedCar::kCarBytes);  // memcpy (wrapped by the renderer)
   RefreshCar(g, *car);
   PowerCurveFromStage(g, curve, &car->setup.engine);
   PowerCurveShift(g, curve, 0);
@@ -1176,7 +1179,7 @@ bool AllocGroup(Guest& g, EventGroup* group) {
   if (n <= 0) {
     return true;
   }
-  const uint32_t block = g.Call(sub_82292DD8, 0u, uint32_t(n) * 4, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  const uint32_t block = memory::AllocateVirtual(g, 0u, uint32_t(n) * 4, kMemCommit, kPageReadWrite);  // VirtualAlloc
   group->entries.address = block;
   if (block == 0) {
     return false;
@@ -1190,7 +1193,7 @@ void FreeGroup(Guest& g, EventGroup* group) {
   if (group->entries.address == 0u) {
     return;
   }
-  g.Call(sub_82292D70, group->entries.address, 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, group->entries.address, 0u, kMemRelease);  // VirtualFree
   group->entries = nullptr;
   group->locked_entries = nullptr;
 }
@@ -1199,7 +1202,7 @@ void FreeGroup(Guest& g, EventGroup* group) {
 bool AllocEvent(Guest& g, RaceEvent* event) {
   const int32_t n = event->listed_locked + event->listed_open;
   if (n > 0) {
-    const uint32_t list = g.Call(sub_82292DD8, 0u, uint32_t(n) * uint32_t(sizeof(RaceEventEntry)),
+    const uint32_t list = memory::AllocateVirtual(g, 0u, uint32_t(n) * uint32_t(sizeof(RaceEventEntry)),
                                  kMemCommit, kPageReadWrite);  // VirtualAlloc
     event->list.address = list;
     if (list == 0) {
@@ -1217,7 +1220,7 @@ bool AllocEvent(Guest& g, RaceEvent* event) {
 // RaceEvent::Free
 void FreeEvent(Guest& g, RaceEvent* event) {
   if (event->list.address != 0u) {
-    g.Call(sub_82292D70, event->list.address, 0u, kMemRelease);  // VirtualFree
+    memory::FreeVirtual(g, event->list.address, 0u, kMemRelease);  // VirtualFree
     event->list = nullptr;
   }
   for (EventGroup& group : event->groups) {
@@ -1452,7 +1455,7 @@ void TrimPools(Guest& g, EventPools* pools, const i16_be* cap) {
     const int32_t shuffled = won > rest ? rest : won;
     if (won > 1) {
       for (int k = 0; k < shuffled; k++) {
-        const int32_t r = int32_t(g.Call(sub_82290FA8));  // rand
+        const int32_t r = game::Random();  // rand
         const int32_t pick = r - base::Divide(r, won) * won;
         if (k != pick) {
           const int16_t a = pools->won.ids[k];
@@ -1530,14 +1533,14 @@ bool Init(Guest& g, RaceEvent* event, const i32_be* mode, const i32_be* location
     max_level = 4;
   }
   FreeEvent(g, event);
-  g.Call(sub_8258C950, event, 0u, uint32_t(sizeof(RaceEvent)));  // memset
+  game::crt::FillMemory(guest::AddressOf(event), 0u, uint32_t(sizeof(RaceEvent)));  // memset
   SetMode(g, event, mode, location);
   constexpr uint32_t kBlockBytes = RaceEvent::kGroups * sizeof(EventPools);
-  const uint32_t block = g.Call(sub_8258C0C0, kBlockBytes);  // malloc
+  const uint32_t block = memory::OperatorNewArray(g, kBlockBytes);  // malloc
   if (block == 0) {
     return false;
   }
-  g.Call(sub_8258C950, block, 0u, kBlockBytes);  // memset
+  game::crt::FillMemory(block, 0u, kBlockBytes);  // memset
   EventPools* pools = At<EventPools>(block);
   for (int i = 0; i < kItems; i++) {
     const ItemRecord* item = Item(g, i);
@@ -1575,7 +1578,7 @@ bool Init(Guest& g, RaceEvent* event, const i32_be* mode, const i32_be* location
   }
   event->count = int16_t(uint16_t(event->listed_locked) + uint16_t(event->listed_open));
   if (!AllocEvent(g, event)) {
-    g.Call(sub_8258C940, block);  // free
+    memory::OperatorDeleteArray(g, block);  // free
     return false;
   }
   i32_be index = 0;
@@ -1602,7 +1605,7 @@ bool Init(Guest& g, RaceEvent* event, const i32_be* mode, const i32_be* location
     }
   }
   *first_owned = FirstOwned(g, event);
-  g.Call(sub_8258C940, block);  // free
+  memory::OperatorDeleteArray(g, block);  // free
   return true;
 }
 
@@ -1616,7 +1619,7 @@ void Destroy(Guest& g) {
   RaceEvent* event = At<RaceEvent>(*pointer);
   if (event != nullptr) {
     FreeEvent(g, event);          // ~RaceEvent.
-    g.Call(sub_8258C868, event);  // operator delete
+    memory::OperatorDelete(g, event);  // operator delete
   }
   *pointer = 0;
 }
@@ -1628,7 +1631,7 @@ bool Make(Guest& g, const i32_be* mode, const i32_be* location, i32_be* first_ow
   }
   u32_be* pointer = At<u32_be>(kRaceEvent);
   if (*pointer == 0u) {
-    const uint32_t block = g.Call(sub_8258C000, uint32_t(sizeof(RaceEvent)));  // operator new
+    const uint32_t block = memory::OperatorNew(g, uint32_t(sizeof(RaceEvent)));  // operator new
     if (block != 0) {
       Construct(At<RaceEvent>(block));
     }
@@ -1668,22 +1671,18 @@ RaceEvent* EventIn(const PPCRegister& r) { return At<RaceEvent>(r.u32); }
 }  // namespace
 
 #define SBX_RACE_EVENT_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!ev::On()) {                    \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // Conditions: r3 the condition, r4 &the item's level for kinds 21-23, Met
 // and State. Return r3.
 #define SBX_CONDITION(address, function)               \
-  extern "C" REX_FUNC(address) {                       \
+  extern "C" GUEST_FUNC(address) {                     \
     SBX_RACE_EVENT_FALLBACK(address)                   \
     ctx.r3.s64 = ev::function(g, ConditionIn(ctx.r3)); \
   }
 #define SBX_CONDITION_LEVEL(address, function)                                 \
-  extern "C" REX_FUNC(address) {                                               \
+  extern "C" GUEST_FUNC(address) {                                             \
     SBX_RACE_EVENT_FALLBACK(address)                                           \
     ctx.r3.s64 = ev::function(g, ConditionIn(ctx.r3), At<i16_be>(ctx.r4.u32)); \
   }
@@ -1754,89 +1753,89 @@ SBX_CONDITION_LEVEL(sub_821411B0, Met)
 SBX_CONDITION_LEVEL(sub_82141588, ConditionState)
 
 // EventCondition::FloatAtLeast: r3 the condition, r4 &the float.
-extern "C" REX_FUNC(sub_8213ED08) {
+extern "C" GUEST_FUNC(sub_8213ED08) {
   SBX_RACE_EVENT_FALLBACK(sub_8213ED08)
   ctx.r3.s64 = ev::FloatAtLeast(g, ConditionIn(ctx.r3), *At<guest::f32_be>(ctx.r4.u32));
 }
 
 // EventCondition::CategoryMask: r3 &a level (halfword), r4 &a location, r5
 // &a mode mask. Returns the 64-bit mask.
-extern "C" REX_FUNC(sub_8213EC48) {
+extern "C" GUEST_FUNC(sub_8213EC48) {
   SBX_RACE_EVENT_FALLBACK(sub_8213EC48)
   ctx.r3.u64 = ev::CategoryMask(g, *At<guest::u16_be>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32),
                                 *At<i32_be>(ctx.r5.u32));
 }
 
 // The unlocks: r3 the unlock block (an item's +40) or the item.
-extern "C" REX_FUNC(sub_82141608) {  // Unlock::All
+extern "C" GUEST_FUNC(sub_82141608) {  // Unlock::All
   SBX_RACE_EVENT_FALLBACK(sub_82141608)
   ctx.r3.s64 = ev::UnlockAll(g, At<ItemUnlock>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82141668) {  // Unlock::Any
+extern "C" GUEST_FUNC(sub_82141668) {  // Unlock::Any
   SBX_RACE_EVENT_FALLBACK(sub_82141668)
   ctx.r3.s64 = ev::UnlockAny(g, At<ItemUnlock>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8213EC10) {  // Unlock::HasSectionCondition
+extern "C" GUEST_FUNC(sub_8213EC10) {  // Unlock::HasSectionCondition
   SBX_RACE_EVENT_FALLBACK(sub_8213EC10)
   ctx.r3.s64 = ev::HasSectionCondition(At<ItemUnlock>(ctx.r3.u32)) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_821416C8) {  // Unlock::StateKind2
+extern "C" GUEST_FUNC(sub_821416C8) {  // Unlock::StateKind2
   SBX_RACE_EVENT_FALLBACK(sub_821416C8)
   ctx.r3.s64 = ev::UnlockStateKind2(g, At<ItemRecord>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_821417A0) {  // Unlock::StateKind5
+extern "C" GUEST_FUNC(sub_821417A0) {  // Unlock::StateKind5
   SBX_RACE_EVENT_FALLBACK(sub_821417A0)
   ctx.r3.s64 = ev::UnlockStateKind5(g, At<ItemRecord>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82141848) {  // Unlock::State
+extern "C" GUEST_FUNC(sub_82141848) {  // Unlock::State
   SBX_RACE_EVENT_FALLBACK(sub_82141848)
   ctx.r3.s64 = ev::UnlockState(g, At<ItemRecord>(ctx.r3.u32));
 }
 
 // Items::Beaten: r3 the save's item results, r4 &an item id (halfword).
-extern "C" REX_FUNC(sub_82141EB0) {
+extern "C" GUEST_FUNC(sub_82141EB0) {
   SBX_RACE_EVENT_FALLBACK(sub_82141EB0)
   ctx.r3.s64 = ev::ItemBeaten(g, At<ItemResult>(ctx.r3.u32), *At<i16_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // Items::Available: r3 an item id.
-extern "C" REX_FUNC(sub_82141F50) {
+extern "C" GUEST_FUNC(sub_82141F50) {
   SBX_RACE_EVENT_FALLBACK(sub_82141F50)
   ctx.r3.s64 = ev::ItemAvailable(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_82141E70) {  // RaceEvent::Current
+extern "C" GUEST_FUNC(sub_82141E70) {  // RaceEvent::Current
   SBX_RACE_EVENT_FALLBACK(sub_82141E70)
   ctx.r3.u64 = guest::AddressOf(ev::Current());
 }
-extern "C" REX_FUNC(sub_82141E80) {  // RaceEvent::Count
+extern "C" GUEST_FUNC(sub_82141E80) {  // RaceEvent::Count
   SBX_RACE_EVENT_FALLBACK(sub_82141E80)
   ctx.r3.u64 = ev::Count();
 }
-extern "C" REX_FUNC(sub_82141A28) {  // RaceEvent::FirstOwned: r3 the event.
+extern "C" GUEST_FUNC(sub_82141A28) {  // RaceEvent::FirstOwned: r3 the event.
   SBX_RACE_EVENT_FALLBACK(sub_82141A28)
   ctx.r3.s64 = ev::FirstOwned(g, EventIn(ctx.r3));
 }
-extern "C" REX_FUNC(sub_82141E50) {  // RaceEvent::CurrentFirstOwned
+extern "C" GUEST_FUNC(sub_82141E50) {  // RaceEvent::CurrentFirstOwned
   SBX_RACE_EVENT_FALLBACK(sub_82141E50)
   ctx.r3.s64 = ev::CurrentFirstOwned(g);
 }
 
 // RaceEvent::RaceEvent: r3 the event. Returns it.
-extern "C" REX_FUNC(sub_821418A8) {
+extern "C" GUEST_FUNC(sub_821418A8) {
   SBX_RACE_EVENT_FALLBACK(sub_821418A8)
   ev::Construct(EventIn(ctx.r3));
 }
 
 // RaceEvent::SetMode: r3 the event, r4 &the mode, r5 &the location.
-extern "C" REX_FUNC(sub_821418F0) {
+extern "C" GUEST_FUNC(sub_821418F0) {
   SBX_RACE_EVENT_FALLBACK(sub_821418F0)
   ev::SetMode(g, EventIn(ctx.r3), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
 // RaceEvent::FindRacer: r3 a list entry, r4 &the place pointer out (set
 // when found).
-extern "C" REX_FUNC(sub_82141950) {
+extern "C" GUEST_FUNC(sub_82141950) {
   SBX_RACE_EVENT_FALLBACK(sub_82141950)
   Place* place = nullptr;
   const int32_t found = ev::FindRacer(g, At<RaceEventEntry>(ctx.r3.u32), &place);
@@ -1848,126 +1847,126 @@ extern "C" REX_FUNC(sub_82141950) {
 
 // RaceEvent::GroupItem: r3 the event, r4 &a location, r5 &an index.
 // Returns the item.
-extern "C" REX_FUNC(sub_82141B48) {
+extern "C" GUEST_FUNC(sub_82141B48) {
   SBX_RACE_EVENT_FALLBACK(sub_82141B48)
   ctx.r3.u64 = ev::GroupItem(g, EventIn(ctx.r3), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
 // RaceEvent::SectionRival: r3 the event, r4 a place.
-extern "C" REX_FUNC(sub_82141B98) {
+extern "C" GUEST_FUNC(sub_82141B98) {
   SBX_RACE_EVENT_FALLBACK(sub_82141B98)
   ctx.r3.s64 = ev::SectionRival(g, EventIn(ctx.r3), At<Place>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_82141E28) {  // RaceEvent::SectionRivalCurrent: r3 a place.
+extern "C" GUEST_FUNC(sub_82141E28) {  // RaceEvent::SectionRivalCurrent: r3 a place.
   SBX_RACE_EVENT_FALLBACK(sub_82141E28)
   ctx.r3.s64 = ev::SectionRivalCurrent(g, At<Place>(ctx.r3.u32));
 }
 
 // RaceEvent::PlaceUnlocked: r3 the event, r4 a place, r5 &place them.
-extern "C" REX_FUNC(sub_821420C8) {
+extern "C" GUEST_FUNC(sub_821420C8) {
   SBX_RACE_EVENT_FALLBACK(sub_821420C8)
   ctx.r3.s64 = ev::PlaceUnlocked(g, EventIn(ctx.r3), At<Place>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
-extern "C" REX_FUNC(sub_82142C60) {  // RaceEvent::PlaceUnlockedCurrent: r3 a place, r4 &place them.
+extern "C" GUEST_FUNC(sub_82142C60) {  // RaceEvent::PlaceUnlockedCurrent: r3 a place, r4 &place them.
   SBX_RACE_EVENT_FALLBACK(sub_82142C60)
   ctx.r3.s64 = ev::PlaceUnlockedCurrent(g, At<Place>(ctx.r3.u32), At<i32_be>(ctx.r4.u32));
 }
 
 // The groups: r3 the group (r4 the event's list).
-extern "C" REX_FUNC(sub_82141D30) {  // EventGroup::Alloc
+extern "C" GUEST_FUNC(sub_82141D30) {  // EventGroup::Alloc
   SBX_RACE_EVENT_FALLBACK(sub_82141D30)
   ctx.r3.s64 = ev::AllocGroup(g, At<EventGroup>(ctx.r3.u32)) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82141CE0) {  // EventGroup::Free
+extern "C" GUEST_FUNC(sub_82141CE0) {  // EventGroup::Free
   SBX_RACE_EVENT_FALLBACK(sub_82141CE0)
   ev::FreeGroup(g, At<EventGroup>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_821425F8) {  // EventGroup::PromoteFlagged
+extern "C" GUEST_FUNC(sub_821425F8) {  // EventGroup::PromoteFlagged
   SBX_RACE_EVENT_FALLBACK(sub_821425F8)
   ev::PromoteFlagged(g, At<EventGroup>(ctx.r3.u32), At<RaceEventEntry>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_82142750) {  // EventGroup::SortOpen
+extern "C" GUEST_FUNC(sub_82142750) {  // EventGroup::SortOpen
   SBX_RACE_EVENT_FALLBACK(sub_82142750)
   ev::SortOpen(g, At<EventGroup>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82142918) {  // EventGroup::PromoteUnlocked
+extern "C" GUEST_FUNC(sub_82142918) {  // EventGroup::PromoteUnlocked
   SBX_RACE_EVENT_FALLBACK(sub_82142918)
   ev::PromoteUnlocked(g, At<EventGroup>(ctx.r3.u32));
 }
 
 // r3 the event.
-extern "C" REX_FUNC(sub_82141FA8) {  // RaceEvent::Alloc
+extern "C" GUEST_FUNC(sub_82141FA8) {  // RaceEvent::Alloc
   SBX_RACE_EVENT_FALLBACK(sub_82141FA8)
   ctx.r3.s64 = ev::AllocEvent(g, EventIn(ctx.r3)) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82142050) {  // RaceEvent::Free
+extern "C" GUEST_FUNC(sub_82142050) {  // RaceEvent::Free
   SBX_RACE_EVENT_FALLBACK(sub_82142050)
   ev::FreeEvent(g, EventIn(ctx.r3));
 }
-extern "C" REX_FUNC(sub_82142C88) {  // RaceEvent::Refresh
+extern "C" GUEST_FUNC(sub_82142C88) {  // RaceEvent::Refresh
   SBX_RACE_EVENT_FALLBACK(sub_82142C88)
   ctx.r3.s64 = ev::Refresh(g, EventIn(ctx.r3));
 }
-extern "C" REX_FUNC(sub_821430A8) {  // RaceEvent::RefreshCurrent
+extern "C" GUEST_FUNC(sub_821430A8) {  // RaceEvent::RefreshCurrent
   SBX_RACE_EVENT_FALLBACK(sub_821430A8)
   ctx.r3.s64 = ev::RefreshCurrent(g);
 }
-extern "C" REX_FUNC(sub_821430C8) {  // RaceEvent::UpdateLocation: r3 &a location.
+extern "C" GUEST_FUNC(sub_821430C8) {  // RaceEvent::UpdateLocation: r3 &a location.
   SBX_RACE_EVENT_FALLBACK(sub_821430C8)
   ev::UpdateLocation(g, At<i32_be>(ctx.r3.u32));
 }
 
 // The pools: r3 the pools.
-extern "C" REX_FUNC(sub_82142A80) {  // EventPools::AddRivalsOf: r4 &an item id.
+extern "C" GUEST_FUNC(sub_82142A80) {  // EventPools::AddRivalsOf: r4 &an item id.
   SBX_RACE_EVENT_FALLBACK(sub_82142A80)
   ev::AddRivalsOf(g, At<EventPools>(ctx.r3.u32), *At<i16_be>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_82142DE0) {  // EventPools::AddRivals: r4 an item.
+extern "C" GUEST_FUNC(sub_82142DE0) {  // EventPools::AddRivals: r4 an item.
   SBX_RACE_EVENT_FALLBACK(sub_82142DE0)
   ev::AddRivals(g, At<EventPools>(ctx.r3.u32), At<ItemRecord>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_821432D8) {  // EventPools::AddItem: r4 an item, r6 the item results.
+extern "C" GUEST_FUNC(sub_821432D8) {  // EventPools::AddItem: r4 an item, r6 the item results.
   SBX_RACE_EVENT_FALLBACK(sub_821432D8)
   ev::AddItem(g, At<EventPools>(ctx.r3.u32), At<ItemRecord>(ctx.r4.u32), At<ItemResult>(ctx.r6.u32));
 }
-extern "C" REX_FUNC(sub_82142E58) {  // EventPools::Trim: r4 &the cap.
+extern "C" GUEST_FUNC(sub_82142E58) {  // EventPools::Trim: r4 &the cap.
   SBX_RACE_EVENT_FALLBACK(sub_82142E58)
   ev::TrimPools(g, At<EventPools>(ctx.r3.u32), At<i16_be>(ctx.r4.u32));
 }
 // EventPools::CopyIds: r3 an id list, r4 the entries out, r5 the event's
 // list, r6 &the running index, r7 &found.
-extern "C" REX_FUNC(sub_82141DA8) {
+extern "C" GUEST_FUNC(sub_82141DA8) {
   SBX_RACE_EVENT_FALLBACK(sub_82141DA8)
   ev::CopyIds(At<game::EventIdList>(ctx.r3.u32), At<game::EventGroupEntry>(ctx.r4.u32),
               At<RaceEventEntry>(ctx.r5.u32), At<i32_be>(ctx.r6.u32), *At<i32_be>(ctx.r7.u32));
 }
 // EventPools::ToGroup: r4 a group, r5 the event's list, r6 &the index.
-extern "C" REX_FUNC(sub_82142AF8) {
+extern "C" GUEST_FUNC(sub_82142AF8) {
   SBX_RACE_EVENT_FALLBACK(sub_82142AF8)
   ev::ToGroup(At<EventPools>(ctx.r3.u32), At<EventGroup>(ctx.r4.u32),
               At<RaceEventEntry>(ctx.r5.u32), At<i32_be>(ctx.r6.u32));
 }
 // EventPools::ToGroupNoList: r4 a group, r5 &the index.
-extern "C" REX_FUNC(sub_82142B60) {
+extern "C" GUEST_FUNC(sub_82142B60) {
   SBX_RACE_EVENT_FALLBACK(sub_82142B60)
   ev::ToGroupNoList(At<EventPools>(ctx.r3.u32), At<EventGroup>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
 // RaceEvent::Init: r3 the event, r4 &the mode, r5 &the location, r6 &the
 // first owned item out.
-extern "C" REX_FUNC(sub_821433D8) {
+extern "C" GUEST_FUNC(sub_821433D8) {
   SBX_RACE_EVENT_FALLBACK(sub_821433D8)
   const bool made = ev::Init(g, EventIn(ctx.r3), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32),
                              At<i32_be>(ctx.r6.u32));
   ctx.r3.s64 = made ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82143780) {  // RaceEvent::Destroy
+extern "C" GUEST_FUNC(sub_82143780) {  // RaceEvent::Destroy
   SBX_RACE_EVENT_FALLBACK(sub_82143780)
   ev::Destroy(g);
 }
 // RaceEvent::Make: r3 &the mode, r4 &the location, r5 &the first owned
 // item out.
-extern "C" REX_FUNC(sub_821437E8) {
+extern "C" GUEST_FUNC(sub_821437E8) {
   SBX_RACE_EVENT_FALLBACK(sub_821437E8)
   const bool made = ev::Make(g, At<i32_be>(ctx.r3.u32), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
   ctx.r3.s64 = made ? 1 : 0;

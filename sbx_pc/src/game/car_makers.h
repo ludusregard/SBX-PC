@@ -598,8 +598,8 @@ GUEST_OFFSET(CarSetupWords, unknown_144, 144);
 GUEST_OFFSET(CarSetupWords, accessory, 168);
 GUEST_OFFSET(CarSetupWords, choices, 176);
 
-// A body kit's entry in the table at 0x82009318, one per model block and kit: the
-// aero part levels it sets, -1 keeps the car's own.
+// A body kit's entry (BodyKits, two per model block, the kit's; blocks 0-17;
+// game/table_refs.h): the aero part levels it sets, -1 keeps the car's own.
 struct BodyKitEntry {
   i32_be part_0;
   i32_be part_2;
@@ -719,5 +719,10 @@ GUEST_OFFSET(RivalListScreen, won_score, 206420);
 GUEST_OFFSET(RivalListScreen, shows_car, 0x3265C);
 GUEST_OFFSET(RivalListScreen, busy_shown, 0x32668);
 GUEST_SIZE(RivalListScreen, 206444);
+
+// GarageCar::Reset (sub_82110370) and GarageCars::StaticInit (sub_825BF2C8)
+// (car_makers.cpp; the stage's other calls are in garage_stage.h).
+void GarageCarReset(guest::Guest& g, GarageCar* car);
+void InitGarageCars(guest::Guest& g);
 
 }  // namespace game

@@ -14,6 +14,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -146,6 +147,58 @@ void DrawPopup() {
       ImGui::TextDisabled("%u points", a.points);
     }
     ImGui::EndGroup();
+  }
+  ImGui::End();
+  ImGui::PopStyleVar();
+}
+
+// --- Notices (system_ui::ShowNotice), drawn like the pop-ups, above them ---
+
+struct NoticeShown {
+  bool active = false;
+  system_ui::Notice notice;
+  Clock::time_point start;
+};
+NoticeShown g_notice;
+
+void UpdateNotice() {
+  const Clock::time_point now = Clock::now();
+  if (g_notice.active && now - g_notice.start >= kPopupTime) {
+    g_notice.active = false;
+  }
+  if (!g_notice.active) {
+    if (std::optional<system_ui::Notice> next = system_ui::TakeNotice()) {
+      g_notice.notice = std::move(*next);
+      g_notice.start = now;
+      g_notice.active = true;
+    }
+  }
+}
+
+void DrawNotice() {
+  if (!g_notice.active) {
+    return;
+  }
+  const auto left = kPopupTime - (Clock::now() - g_notice.start);
+  const float alpha =
+      left < kPopupFade ? std::max(0.0f, std::chrono::duration<float>(left).count() /
+                                             std::chrono::duration<float>(kPopupFade).count())
+                        : 1.0f;
+  const ImGuiViewport* viewport = ImGui::GetMainViewport();
+  ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f,
+                                 viewport->WorkPos.y + viewport->WorkSize.y * 0.75f),
+                          ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+  ImGui::SetNextWindowBgAlpha(0.85f * alpha);
+  ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(viewport->WorkSize.x * 0.6f, FLT_MAX));
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+  if (ImGui::Begin("##notice", nullptr,
+                   ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                       ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs)) {
+    ImGui::TextColored(kAccent, "%s", g_notice.notice.title.c_str());
+    ImGui::PushTextWrapPos(viewport->WorkSize.x * 0.55f);
+    ImGui::TextUnformatted(g_notice.notice.text.c_str());
+    ImGui::PopTextWrapPos();
   }
   ImGui::End();
   ImGui::PopStyleVar();
@@ -295,13 +348,15 @@ std::string Day(uint64_t file_time) {
 
 bool Visible() {
   UpdatePopup();
-  return g_popup.active || system_ui::DialogOpen();
+  UpdateNotice();
+  return g_popup.active || g_notice.active || system_ui::DialogOpen();
 }
 
 bool TakesInput() { return system_ui::DialogOpen(); }
 
 void Draw() {
   DrawPopup();
+  DrawNotice();
   DrawDialog();
 }
 

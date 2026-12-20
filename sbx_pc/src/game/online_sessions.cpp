@@ -1,7 +1,6 @@
 // The online session list (Type12Screen8, UI movie 42): the sessions a
 // search found, eight rows a page with each host's name, points, average,
-// wins, races and region, the player's own stats, and the scroll by pages
-// (--native_online_screens, defined in online_results.cpp).
+// wins, races and region, the player's own stats, and the scroll by pages.
 
 #include "game/online_screens.h"
 
@@ -9,11 +8,16 @@
 #include "game/game_modes.h"
 #include "game/mode_tick.h"
 #include "game/race_screens.h"
+#include "game/system_library.h"
+#include "game/threads.h"
 #include "game/tuning_pages.h"
+#include "game/type12_screens.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/xapi.h"
+#include "online/sockets.h"
 
 namespace game {
 namespace {
@@ -148,16 +152,16 @@ void FillRows(Guest& g, SessionListScreen* screen, uint64_t first, uint32_t wrap
     const uint32_t region = Row(int32_t(uint32_t(entry)))->columns->column[kRegionColumn].Word();
     ShowNode(g, movie, kRowsScene, row_node);
     const uint64_t number = uint64_t(uint32_t(screen->first)) + entry + 1;
-    g.Call(sub_8211C9B0, movie, Child(group, 0), kNumber, number);  // UiMovie::SetNodeText
-    g.Call(sub_8211CA68, movie, Child(group, 1),
+    UiMovieSetNodeText(g, movie, Child(group, 0), kNumber, number);
+    UiMovieSetNodeCharText(g, movie, Child(group, 1),
            AddressOf(Row(int32_t(uint32_t(entry)))->name));  // UiMovie::SetNodeCharText
-    g.Call(sub_8211C9B0, movie, Child(group, 6), kNumber, shown_points);
-    g.Call(sub_8211C9B0, movie, Child(group, 7), kNumber, average);
-    g.Call(sub_8211C9B0, movie, Child(group, 8), kWinsNumber, uint64_t(shown_wins));
-    g.Call(sub_8211C9B0, movie, Child(group, 9), kNumber, races);
+    UiMovieSetNodeText(g, movie, Child(group, 6), kNumber, shown_points);
+    UiMovieSetNodeText(g, movie, Child(group, 7), kNumber, average);
+    UiMovieSetNodeText(g, movie, Child(group, 8), kWinsNumber, uint64_t(shown_wins));
+    UiMovieSetNodeText(g, movie, Child(group, 9), kNumber, races);
     MovieGroup* row_group = reinterpret_cast<MovieGroup*>(UiMovieFindNode(movie, kRowsScene, row_node));
     MovieGroup* flag = reinterpret_cast<MovieGroup*>(Child(row_group, 2));
-    const uint32_t texture = g.Call(sub_8225D9E0, region);  // Region::FlagTexture
+    const uint32_t texture = LeaderboardCarLogo(region);  // Region::FlagTexture
     reinterpret_cast<MoviePicture*>(Child(flag, 0))->texture_entry = texture;
   }
 }
@@ -170,7 +174,7 @@ void SetPlayerStats(Guest& g) {
   constexpr uint32_t kNameAt = 96;
   StackFrame frame(g.ctx, kFrame);
   UiMovie* movie = FindMovie(kMovie);
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   const int32_t ranked = int32_t(Global(kRankedShown));
   if (ranked > 0) {
     const uint32_t total = Global(OnlineWords::kUserTotals + slot * 4);
@@ -192,10 +196,10 @@ void SetPlayerStats(Guest& g) {
   }
   // The profile name made 8-bit (WideCharToMultiByte).
   const uint32_t name = OnlineWords::kUsers + 14 + slot * 32;
-  g.Call(sub_82294168, 0u, 0u, name, -1, frame.Local(kNameAt), 256u, 0u, 0u);
+  game::xapi::WideCharToMultiByte(g, 0u, name, -1, frame.Local(kNameAt), 256u, nullptr);
   SetCharText(g, movie, kScene, 1, frame.Local(kNameAt));
   MovieGroup* flag = reinterpret_cast<MovieGroup*>(UiMovieFindNode(movie, kScene, 2));
-  const uint32_t texture = g.Call(sub_8225D9E0, uint32_t(Global(kLocalRegion)));  // Region::FlagTexture
+  const uint32_t texture = LeaderboardCarLogo(uint32_t(Global(kLocalRegion)));  // Region::FlagTexture
   reinterpret_cast<MoviePicture*>(Child(flag, 0))->texture_entry = texture;
 }
 
@@ -227,9 +231,9 @@ bool Intro(Guest& g, SessionListScreen* screen, u32_be* started) {
     FillRows(g, screen, uint32_t(Cursor()->row), 1);
     SetPlayerStats(g);
     SetText(g, movie, 2, 0, kHelp);
-    g.ctx.f1.f64 = kHelpScrollSpeed;
-    g.Call(sub_8211C6C0, movie, 2, 0, kScrollDelay);  // UiMovie::SetTextScrollTiming
-    g.Call(sub_8211C740, movie, 2, 0, 1u);            // UiMovie::SetTextScroll
+    UiMovieSetTextScroll(g, movie, 2, 0, kScrollDelay,
+                         float(kHelpScrollSpeed));  // UiMovie::SetTextScrollTiming
+    UiMovieScrollText(g, movie, 2, 0, 1u);            // UiMovie::SetTextScroll
     PlayLooping(g, movie, 38);
     PlayLooping(g, movie, 39);
     PlayLooping(g, movie, 0);
@@ -331,7 +335,7 @@ void SetUpCursor(MenuCursor* cursor, int32_t count, int32_t last_row_when_few) {
 // SessionList::Search (sub_8225F580): a new search (for the page asked) and
 // the searching page.
 void Search(Guest& g, SessionListScreen* screen, MessageDispatcher* dispatcher) {
-  g.Call(sub_8225DDF0, 0u);  // Sessions::Search
+  LeaderboardReadAroundPlayer(g, 0u);  // Sessions::Search
   Global(kLobbyStep) = 6;
   QueueMessage(dispatcher, kMessageSearch);
   ShowPage(Pages(), kPageSearching);
@@ -374,34 +378,34 @@ void MenuTick(Guest& g, SessionListScreen* screen, MessageDispatcher* dispatcher
              MenuCursorPressed(g, Cursor(), kActionProfileCard)) {
     const int32_t row = Cursor()->row;
     if (screen->count > row) {
-      const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+      const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
       // Xbox Live: XShowGamerCardUI
-      g.Call(sub_82292D10, slot, uint64_t(Row(row)->user_id));
+      system_library::ShowProfileCard(slot, uint64_t(Row(row)->user_id));
     }
   } else {
     uint32_t search = 0;
     bool acted = true;
     if (Cursor()->moved == 0 && (Fired(g, kMenuLeft) || Fired(g, kMenuLeftAlternate))) {
       PlayMenuSound(g, kSoundMove);
-      search = g.Call(sub_8225E448, screen);  // SessionList::PreviousFilter
+      search = LeaderboardPageUp(reinterpret_cast<Type12Leaderboard*>(screen));  // SessionList::PreviousFilter
     } else if (Cursor()->moved == 0 && (Fired(g, kMenuRight) || Fired(g, kMenuRightAlternate))) {
       PlayMenuSound(g, kSoundMove);
-      search = g.Call(sub_8225E520, screen);  // SessionList::NextFilter
+      search = LeaderboardPageDown(reinterpret_cast<Type12Leaderboard*>(screen));  // SessionList::NextFilter
     } else if (MenuCursorPressed(g, Cursor(), 163)) {
       PlayMenuSound(g, kSoundAccept);
-      search = g.Call(sub_8225E618, screen);
+      search = LeaderboardTop(reinterpret_cast<Type12Leaderboard*>(screen));
     } else if (MenuCursorPressed(g, Cursor(), 164)) {
       PlayMenuSound(g, kSoundAccept);
-      search = g.Call(sub_8225E698, screen);
+      search = LeaderboardBottom(reinterpret_cast<Type12Leaderboard*>(screen));
     } else if (MenuCursorPressed(g, Cursor(), kMenuLeftShoulder)) {
       PlayMenuSound(g, kSoundAccept);
-      search = g.Call(sub_8225E750, screen);
+      search = LeaderboardBackHundred(reinterpret_cast<Type12Leaderboard*>(screen));
     } else if (MenuCursorPressed(g, Cursor(), kMenuRightShoulder)) {
       PlayMenuSound(g, kSoundAccept);
-      search = g.Call(sub_8225E7F0, screen);
+      search = LeaderboardAheadHundred(reinterpret_cast<Type12Leaderboard*>(screen));
     } else if (MenuCursorPressed(g, Cursor(), kActionSort)) {
       PlayMenuSound(g, kSoundAccept);
-      search = g.Call(sub_8225E8B8, screen);
+      search = LeaderboardToPlayer(reinterpret_cast<Type12Leaderboard*>(screen));
     } else {
       acted = false;
     }
@@ -426,8 +430,8 @@ void SearchEndTick(Guest& g, SessionListScreen* screen, MessageDispatcher* dispa
   }
   uint32_t message = kMessageSearchFound;
   // Xbox Live: XGetOverlappedExtendedError
-  if (int32_t(g.Call(sub_82293140, kSearchRequest)) < 0) {
-    g.Call(sub_82149B80, OnlineWords::kOffline);  // NetState::Set
+  if (int32_t(threads::SystemOverlappedExtendedError(g, At<OverlappedRecord>(kSearchRequest))) < 0) {
+    sbx::online::NetStateSet(g, OnlineWords::kOffline);  // NetState::Set
     message = kMessageSearchFailed;
   }
   QueueMessage(dispatcher, kMessageSearchDone);
@@ -440,7 +444,7 @@ void SearchEndTick(Guest& g, SessionListScreen* screen, MessageDispatcher* dispa
 // SessionList::Start (sub_8225F648): the search's page of rows and the
 // cursor set up, the intro started.
 void SessionListStart(Guest& g, SessionListScreen* screen) {
-  g.Call(sub_8225ED78, screen);  // SessionList::ResetFilters
+  LeaderboardShowHelpNodes(g);  // SessionList::ResetFilters
   screen->count = 0;
   screen->total = 0;
   screen->base.unknown_9624 = 0;
@@ -524,11 +528,11 @@ void SessionListTick(Guest& g, SessionListScreen* screen, MessageDispatcher* dis
     return;
   }
   if (page == kPageSearching) {
-    g.Call(sub_8225EE20, screen, dispatcher);  // SessionList::SearchingTick
+    LeaderboardStartRead(g, dispatcher);  // SessionList::SearchingTick
   } else if (page == kPageSearchEnd) {
     SearchEndTick(g, screen, dispatcher);
   } else if (page == 3) {
-    g.Call(sub_8225E390, screen, dispatcher);  // SessionList::JoinTick
+    LeaderboardReadWindow(g, reinterpret_cast<Type12Leaderboard*>(screen));  // SessionList::JoinTick
   }
 }
 
@@ -573,69 +577,69 @@ using game::MessageDispatcher;
 using game::SessionListScreen;
 using guest::At;
 
-extern "C" REX_FUNC(sub_8225F648) {
+extern "C" GUEST_FUNC(sub_8225F648) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225F648)
   game::SessionListStart(g, At<SessionListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8225F798) {
+extern "C" GUEST_FUNC(sub_8225F798) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225F798)
   game::SessionListOnResults(g, At<SessionListScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82260778) {
+extern "C" GUEST_FUNC(sub_82260778) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260778)
   game::SessionListTick(g, At<SessionListScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82260888) {
+extern "C" GUEST_FUNC(sub_82260888) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260888)
   game::SessionListDraw(g, At<SessionListScreen>(ctx.r3.u32));
 }
 
 // The screen's steps, for the recompiled callers with the flag off.
-extern "C" REX_FUNC(sub_8225F120) {
+extern "C" GUEST_FUNC(sub_8225F120) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225F120)
   game::FillRows(g, At<SessionListScreen>(ctx.r3.u32), ctx.r4.u64, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8225F368) {
+extern "C" GUEST_FUNC(sub_8225F368) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225F368)
   game::SetPlayerStats(g);
 }
 
-extern "C" REX_FUNC(sub_8225F580) {
+extern "C" GUEST_FUNC(sub_8225F580) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225F580)
   game::Search(g, At<SessionListScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8225F9A0) {
+extern "C" GUEST_FUNC(sub_8225F9A0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225F9A0)
   game::MenuTick(g, At<SessionListScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8225EF60) {
+extern "C" GUEST_FUNC(sub_8225EF60) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225EF60)
   game::SearchEndTick(g, At<SessionListScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8225FE28) {
+extern "C" GUEST_FUNC(sub_8225FE28) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225FE28)
   ctx.r3.u64 = game::Intro(g, At<SessionListScreen>(ctx.r3.u32), At<guest::u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8225FFE0) {
+extern "C" GUEST_FUNC(sub_8225FFE0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225FFE0)
   ctx.r3.u64 =
       game::ShowPageRows(g, At<SessionListScreen>(ctx.r3.u32), At<guest::u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82260188) {
+extern "C" GUEST_FUNC(sub_82260188) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82260188)
   ctx.r3.u64 = game::MoveRow(g, At<SessionListScreen>(ctx.r3.u32), At<guest::u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8225F070) {
+extern "C" GUEST_FUNC(sub_8225F070) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8225F070)
   ctx.r3.u64 = game::Close(g, At<guest::u32_be>(ctx.r4.u32)) ? 1 : 0;
 }

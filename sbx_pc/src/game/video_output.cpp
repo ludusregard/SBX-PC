@@ -1,4 +1,4 @@
-// The video output (--native_platform_objects): the game library's owner of the
+// The video output: the game library's owner of the
 // GPU device. It sets up the display (the device at 1280 x 720, two front
 // buffers, the viewport and the title-safe area), locks the device around
 // other threads' use, presents a frame into the next front buffer, and
@@ -7,16 +7,25 @@
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/archive.h"
+#include "game/memory.h"
 #include "game/platform_objects.h"
 #include "game/race_camera.h"
 #include "game/video_output.h"
-#include "hooks/native_calls.h"
+#include "guest/kernel/video.h"
+#include "renderer/device_calls.h"
 #include "renderer/device_create.h"
+#include "renderer/device_calls.h"
+#include "renderer/device_link.h"
+#include "renderer/device_present.h"
+#include "renderer/device_resources.h"
+#include "renderer/replay_hooks.h"
+#include "renderer/resource_hooks.h"
+#include "subtick/renderer_hooks.h"
 
 #include <cmath>
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_platform_objects);
 
 namespace game {
 
@@ -125,7 +134,7 @@ void SetSafeArea(VideoOutput* output) {
 
 VideoOutput* VideoOutputConstruct(Guest& g, VideoOutput* output) {
   output->vtable = kVideoOutputVtable;
-  g.Call(sub_82577E70, DeviceLock(output));  // Semaphore::Semaphore
+  SemaphoreInit(g, At<GuestSemaphore>(DeviceLock(output)));  // Semaphore::Semaphore
   output->device = 0;
   std::memset(output->unknown_144, 0, sizeof(output->unknown_144));
   output->front_buffer = 0;
@@ -145,14 +154,14 @@ VideoOutput* VideoOutputConstruct(Guest& g, VideoOutput* output) {
 
 void VideoOutputDestroy(Guest& g, VideoOutput* output) {
   output->vtable = kVideoOutputVtable;
-  g.Call(sub_82577EB8, DeviceLock(output));  // Semaphore::~Semaphore
+  SemaphoreDestruct(g, At<GuestSemaphore>(DeviceLock(output)));  // Semaphore::~Semaphore
 }
 
 // Makes the device; 0 when it can't. `mode` picks the aspect word.
 uint32_t VideoOutputSetUpDisplay(Guest& g, VideoOutput* output, uint32_t mode) {
   guest::StackFrame frame(g.ctx, kSetUpFrame);
   std::memset(output->video_mode, 0, sizeof(output->video_mode));
-  g.Call(__imp__XGetVideoMode, guest::AddressOf(output->video_mode));  // the system import
+  guest::kernel::WriteVideoMode(guest::AddressOf(output->video_mode));  // XGetVideoMode
 
   PresentParameters* parameters = Parameters(output);
   std::memset(parameters, 0, sizeof(PresentParameters));
@@ -169,9 +178,9 @@ uint32_t VideoOutputSetUpDisplay(Guest& g, VideoOutput* output, uint32_t mode) {
   SetAspect(output, mode);
 
   const uint32_t primary =  // XPhysicalAllocEx
-      g.Call(sub_82293F98, kRingPrimaryBytes, 0, -1, 0, kReadWriteProtect);
+      memory::AllocatePhysicalInRange(g, kRingPrimaryBytes, 0, -1, 0, kReadWriteProtect);
   const uint32_t secondary =
-      g.Call(sub_82293F98, kRingSecondaryBytes, 0, -1, 0, kWriteCombineProtect);
+      memory::AllocatePhysicalInRange(g, kRingSecondaryBytes, 0, -1, 0, kWriteCombineProtect);
   parameters->ring_flags = 0;
   parameters->ring_primary = primary;
   parameters->ring_segment_count = kRingSegments;
@@ -180,7 +189,8 @@ uint32_t VideoOutputSetUpDisplay(Guest& g, VideoOutput* output, uint32_t mode) {
   parameters->ring_secondary_size = kRingSecondaryBytes;
 
   // Direct3D_CreateDevice: adapter 0, the hardware device, no window or flags.
-  if (int32_t(g.Call(sub_8229B510, 0, 1, 0, 0, parameters, &output->device)) < 0) {
+  if (int32_t(renderer::device::create::CreateDevice(g, 0, 1, 0, 0, guest::AddressOf(parameters),
+                                                     AddressOf(&output->device))) < 0) {
     output->device = 0;
     return 0;
   }
@@ -190,9 +200,11 @@ uint32_t VideoOutputSetUpDisplay(Guest& g, VideoOutput* output, uint32_t mode) {
   output->width = int32_t(width);
   output->height = int32_t(height);
   // The two front buffers (CreateTexture: one level, render target usage).
-  output->front_buffers[0] = g.Call(sub_822A32F0, width, height, 1, 1, 0, kFrontBufferFormat, 0, 3);
-  output->front_buffers[1] = g.Call(sub_822A32F0, width, height, 1, 1, 0, kFrontBufferFormat, 0, 3);
-  g.Call(sub_8229EF50, uint32_t(output->device), 6);
+  output->front_buffers[0] =
+      renderer::device::CreateTextureOfType(g, width, height, 1, 1, 0, kFrontBufferFormat, 0, 3);
+  output->front_buffers[1] =
+      renderer::device::CreateTextureOfType(g, width, height, 1, 1, 0, kFrontBufferFormat, 0, 3);
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 44, 6);
 
   DeviceViewport* viewport = At<DeviceViewport>(frame.Local(kViewportLocal));
   viewport->x = 0;
@@ -201,17 +213,17 @@ uint32_t VideoOutputSetUpDisplay(Guest& g, VideoOutput* output, uint32_t mode) {
   viewport->height = height;
   viewport->min_z = 0.0f;  // 0x82000A24
   viewport->max_z = 1.0f;  // 0x82000A20
-  g.Call(sub_822A0B78, uint32_t(output->device), viewport);  // SetViewport
+  renderer::device::calls::SetViewport(g, uint32_t(output->device), guest::AddressOf(viewport));  // SetViewport
 
   // The device's start-up states.
-  g.Call(sub_8229FAF0, uint32_t(output->device), 1);
-  g.Call(sub_8229FBA0, uint32_t(output->device), 1);
-  g.Call(sub_8229FC50, uint32_t(output->device), 1);
-  g.Call(sub_8229FD00, uint32_t(output->device), 1);
-  g.Call(sub_8229F530, uint32_t(output->device), 0);
-  g.Call(sub_8229F570, uint32_t(output->device), 0);
-  g.Call(sub_8229F5B0, uint32_t(output->device), 0);
-  g.Call(sub_8229B420, uint32_t(output->device), kVblankCallback);  // SetVerticalBlankCallback
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 312, 1);  // Render state 312
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 316u, 1);
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 320, 1);  // sub_8229FC50
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 324, 1);
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 216, 0);
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 220, 0);  // Render state 220
+  renderer::device::calls::SetRenderState(g, uint32_t(output->device), 224u, 0);
+  renderer::device::link::SetVerticalBlankCallback(uint32_t(output->device), kVblankCallback);  // SetVerticalBlankCallback
 
   SetSafeArea(output);
   return output->device;
@@ -219,52 +231,55 @@ uint32_t VideoOutputSetUpDisplay(Guest& g, VideoOutput* output, uint32_t mode) {
 
 // Takes the device for this thread (with the video output's lock).
 uint32_t VideoOutputLockDevice(Guest& g, VideoOutput* output) {
-  g.Call(sub_82577EF0, DeviceLock(output));  // Semaphore::Acquire
-  g.Call(sub_8229B3D0, uint32_t(output->device));  // AcquireThreadOwnership
+  SemaphoreAcquire(g, At<GuestSemaphore>(DeviceLock(output)));  // Semaphore::Acquire
+  renderer::device::link::AcquireThreadOwnership(g, uint32_t(output->device));  // AcquireThreadOwnership
   return output->device;
 }
 
 // Gives the device back and clears the caller's copy.
 void VideoOutputUnlockDevice(Guest& g, VideoOutput* output, u32_be* device) {
-  g.Call(sub_8229B410, uint32_t(*device));  // ReleaseThreadOwnership
+  renderer::device::link::ReleaseThreadOwnership(uint32_t(*device));  // ReleaseThreadOwnership
   *device = 0;
-  g.Call(sub_82577F68, DeviceLock(output));  // Semaphore::Release
+  SemaphoreRelease(g, At<GuestSemaphore>(DeviceLock(output)));  // Semaphore::Release
 }
 
 // Every texture sampler, vertex stream, the indices and the shaders unbound.
 void VideoOutputUnbindAll(Guest& g, VideoOutput* output) {
   for (int32_t i = 0; i < int32_t(kTextureSamplers); i++) {
-    g.Call(sub_822A35F0, uint32_t(output->device), i, 0);  // SetTexture
+    renderer::device::calls::SetTexture(g, uint32_t(output->device), i, 0);  // SetTexture
   }
   for (int32_t i = 0; i < int32_t(kVertexStreams); i++) {
-    g.Call(sub_822A0DE8, uint32_t(output->device), i, 0, 0, 0);  // SetStreamSource
+    renderer::device::calls::SetStreamSource(g, uint32_t(output->device), i, 0, 0, 0);  // SetStreamSource
   }
-  g.Call(sub_822A0F10, uint32_t(output->device), 0);  // SetIndices
-  g.Call(sub_822A5BB8, uint32_t(output->device), 0);  // SetVertexShader
-  g.Call(sub_822A5F00, uint32_t(output->device), 0);  // SetPixelShader
+  renderer::device::calls::SetIndices(g, uint32_t(output->device), 0);  // SetIndices
+  renderer::device::calls::SetPixelShader(g, uint32_t(output->device), 0);  // SetPixelShader
+  renderer::device::calls::SetVertexShader(g, uint32_t(output->device), 0);  // SetVertexShader
 }
 
 // The device and the front buffers let go (under the device's lock, not given back).
 void VideoOutputRelease(Guest& g, VideoOutput* output) {
-  g.Call(sub_82577EF0, DeviceLock(output));  // Semaphore::Acquire
-  g.Call(sub_8229B3D0, uint32_t(output->device));  // AcquireThreadOwnership
+  SemaphoreAcquire(g, At<GuestSemaphore>(DeviceLock(output)));  // Semaphore::Acquire
+  renderer::device::link::AcquireThreadOwnership(g, uint32_t(output->device));  // AcquireThreadOwnership
   const uint32_t device = output->device;
   VideoOutputUnbindAll(g, output);
   for (int32_t i = 0; i < int32_t(kRenderTargets); i++) {
-    g.Call(sub_822A1928, device, i, 0);  // SetRenderTarget
+    renderer::device::calls::SetRenderTarget(g, device, uint32_t(i), 0);  // SetRenderTarget
   }
-  g.Call(sub_822A1710, device, 0);  // SetDepthStencilSurface
-  g.Call(sub_822A3DB8, uint32_t(output->front_buffers[0]));  // Release
-  g.Call(sub_822A3DB8, uint32_t(output->front_buffers[1]));
-  g.Call(sub_8229B378, device);  // the device's Release
+  renderer::device::calls::SetDepthStencil(g, device, 0);  // SetDepthStencilSurface
+  renderer::device::Release(
+      g, At<renderer::device::ResourceHeader>(uint32_t(output->front_buffers[0])));  // Release
+  renderer::device::Release(
+      g, At<renderer::device::ResourceHeader>(uint32_t(output->front_buffers[1])));
+  renderer::device::create::Release(g, device);  // the device's Release
 }
 
 // The frame resolved and swapped into the next front buffer after the vertical blank.
 void VideoOutputPresent(Guest& g, VideoOutput* output) {
-  g.Call(sub_822A6008, uint32_t(output->device), 0, 0, 0);  // Device::SetShaderGprAllocation
-  g.Call(sub_82573638, output);  // VideoOutput::WaitForVblank (wrapped by subtick)
+  renderer::device::present::SetShaderGprAllocation(g, uint32_t(output->device), 0, 0, 0);  // Device::SetShaderGprAllocation
+  subtick::WaitForVblank(g, guest::AddressOf(output));  // VideoOutput::WaitForVblank (wrapped by subtick)
   const u32_be* buffers = output->front_buffers;
-  g.Call(sub_8229DEC8, uint32_t(output->device), uint32_t(buffers[output->front_buffer]), 0);  // Swap
+  renderer::device::present::Swap(g, uint32_t(output->device),
+                                  uint32_t(buffers[output->front_buffer]), 0);  // Swap
   output->front_buffer = output->front_buffer == 0 ? 1 : 0;
 }
 
@@ -272,7 +287,7 @@ void VideoOutputPresent(Guest& g, VideoOutput* output) {
 // (sub_822A6008, the shader register split) with (0, 32, 96): 32 vertex, 96
 // pixel; and the vertical blanks since the start counted from 0.
 void VideoOutputResetState(Guest& g, VideoOutput* output) {
-  g.Call(sub_822A6008, uint32_t(output->device), 0u, 32u, 96u);
+  renderer::device::present::SetShaderGprAllocation(g, uint32_t(output->device), 0u, 32u, 96u);
   *At<u32_be>(kVblankCountSinceStart) = 0;
 }
 
@@ -286,9 +301,17 @@ void VideoOutputResolveFrontBuffer(Guest& g, VideoOutput* output) {
   *At<u32_be>(frame.Local(92)) = 0;
   *At<u32_be>(frame.Local(100)) = 0;
   const uint32_t texture = output->front_buffers[uint32_t(output->front_buffer)];
-  g.ctx.f1.f64 = double(kClearDepth);
-  g.Call(sub_822AC858, uint32_t(output->device), 0u, 0u, texture, 0u, 0u, 0u,
-         0u);  // Device::Resolve (f1 the clear depth)
+  renderer::Resolve(g, uint32_t(output->device), 0u, 0u, texture, 0u, 0u, 0u, 0u,
+                    double(kClearDepth));  // Device::Resolve (f1 the clear depth)
+}
+
+uint32_t VideoOutputFrontBuffer(const DisplaySettings* output) {
+  const u32_be* buffers = output->front_buffers;
+  return buffers[output->front_buffer];
+}
+
+void VideoOutputFlipFrontBuffer(DisplaySettings* output) {
+  output->front_buffer = output->front_buffer == 0 ? 1 : 0;
 }
 
 }  // namespace game
@@ -303,105 +326,87 @@ using guest::u32_be;
 
 }  // namespace
 
-#define SBX_VIDEO_OUTPUT_FALLBACK(name)  \
-  REX_FUNC_PROLOGUE();                   \
-  if (!SBX_GET(native_platform_objects)) {   \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+#define SBX_VIDEO_OUTPUT_FALLBACK(name)      \
+  GUEST_FUNC_PROLOGUE();                     \
   Guest g(ctx, base);
 
 // The video output's calls: r3 the video output.
 
 // VideoOutput::ResetState
-extern "C" REX_FUNC(sub_825734F8) {
+extern "C" GUEST_FUNC(sub_825734F8) {
   SBX_VIDEO_OUTPUT_FALLBACK(sub_825734F8)
   game::VideoOutputResetState(g, At<DisplaySettings>(ctx.r3.u32));
 }
 
-// VideoOutput::ResolveFrontBuffer: called from src/renderer/replay_hooks.cpp's
-// wrapper.
-void hooks::NativePlatformObjects_ResolveFrontBuffer(PPCContext& ctx, uint8_t* base) {
-  if (!SBX_GET(native_platform_objects)) {
-    __imp__sub_82573538(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  game::VideoOutputResolveFrontBuffer(g, At<DisplaySettings>(ctx.r3.u32));
-}
-
-extern "C" REX_FUNC(sub_825736A8) {  // VideoOutput::VideoOutput
+extern "C" GUEST_FUNC(sub_825736A8) {  // VideoOutput::VideoOutput
   SBX_VIDEO_OUTPUT_FALLBACK(sub_825736A8)
   ctx.r3.u64 = AddressOf(game::VideoOutputConstruct(g, At<DisplaySettings>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_82573028) {  // VideoOutput::~VideoOutput
+extern "C" GUEST_FUNC(sub_82573028) {  // VideoOutput::~VideoOutput
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573028)
   game::VideoOutputDestroy(g, At<DisplaySettings>(ctx.r3.u32));
 }
 
 // Slot 0, the deleting destructor: r4 the flags.
-extern "C" REX_FUNC(sub_825730A0) {
+extern "C" GUEST_FUNC(sub_825730A0) {
   SBX_VIDEO_OUTPUT_FALLBACK(sub_825730A0)
   const uint32_t output = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   game::VideoOutputDestroy(g, At<DisplaySettings>(output));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, output);  // operator delete
+    game::memory::OperatorDelete(g, output);  // operator delete
   }
   ctx.r3.u64 = output;
 }
 
 // VideoOutput::SetUpDisplay: r6 the mode; the device, or 0.
-extern "C" REX_FUNC(sub_82573100) {
+extern "C" GUEST_FUNC(sub_82573100) {
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573100)
   ctx.r3.u64 = game::VideoOutputSetUpDisplay(g, At<DisplaySettings>(ctx.r3.u32), ctx.r6.u32);
 }
 
-extern "C" REX_FUNC(sub_82573468) {  // VideoOutput::LockDevice
+extern "C" GUEST_FUNC(sub_82573468) {  // VideoOutput::LockDevice
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573468)
   ctx.r3.u64 = game::VideoOutputLockDevice(g, At<DisplaySettings>(ctx.r3.u32));
 }
 
 // VideoOutput::UnlockDevice: r4 the caller's device word.
-extern "C" REX_FUNC(sub_825734A8) {
+extern "C" GUEST_FUNC(sub_825734A8) {
   SBX_VIDEO_OUTPUT_FALLBACK(sub_825734A8)
   game::VideoOutputUnlockDevice(g, At<DisplaySettings>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82573598) {  // VideoOutput::UnbindAll
+extern "C" GUEST_FUNC(sub_82573598) {  // VideoOutput::UnbindAll
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573598)
   game::VideoOutputUnbindAll(g, At<DisplaySettings>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82573738) {  // VideoOutput::Release
+extern "C" GUEST_FUNC(sub_82573738) {  // VideoOutput::Release
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573738)
   game::VideoOutputRelease(g, At<DisplaySettings>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_825737E8) {  // VideoOutput::Present
+extern "C" GUEST_FUNC(sub_825737E8) {  // VideoOutput::Present
   SBX_VIDEO_OUTPUT_FALLBACK(sub_825737E8)
   game::VideoOutputPresent(g, At<DisplaySettings>(ctx.r3.u32));
 }
 
 // VideoOutput::FrontBuffer: the front buffer presented next.
-extern "C" REX_FUNC(sub_82573040) {
+extern "C" GUEST_FUNC(sub_82573040) {
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573040)
-  const DisplaySettings* output = At<DisplaySettings>(ctx.r3.u32);
-  const u32_be* buffers = output->front_buffers;
-  ctx.r3.u64 = buffers[output->front_buffer];
+  ctx.r3.u64 = game::VideoOutputFrontBuffer(At<DisplaySettings>(ctx.r3.u32));
 }
 
 // VideoOutput::FlipFrontBuffer
-extern "C" REX_FUNC(sub_82573058) {
+extern "C" GUEST_FUNC(sub_82573058) {
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573058)
-  DisplaySettings* output = At<DisplaySettings>(ctx.r3.u32);
-  output->front_buffer = output->front_buffer == 0 ? 1 : 0;
+  game::VideoOutputFlipFrontBuffer(At<DisplaySettings>(ctx.r3.u32));
 }
 
 // VideoOutput::OnVblank, the device's vertical blank callback: both counts
 // up, the vertical blank event signaled.
-extern "C" REX_FUNC(sub_82573070) {
+extern "C" GUEST_FUNC(sub_82573070) {
   SBX_VIDEO_OUTPUT_FALLBACK(sub_82573070)
   *At<u32_be>(game::kVblankCount) += 1;
   *At<u32_be>(game::kVblankCountSinceStart) += 1;

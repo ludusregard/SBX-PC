@@ -22,8 +22,6 @@
 #include <thread>
 #include <utility>
 
-SBX_SETTING_BOOL(native_vinyl_sheet, false, "Overrides", "Renderer",
-                 "The vinyl sheet compressed on the host: BC7 for drawing, at sheet_resolution.");
 SBX_SETTING_STRING(sheet_resolution, "1x", "Graphics", "Renderer/Game Buffers",
                    "The vinyl and sticker sheet: 1x, 2x or 4x its size, for sheets made after.");
 
@@ -231,10 +229,8 @@ void Queue(Job job) {
 
 }  // namespace
 
-bool On() { return SBX_GET(native_vinyl_sheet); }
-
 bool StartCopy(uint32_t sheet, uint32_t width, uint32_t height) {
-  if (!On() || sheet == 0) {
+  if (sheet == 0) {
     return false;
   }
   {

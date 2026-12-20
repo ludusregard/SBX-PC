@@ -1,6 +1,6 @@
 // The system library's service calls (see system_library.h), answered by SBX's
 // own services: notifications, the system screens and achievements
-// (src/system/). With --native_system off each runs the recompiled function.
+// (src/system/).
 //
 // A request the player answers later (a message box with a request record)
 // finishes on the system's request thread, a guest thread of SBX's kernel, as
@@ -9,22 +9,20 @@
 // (its notification), 100 ms later the dialog waits for the player, the
 // record is completed (result, extended error, length; its event set, its
 // completion routine queued to the asking thread), and 100 ms after that the
-// system UI closes. Without SBX's threads (the ReXApp build with
-// --sbx_kernel_threads off) or the overlay, requests are answered at once.
+// system UI closes. Without the overlay, requests are answered at once.
 
 #include "game/system_library.h"
 
 #include "base/log.h"
 #include "base/settings.h"
 #include "game/files.h"
+#include "game/threads.h"
 #include "online/online.h"
 #include "system/achievements.h"
 #include "system/notifications.h"
 #include "system/system_ui.h"
 
-#ifdef SBX_KERNEL_IMPORTS
 #include "guest/kernel/threads.h"
-#endif
 
 #include <atomic>
 #include <chrono>
@@ -36,8 +34,6 @@
 #include <thread>
 #include <vector>
 
-SBX_SETTING_BOOL(native_system, true, "Overrides", "System",
-                 "System services: sign-in, notifications, system screens, achievements.");
 
 namespace game::system_library {
 namespace {
@@ -67,7 +63,7 @@ std::string Text(uint32_t address) {
 }
 
 // SetEvent (sub_8259F898)
-void SetEvent(Guest& g, uint32_t event) { g.Call(sub_8259F898, event); }
+void SetEvent(Guest& g, uint32_t event) { threads::SetEvent(g, event); }
 
 // ERROR_CANCELLED: the player backed out of a message box.
 constexpr uint32_t kCancelled = 1223;
@@ -109,9 +105,8 @@ void RunRequests(PPCContext& ctx, uint8_t* base) {
 }
 
 bool StartRequestThread() {
-#ifdef SBX_KERNEL_IMPORTS
   namespace threads = guest::kernel::threads;
-  if (!threads::On() || guest::memory_base == nullptr) {
+  if (guest::memory_base == nullptr) {
     return false;
   }
   threads::CreateParameters parameters;
@@ -127,9 +122,6 @@ bool StartRequestThread() {
   }
   SBX_LOG_INFO("system: requests finish on guest thread {}", created.thread_id);
   return true;
-#else
-  return false;
-#endif
 }
 
 // Runs `job` on the request thread. False when there's none.
@@ -171,14 +163,12 @@ void CompleteLater(Guest& g, OverlappedRecord* request, uint32_t result, uint32_
   if (request->completion_routine == 0) {
     return;
   }
-#ifdef SBX_KERNEL_IMPORTS
   namespace threads = guest::kernel::threads;
   if (const threads::ThreadRef thread = threads::FromHandle(request->thread)) {
-    threads::QueueUserCall(g.ctx, *thread, request->completion_routine, result, length,
-                           guest::AddressOf(request));
+    threads::QueueUserCall(kernel::CurrentProcessor(g), *thread, request->completion_routine,
+                           result, length, guest::AddressOf(request));
     return;
   }
-#endif
   SBX_LOG_WARN("system: the thread that asked (handle {:08X}) is gone: the request's completion "
                "routine 0x{:08X} isn't run",
                uint32_t(request->thread), uint32_t(request->completion_routine));
@@ -312,12 +302,9 @@ uint32_t WriteAchievements(Guest& g, uint32_t count, const AchievementUnlock* un
   }
   // GetLastError (sub_822948E8), as the original reads it after a request
   // with no record.
-  return g.Call(sub_822948E8) != 0 ? kFunctionFailed : kSuccess;
+  return threads::LastError(g) != 0 ? kFunctionFailed : kSuccess;
 }
 
-// The executable doesn't have the PAL-50-incompatible privilege, so the
-// console's video settings are never looked at.
-bool CheckPal50() { return false; }
 
 }  // namespace game::system_library
 
@@ -328,50 +315,45 @@ using guest::At;
 using guest::Guest;
 namespace library = game::system_library;
 
-bool On() { return SBX_GET(native_system); }
 
 }  // namespace
 
 #define SBX_SYSTEM_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!On()) {                    \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }                               \
+  GUEST_FUNC_PROLOGUE();          \
   Guest g(ctx, base);
 
 // XNotifyCreateListener
-extern "C" REX_FUNC(sub_82292CF8) {
+extern "C" GUEST_FUNC(sub_82292CF8) {
   SBX_SYSTEM_FALLBACK(sub_82292CF8)
   ctx.r3.u64 = library::CreateListener(ctx.r3.u64);
 }
 
 // XShowSigninUI
-extern "C" REX_FUNC(sub_82292D00) {
+extern "C" GUEST_FUNC(sub_82292D00) {
   SBX_SYSTEM_FALLBACK(sub_82292D00)
   ctx.r3.u64 = library::ShowSignIn(ctx.r3.u32, ctx.r4.u32);
 }
 
 // XShowFriendsUI
-extern "C" REX_FUNC(sub_82292D08) {
+extern "C" GUEST_FUNC(sub_82292D08) {
   SBX_SYSTEM_FALLBACK(sub_82292D08)
   ctx.r3.u64 = library::ShowFriends(ctx.r3.u32);
 }
 
 // XShowGamerCardUI
-extern "C" REX_FUNC(sub_82292D10) {
+extern "C" GUEST_FUNC(sub_82292D10) {
   SBX_SYSTEM_FALLBACK(sub_82292D10)
   ctx.r3.u64 = library::ShowProfileCard(ctx.r3.u32, ctx.r4.u64);
 }
 
 // XShowPlayerReviewUI
-extern "C" REX_FUNC(sub_82292D18) {
+extern "C" GUEST_FUNC(sub_82292D18) {
   SBX_SYSTEM_FALLBACK(sub_82292D18)
   ctx.r3.u64 = library::ShowPlayerReview(ctx.r3.u32, ctx.r4.u64);
 }
 
 // XShowMessageBoxUI: the ninth argument (the request) is on the caller's stack.
-extern "C" REX_FUNC(sub_82292D28) {
+extern "C" GUEST_FUNC(sub_82292D28) {
   SBX_SYSTEM_FALLBACK(sub_82292D28)
   const uint32_t request = *At<guest::u32_be>(ctx.r1.u32 + 84);
   ctx.r3.u64 = library::ShowMessageBox(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
@@ -380,26 +362,26 @@ extern "C" REX_FUNC(sub_82292D28) {
 }
 
 // XShowDirtyDiscErrorUI, then XLaunchNewImage to the dashboard
-extern "C" REX_FUNC(sub_82292D50) {
+extern "C" GUEST_FUNC(sub_82292D50) {
   SBX_SYSTEM_FALLBACK(sub_82292D50)
   library::ShowDiscError();
 }
 
 // XLaunchNewImage
-extern "C" REX_FUNC(sub_82294228) {
+extern "C" GUEST_FUNC(sub_82294228) {
   SBX_SYSTEM_FALLBACK(sub_82294228)
   library::LaunchNewImage(ctx.r3.u32, ctx.r4.u32);
 }
 
 // XUserWriteAchievements
-extern "C" REX_FUNC(sub_82292898) {
+extern "C" GUEST_FUNC(sub_82292898) {
   SBX_SYSTEM_FALLBACK(sub_82292898)
   ctx.r3.u64 = library::WriteAchievements(g, ctx.r3.u32, At<game::AchievementUnlock>(ctx.r4.u32),
                                           At<OverlappedRecord>(ctx.r5.u32));
 }
 
 // CheckPal50 (the boot's)
-extern "C" REX_FUNC(sub_822944F8) {
+extern "C" GUEST_FUNC(sub_822944F8) {
   SBX_SYSTEM_FALLBACK(sub_822944F8)
-  ctx.r3.u64 = library::CheckPal50() ? 1 : 0;
+  ctx.r3.u64 = false ? 1 : 0;
 }

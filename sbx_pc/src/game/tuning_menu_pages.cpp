@@ -1,4 +1,4 @@
-// The tuning shop's menu pages (--native_tuning_pages): entering and leaving the
+// The tuning shop's menu pages: entering and leaving the
 // editors, leaving the shop, and the small page steps the menu's input shares.
 
 #include <cmath>
@@ -7,6 +7,7 @@
 #include "base/float_convert.h"
 #include "base/integer_ops.h"
 #include "base/settings.h"
+#include "game/car_registry.h"
 #include "game/car_makers.h"
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
@@ -20,15 +21,17 @@
 #include "game/scene.h"
 #include "game/scene_loads.h"
 #include "game/scene_models.h"
+#include "game/table_refs.h"
 #include "game/tuning_pages.h"
+#include "game/material_passes.h"
 #include "game/tuning_screen.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
-#include "hooks/native_calls.h"
+#include "hooks/cut_car_wheels.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_tuning_pages);
 
 namespace game {
 namespace {
@@ -39,7 +42,6 @@ using guest::Element;
 using guest::Guest;
 using base::TruncateToInt32;
 
-bool On() { return SBX_GET(native_tuning_pages); }
 
 // The fades' passes (read-only words).
 constexpr uint32_t kFadeInPasses = 0x82001BE4;
@@ -121,11 +123,11 @@ UiMovie* TuningMovie() {
 }
 
 void Show(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
 }
 
 void Hide(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
 }
 
 // A node by its address, 0 included: the originals read and write a missing
@@ -186,17 +188,18 @@ void SetGradient(UiMovie* movie, int32_t node, int32_t from, uint32_t hsv, uint3
   }
 }
 
+}  // namespace
+
 // WheelShop::MaxInchUp (sub_821ED5D8): how many inches the wheel shop's
 // inch page offers for the garage's car shown (by car id; 0 past the table).
 uint32_t WheelShopMaxInchUp(const TuningScreen* screen) {
   static constexpr uint8_t kInchUps[] = {3, 2, 0, 0, 3, 4, 4, 2, 4, 0, 4, 2,
                                          2, 3, 3, 4, 4, 3, 0, 2, 0, 3, 4};
   const SavedCar& saved = screen->save->garage.Selected();
-  const uint32_t car_id = reinterpret_cast<const Car*>(saved.car)->car_id;
+  // An addon car's: its base car's.
+  const uint32_t car_id = uint32_t(CarBaseId(int32_t(uint32_t(reinterpret_cast<const Car*>(saved.car)->car_id))));
   return car_id < std::size(kInchUps) ? kInchUps[car_id] : 0;
 }
-
-}  // namespace
 
 // TuningScreen::ShowPricePanel (sub_821D82A8): the price panel (node 19) shown,
 // then hidden again on the pages that have none.
@@ -257,9 +260,9 @@ void LeaveEditor(Guest& g, TuningScreen* screen) {
   ScreenFadesFadeIn(*At<i32_be>(kFadeInPasses), 0, 0, 0, 0);
   UiMovie* movie = TuningMovie();
   const int32_t animation = screen->item + 2;
-  g.Call(sub_8211DFF8, movie, 27, animation);                  // UiMovie::Finish
-  g.Call(sub_8211DB38, movie, 27, animation, 1u, 0u, 0u, 0u);  // UiMovie::Play
-  g.Call(sub_8211DF98, movie, 27, animation);                  // UiMovie::Loop
+  UiMovieFinish(g, movie, 27, animation);
+  UiMoviePlay(g, movie, 27, animation, 1u, 0u, 0u, 0u);
+  UiMovieLoop(movie, 27, animation);
   static constexpr uint32_t kBusyIcon[5] = {0, kTuningMovie, 172, 171, 173};
   for (int i = 0; i < 5; i++) {
     screen->busy_icon[i] = kBusyIcon[i];
@@ -297,8 +300,8 @@ void SetAeroAvailability(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 192);
   const uint32_t parts = frame.Local(128), copy = frame.Local(80);
   const uint32_t car_id = reinterpret_cast<const Car*>(TuningGarageCar(screen).car)->car_id;
-  const uint32_t found = g.Call(sub_820C9BA0, parts, car_id);  // Params::GetCarParts
-  g.Call(sub_8258CB90, copy, found, 36u);                      // memcpy
+  const uint32_t found = guest::AddressOf(GetCarPartsInto(At<u32_be>(parts), car_id));  // Params::GetCarParts
+  renderer::Memcpy(g, copy, found, 36u);                      // memcpy
   const int32_t kit = screen->parts.aero_9_current;
   if (kit == 0) {
     for (u32_be& available : screen->aero_available) {
@@ -306,7 +309,7 @@ void SetAeroAvailability(Guest& g, TuningScreen* screen) {
     }
     return;
   }
-  const uint32_t record = g.Call(sub_820CBA30, parts, copy, kit);  // AeroParts::Get82
+  const uint32_t record = guest::AddressOf(GetAeroPartOf(g, 82, At<AeroPart36>(parts), At<u32_be>(copy), kit));  // AeroParts::Get82
   const uint32_t flags = At<AeroPart>(record)->unknown_24;
   // The kit replaces items 0 to 2 and 8; flag 0x1 leaves item 4 to buy, 0x2 item 3.
   static constexpr uint32_t kWithKit[10] = {0, 0, 0, 0, 0, 1, 1, 1, 0, 1};
@@ -449,7 +452,7 @@ void FinishRow(Guest& g, UiMovie* movie, const RowList& list, int32_t animation)
   if (list.scene < 0) {
     UiMovieFinishNamed(g, movie, animation);
   } else {
-    g.Call(sub_8211DFF8, movie, list.scene, animation);  // UiMovie::Finish
+    UiMovieFinish(g, movie, list.scene, animation);
   }
 }
 
@@ -457,7 +460,7 @@ void PlayRow(Guest& g, UiMovie* movie, const RowList& list, int32_t animation) {
   if (list.scene < 0) {
     UiMoviePlayNamed(g, movie, animation, 1, 0, 0, 0);
   } else {
-    g.Call(sub_8211DB38, movie, list.scene, animation, 1u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMoviePlay(g, movie, list.scene, animation, 1u, 0u, 0u, 0u);
   }
 }
 
@@ -465,7 +468,7 @@ void LoopRow(Guest& g, UiMovie* movie, const RowList& list, int32_t animation) {
   if (list.scene < 0) {
     UiMovieMoveNamedAnimation(movie, animation, true);  // LoopNamed
   } else {
-    g.Call(sub_8211DF98, movie, list.scene, animation);  // UiMovie::Loop
+    UiMovieLoop(movie, list.scene, animation);
   }
 }
 
@@ -703,7 +706,7 @@ void InputCategories(Guest& g, TuningScreen* screen) {
     DecalImagesUnloadAll(g, &screen->decal_images);
     ScreenFadesFadeOut(*At<i32_be>(kFadeOutPasses), 0, 0, 0, 0);
   }
-  g.Call(sub_821CED10, screen);  // TuningScreen::AnimateCategories
+  game::MoveCategory(g, screen);  // TuningScreen::AnimateCategories
 }
 
 // A menu set for `count` rows with the cursor on `cursor`.
@@ -768,7 +771,7 @@ void InputWheelParts(Guest& g, TuningScreen* screen) {
     screen->wheel_model = 0;
     SetWheelListEnd(screen);
     GoForward(screen, kWheelParts, kBrands, kOpenBrands);
-    g.Call(sub_821DF200, screen);  // TuningScreen::PreviewWheels
+    game::PreviewWheels(g, screen);  // TuningScreen::PreviewWheels
     ShowPricePanel(g, screen);
   } else if (Pressed(g, mapper, kBack)) {
     PlayMenuSound(g, kSoundBack);
@@ -1054,7 +1057,7 @@ void InputInches(Guest& g, TuningScreen* screen) {
     preview = false;
   }
   if (preview) {
-    g.Call(sub_821DF200, screen);  // TuningScreen::PreviewWheels
+    game::PreviewWheels(g, screen);  // TuningScreen::PreviewWheels
   }
   AnimateInches(g, screen);
 }
@@ -1339,9 +1342,6 @@ void InputRemoveSlot(Guest& g, TuningScreen* screen) {
 
 namespace {
 
-// The meter page's marks by car id: seven (x, y) pairs each (read-only).
-constexpr uint32_t kInteriorMarks = 0x8200ACE0;
-
 // The page goes back to the state before it with the category menu reset to
 // that page, and queues `command`.
 void GoBackToPage(TuningScreen* screen, int32_t command) {
@@ -1358,14 +1358,10 @@ void GoBackToPage(TuningScreen* screen, int32_t command) {
 // (scene 2's nodes 4 to 8) placed for the garage car: its pairs 0 to 2, then
 // pairs 3 and 4, or 5 and 6 once the body's level is 3 or more.
 void PlaceInteriorMarks(TuningScreen* screen) {
-  struct Mark {
-    i32_be x;
-    i32_be y;
-  };
   constexpr int32_t kRaisedBodyLevel = 3;
   UiMovie* movie = TuningMovie();
   const uint32_t car_id = reinterpret_cast<const Car*>(TuningGarageCar(screen).car)->car_id;
-  const Mark* marks = Element<Mark>(kInteriorMarks, car_id * 7);
+  const InteriorMarks::Mark* marks = tables::kInteriorMarks[car_id].marks;
   auto place = [&](int32_t index, uint32_t mark) {
     MovieNode* node = FindNode(movie, 2, index);
     node->x = float(int32_t(marks[mark].x));
@@ -2504,14 +2500,14 @@ void InputWheels(Guest& g, TuningScreen* screen) {
   ActionMapperEntry* mapper = PlayerMapper();
   if (Fired(g, mapper, kLeft, kLeftAlt)) {
     PreviousModel(g, screen);
-    g.Call(sub_821DF200, screen);  // TuningScreen::PreviewWheels
+    game::PreviewWheels(g, screen);  // TuningScreen::PreviewWheels
   } else if (Fired(g, mapper, kRight, kRightAlt)) {
     NextModel(g, screen);
-    g.Call(sub_821DF200, screen);  // TuningScreen::PreviewWheels
+    game::PreviewWheels(g, screen);  // TuningScreen::PreviewWheels
   } else if (const bool up = Fired(g, mapper, kUp, kUpAlt); up || Fired(g, mapper, kDown, kDownAlt)) {
     StepBrand(g, screen, !up);
     SetWheelListEnd(screen);
-    g.Call(sub_821DF200, screen);  // TuningScreen::PreviewWheels
+    game::PreviewWheels(g, screen);  // TuningScreen::PreviewWheels
     ShowPricePanel(g, screen);
   } else if (Pressed(g, mapper, kAccept)) {
     PlayMenuSound(g, kSoundAccept);
@@ -2526,11 +2522,12 @@ void InputWheels(Guest& g, TuningScreen* screen) {
       screen->refresh = 1;
       screen->unknown_9716 = 1;
       // unknown_25232[0]: the inch page's last row.
-      screen->unknown_25232[0] = g.Call(sub_821ED5D8, screen);  // WheelShop::MaxInchUp
+      screen->unknown_25232[0] =
+          hooks::CutCarWheels_MaxInchUp(g, AddressOf(screen));  // WheelShop::MaxInchUp
       screen->picked_inch_up = 0;
       GoForward(screen, kWheels, kInches, kOpenInches);
     }
-    g.Call(sub_821DF200, screen);  // TuningScreen::PreviewWheels
+    game::PreviewWheels(g, screen);  // TuningScreen::PreviewWheels
     ShowPricePanel(g, screen);
   } else if (Pressed(g, mapper, kBack)) {
     PlayMenuSound(g, kSoundBack);
@@ -2668,9 +2665,9 @@ void AnimateLightKind1(Guest& g, TuningScreen* screen) {
     MovieNode* knob = ChildNode(FindNode(movie, 24, 3), 6);
     knob->x = float(int32_t(screen->light_kit_b[1])) * kKnobWidth * kPerStep;
     if (screen->light_kit_b_row == 0) {
-      g.Call(sub_8211C9B0, movie, FindNode(movie, 24, 14), kNumberString,
+      UiMovieSetNodeText(g, movie, FindNode(movie, 24, 14), kNumberString,
              Offset(screen->light_kit_b[0], 1));  // UiMovie::SetNodeText
-      g.Call(sub_8211C9B0, movie, FindNode(movie, 24, 17), kNumberString,
+      UiMovieSetNodeText(g, movie, FindNode(movie, 24, 17), kNumberString,
              Offset(int32_t(screen->unknown_30560[2]), 1));  // UiMovie::SetNodeText
       if (Fired(g, mapper, kLeft, kLeftAlt)) {
         Replay(g, movie, 383, 1);
@@ -2999,7 +2996,7 @@ void AnimatePaint(Guest& g, TuningScreen* screen) {
     Pressed(g, mapper, kBack);
   }
   for (int32_t k = 0; k < 3; k++) {
-    g.Call(sub_8211C9B0, movie, ChildNode(FindNode(movie, 21, 2 + k), 6), kValueString,
+    UiMovieSetNodeText(g, movie, ChildNode(FindNode(movie, 21, 2 + k), 6), kValueString,
            int32_t(*Element<i32_be>(AddressOf(&screen->picked_hue), uint32_t(k))));  // UiMovie::SetNodeText
   }
   SetPaintGradients(g, screen);
@@ -3261,11 +3258,11 @@ void InputInteriorGrid(Guest& g, TuningScreen* screen) {
     screen->refresh = 1;
     GoBack(screen, kBackCommand);
   }
-  g.Call(sub_8211BCE8, movie, 145);  // UiMovie::NamedAnimationTime
+  g.ctx.f1.f64 = UiMovieNamedAnimationTime(movie, 145);  // UiMovie::NamedAnimationTime
   if (g.ctx.f1.f64 == double(*At<f32_be>(0x82002C90)) && grid_row != kLast) {  // 6
     for (int32_t k = 0; k < 5; k++) {
       MovieNode* cell = FindNode(movie, 2, 9 + k);
-      g.Call(sub_8211C9B0, movie, ChildNode(cell, 2), kNumberString, k + 1);  // UiMovie::SetNodeText
+      UiMovieSetNodeText(g, movie, ChildNode(cell, 2), kNumberString, k + 1);
       ChildNode(cell, 5)->visible = GetChoiceFlag(screen, uint32_t(k)) != 0 ? 1 : 0;
       auto* picture = reinterpret_cast<MoviePicture*>(ChildNode(cell, 6));
       picture->texture_entry = uint32_t(grid_row) * 5 + uint32_t(k);
@@ -3279,25 +3276,11 @@ void InputInteriorGrid(Guest& g, TuningScreen* screen) {
 using game::TuningScreen;
 using guest::At;
 
-// WheelShop::MaxInchUp: r3 the screen. Called from src/hooks/cut_car_wheels.cpp's
-// wrapper.
-void hooks::NativeTuningPages_MaxInchUp(PPCContext& ctx, uint8_t* base) {
-  if (!game::On()) {
-    __imp__sub_821ED5D8(ctx, base);
-    return;
-  }
-  ctx.r3.u64 = game::WheelShopMaxInchUp(At<TuningScreen>(ctx.r3.u32));
-}
-
 #define SBX_TUNING_MENU_PAGE(address, body)                                \
-  extern "C" REX_FUNC(sub_##address) {                                     \
-    REX_FUNC_PROLOGUE();                                                   \
-    if (!game::On()) {                                                     \
-      __imp__sub_##address(ctx, base);                                     \
-      return;                                                              \
-    }                                                                      \
+  extern "C" GUEST_FUNC(sub_##address) {                                   \
+    GUEST_FUNC_PROLOGUE();                                                 \
     guest::Guest g(ctx, base);                                             \
-    [[maybe_unused]] TuningScreen* screen = At<TuningScreen>(ctx.r3.u32); \
+    [[maybe_unused]] TuningScreen* screen = At<TuningScreen>(ctx.r3.u32);  \
     body;                                                                  \
   }
 

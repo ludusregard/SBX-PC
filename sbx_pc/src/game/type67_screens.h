@@ -1,6 +1,6 @@
 // The type 6 and 7 modes' screens: the node tables, list, node and panel
 // screens, the dialogs, the first screens, the controller pages and the
-// modes themselves (--native_type67_modes). Their layouts are in
+// modes themselves. Their layouts are in
 // screen_constructors.h (the parts as the constructors make them) and
 // stand_models.h (the garage stage).
 
@@ -17,15 +17,10 @@
 
 #include <initializer_list>
 
-SBX_SETTING_DECLARE(bool, native_type67_modes);
 
 // An override's flag check: with the flag off the recompiled function runs.
 #define SBX_TYPE67_FALLBACK(name)                \
-  REX_FUNC_PROLOGUE();                           \
-  if (!SBX_GET(native_type67_modes)) {           \
-    __imp__##name(ctx, base);                    \
-    return;                                      \
-  }                                              \
+  GUEST_FUNC_PROLOGUE();                         \
   guest::Guest g(ctx, base);
 
 namespace game {
@@ -284,6 +279,17 @@ void ListScreenShowToggle(guest::Guest& g, ListScreen* screen, MenuList* menu);
 void ListScreenShow(guest::Guest& g, ListScreen* screen, uint32_t messages);
 // ColorListScreen::LoadItem: the item's record set; `color` its color child (-1 none).
 void ColorListScreenLoadItem(guest::Guest& g, ColorListScreen* screen, uint32_t item, int32_t color);
+// ColorListScreen::~ColorListScreen (sub_82252B10) and PlaceColorCursor (sub_82253CA0).
+void ColorListScreenDestroy(guest::Guest& g, ColorListScreen* screen);
+void ColorListScreenPlaceColorCursor(ColorListScreen* screen, int32_t row);
+// NodeListScreen::~NodeListScreen (sub_82254A48).
+void NodeListScreenDestroy(guest::Guest& g, NodeListScreen* screen);
+// Type7ListScreen::SetTitle (sub_82240F18): its three title strings.
+void Type7ListScreenSetTitle(guest::Guest& g, ListScreen* screen);
+// ListPartBase::~ListPartBase and ListPartInnerBase::~ListPartInnerBase
+// (sub_8224FD98, sub_8224FF78): the base vtables back.
+void ListPartBaseDestroy(ListPart* part);
+void ListPartInnerBaseDestroy(ListPartInner* inner);
 
 // The type 6 and 7 list screens' destructors (without delete).
 void DestroyType6ListScreen(guest::Guest& g, Type6ListScreen* screen);
@@ -325,6 +331,14 @@ uint32_t PanelGroupRun(guest::Guest& g, PanelGroup* group);
 void PanelFadeIn(int32_t passes);
 void PanelFadeWait();
 void PanelScreenDrawList(guest::Guest& g, PanelScreen* screen, MessageDispatcher* messages);
+// PanelScreen::Show (sub_82246898): the car list told the car's tab, entry and
+// color (unless it keeps its own), opened and built; the groups reset.
+void PanelScreenShow(guest::Guest& g, PanelScreen* screen);
+// GroupPair::~GroupPair (sub_822477D8), SingleGroup::SingleGroup (sub_82247868:
+// `group` its group) and MachineScreen::~MachineScreen (sub_8224A568).
+void GroupPairDestroy(GroupPair* holder);
+void SingleGroupConstruct(GroupPair* holder, uint32_t group);
+void MachineScreenDestroy(MachineScreen* screen);
 
 // ---- The screens' Inits (called by the modes' Inits)
 void InitListScreen(guest::Guest& g, ListScreen* screen);       // type67_lists.cpp

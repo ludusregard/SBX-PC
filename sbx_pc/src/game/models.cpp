@@ -1,9 +1,12 @@
-// Native models (--native_models): model loads, XPR lists and materials,
+// Native models: model loads, XPR lists and materials,
 // GPU resource relocation, vertex declarations, shader loads, skeleton
 // set-up, shape draw recording and the memory blocks' deferred frees.
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/app.h"
+#include "game/archive.h"
+#include "game/c_runtime.h"
 #include "game/model.h"
 
 #include "game/command_list.h"
@@ -15,16 +18,19 @@
 #include "game/render_services.h"
 #include "game/scene_points.h"
 #include "game/shader_objects.h"
+#include "game/start_up.h"
 #include "game/std_types.h"
+#include "game/threads.h"
+#include "guest/kernel/sync.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "hooks/texture_library.h"
 #include "renderer/buffers.h"
+#include "renderer/device_resources.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_models, true, "Overrides", "Scene", "Model loads, XPRs and shader loads.");
 
 namespace {
 using game::SkeletonBind;
@@ -119,21 +125,7 @@ using game::memory::MemoryBlocksLock;
 constexpr uint32_t kBlockHeaderBytes = game::memory::kMemoryBlockHeaderBytes;
 constexpr uint32_t kMaxListSize = 0x3FFFFFFF;
 
-// GPU resource header, as far as relocation reads it.
-struct GpuResource {
-  u32_be common;
-  uint8_t unknown_4[20];
-  u32_be address;  // Vertex and index buffers' data.
-  uint8_t unknown_28[4];
-  u32_be base_address;  // A texture's data (above its low 12 bits).
-  uint8_t unknown_36[8];
-  u32_be mip_info;     // Bits 6-9: the mip level count less 1.
-  u32_be mip_address;  // A texture's mips (above its low 12 bits).
-};
-GUEST_OFFSET(GpuResource, address, 24);
-GUEST_OFFSET(GpuResource, base_address, 32);
-GUEST_OFFSET(GpuResource, mip_info, 44);
-GUEST_OFFSET(GpuResource, mip_address, 48);
+using game::GpuResource;
 
 // GpuResource::Type (sub_822A3788) values.
 constexpr int32_t kResourceVertexBuffer = 1;
@@ -145,16 +137,14 @@ constexpr int32_t kResourceLastTexture2 = 20;
 
 constexpr uint32_t kMaxVectorSize = 0x3FFFFFFF;
 
-struct ScopedLock {
-  u32_be lock;
-};
+using game::ScopedLock;
 
-bool On() { return SBX_GET(native_models); }
-
-void OperatorDelete(Guest& g, uint32_t block) { g.Call(sub_8258C868, block); }
-uint32_t NewArray(Guest& g, uint32_t bytes) { return g.Call(sub_8258C0C0, bytes); }  // operator new[]
+void OperatorDelete(Guest& g, uint32_t block) { game::memory::OperatorDelete(g, block); }
+uint32_t NewArray(Guest& g, uint32_t bytes) {
+  return game::memory::OperatorNewArray(g, bytes);
+}  // operator new[]
 void MemoryMove(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) {
-  g.Call(sub_8258CAC8, to, bytes, from, bytes);  // memmove_s
+  game::crt::MoveMemoryChecked(g, to, bytes, from, bytes);  // memmove_s
 }
 
 // --- Memory blocks ---
@@ -172,7 +162,7 @@ void PendingFreesIncSize(Guest& g, PtrList* list, uint32_t count) {
 
 void PendingFreesInsert(Guest& g, PtrList* list, PtrListNode* where, uint32_t value) {
   PtrListNode* before = where->previous;
-  PtrListNode* node = At<PtrListNode>(g.Call(sub_8258C000, 12u));  // operator new
+  PtrListNode* node = At<PtrListNode>(game::memory::OperatorNew(g, 12u));  // operator new
   if (node == nullptr) {
     return;
   }
@@ -197,12 +187,16 @@ void QueueFree(Guest& g, MemoryBlockHeader* header) {
   PendingFreesInsert(g, list, list->head, AddressOf(header));
 }
 
-void FreeLater(Guest& g, uint32_t block) {
+}  // namespace
+
+void game::FreeLater(Guest& g, uint32_t block) {
   MemoryBlocksLock lock(g);
   if (MemoryBlockHeader* header = BlockHeader(block)) {
     QueueFree(g, header);
   }
 }
+
+namespace {
 
 void FreePhysicalLater(Guest& g, uint32_t block, uint32_t attributes) {
   MemoryBlocksLock lock(g);
@@ -228,13 +222,14 @@ void FreeDue(Guest& g) {
     header->magic = 0;
     switch (uint32_t(header->kind)) {
       case MemoryBlockHeader::kVirtual:
-        g.Call(sub_82292D70, header, 0, game::memory::kRelease);  // VirtualFree
+        game::memory::FreeVirtual(g, AddressOf(header), 0, game::memory::kRelease);  // VirtualFree
         break;
       case MemoryBlockHeader::kPhysical:
-        g.Call(sub_82294010, header);  // XPhysicalFree
+        game::memory::FreePhysical(AddressOf(header));  // XPhysicalFree
         break;
       case MemoryBlockHeader::kAttributes:
-        g.Call(sub_822951B0, header, uint32_t(header->attributes));  // XMemFree
+        game::memory::FreeByAttributes(g, AddressOf(header),
+                                       uint32_t(header->attributes));  // XMemFree
         break;
       default:
         break;
@@ -250,9 +245,11 @@ void FreeDue(Guest& g) {
   }
 }
 
+}  // namespace
+
 // A list of the pending frees' kind emptied (the pending frees' at exit):
 // every node deleted, the headers left.
-void ClearPendingFrees(Guest& g, PtrList* list) {
+void game::ClearPendingFrees(Guest& g, PtrList* list) {
   PtrListNode* node = list->head->next;
   list->head->next = list->head;
   list->head->previous = list->head;
@@ -263,6 +260,8 @@ void ClearPendingFrees(Guest& g, PtrList* list) {
     node = next;
   }
 }
+
+namespace {
 
 // The draw work memory (DrawGlobals::Init, sub_8256F9F8, sets it up): two
 // halves, one filled while the other is drawn; each half's three counts are
@@ -290,7 +289,7 @@ void FreeDrawBlocksLater(Guest& g) {
   for (u32_be* block : {&work->other_blocks[0], &work->other_blocks[1], &work->blocks[0],
                         &work->blocks[1]}) {
     if (*block != 0) {
-      FreeLater(g, *block);
+      game::FreeLater(g, *block);
     }
   }
 }
@@ -308,7 +307,8 @@ void FlipWorkMemory() {
 uint32_t AllocPhysical(Guest& g, uint32_t bytes, uint32_t attributes) {
   MemoryBlocksLock lock(g);
   const uint32_t pages = (bytes + kBlockHeaderBytes * 2 - 1) & ~(kBlockHeaderBytes - 1);
-  MemoryBlockHeader* header = At<MemoryBlockHeader>(g.Call(sub_82295118, pages, attributes));  // XMemAlloc
+  MemoryBlockHeader* header =
+      At<MemoryBlockHeader>(game::memory::AllocateByAttributes(g, pages, attributes));  // XMemAlloc
   if (header == nullptr) {
     return 0;
   }
@@ -321,17 +321,21 @@ uint32_t AllocPhysical(Guest& g, uint32_t bytes, uint32_t attributes) {
 
 // --- XPRs ---
 
-uint32_t XprFindTexture(Guest& g, XPR* xpr, uint32_t name) {
+}  // namespace
+
+uint32_t game::XprFindTexture(Guest& g, XPR* xpr, uint32_t name) {
   if (xpr->records == 0 || name == 0) {
     return 0;
   }
   for (uint32_t i = 0; i < xpr->record_count; i++) {
-    if (g.Call(sub_8258FAF0, name, Element<XPRRecord>(xpr->records, i)->name) == 0) {  // _stricmp
+    if (game::crt::CompareNoCase(name, Element<XPRRecord>(xpr->records, i)->name) == 0) {  // _stricmp
       return xpr->header + Element<XPRRecord>(xpr->records, i)->offset;
     }
   }
   return 0;
 }
+
+namespace {
 
 // --- GPU resource relocation ---
 
@@ -349,8 +353,11 @@ void RelocateTexture(GpuResource* texture, uint32_t base, uint32_t mip_base) {
   }
 }
 
-void RelocateResource(Guest& g, GpuResource* resource, uint32_t base) {
-  const int32_t type = int32_t(g.Call(sub_822A3788, resource));  // GpuResource::Type
+}  // namespace
+
+void game::RelocateResource(Guest& g, GpuResource* resource, uint32_t base) {
+  const int32_t type = int32_t(renderer::device::ResourceType(
+      reinterpret_cast<const renderer::device::ResourceHeader*>(resource)));  // GpuResource::Type
   if (type == kResourceVertexBuffer) {
     resource->address = Moved(resource->address, base, 3);
   } else if (type == kResourceIndexBuffer || type == kResourceType8) {
@@ -361,6 +368,8 @@ void RelocateResource(Guest& g, GpuResource* resource, uint32_t base) {
     RelocateTexture(resource, base, mip_base);
   }
 }
+
+namespace {
 
 // --- Vertex declarations and shared shaders ---
 
@@ -375,21 +384,21 @@ uint32_t SharedShader(uint32_t table_address, uint32_t pair) {
 // pixel file's load callback (Shaders::OnPairLoaded) makes the pair.
 void ShadersLoadPair(Guest& g, uint32_t vertex_file, uint32_t pair) {
   const uint32_t pixel_file = vertex_file + 1;
-  const uint32_t vertex_size = g.Call(sub_820A0860, vertex_file);  // Archive::GetSize
-  const uint32_t pixel_size = g.Call(sub_820A0860, pixel_file);
+  const uint32_t vertex_size = game::ArchiveAssetSize(vertex_file);  // Archive::GetSize
+  const uint32_t pixel_size = game::ArchiveAssetSize(pixel_file);
   u32_be& loaded = *At<u32_be>(kShadersLoaded);
   const uint32_t buffer = *At<u32_be>(kShaderBuffer);
   const uint32_t vertex_to = buffer + loaded;
   const uint32_t pixel_to = buffer + (loaded + vertex_size);
   loaded = loaded + vertex_size + pixel_size;
-  ShaderPairLoad* load = At<ShaderPairLoad>(g.Call(sub_8258C000, 12u));  // operator new
+  ShaderPairLoad* load = At<ShaderPairLoad>(game::memory::OperatorNew(g, 12u));  // operator new
   if (load != nullptr) {
     load->vertex_file = vertex_to;
     load->pixel_file = pixel_to;
     load->pair = pair;
   }
-  g.Call(sub_8209DF80, vertex_file, vertex_to, 0u, 0u, 0u, 0u);  // Archive::Load
-  g.Call(sub_8209DF80, pixel_file, pixel_to, kOnPairLoaded, load, 0u, 0u);
+  game::ArchiveLoad(g, vertex_file, vertex_to, 0u, 0u, 0u, 0u);  // Archive::Load
+  game::ArchiveLoad(g, pixel_file, pixel_to, kOnPairLoaded, AddressOf(load), 0u, 0u);
 }
 
 // --- XPR lists (std::vector of XPR pointers) ---
@@ -411,9 +420,11 @@ uint32_t PointersAllocate(Guest& g, PointerVector*, uint32_t count) {
   return game::AllocateArray(g, count, 4);
 }
 
-void PointersReserve(Guest& g, PointerVector* vector, uint32_t count) {
+}  // namespace
+
+void game::PointersReserve(Guest& g, PointerVector* vector, uint32_t count) {
   if (count > kMaxVectorSize) {
-    g.Call(sub_82579A18);  // std::_Xlen (throws)
+    game::ThrowVectorLengthError(g);  // std::_Xlen (throws)
     return;
   }
   if (vector->Capacity() >= count) {
@@ -431,6 +442,8 @@ void PointersReserve(Guest& g, PointerVector* vector, uint32_t count) {
   vector->last = storage + size * 4;
 }
 
+namespace {
+
 void FillPointers(uint32_t from, uint32_t to, uint32_t value) {
   for (uint32_t at = from; at != to; at += 4) {
     *At<u32_be>(at) = value;
@@ -444,7 +457,7 @@ void PointersInsertN(Guest& g, PointerVector* vector, uint32_t where, uint32_t c
   }
   const uint32_t capacity = vector->Capacity();
   if (kMaxVectorSize - vector->Size() < count) {
-    g.Call(sub_82579A18);  // std::_Xlen (throws)
+    game::ThrowVectorLengthError(g);  // std::_Xlen (throws)
     return;
   }
 
@@ -520,14 +533,15 @@ void RelocateBuffer(Guest& g, game::GpuBuffer* buffer, uint32_t base) {
 void MeshParse(Guest& g, Model* model, uint32_t file_address) {
   game::MeshFile* file = At<game::MeshFile>(file_address);
   if (file->version != game::MeshFile::kVersion) {
-    g.Call(sub_82591FE0, kVersionError, uint32_t(file->version));  // DebugPrint
+    game::crt::Print(g, kVersionError, uint32_t(file->version));  // DebugPrint
   }
-  g.Call(sub_8257A620, model, file_address + file->shaders);  // Mesh::LoadShaders
+  MeshLoadShaders(g, model, At<game::ShaderSection>(file_address + file->shaders));
 
-  model->header_copy = g.Call(sub_82573B80, uint32_t(file->header_bytes));  // Memory::AllocVirtual
+  model->header_copy =
+      game::memory::AllocateBlock(g, uint32_t(file->header_bytes));  // Memory::AllocVirtual
   {
     guest::ReturnAddress from(g, kParseHeaderCopyReturn);
-    g.Call(sub_8258CB90, model->header_copy, file_address, uint32_t(file->header_bytes));  // memcpy
+    renderer::Memcpy(g, model->header_copy, file_address, uint32_t(file->header_bytes));  // memcpy
   }
   const uint32_t header_address = model->header_copy;
   game::MeshFileHeader* header = At<game::MeshFileHeader>(header_address);
@@ -592,14 +606,15 @@ void MeshParse(Guest& g, Model* model, uint32_t file_address) {
     return;
   }
   const uint32_t data_in_file = file_address + file->header_bytes;
-  model->vertex_data = g.Call(sub_82573C28, uint32_t(file->vertex_data_bytes), 0u, -1, 4u,
-                                     0x404u);  // Memory::AllocPhysicalEx
+  model->vertex_data =
+      game::memory::AllocatePhysicalBlock(g, uint32_t(file->vertex_data_bytes), 0u, -1, 4u,
+                                          0x404u);  // Memory::AllocPhysicalEx
   if (model->vertex_data == 0) {
-    g.Call(sub_82586A00, kPhysicalAllocError, 0u);  // DebugPrint
+    game::DebugPrintf(g, kPhysicalAllocError, 0u);  // DebugPrint
   }
   {
     guest::ReturnAddress from(g, kParseVertexCopyReturn);
-    g.Call(sub_8258CB90, model->vertex_data, data_in_file,
+    renderer::Memcpy(g, model->vertex_data, data_in_file,
            uint32_t(file->vertex_data_bytes));  // memcpy
   }
   // A skinned mesh has only the first buffer.
@@ -719,7 +734,7 @@ void SetRowEnds(Matrix* matrix) {
 
 
 void MultiplyInto(Guest& g, Matrix* matrix, Matrix* by) {
-  g.Call(sub_8209BE70, matrix, matrix, by);  // Matrix::Multiply
+  game::MatrixMultiply(g, matrix, matrix, by);  // Matrix::Multiply
 }
 
 // --- Skeleton::LocalMatrices ---
@@ -750,14 +765,11 @@ const Matrix kIdentity{{1.0f, 0.0f, 0.0f, 0.0f},
 // turn comes.
 template <typename Angle>
 void TurnMatrix(Guest& g, Matrix* matrix, Matrix* rotation, Angle angle, Matrix* by) {
-  g.ctx.f1.f64 = double(angle(0));
-  g.Call(sub_820A6818, rotation);  // Matrix::RotateX
+  game::MatrixRotationX(g, rotation, double(angle(0)));  // Matrix::RotateX
   MultiplyInto(g, matrix, rotation);
-  g.ctx.f1.f64 = double(angle(1));
-  g.Call(sub_820A68E8, rotation);  // Matrix::RotateY
+  game::MatrixRotationY(g, rotation, double(angle(1)));  // Matrix::RotateY
   MultiplyInto(g, matrix, rotation);
-  g.ctx.f1.f64 = double(angle(2));
-  g.Call(sub_820A3088, rotation);  // Matrix::RotateZ
+  game::MatrixRotationZ(g, rotation, double(angle(2)));  // Matrix::RotateZ
   MultiplyInto(g, matrix, rotation);
   MultiplyInto(g, matrix, by);
 }
@@ -808,7 +820,7 @@ GUEST_OFFSET(RecordShapeFrame, vertex_scale, 112);
 
 // Rereads the list's address each time.
 CommandSlot* Slots(Guest& g, uint32_t count) {
-  return At<CommandSlot>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), count));  // CommandList::AllocateSlots
+  return At<CommandSlot>(game::CommandListTake(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))), count));  // CommandList::AllocateSlots
 }
 CommandSlot* Put(Guest& g, uint32_t w0, uint32_t w1) {
   CommandSlot* slot = Slots(g, 1);
@@ -973,10 +985,12 @@ void RecordPartTextures(Guest& g, PartModel* part, Material* material) {
   RecordTextures(g, material, list_texture);
 }
 
+}  // namespace
+
 // Model::RecordMaterials: one material group of a car part's shape. Part
 // +440 forces shared pair 1005; 1004 draws with 1000's shaders. Returns
 // the chunk's header slot, or 0.
-uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t group,
+uint32_t game::ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t group,
                               uint32_t set_shaders) {
   Model* model = &part->model;
   if (MaterialCount(model, shape, group) == 0) {
@@ -990,7 +1004,7 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
     stream_1 = mesh->skin_stream_1;
     stream_2 = mesh->skin_stream_2;
   }
-  g.Call(sub_82572568, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::BeginChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));  // CommandList::BeginChunk
   CommandSlot* header = Slots(g, 1);
   header->words[0] = kChunkHeader;
   header->words[1] = 1;
@@ -1126,9 +1140,11 @@ uint32_t ModelRecordMaterials(Guest& g, PartModel* part, uint32_t shape, int32_t
     draw->words[2] = material->draw_word_8;
   }
   Put(g, kChunkEnd, 0, 0);
-  g.Call(sub_825725E8, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::EndChunk
+  game::CommandListCloseChunk(At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));  // CommandList::EndChunk
   return AddressOf(header);
 }
+
+namespace {
 
 // --- Per-frame vertex ring ---
 
@@ -1180,16 +1196,17 @@ uint32_t DynamicVerticesAllocate(Guest& g, u32_be* header_out, uint32_t bytes) {
   const uint32_t start = ring->bytes_used[half];
   const uint32_t headers = ring->headers_used[half];
   if (start + bytes >= ring->capacity) {
-    g.Call(sub_82586A00, kDynamicSpaceError);  // DebugPrint
+    game::DebugPrintf(g, kDynamicSpaceError);  // DebugPrint
     return ring->data[half];
   }
   if (headers >= kDynamicHeadersPerHalf) {
-    g.Call(sub_82586A00, kDynamicHeadersError);  // DebugPrint
+    game::DebugPrintf(g, kDynamicHeadersError);  // DebugPrint
     return ring->data[half];
   }
   const uint32_t header =
       kDynamicHeaders + (half * kDynamicHeadersPerHalf + headers) * kDynamicHeaderBytes;
-  g.Call(sub_823547C8, bytes, 0u, 1u, start, header);  // XGSetVertexBufferHeader
+  renderer::device::FillVertexBufferHeader(At<renderer::device::VertexBufferHeader>(header), bytes,
+                                           0u, start);  // XGSetVertexBufferHeader
   RelocateResource(g, At<GpuResource>(header), ring->data[half]);
   ring->headers_used[half] = headers + 1;
   const uint32_t end = start + bytes;
@@ -1275,7 +1292,7 @@ void ModelSkinShape(Guest& g, Model* model, uint32_t matrices, uint32_t matrix_c
     ModelQueueJobWait(g, job);
     return;
   }
-  g.Call(sub_82571858, set_up);  // Skinning::Run
+  game::app::SkinningRun(g, set_up);  // Skinning::Run
   weights->skin_job = 0;
 }
 
@@ -1369,7 +1386,8 @@ void DrawGlobalsInit(Guest& g, uint32_t other_bytes, uint32_t vertices) {
     for (uint32_t row = 0; row < kRows; row++) {
       const uint32_t elements = Element<DeclarationRow>(kElementLists, row)->columns[column];
       Element<DeclarationRow>(kDeclarationRows, kRows - 1 - row)->columns[column] =
-          g.Call(sub_822A5F28, elements);  // Device::CreateVertexDeclaration
+          renderer::device::CreateVertexDeclaration(g,
+                                                    elements);  // Device::CreateVertexDeclaration
     }
   }
 
@@ -1454,7 +1472,7 @@ uint32_t XprCreate(Guest& g, XPR* xpr, uint32_t file) {
   };
   const FileHeader* header = At<FileHeader>(file);
   if (header->magic != kXpr2Magic) {
-    g.Call(sub_82586A00, kNotXprMessage);  // DebugPrintf
+    DebugPrintf(g, kNotXprMessage);  // DebugPrintf
     return kFail;
   }
   const uint32_t header_bytes = file + uint32_t(sizeof(FileHeader));
@@ -1463,10 +1481,10 @@ uint32_t XprCreate(Guest& g, XPR* xpr, uint32_t file) {
   xpr->header = memory::AllocateBlock(g, xpr->header_size);  // Memory::Alloc
   xpr->data = AllocPhysical(g, xpr->data_size, kDataAttributes);  // Memory::AllocPhysical
   if (xpr->data == 0) {
-    g.Call(sub_82586A00, kNoMemoryMessage);  // DebugPrintf
+    DebugPrintf(g, kNoMemoryMessage);  // DebugPrintf
   }
-  g.Call(sub_8258CB90, uint32_t(xpr->header), header_bytes, uint32_t(xpr->header_size));  // memcpy
-  g.Call(sub_8258CB90, uint32_t(xpr->data), header_bytes + xpr->header_size,
+  renderer::Memcpy(g, uint32_t(xpr->header), header_bytes, uint32_t(xpr->header_size));  // memcpy
+  renderer::Memcpy(g, uint32_t(xpr->data), header_bytes + xpr->header_size,
          uint32_t(xpr->data_size));
   const uint32_t resources = xpr->header;
   xpr->records = resources + 4;
@@ -1502,7 +1520,7 @@ uint32_t VertexDeclaration(Guest& g, int32_t first, int32_t second, int32_t thir
     row = 4 - third_kind;
   } else {
     // No match: the first of row 9.
-    g.Call(sub_82586A00, kDeclarationError);  // DebugPrint
+    DebugPrintf(g, kDeclarationError);  // DebugPrint
     return *Element<u32_be>(kFirstRow + 9 * kRowBytes, 0);
   }
   return *Element<u32_be>(kFirstRow + uint32_t(row) * kRowBytes, kind);
@@ -1597,7 +1615,7 @@ void ModelLoad(Guest& g, Model* model, uint32_t file, uint32_t xpr_file) {
   ModelRelease(g, model);
   MeshParse(g, model, file);
   if (xpr_file != 0) {
-    g.Call(sub_8257C880, &model->xpr, xpr_file);           // XPR::Create
+    texture_library::CreateXpr(g, &model->xpr, xpr_file);           // XPR::Create
     g.CallVirtual(&model->xpr_list, game::XPRList::kSetSlot, 0, &model->xpr);  // XPRList::Set
     model->texture_provider = &model->xpr_list;
   }
@@ -1672,7 +1690,7 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
     stream_1 = mesh->skin_stream_1;
     stream_2 = mesh->skin_stream_2;
   }
-  g.Call(sub_82572568, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::BeginChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));  // CommandList::BeginChunk
   CommandSlot* header = Slots(g, 1);
   frame->header = AddressOf(header);
   header->words[0] = kChunkHeader;
@@ -1691,7 +1709,7 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
   const uint32_t first = AddressOf(Materials(model, shape)->InGroup(0, group == 0 ? 0 : 1));
   if (int32_t(MaterialCount(model, shape, group)) <= 0) {
     Put(g, kChunkEnd, 0, 0);
-    g.Call(sub_825725E8, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::EndChunk
+    game::CommandListCloseChunk(At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));  // CommandList::EndChunk
     return frame->header;
   }
   frame->pixel_color_default = kDefaultPixelColor;
@@ -1844,7 +1862,7 @@ uint32_t ModelRecordShape(Guest& g, Model* model, uint32_t shape, int32_t group,
     }
   }
   Put(g, kChunkEnd, 0, 0);
-  g.Call(sub_825725E8, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::EndChunk
+  game::CommandListCloseChunk(At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));  // CommandList::EndChunk
   return frame->header;
 }
 
@@ -2058,7 +2076,7 @@ void XprListDestruct(Guest& g, XPRList* list) {
 void SkeletonBind(Guest& g, Skeleton* skeleton, uint32_t file, uint32_t matrices) {
   SkeletonSetUp(g, skeleton, file, matrices, 1);
   if (skeleton->node_values.address != 0) {
-    g.Call(sub_8258C940, skeleton->node_values.address);  // operator delete[]
+    memory::OperatorDeleteArray(g, skeleton->node_values.address);  // operator delete[]
   }
   skeleton->node_values = nullptr;
   const uint32_t nodes = uint32_t(int32_t(skeleton->node_file.file->node_count));
@@ -2120,13 +2138,13 @@ uint32_t PointersCopyBackward(Guest& g, uint32_t first, uint32_t last, uint32_t 
 }
 
 // CriticalSection::CriticalSection (sub_82574148)
-void CriticalSectionInit(Guest& g, uint32_t section) {
-  g.Call(__imp__RtlInitializeCriticalSection, section);
+void CriticalSectionInit(Guest&, uint32_t section) {
+  guest::kernel::InitializeCriticalSection(section);
 }
 
 // EnterCriticalSection (sub_82574178)
 void CriticalSectionEnter(Guest& g, uint32_t section) {
-  g.Call(__imp__RtlEnterCriticalSection, section);
+  game::kernel::EnterCriticalSection(g, section);
 }
 
 
@@ -2168,7 +2186,7 @@ Box* BoxFromPoints(Box* box, const VectorArray* points) {
 void MatrixPerspective(Guest& g, Matrix* m, double field_of_view, double aspect, double near_plane,
                        double far_plane) {
   g.ctx.f1.f64 = double(float(field_of_view * 0.5));
-  g.Call(sub_8258E2F0);  // tan
+  g.ctx.f1.f64 = crt::Tan(g, g.ctx.f1.f64);  // tan
   g.ctx.fpscr.disableFlushMode();
   const float tangent = float(g.ctx.f1.f64);
   const float depth = float(far_plane - near_plane);
@@ -2823,7 +2841,7 @@ void VectorArrayInsertN(Guest& g, VectorArray* array, uint32_t where, uint32_t c
     return;
   }
   if (kMaxVectorArraySize - array->Size() < count) {
-    g.Call(sub_82579A18);  // std::_Xlen (throws)
+    game::ThrowVectorLengthError(g);  // std::_Xlen (throws)
     return;
   }
   if (capacity < array->Size() + count) {
@@ -2909,53 +2927,49 @@ void VectorArrayPushBack(Guest& g, VectorArray* array, const Vector* value) {
 }  // namespace game
 
 #define SBX_MODELS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();              \
-  if (!On()) {                      \
-    __imp__##name(ctx, base);       \
-    return;                         \
-  }                                 \
+  GUEST_FUNC_PROLOGUE();            \
   Guest g(ctx, base);
 
 // --- Shaders ---
 
 // Shaders::LoadAll
-extern "C" REX_FUNC(sub_820A0A88) {
+extern "C" GUEST_FUNC(sub_820A0A88) {
   SBX_MODELS_FALLBACK(sub_820A0A88)
   game::ShadersLoadAll(g);
 }
 
 // Shaders::LoadPair: r3 vertex shader file id, r4 pair.
-extern "C" REX_FUNC(sub_820A09D8) {
+extern "C" GUEST_FUNC(sub_820A09D8) {
   SBX_MODELS_FALLBACK(sub_820A09D8)
   ShadersLoadPair(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // SetSharedShaders. Returns r3.
-extern "C" REX_FUNC(sub_8256F240) {
+extern "C" GUEST_FUNC(sub_8256F240) {
   SBX_MODELS_FALLBACK(sub_8256F240)
   At<u32_be>(kSharedShaders)[0] = ctx.r3.u32;
   At<u32_be>(kSharedShaders)[1] = ctx.r4.u32;
 }
 
 // DrawGlobals::Init: r4 the other blocks' bytes, r5 the vertices.
-extern "C" REX_FUNC(sub_8256F9F8) {
+extern "C" GUEST_FUNC(sub_8256F9F8) {
   SBX_MODELS_FALLBACK(sub_8256F9F8)
   game::DrawGlobalsInit(g, ctx.r4.u32, ctx.r5.u32);
 }
 
 // SharedVertexShader and SharedPixelShader: 0 before they're set.
-extern "C" REX_FUNC(sub_8256F258) {
+extern "C" GUEST_FUNC(sub_8256F258) {
   SBX_MODELS_FALLBACK(sub_8256F258)
   ctx.r3.u64 = game::SharedVertexShader(ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8256F280) {
+extern "C" GUEST_FUNC(sub_8256F280) {
   SBX_MODELS_FALLBACK(sub_8256F280)
   ctx.r3.u64 = game::SharedPixelShader(ctx.r3.u32);
 }
 
 // VertexDeclaration
-extern "C" REX_FUNC(sub_8256F2A8) {
+extern "C" GUEST_FUNC(sub_8256F2A8) {
   SBX_MODELS_FALLBACK(sub_8256F2A8)
   ctx.r3.u64 = game::VertexDeclaration(g, ctx.r3.s32, ctx.r4.s32, ctx.r5.s32);
 }
@@ -2963,25 +2977,25 @@ extern "C" REX_FUNC(sub_8256F2A8) {
 // --- Part models ---
 
 // PartModel::PartModel
-extern "C" REX_FUNC(sub_820CE6E8) {
+extern "C" GUEST_FUNC(sub_820CE6E8) {
   SBX_MODELS_FALLBACK(sub_820CE6E8)
   ctx.r3.u64 = game::PartModelConstruct(g, At<PartModel>(ctx.r3.u32));
 }
 
 // PartModel::~PartModel
-extern "C" REX_FUNC(sub_820CE750) {
+extern "C" GUEST_FUNC(sub_820CE750) {
   SBX_MODELS_FALLBACK(sub_820CE750)
   game::PartModelDestruct(g, At<PartModel>(ctx.r3.u32));
 }
 
 // PartModel::Clear. Returns r3.
-extern "C" REX_FUNC(sub_820CE788) {
+extern "C" GUEST_FUNC(sub_820CE788) {
   SBX_MODELS_FALLBACK(sub_820CE788)
   ClearPartModel(At<PartModel>(ctx.r3.u32));
 }
 
 // Model::SetVinylTextures
-extern "C" REX_FUNC(sub_820CE7B8) {
+extern "C" GUEST_FUNC(sub_820CE7B8) {
   SBX_MODELS_FALLBACK(sub_820CE7B8)
   game::ModelSetVinylTextures(At<PartModel>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
@@ -2989,22 +3003,27 @@ extern "C" REX_FUNC(sub_820CE7B8) {
 // --- Memory blocks ---
 
 // ScopedLock::ScopedLock
-extern "C" REX_FUNC(sub_82574180) {
+ScopedLock* game::ScopedLockConstruct(Guest& g, ScopedLock* holder, uint32_t section) {
+  holder->lock = section;
+  CriticalSectionEnter(g, holder->lock);
+  return holder;
+}
+extern "C" GUEST_FUNC(sub_82574180) {
   SBX_MODELS_FALLBACK(sub_82574180)
-  ScopedLock* holder = At<ScopedLock>(ctx.r3.u32);
-  holder->lock = ctx.r4.u32;
-  game::CriticalSectionEnter(g, holder->lock);
-  ctx.r3.u64 = AddressOf(holder);
+  ctx.r3.u64 = AddressOf(game::ScopedLockConstruct(g, At<ScopedLock>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // ScopedLock::~ScopedLock
-extern "C" REX_FUNC(sub_825741B8) {
+void game::ScopedLockDestruct(Guest& g, ScopedLock* holder) {
+  game::kernel::LeaveCriticalSection(g, holder->lock);  // Unlock
+}
+extern "C" GUEST_FUNC(sub_825741B8) {
   SBX_MODELS_FALLBACK(sub_825741B8)
-  g.Call(sub_8258C4A8, At<ScopedLock>(ctx.r3.u32)->lock);  // Unlock
+  game::ScopedLockDestruct(g, At<ScopedLock>(ctx.r3.u32));
 }
 
 // Memory::AllocPhysical: r4 is XMemAlloc's attributes.
-extern "C" REX_FUNC(sub_82573CC8) {
+extern "C" GUEST_FUNC(sub_82573CC8) {
   SBX_MODELS_FALLBACK(sub_82573CC8)
   const uint32_t bytes = ctx.r3.u32;
   const uint32_t attributes = ctx.r4.u32;
@@ -3012,37 +3031,37 @@ extern "C" REX_FUNC(sub_82573CC8) {
 }
 
 // PendingFrees::FreeDue (the frame start's)
-extern "C" REX_FUNC(sub_82573DD8) {
+extern "C" GUEST_FUNC(sub_82573DD8) {
   SBX_MODELS_FALLBACK(sub_82573DD8)
   game::FreeDuePendingFrees(g);
 }
 
 // PendingFrees::Clear: r3 the list (the pending frees, from an exit handler).
-extern "C" REX_FUNC(sub_82573D68) {
+extern "C" GUEST_FUNC(sub_82573D68) {
   SBX_MODELS_FALLBACK(sub_82573D68)
-  ClearPendingFrees(g, At<PtrList>(ctx.r3.u32));
+  game::ClearPendingFrees(g, At<PtrList>(ctx.r3.u32));
 }
 
 // WorkMem::Flip
-extern "C" REX_FUNC(sub_8256F5F8) {
+extern "C" GUEST_FUNC(sub_8256F5F8) {
   SBX_MODELS_FALLBACK(sub_8256F5F8)
   FlipWorkMemory();
 }
 
 // Draw::FreeBlocks (the render service's destructor's)
-extern "C" REX_FUNC(sub_8256F1D0) {
+extern "C" GUEST_FUNC(sub_8256F1D0) {
   SBX_MODELS_FALLBACK(sub_8256F1D0)
   game::FreeDrawBlocks(g);
 }
 
 // Memory::FreeLater
-extern "C" REX_FUNC(sub_82574010) {
+extern "C" GUEST_FUNC(sub_82574010) {
   SBX_MODELS_FALLBACK(sub_82574010)
-  FreeLater(g, ctx.r3.u32);
+  game::FreeLater(g, ctx.r3.u32);
 }
 
 // Memory::FreePhysicalLater
-extern "C" REX_FUNC(sub_82574098) {
+extern "C" GUEST_FUNC(sub_82574098) {
   SBX_MODELS_FALLBACK(sub_82574098)
   const uint32_t block = ctx.r3.u32;
   const uint32_t attributes = ctx.r4.u32;
@@ -3050,7 +3069,7 @@ extern "C" REX_FUNC(sub_82574098) {
 }
 
 // PendingFrees::Insert: r4 is the node to insert before.
-extern "C" REX_FUNC(sub_82573F98) {
+extern "C" GUEST_FUNC(sub_82573F98) {
   SBX_MODELS_FALLBACK(sub_82573F98)
   PtrList* list = At<PtrList>(ctx.r3.u32);
   PtrListNode* where = At<PtrListNode>(ctx.r4.u32);
@@ -3059,7 +3078,7 @@ extern "C" REX_FUNC(sub_82573F98) {
 }
 
 // PendingFrees::IncSize
-extern "C" REX_FUNC(sub_82573EF8) {
+extern "C" GUEST_FUNC(sub_82573EF8) {
   SBX_MODELS_FALLBACK(sub_82573EF8)
   PtrList* list = At<PtrList>(ctx.r3.u32);
   const uint32_t count = ctx.r4.u32;
@@ -3069,69 +3088,50 @@ extern "C" REX_FUNC(sub_82573EF8) {
 // --- XPRs ---
 
 // XPR::XPR
-extern "C" REX_FUNC(sub_8257C780) {
+extern "C" GUEST_FUNC(sub_8257C780) {
   SBX_MODELS_FALLBACK(sub_8257C780)
   game::XprConstruct(At<XPR>(ctx.r3.u32));
 }
 
-// XPR::Create: r3 the XPR, r4 the file. Called from
-// src/hooks/texture_library.cpp's wrapper.
-void hooks::NativeModels_XprCreate(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8257C880(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.r3.u64 = game::XprCreate(g, At<XPR>(ctx.r3.u32), ctx.r4.u32);
-}
-
 // XPR::~XPR and XPR::Release
-extern "C" REX_FUNC(sub_8257CA60) {
+extern "C" GUEST_FUNC(sub_8257CA60) {
   SBX_MODELS_FALLBACK(sub_8257CA60)
   game::XprFree(g, At<XPR>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8257C9C0) {
+extern "C" GUEST_FUNC(sub_8257C9C0) {
   SBX_MODELS_FALLBACK(sub_8257C9C0)
   game::XprFree(g, At<XPR>(ctx.r3.u32));
 }
 
 // XPR::FindTexture: case-insensitive.
-extern "C" REX_FUNC(sub_8257C7A0) {
+extern "C" GUEST_FUNC(sub_8257C7A0) {
   SBX_MODELS_FALLBACK(sub_8257C7A0)
-  XPR* xpr = At<XPR>(ctx.r3.u32);
-  const uint32_t name = ctx.r4.u32;
-  ctx.r3.u64 = XprFindTexture(g, xpr, name);
+  ctx.r3.u64 = game::XprFindTexture(g, At<XPR>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Resource::Relocate
-extern "C" REX_FUNC(sub_82354B30) {
+extern "C" GUEST_FUNC(sub_82354B30) {
   SBX_MODELS_FALLBACK(sub_82354B30)
-  RelocateResource(g, At<GpuResource>(ctx.r3.u32), ctx.r4.u32);
+  game::RelocateResource(g, At<GpuResource>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// DynamicVertices::Allocate. With --native_models off the space is still
-// marked written for the renderer.
-extern "C" REX_FUNC(sub_82570568) {
-  REX_FUNC_PROLOGUE();
+// DynamicVertices::Allocate; the space is marked written for the renderer.
+extern "C" GUEST_FUNC(sub_82570568) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t bytes = ctx.r4.u32;
-  if (!On()) {
-    __imp__sub_82570568(ctx, base);
-    renderer::Buffers_RecordWrite(ctx.r3.u32, bytes, kDynamicVerticesAllocate);
-    return;
-  }
   Guest g(ctx, base);
   ctx.r3.u64 = DynamicVerticesAllocate(g, At<u32_be>(ctx.r3.u32), bytes);
 }
 
 // TextureHeader::Relocate
-extern "C" REX_FUNC(sub_82354AC8) {
+extern "C" GUEST_FUNC(sub_82354AC8) {
   SBX_MODELS_FALLBACK(sub_82354AC8)
   RelocateTexture(At<GpuResource>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // TextureHeader::MipLevelCount
-extern "C" REX_FUNC(sub_822A3150) {
+extern "C" GUEST_FUNC(sub_822A3150) {
   SBX_MODELS_FALLBACK(sub_822A3150)
   ctx.r3.u64 = MipLevelCount(At<GpuResource>(ctx.r3.u32));
 }
@@ -3139,7 +3139,7 @@ extern "C" REX_FUNC(sub_822A3150) {
 // --- XPR lists ---
 
 // XPRList::XPRList: slot count -1 means 64.
-extern "C" REX_FUNC(sub_8257A150) {
+extern "C" GUEST_FUNC(sub_8257A150) {
   SBX_MODELS_FALLBACK(sub_8257A150)
   XPRList* list = At<XPRList>(ctx.r3.u32);
   game::XprListConstruct(g, list, ctx.r4.s32);
@@ -3147,13 +3147,13 @@ extern "C" REX_FUNC(sub_8257A150) {
 }
 
 // XPRList::~XPRList
-extern "C" REX_FUNC(sub_82579948) {
+extern "C" GUEST_FUNC(sub_82579948) {
   SBX_MODELS_FALLBACK(sub_82579948)
   XprListDestruct(g, At<XPRList>(ctx.r3.u32));
 }
 
 // XPRList::Get (vtable slot 3)
-extern "C" REX_FUNC(sub_82579FB8) {
+extern "C" GUEST_FUNC(sub_82579FB8) {
   SBX_MODELS_FALLBACK(sub_82579FB8)
   const PointerVector& items = At<XPRList>(ctx.r3.u32)->items;
   const uint32_t slot = ctx.r4.u32;
@@ -3161,30 +3161,30 @@ extern "C" REX_FUNC(sub_82579FB8) {
 }
 
 // PointerVector::at
-extern "C" REX_FUNC(sub_82579F48) {
+extern "C" GUEST_FUNC(sub_82579F48) {
   SBX_MODELS_FALLBACK(sub_82579F48)
   PointerVector* vector = At<PointerVector>(ctx.r3.u32);
   const uint32_t index = ctx.r4.u32;
   if (vector->first == 0 || vector->Size() <= index) {
-    g.Call(sub_82579AD8);  // std::_Xran
+    game::ThrowVectorRangeError(g);  // std::_Xran
   }
   ctx.r3.u64 = vector->first + index * 4;
 }
 
 // PointerVector::reserve
-extern "C" REX_FUNC(sub_82579E70) {
+extern "C" GUEST_FUNC(sub_82579E70) {
   SBX_MODELS_FALLBACK(sub_82579E70)
-  PointersReserve(g, At<PointerVector>(ctx.r3.u32), ctx.r4.u32);
+  game::PointersReserve(g, At<PointerVector>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PointerVector::allocate
-extern "C" REX_FUNC(sub_82576800) {
+extern "C" GUEST_FUNC(sub_82576800) {
   SBX_MODELS_FALLBACK(sub_82576800)
   ctx.r3.u64 = PointersAllocate(g, At<PointerVector>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PointerVector::assign
-extern "C" REX_FUNC(sub_8257A0D0) {
+extern "C" GUEST_FUNC(sub_8257A0D0) {
   SBX_MODELS_FALLBACK(sub_8257A0D0)
   PointerVector* vector = At<PointerVector>(ctx.r3.u32);
   const uint32_t count = ctx.r4.u32;
@@ -3193,7 +3193,7 @@ extern "C" REX_FUNC(sub_8257A0D0) {
 }
 
 // PointerVector::insert (n copies)
-extern "C" REX_FUNC(sub_82579B98) {
+extern "C" GUEST_FUNC(sub_82579B98) {
   SBX_MODELS_FALLBACK(sub_82579B98)
   PointerVector* vector = At<PointerVector>(ctx.r3.u32);
   const uint32_t where = ctx.r4.u32;
@@ -3203,7 +3203,7 @@ extern "C" REX_FUNC(sub_82579B98) {
 }
 
 // PointerVector::clear
-extern "C" REX_FUNC(sub_825768C0) {
+extern "C" GUEST_FUNC(sub_825768C0) {
   SBX_MODELS_FALLBACK(sub_825768C0)
   ctx.r3.u64 = PointersClear(At<PointerVector>(ctx.r3.u32));
 }
@@ -3211,19 +3211,19 @@ extern "C" REX_FUNC(sub_825768C0) {
 // --- Models ---
 
 // Model::Model
-extern "C" REX_FUNC(sub_8257A1C0) {
+extern "C" GUEST_FUNC(sub_8257A1C0) {
   SBX_MODELS_FALLBACK(sub_8257A1C0)
   ctx.r3.u64 = AddressOf(game::ModelConstruct(g, At<Model>(ctx.r3.u32)));
 }
 
 // Model::~Model
-extern "C" REX_FUNC(sub_8257A858) {
+extern "C" GUEST_FUNC(sub_8257A858) {
   SBX_MODELS_FALLBACK(sub_8257A858)
   game::ModelDestruct(g, At<Model>(ctx.r3.u32));
 }
 
 // Model's deleting destructor (vtable slot 0): r4 the flags (1 frees it).
-extern "C" REX_FUNC(sub_8257C1E8) {
+extern "C" GUEST_FUNC(sub_8257C1E8) {
   SBX_MODELS_FALLBACK(sub_8257C1E8)
   Model* model = At<Model>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
@@ -3235,7 +3235,7 @@ extern "C" REX_FUNC(sub_8257C1E8) {
 }
 
 // Model::Load: r5 is an XPR file or 0.
-extern "C" REX_FUNC(sub_8257C238) {
+extern "C" GUEST_FUNC(sub_8257C238) {
   SBX_MODELS_FALLBACK(sub_8257C238)
   Model* model = At<Model>(ctx.r3.u32);
   const uint32_t file = ctx.r4.u32;
@@ -3244,7 +3244,7 @@ extern "C" REX_FUNC(sub_8257C238) {
 }
 
 // Mesh::Parse
-extern "C" REX_FUNC(sub_8257BD58) {
+extern "C" GUEST_FUNC(sub_8257BD58) {
   SBX_MODELS_FALLBACK(sub_8257BD58)
   Model* model = At<Model>(ctx.r3.u32);
   const uint32_t file = ctx.r4.u32;
@@ -3252,19 +3252,19 @@ extern "C" REX_FUNC(sub_8257BD58) {
 }
 
 // Model::Release
-extern "C" REX_FUNC(sub_8257A270) {
+extern "C" GUEST_FUNC(sub_8257A270) {
   SBX_MODELS_FALLBACK(sub_8257A270)
   game::ModelRelease(g, At<Model>(ctx.r3.u32));
 }
 
 // Model::MaterialCount
-extern "C" REX_FUNC(sub_8257A3D8) {
+extern "C" GUEST_FUNC(sub_8257A3D8) {
   SBX_MODELS_FALLBACK(sub_8257A3D8)
   ctx.r3.u64 = game::MaterialCount(At<Model>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
 // Model::Material
-extern "C" REX_FUNC(sub_8257A420) {
+extern "C" GUEST_FUNC(sub_8257A420) {
   SBX_MODELS_FALLBACK(sub_8257A420)
   ctx.r3.u64 = AddressOf(game::ModelMaterial(At<Model>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.s32));
 }
@@ -3272,13 +3272,13 @@ extern "C" REX_FUNC(sub_8257A420) {
 // --- Skeletons over a node file ---
 
 // NodeFile::View
-extern "C" REX_FUNC(sub_82587928) {
+extern "C" GUEST_FUNC(sub_82587928) {
   SBX_MODELS_FALLBACK(sub_82587928)
   NodeFileViewOf(At<NodeFileView>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SkeletonBase::SetUp
-extern "C" REX_FUNC(sub_82580098) {
+extern "C" GUEST_FUNC(sub_82580098) {
   SBX_MODELS_FALLBACK(sub_82580098)
   SkeletonBase* skeleton = At<SkeletonBase>(ctx.r3.u32);
   const uint32_t file = ctx.r4.u32;
@@ -3288,7 +3288,7 @@ extern "C" REX_FUNC(sub_82580098) {
 }
 
 // Skeleton::Bind
-extern "C" REX_FUNC(sub_8257F1D8) {
+extern "C" GUEST_FUNC(sub_8257F1D8) {
   SBX_MODELS_FALLBACK(sub_8257F1D8)
   Skeleton* skeleton = At<Skeleton>(ctx.r3.u32);
   const uint32_t file = ctx.r4.u32;
@@ -3297,23 +3297,23 @@ extern "C" REX_FUNC(sub_8257F1D8) {
 }
 
 // Skeleton::ResetPose
-extern "C" REX_FUNC(sub_8257F2A8) {
+extern "C" GUEST_FUNC(sub_8257F2A8) {
   SBX_MODELS_FALLBACK(sub_8257F2A8)
   SkeletonResetPose(g, At<Skeleton>(ctx.r3.u32));
 }
 
 // Model::RecordMaterials
-extern "C" REX_FUNC(sub_820CEA60) {
+extern "C" GUEST_FUNC(sub_820CEA60) {
   SBX_MODELS_FALLBACK(sub_820CEA60)
   PartModel* part = At<PartModel>(ctx.r3.u32);
   const uint32_t shape = ctx.r4.u32;
   const int32_t group = ctx.r5.s32;
   const uint32_t set_shaders = ctx.r6.u32;
-  ctx.r3.u64 = ModelRecordMaterials(g, part, shape, group, set_shaders);
+  ctx.r3.u64 = game::ModelRecordMaterials(g, part, shape, group, set_shaders);
 }
 
 // Model::RecordShape
-extern "C" REX_FUNC(sub_8257AE50) {
+extern "C" GUEST_FUNC(sub_8257AE50) {
   SBX_MODELS_FALLBACK(sub_8257AE50)
   Model* model = At<Model>(ctx.r3.u32);
   const uint32_t shape = ctx.r4.u32;
@@ -3325,25 +3325,25 @@ extern "C" REX_FUNC(sub_8257AE50) {
 }
 
 // Skeleton::LocalMatrices
-extern "C" REX_FUNC(sub_8257F410) {
+extern "C" GUEST_FUNC(sub_8257F410) {
   SBX_MODELS_FALLBACK(sub_8257F410)
   SkeletonLocalMatrices(g, At<Skeleton>(ctx.r3.u32));
 }
 
 // Skeleton::UpdateNodeMatrices
-extern "C" REX_FUNC(sub_82581AA8) {
+extern "C" GUEST_FUNC(sub_82581AA8) {
   SBX_MODELS_FALLBACK(sub_82581AA8)
   game::SkeletonUpdateNodeMatrices(g, At<Skeleton>(ctx.r3.u32));
 }
 
 // PartModel's deleting destructor.
-extern "C" REX_FUNC(sub_820CE9E0) {
+extern "C" GUEST_FUNC(sub_820CE9E0) {
   SBX_MODELS_FALLBACK(sub_820CE9E0)
   const uint32_t part = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   game::PartModelDestruct(g, At<PartModel>(part));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, part);  // operator delete
+    game::memory::OperatorDelete(g, part);  // operator delete
   }
   ctx.r3.u64 = part;
 }
@@ -3352,7 +3352,7 @@ extern "C" REX_FUNC(sub_820CE9E0) {
 
 // PointerVector::insert of one: r3 where the result goes, r4 the vector, r5
 // where, r6 the value's address. Returns r3.
-extern "C" REX_FUNC(sub_82576A48) {
+extern "C" GUEST_FUNC(sub_82576A48) {
   SBX_MODELS_FALLBACK(sub_82576A48)
   const uint32_t out = ctx.r3.u32;
   const uint32_t value = *At<u32_be>(ctx.r6.u32);
@@ -3361,19 +3361,19 @@ extern "C" REX_FUNC(sub_82576A48) {
 }
 
 // PointerVector::push_back: r4 the value's address.
-extern "C" REX_FUNC(sub_82576DC0) {
+extern "C" GUEST_FUNC(sub_82576DC0) {
   SBX_MODELS_FALLBACK(sub_82576DC0)
   PointersPushBack(g, At<PointerVector>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // std::copy_backward of words: r3 first, r4 last, r5 the destination's end.
-extern "C" REX_FUNC(sub_82576870) {
+extern "C" GUEST_FUNC(sub_82576870) {
   SBX_MODELS_FALLBACK(sub_82576870)
   ctx.r3.u64 = PointersCopyBackward(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // CriticalSection::CriticalSection: returns the section.
-extern "C" REX_FUNC(sub_82574148) {
+extern "C" GUEST_FUNC(sub_82574148) {
   SBX_MODELS_FALLBACK(sub_82574148)
   const uint32_t section = ctx.r3.u32;
   game::CriticalSectionInit(g, section);
@@ -3381,7 +3381,7 @@ extern "C" REX_FUNC(sub_82574148) {
 }
 
 // EnterCriticalSection
-extern "C" REX_FUNC(sub_82574178) {
+extern "C" GUEST_FUNC(sub_82574178) {
   SBX_MODELS_FALLBACK(sub_82574178)
   CriticalSectionEnter(g, ctx.r3.u32);
 }
@@ -3389,19 +3389,19 @@ extern "C" REX_FUNC(sub_82574178) {
 // --- XPR lists' virtuals (vtable 0x82069A94) ---
 
 // Slot 0: the items' storage reserved (r4 the count).
-extern "C" REX_FUNC(sub_82579FB0) {
+extern "C" GUEST_FUNC(sub_82579FB0) {
   SBX_MODELS_FALLBACK(sub_82579FB0)
   PointersReserve(g, &At<XPRList>(ctx.r3.u32)->items, ctx.r4.u32);
 }
 
 // Slot 1: the slot count (the items' capacity).
-extern "C" REX_FUNC(sub_82579868) {
+extern "C" GUEST_FUNC(sub_82579868) {
   SBX_MODELS_FALLBACK(sub_82579868)
   ctx.r3.u64 = At<XPRList>(ctx.r3.u32)->items.Capacity();
 }
 
 // Slot 2 (Reset): every slot emptied.
-extern "C" REX_FUNC(sub_82579890) {
+extern "C" GUEST_FUNC(sub_82579890) {
   SBX_MODELS_FALLBACK(sub_82579890)
   PointerVector& items = At<XPRList>(ctx.r3.u32)->items;
   for (uint32_t at = items.first; at != items.last; at += 4) {
@@ -3410,7 +3410,7 @@ extern "C" REX_FUNC(sub_82579890) {
 }
 
 // Slots 5 to 7: r4 the slot, r5 the texture's index in that XPR; 0 for an empty slot.
-extern "C" REX_FUNC(sub_825797A8) {
+extern "C" GUEST_FUNC(sub_825797A8) {
   SBX_MODELS_FALLBACK(sub_825797A8)
   const uint32_t index = ctx.r5.u32;
   const uint32_t xpr = g.CallVirtual(At<XPRList>(ctx.r3.u32), XPRList::kGetSlot, ctx.r4.u32);
@@ -3418,7 +3418,7 @@ extern "C" REX_FUNC(sub_825797A8) {
 }
 
 // Slots 8 to 10: r4 the slot, r5 the texture's name; 0 for an empty slot.
-extern "C" REX_FUNC(sub_82579808) {
+extern "C" GUEST_FUNC(sub_82579808) {
   SBX_MODELS_FALLBACK(sub_82579808)
   const uint32_t name = ctx.r5.u32;
   const uint32_t xpr = g.CallVirtual(At<XPRList>(ctx.r3.u32), XPRList::kGetSlot, ctx.r4.u32);
@@ -3426,7 +3426,7 @@ extern "C" REX_FUNC(sub_82579808) {
 }
 
 // Slot 11, the deleting destructor: r4 the flags.
-extern "C" REX_FUNC(sub_825799A8) {
+extern "C" GUEST_FUNC(sub_825799A8) {
   SBX_MODELS_FALLBACK(sub_825799A8)
   XPRList* list = At<XPRList>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
@@ -3438,13 +3438,13 @@ extern "C" REX_FUNC(sub_825799A8) {
 }
 
 // XPR::GetTexture: r4 the index.
-extern "C" REX_FUNC(sub_8257CA30) {
+extern "C" GUEST_FUNC(sub_8257CA30) {
   SBX_MODELS_FALLBACK(sub_8257CA30)
   ctx.r3.u64 = game::XprGetTexture(At<XPR>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // std::_Uninitialized_copy of words: r3 first, r4 last, r5 the destination.
-extern "C" REX_FUNC(sub_825798E8) {
+extern "C" GUEST_FUNC(sub_825798E8) {
   SBX_MODELS_FALLBACK(sub_825798E8)
   ctx.r3.u64 = CopyPointers(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
@@ -3467,15 +3467,16 @@ void ThrowVectorError(Guest& g, uint32_t message, uint32_t length) {
   *At<u32_be>(text + 24) = 15;  // Capacity: the short buffer.
   *At<u32_be>(text + 20) = 0;   // Size.
   *At<uint8_t>(text + 4) = 0;
-  g.Call(sub_820918D0, text, message, length);  // std::string::assign
-  const uint32_t made = g.Call(sub_82091A80, error, text);  // The error's constructor
+  game::StringAssign(g, At<game::String>(text), At<char>(message), length);  // std::string::assign
+  const uint32_t made = AddressOf(game::ConstructRangeError(g, At<game::LogicError>(error),
+                                                            At<game::String>(text)));  // The error's constructor
   if (const uint32_t handler = *At<u32_be>(kRaiseHandler)) {
     g.CallAddress(handler, made);
   }
   g.CallVirtual(At<void>(made), kRaiseSlot);
-  g.Call(sub_8258C158, made);  // The runtime's raise
+  game::crt::Throw(g, made);  // The runtime's raise
   *At<u32_be>(error) = kExceptionVtable;
-  g.Call(sub_820916C0, error);  // The error's destructor
+  game::DestroyLogicError(g, At<game::LogicError>(error));  // The error's destructor
   if (*At<u32_be>(text + 24) >= 16) {
     OperatorDelete(g, *At<u32_be>(text + 4));
   }
@@ -3484,40 +3485,42 @@ void ThrowVectorError(Guest& g, uint32_t message, uint32_t length) {
 }  // namespace
 
 // std::_Xlen: "vector<T> too long".
-extern "C" REX_FUNC(sub_82579A18) {
+void game::ThrowVectorLengthError(Guest& g) { ThrowVectorError(g, 0x82000D58, 18); }
+extern "C" GUEST_FUNC(sub_82579A18) {
   SBX_MODELS_FALLBACK(sub_82579A18)
-  ThrowVectorError(g, 0x82000D58, 18);
+  game::ThrowVectorLengthError(g);
 }
 
 // std::_Xran: "invalid vector<T> subscript".
-extern "C" REX_FUNC(sub_82579AD8) {
+void game::ThrowVectorRangeError(Guest& g) { ThrowVectorError(g, 0x820021CC, 27); }
+extern "C" GUEST_FUNC(sub_82579AD8) {
   SBX_MODELS_FALLBACK(sub_82579AD8)
-  ThrowVectorError(g, 0x820021CC, 27);
+  game::ThrowVectorRangeError(g);
 }
 
 // --- Vector arrays: r3 the array (Insert: r3 the iterator out, r4 the array) ---
 
-extern "C" REX_FUNC(sub_8257CB00) {  // VectorArray::size
+extern "C" GUEST_FUNC(sub_8257CB00) {  // VectorArray::size
   SBX_MODELS_FALLBACK(sub_8257CB00)
   (void)g;
   ctx.r3.u64 = game::VectorArraySize(At<game::VectorArray>(ctx.r3.u32));
 }
 
 // r4 the count; the storage.
-extern "C" REX_FUNC(sub_8257DA70) {  // VectorArray's allocate
+extern "C" GUEST_FUNC(sub_8257DA70) {  // VectorArray's allocate
   SBX_MODELS_FALLBACK(sub_8257DA70)
   ctx.r3.u64 = game::VectorArrayAllocate(g, At<game::VectorArray>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // r4 where, r5 the count, r6 the value's address.
-extern "C" REX_FUNC(sub_8257DAE0) {  // VectorArray::_Insert_n
+extern "C" GUEST_FUNC(sub_8257DAE0) {  // VectorArray::_Insert_n
   SBX_MODELS_FALLBACK(sub_8257DAE0)
   game::VectorArrayInsertN(g, At<game::VectorArray>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                            At<game::Vector>(ctx.r6.u32));
 }
 
 // r5 where, r6 the value's address; r3 the iterator.
-extern "C" REX_FUNC(sub_8257DE98) {  // VectorArray::insert
+extern "C" GUEST_FUNC(sub_8257DE98) {  // VectorArray::insert
   SBX_MODELS_FALLBACK(sub_8257DE98)
   u32_be* out = At<u32_be>(ctx.r3.u32);
   *out = game::VectorArrayInsert(g, At<game::VectorArray>(ctx.r4.u32), ctx.r5.u32,
@@ -3526,7 +3529,7 @@ extern "C" REX_FUNC(sub_8257DE98) {  // VectorArray::insert
 }
 
 // r4 the value's address.
-extern "C" REX_FUNC(sub_8257DF08) {  // VectorArray::push_back
+extern "C" GUEST_FUNC(sub_8257DF08) {  // VectorArray::push_back
   SBX_MODELS_FALLBACK(sub_8257DF08)
   game::VectorArrayPushBack(g, At<game::VectorArray>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32));
 }
@@ -3534,27 +3537,27 @@ extern "C" REX_FUNC(sub_8257DF08) {  // VectorArray::push_back
 // --- Boxes and matrices ---
 
 // r3 the box, r4 the point.
-extern "C" REX_FUNC(sub_8257CA68) {  // Box::Extend
+extern "C" GUEST_FUNC(sub_8257CA68) {  // Box::Extend
   SBX_MODELS_FALLBACK(sub_8257CA68)
   (void)g;
   game::BoxExtend(At<game::Box>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32));
 }
 
 // r4 the points (a VectorArray); r3 the box.
-extern "C" REX_FUNC(sub_8257CB28) {  // Box::FromPoints
+extern "C" GUEST_FUNC(sub_8257CB28) {  // Box::FromPoints
   SBX_MODELS_FALLBACK(sub_8257CB28)
   (void)g;
   ctx.r3.u64 = AddressOf(game::BoxFromPoints(At<game::Box>(ctx.r3.u32), At<game::VectorArray>(ctx.r4.u32)));
 }
 
 // f1 the field of view, f2 the aspect, f3 near, f4 far.
-extern "C" REX_FUNC(sub_8257CBC0) {  // Matrix::Perspective
+extern "C" GUEST_FUNC(sub_8257CBC0) {  // Matrix::Perspective
   SBX_MODELS_FALLBACK(sub_8257CBC0)
   game::MatrixPerspective(g, At<Matrix>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64);
 }
 
 // r4 the eye, r5 the target, r6 the up direction.
-extern "C" REX_FUNC(sub_8257CC90) {  // Matrix::LookAt
+extern "C" GUEST_FUNC(sub_8257CC90) {  // Matrix::LookAt
   SBX_MODELS_FALLBACK(sub_8257CC90)
   game::MatrixLookAt(g, At<Matrix>(ctx.r3.u32), At<game::Vector>(ctx.r4.u32),
                      At<game::Vector>(ctx.r5.u32), At<game::Vector>(ctx.r6.u32));
@@ -3562,7 +3565,7 @@ extern "C" REX_FUNC(sub_8257CC90) {  // Matrix::LookAt
 
 // The orthographic projector: r3 the matrix, r4-r6 LookAt's, f1 the
 // width, f2 the height, f3 and f4 the near and far planes.
-extern "C" REX_FUNC(sub_8257CE30) {
+extern "C" GUEST_FUNC(sub_8257CE30) {
   SBX_MODELS_FALLBACK(sub_8257CE30)
   const uint32_t out = ctx.r3.u32;
   game::OrthoProjectorBuild(g, At<Matrix>(out), At<game::Vector>(ctx.r4.u32),
@@ -3572,7 +3575,7 @@ extern "C" REX_FUNC(sub_8257CE30) {
 }
 
 // Projector::Build: r3 the matrix, r4-r6 LookAt's, f1-f4 Perspective's.
-extern "C" REX_FUNC(sub_8257CF28) {
+extern "C" GUEST_FUNC(sub_8257CF28) {
   SBX_MODELS_FALLBACK(sub_8257CF28)
   const uint32_t out = ctx.r3.u32;
   game::ProjectorBuild(g, At<Matrix>(out), At<game::Vector>(ctx.r4.u32),
@@ -3582,43 +3585,43 @@ extern "C" REX_FUNC(sub_8257CF28) {
 }
 
 // Model::QueueJobWait: r4 the worker task (r3, the model, unused).
-extern "C" REX_FUNC(sub_8257A788) {
+extern "C" GUEST_FUNC(sub_8257A788) {
   SBX_MODELS_FALLBACK(sub_8257A788)
   game::ModelQueueJobWait(g, ctx.r4.u32);
 }
 
 // Model::SkinShape: r3 the model, r4 the bones' matrices, r5 their count, r6 the shape.
-extern "C" REX_FUNC(sub_8257A8D0) {
+extern "C" GUEST_FUNC(sub_8257A8D0) {
   SBX_MODELS_FALLBACK(sub_8257A8D0)
   game::ModelSkinShape(g, At<Model>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // Model::MorphShape: r3 the model, r4 the morph, r5 the shape.
-extern "C" REX_FUNC(sub_8257AA10) {
+extern "C" GUEST_FUNC(sub_8257AA10) {
   SBX_MODELS_FALLBACK(sub_8257AA10)
   game::ModelMorphShape(g, At<Model>(ctx.r3.u32), At<game::Morph>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // Planes, frustums and the shadow matrix: r3 the result, then the inputs; r3 1 or 0 where there's one.
-extern "C" REX_FUNC(sub_8257CFE0) {
+extern "C" GUEST_FUNC(sub_8257CFE0) {
   SBX_MODELS_FALLBACK(sub_8257CFE0)
   ctx.r3.u64 = game::PlanesMeet(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
                                 At<Vector>(ctx.r6.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8257D190) {
+extern "C" GUEST_FUNC(sub_8257D190) {
   SBX_MODELS_FALLBACK(sub_8257D190)
   game::FrustumFromMatrix(g, At<game::Frustum>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
   // r3 stays the frustum, which the original returns.
 }
 
-extern "C" REX_FUNC(sub_8257D770) {
+extern "C" GUEST_FUNC(sub_8257D770) {
   SBX_MODELS_FALLBACK(sub_8257D770)
   ctx.r3.u64 = game::LineMeetsPlane(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
                                     At<Vector>(ctx.r6.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8257D8F8) {
+extern "C" GUEST_FUNC(sub_8257D8F8) {
   SBX_MODELS_FALLBACK(sub_8257D8F8)
   game::MatrixShadow(g, At<Matrix>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
@@ -3627,7 +3630,7 @@ extern "C" REX_FUNC(sub_8257D8F8) {
 // r5 the light's direction, f1 the top plane's height, f2 the bottom's, f3
 // the view distance, f4 the least projector distance, f5 its factor of the
 // far plane.
-extern "C" REX_FUNC(sub_8257DFB8) {
+extern "C" GUEST_FUNC(sub_8257DFB8) {
   SBX_MODELS_FALLBACK(sub_8257DFB8)
   game::FitShadowProjector(g, At<Matrix>(ctx.r3.u32), At<game::CameraPass>(ctx.r4.u32),
                            At<Vector>(ctx.r5.u32), ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.f4.f64,

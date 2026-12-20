@@ -1,29 +1,35 @@
 // The options screen's pages: the categories, the HUD, sound, sliders,
 // buttons and analog pages (and their two-player forms), their steps, and
-// the controller options' pages (--native_front_end, defined in
-// title_screen.cpp). The machine's handlers are in options_screen.cpp.
+// the controller options' pages. The machine's handlers are in options_screen.cpp.
 
 #include "game/options_pages.h"
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
 #include "game/mode_tick.h"
 #include "game/options_load_save.h"
 #include "game/race_screens.h"
 #include "game/save_data.h"
+#include "game/save_interface.h"
 #include "game/sound_layer.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
+#include "game/xapi.h"
+#include "hooks/autosave.h"
+#include "hooks/custom_music.h"
+#include "renderer/buffers.h"
 
 #include <array>
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
 
-SBX_SETTING_DECLARE(bool, native_front_end);
 
 namespace {
 
@@ -40,7 +46,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_front_end); }
 
 u32_be& Global(uint32_t address) { return *At<u32_be>(address); }
 OptionsScreen* Options() { return At<OptionsScreen>(Global(game::kOptionsScreen)); }
@@ -64,7 +69,7 @@ MovieGroup* ChildGroup(MovieGroup* group, uint32_t index) {
 
 // UiMovie::SetNodeText (sub_8211C9B0) with one argument.
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string, uint32_t value = 0) {
-  g.Call(sub_8211C9B0, movie, node, string, value);
+  UiMovieSetNodeText(g, movie, node, string, value);
 }
 constexpr uint32_t kNumberString = 8;  // A number.
 
@@ -85,7 +90,7 @@ float SliderX(int32_t value) {
 namespace game {
 
 void CopyBlock(Guest& g, const void* to, const void* from, uint32_t bytes) {
-  g.Call(sub_8258CB90, guest::AddressOf(to), guest::AddressOf(from), bytes);
+  renderer::Memcpy(g, guest::AddressOf(to), guest::AddressOf(from), bytes);
 }
 
 // Options::SetCategoryArrow, SetHudArrow and SetSoundArrow: the arrow of
@@ -381,14 +386,14 @@ using game::PlayAnimation;
 // The UI movie calls the steps make (all through the guest: UiMovie::Loop,
 // Finish, ClearText and ScrollText have no plain functions declared).
 void Loop(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DF98, movie, scene, animation);  // UiMovie::Loop
+  UiMovieLoop(movie, scene, animation);
 }
 void PlayLooped(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
   PlayAnimation(g, movie, scene, animation);
   Loop(g, movie, scene, animation);
 }
 void Finish(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, scene, animation);  // UiMovie::Finish
+  UiMovieFinish(g, movie, scene, animation);
 }
 void PlayNamedLooped(Guest& g, UiMovie* movie, int32_t named) {
   game::PlayNamed(g, movie, named);
@@ -400,7 +405,7 @@ void PlayNamedToEnd(Guest& g, UiMovie* movie, int32_t named) {
   game::FinishNamed(g, movie, named);
 }
 void ClearText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
-  g.Call(sub_8211C640, movie, scene, child);  // UiMovie::ClearText
+  UiMovieClearText(g, movie, scene, child);
 }
 uint32_t Run(Guest& g, UiMovie* movie) { return game::RunMovie(g, movie); }
 
@@ -483,7 +488,7 @@ void SetUpCategoryPage(Guest& g) {
     SetSceneText(g, movie, 21, uint32_t(i + 5), uint32_t(name + 174));
   }
   SetSceneText(g, movie, 2, 0, uint32_t(current() + 983));
-  g.Call(sub_8211C740, movie, 2, 0u, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 2, 0u, 1u);
   ShowPrompts({0, 1, -1}, {0, 1, -1});
 }
 
@@ -761,7 +766,7 @@ void HideSecondPlayerMarks(Guest& g, UiMovie* movie, MovieGroup* node) {
 // The page's help text (string `help`), scrolling.
 void SetHelpText(Guest& g, UiMovie* movie, uint32_t help) {
   game::SetSceneText(g, movie, 2, 0, help);
-  g.Call(sub_8211C740, movie, 2, 0u, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 2, 0u, 1u);
 }
 
 }  // namespace
@@ -1130,9 +1135,9 @@ void SetDialogQuestion(Guest& g, const PageDialog& dialog, uint32_t string, uint
   UiMovie* movie = Movie();
   MovieGroup* question = Group(movie, dialog.scene, 1);
   MovieGroup* body = ChildGroup(question, 1);
-  g.Call(sub_8211CDA0, movie, game::Child(question, 0), string, args);  // UiMovie::SetNodeTextV
-  g.Call(sub_8211C9B0, movie, game::Child(body, 3), kStringFirstAnswer);   // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, game::Child(body, 4), kStringSecondAnswer);
+  UiMovieSetNodeTextV(g, movie, game::Child(question, 0), string, args);
+  UiMovieSetNodeText(g, movie, game::Child(body, 3), kStringFirstAnswer);
+  UiMovieSetNodeText(g, movie, game::Child(body, 4), kStringSecondAnswer);
 }
 
 // Options::SetSaveDialogNote and SetCategory6DialogNote (sub_821BF3A0,
@@ -1140,7 +1145,7 @@ void SetDialogQuestion(Guest& g, const PageDialog& dialog, uint32_t string, uint
 void SetDialogNote(Guest& g, const PageDialog& dialog, uint32_t string, uint32_t args) {
   guest::StackFrame frame(g.ctx, 112);  // The original's.
   UiMovie* movie = Movie();
-  g.Call(sub_8211CDA0, movie, game::Child(Group(movie, dialog.scene, 2), 0), string,
+  UiMovieSetNodeTextV(g, movie, game::Child(Group(movie, dialog.scene, 2), 0), string,
          args);  // UiMovie::SetNodeTextV
 }
 
@@ -1187,7 +1192,7 @@ void SetLoadDialogTexts(Guest& g, const guest::StackFrame& frame) {
 uint64_t SaveSizeKB(Guest& g) {
   constexpr uint32_t kGameDataBytes = 129200;  // SaveBuffers::kGameDataBytes
   // Its size in whole blocks (a 64-bit answer; the high word is 0 for a save).
-  return g.Call(sub_82293660, kGameDataBytes, 0u) >> 10;
+  return uint32_t(game::xapi::ContentSize(kGameDataBytes, 0u)) >> 10;
 }
 
 // The save page's messages.
@@ -1280,7 +1285,7 @@ bool ShowSaveDialog(Guest& g, u32_be* started) {
 void SetUpDialogPage(Guest& g, const PageDialog& dialog, uint32_t sub_pages_global) {
   guest::StackFrame frame(g.ctx, 144);  // The original's: the note's arguments sit in it.
   UiMovie* movie = Movie();
-  if (g.Call(sub_8228CDD0, 0u) != 0) {  // SaveSlots::State
+  if (hooks::SaveGameDeviceState(g, 0u) != 0) {
     SetDialogNote(g, dialog, 70, SpilledArguments(frame, {}));
     Options()->*dialog.message = 3;
     Options()->*dialog.ticks = 0;
@@ -1298,7 +1303,7 @@ void SetUpDialogPage(Guest& g, const PageDialog& dialog, uint32_t sub_pages_glob
   sub_pages->pending = kNoPage;
   sub_pages->pending_after = kNoPage;
   game::UiMovieFindNode(movie, dialog.scene, 0)->visible = 0;
-  g.Call(sub_8228CA98);  // SaveBuffers::Create
+  game::SaveBuffersCreate(g);  // SaveBuffers::Create
   Options()->page_closing = 0;
   Options()->dialog_cancelled = 0;
 }
@@ -1358,15 +1363,15 @@ void CategoryPage(Guest& g) {
   constexpr uint32_t kAccept = 159;
   constexpr uint32_t kBack = 158;
   constexpr uint32_t kTitleMode = 4;
-  g.Call(sub_82184468, Cursor());  // MenuCursor::Update
+  game::MenuCursorUpdate(g, Cursor());  // MenuCursor::Update
   if (Cursor()->moved != 0) {
     StartTransition(Pages(), kOptionsStepMoveCategory, kNoPage, kOptionsPageCategories);
     PlayMenuSound(g, 4);
-  } else if (g.Call(sub_821843C8, Cursor(), kAccept) != 0) {  // MenuCursor::Pressed
+  } else if (game::MenuCursorPressed(g, Cursor(), kAccept)) {  // MenuCursor::Pressed
     Options()->category = uint32_t(int32_t(Cursor()->row));
     StartTransition(Pages(), kOptionsStepOpenCategory, kNoPage, kNoPage);
     PlayMenuSound(g, 0);
-  } else if (g.Call(sub_821843C8, Cursor(), kBack) != 0) {
+  } else if (game::MenuCursorPressed(g, Cursor(), kBack)) {
     PlayMenuSound(g, 2);
     StartTransition(Pages(), kOptionsStepFadeOut, kNoPage, kOptionsPageClose);
     if (Global(kGameMode) == kTitleMode) {
@@ -1381,7 +1386,7 @@ void SavePage(Guest& g, MessageDispatcher* dispatcher) {
   RunSubPages(g, dispatcher, kOptionsLoadPages, 41, 9, 128,
               {0x821BA160u, 0x821BACF8u, 0x821BAE88u, 0x821C0B80u, 0x821B8458u, 0x821B89E0u,
                0x821BA1B8u});
-  g.Call(sub_821843C8, Cursor(), 158u);
+  game::MenuCursorPressed(g, Cursor(), 158u);
 }
 
 // Page 10, Options::Category6Page (the save page; [0x826C7F30] its
@@ -1454,7 +1459,7 @@ void OptionsDraw(Guest& g, MessageDispatcher* dispatcher) {
 // (not on the close page).
 void OptionsUpdate(Guest& g) {
   guest::StackFrame frame(g.ctx, 480);
-  g.Call(sub_821611F0, 100u, 30u, 0u, 0x8200A5E4u);  // Does nothing.
+  game::crt::EmptyFunction();  // Does nothing.
   UiMovie* movie = Movie();
   ScreenPages* pages = Pages();
   const int32_t step = pages->pending;
@@ -1581,7 +1586,8 @@ void PlayMusicPreview(Guest& g) {
     }
     const uint32_t track =
         *guest::Element<u32_be>(frame.Local(128), uint32_t(int32_t(Options()->preview_track)));
-    g.Call(sub_82106540, frame.Local(108), track, frame.Local(80));  // Music::Play
+    custom_music::LoadBgm(g, frame.Local(108), track, frame.Local(80),
+                          0x821B8788);  // Music::Play (the music select: never replaced)
     Options()->preview_loaded = int32_t(Options()->preview_track);
     Options()->preview_state = kPreviewPlaying;
   } else {
@@ -1591,7 +1597,8 @@ void PlayMusicPreview(Guest& g) {
     }
     Word(frame, 116) = kMusicBank;
     Word(frame, 108) = 0;
-    g.Call(sub_82173710, frame.Local(116), frame.Local(108));  // Sound::Play
+    PlaySoundCue(g, At<guest::u32_be>(frame.Local(116)),
+                 At<guest::u32_be>(frame.Local(108)));  // Sound::Play
     ShowSoundPage();
   }
 }
@@ -1626,7 +1633,8 @@ void LeaveSoundPage(Guest& g) {
     if (!AudioAnswer(g, AudioManagerSlots::kIsCuePlaying, frame.Local(108), frame.Local(104))) {
       Word(frame, 116) = 1;
       Word(frame, 112) = int32_t(Options()->menu_music);
-      g.Call(sub_82173710, frame.Local(116), frame.Local(112));  // Sound::Play
+      PlaySoundCue(g, At<guest::u32_be>(frame.Local(116)),
+                   At<guest::u32_be>(frame.Local(112)));  // Sound::Play
     }
     StartTransition(Pages(), kOptionsStepWait, kOptionsStepCloseSound, kNoPage);
   }
@@ -1694,10 +1702,10 @@ namespace {
 // The career panel (sub-scene 16): the name, money, day and the day's
 // picture.
 void ShowCareerPanel(Guest& g, UiMovie* movie) {
-  g.Call(sub_8211DAF0, movie, 16, 6, AddressOf(Options()->player_name));  // UiMovie::SetChildNameText
-  g.Call(sub_8211C908, movie, 16, 9, uint32_t(Options()->money));  // UiMovie::SetNumberText
+  UiMovieSetChildNameText(g, movie, 16, 6, AddressOf(Options()->player_name));
+  UiMovieSetNumberText(g, movie, 16, 9, uint32_t(Options()->money));
   constexpr uint32_t kDayString = 8;
-  g.Call(sub_8211C3C8, movie, 16, 13, kDayString, uint32_t(Options()->day_shown), 0u, 0u,
+  UiMovieSetText(g, movie, 16, 13, kDayString, uint32_t(Options()->day_shown), 0u, 0u,
          0u);  // UiMovie::SetText
   AsPicture(game::UiMovieFindNode(movie, 16, 11))->texture_entry = uint32_t(Options()->weekday);
 }
@@ -1826,11 +1834,7 @@ bool game::RunOptionsStep(Guest& g, int32_t step, u32_be* started) {
 // ---- Adapters
 
 #define SBX_OPTIONS_PAGES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);                    \
   (void)g;
 
@@ -1840,7 +1844,7 @@ MovieGroup* GroupArgument(const PPCRegister& r) { return At<MovieGroup>(r.u32); 
 
 // Functions of no arguments.
 #define SBX_OPTIONS_CALL(address, call)  \
-  extern "C" REX_FUNC(sub_##address) {   \
+  extern "C" GUEST_FUNC(sub_##address) { \
     SBX_OPTIONS_PAGES_FALLBACK(sub_##address) \
     call;                                \
   }
@@ -1912,7 +1916,7 @@ SBX_OPTIONS_CALL(821BF5B8, game::ShowPrompts({ctx.r3.s32, ctx.r5.s32, ctx.r7.s32
 
 // Answers in r3.
 #define SBX_OPTIONS_ANSWER(address, call)  \
-  extern "C" REX_FUNC(sub_##address) {     \
+  extern "C" GUEST_FUNC(sub_##address) {   \
     SBX_OPTIONS_PAGES_FALLBACK(sub_##address) \
     ctx.r3.u64 = (call) ? 1 : 0;           \
   }
@@ -1961,10 +1965,10 @@ SBX_OPTIONS_CALL(821C5390, game::SetUpSavePage(g))  // Options::SetUpCategory6Pa
 // the string, r4 to r10 its arguments, spilled into the caller's frame as
 // the game's variadic setters do.
 #define SBX_OPTIONS_DIALOG_TEXT(address, function, dialog)                                \
-  extern "C" REX_FUNC(sub_##address) {                                                    \
+  extern "C" GUEST_FUNC(sub_##address) {                                                  \
     SBX_OPTIONS_PAGES_FALLBACK(sub_##address)                                             \
     const uint32_t args = game::SpillTextArguments(                                       \
-        ctx.r1.u32 + game::kSpilledArguments,                                            \
+        ctx.r1.u32 + game::kSpilledArguments,                                             \
         {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64}); \
     function(g, dialog, ctx.r3.u32, args);                                                \
   }

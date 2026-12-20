@@ -1,31 +1,21 @@
 // The game's start-up (xstart): what the main thread does from its first
-// instruction, as C++ in the original's order (start_up.h).
-//
-// --sbx_start_up (off by default) runs it in place of the recompiled xstart:
-// on the main guest thread SBX makes with --sbx_kernel_threads on (the cut's
-// step 4: the SDK's main thread then only waits for it), else on the main
-// thread the SDK makes. --native_start_up (on) makes the steps under it native
-// while the recompiled xstart still runs them.
+// instruction, as C++ in the original's order (start_up.h). It runs on the
+// main guest thread SBX's kernel makes (app/main.cpp).
 
 #include "game/start_up.h"
 
 #include "base/log.h"
 #include "base/settings.h"
+#include "game/app.h"
+#include "game/memory.h"
 #include "game/system_library.h"
 #include "game/threads.h"
 
-#ifdef SBX_KERNEL_IMPORTS
+#include "guest/kernel/imports.h"
 #include "guest/kernel/threads.h"
-#endif
 
 #include <cstdlib>
 
-SBX_SETTING_BOOL(native_start_up, true, "Overrides", "System",
-                 "The C runtime's start-up, the static initializers and the run-time error "
-                 "messages.");
-SBX_SETTING_BOOL(sbx_start_up, false, "Overrides", "System",
-                 "SBX's start-up runs the game's main thread from its first step (in place of "
-                 "the recompiled xstart); with sbx_kernel_threads on, on a main thread SBX makes.");
 
 namespace game::start_up {
 
@@ -109,7 +99,6 @@ uint32_t SplitCommandLine(uint32_t frame, uint32_t* argv) {
   return count;
 }
 
-#ifdef SBX_KERNEL_IMPORTS
 // The cut's step 4: with SBX's threads, SBX makes the game's main guest thread
 // itself (the image's stack size and entry point, its local slots, a thread
 // object and handle of SBX's) and runs the start-up on it. The SDK still
@@ -129,21 +118,20 @@ uint32_t RunOnSbxMainThread(uint8_t* base) {
   SBX_LOG_INFO("start-up: the game runs on SBX's main thread (id {})", main.thread_id);
   return threads::WaitForExit(*main.thread);
 }
-#endif
 
 }  // namespace
 
 uint32_t CommandLine() { return Word(kCommandLineSlot); }
 
 void SetUpHeapOrQuit(Guest& g) {
-  if (g.Call(sub_82295628) != 0) {  // the process heap's set-up
+  if (memory::SetUpProcessHeap(g) != 0) {  // the process heap's set-up
     return;
   }
   const uint32_t monitor = Word(Word(kernel::kDebugMonitorSlot));
   if (monitor != 0) {
     g.CallAddress(Word(monitor + kernel::kDebugMonitorRoutine), kMonitorNoHeap, 0u);
   }
-  g.Call(__imp__HalReturnToFirmware, kReturnToDashboard);  // Xbox kernel
+  guest::kernel::ReturnToFirmware(kReturnToDashboard, kernel::Caller(g));  // HalReturnToFirmware
 }
 
 uint32_t RunCheckedInitializerTable(Guest& g, uint32_t begin, uint32_t end) {
@@ -189,15 +177,14 @@ uint32_t RunRuntimeInitializers(Guest& g) {
   return 0;
 }
 
+void CleanUpForExit(Guest& g) { crt::Exit(g, 0); }
+
 void RunGame(Guest& g) {
   guest::StackFrame frame(g.ctx, kFrameSize);
   Word(kExitTableEnd) = 0xFFFFFFFFu;
   Word(kExitTableBegin) = 0xFFFFFFFFu;
   SetUpHeapOrQuit(g);
   threads::CallThreadNotifyRoutines(g, 1);
-  if (system_library::CheckPal50()) {
-    g.Call(__imp__XamLoaderTerminateTitle);  // a PAL console at 50 Hz: refused
-  }
   crt::InitThreads(g);
   RunSystemInitializers(g);
   RunRuntimeInitializers(g);
@@ -206,10 +193,10 @@ void RunGame(Guest& g) {
   if (Word(kUseCommandLine) != 0) {
     argc = SplitCommandLine(frame.Local(0), &argv);
   }
-  const uint32_t result = g.Call(sub_82090108, argc, argv, 0u);  // main
-  g.Call(sub_8258FD78);                                          // _cexit
-  g.Call(__imp__DbgPrint, kMainReturnedText, result);
-  g.Call(__imp__XamLoaderTerminateTitle);
+  const uint32_t result = game::app::GameMain(g);  // main
+  CleanUpForExit(g);                                             // _cexit
+  guest::kernel::DebugPrint(kMainReturnedText, {result});
+  guest::kernel::TerminateTitle(kernel::Caller(g));  // XamLoaderTerminateTitle
 }
 
 }  // namespace game::start_up
@@ -217,58 +204,48 @@ void RunGame(Guest& g) {
 // The overrides
 
 #define SBX_START_UP_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();              \
-  if (!SBX_GET(native_start_up)) {  \
-    __imp__##name(ctx, base);       \
-    return;                         \
-  }                                 \
+  GUEST_FUNC_PROLOGUE();            \
   guest::Guest g(ctx, base);
 
 namespace start_up = game::start_up;
 
 // xstart: the main thread's entry point.
-extern "C" REX_FUNC(xstart) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(sbx_start_up)) {
-    __imp__xstart(ctx, base);
-    return;
-  }
-#ifdef SBX_KERNEL_IMPORTS
-  if (guest::kernel::threads::On() && guest::kernel::threads::Current() == nullptr) {
+extern "C" GUEST_FUNC(xstart) {
+  GUEST_FUNC_PROLOGUE();
+  if (guest::kernel::threads::Current() == nullptr) {
     ctx.r3.u64 = start_up::RunOnSbxMainThread(base);
     return;
   }
-#endif
   guest::Guest g(ctx, base);
   start_up::RunGame(g);
 }
 
 // The process heap's set-up, or back to the dashboard.
-extern "C" REX_FUNC(sub_82295700) {
+extern "C" GUEST_FUNC(sub_82295700) {
   SBX_START_UP_FALLBACK(sub_82295700)
   start_up::SetUpHeapOrQuit(g);
 }
 
 // The system library's initializers: 0 when all ran.
-extern "C" REX_FUNC(sub_822954E0) {
+extern "C" GUEST_FUNC(sub_822954E0) {
   SBX_START_UP_FALLBACK(sub_822954E0)
   ctx.r3.u64 = start_up::RunSystemInitializers(g);
 }
 
 // _cinit (r3 unused): 0 when all ran.
-extern "C" REX_FUNC(sub_82295400) {
+extern "C" GUEST_FUNC(sub_82295400) {
   SBX_START_UP_FALLBACK(sub_82295400)
   ctx.r3.u64 = start_up::RunRuntimeInitializers(g);
 }
 
 // GetCommandLineA
-extern "C" REX_FUNC(sub_822953F0) {
+extern "C" GUEST_FUNC(sub_822953F0) {
   SBX_START_UP_FALLBACK(sub_822953F0)
   ctx.r3.u64 = start_up::CommandLine();
 }
 
 // _cexit: the exit functions, then back (doexit(0, 0, 1)).
-extern "C" REX_FUNC(sub_8258FD78) {
+extern "C" GUEST_FUNC(sub_8258FD78) {
   SBX_START_UP_FALLBACK(sub_8258FD78)
-  g.Call(sub_8258FC08, 0u, 0u, 1u);  // doexit
+  start_up::CleanUpForExit(g);
 }

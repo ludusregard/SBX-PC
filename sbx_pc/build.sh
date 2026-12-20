@@ -3,8 +3,7 @@
 #   ./build.sh [preset]   (default linux-amd64-relwithdebinfo)
 #
 # Runs on Linux or in WSL. On Windows, build.bat runs this in WSL
-# after the Windows build, against the same checkout (generated/ is shared;
-# codegen only rewrites files whose content changed).
+# after the Windows build, against the same checkout.
 #
 # Output: out/build/<preset>/sbx_pc. Configure runs every time.
 # Then the test install out/install/<preset> is laid out for the launcher
@@ -45,18 +44,6 @@ say() {
     echo "$1"
     echo "$1" >> "$LOG"
 }
-
-if [ ! -f generated/default/sources.cmake ]; then
-    say "No generated code yet: run codegen first (codegen.bat on Windows)."
-    failed
-fi
-
-# A Windows checkout seen from WSL is owned by another user, and git refuses
-# to work in it. The build calls git (SDK patches, version), so allow it for
-# this run only, without touching any git config.
-export GIT_CONFIG_COUNT=1
-export GIT_CONFIG_KEY_0=safe.directory
-export GIT_CONFIG_VALUE_0='*'
 
 # Compiler: the newest clang 20 or later. Ubuntu installs them as
 # clang-<version>; a plain clang is used if it's new enough. The presets ask
@@ -118,7 +105,7 @@ mkdir -p "$B" && touch "$STAMP"
 say "=== Configuring (${PRESET}, ${B}, $(basename "$CXX_BIN"))"
 cmake --preset "$PRESET" -B "$B" >> "$LOG" 2>&1 || failed
 
-say "=== Building (the first build compiles the SDK and generated code: slow)"
+say "=== Building (the first build compiles the third-party libraries: slower)"
 cmake --build "$B" >> "$LOG" 2>&1 || failed
 if [ ! -x "$B/sbx_pc" ]; then
     say "The build reported success but $B/sbx_pc is missing."
@@ -155,8 +142,9 @@ rm -f "$I/sbx" "$G/sbx_pc" "$G"/*.so "$G"/*.so.*
 # The launcher at the root; the engine with its .so files and eos/ in SBX/.
 cp -f "$B/sbx" "$I/" || failed
 cp -f "$B/sbx_pc" "$G/" || failed
-# The table schema (addresses only) beside the engine, as a release has it.
+# The table schema (addresses only) and its corrections beside the engine, as a release has them.
 cp -f "$B/TABLES.xml" "$G/" || failed
+mkdir -p "$G/itc_corrections" && cp -f "$B"/itc_corrections/* "$G/itc_corrections/" || failed
 for lib in "$B"/*.so "$B"/*.so.*; do
     if [ -e "$lib" ]; then
         cp -f "$lib" "$G/" || failed

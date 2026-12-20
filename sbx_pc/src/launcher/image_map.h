@@ -76,8 +76,10 @@ struct ImageMap {
 // size, raw data size; SBX's own memory, guest/kernel/title.cpp).
 inline constexpr uint32_t kImageFieldKeys[] = {0x00020401, 0x00020104};
 
-// From SBX's own executable (image_map_sbx.cpp): `file` the whole default.xex,
-// `image` loaded from it, `digest` the build's image digest (hex).
+// From a disc's own executable, in its own layout (image_map_sbx.cpp; SBX's,
+// or the other disc's whose tables are dumped through TABLES.xml's builds):
+// `file` the whole default.xex, `image` loaded from it, `digest` the build's
+// image digest (hex).
 bool ImageMapFromSbx(std::span<const uint8_t> file, const XexImage& image, std::string_view digest,
                      ImageMap& map, std::string& error);
 
@@ -87,8 +89,7 @@ bool FillImportRecords(ImageMap& map, std::string& error);
 std::vector<uint8_t> WriteImageMap(const ImageMap& map);
 bool ReadImageMap(std::span<const uint8_t> file, ImageMap& map, std::string& error);
 
-// The map as a flat image (sections at their addresses, zeros elsewhere), for
-// the table dump.
+// The map as a flat image (sections at their addresses, zeros elsewhere).
 XexImage FlatImage(const ImageMap& map);
 
 // "ab12..." to bytes; false when it isn't 40 hex digits.

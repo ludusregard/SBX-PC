@@ -1,4 +1,4 @@
-// SBX's kernel helpers (--sbx_kernel_helpers): time, the Rtl string and time
+// SBX's kernel helpers: time, the Rtl string and time
 // helpers, status to error codes, the console settings, memory statistics,
 // DbgPrint and the sprintf family. Each gives what ReXGlue's kernel gives
 // for the same input: the game was tested against those answers.
@@ -18,14 +18,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <initializer_list>
 #include <string>
 
-// The console settings the game asks for (ExGetXConfigSetting, XGetLanguage);
-// handed on to ReXGlue's settings of the same name while it's linked.
-SBX_SETTING_INT(user_language, 1, "ReXGlue", "Kernel",
+// The console settings the game asks for (ExGetXConfigSetting, XGetLanguage).
+SBX_SETTING_INT(user_language, 1, "Game", "Console",
                 "The console's language (1 English, 2 Japanese, 3 German, 4 French, 5 "
                 "Spanish, 6 Italian, 7 Korean, 8 Traditional Chinese, 9 Portuguese).");
-SBX_SETTING_INT(user_country, 103, "ReXGlue", "Kernel", "The console's country (103 the US).");
+SBX_SETTING_INT(user_country, 103, "Game", "Console", "The console's country (103 the US).");
 
 namespace guest::kernel {
 
@@ -52,6 +52,8 @@ using StepTime = std::chrono::time_point<std::chrono::system_clock, Steps>;
 // January 1, 1601, where the console's times count from.
 constexpr std::chrono::sys_days kTimeStart =
     std::chrono::year{1601} / std::chrono::January / std::chrono::day{1};
+
+}  // namespace
 
 // KeQuerySystemTime: the time at `time_out` when given.
 void QuerySystemTime(uint32_t time_out) {
@@ -119,6 +121,8 @@ void InitString(uint32_t string, uint32_t text) {
   counted->text = text;
 }
 
+namespace {
+
 // The characters of 16-bit text at `text`, up to its terminator.
 uint32_t WideLength(uint32_t text) {
   uint32_t length = 0;
@@ -127,6 +131,8 @@ uint32_t WideLength(uint32_t text) {
   }
   return length;
 }
+
+}  // namespace
 
 // RtlInitUnicodeString: the string over `text` (empty for none). The byte
 // counts keep only 16 bits of the character count, as ReXGlue's do.
@@ -143,6 +149,8 @@ void InitWideString(uint32_t string, uint32_t text) {
     counted->text = 0;
   }
 }
+
+namespace {
 
 // The 16-bit string's characters as UTF-8 (a lone surrogate stops the game:
 // ReXGlue's conversion throws there).
@@ -180,6 +188,8 @@ std::string WideToUtf8(const CountedString& wide) {
   }
   return out;
 }
+
+}  // namespace
 
 // RtlUnicodeStringToAnsiString: the 16-bit string as UTF-8, in a new kernel
 // block (`allocate`) or the 8-bit string's own buffer, cut to fit
@@ -256,6 +266,8 @@ uint32_t WideToMultiByte(uint32_t text, uint32_t text_bytes, uint32_t written_ou
 
 // --- Status codes ---
 
+namespace {
+
 struct StatusError {
   uint32_t status;
   uint32_t error;
@@ -264,6 +276,8 @@ struct StatusError {
 constexpr StatusError kStatusErrors[] = {
 #include "guest/kernel/status_errors.inc"
 };
+
+}  // namespace
 
 // RtlNtStatusToDosError: the Win32 error for a kernel status.
 uint32_t StatusToError(uint32_t status) {
@@ -289,6 +303,8 @@ uint32_t StatusToError(uint32_t status) {
 }
 
 // --- Console settings ---
+
+namespace {
 
 // ExGetXConfigSetting: a setting's value into `buffer` (with no buffer and a
 // size of 0, only its size).
@@ -347,6 +363,8 @@ uint32_t ConfigSetting(uint16_t category, uint16_t setting, uint32_t buffer,
   return kSuccess;
 }
 
+}  // namespace
+
 // The import: the size at `size_out` when given (0 on a failure).
 uint32_t GetConfigSetting(uint16_t category, uint16_t setting, uint32_t buffer,
                           uint16_t buffer_size, uint32_t size_out) {
@@ -388,17 +406,13 @@ uint32_t QueryMemoryStatistics(uint32_t statistics_address) {
   return kSuccess;
 }
 
-// --- printf (the imports themselves: their arguments are variadic) ---
+// --- printf ---
 
 // sprintf (buffer, format, ...): the characters written, or -1.
-void AnswerSprintf(PPCContext& ctx, uint8_t*) {
-  const uint32_t buffer = ctx.r3.u32;
-  const uint32_t format_text = ctx.r4.u32;
+int32_t PrintToBuffer(uint32_t buffer, uint32_t format_text, format::Arguments& arguments) {
   if (buffer == 0 || format_text == 0) {
-    ctx.r3.u64 = ~0ull;
-    return;
+    return -1;
   }
-  format::Arguments arguments = format::Arguments::Variadic(ctx, 2);
   std::string out;
   const int32_t count = format::Format(format_text, arguments, out);
   char* text = At<char>(buffer);
@@ -408,20 +422,16 @@ void AnswerSprintf(PPCContext& ctx, uint8_t*) {
     std::memcpy(text, out.data(), size_t(count));
     text[count] = '\0';
   }
-  ctx.r3.u64 = uint64_t(int64_t(count));
+  return count;
 }
 
 // _vsnprintf (buffer, size, format, va_list): the characters the text has,
 // or -1; at most `size` written, terminated when there's room.
-void AnswerVsnprintf(PPCContext& ctx, uint8_t*) {
-  const uint32_t buffer = ctx.r3.u32;
-  const int32_t size = int32_t(ctx.r4.u32);
-  const uint32_t format_text = ctx.r5.u32;
+int32_t PrintToBufferLimited(uint32_t buffer, int32_t size, uint32_t format_text,
+                             format::Arguments& arguments) {
   if (buffer == 0 || size <= 0 || format_text == 0) {
-    ctx.r3.u64 = ~0ull;
-    return;
+    return -1;
   }
-  format::Arguments arguments = format::Arguments::List(ctx.r6.u32);
   std::string out;
   const int32_t count = format::Format(format_text, arguments, out);
   char* text = At<char>(buffer);
@@ -435,19 +445,15 @@ void AnswerVsnprintf(PPCContext& ctx, uint8_t*) {
   } else {
     std::memcpy(text, out.data(), size_t(size));
   }
-  ctx.r3.u64 = uint64_t(int64_t(count));
+  return count;
 }
 
 // vswprintf (buffer, format, va_list) on 16-bit text: the characters
 // written, or -1.
-void AnswerVswprintf(PPCContext& ctx, uint8_t*) {
-  const uint32_t buffer = ctx.r3.u32;
-  const uint32_t format_text = ctx.r4.u32;
+int32_t PrintWideToBuffer(uint32_t buffer, uint32_t format_text, format::Arguments& arguments) {
   if (buffer == 0 || format_text == 0) {
-    ctx.r3.u64 = ~0ull;
-    return;
+    return -1;
   }
-  format::Arguments arguments = format::Arguments::List(ctx.r5.u32);
   std::u16string out;
   const int32_t count = format::FormatWide(format_text, arguments, out);
   if (count <= 0) {
@@ -458,84 +464,27 @@ void AnswerVswprintf(PPCContext& ctx, uint8_t*) {
     }
     *At<u16_be>(buffer + 2 * uint32_t(count)) = 0;
   }
-  ctx.r3.u64 = uint64_t(int64_t(count));
+  return count;
 }
 
 // DbgPrint (format, ...): the text to our log, trailing spaces and line
-// ends dropped. Gives 0.
-void AnswerDbgPrint(PPCContext& ctx, uint8_t*) {
-  const uint32_t format_text = ctx.r3.u32;
-  if (format_text != 0) {
-    format::Arguments arguments = format::Arguments::Variadic(ctx, 1);
-    std::string out;
-    if (format::Format(format_text, arguments, out) > 0) {
-      while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) {
-        out.pop_back();
-      }
-      SBX_LOG_INFO("DbgPrint: {}", out);
-    }
+// ends dropped.
+void DebugPrint(uint32_t format_text, format::Arguments& arguments) {
+  if (format_text == 0) {
+    return;
   }
-  ctx.r3.u64 = 0;
+  std::string out;
+  if (format::Format(format_text, arguments, out) > 0) {
+    while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) {
+      out.pop_back();
+    }
+    SBX_LOG_INFO("DbgPrint: {}", out);
+  }
 }
 
-// --- The imports: arguments from the guest registers, answers in r3 ---
-
-void AnswerQuerySystemTime(PPCContext& ctx, uint8_t*) { QuerySystemTime(ctx.r3.u32); }
-void AnswerQueryPerformanceFrequency(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = clock::kTimeBaseFrequency;
-}
-void AnswerTimeToTimeFields(PPCContext& ctx, uint8_t*) { TimeToFields(ctx.r3.u32, ctx.r4.u32); }
-void AnswerTimeFieldsToTime(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = FieldsToTime(ctx.r3.u32, ctx.r4.u32);
-}
-void AnswerInitAnsiString(PPCContext& ctx, uint8_t*) { InitString(ctx.r3.u32, ctx.r4.u32); }
-void AnswerInitUnicodeString(PPCContext& ctx, uint8_t*) {
-  InitWideString(ctx.r3.u32, ctx.r4.u32);
-}
-void AnswerUnicodeStringToAnsiString(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = WideStringToString(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
-}
-void AnswerFreeAnsiString(PPCContext& ctx, uint8_t*) { FreeString(ctx.r3.u32); }
-void AnswerMultiByteToUnicodeN(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = MultiByteToWide(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
-}
-void AnswerUnicodeToMultiByteN(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = WideToMultiByte(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
-}
-void AnswerNtStatusToDosError(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = StatusToError(ctx.r3.u32);
-}
-void AnswerGetXConfigSetting(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = GetConfigSetting(uint16_t(ctx.r3.u32), uint16_t(ctx.r4.u32), ctx.r5.u32,
-                                uint16_t(ctx.r6.u32), ctx.r7.u32);
-}
-void AnswerQueryStatistics(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = QueryMemoryStatistics(ctx.r3.u32);
+void DebugPrint(uint32_t format_text, std::initializer_list<uint64_t> values) {
+  format::Arguments arguments = format::Arguments::Values(values.begin(), uint32_t(values.size()));
+  DebugPrint(format_text, arguments);
 }
 
-}  // namespace
 }  // namespace guest::kernel
-
-using guest::kernel::Group;
-
-SBX_KERNEL_IMPORT(KeQuerySystemTime, Group::kHelpers, guest::kernel::AnswerQuerySystemTime)
-SBX_KERNEL_IMPORT(KeQueryPerformanceFrequency, Group::kHelpers,
-                  guest::kernel::AnswerQueryPerformanceFrequency)
-SBX_KERNEL_IMPORT(RtlTimeToTimeFields, Group::kHelpers, guest::kernel::AnswerTimeToTimeFields)
-SBX_KERNEL_IMPORT(RtlTimeFieldsToTime, Group::kHelpers, guest::kernel::AnswerTimeFieldsToTime)
-SBX_KERNEL_IMPORT(RtlInitAnsiString, Group::kHelpers, guest::kernel::AnswerInitAnsiString)
-SBX_KERNEL_IMPORT(RtlInitUnicodeString, Group::kHelpers, guest::kernel::AnswerInitUnicodeString)
-SBX_KERNEL_IMPORT(RtlUnicodeStringToAnsiString, Group::kHelpers,
-                  guest::kernel::AnswerUnicodeStringToAnsiString)
-SBX_KERNEL_IMPORT(RtlFreeAnsiString, Group::kHelpers, guest::kernel::AnswerFreeAnsiString)
-SBX_KERNEL_IMPORT(RtlMultiByteToUnicodeN, Group::kHelpers,
-                  guest::kernel::AnswerMultiByteToUnicodeN)
-SBX_KERNEL_IMPORT(RtlUnicodeToMultiByteN, Group::kHelpers,
-                  guest::kernel::AnswerUnicodeToMultiByteN)
-SBX_KERNEL_IMPORT(RtlNtStatusToDosError, Group::kHelpers, guest::kernel::AnswerNtStatusToDosError)
-SBX_KERNEL_IMPORT(ExGetXConfigSetting, Group::kHelpers, guest::kernel::AnswerGetXConfigSetting)
-SBX_KERNEL_IMPORT(MmQueryStatistics, Group::kHelpers, guest::kernel::AnswerQueryStatistics)
-SBX_KERNEL_IMPORT(sprintf, Group::kHelpers, guest::kernel::AnswerSprintf)
-SBX_KERNEL_IMPORT(_vsnprintf, Group::kHelpers, guest::kernel::AnswerVsnprintf)
-SBX_KERNEL_IMPORT(vswprintf, Group::kHelpers, guest::kernel::AnswerVswprintf)
-SBX_KERNEL_IMPORT(DbgPrint, Group::kHelpers, guest::kernel::AnswerDbgPrint)

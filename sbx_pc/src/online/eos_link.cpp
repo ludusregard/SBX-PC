@@ -4,7 +4,9 @@
 // over EOS P2P, datagrams on channel 0, streams on channel 1. Each user gets a
 // made-up 10.x.y.z address hashed from its user ID, the same on every PC.
 // Credentials: eos/config.ini, a player client only, never a trusted-server
-// one. Built only with SBX_HAS_EOS. See docs/online.md.
+// one. Stats go to EOS Stats and are read from EOS Leaderboards (the
+// StatsService; online/stats.cpp). Built only with SBX_HAS_EOS. See
+// docs/online.md.
 
 #include "online/link.h"
 #include "online/online.h"
@@ -18,10 +20,12 @@
 #include "online/host_net.h"
 
 #include <eos_connect.h>
+#include <eos_leaderboards.h>
 #include <eos_lobby.h>
 #include <eos_logging.h>
 #include <eos_p2p.h>
 #include <eos_sdk.h>
+#include <eos_stats.h>
 
 #include <algorithm>
 #include <cctype>
@@ -42,7 +46,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int kProtocol = 1;  // bump when the packet header or attributes change
+constexpr int kProtocol = 2;  // bump when the packet header or attributes change (2: addon cars' key message)
 constexpr const char* kBucket = "sbx-pc:1";
 constexpr const char* kSocketName = "SBX";
 constexpr uint8_t kDatagramChannel = 0;
@@ -126,7 +130,7 @@ void OnEosLog(const EOS_LogMessage* message) {
   }
 }
 
-class EosLink final : public Link {
+class EosLink final : public Link, public StatsService {
  public:
   explicit EosLink(const Config& config) : config_(config) {
     socket_id_.ApiVersion = EOS_P2P_SOCKETID_API_LATEST;
@@ -171,6 +175,8 @@ class EosLink final : public Link {
     connect_ = EOS_Platform_GetConnectInterface(platform_);
     lobby_ = EOS_Platform_GetLobbyInterface(platform_);
     p2p_ = EOS_Platform_GetP2PInterface(platform_);
+    stats_ = EOS_Platform_GetStatsInterface(platform_);
+    leaderboards_ = EOS_Platform_GetLeaderboardsInterface(platform_);
 
     EOS_Connect_AddNotifyAuthExpirationOptions expiry{};
     expiry.ApiVersion = EOS_CONNECT_ADDNOTIFYAUTHEXPIRATION_API_LATEST;
@@ -327,7 +333,177 @@ class EosLink final : public Link {
     return found;
   }
 
+  StatsService* Stats() override { return this; }
+
+  // --- StatsService ---
+
+  std::string LocalUser() const override { return UserIdString(local_user_); }
+
+  void Ingest(const std::vector<stats::Ingest>& ingests) override {
+    if (!local_user_ || ingests.empty()) return;
+    std::vector<EOS_Stats_IngestData> data(ingests.size());
+    for (size_t i = 0; i < ingests.size(); ++i) {
+      data[i].ApiVersion = EOS_STATS_INGESTDATA_API_LATEST;
+      data[i].StatName = ingests[i].stat.c_str();
+      data[i].IngestAmount = ingests[i].amount;
+    }
+    EOS_Stats_IngestStatOptions options{};
+    options.ApiVersion = EOS_STATS_INGESTSTAT_API_LATEST;
+    options.LocalUserId = local_user_;
+    options.TargetUserId = local_user_;
+    options.Stats = data.data();
+    options.StatsCount = uint32_t(data.size());
+    EOS_Stats_IngestStat(stats_, &options, nullptr,
+                         [](const EOS_Stats_IngestStatCompleteCallbackInfo* info) {
+                           SBX_LOG_DEBUG("online: EOS stats ingested: {}",
+                                         EOS_EResult_ToString(info->ResultCode));
+                         });
+  }
+
+  void QueryRanks(const std::string& leaderboard, RanksDone done) override {
+    if (!local_user_) {
+      done(false, {});
+      return;
+    }
+    struct Job {
+      EosLink* self;
+      std::string leaderboard;
+      RanksDone done;
+    };
+    auto* job = new Job{this, leaderboard, std::move(done)};
+    Queue([job] {
+      EOS_Leaderboards_QueryLeaderboardRanksOptions options{};
+      options.ApiVersion = EOS_LEADERBOARDS_QUERYLEADERBOARDRANKS_API_LATEST;
+      options.LeaderboardId = job->leaderboard.c_str();
+      options.LocalUserId = job->self->local_user_;
+      EOS_Leaderboards_QueryLeaderboardRanks(
+          job->self->leaderboards_, &options, job,
+          [](const EOS_Leaderboards_OnQueryLeaderboardRanksCompleteCallbackInfo* info) {
+            std::unique_ptr<Job> job(static_cast<Job*>(info->ClientData));
+            EosLink* self = job->self;
+            const bool ok = info->ResultCode == EOS_EResult::EOS_Success;
+            std::vector<stats::Entry> entries;
+            if (ok) {
+              EOS_Leaderboards_GetLeaderboardRecordCountOptions count_options{};
+              count_options.ApiVersion = EOS_LEADERBOARDS_GETLEADERBOARDRECORDCOUNT_API_LATEST;
+              const uint32_t count =
+                  EOS_Leaderboards_GetLeaderboardRecordCount(self->leaderboards_, &count_options);
+              for (uint32_t i = 0; i < count; ++i) {
+                EOS_Leaderboards_CopyLeaderboardRecordByIndexOptions copy{};
+                copy.ApiVersion = EOS_LEADERBOARDS_COPYLEADERBOARDRECORDBYINDEX_API_LATEST;
+                copy.LeaderboardRecordIndex = i;
+                EOS_Leaderboards_LeaderboardRecord* record = nullptr;
+                if (EOS_Leaderboards_CopyLeaderboardRecordByIndex(self->leaderboards_, &copy,
+                                                                  &record) !=
+                        EOS_EResult::EOS_Success ||
+                    !record) {
+                  continue;
+                }
+                entries.push_back({UserIdString(record->UserId), record->Rank, record->Score,
+                                   record->UserDisplayName ? record->UserDisplayName : ""});
+                EOS_Leaderboards_LeaderboardRecord_Release(record);
+              }
+            }
+            SBX_LOG_DEBUG("online: EOS leaderboard {}: {}, {} record(s)", job->leaderboard,
+                          EOS_EResult_ToString(info->ResultCode), entries.size());
+            job->done(ok, std::move(entries));
+            self->NextQuery();
+          });
+    });
+  }
+
+  void QueryScores(const std::vector<std::string>& users, const std::vector<StatQuery>& stats,
+                   ScoresDone done) override {
+    if (!local_user_ || users.empty() || stats.empty()) {
+      done(local_user_ != nullptr, {});
+      return;
+    }
+    struct Job {
+      EosLink* self;
+      std::vector<std::string> users;
+      std::vector<StatQuery> stats;
+      ScoresDone done;
+    };
+    auto* job = new Job{this, users, stats, std::move(done)};
+    Queue([job] {
+      std::vector<EOS_ProductUserId> ids;
+      for (const std::string& user : job->users) {
+        if (EOS_ProductUserId id = EOS_ProductUserId_FromString(user.c_str())) ids.push_back(id);
+      }
+      std::vector<EOS_Leaderboards_UserScoresQueryStatInfo> infos(job->stats.size());
+      for (size_t i = 0; i < job->stats.size(); ++i) {
+        infos[i].ApiVersion = EOS_LEADERBOARDS_USERSCORESQUERYSTATINFO_API_LATEST;
+        infos[i].StatName = job->stats[i].name.c_str();
+        infos[i].Aggregation = ToEos(job->stats[i].aggregation);
+      }
+      EOS_Leaderboards_QueryLeaderboardUserScoresOptions options{};
+      options.ApiVersion = EOS_LEADERBOARDS_QUERYLEADERBOARDUSERSCORES_API_LATEST;
+      options.UserIds = ids.data();
+      options.UserIdsCount = uint32_t(ids.size());
+      options.StatInfo = infos.data();
+      options.StatInfoCount = uint32_t(infos.size());
+      options.StartTime = EOS_LEADERBOARDS_TIME_UNDEFINED;
+      options.EndTime = EOS_LEADERBOARDS_TIME_UNDEFINED;
+      options.LocalUserId = job->self->local_user_;
+      EOS_Leaderboards_QueryLeaderboardUserScores(
+          job->self->leaderboards_, &options, job,
+          [](const EOS_Leaderboards_OnQueryLeaderboardUserScoresCompleteCallbackInfo* info) {
+            std::unique_ptr<Job> job(static_cast<Job*>(info->ClientData));
+            EosLink* self = job->self;
+            const bool ok = info->ResultCode == EOS_EResult::EOS_Success;
+            stats::Scores scores;
+            for (const StatQuery& stat : job->stats) {
+              if (!ok) break;
+              for (const std::string& user : job->users) {
+                EOS_Leaderboards_CopyLeaderboardUserScoreByUserIdOptions copy{};
+                copy.ApiVersion = EOS_LEADERBOARDS_COPYLEADERBOARDUSERSCOREBYUSERID_API_LATEST;
+                copy.UserId = EOS_ProductUserId_FromString(user.c_str());
+                copy.StatName = stat.name.c_str();
+                EOS_Leaderboards_LeaderboardUserScore* score = nullptr;
+                if (copy.UserId &&
+                    EOS_Leaderboards_CopyLeaderboardUserScoreByUserId(self->leaderboards_, &copy,
+                                                                      &score) ==
+                        EOS_EResult::EOS_Success &&
+                    score) {
+                  scores[user][stat.name] = score->Score;
+                  EOS_Leaderboards_LeaderboardUserScore_Release(score);
+                }
+              }
+            }
+            SBX_LOG_DEBUG("online: EOS user scores ({} user(s), {} stat(s)): {}",
+                          job->users.size(), job->stats.size(),
+                          EOS_EResult_ToString(info->ResultCode));
+            job->done(ok, std::move(scores));
+            self->NextQuery();
+          });
+    });
+  }
+
  private:
+  static EOS_ELeaderboardAggregation ToEos(stats::Aggregation aggregation) {
+    switch (aggregation) {
+      case stats::Aggregation::kMin: return EOS_ELeaderboardAggregation::EOS_LA_Min;
+      case stats::Aggregation::kMax: return EOS_ELeaderboardAggregation::EOS_LA_Max;
+      case stats::Aggregation::kSum: return EOS_ELeaderboardAggregation::EOS_LA_Sum;
+      case stats::Aggregation::kLatest: return EOS_ELeaderboardAggregation::EOS_LA_Latest;
+    }
+    return EOS_ELeaderboardAggregation::EOS_LA_Sum;
+  }
+
+  // The SDK caches one query's records at a time, so queries run one after
+  // another: each callback starts the next.
+  void Queue(std::function<void()> start) {
+    queries_.push_back(std::move(start));
+    if (!querying_) NextQuery();
+  }
+  void NextQuery() {
+    querying_ = !queries_.empty();
+    if (!querying_) return;
+    std::function<void()> start = std::move(queries_.front());
+    queries_.pop_front();
+    start();
+  }
+
   // FNV-1a of the user ID; remembered both ways.
   Address AddressFor(EOS_ProductUserId user) {
     const std::string id = UserIdString(user);
@@ -652,6 +828,10 @@ class EosLink final : public Link {
   EOS_HConnect connect_ = nullptr;
   EOS_HLobby lobby_ = nullptr;
   EOS_HP2P p2p_ = nullptr;
+  EOS_HStats stats_ = nullptr;
+  EOS_HLeaderboards leaderboards_ = nullptr;
+  std::deque<std::function<void()>> queries_;
+  bool querying_ = false;
   EOS_P2P_SocketId socket_id_{};
   EOS_ProductUserId local_user_ = nullptr;
   Address local_address_ = kLoopback;

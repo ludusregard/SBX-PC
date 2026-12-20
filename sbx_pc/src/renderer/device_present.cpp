@@ -5,8 +5,11 @@
 // library writes them.
 
 #include "renderer/device_present.h"
+#include "game/xapi.h"
 
 #include "base/float_convert.h"
+#include "game/memory.h"
+#include "renderer/buffers.h"
 #include "renderer/device_calls.h"
 #include "renderer/device_link.h"
 #include "renderer/device_object.h"
@@ -16,7 +19,9 @@
 #include "game/c_runtime.h"
 #include "game/threads.h"
 #include "guest/kernel/clock.h"
+#include "guest/kernel/imports.h"
 #include "guest/kernel/video.h"
+#include "renderer/draw_packets.h"
 
 #include <algorithm>
 #include <bit>
@@ -185,7 +190,7 @@ void WaitForPresentInterval(Guest& g, uint32_t device) {
       (d.front_buffer_fetch[1] & kFetchAddressMask) != 0) {
     uint32_t write = d.command_write;
     if (write > d.command_limit) {
-      write = g.Call(sub_8229C8D8, device);  // ends the segment (wrapped)
+      write = renderer::EndCommandSegment(g, device);  // ends the segment (wrapped)
     }
     CommandWriter commands(write);
     commands.Put(kIntervalRegister);
@@ -324,9 +329,6 @@ constexpr uint32_t kScalerUpdateLock = 0x10000;
 constexpr uint32_t kOutputControl = 0x1E4E;
 constexpr uint32_t kClockGating0 = 0x81;
 constexpr uint32_t kClockGating1 = 0x82;
-// The display's surface address register through the GPU's register window
-// (written by the processor when the GPU is gone).
-constexpr uint32_t kDisplaySurfaceAddressWindow = 0x7FC86110;
 // The performance counters' clock gating words (the library's data).
 constexpr uint32_t kCounterGating0 = 0x82955D50;
 constexpr uint32_t kCounterGating1 = 0x82955D54;
@@ -348,7 +350,7 @@ constexpr uint32_t kUnnamedCapture = 0x82013E44;  // "unnamed.pix2"
 constexpr uint32_t kCrashDumpCapture = 0x82013F24;  // "crashdump.pix2"
 constexpr uint32_t kCaptureTag = 0x82013F1C;  // the GPU hang's tag for the monitor
 constexpr uint32_t kCrashDumpText = 0x82013E58;  // the GPU hang's message
-constexpr uint32_t kCaptureRecorderVtable = 0x82016B24;  // reach: slots 4, 9, 10
+constexpr uint32_t kCaptureRecorderVtable = 0x82016B24;  // slots called: 4, 9, 10
 constexpr uint32_t kCaptureRecorderBytes = 840;
 namespace capture_state {
 constexpr uint32_t kIdle = 0;
@@ -378,7 +380,7 @@ uint32_t CommandWrite(Guest& g, uint32_t device) {
   const DeviceObject& d = Device(device);
   uint32_t write = d.command_write;
   if (write > d.command_limit) {
-    write = g.Call(sub_8229C8D8, device);  // ends the segment (wrapped)
+    write = renderer::EndCommandSegment(g, device);  // ends the segment (wrapped)
   }
   return write;
 }
@@ -524,15 +526,16 @@ void SendCaptureData(Guest& g, uint32_t recorder, uint32_t kind, uint32_t data, 
     NotifyCaptureData(g, frame.Local(96));
     return;
   }
-  const uint32_t copy = g.Call(sub_82295118, size, kCaptureCopyAttributes);  // XMemAlloc
-  g.Call(sub_8258CB90, copy, data, size);  // memcpy (wrapped)
+  const uint32_t copy =
+      game::memory::AllocateByAttributes(g, size, kCaptureCopyAttributes);  // XMemAlloc
+  renderer::Memcpy(g, copy, data, size);  // memcpy (wrapped)
   CaptureDataRecord& record = *At<CaptureDataRecord>(frame.Local(112));
   record.kind = 2;
   record.bytes = 32;
   record.words = size >> 2;
   record.data = copy;
   NotifyCaptureData(g, frame.Local(112));
-  g.Call(sub_822951B0, copy, kCaptureCopyAttributes);  // XMemFree
+  game::memory::FreeByAttributes(g, copy, kCaptureCopyAttributes);  // XMemFree
 }
 
 // A capture recorder made by the graphics monitor (none without one).
@@ -613,7 +616,7 @@ uint32_t ReleaseCaptureRecorder(Guest& g, uint32_t recorder, uint32_t flags) {
     }
   }
   if (flags & 1) {
-    g.Call(sub_8258C868, recorder);  // operator delete
+    game::memory::OperatorDelete(g, recorder);  // operator delete
   }
   return recorder;
 }
@@ -658,7 +661,7 @@ void SetCounterClocks(Guest& g, uint32_t device, uint32_t counters_on) {
   if (on_now != counters_on) {
     link::FinishCommands(g, device);
     // The clocks' gating: off while the counters count.
-    g.Call(__imp__VdEnableDisableClockGating, counters_on == 0 ? 1u : 0u);
+    guest::kernel::SetClockGating(counters_on == 0 ? 1u : 0u);  // VdEnableDisableClockGating
     if (counters_on == 0) {
       CommandWriter commands(CommandWrite(g, device));
       commands.Put(kRegisterReadModifyWrite);
@@ -745,17 +748,17 @@ uint32_t RetrainEdram(Guest& g, uint32_t device, uint32_t index, uint32_t worker
   // The library's frame: the kernel writes the command position at +80,
   // reads +84 and has a work buffer at +96.
   StackFrame frame(g.ctx, 2192);
-  g.Call(__imp__KeEnterCriticalRegion);
+  guest::kernel::EnterCriticalRegion(game::kernel::CurrentProcessor(g));
   game::kernel::EnterCriticalSection(g, Word(kCalibrationLockSlot));
   if (worker != 0) {
-    g.Call(__imp__VdRetrainEDRAMWorker, 0u);
+    guest::kernel::RetrainEdramWorker(0u);
   }
   u32_be& write = *At<u32_be>(frame.Local(80));
   *At<u32_be>(frame.Local(84)) = 0;
   write = 0;
   auto retrain = [&] {
-    return g.Call(__imp__VdRetrainEDRAM, index, frame.Local(80), kRetrainWords * 4,
-                  frame.Local(84), frame.Local(96), kRetrainBufferBytes);
+    return guest::kernel::RetrainEdram(index, frame.Local(80), kRetrainWords * 4, frame.Local(84),
+                                       frame.Local(96), kRetrainBufferBytes);
   };
   if (retrain() != 0) {
     if (worker == 0) {
@@ -772,7 +775,7 @@ uint32_t RetrainEdram(Guest& g, uint32_t device, uint32_t index, uint32_t worker
     } while (more != 0);
   }
   game::kernel::LeaveCriticalSection(g, Word(kCalibrationLockSlot));
-  g.Call(__imp__KeLeaveCriticalRegion);
+  guest::kernel::LeaveCriticalRegion(game::kernel::CurrentProcessor(g));
   return 1;
 }
 
@@ -782,7 +785,7 @@ void CaptureStep(Guest& g, uint32_t device) {
   // Starts a capture to `file`: the next state, or idle when the monitor
   // refused it.
   auto start = [&](uint32_t file, uint32_t single_frame, uint32_t next) {
-    if (int32_t(g.Call(sub_8259F518, file, 2u, single_frame)) < 0) {  // monitor notification 37
+    if (int32_t(game::xapi::NotifyMonitor37(g, file, 2u, single_frame)) < 0) {  // monitor notification 37
       return uint32_t(capture_state::kIdle);
     }
     StartCapture(g, device);
@@ -800,7 +803,7 @@ void CaptureStep(Guest& g, uint32_t device) {
     case capture_state::kRecording:
       FinishCapture(g, device);
       SetCounterClocks(g, device, (d.flags_10930 >> 2) & 1);
-      g.Call(sub_8259F5A0, 2u);  // monitor notification 38
+      game::xapi::NotifyMonitor38(g, 2u);  // monitor notification 38
       state = capture_state::kIdle;
       break;
     case capture_state::kStartUnnamed:
@@ -811,7 +814,7 @@ void CaptureStep(Guest& g, uint32_t device) {
       break;
     case capture_state::kRecordingHang: {
       FinishCapture(g, device);
-      g.Call(sub_8259F5A0, 2u);  // monitor notification 38
+      game::xapi::NotifyMonitor38(g, 2u);  // monitor notification 38
       const uint32_t debug = DebugMonitor();
       if (debug != 0) {
         g.CallAddress(Word(debug + game::kernel::kDebugMonitorRoutine), kMonitorCaptureDone,
@@ -825,8 +828,8 @@ void CaptureStep(Guest& g, uint32_t device) {
         }
         // The library's debug print (sub_822A9688 formats the text into 260
         // bytes first: it has no fields), then its debugger break.
-        g.Call(__imp__DbgPrint, kCrashDumpText);
-        ppc_trap(g.ctx, g.base, 22);
+        guest::kernel::DebugPrint(kCrashDumpText);
+        ::guest::Trap(g.ctx, g.base, 22);
       }
       state = capture_state::kIdle;
       break;
@@ -900,25 +903,22 @@ void PresentStatistics(Guest& g, uint32_t device) {
     }
     for (u32_be& block : d.counter_blocks) {
       if (block == 0) {
-        // reach: unused with native_device (only from sub_822AE4A0)
-        block = g.Call(sub_82299360, device, 1u);  // the counters' block
+  // the counters' block
       }
     }
-    // reach: unused with native_device (only from sub_822AE4A0)
-    g.Call(sub_822993F8, device, setup, 0u);  // the counters' set-up commands
+  // the counters' set-up commands
     d.counter_read = 0;
     d.counter_state = 2;
     d.counter_write = next_write;
   } else if (counter_state == 2) {
     if ((d.flags_10930 & kClocksUngated) == 0) {
-      g.Call(sub_821611F0, device, 1u);  // (empty)
+      game::crt::EmptyFunction();  // (empty)
     }
     if (d.counter_write != 2) {
       next_write = d.counter_write + 1;
     }
     if (next_write != d.counter_read) {
-      // reach: unused with native_device (only from sub_822AE4A0)
-      g.Call(sub_82299A18, device, uint32_t(d.counter_blocks[next_write]), 0u);  // the counters' read
+  // the counters' read
       d.counter_write = next_write;
     }
   }
@@ -935,7 +935,7 @@ void Swap(Guest& g, uint32_t device, uint32_t front_buffer, uint32_t scaler) {
   // record at +120 and +136; the swap's two stack arguments at +84 and +92.
   StackFrame frame(g.ctx, 384);
   DeviceObject& d = Device(device);
-  g.Call(sub_8258CB90, AddressOf(d.front_buffer_header), front_buffer,
+  renderer::Memcpy(g, AddressOf(d.front_buffer_header), front_buffer,
          kFrontBufferHeaderBytes);  // memcpy (wrapped)
 
   // The front buffer: its address, format, size (the kernel's arguments) and
@@ -972,13 +972,13 @@ void Swap(Guest& g, uint32_t device, uint32_t front_buffer, uint32_t scaler) {
   if (d.capture_object != 0) {
     game::crt::FillMemory(system_buffer, 0, kSystemCommandBufferBytes);
   } else {
-    g.Call(__imp__VdGetSystemCommandBuffer, system_buffer, frame.Local(116));
+    guest::kernel::GetSystemCommandBuffer(system_buffer, frame.Local(116));
     const uint32_t room = link::CommandRoom(g, device, kSwapPacketWords);
+    // The size words' addresses are the call's stack arguments.
     Word(frame.Local(84)) = AddressOf(&swap_width);
     Word(frame.Local(92)) = AddressOf(&swap_height);
-    g.Call(__imp__VdSwap, room + 4, front_buffer + kTextureFetchConstant,
-           d.progress_block + 8, system_buffer, uint32_t(Word(frame.Local(116))),
-           AddressOf(&swap_address), AddressOf(&swap_format), AddressOf(&swap_color_space));
+    guest::kernel::Swap(room + 4, front_buffer + kTextureFetchConstant, AddressOf(&swap_width),
+                        AddressOf(&swap_height));
     d.command_write = room + 4 * kSwapPacketWords;
   }
   // The system command buffer's words: 1 kept, 2 says the display changed
@@ -998,7 +998,7 @@ void Swap(Guest& g, uint32_t device, uint32_t front_buffer, uint32_t scaler) {
   }
   if (scaler != 0 &&
       std::memcmp(At<uint8_t>(scaler), &d.scaler_parameters, sizeof(ScalerParameters)) != 0) {
-    g.Call(sub_8258CB90, AddressOf(&d.scaler_parameters), scaler,
+    renderer::Memcpy(g, AddressOf(&d.scaler_parameters), scaler,
            uint32_t(sizeof(ScalerParameters)));  // memcpy (wrapped)
     SetVideoScaler(g, device, scaler);
   }
@@ -1008,7 +1008,7 @@ void Swap(Guest& g, uint32_t device, uint32_t front_buffer, uint32_t scaler) {
     const uint32_t settings = system_buffer + 32;
     if (Word(system_buffer + 28) != 0 &&
         std::memcmp(At<uint8_t>(settings), &d.scaler_settings, sizeof(ScalerSettings)) != 0) {
-      g.Call(sub_8258CB90, AddressOf(&d.scaler_settings), settings,
+      renderer::Memcpy(g, AddressOf(&d.scaler_settings), settings,
              uint32_t(sizeof(ScalerSettings)));  // memcpy (wrapped)
       SendScaler(g, device, swap_width, swap_height, settings);
       scaler_sent = true;
@@ -1046,11 +1046,8 @@ void Swap(Guest& g, uint32_t device, uint32_t front_buffer, uint32_t scaler) {
     commands.Put(address);
     d.command_write = commands.at();
     d.display_address = swap_address;
-    if ((d.flags_10929 & device_flags_10929::kNoGpu) != 0) {
-      // The GPU is gone: the processor sets it through the register window.
-      uint8_t* base = g.base;
-      REX_MM_STORE_U32(kDisplaySurfaceAddressWindow, address);
-    }
+    // With the GPU gone the library also writes it through the GPU's register
+    // window, which the PC doesn't have.
   }
   // After a scaler change: the display's update lock let go once the scaler
   // took it, and the flip.
@@ -1081,15 +1078,15 @@ void Swap(Guest& g, uint32_t device, uint32_t front_buffer, uint32_t scaler) {
     for (uint32_t offset = 120; offset < 132; offset += 4) {
       Word(frame.Local(offset)) = 0;
     }
-    if (g.Call(__imp__VdPersistDisplay, frame.Local(120), frame.Local(136)) != 0) {
-      g.Call(__imp__MmFreePhysicalMemory, 1u, uint32_t(Word(frame.Local(136))));
+    if (guest::kernel::PersistDisplay(frame.Local(136)) != 0) {
+      guest::kernel::FreePhysicalMemory(uint32_t(Word(frame.Local(136))));
     }
     d.flags_10929 &= uint8_t(~kDisplayModePending);
   }
 
   // The segment ends with the present; EDRAM retraining; the next segment.
   const uint32_t fence = d.current_fence;
-  g.Call(sub_8229C8D8, device);  // ends the segment (wrapped)
+  renderer::EndCommandSegment(g, device);  // ends the segment (wrapped)
   RetrainEdram(g, device, 0, 0);
   link::BeginSegment(g, device, d.ring.segment_min_bytes >> 2);
   d.flags_10929 &= uint8_t(~device_flags_10929::kIntervalWaited);
@@ -1182,7 +1179,7 @@ void DisplayCorrection(Guest& g, uint16_t (&table)[kCorrectionEntries]) {
   // and its power at +88.
   StackFrame frame(g.ctx, 2224);
   g.ctx.fpscr.disableFlushMode();  // the library's float math: no flush to zero
-  g.Call(__imp__VdGetCurrentDisplayGamma, frame.Local(84), frame.Local(88));
+  guest::kernel::GetDisplayGamma(frame.Local(84), frame.Local(88));
   const uint32_t kind = Word(frame.Local(84));
   const float power = *At<f32_be>(frame.Local(88));
   for (uint32_t i = 0; i < kCorrectionEntries; i++) {
@@ -1396,10 +1393,10 @@ void SetDisplayMode(Guest& g, uint32_t device, uint32_t parameters_address, uint
         (parameters.back_buffer_height == 480 || parameters.back_buffer_height == 576)) {
       mode |= 2;
     }
-    g.Call(__imp__VdSetDisplayMode, mode);
+    guest::kernel::SetDisplayMode(mode);
   }
   const uint32_t info_address = frame.Local(80);
-  g.Call(__imp__VdGetCurrentDisplayInformation, info_address);
+  guest::kernel::GetDisplayInformation(info_address);
   const guest::kernel::DisplayInformation& info =
       *At<guest::kernel::DisplayInformation>(info_address);
   d.display_width = uint32_t(info.display_width);
@@ -1450,8 +1447,8 @@ void NotifyScaler(Guest& g, uint32_t device, uint32_t width, uint32_t height, ui
   *At<guest::u16_be>(notice + 2) = uint16_t(height);
   *At<guest::u16_be>(notice + 4) = uint16_t(d.display_width);
   *At<guest::u16_be>(notice + 6) = uint16_t(d.display_height);
-  g.Call(sub_8258CB90, notice + 8, frame.Local(80), uint32_t(sizeof(ScalerSettings)));  // memcpy (wrapped)
-  g.Call(__imp__VdCallGraphicsNotificationRoutines, kNotifyScaler, notice);
+  renderer::Memcpy(g, notice + 8, frame.Local(80), uint32_t(sizeof(ScalerSettings)));  // memcpy (wrapped)
+  guest::kernel::CallGraphicsNotificationRoutines(kNotifyScaler, notice);
 }
 
 // The settings kept for the next Swap, and the notification sent: for the
@@ -1468,7 +1465,7 @@ void KeepScaler(Guest& g, uint32_t device, const ScalerSettings& settings) {
     width = d.back_buffer_width;
     height = d.back_buffer_height;
   }
-  g.Call(sub_8258CB90, AddressOf(&d.pending_scaler), AddressOf(&settings),
+  renderer::Memcpy(g, AddressOf(&d.pending_scaler), AddressOf(&settings),
          uint32_t(sizeof(ScalerSettings)));  // memcpy (wrapped)
   d.flags_10930 |= kScalerPending;
   NotifyScaler(g, device, width, height, AddressOf(&d.pending_scaler));
@@ -1508,14 +1505,14 @@ void WorkOutScaler(Guest& g, uint32_t device, uint32_t width, uint32_t height,
   if (output_height == 0) {
     output_height = source_width != 0 ? output_width * source_height / source_width : 0;
     if (source_width == 0) {
-      ppc_trap(g.ctx, g.base, 0);  // the library's divide check
+      ::guest::Trap(g.ctx, g.base, 0);  // the library's divide check
     }
-    if ((d.present_flags & 1) != 0 || (g.Call(__imp__VdQueryVideoFlags) & 1) != 0 ||
+    if ((d.present_flags & 1) != 0 || (guest::kernel::QueryVideoFlags() & 1) != 0 ||
         output_height > source_height || output_height > d.display_height) {
       output_height = d.display_height;
     }
   }
-  g.Call(sub_8258CB90, out_address, settings_address,
+  renderer::Memcpy(g, out_address, settings_address,
          uint32_t(sizeof(ScalerSettings)));  // memcpy (wrapped)
   ScalerSettings& out = *At<ScalerSettings>(out_address);
   out.output_width = output_width;
@@ -1577,7 +1574,7 @@ void SendScaler(Guest& g, uint32_t device, uint32_t width, uint32_t height,
   // The scaler's commands (no-ops until the kernel writes them) between the
   // display's update lock and the scaler's update.
   const uint32_t scaler_commands = frame.Local(192);
-  g.Call(__imp__RtlFillMemoryUlong, scaler_commands, kScalerWords * 4, kScalerNoOperation);
+  guest::kernel::FillMemoryWords(scaler_commands, kScalerWords * 4, kScalerNoOperation);
   CommandWriter commands(link::CommandRoom(g, device, kScalerRoomWords));
   commands.Put(Register(kScalerUpdate));
   commands.Put(kScalerUpdateLock);
@@ -1598,22 +1595,14 @@ void SendScaler(Guest& g, uint32_t device, uint32_t width, uint32_t height,
   commands.Put(Register(kScalerUpdate));
   commands.Put(kScalerUpdateLock);
   const uint32_t last = commands.at();
-  // The kernel's arguments: the source (unadjusted), the output, the front
-  // buffer, the filters and their tables, the command buffer and its size.
-  const uint32_t given_left = uint32_t(int32_t(settings.source.left));
-  const uint32_t given_top = uint32_t(int32_t(settings.source.top));
+  // The kernel's stack arguments, as the library writes them: the filters'
+  // tables, the command buffer and its size.
   Word(frame.Local(84)) = frame.Local(172);
   Word(frame.Local(92)) = frame.Local(992);
   Word(frame.Local(100)) = scaler_commands;
   Word(frame.Local(108)) = kScalerWords;
-  const uint32_t words =
-      g.Call(__imp__VdInitializeScalerCommandBuffer, pair(given_left, given_top),
-             pair(uint32_t(int32_t(settings.source.right)) - given_left,
-                  uint32_t(int32_t(settings.source.bottom)) - given_top),
-             pair(output_left, output_top), pair(output_width, output_height),
-             pair(width, height), uint32_t(horizontal_filter), frame.Local(156),
-             uint32_t(vertical_filter));
-  g.Call(sub_8258CB90, last + 4, scaler_commands, words * 4);  // memcpy (wrapped)
+  const uint32_t words = guest::kernel::InitializeScalerCommandBuffer(scaler_commands, kScalerWords);
+  renderer::Memcpy(g, last + 4, scaler_commands, words * 4);  // memcpy (wrapped)
   CommandWriter after(last + words * 4);
   after.Put(Register(kScalerUpdate));
   after.Put(0);

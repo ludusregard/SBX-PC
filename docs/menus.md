@@ -5,7 +5,7 @@ how those menus are built; the garage menus and the autosave; the boot up to
 the title screen. The groundwork for adding our settings to the game's menus
 (plan: "Adding our settings", below).
 
-Traced statically from the generated code. Addresses are guest addresses;
+Traced statically from the game's code. Addresses are guest addresses;
 "work" is the System menu's work object (below). Offsets are in bytes. Items
 marked "to confirm" need a run with logging.
 
@@ -430,15 +430,16 @@ SBX's additions (`src/hooks/intro_movie.cpp`, `src/hooks/title_screen.cpp`):
 - **The freeze.** While the intro plays the front end is frozen: every
   main-loop pass is render-only (`src/subtick/renderer_hooks.cpp`), so no
   Update runs (no idle count, no UI movie steps, no start). The game's
-  audio is paused because `src/audio/native_audio.cpp` takes none of the
-  game's frames, so its mixer and the music stand still. The movie is
+  audio is paused because the audio output (`src/audio/output.cpp`) takes
+  none of its frames while the intro holds the game, so the mixer and the
+  music stand still. The movie is
   drawn over the frozen frame at the frame's end, before the front buffer's
   resolve (`src/renderer/replay_hooks.cpp`).
 - **Skipping it.** A or Start skips the intro; the front end then stays
   frozen until the button is let go, so the same press isn't the title's
-  start. A and Start are read from the SDK's input system (the pads, and the
-  keyboard with the SDK's `mnk_mode`), the state the game polls, for all
-  four users.
+  start. A and Start are read from SBX's input (`src/input/pads.h`: the
+  pads, and the keyboard with `mnk_mode`), the state the game polls, for
+  all four users.
 - **`--skip_splash`** (off). `Splash::Run` makes its hand-over on its first
   tick without playing the splash. Only skipping the animation would leave
   `UiMovie::Run` going and the boot on black. The splash movie still loads

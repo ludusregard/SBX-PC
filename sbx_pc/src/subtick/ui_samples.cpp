@@ -21,8 +21,6 @@ SBX_SETTING_BOOL(tick_replay_ui, true, "Graphics", "Game/Frame Rate",
                  "Tick replay (experimental): menus, HUD and other UI animations move every "
                  "frame between ticks. Needs tick replay on.");
 SBX_SETTING_DECLARE(bool, subtick);
-SBX_SETTING_DECLARE(bool, native_ui_movies);     // game/ui_movies.cpp
-SBX_SETTING_DECLARE(bool, native_render_queue);  // game/render_queue.cpp
 
 namespace subtick {
 
@@ -240,8 +238,8 @@ void UiDraw_Lerp(const uint8_t* a, const uint8_t* b, float t, uint8_t* out, size
 }
 
 bool UiSamples_Wanted() {
-  return SBX_GET(tick_replay_ui) && SBX_GET(subtick) && SBX_GET(native_ui_movies) &&
-         SBX_GET(native_render_queue) && TickReplay_Mode() == TickReplayMode::kOn;
+  return SBX_GET(tick_replay_ui) && SBX_GET(subtick) &&
+         TickReplay_Mode() == TickReplayMode::kOn;
 }
 
 void UiSamples_BeginMovie(uint32_t movie) {

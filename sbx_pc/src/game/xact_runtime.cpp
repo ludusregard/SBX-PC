@@ -1,15 +1,12 @@
-// SBX's cue runtime under the game's XACT calls (--native_audio_runtime, off
-// by default; audio/cues/). With the setting on when the engine is made, the
-// game gets SBX's engine from XACTCreateEngine and XACT's engine is never
-// made: the global settings, the categories, every wave bank and sound bank
-// and their cues are SBX's, mixed into the audio output's frames, their
-// states as XACT reports them. With it off every override below runs XACT's
-// function.
+// SBX's cue runtime under the game's XACT calls (audio/cues/). The game gets
+// SBX's engine from XACTCreateEngine and XACT's engine is never made: the
+// global settings, the categories, every wave bank and sound bank and their
+// cues are SBX's, mixed into the audio output's frames, their states as XACT
+// reports them.
 // SBX's objects are small guest blocks that carry XACT's own vtables, so the
-// game's virtual calls land here; every override runs XACT's function for an
-// object that isn't SBX's. docs/audio.md, "SBX's cue runtime".
-// --log_cues logs the cue calls and the states the game reads back, on
-// either side, for comparing runs.
+// game's virtual calls land here; an object that isn't SBX's (none is: XACT's
+// engine is never made) logs and stops. docs/audio.md, "SBX's cue runtime".
+// --log_cues logs the cue calls and the states the game reads back.
 
 #include "audio/cues/cue_runtime.h"
 #include "audio/music/track.h"
@@ -17,6 +14,8 @@
 #include "base/log.h"
 #include "base/settings.h"
 #include "game/guest_types.h"
+#include "game/memory.h"
+#include "game/xact_runtime.h"
 #include "hooks/custom_music.h"
 #include "subtick/frame_pacer.h"
 
@@ -30,9 +29,6 @@
 #include <sstream>
 #include <string>
 
-SBX_SETTING_BOOL(native_audio_runtime, false, "Overrides", "Audio",
-                 "SBX's cue runtime plays every sound bank (the menu and HUD effects, the music) "
-                 "in place of XACT, whose engine isn't made. Read when the audio engine is made.");
 SBX_SETTING_STRING(audio_cue_resampler, "console", "Overrides", "Audio",
                    "SBX's cue runtime's resampler: console (linear, as the console's mixer) or "
                    "sinc (a windowed sinc). Read when the audio engine is made.",
@@ -40,7 +36,7 @@ SBX_SETTING_STRING(audio_cue_resampler, "console", "Overrides", "Audio",
 SBX_SETTING_STRING(audio_cue_mono_levels, "1,1,0,0,0,0", "Overrides", "Audio",
                    "SBX's cue runtime: a mono cue's levels on the six channels (front left, front "
                    "right, center, low frequency, back left, back right), as measured from a "
-                   "recording with native_audio_runtime off (tools/audio_ab.py mono).",
+                   "recording of XACT's own mix (tools/audio_ab.py mono).",
                    sbx::kRestart);
 SBX_SETTING_BOOL(log_cues, false, "Logging", "Audio",
                  "Logs every cue call (prepare, play, stop, destroy) and each change of the state "
@@ -56,19 +52,19 @@ using guest::u32_be;
 
 // XACT's interfaces' vtables (read-only data) and the slots the game calls.
 // SBX's objects carry them; the game's sound layer (sound_cues.cpp, the
-// slots in sound_layer.h) calls only the slots listed in each line's
-// `reach: slots` (tools/derex/reach.py), every one of them overridden below.
+// slots in sound_layer.h) calls only the slots listed on each line, every
+// one of them defined below.
 struct XactEngineInterface {
-  static constexpr uint32_t kVtable = 0x820721A0;  // reach: slots 1, 2, 4, 5, 6, 10, 12, 13
+  static constexpr uint32_t kVtable = 0x820721A0;  // slots called: 1, 2, 4, 5, 6, 10, 12, 13
 };
 struct XactSoundBankInterface {
   // GetCueIndex 0, Prepare 1, Destroy 4, GetState 5.
-  static constexpr uint32_t kVtable = 0x820728D8;  // reach: slots 0, 1, 4, 5
+  static constexpr uint32_t kVtable = 0x820728D8;  // slots called: 0, 1, 4, 5
   static constexpr uint32_t kFileData = 16;        // the bank's file in memory
 };
-constexpr uint32_t kWaveBankVtable = 0x82072938;  // In-memory wave bank: Destroy 0. reach: slots 0
+constexpr uint32_t kWaveBankVtable = 0x82072938;  // In-memory wave bank: Destroy 0. slots called: 0
 // Play 0, Stop 1, GetState 2, Destroy 3, the properties 15.
-constexpr uint32_t kSimpleCueVtable = 0x82072748;  // reach: slots 0, 1, 2, 3, 15
+constexpr uint32_t kSimpleCueVtable = 0x82072748;  // slots called: 0, 1, 2, 3, 15
 
 // XACT's gain table: a volume byte to a gain (256 floats).
 constexpr uint32_t kGainTable = 0x82072258;
@@ -120,10 +116,10 @@ bool IsSoundBank(uint32_t address) { return runtime && runtime->HasSoundBank(add
 bool IsCue(uint32_t address) { return runtime && runtime->HasCue(address); }
 
 uint32_t AllocateBlock(Guest& g, uint32_t bytes) {
-  return g.Call(sub_82295118, bytes, kBlockAttributes);  // XMemAlloc
+  return memory::AllocateByAttributes(g, bytes, kBlockAttributes);  // XMemAlloc
 }
 void FreeBlock(Guest& g, uint32_t block) {
-  g.Call(sub_822951B0, block, kBlockAttributes);  // XMemFree
+  memory::FreeByAttributes(g, block, kBlockAttributes);  // XMemFree
 }
 
 uint32_t NewObject(Guest& g, uint32_t vtable) {
@@ -457,93 +453,92 @@ using game::Guest;
 using guest::At;
 using guest::u32_be;
 
-// XACTCreateEngine: r3 the flags, r4 the engine out.
-extern "C" REX_FUNC(sub_825A4B68) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_audio_runtime) && game::engine_address == 0) {
-    __imp__sub_825A4B68(ctx, base);  // reach: unused with native_audio_runtime
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.r3.s64 = game::CreateEngine(g, At<u32_be>(ctx.r4.u32));
+// XACTCreateEngine: the flags are unused.
+int32_t game::CreateXactEngine(Guest& g, uint32_t flags, u32_be* out) {
+  return CreateEngine(g, out);
 }
 
-// An override's start: XACT's function for an object that isn't SBX's. With
-// the setting on, XACT's engine is never made, so every object is SBX's.
+// r3 the flags, r4 the engine out.
+extern "C" GUEST_FUNC(sub_825A4B68) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.s64 = game::CreateXactEngine(g, ctx.r3.u32, At<u32_be>(ctx.r4.u32));
+}
+
+// An adapter's start: an object that isn't SBX's logs and stops (XACT's
+// engine is never made, so every object is SBX's).
 #define SBX_RUNTIME_OBJECT(name, is_ours)                                            \
-  REX_FUNC_PROLOGUE();                                                               \
+  GUEST_FUNC_PROLOGUE();                                                             \
   if (!(is_ours)) {                                                                  \
-    /* reach: unused with native_audio_runtime (only from __imp__sub_825A4B68) */    \
-    __imp__##name(ctx, base);                                                        \
+    ::guest::NoNativeFunction(ctx, #name);                                           \
     return;                                                                          \
   }                                                                                  \
   Guest g(ctx, base);
 
-extern "C" REX_FUNC(sub_825A5DD8) {  // XACTEngine::Release
+extern "C" GUEST_FUNC(sub_825A5DD8) {  // XACTEngine::Release
   SBX_RUNTIME_OBJECT(sub_825A5DD8, game::IsEngine(ctx.r3.u32))
   ctx.r3.u64 = game::ReleaseEngine(g);
 }
 
-extern "C" REX_FUNC(sub_825A54D8) {  // XACTEngine::Initialize: r4 the parameters
+extern "C" GUEST_FUNC(sub_825A54D8) {  // XACTEngine::Initialize: r4 the parameters
   SBX_RUNTIME_OBJECT(sub_825A54D8, game::IsEngine(ctx.r3.u32))
   ctx.r3.s64 = game::InitializeEngine(At<game::EngineParameters>(ctx.r4.u32));
 }
 
 // XACTEngine::DoWork: nothing to do for SBX's engine (no notifications are
 // registered, and destroyed objects go at once).
-extern "C" REX_FUNC(sub_825A6E98) {
+extern "C" GUEST_FUNC(sub_825A6E98) {
   SBX_RUNTIME_OBJECT(sub_825A6E98, game::IsEngine(ctx.r3.u32))
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(sub_825A6098) {  // XACTEngine::CreateSoundBank
+extern "C" GUEST_FUNC(sub_825A6098) {  // XACTEngine::CreateSoundBank
   SBX_RUNTIME_OBJECT(sub_825A6098, game::IsEngine(ctx.r3.u32))
   ctx.r3.s64 = game::CreateSoundBank(g, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r8.u32));
 }
 
-extern "C" REX_FUNC(sub_825A61B0) {  // XACTEngine::CreateInMemoryWaveBank
+extern "C" GUEST_FUNC(sub_825A61B0) {  // XACTEngine::CreateInMemoryWaveBank
   SBX_RUNTIME_OBJECT(sub_825A61B0, game::IsEngine(ctx.r3.u32))
   ctx.r3.s64 = game::CreateWaveBank(g, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r8.u32));
 }
 
-extern "C" REX_FUNC(sub_825A5690) {  // XACTEngine::GetCategory: r4 the name
+extern "C" GUEST_FUNC(sub_825A5690) {  // XACTEngine::GetCategory: r4 the name
   SBX_RUNTIME_OBJECT(sub_825A5690, game::IsEngine(ctx.r3.u32))
   // As XACT: -1 sign-extended, an index (or 0xFFFF) as it is.
   ctx.r3.s64 = int32_t(game::runtime->CategoryIndex(At<const char>(ctx.r4.u32)));
 }
 
-extern "C" REX_FUNC(sub_825A5718) {  // XACTEngine::SetVolume: r4 the category, f1 the volume
+extern "C" GUEST_FUNC(sub_825A5718) {  // XACTEngine::SetVolume: r4 the category, f1 the volume
   SBX_RUNTIME_OBJECT(sub_825A5718, game::IsEngine(ctx.r3.u32))
   ctx.r3.s64 = game::runtime->SetCategoryVolume(uint16_t(ctx.r4.u32), float(ctx.f1.f64));
 }
 
-extern "C" REX_FUNC(sub_825A65C8) {  // XACTEngine::Pause: r4 the category, r5 pause
+extern "C" GUEST_FUNC(sub_825A65C8) {  // XACTEngine::Pause: r4 the category, r5 pause
   SBX_RUNTIME_OBJECT(sub_825A65C8, game::IsEngine(ctx.r3.u32))
   ctx.r3.s64 = game::runtime->PauseCategory(uint16_t(ctx.r4.u32), ctx.r5.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_825B21A8) {  // XACTWaveBank::Destroy (in-memory wave banks)
+extern "C" GUEST_FUNC(sub_825B21A8) {  // XACTWaveBank::Destroy (in-memory wave banks)
   SBX_RUNTIME_OBJECT(sub_825B21A8, game::IsWaveBank(ctx.r3.u32))
   game::DestroyWaveBank(g, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(sub_825AC408) {  // XACTSoundBank::GetCueIndex: r4 the name
+extern "C" GUEST_FUNC(sub_825AC408) {  // XACTSoundBank::GetCueIndex: r4 the name
   SBX_RUNTIME_OBJECT(sub_825AC408, game::IsSoundBank(ctx.r3.u32))
   ctx.r3.u64 = game::runtime->CueIndex(ctx.r3.u32, At<const char>(ctx.r4.u32));
 }
 
 // XACTSoundBank::Prepare: r4 the cue index, r6 the cue out.
-extern "C" REX_FUNC(sub_825ABF90) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_825ABF90) {
+  GUEST_FUNC_PROLOGUE();
   const uint32_t bank = ctx.r3.u32, index = ctx.r4.u32 & 0xFFFF, out = ctx.r6.u32;
   Guest g(ctx, base);
   const bool ours = game::IsSoundBank(bank);
   if (ours) {
     ctx.r3.s64 = game::PrepareCue(g, bank, uint16_t(index), At<u32_be>(out));
   } else {
-    // reach: unused with native_audio_runtime (only from __imp__sub_825A4B68)
-    __imp__sub_825ABF90(ctx, base);
+    ::guest::NoNativeFunction(ctx, "sub_825ABF90");
   }
   if (game::LoggingCues()) {
     const int32_t result = ctx.r3.s32;
@@ -554,46 +549,45 @@ extern "C" REX_FUNC(sub_825ABF90) {
   }
 }
 
-extern "C" REX_FUNC(sub_825ABED0) {  // XACTSoundBank::Destroy
+extern "C" GUEST_FUNC(sub_825ABED0) {  // XACTSoundBank::Destroy
   SBX_RUNTIME_OBJECT(sub_825ABED0, game::IsSoundBank(ctx.r3.u32))
   game::DestroySoundBank(g, ctx.r3.u32);
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(sub_825AC3B8) {  // XACTSoundBank::GetState: r4 the state out
+extern "C" GUEST_FUNC(sub_825AC3B8) {  // XACTSoundBank::GetState: r4 the state out
   SBX_RUNTIME_OBJECT(sub_825AC3B8, game::IsSoundBank(ctx.r3.u32))
   *At<u32_be>(ctx.r4.u32) = game::runtime->SoundBankState(ctx.r3.u32);
   ctx.r3.u64 = 0;
 }
 
-// The cue calls: SBX's runtime for SBX's cues, else XACT's; logged with
-// --log_cues either way.
+// The cue calls: SBX's runtime for SBX's cues (any other logs and stops);
+// logged with --log_cues.
 #define SBX_CUE_CALL(name, ours_body)                                                \
-  REX_FUNC_PROLOGUE();                                                               \
+  GUEST_FUNC_PROLOGUE();                                                             \
   const uint32_t cue = ctx.r3.u32;                                                   \
   if (game::IsCue(cue)) {                                                            \
     Guest g(ctx, base);                                                              \
     ours_body;                                                                       \
   } else {                                                                           \
-    /* reach: unused with native_audio_runtime (only from __imp__sub_825A4B68) */    \
-    __imp__##name(ctx, base);                                                        \
+    ::guest::NoNativeFunction(ctx, #name);                                           \
   }
 
-extern "C" REX_FUNC(sub_825AA098) {  // XACTCue::Play
+extern "C" GUEST_FUNC(sub_825AA098) {  // XACTCue::Play
   SBX_CUE_CALL(sub_825AA098, ctx.r3.s64 = game::runtime->Play(cue))
   if (game::LoggingCues()) {
     game::LogCall("play", cue, ctx.r3.s32);
   }
 }
 
-extern "C" REX_FUNC(sub_825AA140) {  // XACTCue::Stop: r4 the flags (1 immediately)
+extern "C" GUEST_FUNC(sub_825AA140) {  // XACTCue::Stop: r4 the flags (1 immediately)
   SBX_CUE_CALL(sub_825AA140, ctx.r3.s64 = game::runtime->Stop(cue, ctx.r4.u32))
   if (game::LoggingCues()) {
     game::LogCall("stop", cue, ctx.r3.s32);
   }
 }
 
-extern "C" REX_FUNC(sub_825AA350) {  // XACTCue::GetState: r4 the state out
+extern "C" GUEST_FUNC(sub_825AA350) {  // XACTCue::GetState: r4 the state out
   const uint32_t out = ctx.r4.u32;
   SBX_CUE_CALL(sub_825AA350, (*At<u32_be>(out) = game::runtime->State(cue), ctx.r3.u64 = 0))
   if (game::LoggingCues() && out != 0) {
@@ -601,7 +595,7 @@ extern "C" REX_FUNC(sub_825AA350) {  // XACTCue::GetState: r4 the state out
   }
 }
 
-extern "C" REX_FUNC(sub_825AA038) {  // XACTCue::Destroy
+extern "C" GUEST_FUNC(sub_825AA038) {  // XACTCue::Destroy
   SBX_CUE_CALL(sub_825AA038, (game::DestroyCue(g, cue), ctx.r3.u64 = 0))
   if (game::LoggingCues()) {
     game::LogCall("destroy", cue, ctx.r3.s32);
@@ -609,7 +603,7 @@ extern "C" REX_FUNC(sub_825AA038) {  // XACTCue::Destroy
   }
 }
 
-extern "C" REX_FUNC(sub_825AAF28) {  // XACTCue's properties (slot 15): r4 the record
+extern "C" GUEST_FUNC(sub_825AAF28) {  // XACTCue's properties (slot 15): r4 the record
   SBX_RUNTIME_OBJECT(sub_825AAF28, game::IsCue(ctx.r3.u32))
   game::WriteProperties(At<game::CuePropertiesRecord>(ctx.r4.u32),
                         game::runtime->Properties(ctx.r3.u32));

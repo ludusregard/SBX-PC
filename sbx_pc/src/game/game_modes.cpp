@@ -1,4 +1,4 @@
-// The game modes (--native_game_modes): the message state machines, the
+// The game modes: the message state machines, the
 // modes' and race mode members' constructors and destructors, the race
 // overlays' machine, Modes::Tick and GameMessages::Dispatch.
 //
@@ -8,18 +8,27 @@
 #include "game/memory.h"
 #include "game/sound_layer.h"
 #include "game/game_modes.h"
+#include "game/memory.h"
 #include "game/mode_tick.h"
 #include "game/model.h"
 #include "game/race_camera.h"
 #include "game/race_overlays.h"
 #include "game/race_scene.h"
+#include "game/race_sounds.h"
 #include "game/race_states.h"
 #include "game/race_world.h"
 #include "base/log.h"
 #include "base/settings.h"
-#include "hooks/native_calls.h"
+#include "game/system_events.h"
+#include "game/type67_screens.h"
+#include "game/type8_mode.h"
+#include "game/xapi.h"
+#include "hooks/custom_music.h"
+#include "game/race_hud_machine.h"
+#include "game/type8_mode.h"
+#include "hooks/title_screen.h"
+#include "subtick/input.h"
 
-SBX_SETTING_BOOL(native_game_modes, true, "Overrides", "Menus and UI", "Game mode state machines.");
 
 namespace {
 using game::Buffer28Reset;
@@ -67,7 +76,6 @@ constexpr uint32_t kMember56896Vtable = 0x82006AD4;
 constexpr uint32_t kMember67760Vtable = 0x820092F8;
 constexpr uint32_t kBuffer28Vtable = 0x820092D0;
 
-bool On() { return SBX_GET(native_game_modes); }
 
 // --- The state machines ---
 
@@ -155,7 +163,7 @@ void ConstructObject384(game::GameObject384* object) {
 void FreeBuffer(Guest& g, Buffer28* buffer) {
   constexpr uint32_t kMemRelease = 0x8000;
   if (buffer->block != 0) {
-    g.Call(sub_82292D70, buffer->block, 0u, kMemRelease);  // VirtualFree
+    game::memory::FreeVirtual(g, buffer->block, 0u, kMemRelease);  // VirtualFree
     buffer->block = 0;
   }
 }
@@ -343,7 +351,7 @@ void DestroyRaceModeMember(Guest& g, RaceModeMember* member) {
 
 void DestroyRaceMode(Guest& g, RaceMode* race) {
   SetVtables(&race->mode, kRaceModeVtable, kRaceModeVtable2);
-  g.Call(sub_8215C120, race->overlays.overlays);  // RaceOverlays::Destroy
+  game::RaceOverlaysDestroy(g, race->overlays.overlays);  // RaceOverlays::Destroy
   DestroyRaceModeMember(g, &race->member);
   SetVtables(&race->mode, kModeVtable, kModeMember2Vtable);
 }
@@ -439,14 +447,14 @@ void InitRaceMode(Guest& g, RaceMode* race) {
                   AddressOf(race), uint32_t(race->member.machine.count));
   }
   race->initialized = 1;
-  g.Call(sub_8214FE68, &race->course_setup);
+  game::CourseSetupInit(g, &race->course_setup);
   game::race_flow::Init(g, &race->race_flow);
   game::RaceWorldInit(g, &race->world);
   game::camera_modes::InitDirectorStates(g, &race->member);
   game::race_states::Init(g, &race->states);
   game::race_scene::InitMachine(g, &race->scene_machine);
-  g.Call(sub_8216C590, &race->machine_128648);
-  g.Call(sub_82175238, &race->machine_138268);
+  RaceHudMachineInit(g, reinterpret_cast<game::RaceHudMachine*>(&race->machine_128648));
+  game::RaceSoundsInit(g, At<game::RaceSounds>(AddressOf(&race->machine_138268)));
   game::InitRaceOverlaysMachine(g, &race->overlays);
   MessageDispatcher* dispatcher = race->mode.dispatcher();
   game::AddMessageHandler(dispatcher, &race->course_setup);
@@ -458,7 +466,7 @@ void InitRaceMode(Guest& g, RaceMode* race) {
   game::AddMessageHandler(dispatcher, &race->machine_128648);
   game::AddMessageHandler(dispatcher, &race->machine_138268);
   game::AddMessageHandler(dispatcher, &race->overlays.machine);
-  g.Call(sub_82245470, 1, 0, -1);
+  game::LoadingScreenShow(g, 1, 0, -1);
   game::SetNextModeDelegate(&race->mode);
 }
 
@@ -478,11 +486,14 @@ void ConstructBootMode(game::BootMode* mode) {
 }
 
 void ConstructModeType8Member(Guest& g, game::ModeType8Member* member) {
-  g.Call(sub_8223B680, member);
+  Type8Screen0Construct(g, At<game::Type8Screen0>(guest::AddressOf(member)));
   game::ConstructScreenMachine(g, &member->screen_9792);
-  g.Call(sub_8223D480, member->unknown_19544);
-  g.Call(sub_8223C2F8, member->unknown_30912);
-  g.Call(sub_82236B50, member->unknown_42740);
+  game::Type8ListScreenConstruct(g,
+                                 guest::At<game::Type8ListScreen>(guest::AddressOf(member->unknown_19544)));
+  game::Type8ColorListScreenConstruct(g,
+                                      guest::At<game::Type8ColorListScreen>(guest::AddressOf(member->unknown_30912)));
+  game::Type8PanelScreenConstruct(g,
+                                  guest::At<game::Type8PanelScreen>(guest::AddressOf(member->unknown_42740)));
   game::ConstructScreenMachine(g, &member->screen_57992);
   game::ConstructScreenMachine(g, &member->screen_67632);
   game::ConstructScreenMachine(g, &member->screen_77272);
@@ -491,12 +502,15 @@ void ConstructModeType8Member(Guest& g, game::ModeType8Member* member) {
 }
 
 void DestroyModeType8Member(Guest& g, game::ModeType8Member* member) {
-  g.Call(sub_822367C8, member->unknown_42740);
-  g.Call(sub_82250B28, member->unknown_41952);
-  g.Call(sub_82252B10, member->unknown_30912);
-  g.Call(sub_82251D50, member->unknown_30388);
-  g.Call(sub_82254F90, member->unknown_19544);
-  g.Call(sub_8223A290, member);
+  game::Type8PanelScreenDestroy(g,
+                                guest::At<game::Type8PanelScreen>(guest::AddressOf(member->unknown_42740)));
+  DestroyColorListPart(g, reinterpret_cast<game::Type8ColorListPart*>(member->unknown_41952));
+  game::ColorListScreenDestroy(g,
+                               guest::At<game::ColorListScreen>(guest::AddressOf(member->unknown_30912)));
+  DestroyListPart(g, reinterpret_cast<game::Type8ListPart*>(member->unknown_30388));
+  game::Type8ListBaseDestroy(g,
+                             guest::At<game::Type8ListBase>(guest::AddressOf(member->unknown_19544)));
+  Type8Screen0Destruct(g, At<game::Type8Screen0>(guest::AddressOf(member)));
 }
 
 void ConstructModeType8(Guest& g, game::ModeType8* mode) {
@@ -538,7 +552,7 @@ uint32_t CreateMode(Guest& g, uint32_t type) {
     return 0;
   }
   const Kind& kind = kinds[type - 1];
-  const uint32_t mode = g.Call(sub_8258C000, kind.bytes);  // operator new
+  const uint32_t mode = game::memory::OperatorNew(g, kind.bytes);  // operator new
   if (mode == 0) {
     return 0;
   }
@@ -581,7 +595,8 @@ void DispatchMessages(Guest& g, MessageDispatcher* dispatcher) {
     for (uint32_t i = 0; i < dispatcher->handler_count; i++) {
       // StateTable::Handle (wrapped: title_screen.cpp)
       Handler* handler =
-          At<Handler>(g.Call(sub_82106410, uint32_t(dispatcher->handlers[i]), message));
+          At<Handler>(hooks::StateTableHandle(g, uint32_t(dispatcher->handlers[i]),
+                                              guest::AddressOf(message)));
       g.CallVirtual(At<void>(handler->target), 0, dispatcher);
     }
   }
@@ -624,7 +639,7 @@ void TickModes(Guest& g, Modes* modes, uint32_t layer) {
   Global(kPlayFrames) += 1;
 
   if (modes->mode == nullptr) {
-    g.Call(sub_822927E0, memory_status);  // GlobalMemoryStatus
+    game::xapi::MemoryStatusOf(g, At<game::MemoryStatus>(memory_status));  // GlobalMemoryStatus
     modes->mode = At<Mode>(CreateMode(g, Global(kModeType)));
     game::ModesSetChecks(g, int32_t(Global(kModeType)));
     game::SetSceneTargetMode(uint32_t(Global(kModeType)));
@@ -639,18 +654,17 @@ void TickModes(Guest& g, Modes* modes, uint32_t layer) {
     u32_be* bank = At<u32_be>(frame.Local(88));
     *flag = 0;
     *bank = 1;
-    guest::ReturnAddress from(g, kMenuMusicLoadReturn);
-    g.Call(sub_82106540, bank, kBankNames, flag);  // Bgm::Load
+    custom_music::LoadBgm(g, AddressOf(bank), kBankNames, AddressOf(flag),
+                          kMenuMusicLoadReturn);  // Bgm::Load
     Global(kMenuMusicLoaded) = 1;
   }
 
   {
     guest::ReturnAddress from(g, kMapperUpdateReturn);
-    g.Call(sub_8210B140, uint32_t(Global(kActionMappers)));  // ActionMappers::Update
+    subtick::UpdateActionMappers(g, uint32_t(Global(kActionMappers)));  // ActionMappers::Update
   }
-  const uint32_t type = Global(kModeType);
   Global(kFrameCountdown) -= 1;
-  g.Call(sub_8214C8D0, type);
+  game::system_events::NetworkUpdate(g);  // Network::Update (the mode type unused)
   game::SignInWatchUpdate(g, modes->mode.address);
   game::FlipBillboardRing();
 
@@ -670,7 +684,7 @@ void TickModes(Guest& g, Modes* modes, uint32_t layer) {
     modes->mode = nullptr;
     game::SignInWatchOnModeChange(g);
     game::ActionMappersSetBlocked(0);
-    g.Call(sub_822927E0, memory_status);
+    game::xapi::MemoryStatusOf(g, At<game::MemoryStatus>(memory_status));
   }
 
   const bool front_end = IsFrontEndMode(int32_t(Global(kModeType)));
@@ -770,11 +784,7 @@ void game::ConstructModes(Modes* modes, uint32_t owner) {
 }
 
 #define SBX_GAME_MODES_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 namespace game {
@@ -790,55 +800,55 @@ void Buffer28Reset(Guest& g, Buffer28* buffer) {
 }  // namespace game
 
 // Modes::Modes: r4 the owner.
-extern "C" REX_FUNC(sub_82106980) {
+extern "C" GUEST_FUNC(sub_82106980) {
   SBX_GAME_MODES_FALLBACK(sub_82106980)
   game::ConstructModes(At<game::Modes>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // StateKey::Equals
-extern "C" REX_FUNC(sub_821061D0) {
+extern "C" GUEST_FUNC(sub_821061D0) {
   SBX_GAME_MODES_FALLBACK(sub_821061D0)
   ctx.r3.u64 = *At<StateKey>(ctx.r3.u32) == *At<StateKey>(ctx.r4.u32);
 }
 
 // StateTable::IndexOf
-extern "C" REX_FUNC(sub_82106230) {
+extern "C" GUEST_FUNC(sub_82106230) {
   SBX_GAME_MODES_FALLBACK(sub_82106230)
   ctx.r3.s64 = IndexOf(At<StateTable>(ctx.r3.u32), *At<StateKey>(ctx.r4.u32));
 }
 
 // StateTable::Add: r4 the key, r5 the handler.
-extern "C" REX_FUNC(sub_821062E8) {
+extern "C" GUEST_FUNC(sub_821062E8) {
   SBX_GAME_MODES_FALLBACK(sub_821062E8)
   Add(At<StateTable>(ctx.r3.u32), *At<StateKey>(ctx.r4.u32), *At<Handler>(ctx.r5.u32));
 }
 
 // StateTable::Find: r4 the key.
-extern "C" REX_FUNC(sub_82106380) {
+extern "C" GUEST_FUNC(sub_82106380) {
   SBX_GAME_MODES_FALLBACK(sub_82106380)
   ctx.r3.u64 = AddressOf(Find(At<StateTable>(ctx.r3.u32), *At<StateKey>(ctx.r4.u32)));
 }
 
 // StateTable::StateTable
-extern "C" REX_FUNC(sub_82107230) {
+extern "C" GUEST_FUNC(sub_82107230) {
   SBX_GAME_MODES_FALLBACK(sub_82107230)
   ConstructStateTable(At<StateTable>(ctx.r3.u32));
 }
 
 // Mode::Mode
-extern "C" REX_FUNC(sub_82106D98) {
+extern "C" GUEST_FUNC(sub_82106D98) {
   SBX_GAME_MODES_FALLBACK(sub_82106D98)
   ConstructMode(At<game::Mode>(ctx.r3.u32));
 }
 
 // RaceOverlaysMachine::Init
-extern "C" REX_FUNC(sub_8215C618) {
+extern "C" GUEST_FUNC(sub_8215C618) {
   SBX_GAME_MODES_FALLBACK(sub_8215C618)
   game::InitRaceOverlaysMachine(g, At<RaceOverlaysMachine>(ctx.r3.u32));
 }
 
 // RaceOverlaysMachine's flag setters.
-extern "C" REX_FUNC(sub_8215BCB8) {  // RaceOverlaysMachine::SetFlags
+extern "C" GUEST_FUNC(sub_8215BCB8) {  // RaceOverlaysMachine::SetFlags
   SBX_GAME_MODES_FALLBACK(sub_8215BCB8)
   EachOverlay(At<RaceOverlaysMachine>(ctx.r3.u32), [](game::CarOverlays* overlay) {
     overlay->unknown_772 = 1;
@@ -846,7 +856,7 @@ extern "C" REX_FUNC(sub_8215BCB8) {  // RaceOverlaysMachine::SetFlags
   });
 }
 
-extern "C" REX_FUNC(sub_8215BDA0) {  // RaceOverlaysMachine::ClearFlags
+extern "C" GUEST_FUNC(sub_8215BDA0) {  // RaceOverlaysMachine::ClearFlags
   SBX_GAME_MODES_FALLBACK(sub_8215BDA0)
   EachOverlay(At<RaceOverlaysMachine>(ctx.r3.u32), [](game::CarOverlays* overlay) {
     overlay->unknown_772 = 0;
@@ -855,7 +865,7 @@ extern "C" REX_FUNC(sub_8215BDA0) {  // RaceOverlaysMachine::ClearFlags
   });
 }
 
-extern "C" REX_FUNC(sub_8215BCF0) {  // RaceOverlaysMachine::SetFlag820
+extern "C" GUEST_FUNC(sub_8215BCF0) {  // RaceOverlaysMachine::SetFlag820
   SBX_GAME_MODES_FALLBACK(sub_8215BCF0)
   EachOverlay(At<RaceOverlaysMachine>(ctx.r3.u32), [](game::CarOverlays* overlay) {
     overlay->unknown_772 = 1;
@@ -864,7 +874,7 @@ extern "C" REX_FUNC(sub_8215BCF0) {  // RaceOverlaysMachine::SetFlag820
 }
 
 // RaceOverlaysMachine::ResetOverlays: slot 3 is the overlay's Reset.
-extern "C" REX_FUNC(sub_8215BD30) {
+extern "C" GUEST_FUNC(sub_8215BD30) {
   SBX_GAME_MODES_FALLBACK(sub_8215BD30)
   EachOverlay(At<RaceOverlaysMachine>(ctx.r3.u32), [&](game::CarOverlays* overlay) {
     g.CallVirtual(overlay, 3);
@@ -872,16 +882,8 @@ extern "C" REX_FUNC(sub_8215BD30) {
   });
 }
 
-// StateTable::Handle (sub_82106410): r4 the message. Called from
-// title_screen.cpp's override.
-void hooks::NativeGameModes_Handle(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82106410(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  StateTable* machine = At<StateTable>(ctx.r3.u32);
-  const game::Message* message = At<game::Message>(ctx.r4.u32);
+// StateTable::Handle (sub_82106410). Called from title_screen.cpp's wrapper.
+Handler* game::StateTableHandleMessage(StateTable* machine, const Message* message) {
   StateKey key;
   key.words[1] = message->id;
   key.words[2] = message->arguments[0];
@@ -891,45 +893,33 @@ void hooks::NativeGameModes_Handle(PPCContext& ctx, uint8_t* base) {
   if (handler->next_state != 0) {
     machine->state = handler->next_state;
   }
-  ctx.r3.u64 = AddressOf(handler);
+  return handler;
 }
 
-// GameMessages::Dispatch (sub_82106478): called from subtick's override
+// GameMessages::Dispatch (sub_82106478): called from subtick's wrapper
 // (game_messages.cpp) when it doesn't run its own.
-void hooks::NativeGameModes_Dispatch(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82106478(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  DispatchMessages(g, At<game::MessageDispatcher>(ctx.r3.u32));
+void game::GameMessagesDispatch(Guest& g, MessageDispatcher* dispatcher) {
+  DispatchMessages(g, dispatcher);
 }
 
-// Modes::Tick (sub_82107A38, state slot 10): r4 the layer. Called from
-// subtick's override (per_frame_logic.cpp).
-void hooks::NativeGameModes_Tick(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82107A38(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  TickModes(g, At<game::Modes>(ctx.r3.u32), ctx.r4.u32);
-}
+// Modes::Tick (sub_82107A38, state slot 10). Called from subtick's wrapper
+// (per_frame_logic.cpp).
+void game::ModesTick(Guest& g, Modes* modes, uint32_t layer) { TickModes(g, modes, layer); }
 
 // XPRHolder::XPRHolder
-extern "C" REX_FUNC(sub_82106928) {
+extern "C" GUEST_FUNC(sub_82106928) {
   SBX_GAME_MODES_FALLBACK(sub_82106928)
   ConstructXPRHolder(At<game::XPRHolder>(ctx.r3.u32));
 }
 
 // Member13360::~Member13360
-extern "C" REX_FUNC(sub_82106B78) {
+extern "C" GUEST_FUNC(sub_82106B78) {
   SBX_GAME_MODES_FALLBACK(sub_82106B78)
   DestroyMember13360(g, At<game::Member13360>(ctx.r3.u32));
 }
 
 // Member56896::Member56896
-extern "C" REX_FUNC(sub_82106BC8) {
+extern "C" GUEST_FUNC(sub_82106BC8) {
   SBX_GAME_MODES_FALLBACK(sub_82106BC8)
   game::Member56896* member = At<game::Member56896>(ctx.r3.u32);
   ConstructMember56896(member);
@@ -937,13 +927,13 @@ extern "C" REX_FUNC(sub_82106BC8) {
 }
 
 // RaceModeMember::~RaceModeMember
-extern "C" REX_FUNC(sub_82106C68) {
+extern "C" GUEST_FUNC(sub_82106C68) {
   SBX_GAME_MODES_FALLBACK(sub_82106C68)
   DestroyRaceModeMember(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // RaceModeMember::RaceModeMember
-extern "C" REX_FUNC(sub_82107290) {
+extern "C" GUEST_FUNC(sub_82107290) {
   SBX_GAME_MODES_FALLBACK(sub_82107290)
   RaceModeMember* member = At<RaceModeMember>(ctx.r3.u32);
   ConstructRaceModeMember(g, member);
@@ -951,17 +941,17 @@ extern "C" REX_FUNC(sub_82107290) {
 }
 
 // BootMode::BootMode
-extern "C" REX_FUNC(sub_82106DF8) {
+extern "C" GUEST_FUNC(sub_82106DF8) {
   SBX_GAME_MODES_FALLBACK(sub_82106DF8)
   ConstructBootMode(At<game::BootMode>(ctx.r3.u32));
 }
 
 // The 852-byte modes' constructors: the garage (2), title (4), parking area (5), 12, 9
 // and 10.
-#define SBX_MODE852_CONSTRUCTOR(address, vtable, vtable2)                        \
-  extern "C" REX_FUNC(sub_##address) {                                         \
+#define SBX_MODE852_CONSTRUCTOR(address, vtable, vtable2)                      \
+  extern "C" GUEST_FUNC(sub_##address) {                                       \
     SBX_GAME_MODES_FALLBACK(sub_##address)                                     \
-    ConstructMode852(At<game::Mode852>(ctx.r3.u32), vtable, vtable2, false); \
+    ConstructMode852(At<game::Mode852>(ctx.r3.u32), vtable, vtable2, false);   \
   }
 SBX_MODE852_CONSTRUCTOR(82106F30, kGarageModeVtable, kGarageModeVtable2)
 SBX_MODE852_CONSTRUCTOR(82106FB0, kTitleModeVtable, kTitleModeVtable2)
@@ -972,7 +962,7 @@ SBX_MODE852_CONSTRUCTOR(821071B0, kMode10Vtable, kMode10Vtable2)
 #undef SBX_MODE852_CONSTRUCTOR
 
 // MachineMember::MachineMember
-extern "C" REX_FUNC(sub_82108280) {
+extern "C" GUEST_FUNC(sub_82108280) {
   SBX_GAME_MODES_FALLBACK(sub_82108280)
   StateTable* machine = At<StateTable>(ctx.r3.u32);
   ConstructStateTable(machine);
@@ -982,20 +972,20 @@ extern "C" REX_FUNC(sub_82108280) {
 }
 
 // Buffer28::~Buffer28 and Buffer28::Reset
-extern "C" REX_FUNC(sub_82150C90) {
+extern "C" GUEST_FUNC(sub_82150C90) {
   SBX_GAME_MODES_FALLBACK(sub_82150C90)
   Buffer28* buffer = At<Buffer28>(ctx.r3.u32);
   buffer->vtable = kBuffer28Vtable;
   FreeBuffer(g, buffer);
 }
 
-extern "C" REX_FUNC(sub_82150CA0) {
+extern "C" GUEST_FUNC(sub_82150CA0) {
   SBX_GAME_MODES_FALLBACK(sub_82150CA0)
   Buffer28Reset(g, At<Buffer28>(ctx.r3.u32));
 }
 
 // Member13360::Member13360
-extern "C" REX_FUNC(sub_82153110) {
+extern "C" GUEST_FUNC(sub_82153110) {
   SBX_GAME_MODES_FALLBACK(sub_82153110)
   game::Member13360* member = At<game::Member13360>(ctx.r3.u32);
   ConstructMember13360(g, member);
@@ -1003,13 +993,13 @@ extern "C" REX_FUNC(sub_82153110) {
 }
 
 // Member67760::Member67760
-extern "C" REX_FUNC(sub_82153D78) {
+extern "C" GUEST_FUNC(sub_82153D78) {
   SBX_GAME_MODES_FALLBACK(sub_82153D78)
   ConstructMember67760(At<game::Member67760>(ctx.r3.u32));
 }
 
 // Transition::Assign: r4 the source.
-extern "C" REX_FUNC(sub_82106170) {
+extern "C" GUEST_FUNC(sub_82106170) {
   SBX_GAME_MODES_FALLBACK(sub_82106170)
   StateEntry* to = At<StateEntry>(ctx.r3.u32);
   const StateEntry* from = At<StateEntry>(ctx.r4.u32);
@@ -1018,7 +1008,7 @@ extern "C" REX_FUNC(sub_82106170) {
 }
 
 // Transition::Make: r4 the key, r5 the handler.
-extern "C" REX_FUNC(sub_82106290) {
+extern "C" GUEST_FUNC(sub_82106290) {
   SBX_GAME_MODES_FALLBACK(sub_82106290)
   StateEntry* to = At<StateEntry>(ctx.r3.u32);
   to->key = *At<StateKey>(ctx.r4.u32);
@@ -1026,41 +1016,41 @@ extern "C" REX_FUNC(sub_82106290) {
 }
 
 // Mode::Create: r4 the type.
-extern "C" REX_FUNC(sub_821078D0) {
+extern "C" GUEST_FUNC(sub_821078D0) {
   SBX_GAME_MODES_FALLBACK(sub_821078D0)
   ctx.r3.u64 = CreateMode(g, ctx.r4.u32);
 }
 
 // The modes' constructors.
-extern "C" REX_FUNC(sub_821074E0) {  // RaceMode::RaceMode
+extern "C" GUEST_FUNC(sub_821074E0) {  // RaceMode::RaceMode
   SBX_GAME_MODES_FALLBACK(sub_821074E0)
   RaceMode* race = At<RaceMode>(ctx.r3.u32);
   ConstructRaceMode(g, race);
   ctx.r3.u64 = AddressOf(race);
 }
 
-extern "C" REX_FUNC(sub_822342E8) {  // ModeType6::ModeType6
+extern "C" GUEST_FUNC(sub_822342E8) {  // ModeType6::ModeType6
   SBX_GAME_MODES_FALLBACK(sub_822342E8)
   game::Mode852* mode = At<game::Mode852>(ctx.r3.u32);
   ConstructMode852(mode, kMode6Vtable, kMode6Vtable2, true);
   ctx.r3.u64 = AddressOf(mode);
 }
 
-extern "C" REX_FUNC(sub_82243E90) {  // ModeType7::ModeType7
+extern "C" GUEST_FUNC(sub_82243E90) {  // ModeType7::ModeType7
   SBX_GAME_MODES_FALLBACK(sub_82243E90)
   game::Mode852* mode = At<game::Mode852>(ctx.r3.u32);
   ConstructMode852(mode, kMode7Vtable, kMode7Vtable2, false);
   ctx.r3.u64 = AddressOf(mode);
 }
 
-extern "C" REX_FUNC(sub_82107798) {  // ModeType8::ModeType8
+extern "C" GUEST_FUNC(sub_82107798) {  // ModeType8::ModeType8
   SBX_GAME_MODES_FALLBACK(sub_82107798)
   game::ModeType8* mode = At<game::ModeType8>(ctx.r3.u32);
   ConstructModeType8(g, mode);
   ctx.r3.u64 = AddressOf(mode);
 }
 
-extern "C" REX_FUNC(sub_82107708) {  // ModeType8Member::ModeType8Member
+extern "C" GUEST_FUNC(sub_82107708) {  // ModeType8Member::ModeType8Member
   SBX_GAME_MODES_FALLBACK(sub_82107708)
   game::ModeType8Member* member = At<game::ModeType8Member>(ctx.r3.u32);
   ConstructModeType8Member(g, member);
@@ -1068,44 +1058,44 @@ extern "C" REX_FUNC(sub_82107708) {  // ModeType8Member::ModeType8Member
 }
 
 // The destructors.
-extern "C" REX_FUNC(sub_82107640) {  // RaceMode::~RaceMode
+extern "C" GUEST_FUNC(sub_82107640) {  // RaceMode::~RaceMode
   SBX_GAME_MODES_FALLBACK(sub_82107640)
   DestroyRaceMode(g, At<RaceMode>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82107820) {  // ModeType8::~ModeType8
+extern "C" GUEST_FUNC(sub_82107820) {  // ModeType8::~ModeType8
   SBX_GAME_MODES_FALLBACK(sub_82107820)
   DestroyModeType8(g, At<game::ModeType8>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82106D28) {  // ModeType8Member::~ModeType8Member
+extern "C" GUEST_FUNC(sub_82106D28) {  // ModeType8Member::~ModeType8Member
   SBX_GAME_MODES_FALLBACK(sub_82106D28)
   DestroyModeType8Member(g, At<game::ModeType8Member>(ctx.r3.u32));
 }
 
 // The deleting destructors: r4 bit 0 to free.
-extern "C" REX_FUNC(sub_821076B8) {  // RaceMode
+extern "C" GUEST_FUNC(sub_821076B8) {  // RaceMode
   SBX_GAME_MODES_FALLBACK(sub_821076B8)
   const uint32_t race = ctx.r3.u32, flags = ctx.r4.u32;
   DestroyRaceMode(g, At<RaceMode>(race));
   ctx.r3.u64 = DeleteIfFlagged(g, race, flags);
 }
 
-extern "C" REX_FUNC(sub_82106CD8) {  // RaceModeMember
+extern "C" GUEST_FUNC(sub_82106CD8) {  // RaceModeMember
   SBX_GAME_MODES_FALLBACK(sub_82106CD8)
   const uint32_t member = ctx.r3.u32, flags = ctx.r4.u32;
   DestroyRaceModeMember(g, At<RaceModeMember>(member));
   ctx.r3.u64 = DeleteIfFlagged(g, member, flags);
 }
 
-extern "C" REX_FUNC(sub_82107880) {  // ModeType8
+extern "C" GUEST_FUNC(sub_82107880) {  // ModeType8
   SBX_GAME_MODES_FALLBACK(sub_82107880)
   const uint32_t mode = ctx.r3.u32, flags = ctx.r4.u32;
   DestroyModeType8(g, At<game::ModeType8>(mode));
   ctx.r3.u64 = DeleteIfFlagged(g, mode, flags);
 }
 
-extern "C" REX_FUNC(sub_82243F28) {  // Mode (the base and the 852-byte modes)
+extern "C" GUEST_FUNC(sub_82243F28) {  // Mode (the base and the 852-byte modes)
   SBX_GAME_MODES_FALLBACK(sub_82243F28)
   const uint32_t mode = ctx.r3.u32, flags = ctx.r4.u32;
   SetVtables(At<Mode>(mode), kModeVtable, kModeMember2Vtable);
@@ -1113,7 +1103,7 @@ extern "C" REX_FUNC(sub_82243F28) {  // Mode (the base and the 852-byte modes)
 }
 
 // Mode::NoNextMode
-extern "C" REX_FUNC(sub_8222D748) {
+extern "C" GUEST_FUNC(sub_8222D748) {
   SBX_GAME_MODES_FALLBACK(sub_8222D748)
   game::NextMode* answer = At<game::NextMode>(ctx.r3.u32);
   answer->mode = 0;
@@ -1121,18 +1111,20 @@ extern "C" REX_FUNC(sub_8222D748) {
 }
 
 // RaceMode::Init (slot 0)
-extern "C" REX_FUNC(sub_821503B0) {
+extern "C" GUEST_FUNC(sub_821503B0) {
   SBX_GAME_MODES_FALLBACK(sub_821503B0)
   InitRaceMode(g, At<RaceMode>(ctx.r3.u32));
 }
 
 // Buffer28::Free: leaves r3 as the original does (0 with no block, else
 // VirtualFree's answer).
-extern "C" REX_FUNC(sub_821506B8) {
+void game::Buffer28Free(Guest& g, Buffer28* buffer) { FreeBuffer(g, buffer); }
+
+extern "C" GUEST_FUNC(sub_821506B8) {
   SBX_GAME_MODES_FALLBACK(sub_821506B8)
   Buffer28* buffer = At<Buffer28>(ctx.r3.u32);
   ctx.r3.u64 = buffer->block;
-  FreeBuffer(g, buffer);
+  game::Buffer28Free(g, buffer);
 }
 
 // BootMode::~BootMode (its machine's destructor is empty) and its deleting
@@ -1144,23 +1136,23 @@ void DestroyBootMode(Mode* mode) {
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_82106E80) {
+extern "C" GUEST_FUNC(sub_82106E80) {
   SBX_GAME_MODES_FALLBACK(sub_82106E80)
   DestroyBootMode(At<Mode>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82106EE0) {
+extern "C" GUEST_FUNC(sub_82106EE0) {
   SBX_GAME_MODES_FALLBACK(sub_82106EE0)
   const uint32_t mode = ctx.r3.u32;
   DestroyBootMode(At<Mode>(mode));
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, mode);  // operator delete
+    game::memory::OperatorDelete(g, mode);  // operator delete
   }
   ctx.r3.u64 = mode;
 }
 
 // StateTable::Restart (a transition's handler): back to state 1.
-extern "C" REX_FUNC(sub_8216AA30) {
+extern "C" GUEST_FUNC(sub_8216AA30) {
   SBX_GAME_MODES_FALLBACK(sub_8216AA30)
   At<game::StateTable>(ctx.r3.u32)->state = 1;
 }
@@ -1174,7 +1166,7 @@ namespace {
 // BGM_SYSTEM are the archive's 22970 + i and 22988 + i; any other name
 // gets SB_SYSTEM_SE's (22885, 22886). The two ids are handed over by
 // address, from the original's frame.
-void BgmLoad(Guest& g, uint32_t kind, uint32_t name, uint32_t flag) {
+uint32_t BgmLoad(Guest& g, uint32_t kind, uint32_t name, uint32_t flag) {
   constexpr uint32_t kSoundManager = 0x826B5960;  // Holds the sound manager.
   // The names in the order the game tries them (.rdata strings).
   static constexpr uint32_t kNames[] = {
@@ -1189,7 +1181,7 @@ void BgmLoad(Guest& g, uint32_t kind, uint32_t name, uint32_t flag) {
   guest::StackFrame frame(g.ctx, 288);
   int found = -1;
   for (int i = 0; i < int(std::size(kNames)); i++) {
-    if (int32_t(g.Call(sub_82293B78, name, kNames[i])) == 0) {  // lstrcmpA
+    if (game::LstrcmpA(g, name, kNames[i]) == 0) {  // lstrcmpA
       found = i;
       break;
     }
@@ -1207,19 +1199,14 @@ void BgmLoad(Guest& g, uint32_t kind, uint32_t name, uint32_t flag) {
     *At<u32_be>(sound_at) = kSystemSoundBank;
     *At<u32_be>(wave_at) = kSystemWaveBank;
   }
-  g.CallVirtual(At<void>(*At<u32_be>(kSoundManager)), game::AudioManagerSlots::kLoadBanks, kind, name, flag, wave_at,
-                sound_at);
+  return g.CallVirtual(At<void>(*At<u32_be>(kSoundManager)), game::AudioManagerSlots::kLoadBanks, kind, name, flag, wave_at,
+                       sound_at);
 }
 
 }  // namespace
 
-// Bgm::Load: r3 the music's kind word, r4 the bank's name, r5 a flag word,
-// all passed on. Called from custom music's wrapper, which may swap the name.
-void hooks::NativeGameModes_BgmLoad(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82106540(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  BgmLoad(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+// Bgm::Load: the music's kind word, the bank's name and a flag word, all
+// passed on. Called from custom music's wrapper, which may swap the name.
+uint32_t game::BgmLoadBanks(Guest& g, uint32_t kind, uint32_t name, uint32_t flag) {
+  return BgmLoad(g, kind, name, flag);
 }

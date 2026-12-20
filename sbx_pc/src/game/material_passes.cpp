@@ -1,17 +1,19 @@
 // Part model material counts, alpha setters, paint table lookups, block-set
-// tests, the shapes' textures and the HSV colors (--native_material_passes).
+// tests, the shapes' textures and the HSV colors.
 // The paints, the palette and culling are still recompiled.
 
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/material_passes.h"
+#include "game/car_registry.h"
 #include "game/model.h"
+#include "game/table_refs.h"
 #include "game/type12_mode.h"
+#include "renderer/buffers.h"
 
 #include <climits>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_material_passes, true, "Overrides", "Scene", "Part model materials.");
 
 namespace {
 
@@ -24,11 +26,8 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-constexpr uint32_t kPaintVectors = 0x825F19B0;  // Vectors, 4 columns a row.
-constexpr uint32_t kPaintColumns = 4;
 constexpr uint32_t kPasses = 2;
 
-bool On() { return SBX_GET(native_material_passes); }
 
 // PartModel::MaterialCount and MaterialAt for a pass.
 int32_t MaterialCount(void* model, uint32_t mesh, uint32_t pass) {
@@ -65,8 +64,21 @@ void PartModelSetPair1002Alpha(PartModel* model, uint32_t shape, float alpha) {
   SetAlpha(model, shape, alpha, true);
 }
 
+// The paint table's vector at a model block's row (PaintVectors) and a column.
 void PaintTableVector(Vector* out, uint32_t row, uint32_t column) {
-  *out = *guest::Element<Vector>(kPaintVectors, row * kPaintColumns + column);
+  *out = *guest::Element<Vector>(tables::kPaintVectors.Address(row), column);
+}
+
+uint32_t PaintRecordAt(uint32_t block) { return tables::kPaintRecords.Address(block); }
+
+bool IsBlockSetA(int32_t block) {
+  block = int32_t(ModelAssetBlock(uint32_t(block)));
+  return block == 1 || block == 26 || block == 28 || block == 33 || block == 36;
+}
+
+bool IsBlockSetB(int32_t block) {
+  block = int32_t(ModelAssetBlock(uint32_t(block)));
+  return block == 10 || block == 37;
 }
 
 // Every material of a shape (both groups) gets the texture as its first, by
@@ -149,66 +161,42 @@ void HsvToRgb8(uint8_t* rgb, const HsvColor* hsv) {
 }  // namespace game
 
 // TableVector
-extern "C" REX_FUNC(sub_820D3218) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D3218(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D3218) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::PaintTableVector(At<Vector>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // PartModel::SetTexture: r3 the part model, r4 the texture, r5 the shape (-1
 // all). r3 as the original leaves it.
-extern "C" REX_FUNC(sub_820D1420) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D1420(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D1420) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = game::PartModelSetTexture(At<game::PartModel>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
 // Color::HsvToRgb8: r3 the three bytes, r4 the color.
-extern "C" REX_FUNC(sub_820C95A8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820C95A8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820C95A8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::HsvToRgb8(At<uint8_t>(ctx.r3.u32), At<game::HsvColor>(ctx.r4.u32));
 }
 
 // IsBlockSetA: 1 for 1, 26, 28, 33 and 36.
-extern "C" REX_FUNC(sub_820D3248) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D3248(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D3248) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.u64 = game::IsBlockSetA(ctx.r3.s32) ? 1 : 0;
 }
 
 // IsBlockSetB: 1 for 10 and 37.
-extern "C" REX_FUNC(sub_820D3280) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D3280(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D3280) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.u64 = game::IsBlockSetB(ctx.r3.s32) ? 1 : 0;
 }
 
 // RecordAt
-extern "C" REX_FUNC(sub_820D3370) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D3370(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D3370) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.u64 = game::PaintRecordAt(ctx.r3.u32);
 }
 
@@ -286,7 +274,7 @@ void PartModelSetMaterials(Guest& g, PartModel* part, const uint64_t words[7], M
         continue;
       }
       // memcpy: the tail into this frame for the field setter.
-      g.Call(sub_8258CB90, frame.Local(88), AddressOf(args->stack_tail) + 8, 24u);
+      renderer::Memcpy(g, frame.Local(88), AddressOf(args->stack_tail) + 8, 24u);
       std::memcpy(reinterpret_cast<uint8_t*>(&change.vectors[2]) + 8, tail, 24);
       SetMaterialFields(material, flags, change);
     }
@@ -469,7 +457,7 @@ void PartModelSetPaint(Guest& g, PartModel* part, const uint64_t words[6], bool 
 
 void PartModelSetMaterialsFrom(Guest& g, PartModel* part, const MaterialChange* change,
                                MaterialsArgs* args) {
-  g.Call(sub_8258CB90, args->stack_tail, reinterpret_cast<const uint8_t*>(change) + 64,
+  renderer::Memcpy(g, AddressOf(args->stack_tail), AddressOf(reinterpret_cast<const uint8_t*>(change) + 64),
          32u);  // memcpy: the change's +64 as stack arguments
   const auto* raw = reinterpret_cast<const guest::be<uint64_t>*>(change);
   uint64_t words[7];
@@ -486,23 +474,15 @@ void PartModelSetMaterialsFrom(Guest& g, PartModel* part, const MaterialChange* 
 }  // namespace game
 
 // Model::MaterialTotal
-extern "C" REX_FUNC(sub_8257A3C0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8257A3C0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8257A3C0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = At<Model>(ctx.r3.u32)->MeshAt(ctx.r4.u32)->materials->count;
 }
 
 // Model::MaterialAt
-extern "C" REX_FUNC(sub_8257A400) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8257A400(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8257A400) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   const uint32_t list = At<Model>(ctx.r3.u32)->MeshAt(ctx.r4.u32)->materials.address;
   ctx.r3.u64 = list + offsetof(game::MaterialList, materials) +
@@ -510,35 +490,23 @@ extern "C" REX_FUNC(sub_8257A400) {
 }
 
 // PartModel::SetAlpha
-extern "C" REX_FUNC(sub_820D1848) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D1848(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D1848) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   SetAlpha(At<void>(ctx.r3.u32), ctx.r4.u32, float(ctx.f1.f64), false);
 }
 
 // PartModel::SetPair1002Alpha
-extern "C" REX_FUNC(sub_820D1780) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D1780(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D1780) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   SetAlpha(At<void>(ctx.r3.u32), ctx.r4.u32, float(ctx.f1.f64), true);
 }
 
 // PartModel::SetMaterials: r3 the part model, r4 to r10 the change's first
 // 56 bytes, the rest in the caller's frame (r1).
-extern "C" REX_FUNC(sub_820D2F60) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D2F60(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D2F60) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   const uint64_t words[7] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64,
                              ctx.r8.u64, ctx.r9.u64, ctx.r10.u64};
@@ -548,12 +516,8 @@ extern "C" REX_FUNC(sub_820D2F60) {
 
 // PartModel::SetMaterialFields: r3 to r5 the flags, r6 to r10 the vectors'
 // words; the rest and the material in the caller's frame (+88 to +107, +116).
-extern "C" REX_FUNC(sub_820D2E98) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D2E98(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D2E98) {
+  GUEST_FUNC_PROLOGUE();
   [[maybe_unused]] Guest g(ctx, base);  // Sets where guest memory is.
   const uint64_t flag_words[3] = {ctx.r3.u64, ctx.r4.u64, ctx.r5.u64};
   uint32_t flags[6];
@@ -569,46 +533,30 @@ extern "C" REX_FUNC(sub_820D2E98) {
 }
 
 // PartModel::FlipCulling: r3 the part model.
-extern "C" REX_FUNC(sub_820D1598) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D1598(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D1598) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::PartModelFlipCulling(At<PartModel>(ctx.r3.u32));
 }
 
 // PartModel::ApplyPalette: r3 the part model.
-extern "C" REX_FUNC(sub_820D2AF0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D2AF0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D2AF0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::PartModelApplyPalette(g, At<PartModel>(ctx.r3.u32));
 }
 
 // PartModel::SetPaint and SetPaintBody: r3 the part model, r4 to r9 the
 // three HSV colors (two floats a register).
-extern "C" REX_FUNC(sub_820D0AF0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D0AF0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D0AF0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   const uint64_t words[6] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64};
   game::PartModelSetPaint(g, At<PartModel>(ctx.r3.u32), words, false);
 }
 
-extern "C" REX_FUNC(sub_820D0FC0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820D0FC0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D0FC0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   const uint64_t words[6] = {ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64};
   game::PartModelSetPaint(g, At<PartModel>(ctx.r3.u32), words, true);

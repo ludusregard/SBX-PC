@@ -251,6 +251,8 @@ void RigidBodySetGravity(guest::Guest& g, RigidBody* body, const Vector* gravity
 void RigidBodySetMass(guest::Guest& g, RigidBody* body, double mass);
 void RigidBodySetCenterOfMass(guest::Guest& g, RigidBody* body, const Vector* offset);
 float RigidBodyMaxSpeed(const RigidBody* body);
+float RigidBodyMaxSpeed(guest::Guest& g, const RigidBody* body);  // RigidBody::MaxSpeed (sub_820B6740), flush off
+Matrix* RigidBodyMatrix(RigidBody* body);                          // RigidBody::Matrix (sub_820B67D0)
 Vector* RigidBodyPointVelocity(guest::Guest& g, Vector* out, const RigidBody* body,
                                const Vector* point);
 // RigidBody::AddForce (sub_820B67F8), AddTorque (sub_820B6800) and
@@ -267,6 +269,8 @@ void CollisionObjectUnlink(CollisionObject* object, guest::ptr<CollisionObject>*
 Contact* CollisionObjectFirstContact(CollisionObject* object, uint32_t groups);
 void CollisionObjectAddGroups(guest::Guest& g, CollisionObject* object, uint32_t groups);
 void CollisionObjectRemoveGroups(guest::Guest& g, CollisionObject* object, uint32_t groups);
+void CollisionObjectRemovePushOutGroups(CollisionObject* object, uint32_t groups);  // sub_820B7BF8
+Vector* CollisionObjectSetSize(CollisionObject* object, const Vector* size);  // sub_820B7C08: the size's address back
 CollisionWorld* TheCollisionWorld();
 Contact* CollisionWorldNewContact();
 CollisionObject* ContactObject(const Contact* contact);
@@ -275,8 +279,10 @@ Contact* ContactNext(const Contact* contact, uint32_t groups);
 Vehicle* VehicleGet(uint32_t index);
 float VehicleDistancePerFrame(guest::Guest& g, const Vehicle* vehicle);
 float VehicleSpeedKmh(const Vehicle* vehicle);  // Vehicle::GetSpeedKmh, sub_820BFF60
+float VehicleSpeedKmh(guest::Guest& g, const Vehicle* vehicle);  // The same with flush off, as the game's
 double VehicleWheelSlipSpeed(guest::Guest& g, VehicleDynamics* vehicle, uint32_t wheel, uint32_t frame_size);
-float VehicleWheelSlip(guest::Guest& g, VehicleDynamics* vehicle, uint32_t wheel, double threshold);
+float VehicleWheelSlip(guest::Guest& g, VehicleDynamics* vehicle, uint32_t wheel, double threshold);  // sub_820BFFB8
+float VehicleMaxWheelSlip(guest::Guest& g, VehicleDynamics* vehicle, double threshold);  // sub_820C00C8
 RoutePosition* VehicleWheelRoutePosition(Vehicle* vehicle, uint32_t wheel);
 void VehicleSpeedAndPlace(guest::Guest& g, VehicleSpeedRecord* out, const Vehicle* vehicle);
 void QuaternionToMatrix3(guest::Guest& g, Matrix* out, const Vector* q);
@@ -284,6 +290,16 @@ void QuaternionToMatrix(guest::Guest& g, Matrix* out, const Vector* q);
 struct PoolNode;
 struct PoolNodeList;
 PoolNode* ListAt(const PoolNodeList* list, int32_t n);
+// Car::GetSpecSheet (sub_820C4360): the car's working copy of its spec's block 2, or null.
+SpecBlock2* CarSpecSheet(Car* car);
+void Vec4Copy(Vector* to, const Vector* from);  // Vector::Copy (sub_82291B20)
+// Two debug switches (sub_82432A68 always on, sub_82433058 always off).
+bool DebugSwitchOn();
+bool DebugSwitchOff();
+
+// game/car_physics.cpp
+// Vehicle::SetHandbrake (sub_820B3CD0): the input clamped to 0..1, kept and given back.
+float VehicleSetHandbrake(VehicleDynamics* vehicle, float input);
 
 // game/vehicle.cpp
 void MatrixFromRows(Matrix* out, const Vector* row0, const Vector* row1, const Vector* row2,
@@ -302,5 +318,21 @@ void VehiclesCreate(guest::Guest& g);
 void VehiclesDestroy(guest::Guest& g);
 void LinkTrackPositions(guest::Guest& g, Vehicle* vehicle);
 void VehicleRemoveFromWorld(guest::Guest& g, Vehicle* vehicle);
+
+// Vehicle::SetUp (sub_820C2F70) and ResetForCar (sub_820C31D0)
+void VehicleSetUp(guest::Guest& g, Vehicle* vehicle, Car* car);
+void VehicleResetForCar(guest::Guest& g, Vehicle* vehicle, Car* car);
+// Vehicle::PlaceOnRoute (sub_820C3418): `distance` back from the route's end
+// (0.0: at the place).
+void PlaceVehicleOnRoute(guest::Guest& g, Vehicle* vehicle, const track_route::Place* place,
+                         double speed_kmh, double distance, int32_t lane, bool along);
+// Racers::NearestHumanVehicle (sub_820C2068)
+Vehicle* NearestHumanVehicleTo(guest::Guest& g, const Vector* point, int32_t n);
+// Vehicle::SlipWheelValue (sub_820C0148)
+double VehicleSlipWheel(guest::Guest& g, Vehicle* vehicle, double speed);
+// PowerCurve::ShiftPeak (sub_820CDF98) and FromEngine (sub_820CE598): the
+// engine's torque numbers.
+void ShiftPowerCurvePeak(guest::Guest& g, PowerCurve* curve, int32_t shift);
+void PowerCurveForEngine(guest::Guest& g, PowerCurve* curve, const guest::f32_be* engine);
 
 }  // namespace game

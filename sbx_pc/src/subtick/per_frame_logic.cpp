@@ -4,9 +4,25 @@
 // runs too fast or flickers only above 30 fps likely belongs here.
 
 #include "base/settings.h"
+#include "debug/frame_state_diff.h"
+#include "game/course_scenery.h"
+#include "game/game_modes.h"
+#include "game/input.h"
+#include "game/location_screen.h"
+#include "game/minimap.h"
+#include "game/model_animation.h"
+#include "game/part_draws.h"
+#include "game/power_graph.h"
+#include "game/race_camera.h"
+#include "game/race_hud.h"
+#include "game/race_overlays.h"
+#include "game/sound_cues.h"
+#include "game/sprites.h"
+#include "game/stand_models.h"
+#include "game/ui_movie_nodes.h"
+#include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "subtick/car_transforms.h"
 #include "subtick/frame_pacer.h"
 #include "subtick/game_messages.h"
@@ -170,20 +186,19 @@ constexpr uint32_t kCameraPassBytes = 592;  // pass 0, built for each frame
 
 // The race overlays (sub_8215BE00).
 constexpr uint32_t kOverlayCount = 25;
-constexpr uint32_t kOverlayUpdateSlot = 16;  // vtable offset of slot 4
-constexpr uint32_t kOverlayRecordSlot = 20;  // vtable offset of slot 5
+constexpr uint32_t kOverlayUpdateSlot = 4;
+constexpr uint32_t kOverlayRecordSlot = 5;
 uint32_t g_overlay_list = 0;
 uint64_t g_overlay_tick = ~0ull;
 bool g_overlay_paused = false;  // last saved by the paused recording
 
-void ForEachOverlay(PPCContext& ctx, uint8_t* base, uint32_t list, uint32_t slot) {
+void ForEachOverlay(guest::Guest& g, uint32_t list, uint32_t slot) {
   for (uint32_t i = 0; i < kOverlayCount; i++) {
-    uint32_t overlay = guest::LoadU32(base, list + 4 * i);
+    uint32_t overlay = guest::LoadU32(g.base, list + 4 * i);
     if (overlay == 0) {
       continue;
     }
-    ctx.r3.u64 = overlay;
-    REX_CALL_INDIRECT_FUNC(guest::LoadU32(base, guest::LoadU32(base, overlay) + slot));
+    g.CallVirtual(guest::At<void>(overlay), slot);
   }
 }
 
@@ -192,37 +207,55 @@ void ForEachOverlay(PPCContext& ctx, uint8_t* base, uint32_t list, uint32_t slot
 
 // BlinkTimers::Advance (sub_820DC5C8, from the car's draw): four frame counters
 // for the flashing sprites above cars.
-extern "C" REX_FUNC(sub_820DC5C8) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_AdvanceBlinks(guest::Guest& g, uint32_t points) {
   if (RenderOnly()) {
     return;
   }
-  hooks::NativePartDraws_AdvanceBlinks(ctx, base);
+  game::LightPointsAdvanceBlinks(g, guest::At<game::LightPoints>(points));
+}
+
+extern "C" GUEST_FUNC(sub_820DC5C8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_AdvanceBlinks(g, ctx.r3.u32);
 }
 
 // TextureAnimations::Advance (sub_820F1038, from sub_820F5F48): the flipbook
 // animations.
-extern "C" REX_FUNC(sub_820F1038) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_AdvanceTextureAnimations(guest::Guest& g, uint32_t set) {
   if (RenderOnly()) {
     return;
   }
-  hooks::NativeCourseScenery_AdvanceTextureAnimations(ctx, base);
+  game::TextureAnimationsAdvance(guest::At<game::CourseSet>(set));
+}
+
+extern "C" GUEST_FUNC(sub_820F1038) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_AdvanceTextureAnimations(g, ctx.r3.u32);
 }
 
 // Minimap::Draw (sub_820F5610): after drawing, steps the blink clock (wraps
 // after 4, then steps the phase). Both are put back on render-only passes.
-extern "C" REX_FUNC(sub_820F5610) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_DrawMinimap(guest::Guest& g, uint32_t manager, uint32_t pass) {
+  uint8_t* base = g.base;
+  game::SceneryManager* manager_object = guest::At<game::SceneryManager>(manager);
+  game::SceneryDrawPass* pass_object = guest::At<game::SceneryDrawPass>(pass);
   if (!RenderOnly()) {
-    hooks::NativeRaceHud_MinimapDraw(ctx, base);
+    game::MinimapDraw(g, manager_object, pass_object);
     return;
   }
   uint32_t frames = guest::LoadU32(base, kMinimapBlinkFrames);
   uint32_t phase = guest::LoadU32(base, kMinimapBlinkPhase);
-  hooks::NativeRaceHud_MinimapDraw(ctx, base);
+  game::MinimapDraw(g, manager_object, pass_object);
   guest::StoreU32(base, kMinimapBlinkFrames, frames);
   guest::StoreU32(base, kMinimapBlinkPhase, phase);
+}
+
+extern "C" GUEST_FUNC(sub_820F5610) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_DrawMinimap(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // Modes::Tick (sub_82107A38), from Draw every pass. It steps per call:
@@ -243,8 +276,8 @@ constexpr std::array<uint32_t, 5> kPerTickCounts = {
     kFadeOutCounts, kFadeOutCounts + 4, kFadeInCounts, kFadeInCounts + 4, kFrameCountdown};
 }  // namespace
 
-extern "C" REX_FUNC(sub_82107A38) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82107A38) {
+  GUEST_FUNC_PROLOGUE();
   bool render_only = RenderOnly();
   bool undo = render_only;
   if (undo) {
@@ -256,7 +289,8 @@ extern "C" REX_FUNC(sub_82107A38) {
       before[i] = guest::LoadU32(base, kPerTickCounts[i]);
     }
   }
-  hooks::NativeGameModes_Tick(ctx, base);
+  guest::Guest g(ctx, base);
+  game::ModesTick(g, guest::At<game::Modes>(ctx.r3.u32), ctx.r4.u32);
   if (render_only) {
     for (size_t i = 0; i < kPerTickCounts.size(); i++) {
       if (guest::LoadU32(base, kPerTickCounts[i]) == before[i] - 1) {
@@ -326,19 +360,24 @@ void NotePutBackTargets(uint8_t* base, const std::vector<AddedTarget>& added) {
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82585C40) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_ApplyUiMovieTrack(guest::Guest& g, uint32_t node, uint32_t track,
+                                              uint32_t from, uint32_t to, double t) {
+  uint8_t* base = g.base;
+  auto apply = [&] {
+    game::UiMovieApplyTrack(g, guest::At<game::MovieNode>(node), guest::At<game::MovieTrack>(track),
+                            guest::At<game::MovieTrackKey>(from),
+                            guest::At<game::MovieTrackKey>(to), t);
+  };
   if (g_added == nullptr || guest::LoadU8(base, kTrackPropertiesReady) == 0) {
-    hooks::NativeUiMovies_ApplyTrack(ctx, base);
+    apply();
     return;
   }
-  uint32_t node = ctx.r3.u32, track = ctx.r4.u32;
   uint32_t property = guest::LoadU32(base, track);
   uint32_t descriptor = kTrackProperties + 12 * property;
   bool adds = property < kTrackPropertyCount && guest::LoadU8(base, descriptor + 8) == 0;
   uint32_t type = property < kTrackPropertyCount ? guest::LoadU32(base, descriptor + 4) : 3;
   if (type >= 3) {
-    hooks::NativeUiMovies_ApplyTrack(ctx, base);
+    apply();
     return;
   }
   uint32_t target = TrackTarget(base, node, track, descriptor);
@@ -347,13 +386,20 @@ extern "C" REX_FUNC(sub_82585C40) {
       return;  // an add the update wouldn't undo: once a tick
     }
     g_render_only_writes.push_back({target, guest::LoadU32(base, target)});
-    hooks::NativeUiMovies_ApplyTrack(ctx, base);
+    apply();
     return;
   }
   if (adds) {
     g_added->push_back({target, guest::LoadU32(base, target)});
   }
-  hooks::NativeUiMovies_ApplyTrack(ctx, base);
+  apply();
+}
+
+extern "C" GUEST_FUNC(sub_82585C40) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_ApplyUiMovieTrack(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                           ctx.f1.f64);
 }
 
 // A UI movie on a render-only pass, from its state before the logic pass's
@@ -413,8 +459,8 @@ void NoteMenuDrawCall(MenuDrawCall call) {
   g_menu_draw_calls.push_back(call);
 }
 
-void RedrawParkingArea(PPCContext& ctx, uint8_t* base, uint32_t area);
-void RedrawPowerGraph(PPCContext& ctx, uint8_t* base, const MenuDrawCall& call);
+void RedrawParkingArea(guest::Guest& g, uint32_t area);
+void RedrawPowerGraph(guest::Guest& g, const MenuDrawCall& call);
 
 bool NotingMenuDrawCalls() {
   return SBX_GET(subtick) && !RenderOnly() &&
@@ -422,50 +468,54 @@ bool NotingMenuDrawCalls() {
 }
 }  // namespace
 
-void subtick::PerFrameLogic_RedrawMenuUiMovies(PPCContext& ctx, uint8_t* base) {
+void subtick::PerFrameLogic_RedrawMenuUiMovies(guest::Guest& g) {
   if (g_menu_draw_pass != subtick::GameMessages_LastLogicPass()) {
     return;  // the logic pass's messages drew nothing
   }
-  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
   g_menu_redrawing = true;
   for (const MenuDrawCall& call : g_menu_draw_calls) {
-    ctx.r3.u64 = call.r3;
-    ctx.r4.u64 = call.r4;
-    ctx.r5.u64 = call.r5;
     // Through the wrappers below.
     if (call.kind == MenuDrawCall::kUiMovie) {
       // Skip a movie the logic pass let go of (UiMovie +16 live and +20 saved
       // scenes gone): leaving network mode hit RestorePose on a null scene.
-      if (call.r3 == 0 || guest::LoadU32(base, call.r3 + 16) == 0 ||
-          guest::LoadU32(base, call.r3 + 20) == 0) {
+      if (call.r3 == 0 || guest::LoadU32(g.base, call.r3 + 16) == 0 ||
+          guest::LoadU32(g.base, call.r3 + 20) == 0) {
         continue;
       }
-      sub_8211D4B8(ctx, base);
+      PerFrameLogic_UpdateUiMovie(g, call.r3, call.r4);
     } else if (call.kind == MenuDrawCall::kGarageStage) {
-      sub_8217DD48(ctx, base);
+      PerFrameLogic_GarageStageStep(g, call.r3, call.r4, call.r5);
     } else if (call.kind == MenuDrawCall::kPowerGraph) {
-      RedrawPowerGraph(ctx, base, call);
+      RedrawPowerGraph(g, call);
     } else {
-      RedrawParkingArea(ctx, base, call.r3);
+      RedrawParkingArea(g, call.r3);
     }
   }
   g_menu_redrawing = false;
-  ctx.r3.u64 = r3;
-  ctx.r4.u64 = r4;
-  ctx.r5.u64 = r5;
 }
 
 // AudioManager::PlayCue (sub_821196D0; from vtable 0x82008318's 2D and 3D
 // cue slots, sub_82119808 and sub_821197D8). No sounds while redrawing the
 // menus (the logic pass already started them: the garage car's doors) or
 // while tick replay samples a UI movie.
-extern "C" REX_FUNC(sub_821196D0) {
-  REX_FUNC_PROLOGUE();
+uint32_t subtick::PerFrameLogic_PlayCue(guest::Guest& g, uint32_t manager, uint32_t slot,
+                                        uint32_t cue, uint32_t position, uint32_t volume,
+                                        uint32_t is_3d) {
+  [[maybe_unused]] uint8_t* base = g.base;
   if (g_menu_redrawing || subtick::UiSamples_Sampling()) {
-    ctx.r3.u64 = 0;
-    return;
+    return 0;
   }
-  hooks::NativeSoundCues_PlayCue(ctx, base);
+  game::AudioManagerPlayCue(g, guest::At<game::AudioManager>(manager),
+                            guest::At<guest::i32_be>(slot), guest::At<guest::i32_be>(cue), position,
+                            guest::At<uint8_t>(is_3d));
+  return g.ctx.r3.u32;  // what the native leaves in r3 (no caller reads it)
+}
+
+extern "C" GUEST_FUNC(sub_821196D0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = subtick::PerFrameLogic_PlayCue(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                              ctx.r7.u32, ctx.r8.u32);
 }
 
 // Tick replay's UI samples (subtick/ui_samples.h): after a movie's update on
@@ -490,10 +540,9 @@ void SetAnimationLists(game::UiMovie* movie, const AnimationLists& lists) {
   std::memcpy(&movie->looping, lists.looping.data(), lists.looping.size());
 }
 
-void SampleUiMovie(PPCContext& ctx, uint8_t* base, uint32_t movie_address,
-                   const AnimationLists& before) {
+void SampleUiMovie(guest::Guest& g, uint32_t movie_address, const AnimationLists& before) {
+  uint8_t* base = g.base;
   game::UiMovie* movie = guest::At<game::UiMovie>(movie_address);
-  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64;
   const AnimationLists after = CopyAnimationLists(movie);
   std::vector<AddedTarget> added;
   for (int sample = 0; sample < 2; sample++) {
@@ -505,9 +554,7 @@ void SampleUiMovie(PPCContext& ctx, uint8_t* base, uint32_t movie_address,
     std::vector<AddedTarget>* added_before = g_added;
     g_added = &added;
     g_update_depth++;
-    ctx.r3.u64 = movie_address;
-    ctx.r4.u64 = 1;  // draws only
-    hooks::NativeUiMovies_Update(ctx, base);
+    game::UiMovieUpdate(g, movie, true);  // draws only
     g_update_depth--;
     g_added = added_before;
     for (auto it = g_render_only_writes.rbegin(); it != g_render_only_writes.rend(); ++it) {
@@ -518,8 +565,6 @@ void SampleUiMovie(PPCContext& ctx, uint8_t* base, uint32_t movie_address,
     subtick::UiSamples_EndSample();
   }
   subtick::UiSamples_FinishMovie();
-  ctx.r3.u64 = r3;
-  ctx.r4.u64 = r4;
 }
 }  // namespace
 
@@ -527,8 +572,8 @@ void SampleUiMovie(PPCContext& ctx, uint8_t* base, uint32_t movie_address,
 // and draws, 1 only draws. Advancing is replayed on render-only passes (the
 // race start countdown is a 240-frame movie). With tick replay, a tick's
 // outermost advancing update is sampled for the frames between ticks.
-extern "C" REX_FUNC(sub_8211D4B8) {
-  REX_FUNC_PROLOGUE();
+uint32_t subtick::PerFrameLogic_UpdateUiMovie(guest::Guest& g, uint32_t movie, uint32_t draw_only) {
+  [[maybe_unused]] uint8_t* base = g.base;
   bool tracks = SBX_GET(subtick);
   std::vector<AddedTarget>* added_before = g_added;
   if (tracks) {
@@ -539,31 +584,32 @@ extern "C" REX_FUNC(sub_8211D4B8) {
     g_added->clear();
   }
   if (tracks && g_update_depth == 1 && NotingMenuDrawCalls()) {
-    NoteMenuDrawCall({MenuDrawCall::kUiMovie, ctx.r3.u32, ctx.r4.u32, 0});
+    NoteMenuDrawCall({MenuDrawCall::kUiMovie, movie, draw_only, 0});
   }
   // In a race, a render-only pass draws only the UI movies the logic pass
   // drew, or the HUD shows for a frame after the result takes it down.
   const bool race = subtick::GameMessages_InRace();
-  uint32_t sampled = 0;
+  uint32_t running = movie;  // r3 as passed when the update is skipped
+  auto update = [&] {
+    running = game::UiMovieUpdate(g, guest::At<game::UiMovie>(movie), draw_only != 0);
+  };
+  bool sampled = false;
   AnimationLists before;
   if (!SBX_GET(subtick)) {
-    hooks::NativeUiMovies_Update(ctx, base);
-  } else if (ctx.r4.u32 != 0) {
+    update();
+  } else if (draw_only != 0) {
     g_ui_movie_draws.SkipUnmatched(race);
-    g_ui_movie_draws.Run(base, ctx.r3.u32, [&] { hooks::NativeUiMovies_Update(ctx, base); });
+    g_ui_movie_draws.Run(base, movie, update);
   } else {
-    const uint32_t movie = ctx.r3.u32;
     if (g_update_depth == 1 && !RenderOnly() && !subtick::UiSamples_Sampling() &&
         subtick::UiSamples_Wanted()) {
-      sampled = movie;
+      sampled = true;
       before = CopyAnimationLists(guest::At<game::UiMovie>(movie));
       subtick::UiSamples_BeginMovie(movie);
     }
     g_ui_movies.SkipUnmatched(race);
-    g_ui_movies.Run(
-        base, movie, [&] { hooks::NativeUiMovies_Update(ctx, base); },
-        [&] { BlendUiMovie(base, movie); });
-    if (sampled != 0) {
+    g_ui_movies.Run(base, movie, update, [&] { BlendUiMovie(base, movie); });
+    if (sampled) {
       subtick::UiSamples_EndTickDraw();
     }
   }
@@ -580,9 +626,16 @@ extern "C" REX_FUNC(sub_8211D4B8) {
     }
   }
   g_added = added_before;
-  if (sampled != 0) {
-    SampleUiMovie(ctx, base, sampled, before);
+  if (sampled) {
+    SampleUiMovie(g, movie, before);
   }
+  return running;
+}
+
+extern "C" GUEST_FUNC(sub_8211D4B8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = subtick::PerFrameLogic_UpdateUiMovie(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // RaceHud::UpdateCountdown (sub_82210730): r3 the HUD. Runs the countdown movie
@@ -590,20 +643,26 @@ extern "C" REX_FUNC(sub_8211D4B8) {
 // state's Update (sub_8216AA40) waits on. Called from that state's Draw
 // (sub_8216A1C8), so +436 keeps the logic pass's value on render-only passes:
 // otherwise a replay after a race could stay in the countdown state.
-extern "C" REX_FUNC(sub_82210730) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_UpdateCountdown(guest::Guest& g, uint32_t hud) {
+  uint8_t* base = g.base;
+  game::RaceHud* race_hud = guest::At<game::RaceHud>(hud);
   if (!SBX_GET(subtick) || !RenderOnly()) {
-    hooks::NativeRaceHud_UpdateCountdown(ctx, base);
+    game::RaceHudUpdateCountdown(g, race_hud);
     return;
   }
   constexpr uint32_t kCountingDown = 436;
-  const uint32_t hud = ctx.r3.u32;
   const uint32_t counting_down = guest::LoadU32(base, hud + kCountingDown);
-  hooks::NativeRaceHud_UpdateCountdown(ctx, base);
+  game::RaceHudUpdateCountdown(g, race_hud);
   guest::StoreU32(base, hud + kCountingDown, counting_down);
 }
 
-// GarageStage::Step (sub_8217DD48): r3 the stage's holder (+0 the stage),
+extern "C" GUEST_FUNC(sub_82210730) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_UpdateCountdown(g, ctx.r3.u32);
+}
+
+// GarageStage::Step: `turn` nonzero turns the car a step (sub_8217DD48): r3 the stage's holder (+0 the stage),
 // r5 whether to clamp the camera's pitch. Called from the menus' messages
 // once a tick; redrawn on render-only passes from the logic pass's
 // before-state, with its camera and car blended.
@@ -617,25 +676,34 @@ bool GarageStageBlended() {
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_8217DD48) {
-  REX_FUNC_PROLOGUE();
-  const uint32_t stage = guest::LoadU32(base, ctx.r3.u32);
+void subtick::PerFrameLogic_GarageStageStep(guest::Guest& g, uint32_t holder, uint32_t option,
+                                            uint32_t turn) {
+  [[maybe_unused]] uint8_t* base = g.base;
+  const uint32_t stage = guest::LoadU32(base, holder);
   if (!GarageStageBlended() || stage == 0) {
     subtick::CarTransforms_MenuSceneBegin();
-    hooks::NativeStandModels_GarageStageStep(ctx, base);
+    game::GarageStageStep(g, guest::At<game::GarageStageHolder>(holder), turn != 0);
     subtick::CarTransforms_MenuSceneEnd();
     return;
   }
   if (g_update_depth == 0 && NotingMenuDrawCalls()) {
-    NoteMenuDrawCall({MenuDrawCall::kGarageStage, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32});
+    NoteMenuDrawCall({MenuDrawCall::kGarageStage, holder, option, turn});
   }
   subtick::CarTransforms_MenuStageBegin();
   subtick::CarTransforms_MenuSceneBegin();
   subtick::TickTags_OwnerBegin(subtick::kOwnerStage);
-  g_garage_stage.Run(base, stage, [&] { hooks::NativeStandModels_GarageStageStep(ctx, base); });
+  g_garage_stage.Run(base, stage, [&] {
+    game::GarageStageStep(g, guest::At<game::GarageStageHolder>(holder), turn != 0);
+  });
   subtick::TickTags_OwnerEnd();
   subtick::CarTransforms_MenuSceneEnd();
   subtick::CarTransforms_MenuStageEnd();
+}
+
+extern "C" GUEST_FUNC(sub_8217DD48) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_GarageStageStep(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // The parking area's scene (sub_82225DE0, r3 the area, [0x8280DE60]): sets
@@ -647,40 +715,43 @@ namespace {
 constexpr uint32_t kDrawObject = 0x826B2B24;  // holds the draw object
 constexpr uint32_t kDrawObjectCarsShown = 5004;
 
-void RedrawParkingArea(PPCContext& ctx, uint8_t* base, uint32_t area) {
-  ctx.r3.u64 = area;
-  sub_82225DE0(ctx, base);  // through the wrapper below
-  const uint32_t draw = guest::LoadU32(base, kDrawObject);
+void RedrawParkingArea(guest::Guest& g, uint32_t area) {
+  subtick::PerFrameLogic_DrawCourseView(g, area);  // the wrapper below
+  const uint32_t draw = guest::LoadU32(g.base, kDrawObject);
   if (draw == 0) {
     return;
   }
-  guest::StoreU32(base, draw + kDrawObjectCarsShown, 1);
-  sub_82225918(ctx, base);
-  sub_820C93A8(ctx, base);
-  ctx.r3.u64 = draw;
-  ctx.r4.u64 = 0;
-  sub_820C5BA0(ctx, base);
+  guest::StoreU32(g.base, draw + kDrawObjectCarsShown, 1);
+  game::LocationScreenUpdateView(g);              // sub_82225918
+  debug::FrameStateDiff_UpdateCarScene(g);        // sub_820C93A8
+  debug::FrameStateDiff_DrawCarScene(g, draw, 0);  // sub_820C5BA0
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_82225DE0) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_DrawCourseView(guest::Guest& g, uint32_t screen) {
+  game::LocationScreen* screen_object = guest::At<game::LocationScreen>(screen);
   if (!GarageStageBlended()) {
     subtick::CarTransforms_MenuSceneBegin();
-    hooks::NativeCameraModes_CourseViewDraw(ctx, base);
+    game::DrawCourseView(g, screen_object);
     subtick::CarTransforms_MenuSceneEnd();
     return;
   }
   if (g_update_depth == 0 && NotingMenuDrawCalls()) {
-    NoteMenuDrawCall({MenuDrawCall::kParkingArea, ctx.r3.u32, 0, 0});
+    NoteMenuDrawCall({MenuDrawCall::kParkingArea, screen, 0, 0});
   }
   subtick::CarTransforms_MenuStageBegin();
   subtick::CarTransforms_MenuSceneBegin();
   subtick::TickTags_OwnerBegin(subtick::kOwnerStage);
-  hooks::NativeCameraModes_CourseViewDraw(ctx, base);
+  game::DrawCourseView(g, screen_object);
   subtick::TickTags_OwnerEnd();
   subtick::CarTransforms_MenuSceneEnd();
   subtick::CarTransforms_MenuStageEnd();
+}
+
+extern "C" GUEST_FUNC(sub_82225DE0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_DrawCourseView(g, ctx.r3.u32);
 }
 
 // PowerGraph::Draw (sub_8217A620): f1 left x, f2 base y, r6 a CarData (often
@@ -695,46 +766,43 @@ constexpr uint32_t kCurveEnd = 1424;    // past +1420
 std::vector<std::array<uint8_t, kCurveEnd - kCurveStart>> g_power_curves;
 uint64_t g_power_curves_pass = ~0ull;
 
-void RedrawPowerGraph(PPCContext& ctx, uint8_t* base, const MenuDrawCall& call) {
+void RedrawPowerGraph(guest::Guest& g, const MenuDrawCall& call) {
   if (call.curve >= g_power_curves.size()) {
     return;
   }
-  const double f1 = ctx.f1.f64, f2 = ctx.f2.f64;
-  const uint64_t r6 = ctx.r6.u64;
-  {
-    guest::StackFrame frame(ctx, (kCurveEnd + 15) & ~15u);
-    const uint32_t car = frame.Local(0);
-    std::memcpy(base + car + kCurveStart, g_power_curves[call.curve].data(),
-                kCurveEnd - kCurveStart);
-    ctx.r3.u64 = call.r3;
-    ctx.r6.u64 = car;
-    ctx.f1.f64 = call.f1;
-    ctx.f2.f64 = call.f2;
-    hooks::NativeRaceScreens_PowerGraphDraw(ctx, base);
-  }
-  ctx.f1.f64 = f1;
-  ctx.f2.f64 = f2;
-  ctx.r6.u64 = r6;
+  uint8_t* base = g.base;
+  guest::StackFrame frame(g.ctx, (kCurveEnd + 15) & ~15u);
+  const uint32_t car = frame.Local(0);
+  std::memcpy(base + car + kCurveStart, g_power_curves[call.curve].data(),
+              kCurveEnd - kCurveStart);
+  game::PowerGraphDraw(g, call.f1, call.f2, guest::At<game::CarData>(car));
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_8217A620) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_DrawPowerGraph(guest::Guest& g, uint32_t stage, double x, double y,
+                                           uint32_t car_data) {
+  [[maybe_unused]] uint8_t* base = g.base;
   if (g_update_depth == 0 && NotingMenuDrawCalls()) {
     const uint64_t pass = subtick::GameMessages_PassNumber();
     if (pass != g_power_curves_pass) {
       g_power_curves_pass = pass;
       g_power_curves.clear();
     }
-    MenuDrawCall call{MenuDrawCall::kPowerGraph, ctx.r3.u32, 0, 0};
-    call.f1 = float(ctx.f1.f64);
-    call.f2 = float(ctx.f2.f64);
+    MenuDrawCall call{MenuDrawCall::kPowerGraph, stage, 0, 0};
+    call.f1 = float(x);
+    call.f2 = float(y);
     call.curve = g_power_curves.size();
     auto& curve = g_power_curves.emplace_back();
-    std::memcpy(curve.data(), base + ctx.r6.u32 + kCurveStart, curve.size());
+    std::memcpy(curve.data(), base + car_data + kCurveStart, curve.size());
     NoteMenuDrawCall(call);
   }
-  hooks::NativeRaceScreens_PowerGraphDraw(ctx, base);
+  game::PowerGraphDraw(g, x, y, guest::At<game::CarData>(car_data));
+}
+
+extern "C" GUEST_FUNC(sub_8217A620) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_DrawPowerGraph(g, ctx.r3.u32, ctx.f1.f64, ctx.f2.f64, ctx.r6.u32);
 }
 
 // Scrolling text (the garage's ticker): a record per text, found by id in the
@@ -752,64 +820,59 @@ constexpr uint32_t kTickerTextId = 120;
 constexpr uint32_t kTickerFrames = 8;
 constexpr float kTickerJump = 64.0f;
 
-uint32_t TickerRecord(PPCContext& ctx, uint8_t* base, uint32_t movie, uint32_t id) {
-  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, lr = ctx.lr;
-  uint32_t slot;
-  {
-    guest::StackFrame frame(ctx, 112);
-    const uint32_t key = frame.Local(80);
-    guest::StoreU32(base, key, id);
-    ctx.r3.u64 = movie + kMovieNodeMap;
-    ctx.r4.u64 = key;
-    sub_8211B4E0(ctx, base);
-    slot = ctx.r3.u32;
-  }
-  ctx.r3.u64 = r3;
-  ctx.r4.u64 = r4;
-  ctx.lr = lr;
+uint32_t TickerRecord(uint8_t* base, uint32_t movie, uint32_t id) {
+  const uint32_t slot =
+      game::FindTextSlot(guest::At<game::MovieTextMap>(movie + kMovieNodeMap), int32_t(id));
   return slot ? guest::LoadU32(base, slot) : 0;
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_8211BB10) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_TickerStep(guest::Guest& g, uint32_t movie, uint32_t text_id) {
   if (SBX_GET(subtick) && RenderOnly()) {
     return;
   }
-  hooks::NativeUiMovies_TickerStep(ctx, base);
+  game::TickerTextStep(guest::At<game::UiMovie>(movie), int32_t(text_id));
 }
 
-extern "C" REX_FUNC(sub_8211B9D0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_8211BB10) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_TickerStep(g, ctx.r3.u32, ctx.r4.u32);
+}
+
+double subtick::PerFrameLogic_TickerOffset(guest::Guest& g, uint32_t movie, uint32_t draw) {
+  uint8_t* base = g.base;
+  auto offset = [&] {
+    return double(game::TickerTextOffset(g, guest::At<game::UiMovie>(movie),
+                                         guest::At<game::UiMovieTextDraw>(draw)));
+  };
   const bool sampling = subtick::UiSamples_Sampling();
   if (!SBX_GET(subtick) || !(RenderOnly() || sampling)) {
-    hooks::NativeUiMovies_TickerOffset(ctx, base);
-    return;
+    return offset();
   }
-  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64;
-  const uint32_t record =
-      TickerRecord(ctx, base, ctx.r3.u32, guest::LoadU32(base, ctx.r4.u32 + kTickerTextId));
+  const uint32_t record = TickerRecord(base, movie, guest::LoadU32(base, draw + kTickerTextId));
   if (record == 0) {
-    hooks::NativeUiMovies_TickerOffset(ctx, base);
-    return;
+    return offset();
   }
   const uint32_t frames = guest::LoadU32(base, record + kTickerFrames);
-  hooks::NativeUiMovies_TickerOffset(ctx, base);
-  const double now = ctx.f1.f64;
+  const double now = offset();
   if (frames == 0) {
-    return;
+    return now;
   }
   // The x one frame count earlier: what the logic pass drew.
   guest::StoreU32(base, record + kTickerFrames, frames - 1);
-  ctx.r3.u64 = r3;
-  ctx.r4.u64 = r4;
-  hooks::NativeUiMovies_TickerOffset(ctx, base);
-  const double before = ctx.f1.f64;
+  const double before = offset();
   guest::StoreU32(base, record + kTickerFrames, frames);
   const float progress =
       sampling ? subtick::UiSamples_Progress() : subtick::GetFramePacer().FrameProgress();
   const float t = std::clamp(progress, 0.0f, 1.0f);
-  ctx.f1.f64 = std::fabs(now - before) > kTickerJump ? now : before + (now - before) * t;
+  return std::fabs(now - before) > kTickerJump ? now : before + (now - before) * t;
+}
+
+extern "C" GUEST_FUNC(sub_8211B9D0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.f1.f64 = subtick::PerFrameLogic_TickerOffset(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // ModelAnimations::Apply (sub_8257A460, r3 the model; from Scenery::Draw, every
@@ -873,20 +936,20 @@ void WriteTimes(uint8_t* base, const std::vector<uint32_t>& times, const std::ve
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_8257A460) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_AnimateModel(guest::Guest& g, uint32_t model) {
+  uint8_t* base = g.base;
+  game::Model* model_object = guest::At<game::Model>(model);
   if (!SBX_GET(subtick)) {
-    hooks::NativeModelAnimation_Animate(ctx, base);
+    game::AnimateModel(g, model_object);
     return;
   }
-  const uint32_t model = ctx.r3.u32;
   const uint64_t tick = subtick::GetFramePacer().TicksReleased();
   ModelAnimationTimes(base, model, g_animation_times, g_animation_ends);
   std::vector<float> now = ReadTimes(base, g_animation_times);
   if (!RenderOnly()) {
     ModelAnimationTicks& ticks = g_model_animations[model];
     ticks.before = now;
-    hooks::NativeModelAnimation_Animate(ctx, base);
+    game::AnimateModel(g, model_object);
     ticks.after = ReadTimes(base, g_animation_times);
     ticks.tick = tick;
     return;
@@ -900,8 +963,14 @@ extern "C" REX_FUNC(sub_8257A460) {
     }
     WriteTimes(base, g_animation_times, at);
   }
-  hooks::NativeModelAnimation_Animate(ctx, base);
+  game::AnimateModel(g, model_object);
   WriteTimes(base, g_animation_times, now);
+}
+
+extern "C" GUEST_FUNC(sub_8257A460) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_AnimateModel(g, ctx.r3.u32);
 }
 
 // The car's draw flag (Car::DrawUpdate's r3 + 4296; 0 draws nothing). Set
@@ -994,9 +1063,9 @@ void LogCockpitDraw(uint8_t* base, uint32_t object) {
 // Car::DrawUpdate (sub_820DA930, r3 = the car - 4288), every pass: lowers
 // the boost (car+704, set each tick) by 1.0, then poses and draws the car.
 // The boost is replayed on render-only passes so the turbo gauge doesn't fall.
-extern "C" REX_FUNC(sub_820DA930) {
-  REX_FUNC_PROLOGUE();
-  uint32_t object = ctx.r3.u32;
+void subtick::PerFrameLogic_CarDrawUpdate(guest::Guest& g, uint32_t car) {
+  [[maybe_unused]] uint8_t* base = g.base;
+  const uint32_t object = car;
   if (SBX_GET(subtick) && kPerTickCarDrawFlag) {
     g_draw_flag.Apply(base, object);
   }
@@ -1005,14 +1074,20 @@ extern "C" REX_FUNC(sub_820DA930) {
   subtick::TickTags_OwnerBegin(object + kDrawUpdateCarOffset);  // its draws' owner
   subtick::CarTransformRestore pose =
       subtick::CarTransforms_DrawBegin(base, object + kDrawUpdateCarOffset);
+  auto draw_update = [&] { game::SceneModelDrawUpdate(g, guest::At<game::SceneModel>(car)); };
   if (!SBX_GET(subtick)) {
-    hooks::NativePartDraws_DrawUpdate(ctx, base);
+    draw_update();
   } else {
-    g_boost.Run(base, object + kDrawUpdateBoostOffset,
-                [&] { hooks::NativePartDraws_DrawUpdate(ctx, base); });
+    g_boost.Run(base, object + kDrawUpdateBoostOffset, draw_update);
   }
   subtick::CarTransforms_DrawEnd(base, pose);
   subtick::TickTags_OwnerEnd();
+}
+
+extern "C" GUEST_FUNC(sub_820DA930) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_CarDrawUpdate(g, ctx.r3.u32);
 }
 
 // RaceOverlays::Run (sub_8215BE00, r3 = a list of 25; from Update handler
@@ -1085,39 +1160,51 @@ void SaveOverlays(uint8_t* base, uint32_t list, bool paused) {
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_8215BE00) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_RunRaceOverlays(guest::Guest& g, uint32_t list) {
+  [[maybe_unused]] uint8_t* base = g.base;
   if (!SBX_GET(subtick)) {
-    hooks::NativeRaceOverlays_Run(ctx, base);
+    game::RaceOverlaysRun(g, guest::At<guest::ptr<game::CarOverlays>>(list));
     return;
   }
   if (RenderOnly()) {
     return;  // not expected: Update isn't delivered
   }
-  uint32_t list = ctx.r3.u32;
   SaveOverlays(base, list, false);
   LogOverlays("updated (RaceOverlays::Run), list {:08X}", list);
   // The original's frame (stwu r1,-112(r1)).
-  guest::StackFrame frame(ctx, 112);
-  ForEachOverlay(ctx, base, list, kOverlayUpdateSlot);
+  guest::StackFrame frame(g.ctx, 112);
+  ForEachOverlay(g, list, kOverlayUpdateSlot);
+}
+
+extern "C" GUEST_FUNC(sub_8215BE00) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_RunRaceOverlays(g, ctx.r3.u32);
 }
 
 // RaceOverlays::Record (sub_8215BE80, r3 = the list), from the paused Update
 // handler sub_8215C0A8. Moved to before Race::DrawStep as for Run, or the
 // overlays flicker while paused.
-extern "C" REX_FUNC(sub_8215BE80) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_RecordRaceOverlays(guest::Guest& g, uint32_t list) {
+  [[maybe_unused]] uint8_t* base = g.base;
   if (!SBX_GET(subtick) || !subtick::GameMessages_InRace() || RenderOnly()) {
-    hooks::NativeRaceOverlays_Record(ctx, base);
+    game::RaceOverlaysRecord(g, guest::At<guest::ptr<game::CarOverlays>>(list));
     return;
   }
-  SaveOverlays(base, ctx.r3.u32, true);
-  LogOverlays("recorded while paused (RaceOverlays::Record), list {:08X}", ctx.r3.u32);
+  SaveOverlays(base, list, true);
+  LogOverlays("recorded while paused (RaceOverlays::Record), list {:08X}", list);
+}
+
+extern "C" GUEST_FUNC(sub_8215BE80) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_RecordRaceOverlays(g, ctx.r3.u32);
 }
 
 namespace subtick {
 
-void PerFrameLogic_RecordRaceOverlays(PPCContext& ctx, uint8_t* base) {
+void PerFrameLogic_RecordRaceOverlays(guest::Guest& g) {
+  uint8_t* base = g.base;
   // Updated (or recorded while paused) on the latest tick. A logic pass's
   // draw step can come before its update, so the tick before counts too, but
   // only after an update: after the paused recording, resuming a free run
@@ -1146,14 +1233,10 @@ void PerFrameLogic_RecordRaceOverlays(PPCContext& ctx, uint8_t* base) {
       std::memcpy(cameras + offset, g_overlay_cameras.data() + offset, kCameraPassBytes);
     }
   }
-  uint64_t r3 = ctx.r3.u64;
-  uint64_t lr = ctx.lr;
   {
-    guest::StackFrame frame(ctx, 112);
-    ForEachOverlay(ctx, base, g_overlay_list, kOverlayRecordSlot);
+    guest::StackFrame frame(g.ctx, 112);
+    ForEachOverlay(g, g_overlay_list, kOverlayRecordSlot);
   }
-  ctx.r3.u64 = r3;
-  ctx.lr = lr;
   for (size_t i = 0; i < swapped.size(); i++) {
     std::memcpy(cameras + swapped[i], current.data() + i * kCameraPassBytes, kCameraPassBytes);
   }
@@ -1190,14 +1273,14 @@ std::map<std::pair<uint32_t, int>, SpriteList> g_sprite_lists;
 uint64_t g_sprite_pass = ~0ull;
 std::map<uint32_t, int> g_sprite_occurrences;
 
-// Single sprites, matched by sprite, caller and order in the pass.
+// Single sprites, matched by sprite and order in the pass.
 struct SingleSprite {
   std::array<float, 16> before{}, now{};
   int ticks = 0;
 };
-std::map<std::tuple<uint32_t, uint32_t, int>, SingleSprite> g_single_sprites;
+std::map<std::pair<uint32_t, int>, SingleSprite> g_single_sprites;
 uint64_t g_single_sprite_pass = ~0ull;
-std::map<std::pair<uint32_t, uint32_t>, int> g_single_sprite_occurrences;
+std::map<uint32_t, int> g_single_sprite_occurrences;
 
 // The opponent marker's center, blended in sub_8212BDA0; its corners aren't
 // blended again.
@@ -1219,13 +1302,13 @@ MarkerNote g_marker_note;
 
 // Sprite list recorder (sub_821281B0, r3 = the list, r4 = the camera pass):
 // the light trails.
-extern "C" REX_FUNC(sub_821281B0) {
-  REX_FUNC_PROLOGUE();
+uint32_t subtick::PerFrameLogic_RecordSpriteList(guest::Guest& g, uint32_t list,
+                                                 uint32_t camera_pass, uint32_t layer) {
+  [[maybe_unused]] uint8_t* base = g.base;
+  const game::CameraPass* pass_at = guest::At<game::CameraPass>(camera_pass);
   if (!BlendSprites()) {
-    hooks::NativeSprites_ListRecord(ctx, base);
-    return;
+    return game::RecordSpriteList(g, list, pass_at, layer);
   }
-  uint32_t list = ctx.r3.u32;
   uint32_t count = std::min(guest::LoadU32(base, list + kSpriteCountOffset), kMaxSprites);
   auto corner = [&](uint32_t i, uint32_t k) {
     return list + kSpriteCornersOffset + kSpriteStride * i + 4 * k;
@@ -1274,42 +1357,49 @@ extern "C" REX_FUNC(sub_821281B0) {
       subtick::TickNotes_AddSprite(recorded, a, b);  // tick replay moves it on between ticks
     }
   }
-  hooks::NativeSprites_ListRecord(ctx, base);
+  const uint32_t result = game::RecordSpriteList(g, list, pass_at, layer);
   for (const auto& [address, value] : saved) {
     guest::StoreFloat(base, address, value);
   }
+  return result;
+}
+
+extern "C" GUEST_FUNC(sub_821281B0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = subtick::PerFrameLogic_RecordSpriteList(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // Single sprite recorder (sub_82127C08, r3 = the sprite, r4 = the camera
 // pass): the opponent marker.
-extern "C" REX_FUNC(sub_82127C08) {
-  REX_FUNC_PROLOGUE();
+uint32_t subtick::PerFrameLogic_RecordSprite(guest::Guest& g, uint32_t sprite, uint32_t camera_pass,
+                                             uint32_t layer) {
+  [[maybe_unused]] uint8_t* base = g.base;
+  const game::CameraPass* pass_at = guest::At<game::CameraPass>(camera_pass);
   if (!BlendSprites() || g_in_marker_record) {
     if (g_in_marker_record && g_marker_note.active) {
       // The opponent marker, built around its blended center: tick replay
       // moves its corners with the center.
       float recorded[16];
       for (uint32_t k = 0; k < 16; k++) {
-        recorded[k] = guest::LoadFloat(base, ctx.r3.u32 + kSpriteCornersOffset + 4 * k);
+        recorded[k] = guest::LoadFloat(base, sprite + kSpriteCornersOffset + 4 * k);
       }
       subtick::TickNotes_AddCentred(recorded, g_marker_note.at.data(), g_marker_note.before.data(),
                                     g_marker_note.now.data());
     }
-    hooks::NativeSprites_SpriteRecord(ctx, base);
-    return;
+    return game::RecordSprite(g, sprite, pass_at, layer);
   }
-  uint32_t sprite = ctx.r3.u32, caller = uint32_t(ctx.lr);
   uint64_t pass = subtick::GameMessages_PassNumber();
   if (pass != g_single_sprite_pass) {
     g_single_sprite_pass = pass;
     g_single_sprite_occurrences.clear();
   }
-  int occurrence = g_single_sprite_occurrences[{sprite, caller}]++;
+  int occurrence = g_single_sprite_occurrences[sprite]++;
   std::array<float, 16> corners;
   for (uint32_t k = 0; k < 16; k++) {
     corners[k] = guest::LoadFloat(base, sprite + kSpriteCornersOffset + 4 * k);
   }
-  SingleSprite& state = g_single_sprites[{sprite, caller, occurrence}];
+  SingleSprite& state = g_single_sprites[{sprite, occurrence}];
   if (!RenderOnly()) {
     state.before = state.now;
     state.now = corners;
@@ -1321,8 +1411,7 @@ extern "C" REX_FUNC(sub_82127C08) {
             std::abs(state.now[k] - state.before[k]) <= kMaxSpriteStep;
   }
   if (!blend) {
-    hooks::NativeSprites_SpriteRecord(ctx, base);
-    return;
+    return game::RecordSprite(g, sprite, pass_at, layer);
   }
   float t = SpriteProgress();
   float recorded[16];
@@ -1336,10 +1425,17 @@ extern "C" REX_FUNC(sub_82127C08) {
   if (!RenderOnly()) {
     subtick::TickNotes_AddSprite(recorded, state.before.data(), state.now.data());
   }
-  hooks::NativeSprites_SpriteRecord(ctx, base);
+  const uint32_t result = game::RecordSprite(g, sprite, pass_at, layer);
   for (uint32_t k = 0; k < 16; k++) {
     guest::StoreFloat(base, sprite + kSpriteCornersOffset + 4 * k, corners[k]);
   }
+  return result;
+}
+
+extern "C" GUEST_FUNC(sub_82127C08) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = subtick::PerFrameLogic_RecordSprite(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // The opponent marker's record (sub_8212BDA0, vtable slot 5; r3 = the overlay,
@@ -1347,10 +1443,13 @@ extern "C" REX_FUNC(sub_82127C08) {
 // (+176, set once a tick) and axes facing the camera's eye (+400). The axes
 // change every frame with the blended camera, so the corners never match the
 // tick's: the center is blended here instead, then put back.
-extern "C" REX_FUNC(sub_8212BDA0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_8212BDA0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  game::Marker* marker = guest::At<game::Marker>(ctx.r3.u32);
+  const uint32_t pass_index = ctx.r4.u32;
   if (!BlendSprites()) {
-    hooks::NativeRaceOverlays_MarkerRecord(ctx, base);
+    game::MarkerRecord(g, marker, pass_index);
     return;
   }
   constexpr uint32_t kCentreOffset = 176;
@@ -1391,7 +1490,7 @@ extern "C" REX_FUNC(sub_8212BDA0) {
     g_marker_note.now = state.now;
   }
   g_in_marker_record = true;
-  hooks::NativeRaceOverlays_MarkerRecord(ctx, base);
+  game::MarkerRecord(g, marker, pass_index);
   g_in_marker_record = false;
   g_marker_note.active = false;
   if (blend) {
@@ -1411,23 +1510,28 @@ extern "C" REX_FUNC(sub_8212BDA0) {
 namespace {
 bool g_in_rival_cutscene = false;
 uint32_t g_rival_logo = 0;  // the last logic pass's entry, or 0
-constexpr uint32_t kRivalLogoReturn = 0x82153BC8;  // in sub_82153A10
 }  // namespace
 
-extern "C" REX_FUNC(sub_8220F7B0) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_DrawRivalLogo(guest::Guest& g, uint32_t logo) {
   if (g_in_rival_cutscene) {
-    g_rival_logo = ctx.r3.u32;
+    g_rival_logo = logo;
   }
-  hooks::NativeRaceHud_RivalLogoDraw(ctx, base);
+  game::RivalLogoDraw(g, guest::At<game::RivalLogo>(logo));
 }
 
-extern "C" REX_FUNC(sub_821573E0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_8220F7B0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_DrawRivalLogo(g, ctx.r3.u32);
+}
+
+void subtick::PerFrameLogic_UpdateRaceCamera(guest::Guest& g, uint32_t camera, uint32_t argument) {
+  [[maybe_unused]] uint8_t* base = g.base;
   if (!RenderOnly()) {
     g_rival_logo = 0;
     g_in_rival_cutscene = true;
-    hooks::NativeRaceCamera_Update(ctx, base);
+    game::RaceCameraUpdate(g, guest::At<game::RaceModeMember>(camera),
+                           guest::At<game::MessageDispatcher>(argument));
     g_in_rival_cutscene = false;
     return;
   }
@@ -1435,10 +1539,14 @@ extern "C" REX_FUNC(sub_821573E0) {
     return;
   }
   // The original's stack frame (stwu r1,-208(r1)).
-  guest::StackFrame frame(ctx, 208);
-  ctx.r3.u64 = g_rival_logo;
-  ctx.lr = kRivalLogoReturn;
-  sub_8220F7B0(ctx, base);
+  guest::StackFrame frame(g.ctx, 208);
+  PerFrameLogic_DrawRivalLogo(g, g_rival_logo);
+}
+
+extern "C" GUEST_FUNC(sub_821573E0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_UpdateRaceCamera(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // The cockpit dials: sub_820E3EB0 (speedometer, tachometer) and sub_820E4178
@@ -1518,20 +1626,44 @@ bool HoldDials() {
 }
 }  // namespace
 
-extern "C" REX_FUNC(sub_820E3EB0) {
-  REX_FUNC_PROLOGUE();
+void subtick::PerFrameLogic_DrawDialNeedles(guest::Guest& g, uint32_t dials, uint32_t block,
+                                            uint32_t pass) {
+  [[maybe_unused]] uint8_t* base = g.base;
+  auto draw = [&] {
+    game::InteriorDialsDrawNeedles(g, guest::At<game::InteriorDials>(dials),
+                                   guest::At<game::SceneModelBlock>(block),
+                                   guest::At<game::CameraPass>(pass));
+  };
   if (!HoldDials()) {
-    hooks::NativePartDraws_DialNeedles(ctx, base);
+    draw();
     return;
   }
-  g_dial_gauges.Run(base, ctx.r3.u32, ctx.r4.u32, [&] { hooks::NativePartDraws_DialNeedles(ctx, base); });
+  g_dial_gauges.Run(base, dials, block, draw);
 }
 
-extern "C" REX_FUNC(sub_820E4178) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_820E3EB0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_DrawDialNeedles(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+}
+
+void subtick::PerFrameLogic_DrawMeterNeedles(guest::Guest& g, uint32_t meters, uint32_t block,
+                                             uint32_t pass) {
+  [[maybe_unused]] uint8_t* base = g.base;
+  auto draw = [&] {
+    game::InteriorMetersDrawNeedles(g, guest::At<game::InteriorMeters>(meters),
+                                    guest::At<game::SceneModelBlock>(block),
+                                    guest::At<game::CameraPass>(pass));
+  };
   if (!HoldDials()) {
-    hooks::NativePartDraws_MeterNeedles(ctx, base);
+    draw();
     return;
   }
-  g_dial_gauges.Run(base, ctx.r3.u32, ctx.r4.u32, [&] { hooks::NativePartDraws_MeterNeedles(ctx, base); });
+  g_dial_gauges.Run(base, meters, block, draw);
+}
+
+extern "C" GUEST_FUNC(sub_820E4178) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::PerFrameLogic_DrawMeterNeedles(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }

@@ -2,12 +2,17 @@
 
 #pragma once
 
+#include "game/guest_types.h"
+
 #include <cstdint>
 #include <functional>
 #include <utility>
 #include <vector>
 
 namespace renderer {
+
+// memcpy (sub_8258CB90) with the buffer tracking below: guest addresses; `to` back.
+uint32_t Memcpy(guest::Guest& g, uint32_t to, uint32_t from, uint32_t size);
 
 bool Buffers_Logging();
 

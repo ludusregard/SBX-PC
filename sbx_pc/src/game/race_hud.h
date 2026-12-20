@@ -17,7 +17,16 @@ using guest::u32_be;
 
 // RivalLogo is in game/game_modes.h; MenuList in game/race_screens.h.
 struct MenuList;
+struct RivalLogo;
 struct Vehicle;
+
+// A car's tachometer on a HUD (TachFaces, SplitTachFaces, AltTachFaces: a row
+// by car id, game/table_refs.h).
+struct TachFaces {
+  u32_be curve;     // Which of the three curves.
+  u32_be faces[3];  // The dial's picture by class.
+};
+GUEST_SIZE(TachFaces, 16);
 
 // A gauge's response: up to 11 points (x, y), y linear between them.
 struct HudCurve {
@@ -321,5 +330,11 @@ void AltHudToggleView(guest::Guest& g, AltHudSlot* slot);      // sub_82215490
 bool AltHudTick(guest::Guest& g, AltHudSlot* slot);            // sub_822157D0: false always
 void AltHudDestroy(guest::Guest& g, AltHudSlot* slot);         // sub_822148C0
 void MakeAltHud(guest::Guest& g, AltHudSlot* slot);            // sub_82214818
+
+// --- Wrapped by subtick (race_hud.cpp)
+
+// RaceHud::UpdateCountdown (sub_82210730) and RivalLogo::Draw (sub_8220F7B0).
+void RaceHudUpdateCountdown(guest::Guest& g, RaceHud* hud);
+void RivalLogoDraw(guest::Guest& g, RivalLogo* logo);
 
 }  // namespace game

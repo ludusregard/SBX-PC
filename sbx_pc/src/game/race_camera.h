@@ -358,9 +358,8 @@ struct CockpitPoint {
   Vector target;
 };
 GUEST_SIZE(CockpitPoint, 32);
+// One per car model block (CockpitPoints; game/table_refs.h).
 
-// One per car model block. Writable guest data, so read in place, not copied.
-constexpr uint32_t kCockpitPoints = 0x82608D20;
 constexpr uint32_t kCockpitPointCount = 45;
 
 namespace camera_modes {
@@ -378,7 +377,13 @@ uint32_t CockpitCameraStart(guest::Guest& g, CockpitCameraObject* cockpit, Viewp
 void CameraPassEnable(CameraPass* pass);
 void CommandListRecordClear(guest::Guest& g, uint32_t key, uint32_t flags, uint32_t color, uint32_t depth);
 uint32_t CameraPassesRenderTarget(uint32_t id);
+// Camera::Camera (sub_82578EB0) and CameraPass::ReleaseSurfaces (sub_820A0F98),
+// cameras.cpp.
+void CameraConstruct(guest::Guest& g, CameraPass* camera);
+void CameraPassReleaseSurfaces(guest::Guest& g, CameraPass* pass);
 void RaceCameraSetMode(guest::Guest& g, RaceModeMember* member, uint32_t mode);
+// RaceCamera::Update (sub_821573E0; wrapped by subtick).
+void RaceCameraUpdate(guest::Guest& g, RaceModeMember* member, MessageDispatcher* dispatcher);
 void ViewportLookAt(guest::Guest& g, Viewport* viewport, const Vector* eye, const Vector* target);
 void ViewportSet(guest::Guest& g, Viewport* viewport, const Vector* eye, const Vector* target, const Vector* up, const Vector* center);
 void ViewportUpdateEntries(guest::Guest& g, Viewport* viewport);

@@ -1,19 +1,23 @@
-// The type 8 list screens' parts (--native_type8_mode): under the list, each
+// The type 8 list screens' parts: under the list, each
 // player's block of settings (the list screen's player block, the color list
 // screen's color block), run as a list part's inner object with its own page
 // and step tables.
 
 #include "game/memory.h"
+#include "game/race_screens.h"
+#include "game/save_data.h"
+#include "game/screen_constructors.h"
 #include "game/type8_mode.h"
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
 #include "game/mode_tick.h"
+#include "game/race_screens.h"
+#include "game/type67_screens.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
-
-SBX_SETTING_DECLARE(bool, native_type8_mode);
+#include "game/xact.h"
 
 namespace game {
 namespace {
@@ -23,7 +27,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type8_mode); }
 
 // The inner parts' tables in .data (writable): the list part's steps 0 and 1
 // and pages 0 to 2, the color part's the same; each player's menu controller.
@@ -79,34 +82,33 @@ constexpr uint32_t kSoundMove = 4;
 constexpr uint32_t kUpDown[4] = {kMenuDown, kMenuUp, kMenuLeft, kMenuRight};
 constexpr uint32_t kLeftRight[4] = {kMenuRight, kMenuLeft, kMenuDown, kMenuUp};
 
-// MenuList::Init with the accept and cancel actions on the caller's frame.
+// MenuList::Init with the accept and cancel actions, inside the caller's frame.
 void InitMenu(Guest& g, const guest::StackFrame& frame, MenuList* menu, uint32_t count,
               const uint32_t (&actions)[4]) {
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
-  g.Call(sub_82209868, menu, count, count, 1u, actions[0], actions[1], actions[2],
-         actions[3]);  // MenuList::Init
+  InitMenuList(g, menu, count, count, 1u,
+               {actions[0], actions[1], actions[2], actions[3], uint32_t(kMenuAccept),
+                uint32_t(kMenuCancel)});  // MenuList::Init
 }
 
 void SelectItem(Guest& g, MenuList* menu, uint32_t item) {
-  g.Call(sub_822099C8, menu, item);  // MenuList::SetSelection
+  game::MenuListSetSelection(menu, item);  // MenuList::SetSelection
 }
 uint32_t Selection(Guest& g, MenuList* menu) {
-  return g.Call(sub_8242B828, menu);  // MenuList::Selection
+  return game::MenuListSelection(menu);  // MenuList::Selection
 }
 uint32_t PreviousSelection(Guest& g, MenuList* menu) {
-  return g.Call(sub_8242B820, menu);  // MenuList::PreviousSelection
+  return MenuListPreviousSelection(menu);  // MenuList::PreviousSelection
 }
 void UpdateMenu(Guest& g, MenuList* menu) { game::MenuListUpdate(g, menu); }
 bool Accepted(Guest& g, MenuList* menu) { return game::MenuListAccepted(g, menu); }
 bool Cancelled(Guest& g, MenuList* menu) { return game::MenuListCancelled(g, menu); }
-void ReleaseMenu(Guest& g, MenuList* menu) { g.Call(sub_82209958, menu); }
+void ReleaseMenu(Guest& g, MenuList* menu) { game::ReleaseMenuList(g, menu); }
 
 uint32_t RunAnimations(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, node, string);
 }
 
 // A named animation finished, then played and looped.
@@ -155,7 +157,7 @@ uint32_t Type8InnerYesPage(Type8PartInnerBase* inner) {
 // Page2: back once the closing animation has ended.
 uint32_t Type8InnerBackPage(Guest& g, Type8PartInnerBase* inner, uint32_t movie_id) {
   UiMovie* movie = FindMovie(movie_id);
-  if (g.Call(sub_8211BDE8, movie, uint32_t(kCloseAnimation)) != 0) {  // UiMovie::IsNamedActive
+  if (UiMovieIsNamedActive(movie, uint32_t(kCloseAnimation)) != 0) {  // UiMovie::IsNamedActive
     return 0;
   }
   inner->yes = 0;
@@ -419,7 +421,8 @@ uint32_t ListPartInnerPickPage(Guest& g, Type8ListPartInner* inner, uint32_t mov
 }
 
 void ConstructListPartInner(Guest& g, Type8ListPartInner* inner) {
-  g.Call(sub_8224FF58, inner);  // ListPartInnerBase::ListPartInnerBase
+  ConstructListPartInnerBase(
+      reinterpret_cast<ListPartInner*>(inner));  // ListPartInnerBase::ListPartInnerBase
   inner->base.vtable = Type8ListPartInner::kVtable;
   ConstructPlayerBlock(&inner->players[0], 0);
   ConstructPlayerBlock(&inner->players[1], 1);
@@ -431,7 +434,7 @@ void DestroyListPartInner(Guest& g, Type8ListPartInner* inner) {
     ReleaseMenu(g, &inner->players[i].setting);
     ReleaseMenu(g, &inner->players[i].menu);
   }
-  g.Call(sub_8224FF78, inner);  // ListPartInnerBase::~ListPartInnerBase
+  game::ListPartInnerBaseDestroy(guest::At<game::ListPartInner>(guest::AddressOf(inner)));  // ListPartInnerBase::~ListPartInnerBase
 }
 
 // ---- The color part's color block.
@@ -499,7 +502,7 @@ void ColorBlockSetUp(Guest& g, Type8ColorBlock* block, uint32_t movie_id) {
   MovieNode* number_node = UiMovieFindNode(movie, block->scene, block->number_node);
   SetSceneText(g, movie, block->scene, uint32_t(block->number_title_child), kNumberTitleString);
   const uint32_t number = Selection(g, &block->number);
-  g.Call(sub_8211C9B0, movie, ChildOf(number_node, block->number_child), kNumberString,
+  UiMovieSetNodeText(g, movie, ChildOf(number_node, block->number_child), kNumberString,
          number + 1);  // UiMovie::SetNodeText
   movie->cursor = 1;
   block->ready = 0;
@@ -511,9 +514,9 @@ void ColorBlockNumberMoved(Guest& g, Type8ColorBlock* block, uint32_t movie_id) 
   UiMovie* movie = FindMovie(movie_id);
   MovieNode* text =
       ChildOf(UiMovieFindNode(movie, block->scene, block->number_node), block->number_child);
-  g.Call(sub_8211CE18, movie, text);  // UiMovie::ResetNodeText
+  UiMovieClearNodeText(g, movie, text);  // UiMovie::ResetNodeText
   const uint32_t number = Selection(g, &block->number);
-  g.Call(sub_8211C9B0, movie, text, kNumberString, number + 1);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, text, kNumberString, number + 1);
 }
 
 void ColorBlockPlayReady(Guest& g, Type8ColorBlock* block, uint32_t movie_id) {
@@ -733,7 +736,8 @@ uint32_t ColorPartInnerNumber(Guest& g, Type8ColorPartInner* inner, uint32_t pla
 }
 
 void ConstructColorPartInner(Guest& g, Type8ColorPartInner* inner) {
-  g.Call(sub_8224FF58, inner);  // ListPartInnerBase::ListPartInnerBase
+  ConstructListPartInnerBase(
+      reinterpret_cast<ListPartInner*>(inner));  // ListPartInnerBase::ListPartInnerBase
   inner->base.vtable = Type8ColorPartInner::kVtable;
   ConstructColorBlock(&inner->players[0], 0);
   ConstructColorBlock(&inner->players[1], 1);
@@ -746,13 +750,13 @@ void DestroyColorPartInner(Guest& g, Type8ColorPartInner* inner) {
     ReleaseMenu(g, &inner->players[i].side);
     ReleaseMenu(g, &inner->players[i].menu);
   }
-  g.Call(sub_8224FF78, inner);  // ListPartInnerBase::~ListPartInnerBase
+  game::ListPartInnerBaseDestroy(guest::At<game::ListPartInner>(guest::AddressOf(inner)));  // ListPartInnerBase::~ListPartInnerBase
 }
 
 }  // namespace
 
 void ConstructListPart(Guest& g, Type8ListPart* part) {
-  g.Call(sub_8224FD70, part);  // ListPartBase::ListPartBase
+  ConstructListPartBase(reinterpret_cast<ListPart*>(part));  // ListPartBase::ListPartBase
   part->header.vtable = Type8ListPart::kVtable;
   ConstructListPartInner(g, &part->inner);
   part->header.inner_address = AddressOf(&part->inner);
@@ -762,11 +766,11 @@ void ConstructListPart(Guest& g, Type8ListPart* part) {
 void DestroyListPart(Guest& g, Type8ListPart* part) {
   part->header.vtable = Type8ListPart::kVtable;
   DestroyListPartInner(g, &part->inner);
-  g.Call(sub_8224FD98, part);  // ListPartBase::~ListPartBase
+  game::ListPartBaseDestroy(guest::At<game::ListPart>(guest::AddressOf(part)));  // ListPartBase::~ListPartBase
 }
 
 void ConstructColorListPart(Guest& g, Type8ColorListPart* part) {
-  g.Call(sub_8224FD70, part);  // ListPartBase::ListPartBase
+  ConstructListPartBase(reinterpret_cast<ListPart*>(part));  // ListPartBase::ListPartBase
   part->header.vtable = Type8ColorListPart::kVtable;
   ConstructColorPartInner(g, &part->inner);
   part->header.inner_address = AddressOf(&part->inner);
@@ -776,7 +780,7 @@ void ConstructColorListPart(Guest& g, Type8ColorListPart* part) {
 void DestroyColorListPart(Guest& g, Type8ColorListPart* part) {
   part->header.vtable = Type8ColorListPart::kVtable;
   DestroyColorPartInner(g, &part->inner);
-  g.Call(sub_8224FD98, part);  // ListPartBase::~ListPartBase
+  game::ListPartBaseDestroy(guest::At<game::ListPart>(guest::AddressOf(part)));  // ListPartBase::~ListPartBase
 }
 
 }  // namespace game
@@ -784,11 +788,7 @@ void DestroyColorListPart(Guest& g, Type8ColorListPart* part) {
 using namespace game;
 
 #define SBX_TYPE8_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!On()) {                   \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);
 
 namespace {
@@ -803,17 +803,17 @@ Type8ColorPartInner* ColorInnerAt(uint32_t address) { return At<Type8ColorPartIn
 
 // ---- Both inner parts: Page1, Page2 and Step1 (r3 the inner, r4 the movie's id).
 
-extern "C" REX_FUNC(sub_82251CB0) {
+extern "C" GUEST_FUNC(sub_82251CB0) {
   SBX_TYPE8_FALLBACK(sub_82251CB0)
   ctx.r3.u64 = Type8InnerYesPage(InnerAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822522D8) {
+extern "C" GUEST_FUNC(sub_822522D8) {
   SBX_TYPE8_FALLBACK(sub_822522D8)
   ctx.r3.u64 = Type8InnerBackPage(g, InnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252348) {
+extern "C" GUEST_FUNC(sub_82252348) {
   SBX_TYPE8_FALLBACK(sub_82252348)
   ctx.r3.u64 = Type8InnerCloseStep(g, InnerAt(ctx.r3.u32), ctx.r4.u32);
 }
@@ -821,39 +821,39 @@ extern "C" REX_FUNC(sub_82252348) {
 // ---- The list part: r3 the block or the inner, r4 the movie's id.
 
 // Type8PlayerBlock::Type8PlayerBlock: r4 the player.
-extern "C" REX_FUNC(sub_82251AE0) {
+extern "C" GUEST_FUNC(sub_82251AE0) {
   SBX_TYPE8_FALLBACK(sub_82251AE0)
   ConstructPlayerBlock(PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Type8ListPartInner::Type8ListPartInner and ~Type8ListPartInner.
-extern "C" REX_FUNC(sub_82251BE8) {
+extern "C" GUEST_FUNC(sub_82251BE8) {
   SBX_TYPE8_FALLBACK(sub_82251BE8)
   const uint32_t self = ctx.r3.u32;
   ConstructListPartInner(g, ListInnerAt(self));
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82251C40) {
+extern "C" GUEST_FUNC(sub_82251C40) {
   SBX_TYPE8_FALLBACK(sub_82251C40)
   DestroyListPartInner(g, ListInnerAt(ctx.r3.u32));
 }
 
 // Type8ListPart::Type8ListPart and ~Type8ListPart.
-extern "C" REX_FUNC(sub_82251CF0) {
+extern "C" GUEST_FUNC(sub_82251CF0) {
   SBX_TYPE8_FALLBACK(sub_82251CF0)
   const uint32_t self = ctx.r3.u32;
   ConstructListPart(g, At<Type8ListPart>(self));
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82251D50) {
+extern "C" GUEST_FUNC(sub_82251D50) {
   SBX_TYPE8_FALLBACK(sub_82251D50)
   DestroyListPart(g, At<Type8ListPart>(ctx.r3.u32));
 }
 
 // The inner's and the part's deleting destructors.
-extern "C" REX_FUNC(sub_82251D98) {
+extern "C" GUEST_FUNC(sub_82251D98) {
   SBX_TYPE8_FALLBACK(sub_82251D98)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -862,7 +862,7 @@ extern "C" REX_FUNC(sub_82251D98) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82251DE8) {
+extern "C" GUEST_FUNC(sub_82251DE8) {
   SBX_TYPE8_FALLBACK(sub_82251DE8)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -871,78 +871,78 @@ extern "C" REX_FUNC(sub_82251DE8) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82251E38) {
+extern "C" GUEST_FUNC(sub_82251E38) {
   SBX_TYPE8_FALLBACK(sub_82251E38)
   PlayerBlockSetUp(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251F60) {
+extern "C" GUEST_FUNC(sub_82251F60) {
   SBX_TYPE8_FALLBACK(sub_82251F60)
   PlayerBlockPlayOpening(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252000) {
+extern "C" GUEST_FUNC(sub_82252000) {
   SBX_TYPE8_FALLBACK(sub_82252000)
   PlayerBlockShowMenuMove(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252120) {
+extern "C" GUEST_FUNC(sub_82252120) {
   SBX_TYPE8_FALLBACK(sub_82252120)
   PlayerBlockPlayReady(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Type8PlayerBlock::PlaceCursor: r5 the setting's selection.
-extern "C" REX_FUNC(sub_822521B0) {
+extern "C" GUEST_FUNC(sub_822521B0) {
   SBX_TYPE8_FALLBACK(sub_822521B0)
   PlayerBlockPlaceCursor(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82252240) {
+extern "C" GUEST_FUNC(sub_82252240) {
   SBX_TYPE8_FALLBACK(sub_82252240)
   ListPartInnerOpen(g, ListInnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822523E8) {
+extern "C" GUEST_FUNC(sub_822523E8) {
   SBX_TYPE8_FALLBACK(sub_822523E8)
   ctx.r3.u64 = PlayerBlockWhileReady(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252450) {
+extern "C" GUEST_FUNC(sub_82252450) {
   SBX_TYPE8_FALLBACK(sub_82252450)
   PlayerBlockShowSelections(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822525C8) {
+extern "C" GUEST_FUNC(sub_822525C8) {
   SBX_TYPE8_FALLBACK(sub_822525C8)
   PlayerBlockSettingMoved(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252680) {
+extern "C" GUEST_FUNC(sub_82252680) {
   SBX_TYPE8_FALLBACK(sub_82252680)
   ctx.r3.u64 = ListPartInnerOpenStep(g, ListInnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252730) {
+extern "C" GUEST_FUNC(sub_82252730) {
   SBX_TYPE8_FALLBACK(sub_82252730)
   PlayerBlockUpdateSetting(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252790) {
+extern "C" GUEST_FUNC(sub_82252790) {
   SBX_TYPE8_FALLBACK(sub_82252790)
   ctx.r3.u64 = Type8InnerInput(g, InnerAt(ctx.r3.u32), kListSteps, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252840) {
+extern "C" GUEST_FUNC(sub_82252840) {
   SBX_TYPE8_FALLBACK(sub_82252840)
   ctx.r3.u64 = PlayerBlockInput(g, PlayerBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252930) {
+extern "C" GUEST_FUNC(sub_82252930) {
   SBX_TYPE8_FALLBACK(sub_82252930)
   ctx.r3.u64 = ListPartInnerPickPage(g, ListInnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82252A38) {
+extern "C" GUEST_FUNC(sub_82252A38) {
   SBX_TYPE8_FALLBACK(sub_82252A38)
   ctx.r3.u64 = Type8InnerPick(g, InnerAt(ctx.r3.u32), kListPages, ctx.r4.u32, ctx.r5.u32);
 }
@@ -950,54 +950,54 @@ extern "C" REX_FUNC(sub_82252A38) {
 // ---- The color part.
 
 // Type8ColorBlock::Type8ColorBlock: r4 the player.
-extern "C" REX_FUNC(sub_82250818) {
+extern "C" GUEST_FUNC(sub_82250818) {
   SBX_TYPE8_FALLBACK(sub_82250818)
   ConstructColorBlock(ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822509A8) {
+extern "C" GUEST_FUNC(sub_822509A8) {
   SBX_TYPE8_FALLBACK(sub_822509A8)
   const uint32_t self = ctx.r3.u32;
   ConstructColorPartInner(g, ColorInnerAt(self));
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82250A00) {
+extern "C" GUEST_FUNC(sub_82250A00) {
   SBX_TYPE8_FALLBACK(sub_82250A00)
   DestroyColorPartInner(g, ColorInnerAt(ctx.r3.u32));
 }
 
 // Type8ColorPartInner::IsFirstChoice: r4 the player.
-extern "C" REX_FUNC(sub_82250A80) {
+extern "C" GUEST_FUNC(sub_82250A80) {
   SBX_TYPE8_FALLBACK(sub_82250A80)
   ctx.r3.u64 = ColorPartInnerSideIsFirst(g, ColorInnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82250AC8) {
+extern "C" GUEST_FUNC(sub_82250AC8) {
   SBX_TYPE8_FALLBACK(sub_82250AC8)
   const uint32_t self = ctx.r3.u32;
   ConstructColorListPart(g, At<Type8ColorListPart>(self));
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82250B28) {
+extern "C" GUEST_FUNC(sub_82250B28) {
   SBX_TYPE8_FALLBACK(sub_82250B28)
   DestroyColorListPart(g, At<Type8ColorListPart>(ctx.r3.u32));
 }
 
 // Type8ColorListPart's slots 11 and 12: the inner's IsFirstChoice and the
 // player's number.
-extern "C" REX_FUNC(sub_82250B70) {
+extern "C" GUEST_FUNC(sub_82250B70) {
   SBX_TYPE8_FALLBACK(sub_82250B70)
   ctx.r3.u64 = ColorPartInnerSideIsFirst(g, &At<Type8ColorListPart>(ctx.r3.u32)->inner, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82250B78) {
+extern "C" GUEST_FUNC(sub_82250B78) {
   SBX_TYPE8_FALLBACK(sub_82250B78)
   ctx.r3.u64 = ColorPartInnerNumber(g, &At<Type8ColorListPart>(ctx.r3.u32)->inner, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82250BA0) {
+extern "C" GUEST_FUNC(sub_82250BA0) {
   SBX_TYPE8_FALLBACK(sub_82250BA0)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1006,7 +1006,7 @@ extern "C" REX_FUNC(sub_82250BA0) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82250BF0) {
+extern "C" GUEST_FUNC(sub_82250BF0) {
   SBX_TYPE8_FALLBACK(sub_82250BF0)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1015,99 +1015,99 @@ extern "C" REX_FUNC(sub_82250BF0) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82250C40) {
+extern "C" GUEST_FUNC(sub_82250C40) {
   SBX_TYPE8_FALLBACK(sub_82250C40)
   ColorBlockSetUp(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82250E28) {
+extern "C" GUEST_FUNC(sub_82250E28) {
   SBX_TYPE8_FALLBACK(sub_82250E28)
   ColorBlockNumberMoved(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82250EA8) {
+extern "C" GUEST_FUNC(sub_82250EA8) {
   SBX_TYPE8_FALLBACK(sub_82250EA8)
   ColorBlockPlayReady(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Type8ColorBlock::PlaceCursorC: r5 the side's selection.
-extern "C" REX_FUNC(sub_82250F38) {
+extern "C" GUEST_FUNC(sub_82250F38) {
   SBX_TYPE8_FALLBACK(sub_82250F38)
   ColorBlockPlaceSideCursor(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82250FC8) {
+extern "C" GUEST_FUNC(sub_82250FC8) {
   SBX_TYPE8_FALLBACK(sub_82250FC8)
   ColorBlockShowSwatches(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Type8ColorBlock::PlaceCursorA: r5 nonzero hides the marker.
-extern "C" REX_FUNC(sub_82251060) {
+extern "C" GUEST_FUNC(sub_82251060) {
   SBX_TYPE8_FALLBACK(sub_82251060)
   ColorBlockShowMarker(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_822510D8) {
+extern "C" GUEST_FUNC(sub_822510D8) {
   SBX_TYPE8_FALLBACK(sub_822510D8)
   ColorPartInnerOpen(g, ColorInnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251170) {
+extern "C" GUEST_FUNC(sub_82251170) {
   SBX_TYPE8_FALLBACK(sub_82251170)
   ColorBlockUpdateNumber(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822511D0) {
+extern "C" GUEST_FUNC(sub_822511D0) {
   SBX_TYPE8_FALLBACK(sub_822511D0)
   ColorBlockPlayOpening(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251278) {
+extern "C" GUEST_FUNC(sub_82251278) {
   SBX_TYPE8_FALLBACK(sub_82251278)
   ColorBlockShowSelections(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251420) {
+extern "C" GUEST_FUNC(sub_82251420) {
   SBX_TYPE8_FALLBACK(sub_82251420)
   ColorBlockShowMenuMove(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822515B8) {
+extern "C" GUEST_FUNC(sub_822515B8) {
   SBX_TYPE8_FALLBACK(sub_822515B8)
   ColorBlockSideMoved(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251670) {
+extern "C" GUEST_FUNC(sub_82251670) {
   SBX_TYPE8_FALLBACK(sub_82251670)
   ctx.r3.u64 = ColorPartInnerOpenStep(g, ColorInnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251720) {
+extern "C" GUEST_FUNC(sub_82251720) {
   SBX_TYPE8_FALLBACK(sub_82251720)
   ctx.r3.u64 = ColorBlockWhileReady(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251788) {
+extern "C" GUEST_FUNC(sub_82251788) {
   SBX_TYPE8_FALLBACK(sub_82251788)
   ColorBlockUpdateSide(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822517E8) {
+extern "C" GUEST_FUNC(sub_822517E8) {
   SBX_TYPE8_FALLBACK(sub_822517E8)
   ctx.r3.u64 = Type8InnerInput(g, InnerAt(ctx.r3.u32), kColorSteps, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251898) {
+extern "C" GUEST_FUNC(sub_82251898) {
   SBX_TYPE8_FALLBACK(sub_82251898)
   ctx.r3.u64 = ColorBlockInput(g, ColorBlockAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822519A0) {
+extern "C" GUEST_FUNC(sub_822519A0) {
   SBX_TYPE8_FALLBACK(sub_822519A0)
   ctx.r3.u64 = ColorPartInnerPickPage(g, ColorInnerAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82251AA8) {
+extern "C" GUEST_FUNC(sub_82251AA8) {
   SBX_TYPE8_FALLBACK(sub_82251AA8)
   ctx.r3.u64 = Type8InnerPick(g, InnerAt(ctx.r3.u32), kColorPages, ctx.r4.u32, ctx.r5.u32);
 }

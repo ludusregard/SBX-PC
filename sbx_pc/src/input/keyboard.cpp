@@ -21,17 +21,16 @@
 #include <string_view>
 #include <vector>
 
-// The names and places ReXGlue's cvars had; base/log_sdk.cpp hands them on to
-// the SDK, whose input system reads them while --sbx_input is off.
-SBX_SETTING_BOOL(mnk_mode, false, "ReXGlue", "Input", "Enable keyboard/mouse controller emulation");
+// The names the SDK's cvars had (old settings files keep working).
+SBX_SETTING_BOOL(mnk_mode, false, "Game", "Input", "Enable keyboard/mouse controller emulation");
 SBX_SETTING_BOOL(pc_hotkeys, true, "Graphics", "Window", "F11 or Alt+Enter: fullscreen. Ctrl+Q: quit.");
-SBX_SETTING_BOOL(mnk_mouse, false, "ReXGlue", "Input",
+SBX_SETTING_BOOL(mnk_mouse, false, "Game", "Input",
                  "Use the mouse for the right stick. Off means the right stick comes from the "
                  "keybind_rstick_* keys only");
-SBX_SETTING_DOUBLE(mnk_sensitivity, 1.0, "ReXGlue", "Input", "Mouse sensitivity for right stick");
+SBX_SETTING_DOUBLE(mnk_sensitivity, 1.0, "Game", "Input", "Mouse sensitivity for right stick");
 
 #define SBX_KEYBIND(name, keys, description) \
-  SBX_SETTING_STRING(keybind_##name, keys, "ReXGlue", "Input/Keybinds/Controller", description)
+  SBX_SETTING_STRING(keybind_##name, keys, "Game", "Input/Keybinds/Controller", description)
 SBX_KEYBIND(a, "Semicolon,Space", "A button");
 SBX_KEYBIND(b, "Quote,Backspace", "B button");
 SBX_KEYBIND(x, "L", "X button");

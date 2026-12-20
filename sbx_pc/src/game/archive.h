@@ -2,7 +2,9 @@
 // queues a request; the loader thread reads it (DAT or loose file), unpacks
 // it (UCL) and runs its callback. See docs/game_data.md.
 //
-// Ids from kFirstCrsId are in BUILD_CRS, at id - kFirstCrsId in its TOC.
+// Ids from kFirstCrsId are in BUILD_CRS, at id - kFirstCrsId in its TOC; ids
+// from kFirstNewFileId are mod packages' new files, in a third TOC SBX makes
+// (ArchiveAddNewFiles), all of them loose files. docs/modding.md, "New files".
 
 #pragma once
 
@@ -19,6 +21,7 @@ using guest::i32_be;
 using guest::u32_be;
 
 constexpr uint32_t kFirstCrsId = 23009;
+constexpr uint32_t kFirstNewFileId = 24368;  // BUILD_CRS's 1,359 ids end before it
 
 // The TOCs
 
@@ -38,11 +41,6 @@ struct TocHeader {
 };
 GUEST_SIZE(TocHeader, 16);
 
-// `index` is the id within that archive.
-inline uint32_t AssetSize(uint32_t toc, uint32_t index) {
-  const TocEntry* entry = guest::Element<TocEntry>(toc + sizeof(TocHeader), index);
-  return entry->unpacked_size != 0 ? uint32_t(entry->unpacked_size) : uint32_t(entry->stored_size);
-}
 
 // The request queue
 
@@ -168,7 +166,6 @@ struct LooseFile {
 };
 GUEST_SIZE(LooseFile, 8);
 
-bool NativeArchive();
 
 // The game's size for the shared load buffer (Archive::Init's r4, from
 // sub_821066D0).
@@ -176,6 +173,15 @@ constexpr uint32_t kGameSharedBufferSize = 0xC80000;
 
 // The game's files (assets/). Set once at start-up.
 void SetArchiveDataRoot(const std::filesystem::path& root);
+
+// The course archive's file `name` (BUILD_CRS.DAT or .TOC) in `folder`, under
+// the course source's prefix: the launcher's choice, else itc_map's, falling
+// back to the other disc's and the plain name. Fixed for the session.
+std::filesystem::path CourseFile(const std::filesystem::path& folder, const std::string& name);
+
+// Whether this session's courses are the other disc's (Import Tuner
+// Challenge's): records then stay beside the save and times aren't ranked.
+bool CoursesFromOtherDisc();
 
 // Archive::FindLooseFile's walk (sub_8209D9F8): 0 for none. The patch
 // loader's wrapper checks its own files first.
@@ -187,7 +193,7 @@ uint32_t FindLooseFile(uint32_t id);
 bool ReadOriginal(uint32_t id, std::vector<uint8_t>& out, std::string& error);
 
 // Called at Archive::Init: the native loader serves `id` from these bytes
-// when its TOC entry is a loose file. Only with --native_archive.
+// when its TOC entry is a loose file.
 void ServeFromHost(uint32_t id, std::shared_ptr<const std::vector<uint8_t>> bytes);
 
 // Held by a caller of Archive::Load from the call until it has written what
@@ -203,5 +209,48 @@ class ArchiveCallbackHold {
   ArchiveCallbackHold(const ArchiveCallbackHold&) = delete;
   ArchiveCallbackHold& operator=(const ArchiveCallbackHold&) = delete;
 };
+
+// The game's calls (archive.cpp; the adapters of their guest addresses call these).
+
+// ListNode::ListNode, List::List.
+void ConstructListNode(ListNode* node, uint32_t next);
+// ListNode::~ListNode, also NodeBase's and other classes' on it (a vtable first).
+void DestructListNode(void* object);
+void ConstructList(List* list, uint32_t deletes_nodes);
+
+// Semaphore::Init (returns the semaphore), Acquire, Release, ~Semaphore.
+GuestSemaphore* SemaphoreInit(guest::Guest& g, GuestSemaphore* semaphore);
+void SemaphoreAcquire(guest::Guest& g, GuestSemaphore* semaphore);
+void SemaphoreRelease(guest::Guest& g, GuestSemaphore* semaphore);
+void SemaphoreDestruct(guest::Guest& g, GuestSemaphore* semaphore);
+
+// Archive::Init (sub_8209E348), from the patch loader's wrapper. A TOC that
+// can't be read ends the game.
+void ArchiveInit(guest::Guest& g, uint32_t worker_pool, uint32_t shared_size);
+// Archive::GetToc: the TOC an id is in (0 for a new file's without new files).
+uint32_t ArchiveToc(uint32_t id);
+// An id's TOC entry; nullptr for a new file's id no package gives. A stock id
+// isn't checked, as the game doesn't.
+TocEntry* ArchiveEntry(uint32_t id);
+// The new files' TOC, `count` empty entries from kFirstNewFileId; the
+// overlay then serves each (hooks/overlay.h). Once, in Archive::Init.
+void ArchiveAddNewFiles(guest::Guest& g, uint32_t count);
+// Archive::GetSize: the asset's bytes (unpacked); 0 for no entry.
+uint32_t ArchiveAssetSize(uint32_t id);
+// Archive::Load: the callback (a guest function, or 0) gets the context.
+// loose_offset and size_override are 0 in play. Returns the serial, or -1
+// when the queue is full.
+int32_t ArchiveLoad(guest::Guest& g, uint32_t id, uint32_t destination, uint32_t callback,
+                    uint32_t context, uint32_t loose_offset, uint32_t size_override);
+// Archive::Cancel: true also when there's no such request; false once loading.
+bool ArchiveCancel(guest::Guest& g, int32_t serial);
+// Archive::CancelQueued: drops the cancelable requests not started.
+void ArchiveCancelQueued(guest::Guest& g, bool wait);
+// Archive::QueueLength: queued or loading.
+uint32_t ArchiveQueueLength(guest::Guest& g);
+void ArchiveWaitIdle(guest::Guest& g);
+void ArchiveShutdown(guest::Guest& g);
+// The loader's read of a loose file.
+void ArchiveReadLooseFile(guest::Guest& g, RequestSlot* slot);
 
 }  // namespace game

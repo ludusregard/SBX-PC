@@ -1,5 +1,5 @@
-// The graphics library's GPU link, answered by renderer::device
-// (--native_device): the command buffer's segments in the ring, the data
+// The graphics library's GPU link, answered by renderer::device:
+// the command buffer's segments in the ring, the data
 // rooms between them, the fences written at each segment's end and the
 // waits on them, the record lists' blocks, the interrupt command, the
 // deferred kicks of a tiling list, and the tiling worker that would run them

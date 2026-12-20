@@ -1,4 +1,4 @@
-// The C runtime's start-up (--native_start_up): the per-thread data's slots
+// The C runtime's start-up: the per-thread data's slots
 // and the thread notify routine that frees a thread's data, the runtime's
 // locks, the atexit table, the file handle and stream tables, the code page,
 // the C++ library's locks and exit functions, and the run-time error
@@ -12,12 +12,14 @@
 #include "game/c_runtime.h"
 #include "game/memory.h"
 #include "game/threads.h"
+#include "game/xapi.h"
+#include "guest/kernel/imports.h"
+#include "guest/kernel/sync.h"
 
 #include <atomic>
 #include <bit>
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_start_up);
 
 namespace game {
 
@@ -50,8 +52,8 @@ constexpr uint32_t kTlsAllocStandIn = 0x8258FDE8, kTlsGetValueThunk = 0x825C0F1C
 // the thread's data (__flsindex); -1 when not made.
 constexpr uint32_t kGetterIndex = 0x8265B498, kDataIndex = 0x8265B494;
 constexpr uint32_t kNoIndex = 0xFFFFFFFFu;
-// The multibyte information a new thread starts with (__initialmbcinfo).
-constexpr uint32_t kInitialMultibyteInfo = 0x8265BB40;
+// The exception action table a new thread starts with (_XcptActTab).
+constexpr uint32_t kExceptionActionTable = 0x8265BB40;
 // _freefls, handed to the slot allocator as the data's destructor.
 constexpr uint32_t kFreeThreadData = 0x8258FFB0;
 // The runtime's thread notify record and its routine.
@@ -163,8 +165,8 @@ uint32_t InitSectionWithSpin(Guest& g, uint32_t section, uint32_t spin) {
 
 
 // The default section maker (sub_82598FE0).
-uint32_t InitSection(Guest& g, uint32_t section) {
-  g.Call(__imp__RtlInitializeCriticalSection, section);  // Xbox kernel
+uint32_t InitSection(Guest&, uint32_t section) {
+  guest::kernel::InitializeCriticalSection(section);  // Xbox kernel: RtlInitializeCriticalSection
   return 1;
 }
 
@@ -203,10 +205,10 @@ void DeleteLocks(Guest& g) {
 // _mtinitlocknum (sub_82598D60): makes lock `number`'s section on first use;
 // 1, or 0 with errno ENOMEM.
 uint32_t InitLock(Guest& g, int32_t number) {
-  if (g.Call(sub_82299090) == 0) {  // GetProcessHeap: none is fatal
+  if (memory::ProcessHeapHandle() == 0) {  // GetProcessHeap: none is fatal
     WriteMessageBanner(g);
     WriteRuntimeMessage(g, kMessageNoHeap);
-    g.Call(sub_8258FB90, 255u);  // the first exit routine: KeBugCheck
+    crt::ExitRoutine(g, 255u);  // the first exit routine: KeBugCheck
   }
   if (LockAt(number).section != 0) {
     return 1;
@@ -247,8 +249,8 @@ void FreeThreadData(Guest& g, uint32_t data) {
       memory::Free(g, buffer);
     }
   }
-  if (thread->multibyte_info != kInitialMultibyteInfo) {
-    memory::Free(g, thread->multibyte_info);
+  if (thread->exception_actions != kExceptionActionTable) {
+    memory::Free(g, thread->exception_actions);
   }
   memory::Free(g, data);
 }
@@ -257,15 +259,16 @@ void FreeThreadData(Guest& g, uint32_t data) {
 // its slot emptied.
 void FreeThreadDataOf(Guest& g, uint32_t data) {
   if (Word(kDataIndex) != kNoIndex) {
-    if (data == 0 && g.Call(__imp__KeTlsGetValue, uint32_t(Word(kGetterIndex))) != 0) {
-      const uint32_t getter = g.Call(__imp__KeTlsGetValue, uint32_t(Word(kGetterIndex)));
+    ProcessorBlock* processor = kernel::CurrentProcessor(g);
+    if (data == 0 && guest::kernel::ThreadSlotValue(processor, Word(kGetterIndex)) != 0) {
+      const uint32_t getter = guest::kernel::ThreadSlotValue(processor, Word(kGetterIndex));
       data = g.CallAddress(getter, uint32_t(Word(kDataIndex)));
     }
     g.CallAddress(Word(kSlotSetValue), uint32_t(Word(kDataIndex)), 0u);
     FreeThreadData(g, data);
   }
   if (Word(kGetterIndex) != kNoIndex) {
-    g.Call(__imp__KeTlsSetValue, uint32_t(Word(kGetterIndex)), 0u);
+    guest::kernel::SetThreadSlotValue(kernel::CurrentProcessor(g), Word(kGetterIndex), 0);
   }
 }
 
@@ -292,7 +295,7 @@ void EndThreads(Guest& g) {
     Word(kDataIndex) = kNoIndex;
   }
   if (Word(kGetterIndex) != kNoIndex) {
-    g.Call(__imp__KeTlsFree, uint32_t(Word(kGetterIndex)));
+    guest::kernel::FreeThreadSlot(kernel::CurrentProcessor(g), Word(kGetterIndex));
     Word(kGetterIndex) = kNoIndex;
   }
   DeleteLocks(g);
@@ -303,15 +306,16 @@ bool InitThreads(Guest& g) {
   Word(kSlotGetValue) = kTlsGetValueThunk;
   Word(kSlotSetValue) = kTlsSetValueThunk;
   Word(kSlotFree) = kTlsFreeThunk;
-  const uint32_t getter_index = g.Call(__imp__KeTlsAlloc);
+  ProcessorBlock* processor = kernel::CurrentProcessor(g);
+  const uint32_t getter_index = guest::kernel::AllocateThreadSlot(processor);
   Word(kGetterIndex) = getter_index;
   if (getter_index == kNoIndex) {
     return false;
   }
-  if (g.Call(__imp__KeTlsSetValue, getter_index, uint32_t(Word(kSlotGetValue))) == 0) {
+  if (guest::kernel::SetThreadSlotValue(processor, getter_index, Word(kSlotGetValue)) == 0) {
     return false;
   }
-  g.Call(sub_8258FD88);  // _init_pointers
+  game::crt::InitPointers();  // _init_pointers
   if (!InitLocks(g)) {
     EndThreads(g);
     return false;
@@ -330,13 +334,13 @@ bool InitThreads(Guest& g) {
   }
   ThreadData* thread = At<ThreadData>(data);
   thread->rand_seed = 1;
-  thread->multibyte_info = kInitialMultibyteInfo;
-  const uint32_t thread_id = g.Call(sub_8259F4D0);  // GetCurrentThreadId
+  thread->exception_actions = kExceptionActionTable;
+  const uint32_t thread_id = threads::CurrentThreadId(g);  // GetCurrentThreadId
   thread->thread_id = thread_id;
   thread->handle = kNoHandle;
   ThreadNotifyRecord* record = At<ThreadNotifyRecord>(kThreadNotifyRecord);
   record->routine = kThreadNotifyRoutine;
-  g.Call(sub_822955B8, kThreadNotifyRecord, 1u);  // XRegisterThreadNotifyRoutine
+  threads::RegisterThreadNotifyRoutine(g, At<ThreadNotifyRecord>(kThreadNotifyRecord), 1u);  // XRegisterThreadNotifyRoutine
   return true;
 }
 
@@ -454,7 +458,8 @@ uint32_t InitMultibyteTable(Guest& g) {
 uint32_t AcquireLibraryLocks(Guest& g, uint32_t object) {
   if (AtomicAddGuestWord(At<u32_be>(kLibraryLockCount), 1) == 0) {
     for (int i = 0; i < kLibraryLockNumber; i++) {
-      g.Call(sub_8258C4A0, kLibraryLocks + i * kCriticalSectionSize);  // InitializeCriticalSection
+      crt::InitializeCriticalSection(
+          g, kLibraryLocks + i * kCriticalSectionSize);  // InitializeCriticalSection
     }
   }
   return object;
@@ -482,7 +487,7 @@ void WriteRuntimeMessage(Guest& g, uint32_t number) {
   for (int i = 0; i < kRuntimeMessageCount; i++) {
     const RuntimeMessage& message = At<RuntimeMessage>(kRuntimeMessages)[i];
     if (message.number == number) {
-      g.Call(sub_82293CB8, uint32_t(message.text));  // OutputDebugStringA
+      game::xapi::OutputDebugText(g, uint32_t(message.text));  // OutputDebugStringA
       return;
     }
   }
@@ -571,202 +576,190 @@ uint32_t RuntimeMessageText(uint32_t number) {
 // The overrides
 
 #define SBX_CRT_INIT_FALLBACK(name)  \
-  REX_FUNC_PROLOGUE();               \
-  if (!SBX_GET(native_start_up)) {   \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   guest::Guest g(ctx, base);
 
 namespace crt = game::crt;
 
 // _mtinit: 1 when made.
-extern "C" REX_FUNC(sub_825900F8) {
+extern "C" GUEST_FUNC(sub_825900F8) {
   SBX_CRT_INIT_FALLBACK(sub_825900F8)
   ctx.r3.u64 = crt::InitThreads(g) ? 1 : 0;
 }
 
 // _mtterm
-extern "C" REX_FUNC(sub_8258FE38) {
+extern "C" GUEST_FUNC(sub_8258FE38) {
   SBX_CRT_INIT_FALLBACK(sub_8258FE38)
   crt::EndThreads(g);
 }
 
 // TlsAlloc's stand-in for the slot allocator (the destructor in r3 unused).
-extern "C" REX_FUNC(sub_8258FDE8) {
+extern "C" GUEST_FUNC(sub_8258FDE8) {
   SBX_CRT_INIT_FALLBACK(sub_8258FDE8)
-  g.Call(__imp__KeTlsAlloc);  // Xbox kernel
+  ctx.r3.u64 = guest::kernel::AllocateThreadSlot(game::kernel::CurrentProcessor(g));  // KeTlsAlloc
 }
 
 // _mtinitlocks
-extern "C" REX_FUNC(sub_82598C48) {
+extern "C" GUEST_FUNC(sub_82598C48) {
   SBX_CRT_INIT_FALLBACK(sub_82598C48)
   ctx.r3.u64 = crt::InitLocks(g) ? 1 : 0;
 }
 
 // _mtdeletelocks
-extern "C" REX_FUNC(sub_82598CD0) {
+extern "C" GUEST_FUNC(sub_82598CD0) {
   SBX_CRT_INIT_FALLBACK(sub_82598CD0)
   crt::DeleteLocks(g);
 }
 
 // _mtinitlocknum: r3 the lock's number.
-extern "C" REX_FUNC(sub_82598D60) {
+extern "C" GUEST_FUNC(sub_82598D60) {
   SBX_CRT_INIT_FALLBACK(sub_82598D60)
   ctx.r3.u64 = crt::InitLock(g, ctx.r3.s32);
 }
 
 // __crtInitCritSecAndSpinCount's default: r3 the section.
-extern "C" REX_FUNC(sub_82598FE0) {
+extern "C" GUEST_FUNC(sub_82598FE0) {
   SBX_CRT_INIT_FALLBACK(sub_82598FE0)
   ctx.r3.u64 = crt::InitSection(g, ctx.r3.u32);
 }
 
 // __crtInitCritSecAndSpinCount: r3 the section, r4 the spin count.
-extern "C" REX_FUNC(sub_82599010) {
+extern "C" GUEST_FUNC(sub_82599010) {
   SBX_CRT_INIT_FALLBACK(sub_82599010)
   ctx.r3.u64 = crt::InitSectionWithSpin(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // The runtime's thread notify routine: r3 1 as a thread starts, 0 as it ends.
-extern "C" REX_FUNC(sub_825990C0) {
+extern "C" GUEST_FUNC(sub_825990C0) {
   SBX_CRT_INIT_FALLBACK(sub_825990C0)
   crt::NotifyThread(g, ctx.r3.u32);
 }
 
 // _freefls: r3 the thread's data.
-extern "C" REX_FUNC(sub_8258FFB0) {
+extern "C" GUEST_FUNC(sub_8258FFB0) {
   SBX_CRT_INIT_FALLBACK(sub_8258FFB0)
   crt::FreeThreadData(g, ctx.r3.u32);
 }
 
 // _freeptd: r3 the thread's data, or 0 for the calling thread's.
-extern "C" REX_FUNC(sub_82590060) {
+extern "C" GUEST_FUNC(sub_82590060) {
   SBX_CRT_INIT_FALLBACK(sub_82590060)
   crt::FreeThreadDataOf(g, ctx.r3.u32);
 }
 
 // __onexitinit
-extern "C" REX_FUNC(sub_8258C680) {
+extern "C" GUEST_FUNC(sub_8258C680) {
   SBX_CRT_INIT_FALLBACK(sub_8258C680)
   ctx.r3.u64 = crt::InitExitTable(g);
 }
 
 // _ioinit
-extern "C" REX_FUNC(sub_8259A0D8) {
+extern "C" GUEST_FUNC(sub_8259A0D8) {
   SBX_CRT_INIT_FALLBACK(sub_8259A0D8)
   ctx.r3.s64 = crt::InitFileHandles(g);
 }
 
 // _initstdio
-extern "C" REX_FUNC(sub_82592F48) {
+extern "C" GUEST_FUNC(sub_82592F48) {
   SBX_CRT_INIT_FALLBACK(sub_82592F48)
   ctx.r3.u64 = crt::InitStreams(g);
 }
 
 // __initmbctable
-extern "C" REX_FUNC(sub_8259C3C8) {
+extern "C" GUEST_FUNC(sub_8259C3C8) {
   SBX_CRT_INIT_FALLBACK(sub_8259C3C8)
   ctx.r3.u64 = crt::InitMultibyteTable(g);
 }
 
 // setSBCS: r3 the multibyte information block.
-extern "C" REX_FUNC(sub_8259C338) {
+extern "C" GUEST_FUNC(sub_8259C338) {
   SBX_CRT_INIT_FALLBACK(sub_8259C338)
   crt::SetSingleByteCodePage(ctx.r3.u32);
 }
 
 // _Init_locks::_Init_locks: r3 the object, returned.
-extern "C" REX_FUNC(sub_8258C350) {
+extern "C" GUEST_FUNC(sub_8258C350) {
   SBX_CRT_INIT_FALLBACK(sub_8258C350)
   ctx.r3.u64 = crt::AcquireLibraryLocks(g, ctx.r3.u32);
 }
 
 // _Init_locks::~_Init_locks
-extern "C" REX_FUNC(sub_8258C3C0) {
+extern "C" GUEST_FUNC(sub_8258C3C0) {
   SBX_CRT_INIT_FALLBACK(sub_8258C3C0)
   crt::ReleaseLibraryLocks();
 }
 
 // The C++ library's exit functions (r3 unused).
-extern "C" REX_FUNC(sub_8258C4B0) {
+extern "C" GUEST_FUNC(sub_8258C4B0) {
   SBX_CRT_INIT_FALLBACK(sub_8258C4B0)
   crt::RunLibraryExitFunctions(g);
 }
 
 // The float conversions' set-up through _cinit's pointer: _cfltcvt_init.
-extern "C" REX_FUNC(sub_8258C5C8) {
+extern "C" GUEST_FUNC(sub_8258C5C8) {
   SBX_CRT_INIT_FALLBACK(sub_8258C5C8)
-  g.Call(sub_8258C530);  // _cfltcvt_init
+  game::crt::InitFloatConversion();  // _cfltcvt_init
 }
 
 // __CxxRestoreUnhandledExceptionFilter: the filter that was set before the
 // C++ one (an exit function).
-extern "C" REX_FUNC(sub_8259A800) {
+extern "C" GUEST_FUNC(sub_8259A800) {
   SBX_CRT_INIT_FALLBACK(sub_8259A800)
-  g.Call(sub_82295290, uint32_t(*guest::At<guest::u32_be>(crt::kPreviousExceptionFilter)));
+  game::threads::SetUnhandledExceptionFilter(uint32_t(*guest::At<guest::u32_be>(crt::kPreviousExceptionFilter)));
 }
 
 // _NMSG_WRITE: r3 the error's number.
-extern "C" REX_FUNC(sub_82594818) {
+extern "C" GUEST_FUNC(sub_82594818) {
   SBX_CRT_INIT_FALLBACK(sub_82594818)
   crt::WriteRuntimeMessage(g, ctx.r3.u32);
 }
 
 // _FF_MSGBANNER
-extern "C" REX_FUNC(sub_82594860) {
+extern "C" GUEST_FUNC(sub_82594860) {
   SBX_CRT_INIT_FALLBACK(sub_82594860)
   crt::WriteMessageBanner(g);
 }
 
 // _getbuf: r3 the stream.
-extern "C" REX_FUNC(sub_8259A200) {
+extern "C" GUEST_FUNC(sub_8259A200) {
   SBX_CRT_INIT_FALLBACK(sub_8259A200)
   crt::GiveStreamBuffer(g, guest::At<game::crt::Stream>(ctx.r3.u32));
 }
 
 // _ValidateExecute: nonzero for a nonzero address.
-extern "C" REX_FUNC(sub_8259E380) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_start_up)) {
-    __imp__sub_8259E380(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8259E380) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.u64 = ctx.r3.u32 != 0 ? 1 : 0;
 }
 
 // _crt_debugger_hook: its word cleared (r3 unused).
-extern "C" REX_FUNC(sub_8259C328) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_start_up)) {
-    __imp__sub_8259C328(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8259C328) {
+  GUEST_FUNC_PROLOGUE();
   *guest::At<guest::u32_be>(crt::kDebuggerHookWord) = 0;
 }
 
 // _wctomb_s_l: r3 where the count goes, r4 the buffer, r5 its size, r6 the
 // character, r7 the locale (the C locale's: unused).
-extern "C" REX_FUNC(sub_8259C1D8) {
+extern "C" GUEST_FUNC(sub_8259C1D8) {
   SBX_CRT_INIT_FALLBACK(sub_8259C1D8)
   ctx.r3.s64 = crt::WideCharToByte(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // wctomb_s: _wctomb_s_l with no locale.
-extern "C" REX_FUNC(sub_8259C300) {
+extern "C" GUEST_FUNC(sub_8259C300) {
   SBX_CRT_INIT_FALLBACK(sub_8259C300)
   ctx.r3.s64 = crt::WideCharToByte(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // _exit: doexit(code, 1, 0).
-extern "C" REX_FUNC(sub_8258FD68) {
+extern "C" GUEST_FUNC(sub_8258FD68) {
   SBX_CRT_INIT_FALLBACK(sub_8258FD68)
-  g.Call(sub_8258FC08, ctx.r3.u32, 1u, 0u);  // doexit
+  game::crt::Exit(g, ctx.r3.u32);  // doexit
 }
 
 // _fptrap, the float conversions' placeholder before their set-up: run-time
 // error R6002 (no floating point support).
-extern "C" REX_FUNC(sub_8259BF68) {
+extern "C" GUEST_FUNC(sub_8259BF68) {
   SBX_CRT_INIT_FALLBACK(sub_8259BF68)
-  g.Call(sub_8258FB48, 2u);  // _amsg_exit
+  game::crt::RuntimeErrorExit(g, 2u);  // _amsg_exit
 }

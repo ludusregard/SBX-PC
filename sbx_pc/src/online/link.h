@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include "online/stats_boards.h"
+
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace sbx::online {
@@ -56,6 +60,32 @@ struct SessionAd {
   std::vector<SessionProperty> properties;
 };
 
+// A back-end's stats and leaderboards (EOS: Stats and Leaderboards). Users
+// are the service's id strings. The answers come from Link::Pump, on
+// whichever thread pumps, with Lock() held; a query that can't be made
+// answers false at once.
+class StatsService {
+ public:
+  using RanksDone = std::function<void(bool ok, std::vector<stats::Entry> entries)>;
+  using ScoresDone = std::function<void(bool ok, stats::Scores scores)>;
+  struct StatQuery {
+    std::string name;
+    stats::Aggregation aggregation;
+  };
+
+  virtual ~StatsService() = default;
+
+  // This PC's player, empty until logged in.
+  virtual std::string LocalUser() const = 0;
+  // Adds to the local player's stats.
+  virtual void Ingest(const std::vector<stats::Ingest>& ingests) = 0;
+  // The leaderboard's top records (the service's limit), in any order.
+  virtual void QueryRanks(const std::string& leaderboard, RanksDone done) = 0;
+  // Each user's value of each stat; a user or stat without one is left out.
+  virtual void QueryScores(const std::vector<std::string>& users,
+                           const std::vector<StatQuery>& stats, ScoresDone done) = 0;
+};
+
 class Link {
  public:
   virtual ~Link() = default;
@@ -78,6 +108,9 @@ class Link {
 
   // May wait briefly for answers; the game shows its own "searching" message.
   virtual std::vector<SessionAd> Search() = 0;
+
+  // The back-end's stats, or null (the LAN back-end: reads come back empty).
+  virtual StatsService* Stats() { return nullptr; }
 };
 
 std::unique_ptr<Link> MakeLanLink();

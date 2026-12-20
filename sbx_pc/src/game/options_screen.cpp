@@ -1,19 +1,22 @@
 // The options screen (the System menu; docs/menus.md) and the controller
-// options, in the type 2, 4 and 8 modes (--native_front_end, defined in
-// title_screen.cpp).
+// options, in the type 2, 4 and 8 modes.
 
+#include "game/c_runtime.h"
 #include "game/front_end_screens.h"
 
 #include "base/settings.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
 #include "game/options_load_save.h"
 #include "game/options_pages.h"
 #include "game/race_screens.h"
 #include "game/type67_screens.h"
+#include "game/career.h"
+#include "game/ui_movie_text.h"
+#include "renderer/buffers.h"
 
 #include <cstddef>
 
-SBX_SETTING_DECLARE(bool, native_front_end);
 
 namespace {
 
@@ -24,7 +27,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_front_end); }
 
 // The options screen's handlers (guest addresses).
 constexpr uint32_t kOnEnter = 0x821B9ED8;         // Options::OnEnter
@@ -152,16 +154,12 @@ void game::InitType8ControllerOptions(Guest& g, FrontEndScreen* screen) {
 }
 
 #define SBX_OPTIONS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();             \
-  if (!On()) {                     \
-    __imp__##name(ctx, base);      \
-    return;                        \
-  }                                \
+  GUEST_FUNC_PROLOGUE();           \
   Guest g(ctx, base);
 
 // The Inits: Type2, Type4 and Type8 ControllerOptions::Init and Options::Init.
 #define SBX_OPTIONS_INIT(address, function)         \
-  extern "C" REX_FUNC(sub_##address) {              \
+  extern "C" GUEST_FUNC(sub_##address) {            \
     SBX_OPTIONS_FALLBACK(sub_##address)             \
     game::function(g, At<FrontEndScreen>(ctx.r3.u32)); \
   }
@@ -295,13 +293,13 @@ bool AnalogClash(const i32_be (&slots)[7]) {
 }  // namespace
 
 // Options::StepButtons
-extern "C" REX_FUNC(sub_821B89F8) {
+extern "C" GUEST_FUNC(sub_821B89F8) {
   SBX_OPTIONS_FALLBACK(sub_821B89F8)
   ctx.r3.u64 = StepColumn(&OptionsScreen::buttons_step, kButtonsBottomRow) ? 1 : 0;
 }
 
 // Options::StepAnalog
-extern "C" REX_FUNC(sub_821B90A8) {
+extern "C" GUEST_FUNC(sub_821B90A8) {
   SBX_OPTIONS_FALLBACK(sub_821B90A8)
   ctx.r3.u64 = StepColumn(&OptionsScreen::analog_step, kAnalogBottomRow) ? 1 : 0;
 }
@@ -309,9 +307,9 @@ extern "C" REX_FUNC(sub_821B90A8) {
 // Controls::CycleButton, CycleButtonPair, CycleButtonWide and CycleAnalog:
 // r3 the code, r4 the step.
 #define SBX_OPTIONS_CYCLE(address, codes)                                          \
-  extern "C" REX_FUNC(sub_##address) {                                             \
+  extern "C" GUEST_FUNC(sub_##address) {                                           \
     SBX_OPTIONS_FALLBACK(sub_##address)                                            \
-    ctx.r3.u64 = int64_t(Cycle(codes, int32_t(ctx.r3.u32), int32_t(ctx.r4.u32))); \
+    ctx.r3.u64 = int64_t(Cycle(codes, int32_t(ctx.r3.u32), int32_t(ctx.r4.u32)));  \
   }
 SBX_OPTIONS_CYCLE(821B8A98, kButtonCodes)
 SBX_OPTIONS_CYCLE(821B8B50, kButtonPairCodes)
@@ -319,25 +317,25 @@ SBX_OPTIONS_CYCLE(821B8BC0, kWideButtonCodes)
 SBX_OPTIONS_CYCLE(821B9258, kAnalogCodes)
 
 // Controls::ButtonIndex
-extern "C" REX_FUNC(sub_821B8E18) {
+extern "C" GUEST_FUNC(sub_821B8E18) {
   SBX_OPTIONS_FALLBACK(sub_821B8E18)
   ctx.r3.u64 = int64_t(ButtonIndex(ctx.r3.u32));
 }
 
 // Controls::ButtonCode
-extern "C" REX_FUNC(sub_821B8EE0) {
+extern "C" GUEST_FUNC(sub_821B8EE0) {
   SBX_OPTIONS_FALLBACK(sub_821B8EE0)
   ctx.r3.u64 = int64_t(ButtonCode(int32_t(ctx.r3.u32)));
 }
 
 // Controls::AnalogIndex
-extern "C" REX_FUNC(sub_821B8FA8) {
+extern "C" GUEST_FUNC(sub_821B8FA8) {
   SBX_OPTIONS_FALLBACK(sub_821B8FA8)
   ctx.r3.u64 = int64_t(AnalogIndex(ctx.r3.u32));
 }
 
 // Controls::AnalogPicture
-extern "C" REX_FUNC(sub_821B91E0) {
+extern "C" GUEST_FUNC(sub_821B91E0) {
   SBX_OPTIONS_FALLBACK(sub_821B91E0)
   ctx.r3.u64 = int64_t(AnalogPicture(int32_t(ctx.r3.u32)));
 }
@@ -345,7 +343,7 @@ extern "C" REX_FUNC(sub_821B91E0) {
 // The four functions' jump-table cases the recompiler split off: each
 // answers its case's value.
 #define SBX_OPTIONS_CASE(address, value) \
-  extern "C" REX_FUNC(sub_##address) {   \
+  extern "C" GUEST_FUNC(sub_##address) { \
     SBX_OPTIONS_FALLBACK(sub_##address)  \
     ctx.r3.u64 = int64_t(value);         \
   }
@@ -355,21 +353,21 @@ SBX_OPTIONS_CASE(821B8FDC, 2)   // AnalogIndex: code 7
 SBX_OPTIONS_CASE(821B9218, -1)  // AnalogPicture: code -1
 
 // Options::IsAnalogTaken and ControllerOptions::IsAnalogTaken: r3 the slot.
-extern "C" REX_FUNC(sub_821B9020) {
+extern "C" GUEST_FUNC(sub_821B9020) {
   SBX_OPTIONS_FALLBACK(sub_821B9020)
   ctx.r3.u64 = AnalogTaken(Options()->analog, int32_t(ctx.r3.u32)) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_821B9B18) {
+extern "C" GUEST_FUNC(sub_821B9B18) {
   SBX_OPTIONS_FALLBACK(sub_821B9B18)
   ctx.r3.u64 = AnalogTaken(ControllerSettings()->analog_2p, int32_t(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Options::HasAnalogClash and ControllerOptions::HasAnalogClash
-extern "C" REX_FUNC(sub_821B9148) {
+extern "C" GUEST_FUNC(sub_821B9148) {
   SBX_OPTIONS_FALLBACK(sub_821B9148)
   ctx.r3.u64 = AnalogClash(Options()->analog) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_821B9BA0) {
+extern "C" GUEST_FUNC(sub_821B9BA0) {
   SBX_OPTIONS_FALLBACK(sub_821B9BA0)
   ctx.r3.u64 = AnalogClash(ControllerSettings()->analog_2p) ? 1 : 0;
 }
@@ -407,7 +405,7 @@ constexpr uint8_t kAnalogSlotsWrite2P[7] = {4, 5, 6, 7, 9, 8, 13};
 template <size_t N>
 void ReadMap(Guest& g, uint32_t record, const ControlMap& map, i32_be (OptionsScreen::*rows)[N],
              const uint8_t (&slots)[N], int32_t (*index)(uint32_t)) {
-  g.Call(sub_8258CB90, record, AddressOf(&map), 60u);  // memcpy
+  renderer::Memcpy(g, record, AddressOf(&map), 60u);  // memcpy
   const ControlMap* copy = At<ControlMap>(record);
   for (size_t i = 0; i < N; i++) {
     (Options()->*rows)[i] = index(copy->buttons[slots[i]]);
@@ -420,12 +418,12 @@ void ReadMap(Guest& g, uint32_t record, const ControlMap& map, i32_be (OptionsSc
 template <size_t N>
 void WriteMap(Guest& g, uint32_t record, ControlMap& map, const i32_be (OptionsScreen::*rows)[N],
               const uint8_t (&slots)[N]) {
-  g.Call(sub_8258CB90, record, AddressOf(&map), 60u);  // memcpy
+  renderer::Memcpy(g, record, AddressOf(&map), 60u);  // memcpy
   ControlMap* copy = At<ControlMap>(record);
   for (size_t i = 0; i < N; i++) {
     copy->buttons[slots[i]] = uint32_t(ButtonCode((Options()->*rows)[i]));
   }
-  g.Call(sub_8258CB90, AddressOf(&map), record, 60u);
+  renderer::Memcpy(g, AddressOf(&map), record, 60u);
 }
 
 }  // namespace
@@ -476,8 +474,12 @@ void game::ReadSettings(Guest& g) {
   if (options->context == 1) {
     game::FillCareerInfo(options);
   }
-  g.Call(sub_821B80C8, int32_t(int8_t(uint32_t(Options()->current_effects_volume))));  // SoundOptions::SetEffectsVolume
-  g.Call(sub_821B8198, int32_t(int8_t(uint32_t(Options()->current_music_volume))));  // SoundOptions::SetMusicVolume
+  SetEffectsVolumeSetting(
+      g, int32_t(int8_t(
+             uint32_t(Options()->current_effects_volume))));  // SoundOptions::SetEffectsVolume
+  SetMusicVolumeSetting(
+      g,
+      int32_t(int8_t(uint32_t(Options()->current_music_volume))));  // SoundOptions::SetMusicVolume
 }
 
 // Settings::Write: the current settings into player 0's save options.
@@ -508,7 +510,7 @@ void game::ReloadSettings(Guest& g) {
   switch (int32_t(Options()->context)) {
     case 1:
       game::ShowCareerInfo(g);
-      g.Call(sub_82111598, SaveDataOf(0));  // PlayTime::Mark
+      PlayTimeMark(SaveDataOf(0));
       break;
     case 2: At<game::Type67Car>(game::kType6Car)->tab = -1; break;
     case 3: At<game::Type67Car>(game::kType7Car)->tab = -1; break;
@@ -555,10 +557,10 @@ using game::ResetCursor;
 // settings and the career's info zeroed; no dialogs, no preview).
 void game::ResetOptions(Guest& g, OptionsScreen* options) {
   options->unknown_0 = 0;
-  g.Call(sub_8258C950, AddressOf(options->current_hud), 0u, 208u);  // memset
-  g.Call(sub_8258C950, AddressOf(options->hud), 0u, 208u);
-  g.Call(sub_8258C950, AddressOf(options->defaults), 0u, 208u);
-  g.Call(sub_8258C950, AddressOf(options->player_name), 0u, 32u);
+  game::crt::FillMemory(AddressOf(options->current_hud), 0u, 208u);  // memset
+  game::crt::FillMemory(AddressOf(options->hud), 0u, 208u);
+  game::crt::FillMemory(AddressOf(options->defaults), 0u, 208u);
+  game::crt::FillMemory(AddressOf(options->player_name), 0u, 32u);
   options->category = 0;
   options->bottom_column = 0;
   options->wait_ticks = 0;
@@ -675,72 +677,72 @@ void game::OptionsClosePage(MessageDispatcher* dispatcher) {
 }
 
 // Options::OnEnter
-extern "C" REX_FUNC(sub_821B9ED8) {
+extern "C" GUEST_FUNC(sub_821B9ED8) {
   SBX_OPTIONS_FALLBACK(sub_821B9ED8)
   OnEnter(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // Settings::Reset: r3 the options.
-extern "C" REX_FUNC(sub_821B8260) {
+extern "C" GUEST_FUNC(sub_821B8260) {
   SBX_OPTIONS_FALLBACK(sub_821B8260)
   game::ResetOptions(g, At<OptionsScreen>(ctx.r3.u32));
 }
 
 // Options::OpenMovie (state 1): UiMovies::Open of the options' movie.
-extern "C" REX_FUNC(sub_821B8430) {
+extern "C" GUEST_FUNC(sub_821B8430) {
   SBX_OPTIONS_FALLBACK(sub_821B8430)
-  g.Call(sub_8211E9C8, game::kOptionsMovie, game::kOptionsMovieAsset);
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::kOptionsMovie, game::kOptionsMovieAsset) ? 1 : 0;
 }
 
 // Options::OnDialogCancel (state 5, the mode's cancel): the load or save
 // page closes.
-extern "C" REX_FUNC(sub_821B8440) {
+extern "C" GUEST_FUNC(sub_821B8440) {
   SBX_OPTIONS_FALLBACK(sub_821B8440)
   Options()->dialog_cancelled = 1;
 }
 
 // Options::WaitForMovie
-extern "C" REX_FUNC(sub_821BA0D0) {
+extern "C" GUEST_FUNC(sub_821BA0D0) {
   SBX_OPTIONS_FALLBACK(sub_821BA0D0)
   WaitForMovie(At<FrontEndScreen>(ctx.r3.u32));
 }
 
 // Options::ClosePage: r3 the dispatcher.
-extern "C" REX_FUNC(sub_821BB888) {
+extern "C" GUEST_FUNC(sub_821BB888) {
   SBX_OPTIONS_FALLBACK(sub_821BB888)
   game::OptionsClosePage(At<MessageDispatcher>(ctx.r3.u32));
 }
 
 // Options::Close, OnClosed and Leave: r3 the machine, r4 the dispatcher.
-extern "C" REX_FUNC(sub_821BB280) {
+extern "C" GUEST_FUNC(sub_821BB280) {
   SBX_OPTIONS_FALLBACK(sub_821BB280)
   Close(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_821BB390) {
+extern "C" GUEST_FUNC(sub_821BB390) {
   SBX_OPTIONS_FALLBACK(sub_821BB390)
   OnClosed(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_821BB460) {
+extern "C" GUEST_FUNC(sub_821BB460) {
   SBX_OPTIONS_FALLBACK(sub_821BB460)
   Leave(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // Options::OnLeft
-extern "C" REX_FUNC(sub_821B8318) {
+extern "C" GUEST_FUNC(sub_821B8318) {
   SBX_OPTIONS_FALLBACK(sub_821B8318)
   OnLeft(g);
 }
 
 // Settings::Read, Write and Reload
-extern "C" REX_FUNC(sub_821BA450) {
+extern "C" GUEST_FUNC(sub_821BA450) {
   SBX_OPTIONS_FALLBACK(sub_821BA450)
   game::ReadSettings(g);
 }
-extern "C" REX_FUNC(sub_821B92F0) {
+extern "C" GUEST_FUNC(sub_821B92F0) {
   SBX_OPTIONS_FALLBACK(sub_821B92F0)
   game::WriteSettings(g);
 }
-extern "C" REX_FUNC(sub_821BF540) {
+extern "C" GUEST_FUNC(sub_821BF540) {
   SBX_OPTIONS_FALLBACK(sub_821BF540)
   game::ReloadSettings(g);
 }

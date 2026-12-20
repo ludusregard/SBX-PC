@@ -1,10 +1,10 @@
-// Native race camera (--native_race_camera): mode switch, update, start and
+// Native race camera: mode switch, update, start and
 // restore views, the cockpit camera and the viewport setters. The other
 // modes' updates, Viewport::Update and the matrix building are still
 // recompiled. Frame flow: docs/functions.md.
 //
 // RaceCamera::Update (sub_821573E0) keeps subtick's override
-// (per_frame_logic.cpp), which calls the function here (hooks/native_calls.h).
+// (per_frame_logic.cpp), which calls the function here (race_camera.h).
 // Every mode switch goes through SetMode, which reports the camera cut.
 
 #include "game/camera_modes.h"
@@ -17,13 +17,13 @@
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/save_data.h"
+#include "game/table_refs.h"
 #include "game/track_zones.h"
 #include "game/vehicle.h"
-#include "hooks/native_calls.h"
+#include "subtick/car_transforms.h"
 
 #include <cmath>
 
-SBX_SETTING_BOOL(native_race_camera, true, "Overrides", "Race", "Race camera switch and update.");
 SBX_SETTING_BOOL(disable_speed_cameras, false, "Game", "ITC",
                  "No speed cameras in the free run: no red flash, no camera shot, nothing recorded.");
 
@@ -50,7 +50,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_race_camera); }
 
 // RaceModeMember::camera_mode, Viewport::mode.
 enum CameraMode : uint32_t {
@@ -201,7 +200,7 @@ void SetFov(Guest& g, Viewport* viewport, float fov) {
 
 // --- Cockpit camera (mode 1) ---
 
-// kCockpitPoints is writable data, so it's read live.
+// CockpitPoints (by model block) is writable data, so it's read live.
 bool FindCockpitPoint(Guest& g, CockpitPoint* point) {
   RaceData* race = GetRaceData();
   int32_t which_model = 0;
@@ -213,7 +212,7 @@ bool FindCockpitPoint(Guest& g, CockpitPoint* point) {
   if (item == nullptr) {
     return false;
   }
-  *point = *guest::Element<CockpitPoint>(game::kCockpitPoints, item->model_block);
+  *point = game::tables::kCockpitPoints[item->model_block];
   return true;
 }
 
@@ -276,7 +275,7 @@ void UpdateCockpit(Guest& g, CockpitCameraObject* cockpit) {
     guest::StackFrame frame(g.ctx, 112);
     Vector* position = At<Vector>(frame.Local(80));
     *position = camera.target.position;
-    g.Call(sub_820C2068, position, 1);
+    NearestHumanVehicleTo(g, position, 1);
   }
 
   // The reflection cube is built from 1 m in front of the eye.
@@ -388,7 +387,7 @@ void RecordPassTint(Guest& g, uint32_t index, uint32_t layer, uint32_t argb) {
   rect->color[1] = (argb >> 8) & 0xFF;
   rect->color[2] = argb & 0xFF;
   rect->color[3] = argb >> 24;
-  g.Call(sub_8217A260, rect, pass, layer);  // ColorRect::Record
+  game::ColorRectRecord(g, rect, layer);  // ColorRect::Record
 }
 
 // The speed cameras (camera_flags 0x20/0x40 with race_mode 2, the free run
@@ -398,13 +397,12 @@ void RecordPassTint(Guest& g, uint32_t index, uint32_t layer, uint32_t argb) {
 // first pass is tinted red; in the TV view (replays) the fixed TV camera
 // shows the spot for 90 ticks, with message 58 around it.
 void Step827892(Guest& g, RaceModeMember* member, MessageDispatcher* dispatcher) {
-  g.Call(sub_82290E38, &member->unknown_68528[0]);
+  game::RaceModeZonesTick(g, &member->unknown_68528[0]);
   const int32_t block = member->unknown_77360;
   bool post = false;
   switch (member->unknown_77364) {
     case 1: {
-      g.Call(sub_820BFF60, member->unknown_77372);  // Vehicle::GetSpeedKmh
-      const float speed = float(g.ctx.f1.f64);
+      const float speed = game::VehicleSpeedKmh(g, At<game::Vehicle>(member->unknown_77372));  // Vehicle::GetSpeedKmh
       game::RaceProgress* progress = At<game::RaceProgress>(*At<u32_be>(game::kRaceProgress));
       AddPartFactor(&progress->entry.parts[0], int16_t(block),
                     speed - member->unknown_68528[block].unknown_1064);
@@ -548,11 +546,7 @@ void Restore(Guest& g, RaceModeMember* member) {
 }  // namespace
 
 #define SBX_RACE_CAMERA_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 namespace game {
@@ -576,7 +570,7 @@ void RaceCameraSetMode(Guest& g, RaceModeMember* member, uint32_t mode) {
   member->camera_mode = mode;
   player1->mode = mode;
   player2->mode = member->camera_mode;
-  g.Call(sub_82290970, &member->unknown_68528[0], cars[0]);
+  game::RaceModeZonesSetUp(g, &member->unknown_68528[0], cars[0]);
   ResetRolls(g);
   member->active_cameras[0] = nullptr;
   member->active_cameras[1] = nullptr;
@@ -627,83 +621,77 @@ void CameraPassSetFromViewport(Guest& g, CameraPass* pass, uint32_t player, uint
   PassSetZoom(g, pass, double(float(view.fov)));
   pass->far_plane = view.unknown_72;
   pass->roll = view.roll;
-  g.Call(sub_820A3B98, pass);  // CameraPass::Update
+  subtick::CameraPassUpdate(g, pass);  // CameraPass::Update
 }
 
 }  // namespace game
 
 // RaceCamera::SetMode: r3 the race mode's member, r4 the mode.
-extern "C" REX_FUNC(sub_82157188) {
+extern "C" GUEST_FUNC(sub_82157188) {
   SBX_RACE_CAMERA_FALLBACK(sub_82157188)
   RaceCameraSetMode(g, At<RaceModeMember>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// RaceCamera::Update (sub_821573E0), from subtick/per_frame_logic.cpp's override.
-void hooks::NativeRaceCamera_Update(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_821573E0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  Update(g, At<RaceModeMember>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
+void game::RaceCameraUpdate(Guest& g, RaceModeMember* member, MessageDispatcher* dispatcher) {
+  ::Update(g, member, dispatcher);
 }
 
 // RaceCamera::Start
-extern "C" REX_FUNC(sub_82157728) {
+extern "C" GUEST_FUNC(sub_82157728) {
   SBX_RACE_CAMERA_FALLBACK(sub_82157728)
   Start(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // RaceCamera::Restore
-extern "C" REX_FUNC(sub_82157868) {
+extern "C" GUEST_FUNC(sub_82157868) {
   SBX_RACE_CAMERA_FALLBACK(sub_82157868)
   Restore(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // RaceCamera::ResetRolls
-extern "C" REX_FUNC(sub_821509F8) {
+extern "C" GUEST_FUNC(sub_821509F8) {
   SBX_RACE_CAMERA_FALLBACK(sub_821509F8)
   ResetRolls(g);
 }
 
 // CockpitCamera::Start
-extern "C" REX_FUNC(sub_82152A28) {
+extern "C" GUEST_FUNC(sub_82152A28) {
   SBX_RACE_CAMERA_FALLBACK(sub_82152A28)
   ctx.r3.u64 = game::CockpitCameraStart(g, At<CockpitCameraObject>(ctx.r3.u32), At<Viewport>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // CockpitCamera::Update (vtable slot 0)
-extern "C" REX_FUNC(sub_82151B18) {
+extern "C" GUEST_FUNC(sub_82151B18) {
   SBX_RACE_CAMERA_FALLBACK(sub_82151B18)
   UpdateCockpit(g, At<CockpitCameraObject>(ctx.r3.u32));
 }
 
 // Viewport::SetRoll: f1 in radians.
-extern "C" REX_FUNC(sub_820AA288) {
+extern "C" GUEST_FUNC(sub_820AA288) {
   SBX_RACE_CAMERA_FALLBACK(sub_820AA288)
   ViewportSetRoll(At<Viewport>(ctx.r3.u32), float(ctx.f1.f64));
 }
 
 // Viewport::SetNearClip
-extern "C" REX_FUNC(sub_820AA320) {
+extern "C" GUEST_FUNC(sub_820AA320) {
   SBX_RACE_CAMERA_FALLBACK(sub_820AA320)
   ViewportSetNearClip(float(ctx.f1.f64));
 }
 
 // CameraPass::SetFromViewport: r4 player, r5 view.
-extern "C" REX_FUNC(sub_820AA460) {
+extern "C" GUEST_FUNC(sub_820AA460) {
   SBX_RACE_CAMERA_FALLBACK(sub_820AA460)
   game::CameraPassSetFromViewport(g, At<CameraPass>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // CameraPass::RecordTint: r3 the pass, r4 the layer, r5 the color.
-extern "C" REX_FUNC(sub_820A00B0) {
+extern "C" GUEST_FUNC(sub_820A00B0) {
   SBX_RACE_CAMERA_FALLBACK(sub_820A00B0)
   RecordPassTint(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // RaceEntryPart::AddFactor: r4 the id (its halfword), f1 the factor.
-extern "C" REX_FUNC(sub_82101AE0) {
+extern "C" GUEST_FUNC(sub_82101AE0) {
   SBX_RACE_CAMERA_FALLBACK(sub_82101AE0)
   AddPartFactor(At<game::RaceEntryPart>(ctx.r3.u32), int16_t(ctx.r4.u32), float(ctx.f1.f64));
 }

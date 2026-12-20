@@ -68,7 +68,7 @@ def fargval(k, x):
         addr = f'object + {mo.group(1)}'
     if w == 4:
         return f'double(std::bit_cast<float>(guest::LoadU32(base, {addr})))'
-    return f'std::bit_cast<double>(REX_LOAD_U64({addr}))'
+    return f'std::bit_cast<double>(GUEST_LOAD_U64({addr}))'
 def fo(o, k):
     return f'0x{o:08X}' if k.startswith('kAbs') else str(o)
 def fv(v, k):

@@ -1,4 +1,4 @@
-// Lights::FindNearest (--native_nearest_lights): the course lights nearest a
+// Lights::FindNearest: the course lights nearest a
 // point and within a cone, nearest first, for the car models' lighting. A
 // main-thread hotspot as recompiled.
 //
@@ -18,7 +18,6 @@
 #include <iterator>
 #include <utility>
 
-SBX_SETTING_BOOL(native_nearest_lights, true, "Overrides", "Race", "Nearest course lights.");
 
 namespace {
 
@@ -28,7 +27,7 @@ using game::LightGroup;
 using game::LightGroups;
 using game::LightHead;
 using game::LightSetOwner;
-using game::NearLight;
+using game::FoundLight;
 using game::VisibleArea;
 using guest::At;
 
@@ -204,7 +203,7 @@ void FindNearest(LightSetOwner* owner, const LightQuery& query, Search& search) 
   }
 }
 
-void Write(const Search& search, NearLight* out) {
+void Write(const Search& search, FoundLight* out) {
   for (int32_t i = 0; i < search.count; i++) {
     const LightHead& head = search.kept[i].head;
     out[i].x = head.x;
@@ -234,22 +233,14 @@ float FloatAtLeast(double value) {
 // f1 the merge distance, f2 the farthest squared distance, f3 the least dot
 // product with the direction; returns the lights written. The only caller
 // reads only r3 after the call.
-extern "C" REX_FUNC(sub_820F3FF8) {
-  REX_FUNC_PROLOGUE();
-  ctx.fpscr.disableFlushMode();
-  if (!SBX_GET(native_nearest_lights)) {
-    __imp__sub_820F3FF8(ctx, base);
-    return;
-  }
-  guest::Guest g(ctx, base);
-  LightSetOwner* owner = At<LightSetOwner>(ctx.r3.u32);
-  const int32_t most = ctx.r6.s32;
+int32_t game::LightsFindNearest(guest::Guest& g, LightSetOwner* owner, FoundLight* out,
+                                const Vector* point, int32_t most, const Vector* direction,
+                                double merge, double farthest, double least_dot) {
+  g.ctx.fpscr.disableFlushMode();
   if (owner->area_count == 0 || most > kMostLights) {
-    ctx.r3.u64 = 0;
-    return;
+    return 0;
   }
-  const game::Vector* point = At<game::Vector>(ctx.r5.u32);
-  const game::Vector* direction = At<game::Vector>(ctx.r9.u32 & ~0xFu);  // Aligned, as vector loads.
+  direction = At<game::Vector>(guest::AddressOf(direction) & ~0xFu);  // Aligned, as vector loads.
   LightQuery query;
   query.px = point->x;
   query.py = point->y;
@@ -257,12 +248,20 @@ extern "C" REX_FUNC(sub_820F3FF8) {
   query.dx = _mm_set1_ps(direction->x);
   query.dy = _mm_set1_ps(direction->y);
   query.dz = _mm_set1_ps(direction->z);
-  query.merge_squared = float(ctx.f1.f64 * ctx.f1.f64);
-  query.farthest = _mm_set1_ps(FloatAtMost(ctx.f2.f64));
-  query.least_dot = _mm_set1_ps(FloatAtLeast(ctx.f3.f64));
+  query.merge_squared = float(merge * merge);
+  query.farthest = _mm_set1_ps(FloatAtMost(farthest));
+  query.least_dot = _mm_set1_ps(FloatAtLeast(least_dot));
   query.most = most;
   Search search;
   FindNearest(owner, query, search);
-  Write(search, At<NearLight>(ctx.r4.u32));
-  ctx.r3.u64 = uint64_t(int64_t(search.count));
+  Write(search, out);
+  return search.count;
+}
+
+extern "C" GUEST_FUNC(sub_820F3FF8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = uint64_t(int64_t(game::LightsFindNearest(
+      g, At<LightSetOwner>(ctx.r3.u32), At<FoundLight>(ctx.r4.u32), At<game::Vector>(ctx.r5.u32),
+      ctx.r6.s32, At<game::Vector>(ctx.r9.u32), ctx.f1.f64, ctx.f2.f64, ctx.f3.f64)));
 }

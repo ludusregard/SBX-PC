@@ -1,24 +1,36 @@
 // The type 6 and 7 menus' car list: its panels (the tabs, the car rows, the
 // colors, the car's info, the two-player confirmation) and the panel set that
-// runs them (--native_car_screens, for all the car screens). Each panel finds
+// runs them. Each panel finds
 // its UI movie through its PanelGroup (PanelGroup::Movie, sub_82256940) on
 // every call; nothing is kept between calls.
 
 #include "base/float_convert.h"
+#include "game/car_registry.h"
+#include "game/archive.h"
 #include "game/car_screens.h"
 
 #include "base/settings.h"
+#include "game/garage_stage.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
 #include "game/mode_tick.h"
 #include "game/physics.h"
+#include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
 #include "game/car_spec.h"
 #include "game/stand_models.h"
+#include "game/type67_modes.h"
+#include "game/type67_screens.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
+#include "game/material_passes.h"
+#include "game/power_graph.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 #include "game/units.h"
 
 #include <algorithm>
@@ -28,8 +40,6 @@
 #include <cstring>
 #include <iterator>
 
-SBX_SETTING_BOOL(native_car_screens, true, "Overrides", "Menus",
-                 "The car list, car dealer, garage, build and location screens.");
 
 namespace game {
 namespace {
@@ -38,7 +48,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_car_screens); }
 
 constexpr uint32_t kConfirmPanelVtable = 0x82000A40;
 constexpr uint32_t kCarPanelBaseVtable = 0x82010E70;
@@ -58,10 +67,10 @@ constexpr uint32_t kEntryNameByte = 769;
 // their C++.
 
 // PanelGroup::Movie (sub_82256940): the group's movie, by its key.
-UiMovie* GroupMovie(Guest& g, uint32_t group) { return At<UiMovie>(g.Call(sub_82256940, group)); }
+UiMovie* GroupMovie(Guest& g, uint32_t group) { return game::PanelGroupMovie(guest::At<game::PanelGroup>(group)); }
 
 bool IsNamedActive(Guest& g, UiMovie* movie, int32_t named) {
-  return g.Call(sub_8211BDE8, movie, named) != 0;  // UiMovie::IsNamedActive
+  return UiMovieIsNamedActive(movie, named) != 0;  // UiMovie::IsNamedActive
 }
 
 // Starts a named animation once (with_next 1, not held).
@@ -103,9 +112,9 @@ void PanelGroupSetCaption(Guest& g, PanelGroup* group, uint32_t text) {
   if (int32_t(group->words[6]) < 0) {
     return;
   }
-  g.Call(sub_8211C3C8, movie, scene, group->words[6], text);    // UiMovie::SetText
-  g.Call(sub_8211C740, movie, scene, group->words[6], 1u);      // UiMovie::SetTextScroll
-  g.Call(sub_8211C7C8, movie, scene, group->words[6]);          // UiMovie::RestartTextScroll
+  UiMovieSetText(g, movie, scene, group->words[6], text);
+  UiMovieScrollText(g, movie, scene, group->words[6], 1u);      // UiMovie::SetTextScroll
+  UiMovieRestartTextScroll(g, movie, scene, group->words[6]);
 }
 
 // PanelPart::FinishAll (sub_8224AA60): every animation of the panel's movie
@@ -364,16 +373,16 @@ bool AnyActive(Guest& g, UiMovie* movie, const PanelC* panel, int word, int coun
 // UiMovie::SetNodeText (sub_8211C9B0): the arguments after the string id are
 // the caller's.
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t text) {
-  g.Call(sub_8211C9B0, movie, node, text);
+  UiMovieSetNodeText(g, movie, node, text);
 }
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t text, uint32_t argument) {
-  g.Call(sub_8211C9B0, movie, node, text, argument);
+  UiMovieSetNodeText(g, movie, node, text, argument);
 }
 // With a float argument: a double, in f1 and in r6's bits (a vararg, as the
 // game passes it).
 void SetNodeTextFloat(Guest& g, UiMovie* movie, MovieNode* node, uint32_t text, float value) {
   g.ctx.f1.f64 = double(value);
-  g.Call(sub_8211C9B0, movie, node, text, std::bit_cast<uint64_t>(double(value)));
+  UiMovieSetNodeText(g, movie, node, text, std::bit_cast<uint64_t>(double(value)));
 }
 
 }  // namespace
@@ -394,15 +403,15 @@ void CarPanelSetButtons(Guest& g, PanelC* panel, const int32_t (&pictures)[4]) {
   for (int i = 0; i < 4; i++) {
     const int32_t node = Word(panel, kCarFirstButton) + i;
     if (pictures[i] == -1) {
-      g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+      UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
     } else {
-      g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
-      g.Call(sub_8211A8D8, movie, Word(panel, kCarButtonsScene), Word(panel, kCarFirstButton) + i,
+      UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
+      UiMovieSetNodeTexture(movie, Word(panel, kCarButtonsScene), Word(panel, kCarFirstButton) + i,
              pictures[i]);  // UiMovie::SetNodeTexture
     }
   }
-  g.Call(sub_8211AE18, movie, scene, Word(panel, kCarFirstButton) + 4);
-  g.Call(sub_8211AE18, movie, scene, Word(panel, kCarFirstButton) + 5);
+  UiMovieHideNode(movie, scene, Word(panel, kCarFirstButton) + 4);
+  UiMovieHideNode(movie, scene, Word(panel, kCarFirstButton) + 5);
 }
 
 // CarPanel::PlaceCursor (sub_8224B418): 40 units an action.
@@ -518,7 +527,7 @@ void CarPanelSetName(Guest& g, PanelC* panel, uint32_t entry) {
   Movie(g, panel);
   if (panel->unknown_276[10] == 0) {
     const uint32_t car_id = *At<u32_be>(entry + kEntryCarId);
-    PanelGroupSetCaption(g, At<PanelGroup>(Word(panel, kCarGroup)), car_id + 1863);
+    PanelGroupSetCaption(g, At<PanelGroup>(Word(panel, kCarGroup)), CarString(CarText::kHelp, int32_t(uint32_t(car_id))));
   }
 }
 
@@ -555,7 +564,7 @@ bool CarPanelIsDone(Guest& g, PanelC* panel, int word) {
 void CarPanelSetPrice(Guest& g, PanelC* panel, uint32_t price) {
   UiMovie* movie = Movie(g, panel);
   MovieGroup* scene = FindGroup(movie, Word(panel, kCarScene), Word(panel, kCarPriceNode));
-  g.Call(sub_8211CBE0, movie, Child(scene, Word(panel, kCarPriceChild)), price);  // SetNodeNumberText
+  UiMovieSetNodeNumberText(g, movie, Child(scene, Word(panel, kCarPriceChild)), price);
   SetNodeText(g, movie, Child(scene, Word(panel, kCarYenChild)), 436);
   SetNodeText(g, movie, Child(scene, Word(panel, kCarPriceLabelChild)), 528, price);
 }
@@ -569,10 +578,10 @@ void CarPanelBaseSetCarName(Guest& g, PanelC* panel, int32_t car, int32_t name) 
     SetNodeText(g, movie, Child(scene, Word(panel, kCarNameChild)), name + 1935);
   }
   if (Word(panel, kCarMakerChild) >= 0) {
-    SetNodeText(g, movie, Child(scene, Word(panel, kCarMakerChild)), car + 1647);
+    SetNodeText(g, movie, Child(scene, Word(panel, kCarMakerChild)), CarString(CarText::kMaker, int32_t(uint32_t(car))));
   }
   if (Word(panel, kCarModelChild) >= 0) {
-    SetNodeText(g, movie, Child(scene, Word(panel, kCarModelChild)), car + 1719);
+    SetNodeText(g, movie, Child(scene, Word(panel, kCarModelChild)), CarString(CarText::kName, int32_t(uint32_t(car))));
   }
 }
 
@@ -581,13 +590,13 @@ void CarPanelBaseSetCarName(Guest& g, PanelC* panel, int32_t car, int32_t name) 
 void Panel7CSetCarName(Guest& g, PanelC* panel, int32_t car, int32_t name) {
   UiMovie* movie = Movie(g, panel);
   if (Word(panel, kCarNameChild) >= 0) {
-    g.Call(sub_8211C3C8, movie, -1, Word(panel, kCarNameChild), name + 1935);  // UiMovie::SetText
+    UiMovieSetText(g, movie, -1, Word(panel, kCarNameChild), name + 1935);
   }
   if (Word(panel, kCarMakerChild) >= 0) {
-    g.Call(sub_8211C3C8, movie, -1, Word(panel, kCarMakerChild), car + 1647);
+    UiMovieSetText(g, movie, -1, Word(panel, kCarMakerChild), CarString(CarText::kMaker, int32_t(uint32_t(car))));
   }
   if (Word(panel, kCarModelChild) >= 0) {
-    g.Call(sub_8211C3C8, movie, -1, Word(panel, kCarModelChild), car + 1719);
+    UiMovieSetText(g, movie, -1, Word(panel, kCarModelChild), CarString(CarText::kName, int32_t(uint32_t(car))));
   }
 }
 
@@ -596,9 +605,9 @@ void Panel7CSetCarName(Guest& g, PanelC* panel, int32_t car, int32_t name) {
 void CarPanelShowArrowsNode(Guest& g, PanelC* panel, uint32_t show, int32_t node) {
   UiMovie* movie = Movie(g, panel);
   if (show != 0) {
-    g.Call(sub_8211ADD0, movie, -1, node);
+    UiMovieShowNode(movie, -1, node);
   } else {
-    g.Call(sub_8211AE18, movie, -1, node);
+    UiMovieHideNode(movie, -1, node);
   }
 }
 
@@ -730,7 +739,7 @@ namespace {
 // operator delete (sub_8258C868) for a deleting destructor's flag 1.
 void DeleteIfFlagged(Guest& g, void* object, uint32_t flags) {
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, object);
+    memory::OperatorDelete(g, object);
   }
 }
 }  // namespace
@@ -751,14 +760,14 @@ void DeletePanel7C(Guest& g, PanelC* panel, uint32_t flags) {
 // PanelGroupBase::~PanelGroupBase (sub_8224C8E8): then NodeBase's.
 void DestructPanelGroupBase(Guest& g, NodeBase* panel) {
   panel->vtable = kPanelGroupBaseVtable;
-  g.Call(sub_822426A0, panel);
+  DestructListNode(panel);
 }
 
 // PanelGroupBase's deleting destructor (sub_8222FA00; vtable 0x82010644, also
 // panels D and F): then NodeBase's destructor (sub_822426A0).
 void DeletePanelGroupBase(Guest& g, NodeBase* panel, uint32_t flags) {
   panel->vtable = kPanelGroupBaseVtable;
-  g.Call(sub_822426A0, panel);
+  DestructListNode(panel);
   DeleteIfFlagged(g, panel, flags);
 }
 
@@ -836,7 +845,7 @@ void RowPanelSetRow(Guest& g, PanelE* panel, int32_t row, uint32_t entry) {
   const int32_t car_id = int32_t(*At<u32_be>(entry + kEntryCarId));
   if (Word(panel, kRowLogoChild) >= 0) {
     auto* logo = reinterpret_cast<MoviePicture*>(Child(node, Word(panel, kRowLogoChild)));
-    logo->texture_entry = uint32_t(CarPicture(car_id));
+    logo->texture_entry = uint32_t(CarPictureFrame(car_id));
   }
   if (Word(panel, kRowNameChild) >= 0) {
     const uint8_t name = *At<uint8_t>(entry + kEntryNameByte);
@@ -844,11 +853,11 @@ void RowPanelSetRow(Guest& g, PanelE* panel, int32_t row, uint32_t entry) {
   }
   if (Word(panel, kRowMakerChild) >= 0) {
     const uint32_t id = *At<u32_be>(entry + kEntryCarId);
-    SetNodeText(g, movie, Child(node, Word(panel, kRowMakerChild)), id + 1647);
+    SetNodeText(g, movie, Child(node, Word(panel, kRowMakerChild)), CarString(CarText::kMaker, int32_t(uint32_t(id))));
   }
   if (Word(panel, kRowModelChild) >= 0) {
     const uint32_t id = *At<u32_be>(entry + kEntryCarId);
-    SetNodeText(g, movie, Child(node, Word(panel, kRowModelChild)), id + 1719);
+    SetNodeText(g, movie, Child(node, Word(panel, kRowModelChild)), CarString(CarText::kName, int32_t(uint32_t(id))));
   }
 }
 
@@ -956,7 +965,7 @@ void RowPanelFill(Guest& g, PanelE* panel, CarEntryList* list, int32_t first, in
   more->visible = count > RowCount(panel) ? 1u : 0u;
   if (HasCaption(panel)) {
     const uint32_t car_id = *At<u32_be>(list->entries[first + cursor] + kEntryCarId);
-    PanelGroupSetCaption(g, At<PanelGroup>(panel->unknown_0), car_id + 1863);
+    PanelGroupSetCaption(g, At<PanelGroup>(panel->unknown_0), CarString(CarText::kHelp, int32_t(uint32_t(car_id))));
   }
   RowPanelSetArrows(g, panel, first, int32_t(list->count));
 }
@@ -999,7 +1008,7 @@ void RowPanelMove(Guest& g, PanelE* panel, int32_t to, int32_t from, int32_t pag
   }
   if (HasCaption(panel)) {
     const uint32_t car_id = *At<u32_be>(list->entries[to + first] + kEntryCarId);
-    PanelGroupSetCaption(g, At<PanelGroup>(panel->unknown_0), car_id + 1863);
+    PanelGroupSetCaption(g, At<PanelGroup>(panel->unknown_0), CarString(CarText::kHelp, int32_t(uint32_t(car_id))));
   }
   RowPanelSetArrows(g, panel, first, int32_t(list->count));
 }
@@ -1081,7 +1090,7 @@ void TabPanelSelect(Guest& g, PanelF* panel) {
   MovieGroup* scene = FindGroup(movie, Word(panel, kTabScene), Word(panel, kTabNode));
   for (int i = 0; i < kTabs; i++) {
     MovieNode* text = Child(scene, panel->words[kTabFirstChild + i]);
-    g.Call(sub_8211A800, movie, text, panel->enabled[i] == 0 ? 2u : 0u);  // UiMovie::SetNodeState
+    UiMovieSetColor(text, panel->enabled[i] == 0 ? 2u : 0u);  // UiMovie::SetNodeState
   }
 }
 
@@ -1096,11 +1105,11 @@ void TabPanelSetButtons(Guest& g, PanelF* panel) {
   UiMovie* movie = Movie(g, panel);
   constexpr uint32_t kPictures[4] = {0, 0, 1, 1};
   for (int i = 0; i < 4; i++) {
-    g.Call(sub_8211A8D8, movie, Word(panel, kTabButtonsScene), Word(panel, kTabFirstButton) + i,
+    UiMovieSetNodeTexture(movie, Word(panel, kTabButtonsScene), Word(panel, kTabFirstButton) + i,
            kPictures[i]);  // UiMovie::SetNodeTexture
   }
-  g.Call(sub_8211AE18, movie, Word(panel, kTabButtonsScene), Word(panel, kTabFirstButton) + 4);
-  g.Call(sub_8211AE18, movie, Word(panel, kTabButtonsScene), Word(panel, kTabFirstButton) + 5);
+  UiMovieHideNode(movie, Word(panel, kTabButtonsScene), Word(panel, kTabFirstButton) + 4);
+  UiMovieHideNode(movie, Word(panel, kTabButtonsScene), Word(panel, kTabFirstButton) + 5);
 }
 
 // TabPanel::Show (sub_8224D820): every animation finished, the panel shown,
@@ -1214,9 +1223,9 @@ void ConfirmPanelShowNode(Guest& g, ConfirmPanel* panel, uint32_t hide) {
     return;
   }
   if (hide != 0) {
-    g.Call(sub_8211AE18, movie, panel->scene, node);  // UiMovie::HideNode
+    UiMovieHideNode(movie, panel->scene, node);  // UiMovie::HideNode
   } else {
-    g.Call(sub_8211ADD0, movie, panel->scene, node);  // UiMovie::ShowNode
+    UiMovieShowNode(movie, panel->scene, node);  // UiMovie::ShowNode
   }
 }
 
@@ -1321,13 +1330,11 @@ void GoTo(PanelSet* set, int32_t next, int32_t step, int32_t queued) {
   set->page = -1;
 }
 
-// MenuList::Init (sub_82209868) for the tabs: three entries, its last two
-// arguments on the caller's frame (+84, +92) of `frame_bytes`.
+// MenuList::Init (sub_82209868) for the tabs: three entries, on a frame of
+// the caller's size (`frame_bytes`).
 void InitTabsMenu(Guest& g, MenuList* menu, uint32_t frame_bytes) {
   guest::StackFrame frame(g.ctx, frame_bytes);
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, menu, 3, 3, 1, 154, 153, 155, 156);
+  InitMenuList(g, menu, 3, 3, 1, {154, 153, 155, 156, 159, 158});
 }
 
 // MenuList::SetSelection (sub_822099C8)
@@ -1345,7 +1352,7 @@ bool FirstPass(const u32_be* first_pass) { return *first_pass == 0; }
 // two-player game).
 uint32_t PanelSetSaveData(Guest& g, PanelSet* set) {
   if (*At<u32_be>(kTwoPlayers) != 0) {
-    const uint32_t block = g.Call(sub_821057E8);  // SaveData::TwoPlayerBlock
+    const uint32_t block = TwoPlayerBlock();  // SaveData::TwoPlayerBlock
     return block + uint32_t(set->player) * kTwoPlayerSaveSize;
   }
   return AddressOf(SaveDataOf(0));
@@ -1459,7 +1466,7 @@ uint32_t PanelSetConfirmPage(Guest& g, PanelSet* set) {
     set->answered = 1;
     return 0;
   }
-  g.Call(sub_82110318, 2);  // MenuSound::Play
+  PlayMenuCue(g, 2);  // MenuSound::Play
   const int32_t next = (set->unknown_232 == 0 ? 1 : 0) + 2;
   if (next != set->page) {
     set->previous_page = set->page;
@@ -1503,14 +1510,14 @@ constexpr uint32_t kValueBump = 0x82002FD8;
 constexpr uint32_t kByteToUnit = 0x820021C0;  // 1/255
 constexpr uint32_t kUnitToByte = 0x82000C54;  // 255
 
-void FreeEntry(Guest& g, uint32_t entry) { g.Call(sub_82292D70, entry, 0u, kMemRelease); }  // VirtualFree
+void FreeEntry(Guest& g, uint32_t entry) { memory::FreeVirtual(g, entry, 0u, kMemRelease); }  // VirtualFree
 
 // A new color record for `paint`: its HSV (the value raised by the paint's
 // type and clamped), the RGB from it (sub_821E6F28, HSV to RGB, through
 // `frame`'s +128). The words at the frame's +96 to +127 are left as the
 // original leaves them (the paint's HSV word, the three conversions' doubles).
 uint32_t MakeColorRecord(Guest& g, PanelSet* set, const Paint& paint, const guest::StackFrame& frame) {
-  const uint32_t record = g.Call(sub_82292DD8, 0u, uint32_t(sizeof(SwatchRecord)), kMemCommit,
+  const uint32_t record = memory::AllocateVirtual(g, 0u, uint32_t(sizeof(SwatchRecord)), kMemCommit,
                                  kPageReadWrite);  // VirtualAlloc
   const uint32_t hsv_word = *At<u32_be>(AddressOf(&paint.hue));
   *At<u32_be>(frame.Local(96)) = hsv_word;
@@ -1529,7 +1536,7 @@ uint32_t MakeColorRecord(Guest& g, PanelSet* set, const Paint& paint, const gues
   swatch->hue = float(hue);
   swatch->saturation = float(saturation) * to_unit;
   swatch->value = float(value) * to_unit;
-  g.Call(sub_821E6F28, set, frame.Local(128), AddressOf(&swatch->hue));
+  HsvToRgb(At<guest::f32_be>(frame.Local(128)), At<guest::f32_be>(AddressOf(&swatch->hue)));
   const guest::f32_be* rgb = At<guest::f32_be>(frame.Local(128));
   const float to_byte = *At<guest::f32_be>(kUnitToByte);
   swatch->red = TruncateToInt32(float(rgb[0]) * to_byte);
@@ -1551,9 +1558,8 @@ void PanelSetSetUpColors(Guest& g, PanelSet* set) {
   const CarSpec* spec = At<CarSpec>(CurrentList(set)->entries[set->first_row + set->row]);
   const int32_t count = int32_t(spec->paints.unknown_268);  // The paints.
   const int32_t most = set->colors_shown;
-  *At<u32_be>(frame.Local(84)) = 159;  // MenuList::Init's stack arguments
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, &set->menu, count, count > most ? most : count, 1, 154, 153, 155, 156);
+  InitMenuList(g, &set->menu, count, count > most ? most : count, 1,
+               {154, 153, 155, 156, 159, 158});
   SetSelection(&set->menu, int32_t(set->unknown_244));
   set->menu.unknown_4[0] = set->unknown_248;
   MenuListFit(&set->menu, true);
@@ -1603,13 +1609,9 @@ void PanelSetSetUpRows(Guest& g, PanelSet* set) {
                                               : int32_t(CurrentList(set)->count);
   const int32_t limit = int32_t(set->rows_shown);
   const int32_t shown = count < limit ? count : limit;
-  // MenuList::Init (sub_82209868): its last two arguments on this frame.
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, &set->menu, count, shown, 1, 154, 153, 155, 156);
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, &set->rows_menu, count, count, 1, 162, 161, 153, 154);
+  // MenuList::Init (sub_82209868)
+  InitMenuList(g, &set->menu, count, shown, 1, {154, 153, 155, 156, 159, 158});
+  InitMenuList(g, &set->rows_menu, count, count, 1, {162, 161, 153, 154, 159, 158});
   if (*At<u32_be>(kTwoPlayers) != 0) {
     set->rows_menu.unknown_60 = set->player != 0 ? 1 : 0;
   }
@@ -1638,8 +1640,8 @@ constexpr uint32_t kPairInput = 0x8262790C;
 // PanelSetBase::~PanelSetBase (sub_822488A8): its two menus released.
 void DestructPanelSet(Guest& g, PanelSet* set) {
   set->vtable = kPanelSetBaseVtable;
-  g.Call(sub_82209958, &set->rows_menu);  // MenuList::Release
-  g.Call(sub_82209958, &set->menu);
+  game::ReleaseMenuList(g, &set->rows_menu);  // MenuList::Release
+  game::ReleaseMenuList(g, &set->menu);
 }
 
 // PanelSet::~PanelSet (sub_82249158)
@@ -1677,15 +1679,16 @@ constexpr uint32_t kEntryBytes = 8448;
 // The spec's byte that picks the entry's list (0 or 1; others not listed).
 constexpr uint32_t kEntryList = 771;
 // The car ids Build tests against the save's unlock bits.
-constexpr int32_t kCarIds = 72;
+constexpr int32_t kCarIds = 72;  // The stock cars; addon cars after them.
+constexpr uint32_t kListRoom = 128;  // CarEntryList's entries.
 
 uint32_t NewEntry(Guest& g) {
-  return g.Call(sub_82292DD8, 0u, kEntryBytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  return memory::AllocateVirtual(g, 0u, kEntryBytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
 }
 
 // The entry gets the car's spec (memcpy, wrapped: sub_8258CB90).
 void CopySpec(Guest& g, uint32_t entry, uint32_t car_id) {
-  g.Call(sub_8258CB90, entry, AddressOf(CarSpecOf(car_id)), kEntryCarId);
+  renderer::Memcpy(g, entry, AddressOf(CarSpecOf(car_id)), kEntryCarId);
 }
 
 void Append(CarEntryList& list, uint32_t entry) {
@@ -1694,12 +1697,6 @@ void Append(CarEntryList& list, uint32_t entry) {
   *guest::Element<u32_be>(AddressOf(list.entries), n) = entry;
 }
 
-// The save's unlock bit for the car (read from the save each time, so the
-// unlock_cut_cars feature's bits count).
-bool CarUnlocked(const SaveData* save, int32_t car_id) {
-  const u32_be& word = *guest::Element<u32_be>(AddressOf(&save->car_unlocks), uint32_t(car_id >> 5));
-  return (word & (1u << (car_id & 31))) != 0;
-}
 
 }  // namespace
 
@@ -1727,9 +1724,17 @@ void PanelSetBuild(Guest& g, PanelSet* set) {
   for (CarEntryList& list : set->lists) {
     list.count = 0;
   }
-  for (int32_t id = 0; id < kCarIds; id++) {
-    if (!CarUnlocked(save, id)) {
-      continue;
+  // The unlock bits are read from the save each time, so unlock_cut_cars' bits count.
+  ForEachCarId([&](int32_t id) {
+    if (!game::CarUnlocked(save, id)) {
+      return;
+    }
+    // Addon cars past a list's room are left out (logged once).
+    if (id >= kCarIds) {
+      const int8_t list = int8_t(CarSpecOf(uint32_t(id))->block2.uses_car0_parts);
+      if ((list == 0 || list == 1) && !CarListHasRoom("the car list", set->lists[list].count, kListRoom)) {
+        return;
+      }
     }
     const uint32_t entry = NewEntry(g);
     CopySpec(g, entry, uint32_t(id));
@@ -1741,7 +1746,7 @@ void PanelSetBuild(Guest& g, PanelSet* set) {
     } else {
       FreeEntry(g, entry);
     }
-  }
+  });
   SaveGarage& garage = save->garage;
   for (uint32_t i = 0; i < uint32_t(int32_t(garage.list.count)); i++) {
     const uint32_t entry = NewEntry(g);
@@ -1786,12 +1791,12 @@ void CarPanelShowCarStats(Guest& g, PanelC* panel, SavedCar* saved) {
   PowerCurve* curve = At<PowerCurve>(frame.Local(112));
   CarDataConstruct(g, data);   // CarData::CarData (sub_820AEE68)
   race_setup::InitCar(g, car);  // Car::Init (sub_820CD378)
-  g.Call(sub_8258CB90, car, saved, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(saved), SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);          // Car::Refresh (sub_820C47A8)
-  const SpecBlock2* spec = At<SpecBlock2>(g.Call(sub_820C4360, car));  // Vehicle::GetRecord1888
+  const SpecBlock2* spec = game::CarSpecSheet(car);  // Vehicle::GetRecord1888
   SetUpCarData(g, data, car);  // Vehicle::SetupFromCar (sub_820C2608)
-  g.Call(sub_820CE598, curve, &data->drivetrain);  // PowerCurve::FromEngine
-  g.Call(sub_820CDF98, curve, 0);                  // PowerCurve::ShiftPeak
+  PowerCurveForEngine(g, curve, data->drivetrain);  // PowerCurve::FromEngine
+  ShiftPowerCurvePeak(g, curve, 0);                 // PowerCurve::ShiftPeak
   CarStats* stats = At<CarStats>(frame.Local(80));
   stats->kind = spec->unknown_130;
   stats->turbo = spec->turbo != 0 ? 1 : 0;
@@ -1817,9 +1822,7 @@ void CarPanelShowCarStats(Guest& g, PanelC* panel, SavedCar* saved) {
 void PanelSetSetUpCarPage(Guest& g, PanelSet* set) {
   // The original's frame, so the stats' record sits where it puts it.
   guest::StackFrame frame(g.ctx, 128);
-  *At<u32_be>(frame.Local(84)) = 159;
-  *At<u32_be>(frame.Local(92)) = 158;
-  g.Call(sub_82209868, &set->menu, 2, 2, 1, 154, 153, 155, 156);  // MenuList::Init
+  InitMenuList(g, &set->menu, 2, 2, 1, {154, 153, 155, 156, 159, 158});  // MenuList::Init
   SetSelection(&set->rows_menu, set->row);
   set->rows_menu.unknown_4[0] = uint32_t(set->first_row);
   MenuListFit(&set->rows_menu, true);
@@ -1864,8 +1867,8 @@ void PanelSetShowStandCar(Guest& g, PanelSet* set, int32_t color) {
   car->unknown_3888 |= flag;
   RefreshCar(g, *car);  // Car::Refresh (sub_820C47A8)
   const u32_be* stands = At<u32_be>(*At<u32_be>(kStandHolder));
-  g.Call(sub_82176E38, stands[stand], 0);
-  g.Call(sub_8217DCB0, stands[stand], car, shown);  // GarageStage::SetCar
+  GarageStageSetPlates(At<GarageStageHolder>(stands[stand]), 0);
+  GarageStageSetCarClass(g, At<GarageStageHolder>(stands[stand]), AddressOf(car), shown);  // GarageStage::SetCar
 }
 
 // --- Steps: (set, first-pass word) -> done.
@@ -1927,7 +1930,7 @@ bool PanelSetLeaveTabs(Guest& g, PanelSet* set, u32_be* first_pass) {
     *first_pass = 1;
   }
   const bool faded = set->fades == 0 || !Fading();
-  const bool hidden = Tabs(set) == nullptr || g.Call(sub_82432A68, Tabs(set)) != 0;
+  const bool hidden = Tabs(set) == nullptr || game::DebugSwitchOn();
   return faded && hidden;
 }
 
@@ -2026,7 +2029,7 @@ bool PanelSetOpenCar(Guest& g, PanelSet* set, u32_be* first_pass) {
   set->unknown_24 = 0;
   if (*At<u32_be>(kTwoPlayers) == 0) {
     const uint32_t stand = *At<u32_be>(*At<u32_be>(kStandHolder));
-    g.Call(sub_82176B90, stand, 1);
+    GarageStageSetDrawWord(g, At<GarageStageHolder>(stand), 1);
   }
   return true;
 }
@@ -2284,7 +2287,7 @@ namespace {
 void UpdateMenu(Guest& g, MenuList* menu) { MenuListUpdate(g, menu); }
 bool Accepted(Guest& g, MenuList* menu) { return MenuListAccepted(g, menu); }
 bool Cancelled(Guest& g, MenuList* menu) { return MenuListCancelled(g, menu); }
-void PlaySound(Guest& g, uint32_t sound) { g.Call(sub_82110318, sound); }  // MenuSound::Play
+void PlaySound(Guest& g, uint32_t sound) { PlayMenuCue(g, sound); }  // MenuSound::Play
 
 // The cursor moved this frame: a step, or a page turn (the first entry shown
 // changed).
@@ -2323,9 +2326,7 @@ void PanelSetTabsPage(Guest& g, PanelSet* set) {
   guest::StackFrame frame(g.ctx, 144);
   MenuList* menu = &set->menu;
   if (set->unknown_1936 != 0) {
-    *At<u32_be>(frame.Local(84)) = 159;  // MenuList::Init's stack arguments
-    *At<u32_be>(frame.Local(92)) = 158;
-    g.Call(sub_82209868, menu, 3, 3, 1, 154, 153, 155, 156);
+    InitMenuList(g, menu, 3, 3, 1, {154, 153, 155, 156, 159, 158});
     SetSelection(menu, set->unknown_232);
     if (TwoPlayers()) {
       for (uint32_t i = 0; i < 3; i++) {
@@ -2571,9 +2572,9 @@ void PanelSetPowerGraphPage(Guest& g, PanelSet* set) {
   } else {
     const int32_t place = set->row + set->first_row;
     if (set->unknown_232 == 2) {
-      g.Call(sub_8224E0E0, &GarageCar(g, set, place));  // CarList::DrawCarPowerGraph
+      CarListDrawCarPowerGraph(g, AddressOf(&GarageCar(g, set, place)));
     } else {
-      g.Call(sub_8224E050, EntryAt(set, place));  // CarList::DrawEntryPowerGraph
+      CarListDrawEntryPowerGraph(g, At<CarDealerEntry>(EntryAt(set, place)));
     }
     return;
   }
@@ -2740,24 +2741,14 @@ void PanelSetPairOpen(Guest& g, PanelSetPair* pair) {
   pair->bases[1].backed_out = 0;
 }
 
-// The panels a base of the two-player set gets.
-struct PairPanels {
-  uint32_t tabs;     // PanelF
-  uint32_t rows;     // PanelE
-  uint32_t colors;   // PanelD
-  uint32_t car;      // PanelC
-  uint32_t confirm;  // ConfirmPanel
-};
-
 // PanelSetPair::PanelSetPair (sub_822491A0): both bases made
 // (PanelSetBase::PanelSetBase, sub_82248770), the two-player flag set and
 // copied into each panel, the panels and `word` (+1956) given to each base.
 void ConstructPanelSetPair(Guest& g, PanelSetPair* pair, const PairPanels (&panels)[2],
                            uint32_t word) {
   pair->vtable = kPanelSetPairVtable;
-  uint32_t base = AddressOf(&pair->bases[0]);
-  for (int i = 0; i < 2; i++) {
-    base = g.Call(sub_82248770, base) + sizeof(PanelSet);  // Its r3 is the base.
+  for (PanelSet& base : pair->bases) {
+    ConstructPanelSetBase(&base);
   }
   u32_be& two_players = *At<u32_be>(kTwoPlayers);
   two_players = 1;
@@ -2790,8 +2781,8 @@ void PanelSetFreeNative(Guest& g, PanelSet* set) {
     set->colors.count = set->colors.count - 1;
     FreeEntry(g, set->colors.colors[set->colors.count]);
   }
-  g.Call(sub_82209958, &set->menu);  // MenuList::Release
-  g.Call(sub_82209958, &set->rows_menu);
+  game::ReleaseMenuList(g, &set->menu);  // MenuList::Release
+  game::ReleaseMenuList(g, &set->rows_menu);
 }
 
 // --- The garage stands and the power graph's entry
@@ -2804,7 +2795,7 @@ GarageStageHolder* StandHolder(int index) {
 }
 
 void SetDrawWord(Guest& g, GarageStageHolder* holder, uint32_t word) {
-  g.Call(sub_82176B90, holder, word);  // GarageStage::SetDrawWord
+  GarageStageSetDrawWord(g, holder, word);  // GarageStage::SetDrawWord
 }
 
 // The power graph screen's data block ([it]).
@@ -2836,7 +2827,7 @@ void GarageStagesDrawAll(Guest& g) {
       continue;
     }
     SetDrawWord(g, holder, 1);
-    g.Call(sub_8217DD48, holder, 1u, 1u);  // GarageStage::Step
+    subtick::PerFrameLogic_GarageStageStep(g, AddressOf(holder), 1u, 1u);  // GarageStage::Step
     SetDrawWord(g, holder, 0);
   }
   for (int i = 0; i < kStands; i++) {
@@ -2882,14 +2873,14 @@ void PowerGraphSetCar(Guest& g, uint32_t saved_car, uint32_t kind) {
   PowerGraphData* data = At<PowerGraphData>(*At<u32_be>(kGraphData));
   Car* car = At<Car>(frame.Local(3008));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, saved_car, 1880u);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), saved_car, 1880u);  // memcpy
   RefreshCar(g, *car);
-  const SpecBlock2& spec = *At<SpecBlock2>(g.Call(sub_820C4360, car));  // Car::Spec
+  const SpecBlock2& spec = *game::CarSpecSheet(car);  // Car::Spec
   CarData* car_data = At<CarData>(frame.Local(1152));
   CarDataConstruct(g, car_data);
   SetUpCarData(g, car_data, car);
   PowerCurve* curve = At<PowerCurve>(frame.Local(80));
-  g.Call(sub_820CE598, curve, AddressOf(car_data->drivetrain));  // PowerCurve::FromEngine
+  PowerCurveForEngine(g, curve, car_data->drivetrain);  // PowerCurve::FromEngine
   PowerCurveShift(g, curve, 0);
   g.ctx.fpscr.disableFlushMode();
   const SavedCar* saved = At<SavedCar>(saved_car);
@@ -2925,8 +2916,8 @@ constexpr uint32_t kSavedCarBytes = 1880;
 // GarageStage::ReloadModel (sub_8217D768) with the car's model block
 // (CarModels::BlockOf, sub_82158AD0): 1 once the new model is in.
 uint32_t ReloadStandModel(Guest& g, GarageStageHolder* holder, uint32_t car_id) {
-  const uint32_t block = g.Call(sub_82158AD0, car_id);
-  return g.Call(sub_8217D768, holder, block);
+  const uint32_t block = CarModelBlock(car_id);
+  return GarageStageReloadModel(g, holder, block);
 }
 
 // The stand's car made for the rows' entry (a garage car copied for the
@@ -2939,15 +2930,15 @@ void PutCarOnStand(Guest& g, PanelSet* set, GarageStageHolder* holder, Car* car,
   race_setup::InitCar(g, car);  // Car::Init (sub_820CD378)
   uint32_t copied = 0;
   if (set->unknown_232 == 2) {
-    g.Call(sub_8258CB90, car, garage_car(), kSavedCarBytes);  // memcpy
+    renderer::Memcpy(g, AddressOf(car), uint32_t(Guest::Word(garage_car())), kSavedCarBytes);  // memcpy
     copied = 1;
   } else {
     race_setup::SetModel(g, car, car_id);  // Car::SetModel (sub_820CD648)
   }
-  g.Call(sub_82176E38, holder, copied);
+  GarageStageSetPlates(holder, copied);
   car->unknown_3888 |= flag;
   RefreshCar(g, *car);  // Car::Refresh (sub_820C47A8)
-  g.Call(sub_8217DC40, holder, car, set->unknown_232 != 0 ? -1 : color);
+  GarageStageSetCar(g, holder, AddressOf(car), set->unknown_232 != 0 ? -1 : color);
 }
 
 // A named animation of the stand's caption (+1956's group), finished then
@@ -2990,7 +2981,7 @@ void PanelSetUpdateStand(Guest& g, PanelSet* set) {
             color = MenuFirst(set->menu) + int32_t(set->menu.selection);
           }
           PutCarOnStand(g, set, holder, At<Car>(frame.Local(80)), car_id, flag, color, [&] {
-            const uint32_t block = g.Call(sub_821057E8);  // SaveData::TwoPlayerBlock
+            const uint32_t block = TwoPlayerBlock();  // SaveData::TwoPlayerBlock
             SaveData* save = At<SaveData>(block + uint32_t(set->player) * kTwoPlayerSaveSize);
             return &save->garage.CarAt(uint32_t(place));
           });
@@ -3001,7 +2992,7 @@ void PanelSetUpdateStand(Guest& g, PanelSet* set) {
         SetDrawWord(g, StandHolder(2), 0);
       } else if (*At<u32_be>(kPairInput) != 0) {
         holder->stage->reflection = 0;
-        g.Call(sub_8217DFF0, holder, preset);
+        GarageStageCommand(g, holder, preset);
         SetDrawWord(g, holder, 1);
       }
     }
@@ -3021,7 +3012,8 @@ void PanelSetUpdateStand(Guest& g, PanelSet* set) {
           PutCarOnStand(g, set, holder, At<Car>(frame.Local(3984)), car_id, 1, color, [&] {
             SaveData* save = At<SaveData>(PanelSetSaveData(g, set));
             // The garage's car at `place` (copied through the frame's +7888).
-            return g.Call(sub_82190380, frame.Local(7888), &save->garage, place);
+            game::GarageScreenCopyGarageCar(g, At<SavedCar>(frame.Local(7888)), &save->garage, place);
+            return frame.Local(7888);
           });
         }
       }
@@ -3034,7 +3026,7 @@ void PanelSetUpdateStand(Guest& g, PanelSet* set) {
     return;
   }
   UiMovie* movie = GroupMovie(g, uint32_t(set->unknown_1956[0]));
-  if (set->unknown_20 != 0 && g.Call(sub_82177C30, holder) != 0) {
+  if (set->unknown_20 != 0 && GarageStageIsBusy(g, holder) != 0) {
     if (set->unknown_28 == 0) {
       ReplayCaption(g, movie, set->unknown_1956[1], 0);
       if (set->unknown_1956[2] >= 0) {
@@ -3052,11 +3044,7 @@ void PanelSetUpdateStand(Guest& g, PanelSet* set) {
 }  // namespace game
 
 #define SBX_CAR_LIST_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();              \
-  if (!game::On()) {                \
-    __imp__##name(ctx, base);       \
-    return;                         \
-  }                                 \
+  GUEST_FUNC_PROLOGUE();            \
   guest::Guest g(ctx, base);
 
 namespace {
@@ -3064,597 +3052,597 @@ using guest::At;
 using namespace game;
 }  // namespace
 
-extern "C" REX_FUNC(sub_8224C8F8) {
+extern "C" GUEST_FUNC(sub_8224C8F8) {
   SBX_CAR_LIST_FALLBACK(sub_8224C8F8)
   PanelGroupSetCaption(g, At<PanelGroup>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8224AA60) {
+extern "C" GUEST_FUNC(sub_8224AA60) {
   SBX_CAR_LIST_FALLBACK(sub_8224AA60)
   PanelFinishAll(g, At<NodeBase>(ctx.r3.u32)->unknown_4);
 }
 
-extern "C" REX_FUNC(sub_8224AA88) {
+extern "C" GUEST_FUNC(sub_8224AA88) {
   SBX_CAR_LIST_FALLBACK(sub_8224AA88)
   ColorPanelShow(g, At<PanelD>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224AB08) {
+extern "C" GUEST_FUNC(sub_8224AB08) {
   SBX_CAR_LIST_FALLBACK(sub_8224AB08)
   ColorPanelHide(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224AB90) {
+extern "C" GUEST_FUNC(sub_8224AB90) {
   SBX_CAR_LIST_FALLBACK(sub_8224AB90)
   ColorPanelSelect(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224AC68) {
+extern "C" GUEST_FUNC(sub_8224AC68) {
   SBX_CAR_LIST_FALLBACK(sub_8224AC68)
   ctx.r3.u64 = ColorPanelIsShown(g, At<PanelD>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224ACA8) {
+extern "C" GUEST_FUNC(sub_8224ACA8) {
   SBX_CAR_LIST_FALLBACK(sub_8224ACA8)
   ctx.r3.u64 = ColorPanelIsHidden(g, At<PanelD>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224AD00) {
+extern "C" GUEST_FUNC(sub_8224AD00) {
   SBX_CAR_LIST_FALLBACK(sub_8224AD00)
   ctx.r3.u64 = ColorPanelIsIdle(g, At<PanelD>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224AD48) {
+extern "C" GUEST_FUNC(sub_8224AD48) {
   SBX_CAR_LIST_FALLBACK(sub_8224AD48)
   ColorPanelSetArrows(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8224ADD0) {
+extern "C" GUEST_FUNC(sub_8224ADD0) {
   SBX_CAR_LIST_FALLBACK(sub_8224ADD0)
   ColorPanelShowSwatches(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224AE58) {
+extern "C" GUEST_FUNC(sub_8224AE58) {
   SBX_CAR_LIST_FALLBACK(sub_8224AE58)
   ColorPanelPlaceCursor(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224AED0) {
+extern "C" GUEST_FUNC(sub_8224AED0) {
   SBX_CAR_LIST_FALLBACK(sub_8224AED0)
   ColorPanelSetCount(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224AF18) {
+extern "C" GUEST_FUNC(sub_8224AF18) {
   SBX_CAR_LIST_FALLBACK(sub_8224AF18)
   ColorPanelSetSwatch(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32, At<i32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_8224AF90) {
+extern "C" GUEST_FUNC(sub_8224AF90) {
   SBX_CAR_LIST_FALLBACK(sub_8224AF90)
   ColorPanelSetSwatches(g, At<PanelD>(ctx.r3.u32), At<SwatchList>(ctx.r4.u32), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8224AFF8) {
+extern "C" GUEST_FUNC(sub_8224AFF8) {
   SBX_CAR_LIST_FALLBACK(sub_8224AFF8)
   ColorPanelMove(g, At<PanelD>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.s32,
                  ctx.r8.s32, ctx.r9.s32, At<SwatchList>(ctx.r10.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C590) {
+extern "C" GUEST_FUNC(sub_8224C590) {
   SBX_CAR_LIST_FALLBACK(sub_8224C590)
   ConstructConfirmPanel(At<ConfirmPanel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C5D0) {
+extern "C" GUEST_FUNC(sub_8224C5D0) {
   SBX_CAR_LIST_FALLBACK(sub_8224C5D0)
   ConfirmPanelPlay(g, At<ConfirmPanel>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
                    ctx.r8.u32);
 }
 
-extern "C" REX_FUNC(sub_8224C630) {
+extern "C" GUEST_FUNC(sub_8224C630) {
   SBX_CAR_LIST_FALLBACK(sub_8224C630)
   ConfirmPanelPlayLooped(g, At<ConfirmPanel>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32, ctx.r6.u32,
                          ctx.r7.u32, ctx.r8.u32);
 }
 
-extern "C" REX_FUNC(sub_8224C6A0) {
+extern "C" GUEST_FUNC(sub_8224C6A0) {
   SBX_CAR_LIST_FALLBACK(sub_8224C6A0)
   ConfirmPanelShowNode(g, At<ConfirmPanel>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8224C718) {
+extern "C" GUEST_FUNC(sub_8224C718) {
   SBX_CAR_LIST_FALLBACK(sub_8224C718)
   ConfirmPanelShow(g, At<ConfirmPanel>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224C788) {
+extern "C" GUEST_FUNC(sub_8224C788) {
   SBX_CAR_LIST_FALLBACK(sub_8224C788)
   ConfirmPanelLoop(g, At<ConfirmPanel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C7A0) {
+extern "C" GUEST_FUNC(sub_8224C7A0) {
   SBX_CAR_LIST_FALLBACK(sub_8224C7A0)
   ConfirmPanelHide(g, At<ConfirmPanel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C808) {
+extern "C" GUEST_FUNC(sub_8224C808) {
   SBX_CAR_LIST_FALLBACK(sub_8224C808)
   ctx.r3.u64 = ConfirmPanelIsShown(g, At<ConfirmPanel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C848) {
+extern "C" GUEST_FUNC(sub_8224C848) {
   SBX_CAR_LIST_FALLBACK(sub_8224C848)
   ctx.r3.u64 = ConfirmPanelIsHidden(g, At<ConfirmPanel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224B258) {
+extern "C" GUEST_FUNC(sub_8224B258) {
   SBX_CAR_LIST_FALLBACK(sub_8224B258)
   DestructCarPanelBase(At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C548) {
+extern "C" GUEST_FUNC(sub_8224C548) {
   SBX_CAR_LIST_FALLBACK(sub_8224C548)
   const uint32_t panel = ctx.r3.u32;
   DeleteCarPanelBase(g, At<PanelC>(panel), ctx.r4.u32);
   ctx.r3.u64 = panel;
 }
 
-extern "C" REX_FUNC(sub_8223F500) {
+extern "C" GUEST_FUNC(sub_8223F500) {
   SBX_CAR_LIST_FALLBACK(sub_8223F500)
   const uint32_t panel = ctx.r3.u32;
   DeletePanel7C(g, At<PanelC>(panel), ctx.r4.u32);
   ctx.r3.u64 = panel;
 }
 
-extern "C" REX_FUNC(sub_8222FA00) {
+extern "C" GUEST_FUNC(sub_8222FA00) {
   SBX_CAR_LIST_FALLBACK(sub_8222FA00)
   const uint32_t panel = ctx.r3.u32;
   DeletePanelGroupBase(g, At<NodeBase>(panel), ctx.r4.u32);
   ctx.r3.u64 = panel;
 }
 
-extern "C" REX_FUNC(sub_8224B268) {
+extern "C" GUEST_FUNC(sub_8224B268) {
   SBX_CAR_LIST_FALLBACK(sub_8224B268)
   CarPanelSetTexts(g, At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224B2D8) {
+extern "C" GUEST_FUNC(sub_8224B2D8) {
   SBX_CAR_LIST_FALLBACK(sub_8224B2D8)
   const int32_t pictures[4] = {ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.s32};
   CarPanelSetButtons(g, At<PanelC>(ctx.r3.u32), pictures);
 }
 
-extern "C" REX_FUNC(sub_8224B418) {
+extern "C" GUEST_FUNC(sub_8224B418) {
   SBX_CAR_LIST_FALLBACK(sub_8224B418)
   CarPanelPlaceCursor(g, At<PanelC>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224B498) {
+extern "C" GUEST_FUNC(sub_8224B498) {
   SBX_CAR_LIST_FALLBACK(sub_8224B498)
   CarPanelShow(g, At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224B618) {
+extern "C" GUEST_FUNC(sub_8224B618) {
   SBX_CAR_LIST_FALLBACK(sub_8224B618)
   CarPanelShowAgain(g, At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224B6C8) {
+extern "C" GUEST_FUNC(sub_8224B6C8) {
   SBX_CAR_LIST_FALLBACK(sub_8224B6C8)
   CarPanelHide(g, At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224B768) {
+extern "C" GUEST_FUNC(sub_8224B768) {
   SBX_CAR_LIST_FALLBACK(sub_8224B768)
   CarPanelSelect(g, At<PanelC>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8224B870) {
+extern "C" GUEST_FUNC(sub_8224B870) {
   SBX_CAR_LIST_FALLBACK(sub_8224B870)
   CarPanelMove(g, At<PanelC>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_8224BAC8) {
+extern "C" GUEST_FUNC(sub_8224BAC8) {
   SBX_CAR_LIST_FALLBACK(sub_8224BAC8)
   CarPanelPick(g, At<PanelC>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8224B950) {
+extern "C" GUEST_FUNC(sub_8224B950) {
   SBX_CAR_LIST_FALLBACK(sub_8224B950)
   CarPanelSetName(g, At<PanelC>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8224B9A8) {
+extern "C" GUEST_FUNC(sub_8224B9A8) {
   SBX_CAR_LIST_FALLBACK(sub_8224B9A8)
   CarPanelStopArrows(g, At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224BA08) {
+extern "C" GUEST_FUNC(sub_8224BA08) {
   SBX_CAR_LIST_FALLBACK(sub_8224BA08)
   CarPanelPlayStats(g, At<PanelC>(ctx.r3.u32), false);
 }
 
-extern "C" REX_FUNC(sub_8224BA68) {
+extern "C" GUEST_FUNC(sub_8224BA68) {
   SBX_CAR_LIST_FALLBACK(sub_8224BA68)
   CarPanelPlayStats(g, At<PanelC>(ctx.r3.u32), true);
 }
 
-extern "C" REX_FUNC(sub_8224BB80) {
+extern "C" GUEST_FUNC(sub_8224BB80) {
   SBX_CAR_LIST_FALLBACK(sub_8224BB80)
   ctx.r3.u64 = CarPanelIsShown(g, At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224BC20) {
+extern "C" GUEST_FUNC(sub_8224BC20) {
   SBX_CAR_LIST_FALLBACK(sub_8224BC20)
   ctx.r3.u64 = CarPanelIsHidden(g, At<PanelC>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224BBE0) {
+extern "C" GUEST_FUNC(sub_8224BBE0) {
   SBX_CAR_LIST_FALLBACK(sub_8224BBE0)
   ctx.r3.u64 = CarPanelIsDone(g, At<PanelC>(ctx.r3.u32), kCarShowAgain);
 }
 
-extern "C" REX_FUNC(sub_8224BC80) {
+extern "C" GUEST_FUNC(sub_8224BC80) {
   SBX_CAR_LIST_FALLBACK(sub_8224BC80)
   ctx.r3.u64 = CarPanelIsDone(g, At<PanelC>(ctx.r3.u32), kCarStatsIn);
 }
 
-extern "C" REX_FUNC(sub_8224BCC0) {
+extern "C" GUEST_FUNC(sub_8224BCC0) {
   SBX_CAR_LIST_FALLBACK(sub_8224BCC0)
   ctx.r3.u64 = CarPanelIsDone(g, At<PanelC>(ctx.r3.u32), kCarStatsOut);
 }
 
-extern "C" REX_FUNC(sub_8224C1C8) {
+extern "C" GUEST_FUNC(sub_8224C1C8) {
   SBX_CAR_LIST_FALLBACK(sub_8224C1C8)
   CarPanelSetPrice(g, At<PanelC>(ctx.r3.u32), ctx.r4.u32);  // Its callers pass a 32-bit word.
 }
 
-extern "C" REX_FUNC(sub_8224C258) {
+extern "C" GUEST_FUNC(sub_8224C258) {
   SBX_CAR_LIST_FALLBACK(sub_8224C258)
   CarPanelBaseSetCarName(g, At<PanelC>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8223F380) {
+extern "C" GUEST_FUNC(sub_8223F380) {
   SBX_CAR_LIST_FALLBACK(sub_8223F380)
   Panel7CSetCarName(g, At<PanelC>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8222F850) {
+extern "C" GUEST_FUNC(sub_8222F850) {
   SBX_CAR_LIST_FALLBACK(sub_8222F850)
   CarPanelShowArrowsNode(g, At<PanelC>(ctx.r3.u32), ctx.r4.u32, 2);
 }
 
-extern "C" REX_FUNC(sub_8223F400) {
+extern "C" GUEST_FUNC(sub_8223F400) {
   SBX_CAR_LIST_FALLBACK(sub_8223F400)
   CarPanelShowArrowsNode(g, At<PanelC>(ctx.r3.u32), ctx.r4.u32, 8);
 }
 
-extern "C" REX_FUNC(sub_8224BD00) {
+extern "C" GUEST_FUNC(sub_8224BD00) {
   SBX_CAR_LIST_FALLBACK(sub_8224BD00)
   CarPanelSetStats(g, At<PanelC>(ctx.r3.u32), At<CarStats>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8224BEC0) {
+extern "C" GUEST_FUNC(sub_8224BEC0) {
   SBX_CAR_LIST_FALLBACK(sub_8224BEC0)
   Panel6CSetStats(g, At<PanelC>(ctx.r3.u32), At<CarStats>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C9F8) {
+extern "C" GUEST_FUNC(sub_8224C9F8) {
   SBX_CAR_LIST_FALLBACK(sub_8224C9F8)
   RowPanelSetRow(g, At<PanelE>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8224CB38) {
+extern "C" GUEST_FUNC(sub_8224CB38) {
   SBX_CAR_LIST_FALLBACK(sub_8224CB38)
   RowPanelShowFirst(g, At<PanelE>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224CBB8) {
+extern "C" GUEST_FUNC(sub_8224CBB8) {
   SBX_CAR_LIST_FALLBACK(sub_8224CBB8)
   RowPanelShow(g, At<PanelE>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224CD20) {
+extern "C" GUEST_FUNC(sub_8224CD20) {
   SBX_CAR_LIST_FALLBACK(sub_8224CD20)
   RowPanelSelect(g, At<PanelE>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224CEA8) {
+extern "C" GUEST_FUNC(sub_8224CEA8) {
   SBX_CAR_LIST_FALLBACK(sub_8224CEA8)
   RowPanelHide(g, At<PanelE>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224CF38) {
+extern "C" GUEST_FUNC(sub_8224CF38) {
   SBX_CAR_LIST_FALLBACK(sub_8224CF38)
   RowPanelUnhighlight(g, At<PanelE>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224CFC8) {
+extern "C" GUEST_FUNC(sub_8224CFC8) {
   SBX_CAR_LIST_FALLBACK(sub_8224CFC8)
   ctx.r3.u64 = RowPanelIsShown(g, At<PanelE>(ctx.r3.u32));
 }
 
 // PowerGraph::SetCar: r3 the car record, r4 the kind.
-extern "C" REX_FUNC(sub_8224DE58) {
+extern "C" GUEST_FUNC(sub_8224DE58) {
   SBX_CAR_LIST_FALLBACK(sub_8224DE58)
   PowerGraphSetCar(g, ctx.r3.u32, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8224D020) {
+extern "C" GUEST_FUNC(sub_8224D020) {
   SBX_CAR_LIST_FALLBACK(sub_8224D020)
   ctx.r3.u64 = RowPanelIsHidden(g, At<PanelE>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224D060) {
+extern "C" GUEST_FUNC(sub_8224D060) {
   SBX_CAR_LIST_FALLBACK(sub_8224D060)
   RowPanelSetArrows(g, At<PanelE>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8224D138) {
+extern "C" GUEST_FUNC(sub_8224D138) {
   SBX_CAR_LIST_FALLBACK(sub_8224D138)
   RowPanelFill(g, At<PanelE>(ctx.r3.u32), At<CarEntryList>(ctx.r4.u32), ctx.r5.s32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_8224D268) {
+extern "C" GUEST_FUNC(sub_8224D268) {
   SBX_CAR_LIST_FALLBACK(sub_8224D268)
   RowPanelRefresh(g, At<PanelE>(ctx.r3.u32), At<CarEntryList>(ctx.r4.u32), ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8224D2D8) {
+extern "C" GUEST_FUNC(sub_8224D2D8) {
   SBX_CAR_LIST_FALLBACK(sub_8224D2D8)
   RowPanelMove(g, At<PanelE>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.s32,
                At<CarEntryList>(ctx.r9.u32));
 }
 
-extern "C" REX_FUNC(sub_8224D4F0) {
+extern "C" GUEST_FUNC(sub_8224D4F0) {
   SBX_CAR_LIST_FALLBACK(sub_8224D4F0)
   TabPanelSelect(g, At<PanelF>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224D6B0) {
+extern "C" GUEST_FUNC(sub_8224D6B0) {
   SBX_CAR_LIST_FALLBACK(sub_8224D6B0)
   ctx.r3.u64 = TabPanelIsShown(g, At<PanelF>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224D6F0) {
+extern "C" GUEST_FUNC(sub_8224D6F0) {
   SBX_CAR_LIST_FALLBACK(sub_8224D6F0)
   TabPanelSetCursorY(g, At<PanelF>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8224D760) {
+extern "C" GUEST_FUNC(sub_8224D760) {
   SBX_CAR_LIST_FALLBACK(sub_8224D760)
   TabPanelSetButtons(g, At<PanelF>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224D820) {
+extern "C" GUEST_FUNC(sub_8224D820) {
   SBX_CAR_LIST_FALLBACK(sub_8224D820)
   TabPanelShow(g, At<PanelF>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224D958) {
+extern "C" GUEST_FUNC(sub_8224D958) {
   SBX_CAR_LIST_FALLBACK(sub_8224D958)
   TabPanelMove(g, At<PanelF>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_8224DB98) {
+extern "C" GUEST_FUNC(sub_8224DB98) {
   SBX_CAR_LIST_FALLBACK(sub_8224DB98)
   TabPanelSetTab(g, At<PanelF>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // The steps: r3 the set, r4 its first-pass word; r3 done.
-extern "C" REX_FUNC(sub_82248100) {
+extern "C" GUEST_FUNC(sub_82248100) {
   SBX_CAR_LIST_FALLBACK(sub_82248100)
   ctx.r3.u64 = PanelSetOpenTabs(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82248230) {
+extern "C" GUEST_FUNC(sub_82248230) {
   SBX_CAR_LIST_FALLBACK(sub_82248230)
   ctx.r3.u64 = PanelSetSelectTab(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246AB8) {
+extern "C" GUEST_FUNC(sub_82246AB8) {
   SBX_CAR_LIST_FALLBACK(sub_82246AB8)
   ctx.r3.u64 = PanelSetMoveTab(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822482A8) {
+extern "C" GUEST_FUNC(sub_822482A8) {
   SBX_CAR_LIST_FALLBACK(sub_822482A8)
   ctx.r3.u64 = PanelSetLeaveTabs(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82248AC0) {
+extern "C" GUEST_FUNC(sub_82248AC0) {
   SBX_CAR_LIST_FALLBACK(sub_82248AC0)
   ctx.r3.u64 = PanelSetOpenRows(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82248B80) {
+extern "C" GUEST_FUNC(sub_82248B80) {
   SBX_CAR_LIST_FALLBACK(sub_82248B80)
   ctx.r3.u64 = PanelSetOpenFirstRows(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246B28) {
+extern "C" GUEST_FUNC(sub_82246B28) {
   SBX_CAR_LIST_FALLBACK(sub_82246B28)
   ctx.r3.u64 = PanelSetSelectRow(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246B98) {
+extern "C" GUEST_FUNC(sub_82246B98) {
   SBX_CAR_LIST_FALLBACK(sub_82246B98)
   ctx.r3.u64 = PanelSetHideRows(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246C50) {
+extern "C" GUEST_FUNC(sub_82246C50) {
   SBX_CAR_LIST_FALLBACK(sub_82246C50)
   ctx.r3.u64 = PanelSetMoveRow(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82248370) {
+extern "C" GUEST_FUNC(sub_82248370) {
   SBX_CAR_LIST_FALLBACK(sub_82248370)
   ctx.r3.u64 = PanelSetSelectAction(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246CE0) {
+extern "C" GUEST_FUNC(sub_82246CE0) {
   SBX_CAR_LIST_FALLBACK(sub_82246CE0)
   ctx.r3.u64 = PanelSetMoveAction(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822483E0) {
+extern "C" GUEST_FUNC(sub_822483E0) {
   SBX_CAR_LIST_FALLBACK(sub_822483E0)
   ctx.r3.u64 = PanelSetNameCar(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82248C10) {
+extern "C" GUEST_FUNC(sub_82248C10) {
   SBX_CAR_LIST_FALLBACK(sub_82248C10)
   ctx.r3.u64 = PanelSetHideCar(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82249EA0) {
+extern "C" GUEST_FUNC(sub_82249EA0) {
   SBX_CAR_LIST_FALLBACK(sub_82249EA0)
   ctx.r3.u64 = PanelSetOpenColors(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246E10) {
+extern "C" GUEST_FUNC(sub_82246E10) {
   SBX_CAR_LIST_FALLBACK(sub_82246E10)
   ctx.r3.u64 = PanelSetSelectColor(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246E80) {
+extern "C" GUEST_FUNC(sub_82246E80) {
   SBX_CAR_LIST_FALLBACK(sub_82246E80)
   ctx.r3.u64 = PanelSetMoveColor(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246F90) {
+extern "C" GUEST_FUNC(sub_82246F90) {
   SBX_CAR_LIST_FALLBACK(sub_82246F90)
   ctx.r3.u64 = PanelSetShowConfirm(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82247010) {
+extern "C" GUEST_FUNC(sub_82247010) {
   SBX_CAR_LIST_FALLBACK(sub_82247010)
   ctx.r3.u64 = PanelSetLoopConfirm(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82247060) {
+extern "C" GUEST_FUNC(sub_82247060) {
   SBX_CAR_LIST_FALLBACK(sub_82247060)
   ctx.r3.u64 = PanelSetHideConfirm(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82249F28) {
+extern "C" GUEST_FUNC(sub_82249F28) {
   SBX_CAR_LIST_FALLBACK(sub_82249F28)
   ctx.r3.u64 = PanelSetToColors(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82248470) {
+extern "C" GUEST_FUNC(sub_82248470) {
   SBX_CAR_LIST_FALLBACK(sub_82248470)
   ctx.r3.u64 = PanelSetFadeOut(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82246D50) {
+extern "C" GUEST_FUNC(sub_82246D50) {
   SBX_CAR_LIST_FALLBACK(sub_82246D50)
   ctx.r3.u64 = PanelSetPlayStats(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32), false);
 }
 
-extern "C" REX_FUNC(sub_82246DB0) {
+extern "C" GUEST_FUNC(sub_82246DB0) {
   SBX_CAR_LIST_FALLBACK(sub_82246DB0)
   ctx.r3.u64 = PanelSetPlayStats(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32), true);
 }
 
-extern "C" REX_FUNC(sub_822470C8) {
+extern "C" GUEST_FUNC(sub_822470C8) {
   SBX_CAR_LIST_FALLBACK(sub_822470C8)
   ctx.r3.u64 = PanelSetStep24(At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82247220) {
+extern "C" GUEST_FUNC(sub_82247220) {
   SBX_CAR_LIST_FALLBACK(sub_82247220)
   ctx.r3.u64 = PanelSetSaveData(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82247110) {
+extern "C" GUEST_FUNC(sub_82247110) {
   SBX_CAR_LIST_FALLBACK(sub_82247110)
   PanelSetToTabs(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822471C8) {
+extern "C" GUEST_FUNC(sub_822471C8) {
   SBX_CAR_LIST_FALLBACK(sub_822471C8)
   PanelSetSetKind(At<PanelSet>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // PanelSet::SetKind (sub_82249150): the base's.
-extern "C" REX_FUNC(sub_82249150) {
+extern "C" GUEST_FUNC(sub_82249150) {
   SBX_CAR_LIST_FALLBACK(sub_82249150)
   PanelSetSetKind(&At<SinglePanelSet>(ctx.r3.u32)->base, ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82247280) {
+extern "C" GUEST_FUNC(sub_82247280) {
   SBX_CAR_LIST_FALLBACK(sub_82247280)
   SinglePanelSetReset(At<SinglePanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822472E8) {
+extern "C" GUEST_FUNC(sub_822472E8) {
   SBX_CAR_LIST_FALLBACK(sub_822472E8)
   SinglePanelSetOpen(g, At<SinglePanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82247400) {
+extern "C" GUEST_FUNC(sub_82247400) {
   SBX_CAR_LIST_FALLBACK(sub_82247400)
   ctx.r3.u64 = PanelSetPicked(&At<SinglePanelSet>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_82247428) {
+extern "C" GUEST_FUNC(sub_82247428) {
   SBX_CAR_LIST_FALLBACK(sub_82247428)
   ctx.r3.u64 = PanelSetWentBack(&At<SinglePanelSet>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_82247450) {
+extern "C" GUEST_FUNC(sub_82247450) {
   SBX_CAR_LIST_FALLBACK(sub_82247450)
   ctx.r3.u64 = PanelSetWantsPowerGraph(&At<SinglePanelSet>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_82246A18) {
+extern "C" GUEST_FUNC(sub_82246A18) {
   SBX_CAR_LIST_FALLBACK(sub_82246A18)
   PanelSetConfirmPage(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82246AA8) {
+extern "C" GUEST_FUNC(sub_82246AA8) {
   SBX_CAR_LIST_FALLBACK(sub_82246AA8)
   PanelSetPickedPage(At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82247EF8) {
+extern "C" GUEST_FUNC(sub_82247EF8) {
   SBX_CAR_LIST_FALLBACK(sub_82247EF8)
   PanelSetBackFromGraph(At<PanelSet>(ctx.r3.u32), false);
 }
 
-extern "C" REX_FUNC(sub_82247F88) {
+extern "C" GUEST_FUNC(sub_82247F88) {
   SBX_CAR_LIST_FALLBACK(sub_82247F88)
   PanelSetBackFromGraph(At<PanelSet>(ctx.r3.u32), true);
 }
 
 // PanelSet's setters and getter (sub_82249120 to sub_82249140): on the base.
-extern "C" REX_FUNC(sub_82249120) {
+extern "C" GUEST_FUNC(sub_82249120) {
   SBX_CAR_LIST_FALLBACK(sub_82249120)
   At<SinglePanelSet>(ctx.r3.u32)->base.open_kind = ctx.r4.s32;
 }
 
-extern "C" REX_FUNC(sub_82249128) {
+extern "C" GUEST_FUNC(sub_82249128) {
   SBX_CAR_LIST_FALLBACK(sub_82249128)
   ctx.r3.u64 = uint32_t(int32_t(At<SinglePanelSet>(ctx.r3.u32)->base.open_kind));
 }
 
-extern "C" REX_FUNC(sub_82249130) {
+extern "C" GUEST_FUNC(sub_82249130) {
   SBX_CAR_LIST_FALLBACK(sub_82249130)
   At<SinglePanelSet>(ctx.r3.u32)->base.previous_tab = ctx.r4.s32;
 }
 
-extern "C" REX_FUNC(sub_82249138) {
+extern "C" GUEST_FUNC(sub_82249138) {
   SBX_CAR_LIST_FALLBACK(sub_82249138)
   At<SinglePanelSet>(ctx.r3.u32)->base.previous_entry = ctx.r4.s32;
 }
 
-extern "C" REX_FUNC(sub_82249140) {
+extern "C" GUEST_FUNC(sub_82249140) {
   SBX_CAR_LIST_FALLBACK(sub_82249140)
   At<SinglePanelSet>(ctx.r3.u32)->base.previous_color = ctx.r4.s32;
 }
 
-extern "C" REX_FUNC(sub_822486E0) {
+extern "C" GUEST_FUNC(sub_822486E0) {
   SBX_CAR_LIST_FALLBACK(sub_822486E0)
   const uint32_t set = ctx.r3.u32;
   At<NodeBase>(set)->vtable = kPanelSetInterfaceVtable;
@@ -3662,22 +3650,22 @@ extern "C" REX_FUNC(sub_822486E0) {
   ctx.r3.u64 = set;
 }
 
-extern "C" REX_FUNC(sub_822488A8) {
+extern "C" GUEST_FUNC(sub_822488A8) {
   SBX_CAR_LIST_FALLBACK(sub_822488A8)
   DestructPanelSet(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82249158) {
+extern "C" GUEST_FUNC(sub_82249158) {
   SBX_CAR_LIST_FALLBACK(sub_82249158)
   DestructSinglePanelSet(g, At<SinglePanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82249280) {
+extern "C" GUEST_FUNC(sub_82249280) {
   SBX_CAR_LIST_FALLBACK(sub_82249280)
   DestructPanelSetPair(g, At<PanelSetPair>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822492D8) {
+extern "C" GUEST_FUNC(sub_822492D8) {
   SBX_CAR_LIST_FALLBACK(sub_822492D8)
   const uint32_t set = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3686,7 +3674,7 @@ extern "C" REX_FUNC(sub_822492D8) {
   ctx.r3.u64 = set;
 }
 
-extern "C" REX_FUNC(sub_8224A428) {
+extern "C" GUEST_FUNC(sub_8224A428) {
   SBX_CAR_LIST_FALLBACK(sub_8224A428)
   const uint32_t set = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3695,7 +3683,7 @@ extern "C" REX_FUNC(sub_8224A428) {
   ctx.r3.u64 = set;
 }
 
-extern "C" REX_FUNC(sub_8224A480) {
+extern "C" GUEST_FUNC(sub_8224A480) {
   SBX_CAR_LIST_FALLBACK(sub_8224A480)
   const uint32_t pair = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3704,24 +3692,24 @@ extern "C" REX_FUNC(sub_8224A480) {
   ctx.r3.u64 = pair;
 }
 
-extern "C" REX_FUNC(sub_82247718) {
+extern "C" GUEST_FUNC(sub_82247718) {
   SBX_CAR_LIST_FALLBACK(sub_82247718)
   ctx.r3.u64 = PanelSetPairPicked(At<PanelSetPair>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224A4D0) {
+extern "C" GUEST_FUNC(sub_8224A4D0) {
   SBX_CAR_LIST_FALLBACK(sub_8224A4D0)
   PanelSetPairHandleInput(g, At<PanelSetPair>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224A530) {
+extern "C" GUEST_FUNC(sub_8224A530) {
   SBX_CAR_LIST_FALLBACK(sub_8224A530)
   PanelSetPair* pair = At<PanelSetPair>(ctx.r3.u32);
   PanelSetBuild(g, &pair->bases[0]);
   PanelSetBuild(g, &pair->bases[1]);
 }
 
-extern "C" REX_FUNC(sub_8224A970) {
+extern "C" GUEST_FUNC(sub_8224A970) {
   SBX_CAR_LIST_FALLBACK(sub_8224A970)
   PanelSetPair* pair = At<PanelSetPair>(ctx.r3.u32);
   PanelSetUpdate(g, &pair->bases[0]);
@@ -3730,90 +3718,90 @@ extern "C" REX_FUNC(sub_8224A970) {
 
 // The one-player set's slots on its base (sub_822492D0 Free, sub_8224A528
 // Build, sub_8224A968 Update, sub_8224A478 HandleInput).
-extern "C" REX_FUNC(sub_822492D0) {
+extern "C" GUEST_FUNC(sub_822492D0) {
   SBX_CAR_LIST_FALLBACK(sub_822492D0)
   PanelSetFree(g, &At<SinglePanelSet>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_8224A528) {
+extern "C" GUEST_FUNC(sub_8224A528) {
   SBX_CAR_LIST_FALLBACK(sub_8224A528)
   PanelSetBuild(g, &At<SinglePanelSet>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_8224A968) {
+extern "C" GUEST_FUNC(sub_8224A968) {
   SBX_CAR_LIST_FALLBACK(sub_8224A968)
   PanelSetUpdate(g, &At<SinglePanelSet>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_8224A478) {
+extern "C" GUEST_FUNC(sub_8224A478) {
   SBX_CAR_LIST_FALLBACK(sub_8224A478)
   PanelSetHandleInput(g, &At<SinglePanelSet>(ctx.r3.u32)->base);
 }
 
-extern "C" REX_FUNC(sub_82249980) {
+extern "C" GUEST_FUNC(sub_82249980) {
   SBX_CAR_LIST_FALLBACK(sub_82249980)
   PanelSetHandleInputNative(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224A750) {
+extern "C" GUEST_FUNC(sub_8224A750) {
   SBX_CAR_LIST_FALLBACK(sub_8224A750)
   PanelSetUpdateNative(g, At<PanelSet>(ctx.r3.u32));
   ctx.r3.u64 = 1;
 }
 
-extern "C" REX_FUNC(sub_8224A578) {
+extern "C" GUEST_FUNC(sub_8224A578) {
   SBX_CAR_LIST_FALLBACK(sub_8224A578)
   ctx.r3.u64 = PanelSetOpenCar(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8224A650) {
+extern "C" GUEST_FUNC(sub_8224A650) {
   SBX_CAR_LIST_FALLBACK(sub_8224A650)
   ctx.r3.u64 = PanelSetReopenCar(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8224A6C8) {
+extern "C" GUEST_FUNC(sub_8224A6C8) {
   SBX_CAR_LIST_FALLBACK(sub_8224A6C8)
   ctx.r3.u64 = PanelSetCloseColors(g, At<PanelSet>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82249FB0) {
+extern "C" GUEST_FUNC(sub_82249FB0) {
   SBX_CAR_LIST_FALLBACK(sub_82249FB0)
   PanelSetSetUpCarPage(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C300) {
+extern "C" GUEST_FUNC(sub_8224C300) {
   SBX_CAR_LIST_FALLBACK(sub_8224C300)
   CarPanelShowStats(g, At<PanelC>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8224C8E8) {
+extern "C" GUEST_FUNC(sub_8224C8E8) {
   SBX_CAR_LIST_FALLBACK(sub_8224C8E8)
   DestructPanelGroupBase(g, At<NodeBase>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82248508) {
+extern "C" GUEST_FUNC(sub_82248508) {
   SBX_CAR_LIST_FALLBACK(sub_82248508)
   PanelSetSetUpRows(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82248020) {
+extern "C" GUEST_FUNC(sub_82248020) {
   SBX_CAR_LIST_FALLBACK(sub_82248020)
   PanelSetShowStandCar(g, At<PanelSet>(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82247478) {
+extern "C" GUEST_FUNC(sub_82247478) {
   SBX_CAR_LIST_FALLBACK(sub_82247478)
   PanelSetPairReset(At<PanelSetPair>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822475A8) {
+extern "C" GUEST_FUNC(sub_822475A8) {
   SBX_CAR_LIST_FALLBACK(sub_822475A8)
   PanelSetPairOpen(g, At<PanelSetPair>(ctx.r3.u32));
 }
 
 // r4 to r10 and the first stack argument: the panels, player 0's and 1's in
 // turn (tabs, rows, colors, car); then the stack's confirmations and word.
-extern "C" REX_FUNC(sub_822491A0) {
+extern "C" GUEST_FUNC(sub_822491A0) {
   SBX_CAR_LIST_FALLBACK(sub_822491A0)
   const uint32_t pair = ctx.r3.u32;
   const u32_be* stack = At<u32_be>(ctx.r1.u32 + 84);  // 8-byte slots
@@ -3825,62 +3813,62 @@ extern "C" REX_FUNC(sub_822491A0) {
   ctx.r3.u64 = pair;
 }
 
-extern "C" REX_FUNC(sub_82248F80) {
+extern "C" GUEST_FUNC(sub_82248F80) {
   SBX_CAR_LIST_FALLBACK(sub_82248F80)
   PanelSetFreeNative(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8217E6C8) {
+extern "C" GUEST_FUNC(sub_8217E6C8) {
   SBX_CAR_LIST_FALLBACK(sub_8217E6C8)
   GarageStagesDrawAll(g);
 }
 
-extern "C" REX_FUNC(sub_8224DD38) {
+extern "C" GUEST_FUNC(sub_8224DD38) {
   SBX_CAR_LIST_FALLBACK(sub_8224DD38)
   PowerGraphSetEntry(ctx.r3.u32, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82247A48) {
+extern "C" GUEST_FUNC(sub_82247A48) {
   SBX_CAR_LIST_FALLBACK(sub_82247A48)
   PanelSetTabsPage(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82247D08) {
+extern "C" GUEST_FUNC(sub_82247D08) {
   SBX_CAR_LIST_FALLBACK(sub_82247D08)
   PanelSetRowsPage(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82249328) {
+extern "C" GUEST_FUNC(sub_82249328) {
   SBX_CAR_LIST_FALLBACK(sub_82249328)
   PanelSetCarPage(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822488F0) {
+extern "C" GUEST_FUNC(sub_822488F0) {
   SBX_CAR_LIST_FALLBACK(sub_822488F0)
   PanelSetColorsPage(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82249810) {
+extern "C" GUEST_FUNC(sub_82249810) {
   SBX_CAR_LIST_FALLBACK(sub_82249810)
   PanelSetPowerGraphPage(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82248C90) {
+extern "C" GUEST_FUNC(sub_82248C90) {
   SBX_CAR_LIST_FALLBACK(sub_82248C90)
   PanelSetSetUpColors(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82249A58) {
+extern "C" GUEST_FUNC(sub_82249A58) {
   SBX_CAR_LIST_FALLBACK(sub_82249A58)
   PanelSetUpdateStand(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224A0E8) {
+extern "C" GUEST_FUNC(sub_8224A0E8) {
   SBX_CAR_LIST_FALLBACK(sub_8224A0E8)
   PanelSetBuild(g, At<PanelSet>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8224C3F0) {
+extern "C" GUEST_FUNC(sub_8224C3F0) {
   SBX_CAR_LIST_FALLBACK(sub_8224C3F0)
   CarPanelShowCarStats(g, At<PanelC>(ctx.r3.u32), At<SavedCar>(ctx.r4.u32));
 }

@@ -1,19 +1,31 @@
-// The game's sound layer over XACT (--native_sound_cues): the AudioManager
+// The game's sound layer over XACT: the AudioManager
 // (its bank slots, one-shot and handle sounds, listener, global settings
 // load, update and app events), the bank pairs it loads from the archive and
 // the sounds it plays. XLAudio (Genki's XACT wrapper, 0x82582xxx), XACT and
 // the archive stay below as calls. AudioManager::PlayCue goes through
 // Guest::Call (subtick wraps it). docs/audio.md, "AudioManager".
 
+#include "game/archive.h"
+#include "game/memory.h"
+#include "game/model_animation.h"
 #include "game/sound_layer.h"
+#include "game/sound_cues.h"
 
 #include "base/settings.h"
-#include "hooks/native_calls.h"
+#include "game/app.h"
+#include "game/app_states.h"
+#include "game/c_runtime.h"
+#include "game/car_voices.h"
+#include "game/memory.h"
+#include "game/physics.h"
+#include "game/std_types.h"
+#include "game/xact_runtime.h"
+#include "game/file_layer.h"
+#include "game/files.h"
+#include "game/positional_audio.h"
+#include "subtick/per_frame_logic.h"
 
 #include <bit>
-
-SBX_SETTING_BOOL(native_sound_cues, true, "Overrides", "Audio",
-                 "The sound layer: the AudioManager, its bank pairs and sounds.");
 
 namespace game {
 namespace {
@@ -25,8 +37,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 using guest::StackFrame;
-
-bool On() { return SBX_GET(native_sound_cues); }
 
 // The job's bases' vtables, as its destructor leaves them.
 constexpr uint32_t kJobBaseVtable = 0x82000EB0;
@@ -128,8 +138,8 @@ void ConstructWaveBankHolder(WaveBankHolder* holder) {
   holder->handle = -1;
 }
 
-uint32_t OperatorNew(Guest& g, uint32_t bytes) { return g.Call(sub_8258C000, bytes); }
-void OperatorDelete(Guest& g, uint32_t block) { g.Call(sub_8258C868, block); }
+uint32_t OperatorNew(Guest& g, uint32_t bytes) { return memory::OperatorNew(g, bytes); }
+void OperatorDelete(Guest& g, uint32_t block) { memory::OperatorDelete(g, block); }
 
 // --- XLAudio's engine and cue calls (0x82582xxx) ---
 
@@ -142,9 +152,7 @@ constexpr uint32_t kEngineInitializeError = 0x8206E2D8;  // "XACTInitialized fai
 // XAudio's set-up tables (read-only data the parameters point at). Only
 // XAudio's own initialize reads them: SBX's (car_voices.cpp) doesn't start
 // XAudio with the cues, the cars and voice chat SBX's.
-// reach: target unused with native_audio_cars, native_audio_runtime, native_voice (only from __imp__sub_82443668)
 constexpr uint32_t kXAudioVoiceTable = 0x8206E1C0;
-// reach: target unused with native_audio_cars, native_audio_runtime, native_voice (only from __imp__sub_82443668)
 constexpr uint32_t kXAudioEffectTable = 0x8206E1B8;
 // The XACT engine's notification callback (sub_825828C0).
 constexpr uint32_t kNotificationCallback = 0x825828C0;
@@ -161,8 +169,8 @@ struct GameFileSlots {
 // A failed call: the file and line, then the message with the result, then
 // the write to address 0 the game stops on.
 void FailEngineCall(Guest& g, uint32_t line, uint32_t message, int32_t result) {
-  g.Call(sub_82586A00, kFileLineFormat, kEngineSourceFile, line);  // DebugPrintf
-  g.Call(sub_82586A00, message, result);
+  DebugPrintf(g, kFileLineFormat, kEngineSourceFile, line);  // DebugPrintf
+  DebugPrintf(g, message, result);
   *reinterpret_cast<u32_be*>(guest::Host(0)) = 0u;
 }
 
@@ -200,7 +208,7 @@ int32_t InitAudio(Guest& g) {
   record->effects = AddressOf(&record->effect_table);
   record->effect = AddressOf(record);
   record->unknown_10 = 48;
-  const int32_t result = int32_t(g.Call(sub_82443668, &record->unknown_8));  // XAudioInitialize
+  const int32_t result = int32_t(game::XAudioInitialize(AddressOf(&record->unknown_8)));  // XAudioInitialize
   if (result < 0) {
     FailEngineCall(g, 173, kXAudioInitializeError, result);
   }
@@ -220,9 +228,8 @@ void SetUpCalculation(AudioEngineHolder* holder) {
 
 // AudioEngine::Start3D (sub_82582510): the 3D audio handle (X3DAudioInitialize).
 void Start3D(Guest& g, AudioEngineHolder* holder) {
-  g.ctx.f1.f64 = double(kSpeedOfSound);
-  g.ctx.r5.u64 = AddressOf(holder->positional);
-  g.Call(sub_82464B20, kAllSpeakers);  // X3DAudioInitialize: r3 the speakers, f1, r5 the handle
+  PositionalInit(At<PositionalAudio>(AddressOf(holder->positional)), kAllSpeakers,
+                 double(kSpeedOfSound));  // X3DAudioInitialize
   SetUpCalculation(holder);
 }
 
@@ -240,13 +247,14 @@ GUEST_SIZE(EngineRuntimeParameters, 32);
 // with the settings read from `file` (none without one).
 void CreateEngine(Guest& g, AudioEngineHolder* holder, uint32_t file) {
   StackFrame frame(g.ctx, 208);
-  int32_t result = int32_t(g.Call(sub_825A4B68, 0u, &holder->engine));  // XACTCreateEngine
+  int32_t result = int32_t(CreateXactEngine(g, 0u, &holder->engine));  // XACTCreateEngine
   if (result < 0) {
     FailEngineCall(g, 206, kEngineInitializeError, result);
   }
   if (file != 0) {
     holder->settings_size = g.CallVirtual(At<void>(file), GameFileSlots::kSize);
-    holder->settings = g.Call(sub_8258C0C0, uint32_t(holder->settings_size));  // operator new[]
+    holder->settings =
+        memory::OperatorNewArray(g, uint32_t(holder->settings_size));  // operator new[]
     u32_be* size = At<u32_be>(frame.Local(80));
     *size = holder->settings_size;
     g.CallVirtual(At<void>(file), GameFileSlots::kRead, uint32_t(holder->settings), size);
@@ -269,7 +277,7 @@ void CreateEngine(Guest& g, AudioEngineHolder* holder, uint32_t file) {
 // sub_82582A70: the settings' bytes freed and the XACT engine released.
 void ShutDownEngine(Guest& g, AudioEngineHolder* holder) {
   if (holder->settings != 0) {
-    g.Call(sub_8258C940, uint32_t(holder->settings));  // operator delete[]
+    memory::OperatorDeleteArray(g, uint32_t(holder->settings));  // operator delete[]
     holder->settings = 0;
   }
   if (holder->engine != 0) {
@@ -323,7 +331,7 @@ int32_t CreateSoundBankInPlace(Guest& g, AudioEngineHolder* holder, SoundBankHol
 // WaveBankHolder::~WaveBankHolder (sub_82582B20): its handle closed.
 void DestroyWaveBankHolder(Guest& g, WaveBankHolder* holder) {
   if (holder->handle != -1) {
-    g.Call(sub_82292860, uint32_t(int32_t(holder->handle)));  // CloseHandle
+    game::files::CloseAnyHandle(g, uint32_t(int32_t(holder->handle)));  // CloseHandle
     holder->handle = -1;
   }
 }
@@ -372,8 +380,10 @@ bool PrepareCueHolder(Guest& g, CueHolder* holder, SoundBankHolder* bank,
 // sub_82582860: the cue's 3D settings from the listener (X3DAudioCalculate on
 // the holder's emitter, from its +8).
 void Calculate3D(Guest& g, AudioEngineHolder* engine, CueHolder* cue, uint32_t listener) {
-  g.Call(sub_82465CB8, engine->positional, listener, &cue->cone_address, kCalculateFlags,
-         &engine->matrix_coefficients);  // X3DAudioCalculate
+  X3DAudioCalculate(g, At<PositionalAudio>(AddressOf(engine->positional)),
+                    At<PositionalListener>(listener),
+                    At<PositionalEmitter>(AddressOf(&cue->cone_address)), kCalculateFlags,
+                    At<PositionalResult>(AddressOf(&engine->matrix_coefficients)));
 }
 
 // --- XLAudio's small calls (0x82582xxx) ---
@@ -435,7 +445,6 @@ void SetCuePosition(CueHolder* holder, const SoundVector3* position) {
   holder->position.y.raw = position->y.raw;
   holder->position.z.raw = position->z.raw;
 }
-
 
 // --- Sound ---
 
@@ -561,7 +570,7 @@ bool BankPairLoaded(const BankPair* pair) {
 }
 
 uint32_t BankPairCueIndex(Guest& g, BankPair* pair, uint32_t name) {
-  return g.Call(sub_82582AD8, pair->sound_holder.get(), name) & 0xFFFF;
+  return SoundBankHolderCueIndex(g, pair->sound_holder.get(), name) & 0xFFFF;
 }
 
 // BankPair::CanFree: released, and its sound bank no longer in use.
@@ -613,10 +622,10 @@ void OnFixedSoundBankRead(Guest& g, BankPair* pair) {
   pair->sound_loaded = 1;
 }
 
-uint32_t ArchiveSize(Guest& g, uint32_t id) { return g.Call(sub_820A0860, id); }
+uint32_t ArchiveSize(Guest& g, uint32_t id) { return ArchiveAssetSize(id); }
 
 void ArchiveRead(Guest& g, uint32_t id, uint32_t buffer, uint32_t callback, BankPair* pair) {
-  g.Call(sub_8209DF80, id, buffer, callback, pair, 0u, 0u);
+  ArchiveLoad(g, id, buffer, callback, AddressOf(pair), 0u, 0u);
 }
 
 // The archive reads in 2 KB sectors.
@@ -646,18 +655,18 @@ void LoadBankPair(Guest& g, BankPair* pair) {
   }
 
   const uint32_t file = frame.Local(80);
-  g.Call(sub_820A69B8, file);  // GameFile::GameFile
+  GameFileConstruct(file);
   if (!fixed) {
     if (pair->keep_wave == 0) {
       pair->wave_size = ArchiveSize(g, pair->wave_id);
       const uint32_t bytes = SectorRounded(ArchiveSize(g, pair->wave_id));
-      const uint32_t buffer = g.Call(sub_82293F10, bytes, -1, 0, 4);  // XPhysicalAlloc
+      const uint32_t buffer = memory::AllocatePhysical(g, bytes, -1, 0, 4);  // XPhysicalAlloc
       pair->wave_buffer = buffer;
       ArchiveRead(g, pair->wave_id, buffer, kWaveRead, pair);
     }
     pair->sound_size = ArchiveSize(g, pair->sound_id);
     const uint32_t bytes = SectorRounded(ArchiveSize(g, pair->sound_id));
-    const uint32_t buffer = g.Call(sub_8258C0C0, bytes);  // operator new[]
+    const uint32_t buffer = memory::OperatorNewArray(g, bytes);  // operator new[]
     pair->sound_buffer = buffer;
     ArchiveRead(g, pair->sound_id, buffer, kSoundRead, pair);
   } else {
@@ -666,7 +675,7 @@ void LoadBankPair(Guest& g, BankPair* pair) {
     pair->sound_size = ArchiveSize(g, pair->sound_id);
     ArchiveRead(g, pair->sound_id, pair->sound_holder->buffer, kFixedSoundRead, pair);
   }
-  g.Call(sub_820A69F8, file);  // GameFile::~GameFile
+  GameFileDestruct(file);  // GameFile::~GameFile
 }
 
 // Destroys the holder at *holder (WaveBankHolder::~WaveBankHolder) and frees it.
@@ -698,7 +707,7 @@ void DestroyBankPair(Guest& g, BankPair* pair) {
     pair->wave_holder->bank = 0;
   }
   if (!fixed && pair->wave_holder->buffer != 0) {
-    g.Call(sub_82294010, uint32_t(pair->wave_holder->buffer));  // XPhysicalFree
+    memory::FreePhysical(uint32_t(pair->wave_holder->buffer));  // XPhysicalFree
     pair->wave_holder->buffer = 0;
   }
   if (pair->sound_holder->bank != 0) {
@@ -737,7 +746,7 @@ BankPair* ConstructBankPair(Guest& g, BankPair* pair, uint32_t name, const uint8
   pair->delegate.object = 0;
   pair->delegate.function = 0;
   pair->engine_source = engine_source;
-  g.Call(sub_82091AD8, &pair->name, name);  // std::string::string
+  game::ConstructString(g, &pair->name, At<char>(name));  // std::string::string
   pair->released = 0;
   pair->wave_holder = nullptr;
   pair->sound_holder = nullptr;
@@ -799,7 +808,7 @@ int32_t FindFreeBankSlot(AudioManager* manager, uint32_t first) {
 int32_t FindBank(Guest& g, AudioManager* manager, uint32_t name) {
   for (uint32_t i = 0; i < BankSlotCount(manager->banks); i++) {
     BankPair* pair = SlotPair(manager, i);
-    if (pair != nullptr && (g.Call(sub_820A6DB8, &pair->name, name) & 0xFF) != 0) {
+    if (pair != nullptr && game::StringEquals(g, &pair->name, At<char>(name))) {
       return int32_t(i);
     }
   }
@@ -861,8 +870,10 @@ void RemoveSoundsIf(Guest& g, PtrList* list, Predicate predicate) {
   PtrListNode* node = head->next.get();
   while (node != head) {
     if (predicate(uint32_t(node->value))) {
-      const uint64_t where = (uint64_t(AddressOf(list)) << 32) | AddressOf(node);
-      g.Call(sub_82118970, next, list, where);  // PtrList::Erase
+      PtrListIterator where;
+      where.list = list;
+      where.node = node;
+      PtrListErase(g, next, list, where);  // PtrList::Erase
       node = next->node.get();
     } else {
       node = node->next.get();
@@ -903,7 +914,7 @@ bool CuePlaying(AudioManager* manager, const i32_be* slot, const i32_be* cue) {
   return false;
 }
 
-void ClearList(Guest& g, PtrList* list) { g.Call(sub_82118900, list); }  // List::Clear
+void ClearList(Guest& g, PtrList* list) { ListClear(g, list); }  // List::Clear
 
 // Every handle sound deleted, the list emptied.
 void ClearHandles(Guest& g, AudioManager* manager) {
@@ -948,7 +959,7 @@ void DeleteAllSounds(Guest& g, AudioManager* manager) {
 void UpdateManager(Guest& g, AudioManager* manager) {
   EngineDoWork(g, EngineOf(manager));
   if (manager->settings_job.job.state == 3) {
-    g.Call(sub_82095138, &manager->settings_job);  // PoolJob::Finish
+    game::app::WaitForJob(g, At<game::app::PoolJob>(guest::AddressOf(&manager->settings_job)));  // PoolJob::Finish
   }
   FreeReleasedBanks(g, manager);
   FreeReleasedBanks(g, manager);
@@ -986,12 +997,12 @@ void LoadSettings(Guest& g, AudioManager* manager) {
   const uint32_t path = frame.Local(112);
   const uint32_t file = frame.Local(96);
   const uint32_t flag = frame.Local(80);
-  g.Call(sub_8258ED70, path, kSettingsPath, manager->name.Text());  // sprintf
-  g.Call(sub_820A69B8, file);  // GameFile::GameFile
+  crt::Sprintf(g, path, kSettingsPath, manager->name.Text());  // sprintf
+  GameFileConstruct(file);
   *At<uint8_t>(flag) = 0;
-  if ((g.Call(sub_820A6A70, file, path, flag) & 0xFF) != 0) {  // GameFile::Open
+  if ((GameFileOpenRead(g, file, path, flag) & 0xFF) != 0) {
     CreateEngine(g, EngineOf(manager), file);
-    g.Call(sub_82572250, file);
+    FileClose(g, file);
     i32_be* category = At<i32_be>(frame.Local(84));
     *category =
         int32_t(g.CallVirtual(manager, AudioManagerSlots::kGetCategory, kMusicCategoryName));
@@ -1001,7 +1012,7 @@ void LoadSettings(Guest& g, AudioManager* manager) {
       g.CallVirtual(manager, AudioManagerSlots::kSetCategoryVolume, category, volume);
     }
   }
-  g.Call(sub_820A69F8, file);  // GameFile::~GameFile
+  GameFileDestruct(file);  // GameFile::~GameFile
 }
 
 // Throws std::length_error("vector<T> too long").
@@ -1009,17 +1020,18 @@ void ThrowVectorTooLong(Guest& g) {
   StackFrame frame(g.ctx, 160);
   const uint32_t message = frame.Local(80);
   const uint32_t error = frame.Local(112);
-  g.Call(sub_82091AD8, message, kVectorTooLong);  // std::string::string
-  g.Call(sub_82091A80, error, message);           // std::logic_error::logic_error
-  g.Call(sub_820912C8);  // Takes the registers the constructor leaves.
+  game::ConstructString(g, At<game::String>(message), At<char>(kVectorTooLong));  // std::string::string
+  game::LogicError* made = game::ConstructRangeError(g, At<game::LogicError>(error),
+                                                     At<game::String>(message));  // std::logic_error::logic_error
+  game::RaiseException(g, &made->base);  // exception::_Raise, of the error the constructor returned
   *At<u32_be>(error) = kLengthErrorVtable;
-  g.Call(sub_820916C0, error);  // throw
+  game::DestroyLogicError(g, At<game::LogicError>(error));  // throw
   StringTidy(g, At<String>(message), true, 0);
 }
 
 // WordVector::Fill: `count` copies of *value. Returns whether any.
 bool FillBankSlots(Guest& g, BankSlots* slots, uint32_t count, const u32_be* value) {
-  if ((g.Call(sub_82119590, slots, count) & 0xFF) == 0) {  // WordVector::Allocate
+  if (!memory::AllocateWords(g, slots, count)) {  // WordVector::Allocate
     return false;
   }
   const uint32_t first = slots->first.address;
@@ -1059,7 +1071,7 @@ AudioManager* ConstructAudioManager(Guest& g, AudioManager* manager, uint32_t ap
   PtrListConstruct(g, &manager->sounds);
   PtrListConstruct(g, &manager->handles);
   manager->next_handle = 1;
-  g.Call(sub_82091AD8, &manager->name, name);  // std::string::string
+  game::ConstructString(g, &manager->name, At<char>(name));  // std::string::string
 
   AudioSettingsJob& settings = manager->settings_job;
   settings.job.second_vtable = kJobSecondRootVtable;
@@ -1158,7 +1170,7 @@ uint32_t DeleteAudioManager(Guest& g, AudioManager* manager, uint32_t flags) {
 // volume (unused), r8 the 3D flag's address.
 uint32_t PlayCue(Guest& g, AudioManager* manager, uint32_t slot, uint32_t cue, uint32_t position,
                  uint32_t volume, uint32_t is_3d) {
-  return g.Call(sub_821196D0, manager, slot, cue, position, volume, is_3d);
+  return subtick::PerFrameLogic_PlayCue(g, AddressOf(manager), slot, cue, position, volume, is_3d);
 }
 
 // AudioManager::PlayCue's body (sub_821196D0): a one-shot sound of the
@@ -1221,86 +1233,76 @@ using guest::At;
 using guest::Guest;
 
 #define SBX_SOUND_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();             \
-  if (!On()) {                     \
-    __imp__##name(ctx, base);      \
-    return;                        \
-  }                                \
+  GUEST_FUNC_PROLOGUE();           \
   Guest g(ctx, base);
 
 // --- XLAudio's holders (constructors return r3) ---
 
-extern "C" REX_FUNC(sub_82105B48) {  // SoundBankHolder::SoundBankHolder
+void game::SoundBankHolderConstruct(SoundBankHolder* holder) { ConstructSoundBankHolder(holder); }
+
+extern "C" GUEST_FUNC(sub_82105B48) {  // SoundBankHolder::SoundBankHolder
   SBX_SOUND_FALLBACK(sub_82105B48)
-  ConstructSoundBankHolder(At<SoundBankHolder>(ctx.r3.u32));
+  SoundBankHolderConstruct(At<SoundBankHolder>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82582B00) {  // WaveBankHolder::WaveBankHolder
+extern "C" GUEST_FUNC(sub_82582B00) {  // WaveBankHolder::WaveBankHolder
   SBX_SOUND_FALLBACK(sub_82582B00)
   ConstructWaveBankHolder(At<WaveBankHolder>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_825820C8) {  // CueHolder::CueHolder
+extern "C" GUEST_FUNC(sub_825820C8) {  // CueHolder::CueHolder
   SBX_SOUND_FALLBACK(sub_825820C8)
   ConstructCueHolder(At<CueHolder>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82582B60) {  // AudioListener::AudioListener
+extern "C" GUEST_FUNC(sub_82582B60) {  // AudioListener::AudioListener
   SBX_SOUND_FALLBACK(sub_82582B60)
   ConstructListener(At<AudioListener>(ctx.r3.u32));
 }
 
 // --- Sound (r3 the sound) ---
 
-// AudioManager::PlayCue: r3 the manager, r4 the slot's address, r5 the
-// cue's, r6 the position's, r8 the 3D flag's. Called from subtick's wrapper
-// (src/subtick/per_frame_logic.cpp).
-void hooks::NativeSoundCues_PlayCue(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_821196D0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  StartCue(g, At<AudioManager>(ctx.r3.u32), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32),
-           ctx.r6.u32, At<uint8_t>(ctx.r8.u32));
+void game::AudioManagerPlayCue(Guest& g, AudioManager* manager, const i32_be* slot,
+                               const i32_be* cue, uint32_t position, const uint8_t* is_3d) {
+  StartCue(g, manager, slot, cue, position, is_3d);
 }
 
 // Sound::Sound: r4 the slot's address, r5 the cue's, r6 the sound source.
-extern "C" REX_FUNC(sub_821174B0) {
+extern "C" GUEST_FUNC(sub_821174B0) {
   SBX_SOUND_FALLBACK(sub_821174B0)
   ctx.r3.u64 = AddressOf(ConstructSound(g, At<Sound>(ctx.r3.u32), At<i32_be>(ctx.r4.u32),
                                         At<i32_be>(ctx.r5.u32), ctx.r6.u32));
 }
 
 // Sound::Start: returns the sound.
-extern "C" REX_FUNC(sub_82117558) {
+extern "C" GUEST_FUNC(sub_82117558) {
   SBX_SOUND_FALLBACK(sub_82117558)
   At<Sound>(ctx.r3.u32)->started = 1;
 }
 
-extern "C" REX_FUNC(sub_82117568) {  // Sound::Stop
+extern "C" GUEST_FUNC(sub_82117568) {  // Sound::Stop
   SBX_SOUND_FALLBACK(sub_82117568)
   StopSound(g, At<Sound>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82117570) {  // Sound::IsStopped
+extern "C" GUEST_FUNC(sub_82117570) {  // Sound::IsStopped
   SBX_SOUND_FALLBACK(sub_82117570)
   ctx.r3.u64 = SoundStopped(g, At<Sound>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821175A0) {  // Sound::Update
+extern "C" GUEST_FUNC(sub_821175A0) {  // Sound::Update
   SBX_SOUND_FALLBACK(sub_821175A0)
   UpdateSound(g, At<Sound>(ctx.r3.u32));
 }
 
 // Sound::SetHandle: r4 the handle's address.
-extern "C" REX_FUNC(sub_821176B8) {
+extern "C" GUEST_FUNC(sub_821176B8) {
   SBX_SOUND_FALLBACK(sub_821176B8)
   At<Sound>(ctx.r3.u32)->handle = *At<u32_be>(ctx.r4.u32);
 }
 
 // Sound::SetPosition: r4 the position's address.
-extern "C" REX_FUNC(sub_821176C8) {
+extern "C" GUEST_FUNC(sub_821176C8) {
   SBX_SOUND_FALLBACK(sub_821176C8)
   Sound* sound = At<Sound>(ctx.r3.u32);
   SetSoundPosition(g, sound, ctx.r4.u32);
@@ -1308,123 +1310,127 @@ extern "C" REX_FUNC(sub_821176C8) {
 }
 
 // Sound::Set3D: r4 the flag's address. Returns the sound.
-extern "C" REX_FUNC(sub_821176D0) {
+extern "C" GUEST_FUNC(sub_821176D0) {
   SBX_SOUND_FALLBACK(sub_821176D0)
   At<Sound>(ctx.r3.u32)->is_3d = *At<uint8_t>(ctx.r4.u32);
 }
 
 // Sound::IsCue, HasHandle, IsBank: r4 the value's address.
-extern "C" REX_FUNC(sub_821176E0) {
+extern "C" GUEST_FUNC(sub_821176E0) {
   SBX_SOUND_FALLBACK(sub_821176E0)
   ctx.r3.u64 = At<Sound>(ctx.r3.u32)->cue == *At<i32_be>(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82117700) {
+extern "C" GUEST_FUNC(sub_82117700) {
   SBX_SOUND_FALLBACK(sub_82117700)
   ctx.r3.u64 = At<Sound>(ctx.r3.u32)->handle == *At<u32_be>(ctx.r4.u32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82117720) {
+extern "C" GUEST_FUNC(sub_82117720) {
   SBX_SOUND_FALLBACK(sub_82117720)
   ctx.r3.u64 = At<Sound>(ctx.r3.u32)->slot == *At<i32_be>(ctx.r4.u32) ? 1 : 0;
 }
 
 // CueHolder delete: r3 the holder's address.
-extern "C" REX_FUNC(sub_82117740) {
+extern "C" GUEST_FUNC(sub_82117740) {
   SBX_SOUND_FALLBACK(sub_82117740)
   DeleteCueHolder(g, At<ptr<CueHolder>>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82117798) {  // Sound::~Sound
+extern "C" GUEST_FUNC(sub_82117798) {  // Sound::~Sound
   SBX_SOUND_FALLBACK(sub_82117798)
   DestroySound(g, At<Sound>(ctx.r3.u32));
 }
 
 // --- BankPair (r3 the pair) ---
 
-extern "C" REX_FUNC(sub_821177D8) {  // BankPair::IsLoading
+extern "C" GUEST_FUNC(sub_821177D8) {  // BankPair::IsLoading
   SBX_SOUND_FALLBACK(sub_821177D8)
   ctx.r3.u64 = BankPairLoading(At<BankPair>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82117800) {  // BankPair::IsLoaded
+extern "C" GUEST_FUNC(sub_82117800) {  // BankPair::IsLoaded
   SBX_SOUND_FALLBACK(sub_82117800)
   ctx.r3.u64 = BankPairLoaded(At<BankPair>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // BankPair::GetCueIndex: r4 the cue's name.
-extern "C" REX_FUNC(sub_82117828) {
+extern "C" GUEST_FUNC(sub_82117828) {
   SBX_SOUND_FALLBACK(sub_82117828)
   ctx.r3.u64 = BankPairCueIndex(g, At<BankPair>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82117850) {  // BankPair::CanFree
+extern "C" GUEST_FUNC(sub_82117850) {  // BankPair::CanFree
   SBX_SOUND_FALLBACK(sub_82117850)
   ctx.r3.u64 = BankPairCanFree(g, At<BankPair>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // BankPair::Release: returns the pair.
-extern "C" REX_FUNC(sub_821178C8) {
+extern "C" GUEST_FUNC(sub_821178C8) {
   SBX_SOUND_FALLBACK(sub_821178C8)
   At<BankPair>(ctx.r3.u32)->released = 1;
 }
 
-extern "C" REX_FUNC(sub_821178D8) {  // BankPair::SoundBank (the holder)
+extern "C" GUEST_FUNC(sub_821178D8) {  // BankPair::SoundBank (the holder)
   SBX_SOUND_FALLBACK(sub_821178D8)
   ctx.r3.u64 = At<BankPair>(ctx.r3.u32)->sound_holder.address;
 }
 
 // The archive's read callbacks: r6 the pair.
-extern "C" REX_FUNC(sub_821178E0) {
+extern "C" GUEST_FUNC(sub_821178E0) {
   SBX_SOUND_FALLBACK(sub_821178E0)
   OnWaveBankRead(g, At<BankPair>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_82117938) {
+extern "C" GUEST_FUNC(sub_82117938) {
   SBX_SOUND_FALLBACK(sub_82117938)
   OnSoundBankRead(g, At<BankPair>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_82117990) {
+extern "C" GUEST_FUNC(sub_82117990) {
   SBX_SOUND_FALLBACK(sub_82117990)
   OnFixedWaveBankRead(g, At<BankPair>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_821179E0) {
+extern "C" GUEST_FUNC(sub_821179E0) {
   SBX_SOUND_FALLBACK(sub_821179E0)
   OnFixedSoundBankRead(g, At<BankPair>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_82117A30) {  // BankPair::Load
+extern "C" GUEST_FUNC(sub_82117A30) {  // BankPair::Load
   SBX_SOUND_FALLBACK(sub_82117A30)
   LoadBankPair(g, At<BankPair>(ctx.r3.u32));
 }
 
 // The holders' deletes: r3 the holder's address.
-extern "C" REX_FUNC(sub_82117C40) {
+extern "C" GUEST_FUNC(sub_82117C40) {
   SBX_SOUND_FALLBACK(sub_82117C40)
   DeleteWaveHolder(g, At<ptr<WaveBankHolder>>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82117C98) {
-  SBX_SOUND_FALLBACK(sub_82117C98)
-  DeleteSoundHolder(g, At<ptr<SoundBankHolder>>(ctx.r3.u32));
+void game::SoundBankHolderDelete(Guest& g, ptr<SoundBankHolder>* holder) {
+  DeleteSoundHolder(g, holder);
 }
 
-extern "C" REX_FUNC(sub_82117CF0) {  // BankPair::~BankPair
+extern "C" GUEST_FUNC(sub_82117C98) {
+  SBX_SOUND_FALLBACK(sub_82117C98)
+  SoundBankHolderDelete(g, At<ptr<SoundBankHolder>>(ctx.r3.u32));
+}
+
+extern "C" GUEST_FUNC(sub_82117CF0) {  // BankPair::~BankPair
   SBX_SOUND_FALLBACK(sub_82117CF0)
   DestroyBankPair(g, At<BankPair>(ctx.r3.u32));
 }
 
 // BankPair::HasName: r4 the name.
-extern "C" REX_FUNC(sub_82117E68) {
+extern "C" GUEST_FUNC(sub_82117E68) {
   SBX_SOUND_FALLBACK(sub_82117E68)
-  g.Call(sub_820A6DB8, &At<BankPair>(ctx.r3.u32)->name, ctx.r4.u32);
+  ctx.r3.u64 = game::StringEquals(g, &At<BankPair>(ctx.r3.u32)->name, At<char>(ctx.r4.u32));
 }
 
 // BankPair::BankPair: r4 the name, r5 the keep-wave flag's address, r6 the
 // engine source, r7 the slot, r8 and r9 the wave and sound banks' ids.
-extern "C" REX_FUNC(sub_82117E70) {
+extern "C" GUEST_FUNC(sub_82117E70) {
   SBX_SOUND_FALLBACK(sub_82117E70)
   ctx.r3.u64 = AddressOf(ConstructBankPair(g, At<BankPair>(ctx.r3.u32), ctx.r4.u32,
                                            At<uint8_t>(ctx.r5.u32), ctx.r6.u32,
@@ -1434,7 +1440,7 @@ extern "C" REX_FUNC(sub_82117E70) {
 // --- AudioManager (r3 the manager) ---
 
 // The base's deleting destructor: r4 the flags. Returns the object.
-extern "C" REX_FUNC(sub_82117F28) {
+extern "C" GUEST_FUNC(sub_82117F28) {
   SBX_SOUND_FALLBACK(sub_82117F28)
   const uint32_t object = ctx.r3.u32;
   *At<u32_be>(object) = AudioManager::kBaseVtable;
@@ -1445,14 +1451,14 @@ extern "C" REX_FUNC(sub_82117F28) {
 }
 
 // The listener's setters: r4 (and r5) the vectors. Each returns the listener.
-extern "C" REX_FUNC(sub_82117F70) {  // AudioManager::SetListenerPosition
+extern "C" GUEST_FUNC(sub_82117F70) {  // AudioManager::SetListenerPosition
   SBX_SOUND_FALLBACK(sub_82117F70)
   AudioListener* listener = &At<AudioManager>(ctx.r3.u32)->listener;
   listener->position = *At<SoundVector3>(ctx.r4.u32);
   ctx.r3.u64 = AddressOf(listener);
 }
 
-extern "C" REX_FUNC(sub_82117F78) {  // AudioManager::SetListenerOrientation
+extern "C" GUEST_FUNC(sub_82117F78) {  // AudioManager::SetListenerOrientation
   SBX_SOUND_FALLBACK(sub_82117F78)
   AudioListener* listener = &At<AudioManager>(ctx.r3.u32)->listener;
   listener->front = *At<SoundVector3>(ctx.r4.u32);
@@ -1460,7 +1466,7 @@ extern "C" REX_FUNC(sub_82117F78) {  // AudioManager::SetListenerOrientation
   ctx.r3.u64 = AddressOf(listener);
 }
 
-extern "C" REX_FUNC(sub_82117F80) {  // AudioManager::SetListenerVelocity
+extern "C" GUEST_FUNC(sub_82117F80) {  // AudioManager::SetListenerVelocity
   SBX_SOUND_FALLBACK(sub_82117F80)
   AudioListener* listener = &At<AudioManager>(ctx.r3.u32)->listener;
   listener->velocity = *At<SoundVector3>(ctx.r4.u32);
@@ -1469,98 +1475,98 @@ extern "C" REX_FUNC(sub_82117F80) {  // AudioManager::SetListenerVelocity
 
 // AudioManager::SetListenerParams: r4 the near distance's address, r5 the
 // far one's.
-extern "C" REX_FUNC(sub_82117F88) {
+extern "C" GUEST_FUNC(sub_82117F88) {
   SBX_SOUND_FALLBACK(sub_82117F88)
   AudioListener* listener = &At<AudioManager>(ctx.r3.u32)->listener;
   const uint32_t far_distance = ctx.r5.u32;
-  g.Call(sub_820B6730, listener, ctx.r4.u32);    // The float at +48
+  game::RigidBodySetFloat48(reinterpret_cast<RigidBody*>(listener), At<f32_be>(ctx.r4.u32));    // The float at +48
   listener->far_distance.raw = At<f32_be>(far_distance)->raw;
 }
 
 // The categories: r4 the name or the category's address, r5 the value's.
-extern "C" REX_FUNC(sub_82117FD0) {  // AudioManager::GetCategory
+extern "C" GUEST_FUNC(sub_82117FD0) {  // AudioManager::GetCategory
   SBX_SOUND_FALLBACK(sub_82117FD0)
   ctx.r3.u64 = EngineCategory(g, EngineOf(At<AudioManager>(ctx.r3.u32)));
 }
 
-extern "C" REX_FUNC(sub_82117FD8) {  // AudioManager::SetCategoryVolume
+extern "C" GUEST_FUNC(sub_82117FD8) {  // AudioManager::SetCategoryVolume
   SBX_SOUND_FALLBACK(sub_82117FD8)
   EngineSetVolume(g, EngineOf(At<AudioManager>(ctx.r3.u32)), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82117FE0) {  // AudioManager::PauseCategory
+extern "C" GUEST_FUNC(sub_82117FE0) {  // AudioManager::PauseCategory
   SBX_SOUND_FALLBACK(sub_82117FE0)
   EnginePause(g, EngineOf(At<AudioManager>(ctx.r3.u32)), ctx.r4.u32, true);
 }
 
-extern "C" REX_FUNC(sub_82117FE8) {  // AudioManager::ResumeCategory
+extern "C" GUEST_FUNC(sub_82117FE8) {  // AudioManager::ResumeCategory
   SBX_SOUND_FALLBACK(sub_82117FE8)
   EnginePause(g, EngineOf(At<AudioManager>(ctx.r3.u32)), ctx.r4.u32, false);
 }
 
-extern "C" REX_FUNC(sub_82117FF0) {  // AudioManager::DoWork (the toggled handler)
+extern "C" GUEST_FUNC(sub_82117FF0) {  // AudioManager::DoWork (the toggled handler)
   SBX_SOUND_FALLBACK(sub_82117FF0)
   EngineDoWork(g, EngineOf(At<AudioManager>(ctx.r3.u32)));
 }
 
 // The engine source's slots 1 and 2: the app parts' slots 2 and 3, the
 // other registers as they came.
-extern "C" REX_FUNC(sub_82117FF8) {
+extern "C" GUEST_FUNC(sub_82117FF8) {
   SBX_SOUND_FALLBACK(sub_82117FF8)
   AudioManager* manager = AudioManager::FromEngineSource(ctx.r3.u32);
   g.CallVirtual(At<void>(manager->app_parts), AppPartsSlots::kWorkerPool);
 }
 
-extern "C" REX_FUNC(sub_82119560) {
+extern "C" GUEST_FUNC(sub_82119560) {
   SBX_SOUND_FALLBACK(sub_82119560)
   AudioManager* manager = AudioManager::FromEngineSource(ctx.r3.u32);
   g.CallVirtual(At<void>(manager->app_parts), AppPartsSlots::kUnknown3);
 }
 
 // The engine source's slot 3 (and the sound source's slot 2): the engine.
-extern "C" REX_FUNC(sub_82118010) {
+extern "C" GUEST_FUNC(sub_82118010) {
   SBX_SOUND_FALLBACK(sub_82118010)
   ctx.r3.u64 = AddressOf(AudioManager::FromEngineSource(ctx.r3.u32)->engine);
 }
 
-extern "C" REX_FUNC(sub_82119578) {
+extern "C" GUEST_FUNC(sub_82119578) {
   SBX_SOUND_FALLBACK(sub_82119578)
   ctx.r3.u64 = AddressOf(AudioManager::FromSoundSource(ctx.r3.u32)->engine);
 }
 
 // The sound source's slot 3: the listener.
-extern "C" REX_FUNC(sub_82118018) {
+extern "C" GUEST_FUNC(sub_82118018) {
   SBX_SOUND_FALLBACK(sub_82118018)
   ctx.r3.u64 = AddressOf(&AudioManager::FromSoundSource(ctx.r3.u32)->listener);
 }
 
-extern "C" REX_FUNC(sub_82118020) {  // AudioManager::IsAnyBankLoading
+extern "C" GUEST_FUNC(sub_82118020) {  // AudioManager::IsAnyBankLoading
   SBX_SOUND_FALLBACK(sub_82118020)
   ctx.r3.u64 = AnyBankLoading(At<AudioManager>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // AudioManager::FindFreeBankSlot: r4 the first slot's address.
-extern "C" REX_FUNC(sub_821180E0) {
+extern "C" GUEST_FUNC(sub_821180E0) {
   SBX_SOUND_FALLBACK(sub_821180E0)
   ctx.r3.s64 = FindFreeBankSlot(At<AudioManager>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // AudioManager::FindBank: r4 the name.
-extern "C" REX_FUNC(sub_82118158) {
+extern "C" GUEST_FUNC(sub_82118158) {
   SBX_SOUND_FALLBACK(sub_82118158)
   ctx.r3.s64 = FindBank(g, At<AudioManager>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // AudioManager::Load: r4 the slot's address, r5 the name, r6 the keep-wave
 // flag's address, r7 and r8 the banks' ids' addresses.
-extern "C" REX_FUNC(sub_82118220) {
+extern "C" GUEST_FUNC(sub_82118220) {
   SBX_SOUND_FALLBACK(sub_82118220)
   LoadBank(g, At<AudioManager>(ctx.r3.u32), At<i32_be>(ctx.r4.u32), ctx.r5.u32,
            At<uint8_t>(ctx.r6.u32), At<u32_be>(ctx.r7.u32), At<u32_be>(ctx.r8.u32));
 }
 
 // The slot calls: r4 the slot's address.
-extern "C" REX_FUNC(sub_821182F8) {  // AudioManager::Release
+extern "C" GUEST_FUNC(sub_821182F8) {  // AudioManager::Release
   SBX_SOUND_FALLBACK(sub_821182F8)
   BankPair* pair = SlotPair(At<AudioManager>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
   if (pair != nullptr) {
@@ -1569,75 +1575,75 @@ extern "C" REX_FUNC(sub_821182F8) {  // AudioManager::Release
   }
 }
 
-extern "C" REX_FUNC(sub_82118368) {  // AudioManager::IsLoading
+extern "C" GUEST_FUNC(sub_82118368) {  // AudioManager::IsLoading
   SBX_SOUND_FALLBACK(sub_82118368)
   BankPair* pair = SlotPair(At<AudioManager>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
   ctx.r3.u64 = pair != nullptr && BankPairLoading(pair) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821183D8) {  // AudioManager::IsLoaded
+extern "C" GUEST_FUNC(sub_821183D8) {  // AudioManager::IsLoaded
   SBX_SOUND_FALLBACK(sub_821183D8)
   BankPair* pair = SlotPair(At<AudioManager>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
   ctx.r3.u64 = pair != nullptr && BankPairLoaded(pair) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82118448) {  // AudioManager::IsEmpty
+extern "C" GUEST_FUNC(sub_82118448) {  // AudioManager::IsEmpty
   SBX_SOUND_FALLBACK(sub_82118448)
   ctx.r3.u64 =
       SlotPair(At<AudioManager>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32)) == nullptr ? 1 : 0;
 }
 
 // AudioManager::GetCueIndex: r5 the cue's name.
-extern "C" REX_FUNC(sub_82118488) {
+extern "C" GUEST_FUNC(sub_82118488) {
   SBX_SOUND_FALLBACK(sub_82118488)
   ctx.r3.s64 = CueIndex(g, At<AudioManager>(ctx.r3.u32), At<i32_be>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // The sound source's slot 1: the slot's sound bank holder.
-extern "C" REX_FUNC(sub_82118568) {
+extern "C" GUEST_FUNC(sub_82118568) {
   SBX_SOUND_FALLBACK(sub_82118568)
   AudioManager* manager = AudioManager::FromSoundSource(ctx.r3.u32);
   ctx.r3.u64 = SlotPair(manager, *At<u32_be>(ctx.r4.u32))->sound_holder.address;
 }
 
 // The deletes: r3 the pointer's address.
-extern "C" REX_FUNC(sub_821185A0) {
+extern "C" GUEST_FUNC(sub_821185A0) {
   SBX_SOUND_FALLBACK(sub_821185A0)
   DeleteBankPair(g, At<u32_be>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821185F8) {
+extern "C" GUEST_FUNC(sub_821185F8) {
   SBX_SOUND_FALLBACK(sub_821185F8)
   DeleteSound(g, At<u32_be>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821186C8) {  // AudioManager::FreeReleasedBanks
+extern "C" GUEST_FUNC(sub_821186C8) {  // AudioManager::FreeReleasedBanks
   SBX_SOUND_FALLBACK(sub_821186C8)
   FreeReleasedBanks(g, At<AudioManager>(ctx.r3.u32));
 }
 
 // AudioManager::DeleteIfStopped: r4 the sound.
-extern "C" REX_FUNC(sub_821187A8) {
+extern "C" GUEST_FUNC(sub_821187A8) {
   SBX_SOUND_FALLBACK(sub_821187A8)
   ctx.r3.u64 = DeleteSoundIfStopped(g, ctx.r4.u32) ? 1 : 0;
 }
 
 // AudioManager::DeleteSound (the delete-all walk's functor): r4 the sound.
-extern "C" REX_FUNC(sub_821187F0) {
+extern "C" GUEST_FUNC(sub_821187F0) {
   SBX_SOUND_FALLBACK(sub_821187F0)
   guest::u32_be sound = ctx.r4.u32;
   DeleteSound(g, &sound);
 }
 
 // AudioManager::LoadSettings (the worker pool job's delegate).
-extern "C" REX_FUNC(sub_82118818) {
+extern "C" GUEST_FUNC(sub_82118818) {
   SBX_SOUND_FALLBACK(sub_82118818)
   LoadSettings(g, At<AudioManager>(ctx.r3.u32));
 }
 
 // std::list::remove_if: r3 the list, r4 and r5 a member predicate (its
 // function and adjustment, then the object).
-extern "C" REX_FUNC(sub_82118A20) {
+extern "C" GUEST_FUNC(sub_82118A20) {
   SBX_SOUND_FALLBACK(sub_82118A20)
   const uint32_t function = uint32_t(ctx.r4.u64 >> 32);
   const uint32_t object = ctx.r4.u32 + uint32_t(ctx.r5.u64 >> 32);
@@ -1646,24 +1652,24 @@ extern "C" REX_FUNC(sub_82118A20) {
   });
 }
 
-extern "C" REX_FUNC(sub_82118B00) {  // AudioManager::DeleteAllBanks
+extern "C" GUEST_FUNC(sub_82118B00) {  // AudioManager::DeleteAllBanks
   SBX_SOUND_FALLBACK(sub_82118B00)
   DeleteAllBanks(g, At<AudioManager>(ctx.r3.u32));
 }
 
 // AudioManager::StopBank: r4 the slot's address.
-extern "C" REX_FUNC(sub_82118BC0) {
+extern "C" GUEST_FUNC(sub_82118BC0) {
   SBX_SOUND_FALLBACK(sub_82118BC0)
   StopBank(g, At<AudioManager>(ctx.r3.u32), At<i32_be>(ctx.r4.u32));
 }
 
 // AudioManager::StopCue, IsCuePlaying: r4 the slot's address, r5 the cue's.
-extern "C" REX_FUNC(sub_82118C60) {
+extern "C" GUEST_FUNC(sub_82118C60) {
   SBX_SOUND_FALLBACK(sub_82118C60)
   StopCue(g, At<AudioManager>(ctx.r3.u32), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82118D28) {
+extern "C" GUEST_FUNC(sub_82118D28) {
   SBX_SOUND_FALLBACK(sub_82118D28)
   ctx.r3.u64 =
       CuePlaying(At<AudioManager>(ctx.r3.u32), At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32))
@@ -1671,24 +1677,24 @@ extern "C" REX_FUNC(sub_82118D28) {
           : 0;
 }
 
-extern "C" REX_FUNC(sub_82118DE8) {  // AudioManager::RemoveStoppedSounds
+extern "C" GUEST_FUNC(sub_82118DE8) {  // AudioManager::RemoveStoppedSounds
   SBX_SOUND_FALLBACK(sub_82118DE8)
   RemoveStoppedSounds(g, At<AudioManager>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82118E40) {  // AudioManager::ClearHandles
+extern "C" GUEST_FUNC(sub_82118E40) {  // AudioManager::ClearHandles
   SBX_SOUND_FALLBACK(sub_82118E40)
   ClearHandles(g, At<AudioManager>(ctx.r3.u32));
 }
 
 // The handle calls: r4 the handle's address.
-extern "C" REX_FUNC(sub_82118EC0) {  // AudioManager::FindHandle
+extern "C" GUEST_FUNC(sub_82118EC0) {  // AudioManager::FindHandle
   SBX_SOUND_FALLBACK(sub_82118EC0)
   ctx.r3.u64 = AddressOf(FindHandle(At<AudioManager>(ctx.r3.u32), At<u32_be>(ctx.r4.u32)));
 }
 
 // SetHandlePosition: r5 the position's address.
-extern "C" REX_FUNC(sub_82118F60) {
+extern "C" GUEST_FUNC(sub_82118F60) {
   SBX_SOUND_FALLBACK(sub_82118F60)
   const uint32_t position = ctx.r5.u32;
   Sound* sound = FindHandle(At<AudioManager>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
@@ -1698,13 +1704,13 @@ extern "C" REX_FUNC(sub_82118F60) {
 }
 
 // SetHandleVelocity: the sound's velocity setter is empty.
-extern "C" REX_FUNC(sub_82118FA0) {
+extern "C" GUEST_FUNC(sub_82118FA0) {
   SBX_SOUND_FALLBACK(sub_82118FA0)
   FindHandle(At<AudioManager>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
 // SetHandle3D: r5 the flag's address.
-extern "C" REX_FUNC(sub_82118FE0) {
+extern "C" GUEST_FUNC(sub_82118FE0) {
   SBX_SOUND_FALLBACK(sub_82118FE0)
   Sound* sound = FindHandle(At<AudioManager>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
   if (sound != nullptr) {
@@ -1714,7 +1720,7 @@ extern "C" REX_FUNC(sub_82118FE0) {
 
 // SetHandle3DParams: r5 the position's address, r6 the velocity's (its
 // setter is empty), r7 the 3D flag's.
-extern "C" REX_FUNC(sub_82119020) {
+extern "C" GUEST_FUNC(sub_82119020) {
   SBX_SOUND_FALLBACK(sub_82119020)
   const uint32_t position = ctx.r5.u32;
   const uint32_t is_3d = ctx.r7.u32;
@@ -1725,7 +1731,7 @@ extern "C" REX_FUNC(sub_82119020) {
   }
 }
 
-extern "C" REX_FUNC(sub_82119070) {  // AudioManager::StartHandle
+extern "C" GUEST_FUNC(sub_82119070) {  // AudioManager::StartHandle
   SBX_SOUND_FALLBACK(sub_82119070)
   Sound* sound = FindHandle(At<AudioManager>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
   if (sound != nullptr) {
@@ -1733,7 +1739,7 @@ extern "C" REX_FUNC(sub_82119070) {  // AudioManager::StartHandle
   }
 }
 
-extern "C" REX_FUNC(sub_821190A0) {  // AudioManager::StopHandle
+extern "C" GUEST_FUNC(sub_821190A0) {  // AudioManager::StopHandle
   SBX_SOUND_FALLBACK(sub_821190A0)
   Sound* sound = FindHandle(At<AudioManager>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
   if (sound != nullptr) {
@@ -1741,67 +1747,69 @@ extern "C" REX_FUNC(sub_821190A0) {  // AudioManager::StopHandle
   }
 }
 
-extern "C" REX_FUNC(sub_821190D0) {  // AudioManager::RemoveHandle
+extern "C" GUEST_FUNC(sub_821190D0) {  // AudioManager::RemoveHandle
   SBX_SOUND_FALLBACK(sub_821190D0)
   RemoveHandle(g, At<AudioManager>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82119120) {  // AudioManager::UpdateSounds
+extern "C" GUEST_FUNC(sub_82119120) {  // AudioManager::UpdateSounds
   SBX_SOUND_FALLBACK(sub_82119120)
   ForEachSound(&At<AudioManager>(ctx.r3.u32)->sounds,
                [&](Sound* sound) { UpdateSound(g, sound); });
 }
 
-extern "C" REX_FUNC(sub_82119188) {  // AudioManager::DeleteAllSounds
+extern "C" GUEST_FUNC(sub_82119188) {  // AudioManager::DeleteAllSounds
   SBX_SOUND_FALLBACK(sub_82119188)
   DeleteAllSounds(g, At<AudioManager>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82119220) {  // AudioManager::UpdateHandles
+extern "C" GUEST_FUNC(sub_82119220) {  // AudioManager::UpdateHandles
   SBX_SOUND_FALLBACK(sub_82119220)
   ForEachSound(&At<AudioManager>(ctx.r3.u32)->handles,
                [&](Sound* sound) { UpdateSound(g, sound); });
 }
 
-extern "C" REX_FUNC(sub_82119288) {  // AudioManager::Update (the tick handler)
+extern "C" GUEST_FUNC(sub_82119288) {  // AudioManager::Update (the tick handler)
   SBX_SOUND_FALLBACK(sub_82119288)
   UpdateManager(g, At<AudioManager>(ctx.r3.u32));
 }
 
 // AudioManager::OnAppEvent: r4 the app's interface, r5 the event's address.
-extern "C" REX_FUNC(sub_821192F8) {
+extern "C" GUEST_FUNC(sub_821192F8) {
   SBX_SOUND_FALLBACK(sub_821192F8)
   OnAppEvent(g, At<AudioManager>(ctx.r3.u32), ctx.r4.u32, At<i32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_821193E8) {  // Throws "vector<T> too long"
+void game::ThrowLengthError(Guest& g) { ThrowVectorTooLong(g); }
+
+extern "C" GUEST_FUNC(sub_821193E8) {  // Throws "vector<T> too long"
   SBX_SOUND_FALLBACK(sub_821193E8)
-  ThrowVectorTooLong(g);
+  ThrowLengthError(g);
 }
 
-extern "C" REX_FUNC(sub_82119448) {  // AudioManager::~AudioManager
+extern "C" GUEST_FUNC(sub_82119448) {  // AudioManager::~AudioManager
   SBX_SOUND_FALLBACK(sub_82119448)
   DestroyAudioManager(g, At<AudioManager>(ctx.r3.u32));
 }
 
 // The deleting destructor and its thunks from the interfaces: r4 the flags.
-extern "C" REX_FUNC(sub_82119620) {
+extern "C" GUEST_FUNC(sub_82119620) {
   SBX_SOUND_FALLBACK(sub_82119620)
   ctx.r3.u64 = DeleteAudioManager(g, At<AudioManager>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82119580) {
+extern "C" GUEST_FUNC(sub_82119580) {
   SBX_SOUND_FALLBACK(sub_82119580)
   ctx.r3.u64 = DeleteAudioManager(g, AudioManager::FromEngineSource(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82119588) {
+extern "C" GUEST_FUNC(sub_82119588) {
   SBX_SOUND_FALLBACK(sub_82119588)
   ctx.r3.u64 = DeleteAudioManager(g, AudioManager::FromSoundSource(ctx.r3.u32), ctx.r4.u32);
 }
 
 // WordVector::Fill: r4 the count, r5 the value's address.
-extern "C" REX_FUNC(sub_82119670) {
+extern "C" GUEST_FUNC(sub_82119670) {
   SBX_SOUND_FALLBACK(sub_82119670)
   ctx.r3.u64 =
       FillBankSlots(g, At<BankSlots>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32)) ? 1 : 0;
@@ -1809,7 +1817,7 @@ extern "C" REX_FUNC(sub_82119670) {
 
 // AudioManager::PlayCue3D: r4 the slot's address, r5 the cue's, r6 the
 // position's, r7 the volume's.
-extern "C" REX_FUNC(sub_821197D8) {
+extern "C" GUEST_FUNC(sub_821197D8) {
   SBX_SOUND_FALLBACK(sub_821197D8)
   guest::StackFrame frame(ctx, 96);
   *At<uint8_t>(frame.Local(80)) = 1;
@@ -1819,7 +1827,7 @@ extern "C" REX_FUNC(sub_821197D8) {
 
 // AudioManager::PlayCue2D: r4 the slot's address, r5 the cue's, r6 the
 // volume's. Played at the origin.
-extern "C" REX_FUNC(sub_82119808) {
+extern "C" GUEST_FUNC(sub_82119808) {
   SBX_SOUND_FALLBACK(sub_82119808)
   guest::StackFrame frame(ctx, 128);
   guest::f32_be* position = At<guest::f32_be>(frame.Local(96));
@@ -1833,7 +1841,7 @@ extern "C" REX_FUNC(sub_82119808) {
 }
 
 // AudioManager::PlayHandle: r4 the slot's address, r5 the cue's.
-extern "C" REX_FUNC(sub_82119860) {
+extern "C" GUEST_FUNC(sub_82119860) {
   SBX_SOUND_FALLBACK(sub_82119860)
   ctx.r3.s64 = PlayHandle(g, At<AudioManager>(ctx.r3.u32), At<i32_be>(ctx.r4.u32),
                           At<i32_be>(ctx.r5.u32));
@@ -1841,33 +1849,33 @@ extern "C" REX_FUNC(sub_82119860) {
 
 // AudioManager::AudioManager: r4 the app parts, r5 the name, r6 the slot
 // count's address.
-extern "C" REX_FUNC(sub_821199B0) {
+extern "C" GUEST_FUNC(sub_821199B0) {
   SBX_SOUND_FALLBACK(sub_821199B0)
   ctx.r3.u64 = AddressOf(ConstructAudioManager(g, At<AudioManager>(ctx.r3.u32), ctx.r4.u32,
                                                ctx.r5.u32, *At<u32_be>(ctx.r6.u32)));
 }
 
-// AudioManager::Create: r3 the app parts, r4 the name, r5 the slot count's
-// address. 0 when out of memory. Its frame is kept so the constructor's
-// frame sits where it did.
-extern "C" REX_FUNC(sub_82119D08) {
-  SBX_SOUND_FALLBACK(sub_82119D08)
-  guest::StackFrame frame(ctx, 112);
-  const uint32_t app_parts = ctx.r3.u32;
-  const uint32_t name = ctx.r4.u32;
-  const uint32_t slot_count = ctx.r5.u32;
+// AudioManager::Create: nullptr when out of memory. Its frame is kept so the
+// constructor's frame sits where it did.
+AudioManager* game::AudioManagerCreate(Guest& g, uint32_t app_parts, uint32_t name,
+                                       const u32_be* slot_count) {
+  guest::StackFrame frame(g.ctx, 112);
   const uint32_t manager = OperatorNew(g, AudioManager::kBytes);
   if (manager == 0) {
-    ctx.r3.u64 = 0;
-    return;
+    return nullptr;
   }
-  ctx.r3.u64 = AddressOf(ConstructAudioManager(g, At<AudioManager>(manager), app_parts, name,
-                                               *At<u32_be>(slot_count)));
+  return ConstructAudioManager(g, At<AudioManager>(manager), app_parts, name, *slot_count);
+}
+
+// r3 the app parts, r4 the name, r5 the slot count's address.
+extern "C" GUEST_FUNC(sub_82119D08) {
+  SBX_SOUND_FALLBACK(sub_82119D08)
+  ctx.r3.u64 = AddressOf(AudioManagerCreate(g, ctx.r3.u32, ctx.r4.u32, At<u32_be>(ctx.r5.u32)));
 }
 
 // --- XLAudio's small calls ---
 
-extern "C" REX_FUNC(sub_82582350) {  // Emitter::Play
+extern "C" GUEST_FUNC(sub_82582350) {  // Emitter::Play
   SBX_SOUND_FALLBACK(sub_82582350)
   CueHolder* holder = At<CueHolder>(ctx.r3.u32);
   if (holder->unknown_0 == 0) {
@@ -1877,7 +1885,7 @@ extern "C" REX_FUNC(sub_82582350) {  // Emitter::Play
   g.CallVirtual(At<void>(holder->unknown_0), XactCueSlots::kPlay);  // r3 as the cue leaves it
 }
 
-extern "C" REX_FUNC(sub_82582370) {  // Emitter::Stop
+extern "C" GUEST_FUNC(sub_82582370) {  // Emitter::Stop
   SBX_SOUND_FALLBACK(sub_82582370)
   CueHolder* holder = At<CueHolder>(ctx.r3.u32);
   if (holder->unknown_0 == 0) {
@@ -1887,58 +1895,61 @@ extern "C" REX_FUNC(sub_82582370) {  // Emitter::Stop
   g.CallVirtual(At<void>(holder->unknown_0), XactCueSlots::kStop, 1u);
 }
 
-extern "C" REX_FUNC(sub_82582300) {  // Emitter::DestroyCue
+extern "C" GUEST_FUNC(sub_82582300) {  // Emitter::DestroyCue
   SBX_SOUND_FALLBACK(sub_82582300)
   DestroyCue(g, At<CueHolder>(ctx.r3.u32));
 }
 
 // AudioEngine::GetCategory: r4 the name.
-extern "C" REX_FUNC(sub_825827C8) {
+extern "C" GUEST_FUNC(sub_825827C8) {
   SBX_SOUND_FALLBACK(sub_825827C8)
   ctx.r3.u64 = EngineCategory(g, At<AudioEngineHolder>(ctx.r3.u32));
 }
 
 // r4 the category's address, r5 the volume's.
-extern "C" REX_FUNC(sub_82582800) {
+extern "C" GUEST_FUNC(sub_82582800) {
   SBX_SOUND_FALLBACK(sub_82582800)
   EngineSetVolume(g, At<AudioEngineHolder>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82582820) {
+extern "C" GUEST_FUNC(sub_82582820) {
   SBX_SOUND_FALLBACK(sub_82582820)
   EnginePause(g, At<AudioEngineHolder>(ctx.r3.u32), ctx.r4.u32, true);
 }
 
-extern "C" REX_FUNC(sub_82582840) {
+extern "C" GUEST_FUNC(sub_82582840) {
   SBX_SOUND_FALLBACK(sub_82582840)
   EnginePause(g, At<AudioEngineHolder>(ctx.r3.u32), ctx.r4.u32, false);
 }
 
-extern "C" REX_FUNC(sub_825828A8) {  // AudioEngine::DoWork
+extern "C" GUEST_FUNC(sub_825828A8) {  // AudioEngine::DoWork
   SBX_SOUND_FALLBACK(sub_825828A8)
   EngineDoWork(g, At<AudioEngineHolder>(ctx.r3.u32));
 }
 
-// SoundBankHolder::GetCueIndex: r4 the cue's name; -1 without a bank.
-extern "C" REX_FUNC(sub_82582AD8) {
-  SBX_SOUND_FALLBACK(sub_82582AD8)
-  SoundBankHolder* holder = At<SoundBankHolder>(ctx.r3.u32);
+// SoundBankHolder::GetCueIndex: -1 without a bank.
+uint32_t game::SoundBankHolderCueIndex(Guest& g, SoundBankHolder* holder, uint32_t name) {
   if (holder->bank == 0) {
-    ctx.r3.u64 = ~uint64_t(0);
-    return;
+    return UINT32_MAX;
   }
-  g.CallVirtual(At<void>(holder->bank), XactSoundBankSlots::kGetCueIndex);  // r4 as it came
+  return g.CallVirtual(At<void>(holder->bank), XactSoundBankSlots::kGetCueIndex, name);
+}
+
+// r4 the cue's name.
+extern "C" GUEST_FUNC(sub_82582AD8) {
+  SBX_SOUND_FALLBACK(sub_82582AD8)
+  ctx.r3.u64 = SoundBankHolderCueIndex(g, At<SoundBankHolder>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // r4 the position's three floats.
-extern "C" REX_FUNC(sub_82582C90) {
+extern "C" GUEST_FUNC(sub_82582C90) {
   SBX_SOUND_FALLBACK(sub_82582C90)
   (void)g;
   SetCuePosition(At<CueHolder>(ctx.r3.u32), At<SoundVector3>(ctx.r4.u32));
 }
 
 // Listener::SetFarDistance: r4 the float's address.
-extern "C" REX_FUNC(sub_82582CB0) {
+extern "C" GUEST_FUNC(sub_82582CB0) {
   SBX_SOUND_FALLBACK(sub_82582CB0)
   (void)g;
   At<AudioListener>(ctx.r3.u32)->far_distance.raw = At<f32_be>(ctx.r4.u32)->raw;
@@ -1947,7 +1958,7 @@ extern "C" REX_FUNC(sub_82582CB0) {
 // --- XLAudio's engine and cue calls ---
 
 // Emitter::Prepare: r3 the cue holder, r4 the sound bank holder, r5 the cue index's address.
-extern "C" REX_FUNC(sub_82582260) {
+extern "C" GUEST_FUNC(sub_82582260) {
   SBX_SOUND_FALLBACK(sub_82582260)
   ctx.r3.u64 = PrepareCueHolder(g, At<CueHolder>(ctx.r3.u32), At<SoundBankHolder>(ctx.r4.u32),
                                 At<guest::be<uint16_t>>(ctx.r5.u32))
@@ -1955,70 +1966,70 @@ extern "C" REX_FUNC(sub_82582260) {
                    : 0;
 }
 
-extern "C" REX_FUNC(sub_825823A0) {  // Emitter::IsNotStopped
+extern "C" GUEST_FUNC(sub_825823A0) {  // Emitter::IsNotStopped
   SBX_SOUND_FALLBACK(sub_825823A0)
   ctx.r3.u64 = CueActive(g, At<CueHolder>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_825823F8) {  // Emitter::IsPrepared
+extern "C" GUEST_FUNC(sub_825823F8) {  // Emitter::IsPrepared
   SBX_SOUND_FALLBACK(sub_825823F8)
   ctx.r3.u64 = CuePrepared(g, At<CueHolder>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82582450) {  // XLAudio::InitAudio
+extern "C" GUEST_FUNC(sub_82582450) {  // XLAudio::InitAudio
   SBX_SOUND_FALLBACK(sub_82582450)
   ctx.r3.s64 = InitAudio(g);
 }
 
-extern "C" REX_FUNC(sub_82582510) {  // AudioEngine::Start3D: r3 the engine.
+extern "C" GUEST_FUNC(sub_82582510) {  // AudioEngine::Start3D: r3 the engine.
   SBX_SOUND_FALLBACK(sub_82582510)
   Start3D(g, At<AudioEngineHolder>(ctx.r3.u32));
 }
 
 // The bank creates: r3 the engine, r4 the holder, r5 the bytes, r6 the size.
-extern "C" REX_FUNC(sub_82582578) {  // AudioEngine::CreateWaveBank
+extern "C" GUEST_FUNC(sub_82582578) {  // AudioEngine::CreateWaveBank
   SBX_SOUND_FALLBACK(sub_82582578)
   ctx.r3.s64 = CreateWaveBank(g, At<AudioEngineHolder>(ctx.r3.u32), At<WaveBankHolder>(ctx.r4.u32),
                               ctx.r5.u32, ctx.r6.u32);
 }
 
-extern "C" REX_FUNC(sub_82582610) {  // AudioEngine::CreateSoundBank
+extern "C" GUEST_FUNC(sub_82582610) {  // AudioEngine::CreateSoundBank
   SBX_SOUND_FALLBACK(sub_82582610)
   ctx.r3.s64 = CreateSoundBank(g, At<AudioEngineHolder>(ctx.r3.u32), At<SoundBankHolder>(ctx.r4.u32),
                                ctx.r5.u32, ctx.r6.u32);
 }
 
 // From the holder's own buffer: r5 the size.
-extern "C" REX_FUNC(sub_825826A8) {
+extern "C" GUEST_FUNC(sub_825826A8) {
   SBX_SOUND_FALLBACK(sub_825826A8)
   ctx.r3.s64 = CreateWaveBankInPlace(g, At<AudioEngineHolder>(ctx.r3.u32),
                                      At<WaveBankHolder>(ctx.r4.u32), ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_82582738) {
+extern "C" GUEST_FUNC(sub_82582738) {
   SBX_SOUND_FALLBACK(sub_82582738)
   ctx.r3.s64 = CreateSoundBankInPlace(g, At<AudioEngineHolder>(ctx.r3.u32),
                                       At<SoundBankHolder>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // r3 the engine, r4 the cue holder, r5 the listener.
-extern "C" REX_FUNC(sub_82582860) {
+extern "C" GUEST_FUNC(sub_82582860) {
   SBX_SOUND_FALLBACK(sub_82582860)
   Calculate3D(g, At<AudioEngineHolder>(ctx.r3.u32), At<CueHolder>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // XLAudio::CreateEngine: r3 the engine, r4 the settings file (0 none).
-extern "C" REX_FUNC(sub_825828F0) {
+extern "C" GUEST_FUNC(sub_825828F0) {
   SBX_SOUND_FALLBACK(sub_825828F0)
   CreateEngine(g, At<AudioEngineHolder>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82582A70) {
+extern "C" GUEST_FUNC(sub_82582A70) {
   SBX_SOUND_FALLBACK(sub_82582A70)
   ShutDownEngine(g, At<AudioEngineHolder>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82582B20) {  // WaveBankHolder::~WaveBankHolder
+extern "C" GUEST_FUNC(sub_82582B20) {  // WaveBankHolder::~WaveBankHolder
   SBX_SOUND_FALLBACK(sub_82582B20)
   DestroyWaveBankHolder(g, At<WaveBankHolder>(ctx.r3.u32));
 }
@@ -2027,7 +2038,7 @@ extern "C" REX_FUNC(sub_82582B20) {  // WaveBankHolder::~WaveBankHolder
 // notification handed to its context object's virtual 1 (the context word
 // sits unaligned at +5, after the type byte and the time stamp). r3 the
 // notification; r3 as the virtual leaves it.
-extern "C" REX_FUNC(sub_825828C0) {
+extern "C" GUEST_FUNC(sub_825828C0) {
   SBX_SOUND_FALLBACK(sub_825828C0)
   constexpr uint32_t kContextOffset = 5;
   constexpr uint32_t kOnNotificationSlot = 1;

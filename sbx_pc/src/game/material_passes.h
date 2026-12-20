@@ -1,4 +1,4 @@
-// Part model materials (--native_material_passes): alphas, paints, the paint
+// Part model materials: alphas, paints, the paint
 // palette, textures and culling.
 
 #pragma once
@@ -7,6 +7,13 @@
 #include "game/model.h"
 
 namespace game {
+
+// A model block's four paint vectors (PaintVectors; game/table_refs.h), the
+// columns the car materials' paint passes read.
+struct PaintVectors {
+  Vector columns[4];
+};
+GUEST_SIZE(PaintVectors, 64);
 
 // PartModel::SetAlpha (sub_820D1848): every material of the shape (both
 // groups) gets the alpha; nothing for no model.
@@ -29,6 +36,9 @@ struct HsvColor {
 GUEST_SIZE(HsvColor, 4);
 // Color::HsvToRgb8 (sub_820C95A8): to red, green and blue bytes, in integers.
 void HsvToRgb8(uint8_t* rgb, const HsvColor* hsv);
+// Color::HsvToRgb (sub_821E6F28, tuning_menu_pages.cpp): hue, saturation,
+// value (and a word) to RGBA.
+void HsvToRgb(guest::f32_be* rgb, const guest::f32_be* hsv);
 
 // What PartModel::SetMaterials changes in each chosen material: six flags,
 // then the values they select (vectors at the material's +0, +32 and +16,

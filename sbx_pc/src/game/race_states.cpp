@@ -1,17 +1,23 @@
-// The race mode's state machine handlers and ticks (--native_race_states).
+// The race mode's state machine handlers and ticks.
 // States advance by messages the ticks post on the dispatcher.
 // Still recompiled: screen fades, the loading screen, AI driver group calls,
 // replay recording, the racer manager and start placing.
 
 #include "game/ai_drivers.h"
+#include "game/archive.h"
+#include "game/career.h"
 #include "game/game_modes.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
+#include "game/minimap.h"
 #include "game/mode_tick.h"
 #include "game/race_camera.h"
 #include "game/race_event.h"
 #include "game/race_states.h"
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/data_tables.h"
 #include "game/menu.h"
 #include "game/network.h"
@@ -26,12 +32,12 @@
 #include "game/track_route.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
+#include "renderer/buffers.h"
 
 #include <cmath>
 
 #include <simde/x86/sse4.1.h>
 
-SBX_SETTING_BOOL(native_race_states, true, "Overrides", "Race", "Race state machine and results.");
 
 namespace game::race_states {
 
@@ -102,10 +108,10 @@ void FadeIn(Guest& g) { game::ScreenFadesFadeIn(uint32_t(*At<u32_be>(kFadeInScre
 void FadeOut(Guest& g) { game::ScreenFadesFadeOut(uint32_t(*At<u32_be>(kFadeOutScreen)), 0, 0, 0, 0); }
 
 // The loading screen (recompiled).
-void ShowLoadingScreen(Guest& g) { g.Call(sub_82245470, 0u, 2u, kLoadingText); }
+void ShowLoadingScreen(Guest& g) { game::LoadingScreenShow(g, 0u, 2u, kLoadingText); }
 void RunLoadingScreen(Guest& g) { game::LoadingScreenRun(g, -1); }
 void FinishLoadingScreen(Guest& g) { game::LoadingScreenFinish(g, -1); }
-bool Loading(Guest& g) { return g.Call(sub_8209D8D0) != 0; }  // Archive::QueueLength
+bool Loading(Guest& g) { return ArchiveQueueLength(g) != 0; }  // Archive::QueueLength
 
 void Post(MessageDispatcher* dispatcher, uint32_t id) {
   QueueMessage(dispatcher, id);
@@ -297,7 +303,7 @@ bool NewStage(Guest& g, int32_t player, int32_t rival) {
       return true;
     }
     const uint32_t save = AddressOf(game::SaveDataOf(0));
-    g.Call(sub_82111650, save, int32_t(record->unknown_3912));
+    game::CareerAddRivalWin(At<game::SaveData>(save), int32_t(record->unknown_3912));
     return false;
   }
   game::race_setup::StagesAddRacer(At<Stages>(StagesAddress()), int32_t(Manager()->racers[player]->record), 2, -1);
@@ -478,7 +484,7 @@ uint32_t NextMessage(Guest& g, RaceStates* states) {
     if (TheRaceData()->play_mode != game::RaceData::kPlayCareer) {
       return RaceMessage::kFreeRun;
     }
-    const uint32_t entry = g.Call(sub_8216E4B0, uint32_t(*At<u32_be>(kRaceRacers)), 1u);  // Race::FindPlayerEntry
+    const uint32_t entry = AddressOf(game::RaceFindPlayerEntry(At<game::RaceRacers>(*At<u32_be>(kRaceRacers)), true));  // Race::FindPlayerEntry
     int32_t rival = -1;
     if ((guest::AddressOf(game::race_event::Current())) != 0) {  // RaceEvent::Current
       const uint32_t order = frame.Local(80);
@@ -503,7 +509,7 @@ uint32_t NextMessage(Guest& g, RaceStates* states) {
         continue;
       }
       const uint32_t copy = frame.Local(112);
-      g.Call(sub_8258CB90, copy, AddressOf(game::DataItem(item)), uint32_t(sizeof(ItemRecord)));  // memcpy
+      renderer::Memcpy(g, copy, AddressOf(game::DataItem(item)), uint32_t(sizeof(ItemRecord)));  // memcpy
       const int8_t kind = At<ItemRecord>(copy)->kind;
       if (kind == 4 || kind == 5 || kind == 3) {
         return RaceMessage::kEnd;
@@ -532,7 +538,7 @@ constexpr double kMostLinkSpeed = 95.0;      // 0x820081FC
 constexpr uint32_t kChallengeInput = 0x100;
 constexpr uint32_t kSpecialPlaceBase = 14;   // The save's +6112: the special place's number + 14.
 
-void QuaternionXAxis(Guest& g, uint32_t out, const Vector* q) { g.Call(sub_82291830, out, q); }
+void QuaternionXAxis(Guest& g, uint32_t out, const Vector* q) { game::QuaternionXAxis(g, At<Vector>(out), q); }
 float Normalize(Guest& g, uint32_t out, uint32_t in) {
   g.ctx.fpscr.disableFlushMode();
   return game::vec::Normalize(*At<Vector>(out), *At<Vector>(in));
@@ -548,8 +554,7 @@ float Dot(Guest& g, uint32_t a, uint32_t b) {
 
 // Vehicle::GetSpeedKmh (recompiled)
 double SpeedKmh(Guest& g, Vehicle* vehicle) {
-  g.Call(sub_820BFF60, vehicle);
-  return g.ctx.f1.f64;
+  return double(game::VehicleSpeedKmh(g, vehicle));
 }
 
 Place CarPlace(const Vehicle* vehicle) {
@@ -654,7 +659,7 @@ void LinkTick(Guest& g, RaceStates* states, MessageDispatcher* dispatcher) {
     }
     const float facing = Dot(g, toward, heading);
     g.ctx.f1.f64 = kLinkAngle;
-    g.Call(sub_8258E218);  // cos
+    g.ctx.f1.f64 = crt::Cos(g, g.ctx.f1.f64);  // cos
     ScalarFloats(g);
     if (!(facing > float(g.ctx.f1.f64))) {
       continue;
@@ -687,7 +692,7 @@ void FadeInFree(Guest& g, RaceStates* states) {
 
 // RaceStates::Unload
 void Unload(Guest& g) {
-  g.Call(sub_8258C868, uint32_t(*At<u32_be>(kRaceProgress)));  // operator delete
+  memory::OperatorDelete(g, uint32_t(*At<u32_be>(kRaceProgress)));  // operator delete
 }
 
 void OnStandingStart(Guest& g, RaceStates* states) {
@@ -1048,7 +1053,7 @@ void NextStageSetUpTick(Guest& g, RaceStates* states, MessageDispatcher* dispatc
       entry->flags |= RaceRacer::kRestart;
     }
   }
-  g.Call(sub_82101A90, stages);  // Stages::Next
+  game::race_setup::StagesNext(g, stages);  // Stages::Next
   const int32_t next = int32_t(uint32_t(stages->unknown_804));
   for (int32_t i = 0; i < int32_t(uint32_t(stages->StageAt(next).unknown_76)); i++) {
     RaceRacer* entry = game::RaceManagerEntryOfRecord(game::StagePairAt(&stages->StageAt(next), i)->unknown_0);
@@ -1699,241 +1704,237 @@ MessageDispatcher* Dispatcher(PPCContext& ctx) { return At<MessageDispatcher>(ct
 }  // namespace
 
 #define SBX_RACE_STATES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!SBX_GET(native_race_states)) {  \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // RaceStates::CarsLoaded
-extern "C" REX_FUNC(sub_821610C0) {
+extern "C" GUEST_FUNC(sub_821610C0) {
   SBX_RACE_STATES_FALLBACK(sub_821610C0)
   ctx.r3.u64 = rs::CarsLoaded(g) ? 1 : 0;
 }
 
 // RaceStates::Init
-extern "C" REX_FUNC(sub_821677B8) {
+extern "C" GUEST_FUNC(sub_821677B8) {
   SBX_RACE_STATES_FALLBACK(sub_821677B8)
   rs::Init(g, States(ctx));
 }
 
 // Handlers: r3 the race states, r4 the dispatcher.
-extern "C" REX_FUNC(sub_82161218) {
+extern "C" GUEST_FUNC(sub_82161218) {
   SBX_RACE_STATES_FALLBACK(sub_82161218)
   rs::ClearStep(States(ctx));
 }
-extern "C" REX_FUNC(sub_82161238) {
+extern "C" GUEST_FUNC(sub_82161238) {
   SBX_RACE_STATES_FALLBACK(sub_82161238)
   rs::OnQuit(States(ctx));
 }
-extern "C" REX_FUNC(sub_82161228) {
+extern "C" GUEST_FUNC(sub_82161228) {
   SBX_RACE_STATES_FALLBACK(sub_82161228)
   rs::OnQuit2(States(ctx));
 }
-extern "C" REX_FUNC(sub_82161248) {
+extern "C" GUEST_FUNC(sub_82161248) {
   SBX_RACE_STATES_FALLBACK(sub_82161248)
   rs::FadeInFree(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_82161278) {  // RaceStates::FadeOut
+extern "C" GUEST_FUNC(sub_82161278) {  // RaceStates::FadeOut
   SBX_RACE_STATES_FALLBACK(sub_82161278)
   rs::FadeOut(g);
 }
-extern "C" REX_FUNC(sub_821617F0) {
+extern "C" GUEST_FUNC(sub_821617F0) {
   SBX_RACE_STATES_FALLBACK(sub_821617F0)
   rs::Unload(g);
 }
-extern "C" REX_FUNC(sub_82162280) {
+extern "C" GUEST_FUNC(sub_82162280) {
   SBX_RACE_STATES_FALLBACK(sub_82162280)
   rs::OnStandingStart(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_82162C90) {
+extern "C" GUEST_FUNC(sub_82162C90) {
   SBX_RACE_STATES_FALLBACK(sub_82162C90)
   rs::Begin(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_82161170) {
+extern "C" GUEST_FUNC(sub_82161170) {
   SBX_RACE_STATES_FALLBACK(sub_82161170)
   rs::OnRollingStart(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_821611D0) {
+extern "C" GUEST_FUNC(sub_821611D0) {
   SBX_RACE_STATES_FALLBACK(sub_821611D0)
   rs::ShowLoading(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_821611F8) {
+extern "C" GUEST_FUNC(sub_821611F8) {
   SBX_RACE_STATES_FALLBACK(sub_821611F8)
   rs::ShowLoadingFromStart(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_82161298) {
+extern "C" GUEST_FUNC(sub_82161298) {
   SBX_RACE_STATES_FALLBACK(sub_82161298)
   rs::QuitFree(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_821612C0) {
+extern "C" GUEST_FUNC(sub_821612C0) {
   SBX_RACE_STATES_FALLBACK(sub_821612C0)
   rs::StartDemo(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_821622B0) {
+extern "C" GUEST_FUNC(sub_821622B0) {
   SBX_RACE_STATES_FALLBACK(sub_821622B0)
   rs::OnCountdown(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_82162328) {
+extern "C" GUEST_FUNC(sub_82162328) {
   SBX_RACE_STATES_FALLBACK(sub_82162328)
   rs::OnGo(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_821625D0) {
+extern "C" GUEST_FUNC(sub_821625D0) {
   SBX_RACE_STATES_FALLBACK(sub_821625D0)
   rs::OnStageEnd(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_82162610) {
+extern "C" GUEST_FUNC(sub_82162610) {
   SBX_RACE_STATES_FALLBACK(sub_82162610)
   rs::ClearRaceFlags();
 }
-extern "C" REX_FUNC(sub_82162680) {
+extern "C" GUEST_FUNC(sub_82162680) {
   SBX_RACE_STATES_FALLBACK(sub_82162680)
   rs::OnReplay(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_821626F0) {
+extern "C" GUEST_FUNC(sub_821626F0) {
   SBX_RACE_STATES_FALLBACK(sub_821626F0)
   rs::OnReplayStart(g, States(ctx));
 }
-extern "C" REX_FUNC(sub_82166E50) {
+extern "C" GUEST_FUNC(sub_82166E50) {
   SBX_RACE_STATES_FALLBACK(sub_82166E50)
   rs::OnContinue(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821669A8) {
+extern "C" GUEST_FUNC(sub_821669A8) {
   SBX_RACE_STATES_FALLBACK(sub_821669A8)
   rs::OnWorldLoaded(g, Dispatcher(ctx));
 }
 
 // Ticks: r3 the race states, r4 the dispatcher.
-extern "C" REX_FUNC(sub_82164498) {
+extern "C" GUEST_FUNC(sub_82164498) {
   SBX_RACE_STATES_FALLBACK(sub_82164498)
   rs::AbortTick(States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82166940) {
+extern "C" GUEST_FUNC(sub_82166940) {
   SBX_RACE_STATES_FALLBACK(sub_82166940)
   rs::EndWhenFaded(Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82165808) {
+extern "C" GUEST_FUNC(sub_82165808) {
   SBX_RACE_STATES_FALLBACK(sub_82165808)
   rs::AfterRaceTick(States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82166398) {
+extern "C" GUEST_FUNC(sub_82166398) {
   SBX_RACE_STATES_FALLBACK(sub_82166398)
   rs::QuitTick(States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821664B8) {
+extern "C" GUEST_FUNC(sub_821664B8) {
   SBX_RACE_STATES_FALLBACK(sub_821664B8)
   rs::CalledOffTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82165338) {
+extern "C" GUEST_FUNC(sub_82165338) {
   SBX_RACE_STATES_FALLBACK(sub_82165338)
   rs::CountdownTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821654A8) {
+extern "C" GUEST_FUNC(sub_821654A8) {
   SBX_RACE_STATES_FALLBACK(sub_821654A8)
   rs::RaceTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82165188) {
+extern "C" GUEST_FUNC(sub_82165188) {
   SBX_RACE_STATES_FALLBACK(sub_82165188)
   rs::StandingLoadTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82165A78) {
+extern "C" GUEST_FUNC(sub_82165A78) {
   SBX_RACE_STATES_FALLBACK(sub_82165A78)
   rs::MenuLoadTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82166240) {
+extern "C" GUEST_FUNC(sub_82166240) {
   SBX_RACE_STATES_FALLBACK(sub_82166240)
   rs::StageReloadTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821667A8) {
+extern "C" GUEST_FUNC(sub_821667A8) {
   SBX_RACE_STATES_FALLBACK(sub_821667A8)
   rs::ReplayLoadTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82164CE8) {
+extern "C" GUEST_FUNC(sub_82164CE8) {
   SBX_RACE_STATES_FALLBACK(sub_82164CE8)
   rs::RollingStartTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82166B80) {
+extern "C" GUEST_FUNC(sub_82166B80) {
   SBX_RACE_STATES_FALLBACK(sub_82166B80)
   rs::NextStageSetUpTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82166A80) {
+extern "C" GUEST_FUNC(sub_82166A80) {
   SBX_RACE_STATES_FALLBACK(sub_82166A80)
   rs::FreeStartTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821658D8) {
+extern "C" GUEST_FUNC(sub_821658D8) {
   SBX_RACE_STATES_FALLBACK(sub_821658D8)
   rs::AfterReplayTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821665A0) {
+extern "C" GUEST_FUNC(sub_821665A0) {
   SBX_RACE_STATES_FALLBACK(sub_821665A0)
   rs::ReplaySetUpTick(g, Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821666F0) {
+extern "C" GUEST_FUNC(sub_821666F0) {
   SBX_RACE_STATES_FALLBACK(sub_821666F0)
   rs::ReplayModeTick(g, Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82167160) {
+extern "C" GUEST_FUNC(sub_82167160) {
   SBX_RACE_STATES_FALLBACK(sub_82167160)
   rs::StandingStartTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_821649E8) {
+extern "C" GUEST_FUNC(sub_821649E8) {
   SBX_RACE_STATES_FALLBACK(sub_821649E8)
   rs::StageLoadTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82164E30) {
+extern "C" GUEST_FUNC(sub_82164E30) {
   SBX_RACE_STATES_FALLBACK(sub_82164E30)
   rs::RollingLoadTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82165EB0) {
+extern "C" GUEST_FUNC(sub_82165EB0) {
   SBX_RACE_STATES_FALLBACK(sub_82165EB0)
   rs::RollingReloadTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82165C20) {
+extern "C" GUEST_FUNC(sub_82165C20) {
   SBX_RACE_STATES_FALLBACK(sub_82165C20)
   rs::NextStageTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82166EC8) {
+extern "C" GUEST_FUNC(sub_82166EC8) {
   SBX_RACE_STATES_FALLBACK(sub_82166EC8)
   rs::DemoTick(g, States(ctx), Dispatcher(ctx));
 }
 // RaceStates::LinkTick
-extern "C" REX_FUNC(sub_82164500) {
+extern "C" GUEST_FUNC(sub_82164500) {
   SBX_RACE_STATES_FALLBACK(sub_82164500)
   rs::LinkTick(g, States(ctx), Dispatcher(ctx));
 }
-extern "C" REX_FUNC(sub_82167128) {
+extern "C" GUEST_FUNC(sub_82167128) {
   SBX_RACE_STATES_FALLBACK(sub_82167128)
   rs::FreeRunTick(g, States(ctx), Dispatcher(ctx));
 }
 
 // RaceStates::NewStage: r4 the player's racer, r5 the rival's.
-extern "C" REX_FUNC(sub_821613A8) {
+extern "C" GUEST_FUNC(sub_821613A8) {
   SBX_RACE_STATES_FALLBACK(sub_821613A8)
   ctx.r3.u64 = rs::NewStage(g, int32_t(ctx.r4.u32), int32_t(ctx.r5.u32)) ? 1 : 0;
 }
 // RaceStates::SetUpStage
-extern "C" REX_FUNC(sub_821633C8) {
+extern "C" GUEST_FUNC(sub_821633C8) {
   SBX_RACE_STATES_FALLBACK(sub_821633C8)
   rs::SetUpStage(g, States(ctx));
 }
 // RaceStates::NextMessage
-extern "C" REX_FUNC(sub_82162A20) {
+extern "C" GUEST_FUNC(sub_82162A20) {
   SBX_RACE_STATES_FALLBACK(sub_82162A20)
   ctx.r3.u64 = rs::NextMessage(g, States(ctx));
 }
 
 // RaceStates::RacersNear and RacersClose
-extern "C" REX_FUNC(sub_82163958) {
+extern "C" GUEST_FUNC(sub_82163958) {
   SBX_RACE_STATES_FALLBACK(sub_82163958)
   ctx.r3.u64 = rs::RacersNear(g) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82163B20) {
+extern "C" GUEST_FUNC(sub_82163B20) {
   SBX_RACE_STATES_FALLBACK(sub_82163B20)
   ctx.r3.u64 = rs::RacersClose(g) ? 1 : 0;
 }
 // RaceStates::RacersStill: r3 the count of still ticks.
-extern "C" REX_FUNC(sub_82162960) {
+extern "C" GUEST_FUNC(sub_82162960) {
   SBX_RACE_STATES_FALLBACK(sub_82162960)
   ctx.r3.u64 = rs::RacersStill(g, At<guest::u32_be>(ctx.r3.u32)) ? 1 : 0;
 }

@@ -10,9 +10,14 @@
 #include "hooks/parking_area_wheels.h"
 
 #include "base/settings.h"
+#include "game/guest_types.h"
+#include "game/location_screen.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "base/log.h"
+#include "game/part_draws.h"
+#include "game/race_scene.h"
+#include "game/type67_modes.h"
+#include "game/wheel_setups.h"
 
 
 SBX_SETTING_BOOL(parking_area_garage_wheels, true, "Game", "Cars",
@@ -26,16 +31,17 @@ constexpr uint32_t kSceneModelSet = 4;      // The car scene's model set.
 bool garage_wheels = false;  // Taken at the last car scene set-up.
 
 // Model set 0 (set a) for the call, put back after.
-void AsSetA(PPCContext& ctx, uint8_t* base, PPCFunc* original) {
+template <typename Call>
+void AsSetA(uint8_t* base, const Call& original) {
   const uint32_t scene = guest::LoadU32(base, kCarScene);
   if (!garage_wheels || scene == 0) {
-    original(ctx, base);
+    original();
     return;
   }
   const uint32_t field = scene + kSceneModelSet;
   const uint32_t set = guest::LoadU32(base, field);
   guest::StoreU32(base, field, 0);
-  original(ctx, base);
+  original();
   guest::StoreU32(base, field, set);
 }
 
@@ -49,32 +55,55 @@ bool ParkingArea_GarageWheels() { return garage_wheels; }
 
 // ParkingArea::SetUpScene (sub_82225548). The flag is taken here, so a change
 // applies from the next scene.
-extern "C" REX_FUNC(sub_82225548) {
+extern "C" GUEST_FUNC(sub_82225548) {
   garage_wheels = SBX_GET(parking_area_garage_wheels);
   if (garage_wheels) {
     SBX_LOG_INFO("parking_area_garage_wheels: parking area scene: garage wheels");
   }
-  hooks::NativeLocationScreen_SetUpScene(ctx, base);
+  guest::Guest g(ctx, base);
+  game::ParkingAreaSetUpScene(g, guest::At<game::FrontEndScreen>(ctx.r3.u32));
 }
 
 // The race's car scene set-up (sub_8215A250).
-extern "C" REX_FUNC(sub_8215A250) {
+void hooks::SetUpRaceCarScene(guest::Guest& g, game::SceneCars* cars) {
   garage_wheels = false;
-  hooks::NativeRaceScene_SetUpCarScene(ctx, base);
+  game::RaceSetUpCarScene(g, cars);
+}
+
+extern "C" GUEST_FUNC(sub_8215A250) {
+  guest::Guest g(ctx, base);
+  hooks::SetUpRaceCarScene(g, guest::At<game::SceneCars>(ctx.r3.u32));
 }
 
 // GarageStage's car scene set-up (sub_8217E9F0), already set a.
-extern "C" REX_FUNC(sub_8217E9F0) {
+void hooks::CreateStandScene(guest::Guest& g, uint32_t kind) {
   garage_wheels = false;
-  hooks::NativeType67Modes_CreateStandScene(ctx, base);
+  game::StandSceneCreate(g, kind);
+}
+
+extern "C" GUEST_FUNC(sub_8217E9F0) {
+  guest::Guest g(ctx, base);
+  hooks::CreateStandScene(g, ctx.r3.u32);
 }
 
 // WheelPoints::SetUp (sub_820E8250)
-extern "C" REX_FUNC(sub_820E8250) {
-  AsSetA(ctx, base, hooks::NativeSecondSet_WheelPointsSetUp);
+void hooks::WheelPointsSetUp(guest::Guest& g, game::WheelPoints* points) {
+  AsSetA(g.base, [&] { game::WheelPointsSetUp(g, points); });
+}
+
+extern "C" GUEST_FUNC(sub_820E8250) {
+  guest::Guest g(ctx, base);
+  hooks::WheelPointsSetUp(g, guest::At<game::WheelPoints>(ctx.r3.u32));
 }
 
 // SceneWheels::Draw (sub_820ECA60)
-extern "C" REX_FUNC(sub_820ECA60) {
-  AsSetA(ctx, base, hooks::NativePartDraws_SceneWheelsDraw);
+void hooks::SceneWheelsDraw(guest::Guest& g, game::SceneWheels* wheels,
+                            game::SceneModelBlock* block) {
+  AsSetA(g.base, [&] { game::SceneWheelsDraw(g, wheels, block); });
+}
+
+extern "C" GUEST_FUNC(sub_820ECA60) {
+  guest::Guest g(ctx, base);
+  hooks::SceneWheelsDraw(g, guest::At<game::SceneWheels>(ctx.r3.u32),
+                         guest::At<game::SceneModelBlock>(ctx.r4.u32));
 }

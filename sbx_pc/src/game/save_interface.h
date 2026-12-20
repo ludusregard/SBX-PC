@@ -322,7 +322,50 @@ uint32_t FindGameData(guest::Guest& g, uint32_t player);
 
 // SaveBuffers::Destroy (sub_8228CCE0)
 void DestroySaveBuffers(guest::Guest& g);
+
+// SaveDevices::SaveDevices (sub_820A6388).
+void SaveDevicesConstruct(guest::Guest& g, SaveDevices* devices, const SaveDevicesSetUp* set_up,
+                          uint32_t enumerate_count);
+// SaveBuffers::Create (sub_8228CA98).
+void SaveBuffersCreate(guest::Guest& g);
+// SaveSlots::Pending (sub_8228CEB0): nonzero while the player's slot is busy.
+uint32_t SaveSlotsPending(guest::Guest& g, uint32_t player);
+// Users::Name (sub_8228CBB8, probably): the player's profile name into `buffer`.
+void PlayerProfileName(guest::Guest& g, uint32_t player, uint32_t buffer);
+// GameData::Check (sub_8228D038) and Replays::CheckRoom (sub_8228D428): kFound,
+// kRoom, kNoRoom, kNoDevice, kBusy and the like.
+uint32_t GameDataCheck(guest::Guest& g, uint32_t player);
+uint32_t ReplaysCheckRoom(guest::Guest& g, uint32_t player);
+// The replays: BuildList (sub_8228D760), Load (sub_8228D370, by the record's
+// index), SaveNew (sub_8228D918), SaveAs (sub_8228D988), Delete (sub_8228D9A8,
+// 0 when the number isn't listed) and SaveFlag (sub_8228DA28, probably).
+uint32_t ReplaysBuildList(guest::Guest& g, bool add_empty);
+uint32_t ReplaysLoad(guest::Guest& g, uint32_t index);
+uint32_t ReplaysSaveNew(guest::Guest& g);
+uint32_t ReplaysSaveAs(guest::Guest& g, int32_t number);
+uint32_t ReplaysDelete(guest::Guest& g, int32_t number);
+uint32_t ReplaysSaveFlag(guest::Guest& g, uint32_t index);
+struct PlayTime;   // game/save_data.h
+struct SaveStats;
+struct SaveData;
+// PlayTime::Add (sub_82110928): the frames since the stats' clock mark added;
+// `total` gets the sum (returned). PlayTime::Update (sub_82112988).
+PlayTime* PlayTimeAdd(PlayTime* total, SaveStats* stats);
+void PlayTimeUpdate(SaveData* save);
 void SaveInterfaceInit(guest::Guest& g, uint32_t app);  // sub_820A01A0
 void SaveInterfaceClear();  // sub_820A01F0
+
+// SaveGame's per-player calls on the player's save slot, untraced (callers
+// go through hooks/autosave.h's): RequestDevice (sub_8228CD98), the device
+// state (sub_8228CDD0), the failure (sub_8228CE08), AcknowledgeFailure
+// (sub_8228CE40) and Read (sub_8228CFA8).
+uint32_t SaveInterfaceFinish(guest::Guest& g, uint32_t player);
+uint32_t SaveInterfaceDeviceState(guest::Guest& g, uint32_t player);
+uint32_t SaveInterfaceStatus(guest::Guest& g, uint32_t player);
+uint32_t SaveInterfacePump(guest::Guest& g, uint32_t player);
+uint32_t SaveInterfaceRead(guest::Guest& g, uint32_t player);
+// SaveGame::Write (sub_8228CEE8), untraced (hooks/autosave.h's SaveGameWrite
+// logs it).
+void SaveInterfaceWrite(guest::Guest& g);
 
 }  // namespace game

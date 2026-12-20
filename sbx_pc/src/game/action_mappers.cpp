@@ -12,10 +12,8 @@
 #include "base/settings.h"
 #include "game/input.h"
 #include "game/memory.h"
-#include "hooks/native_calls.h"
+#include "subtick/input.h"
 
-SBX_SETTING_BOOL(native_action_mappers, true, "Overrides", "Runtime",
-                 "Input clients and action mappers.");
 
 namespace {
 using game::ClientListFind;
@@ -85,7 +83,6 @@ constexpr uint32_t kRepeatDelay = 20;
 constexpr uint32_t kRepeatPeriod = 3;
 constexpr uint32_t kInitialRepeatPeriod = 10;  // Before the mapper's own set-up.
 
-bool On() { return SBX_GET(native_action_mappers); }
 
 // No flush to zero; set before float math and after each call out, as the
 // original's float loads do.
@@ -571,7 +568,9 @@ void Configure(Guest& g, uint32_t index) {
   }
 }
 
-void* OperatorNew(Guest& g, uint32_t bytes) { return At<void>(g.Call(sub_8258C000, bytes)); }
+void* OperatorNew(Guest& g, uint32_t bytes) {
+  return At<void>(game::memory::OperatorNew(g, bytes));
+}
 
 // ActionMappers::Init
 void Init(Guest& g, uint32_t owner, uint32_t index) {
@@ -681,7 +680,7 @@ void MapperUpdate(Guest& g, ActionMapper* mapper) {
 uint32_t UpdateAll(Guest& g, ClientList* list) {
   uint32_t count = ClientListBoundCount(list, ActionMapper::kClientType, false);
   for (uint32_t i = 0; i < count; i++) {
-    g.Call(sub_8210C4A8, FindMapper(i));  // ActionMapper::Update
+    subtick::UpdateActionMapper(g, AddressOf(FindMapper(i)));  // ActionMapper::Update
     count = ClientListBoundCount(list, ActionMapper::kClientType, false);
   }
   return count;
@@ -690,31 +689,13 @@ uint32_t UpdateAll(Guest& g, ClientList* list) {
 }  // namespace
 
 // ActionMappers::Update (sub_8210B140), from subtick's wrapper.
-void hooks::NativeActionMappers_Update(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8210B140(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.r3.u64 = UpdateAll(g, At<ClientList>(ctx.r3.u32));
-}
+uint32_t game::ActionMappersUpdate(Guest& g, ClientList* list) { return UpdateAll(g, list); }
 
 // ActionMapper::Update (sub_8210C4A8), from subtick's wrapper.
-void hooks::NativeActionMappers_MapperUpdate(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8210C4A8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  MapperUpdate(g, At<ActionMapper>(ctx.r3.u32));
-}
+void game::ActionMapperUpdate(Guest& g, ActionMapper* mapper) { MapperUpdate(g, mapper); }
 
 #define SBX_ACTION_MAPPERS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!On()) {                            \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   Guest g(ctx, base);
 
 // --- The input clients ---
@@ -752,30 +733,30 @@ void ActionMappersInit(Guest& g, uint32_t owner, uint32_t index) { ::Init(g, own
 }  // namespace game
 
 // InputClient::InputClient and ClientNode::ClientNode
-extern "C" REX_FUNC(sub_8210AF88) {
+extern "C" GUEST_FUNC(sub_8210AF88) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210AF88)
   ConstructInputClient(At<ClientNode>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82581DE0) {
+extern "C" GUEST_FUNC(sub_82581DE0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581DE0)
   ConstructNode(At<ClientNode>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // InputClientList::InputClientList
-extern "C" REX_FUNC(sub_8210AFD8) {
+extern "C" GUEST_FUNC(sub_8210AFD8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210AFD8)
   ConstructInputClientList(At<ClientList>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ClientList::ClientList
-extern "C" REX_FUNC(sub_82581ED0) {
+extern "C" GUEST_FUNC(sub_82581ED0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581ED0)
   ConstructList(At<ClientList>(ctx.r3.u32));
 }
 
 // InputClientList::Add
-extern "C" REX_FUNC(sub_8210B028) {
+extern "C" GUEST_FUNC(sub_8210B028) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B028)
   ClientNode* node = At<ClientNode>(ctx.r4.u32);
   ClientListAdd(node);
@@ -783,30 +764,30 @@ extern "C" REX_FUNC(sub_8210B028) {
 }
 
 // ClientList::Add
-extern "C" REX_FUNC(sub_82582078) {
+extern "C" GUEST_FUNC(sub_82582078) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82582078)
   ClientListAdd(At<ClientNode>(ctx.r3.u32));  // r3 stays the node.
 }
 
 // ClientList::Find
-extern "C" REX_FUNC(sub_82581F30) {
+extern "C" GUEST_FUNC(sub_82581F30) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581F30)
   ctx.r3.u64 = AddressOf(ClientListFind(ctx.r3.u32, ctx.r4.u32));
 }
 
 // ClientList::Count and BoundCount
-extern "C" REX_FUNC(sub_82581F80) {
+extern "C" GUEST_FUNC(sub_82581F80) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581F80)
   ctx.r3.u64 = ClientListCount(At<ClientList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u8 != 0);
 }
 
-extern "C" REX_FUNC(sub_82581FB0) {
+extern "C" GUEST_FUNC(sub_82581FB0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581FB0)
   ctx.r3.u64 = ClientListBoundCount(At<ClientList>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u8 != 0);
 }
 
 // InputClientList::BindAll
-extern "C" REX_FUNC(sub_8210B030) {
+extern "C" GUEST_FUNC(sub_8210B030) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B030)
   BindAll(g, At<ClientList>(ctx.r3.u32));
   ctx.r3.u64 = 1;
@@ -815,19 +796,19 @@ extern "C" REX_FUNC(sub_8210B030) {
 // --- The mappers' set-up ---
 
 // ActionMappers::Configure
-extern "C" REX_FUNC(sub_8209F360) {
+extern "C" GUEST_FUNC(sub_8209F360) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8209F360)
   Configure(g, ctx.r3.u32);
 }
 
 // ActionMappers::Init
-extern "C" REX_FUNC(sub_8209F568) {
+extern "C" GUEST_FUNC(sub_8209F568) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8209F568)
   Init(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // ActionMapper::ActionMapper
-extern "C" REX_FUNC(sub_8210C2B8) {
+extern "C" GUEST_FUNC(sub_8210C2B8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210C2B8)
   ActionMapper* mapper = At<ActionMapper>(ctx.r3.u32);
   ConstructMapper(g, mapper, ctx.r4.u32);
@@ -835,36 +816,36 @@ extern "C" REX_FUNC(sub_8210C2B8) {
 }
 
 // ActionMapper::Bind
-extern "C" REX_FUNC(sub_8210B398) {
+extern "C" GUEST_FUNC(sub_8210B398) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B398)
   Bind(g, At<ActionMapper>(ctx.r3.u32), ctx.r4.u32);
   ctx.r3.u64 = 1;
 }
 
 // ActionMapper::ResetStages
-extern "C" REX_FUNC(sub_8210C1B0) {
+extern "C" GUEST_FUNC(sub_8210C1B0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210C1B0)
   ResetStages(g, At<ActionStates>(ctx.r3.u32));
 }
 
 // ActionMapper::InitRepeats, ResetWords, InitCurves and ResetAnalog. r3 is left
 // as the last object's call left it.
-extern "C" REX_FUNC(sub_8210BC70) {
+extern "C" GUEST_FUNC(sub_8210BC70) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BC70)
   InitRepeats(g, At<ActionStates>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210B9E0) {
+extern "C" GUEST_FUNC(sub_8210B9E0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B9E0)
   ResetWords(g, At<ActionStates>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210BBE8) {
+extern "C" GUEST_FUNC(sub_8210BBE8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BBE8)
   InitCurves(g, At<ActionAnalog>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210B560) {
+extern "C" GUEST_FUNC(sub_8210B560) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B560)
   ResetAnalog(g, At<ActionAnalog>(ctx.r3.u32));
 }
@@ -872,37 +853,37 @@ extern "C" REX_FUNC(sub_8210B560) {
 // --- The update's steps ---
 
 // ActionMapper::IndexOf. Its case 0, sub_8210B29C, is split off by the recompiler.
-extern "C" REX_FUNC(sub_8210B268) {
+extern "C" GUEST_FUNC(sub_8210B268) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B268)
   ctx.r3.u64 = IndexOf(ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8210B29C) {
+extern "C" GUEST_FUNC(sub_8210B29C) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B29C)
   ctx.r3.u64 = 0;
 }
 
 // ActionMapper::Rebuild
-extern "C" REX_FUNC(sub_8210C218) {
+extern "C" GUEST_FUNC(sub_8210C218) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210C218)
   Rebuild(g, At<ActionStates>(ctx.r3.u32), At<ActionConfig>(ctx.r4.u32), At<u16_be>(ctx.r5.u32));
 }
 
 // ActionMapper::Words
-extern "C" REX_FUNC(sub_8210BCD8) {
+extern "C" GUEST_FUNC(sub_8210BCD8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BCD8)
   Words(g, At<ActionStates>(ctx.r3.u32), At<ActionConfig>(ctx.r4.u32), *At<u32_be>(ctx.r5.u32));
 }
 
 // ActionMapper::Analog
-extern "C" REX_FUNC(sub_8210B908) {
+extern "C" GUEST_FUNC(sub_8210B908) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B908)
   Analog(g, At<ActionAnalog>(ctx.r3.u32), At<ActionAnalogConfig>(ctx.r4.u32),
          At<u16_be>(ctx.r5.u32));
 }
 
 // ActionMapper::Hysteresis
-extern "C" REX_FUNC(sub_8210B850) {
+extern "C" GUEST_FUNC(sub_8210B850) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B850)
   ScalarMode(g);
   ctx.r3.u64 = Hysteresis(At<ActionStates>(ctx.r3.u32), ctx.r4.u32, ctx.f1.f64,
@@ -910,31 +891,31 @@ extern "C" REX_FUNC(sub_8210B850) {
 }
 
 // ActionMapper::CurveUnsigned and CurveCentered
-extern "C" REX_FUNC(sub_8210B5D0) {
+extern "C" GUEST_FUNC(sub_8210B5D0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B5D0)
   ctx.f1.f64 = double(CurveUnsigned(g, At<ActionAnalog>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u16));
 }
 
-extern "C" REX_FUNC(sub_8210B628) {
+extern "C" GUEST_FUNC(sub_8210B628) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B628)
   ctx.f1.f64 = double(CurveCentered(g, At<ActionAnalog>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u16));
 }
 
 // ActionCurve::Apply, the curves' slot 1
-extern "C" REX_FUNC(sub_8210B6F0) {
+extern "C" GUEST_FUNC(sub_8210B6F0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B6F0)
   ScalarMode(g);
   ctx.f1.f64 = double(CurveApply(At<ActionCurve>(ctx.r3.u32), ctx.f1.f64));
 }
 
 // ActionRepeat::Update, the repeats' slot 1
-extern "C" REX_FUNC(sub_8210B6A0) {
+extern "C" GUEST_FUNC(sub_8210B6A0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B6A0)
   ctx.r3.u64 = RepeatUpdate(At<ActionRepeat>(ctx.r3.u32), ctx.r4.u8 != 0);
 }
 
 // InputProcessor::TestHeld
-extern "C" REX_FUNC(sub_82572AA8) {
+extern "C" GUEST_FUNC(sub_82572AA8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82572AA8)
   ctx.r3.u64 = ProcessorAllHeld(At<InputProcessor>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
@@ -942,53 +923,53 @@ extern "C" REX_FUNC(sub_82572AA8) {
 // --- The mappers' slots ---
 
 // ActionMapper::SetThreshold (slot 2), SetRepeat (slot 4) and SetCurve (slot 7)
-extern "C" REX_FUNC(sub_8210B7D0) {
+extern "C" GUEST_FUNC(sub_8210B7D0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B7D0)
   ctx.r3.u64 = SetThreshold(At<ActionMapper>(ctx.r3.u32), ctx.r4.u32, ctx.f1.f64, ctx.f2.f64,
                             ctx.r7.u32);
 }
 
-extern "C" REX_FUNC(sub_8210BF28) {
+extern "C" GUEST_FUNC(sub_8210BF28) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BF28)
   ctx.r3.u64 = SetRepeat(At<ActionMapper>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
-extern "C" REX_FUNC(sub_8210BF68) {
+extern "C" GUEST_FUNC(sub_8210BF68) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BF68)
   ctx.r3.u64 = SetCurve(At<ActionMapper>(ctx.r3.u32), ctx.r4.u32, ctx.f1.f64, ctx.f2.f64,
                         ctx.f3.f64);
 }
 
 // ActionMapper::Held (slot 8), Pressed (slot 10) and Fired (slot 12)
-extern "C" REX_FUNC(sub_8210BFA8) {
+extern "C" GUEST_FUNC(sub_8210BFA8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BFA8)
   ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.held, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8210C078) {
+extern "C" GUEST_FUNC(sub_8210C078) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210C078)
   ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.pressed, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8210C148) {
+extern "C" GUEST_FUNC(sub_8210C148) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210C148)
   ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.fired, ctx.r4.u32);
 }
 
 // ActionMapper::HeldBefore and Released: as Held.
-extern "C" REX_FUNC(sub_8210C010) {
+extern "C" GUEST_FUNC(sub_8210C010) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210C010)
   ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.held_before, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8210C0E0) {
+extern "C" GUEST_FUNC(sub_8210C0E0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210C0E0)
   ctx.r3.u64 = TestAction(At<ActionMapper>(ctx.r3.u32)->states.released, ctx.r4.u32);
 }
 
 // ActionMapper::AnalogValue: the action's curved value, 0.0 for an id out
 // of range.
-extern "C" REX_FUNC(sub_8210BBA0) {
+extern "C" GUEST_FUNC(sub_8210BBA0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BBA0)
   const uint32_t action = IndexOf(ctx.r4.u32);
   ctx.f1.f64 = action != kNoAction ? float(At<ActionMapper>(ctx.r3.u32)->states.analog.values[action])
@@ -996,7 +977,7 @@ extern "C" REX_FUNC(sub_8210BBA0) {
 }
 
 // ActionMapper::AnalogRaw (slot 14)
-extern "C" REX_FUNC(sub_8210BB60) {
+extern "C" GUEST_FUNC(sub_8210BB60) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BB60)
   ctx.r3.u64 = AnalogRaw(At<ActionMapper>(ctx.r3.u32), ctx.r4.u32);
 }
@@ -1062,30 +1043,30 @@ void SetCurveObject(Guest& g, ActionMapper* mapper, uint32_t id, uint32_t object
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_82581E00) {
+extern "C" GUEST_FUNC(sub_82581E00) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581E00)
   DestroyClientNode(At<ClientNode>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210AFC8) {
+extern "C" GUEST_FUNC(sub_8210AFC8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210AFC8)
   DestroyInputClient(At<ClientNode>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82581F10) {
+extern "C" GUEST_FUNC(sub_82581F10) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581F10)
   DestroyClientList(At<ClientList>(ctx.r3.u32));
 }
 
 // The deleting destructors (slot 0): r4 the flags; return r3.
-extern "C" REX_FUNC(sub_8210B1B8) {  // InputClient
+extern "C" GUEST_FUNC(sub_8210B1B8) {  // InputClient
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B1B8)
   const uint32_t client = ctx.r3.u32;
   DestroyInputClient(At<ClientNode>(client));
   ctx.r3.u64 = DeleteIfFlagged(g, client, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8210B210) {  // InputClientList
+extern "C" GUEST_FUNC(sub_8210B210) {  // InputClientList
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B210)
   const uint32_t list = ctx.r3.u32;
   At<ClientList>(list)->vtable = kInputClientListVtable;
@@ -1094,12 +1075,12 @@ extern "C" REX_FUNC(sub_8210B210) {  // InputClientList
 }
 
 // ActionMapper::~ActionMapper, and its deleting destructor.
-extern "C" REX_FUNC(sub_8210B788) {
+extern "C" GUEST_FUNC(sub_8210B788) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B788)
   DestroyActionMapper(g, At<ActionMapper>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8210BA40) {
+extern "C" GUEST_FUNC(sub_8210BA40) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BA40)
   const uint32_t mapper = ctx.r3.u32;
   DestroyActionMapper(g, At<ActionMapper>(mapper));
@@ -1107,13 +1088,13 @@ extern "C" REX_FUNC(sub_8210BA40) {
 }
 
 // ActionRepeat::Reset (the repeats' slot 0; other classes share it).
-extern "C" REX_FUNC(sub_8210B690) {
+extern "C" GUEST_FUNC(sub_8210B690) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B690)
   At<ActionRepeat>(ctx.r3.u32)->count = 0;
 }
 
 // ActionMapper::Reset (slot 1)
-extern "C" REX_FUNC(sub_8210BEF0) {
+extern "C" GUEST_FUNC(sub_8210BEF0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BEF0)
   ActionMapper* mapper = At<ActionMapper>(ctx.r3.u32);
   ResetWords(g, &mapper->states);
@@ -1122,19 +1103,19 @@ extern "C" REX_FUNC(sub_8210BEF0) {
 
 // ActionMapper::SetRepeatObject (slot 3) and SetCurveObject (slot 6): r4 the
 // action's id, r5 the object or 0.
-extern "C" REX_FUNC(sub_8210BA90) {
+extern "C" GUEST_FUNC(sub_8210BA90) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BA90)
   SetRepeatObject(g, At<ActionMapper>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8210BAF8) {
+extern "C" GUEST_FUNC(sub_8210BAF8) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210BAF8)
   SetCurveObject(g, At<ActionMapper>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // ActionMapper::RawMaximum (slot 13): 32,767, or 0 for an action the mapper
 // doesn't have.
-extern "C" REX_FUNC(sub_8210B820) {
+extern "C" GUEST_FUNC(sub_8210B820) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_8210B820)
   ctx.r3.u64 = IndexOf(ctx.r4.u32) == kNoAction ? 0 : 32767;
 }
@@ -1158,38 +1139,38 @@ bool ClientActive(Guest& g, void* client) {
 }  // namespace
 
 // ClientNode's deleting destructor: r4 the flags.
-extern "C" REX_FUNC(sub_82581FE0) {
+extern "C" GUEST_FUNC(sub_82581FE0) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581FE0)
   const uint32_t node = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   *At<u32_be>(node) = kClientNodeVtable;
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, node);  // operator delete
+    game::memory::OperatorDelete(g, node);  // operator delete
   }
   ctx.r3.u64 = node;
 }
 
 // ClientList's deleting destructor: the last list made forgotten. r4 the flags.
-extern "C" REX_FUNC(sub_82582028) {
+extern "C" GUEST_FUNC(sub_82582028) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82582028)
   const uint32_t list = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   *At<u32_be>(list) = kClientListVtable;
   *At<u32_be>(kClientList) = 0;
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, list);  // operator delete
+    game::memory::OperatorDelete(g, list);  // operator delete
   }
   ctx.r3.u64 = list;
 }
 
 // Slot 5: 1.0 when active, else 0.0.
-extern "C" REX_FUNC(sub_82581E88) {
+extern "C" GUEST_FUNC(sub_82581E88) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581E88)
   ctx.f1.f64 = ClientActive(g, At<void>(ctx.r3.u32)) ? double(kOne) : double(kZero);
 }
 
 // Slot 14: slot 13's answer for r4 when active, else 0.
-extern "C" REX_FUNC(sub_82581E18) {
+extern "C" GUEST_FUNC(sub_82581E18) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581E18)
   void* client = At<void>(ctx.r3.u32);
   const uint32_t which = ctx.r4.u32;
@@ -1201,7 +1182,7 @@ extern "C" REX_FUNC(sub_82581E18) {
 }
 
 // Slot 13 of a plain client node: -1.
-extern "C" REX_FUNC(sub_82581E10) {
+extern "C" GUEST_FUNC(sub_82581E10) {
   SBX_ACTION_MAPPERS_FALLBACK(sub_82581E10)
   ctx.r3.u64 = ~uint64_t(0);
 }

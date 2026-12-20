@@ -29,7 +29,8 @@
 #include <vector>
 
 // Read once, like hooks/patch_loader.cpp, whose TOCs name the redraws.
-SBX_SETTING_DECLARE(bool, enable_mods_patches);
+SBX_SETTING_DECLARE(bool, patches);  // hooks/patch_loader.cpp
+SBX_SETTING_DECLARE(bool, mods);     // hooks/packages.cpp
 SBX_SETTING_DECLARE(bool, log_texture_library);  // hooks/texture_library.cpp
 SBX_SETTING_BOOL(prefetch_redraws, true, "Renderer", "Caching",
                  "The texture library's redraws read from disk on a worker thread as the game "
@@ -315,7 +316,7 @@ Prefetcher g_prefetcher;
 }  // namespace
 
 bool Enabled() {
-  static const bool enabled_at_start = SBX_GET(enable_mods_patches);
+  static const bool enabled_at_start = SBX_GET(patches) || SBX_GET(mods);
   bool enabled = enabled_at_start;
   if (g_last_enabled.exchange(enabled, std::memory_order_relaxed) != enabled) {
     g_generation.fetch_add(1, std::memory_order_relaxed);

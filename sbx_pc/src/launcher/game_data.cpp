@@ -49,6 +49,10 @@ void AddAchievements(const GameResources& resources, const std::string& folder,
 
 }  // namespace
 
+std::string ImageMapFile(const KnownBuild& build) {
+  return build.id == kImageBuild ? std::string(kImageMapFile) : "IMAGE/" + std::string(build.prefix) + ".image";
+}
+
 std::filesystem::path ImageTranslationPath(const std::filesystem::path& content, const KnownBuild& build) {
   return content / "REMAP" / (std::string(build.id) + "_image_map.tsv");
 }
@@ -92,13 +96,17 @@ bool GameDataFromExecutable(std::span<const uint8_t> file, const KnownBuild& bui
   if (!options.image) {
     return true;
   }
+  // Another disc without its install table: its own image data, and SBX's
+  // tables through TABLES.xml's builds for it (all or nothing).
+  const bool own_layout = build.id != kImageBuild && !options.translation;
   ImageMap map;
-  if (!ImageMapFromExecutable(file, image, build, options.translation, map, error)) {
+  if (own_layout ? !ImageMapFromSbx(file, image, build.image_digest, map, error)
+                 : !ImageMapFromExecutable(file, image, build, options.translation, map, error)) {
     return false;
   }
   const size_t first = out.size();
-  out.push_back({std::string(kImageMapFile), WriteImageMap(map), ""});
-  if (!DumpTables(FlatImage(map), kImageBuild, std::string(kImageTablesFolder), out, error)) {
+  out.push_back({own_layout ? ImageMapFile(build) : std::string(kImageMapFile), WriteImageMap(map), ""});
+  if (!DumpTables(map, own_layout ? build.id : kImageBuild, std::string(kImageTablesFolder), out, error)) {
     return false;
   }
   for (size_t i = first; i < out.size(); ++i) {

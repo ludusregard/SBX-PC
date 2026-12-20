@@ -1,4 +1,4 @@
-// The tuning screen's input dispatch (--native_tuning_pages): each tick the
+// The tuning screen's input dispatch: each tick the
 // decal images update, then the page the command queue is on reads the pad.
 
 #include "base/settings.h"
@@ -15,8 +15,8 @@
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_tuning_pages);
 
 namespace game {
 namespace {
@@ -26,7 +26,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_tuning_pages); }
 
 enum Action : uint32_t {
   kBack = 158,
@@ -58,11 +57,11 @@ T* NodeAt(T* node) {
 
 // Movie 2's scene animations (scene -1 the live scene itself).
 void Finish(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, scene, animation);  // UiMovie::Finish
+  UiMovieFinish(g, movie, scene, animation);
 }
 
 void Loop(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DF98, movie, scene, animation);  // UiMovie::Loop
+  UiMovieLoop(movie, scene, animation);
 }
 
 void Replay(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
@@ -396,7 +395,7 @@ void MoveType(Guest& g, TuningScreen* screen) {
       StopRowList(g, movie, kLevelRows);
       if (screen->type_count > 8) {
         Replay(g, movie, -1, 15);
-        g.Call(sub_8211DDA0, movie, -1, 15, 1u);  // UiMovie::MoveAnimation to the looping list
+        UiMovieMoveAnimation(movie, -1, 15, 1u);  // UiMovie::MoveAnimation to the looping list
       }
       ReplayNamed(g, movie, screen->item == 4 ? 975 : 973);
       PlayNamedOnce(g, movie, 1012);
@@ -1071,10 +1070,10 @@ void CopyPageLayers(Guest& g, TuningScreen* screen, bool keep) {
     TuningDecal* saved = Element<TuningDecal>(AddressOf(screen->saved_vinyls), index);
     if (keep) {
       *saved_id = int32_t(*id);
-      g.Call(sub_8258CB90, saved, decal, uint32_t(sizeof(TuningDecal)));  // memcpy
+      renderer::Memcpy(g, AddressOf(saved), AddressOf(decal), uint32_t(sizeof(TuningDecal)));  // memcpy
     } else {
       *id = int32_t(*saved_id);
-      g.Call(sub_8258CB90, decal, saved, uint32_t(sizeof(TuningDecal)));  // memcpy
+      renderer::Memcpy(g, AddressOf(decal), AddressOf(saved), uint32_t(sizeof(TuningDecal)));  // memcpy
     }
   }
 }
@@ -1312,89 +1311,57 @@ void OnDialogYes(Guest& g, TuningScreen* screen) {
 }  // namespace game
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821CF1F8) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821CF1F8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821CF1F8) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::MoveItem(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821CFF40) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821CFF40(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821CFF40) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::MoveLevel(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821D2A50) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821D2A50(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821D2A50) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::MoveOptionRow(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821D3B18) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821D3B18(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821D3B18) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::MoveOption(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821D17D8) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821D17D8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821D17D8) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::MoveType(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // r3 the screen, r4 the dispatcher.
-extern "C" REX_FUNC(sub_821E4D10) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821E4D10(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821E4D10) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::HandleTuningInput(g, guest::At<game::TuningScreen>(ctx.r3.u32),
                           guest::At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821DB848) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821DB848(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821DB848) {
+  GUEST_FUNC_PROLOGUE();
   game::StoreOwnedParts(guest::At<game::TuningScreen>(ctx.r3.u32));
 }
 
 // r3 the screen (the machine's dialog-yes functor).
-extern "C" REX_FUNC(sub_821E0A60) {
-  REX_FUNC_PROLOGUE();
-  if (!game::On()) {
-    __imp__sub_821E0A60(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821E0A60) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::OnDialogYes(g, guest::At<game::TuningScreen>(ctx.r3.u32));
 }

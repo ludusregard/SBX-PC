@@ -2,18 +2,14 @@
 // setters of its tables, the blend controls, textures, shaders and
 // declarations, streams and indices, shader constants, render targets and the
 // depth surface, the viewport and scissor, and their getters), answered by
-// renderer::device (device_calls.h) with --native_device; the recompiled
-// library with it off. With --device_compare the library's own code answers
-// and the device is told the same (it compares its state at each draw). The
-// adapters only take the arguments: r3 the device, then the call's own.
+// renderer::device (device_calls.h). The adapters only take the arguments: r3
+// the device, then the call's own.
 
 #include "renderer/device_calls.h"
 #include "renderer/device_object.h"
 
 #include "base/settings.h"
 
-SBX_SETTING_DECLARE(bool, native_device);   // game/render_commands.cpp
-SBX_SETTING_DECLARE(bool, device_compare);  // renderer/device.cpp
 
 namespace {
 
@@ -21,33 +17,23 @@ namespace calls = renderer::device::calls;
 namespace device = renderer::device;
 using renderer::device::Stage;
 
-bool On() { return SBX_GET(native_device); }
 
 }  // namespace
 
 #define SBX_DEVICE_STATE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   guest::Guest g(ctx, base);
 
-// With --device_compare: the library's code, then the device told (`tell`,
-// from the arguments taken before the call).
-#define SBX_DEVICE_STATE_COMPARE(name, tell) \
-  if (SBX_GET(device_compare)) {             \
-    __imp__##name(ctx, base);                \
-    tell;                                    \
-    return;                                  \
-  }
+// The device API's call matching each setter (`tell`), for reading; it
+// compiles to nothing.
+#define SBX_DEVICE_STATE_COMPARE(name, tell)
 
 // --- Render and sampler states: the setters of the library's tables (0x82628848,
 // 0x82628CD8), by state ---
 
 // r4 the value.
 #define SBX_RENDER_STATE_ENTRY(state, address)                                     \
-  extern "C" REX_FUNC(sub_##address) {                                             \
+  extern "C" GUEST_FUNC(sub_##address) {                                           \
     SBX_DEVICE_STATE_FALLBACK(sub_##address)                                       \
     const uint32_t value = ctx.r4.u32;                                             \
     SBX_DEVICE_STATE_COMPARE(sub_##address, device::SetRenderState(state, value))  \
@@ -143,7 +129,7 @@ SBX_RENDER_STATE_ENTRY(384, 822A00F0)
 
 // r4 the sampler, r5 the value.
 #define SBX_SAMPLER_STATE_ENTRY(state, address)                                    \
-  extern "C" REX_FUNC(sub_##address) {                                             \
+  extern "C" GUEST_FUNC(sub_##address) {                                           \
     SBX_DEVICE_STATE_FALLBACK(sub_##address)                                       \
     const uint32_t sampler = ctx.r4.u32, value = ctx.r5.u32;                       \
     SBX_DEVICE_STATE_COMPARE(sub_##address,                                        \
@@ -172,7 +158,7 @@ SBX_SAMPLER_STATE_ENTRY(72, 822A0A08)
 SBX_SAMPLER_STATE_ENTRY(76, 822A0A58)
 
 // Render state 308's getter (the primitive drawer's toggle).
-extern "C" REX_FUNC(sub_8229FAE0) {
+extern "C" GUEST_FUNC(sub_8229FAE0) {
   SBX_DEVICE_STATE_FALLBACK(sub_8229FAE0)
   SBX_DEVICE_STATE_COMPARE(sub_8229FAE0, )
   ctx.r3.u64 = calls::ViewportEnable(g, ctx.r3.u32);
@@ -181,7 +167,7 @@ extern "C" REX_FUNC(sub_8229FAE0) {
 // --- The device's state calls ---
 
 // SetScissorEnable (render state 200): r4 the value.
-extern "C" REX_FUNC(sub_822A13F0) {
+extern "C" GUEST_FUNC(sub_822A13F0) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A13F0)
   const uint32_t enable = ctx.r4.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A13F0, device::SetScissorEnable(enable != 0))
@@ -189,7 +175,7 @@ extern "C" REX_FUNC(sub_822A13F0) {
 }
 
 // SetScissorRect: r4 the rectangle.
-extern "C" REX_FUNC(sub_822A0AB0) {
+extern "C" GUEST_FUNC(sub_822A0AB0) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A0AB0)
   const renderer::device::DeviceRect* rect = guest::At<renderer::device::DeviceRect>(ctx.r4.u32);
   const device::ScissorRect given = {rect->left, rect->top, rect->right, rect->bottom};
@@ -198,7 +184,7 @@ extern "C" REX_FUNC(sub_822A0AB0) {
 }
 
 // SetBlendControl: r4 the render target, r5 the value.
-extern "C" REX_FUNC(sub_822A1210) {
+extern "C" GUEST_FUNC(sub_822A1210) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A1210)
   const uint32_t target = ctx.r4.u32, value = ctx.r5.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A1210, device::SetBlendControl(target, value))
@@ -206,7 +192,7 @@ extern "C" REX_FUNC(sub_822A1210) {
 }
 
 // SetTexture: r4 the sampler, r5 the texture.
-extern "C" REX_FUNC(sub_822A35F0) {
+extern "C" GUEST_FUNC(sub_822A35F0) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A35F0)
   const uint32_t sampler = ctx.r4.u32, texture = ctx.r5.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A35F0, device::SetTexture(base, sampler, texture))
@@ -214,19 +200,19 @@ extern "C" REX_FUNC(sub_822A35F0) {
 }
 
 // SetVertexShader, SetPixelShader, SetVertexDeclaration: r4 the object.
-extern "C" REX_FUNC(sub_822A5F00) {
+extern "C" GUEST_FUNC(sub_822A5F00) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A5F00)
   const uint32_t shader = ctx.r4.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A5F00, device::SetVertexShader(shader))
   calls::SetVertexShader(g, ctx.r3.u32, shader);
 }
-extern "C" REX_FUNC(sub_822A5BB8) {
+extern "C" GUEST_FUNC(sub_822A5BB8) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A5BB8)
   const uint32_t shader = ctx.r4.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A5BB8, device::SetPixelShader(shader))
   calls::SetPixelShader(g, ctx.r3.u32, shader);
 }
-extern "C" REX_FUNC(sub_822A5F08) {
+extern "C" GUEST_FUNC(sub_822A5F08) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A5F08)
   const uint32_t declaration = ctx.r4.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A5F08, device::SetVertexDeclaration(declaration))
@@ -234,7 +220,7 @@ extern "C" REX_FUNC(sub_822A5F08) {
 }
 
 // SetStreamSource: r4 the stream, r5 the buffer, r6 the offset, r7 the stride.
-extern "C" REX_FUNC(sub_822A0DE8) {
+extern "C" GUEST_FUNC(sub_822A0DE8) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A0DE8)
   const uint32_t stream = ctx.r4.u32, buffer = ctx.r5.u32, offset = ctx.r6.u32;
   const uint32_t stride = ctx.r7.u32;
@@ -243,7 +229,7 @@ extern "C" REX_FUNC(sub_822A0DE8) {
 }
 
 // SetIndices: r4 the index buffer.
-extern "C" REX_FUNC(sub_822A0F10) {
+extern "C" GUEST_FUNC(sub_822A0F10) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A0F10)
   const uint32_t buffer = ctx.r4.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A0F10, device::SetIndices(buffer))
@@ -253,7 +239,7 @@ extern "C" REX_FUNC(sub_822A0F10) {
 // The shader constant setters: r4 the first register, r5 the data, r6 the
 // count.
 #define SBX_CONSTANTS_ENTRY(address, setter, stage)                                  \
-  extern "C" REX_FUNC(sub_##address) {                                               \
+  extern "C" GUEST_FUNC(sub_##address) {                                             \
     SBX_DEVICE_STATE_FALLBACK(sub_##address)                                         \
     const uint32_t first = ctx.r4.u32, data = ctx.r5.u32, count = ctx.r6.u32;        \
     SBX_DEVICE_STATE_COMPARE(sub_##address,                                          \
@@ -270,7 +256,7 @@ SBX_CONSTANTS_ENTRY(822A5A10, SetBoolConstants, Stage::kPixel)
 // SetRenderTarget (822A1928 branches to 822A1400, which the library's own
 // code also calls): r4 the index, r5 the surface.
 #define SBX_RENDER_TARGET_ENTRY(address)                                           \
-  extern "C" REX_FUNC(sub_##address) {                                             \
+  extern "C" GUEST_FUNC(sub_##address) {                                           \
     SBX_DEVICE_STATE_FALLBACK(sub_##address)                                       \
     const uint32_t index = ctx.r4.u32, surface = ctx.r5.u32;                       \
     SBX_DEVICE_STATE_COMPARE(sub_##address, device::SetRenderTarget(index, surface)) \
@@ -280,7 +266,7 @@ SBX_RENDER_TARGET_ENTRY(822A1928)
 SBX_RENDER_TARGET_ENTRY(822A1400)
 
 // SetDepthStencilSurface: r4 the surface.
-extern "C" REX_FUNC(sub_822A1710) {
+extern "C" GUEST_FUNC(sub_822A1710) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A1710)
   const uint32_t surface = ctx.r4.u32;
   SBX_DEVICE_STATE_COMPARE(sub_822A1710, device::SetDepthStencil(surface))
@@ -288,7 +274,7 @@ extern "C" REX_FUNC(sub_822A1710) {
 }
 
 // SetViewport and GetViewport: r4 the viewport.
-extern "C" REX_FUNC(sub_822A0B78) {
+extern "C" GUEST_FUNC(sub_822A0B78) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A0B78)
   const renderer::device::DeviceViewport* given =
       guest::At<renderer::device::DeviceViewport>(ctx.r4.u32);
@@ -297,7 +283,7 @@ extern "C" REX_FUNC(sub_822A0B78) {
   SBX_DEVICE_STATE_COMPARE(sub_822A0B78, device::SetViewport(base, viewport))
   calls::SetViewport(g, ctx.r3.u32, ctx.r4.u32);
 }
-extern "C" REX_FUNC(sub_822A0DD0) {
+extern "C" GUEST_FUNC(sub_822A0DD0) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A0DD0)
   SBX_DEVICE_STATE_COMPARE(sub_822A0DD0, )
   calls::GetViewport(g, ctx.r3.u32, ctx.r4.u32);
@@ -305,12 +291,12 @@ extern "C" REX_FUNC(sub_822A0DD0) {
 
 // GetRenderTarget (r4 the index) and GetDepthStencilSurface: the surface,
 // referenced once more.
-extern "C" REX_FUNC(sub_822A0FA0) {
+extern "C" GUEST_FUNC(sub_822A0FA0) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A0FA0)
   SBX_DEVICE_STATE_COMPARE(sub_822A0FA0, )
   ctx.r3.u64 = calls::GetRenderTarget(g, ctx.r3.u32, ctx.r4.u32);
 }
-extern "C" REX_FUNC(sub_822A0FE8) {
+extern "C" GUEST_FUNC(sub_822A0FE8) {
   SBX_DEVICE_STATE_FALLBACK(sub_822A0FE8)
   SBX_DEVICE_STATE_COMPARE(sub_822A0FE8, )
   ctx.r3.u64 = calls::GetDepthStencil(g, ctx.r3.u32);

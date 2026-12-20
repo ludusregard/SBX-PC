@@ -1,11 +1,10 @@
-// SBX's guest memory (--sbx_memory, the cut's step 5): the console's 4 GB
+// SBX's guest memory: the console's 4 GB
 // address space as one host file mapping seen through nine views, and the
 // page tables that decide what is reserved, committed and protected in each.
 //
-// The views are the ones the generated code, the renderer and the audio layer
-// expect (the same guest addresses as ReXGlue's memory, so a host pointer is
-// still `base + address`, plus 4 KB from 0xE0000000 where the host maps in
-// 64 KB steps):
+// The views are the ones the game's code, the renderer and the audio layer
+// expect (a host pointer is `base + address`, plus 4 KB from 0xE0000000 where
+// the host maps in 64 KB steps):
 //   0x00000000-0x3FFFFFFF  virtual memory, 4 KB pages
 //   0x40000000-0x7EFFFFFF  virtual memory, 64 KB pages
 //   0x7F000000-0x7FFFFFFF  the first 16 MB of physical memory (GPU write-back)
@@ -23,9 +22,8 @@
 // (top-down, so their regions never collide), and the top 256 MB of the
 // 4 KB range is the system's (thread stacks of the system and the kernel's
 // own blocks). Virtual and image pages are inaccessible until committed;
-// physical pages are always backed (the GPU reads them at any time), as on
-// ReXGlue's memory under Windows. A released or decommitted page keeps its
-// host access, as there.
+// physical pages are always backed (the GPU reads them at any time). A
+// released or decommitted page keeps its host access.
 
 #pragma once
 
@@ -236,8 +234,8 @@ class Memory {
   PageHeap physical_;
 };
 
-// SBX's memory when --sbx_memory is on and the game's memory has been made
-// (title.cpp makes it before the game starts); null otherwise.
+// SBX's memory once it has been made (title.cpp makes it before the game
+// starts); null before.
 Memory* SbxMemory();
 // Makes it (once). False when the mapping can't be made.
 bool MakeSbxMemory();

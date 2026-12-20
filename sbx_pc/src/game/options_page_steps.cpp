@@ -1,7 +1,7 @@
 // The options screen's Update steps for the pages' moves and changes: the
 // category cursor, the HUD, sound and sliders pages' cursors and values,
-// the buttons and analog pages' cursors, values and leaves
-// (--native_front_end, defined in title_screen.cpp). Each takes the step's
+// the buttons and analog pages' cursors, values and leaves.
+// Each takes the step's
 // started word and answers true once done; options_pages.cpp runs them.
 
 #include "game/options_pages.h"
@@ -13,8 +13,9 @@
 #include "game/race_screens.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/ui_movie_text.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_front_end);
 
 namespace {
 
@@ -30,7 +31,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_front_end); }
 
 u32_be& Global(uint32_t address) { return *At<u32_be>(address); }
 OptionsScreen* Options() { return At<OptionsScreen>(Global(game::kOptionsScreen)); }
@@ -42,18 +42,18 @@ using game::PlayAnimation;
 // The UI movie calls (UiMovie::Loop, Finish, ClearText and RestartTextScroll
 // have no plain functions declared).
 void Loop(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DF98, movie, scene, animation);  // UiMovie::Loop
+  UiMovieLoop(movie, scene, animation);
 }
 void Finish(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, scene, animation);  // UiMovie::Finish
+  UiMovieFinish(g, movie, scene, animation);
 }
 void ClearHelpText(Guest& g, UiMovie* movie) {
-  g.Call(sub_8211C640, movie, 2, 0u);  // UiMovie::ClearText
+  UiMovieClearText(g, movie, 2, 0u);
 }
 // The page's help text (string `help`) from its start.
 void SetHelpText(Guest& g, UiMovie* movie, uint32_t help) {
   game::SetSceneText(g, movie, 2, 0, help);
-  g.Call(sub_8211C7C8, movie, 2, 0u);  // UiMovie::RestartTextScroll
+  UiMovieRestartTextScroll(g, movie, 2, 0u);
 }
 // A named animation played and looped.
 void PlayNamedLooped(Guest& g, UiMovie* movie, int32_t named) {
@@ -257,7 +257,7 @@ bool MoveCategory(Guest& g, u32_be* started) {
       PlayAnimation(g, movie, 21, 12);
     }
     SetSceneText(g, movie, 2, 0, uint32_t(category() + 983));
-    g.Call(sub_8211C7C8, movie, 2, 0u);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 2, 0u);
     *started = 1;
   }
   return RunAndDone(g, movie);
@@ -354,7 +354,7 @@ bool MoveSoundCursor(Guest& g, u32_be* started) {
     } else if (row <= 3) {
       SetSceneText(g, movie, 2, 0, kHelp[row]);
     }
-    g.Call(sub_8211C7C8, movie, 2, 0u);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 2, 0u);
     *started = 1;
   }
   return RunAndDone(g, movie);
@@ -698,13 +698,9 @@ bool ChangeAnalog2P(Guest& g, u32_be* started) {
 
 // ---- Adapters: r3 the started word, the answer in r3.
 
-#define SBX_OPTIONS_STEP(name, call)          \
-  extern "C" REX_FUNC(name) {           \
-    REX_FUNC_PROLOGUE();                         \
-    if (!On()) {                                 \
-      __imp__##name(ctx, base);           \
-      return;                                    \
-    }                                            \
+#define SBX_OPTIONS_STEP(name, call)             \
+  extern "C" GUEST_FUNC(name) {                  \
+    GUEST_FUNC_PROLOGUE();                       \
     Guest g(ctx, base);                          \
     u32_be* started = At<u32_be>(ctx.r3.u32);    \
     ctx.r3.u64 = (call) ? 1 : 0;                 \

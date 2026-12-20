@@ -12,13 +12,15 @@
 
 #include "base/launch.h"
 #include "base/settings.h"
+#include "game/car_dealer.h"
 #include "game/car_makers.h"
 #include "game/car_screens.h"
 #include "game/car_spec.h"
 #include "game/guest_types.h"
+#include "game/type12_mode.h"
 #include "game/ui_movie_nodes.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
+#include "hooks/paint_swatches.h"
 #include "hooks/patch_loader.h"
 #include "hooks/toc_xml.h"
 #include "base/log.h"
@@ -129,7 +131,8 @@ void SwatchColor(Guest& g, uint16_t type, uint16_t hue, uint8_t saturation, uint
   hsv[0] = float(hue);
   hsv[1] = float(saturation) * to_unit;
   hsv[2] = float(bumped) * to_unit;
-  g.Call(sub_8226F9D8, frame.Local(96), frame.Local(80));  // HSV to RGB
+  game::HsvToRgbColor(g, At<guest::f32_be>(frame.Local(96)),
+                      At<guest::f32_be>(frame.Local(80)));  // HSV to RGB
   const float to_byte = *At<f32_be>(kUnitToByte);
   for (int i = 0; i < 3; i++) {
     rgb[i] = int32_t(float(out[i]) * to_byte);
@@ -140,10 +143,9 @@ void SwatchColor(Guest& g, uint16_t type, uint16_t hue, uint8_t saturation, uint
 
 // Swatch::SetColor (sub_8217F160): r3 the row, r4 its record; the row's child 2 (the
 // pill) gets the record's color. Then the row's lower half gets the second color.
-extern "C" REX_FUNC(sub_8217F160) {
-  const uint32_t row = ctx.r3.u32;
-  const uint32_t record_address = ctx.r4.u32;
-  hooks::NativeCarScreens_SetSwatchColor(ctx, base);
+void hooks::PaintSwatches_SetColor(guest::Guest& g, uint32_t row, uint32_t record_address) {
+  game::CarDealerSetSwatchColor(guest::At<game::MovieGroup>(row),
+                                guest::At<game::SwatchRecord>(record_address));
   if (!On() || row == 0 || record_address == 0) {
     return;
   }
@@ -183,10 +185,15 @@ extern "C" REX_FUNC(sub_8217F160) {
     return;
   }
   const Paint& p = spec->paints.paints[paint];
-  Guest g(ctx, base);
   int32_t rgb[3];
   SwatchColor(g, uint16_t(p.type), uint16_t(p.unknown_8), p.unknown_10[0], p.unknown_10[1], rgb);
   half->red = rgb[0];
   half->green = rgb[1];
   half->blue = rgb[2];
+}
+
+extern "C" GUEST_FUNC(sub_8217F160) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  hooks::PaintSwatches_SetColor(g, ctx.r3.u32, ctx.r4.u32);
 }

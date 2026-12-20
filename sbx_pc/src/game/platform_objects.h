@@ -1,4 +1,4 @@
-// The game library's small runtime objects (--native_platform_objects): the
+// The game library's small runtime objects: the
 // stopwatch over the performance counter, events and threads.
 
 #pragma once
@@ -74,6 +74,8 @@ bool EventWait(guest::Guest& g, GameEvent* event, const guest::u32_be* timeout);
 
 // The base of threads and the objects that own them (its destructor leaves this vtable).
 constexpr uint32_t kThreadOwnerBaseVtable = 0x82000ECC;
+// The thread owner base's destructor (sub_82574130): `object` gets that vtable.
+void ThreadOwnerBaseDestruct(uint32_t object);
 
 // A thread (vtable 0x82069910): it runs its target's virtual 1.
 struct GameThread {

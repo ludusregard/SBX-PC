@@ -1,7 +1,5 @@
 // Camera cuts reported by the native camera code (game/camera_cuts.h), counted
 // for the camera blend (subtick/car_transforms.cpp) and the effects reset.
-// With --native_camera_modes or --native_race_camera off, the recompiled
-// cameras report nothing.
 
 #include "game/camera_cuts.h"
 

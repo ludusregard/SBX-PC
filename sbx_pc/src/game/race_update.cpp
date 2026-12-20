@@ -1,10 +1,12 @@
-// Per-frame race scene updates (--native_race_update): directional lights
+// Per-frame race scene updates: directional lights
 // into the scene light arrays, and the car models each tick.
 
 #include "base/settings.h"
+#include "game/garage_stage.h"
 #include "game/guest_types.h"
 #include "game/load_poll.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
 #include "game/physics.h"
 #include "game/race_camera.h"
 #include "game/race_scene.h"
@@ -13,9 +15,8 @@
 #include "game/scene_models.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
-
-
-SBX_SETTING_BOOL(native_race_update, true, "Overrides", "Race", "Race lights and car models.");
+#include "game/vehicle_accessors.h"
+#include "renderer/buffers.h"
 
 namespace game::race_update {
 namespace {
@@ -74,12 +75,12 @@ int8_t VariedDigit(int32_t number, int8_t before) {
 }
 
 void Memcpy(Guest& g, uint32_t to, uint32_t from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);  // memcpy
+  renderer::Memcpy(g, to, from, size);  // memcpy
 }
 
 }  // namespace
 
-bool On() { return SBX_GET(native_race_update); }
+bool On() { return true; }
 
 // RaceScene::VaryCar (sub_82159358): a deterministic license plate from
 // three numbers.
@@ -128,11 +129,12 @@ bool RemakeCarModel(Guest& g, CarScene* pools, RaceSceneCar* scene_car, Car* car
     return false;
   }
   if (scene_car->pool_slot != -1) {
-    g.Call(sub_820C5A40, pools, kModelPool, int32_t(scene_car->pool_slot));  // ScenePools::ReleaseB
+    ScenePoolsReleaseB(g, pools, kModelPool,
+                       int32_t(scene_car->pool_slot));  // ScenePools::ReleaseB
     scene_car->pool_slot = -1;
   }
   scene_car->pool_slot = int32_t(game::CarScenePoolClaim(pools, kModelPool));  // ScenePools::ClaimB
-  g.Call(sub_82159880, &scene_car->record, car, paint);  // SceneModelRecord::FromCar
+  SceneModelRecordFromCar(g, &scene_car->record, car, paint);  // SceneModelRecord::FromCar
   model = At<SceneModel>(ScenePoolsSetUpB(g, pools, kModelPool, uint32_t(int32_t(scene_car->pool_slot)),
                                           AddressOf(&scene_car->record)));
   guest::StackFrame stack(g.ctx, 160);
@@ -219,21 +221,19 @@ void PoseWheel(Guest& g, SceneModel* model, const Vehicle* vehicle, int k) {
   model->wheel_blur[k] = spin > kSpinFaster ? 2 : spin > kSpinFast ? 1 : 0;
   model->wheel_values[k] = vehicle->dynamics.brake_fade_copy * kHundredth;
   frame->turn = kIdentity;
-  g.ctx.f1.f64 = double(float(wheel.angle));
-  g.Call(sub_820A3088, &frame->step);  // Matrix::RotationX
-  g.Call(sub_8209BE70, &frame->turn, &frame->turn, &frame->step);  // Matrix::Multiply
-  g.Call(sub_8209BE70, &model->wheel_spins[k], &frame->mount, &frame->turn);
+  game::MatrixRotationZ(g, &frame->step, double(float(wheel.angle)));  // Matrix::RotationX
+  game::MatrixMultiply(g, &frame->turn, &frame->turn, &frame->step);  // Matrix::Multiply
+  game::MatrixMultiply(g, &model->wheel_spins[k], &frame->mount, &frame->turn);
   frame->mount = kIdentity;
   frame->camber = kIdentity;
   QuaternionToMatrix(g, &frame->camber, &wheel.rotation);
-  g.Call(sub_8209BE70, &frame->mount, &frame->camber, &frame->mount);
+  game::MatrixMultiply(g, &frame->mount, &frame->camber, &frame->mount);
   frame->turn = kIdentity;
   const float steering = k == 0 || k == 1 ? float(vehicle->dynamics.steering_smoothed) : kZero;
   g.ctx.fpscr.disableFlushMode();
-  g.ctx.f1.f64 = double(wheel.toe + steering);
-  g.Call(sub_820A68E8, &frame->step);  // Matrix::RotationY
-  g.Call(sub_8209BE70, &frame->turn, &frame->turn, &frame->step);
-  g.Call(sub_8209BE70, &frame->mount, &frame->turn, &frame->mount);
+  game::MatrixRotationY(g, &frame->step, double(wheel.toe + steering));  // Matrix::RotationY
+  game::MatrixMultiply(g, &frame->turn, &frame->turn, &frame->step);
+  game::MatrixMultiply(g, &frame->mount, &frame->turn, &frame->mount);
   g.ctx.fpscr.disableFlushMode();
   const Vector& axle = vehicle->dynamics.car_data->wheel_setups[k].axle_position;
   const float y = wheel.travel + axle.y;
@@ -288,7 +288,7 @@ void TickUpdate(Guest& g, SceneCars* cars) {
     const uint32_t controls = *At<u32_be>(*Element<u32_be>(kVehicleControls, slot & 0xFF));
     if (view.cockpit) {
       model->unknown_4296 = 0;
-      Memcpy(g, AddressOf(&model->transform), g.Call(sub_820B67D0, vehicle->dynamics.body),
+      Memcpy(g, AddressOf(&model->transform), AddressOf(RigidBodyMatrix(vehicle->dynamics.body)),
              uint32_t(sizeof(Matrix)));  // RigidBody::Matrix
       model->draw_flags = (controls & kControlsHidden) != 0 ? kPoseOnlyHidden : kDrawn;
       continue;
@@ -307,15 +307,13 @@ void TickUpdate(Guest& g, SceneCars* cars) {
     if ((*At<u32_be>(*Element<u32_be>(kVehicleControls, slot & 0xFF)) & kControlsHidden) != 0) {
       model->draw_flags = model->draw_flags | kDrawHidden;
     }
-    g.Call(sub_820BFF60, vehicle);  // Vehicle::GetSpeedKmh
-    model->speed = float(g.ctx.f1.f64);
-    g.Call(sub_820BFF78, vehicle);  // Vehicle::Revs
-    model->revs = float(g.ctx.f1.f64);
+    model->speed = game::VehicleSpeedKmh(g, vehicle);  // Vehicle::GetSpeedKmh
+    model->revs = float(game::VehicleRevs(g, vehicle));  // Vehicle::Revs
     model->boost = vehicle->dynamics.boost;
     model->power = vehicle->track_state.power;
     model->oil_temperature = vehicle->track_state.oil_temperature;
     model->water_temperature = vehicle->track_state.water_temperature;
-    Memcpy(g, AddressOf(&model->transform), g.Call(sub_820B67D0, vehicle->dynamics.body),
+    Memcpy(g, AddressOf(&model->transform), AddressOf(RigidBodyMatrix(vehicle->dynamics.body)),
            uint32_t(sizeof(Matrix)));  // RigidBody::Matrix
     g.ctx.fpscr.disableFlushMode();
     for (int k = 0; k < Vehicle::kWheels; k++) {
@@ -332,7 +330,8 @@ void TickUpdate(Guest& g, SceneCars* cars) {
       continue;
     }
     if (scene_car.pool_slot != -1) {
-      g.Call(sub_820C5A40, pools, kModelPool, int32_t(scene_car.pool_slot));  // ScenePools::ReleaseB
+      ScenePoolsReleaseB(g, pools, kModelPool,
+                         int32_t(scene_car.pool_slot));  // ScenePools::ReleaseB
       scene_car.pool_slot = -1;
     }
   }
@@ -361,28 +360,24 @@ void UpdateLights(Guest& g, const RaceLights* lights) {
 }  // namespace game::race_update
 
 #define SBX_RACE_UPDATE_FALLBACK(name)     \
-  REX_FUNC_PROLOGUE();                     \
-  if (!game::race_update::On()) {          \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   guest::Guest g(ctx, base);
 
 // RaceLights::UploadDirectional: r3 the light, r4 its slot.
-extern "C" REX_FUNC(sub_8215A6A0) {
+extern "C" GUEST_FUNC(sub_8215A6A0) {
   SBX_RACE_UPDATE_FALLBACK(sub_8215A6A0)
   game::race_update::UploadDirectional(g, guest::At<game::RaceLight>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RaceScene::VaryCar: r3 the car, r4 to r6 the numbers.
-extern "C" REX_FUNC(sub_82159358) {
+extern "C" GUEST_FUNC(sub_82159358) {
   SBX_RACE_UPDATE_FALLBACK(sub_82159358)
   game::race_update::VaryCar(guest::At<game::Car>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
 // RaceScene::RemakeCarModel: r4 the car scene, r5 the scene car, r6 the
 // car, r7 the paint pick.
-extern "C" REX_FUNC(sub_8215A0E0) {
+extern "C" GUEST_FUNC(sub_8215A0E0) {
   SBX_RACE_UPDATE_FALLBACK(sub_8215A0E0)
   ctx.r3.u64 = game::race_update::RemakeCarModel(g, guest::At<game::CarScene>(ctx.r4.u32),
                                                  guest::At<game::RaceSceneCar>(ctx.r5.u32),
@@ -392,13 +387,13 @@ extern "C" REX_FUNC(sub_8215A0E0) {
 }
 
 // Car::TickUpdate: r3 the scene's cars.
-extern "C" REX_FUNC(sub_8215A788) {
+extern "C" GUEST_FUNC(sub_8215A788) {
   SBX_RACE_UPDATE_FALLBACK(sub_8215A788)
   game::race_update::TickUpdate(g, guest::At<game::SceneCars>(ctx.r3.u32));
 }
 
 // RaceLights::Update: r3 the scene's lights.
-extern "C" REX_FUNC(sub_8215B000) {
+extern "C" GUEST_FUNC(sub_8215B000) {
   SBX_RACE_UPDATE_FALLBACK(sub_8215B000)
   game::race_update::UpdateLights(g, guest::At<game::RaceLights>(ctx.r3.u32));
 }

@@ -1,10 +1,6 @@
-// SBX PC's entry point when built with the CMake option SBX_OWN_MAIN (the
-// cut's step 6, docs/native-code.md "SBX's own main()"): no ReXGlue app,
-// runtime, kernel or function dispatcher is made. In order:
+// SBX PC's entry point. In order:
 // - the launcher's options and our settings from the command line and the
 //   environment, the settings file, the log;
-// - the settings this build needs forced on (each logged): SBX's kernel,
-//   memory, start-up, audio output, input and system answers;
 // - SDL's video on this thread, whose event loop the renderer's window and
 //   its work run on;
 // - the guest: SBX's memory with the title from the image map
@@ -13,8 +9,6 @@
 // - the event loop: closing the window, or the title ending, ends the process
 //   (as ReXGlue's app did: the renderer's caches saved, the log flushed, no
 //   teardown).
-// The ReXGlue library is still linked until the cut; what of it still runs is
-// listed in docs/native-code.md.
 
 #include "app/app.h"
 
@@ -26,7 +20,6 @@
 #include "base/settings_file.h"
 #include "base/version.h"
 #include "debug/crash_log.h"
-#include "debug/measure.h"
 #include "game/archive.h"
 #include "game/start_up.h"
 #include "game/tables.h"
@@ -77,24 +70,6 @@ namespace {
 // after it.
 constexpr char kGameName[] = "Shutokou Battle X";
 
-// What step 6 needs: every import, thread, handle and page the game uses
-// answered by SBX, the main thread SBX's, the title in SBX's memory, the
-// audio mixer on an SBX thread, SBX's input and the system calls ReXGlue's
-// XAM answered.
-struct Forced {
-  const char* name;
-  const char* value;
-};
-constexpr Forced kForced[] = {
-    {"sbx_kernel_helpers", "true"}, {"sbx_kernel_sync", "true"},
-    {"sbx_kernel_tls", "true"},     {"sbx_kernel_threads", "true"},
-    {"sbx_kernel_handles", "true"}, {"native_files", "true"},
-    {"sbx_start_up", "true"},       {"native_start_up", "true"},
-    {"sbx_image_map", "on"},        {"sbx_memory", "true"},
-    {"sbx_audio_output", "true"},   {"sbx_input", "true"},
-    {"sbx_system_offline", "true"},
-};
-
 std::filesystem::path ExecutableFolder() {
   const char* folder = SDL_GetBasePath();
   if (folder == nullptr) {
@@ -128,21 +103,6 @@ std::filesystem::path NextLogFile(const std::filesystem::path& folder) {
   return folder / std::format("{}_{:03d}.log", kGameName, highest + 1);
 }
 
-void ForceSettings() {
-  for (const Forced& forced : kForced) {
-    sbx::SettingBase* setting = sbx::settings::Find(forced.name);
-    if (setting == nullptr) {
-      SBX_LOG_ERROR("settings: {} isn't in this build; SBX's own main() needs it", forced.name);
-      continue;
-    }
-    if (setting->ValueText() == forced.value) {
-      continue;
-    }
-    setting->SetText(forced.value, sbx::SettingSource::kRuntime);
-    SBX_LOG_INFO("settings: {} forced to {} (this build makes no ReXGlue runtime)", forced.name,
-                 forced.value);
-  }
-}
 
 [[noreturn]] void Fatal(const std::string& text) {
   SBX_LOG_ERROR("{}", text);
@@ -237,7 +197,6 @@ int main(int argc, char* argv[]) {
     }
     SBX_LOG_WARN("app: the argument '{}' isn't one of ours; ignored", args[i]);
   }
-  app::ForceSettings();
 
 #if defined(_WIN32)
   // Apartment-threaded COM on the main thread, as ReXGlue's app had it.
@@ -258,7 +217,6 @@ int main(int argc, char* argv[]) {
                            (assets / "IMAGE").string()));
   }
   input::Start();
-  measure::Start();
   sbx::settings::SetDataRoot(assets);  // the settings' required files
   game::SetArchiveDataRoot(assets);
   game::tables::SetRoot(assets);
@@ -266,7 +224,7 @@ int main(int argc, char* argv[]) {
   custom_music::SetGameDataRoot(assets);
 #ifdef SBX_RENDERER
   movies::movie::SetDataRoot(assets);
-  hooks::IntroMovie_Setup(assets, nullptr);
+  hooks::IntroMovie_Setup(assets);
 #endif
   audio::driver::OpenWithGuestThread();
 

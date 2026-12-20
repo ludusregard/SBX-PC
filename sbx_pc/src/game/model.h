@@ -339,8 +339,8 @@ struct PartModel {
 GUEST_OFFSET(PartModel, unknown_432, 432);
 GUEST_OFFSET(PartModel, vinyl_textures, 444);
 
-// A paint table row (0x82003660), by block: also the cockpit's speedometer
-// and tachometer marks (Dial::TachometerAngles).
+// A paint table row (PaintRecords, by model block; game/table_refs.h): the
+// cockpit's speedometer and tachometer marks (Dial::TachometerAngles).
 struct PaintRecord {
   struct Mark {
     guest::f32_be value;  // Revs.
@@ -355,18 +355,14 @@ struct PaintRecord {
 GUEST_SIZE(PaintRecord, 48);
 GUEST_OFFSET(PaintRecord, speed_angles, 16);
 GUEST_OFFSET(PaintRecord, revs_marks, 24);
-constexpr uint32_t kPaintRecords = 0x82003660;
 
-// PaintRecords::At (sub_820D3370), by block.
-inline uint32_t PaintRecordAt(uint32_t block) {
-  return kPaintRecords + block * uint32_t(sizeof(PaintRecord));
-}
+// PaintRecords::At (sub_820D3370), by block (material_passes.cpp).
+uint32_t PaintRecordAt(uint32_t block);
 // IsBlockSetA (sub_820D3248) and IsBlockSetB (sub_820D3280): the blocks with
-// the first and second dial lights.
-inline bool IsBlockSetA(int32_t block) {
-  return block == 1 || block == 26 || block == 28 || block == 33 || block == 36;
-}
-inline bool IsBlockSetB(int32_t block) { return block == 10 || block == 37; }
+// the first and second dial lights (material_passes.cpp; an addon block: its
+// model files' block, its base's).
+bool IsBlockSetA(int32_t block);
+bool IsBlockSetB(int32_t block);
 
 // --- models.cpp ---
 
@@ -381,6 +377,10 @@ Material* ModelMaterial(Model* model, uint32_t shape, uint32_t index, int32_t gr
 uint32_t ModelRecordShape(guest::Guest& g, Model* model, uint32_t shape, int32_t group,
                           uint32_t set_shaders, uint32_t pixel_color,
                           uint32_t vertex_scale);  // sub_8257AE50
+// Model::RecordMaterials (sub_820CEA60): one material group of a car part's
+// shape. Returns the chunk's header slot, or 0.
+uint32_t ModelRecordMaterials(guest::Guest& g, PartModel* part, uint32_t shape, int32_t group,
+                              uint32_t set_shaders);
 
 // The put-off frees counted down, those due freed (PendingFrees::FreeDue, sub_82573DD8).
 void FreeDuePendingFrees(guest::Guest& g);
@@ -388,6 +388,11 @@ void FreeDuePendingFrees(guest::Guest& g);
 void FreeDrawBlocks(guest::Guest& g);
 // The draw work memory's other half taken (WorkMem::Flip, sub_8256F5F8).
 void FlipDrawWorkMemory();
+struct PtrList;  // game/std_types.h
+// Memory::FreeLater (sub_82574010): the block's free put off; PendingFrees::Clear
+// (sub_82573D68): the list's nodes deleted (at exit).
+void FreeLater(guest::Guest& g, uint32_t block);
+void ClearPendingFrees(guest::Guest& g, PtrList* list);
 // The draw globals, vertex declarations and draw work memory set up at boot
 // (DrawGlobals::Init, sub_8256F9F8).
 void DrawGlobalsInit(guest::Guest& g, uint32_t other_bytes, uint32_t vertices);
@@ -395,6 +400,30 @@ void DrawGlobalsInit(guest::Guest& g, uint32_t other_bytes, uint32_t vertices);
 void XprConstruct(XPR* xpr);                                     // sub_8257C780
 void XprFree(guest::Guest& g, XPR* xpr);                         // sub_8257C9C0, sub_8257CA60
 uint32_t XprGetTexture(const XPR* xpr, uint32_t index);          // sub_8257CA30
+// XPR::Create's core (the library's replacements around it are
+// hooks/texture_library.cpp's CreateXpr): 0, or E_FAIL when the file isn't an
+// XPR2.
+uint32_t XprCreate(guest::Guest& g, XPR* xpr, uint32_t file);
+// XPR::FindTexture (sub_8257C7A0): by name, case-insensitive; 0 for none.
+uint32_t XprFindTexture(guest::Guest& g, XPR* xpr, uint32_t name);
+
+// GPU resource header, as far as relocation reads it.
+struct GpuResource {
+  u32_be common;
+  uint8_t unknown_4[20];
+  u32_be address;  // Vertex and index buffers' data.
+  uint8_t unknown_28[4];
+  u32_be base_address;  // A texture's data (above its low 12 bits).
+  uint8_t unknown_36[8];
+  u32_be mip_info;     // Bits 6-9: the mip level count less 1.
+  u32_be mip_address;  // A texture's mips (above its low 12 bits).
+};
+GUEST_OFFSET(GpuResource, address, 24);
+GUEST_OFFSET(GpuResource, base_address, 32);
+GUEST_OFFSET(GpuResource, mip_info, 44);
+GUEST_OFFSET(GpuResource, mip_address, 48);
+// Resource::Relocate (sub_82354B30): its data addresses moved by `base`.
+void RelocateResource(guest::Guest& g, GpuResource* resource, uint32_t base);
 void XprListConstruct(guest::Guest& g, XPRList* list, int32_t count);  // sub_8257A150
 
 // 0 before they're set.
@@ -404,6 +433,14 @@ uint32_t VertexDeclaration(guest::Guest& g, int32_t first, int32_t second,
                            int32_t third);  // sub_8256F2A8
 
 void SkeletonUpdateNodeMatrices(guest::Guest& g, SkeletonBase* skeleton);  // sub_82581AA8
+
+// PointerVector::reserve (sub_82579E70).
+void PointersReserve(guest::Guest& g, PointerVector* vector, uint32_t count);
+// std::_Xlen (sub_82579A18, "vector<T> too long") and std::_Xran
+// (sub_82579AD8, "invalid vector<T> subscript"): the length and range errors
+// thrown.
+void ThrowVectorLengthError(guest::Guest& g);
+void ThrowVectorRangeError(guest::Guest& g);
 
 // Skinning and morphs (skinning.cpp, models.cpp).
 // The skin steps (Skinning::Run's): kind 5 with format 6, 7 or 8; kind 9; kind 10.

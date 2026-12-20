@@ -113,8 +113,10 @@ GUEST_OFFSET(SceneModel, scene, 5116);
 GUEST_SIZE(SceneModel, 5120);
 
 // Car sound asset ids per car block (traffic is block 47).
+// A model block's engine sound record (EngineSoundRecords; game/table_refs.h).
 struct CarSoundIds {
-  uint8_t unknown_0[8];
+  u32_be tiers;  // The run of sets by tier (CarSounds::SetBanks).
+  uint8_t unknown_4[4];
   u32_be second;  // By variant.
   u32_be first;   // By variant.
 };
@@ -138,6 +140,8 @@ uint32_t ScenePoolsSetUpB(Guest& g, CarScene* scene, uint32_t pool, uint32_t ind
                           uint32_t record);
 uint32_t SceneModelApplyRecord(Guest& g, SceneModel* model);
 void SceneModelReloadDecals(Guest& g, SceneModel* model);
+// SceneModel::Update (sub_820D9E48)
+void SceneModelUpdate(Guest& g, SceneModel* model);
 // SceneModelRecord::Copy (sub_820DAF58)
 void SceneModelRecordCopy(Guest& g, SceneModelRecord& to, const SceneModelRecord& from);
 uint32_t SceneModelAddSecondWheels(Guest& g, SceneModel* model);

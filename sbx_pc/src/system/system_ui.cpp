@@ -164,4 +164,27 @@ void Quit(const char* reason) {
   std::_Exit(0);
 }
 
+namespace {
+std::mutex g_notice_mutex;
+std::deque<Notice> g_notices;
+}  // namespace
+
+void ShowNotice(const std::string& title, const std::string& text) {
+  SBX_LOG_INFO("notice: {}: {}", title, text);
+  std::lock_guard lock(g_notice_mutex);
+  if (g_notices.size() < 8) {
+    g_notices.push_back({title, text});
+  }
+}
+
+std::optional<Notice> TakeNotice() {
+  std::lock_guard lock(g_notice_mutex);
+  if (g_notices.empty()) {
+    return std::nullopt;
+  }
+  Notice notice = std::move(g_notices.front());
+  g_notices.pop_front();
+  return notice;
+}
+
 }  // namespace sbx::system_ui

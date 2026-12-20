@@ -304,4 +304,22 @@ void CameraTargetTrack(guest::Guest& g, game::CameraTarget* target, game::Vehicl
 // Camera::ZoomFromFov (sub_82150A50)
 float CameraZoomFromFov(guest::Guest& g, double degrees, double width);
 
+// The camera animations (CameraAnims), by asset: SetGlobals sets the blend
+// that Blend runs (sub_8214E6B0, sub_8214F200); Find gives an asset's
+// objects or nullptr (sub_8214E970); Evaluate and ObjectMatrix are false when
+// the asset isn't loaded (sub_8214EFE0, sub_8214F090; out a matrix's
+// address); Load returns the load's serial (sub_8214F190).
+void CameraAnimsSetGlobals(guest::Guest& g, uint32_t from, uint32_t to, uint32_t animation,
+                           float length);
+ptr<AnimObject>* CameraAnimsFind(uint32_t asset);
+bool CameraAnimsEvaluate(guest::Guest& g, AnimView* out, uint32_t asset, uint32_t frame);
+bool CameraAnimsObjectMatrix(guest::Guest& g, uint32_t out, uint32_t asset, uint32_t frame);
+bool CameraAnimsBlend(guest::Guest& g, AnimView* out);
+uint32_t CameraAnimsLoad(guest::Guest& g, uint32_t asset);
+void CameraAnimsFreeAll(guest::Guest& g);  // sub_8214EE58
+
+struct LocationScreen;  // location_screen.h
+// CourseView::Draw (sub_82225DE0), from subtick's wrapper.
+void DrawCourseView(guest::Guest& g, LocationScreen* screen);
+
 }  // namespace game

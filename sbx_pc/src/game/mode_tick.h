@@ -88,5 +88,17 @@ void SignInWatchOnModeChange(guest::Guest& g);
 void SignInWatchUpdate(guest::Guest& g, uint32_t mode);
 // ScreenFades::Update (sub_8209D250): steps and draws the fades; true while one runs.
 bool ScreenFadesUpdate(guest::Guest& g);
+// Players::SignedInSlot (sub_8209F750): the player's user's index among the
+// signed-in users, or -1.
+int32_t PlayersSignedInSlot(uint32_t player);
+// lstrcmpA (sub_82293B78): guest strings.
+int32_t LstrcmpA(guest::Guest& g, uint32_t first, uint32_t second);
+// ColorRect::Record (sub_8217A260) and TexturedRect::Record (sub_8217A280):
+// `key` the sort key.
+void ColorRectRecord(guest::Guest& g, const ColorRect* rect, uint32_t key);
+void TexturedRectRecord(guest::Guest& g, const TexturedRect* rect, uint32_t key);
+// FlatDraw::Set (sub_82176B78): the render queue and the command list (guest
+// addresses) the 2D draws use.
+void FlatDrawSet(uint32_t queue, uint32_t list);
 
 }  // namespace game

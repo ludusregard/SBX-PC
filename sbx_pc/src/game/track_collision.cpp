@@ -8,8 +8,10 @@
 // vector dot products and normalizes copy the recompiled SIMD steps, with
 // flush to zero around them as it has it.
 
+#include "game/archive.h"
 #include "game/collision.h"
 #include "game/math.h"
+#include "game/memory.h"
 #include "game/physics.h"
 #include "game/track_collision.h"
 
@@ -19,18 +21,19 @@
 #include <cmath>
 
 #include "base/settings.h"
+#include "game/memory.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
 #include "game/track_route.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
+#include "game/vehicle_accessors.h"
 
 // No multiply and add may be fused unless written so.
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
 
-SBX_SETTING_BOOL(native_track_collision, true, "Overrides", "Race", "Track collision.");
 
 namespace {
 using game::TrackCollisionResetWorld;
@@ -72,7 +75,6 @@ using guest::ptr;
 using guest::u16_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_track_collision); }
 
 // --- The route (game/track_route.h) ---
 using RouteFile = game::track_route::File;
@@ -86,10 +88,10 @@ constexpr uint32_t kPageReadWrite = 4;
 constexpr uint32_t kMemRelease = 0x8000;
 
 uint32_t VirtualAlloc(Guest& g, uint32_t size) {
-  return g.Call(sub_82292DD8, 0u, size, kAllocFlags, kPageReadWrite);
+  return game::memory::AllocateVirtual(g, 0u, size, kAllocFlags, kPageReadWrite);
 }
 
-void VirtualFree(Guest& g, uint32_t block) { g.Call(sub_82292D70, block, 0u, kMemRelease); }
+void VirtualFree(Guest& g, uint32_t block) { game::memory::FreeVirtual(g, block, 0u, kMemRelease); }
 
 // --- Floats ---
 
@@ -236,10 +238,10 @@ constexpr uint32_t kMeshOnLoaded = 0x820F6890;
 constexpr uint32_t kRouteOnLoaded = 0x820F8F30;
 
 void LoadFile(Guest& g, u32_be& file, uint32_t asset, uint32_t on_loaded, void* owner) {
-  const uint32_t size = g.Call(sub_820A0860, asset);  // Archive::Size
+  const uint32_t size = game::ArchiveAssetSize(asset);  // Archive::Size
   const uint32_t block = VirtualAlloc(g, size);
   file = block;
-  g.Call(sub_8209DF80, asset, block, on_loaded, owner, 0u, 0u);  // Archive::Load
+  game::ArchiveLoad(g, asset, block, on_loaded, AddressOf(owner), 0u, 0u);  // Archive::Load
 }
 
 // TrackMesh::Load
@@ -1950,9 +1952,9 @@ void UpdateWorld(Guest& g, float step) {
 }
 
 float ContactStrength(Guest& g, uint32_t contact) {
-  g.Call(sub_820B8B98, contact);  // Contact::Strength
+  const double strength = game::GetContactStrength(g, At<game::Contact>(contact));
   ScalarMode(g);
-  return float(g.ctx.f1.f64);
+  return float(strength);
 }
 
 // TrackCollision::Tick: a landing needs 10 or more ticks with no wheel down.
@@ -2021,7 +2023,7 @@ constexpr uint32_t kCourseEntries = 0x825F2E40;
 
 // TrackCollision::Load: once per race.
 void Load(Guest& g) {
-  const uint32_t block = g.Call(sub_8258C000, 4u);  // operator new
+  const uint32_t block = game::memory::OperatorNew(g, 4u);  // operator new
   if (block != 0) {
     *At<u32_be>(block) = 0;
   }
@@ -2049,17 +2051,13 @@ void Unload(Guest& g, uint32_t world) {
   game::CollisionWorldDestroy(g);  // CollisionWorld::Clear
   FreeMesh(g, Mesh());
   FreeRoute(g, CourseRoute());
-  g.Call(sub_8258C868, *At<u32_be>(kTrackBlock));  // operator delete
+  game::memory::OperatorDelete(g, *At<u32_be>(kTrackBlock));  // operator delete
 }
 
 }  // namespace
 
 #define SBX_TRACK_COLLISION_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                     \
-  if (!On()) {                             \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   Guest g(ctx, base);                      \
   ScalarMode(g);
 
@@ -2095,68 +2093,68 @@ void RoutePositionUpdate(Guest& g, RoutePosition* position) { ::UpdatePosition(g
 }  // namespace game
 
 // TrackMesh::InitScratch
-extern "C" REX_FUNC(sub_820F6778) {
+extern "C" GUEST_FUNC(sub_820F6778) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F6778)
   ctx.r3.u64 = InitScratch(g, At<TrackMeshScratch>(ctx.r3.u32));
 }
 
 // TrackMesh::Prepare
-extern "C" REX_FUNC(sub_820F67C8) {
+extern "C" GUEST_FUNC(sub_820F67C8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F67C8)
   PrepareMesh(g, At<TrackMesh>(ctx.r3.u32));
 }
 
 // TrackMesh::Free
-extern "C" REX_FUNC(sub_820F6820) {
+extern "C" GUEST_FUNC(sub_820F6820) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F6820)
   FreeMesh(g, At<TrackMesh>(ctx.r3.u32));
 }
 
 // TrackMesh::OnLoaded: r6 is the mesh.
-extern "C" REX_FUNC(sub_820F6890) {
+extern "C" GUEST_FUNC(sub_820F6890) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F6890)
   MeshOnLoaded(At<TrackMesh>(ctx.r6.u32));
 }
 
 // TrackMesh::Load
-extern "C" REX_FUNC(sub_820F7680) {
+extern "C" GUEST_FUNC(sub_820F7680) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7680)
   LoadMesh(g, At<TrackMesh>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // TrackRoute::Prepare
-extern "C" REX_FUNC(sub_820F84E0) {
+extern "C" GUEST_FUNC(sub_820F84E0) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F84E0)
   PrepareRoute(At<Route>(ctx.r3.u32));
 }
 
 // TrackRoute::Free
-extern "C" REX_FUNC(sub_820F84F8) {
+extern "C" GUEST_FUNC(sub_820F84F8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F84F8)
   FreeRoute(g, At<Route>(ctx.r3.u32));
 }
 
 // TrackRoute::OnLoaded: r6 is the route.
-extern "C" REX_FUNC(sub_820F8F30) {
+extern "C" GUEST_FUNC(sub_820F8F30) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F8F30)
   RouteOnLoaded(At<Route>(ctx.r6.u32));
 }
 
 // TrackRoute::Load
-extern "C" REX_FUNC(sub_820F9D08) {
+extern "C" GUEST_FUNC(sub_820F9D08) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F9D08)
   LoadRoute(g, At<Route>(ctx.r3.u32), ctx.r4.u32);
   ctx.r3.u64 = 0;
 }
 
 // TrackCollision::Load
-extern "C" REX_FUNC(sub_820FF4B8) {
+extern "C" GUEST_FUNC(sub_820FF4B8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FF4B8)
   Load(g);
 }
 
 // TrackCollision::Unload
-extern "C" REX_FUNC(sub_820FF100) {
+extern "C" GUEST_FUNC(sub_820FF100) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FF100)
   Unload(g, ctx.r3.u32);
 }
@@ -2164,44 +2162,44 @@ extern "C" REX_FUNC(sub_820FF100) {
 // --- The cells ---
 
 // TrackMesh::SliceKind
-extern "C" REX_FUNC(sub_820F68E8) {
+extern "C" GUEST_FUNC(sub_820F68E8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F68E8)
   ctx.r3.u64 = SliceKind(At<TrackMesh>(ctx.r3.u32), At<RoutePosition>(ctx.r4.u32));
 }
 
 // TrackMesh::SliceContains
-extern "C" REX_FUNC(sub_820F6918) {
+extern "C" GUEST_FUNC(sub_820F6918) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F6918)
   ctx.r3.u64 = SliceContains(At<TrackSlice>(ctx.r3.u32), At<TrackOutlinePoint>(ctx.r4.u32),
                              *At<Vector>(ctx.r5.u32));
 }
 
 // TrackMesh::FindSlice
-extern "C" REX_FUNC(sub_820F6AC8) {
+extern "C" GUEST_FUNC(sub_820F6AC8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F6AC8)
   ctx.r3.s64 = FindSlice(At<TrackSection>(ctx.r3.u32), ctx.r4.s32, *At<Vector>(ctx.r5.u32));
 }
 
 // TrackPosition::CrossSection
-extern "C" REX_FUNC(sub_820F7090) {
+extern "C" GUEST_FUNC(sub_820F7090) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7090)
   ctx.r3.u64 = CrossSection(At<RoutePosition>(ctx.r3.u32), At<TrackMesh>(ctx.r4.u32), *At<Vector>(ctx.r5.u32));
 }
 
 // TrackPosition::FindCell
-extern "C" REX_FUNC(sub_820F7F70) {
+extern "C" GUEST_FUNC(sub_820F7F70) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7F70)
   ctx.r3.s64 = FindCell(g, At<TrackMesh>(ctx.r3.u32), At<RoutePosition>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // TrackPosition::Update
-extern "C" REX_FUNC(sub_820F8350) {
+extern "C" GUEST_FUNC(sub_820F8350) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F8350)
   UpdatePosition(g, At<RoutePosition>(ctx.r3.u32));
 }
 
 // TrackPosition::Init
-extern "C" REX_FUNC(sub_820F8458) {
+extern "C" GUEST_FUNC(sub_820F8458) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F8458)
   InitPosition(g, At<RoutePosition>(ctx.r3.u32));
 }
@@ -2209,35 +2207,35 @@ extern "C" REX_FUNC(sub_820F8458) {
 // --- The ground ---
 
 // TrackMesh::TriangleInSlice
-extern "C" REX_FUNC(sub_820F71D8) {
+extern "C" GUEST_FUNC(sub_820F71D8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F71D8)
   ctx.r3.s64 = TriangleInSlice(At<TrackSection>(ctx.r3.u32), ctx.r4.s32, *At<Vector>(ctx.r5.u32),
                                ctx.r6.s32 == 1);
 }
 
 // TrackMesh::TriangleNormal: r6, r7, r8 are the places of b, a, c.
-extern "C" REX_FUNC(sub_820F7348) {
+extern "C" GUEST_FUNC(sub_820F7348) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7348)
   *At<Vector>(ctx.r3.u32) = TriangleNormal(g, At<TrackSection>(ctx.r4.u32), At<TrackTriangle>(ctx.r5.u32),
                                            ctx.r6.s32, ctx.r7.s32, ctx.r8.s32);
 }
 
 // TrackMesh::QuadHeight
-extern "C" REX_FUNC(sub_820F7470) {
+extern "C" GUEST_FUNC(sub_820F7470) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7470)
   ctx.f1.f64 = QuadHeight(g, *At<Vector>(ctx.r3.u32), At<TrackSection>(ctx.r4.u32),
                           At<TrackTriangle>(ctx.r5.u32), *At<Vector>(ctx.r6.u32));
 }
 
 // TrackMesh::ColorAt
-extern "C" REX_FUNC(sub_820F6CF8) {
+extern "C" GUEST_FUNC(sub_820F6CF8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F6CF8)
   ColorAt(At<Vector>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), At<TrackTriangle>(ctx.r5.u32),
           At<TrackVertex>(ctx.r6.u32), At<u16_be>(ctx.r7.u32));
 }
 
 // TrackMesh::FindTriangle
-extern "C" REX_FUNC(sub_820F76F8) {
+extern "C" GUEST_FUNC(sub_820F76F8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F76F8)
   ptr<TrackSection>* out_section = At<ptr<TrackSection>>(ctx.r4.u32);
   ptr<TrackTriangle>* out_triangle = At<ptr<TrackTriangle>>(ctx.r5.u32);
@@ -2250,28 +2248,28 @@ extern "C" REX_FUNC(sub_820F76F8) {
 }
 
 // TrackMesh::GroundHeight
-extern "C" REX_FUNC(sub_820F7980) {
+extern "C" GUEST_FUNC(sub_820F7980) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7980)
   ctx.r3.s64 = GroundHeight(g, At<TrackMesh>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<RoutePosition>(ctx.r5.u32),
                             At<Vector>(ctx.r6.u32), At<Vector>(ctx.r7.u32));
 }
 
 // TrackCollision::Ground
-extern "C" REX_FUNC(sub_820FEA48) {
+extern "C" GUEST_FUNC(sub_820FEA48) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FEA48)
   Ground(g, At<GroundResult>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<RoutePosition>(ctx.r5.u32));
   ctx.r3.u64 = 1;
 }
 
 // TrackCollision::GroundCallback: the world's +8.
-extern "C" REX_FUNC(sub_820FEC00) {
+extern "C" GUEST_FUNC(sub_820FEC00) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FEC00)
   GroundCallback(g, At<GroundResult>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<RoutePosition>(ctx.r5.u32));
   ctx.r3.u64 = 1;
 }
 
 // TrackCollision::GroundHits: r3 the hits, r4 the shape.
-extern "C" REX_FUNC(sub_820FED20) {
+extern "C" GUEST_FUNC(sub_820FED20) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FED20)
   ctx.r3.s64 = GroundHits(g, At<CollisionHit>(ctx.r3.u32), At<Shape>(ctx.r4.u32));
 }
@@ -2279,69 +2277,69 @@ extern "C" REX_FUNC(sub_820FED20) {
 // --- The walls ---
 
 // WallQuery::AddCell
-extern "C" REX_FUNC(sub_820FBFE0) {
+extern "C" GUEST_FUNC(sub_820FBFE0) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FBFE0)
   ctx.r3.u64 = AddCell(At<WallQuery>(ctx.r3.u32), Cell(uint16_t(ctx.r4.u32 >> 16), uint16_t(ctx.r4.u32)));
 }
 
 // WallQuery::GatherCells
-extern "C" REX_FUNC(sub_820FC058) {
+extern "C" GUEST_FUNC(sub_820FC058) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FC058)
   ctx.r3.s64 = GatherCells(g, At<WallQuery>(ctx.r3.u32), At<TrackMesh>(ctx.r4.u32));
 }
 
 // WallQuery::AddHit
-extern "C" REX_FUNC(sub_820FC1B0) {
+extern "C" GUEST_FUNC(sub_820FC1B0) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FC1B0)
   ctx.r3.u64 = AddHit(g, At<WallQuery>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // WallQuery::EdgesAcrossWall
-extern "C" REX_FUNC(sub_820FC7D0) {
+extern "C" GUEST_FUNC(sub_820FC7D0) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FC7D0)
   ctx.r3.u64 = EdgesAcrossWall(g, At<WallQuery>(ctx.r3.u32));
 }
 
 // WallQuery::CornersThroughWall
-extern "C" REX_FUNC(sub_820FC298) {
+extern "C" GUEST_FUNC(sub_820FC298) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FC298)
   ctx.r3.u64 = CornersThroughWall(g, At<WallQuery>(ctx.r3.u32));
 }
 
 // Segments::Intersect2D: r3 points to four point pointers.
-extern "C" REX_FUNC(sub_820FC528) {
+extern "C" GUEST_FUNC(sub_820FC528) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FC528)
   const ptr<Vector>* points = At<ptr<Vector>>(ctx.r3.u32);
   ctx.r3.u64 = SegmentsIntersect2D(*points[0], *points[1], *points[2], *points[3], At<Vector>(ctx.r4.u32));
 }
 
 // WallQuery::ModeSkips
-extern "C" REX_FUNC(sub_820FC740) {
+extern "C" GUEST_FUNC(sub_820FC740) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FC740)
   ctx.r3.u64 = ModeSkips(*At<u32_be>(ctx.r3.u32));
 }
 
 // WallQuery::IgnoresWall: both arguments by address.
-extern "C" REX_FUNC(sub_820FD5A8) {
+extern "C" GUEST_FUNC(sub_820FD5A8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FD5A8)
   ctx.r3.u64 = IgnoresWall(*At<u16_be>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // WallQuery::TestCell
-extern "C" REX_FUNC(sub_820FD9F8) {
+extern "C" GUEST_FUNC(sub_820FD9F8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FD9F8)
   TestCell(g, At<WallQuery>(ctx.r3.u32), At<TrackMesh>(ctx.r4.u32),
            Cell(uint16_t(ctx.r5.u32 >> 16), uint16_t(ctx.r5.u32)));
 }
 
 // TrackCollision::QueryWalls
-extern "C" REX_FUNC(sub_820FDD00) {
+extern "C" GUEST_FUNC(sub_820FDD00) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FDD00)
   QueryWalls(g, At<WallQuery>(ctx.r3.u32), At<TrackMesh>(ctx.r4.u32));
 }
 
 // TrackCollision::WallHits
-extern "C" REX_FUNC(sub_820FF300) {
+extern "C" GUEST_FUNC(sub_820FF300) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FF300)
   ctx.r3.s64 = WallHits(g, At<CollisionHit>(ctx.r3.u32), At<CollisionShape>(ctx.r4.u32));
 }
@@ -2349,61 +2347,61 @@ extern "C" REX_FUNC(sub_820FF300) {
 // --- The race ---
 
 // TrackCollision::ResetWorld
-extern "C" REX_FUNC(sub_820FEC48) {
+extern "C" GUEST_FUNC(sub_820FEC48) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FEC48)
   TrackCollisionResetWorld(g);
 }
 
 // Racers::CarsCollide
-extern "C" REX_FUNC(sub_820FF148) {
+extern "C" GUEST_FUNC(sub_820FF148) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FF148)
   ctx.r3.u64 = CarsCollide(At<Racers>(ctx.r3.u32));
 }
 
 // TrackCollision::Tick
-extern "C" REX_FUNC(sub_820FF1A0) {
+extern "C" GUEST_FUNC(sub_820FF1A0) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820FF1A0)
   Tick(g);
 }
 
 // Race::RacerCount
-extern "C" REX_FUNC(sub_8216E4A0) {
+extern "C" GUEST_FUNC(sub_8216E4A0) {
   SBX_TRACK_COLLISION_FALLBACK(sub_8216E4A0)
   ctx.r3.s64 = RacerCount();
 }
 
 // Course index: r3 * 3 + r4.
-extern "C" REX_FUNC(sub_8228C478) {
+extern "C" GUEST_FUNC(sub_8228C478) {
   SBX_TRACK_COLLISION_FALLBACK(sub_8228C478)
   ctx.r3.s64 = CourseIndex(ctx.r3.s32, ctx.r4.s32);
 }
 
 // TrackSection::Outcode: r3 the mesh, r4 the point, r5 the section (its halfword).
-extern "C" REX_FUNC(sub_820F7C50) {
+extern "C" GUEST_FUNC(sub_820F7C50) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7C50)
   ctx.r3.u64 = SectionOutcode(At<TrackMesh>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), int16_t(ctx.r5.u32));
 }
 
 // TrackSection::NearestSlice: r3 the section, r4 the point, r5 the nearest distance.
-extern "C" REX_FUNC(sub_820F6B68) {
+extern "C" GUEST_FUNC(sub_820F6B68) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F6B68)
   ctx.r3.s64 = NearestSlice(At<TrackSection>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), At<f32_be>(ctx.r5.u32));
 }
 
 // TrackPosition::SearchNearest and Search: r3 the position, r4 the point, r5 the mesh.
-extern "C" REX_FUNC(sub_820F7D10) {
+extern "C" GUEST_FUNC(sub_820F7D10) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7D10)
   ctx.r3.u64 = SearchNearest(At<RoutePosition>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), At<TrackMesh>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_820F7DC8) {
+extern "C" GUEST_FUNC(sub_820F7DC8) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F7DC8)
   ctx.r3.u64 = Search(At<RoutePosition>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), At<TrackMesh>(ctx.r5.u32));
 }
 
 // TrackRoute::SlicePointAtIndex: r3 out (x, y, z), r4 which point, r5 a
 // linear route index (TrackRoute::SlicePoint at its place).
-extern "C" REX_FUNC(sub_820F9CB0) {
+extern "C" GUEST_FUNC(sub_820F9CB0) {
   SBX_TRACK_COLLISION_FALLBACK(sub_820F9CB0)
   const game::track_route::Place place = game::track_route::FromIndex(ctx.r5.s32);
   game::track_route::SlicePoint(g, At<game::track_route::Point3>(ctx.r3.u32), ctx.r4.u32,

@@ -1,8 +1,6 @@
 // Our log: std::format lines written to the log file by a writer thread
 // (error lines at once, by their caller), at the level of the log_level
-// setting (log.cpp). While ReXGlue is
-// linked it names and opens the file and its own lines are forwarded into
-// ours (log_sdk.cpp); nothing here uses the SDK.
+// setting (log.cpp).
 
 #pragma once
 

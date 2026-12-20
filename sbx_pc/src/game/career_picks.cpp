@@ -1,4 +1,4 @@
-// Native career picks (--native_career): the save's pick (Career::PickNext)
+// Native career picks: the save's pick (Career::PickNext)
 // and the five ways it is made: from the selected garage car's prize sticker,
 // from a special sticker, from the last results and the day log, and the two
 // entries by the stats' levels.
@@ -12,10 +12,11 @@
 #include "game/career.h"
 #include "game/data_tables.h"
 #include "game/guest_types.h"
+#include "game/race_overlays.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_career);
 
 namespace {
 
@@ -24,7 +25,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_career); }
 
 }  // namespace
 
@@ -85,7 +85,8 @@ int32_t ItemCount() {
 // sticker picks do on their frames.
 void CopySelectedCar(Guest& g, SaveData* save, Car* car) {
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, &save->garage.Selected(), uint32_t(SavedCar::kCarBytes));  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(&save->garage.Selected()),
+                   uint32_t(SavedCar::kCarBytes));  // memcpy
 }
 
 // The image of the car's only prize sticker, -1 when it has none or more than
@@ -97,7 +98,8 @@ int32_t SoleStickerImage(Guest& g, Car* car, Decal* copy) {
   }
   for (uint32_t group = 0; group < 8; group++) {
     for (int32_t slot = 0; slot < 5; slot++) {
-      g.Call(sub_8258CB90, copy, DecalAt(car->decals_288, group, slot), uint32_t(sizeof(Decal)));  // memcpy
+      renderer::Memcpy(g, AddressOf(copy), AddressOf(DecalAt(car->decals_288, group, slot)),
+                       uint32_t(sizeof(Decal)));  // memcpy
       if (IsPrizeSticker(copy)) {
         return copy->image;
       }
@@ -128,7 +130,7 @@ bool PickFromStickerRival(Guest& g, SaveData* save, CareerPick* pick) {
   uint32_t rival_car = 0;
   ItemRecord* copy = At<ItemRecord>(frame.Local(112));
   for (int32_t id = 0; id < ItemCount(); id++) {
-    g.Call(sub_8258CB90, copy, DataItem(id), uint32_t(sizeof(ItemRecord)));  // memcpy
+    renderer::Memcpy(g, AddressOf(copy), AddressOf(DataItem(id)), uint32_t(sizeof(ItemRecord)));  // memcpy
     if (uint8_t(copy->kind) == 2 && copy->category == category) {
       rival_car = copy->build.car_id;
       break;
@@ -490,11 +492,11 @@ void CareerPickNext(Guest& g, SaveData* save, bool check_garage_car) {
   } else {
     if (current->first.unknown_0 != pick->first.unknown_0 ||
         current->first.unknown_4 != pick->first.unknown_4) {
-      pick->first.unknown_6 = int32_t(g.Call(sub_82290FA8)) % 2 != 0 ? 1 : 0;  // rand
+      pick->first.unknown_6 = game::Random() % 2 != 0 ? 1 : 0;  // rand
     }
     if (current->second.unknown_0 != pick->second.unknown_0 ||
         current->second.unknown_4 != pick->second.unknown_4) {
-      pick->second.unknown_6 = int32_t(g.Call(sub_82290FA8)) % 2 != 0 ? 1 : 0;  // rand
+      pick->second.unknown_6 = game::Random() % 2 != 0 ? 1 : 0;  // rand
     }
   }
   pick->level = uint8_t(level);
@@ -504,28 +506,24 @@ void CareerPickNext(Guest& g, SaveData* save, bool check_garage_car) {
 }  // namespace game
 
 #define SBX_CAREER_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!On()) {                    \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }                               \
+  GUEST_FUNC_PROLOGUE();          \
   Guest g(ctx, base);
 
 using namespace game;
 
 // Career::PickNext: r3 the save, r4 nonzero to check the garage car first.
-extern "C" REX_FUNC(sub_82115B30) {
+extern "C" GUEST_FUNC(sub_82115B30) {
   SBX_CAREER_FALLBACK(sub_82115B30)
   CareerPickNext(g, At<SaveData>(ctx.r3.u32), ctx.r4.u32 != 0);
 }
 
 // The pick makers: r3 the save, r4 the pick, r5 the level; r3 set when made.
-extern "C" REX_FUNC(sub_821156D0) {
+extern "C" GUEST_FUNC(sub_821156D0) {
   SBX_CAREER_FALLBACK(sub_821156D0)
   ctx.r3.u64 = PickFromStickerRival(g, At<SaveData>(ctx.r3.u32), At<CareerPick>(ctx.r4.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82115888) {
+extern "C" GUEST_FUNC(sub_82115888) {
   SBX_CAREER_FALLBACK(sub_82115888)
   ctx.r3.u64 = PickFromSpecialSticker(g, At<SaveData>(ctx.r3.u32), At<CareerPick>(ctx.r4.u32),
                                       ctx.r5.s32)
@@ -533,18 +531,18 @@ extern "C" REX_FUNC(sub_82115888) {
                    : 0;
 }
 
-extern "C" REX_FUNC(sub_821121F0) {
+extern "C" GUEST_FUNC(sub_821121F0) {
   SBX_CAREER_FALLBACK(sub_821121F0)
   ctx.r3.u64 =
       PickFromRecords(g, At<SaveData>(ctx.r3.u32), At<CareerPick>(ctx.r4.u32), ctx.r5.s32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82110C18) {
+extern "C" GUEST_FUNC(sub_82110C18) {
   SBX_CAREER_FALLBACK(sub_82110C18)
   ctx.r3.u64 = PickFirstFromStats(At<SaveData>(ctx.r3.u32), At<CareerPick>(ctx.r4.u32), ctx.r5.s32) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821110B0) {
+extern "C" GUEST_FUNC(sub_821110B0) {
   SBX_CAREER_FALLBACK(sub_821110B0)
   ctx.r3.u64 = PickSecondFromStats(At<SaveData>(ctx.r3.u32), At<CareerPick>(ctx.r4.u32), ctx.r5.s32) ? 1 : 0;
 }

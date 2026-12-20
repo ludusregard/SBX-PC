@@ -1,62 +1,90 @@
 """SBX's call table: guest address -> the native C++ function, generated from the native code.
 
-    python tools/derex/call_table.py --out-dir DIR [--src src] [--generated generated/default]
-                                     [--functions ../docs/functions.md]
-    python tools/derex/call_table.py --list [--src src]        # the addresses, one a line
-    python tools/derex/call_table.py --compare [--src src]     # against reach.py's override scan
+    python tools/derex/call_table.py --out-dir DIR [--src src] [--functions ../docs/functions.md]
+                                     [--stamp FILE]
+    python tools/derex/call_table.py --list [--src src]          # the addresses, one a line
+    python tools/derex/call_table.py --declarations src/guest/functions.h [--src src]
 
-Run from sbx_pc/ (the build runs it: CMakeLists.txt, into the build folder). It reads every .cpp and
-.h under src/ except src/launcher/ and finds each function SBX defines for a guest address:
-  - `REX_FUNC(sub_XXXXXXXX)` written out;
-  - a macro whose body defines `REX_FUNC(sub_##param)` (or invokes such a macro with one of its own
-    parameters), at each invocation: the argument in that parameter's place. Macros are looked up in
-    the file's own #defines, then the headers';
-  - `REX_FUNC(name)` for a generated function with a name of its own (xstart): the address
-    sbx_init.cpp gives that name.
-Comments and string literals are left out (reach.py's strip_comments).
+Run from sbx_pc/ (the build runs it: CMakeLists.txt, into the build folder). It reads every .cpp,
+.h and .inc under src/ except src/launcher/ and src/guest/functions.h, and finds each function
+SBX defines for a guest address:
+  - `GUEST_FUNC(sub_XXXXXXXX) {` written out (`extern "C"` or not);
+  - a macro whose body defines `GUEST_FUNC(sub_##param)` (or invokes such a macro with one of its
+    own parameters), at each invocation: the argument in that parameter's place. Macros are
+    looked up in the file's own #defines, then the headers'.
+Comments and string literals are left out. A declaration (`GUEST_FUNC(sub_X);`) isn't a definition.
 
-It writes:
-  - call_table_entries.cpp: kEntries, sorted by address: {address, &sub_X, name}. The name is
-    docs/functions.md's when it has one (a named function's own name otherwise). `sub_X` is the
-    C++ symbol the linker picks: SBX's definition overrides the recompiled one, so the entry is
-    SBX's function.
-  - call_table_originals.cpp: kOriginals, every recompiled function (generated/default/
-    sbx_init.cpp's list): {address, &__imp__sub_X}; and kGeneratedNamed, the generated code's
-    functions with names of their own (xstart, the register save and restore helpers, the import
-    thunks): {address, &name, "name"}, as ReXGlue's function table registers them. With both the
-    function table is whole without ReXGlue's (SBX's memory, title.cpp). kOriginals also serves
-    --check_call_table while ReXGlue is linked (it tells an override from the recompiled original
-    at run time); both go at the cut.
-With --no-originals (the build after the cut: no generated code) only call_table_entries.cpp is
-written and generated/ isn't read. `REX_FUNC` and `GUEST_FUNC` (its name after the cut) are both read.
-Both are written only when their text changes, so an unchanged table doesn't rebuild; --stamp names
-a file written on every run (the build's output, the tables its byproducts).
+--out-dir writes call_table_entries.cpp: kEntries, sorted by address: {address, &sub_X, name}, the
+name docs/functions.md's when it has one. It's written only when its text changes, so an unchanged
+table doesn't rebuild; --stamp names a file written on every run (the build's output, the table
+its byproduct).
+
+--declarations FILE writes src/guest/functions.h: a declaration for every function the table
+holds, for code that calls one by its address name. Run it after adding a function.
 """
 import argparse
 import os
 import re
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-from reach import functions_md_names, scan_sources, read_settings, strip_comments  # noqa: E402
-
-RX_DIRECT = re.compile(r'\b(?:REX|GUEST)_FUNC\(\s*sub_([0-9A-F]{8})\s*\)')
+RX_DIRECT = re.compile(r'\bGUEST_FUNC\(\s*sub_([0-9A-F]{8})\s*\)\s*\{')
 RX_DEFINE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(([^)]*)\)(.*)$', re.M)
-RX_PASTED = re.compile(r'\b(?:REX|GUEST)_FUNC\(\s*(?:sub_\s*##\s*)?(\w+)\s*\)')
+RX_PASTED = re.compile(r'\bGUEST_FUNC\(\s*(?:sub_\s*##\s*)?(\w+)\s*\)')
+RX_DIRECT_IN_MACRO = re.compile(r'\bGUEST_FUNC\(\s*sub_([0-9A-F]{8})\s*\)')
 RX_INVOKE = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
 RX_ADDRESS = re.compile(r'^(?:sub_|0x)?(82[0-9A-F]{6})$')
-RX_MAPPING = re.compile(r'\{\s*0x([0-9A-Fa-f]+),\s*(sub_[0-9A-F]{8})\s*\}')
-RX_NAMED_MAPPING = re.compile(r'\{\s*0x([0-9A-Fa-f]+),\s*([A-Za-z_]\w*)\s*\}')
-RX_NAMED_FUNC = re.compile(r'\b(?:REX|GUEST)_FUNC\(\s*([A-Za-z_]\w*)\s*\)')
+
+DECLARATIONS = os.path.join('guest', 'functions.h')
+
+
+def strip_comments(text):
+    """Blanks comments and string literals, keeping line breaks."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            j = text.find('\n', i)
+            j = n if j < 0 else j
+            out.append(' ' * (j - i))
+            i = j
+        elif c == '/' and i + 1 < n and text[i + 1] == '*':
+            j = text.find('*/', i + 2)
+            j = n if j < 0 else j + 2
+            out.append(''.join('\n' if ch == '\n' else ' ' for ch in text[i:j]))
+            i = j
+        elif c == '"' and not (i > 0 and text[i - 1] == "'"):
+            j = i + 1
+            while j < n and text[j] != '"' and text[j] != '\n':
+                j += 2 if text[j] == '\\' else 1
+            out.append('"' + ' ' * (j - i - 1) + ('"' if j < n and text[j] == '"' else ''))
+            i = j + 1 if j < n and text[j] == '"' else j
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
+def functions_md_names(path):
+    """{address: name} from docs/functions.md's function tables."""
+    names = {}
+    if not os.path.exists(path):
+        return names
+    for line in open(path, encoding='utf-8', errors='replace'):
+        m = re.match(r'^\| `sub_([0-9A-F]{8})` \| `([^`]*)`', line)
+        if m:
+            names.setdefault(int(m.group(1), 16), m.group(2))
+    return names
 
 
 def source_files(src_dir):
     for root, dirs, files in os.walk(src_dir):
         dirs[:] = sorted(d for d in dirs if d != 'launcher')
         for f in sorted(files):
-            if f.endswith(('.cpp', '.h', '.inc')):
-                yield os.path.join(root, f)
+            path = os.path.join(root, f)
+            if f.endswith(('.cpp', '.h', '.inc')) and \
+                    os.path.relpath(path, src_dir) != DECLARATIONS:
+                yield path
 
 
 def join_continuations(text):
@@ -110,14 +138,14 @@ def read_macros(text):
 
 
 def defining_macros(macros):
-    """{name: (parameter indices that become a REX_FUNC(sub_##p), fixed addresses)}.
+    """{name: (parameter indices that become a GUEST_FUNC(sub_##p), fixed addresses)}.
 
-    A macro defines a function for a parameter when its body pastes it into REX_FUNC(sub_##p), or
+    A macro defines a function for a parameter when its body pastes it into GUEST_FUNC(sub_##p), or
     hands it to another such macro in a defining place; repeated until nothing changes."""
     out = {}
     for name, (params, body) in macros.items():
         idx = {params.index(p) for p in RX_PASTED.findall(body) if p in params}
-        fixed = {int(a, 16) for a in RX_DIRECT.findall(body)}
+        fixed = {int(a, 16) for a in RX_DIRECT_IN_MACRO.findall(body)}
         if idx or fixed:
             out[name] = (idx, fixed)
     changed = True
@@ -154,23 +182,22 @@ def scan(src_dir):
     """{address: (file, line)} of every function SBX defines for a guest address."""
     raws = {path: open(path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
             for path in source_files(src_dir)}
-    # Only files that name REX_FUNC or a header's defining macro can define a function.
+    # Only files that name GUEST_FUNC or a header's defining macro can define a function.
     texts = {}
     header_macros = {}
     for path, raw in raws.items():
-        if path.endswith('.h') and ('REX_FUNC' in raw or 'GUEST_FUNC' in raw):
+        if path.endswith('.h') and 'GUEST_FUNC' in raw:
             texts[path] = join_continuations(strip_comments(raw))
             header_macros.update(read_macros(texts[path]))
     header_definers = list(defining_macros(header_macros))
     for path, raw in raws.items():
-        if path not in texts and ('REX_FUNC' in raw or 'GUEST_FUNC' in raw or any(name in raw for name in header_definers)):
+        if path not in texts and ('GUEST_FUNC' in raw or any(name in raw for name in header_definers)):
             texts[path] = join_continuations(strip_comments(raw))
     found = {}
     for path, text in texts.items():
         rel = os.path.relpath(path, os.path.dirname(src_dir)).replace(os.sep, '/')
-        own = read_macros(text)
         macros = dict(header_macros)
-        macros.update(own)
+        macros.update(read_macros(text))
         defining = defining_macros(macros)
         # Blank the #define lines: a macro's body isn't a definition until it's invoked.
         lines = ['' if re.match(r'^[ \t]*#', line) else line for line in text.split('\n')]
@@ -214,100 +241,48 @@ def scan(src_dir):
     return found
 
 
-def generated_functions(gen_dir):
-    """[(address, name)] of every recompiled function, from sbx_init.cpp's mapping list."""
-    path = os.path.join(gen_dir, 'sbx_init.cpp')
-    out = []
-    for m in RX_MAPPING.finditer(open(path, encoding='utf-8', errors='replace').read()):
-        out.append((int(m.group(1), 16), m.group(2)))
-    return sorted(set(out))
-
-
-def generated_named(gen_dir):
-    """[(address, name)] of the generated functions with names of their own (not sub_X): xstart,
-    the register save and restore helpers and the import thunks, from sbx_init.cpp's list."""
-    path = os.path.join(gen_dir, 'sbx_init.cpp')
-    out = []
-    for m in RX_NAMED_MAPPING.finditer(open(path, encoding='utf-8', errors='replace').read()):
-        if not re.match(r'^sub_[0-9A-F]{8}$', m.group(2)):
-            out.append((int(m.group(1), 16), m.group(2)))
-    return sorted(set(out))
-
-
-def scan_named(src_dir, named):
-    """{address: (name, file, line)} of the named generated functions SBX defines
-    (`REX_FUNC(name)` written out; `named` is generated_named()'s list). Import answers
-    (__imp__ names) aren't native functions: left out."""
-    by_name = {name: a for a, name in named if not name.startswith('__imp__')}
-    found = {}
-    for path in source_files(src_dir):
-        raw = open(path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
-        if 'REX_FUNC' not in raw and 'GUEST_FUNC' not in raw:
-            continue
-        text = strip_comments(raw)
-        rel = os.path.relpath(path, os.path.dirname(src_dir)).replace(os.sep, '/')
-        for m in RX_NAMED_FUNC.finditer(text):
-            name = m.group(1)
-            if name in by_name:
-                found.setdefault(by_name[name], (name, rel, text.count('\n', 0, m.start()) + 1))
-    return found
-
-
 def c_string(text):
     return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-HEADER = ('// Generated by sbx_pc/tools/derex/call_table.py from sbx_pc/src at build time: don\'t edit.\n'
-          '// Read by src/system/call_table.cpp.\n\n')
-
-
-def entries_text(found, names, named_found=None):
-    named_found = named_found or {}
-    symbols = {a: 'sub_%08X' % a for a in found}
-    for a, (name, _, _) in named_found.items():
-        symbols.setdefault(a, name)
-    lines = [HEADER, '#include "system/call_table.h"\n\n', 'extern "C" {\n']
-    for a in sorted(symbols):
-        lines.append('PPCFunc %s;\n' % symbols[a])
+def entries_text(found, names):
+    lines = ['// Generated by sbx_pc/tools/derex/call_table.py from sbx_pc/src at build time: don\'t edit.\n'
+             '// Read by src/system/call_table.cpp.\n\n',
+             '#include "system/call_table.h"\n\n', 'extern "C" {\n']
+    for a in sorted(found):
+        lines.append('PPCFunc sub_%08X;\n' % a)
     lines.append('}\n\nnamespace sbx::call_table {\n\n')
     lines.append('extern const Entry kEntries[] = {\n')
-    for a in sorted(symbols):
-        own = named_found[a][0] if a in named_found and a not in found else ''
-        lines.append('    {0x%08X, %s, %s},\n' % (a, symbols[a], c_string(names.get(a, own))))
-    if not symbols:
+    for a in sorted(found):
+        lines.append('    {0x%08X, sub_%08X, %s},\n' % (a, a, c_string(names.get(a, ''))))
+    if not found:
         lines.append('    {0, nullptr, ""},\n')
-    lines.append('};\nextern const size_t kEntryCount = %d;\n\n}  // namespace sbx::call_table\n' % len(symbols))
+    lines.append('};\nextern const size_t kEntryCount = %d;\n\n}  // namespace sbx::call_table\n' % len(found))
     return ''.join(lines)
 
 
-def originals_text(generated, named=()):
-    lines = [HEADER, '#include "system/call_table.h"\n\n', 'extern "C" {\n']
-    for a, name in generated:
-        lines.append('PPCFunc __imp__%s;\n' % name)
-    for a, name in named:
-        lines.append('PPCFunc %s;\n' % name)
-    lines.append('}\n\nnamespace sbx::call_table {\n\n')
-    lines.append('extern const Original kOriginals[] = {\n')
-    for a, name in generated:
-        lines.append('    {0x%08X, __imp__%s},\n' % (a, name))
-    if not generated:
-        lines.append('    {0, nullptr},\n')
-    lines.append('};\nextern const size_t kOriginalCount = %d;\n\n' % len(generated))
-    lines.append('extern const Entry kGeneratedNamed[] = {\n')
-    for a, name in named:
-        lines.append('    {0x%08X, %s, %s},\n' % (a, name, c_string(name)))
-    if not named:
-        lines.append('    {0, nullptr, ""},\n')
-    lines.append('};\nextern const size_t kGeneratedNamedCount = %d;\n\n}  // namespace sbx::call_table\n'
-                 % len(named))
-    return ''.join(lines)
+def declarations_text(found):
+    lines = ['// Generated by sbx_pc/tools/derex/call_table.py: every function SBX defines for a guest',
+             '// address (the call table\'s entries). Regenerate with',
+             '// `python tools/derex/call_table.py --declarations src/guest/functions.h` after adding one.',
+             '',
+             '#pragma once',
+             '',
+             '#include "guest/context.h"',
+             '',
+             'extern "C" {']
+    lines += ['GUEST_FUNC(sub_%08X);' % a for a in sorted(found)]
+    lines += ['}', '']
+    return '\n'.join(lines)
 
 
-def write_if_changed(path, text):
+def write_if_changed(path, text, crlf=False):
+    if crlf:
+        text = text.replace('\n', '\r\n')
     if os.path.exists(path) and open(path, encoding='utf-8', newline='').read() == text:
         return False
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+    with open(path, 'w', encoding='utf-8', newline='') as f:
         f.write(text)
     return True
 
@@ -315,56 +290,32 @@ def write_if_changed(path, text):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--src', default='src')
-    ap.add_argument('--generated', default='generated/default')
     ap.add_argument('--functions', default=os.path.join('..', 'docs', 'functions.md'))
-    ap.add_argument('--out-dir')
-    ap.add_argument('--no-originals', action='store_true',
-                    help='after the cut: no generated code, so only call_table_entries.cpp is written')
-    ap.add_argument('--stamp', help='a file touched on every run (the build\'s output; the tables are byproducts)')
+    ap.add_argument('--out-dir', help='write call_table_entries.cpp here')
+    ap.add_argument('--stamp', help='a file written on every run (the build\'s output; the table is a byproduct)')
     ap.add_argument('--list', action='store_true', help='print the addresses and where each is defined')
-    ap.add_argument('--compare', action='store_true', help="compare with reach.py's override scan")
+    ap.add_argument('--declarations', metavar='FILE', help='write the declarations header (src/guest/functions.h)')
     args = ap.parse_args()
+    if not (args.out_dir or args.list or args.declarations):
+        ap.error('--out-dir, --list or --declarations')
 
     found = scan(args.src)
     if args.list:
         for a in sorted(found):
             print('%08X\t%s:%d' % (a, found[a][0], found[a][1]))
-        return 0
-    if args.compare:
-        overrides = scan_sources(args.src, read_settings(args.src))[0]
-        mine, theirs = set(found), set(overrides)
-        print('call_table.py: %d; reach.py: %d; both: %d' % (len(mine), len(theirs), len(mine & theirs)))
-        for a in sorted(mine - theirs):
-            print('only call_table.py\t%08X\t%s:%d' % (a, found[a][0], found[a][1]))
-        for a in sorted(theirs - mine):
-            print('only reach.py\t%08X\t%s' % (a, overrides[a]))
-        return 0
-    if not args.out_dir:
-        ap.error('--out-dir, --list or --compare')
-
-    if args.no_originals:
-        generated, named, named_found = [], [], {}
-    else:
-        generated = generated_functions(args.generated)
-        named = generated_named(args.generated)
-        named_found = scan_named(args.src, named)
-    names = functions_md_names(args.functions)
-    known = {a for a, _ in generated}
-    extra = sorted(a for a in found if a not in known)
-    for a in extra if generated else []:
-        sys.stderr.write('call_table.py: sub_%08X (%s:%d) has no recompiled function: SBX\'s own address\n'
-                         % (a, found[a][0], found[a][1]))
-    changed = write_if_changed(os.path.join(args.out_dir, 'call_table_entries.cpp'),
-                               entries_text(found, names, named_found))
-    if not args.no_originals:
-        changed |= write_if_changed(os.path.join(args.out_dir, 'call_table_originals.cpp'),
-                                    originals_text(generated, named))
+    if args.declarations:
+        # The repository's sources keep Windows line ends.
+        crlf = not os.path.exists(args.declarations) or \
+            b'\r\n' in open(args.declarations, 'rb').read(4096)
+        changed = write_if_changed(args.declarations, declarations_text(found), crlf)
+        print('call_table.py: %s: %d functions%s' % (args.declarations, len(found), '' if changed else ' (unchanged)'))
+    if args.out_dir:
+        changed = write_if_changed(os.path.join(args.out_dir, 'call_table_entries.cpp'),
+                                   entries_text(found, functions_md_names(args.functions)))
+        print('call_table.py: %d native functions%s' % (len(found), '' if changed else ' (unchanged)'))
     if args.stamp:
         with open(args.stamp, 'w', encoding='utf-8') as f:
-            f.write('%d\n' % (len(found) + len(set(named_found) - set(found))))
-    print('call_table.py: %d native functions, %d recompiled, %d generated with names of their own%s'
-          % (len(found) + len(set(named_found) - set(found)), len(generated), len(named),
-             '' if changed else ' (unchanged)'))
+            f.write('%d\n' % len(found))
     return 0
 
 

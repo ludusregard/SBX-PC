@@ -1,4 +1,4 @@
-// The online mode's requests (--native_online_screens): the online match
+// The online mode's requests: the online match
 // ([0x8280FE38]) and what the online menus ask through it (SystemRequest::
 // Check and Answer's steps, race_loading.cpp), the time attack's session
 // steps, the leaderboard reads and the ghost download and upload. Each online
@@ -7,18 +7,27 @@
 
 #include "game/online_requests.h"
 
+#include "game/memory.h"
 #include "game/menu.h"
 #include "game/system_events.h"
 #include "game/system_library.h"
+#include "game/files.h"
+#include "game/save_screen.h"
+#include "game/threads.h"
+#include "game/xapi.h"
+#include "base/log.h"
+#include "hooks/packages.h"
+#include "hooks/unlock_cut_cars.h"
+#include "launcher/car_addons.h"
+#include "online/offline_answers.h"
+#include "online/sessions.h"
+#include "online/sockets.h"
+#include "online/stats.h"
 
 #include <cstring>
 
 #define SBX_ONLINE_REQUESTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                     \
-  if (!SBX_GET(native_online_screens)) {   \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   guest::Guest g(ctx, base);
 
 namespace game {
@@ -84,11 +93,15 @@ uint64_t SessionUserId(uint32_t index) {
 }
 
 // Network::SetState (sub_82149B80, wrapped by the online layer).
-void SetNetState(Guest& g, uint32_t state) { g.Call(sub_82149B80, state); }
+void SetNetState(Guest& g, uint32_t state) { sbx::online::NetStateSet(g, state); }
 // Xbox Live: XGetOverlappedExtendedError of the request.
-int32_t RequestError(Guest& g) { return int32_t(g.Call(sub_82293140, Words::kRequest)); }
-void DeleteArray(Guest& g, uint32_t block) { g.Call(sub_8258C940, block); }  // operator delete[]
-uint32_t NewArray(Guest& g, uint32_t bytes) { return g.Call(sub_8258C0C0, bytes); }  // operator new[]
+int32_t RequestError(Guest& g) { return int32_t(threads::SystemOverlappedExtendedError(g, At<OverlappedRecord>(Words::kRequest))); }
+void DeleteArray(Guest& g, uint32_t block) {
+  memory::OperatorDeleteArray(g, block);
+}  // operator delete[]
+uint32_t NewArray(Guest& g, uint32_t bytes) {
+  return memory::OperatorNewArray(g, bytes);
+}  // operator new[]
 
 // The board read freed.
 void FreeBoard(Guest& g) {
@@ -104,8 +117,8 @@ void CloseSession(Guest& g) {
   if (Global(Words::kSession) == kNoSession) {
     return;
   }
-  g.Call(sub_8255BEB8, uint32_t(Global(Words::kSession)), 0u);  // Xbox Live: XSessionDelete
-  g.Call(sub_82292860, uint32_t(Global(Words::kSession)));      // CloseHandle
+  sbx::online::SessionDelete(g, uint32_t(Global(Words::kSession)), 0u);  // Xbox Live: XSessionDelete
+  game::files::CloseAnyHandle(g, uint32_t(Global(Words::kSession)));      // CloseHandle
   Global(Words::kSession) = kNoSession;
 }
 
@@ -142,7 +155,7 @@ bool DownloadGhost(Guest& g, OnlineMatch* match, uint64_t user_id, uint32_t byte
   StackFrame frame(g.ctx, 144);
   const bool built = BuildServerPath(g, match, frame, [&](uint32_t board, uint32_t path, uint32_t length) {
     // Xbox Live: XStorageBuildServerPathByXuid
-    return g.Call(sub_8255CE28, user_id, kPerTitleStorage, board, 4u, 0u, path, length);
+    return sbx::online::StorageBuildServerPath(g, user_id, kPerTitleStorage, board, 4u, 0u, path, length);
   });
   if (!built) {
     return false;
@@ -153,8 +166,8 @@ bool DownloadGhost(Guest& g, OnlineMatch* match, uint64_t user_id, uint32_t byte
     std::memset(match->ghost_header, 0, sizeof(match->ghost_header));
   }
   // Xbox Live: XStorageDownloadToMemory
-  const uint32_t result = g.Call(sub_8255C740, Player(), uint32_t(match->server_path), bytes, buffer, 20u,
-                                 &match->downloaded_bytes, Words::kRequest);
+  const uint32_t result = sbx::online::offline::TransferStorage(g, false, uint32_t(match->server_path),
+                                                                At<OverlappedRecord>(Words::kRequest));
   return result == OverlappedRecord::kPending;
 }
 
@@ -166,8 +179,9 @@ void ReadSessionStats(Guest& g, OnlineMatch* match, uint32_t frame_bytes, uint32
   LeaderboardSetUpSpec();
   *At<u32_be>(frame.Local(kSize)) = 0;
   // Xbox Live: XUserReadStats, for the results' size.
-  if (g.Call(sub_82292B00, 0u, uint32_t(Global(Words::kSessionUsers)), Words::kSessionUserIds, 1u,
-             Words::kStatsSpec, frame.Local(kSize), 0u, 0u) != kInsufficientBuffer) {
+  if (sbx::online::UserReadStats(g, 0u, uint32_t(Global(Words::kSessionUsers)),
+                                 Words::kSessionUserIds, 1u, Words::kStatsSpec, frame.Local(kSize),
+                                 0u, 0u) != kInsufficientBuffer) {
     SetNetState(g, OnlineState::kRankingDone);
     return;
   }
@@ -175,8 +189,9 @@ void ReadSessionStats(Guest& g, OnlineMatch* match, uint32_t frame_bytes, uint32
   Global(Words::kLeaderboard) = results;
   ClearRequest();
   // Xbox Live: XUserReadStats
-  if (g.Call(sub_82292B00, 0u, uint32_t(Global(Words::kSessionUsers)), Words::kSessionUserIds, 1u,
-             Words::kStatsSpec, frame.Local(kSize), results, Words::kRequest) != OverlappedRecord::kPending) {
+  if (sbx::online::UserReadStats(g, 0u, uint32_t(Global(Words::kSessionUsers)),
+                                 Words::kSessionUserIds, 1u, Words::kStatsSpec, frame.Local(kSize),
+                                 results, Words::kRequest) != OverlappedRecord::kPending) {
     SetNetState(g, OnlineState::kRankingDone);
   }
   match->session_step = step;
@@ -190,9 +205,10 @@ void ReadSessionStats(Guest& g, OnlineMatch* match, uint32_t frame_bytes, uint32
 void CreateSession(Guest& g, OnlineMatch* match) {
   const uint32_t player = Player();
   ClearRequest();
-  g.Call(sub_822929B0, player, kGameTypeContext, kGameTypeRanked);  // Xbox Live: XUserSetContext
-  if (g.Call(sub_8255BC88, kCreateUsesStats, player, 1u, 0u, Words::kSessionNonce, Words::kSessionInfo,
-             Words::kRequest, Words::kSession) != OverlappedRecord::kPending) {  // Xbox Live: XSessionCreate
+  game::xapi::SetUserContext(g, player, kGameTypeContext, kGameTypeRanked);  // Xbox Live: XUserSetContext
+  if (sbx::online::SessionCreate(g, kCreateUsesStats, player, 1u, 0u, Words::kSessionNonce,
+                                 Words::kSessionInfo, Words::kRequest,
+                                 Words::kSession) != OverlappedRecord::kPending) {  // Xbox Live: XSessionCreate
     SetNetState(g, OnlineState::kRankingDone);
   }
   match->session_step = OnlineMatch::kCreate;
@@ -211,8 +227,8 @@ void JoinSession(Guest& g, OnlineMatch* match) {
   *At<guest::be<uint64_t>>(Words::kSessionUserIds + 8 * index) =
       uint64_t(*At<guest::be<uint64_t>>(UserIdAddress(player)));
   ClearRequest();
-  if (g.Call(sub_8255C010, uint32_t(Global(Words::kSession)), 1u, Words::kSessionUserIds, match->join_private,
-             Words::kRequest) != OverlappedRecord::kPending) {
+  // XSessionJoinRemote (the session, the ids and slots not read)
+  if (sbx::online::offline::UpdateSession(g, At<OverlappedRecord>(Words::kRequest)) != OverlappedRecord::kPending) {
     SetNetState(g, OnlineState::kRankingDone);
   }
   match->session_step = OnlineMatch::kJoin;
@@ -221,7 +237,7 @@ void JoinSession(Guest& g, OnlineMatch* match) {
 // OnlineMatch::StartSession (sub_8228ECD0): Xbox Live: XSessionStart.
 void StartSession(Guest& g, OnlineMatch* match) {
   ClearRequest();
-  if (g.Call(sub_8255C2E0, uint32_t(Global(Words::kSession)), 0u, Words::kRequest) !=
+  if (sbx::online::SessionStart(g, uint32_t(Global(Words::kSession)), 0u, Words::kRequest) !=
       OverlappedRecord::kPending) {
     SetNetState(g, OnlineState::kRankingDone);
   }
@@ -239,7 +255,8 @@ void EndSession(Guest& g, OnlineMatch* match) {
   }
   match->session_step = OnlineMatch::kEnd;
   ClearRequest();
-  if (g.Call(sub_8255C378, uint32_t(Global(Words::kSession)), Words::kRequest) != OverlappedRecord::kPending) {
+  if (sbx::online::offline::UpdateSession(g, At<OverlappedRecord>(Words::kRequest)) !=
+      OverlappedRecord::kPending) {  // XSessionEnd
     match->session_step = OnlineMatch::kClosed;
   }
 }
@@ -253,8 +270,8 @@ void LeaveSession(Guest& g, OnlineMatch* match) {
   }
   match->session_step = OnlineMatch::kLeave;
   ClearRequest();
-  if (g.Call(sub_8255C160, uint32_t(Global(Words::kSession)), uint32_t(Global(Words::kSessionUsers)),
-             Words::kSessionUserIds, Words::kRequest) != OverlappedRecord::kPending) {
+  // XSessionLeaveRemote (the session and ids not read)
+  if (sbx::online::offline::LeaveSession(g, At<OverlappedRecord>(Words::kRequest)) != OverlappedRecord::kPending) {
     match->session_step = OnlineMatch::kClosed;
   }
 }
@@ -267,7 +284,8 @@ void DeleteSession(Guest& g, OnlineMatch* match) {
   }
   match->session_step = OnlineMatch::kDelete;
   ClearRequest();
-  if (g.Call(sub_8255BEB8, uint32_t(Global(Words::kSession)), Words::kRequest) != OverlappedRecord::kPending) {
+  if (sbx::online::SessionDelete(g, uint32_t(Global(Words::kSession)),
+                                 Words::kRequest) != OverlappedRecord::kPending) {
     match->session_step = OnlineMatch::kClosed;
   }
 }
@@ -313,8 +331,12 @@ void WriteStats(Guest& g, OnlineMatch* match, bool first) {
   }
   if (match->written_users < Global(Words::kSessionUsers)) {
     ClearRequest();
-    if (g.Call(sub_8255C520, uint32_t(Global(Words::kSession)), SessionUserId(match->written_users), 1u,
-               &match->write_board, Words::kRequest) != OverlappedRecord::kPending) {  // Xbox Live: XSessionWriteStats
+    // Xbox Live: XSessionWriteStats of the board's view (write_board, its
+    // property count and properties).
+    if (sbx::online::SessionWriteStats(g, uint32_t(Global(Words::kSession)),
+                                       SessionUserId(match->written_users), 1u,
+                                       AddressOf(&match->write_board), Words::kRequest) !=
+        OverlappedRecord::kPending) {
       SetNetState(g, OnlineState::kRankingDone);
     }
     match->written_users = match->written_users + 1;
@@ -339,20 +361,28 @@ bool UploadGhost(Guest& g, OnlineMatch* match) {
     return false;
   }
   bool started = false;
-  if (upload != 3) {
+  // An unranked run (an addon car, a cut car with unlock_cut_cars off, a
+  // gameplay mod) uploads no ghost: the session goes on as after a failed upload.
+  const launcher::cars::Ranked ranked = launcher::cars::RankedRun(
+      int32_t(uint32_t(match->car_id)), hooks::CutCars_Unlocked(), packages::GameplayBaseline());
+  if (upload != 3 && ranked != launcher::cars::Ranked::kYes) {
+    SBX_LOG_INFO("online: no ghost upload: {}", launcher::cars::RankedReason(ranked));
+  } else if (upload != 3) {
     StackFrame frame(g.ctx, 144);
     const uint32_t player = Player();
     const bool built = BuildServerPath(g, match, frame, [&](uint32_t board, uint32_t path, uint32_t length) {
-      // Xbox Live: XStorageBuildServerPath
-      return g.Call(sub_8255CD70, player, kPerTitleStorage, board, 4u, Words::kGhostItemName, path, length);
+      // Xbox Live: XStorageBuildServerPath (of the player's own)
+      return sbx::online::StorageBuildServerPath(g, uint64_t(*At<guest::be<uint64_t>>(UserIdAddress(player))),
+                                                 kPerTitleStorage, board, 4u, 0u, path, length);
     });
     if (!built) {
       return false;
     }
     ClearRequest();
-    g.Call(sub_821A4BF0, Words::kUploadGhost, uint32_t(Global(kReplay)));  // Replay::CopyFrom
-    started = g.Call(sub_8255CA20, player, uint32_t(match->server_path), OnlineMatch::kGhostBytes,
-                     Words::kUploadGhost, Words::kRequest) == OverlappedRecord::kPending;
+    ReplayCopyFrom(g, At<Replay>(Words::kUploadGhost), At<Replay>(uint32_t(Global(kReplay))));
+    started = sbx::online::offline::TransferStorage(g, true, uint32_t(match->server_path),
+                                                    At<OverlappedRecord>(Words::kRequest)) ==
+              OverlappedRecord::kPending;  // XStorageUploadFromMemory
   }
   match->session_step = OnlineMatch::kUpload;
   return started;
@@ -418,7 +448,7 @@ void StepSessionEnd(Guest& g, OnlineMatch* match) {
       DeleteSession(g, match);
       break;
     case OnlineMatch::kDelete:
-      g.Call(sub_82292860, uint32_t(Global(Words::kSession)));  // CloseHandle
+      game::files::CloseAnyHandle(g, uint32_t(Global(Words::kSession)));  // CloseHandle
       Global(Words::kSession) = kNoSession;
       match->session_step = OnlineMatch::kClosed;
       break;
@@ -624,7 +654,7 @@ void OnlineMatchReset(Guest& g) {
   StackFrame frame(g.ctx, 112);
   Match()->user_id = uint64_t(*At<guest::be<uint64_t>>(UserIdAddress(Player())));
   // MultiByteToWideChar (sub_82294168) of the profile name.
-  g.Call(sub_82294168, 0u, 0u, UserNameAddress(Player()), -1, Match()->profile_name, 256u, 0u, 0u);
+  game::xapi::WideCharToMultiByte(g, 0u, UserNameAddress(Player()), -1, AddressOf(Match()->profile_name), 256u, nullptr);
   Match()->region = int32_t(Global(kLocalRegion));
 }
 
@@ -649,12 +679,12 @@ void OnlineMatchInit(Guest& g, OnlineMatch* match) {
   match->unknown_240 = 0;
   match->read_by_user = 1;
   match->server_path = 0;
-  g.Call(sub_82293CF8, match->profile_name, 0u, 256u);  // memset (the system library's)
+  game::xapi::FillMemory(AddressOf(match->profile_name), 0u, 256u);  // memset (the system library's)
 }
 
 void OnlineMatchRelease(Guest& g, OnlineMatch* match) {
   if (match->server_path != 0) {
-    g.Call(sub_8258C868, uint32_t(match->server_path));  // operator delete
+    memory::OperatorDelete(g, uint32_t(match->server_path));  // operator delete
     match->server_path = 0;
   }
   FreeBoard(g);
@@ -665,7 +695,7 @@ void OnlineMatchMake(Guest& g) {
   if (Global(Words::kMatch) != 0) {
     return;
   }
-  const uint32_t match = g.Call(sub_82292DD8, 0u, kMatchBytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
+  const uint32_t match = memory::AllocateVirtual(g, 0u, kMatchBytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
   Global(Words::kMatch) = match;
   OnlineMatchInit(g, reinterpret_cast<OnlineMatch*>(guest::Host(match)));
 }
@@ -676,7 +706,7 @@ void OnlineMatchFree(Guest& g) {
     return;
   }
   OnlineMatchRelease(g, Match());
-  g.Call(sub_82292D70, uint32_t(Global(Words::kMatch)), 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, uint32_t(Global(Words::kMatch)), 0u, kMemRelease);  // VirtualFree
   Global(Words::kMatch) = 0;
 }
 
@@ -698,7 +728,7 @@ void LeaderboardReadBoard(Guest& g, OnlineMatch* match, int32_t first_rank, uint
   constexpr uint32_t kHandle = 84;
   constexpr uint32_t kFailed = 4;
   StackFrame frame(g.ctx, 144);
-  if (g.Call(sub_82292A68, Player()) != kSignedInOnline) {  // Xbox Live: XUserGetSigninState
+  if (sbx::online::UserSigninState(g, Player()) != kSignedInOnline) {  // Xbox Live: XUserGetSigninState
     match->status = kFailed;
   }
   FreeBoard(g);
@@ -706,12 +736,14 @@ void LeaderboardReadBoard(Guest& g, OnlineMatch* match, int32_t first_rank, uint
   uint32_t result;
   if (first_rank != 0) {
     // Xbox Live: XUserCreateStatsEnumeratorByRank
-    result = g.Call(sub_82292BE8, 0u, uint32_t(first_rank), kRowsRead, 1u, Words::kStatsSpec, frame.Local(kSize),
-                    frame.Local(kHandle));
+    result = sbx::online::UserCreateStatsEnumeratorByRank(g, 0u, uint32_t(first_rank), kRowsRead, 1u,
+                                                          Words::kStatsSpec, frame.Local(kSize),
+                                                          frame.Local(kHandle));
   } else {
     // Xbox Live: XUserCreateStatsEnumeratorByXuid
-    result = g.Call(sub_82292C48, 0u, user_id, kRowsRead, 1u, Words::kStatsSpec, frame.Local(kSize),
-                    frame.Local(kHandle));
+    result = sbx::online::UserCreateStatsEnumeratorByXuid(g, 0u, user_id, kRowsRead, 1u,
+                                                          Words::kStatsSpec, frame.Local(kSize),
+                                                          frame.Local(kHandle));
   }
   if (result != 0) {
     match->status = kFailed;
@@ -721,8 +753,9 @@ void LeaderboardReadBoard(Guest& g, OnlineMatch* match, int32_t first_rank, uint
   Global(Words::kLeaderboard) = results;
   ClearRequest();
   // Xbox Live: XEnumerate
-  if (g.Call(sub_82293778, uint32_t(*At<u32_be>(frame.Local(kHandle))), results,
-             uint32_t(*At<u32_be>(frame.Local(kSize))), 0u, Words::kRequest) != OverlappedRecord::kPending) {
+  if (sbx::online::Enumerate(g, uint32_t(*At<u32_be>(frame.Local(kHandle))), results,
+                             uint32_t(*At<u32_be>(frame.Local(kSize))), 0u,
+                             Words::kRequest) != OverlappedRecord::kPending) {
     match->status = kFailed;
     return;
   }
@@ -777,7 +810,7 @@ void LeaderboardShowCard(Guest& g, uint32_t row) {
     return;
   }
   // Xbox Live: XShowGamerCardUI
-  g.Call(sub_82292D10, player, uint64_t(RowOf(Board(), row)->user_id));
+  system_library::ShowProfileCard(player, uint64_t(RowOf(Board(), row)->user_id));
 }
 
 }  // namespace game
@@ -789,193 +822,193 @@ game::OnlineMatch* MatchAt(uint32_t address) { return reinterpret_cast<game::Onl
 }  // namespace
 
 // OnlineMatch::Region: returns r3.
-extern "C" REX_FUNC(sub_8228E830) {
+extern "C" GUEST_FUNC(sub_8228E830) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228E830)
   ctx.r3.s64 = game::OnlineMatchRegion();
 }
 
 // Leaderboard::Rank: returns r3.
-extern "C" REX_FUNC(sub_8228E860) {
+extern "C" GUEST_FUNC(sub_8228E860) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228E860)
   ctx.r3.s64 = game::LeaderboardRank();
 }
 
 // OnlineMatch::Reset: returns 1.
-extern "C" REX_FUNC(sub_8228E8D8) {
+extern "C" GUEST_FUNC(sub_8228E8D8) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228E8D8)
   game::OnlineMatchReset(g);
   ctx.r3.u64 = 1;
 }
 
 // OnlineMatch::Init: r3 the match.
-extern "C" REX_FUNC(sub_8228E978) {
+extern "C" GUEST_FUNC(sub_8228E978) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228E978)
   game::OnlineMatchInit(g, MatchAt(ctx.r3.u32));
 }
 
 // OnlineMatch::Release: r3 the match.
-extern "C" REX_FUNC(sub_8228EA20) {
+extern "C" GUEST_FUNC(sub_8228EA20) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EA20)
   game::OnlineMatchRelease(g, MatchAt(ctx.r3.u32));
 }
 
 // SystemRequest::Answer's steps for net states 0, 4109, 4110 and 4111: debug
 // lines only (compiled out in the game).
-extern "C" REX_FUNC(sub_8228EA80) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EA80) }
-extern "C" REX_FUNC(sub_8228EFF8) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EFF8) }
-extern "C" REX_FUNC(sub_8228F0D8) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F0D8) }
-extern "C" REX_FUNC(sub_8228F2D0) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F2D0) }
+extern "C" GUEST_FUNC(sub_8228EA80) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EA80) }
+extern "C" GUEST_FUNC(sub_8228EFF8) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EFF8) }
+extern "C" GUEST_FUNC(sub_8228F0D8) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F0D8) }
+extern "C" GUEST_FUNC(sub_8228F2D0) { SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F2D0) }
 
 // SystemRequest::Check's 4113: r3 the match.
-extern "C" REX_FUNC(sub_8228EB10) {
+extern "C" GUEST_FUNC(sub_8228EB10) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EB10)
   game::OnlineRequestCheckLeft(g, MatchAt(ctx.r3.u32));
 }
 
 // The session steps: r3 the match.
-extern "C" REX_FUNC(sub_8228EB68) {
+extern "C" GUEST_FUNC(sub_8228EB68) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EB68)
   guest::StackFrame frame(ctx, 112);
   game::CreateSession(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8228EC08) {
+extern "C" GUEST_FUNC(sub_8228EC08) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EC08)
   guest::StackFrame frame(ctx, 128);
   game::JoinSession(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8228ECD0) {
+extern "C" GUEST_FUNC(sub_8228ECD0) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228ECD0)
   guest::StackFrame frame(ctx, 112);
   game::StartSession(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8228ED50) {
+extern "C" GUEST_FUNC(sub_8228ED50) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228ED50)
   guest::StackFrame frame(ctx, 112);
   game::EndSession(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8228EDF0) {
+extern "C" GUEST_FUNC(sub_8228EDF0) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EDF0)
   guest::StackFrame frame(ctx, 112);
   game::LeaveSession(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8228EE80) {
+extern "C" GUEST_FUNC(sub_8228EE80) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EE80)
   guest::StackFrame frame(ctx, 112);
   game::DeleteSession(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8228FDE8) {
+extern "C" GUEST_FUNC(sub_8228FDE8) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FDE8)
   game::ReadStats(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82290148) {
+extern "C" GUEST_FUNC(sub_82290148) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_82290148)
   game::ReadStatsAfter(g, MatchAt(ctx.r3.u32));
 }
 // WriteStats: r3 the match, r4 set it up (first).
-extern "C" REX_FUNC(sub_8228FEC8) {
+extern "C" GUEST_FUNC(sub_8228FEC8) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FEC8)
   guest::StackFrame frame(ctx, 112);
   game::WriteStats(g, MatchAt(ctx.r3.u32), ctx.r4.s32 != 0);
 }
 // UploadGhost: returns r3.
-extern "C" REX_FUNC(sub_822903D8) {
+extern "C" GUEST_FUNC(sub_822903D8) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_822903D8)
   ctx.r3.u64 = game::UploadGhost(g, MatchAt(ctx.r3.u32)) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82290248) {
+extern "C" GUEST_FUNC(sub_82290248) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_82290248)
   guest::StackFrame frame(ctx, 96);
   game::StepSession(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82290540) {
+extern "C" GUEST_FUNC(sub_82290540) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_82290540)
   guest::StackFrame frame(ctx, 112);
   game::StepSessionEnd(g, MatchAt(ctx.r3.u32));
 }
 
 // SystemRequest::Check's steps: r3 the match.
-extern "C" REX_FUNC(sub_8228FCD8) {
+extern "C" GUEST_FUNC(sub_8228FCD8) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FCD8)
   game::OnlineRequestCheckIdle(g, MatchAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8228FD88) {
+extern "C" GUEST_FUNC(sub_8228FD88) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FD88)
   game::OnlineRequestCheckBoardRead(g, MatchAt(ctx.r3.u32));
 }
 // Returns 0.
-extern "C" REX_FUNC(sub_82290360) {
+extern "C" GUEST_FUNC(sub_82290360) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_82290360)
   game::OnlineRequestCheckSession(g, MatchAt(ctx.r3.u32));
   ctx.r3.u64 = 0;
 }
-extern "C" REX_FUNC(sub_82290638) {
+extern "C" GUEST_FUNC(sub_82290638) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_82290638)
   game::OnlineRequestCheckRanking(g, MatchAt(ctx.r3.u32));
 }
 // Returns 0, or the request's error (negative).
-extern "C" REX_FUNC(sub_8228EF00) {
+extern "C" GUEST_FUNC(sub_8228EF00) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228EF00)
   ctx.r3.s64 = game::OnlineRequestCheckReadBoard(g, MatchAt(ctx.r3.u32));
 }
 // SystemRequest::Answer's 4112: r3 the match; returns 0.
-extern "C" REX_FUNC(sub_8228F3D0) {
+extern "C" GUEST_FUNC(sub_8228F3D0) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F3D0)
   game::OnlineRequestAnswerReadBoard(g, MatchAt(ctx.r3.u32));
   ctx.r3.u64 = 0;
 }
 
 // Leaderboard::GhostDownloaded: r3 the match; returns r3.
-extern "C" REX_FUNC(sub_8228F6E8) {
+extern "C" GUEST_FUNC(sub_8228F6E8) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F6E8)
   ctx.r3.u64 = game::LeaderboardGhostDownloaded(g, MatchAt(ctx.r3.u32)) ? 1 : 0;
 }
 
 // OnlineRequest::Done: returns r3.
-extern "C" REX_FUNC(sub_8228F768) {
+extern "C" GUEST_FUNC(sub_8228F768) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F768)
   ctx.r3.u64 = game::OnlineRequestDone() ? 1 : 0;
 }
 
 // The ghost downloads: r3 the match, r4 the player's online id; return r3.
-extern "C" REX_FUNC(sub_8228F788) {
+extern "C" GUEST_FUNC(sub_8228F788) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F788)
   ctx.r3.u64 = game::LeaderboardDownloadGhostHeader(g, MatchAt(ctx.r3.u32), ctx.r4.u64) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_8228F8C0) {
+extern "C" GUEST_FUNC(sub_8228F8C0) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F8C0)
   ctx.r3.u64 = game::LeaderboardDownloadGhost(g, MatchAt(ctx.r3.u32), ctx.r4.u64) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8228F9E8) {
+extern "C" GUEST_FUNC(sub_8228F9E8) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228F9E8)
   game::LeaderboardSetUpSpec();
 }
 
-extern "C" REX_FUNC(sub_8228FA58) {
+extern "C" GUEST_FUNC(sub_8228FA58) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FA58)
   game::OnlineMatchMake(g);
 }
 
-extern "C" REX_FUNC(sub_8228FAB0) {
+extern "C" GUEST_FUNC(sub_8228FAB0) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FAB0)
   game::OnlineMatchFree(g);
 }
 
 // Leaderboard::ShowCard: r3 the row.
-extern "C" REX_FUNC(sub_8228FB08) {
+extern "C" GUEST_FUNC(sub_8228FB08) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FB08)
   game::LeaderboardShowCard(g, ctx.r3.u32);
 }
 
 // Network::SetLiveState: r3 the state.
-extern "C" REX_FUNC(sub_8228FB50) {
+extern "C" GUEST_FUNC(sub_8228FB50) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_8228FB50)
   game::OnlineSetState(g, ctx.r3.u32);
 }
 
 // Leaderboard::Read: r3 the match, r4 the first rank (0: around the player),
 // r5 the player's online id.
-extern "C" REX_FUNC(sub_82290050) {
+extern "C" GUEST_FUNC(sub_82290050) {
   SBX_ONLINE_REQUESTS_FALLBACK(sub_82290050)
   game::LeaderboardReadBoard(g, MatchAt(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u64);
 }

@@ -1,4 +1,4 @@
-// Native post effect objects (--native_post_effects): the effects' render
+// Native post effect objects: the effects' render
 // textures, constructors, destructors and settings, the glare and star
 // definitions, and the race's effect table (create, destroy, the per-frame
 // flags), the effects' command recording helpers (the states, targets,
@@ -7,23 +7,27 @@
 // (--bloom, camera cuts) and calls them here.
 
 #include "base/float_convert.h"
+#include "game/post_effect_objects.h"
 #include "base/settings.h"
 #include "game/command_list.h"
 #include "game/c_runtime.h"
 #include "game/math.h"
 #include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/model.h"
 #include "game/race_camera.h"
 #include "game/render_services.h"
+#include "game/scene_target.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "game/video_output.h"
+#include "renderer/buffers.h"
+#include "renderer/device_resources.h"
+#include "renderer/resource_hooks.h"
 
 #include <bit>
 #include <cmath>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_post_effects, true, "Overrides", "Scene",
-                 "Post effects: render textures, set-ups, settings, the race's effect table.");
 
 namespace {
 
@@ -263,7 +267,6 @@ struct StarEntry {
 };
 GUEST_SIZE(StarEntry, 28);
 
-bool On() { return SBX_GET(native_post_effects); }
 
 u32_be& Word(uint32_t address) { return *At<u32_be>(address); }
 u32_be* Effects() { return At<u32_be>(kEffects); }
@@ -282,14 +285,14 @@ void ReleaseRenderTexture(Guest& g, RenderTexture* texture) {
   if (texture->references != 0) {
     return;
   }
-  g.Call(sub_82294010, uint32_t(texture->memory));  // XPhysicalFree
-  g.Call(sub_8258C868, uint32_t(texture->header));  // operator delete
+  game::memory::FreePhysical(uint32_t(texture->memory));  // XPhysicalFree
+  game::memory::OperatorDelete(g, uint32_t(texture->header));  // operator delete
   texture->memory = 0;
   texture->header = 0;
 }
 
 // RenderTexture::Create (sub_82131C90): the header set up
-// (XGSetTextureHeader, sub_82354A58, its last arguments on the frame) and
+// (XGSetTextureHeader) and
 // physical memory for it; whether it got the memory.
 bool CreateRenderTexture(Guest& g, RenderTexture* texture, uint32_t format, uint32_t width,
                          uint32_t height, uint32_t index, uint32_t unknown_12, uint32_t unknown_16) {
@@ -300,22 +303,17 @@ bool CreateRenderTexture(Guest& g, RenderTexture* texture, uint32_t format, uint
   texture->unknown_16 = unknown_16;
   texture->width = width;
   texture->height = height;
-  const uint32_t header = g.Call(sub_8258C000, 52u);  // operator new
-  // The stack arguments: the pitch (0) and the header, then two zero words.
-  *At<u32_be>(frame.Local(92)) = header;
-  *At<u32_be>(frame.Local(108)) = 0;
-  *At<u32_be>(frame.Local(100)) = 0;
-  *At<u32_be>(frame.Local(84)) = 0;
+  const uint32_t header = game::memory::OperatorNew(g, 52u);  // operator new
   texture->header = header;
-  const uint32_t size =
-      g.Call(sub_82354A58, uint32_t(texture->width), uint32_t(texture->height), 1u, 0u,
-             uint32_t(texture->format), 0u, 0u, 0u);
-  const uint32_t memory = g.Call(sub_82293F10, size, -1, 0u, 1028u);  // XPhysicalAlloc (any address)
+  const uint32_t size = renderer::device::SetTextureHeader(
+      g, uint32_t(texture->width), uint32_t(texture->height), 1u, 0u, uint32_t(texture->format), 0u,
+      0u, 0u, 0u, header, 0u, 0u);
+  const uint32_t memory = game::memory::AllocatePhysical(g, size, -1, 0u, 1028u);  // XPhysicalAlloc (any address)
   texture->memory = memory;
   if (memory == 0) {
     return false;
   }
-  g.Call(sub_82354B30, uint32_t(texture->header), memory);  // Resource::Relocate
+  game::RelocateResource(g, At<game::GpuResource>(uint32_t(texture->header)), memory);  // Resource::Relocate
   return true;
 }
 
@@ -341,7 +339,8 @@ RenderTexture* AcquireRenderTexture(Guest& g, uint32_t index, uint32_t format, u
     }
   }
   if (own) {
-    texture = At<RenderTexture>(g.Call(sub_8258C000, uint32_t(sizeof(RenderTexture))));  // operator new
+    texture = At<RenderTexture>(
+        game::memory::OperatorNew(g, uint32_t(sizeof(RenderTexture))));  // operator new
     if (texture != nullptr) {
       texture->references = 0;
       texture->header = 0;
@@ -360,7 +359,7 @@ void ReleaseTexture(Guest& g, u32_be* slot) {
   ReleaseRenderTexture(g, texture);
   texture = At<RenderTexture>(*slot);
   if (texture->index == kOwnTexture) {
-    g.Call(sub_8258C868, texture);  // operator delete
+    game::memory::OperatorDelete(g, texture);  // operator delete
     *slot = 0;
   }
 }
@@ -378,10 +377,10 @@ uint32_t DeviceOutput(Guest& g) {
 void ReleaseTarget(Guest& g, u32_be* slot) {
   StackFrame frame(g.ctx, 112);
   u32_be* device = At<u32_be>(frame.Local(80));
-  *device = g.Call(sub_82573468, DeviceOutput(g));
-  g.Call(sub_822A3DB8, uint32_t(*slot));
+  *device = game::VideoOutputLockDevice(g, At<game::DisplaySettings>(DeviceOutput(g)));
+  renderer::device::Release(g, At<renderer::device::ResourceHeader>(uint32_t(*slot)));
   *slot = 0;
-  g.Call(sub_825734A8, DeviceOutput(g), device);
+  game::VideoOutputUnlockDevice(g, At<game::DisplaySettings>(DeviceOutput(g)), device);
 }
 
 // Device::CreateSurface (sub_822A3410) with parameters on the frame at
@@ -395,7 +394,7 @@ uint32_t CreateSurface(Guest& g, StackFrame& frame, uint32_t parameters, uint32_
   if (tiled) {
     at->edram_tile = Word(kGlareSurfaceTile);
   }
-  return g.Call(sub_822A3410, width, height, format, 0u, at);
+  return renderer::device::CreateSurface(g, width, height, format, 0u, AddressOf(at));
 }
 
 // --- Construction ---
@@ -404,7 +403,7 @@ uint32_t CreateSurface(Guest& g, StackFrame& frame, uint32_t parameters, uint32_
 // (memcpy), the flags set.
 void ConstructBase(Guest& g, PostEffect* effect, const PostEffectDesc* desc, uint32_t vtable) {
   effect->vtable = kPostEffectVtable;
-  g.Call(sub_8258CB90, &effect->desc, desc, uint32_t(sizeof(PostEffectDesc)));  // memcpy
+  renderer::Memcpy(g, AddressOf(&effect->desc), AddressOf(desc), uint32_t(sizeof(PostEffectDesc)));  // memcpy
   effect->reset = 1;
   effect->no_history = 0;
   effect->updated = 0;
@@ -453,10 +452,10 @@ void ConstructBlurEffect(Guest& g, BlurEffect* effect, const PostEffectDesc* des
   // One parameters record for the three.
   effect->surfaces[0] =
       CreateSurface(g, frame, 80, base->desc.width / 2, base->desc.height / 2, kSurfaceFormat, true);
-  effect->surfaces[1] = g.Call(sub_822A3410, base->desc.width / 4, base->desc.height / 4,
-                               kSurfaceFormat, 0u, frame.Local(80));
-  effect->surfaces[2] = g.Call(sub_822A3410, base->desc.width / 8, base->desc.height / 8,
-                               kSurfaceFormat, 0u, frame.Local(80));
+  effect->surfaces[1] = renderer::device::CreateSurface(
+      g, base->desc.width / 4, base->desc.height / 4, kSurfaceFormat, 0u, frame.Local(80));
+  effect->surfaces[2] = renderer::device::CreateSurface(
+      g, base->desc.width / 8, base->desc.height / 8, kSurfaceFormat, 0u, frame.Local(80));
 }
 
 // ColorFilter::ColorFilter (sub_82133B20)
@@ -519,8 +518,8 @@ void ConstructMotionBlur(Guest& g, MotionBlur* blur, const PostEffectDesc* desc)
       (&identity[row].x)[column] = row == column ? 1.0f : 0.0f;
     }
   }
-  g.Call(sub_8258CB90, &blur->view_projection, identity, 64u);           // memcpy
-  g.Call(sub_8258CB90, &blur->previous_view_projection, identity, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(&blur->view_projection), AddressOf(identity), 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(&blur->previous_view_projection), AddressOf(identity), 64u);  // memcpy
   blur->textures[0] = Acquire(g, kOwnTexture, kMotionTextureFormat, base->desc.width / 2,
                               base->desc.height / 2);
   blur->textures[1] = Acquire(g, 1, kColorFormat, base->desc.width, base->desc.height,
@@ -622,12 +621,14 @@ void ConstructGlow(Guest& g, Glow* glow, const PostEffectDesc* desc) {
   glow->textures[14] = Acquire(g, 20, kColorFormat, base->desc.width / 4, base->desc.height / 4);
   glow->targets[0] =
       CreateSurface(g, frame, 80, base->desc.width / 4, base->desc.height / 4, kSurfaceFormat, true);
-  glow->targets[1] = g.Call(sub_822A3410, base->desc.width / 8, base->desc.height / 8, kSurfaceFormat,
-                            0u, frame.Local(80));
-  glow->targets[2] = g.Call(sub_822A3410, 64u, 64u, kFloatFormat, 0u, frame.Local(80));
-  glow->targets[3] = g.Call(sub_822A3410, 16u, 16u, kFloatFormat, 0u, frame.Local(80));
-  glow->targets[4] = g.Call(sub_822A3410, 4u, 4u, kFloatFormat, 0u, frame.Local(80));
-  glow->targets[5] = g.Call(sub_822A3410, 1u, 1u, kFloatFormat, 0u, frame.Local(80));
+  glow->targets[1] = renderer::device::CreateSurface(g, base->desc.width / 8, base->desc.height / 8,
+                                                     kSurfaceFormat, 0u, frame.Local(80));
+  glow->targets[2] =
+      renderer::device::CreateSurface(g, 64u, 64u, kFloatFormat, 0u, frame.Local(80));
+  glow->targets[3] =
+      renderer::device::CreateSurface(g, 16u, 16u, kFloatFormat, 0u, frame.Local(80));
+  glow->targets[4] = renderer::device::CreateSurface(g, 4u, 4u, kFloatFormat, 0u, frame.Local(80));
+  glow->targets[5] = renderer::device::CreateSurface(g, 1u, 1u, kFloatFormat, 0u, frame.Local(80));
 }
 
 // --- Destruction ---
@@ -687,7 +688,7 @@ void DestroyGlow(Guest& g, Glow* glow) {
 
 void DeleteIfFlagged(Guest& g, void* object, uint32_t flags) {
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, object);  // operator delete
+    game::memory::OperatorDelete(g, object);  // operator delete
   }
 }
 
@@ -702,13 +703,13 @@ void CreateEffect(Guest& g, uint32_t device, uint32_t index) {
   *held = device;
   const bool lock = device == 0;
   if (lock) {
-    *held = g.Call(sub_82573468, DeviceOutput(g));
+    *held = game::VideoOutputLockDevice(g, At<game::DisplaySettings>(DeviceOutput(g)));
   }
   const PostEffectDesc* desc = Element<PostEffectDesc>(kDescriptions, index);
   static constexpr uint32_t kSizes[6] = {8480, 8112, 8128, 8224, 8068, 8068};
   const uint32_t type = desc->type;
   if (type <= 5 && *Element<u32_be>(kEffects, index) == 0) {
-    const uint32_t object = g.Call(sub_8258C000, kSizes[type]);  // operator new
+    const uint32_t object = game::memory::OperatorNew(g, kSizes[type]);  // operator new
     if (object != 0) {
       switch (type) {
         case 0:
@@ -734,7 +735,7 @@ void CreateEffect(Guest& g, uint32_t device, uint32_t index) {
     *Element<u32_be>(kEffects, index) = object;
   }
   if (lock) {
-    g.Call(sub_825734A8, DeviceOutput(g), held);
+    game::VideoOutputUnlockDevice(g, At<game::DisplaySettings>(DeviceOutput(g)), held);
   }
 }
 
@@ -746,12 +747,12 @@ void InitBoot(Guest& g, uint32_t device) {
   *held = device;
   const bool lock = device == 0;
   if (lock) {
-    *held = g.Call(sub_82573468, DeviceOutput(g));
+    *held = game::VideoOutputLockDevice(g, At<game::DisplaySettings>(DeviceOutput(g)));
   }
-  Word(kBootTexture) = g.Call(sub_822A5F28, kBootTextureSource);
+  Word(kBootTexture) = renderer::device::CreateVertexDeclaration(g, kBootTextureSource);
   CreateEffect(g, *held, kBootEffect);
   if (lock) {
-    g.Call(sub_825734A8, DeviceOutput(g), held);
+    game::VideoOutputUnlockDevice(g, At<game::DisplaySettings>(DeviceOutput(g)), held);
   }
 }
 
@@ -1253,7 +1254,7 @@ void RecordBlurEffect(Guest& g, BlurEffect* blur) {
   draw->count = kThreeVertices;
   draw->argument = AddressOf(AddQuad(g, effect, effect->desc.width >> 1, effect->desc.height >> 1, false, shade));
   RecordResolve(g, effect, list, TextureAt(blur->textures[2])->header, 16, kResolveToSampler, false);
-  g.Call(sub_8209B178, list, 143u);  // SceneTarget::RecordBoundTargets
+  game::SceneTargetRecordBoundTargets(g, AddressOf(list), 143u);  // SceneTarget::RecordBoundTargets
   PutTextures(g, list, 2);
   PutTexture(g, list, 0, TextureAt(blur->textures[1])->header);
   PutTexture(g, list, 1, TextureAt(blur->textures[2])->header);
@@ -1340,9 +1341,11 @@ void GlowRecordStarPass(Guest& g, Glow* glow, uint32_t source, uint32_t taps, co
     }
   }
   PutCommand(g, list, 7, kTaps, 0x01010010);  // Pixel constants c0 on, 16 of them.
-  g.Call(sub_8258CB90, CommandListTake(g, list, kTaps), offsets, kTaps * uint32_t(sizeof(Vector)));  // memcpy
+  renderer::Memcpy(g, CommandListTake(g, list, kTaps), AddressOf(offsets),
+                   kTaps * uint32_t(sizeof(Vector)));  // memcpy
   PutCommand(g, list, 7, kTaps, 0x01011010);  // c16 on.
-  g.Call(sub_8258CB90, CommandListTake(g, list, kTaps), weights, kTaps * uint32_t(sizeof(Vector)));  // memcpy
+  renderer::Memcpy(g, CommandListTake(g, list, kTaps), AddressOf(weights),
+                   kTaps * uint32_t(sizeof(Vector)));  // memcpy
   PutTextures(g, list, 1);
   Command* texture = NextCommand(g, list);  // Its third word is left as it is.
   texture->command = 0;
@@ -1724,7 +1727,7 @@ void RecordGlow(Guest& g, Glow* glow) {
   }
 
   GlowRecordStars(g, glow);
-  g.Call(sub_8209B178, list, 143u);  // SceneTarget::RecordBoundTargets
+  game::SceneTargetRecordBoundTargets(g, AddressOf(list), 143u);  // SceneTarget::RecordBoundTargets
   PutCommand(g, list, 3, 1, 0);
   PutState(g, list, 0, kDefaultViewport);
   PutCommand(g, list, 2, 1, 0);
@@ -1745,16 +1748,12 @@ void RecordGlow(Guest& g, Glow* glow) {
 }  // namespace
 
 #define SBX_POST_EFFECTS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                    \
-  if (!On()) {                            \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   Guest g(ctx, base);
 
 // StarDef::Init: r3 the star, r4 the count, r5 the lines' word, f1 and f2
 // the lines' values, f4 and r10 its own; 0 in r3.
-extern "C" REX_FUNC(sub_8212D7E8) {
+extern "C" GUEST_FUNC(sub_8212D7E8) {
   SBX_POST_EFFECTS_FALLBACK(sub_8212D7E8)
   InitStar(At<StarDef>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.f1.f64, ctx.f2.f64, ctx.f4.f64,
            ctx.r10.u32);
@@ -1762,26 +1761,26 @@ extern "C" REX_FUNC(sub_8212D7E8) {
 }
 
 // GlareDef::Init: r3 the glare, r4 its index; 0 in r3.
-extern "C" REX_FUNC(sub_8212D9E0) {
+extern "C" GUEST_FUNC(sub_8212D9E0) {
   SBX_POST_EFFECTS_FALLBACK(sub_8212D9E0)
   InitGlare(At<GlareDef>(ctx.r3.u32), ctx.r4.u32);
   ctx.r3.u64 = 0;
 }
 
 // GlareDef::GlareDef
-extern "C" REX_FUNC(sub_8212DAC8) {
+extern "C" GUEST_FUNC(sub_8212DAC8) {
   SBX_POST_EFFECTS_FALLBACK(sub_8212DAC8)
   ConstructGlareDef(At<GlareDef>(ctx.r3.u32));
 }
 
 // RenderTexture::Release
-extern "C" REX_FUNC(sub_82131C30) {
+extern "C" GUEST_FUNC(sub_82131C30) {
   SBX_POST_EFFECTS_FALLBACK(sub_82131C30)
   ReleaseRenderTexture(g, At<RenderTexture>(ctx.r3.u32));
 }
 
 // RenderTexture::Create
-extern "C" REX_FUNC(sub_82131C90) {
+extern "C" GUEST_FUNC(sub_82131C90) {
   SBX_POST_EFFECTS_FALLBACK(sub_82131C90)
   ctx.r3.u64 = CreateRenderTexture(g, At<RenderTexture>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                                    ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32)
@@ -1790,57 +1789,48 @@ extern "C" REX_FUNC(sub_82131C90) {
 }
 
 // RenderTextures::Acquire
-extern "C" REX_FUNC(sub_82131D50) {
+extern "C" GUEST_FUNC(sub_82131D50) {
   SBX_POST_EFFECTS_FALLBACK(sub_82131D50)
   ctx.r3.u64 = AddressOf(AcquireRenderTexture(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
                                               ctx.r7.u32, ctx.r8.u32));
 }
 
 // RenderTextures::Release: r3 the slot.
-extern "C" REX_FUNC(sub_82131EB0) {
+extern "C" GUEST_FUNC(sub_82131EB0) {
   SBX_POST_EFFECTS_FALLBACK(sub_82131EB0)
   ReleaseTexture(g, At<u32_be>(ctx.r3.u32));
 }
 
 // PostEffects::MarkUpdated
-extern "C" REX_FUNC(sub_821324E0) {
+void game::PostEffectsMarkUpdated() { MarkUpdated(); }
+
+extern "C" GUEST_FUNC(sub_821324E0) {
   SBX_POST_EFFECTS_FALLBACK(sub_821324E0)
-  MarkUpdated();
+  game::PostEffectsMarkUpdated();
 }
 
 // PostEffects::ToggleNoHistory
-extern "C" REX_FUNC(sub_82132510) {
+void game::PostEffectsToggleNoHistory() { ToggleNoHistory(); }
+
+extern "C" GUEST_FUNC(sub_82132510) {
   SBX_POST_EFFECTS_FALLBACK(sub_82132510)
-  ToggleNoHistory();
+  game::PostEffectsToggleNoHistory();
 }
 
 // PostEffects::DestroyRace
-extern "C" REX_FUNC(sub_82132548) {
+void game::PostEffectsDestroyRace(Guest& g) { DestroyRace(g); }
+
+extern "C" GUEST_FUNC(sub_82132548) {
   SBX_POST_EFFECTS_FALLBACK(sub_82132548)
-  DestroyRace(g);
+  game::PostEffectsDestroyRace(g);
 }
 
-// PostEffects::Record and PostEffects::Get: r3 the effect's index for Get,
-// its address back. Called from src/debug/frame_state_diff.cpp's wrappers.
-void hooks::NativePostEffects_Record(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82132438(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  RecordEffects(g);
-}
+void game::PostEffectsRecord(Guest& g) { RecordEffects(g); }
 
-void hooks::NativePostEffects_Get(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_821325C0(ctx, base);
-    return;
-  }
-  ctx.r3.u64 = GetEffect(ctx.r3.u32);
-}
+uint32_t game::PostEffectsGet(uint32_t index) { return GetEffect(index); }
 
 // TextureEffect::TextureEffect: r4 the description; r3 the effect.
-extern "C" REX_FUNC(sub_821325E8) {
+extern "C" GUEST_FUNC(sub_821325E8) {
   SBX_POST_EFFECTS_FALLBACK(sub_821325E8)
   const uint32_t effect = ctx.r3.u32;
   ConstructTextureEffect(g, At<PostEffect>(effect), At<PostEffectDesc>(ctx.r4.u32));
@@ -1848,7 +1838,7 @@ extern "C" REX_FUNC(sub_821325E8) {
 }
 
 // TextureEffect's deleting destructor: r4 the flags; r3 the effect.
-extern "C" REX_FUNC(sub_82132688) {
+extern "C" GUEST_FUNC(sub_82132688) {
   SBX_POST_EFFECTS_FALLBACK(sub_82132688)
   PostEffect* effect = At<PostEffect>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
@@ -1858,7 +1848,7 @@ extern "C" REX_FUNC(sub_82132688) {
 }
 
 // PostEffect's deleting destructor: r4 the flags; r3 the effect.
-extern "C" REX_FUNC(sub_821326F0) {
+extern "C" GUEST_FUNC(sub_821326F0) {
   SBX_POST_EFFECTS_FALLBACK(sub_821326F0)
   PostEffect* effect = At<PostEffect>(ctx.r3.u32);
   effect->vtable = kPostEffectVtable;
@@ -1867,13 +1857,13 @@ extern "C" REX_FUNC(sub_821326F0) {
 }
 
 // PostEffect::ReleaseSurface: r3 the slot.
-extern "C" REX_FUNC(sub_82132738) {
+extern "C" GUEST_FUNC(sub_82132738) {
   SBX_POST_EFFECTS_FALLBACK(sub_82132738)
   ReleaseTarget(g, At<u32_be>(ctx.r3.u32));
 }
 
 // BlurEffect::BlurEffect: r4 the description; r3 the effect.
-extern "C" REX_FUNC(sub_82132EE8) {
+extern "C" GUEST_FUNC(sub_82132EE8) {
   SBX_POST_EFFECTS_FALLBACK(sub_82132EE8)
   const uint32_t effect = ctx.r3.u32;
   ConstructBlurEffect(g, At<BlurEffect>(effect), At<PostEffectDesc>(ctx.r4.u32));
@@ -1889,7 +1879,7 @@ struct FloatsAt8096 {
 };
 
 // SetFloats8096: f1 to f3 (the fourth 0).
-extern "C" REX_FUNC(sub_821330F0) {
+extern "C" GUEST_FUNC(sub_821330F0) {
   SBX_POST_EFFECTS_FALLBACK(sub_821330F0)
   FloatsAt8096* object = At<FloatsAt8096>(ctx.r3.u32);
   object->values[0] = float(ctx.f1.f64);
@@ -1899,7 +1889,7 @@ extern "C" REX_FUNC(sub_821330F0) {
 }
 
 // GetFloats8096: the first three into r4, r5 and r6.
-extern "C" REX_FUNC(sub_82133110) {
+extern "C" GUEST_FUNC(sub_82133110) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133110)
   FloatsAt8096* object = At<FloatsAt8096>(ctx.r3.u32);
   *At<f32_be>(ctx.r4.u32) = QuietNaN(object->values[0]);
@@ -1908,13 +1898,13 @@ extern "C" REX_FUNC(sub_82133110) {
 }
 
 // BlurEffect::~BlurEffect
-extern "C" REX_FUNC(sub_82133130) {
+extern "C" GUEST_FUNC(sub_82133130) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133130)
   DestroyBlurEffect(g, At<BlurEffect>(ctx.r3.u32));
 }
 
 // ColorFilter::ColorFilter: r4 the description; r3 the filter.
-extern "C" REX_FUNC(sub_82133B20) {
+extern "C" GUEST_FUNC(sub_82133B20) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133B20)
   const uint32_t effect = ctx.r3.u32;
   ConstructColorFilter(g, At<ColorFilter>(effect), At<PostEffectDesc>(ctx.r4.u32));
@@ -1922,17 +1912,17 @@ extern "C" REX_FUNC(sub_82133B20) {
 }
 
 // ColorFilter's word setters (r4).
-extern "C" REX_FUNC(sub_82133C00) {
+extern "C" GUEST_FUNC(sub_82133C00) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133C00)
   At<ColorFilter>(ctx.r3.u32)->unknown_8068 = ctx.r4.u32;
 }
-extern "C" REX_FUNC(sub_82133C08) {
+extern "C" GUEST_FUNC(sub_82133C08) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133C08)
   At<ColorFilter>(ctx.r3.u32)->unknown_8072 = ctx.r4.u32;
 }
 
 // ColorFilter::SetColor: f1 to f3 (the fourth 0).
-extern "C" REX_FUNC(sub_82133C10) {
+extern "C" GUEST_FUNC(sub_82133C10) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133C10)
   ColorFilter* filter = At<ColorFilter>(ctx.r3.u32);
   filter->color[0] = float(ctx.f1.f64);
@@ -1943,7 +1933,7 @@ extern "C" REX_FUNC(sub_82133C10) {
 
 // ColorFilter's settings setters (f1).
 #define SBX_COLOR_FILTER_SET(name, index)                         \
-  extern "C" REX_FUNC(name) {                                     \
+  extern "C" GUEST_FUNC(name) {                                   \
     SBX_POST_EFFECTS_FALLBACK(name)                               \
     At<ColorFilter>(ctx.r3.u32)->settings[index] = float(ctx.f1.f64); \
   }
@@ -1955,7 +1945,7 @@ SBX_COLOR_FILTER_SET(sub_82133C40, 2)
 #undef SBX_COLOR_FILTER_SET
 
 // ColorFilter::GetColor: into r4, r5 and r6.
-extern "C" REX_FUNC(sub_82133C48) {
+extern "C" GUEST_FUNC(sub_82133C48) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133C48)
   ColorFilter* filter = At<ColorFilter>(ctx.r3.u32);
   *At<f32_be>(ctx.r4.u32) = QuietNaN(filter->color[0]);
@@ -1964,13 +1954,13 @@ extern "C" REX_FUNC(sub_82133C48) {
 }
 
 // ColorFilter::~ColorFilter
-extern "C" REX_FUNC(sub_82133C80) {
+extern "C" GUEST_FUNC(sub_82133C80) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133C80)
   DestroyColorFilter(g, At<ColorFilter>(ctx.r3.u32));
 }
 
 // TargetFilter::TargetFilter: r4 the description; r3 the filter.
-extern "C" REX_FUNC(sub_82134580) {
+extern "C" GUEST_FUNC(sub_82134580) {
   SBX_POST_EFFECTS_FALLBACK(sub_82134580)
   const uint32_t effect = ctx.r3.u32;
   ConstructTargetFilter(g, At<PostEffect>(effect), At<PostEffectDesc>(ctx.r4.u32));
@@ -1978,7 +1968,7 @@ extern "C" REX_FUNC(sub_82134580) {
 }
 
 // MotionBlur::MotionBlur: r4 the description; r3 the effect.
-extern "C" REX_FUNC(sub_82134C08) {
+extern "C" GUEST_FUNC(sub_82134C08) {
   SBX_POST_EFFECTS_FALLBACK(sub_82134C08)
   const uint32_t effect = ctx.r3.u32;
   ConstructMotionBlur(g, At<MotionBlur>(effect), At<PostEffectDesc>(ctx.r4.u32));
@@ -1986,20 +1976,20 @@ extern "C" REX_FUNC(sub_82134C08) {
 }
 
 // MotionBlur::~MotionBlur
-extern "C" REX_FUNC(sub_82134E68) {
+extern "C" GUEST_FUNC(sub_82134E68) {
   SBX_POST_EFFECTS_FALLBACK(sub_82134E68)
   DestroyMotionBlur(g, At<MotionBlur>(ctx.r3.u32));
 }
 
 // Glow::~Glow
-extern "C" REX_FUNC(sub_82135908) {
+extern "C" GUEST_FUNC(sub_82135908) {
   SBX_POST_EFFECTS_FALLBACK(sub_82135908)
   DestroyGlow(g, At<Glow>(ctx.r3.u32));
 }
 
 // The post effect with one render target (vtable 0x820087F0): its deleting
 // destructor. r4 the flags; return r3.
-extern "C" REX_FUNC(sub_821358A0) {
+extern "C" GUEST_FUNC(sub_821358A0) {
   SBX_POST_EFFECTS_FALLBACK(sub_821358A0)
   constexpr uint32_t kVtable = 0x820087F0;
   PostEffect* effect = At<PostEffect>(ctx.r3.u32);
@@ -2015,7 +2005,7 @@ extern "C" REX_FUNC(sub_821358A0) {
 // The deleting destructors of BlurEffect, ColorFilter, MotionBlur and Glow:
 // the destructor, then freed when r4 & 1; r3 the effect.
 #define SBX_POST_EFFECT_DELETE(name, Type, destructor) \
-  extern "C" REX_FUNC(name) {                          \
+  extern "C" GUEST_FUNC(name) {                        \
     SBX_POST_EFFECTS_FALLBACK(name)                    \
     Type* effect = At<Type>(ctx.r3.u32);               \
     const uint32_t flags = ctx.r4.u32;                 \
@@ -2033,28 +2023,34 @@ SBX_POST_EFFECT_DELETE(sub_821374A0, Glow, DestroyGlow)
 #undef SBX_POST_EFFECT_DELETE
 
 // Glow::Glow: r4 the description; r3 the effect.
-extern "C" REX_FUNC(sub_821370E8) {
+extern "C" GUEST_FUNC(sub_821370E8) {
   SBX_POST_EFFECTS_FALLBACK(sub_821370E8)
   const uint32_t effect = ctx.r3.u32;
   ConstructGlow(g, At<Glow>(effect), At<PostEffectDesc>(ctx.r4.u32));
   ctx.r3.u64 = effect;
 }
 
-// PostEffects::Create: r3 the device (0: held here), r4 the effect.
-extern "C" REX_FUNC(sub_821374F0) {
-  SBX_POST_EFFECTS_FALLBACK(sub_821374F0)
-  CreateEffect(g, ctx.r3.u32, ctx.r4.u32);
+// PostEffects::Create: the device (0: held here), the effect.
+void game::PostEffectsCreate(Guest& g, uint32_t device, uint32_t effect) {
+  CreateEffect(g, device, effect);
 }
 
-// PostEffects::InitBoot: r3 the device (0: held here).
-extern "C" REX_FUNC(sub_82137710) {
+extern "C" GUEST_FUNC(sub_821374F0) {
+  SBX_POST_EFFECTS_FALLBACK(sub_821374F0)
+  game::PostEffectsCreate(g, ctx.r3.u32, ctx.r4.u32);
+}
+
+// PostEffects::InitBoot: the device (0: held here).
+void game::PostEffectsInitBoot(Guest& g, uint32_t device) { InitBoot(g, device); }
+
+extern "C" GUEST_FUNC(sub_82137710) {
   SBX_POST_EFFECTS_FALLBACK(sub_82137710)
-  InitBoot(g, ctx.r3.u32);
+  game::PostEffectsInitBoot(g, ctx.r3.u32);
 }
 
 // ColorFilter's settings getters (slots 11 to 13): f1.
 #define SBX_COLOR_FILTER_GET(name, index)                                    \
-  extern "C" REX_FUNC(name) {                                                \
+  extern "C" GUEST_FUNC(name) {                                              \
     SBX_POST_EFFECTS_FALLBACK(name)                                          \
     ctx.f1.f64 = double(float(At<ColorFilter>(ctx.r3.u32)->settings[index])); \
   }
@@ -2068,12 +2064,12 @@ SBX_COLOR_FILTER_GET(sub_82133C78, 2)
 // Glow's settings: setters (slots 2 to 12, f1 stored as a float) and getters
 // (slots 13 to 23).
 #define SBX_GLOW_SET(name, index)                                       \
-  extern "C" REX_FUNC(name) {                                           \
+  extern "C" GUEST_FUNC(name) {                                         \
     SBX_POST_EFFECTS_FALLBACK(name)                                     \
     At<Glow>(ctx.r3.u32)->settings[index] = float(ctx.f1.f64);          \
   }
 #define SBX_GLOW_GET(name, index)                                          \
-  extern "C" REX_FUNC(name) {                                              \
+  extern "C" GUEST_FUNC(name) {                                            \
     SBX_POST_EFFECTS_FALLBACK(name)                                        \
     ctx.f1.f64 = double(float(At<Glow>(ctx.r3.u32)->settings[index]));     \
   }
@@ -2106,44 +2102,44 @@ SBX_GLOW_GET(sub_82135A78, 10)
 
 // --- Recording helpers: r4 the command list ---
 
-extern "C" REX_FUNC(sub_82131F00) {  // PostEffect::RecordBeginStates
+extern "C" GUEST_FUNC(sub_82131F00) {  // PostEffect::RecordBeginStates
   SBX_POST_EFFECTS_FALLBACK(sub_82131F00)
   ctx.r3.u64 = AddressOf(RecordBeginStates(g, At<CommandList>(ctx.r4.u32)));
 }
 
-extern "C" REX_FUNC(sub_821321C8) {  // PostEffect::RecordEndStates
+extern "C" GUEST_FUNC(sub_821321C8) {  // PostEffect::RecordEndStates
   SBX_POST_EFFECTS_FALLBACK(sub_821321C8)
   ctx.r3.u64 = AddressOf(RecordEndStates(g, At<CommandList>(ctx.r4.u32)));
 }
 
 // r5 the surface, r6 the depth surface.
-extern "C" REX_FUNC(sub_82132350) {  // PostEffect::RecordTargets
+extern "C" GUEST_FUNC(sub_82132350) {  // PostEffect::RecordTargets
   SBX_POST_EFFECTS_FALLBACK(sub_82132350)
   ctx.r3.u64 = AddressOf(RecordTargets(g, At<CommandList>(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32));
 }
 
 // r5 the 16 bytes, r6 the first constant, r7 the count.
-extern "C" REX_FUNC(sub_821327D8) {  // PostEffect::RecordPixelConstants
+extern "C" GUEST_FUNC(sub_821327D8) {  // PostEffect::RecordPixelConstants
   SBX_POST_EFFECTS_FALLBACK(sub_821327D8)
   ctx.r3.u64 = AddressOf(RecordPixelConstants(g, At<CommandList>(ctx.r4.u32),
                                               At<uint8_t>(ctx.r5.u32), ctx.r6.u32, ctx.r7.u32));
 }
 
 // r5 the value, r6 the constant.
-extern "C" REX_FUNC(sub_82132848) {  // PostEffect::RecordPixelBool
+extern "C" GUEST_FUNC(sub_82132848) {  // PostEffect::RecordPixelBool
   SBX_POST_EFFECTS_FALLBACK(sub_82132848)
   ctx.r3.u64 = RecordPixelBool(g, At<CommandList>(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
 }
 
 // f1 the width, f2 the height.
-extern "C" REX_FUNC(sub_821328B0) {  // PostEffect::RecordTexelSize
+extern "C" GUEST_FUNC(sub_821328B0) {  // PostEffect::RecordTexelSize
   SBX_POST_EFFECTS_FALLBACK(sub_821328B0)
   ctx.r3.u64 = AddressOf(RecordTexelSize(g, At<CommandList>(ctx.r4.u32), ctx.f1.f64, ctx.f2.f64));
 }
 
 // r3 the effect, r4 the width, r5 the height, r7 from the origin, f1 the
 // shade; r3 the first vertex.
-extern "C" REX_FUNC(sub_82132908) {  // PostEffect::AddQuad
+extern "C" GUEST_FUNC(sub_82132908) {  // PostEffect::AddQuad
   SBX_POST_EFFECTS_FALLBACK(sub_82132908)
   ctx.r3.u64 = AddressOf(AddQuad(g, At<PostEffect>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                                  ctx.r7.u32 != 0, ctx.f1.f64));
@@ -2151,7 +2147,7 @@ extern "C" REX_FUNC(sub_82132908) {  // PostEffect::AddQuad
 
 // r3 the effect, r5 the texture, r6 the flags, r7 the target index, r8 the
 // rectangle only.
-extern "C" REX_FUNC(sub_82132A30) {  // PostEffect::RecordResolve
+extern "C" GUEST_FUNC(sub_82132A30) {  // PostEffect::RecordResolve
   SBX_POST_EFFECTS_FALLBACK(sub_82132A30)
   ctx.r3.u64 = AddressOf(RecordResolve(g, At<PostEffect>(ctx.r3.u32), At<CommandList>(ctx.r4.u32),
                                        ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32 != 0));
@@ -2161,48 +2157,32 @@ extern "C" REX_FUNC(sub_82132A30) {  // PostEffect::RecordResolve
 
 // TextureEffect::Record, ColorFilter::Record, TargetFilter::Record and
 // BlurEffect::Record: r3 the effect.
-extern "C" REX_FUNC(sub_82134188) {
+extern "C" GUEST_FUNC(sub_82134188) {
   SBX_POST_EFFECTS_FALLBACK(sub_82134188)
   RecordTextureEffect(g, At<PostEffect>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82133CC8) {
+extern "C" GUEST_FUNC(sub_82133CC8) {
   SBX_POST_EFFECTS_FALLBACK(sub_82133CC8)
   RecordColorFilter(g, At<ColorFilter>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82134628) {
+extern "C" GUEST_FUNC(sub_82134628) {
   SBX_POST_EFFECTS_FALLBACK(sub_82134628)
   RecordTargetFilter(g, At<PostEffect>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821331B0) {
+extern "C" GUEST_FUNC(sub_821331B0) {
   SBX_POST_EFFECTS_FALLBACK(sub_821331B0)
   RecordBlurEffect(g, At<BlurEffect>(ctx.r3.u32));
 }
 
-// MotionBlur::Record and Glow::Record: r3 the effect. Called from
-// src/hooks/post_effects.cpp's wrappers.
-void hooks::NativePostEffects_RecordMotionBlur(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82134EC8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  RecordMotionBlur(g, At<MotionBlur>(ctx.r3.u32));
-}
+void game::MotionBlurRecord(Guest& g, uint32_t blur) { RecordMotionBlur(g, At<MotionBlur>(blur)); }
 
-void hooks::NativePostEffects_RecordGlow(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_821364B0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  RecordGlow(g, At<Glow>(ctx.r3.u32));
-}
+void game::GlowRecord(Guest& g, uint32_t glow) { RecordGlow(g, At<Glow>(glow)); }
 
 // Glow::RecordStars: r3 the glow.
-extern "C" REX_FUNC(sub_82135A80) {
+extern "C" GUEST_FUNC(sub_82135A80) {
   SBX_POST_EFFECTS_FALLBACK(sub_82135A80)
   GlowRecordStars(g, At<Glow>(ctx.r3.u32));
 }
@@ -2210,7 +2190,7 @@ extern "C" REX_FUNC(sub_82135A80) {
 // Glow::RecordStarPass: r3 the glow, r4 the source texture, r5 the taps, r8
 // their colors, r9 the pass, f1 the falloff base, f2 its exponent step, f3
 // and f4 the offset steps; the target texture is the caller's stack word +92.
-extern "C" REX_FUNC(sub_82132B38) {
+extern "C" GUEST_FUNC(sub_82132B38) {
   SBX_POST_EFFECTS_FALLBACK(sub_82132B38)
   const uint32_t target = *At<u32_be>(ctx.r1.u32 + 92);
   GlowRecordStarPass(g, At<Glow>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, At<Vector>(ctx.r8.u32), ctx.r9.u32,

@@ -1,15 +1,19 @@
-// The graphics library's shader objects and their loaders
-// (--native_shader_objects). The objects are guest data the renderer reads.
+// The graphics library's shader objects and their loaders.
+// The objects are guest data the renderer reads.
 // The allocations, XMemCpy (sub_822932D0) and memcpy (sub_8258CB90, wrapped
 // by the renderer) are still recompiled.
 
 #include "base/settings.h"
+#include "game/memory.h"
 #include "game/model.h"
+#include "game/model_animation.h"
+#include "renderer/resource_hooks.h"
 #include "game/shader_objects.h"
+#include "game/xapi.h"
+#include "renderer/buffers.h"
 
 #include <cstring>
 
-SBX_SETTING_BOOL(native_shader_objects, true, "Overrides", "Scene", "Shader objects and loaders.");
 
 namespace {
 
@@ -31,7 +35,6 @@ using guest::Element;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_shader_objects); }
 
 constexpr uint32_t kCreated = 0x00100000;  // flags' bit once Create made it
 constexpr uint32_t kGuard = 0x0BADF00D;    // the word after a made microcode
@@ -97,11 +100,11 @@ void PixelInit(PixelShader* shader, uint32_t code) {
 }
 
 void XMemCpy(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) {
-  g.Call(sub_822932D0, to, from, bytes);
+  game::xapi::CopyMemory(g, to, from, bytes);
 }
 
 void Memcpy(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) {
-  g.Call(sub_8258CB90, to, from, bytes);
+  renderer::Memcpy(g, to, from, bytes);
 }
 
 void CopyHeader(Guest& g, uint32_t object, const ShaderFile* file, uint32_t field_bytes) {
@@ -111,18 +114,20 @@ void CopyHeader(Guest& g, uint32_t object, const ShaderFile* file, uint32_t fiel
 }
 
 uint32_t XMemAlloc(Guest& g, uint32_t bytes, uint32_t attributes) {
-  return g.Call(sub_82295118, bytes, attributes);
+  return game::memory::AllocateByAttributes(g, bytes, attributes);
 }
 
 void XMemFree(Guest& g, uint32_t block, uint32_t attributes) {
-  g.Call(sub_822951B0, block, attributes);
+  game::memory::FreeByAttributes(g, block, attributes);
 }
 
-uint32_t Alloc(Guest& g, uint32_t bytes) { return g.Call(sub_82573B80, bytes); }  // Memory::Alloc
+uint32_t Alloc(Guest& g, uint32_t bytes) {
+  return game::memory::AllocateBlock(g, bytes);
+}  // Memory::Alloc
 
 // Memory::AllocPhysicalEx (sub_82573C28)
 uint32_t AllocPhysical(Guest& g, uint32_t bytes, uint32_t flags) {
-  return g.Call(sub_82573C28, bytes, 0u, -1, 32u, flags);
+  return game::memory::AllocatePhysicalBlock(g, bytes, 0u, -1, 32u, flags);
 }
 
 // 0 when the allocation fails.
@@ -150,7 +155,7 @@ uint32_t VertexCreate(Guest& g, const ShaderFile* file) {
     return 0;
   }
   // Cache flush.
-  g.Call(sub_822A95C8, code, code + shader.code_bytes + 4);
+  renderer::device::FlushShaderCode(code, code + shader.code_bytes + 4);
   VertexShader* made = At<VertexShader>(object);
   VertexInit(made, code);
   made->flags = made->flags | kCreated;
@@ -199,16 +204,12 @@ void LoadShader(Guest& g, const ShaderFile* file, u32_be& slot, u32_be* code_slo
 }  // namespace
 
 #define SBX_SHADER_OBJECTS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                    \
-  if (!On()) {                            \
-    __imp__##name(ctx, base);             \
-    return;                               \
-  }                                       \
+  GUEST_FUNC_PROLOGUE();                  \
   Guest g(ctx, base);
 
 // ShaderFile::Parse: r3 the file, r4 the record. Set in the original's
 // order.
-extern "C" REX_FUNC(sub_822A5B08) {
+extern "C" GUEST_FUNC(sub_822A5B08) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A5B08)
   const ShaderFile* file = At<ShaderFile>(ctx.r3.u32);
   ShaderRecord* record = At<ShaderRecord>(ctx.r4.u32);
@@ -224,25 +225,25 @@ extern "C" REX_FUNC(sub_822A5B08) {
 }
 
 // VertexShader::Init and PixelShader::Init: r3 the object, r4 the microcode.
-extern "C" REX_FUNC(sub_822A5CD0) {
+extern "C" GUEST_FUNC(sub_822A5CD0) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A5CD0)
   VertexInit(At<VertexShader>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822A5B58) {
+extern "C" GUEST_FUNC(sub_822A5B58) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A5B58)
   PixelInit(At<PixelShader>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // VertexShader::CopyHeader and PixelShader::CopyHeader: r3 the object, r5
 // Parse's record.
-extern "C" REX_FUNC(sub_822A7348) {
+extern "C" GUEST_FUNC(sub_822A7348) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A7348)
   const ShaderRecord* record = At<ShaderRecord>(ctx.r5.u32);
   CopyHeader(g, ctx.r3.u32, At<ShaderFile>(record->file), sizeof(VertexShader));
 }
 
-extern "C" REX_FUNC(sub_822A7210) {
+extern "C" GUEST_FUNC(sub_822A7210) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A7210)
   const ShaderRecord* record = At<ShaderRecord>(ctx.r5.u32);
   CopyHeader(g, ctx.r3.u32, At<ShaderFile>(record->file), sizeof(PixelShader));
@@ -250,21 +251,18 @@ extern "C" REX_FUNC(sub_822A7210) {
 
 // VertexShader::Create and PixelShader::Create: r3 the file. Returns the
 // object, or 0.
-extern "C" REX_FUNC(sub_822A7388) {
+extern "C" GUEST_FUNC(sub_822A7388) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A7388)
   ctx.r3.u64 = VertexCreate(g, At<ShaderFile>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822A7250) {
+extern "C" GUEST_FUNC(sub_822A7250) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_822A7250)
   ctx.r3.u64 = PixelCreate(g, At<ShaderFile>(ctx.r3.u32));
 }
 
-// Mesh::LoadShaders: r3 the model, r4 its shader section.
-extern "C" REX_FUNC(sub_8257A620) {
-  SBX_SHADER_OBJECTS_FALLBACK(sub_8257A620)
-  Model* model = At<Model>(ctx.r3.u32);
-  const ShaderSection* section = At<ShaderSection>(ctx.r4.u32);
+// Mesh::LoadShaders
+void game::MeshLoadShaders(Guest& g, Model* model, const ShaderSection* section) {
   const uint32_t count = section->pair_count;
   model->shader_pair_count = count;
   if (count == 0) {
@@ -281,23 +279,29 @@ extern "C" REX_FUNC(sub_8257A620) {
     LoadShader(g, At<ShaderFile>(vertex), entry->vertex, &entry->vertex_code, true);
     LoadShader(g, At<ShaderFile>(pixel), entry->pixel, &entry->pixel_code, false);
     if (entry->vertex_code == 0) {
-      g.Call(sub_82586A00, kVertexAllocError);  // the debug print
+      game::DebugPrintf(g, kVertexAllocError);  // the debug print
     }
     if (entry->pixel_code == 0) {
-      g.Call(sub_82586A00, kPixelAllocError);
+      game::DebugPrintf(g, kPixelAllocError);
     }
     pair = next;
   }
 }
 
+// r3 the model, r4 its shader section.
+extern "C" GUEST_FUNC(sub_8257A620) {
+  SBX_SHADER_OBJECTS_FALLBACK(sub_8257A620)
+  game::MeshLoadShaders(g, At<Model>(ctx.r3.u32), At<ShaderSection>(ctx.r4.u32));
+}
+
 // Shaders::OnPairLoaded: the archive's callback for a shared shader pair.
 // r6 the context, freed at the end.
-extern "C" REX_FUNC(sub_820A08B8) {
+extern "C" GUEST_FUNC(sub_820A08B8) {
   SBX_SHADER_OBJECTS_FALLBACK(sub_820A08B8)
   const ShaderPairLoad* load = At<ShaderPairLoad>(ctx.r6.u32);
   LoadShader(g, At<ShaderFile>(load->vertex_file), *Element<u32_be>(kVertexTable, load->pair),
              nullptr, true);
   LoadShader(g, At<ShaderFile>(load->pixel_file), *Element<u32_be>(kPixelTable, load->pair),
              nullptr, false);
-  g.Call(sub_8258C868, load);
+  game::memory::OperatorDelete(g, load);
 }

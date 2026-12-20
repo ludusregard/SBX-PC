@@ -1,4 +1,4 @@
-// The C runtime's formatted output (--native_c_runtime): the printf core
+// The C runtime's formatted output: the printf core
 // (_output_l) and the string formatters over it (sprintf, vsprintf,
 // _vsnprintf, printf), the character writers and the stream buffer flush,
 // and the float-to-text conversion behind %e, %f, %g and %a.
@@ -14,12 +14,15 @@
 
 #include "base/settings.h"
 #include "game/memory.h"
+#include "game/start_up.h"
 #include "game/threads.h"
+#include "game/vehicle.h"
+#include "game/xapi.h"
+#include "renderer/buffers.h"
 
 #include <climits>
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_c_runtime);
 
 namespace game::crt {
 
@@ -126,7 +129,7 @@ void InvalidParameter(Guest& g) {
     return;
   }
   *At<u32_be>(0x8297A64C) = 0;  // _crt_debugger_hook(2)
-  ppc_trap(g.ctx, g.base, 22);
+  ::guest::Trap(g.ctx, g.base, 22);
 }
 
 bool PrintCountAllowed() {
@@ -162,8 +165,8 @@ int FlushBuffer(Guest& g, int ch, Stream* stream) {
   if ((stream->flags & (kStreamNoBuffer | kStreamOwnBuffer | kStreamUserBuffer)) == 0) {
     const uint32_t address = guest::AddressOf(stream);
     const bool standard = address == kStandardOutput || address == kStandardError;
-    if (!standard || g.Call(sub_82433058, handle) == 0) {  // _isatty: always 0
-      g.Call(sub_8259A200, stream);  // _getbuf
+    if (!standard || !game::DebugSwitchOff()) {  // _isatty: always 0
+      game::crt::GiveStreamBuffer(g, stream);  // _getbuf
     }
   }
   // The character goes out through a word in guest memory (the library writes its first byte
@@ -178,13 +181,13 @@ int FlushBuffer(Guest& g, int ch, Stream* stream) {
     stream->count = stream->buffer_size - 1;
     stream->ptr = buffer + 1;
     if (to_write > 0) {
-      written = int32_t(g.Call(sub_82596C18, handle, buffer, to_write));  // _write
+      written = int32_t(crt::Write(g, handle, buffer, to_write));  // _write
     } else {
       // Appending: to the end of the file first.
       if (HandleInfoOf(handle).flags & 0x20) {
         // _lseeki64(handle, 0, SEEK_END); -1 on an error (its low word checked: the console's
         // files are under 4 GB).
-        if (g.Call(sub_8259C040, handle, 0u, 2u) == 0xFFFFFFFFu) {
+        if (crt::SeekHandle(g, handle, 0u, 2u) == 0xFFFFFFFFu) {
           return fail();
         }
       }
@@ -192,7 +195,7 @@ int FlushBuffer(Guest& g, int ch, Stream* stream) {
     *At<uint8_t>(buffer) = uint8_t(ch);
   } else {
     to_write = 1;
-    written = int32_t(g.Call(sub_82596C18, handle, ch_word, 1u));  // _write
+    written = int32_t(crt::Write(g, handle, ch_word, 1u));  // _write
   }
   if (written != to_write) {
     return fail();
@@ -301,7 +304,7 @@ int32_t FormatOutput(Guest& g, Stream* stream, uint32_t format, uint32_t argumen
       length = 511;
       At<uint8_t>(buffer)[511] = 0;
     }
-    g.Call(sub_82293CB8, buffer);  // OutputDebugStringA
+    game::xapi::OutputDebugText(g, buffer);  // OutputDebugStringA
     return length;
   }
 
@@ -442,7 +445,7 @@ int32_t FormatOutput(Guest& g, Stream* stream, uint32_t format, uint32_t argumen
           if (flags & (kLong | kWide)) {
             const uint16_t wide = At<u16_be>(slot)[3];  // the slot's low halfword
             *At<u32_be>(frame.Local(kTextLengthWord)) = uint32_t(text_length);
-            if (g.Call(sub_8259C300, frame.Local(kTextLengthWord), buffer, 512u, wide) != 0) {
+            if (game::crt::WideCharToByte(g, frame.Local(kTextLengthWord), buffer, 512u, wide) != 0) {
               no_output = true;  // wctomb_s
             }
             text_length = int32_t(*At<u32_be>(frame.Local(kTextLengthWord)));
@@ -687,7 +690,7 @@ int32_t FormatOutput(Guest& g, Stream* stream, uint32_t format, uint32_t argumen
             const uint16_t w = *At<u16_be>(at);
             left--;
             at += 2;
-            if (g.Call(sub_8259C300, frame.Local(kWideCount), frame.Local(kWideBytes), 6u, w) != 0 ||
+            if (game::crt::WideCharToByte(g, frame.Local(kWideCount), frame.Local(kWideBytes), 6u, w) != 0 ||
                 *At<u32_be>(frame.Local(kWideCount)) == 0u) {  // wctomb_s
               written = -1;
               break;
@@ -794,7 +797,7 @@ void WriteWideChar(Guest& g, uint16_t ch, Stream* stream, int32_t* written) {
   uint32_t result;
   const uint32_t address = guest::AddressOf(stream);
   if (address == kStandardOutput || address == kStandardError || (stream->flags & kStreamString) == 0) {
-    result = g.Call(sub_8259D4F0, ch, stream);  // _putwc_nolock: the file and debugger paths
+    result = crt::PutWideChar(g, ch, stream);  // _putwc_nolock: the file and debugger paths
   } else {
     stream->count = stream->count - 2;
     if (stream->count >= 0) {
@@ -802,7 +805,7 @@ void WriteWideChar(Guest& g, uint16_t ch, Stream* stream, int32_t* written) {
       stream->ptr = stream->ptr + 2;
       result = ch;
     } else {
-      result = g.Call(sub_8259F2F8, ch, stream);  // _flswbuf
+      result = crt::FlushWideBuffer(g, ch, stream);  // _flswbuf
     }
   }
   if ((result & 0xFFFF) == 0xFFFF) {
@@ -867,7 +870,7 @@ int32_t FormatWideOutput(Guest& g, Stream* stream, uint32_t format, uint32_t arg
       length = 511;
       At<u16_be>(buffer)[511] = 0;
     }
-    g.Call(sub_8259FCA0, buffer);  // OutputDebugStringW
+    game::xapi::OutputDebugWideText(g, buffer);  // OutputDebugStringW
     return length;
   }
 
@@ -1349,11 +1352,11 @@ constexpr int32_t kMostDigits = 21;
 
 // memcpy, wrapped (renderer/buffers.cpp).
 void CopyBytes(Guest& g, uint32_t destination, uint32_t source, uint32_t size) {
-  g.Call(sub_8258CB90, destination, source, size);
+  renderer::Memcpy(g, destination, source, size);
 }
 
 // _invoke_watson: the library's fatal error, for a strcpy_s that failed.
-void FatalError(Guest& g) { g.Call(sub_82595788, 0u, 0u, 0u, 0u, 0u); }
+void FatalError(Guest& g) { crt::InvokeWatson(g); }
 
 // errno set, the invalid parameter handler called, the code returned.
 int32_t InvalidArgument(Guest& g, int32_t code) {
@@ -1971,16 +1974,21 @@ bool IsNotNegative(Guest& g, uint64_t bits) {
   return !(std::bit_cast<double>(bits) < 0.0);
 }
 
+int32_t FormatToBufferFromWords(Guest& g, uint32_t buffer, uint32_t format, const uint64_t* words,
+                                int count) {
+  const uint32_t home = g.ctx.r1.u32 + 32;
+  for (int i = 0; i < count; i++) {
+    *guest::At<guest::be<uint64_t>>(home + i * 8) = words[i];
+  }
+  return FormatToBuffer(g, buffer, format, home);
+}
+
 }  // namespace game::crt
 
 // The overrides
 
 #define SBX_CRT_FORMAT_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!SBX_GET(native_c_runtime)) {   \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 using game::crt::Guest;
@@ -1991,42 +1999,38 @@ namespace crt = game::crt;
 
 // sprintf: r5 to r10 stored to the caller's home slots as the original does, so the va_list
 // runs on into the caller's stack arguments.
-extern "C" REX_FUNC(sub_8258ED70) {
+extern "C" GUEST_FUNC(sub_8258ED70) {
   SBX_CRT_FORMAT_FALLBACK(sub_8258ED70)
-  PPCRegister* registers[] = {&ctx.r5, &ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
-  guest::be<uint64_t>* home = At<guest::be<uint64_t>>(ctx.r1.u32 + 32);
-  for (int i = 0; i < 6; i++) {
-    home[i] = registers[i]->u64;
-  }
-  ctx.r3.s64 = crt::FormatToBuffer(g, ctx.r3.u32, ctx.r4.u32, ctx.r1.u32 + 32);
+  const uint64_t words[] = {ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64};
+  ctx.r3.s64 = crt::FormatToBufferFromWords(g, ctx.r3.u32, ctx.r4.u32, words, 6);
 }
 
 // vsprintf
-extern "C" REX_FUNC(sub_8258C930) {
+extern "C" GUEST_FUNC(sub_8258C930) {
   SBX_CRT_FORMAT_FALLBACK(sub_8258C930)
   ctx.r3.s64 = crt::FormatToBuffer(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // _vsprintf_l
-extern "C" REX_FUNC(sub_8258C870) {
+extern "C" GUEST_FUNC(sub_8258C870) {
   SBX_CRT_FORMAT_FALLBACK(sub_8258C870)
   ctx.r3.s64 = crt::FormatToBuffer(g, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32);
 }
 
 // _vsnprintf_l
-extern "C" REX_FUNC(sub_82590980) {
+extern "C" GUEST_FUNC(sub_82590980) {
   SBX_CRT_FORMAT_FALLBACK(sub_82590980)
   ctx.r3.s64 = crt::FormatToBufferCounted(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r7.u32);
 }
 
 // _output_l
-extern "C" REX_FUNC(sub_82594BA8) {
+extern "C" GUEST_FUNC(sub_82594BA8) {
   SBX_CRT_FORMAT_FALLBACK(sub_82594BA8)
   ctx.r3.s64 = crt::FormatOutput(g, At<Stream>(ctx.r3.u32), ctx.r4.u32, ctx.r6.u32);
 }
 
 // write_char: the count at [r5].
-extern "C" REX_FUNC(sub_82594A78) {
+extern "C" GUEST_FUNC(sub_82594A78) {
   SBX_CRT_FORMAT_FALLBACK(sub_82594A78)
   i32_be* count = At<i32_be>(ctx.r5.u32);
   int32_t written = *count;
@@ -2035,7 +2039,7 @@ extern "C" REX_FUNC(sub_82594A78) {
 }
 
 // write_multi_char: the count at [r6].
-extern "C" REX_FUNC(sub_82594B10) {
+extern "C" GUEST_FUNC(sub_82594B10) {
   SBX_CRT_FORMAT_FALLBACK(sub_82594B10)
   i32_be* count = At<i32_be>(ctx.r6.u32);
   int32_t written = *count;
@@ -2044,43 +2048,43 @@ extern "C" REX_FUNC(sub_82594B10) {
 }
 
 // _flsbuf
-extern "C" REX_FUNC(sub_825948A0) {
+extern "C" GUEST_FUNC(sub_825948A0) {
   SBX_CRT_FORMAT_FALLBACK(sub_825948A0)
   ctx.r3.s64 = crt::FlushBuffer(g, ctx.r3.s32, At<Stream>(ctx.r4.u32));
 }
 
 // _invalid_parameter
-extern "C" REX_FUNC(sub_82595740) {
+extern "C" GUEST_FUNC(sub_82595740) {
   SBX_CRT_FORMAT_FALLBACK(sub_82595740)
   crt::InvalidParameter(g);
 }
 
 // _get_printf_count_output
-extern "C" REX_FUNC(sub_82592100) {
+extern "C" GUEST_FUNC(sub_82592100) {
   SBX_CRT_FORMAT_FALLBACK(sub_82592100)
   ctx.r3.u64 = crt::PrintCountAllowed() ? 1 : 0;
 }
 
 // __iob_func: the standard streams.
-extern "C" REX_FUNC(sub_82592F38) {
+extern "C" GUEST_FUNC(sub_82592F38) {
   SBX_CRT_FORMAT_FALLBACK(sub_82592F38)
   ctx.r3.u64 = crt::kStandardStreamTable;
 }
 
 // _fileno
-extern "C" REX_FUNC(sub_825968F8) {
+extern "C" GUEST_FUNC(sub_825968F8) {
   SBX_CRT_FORMAT_FALLBACK(sub_825968F8)
   ctx.r3.s64 = crt::StreamFile(g, At<Stream>(ctx.r3.u32));
 }
 
 // _woutput_l
-extern "C" REX_FUNC(sub_82596E40) {
+extern "C" GUEST_FUNC(sub_82596E40) {
   SBX_CRT_FORMAT_FALLBACK(sub_82596E40)
   ctx.r3.s64 = crt::FormatWideOutput(g, At<Stream>(ctx.r3.u32), ctx.r4.u32, ctx.r6.u32);
 }
 
 // The wide write_char: the count at [r5].
-extern "C" REX_FUNC(sub_82596DD8) {
+extern "C" GUEST_FUNC(sub_82596DD8) {
   SBX_CRT_FORMAT_FALLBACK(sub_82596DD8)
   i32_be* count = At<i32_be>(ctx.r5.u32);
   int32_t written = *count;
@@ -2089,31 +2093,31 @@ extern "C" REX_FUNC(sub_82596DD8) {
 }
 
 // _vswprintf_l
-extern "C" REX_FUNC(sub_8258F320) {
+extern "C" GUEST_FUNC(sub_8258F320) {
   SBX_CRT_FORMAT_FALLBACK(sub_8258F320)
   ctx.r3.s64 = crt::FormatWideToBuffer(g, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32);
 }
 
 // vswprintf (no count)
-extern "C" REX_FUNC(sub_8258F420) {
+extern "C" GUEST_FUNC(sub_8258F420) {
   SBX_CRT_FORMAT_FALLBACK(sub_8258F420)
   ctx.r3.s64 = crt::FormatWideToBuffer(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // _vsnwprintf_l
-extern "C" REX_FUNC(sub_8259D7F0) {
+extern "C" GUEST_FUNC(sub_8259D7F0) {
   SBX_CRT_FORMAT_FALLBACK(sub_8259D7F0)
   ctx.r3.s64 = crt::FormatWideToBufferCounted(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r7.u32);
 }
 
 // _vsnwprintf
-extern "C" REX_FUNC(sub_8259D928) {
+extern "C" GUEST_FUNC(sub_8259D928) {
   SBX_CRT_FORMAT_FALLBACK(sub_8259D928)
   ctx.r3.s64 = crt::FormatWideToBufferCounted(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // mbtowc in the C locale
-extern "C" REX_FUNC(sub_8259D938) {
+extern "C" GUEST_FUNC(sub_8259D938) {
   SBX_CRT_FORMAT_FALLBACK(sub_8259D938)
   ctx.r3.s64 = crt::ByteToWide(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
@@ -2145,7 +2149,7 @@ uint64_t LoadDouble(uint32_t address) { return *At<guest::be<uint64_t>>(address)
 }  // namespace
 
 // ___dtold: r3 the 10-byte result, r4 the double.
-extern "C" REX_FUNC(sub_8259BDE8) {
+extern "C" GUEST_FUNC(sub_8259BDE8) {
   SBX_CRT_FORMAT_FALLBACK(sub_8259BDE8)
   const crt::LongDouble value = crt::DoubleToLongDouble(LoadDouble(ctx.r4.u32));
   guest::u16_be* words = At<guest::u16_be>(ctx.r3.u32);  // 10 bytes, 2-byte aligned
@@ -2157,7 +2161,7 @@ extern "C" REX_FUNC(sub_8259BDE8) {
 }
 
 // $I10_OUTPUT: the 10-byte value by value in r3 (its first 8 bytes) and r4's top 16 bits.
-extern "C" REX_FUNC(sub_8259E5B8) {
+extern "C" GUEST_FUNC(sub_8259E5B8) {
   SBX_CRT_FORMAT_FALLBACK(sub_8259E5B8)
   crt::LongDouble value;
   value.sign_exponent = uint16_t(ctx.r3.u64 >> 48);
@@ -2167,7 +2171,7 @@ extern "C" REX_FUNC(sub_8259E5B8) {
 }
 
 // _fltout2: the double in r3, the _strflt at r4 (returned), the text buffer and its size.
-extern "C" REX_FUNC(sub_8259BEC8) {
+extern "C" GUEST_FUNC(sub_8259BEC8) {
   SBX_CRT_FORMAT_FALLBACK(sub_8259BEC8)
   const uint32_t result = ctx.r4.u32;
   StoreFloatDigits(result, crt::DoubleDigits(g, ctx.r3.u64, ctx.r5.u32, ctx.r6.u32));
@@ -2175,7 +2179,7 @@ extern "C" REX_FUNC(sub_8259BEC8) {
 }
 
 // _fptostr: r6 the _strflt (its decimal point updated).
-extern "C" REX_FUNC(sub_8259BC58) {
+extern "C" GUEST_FUNC(sub_8259BC58) {
   SBX_CRT_FORMAT_FALLBACK(sub_8259BC58)
   const uint32_t digits = ctx.r6.u32;
   crt::FloatDigits value = LoadFloatDigits(digits);
@@ -2185,86 +2189,86 @@ extern "C" REX_FUNC(sub_8259BC58) {
 }
 
 // _cftoe2_l: r7 the _strflt, r8 the %g flag.
-extern "C" REX_FUNC(sub_825939A0) {
+extern "C" GUEST_FUNC(sub_825939A0) {
   SBX_CRT_FORMAT_FALLBACK(sub_825939A0)
   ctx.r3.s64 = crt::LayOutExponential(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32, ctx.r6.u32 != 0,
                                       LoadFloatDigits(ctx.r7.u32), int8_t(ctx.r8.u8) != 0);
 }
 
 // _cftof2_l: r6 the _strflt, r7 the %g flag.
-extern "C" REX_FUNC(sub_82594180) {
+extern "C" GUEST_FUNC(sub_82594180) {
   SBX_CRT_FORMAT_FALLBACK(sub_82594180)
   ctx.r3.s64 = crt::LayOutFixed(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32,
                                 LoadFloatDigits(ctx.r6.u32), int8_t(ctx.r7.u8) != 0);
 }
 
 // _cftoe_l: r3 the double's address.
-extern "C" REX_FUNC(sub_82593C20) {
+extern "C" GUEST_FUNC(sub_82593C20) {
   SBX_CRT_FORMAT_FALLBACK(sub_82593C20)
   ctx.r3.s64 = crt::FormatExponential(g, LoadDouble(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                                       ctx.r6.s32, ctx.r7.u32 != 0);
 }
 
 // _cftof_l
-extern "C" REX_FUNC(sub_82594358) {
+extern "C" GUEST_FUNC(sub_82594358) {
   SBX_CRT_FORMAT_FALLBACK(sub_82594358)
   ctx.r3.s64 = crt::FormatFixed(g, LoadDouble(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.s32);
 }
 
 // _cftog_l
-extern "C" REX_FUNC(sub_82594448) {
+extern "C" GUEST_FUNC(sub_82594448) {
   SBX_CRT_FORMAT_FALLBACK(sub_82594448)
   ctx.r3.s64 = crt::FormatGeneral(g, LoadDouble(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                                   ctx.r6.s32, ctx.r7.u32 != 0);
 }
 
 // _cftoa_l
-extern "C" REX_FUNC(sub_82593D38) {
+extern "C" GUEST_FUNC(sub_82593D38) {
   SBX_CRT_FORMAT_FALLBACK(sub_82593D38)
   ctx.r3.s64 = crt::FormatHexadecimal(g, LoadDouble(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32,
                                       ctx.r6.s32, ctx.r7.u32 != 0);
 }
 
 // _cfltcvt_l: r6 the format letter, r7 the precision, r8 capitals.
-extern "C" REX_FUNC(sub_82594598) {
+extern "C" GUEST_FUNC(sub_82594598) {
   SBX_CRT_FORMAT_FALLBACK(sub_82594598)
   ctx.r3.s64 = crt::ConvertFloat(g, LoadDouble(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.s32,
                                  ctx.r7.s32, ctx.r8.u32 != 0);
 }
 
 // _cfltcvt
-extern "C" REX_FUNC(sub_825945E8) {
+extern "C" GUEST_FUNC(sub_825945E8) {
   SBX_CRT_FORMAT_FALLBACK(sub_825945E8)
   ctx.r3.s64 = crt::ConvertFloat(g, LoadDouble(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.s32,
                                  ctx.r7.s32, ctx.r8.u32 != 0);
 }
 
 // _forcdecpt_l
-extern "C" REX_FUNC(sub_825937B0) {
+extern "C" GUEST_FUNC(sub_825937B0) {
   SBX_CRT_FORMAT_FALLBACK(sub_825937B0)
   crt::ForceDecimalPoint(ctx.r3.u32);
 }
 
 // _forcdecpt
-extern "C" REX_FUNC(sub_82593990) {
+extern "C" GUEST_FUNC(sub_82593990) {
   SBX_CRT_FORMAT_FALLBACK(sub_82593990)
   crt::ForceDecimalPoint(ctx.r3.u32);
 }
 
 // _cropzeros_l
-extern "C" REX_FUNC(sub_82593850) {
+extern "C" GUEST_FUNC(sub_82593850) {
   SBX_CRT_FORMAT_FALLBACK(sub_82593850)
   crt::CropZeros(ctx.r3.u32);
 }
 
 // _cropzeros
-extern "C" REX_FUNC(sub_82593998) {
+extern "C" GUEST_FUNC(sub_82593998) {
   SBX_CRT_FORMAT_FALLBACK(sub_82593998)
   crt::CropZeros(ctx.r3.u32);
 }
 
 // _positive: r3 the double's address.
-extern "C" REX_FUNC(sub_82593908) {
+extern "C" GUEST_FUNC(sub_82593908) {
   SBX_CRT_FORMAT_FALLBACK(sub_82593908)
   ctx.r3.u64 = crt::IsNotNegative(g, LoadDouble(ctx.r3.u32)) ? 1 : 0;
 }

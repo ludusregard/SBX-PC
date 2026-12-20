@@ -6,13 +6,9 @@
 // get SBX's voices (audio::cues::MixIntoGameFrame), for when the game's XAudio
 // isn't started.
 //
-// Who owns the thread:
-// - --sbx_audio_output on with --sbx_kernel_threads: a guest thread SBX's
-//   kernel makes at the first registration (output_driver.cpp), calling the
-//   mixer through SBX's call table.
-// - Otherwise: the SDK's host thread (native_audio.cpp), as before, calling
-//   the mixer through the SDK's dispatch.
-// See docs/audio.md, "XAudio and the output".
+// A registered mixer runs on a guest thread SBX's kernel makes at the first
+// registration (output_driver.cpp), called through SBX's call table. See
+// docs/audio.md, "XAudio and the output".
 
 #pragma once
 

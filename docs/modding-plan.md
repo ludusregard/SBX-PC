@@ -3,10 +3,21 @@
 A plan for mod support beyond today's file replacement, kept for later
 reference. Built so far: the patch loader, languages ("Languages" below),
 the texture library and per-language cutscenes (`docs/game_data.md`,
-"Texture library" and "Loose files"), and custom music
+"Texture library" and "Loose files"), custom music
 (`assets/ADDON_DATA/CUSTOM_MUSIC/`, `docs/custom_music.md`), which reads its
-own folder and needs neither loader. The addon loader and the rest of this
-plan aren't built. Function names and data formats are in
+own folder and needs neither loader, and mod packages with table patches
+(milestone 1, `docs/modding.md`: `ADDON_DATA/<package>/MOD.xml`, the mod list,
+load order and conflicts, the launcher's Mods tab, `--validate-mods`, the
+gameplay fingerprint), and growable tables (milestones 3 and 4: patches add
+rows to the per-car and per-block tables, which go to extension blocks in
+SBX's content arena while the stock tables stay where they are, and the
+native readers go through refs, `src/game/table_refs.h`; `docs/game_data.md`,
+"Tables in the executable", and `docs/modding.md`, "Adding rows"), new
+files and new text by key (milestone 5: archive ids from 24368 and string
+ids from 8192, `src/hooks/new_content.h`; `docs/modding.md`, "New files" and
+"New text"), and the car registry (milestone 6, `docs/modding.md`, "Adding
+a car"). The other registries and the rest of this plan aren't built.
+Function names and data formats are in
 `docs/functions.md` and `docs/game_data.md`.
 
 ## Two loaders
@@ -24,28 +35,46 @@ data".
 **Addon loader** (`assets/ADDON_DATA/`): new content loaded beside the
 base game, like DLC. Two layers:
 
-1. **Archive layer.** Each addon's files get ids in a virtual range above
-   `BUILD_CRS` (24,368 and up), served by hooking `Archive::Load` and
-   `Archive::GetToc` for ids past the end. The XEX's archive counts and
-   the `.TOC` files don't change.
+1. **Archive layer** (built). Each package's new files get ids above
+   `BUILD_CRS` (24,368 and up) by key, in a third TOC SBX makes at
+   `Archive::Init`; the native `Archive::Load`, `GetToc` and `GetSize` take
+   the range (`game::ArchiveEntry`) and the overlay serves the files. New
+   text gets string ids past the stock strings the same way. The XEX's
+   archive counts and the `.TOC` files don't change.
 2. **Registries.** New ids do nothing until the game asks for them. A
    new car only shows up if the car table, the shop lists, the name
    strings and the model lookup all know about it. Each kind of content
    (cars first; wheels and paints later) gets its own registry, filled
    from the addon's manifest.
 
-Both loaders share one overlay layer that serves archive entries from
-loose files (most of `patch_loader.cpp` today), with their own on/off
-setting each.
+Both share one overlay layer that serves archive entries from loose files
+(built: `src/hooks/overlay.cpp`, its inputs an ordered list of layers,
+`PATCH_DATA` then each mod package; the folder scan is
+`src/launcher/overlay_files.cpp`, shared with the launcher), with their own
+on/off setting each (`patches`, `mods`). The packages are
+`src/hooks/packages.cpp` over `src/launcher/mods.cpp` (shared with the
+launcher), the new files and text `src/hooks/new_content.cpp` (ids from
+`launcher::mods::AssignNewContent`), the languages
+`src/hooks/languages.cpp`; `patch_loader.cpp` puts them together at
+`Archive::Init`.
+
+**Table patches**: the executable's tables (car tables, gauges, course
+table, menu lists; one page per area in `docs/tables/`) change through
+their dumped files. A mod ships only what it changes, `TABLES/<Name>.xml`
+with `Mode="patch"` (`src/launcher/table_dump.h`, "Patches"), applied
+over the player's stock dump; `sbx --diff-tables <edited folder> --out
+<package>/TABLES` writes them from edited copies of the dumps
+(`docs/game_data.md`, "Tables in the executable").
 
 ## Design rules
 
 - **Addons name their content; the loader assigns ids.** Ids are given
   out at load, so two addons can't both claim car 72 or the same archive
   id, and any set of addons can be installed together.
-- **Load order: base game, addons, patches.** Patches win, so a patch can
-  also fix an addon's files. Addons only add; replacing base files is
-  what patches are for.
+- **Load order: base game, `PATCH_DATA`, mod packages** (built,
+  `docs/modding.md`): packages replace and add (textures), in the player's
+  mod list order, later wins, conflicts listed. New content (virtual ids)
+  will come through the same packages.
 - **Addon state goes in a sidecar save**, keyed by addon name: owned
   addon cars, their unlocks, anything that doesn't fit the 129,200-byte
   save. The stock save stays untouched and compatible with the original
@@ -173,8 +202,7 @@ assets/ADDON_DATA/
   else the disc's.
 - A font id is looked for in `FONTS/<script>/SDF/TYPEFACE/`, then
   `FONTS/DEFAULT/SDF/TYPEFACE/`, then the same two with `SD`, then the
-  disc's. The script is the `<Language>`'s `Font`, else DEFAULT. Without
-  `--native_shaders` (which the SDF fonts need), only SD.
+  disc's. The script is the `<Language>`'s `Font`, else DEFAULT.
 - Files in a language folder are flat and named by archive id: 0-23008 are
   BUILD ids, 23009-24367 BUILD_CRS ids.
 - A language folder without archive files changes nothing: the disc's
@@ -196,9 +224,18 @@ goes through them, and play through the menus and a race.
 
 ## Order of work
 
-1. The patch/addon split as a refactor of `patch_loader.cpp` (shared
-   overlay layer, two settings).
-2. The addon archive layer (virtual ids) with an empty registry, tested
-   with a file no stock code asks for.
+1. Done (milestone 1): the overlay, packages and languages split out of
+   `patch_loader.cpp`, two settings, mod packages with table patches.
+2. Done (milestone 5): the addon archive layer, new files and new text by
+   key (`docs/modding.md`, "New files" and "New text").
 3. The tracing above.
-4. The car registry.
+4. Done (milestones 3 and 4): growable tables. Rows past the stock ones go
+   to extension blocks (no relocation: the stock tables keep their
+   addresses), the readers of the per-car and per-block tables read through
+   refs, and `IsCarId`, `CarModelBlock`, `ModelBlockCount` and
+   `CarPictureFrame` (`garage_stage.h`) are the central checks the registry
+   will extend.
+5. Done (milestone 6): the car registry: ids for new cars (by key), their
+   rows in the growable tables, the list loops, their names and model files
+   by key (else the base car's), the sidecar save, replays and online
+   (`docs/car_ids.md`, "Status"; `docs/modding.md`, "Adding a car").

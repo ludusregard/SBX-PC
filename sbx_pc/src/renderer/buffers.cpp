@@ -10,8 +10,9 @@
 
 #include "subtick/game_messages.h"
 
+#include "game/guest_types.h"
+#include "game/library_leftovers.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "renderer/renderer.h"
 #include "renderer/state.h"
 
@@ -589,13 +590,14 @@ void Buffers_RecordWrite(uint32_t address, uint32_t size, uint32_t caller) {
 
 }  // namespace renderer
 
-// memcpy (sub_8258CB90): r3 destination, r4 source, r5 size. The copy itself
-// is still recompiled.
-extern "C" REX_FUNC(sub_8258CB90) {
-  REX_FUNC_PROLOGUE();
-  using namespace renderer;
-  uint32_t destination = ctx.r3.u32, source = ctx.r4.u32, size = ctx.r5.u32;
-  uint32_t caller = uint32_t(ctx.lr);
+namespace renderer {
+
+// memcpy (sub_8258CB90), with the buffer tracking: `to` back. The copy itself
+// is library::CopyMemory.
+uint32_t Memcpy(guest::Guest& g, uint32_t to, uint32_t from, uint32_t size) {
+  uint8_t* base = g.base;
+  const uint32_t destination = to, source = from;
+  const uint32_t caller = uint32_t(g.ctx.lr);
   if (Buffers_Logging() && size) {
     uint32_t header_object = 0;
     {
@@ -622,7 +624,12 @@ extern "C" REX_FUNC(sub_8258CB90) {
   }
   bool log_write = size && destination >= 0xA0000000u && Buffers_LogPhysicalWrites();
   bool same = log_write && !std::memcmp(base + destination, base + source, size);
-  hooks::NativeLibrary_Memcpy(ctx, base);
+  // The library keeps the destination in the word below the stack pointer
+  // and reads it back (game/library_leftovers.cpp's copy).
+  const uint32_t saved = g.ctx.r1.u32 - 8;
+  *guest::At<guest::be<uint64_t>>(saved) = destination;
+  game::library::CopyMemory(destination, source, size);
+  const uint32_t result = uint32_t(*guest::At<guest::be<uint64_t>>(saved));
   if (log_write) {
     LoggedWrite write;
     write.start = GpuPhysicalAddress(destination);
@@ -644,5 +651,15 @@ extern "C" REX_FUNC(sub_8258CB90) {
   }
   // Recorded after the copy, so a range read meanwhile is read again.
   Buffers_RecordWrite(destination, size, caller);
+  return result;
+}
+
+}  // namespace renderer
+
+// memcpy (sub_8258CB90): r3 destination, r4 source, r5 size.
+extern "C" GUEST_FUNC(sub_8258CB90) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = renderer::Memcpy(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 

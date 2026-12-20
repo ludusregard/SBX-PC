@@ -176,4 +176,15 @@ enum ChunkKind : int32_t {
 // Runs a chain of chunks from `chunk` (ChunkChain::Run, sub_82574AA8).
 void RenderQueueRunChain(guest::Guest& g, RenderQueue* queue, uint32_t chunk);
 
+// RenderQueue::RenderQueue and ~RenderQueue (sub_82576E60, sub_82576938).
+void RenderQueueConstruct(guest::Guest& g, RenderQueue* queue);
+void RenderQueueDestruct(guest::Guest& g, RenderQueue* queue);
+// PrimitiveDecl::Init (sub_825770D8): the primitive vertex declaration made.
+void PrimitiveDeclInit(guest::Guest& g);
+
+// The single commands' 15 (sub_82575148, the helper object's draw): the
+// drawer's draw of its vertices. Returns 0, the slots used after it. Called
+// from src/renderer/replay_hooks.cpp's wrapper.
+uint32_t DrawerDrawVertices(guest::Guest& g);
+
 }  // namespace game

@@ -26,8 +26,8 @@
 // Without that much kept (a cut, the start) the oldest kept is taken.
 
 #include "base/settings.h"
+#include "game/post_effect_objects.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "renderer/debug_camera.h"
 #include "subtick/car_transforms.h"
 #include "subtick/frame_pacer.h"
@@ -140,7 +140,8 @@ bool RecordTickBehind(PPCContext& ctx, uint8_t* base, uint32_t view, uint32_t pa
                      guest::LoadU32(base, view + kEffectNoHistory) == 0;
   StoreMatrix(base, view + kViewProjection, previous);
   StoreMatrix(base, view + kViewPrevious, previous);
-  hooks::NativePostEffects_RecordMotionBlur(ctx, base);
+  guest::Guest g(ctx, base);
+  game::MotionBlurRecord(g, view);
   for (uint32_t i = 0; i < 16; i++) {
     if (!takes) {
       guest::StoreU32(base, view + kViewProjection + 4 * i, saved[0][i]);
@@ -162,25 +163,27 @@ void CopyMatrix(uint8_t* base, uint32_t to, uint32_t from) {
 }  // namespace
 
 // Glow::Record (sub_821364B0, vtable slot 0): r3 = the glow.
-extern "C" REX_FUNC(sub_821364B0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_821364B0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
   if (CameraCutThisTick() || renderer::debug_camera::Active()) {
     guest::StoreU32(base, ctx.r3.u32 + kGlowNoHistory, 1);
   }
   if (SBX_GET(bloom)) {
-    hooks::NativePostEffects_RecordGlow(ctx, base);
+    game::GlowRecord(g, ctx.r3.u32);
     return;
   }
   uint32_t glow = ctx.r3.u32;
   uint32_t strength = guest::LoadU32(base, glow + kGlowStrength);
   guest::StoreU32(base, glow + kGlowStrength, 0);  // 0.0f
-  hooks::NativePostEffects_RecordGlow(ctx, base);
+  game::GlowRecord(g, glow);
   guest::StoreU32(base, glow + kGlowStrength, strength);
 }
 
 // View::UploadPreviousViewProjection (sub_82134EC8): r3 = the view.
-extern "C" REX_FUNC(sub_82134EC8) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82134EC8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
   const uint32_t view = ctx.r3.u32;
   const uint32_t index = guest::LoadU32(base, view + kViewCameraPass);
   const uint32_t pass = kCameraPasses + kCameraPassSize * index;
@@ -190,7 +193,7 @@ extern "C" REX_FUNC(sub_82134EC8) {
         RecordTickBehind(ctx, base, view, pass)) {
       return;
     }
-    hooks::NativePostEffects_RecordMotionBlur(ctx, base);
+    game::MotionBlurRecord(g, view);
     return;
   }
   uint32_t saved[2][16];
@@ -200,7 +203,7 @@ extern "C" REX_FUNC(sub_82134EC8) {
   }
   CopyMatrix(base, view + kViewProjection, pass + kCameraPassViewProjection);
   CopyMatrix(base, view + kViewPrevious, pass + kCameraPassViewProjection);
-  hooks::NativePostEffects_RecordMotionBlur(ctx, base);
+  game::MotionBlurRecord(g, view);
   if (subtick::GameMessages_IsRenderOnlyPass()) {
     for (uint32_t i = 0; i < 16; i++) {
       guest::StoreU32(base, view + kViewProjection + 4 * i, saved[0][i]);

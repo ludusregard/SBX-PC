@@ -1,4 +1,4 @@
-// Native race camera modes (--native_camera_modes): chase (mode 0), hood (2),
+// Native race camera modes: chase (mode 0), hood (2),
 // race start (3), TV (4) and scripted (5) cameras, the camera director's
 // states, camera paths and animations, the rival logo, and the garage and
 // parking area cameras. See docs/native-code.md.
@@ -7,16 +7,23 @@
 // switch: the chase camera's reset, a TV camera's zone or path change, the
 // scripted camera's shot steps and picks, the garage camera's presets.
 // CourseView::Draw keeps subtick/per_frame_logic.cpp's override, which calls
-// the function here (hooks/native_calls.h).
+// the function here (camera_modes.h).
 
 #include "game/camera_modes.h"
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "debug/frame_state_diff.h"
 #include "game/archive.h"
+#include "game/c_runtime.h"
 #include "game/camera_cuts.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
+#include "game/model.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "game/vehicle.h"
+#include "game/vehicle_accessors.h"
+#include "game/xapi.h"
 #include "game/course_scenery.h"
 #include "game/game_modes.h"
 #include "game/input.h"
@@ -29,6 +36,7 @@
 #include "game/save_data.h"
 #include "game/scene.h"
 #include "game/scene_models.h"
+#include "game/table_refs.h"
 #include "game/car_makers.h"
 #include "game/car_spec.h"
 #include "game/data_tables.h"
@@ -38,6 +46,12 @@
 #include "subtick/game_messages.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
+#include "game/cameras.h"
+#include "game/career.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "renderer/resource_hooks.h"
+#include "subtick/per_frame_logic.h"
 
 #include <algorithm>
 #include <climits>
@@ -52,8 +66,6 @@ SBX_SETTING_BOOL(replay_filters, false, "Game", "ITC",
                  "(none, black and white, bright or sepia).");
 SBX_SETTING_BOOL(speed_camera_shake, false, "Game", "ITC",
                  "The chase camera shakes a little above 150 km/h, strongest at 250.");
-SBX_SETTING_BOOL(native_camera_modes, true, "Overrides", "Race",
-                 "Race camera modes, TV and scripted cameras, garage cameras.");
 
 namespace {
 using game::TvCameraTrack;
@@ -97,14 +109,9 @@ using guest::i16_be;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_camera_modes); }
 
 #define SBX_CAMERA_MODES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // Flush-to-zero off for scalar float steps, as the recompiled code sets it.
@@ -210,29 +217,29 @@ game::Vehicle* VehicleAt(uint32_t address) {
 // --- Recompiled functions ---
 
 uint32_t VirtualAlloc(Guest& g, uint32_t size) {
-  return g.Call(sub_82292DD8, 0u, size, kMemCommit, kPageReadWrite);
+  return game::memory::AllocateVirtual(g, 0u, size, kMemCommit, kPageReadWrite);
 }
-void VirtualFree(Guest& g, uint32_t address) { g.Call(sub_82292D70, address, 0u, kMemRelease); }
-uint32_t AssetSize(Guest& g, uint32_t asset) { return g.Call(sub_820A0860, asset); }
+void VirtualFree(Guest& g, uint32_t address) { game::memory::FreeVirtual(g, address, 0u, kMemRelease); }
+uint32_t AssetSize(Guest& g, uint32_t asset) { return game::ArchiveAssetSize(asset); }
 // Archive::Load: calls `callback(serial, data, size, context)` on the loader
 // thread. Returns the request's serial.
 uint32_t ArchiveLoad(Guest& g, uint32_t asset, uint32_t buffer, uint32_t callback,
                      uint32_t context) {
-  return g.Call(sub_8209DF80, asset, buffer, callback, context, 0u, 0u);
+  return game::ArchiveLoad(g, asset, buffer, callback, context, 0u, 0u);
 }
 void Memcpy(Guest& g, uint32_t to, uint32_t from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);
+  renderer::Memcpy(g, to, from, size);
 }
 // CRT atan and tan.
 double Atan(Guest& g, double x) {
   g.ctx.f1.f64 = x;
-  g.Call(sub_8258DF28);
+  g.ctx.f1.f64 = game::crt::ArcTan(g, g.ctx.f1.f64);
   Scalar(g);
   return g.ctx.f1.f64;
 }
 double Tan(Guest& g, double x) {
   g.ctx.f1.f64 = x;
-  g.Call(sub_8258E2F0);
+  g.ctx.f1.f64 = game::crt::Tan(g, g.ctx.f1.f64);
   Scalar(g);
   return g.ctx.f1.f64;
 }
@@ -310,14 +317,14 @@ void AnimObjectMatrix(Guest& g, const AnimObject* object, Matrix* out, uint32_t 
   auto turn = [&](void (*rotate)(Matrix*, double), float radians) {
     Scalar(g);
     rotate(step, double(radians));
-    g.Call(sub_8209BE70, turns, turns, step);  // Matrix::Multiply
+    game::MatrixMultiply(g, turns, turns, step);  // Matrix::Multiply
     Scalar(g);
   };
   turn(game::MatrixRotationY, kQuarterTurn);
   turn(game::MatrixRotationX, -turn_x * kDegreesToRadians);
   turn(game::MatrixRotationY, -turn_y * kDegreesToRadians);
   turn(game::MatrixRotationZ, -turn_z * kDegreesToRadians);
-  g.Call(sub_8209BE70, out, out, turns);  // Matrix::Multiply
+  game::MatrixMultiply(g, out, out, turns);  // Matrix::Multiply
   Scalar(g);
   out->position.x = x;
   out->position.y = y;
@@ -511,7 +518,7 @@ void PathRequest(Guest& g, Buffer28* buffer, int32_t zone) {
     return;
   }
   const uint32_t asset = At<game::TvZoneRecord>(*guest::Element<u32_be>(game::kTvZones, uint32_t(zone)))->path_asset;
-  g.Call(sub_821506B8, buffer);  // Buffer28::Free
+  Buffer28Free(g, buffer);
   game::Buffer28Reset(g, buffer);  // Buffer28::Reset
   buffer->unknown_12 = zone;
   PathLoad(g, buffer, asset);
@@ -824,8 +831,8 @@ uint32_t ParseObject(Guest& g, const AnimObject* file_object) {
     channel->unknown_12 = file_channel->unknown_12;
     channel->duration = file_channel->duration;
     channel->frames = VirtualAlloc(g, channel->data_size);
-    g.Call(sub_82293CF8, channel->frames, 0u, uint32_t(channel->data_size));  // XMemSet
-    g.Call(sub_822932D0, channel->frames, from + file_channel->header_size,
+    game::xapi::FillMemory(channel->frames, 0u, uint32_t(channel->data_size));  // XMemSet
+    game::xapi::CopyMemory(g, channel->frames, from + file_channel->header_size,
            uint32_t(channel->data_size));  // XMemCpy
     object->channels[object->channel_count] = channel;
     object->channel_count += 1;
@@ -1322,8 +1329,10 @@ void SetMovieTexture(Guest& g, MovieTexture* record, uint32_t texture) {
   };
   guest::StackFrame frame(g.ctx, 144);
   LevelDescription* description = At<LevelDescription>(frame.Local(80));
-  g.Call(sub_82293CF8, description, 32u, 0u);  // memset (0 bytes)
-  g.Call(sub_822A3160, texture, 0u, description);  // Texture::GetLevelDesc
+  game::xapi::FillMemory(AddressOf(description), 32u, 0u);  // memset (0 bytes)
+  renderer::device::GetTextureLevelDesc(At<renderer::device::TextureHeader>(texture), 0u,
+                                        reinterpret_cast<renderer::device::SurfaceDescription*>(
+                                            description));  // Texture::GetLevelDesc
   record->texture = texture;
   record->width = uint32_t(description->width);
   record->height = uint32_t(description->height);
@@ -1332,9 +1341,9 @@ void SetMovieTexture(Guest& g, MovieTexture* record, uint32_t texture) {
 // XPRHolder::OnLoaded (sub_8220F540): archive callback.
 void XprHolderLoaded(Guest& g, XPRHolder* holder, uint32_t data) {
   holder->flags |= XPRHolder::kCreating;
-  g.Call(sub_8257C880, &holder->xpr, data);  // XPR::Create (wrapped)
+  texture_library::CreateXpr(g, &holder->xpr, data);  // XPR::Create (wrapped)
   for (int i = 0; i < 2; i++) {
-    SetMovieTexture(g, &holder->textures[i], g.Call(sub_8257CA30, &holder->xpr, uint32_t(i)));  // XPR::GetTexture
+    SetMovieTexture(g, &holder->textures[i], game::XprGetTexture(&holder->xpr, uint32_t(i)));  // XPR::GetTexture
   }
   holder->flags = (holder->flags & ~uint32_t(XPRHolder::kCreating)) | XPRHolder::kLoaded;
 }
@@ -1344,8 +1353,8 @@ void LoadXprHolder(Guest& g, XPRHolder* holder, uint32_t asset) {
   // The flags word is changed after the call too; OnLoaded sets its loaded bit.
   game::ArchiveCallbackHold hold;
   holder->flags |= XPRHolder::kRequesting;
-  g.Call(sub_8209DF80, asset, uint32_t(*At<u32_be>(kXprArchiveBuffer)), kXprOnLoaded, holder, 0u,
-         0u);  // Archive::Load
+  game::ArchiveLoad(g, asset, uint32_t(*At<u32_be>(kXprArchiveBuffer)), kXprOnLoaded,
+                    AddressOf(holder), 0u, 0u);  // Archive::Load
   holder->flags &= ~uint32_t(XPRHolder::kRequesting);
 }
 
@@ -1375,7 +1384,7 @@ void RivalLogoOpen(Guest& g, RivalLogo* logo, int32_t which, uint32_t texture) {
   logo->movie_key = record->movie;
   logo->name = record->name;
   logo->asset = record->asset;
-  g.Call(sub_8211E9C8, logo->movie_key, logo->asset);  // UiMovies::Open
+  game::UiMoviesOpen(g, logo->movie_key, logo->asset);
   if (logo->which == 0) {
     const uint32_t asset = *guest::Element<u32_be>(kLogoTextures, texture);
     LoadXprHolder(g, &logo->texture, asset);
@@ -1484,9 +1493,10 @@ void RoutePoint(Guest& g, Vector* out, uint32_t place, const Vector* offset, dou
   route_frame->forward.w = kOne;
   route_frame->position.w = kOne;
   turned->w = kOne;
-  const uint32_t at = g.Call(sub_820F8300, clamped, place);  // TrackRoute::ClampPosition
+  *At<track_route::Place>(clamped) = track_route::ClampPlace(track_route::Unpack(place));  // TrackRoute::ClampPosition
+  const uint32_t at = clamped;
   SplinePoint(g, out, route_frame, track_route::Unpack(*At<u32_be>(at)), t);
-  g.Call(sub_820AB518, turned, route_frame, offset);  // Vec4::Transform
+  game::VectorTransform(g, turned, route_frame, offset);  // Vec4::Transform
   Scalar(g);
   out->x = out->x + turned->x;
   const float y = turned->y + out->y;
@@ -1509,7 +1519,7 @@ bool IntroStepShot(Guest& g, game::Entry20* shot) {
   Vector* target_offset = At<Vector>(frame.Local(144));
   Vector* eye_offset = At<Vector>(frame.Local(160));
   game::Vehicle* vehicle = VehicleAt(shot->vehicle);
-  *car = *At<Matrix>(g.Call(sub_820B67D0, vehicle->dynamics.body));  // RigidBody::Matrix
+  *car = *RigidBodyMatrix(vehicle->dynamics.body);  // RigidBody::Matrix
   Scalar(g);
   Viewport* viewport = At<Viewport>(shot->viewport);
   *eye_offset = viewport->eye_offset;
@@ -1517,8 +1527,8 @@ bool IntroStepShot(Guest& g, game::Entry20* shot) {
   if (shot->phase == 0 && !(shot->frames < kShotFrames)) {
     shot->phase = kShotDone;
   }
-  g.Call(sub_820AB518, &viewport->eye, car, eye_offset);  // Vec4::Transform
-  g.Call(sub_820AB518, &At<Viewport>(shot->viewport)->target, car, target_offset);
+  game::VectorTransform(g, &viewport->eye, car, eye_offset);  // Vec4::Transform
+  game::VectorTransform(g, &At<Viewport>(shot->viewport)->target, car, target_offset);
   Scalar(g);
   viewport = At<Viewport>(shot->viewport);
   viewport->up = viewport->up_offset;
@@ -1551,13 +1561,13 @@ constexpr float kIntroTimeScale = 0.0005f;   // 0x82002CB0
 
 double Sin(Guest& g, double x) {
   g.ctx.f1.f64 = x;
-  g.Call(sub_8258E140);
+  g.ctx.f1.f64 = game::crt::Sin(g, g.ctx.f1.f64);
   Scalar(g);
   return g.ctx.f1.f64;
 }
 double Cos(Guest& g, double x) {
   g.ctx.f1.f64 = x;
-  g.Call(sub_8258E218);
+  g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);
   Scalar(g);
   return g.ctx.f1.f64;
 }
@@ -1572,7 +1582,7 @@ const Vector* IntroStatic(Guest& g, uint32_t bit, uint32_t address, float x, flo
     v->y = y;
     v->z = kZero;
     v->w = kOne;
-    g.Call(sub_8258C7E8, destructor);  // atexit
+    game::crt::AtExit(g, destructor);  // atexit
   }
   return At<Vector>(address);
 }
@@ -1729,11 +1739,11 @@ void IntroSwing(Guest& g, game::Member67760* intro) {
   Vector* point = At<Vector>(frame.Local(80));
   Matrix* car = At<Matrix>(frame.Local(112));
   *point = eye;
-  *car = *At<Matrix>(g.Call(sub_820B67D0, vehicle->dynamics.body));  // RigidBody::Matrix
-  g.Call(sub_820AB518, &At<Viewport>(intro->object.viewport)->eye, car, point);  // Vec4::Transform
+  *car = *RigidBodyMatrix(vehicle->dynamics.body);  // RigidBody::Matrix
+  game::VectorTransform(g, &At<Viewport>(intro->object.viewport)->eye, car, point);  // Vec4::Transform
   Scalar(g);
   *point = Vector{kZero, half_height, kZero, kOne};
-  g.Call(sub_820AB518, &At<Viewport>(intro->object.viewport)->target, car, point);
+  game::VectorTransform(g, &At<Viewport>(intro->object.viewport)->target, car, point);
   Scalar(g);
   if (intro->unknown_756 == kPhaseSwing && !(t < kOne)) {
     intro->unknown_756 = kPhaseSwung;
@@ -1833,16 +1843,17 @@ constexpr uint32_t kValueMinusFive = 0x820027DC;
 void MakeSplineBasis(Guest& g) {
   constexpr uint32_t kFrameBytes = 160;
   guest::StackFrame frame(g.ctx, kFrameBytes);
-  // Rows: -1 3 -3 1; 2 -5 4 -1; -1 0 1 0; 0 2 0 0. Seven values in r4-r10,
-  // nine in the frame's argument words (+84 on).
-  const uint32_t rest[9] = {kValueMinusOne, kValueMinusOne, kValueZero,       kValueOne, kValueZero,
-                            kValueZero,     kValueTwo,      kValueZero,       kValueZero};
-  for (int i = 0; i < 9; i++) {
-    *At<u32_be>(frame.Local(84 + 8 * i)) = rest[i];
+  // Rows: -1 3 -3 1; 2 -5 4 -1; -1 0 1 0; 0 2 0 0, each value read from its address.
+  const uint32_t addresses[16] = {kValueMinusOne, kValueThree,    kValueMinusThree, kValueOne,
+                                  kValueTwo,      kValueMinusFive, kValueFour,      kValueMinusOne,
+                                  kValueMinusOne, kValueZero,      kValueOne,       kValueZero,
+                                  kValueZero,     kValueTwo,       kValueZero,      kValueZero};
+  const guest::f32_be* values[16];
+  for (int i = 0; i < 16; i++) {
+    values[i] = At<guest::f32_be>(addresses[i]);
   }
-  g.Call(sub_82090000, kSplineBasis, kValueMinusOne, kValueThree, kValueMinusThree, kValueOne,
-         kValueTwo, kValueMinusFive, kValueFour);  // Matrix::FromValues
-  g.Call(sub_8258C7E8, kSplineBasisExit);  // atexit
+  game::MatrixFromValues(At<game::Matrix>(kSplineBasis), values);  // Matrix::FromValues
+  game::crt::AtExit(g, kSplineBasisExit);  // atexit
 }
 
 struct SplineKnot {
@@ -1964,8 +1975,8 @@ void SplinePoint(Guest& g, Vector* out, Matrix* frame_out, track_route::Place pl
   frame->centers.up = Vector{p1.x, p1.y, p1.z, kOne};
   frame->centers.forward = Vector{p2.x, p2.y, p2.z, kOne};
   frame->centers.position = Vector{p3.x, p3.y, p3.z, kOne};
-  g.Call(sub_820AB518, &frame->powers, kSplineBasis, &frame->powers);  // Vec4::Transform
-  g.Call(sub_820AB518, &frame->powers, &frame->centers, &frame->powers);
+  game::VectorTransform(g, &frame->powers, At<game::Matrix>(kSplineBasis), &frame->powers);  // Vec4::Transform
+  game::VectorTransform(g, &frame->powers, &frame->centers, &frame->powers);
   Scalar(g);
   // kHalf undoes the basis' 2.
   out->x = frame->powers.x * kHalf;
@@ -2099,8 +2110,8 @@ void ChaseFollow(Guest& g, game::GameObject384* chase, float rate, float min_rat
   // How far the car turned since the last tick.
   *now = Vector{kOne, kZero, kZero, kOne};
   *before = Vector{kOne, kZero, kZero, kOne};
-  g.Call(sub_820AB518, before, &tracked->last_rotation, before);  // Vec4::Transform
-  g.Call(sub_820AB518, now, &tracked->rotation, now);
+  game::VectorTransform(g, before, &tracked->last_rotation, before);  // Vec4::Transform
+  game::VectorTransform(g, now, &tracked->rotation, now);
   const float d = Dot3(g, *before, *now);
   const float behind = float(double(d < kZero ? 1 : 0));
   const float turned = (((behind * d) * d) * d) * d;
@@ -2130,7 +2141,7 @@ void ChaseFollow(Guest& g, game::GameObject384* chase, float rate, float min_rat
   QuatRotate(rotated, tracked->turn, *offset);
   *offset = *rotated;
   game::MatrixMultiplyTranslation(g, place, &tracked->rotation, &tracked->center);
-  g.Call(sub_820AB518, moved, place, &At<Viewport>(chase->object.viewport)->alternate_target);
+  game::VectorTransform(g, moved, place, &At<Viewport>(chase->object.viewport)->alternate_target);
   Scalar(g);
   viewport = At<Viewport>(chase->object.viewport);
   viewport->eye.x = offset->x + moved->x;
@@ -2139,7 +2150,7 @@ void ChaseFollow(Guest& g, game::GameObject384* chase, float rate, float min_rat
   At<Viewport>(chase->object.viewport)->eye.w = kOne;
   game::MatrixMultiplyTranslation(g, place, &tracked->rotation, &tracked->center);
   viewport = At<Viewport>(chase->object.viewport);
-  g.Call(sub_820AB518, &viewport->target, place, &viewport->target_offset);
+  game::VectorTransform(g, &viewport->target, place, &viewport->target_offset);
   Scalar(g);
   viewport = At<Viewport>(chase->object.viewport);
   viewport->up = viewport->up_offset;
@@ -2246,12 +2257,12 @@ void ChaseConstruct(Guest& g, game::GameObject384* chase, uint32_t viewport, uin
   if ((guard & 1) == 0) {
     guard |= 1;
     *At<Vector>(kChaseUp) = Vector{kZero, kOne, kZero, kOne};
-    g.Call(sub_8258C7E8, kChaseUpDestructor);  // atexit
+    game::crt::AtExit(g, kChaseUpDestructor);  // atexit
   }
   if ((*At<u32_be>(kChaseStatics) & 2) == 0) {
     *At<u32_be>(kChaseStatics) |= 2;
     *At<Vector>(kChaseOtherTarget) = Vector{kIntroOtherTargetX, kIntroOtherTargetY, kZero, kOne};
-    g.Call(sub_8258C7E8, kChaseOtherTargetDestructor);  // atexit
+    game::crt::AtExit(g, kChaseOtherTargetDestructor);  // atexit
   }
   SetRaceLens(g, At<Viewport>(chase->object.viewport));
   ChasePlace(g, chase, eye, target, *At<Vector>(kChaseUp), *At<Vector>(kChaseOtherTarget));
@@ -2291,7 +2302,7 @@ void HoodConstruct(Guest& g, game::GameObject1104* hood, uint32_t viewport, uint
     if ((guard & point.bit) == 0) {
       guard |= point.bit;
       *At<Vector>(point.address) = Vector{point.x, point.y, kZero, kOne};
-      g.Call(sub_8258C7E8, point.destructor);  // atexit
+      game::crt::AtExit(g, point.destructor);  // atexit
     }
   }
   hood->object.car = vehicle;
@@ -2341,18 +2352,19 @@ void HoodUpdate(Guest& g, game::GameObject1104* hood) {
   SetRaceLens(g, At<Viewport>(hood->object.viewport));
   game::MatrixMultiplyTranslation(g, moved, &tracked->rotation, &tracked->position);
   Viewport* view = At<Viewport>(hood->object.viewport);
-  g.Call(sub_820AB518, &view->eye, moved, &view->eye_offset);  // Vec4::Transform
+  game::VectorTransform(g, &view->eye, moved, &view->eye_offset);  // Vec4::Transform
   view = At<Viewport>(hood->object.viewport);
-  g.Call(sub_820AB518, &view->target, moved, &view->target_offset);
+  game::VectorTransform(g, &view->target, moved, &view->target_offset);
   view = At<Viewport>(hood->object.viewport);
-  g.Call(sub_820AB518, &view->alternate_target, moved, &view->alternate_target_offset);
+  game::VectorTransform(g, &view->alternate_target, moved, &view->alternate_target_offset);
   view = At<Viewport>(hood->object.viewport);
-  g.Call(sub_820AB518, &view->up, &tracked->rotation, &view->up_offset);
+  game::VectorTransform(g, &view->up, &tracked->rotation, &view->up_offset);
   Scalar(g);
   *place = tracked->position;
-  const uint32_t nearest = g.Call(sub_820C2068, place, 1);  // Racers::NearestHumanVehicle
+  const uint32_t nearest =
+      AddressOf(game::NearestHumanVehicleTo(g, place, 1));  // Racers::NearestHumanVehicle
   const game::Vehicle* human = reinterpret_cast<const game::Vehicle*>(guest::Host(nearest));
-  g.Call(sub_82249148, human->dynamics.body);  // RigidBody::Position
+  game::RigidBodyPosition(human->dynamics.body);  // RigidBody::Position
   Scalar(g);
   view = At<Viewport>(hood->object.viewport);
   line->w = kOne;
@@ -2835,7 +2847,7 @@ uint32_t ScriptedStart(Guest& g, game::Member56896* scripted, uint32_t viewport,
   cutscene::CutsceneRacer racers[kMostRacers];
   int count = 0;
   const uint32_t save = AddressOf(game::SaveDataOf(0));
-  g.Call(sub_82112188, save);  // Its answer isn't read.
+  game::CareerStage(At<game::SaveData>(save));  // Its answer isn't read.
   game::Stage* stage = At<game::Stage>(frame.Local(1392));
   game::Stages* stages = &GetRaceData()->stages;
   game::StagesCopy(g, stage, stages, int32_t(stages->unknown_804));
@@ -2952,14 +2964,14 @@ uint32_t ShotStep(Guest& g, game::ScriptedShot* shot, game::ViewportView* view) 
                                          game::ScriptedShot::kEnded)) |
                 game::ScriptedShot::kPlaying;
   game::Vehicle* vehicle = VehicleAt(shot->vehicle);
-  *car = *At<Matrix>(g.Call(sub_820B67D0, vehicle->dynamics.body));  // RigidBody::Matrix
+  *car = *RigidBodyMatrix(vehicle->dynamics.body);  // RigidBody::Matrix
   Scalar(g);
   camera->target.z = camera->target.z * kMinusOne;
   camera->eye.z = camera->eye.z * kMinusOne;
   game::Vec3SwapXZ(&camera->eye);
   game::Vec3SwapXZ(&camera->target);
-  g.Call(sub_820AB518, &view->eye, car, &camera->eye);  // Vec4::Transform
-  g.Call(sub_820AB518, &view->target, car, &camera->target);
+  game::VectorTransform(g, &view->eye, car, &camera->eye);  // Vec4::Transform
+  game::VectorTransform(g, &view->target, car, &camera->target);
   Scalar(g);
   view->roll = camera->roll * kDegreesToRadians;
   view->fov = camera->zoom;
@@ -3028,7 +3040,7 @@ bool ScriptedStep(Guest& g, game::Member56896* scripted) {
   viewport->reflection_center = scripted->object.target.position;
   if ((logo->flags & RivalLogo::kShown) != 0) {
     guest::ReturnAddress from(g, kRivalLogoDrawReturn);
-    g.Call(sub_8220F7B0, logo);  // RivalLogo::Draw
+    subtick::PerFrameLogic_DrawRivalLogo(g, AddressOf(logo));  // RivalLogo::Draw
   }
   scripted->shot_frame += 1;
   return running;
@@ -3149,7 +3161,7 @@ bool BlendRouteOffset(Guest& g, const PathPoint& path, Vector* point, Vector* of
   offset->w = kOne;
   PathVectorAt(g, path.route_offset, offset, t);
   game::Vec3SwapXZ(offset);
-  g.Call(sub_820AB518, offset, &anchor->rotation, offset);  // Vec4::Transform
+  game::VectorTransform(g, offset, &anchor->rotation, offset);  // Vec4::Transform
   Scalar(g);
   offset->x = anchor->position.x + offset->x;
   offset->y = anchor->position.y + offset->y;
@@ -3306,9 +3318,9 @@ void SetDrawTargets(Guest& g) {
 }
 
 // CRT sin, cos or tan.
-float Trig(Guest& g, Guest::Function* function, float angle) {
+float Trig(Guest& g, double (*function)(Guest&, double), float angle) {
   g.ctx.f1.f64 = double(angle);
-  g.Call(function);
+  g.ctx.f1.f64 = function(g, g.ctx.f1.f64);
   Scalar(g);
   return float(g.ctx.f1.f64);
 }
@@ -3334,12 +3346,12 @@ void GarageCameraUpdate(Guest& g, game::GarageCamera* camera) {
   frame->target = camera->target;
   frame->eye = camera->eye;
   Viewport* viewport = GetViewports()->players[0];
-  frame->eye.y = Trig(g, sub_8258E140, camera->pitch) * camera->distance;  // sin
-  frame->eye.z = Trig(g, sub_8258E218, camera->pitch) * camera->distance;  // cos
-  frame->eye.x = Trig(g, sub_8258E140, camera->yaw) * frame->eye.z;
-  const float cos_yaw = Trig(g, sub_8258E218, camera->yaw);
+  frame->eye.y = Trig(g, game::crt::Sin, camera->pitch) * camera->distance;  // sin
+  frame->eye.z = Trig(g, game::crt::Cos, camera->pitch) * camera->distance;  // cos
+  frame->eye.x = Trig(g, game::crt::Sin, camera->yaw) * frame->eye.z;
+  const float cos_yaw = Trig(g, game::crt::Cos, camera->yaw);
   frame->eye.z = cos_yaw * frame->eye.z;
-  const float zoom = kZoomWidth / Trig(g, sub_8258E2F0, camera->field_of_view * kDegreesToRadians);  // tan
+  const float zoom = kZoomWidth / Trig(g, game::crt::Tan, camera->field_of_view * kDegreesToRadians);  // tan
   camera->zoom = zoom;
   game::ViewportSetZoom(g, viewport, zoom);
   game::ViewportSetNearClip(kFrontEndNearClip);
@@ -3349,8 +3361,8 @@ void GarageCameraUpdate(Guest& g, game::GarageCamera* camera) {
   frame->placement.position.x = camera->position.x;
   frame->placement.position.y = camera->position.y;
   frame->placement.position.z = camera->position.z;
-  g.Call(sub_820AB518, &frame->eye, &frame->placement, &frame->eye);  // Vec4::Transform
-  g.Call(sub_820AB518, &frame->target, &frame->placement, &frame->target);
+  game::VectorTransform(g, &frame->eye, &frame->placement, &frame->eye);  // Vec4::Transform
+  game::VectorTransform(g, &frame->target, &frame->placement, &frame->target);
   game::ViewportLookAt(g, viewport, &frame->eye, &frame->target);  // Viewport::LookAt
   game::CameraPassSetFromViewport(g, At<game::CameraPass>(kMainPass), 0, 0);
   game::CameraPassEnable(At<game::CameraPass>(kMainPass));          // CameraPass::Enable
@@ -3372,7 +3384,6 @@ GUEST_SIZE(GarageCameraPreset, 64);
 
 constexpr uint32_t kCarScene = 0x826B2B24;  // [it] the car scene (writable)
 constexpr uint32_t kStagePool = 7;          // The car scene's pool the stage's model is in.
-constexpr uint32_t kPresetsPerBlock = 290;
 constexpr uint32_t kGarageCameraTurn = 240;  // GarageCamera's +240: 16 bytes, roll at +248.
 
 // GarageStage::SetCameraPreset (sub_8217B198): `preset` is a stage command
@@ -3389,14 +3400,15 @@ void GarageSetCameraPreset(Guest& g, game::GarageStage* stage, int32_t preset,
   const game::SceneModel* model =
       At<game::SceneModel>((AddressOf(game::CarScenePoolObject(At<game::CarScene>(*At<u32_be>(kCarScene)), kStagePool, scene_model))));
   const uint32_t block = uint32_t(int32_t(model->record.car.unknown_0));  // The car's model block.
+  // The block's presets (GarageCameraPresets; preset_table holds the stock rows' address).
   const uint32_t loaded =
-      *guest::Element<u32_be>(stage->camera.preset_table, block * kPresetsPerBlock + uint32_t(preset));
+      *guest::Element<u32_be>(game::tables::kGarageCameraPresets.Address(block), uint32_t(preset));
   const uint32_t address = loaded < stage->camera.preset_count ? uint32_t(stage->camera.presets[loaded]) : 0u;
   const GarageCameraPreset* source = At<GarageCameraPreset>(address);
   camera->pitch = source->pitch;
   camera->distance = source->distance;
   camera->field_of_view = source->field_of_view;
-  camera->zoom = kZoomWidth / Trig(g, sub_8258E2F0, source->field_of_view * kDegreesToRadians);  // tan
+  camera->zoom = kZoomWidth / Trig(g, game::crt::Tan, source->field_of_view * kDegreesToRadians);  // tan
   camera->position = source->position;
   std::memcpy(reinterpret_cast<uint8_t*>(camera) + kGarageCameraTurn, &source->turn, sizeof(Vector));
   stage->pose.angles = source->stage_point;
@@ -3466,10 +3478,10 @@ void CourseViewDraw(Guest& g, game::LocationScreen* screen) {
   viewport->views[0].unknown_72 = kCourseViewFar;
   game::ViewportSetRoll(viewport, float(screen->view.roll));
   game::ViewportSetZoom(g, viewport, float(screen->view.zoom));
-  g.Call(sub_8209F998);
-  g.Call(sub_8209F9F8);
+  debug::FrameStateDiff_RecordCameraPassBegins(g);
+  debug::CameraPassesRecordEnds(g);
   game::SceneryUpdate(g, At<game::SceneryManager>(uint32_t(screen->scenery)));
-  g.Call(sub_820F5F48, uint32_t(screen->scenery));  // Scenery::Draw (wrapped)
+  debug::SceneryDraw(g, guest::At<game::SceneryManager>(uint32_t(screen->scenery)));  // Scenery::Draw (wrapped)
 }
 
 // --- CameraDirector::InitStates ---
@@ -3588,10 +3600,10 @@ void CameraTargetTrack(Guest& g, game::CameraTarget* target, game::Vehicle* vehi
   }
   target->last_position = target->position;
   target->last_center = target->center;
-  g.Call(sub_820A0E18, &target->last_rotation, &target->rotation);  // Matrix::Copy
+  game::MatrixCopy(g, &target->last_rotation, &target->rotation);  // Matrix::Copy
   target->last_turn = target->turn;
   game::RigidBody* body = vehicle->dynamics.body;
-  const Matrix body_matrix = *At<Matrix>(g.Call(sub_820B67D0, body));  // RigidBody::Matrix
+  const Matrix body_matrix = *RigidBodyMatrix(body);  // RigidBody::Matrix
   Scalar(g);
   target->position.x = body_matrix.position.x;
   target->position.y = body_matrix.position.y;
@@ -3614,12 +3626,12 @@ void CameraTargetTrack(Guest& g, game::CameraTarget* target, game::Vehicle* vehi
   target->center.x = sum_x * kHalf;
   target->center.y = sum_y * kHalf;
   target->center.z = sum_z * kHalf;
-  const Vector turn = *At<Vector>(g.Call(sub_820B6710, vehicle->dynamics.body));  // RigidBody::Field80
+  const Vector turn = *game::RigidBodyRotation(vehicle->dynamics.body);  // RigidBody::Field80
   Scalar(g);
   target->turn = turn;
   StoreIdentity(AddressOf(&target->rotation));
   MatrixFromQuat(g, &target->rotation, target->turn);
-  const uint32_t position = g.Call(sub_820BFFA0, vehicle);  // Vehicle::Identity
+  const uint32_t position = AddressOf(game::VehicleRoutePosition(vehicle));  // Vehicle::Identity
   (&target->route_position)->CopyFrom(*At<RoutePosition>(position));   // RoutePosition::Copy
 }
 
@@ -3677,37 +3689,37 @@ void TvCamerasStart(Guest& g, Member13360* tv, uint32_t viewport, uint32_t car) 
 }  // namespace game
 
 // CameraPath::FixTriple: r3 three values, r4 the curves.
-extern "C" REX_FUNC(sub_820ABE20) {
+extern "C" GUEST_FUNC(sub_820ABE20) {
   SBX_CAMERA_MODES_FALLBACK(sub_820ABE20)
   FixVector(*At<PathVector>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CameraPath::FixGroup: r3 a key's point, r4 the curves.
-extern "C" REX_FUNC(sub_820ABE90) {
+extern "C" GUEST_FUNC(sub_820ABE90) {
   SBX_CAMERA_MODES_FALLBACK(sub_820ABE90)
   FixPoint(*At<PathPoint>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CameraPath::FixKey: r3 the key, r4 the curves.
-extern "C" REX_FUNC(sub_820ABF38) {
+extern "C" GUEST_FUNC(sub_820ABF38) {
   SBX_CAMERA_MODES_FALLBACK(sub_820ABF38)
   FixKey(*At<PathKey>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CameraPath::FixKeys: r3 the path, r4 the keys, r5 the curves.
-extern "C" REX_FUNC(sub_820ABFB8) {
+extern "C" GUEST_FUNC(sub_820ABFB8) {
   SBX_CAMERA_MODES_FALLBACK(sub_820ABFB8)
   FixKeys(*At<PathRecord>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // CameraPath::OnLoaded: r4 the file, r6 the buffer.
-extern "C" REX_FUNC(sub_82150708) {
+extern "C" GUEST_FUNC(sub_82150708) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150708)
   PathOnLoaded(At<PathFile>(ctx.r4.u32), At<Buffer28>(ctx.r6.u32));
 }
 
 // Hermite::Basis: r3 out (two floats), r4 and r5 the keys, f1 t.
-extern "C" REX_FUNC(sub_82291488) {
+extern "C" GUEST_FUNC(sub_82291488) {
   SBX_CAMERA_MODES_FALLBACK(sub_82291488)
   Scalar(g);
   HermiteBasis(At<f32_be>(ctx.r3.u32), *At<HermitePoint>(ctx.r4.u32),
@@ -3715,138 +3727,153 @@ extern "C" REX_FUNC(sub_82291488) {
 }
 
 // Curve::Evaluate: r4 the curve, f1 t. f1 the value.
-extern "C" REX_FUNC(sub_820AC018) {
+extern "C" GUEST_FUNC(sub_820AC018) {
   SBX_CAMERA_MODES_FALLBACK(sub_820AC018)
   Scalar(g);
   ctx.f1.f64 = double(CurveEvaluate(g, At<CurveKey>(ctx.r4.u32), ctx.f1.f64));
 }
 
 // Key::Value: r3 the value, f1 t. f1 the value.
-extern "C" REX_FUNC(sub_820AC130) {
+extern "C" GUEST_FUNC(sub_820AC130) {
   SBX_CAMERA_MODES_FALLBACK(sub_820AC130)
   ctx.f1.f64 = double(PathValueAt(g, *At<PathValue>(ctx.r3.u32), ctx.f1.f64));
 }
 
 // Key::Vec3: r3 three values, r4 out, f1 t.
-extern "C" REX_FUNC(sub_820AC188) {
+extern "C" GUEST_FUNC(sub_820AC188) {
   SBX_CAMERA_MODES_FALLBACK(sub_820AC188)
   PathVectorAt(g, *At<PathVector>(ctx.r3.u32), At<Vector>(ctx.r4.u32), ctx.f1.f64);
 }
 
 // CameraPath::Load: r3 the buffer, r4 the asset.
-extern "C" REX_FUNC(sub_82150CE8) {
+extern "C" GUEST_FUNC(sub_82150CE8) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150CE8)
   PathLoad(g, At<Buffer28>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CameraPath::Request: r4 the buffer, r5 the zone (-1 none).
-extern "C" REX_FUNC(sub_82150ED0) {
+extern "C" GUEST_FUNC(sub_82150ED0) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150ED0)
   PathRequest(g, At<Buffer28>(ctx.r4.u32), ctx.r5.s32);
 }
 
 // CameraPath::~CameraPath (vtable slot 0): r3 the buffer, r4 bit 0 deletes.
 // Returns the buffer.
-extern "C" REX_FUNC(sub_82152188) {
+extern "C" GUEST_FUNC(sub_82152188) {
   SBX_CAMERA_MODES_FALLBACK(sub_82152188)
   Buffer28* buffer = At<Buffer28>(ctx.r3.u32);
   const uint32_t flags = ctx.r4.u32;
   buffer->vtable = kPathBufferVtable;
-  g.Call(sub_821506B8, buffer);  // Buffer28::Free
+  Buffer28Free(g, buffer);
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, buffer);  // operator delete
+    game::memory::OperatorDelete(g, buffer);  // operator delete
   }
   ctx.r3.u64 = AddressOf(buffer);
 }
 
 // RouteRange::Advance: r3 out (a place), r4 the range, r5 the distance.
-extern "C" REX_FUNC(sub_820FE420) {
+extern "C" GUEST_FUNC(sub_820FE420) {
   SBX_CAMERA_MODES_FALLBACK(sub_820FE420)
   *At<game::RoutePoint>(ctx.r3.u32) = RangeAdvance(At<RouteRange>(ctx.r4.u32), ctx.r5.s32);
 }
 
 // RouteRange::CameraAt: r3 the range, r4 &the place. r3 the slice.
-extern "C" REX_FUNC(sub_820FE6B8) {
+extern "C" GUEST_FUNC(sub_820FE6B8) {
   SBX_CAMERA_MODES_FALLBACK(sub_820FE6B8)
   ctx.r3.u64 = uint64_t(int64_t(RangeCameraAt(g, At<RouteRange>(ctx.r3.u32), ctx.r4.u32)));
 }
 
 // CameraAnimBlock::Free: r3 the channel.
-extern "C" REX_FUNC(sub_8214E660) {
+extern "C" GUEST_FUNC(sub_8214E660) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214E660)
   ChannelFree(g, At<AnimChannel>(ctx.r3.u32));
 }
 
-// CameraAnims::SetGlobals: r3, r4, r5 and f1.
-extern "C" REX_FUNC(sub_8214E6B0) {
-  SBX_CAMERA_MODES_FALLBACK(sub_8214E6B0)
-  *At<u32_be>(kAnimGlobalA) = ctx.r3.u32;
+// CameraAnims::SetGlobals: the blend's two frames, its animation and its
+// length.
+void game::CameraAnimsSetGlobals(Guest& g, uint32_t from, uint32_t to, uint32_t animation,
+                                 float length) {
+  *At<u32_be>(kAnimGlobalA) = from;
   Scalar(g);
   *At<f32_be>(kAnimGlobalZero) = kZero;
-  *At<u32_be>(kAnimGlobalB) = ctx.r4.u32;
-  *At<f32_be>(kAnimGlobalFloat) = float(ctx.f1.f64);
-  *At<u32_be>(kAnimGlobalC) = ctx.r5.u32;
+  *At<u32_be>(kAnimGlobalB) = to;
+  *At<f32_be>(kAnimGlobalFloat) = length;
+  *At<u32_be>(kAnimGlobalC) = animation;
+}
+
+// r3, r4, r5 and f1.
+extern "C" GUEST_FUNC(sub_8214E6B0) {
+  SBX_CAMERA_MODES_FALLBACK(sub_8214E6B0)
+  game::CameraAnimsSetGlobals(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, float(ctx.f1.f64));
 }
 
 // CameraAnim::Free: r3 the object.
-extern "C" REX_FUNC(sub_8214E708) {
+extern "C" GUEST_FUNC(sub_8214E708) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214E708)
   ObjectFree(g, At<AnimObject>(ctx.r3.u32));
 }
 
 // CameraAnims::Clear
-extern "C" REX_FUNC(sub_8214E6E8) {
+extern "C" GUEST_FUNC(sub_8214E6E8) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214E6E8)
   TheCameraAnimations()->count = 0;
 }
 
-// CameraAnims::Find: r3 the asset. r3 its objects, or 0.
-extern "C" REX_FUNC(sub_8214E970) {
+// CameraAnims::Find: the asset's objects, or nullptr.
+guest::ptr<game::AnimObject>* game::CameraAnimsFind(uint32_t asset) {
+  CameraAnimation* animation = FindAnimation(asset);
+  return animation != nullptr ? animation->objects : nullptr;
+}
+
+extern "C" GUEST_FUNC(sub_8214E970) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214E970)
-  CameraAnimation* animation = FindAnimation(ctx.r3.u32);
-  ctx.r3.u64 = animation != nullptr ? AddressOf(animation->objects) : 0;
+  ctx.r3.u64 = AddressOf(game::CameraAnimsFind(ctx.r3.u32));
 }
 
 // CameraAnim::EvalTarget: r4 the object, r5 out, r6 the frame.
-extern "C" REX_FUNC(sub_8214EB50) {
+extern "C" GUEST_FUNC(sub_8214EB50) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214EB50)
   Scalar(g);
   EvalTarget(At<AnimObject>(ctx.r4.u32), At<Vector>(ctx.r5.u32), ctx.r6.u32);
 }
 
 // CameraAnims::Duration: r3 the asset. f1 its length.
-extern "C" REX_FUNC(sub_8214F118) {
+extern "C" GUEST_FUNC(sub_8214F118) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214F118)
   Scalar(g);
   ctx.f1.f64 = double(AnimationDuration(ctx.r3.u32));
 }
 
-// CameraAnims::Load: r3 the asset. r3 the load's serial.
-extern "C" REX_FUNC(sub_8214F190) {
+// CameraAnims::Load: the load's serial.
+uint32_t game::CameraAnimsLoad(Guest& g, uint32_t asset) { return AnimationLoad(g, asset); }
+
+extern "C" GUEST_FUNC(sub_8214F190) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214F190)
-  ctx.r3.u64 = AnimationLoad(g, ctx.r3.u32);
+  ctx.r3.u64 = game::CameraAnimsLoad(g, ctx.r3.u32);
 }
 
 // CameraAnims::FreeAll.
-extern "C" REX_FUNC(sub_8214EE58) {
+void game::CameraAnimsFreeAll(Guest& g) { FreeAllAnimations(g); }
+
+extern "C" GUEST_FUNC(sub_8214EE58) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214EE58)
-  FreeAllAnimations(g);
+  game::CameraAnimsFreeAll(g);
 }
 
 // List40::Link: r3 the list, r4 the position.
-extern "C" REX_FUNC(sub_821512F0) {
+extern "C" GUEST_FUNC(sub_821512F0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821512F0)
   At<ZoneList>(ctx.r3.u32)->Link(int16_t(ctx.r4.u32));
 }
 
 // List40::Insert: r3 the list, r4 the zone (a word), r5 the position.
-extern "C" REX_FUNC(sub_821525B8) {
+extern "C" GUEST_FUNC(sub_821525B8) {
   SBX_CAMERA_MODES_FALLBACK(sub_821525B8)
   ZoneListInsert(At<ZoneList>(ctx.r3.u32), *At<i32_be>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // List16::Copy32: r3 out, r4 the list, r5 the position. Returns out.
-extern "C" REX_FUNC(sub_821523D8) {
+extern "C" GUEST_FUNC(sub_821523D8) {
   SBX_CAMERA_MODES_FALLBACK(sub_821523D8)
   const uint32_t out = ctx.r3.u32;
   CopyItem32(g, out, At<FixedList<16, FadeCue>>(ctx.r4.u32), ctx.r5.u32);
@@ -3854,219 +3881,232 @@ extern "C" REX_FUNC(sub_821523D8) {
 }
 
 // List16::Insert32: r3 the list, r4 the item, r5 the position.
-extern "C" REX_FUNC(sub_82152450) {
+extern "C" GUEST_FUNC(sub_82152450) {
   SBX_CAMERA_MODES_FALLBACK(sub_82152450)
   InsertCopied(g, At<FixedList<16, FadeCue>>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // List16::Insert608: r3 the list, r4 the item, r5 the position.
-extern "C" REX_FUNC(sub_821524C0) {
+extern "C" GUEST_FUNC(sub_821524C0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821524C0)
   InsertCopied(g, At<FixedList<16, game::ScriptedShot>>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // List16::Insert20: r3 the list, r4 the item (five words), r5 the position.
-extern "C" REX_FUNC(sub_82152530) {
+extern "C" GUEST_FUNC(sub_82152530) {
   SBX_CAMERA_MODES_FALLBACK(sub_82152530)
   At<FixedList<16, game::Entry20>>(ctx.r3.u32)->Insert(*At<game::Entry20>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // CameraDirector::Start: r3 the director.
-extern "C" REX_FUNC(sub_82150840) {
+extern "C" GUEST_FUNC(sub_82150840) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150840)
   DirectorStart(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::ToView4: r3 the director.
-extern "C" REX_FUNC(sub_82150908) {
+extern "C" GUEST_FUNC(sub_82150908) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150908)
   DirectorToTv(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::ToView5: r3 the director.
-extern "C" REX_FUNC(sub_821509C0) {
+extern "C" GUEST_FUNC(sub_821509C0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821509C0)
   DirectorToScripted(At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::ToView3.
-extern "C" REX_FUNC(sub_821509E0) {
+extern "C" GUEST_FUNC(sub_821509E0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821509E0)
   DirectorToIntro();
 }
 
 // CameraAnims::OnLoaded: r4 the file's data, r6 the load's record.
-extern "C" REX_FUNC(sub_8214EEF8) {
+extern "C" GUEST_FUNC(sub_8214EEF8) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214EEF8)
   AnimationOnLoaded(g, ctx.r4.u32, ctx.r6.u32);
 }
 
 // CameraDirector::InitStates: r3 the director.
-extern "C" REX_FUNC(sub_82157950) {
+extern "C" GUEST_FUNC(sub_82157950) {
   SBX_CAMERA_MODES_FALLBACK(sub_82157950)
   game::camera_modes::InitDirectorStates(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::SetState3: r3 the director.
-extern "C" REX_FUNC(sub_82151218) {
+extern "C" GUEST_FUNC(sub_82151218) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151218)
   DirectorSetState3(At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::ToView3IfCourse: r3 the director.
-extern "C" REX_FUNC(sub_82151228) {
+extern "C" GUEST_FUNC(sub_82151228) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151228)
   DirectorToIntroIfCourse(At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::Release: r3 the director.
-extern "C" REX_FUNC(sub_82151160) {
+extern "C" GUEST_FUNC(sub_82151160) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151160)
   DirectorRelease(g, At<RaceModeMember>(ctx.r3.u32));
 }
 
 // CameraDirector::UpdateThunk: a branch to RaceCamera::Update, so its wrapper
 // runs.
-extern "C" REX_FUNC(sub_82157948) {
+extern "C" GUEST_FUNC(sub_82157948) {
   SBX_CAMERA_MODES_FALLBACK(sub_82157948)
-  g.Call(sub_821573E0, ctx.r3.u32, ctx.r4.u32);  // RaceCamera::Update
+  subtick::PerFrameLogic_UpdateRaceCamera(g, ctx.r3.u32, ctx.r4.u32);  // RaceCamera::Update
 }
 
 // FadeCue::Step: r3 the cue.
-extern "C" REX_FUNC(sub_82150798) {
+extern "C" GUEST_FUNC(sub_82150798) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150798)
   FadeCueStep(g, At<FadeCue>(ctx.r3.u32));
 }
 
 // RivalLogo::RivalLogo: r3 the logo.
-extern "C" REX_FUNC(sub_8220F5D0) {
+extern "C" GUEST_FUNC(sub_8220F5D0) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F5D0)
   ConstructRivalLogo(At<RivalLogo>(ctx.r3.u32));
 }
 
 // CameraPath::Evaluate: r3 the key, r4 the view out, r5 the zone's range,
 // r6 the anchor, f1 t.
-extern "C" REX_FUNC(sub_820AC200) {
+extern "C" GUEST_FUNC(sub_820AC200) {
   SBX_CAMERA_MODES_FALLBACK(sub_820AC200)
   PathEvaluate(g, At<PathKey>(ctx.r3.u32), At<game::ViewportView>(ctx.r4.u32),
                At<RouteRange>(ctx.r5.u32), At<game::PathAnchor>(ctx.r6.u32), ctx.f1.f64);
 }
 
 // TrackRoute::SliceFraction: r3 the place, r4 the point. Returns f1.
-extern "C" REX_FUNC(sub_820F9A28) {
+extern "C" GUEST_FUNC(sub_820F9A28) {
   SBX_CAMERA_MODES_FALLBACK(sub_820F9A28)
   ctx.f1.f64 = double(SliceFraction(g, At<game::track_route::Place>(ctx.r3.u32), At<Vector>(ctx.r4.u32)));
 }
 
-// GarageCamera::Update: r3 the camera (the garage stage's +112).
-extern "C" REX_FUNC(sub_82179EE8) {
+// GarageCamera::Update: the camera is the garage stage's +112.
+void game::UpdateGarageCamera(Guest& g, GarageCamera* camera) { GarageCameraUpdate(g, camera); }
+
+extern "C" GUEST_FUNC(sub_82179EE8) {
   SBX_CAMERA_MODES_FALLBACK(sub_82179EE8)
-  GarageCameraUpdate(g, At<game::GarageCamera>(ctx.r3.u32));
+  game::UpdateGarageCamera(g, At<game::GarageCamera>(ctx.r3.u32));
 }
 
-// GarageStage::SetCameraPreset: r3 the stage's +5600 (unused), r4 the preset,
-// r5 the stage, r6 its scene model.
-extern "C" REX_FUNC(sub_8217B198) {
+// GarageStage::SetCameraPreset
+void game::SetGarageCameraPreset(Guest& g, GarageStage* stage, int32_t preset,
+                                 uint32_t scene_model) {
+  GarageSetCameraPreset(g, stage, preset, scene_model);
+}
+
+// r3 the stage's +5600 (unused), r4 the preset, r5 the stage, r6 its scene
+// model.
+extern "C" GUEST_FUNC(sub_8217B198) {
   SBX_CAMERA_MODES_FALLBACK(sub_8217B198)
-  GarageSetCameraPreset(g, At<game::GarageStage>(ctx.r5.u32), ctx.r4.s32, ctx.r6.u32);
+  game::SetGarageCameraPreset(g, At<game::GarageStage>(ctx.r5.u32), ctx.r4.s32, ctx.r6.u32);
 }
 
-// CourseView::Draw: r3 the view. Called from subtick/per_frame_logic.cpp's
-// override.
-void hooks::NativeCameraModes_CourseViewDraw(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82225DE0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  CourseViewDraw(g, At<game::LocationScreen>(ctx.r3.u32));
-}
+// CourseView::Draw. Called from subtick/per_frame_logic.cpp's wrapper.
+void game::DrawCourseView(Guest& g, LocationScreen* screen) { CourseViewDraw(g, screen); }
 
 // RivalLogo::Play and Close: r3 the logo.
-extern "C" REX_FUNC(sub_8220F838) {
+extern "C" GUEST_FUNC(sub_8220F838) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F838)
   RivalLogoPlay(g, At<RivalLogo>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8220F708) {
+extern "C" GUEST_FUNC(sub_8220F708) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F708)
   RivalLogoClose(g, At<RivalLogo>(ctx.r3.u32));
 }
 
 // XPRHolder::InitXpr and ReleaseXpr: r3 the holder.
-extern "C" REX_FUNC(sub_8220F490) {
+extern "C" GUEST_FUNC(sub_8220F490) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F490)
   InitXprHolder(At<XPRHolder>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8220F4F0) {
+extern "C" GUEST_FUNC(sub_8220F4F0) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F4F0)
   ReleaseXprHolder(g, At<XPRHolder>(ctx.r3.u32));
 }
 
 // XPRHolder::OnLoaded: r4 the data, r6 the holder.
-extern "C" REX_FUNC(sub_8220F540) {
+extern "C" GUEST_FUNC(sub_8220F540) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F540)
   XprHolderLoaded(g, At<XPRHolder>(ctx.r6.u32), ctx.r4.u32);
 }
 
 // XPRHolder::LoadXpr: r3 the holder, r4 the asset.
-extern "C" REX_FUNC(sub_8220F600) {
+extern "C" GUEST_FUNC(sub_8220F600) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F600)
   LoadXprHolder(g, At<XPRHolder>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // MovieTexture::Set: r3 the record, r4 the texture.
-extern "C" REX_FUNC(sub_8220F428) {
+extern "C" GUEST_FUNC(sub_8220F428) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F428)
   SetMovieTexture(g, At<MovieTexture>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // RivalLogo::Open: r3 the logo, r4 which logo (-1 none), r5 the rival's
 // texture.
-extern "C" REX_FUNC(sub_8220F668) {
+extern "C" GUEST_FUNC(sub_8220F668) {
   SBX_CAMERA_MODES_FALLBACK(sub_8220F668)
   RivalLogoOpen(g, At<RivalLogo>(ctx.r3.u32), ctx.r4.s32, ctx.r5.u32);
 }
 
 // CameraAnim::EvalCamera: r4 the object, r5 out, r6 the frame.
-extern "C" REX_FUNC(sub_8214E9C0) {
+extern "C" GUEST_FUNC(sub_8214E9C0) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214E9C0)
   Scalar(g);
   EvalCamera(g, At<AnimObject>(ctx.r4.u32), At<AnimView>(ctx.r5.u32), ctx.r6.u32);
 }
 
-// CameraAnims::Evaluate: r3 out, r4 the asset, r5 the frame. r3 1, or 0
-// when it isn't loaded.
-extern "C" REX_FUNC(sub_8214EFE0) {
+// CameraAnims::Evaluate: false when the asset isn't loaded.
+bool game::CameraAnimsEvaluate(Guest& g, AnimView* out, uint32_t asset, uint32_t frame) {
+  Scalar(g);
+  return EvaluateAnimation(g, out, asset, frame);
+}
+
+// r3 out, r4 the asset, r5 the frame.
+extern "C" GUEST_FUNC(sub_8214EFE0) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214EFE0)
-  Scalar(g);
-  ctx.r3.u64 = EvaluateAnimation(g, At<AnimView>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32) ? 1 : 0;
+  ctx.r3.u64 =
+      game::CameraAnimsEvaluate(g, At<AnimView>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32) ? 1 : 0;
 }
 
-// CameraAnims::ObjectMatrix: r3 out, r4 the asset, r5 the frame. r3 1, or
-// 0 when it isn't loaded.
-extern "C" REX_FUNC(sub_8214F090) {
+// CameraAnims::ObjectMatrix: out a matrix's address; false when the asset
+// isn't loaded.
+bool game::CameraAnimsObjectMatrix(Guest& g, uint32_t out, uint32_t asset, uint32_t frame) {
+  return AnimationMatrix(g, out, asset, frame);
+}
+
+extern "C" GUEST_FUNC(sub_8214F090) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214F090)
-  ctx.r3.u64 = AnimationMatrix(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32) ? 1 : 0;
+  ctx.r3.u64 = game::CameraAnimsObjectMatrix(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32) ? 1 : 0;
 }
 
-// sub_8214F200: r3 out. r3 1 once the blend is done.
-extern "C" REX_FUNC(sub_8214F200) {
-  SBX_CAMERA_MODES_FALLBACK(sub_8214F200)
+// CameraAnims::Blend (sub_8214F200): true once the blend is done.
+bool game::CameraAnimsBlend(Guest& g, AnimView* out) {
   Scalar(g);
-  ctx.r3.u64 = BlendAnimationFrames(g, At<AnimView>(ctx.r3.u32)) ? 1 : 0;
+  return BlendAnimationFrames(g, out);
+}
+
+extern "C" GUEST_FUNC(sub_8214F200) {
+  SBX_CAMERA_MODES_FALLBACK(sub_8214F200)
+  ctx.r3.u64 = game::CameraAnimsBlend(g, At<AnimView>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // Camera::ZoomFromFov: f1 the angle in degrees, f2 the screen's width. f1
 // the zoom.
-extern "C" REX_FUNC(sub_82150A50) {
+extern "C" GUEST_FUNC(sub_82150A50) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150A50)
   ctx.f1.f64 = double(ZoomFromFov(g, ctx.f1.f64, ctx.f2.f64));
 }
 
 // Quat::Rotate: r3 out, r4 the quaternion, r5 the vector.
-extern "C" REX_FUNC(sub_82150B00) {
+extern "C" GUEST_FUNC(sub_82150B00) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150B00)
   Scalar(g);
   QuatRotate(At<Vector>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), *At<Vector>(ctx.r5.u32));
@@ -4074,25 +4114,25 @@ extern "C" REX_FUNC(sub_82150B00) {
 
 // ScriptedCamera::Start (Cutscene::Cutscene): r3 the scripted camera, r4 the
 // viewport, r5 the car. Returns the camera.
-extern "C" REX_FUNC(sub_82154C58) {
+extern "C" GUEST_FUNC(sub_82154C58) {
   SBX_CAMERA_MODES_FALLBACK(sub_82154C58)
   ctx.r3.u64 = ScriptedStart(g, At<game::Member56896>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // ScriptedShot::Init: r3 the shot, r4 its script.
-extern "C" REX_FUNC(sub_82154B00) {
+extern "C" GUEST_FUNC(sub_82154B00) {
   SBX_CAMERA_MODES_FALLBACK(sub_82154B00)
   ShotInit(g, At<game::ScriptedShot>(ctx.r3.u32), At<game::ShotScript>(ctx.r4.u32));
 }
 
 // ScriptedCamera::OnPad (vtable slot 1): r3 the scripted camera.
-extern "C" REX_FUNC(sub_82154230) {
+extern "C" GUEST_FUNC(sub_82154230) {
   SBX_CAMERA_MODES_FALLBACK(sub_82154230)
   ScriptedOnPad(g, At<game::Member56896>(ctx.r3.u32));
 }
 
 // Matrix::FromRows3: r3 out, r4 to r6 its first three rows.
-extern "C" REX_FUNC(sub_820AB5A8) {
+extern "C" GUEST_FUNC(sub_820AB5A8) {
   SBX_CAMERA_MODES_FALLBACK(sub_820AB5A8)
   Scalar(g);
   MatrixFromRows3(At<Matrix>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), *At<Vector>(ctx.r5.u32),
@@ -4100,7 +4140,7 @@ extern "C" REX_FUNC(sub_820AB5A8) {
 }
 
 // Matrix::FromQuat: r3 out, the quaternion by value in r4 and r5 (x, y; z, w).
-extern "C" REX_FUNC(sub_82150BA0) {
+extern "C" GUEST_FUNC(sub_82150BA0) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150BA0)
   Scalar(g);
   Vector q;
@@ -4112,76 +4152,76 @@ extern "C" REX_FUNC(sub_82150BA0) {
 }
 
 // CameraTarget::Track: r3 the camera's target, r4 the car (0 none).
-extern "C" REX_FUNC(sub_82151358) {
+extern "C" GUEST_FUNC(sub_82151358) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151358)
   CameraTargetTrack(g, At<game::CameraTarget>(ctx.r3.u32), At<game::Vehicle>(ctx.r4.u32));
 }
 
 // CameraAnim::Matrix: r4 the object, r5 out, r6 the frame.
-extern "C" REX_FUNC(sub_8214EC00) {
+extern "C" GUEST_FUNC(sub_8214EC00) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214EC00)
   AnimObjectMatrix(g, At<AnimObject>(ctx.r4.u32), At<Matrix>(ctx.r5.u32), ctx.r6.u32);
 }
 
 // CameraAnim::ParseObject: r3 the object in the file. r3 its copy.
-extern "C" REX_FUNC(sub_8214E770) {
+extern "C" GUEST_FUNC(sub_8214E770) {
   SBX_CAMERA_MODES_FALLBACK(sub_8214E770)
   ctx.r3.u64 = ParseObject(g, At<AnimObject>(ctx.r3.u32));
 }
 
 // TvCamera::Step: r3 the TV cameras.
-extern "C" REX_FUNC(sub_821542E0) {
+extern "C" GUEST_FUNC(sub_821542E0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821542E0)
   TvStep(g, At<game::Member13360>(ctx.r3.u32));
 }
 
 // TvCamera::Track: r3 the TV cameras, r4 &the place (the shown camera's).
-extern "C" REX_FUNC(sub_82154918) {
+extern "C" GUEST_FUNC(sub_82154918) {
   SBX_CAMERA_MODES_FALLBACK(sub_82154918)
   TvCameraTrack(g, At<game::Member13360>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // ScriptedShot::Step: r3 the shot, r4 the view out. r3 its flags.
-extern "C" REX_FUNC(sub_821537E8) {
+extern "C" GUEST_FUNC(sub_821537E8) {
   SBX_CAMERA_MODES_FALLBACK(sub_821537E8)
   ctx.r3.u64 = ShotStep(g, At<game::ScriptedShot>(ctx.r3.u32), At<game::ViewportView>(ctx.r4.u32));
 }
 
 // ScriptedCamera::Step: r3 the scripted camera. r3 1 while it runs.
-extern "C" REX_FUNC(sub_82153A10) {
+extern "C" GUEST_FUNC(sub_82153A10) {
   SBX_CAMERA_MODES_FALLBACK(sub_82153A10)
   ctx.r3.u64 = ScriptedStep(g, At<game::Member56896>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // CameraPath::RoutePoint: r3 out, r4 &the place, r6 the offset, f1 t.
-extern "C" REX_FUNC(sub_820ABD60) {
+extern "C" GUEST_FUNC(sub_820ABD60) {
   SBX_CAMERA_MODES_FALLBACK(sub_820ABD60)
   RoutePoint(g, At<Vector>(ctx.r3.u32), ctx.r4.u32, At<Vector>(ctx.r6.u32), ctx.f1.f64);
 }
 
 // TrackRoute::SplinePoint: r3 the point, r4 the frame, r5 the place (section
 // in the high half), f1 t.
-extern "C" REX_FUNC(sub_820AB658) {
+extern "C" GUEST_FUNC(sub_820AB658) {
   SBX_CAMERA_MODES_FALLBACK(sub_820AB658)
   SplinePoint(g, At<Vector>(ctx.r3.u32), At<Matrix>(ctx.r4.u32), game::track_route::Unpack(ctx.r5.u32),
               ctx.f1.f64);
 }
 
 // IntroCamera::StepShot: r3 the shot. r3 1 while it shows.
-extern "C" REX_FUNC(sub_82150F40) {
+extern "C" GUEST_FUNC(sub_82150F40) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150F40)
   ctx.r3.u64 = IntroStepShot(g, At<game::Entry20>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // IntroCamera::MakeShot: r3 the shot, r4 the viewport, r5 the car.
-extern "C" REX_FUNC(sub_821521E0) {
+extern "C" GUEST_FUNC(sub_821521E0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821521E0)
   IntroMakeShot(g, At<game::Entry20>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // IntroCamera::IntroCamera: r3 the camera, r4 the viewport, r5 the car.
 // Returns the camera.
-extern "C" REX_FUNC(sub_82156F08) {
+extern "C" GUEST_FUNC(sub_82156F08) {
   SBX_CAMERA_MODES_FALLBACK(sub_82156F08)
   const uint32_t camera = ctx.r3.u32;
   IntroConstruct(g, At<game::Member67760>(camera), ctx.r4.u32, ctx.r5.u32);
@@ -4189,14 +4229,14 @@ extern "C" REX_FUNC(sub_82156F08) {
 }
 
 // IntroCamera::Update (vtable slot 0): r3 the camera.
-extern "C" REX_FUNC(sub_82153E40) {
+extern "C" GUEST_FUNC(sub_82153E40) {
   SBX_CAMERA_MODES_FALLBACK(sub_82153E40)
   IntroUpdate(g, At<game::Member67760>(ctx.r3.u32));
 }
 
 // ChaseCamera::Place: r3 the camera, r4 to r7 its car-space eye, target,
 // up and other target.
-extern "C" REX_FUNC(sub_82151540) {
+extern "C" GUEST_FUNC(sub_82151540) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151540)
   Scalar(g);
   ChasePlace(g, At<game::GameObject384>(ctx.r3.u32), *At<Vector>(ctx.r4.u32), *At<Vector>(ctx.r5.u32),
@@ -4204,14 +4244,14 @@ extern "C" REX_FUNC(sub_82151540) {
 }
 
 // ChaseCamera::Follow: r3 the camera, f1 the rate, f2 the slowest rate.
-extern "C" REX_FUNC(sub_82151708) {
+extern "C" GUEST_FUNC(sub_82151708) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151708)
   ChaseFollow(g, At<game::GameObject384>(ctx.r3.u32), float(ctx.f1.f64), float(ctx.f2.f64));
 }
 
 // ChaseCamera::ChaseCamera: r3 the camera, r4 the viewport, r5 the car.
 // Returns the camera.
-extern "C" REX_FUNC(sub_82152620) {
+extern "C" GUEST_FUNC(sub_82152620) {
   SBX_CAMERA_MODES_FALLBACK(sub_82152620)
   const uint32_t camera = ctx.r3.u32;
   ChaseConstruct(g, At<game::GameObject384>(camera), ctx.r4.u32, ctx.r5.u32);
@@ -4220,7 +4260,7 @@ extern "C" REX_FUNC(sub_82152620) {
 
 // ViewCamera2::ViewCamera2: r3 the camera, r4 the viewport, r5 the car.
 // Returns the camera.
-extern "C" REX_FUNC(sub_82152D30) {
+extern "C" GUEST_FUNC(sub_82152D30) {
   SBX_CAMERA_MODES_FALLBACK(sub_82152D30)
   const uint32_t camera = ctx.r3.u32;
   HoodConstruct(g, At<game::GameObject1104>(camera), ctx.r4.u32, ctx.r5.u32);
@@ -4228,14 +4268,14 @@ extern "C" REX_FUNC(sub_82152D30) {
 }
 
 // ViewCamera2::Update (vtable slot 0): r3 the camera.
-extern "C" REX_FUNC(sub_82151F30) {
+extern "C" GUEST_FUNC(sub_82151F30) {
   SBX_CAMERA_MODES_FALLBACK(sub_82151F30)
   HoodUpdate(g, At<game::GameObject1104>(ctx.r3.u32));
 }
 
 // TvCamera::TvCamera: r3 the TV cameras, r4 the viewport, r5 the car.
 // Returns them.
-extern "C" REX_FUNC(sub_82153280) {
+extern "C" GUEST_FUNC(sub_82153280) {
   SBX_CAMERA_MODES_FALLBACK(sub_82153280)
   const uint32_t camera = ctx.r3.u32;
   TvConstruct(g, At<game::Member13360>(camera), ctx.r4.u32, ctx.r5.u32);
@@ -4243,32 +4283,32 @@ extern "C" REX_FUNC(sub_82153280) {
 }
 
 // ChaseCamera::Update (vtable slot 0): r3 the chase camera.
-extern "C" REX_FUNC(sub_821528E0) {
+extern "C" GUEST_FUNC(sub_821528E0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821528E0)
   ChaseUpdate(g, At<game::GameObject384>(ctx.r3.u32));
 }
 
 // ScriptedCamera::Update (vtable slot 0): r3 the scripted camera.
-extern "C" REX_FUNC(sub_821541E0) {
+extern "C" GUEST_FUNC(sub_821541E0) {
   SBX_CAMERA_MODES_FALLBACK(sub_821541E0)
   ScriptedUpdate(g, At<game::Member56896>(ctx.r3.u32));
 }
 
 // ScriptedCamera::NextCamera (pad code 164): r3 the scripted camera.
-extern "C" REX_FUNC(sub_82153BE0) {
+extern "C" GUEST_FUNC(sub_82153BE0) {
   SBX_CAMERA_MODES_FALLBACK(sub_82153BE0)
   ScriptedNextCamera(At<game::Member56896>(ctx.r3.u32));
 }
 
 // ScriptedCamera::PreviousCamera (pad code 163): r3 the scripted camera.
-extern "C" REX_FUNC(sub_82153CA8) {
+extern "C" GUEST_FUNC(sub_82153CA8) {
   SBX_CAMERA_MODES_FALLBACK(sub_82153CA8)
   ScriptedPreviousCamera(At<game::Member56896>(ctx.r3.u32));
 }
 
 // TvCameras::Update (slot 0): the chase camera inside runs (its slot 0),
 // then the trackside step, or the fixed camera's when +448 is set.
-extern "C" REX_FUNC(sub_82157380) {
+extern "C" GUEST_FUNC(sub_82157380) {
   SBX_CAMERA_MODES_FALLBACK(sub_82157380)
   game::Member13360* tv = At<game::Member13360>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 96);  // The original's.
@@ -4281,7 +4321,7 @@ extern "C" REX_FUNC(sub_82157380) {
 }
 
 // TvCameras::StepFixed: r3 the TV cameras.
-extern "C" REX_FUNC(sub_82150D70) {
+extern "C" GUEST_FUNC(sub_82150D70) {
   SBX_CAMERA_MODES_FALLBACK(sub_82150D70)
   TvStepFixed(g, At<game::Member13360>(ctx.r3.u32));
 }

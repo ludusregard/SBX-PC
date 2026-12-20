@@ -1,4 +1,4 @@
-// The rest of the system library (--native_xapi, xapi.cpp): the memory
+// The rest of the system library (xapi.cpp): the memory
 // copy and fill, text conversion and comparison, the clocks, local time and
 // the time zone, the memory status, debug output and the debug monitor's
 // notifications. Kernel calls go through threads_system.cpp (threads.h).
@@ -13,6 +13,8 @@ namespace game {
 
 using guest::u16_be;
 using guest::u32_be;
+
+struct LocalTime;
 
 // A date and time split into fields, as the kernel gives it (TIME_FIELDS).
 struct TimeFields {
@@ -88,6 +90,36 @@ uint32_t FillMemory(uint32_t to, uint32_t value, uint32_t count);
 
 // GetTickCount: milliseconds since the console started.
 uint32_t TickCount();
+
+// The rest of the library's calls the game's code makes (guest addresses as
+// words): QueryPerformanceFrequency and QueryPerformanceCounter (nonzero),
+// GlobalMemoryStatus, XContentCalculateSize (`folders` the content's),
+// OutputDebugStringA and W, the debug monitor's notifications 37 and 38,
+// MultiByteToWideChar and WideCharToMultiByte (the flags and the default
+// character left out: never read), CompareStringA (1 less, 2 equal, 3
+// greater), GetLocalTime and GetFileSize (`high` may be null).
+uint32_t PerformanceFrequency(guest::Guest& g, guest::be<int64_t>* frequency);
+uint32_t PerformanceCounter(guest::be<int64_t>* counter);
+void MemoryStatusOf(guest::Guest& g, MemoryStatus* status);
+uint64_t ContentSize(uint32_t data_bytes, uint32_t folders);
+void OutputDebugText(guest::Guest& g, uint32_t text);
+void OutputDebugWideText(guest::Guest& g, uint32_t text);
+uint32_t NotifyMonitor37(guest::Guest& g, uint32_t first, uint32_t second, uint32_t third);
+uint32_t NotifyMonitor38(guest::Guest& g, uint32_t value);
+uint32_t MultiByteToWideChar(guest::Guest& g, uint32_t code_page, uint32_t text, int32_t length,
+                             uint32_t wide, int32_t capacity);
+uint32_t WideCharToMultiByte(guest::Guest& g, uint32_t code_page, uint32_t wide, int32_t length,
+                             uint32_t text, int32_t capacity, u32_be* used_default);
+uint32_t CompareText(guest::Guest& g, uint32_t flags, uint32_t first, int32_t first_length,
+                     uint32_t second, int32_t second_length);
+void LocalTimeNow(guest::Guest& g, LocalTime* out);
+uint32_t FileSize(guest::Guest& g, uint32_t file, u32_be* high);
+// lstrcpyW (the C runtime's wcscpy): gives `to`.
+uint32_t CopyWideText(uint32_t to, uint32_t from);
+// XUserSetContext and XUserSetProperty: the Ex calls with no request.
+uint32_t SetUserContext(guest::Guest& g, uint32_t user, uint32_t id, uint32_t value);
+uint32_t SetUserProperty(guest::Guest& g, uint32_t user, uint32_t id, uint32_t size,
+                         uint32_t value);
 
 }  // namespace xapi
 }  // namespace game

@@ -15,7 +15,8 @@
 #include "subtick/input.h"
 
 #include "base/settings.h"
-#include "hooks/native_calls.h"
+#include "game/guest_types.h"
+#include "game/input.h"
 #include "subtick/game_messages.h"
 
 
@@ -53,12 +54,6 @@ constexpr uint32_t kMapperHysteresisWords = 150;
 constexpr uint32_t kMapperRepeatsOffset = 472;  // 30 pointers to repeat objects
 constexpr uint32_t kActionCount = 30;
 constexpr uint32_t kRepeatWords = 4;  // vtable, count +4, delay +8, period +12 (sub_8210B6A0)
-
-// Return addresses of the game's own calls.
-constexpr uint32_t kPhysicalPadReturn = 0x82099728;
-constexpr uint32_t kLogicalPadReturn = 0x8209974C;
-constexpr uint32_t kMapperUpdateReturn = 0x82107B4C;
-constexpr uint32_t kQueryReturn = 0x8215DD1C;
 
 // sub_8215DBF8's table of the abstract input ids it queries:
 // [0x826B5838] + pad * 120 + 0x1F7C0.
@@ -147,17 +142,13 @@ int32_t Axis12(int32_t out) {
 // The record's five axes as sub_8215DBF8 works them out. One guest stack word
 // holds each query's result, as the builder's +80 does: a query that writes
 // nothing leaves the last axis there.
-ControlSample Sample(PPCContext& ctx, uint8_t* base, uint32_t pad, uint8_t control_type) {
+ControlSample Sample(guest::Guest& g, uint32_t pad, uint8_t control_type) {
+  uint8_t* base = g.base;
   uint32_t ids = guest::LoadU32(base, kInputTablesPointer) + pad * kPadIdsStride + kPadIdsOffset;
-  guest::StackFrame frame(ctx, 112);
+  guest::StackFrame frame(g.ctx, 112);
   uint32_t out = frame.Local(80);
   auto query = [&](uint32_t id) {
-    ctx.r3.u64 = pad;
-    ctx.r4.u64 = id;
-    ctx.r5.u64 = kQueryAnalog;
-    ctx.r6.u64 = out;
-    ctx.lr = kQueryReturn;
-    sub_82102610(ctx, base);
+    game::PlayerInputControl(g, pad, id, kQueryAnalog, out);  // sub_82102610
     return int32_t(guest::LoadU32(base, out));
   };
   auto keep = [&](int32_t v) {
@@ -209,7 +200,8 @@ void Input_WriteSample(uint8_t* base, uint32_t record, const ControlSample& s) {
   guest::StoreU32(base, record + 12, (uint32_t(uint16_t(s.axes[4])) << 16) | (w3 & 0xFFFF));
 }
 
-void Input_OnRenderOnlyPass(PPCContext& ctx, uint8_t* base, float progress) {
+void Input_OnRenderOnlyPass(guest::Guest& g, float progress) {
+  uint8_t* base = g.base;
   if (!Active() || !GameMessages_InRace() || !g_manager || !g_mapper_list) {
     return;
   }
@@ -228,37 +220,26 @@ void Input_OnRenderOnlyPass(PPCContext& ctx, uint8_t* base, float progress) {
     for (uint32_t k = 0; k < kPadMotorsWords; k++) {
       motors[k] = guest::LoadU32(base, pad + kPadMotorsOffset + 4 * k);
     }
-    {
-      guest::StackFrame frame(ctx, 96);
-      uint32_t user = frame.Local(80);
-      guest::StoreU32(base, user, i);
-      ctx.r3.u64 = pad;
-      ctx.r4.u64 = user;
-      ctx.lr = kPhysicalPadReturn;
-      sub_82577498(ctx, base);
-    }
+    game::ReadPhysicalPad(g, guest::At<game::PhysicalPad>(pad), i);
     guest::StoreU32(base, pad + kPadFlagsOffset, flags);
     for (uint32_t k = 0; k < kPadMotorsWords; k++) {
       guest::StoreU32(base, pad + kPadMotorsOffset + 4 * k, motors[k]);
     }
   }
   for (uint32_t j = 0; j < kLogicalPadCount; j++) {
-    ctx.r3.u64 = g_manager + kLogicalPadsOffset + j * kLogicalPadBytes;
-    ctx.lr = kLogicalPadReturn;
-    sub_82577150(ctx, base);
+    game::BuildLogicalPad(g, guest::At<game::LogicalPad>(g_manager + kLogicalPadsOffset +
+                                                         j * kLogicalPadBytes));
   }
   // sub_8210C4A8 below puts the mappers' digital state back.
   g_refreshing = true;
-  ctx.r3.u64 = g_mapper_list;
-  ctx.lr = kMapperUpdateReturn;
-  sub_8210B140(ctx, base);
+  UpdateActionMappers(g, g_mapper_list);
   g_refreshing = false;
   for (uint32_t pad = 0; pad < kMaxPads; pad++) {
     Player& p = g_players[pad];
     if (!p.valid || p.samples.size() >= kMaxSamples) {
       continue;
     }
-    ControlSample s = Sample(ctx, base, pad, p.control_type);
+    ControlSample s = Sample(g, pad, p.control_type);
     s.at = progress;
     p.samples.push_back(s);
   }
@@ -281,39 +262,42 @@ using subtick::g_players;
 
 // Input::Update (sub_82099700): r3 = the input manager. Skipped on
 // render-only passes, so processors and listeners count ticks.
-extern "C" REX_FUNC(sub_82099700) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82099700) {
+  GUEST_FUNC_PROLOGUE();
   subtick::g_manager = ctx.r3.u32;
   if (SBX_GET(subtick) && subtick::GameMessages_IsRenderOnlyPass()) {
     return;
   }
-  hooks::NativeInput_Update(ctx, base);
+  guest::Guest g(ctx, base);
+  game::InputManagerUpdate(g, guest::At<game::InputManager>(ctx.r3.u32));
+}
+
+uint32_t subtick::UpdateActionMappers(guest::Guest& g, uint32_t list) {
+  if (!subtick::g_refreshing) {
+    subtick::g_mapper_list = list;
+    if (SBX_GET(subtick) && subtick::GameMessages_IsRenderOnlyPass()) {
+      return list;  // r3 left as it came
+    }
+  }
+  return game::ActionMappersUpdate(g, guest::At<game::ClientList>(list));
 }
 
 // ActionMappers::Update (sub_8210B140, from sub_82107A38): r3 = the mapper
 // list. Once a tick: on every frame it would lose presses between ticks and
 // repeat menu moves at the frame rate.
-extern "C" REX_FUNC(sub_8210B140) {
-  REX_FUNC_PROLOGUE();
-  if (!subtick::g_refreshing) {
-    subtick::g_mapper_list = ctx.r3.u32;
-    if (SBX_GET(subtick) && subtick::GameMessages_IsRenderOnlyPass()) {
-      return;
-    }
-  }
-  hooks::NativeActionMappers_Update(ctx, base);
+extern "C" GUEST_FUNC(sub_8210B140) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = subtick::UpdateActionMappers(g, ctx.r3.u32);
 }
 
-// ActionMapper::Update (sub_8210C4A8): while refreshing between ticks, its
-// digital state is put back afterwards.
-extern "C" REX_FUNC(sub_8210C4A8) {
-  REX_FUNC_PROLOGUE();
+void subtick::UpdateActionMapper(guest::Guest& g, uint32_t mapper) {
+  uint8_t* base = g.base;
   if (!subtick::g_refreshing) {
-    hooks::NativeActionMappers_MapperUpdate(ctx, base);
+    game::ActionMapperUpdate(g, guest::At<game::ActionMapper>(mapper));
     return;
   }
   using namespace subtick;
-  uint32_t mapper = ctx.r3.u32;
   uint32_t words[kMapperWordsCount];
   uint32_t hysteresis[kMapperHysteresisWords];
   uint32_t repeat_objects[kActionCount];
@@ -326,7 +310,7 @@ extern "C" REX_FUNC(sub_8210C4A8) {
       guest::CopyU32s(base, repeat_objects[i], repeats[i], kRepeatWords);
     }
   }
-  hooks::NativeActionMappers_MapperUpdate(ctx, base);
+  game::ActionMapperUpdate(g, guest::At<game::ActionMapper>(mapper));
   guest::StoreU32s(base, mapper + kMapperWordsOffset, words, kMapperWordsCount);
   guest::StoreU32s(base, mapper + kMapperHysteresisOffset, hysteresis, kMapperHysteresisWords);
   for (uint32_t i = 0; i < kActionCount; i++) {
@@ -336,25 +320,29 @@ extern "C" REX_FUNC(sub_8210C4A8) {
   }
 }
 
-// PlayerControl::ReadPad (sub_8215DBF8): r3 = the record, r5 = the pad,
-// r6 = a message dispatcher. Returns r3. Its record becomes the tick's last
-// sample, then gets the tick's weighted input.
-extern "C" REX_FUNC(sub_8215DBF8) {
-  REX_FUNC_PROLOGUE();
-  uint32_t record = ctx.r3.u32;
-  uint32_t pad = ctx.r5.u32;
-  hooks::NativeRacerControllers_ReadPad(ctx, base);
+// ActionMapper::Update (sub_8210C4A8): while refreshing between ticks, its
+// digital state is put back afterwards.
+extern "C" GUEST_FUNC(sub_8210C4A8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::UpdateActionMapper(g, ctx.r3.u32);
+}
+
+uint32_t subtick::ReadPlayerPad(guest::Guest& g, uint32_t record, uint32_t vehicle, uint32_t pad,
+                               uint32_t dispatcher, uint32_t may_pause) {
+  uint8_t* base = g.base;
+  const uint32_t result = game::PlayerControlReadPad(
+      g, guest::At<game::CarInput>(record), vehicle, pad,
+      guest::At<game::MessageDispatcher>(dispatcher), may_pause);
   if (!subtick::Active() || pad >= subtick::kMaxPads) {
-    return;
+    return result;
   }
-  uint64_t result = ctx.r3.u64;
   subtick::Player& p = g_players[pad];
   uint32_t w0 = guest::LoadU32(base, record);
   if (!(w0 & subtick::kBuilderNormalPath)) {
     p.valid = false;
     p.samples.clear();
-    ctx.r3.u64 = result;
-    return;
+    return result;
   }
   p.control_type = guest::LoadU8(base, record + 17);
   p.valid = true;
@@ -367,5 +355,14 @@ extern "C" REX_FUNC(sub_8215DBF8) {
   }
   p.samples.push_back(tick);
   subtick::Input_WriteSample(base, record, subtick::Input_Aggregate(p.samples));
-  ctx.r3.u64 = result;
+  return result;
+}
+
+// PlayerControl::ReadPad (sub_8215DBF8): r3 = the record, r5 = the pad,
+// r6 = a message dispatcher. Returns r3. Its record becomes the tick's last
+// sample, then gets the tick's weighted input.
+extern "C" GUEST_FUNC(sub_8215DBF8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = subtick::ReadPlayerPad(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
 }

@@ -14,6 +14,7 @@ using guest::ptr;
 using guest::u32_be;
 
 struct SceneModel;  // scene_models.h
+struct CarScene;    // scene.h
 
 // `model` is in pool 7 of the car scene's second set; `pool_slot` its index
 // there (-1 for none).
@@ -106,6 +107,14 @@ namespace race_scene {
 
 // RaceSceneMachine::Init (sub_8215B768)
 void InitMachine(guest::Guest& g, RaceSceneMachine* machine);
+// RaceScene::RaceScene (sub_8215B628, returns the scene), RaceScene::Create
+// (sub_8215B698, the scene at [0x826C7D7C]), RaceLights::SetUp
+// (sub_8215AF70) and RaceScene::SetEffectParams (sub_8228C9A8: the glows by
+// `kind` and `index`, then the color filters), on the original's frames.
+RaceScene* Construct(guest::Guest& g, RaceScene* scene);
+void Create(guest::Guest& g);
+void SetUpLights(guest::Guest& g, RaceLights* set);
+void SetEffectParams(guest::Guest& g, int32_t kind, int32_t index);
 
 }  // namespace race_scene
 
@@ -114,7 +123,16 @@ namespace race_update {
 // Car::TickUpdate (sub_8215A788) and RaceLights::Update (sub_8215B000)
 void TickUpdate(guest::Guest& g, SceneCars* cars);
 void UpdateLights(guest::Guest& g, const RaceLights* lights);
+// RaceScene::RemakeCarModel (sub_8215A0E0): false while the old model still
+// loads; `paint` the paint pick.
+bool RemakeCarModel(guest::Guest& g, CarScene* pools, RaceSceneCar* scene_car, Car* car,
+                    int32_t paint);
 
 }  // namespace race_update
+
+// Race::SetUpCarScene (sub_8215A250; wrapped by the parking area's hook) and
+// Race::DrawStep (sub_82159540; wrapped by subtick, src/subtick/game_messages.cpp).
+void RaceSetUpCarScene(guest::Guest& g, SceneCars* cars);
+void RaceDrawStep(guest::Guest& g, RaceScene* scene);
 
 }  // namespace game

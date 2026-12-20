@@ -1,4 +1,4 @@
-// UI movies (--native_ui_movies): the movie file's tables, the update and
+// UI movies: the movie file's tables, the update and
 // the track step. The update and track step (sub_8211D4B8, sub_82585C40)
 // keep subtick's overrides (subtick/per_frame_logic.cpp), which call ours;
 // the movies' own code calls them through Guest::Call so the wrappers run.
@@ -10,13 +10,11 @@
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/ui_movie_text.h"
-#include "hooks/native_calls.h"
 
 #include <climits>
 #include <cmath>
 #include <cstdint>
 
-SBX_SETTING_BOOL(native_ui_movies, true, "Overrides", "Menus and UI", "");
 
 namespace game {
 namespace {
@@ -25,7 +23,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_ui_movies); }
 
 // Read-only floats.
 constexpr float kFrameStep = 2.0f;   // 0x820021A8: the time a step adds.
@@ -61,7 +58,7 @@ void ConstructMovie(Guest& g, UiMovie* movie) {
   movie->texts.count = 0;
   InitContext(&movie->draw_context);
   for (NamedAnimation& named : movie->named) {
-    g.Call(sub_8211D3D0, &named);  // NamedAnimation::NamedAnimation
+    NamedAnimationConstruct(g, &named);
   }
   movie->named_count = 0;
   for (MovieTextMap::Pair& pair : movie->text_map.pairs) {
@@ -365,105 +362,89 @@ uint32_t UiMovieConstruct(Guest& g, uint32_t movie) {
 using namespace game;
 
 #define SBX_UI_MOVIES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // UiMovie::DestroyNamedAnimations
-extern "C" REX_FUNC(sub_8211D378) {
+extern "C" GUEST_FUNC(sub_8211D378) {
   SBX_UI_MOVIES_FALLBACK(sub_8211D378)
   DestroyNamedAnimations(g, At<NamedAnimation>(ctx.r3.u32));
 }
 
 // UiMovie::UiMovie
-extern "C" REX_FUNC(sub_8211E380) {
+extern "C" GUEST_FUNC(sub_8211E380) {
   SBX_UI_MOVIES_FALLBACK(sub_8211E380)
   ctx.r3.u64 = game::UiMovieConstruct(g, ctx.r3.u32);
 }
 
 // Animation::NodeTrack
-extern "C" REX_FUNC(sub_8258BCC8) {
+extern "C" GUEST_FUNC(sub_8258BCC8) {
   SBX_UI_MOVIES_FALLBACK(sub_8258BCC8)
   ctx.r3.u64 = AddressOf(At<MovieNodeTrackList>(ctx.r3.u32)->Track(ctx.r4.u32));
 }
 
 // Track::Key
-extern "C" REX_FUNC(sub_8258BCD8) {
+extern "C" GUEST_FUNC(sub_8258BCD8) {
   SBX_UI_MOVIES_FALLBACK(sub_8258BCD8)
   ctx.r3.u64 = AddressOf(At<MovieKeyList>(ctx.r3.u32)->Key(ctx.r4.u32));
 }
 
 // An animation's tables.
-extern "C" REX_FUNC(sub_8258BCE8) {  // NodeTrackList
+extern "C" GUEST_FUNC(sub_8258BCE8) {  // NodeTrackList
   SBX_UI_MOVIES_FALLBACK(sub_8258BCE8)
   ctx.r3.u64 = AddressOf(At<MovieAnimation>(ctx.r3.u32)->NodeTrackList(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8258BD00) {  // KeyList
+extern "C" GUEST_FUNC(sub_8258BD00) {  // KeyList
   SBX_UI_MOVIES_FALLBACK(sub_8258BD00)
   ctx.r3.u64 = AddressOf(At<MovieAnimation>(ctx.r3.u32)->KeyList(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8258BD18) {  // SubAnimation
+extern "C" GUEST_FUNC(sub_8258BD18) {  // SubAnimation
   SBX_UI_MOVIES_FALLBACK(sub_8258BD18)
   ctx.r3.u64 = AddressOf(At<MovieAnimation>(ctx.r3.u32)->SubAnimation(ctx.r4.u32));
 }
 
 // MovieFile::Animation
-extern "C" REX_FUNC(sub_825865D0) {
+extern "C" GUEST_FUNC(sub_825865D0) {
   SBX_UI_MOVIES_FALLBACK(sub_825865D0)
   ctx.r3.u64 = At<MovieFile>(ctx.r3.u32)->Animation(ctx.r4.u32);
 }
 
 // VertexOffset
-extern "C" REX_FUNC(sub_82582CF8) {
+extern "C" GUEST_FUNC(sub_82582CF8) {
   SBX_UI_MOVIES_FALLBACK(sub_82582CF8)
   ctx.r3.u64 = VertexOffset(ctx.r3.u32, ctx.r4.u32);
 }
 
 // IsXmd
-extern "C" REX_FUNC(sub_82586358) {
+extern "C" GUEST_FUNC(sub_82586358) {
   SBX_UI_MOVIES_FALLBACK(sub_82586358)
   ctx.r3.u64 = IsXmd(At<uint8_t>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // IsMovieFile
-extern "C" REX_FUNC(sub_82586538) {
+extern "C" GUEST_FUNC(sub_82586538) {
   SBX_UI_MOVIES_FALLBACK(sub_82586538)
   ctx.r3.u64 = IsMovieFile(At<uint8_t>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // A text's first line and whether it scrolls; 0 for a missing text.
-extern "C" REX_FUNC(sub_8211B988) {
+extern "C" GUEST_FUNC(sub_8211B988) {
   SBX_UI_MOVIES_FALLBACK(sub_8211B988)
   ctx.r3.u64 = TextFirstLine(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8211BB88) {
+extern "C" GUEST_FUNC(sub_8211BB88) {
   SBX_UI_MOVIES_FALLBACK(sub_8211BB88)
   ctx.r3.u64 = TextScrolls(At<UiMovie>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// UiMovie::Update, called from subtick's override.
-void hooks::NativeUiMovies_Update(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8211D4B8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.r3.u64 = UpdateMovie(g, At<UiMovie>(ctx.r3.u32), ctx.r4.u32 != 0);
+uint32_t game::UiMovieUpdate(Guest& g, UiMovie* movie, bool draw_only) {
+  return UpdateMovie(g, movie, draw_only);
 }
 
-// UiMovie::ApplyTrack, called from subtick's override.
-void hooks::NativeUiMovies_ApplyTrack(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82585C40(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ApplyTrack(g, At<MovieNode>(ctx.r3.u32), At<MovieTrack>(ctx.r4.u32),
-             At<MovieTrackKey>(ctx.r5.u32), At<MovieTrackKey>(ctx.r6.u32), ctx.f1.f64);
+void game::UiMovieApplyTrack(Guest& g, MovieNode* node, const MovieTrack* track,
+                             const MovieTrackKey* from, const MovieTrackKey* to, double t) {
+  ApplyTrack(g, node, track, from, to, t);
 }

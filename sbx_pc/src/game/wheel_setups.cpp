@@ -1,19 +1,23 @@
-// The wheels' set-ups (--native_second_set): a tire's sizes on every rim, the
+// The wheels' set-ups: a tire's sizes on every rim, the
 // morph weights a rim size and tire make, and the tires', rims' and brakes'
 // points and mesh morphs (WheelPoints::SetUpTire, SetUpRimA, SetUpRimB and
 // SetUpBrakes).
 
 #include "base/settings.h"
+#include "game/car_models.h"
 #include "game/load_poll.h"
+#include "game/material_passes.h"
 #include "game/model.h"
 #include "game/scene.h"
+#include "game/scene_loads.h"
 #include "game/scene_points.h"
+#include "game/table_refs.h"
 #include "game/vector_unit.h"
-#include "hooks/native_calls.h"
+#include "game/wheel_setups.h"
+#include "renderer/buffers.h"
 
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_second_set);
 
 namespace {
 
@@ -33,10 +37,13 @@ TireSize& SizeFor(TireSize* sizes, int32_t index) {
 }
 const TireSize& SizeFor(const TireSize* sizes, int32_t index) { return SizeFor(const_cast<TireSize*>(sizes), index); }
 
+}  // namespace
+
 // The tire on one rim (12 to 23 inches) with its width and aspect ratio, then
 // the same tire's sizes on every other rim: the overall diameter kept, the
 // sidewall taking up the difference.
-void FillTireSizes(Guest& g, TireSize* sizes, int32_t rim, const f32_be* width, double aspect_ratio) {
+void game::FillTireSizes(Guest& g, TireSize* sizes, int32_t rim, const f32_be* width,
+                         double aspect_ratio) {
   g.ctx.fpscr.disableFlushMode();  // Float math as the generated code's.
   constexpr float kPercent = 0.01f;          // 0x820021EC
   constexpr float kMillimetersPerInch = 25.4f;  // 0x82002CEC
@@ -72,8 +79,8 @@ void FillTireSizes(Guest& g, TireSize* sizes, int32_t rim, const f32_be* width, 
 // the way from 12 inches, the width's and sidewall's hundredths of a
 // millimeter past 155 and 50, and 0; also the rim weight alone and the half
 // width past 155 in meters.
-void TireMorphWeights(Guest& g, int32_t rim, const TireSize* sizes, f32_be* weights, f32_be* rim_weight,
-                      f32_be* half_width_offset) {
+void game::TireMorphWeights(Guest& g, int32_t rim, const TireSize* sizes, f32_be* weights,
+                            f32_be* rim_weight, f32_be* half_width_offset) {
   g.ctx.fpscr.disableFlushMode();  // Float math as the generated code's.
   constexpr float kBaseWidth = 155.0f;     // 0x82006610
   constexpr float kBaseSidewall = 50.0f;   // 0x82002534
@@ -90,6 +97,8 @@ void TireMorphWeights(Guest& g, int32_t rim, const TireSize* sizes, f32_be* weig
   *half_width_offset = float((float(tire.width) - kBaseWidth) * 0.5f) * 0.001f;
 }
 
+namespace {
+
 // --- The wheels' set-ups ---
 
 using game::BrakePoints;
@@ -105,40 +114,17 @@ using guest::u32_be;
 namespace vu = game::vu;
 
 // A tire choice: rim (inches), width (millimeters) and aspect ratio (percent).
-// The wheels record's own front and rear choices have the same layout (rim -1:
-// the car's stock tire).
-struct TireSpec {
-  i32_be rim;
-  f32_be width;
-  f32_be aspect_ratio;
-};
-GUEST_SIZE(TireSpec, 12);
+// The wheels record's own front and rear choices are TireSpecs too (rim -1:
+// the car's stock tire). The stock tires and wheels: CarTires and CarWheels
+// by car number, the kind 3 (traffic) cars' in each table's second part.
+using game::CarTires;
+using game::TireSpec;
+using game::WheelDefaults;
+namespace tables = game::tables;
 
-// Each car's stock tires (kCarTires).
-struct CarTires {
-  TireSpec front;
-  TireSpec rear;
-};
-GUEST_SIZE(CarTires, 24);
-
-// Each car's stock wheels (kCarWheels): its rim size first.
-struct CarWheels {
-  i32_be rim;
-  uint8_t unknown_4[40];
-};
-GUEST_SIZE(CarWheels, 44);
-
-constexpr uint32_t kCarTires = 0x82003ED8;   // CarTires by car number,
-constexpr uint32_t kCarWheels = 0x82004490;  // CarWheels by car number,
-constexpr uint32_t kTableCars = 45;          // each table's first section: the kind 3 cars' follows.
 constexpr uint32_t kKindThree = 3;           // WheelsRecord::unknown_0
 constexpr float kCaliperStep = 1.0f / 9.0f;  // 0x82006614
 constexpr float kBrakeBrightness = 1.0f;      // 0x82000A20
-
-template <typename Entry>
-const Entry& CarEntry(uint32_t table, uint32_t car) {
-  return *At<Entry>(table + car * uint32_t(sizeof(Entry)));
-}
 
 // The car's number (a word the tire points to).
 uint32_t CarNumber(const TirePoints* tire) { return *At<u32_be>(tire->unknown_0[1]); }
@@ -157,11 +143,8 @@ const TireSpec& TireFor(const TirePoints* tire, bool front) {
   if (choice.rim != -1) {
     return choice;
   }
-  uint32_t car = CarNumber(tire);
-  if (record.unknown_0 == kKindThree) {
-    car += kTableCars;
-  }
-  const CarTires& stock = CarEntry<CarTires>(kCarTires, car);
+  const uint32_t car = CarNumber(tire);
+  const CarTires& stock = record.unknown_0 == kKindThree ? tables::kTrafficTires[car] : tables::kCarTires[car];
   return front ? stock.front : stock.rear;
 }
 
@@ -174,10 +157,10 @@ int32_t MorphRimFor(const TirePoints* tire, bool front) {
     return choice.rim;
   }
   if (record.unknown_0 == kKindThree) {
-    return CarEntry<CarWheels>(kCarWheels, CarNumber(tire) + kTableCars).rim;
+    return tables::kTrafficWheels[CarNumber(tire)].rim;
   }
   const uint32_t step = front ? record.unknown_68[1] : record.unknown_68[2];
-  return int32_t(uint32_t(CarEntry<CarWheels>(kCarWheels, CarNumber(tire)).rim) + step);
+  return int32_t(uint32_t(tables::kCarWheels[CarNumber(tire)].rim) + step);
 }
 
 // The car's two tire positions for one end.
@@ -207,23 +190,23 @@ void MorphMesh(Guest& g, uint32_t model_address, const i32_be& mesh, uint32_t mo
   u32_be* second = At<u32_be>(pages.second);
   const uint32_t first_size = model->MeshAt(uint32_t(int32_t(mesh)))->stream_size;
   const uint32_t second_size = model->MeshAt(uint32_t(int32_t(mesh)))->stream2_size;
-  g.Call(sub_820D0710, pages.first, first_size);    // AllocPages
-  g.Call(sub_820D0710, pages.second, second_size);  // AllocPages
-  g.Call(sub_8257A518, model_address, morph_address, uint32_t(int32_t(mesh)), targets, weights,
-         count);  // Morph::SetUp
+  game::AllocScenePages(g, At<u32_be>(pages.first), first_size);    // AllocPages
+  game::AllocScenePages(g, At<u32_be>(pages.second), second_size);  // AllocPages
+  game::MorphSetUp(g, guest::At<game::Model>(model_address), guest::At<game::Morph>(morph_address), uint32_t(int32_t(mesh)),
+                   At<guest::i32_be>(targets), At<guest::f32_be>(weights), count);  // Morph::SetUp
   Morph* morph = At<Morph>(morph_address);  // Morph::Run
   morph->input_a = *first;
   morph->input_b = *second;
   game::MorphBlend(g, morph);
-  g.Call(sub_8258CB90, uint32_t(model->MeshAt(uint32_t(int32_t(mesh)))->stream_data), uint32_t(*first),
+  renderer::Memcpy(g, uint32_t(model->MeshAt(uint32_t(int32_t(mesh)))->stream_data), uint32_t(*first),
          first_size);  // memcpy
-  g.Call(sub_8258CB90, uint32_t(model->MeshAt(uint32_t(int32_t(mesh)))->stream2_data), uint32_t(*second),
+  renderer::Memcpy(g, uint32_t(model->MeshAt(uint32_t(int32_t(mesh)))->stream2_data), uint32_t(*second),
          second_copy_size_slip ? first_size : second_size);  // memcpy
-  g.Call(sub_820D0750, pages.first);  // FreePages
+  game::FreePagesIn(g, At<u32_be>(pages.first));  // FreePages
   if (pages.cleared != MorphPages::kNone) {
     *first = 0;
   }
-  g.Call(sub_820D0750, pages.second);  // FreePages
+  game::FreePagesIn(g, At<u32_be>(pages.second));  // FreePages
   if (pages.cleared == MorphPages::kBoth) {
     *second = 0;
   }
@@ -367,7 +350,8 @@ void SetUpBrakes(Guest& g, BrakePoints* brakes, uint32_t model) {
   CopyTirePositions(brakes->points, brakes->unknown_0, front);
   const WheelsRecord& record = RecordOf(brakes->unknown_8);
   uint32_t size = front ? record.unknown_108[0] : record.unknown_108[1];
-  g.Call(sub_820D1420, model, uint32_t(record.caliper_texture), uint32_t(-1));  // PartModel::SetTexture
+  game::PartModelSetTexture(guest::At<game::PartModel>(model), uint32_t(record.caliper_texture),
+                            -1);  // PartModel::SetTexture
   const WheelsRecord& after = RecordOf(brakes->unknown_8);
   if (MorphsOff(after)) {
     return;
@@ -392,48 +376,44 @@ void SetUpBrakes(Guest& g, BrakePoints* brakes, uint32_t model) {
 }
 
 #define SBX_WHEELS_FALLBACK(name)          \
-  REX_FUNC_PROLOGUE();                     \
-  if (!SBX_GET(native_second_set)) {       \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   Guest g(ctx, base);
 
 }  // namespace
 
 // The tire's sizes on every rim: r3 the table, r4 the rim (inches), r5 the
 // width, f1 the aspect ratio.
-extern "C" REX_FUNC(sub_820E6B18) {
+extern "C" GUEST_FUNC(sub_820E6B18) {
   SBX_WHEELS_FALLBACK(sub_820E6B18)
-  FillTireSizes(g, At<TireSize>(ctx.r3.u32), ctx.r4.s32, At<f32_be>(ctx.r5.u32), ctx.f1.f64);
+  game::FillTireSizes(g, At<TireSize>(ctx.r3.u32), ctx.r4.s32, At<f32_be>(ctx.r5.u32), ctx.f1.f64);
 }
 
 // The tire's morph weights: r3 the rim (inches), r4 the size table, r5 the
 // four weights, r6 the rim weight, r7 the half width offset.
-extern "C" REX_FUNC(sub_820E6C00) {
+extern "C" GUEST_FUNC(sub_820E6C00) {
   SBX_WHEELS_FALLBACK(sub_820E6C00)
-  TireMorphWeights(g, ctx.r3.s32, At<TireSize>(ctx.r4.u32), At<f32_be>(ctx.r5.u32), At<f32_be>(ctx.r6.u32),
-                   At<f32_be>(ctx.r7.u32));
+  game::TireMorphWeights(g, ctx.r3.s32, At<TireSize>(ctx.r4.u32), At<f32_be>(ctx.r5.u32),
+                         At<f32_be>(ctx.r6.u32), At<f32_be>(ctx.r7.u32));
 }
 
 // WheelPoints::SetUpTire, SetUpRimA, SetUpRimB and SetUpBrakes: r3 the points,
 // r4 the part model.
-extern "C" REX_FUNC(sub_820E7180) {
+extern "C" GUEST_FUNC(sub_820E7180) {
   SBX_WHEELS_FALLBACK(sub_820E7180)
   SetUpTire(g, At<TirePoints>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820E75B0) {
+extern "C" GUEST_FUNC(sub_820E75B0) {
   SBX_WHEELS_FALLBACK(sub_820E75B0)
   SetUpRimA(g, At<RimPoints>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820E7888) {
+extern "C" GUEST_FUNC(sub_820E7888) {
   SBX_WHEELS_FALLBACK(sub_820E7888)
   SetUpRimB(g, At<RimPoints>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820E7C10) {
+extern "C" GUEST_FUNC(sub_820E7C10) {
   SBX_WHEELS_FALLBACK(sub_820E7C10)
   SetUpBrakes(g, At<BrakePoints>(ctx.r3.u32), ctx.r4.u32);
 }
@@ -499,14 +479,7 @@ void SetUpWheelPoints(Guest& g, game::WheelPoints* points) {
 
 }  // namespace
 
-// WheelPoints::SetUp: r3 the points (their links first). Called from the
-// parking area's wrapper, which may run it as set a.
-void hooks::NativeSecondSet_WheelPointsSetUp(PPCContext& ctx, uint8_t* base) {
-  if (!SBX_GET(native_second_set)) {
-    __imp__sub_820E8250(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
+void game::WheelPointsSetUp(Guest& g, WheelPoints* points) {
   guest::StackFrame frame(g.ctx, 112);
-  SetUpWheelPoints(g, At<game::WheelPoints>(ctx.r3.u32));
+  SetUpWheelPoints(g, points);
 }

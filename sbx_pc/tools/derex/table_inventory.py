@@ -2,9 +2,10 @@
 
     python tools/derex/table_inventory.py [--image FILE] [--out FILE] [--schema FILE]
 
-Run from sbx_pc/. Reads every `constexpr uint32_t kName = 0x82xxxxxx` in src/ and every address
-literal passed to At<T>() or Element<T>(), keeps those in .rdata or .data of the decrypted image
-(default ../assets/default.xex.decrypt), and writes one row per address (default
+Run from sbx_pc/. Reads every `constexpr uint32_t kName = 0x82xxxxxx` in src/ (and any other
+`kName = 0x82xxxxxx`), every other address literal (in arrays, structs, calls; not a switch's case or
+a comparison, nor the compiled shaders' keys nor image_constants.cpp) and every address passed to At<T>() or Element<T>(), keeps those in .rdata or .data of the image (--image: the
+decrypted executable, default ../assets/default.xex.decrypt, or an image map, SBX.image), and writes one row per address (default
 tools/derex/table_inventory.tsv):
 
   address     the image address
@@ -40,18 +41,26 @@ import glob
 import os
 import re
 import sys
-import xml.etree.ElementTree as ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import check_constants  # noqa: E402
+import image_data  # noqa: E402
 import xex_image  # noqa: E402
 
 CAP = 0x10000
 CODE = (0x82090000, 0x825C1400)
 
 RX_CONST = re.compile(r'\bconstexpr\s+(?:guest::)?(?:uint32_t|u32)\s+(k\w+)\s*=\s*0x(8[23][0-9A-Fa-f]{6})u?\b')
+# Any other kName = 0x8..., as in a declaration list (constexpr uint32_t kA = 0x..., kB = 0x...).
+RX_ASSIGN = re.compile(r'\b(k\w+)\s*=\s*0x(8[23][0-9A-Fa-f]{6})u?\b')
+# Any other address literal: in an array, a struct, a call. Not a switch's case nor a comparison's
+# bound (values, not addresses), nor the compiled shaders' keys (the source text they stand for isn't read), nor the
+# generated address constants (written into the image, not read).
+RX_LITERAL = re.compile(r'\b0x(8[23][0-9A-Fa-f]{6})u?\b')
+RX_NOT_ADDRESS = re.compile(r'(?:\bcase\s+|[<>]=?\s*)0x[0-9A-Fa-f]+')
+NO_LITERALS = ('src/graphics/compiled_shaders.h', 'src/system/image_constants.cpp')
 RX_NUM_CONST = re.compile(r'\bconstexpr\s+(?:const\s+)?(?:\w+::)?\w+\s+(k\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)u?\b')
 RX_ACCESS = re.compile(r'\b(At|Element)<\s*([\w:]+(?:\s*\[\s*\w+\s*\])?)\s*>\(\s*(k\w+|0x8[23][0-9A-Fa-f]{6})\b')
 RX_SIZEOF = re.compile(r'\b(k\w+)\s*\+\s*(?:uint32_t\()?sizeof\(\s*([\w:]+)\s*\)')
@@ -108,7 +117,9 @@ def main():
     gen = os.path.join(root, 'generated', 'default')
     if not os.path.isdir(src):
         sys.exit('run from sbx_pc/')
-    img = xex_image.load(args.image)
+    with open(args.image, 'rb') as f:
+        image_map = f.read(8) == b'SBXIMAGE'
+    img = image_data.read_image_map(args.image) if image_map else xex_image.load(args.image)
     data = [s for s in img.sections if s.name in ('.rdata', '.data')]
 
     def section_of(v):
@@ -121,13 +132,21 @@ def main():
             sizes[short(name)] = number(n)
 
     # name -> value per file, and names defined in headers (seen by includers).
+    # Every definition too: one name can name several addresses in a file (in different structs).
     defined = {}
+    definitions = {}
     header_names = collections.defaultdict(set)
     numbers = {}
     for rel, text in files.items():
         defined[rel] = {}
+        definitions[rel] = []
         for m in RX_CONST.finditer(text):
             defined[rel][m.group(1)] = int(m.group(2), 16)
+            definitions[rel].append((m.group(1), int(m.group(2), 16)))
+        for m in RX_ASSIGN.finditer(text if rel not in NO_LITERALS else ''):
+            if (m.group(1), int(m.group(2), 16)) not in definitions[rel]:
+                defined[rel].setdefault(m.group(1), int(m.group(2), 16))
+                definitions[rel].append((m.group(1), int(m.group(2), 16)))
             if rel.endswith('.h'):
                 header_names[m.group(1)].add(int(m.group(2), 16))
         numbers[rel] = {k: number(v) for k, v in RX_NUM_CONST.findall(text)}
@@ -147,12 +166,18 @@ def main():
                                    'count': None, 'count_from': ''})
 
     for rel, text in files.items():
-        for name, v in defined[rel].items():
+        for name, v in definitions[rel]:
             if section_of(v):
                 r = row(v)
                 r['names'].add(name)
                 r['files'].add(rel)
         lines = text.split('\n')
+        if rel not in NO_LITERALS:
+            for line in lines:
+                for m in RX_LITERAL.finditer(RX_NOT_ADDRESS.sub('', line)):
+                    v = int(m.group(1), 16)
+                    if section_of(v):
+                        row(v)['files'].add(rel)
         for n, line in enumerate(lines):
             for how, type_name, name in RX_ACCESS.findall(line):
                 v = resolve(rel, name)
@@ -235,6 +260,8 @@ def main():
     for o in out:
         v = int(o['address'], 16)
         o['table'] = next((t['name'] for t in tables if t['address'] <= v < t['address'] + t['bytes']), '')
+    if not out:
+        sys.exit(f'{args.image}: no .rdata/.data section holds an address native code names')
     columns = list(out[0].keys())
     with open(args.out, 'w', newline='\n', encoding='utf-8') as f:
         f.write('\t'.join(columns) + '\n')
@@ -256,17 +283,20 @@ def main():
 
 
 def read_schema(path):
+    """The schema's tables for the checks (table_files.py reads it): a constants table as one entry per
+    constant."""
+    import table_files
     tables = []
-    for t in ElementTree.parse(path).getroot().iter('Table'):
-        build = next((b for b in t.iter('Build') if b.get('Id') == 'sbx'), None)
-        if build is None:
+    for t in table_files.read_schema(path):
+        if not t.address:
             continue
-        fields = [(f.get('Name'), int(f.get('Offset')), {'u8': 1, 's8': 1, 'u16': 2, 's16': 2}.get(f.get('Type'), 4)
-                   * int(f.get('Count', '1'))) for f in t.iter('Field')]
-        stride = int(t.get('Stride', '0'))
-        size = int(t.get('Count')) * stride if fields else int(t.get('Size'))
-        tables.append({'name': t.get('Name'), 'address': int(build.get('Address'), 16), 'bytes': size,
-                       'stride': stride, 'fields': fields})
+        if t.kind == 'constants':
+            for f in t.fields:
+                tables.append({'name': f'{t.name}.{f.name}', 'address': f.address, 'bytes': f.bytes,
+                               'stride': f.bytes, 'fields': [(f.name, 0, f.bytes)]})
+            continue
+        fields = [(f.name, f.offset, f.bytes) for f in t.fields]
+        tables.append({'name': t.name, 'address': t.address, 'bytes': t.nbytes, 'stride': t.stride, 'fields': fields})
     return tables
 
 
@@ -285,9 +315,15 @@ def check_schema(tables, sections, named, path):
         if spans and spans[-1][1] > t['stride']:
             problems.append(f'{t["name"]}: a field runs past the stride')
     ordered = sorted(tables, key=lambda t: t['address'])
-    for t1, t2 in zip(ordered, ordered[1:]):
-        if t2['address'] < t1['address'] + t1['bytes']:
-            problems.append(f'{t1["name"]} and {t2["name"]} overlap')
+    last = None  # the table reaching furthest so far
+    for t in ordered:
+        if last and t['address'] < last['address'] + last['bytes']:
+            problems.append(f'{last["name"]} and {t["name"]} overlap')
+        if not last or t['address'] + t['bytes'] > last['address'] + last['bytes']:
+            last = t
+    import table_files
+    names = collections.Counter(t.name for t in table_files.read_schema(path))
+    problems += [f'{name}: {n} tables have this name' for name, n in sorted(names.items()) if n > 1]
     print(f'{path}: {len(tables)} tables, {sum(t["bytes"] for t in tables)} bytes, '
           f'{len(problems)} problems')
     for p in problems:

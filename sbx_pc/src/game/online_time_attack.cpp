@@ -1,4 +1,4 @@
-// The online time attack's course select (NetTaCourse, --native_online_screens):
+// The online time attack's course select (NetTaCourse):
 // the course list (eight rows, six shown), the toggle picking the course
 // ids' set, the shoulders' setting (0 to 2) and the question before the race
 // (Type12Dialog13 kind 3). UI movie 37; page 0 the list, 2 waiting for the
@@ -9,6 +9,7 @@
 #include "game/input.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
+#include "game/race_states.h"
 #include "game/save_data.h"
 #include "game/type2_screens.h"
 #include "game/ui_movie_draw.h"
@@ -335,8 +336,8 @@ void SetHelp(Guest& g, uint32_t string) {
   StackFrame frame(g.ctx, 112);
   UiMovie* movie = Movie();
   online_mode::SetText(g, movie, 2, 0, string);
-  g.Call(sub_8211C7C8, movie, 2, 0);      // UiMovie::RestartTextScroll
-  g.Call(sub_8211C740, movie, 2, 0, 1u);  // UiMovie::ScrollText
+  UiMovieRestartTextScroll(g, movie, 2, 0);
+  UiMovieScrollText(g, movie, 2, 0, 1u);
 }
 
 // The list's arrows: up hidden at the top (0), down at the bottom (2).
@@ -590,7 +591,7 @@ void PageInput(Guest& g, MessageDispatcher* dispatcher) {
   } else if (page == TimeAttackPage::kLeaving) {
     LeavingPage(dispatcher);
   }
-  g.Call(sub_82290810);  // SystemRequest::Answer
+  game::AnswerSystemRequest(g);  // SystemRequest::Answer
 }
 
 // Start (state 4): set up, then the intro and the list.
@@ -646,102 +647,102 @@ MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>
 }  // namespace
 
 // TimeAttack::SetCourse: r3 the row, r4 the toggle.
-extern "C" REX_FUNC(sub_8227CEC8) {
+extern "C" GUEST_FUNC(sub_8227CEC8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227CEC8)
   game::TimeAttackSetCourse(ctx.r3.u32, ctx.r4.u32);
 }
 
 // Its row 0 (its jump table's split-off entry): r4 the toggle.
-extern "C" REX_FUNC(sub_8227CEF8) {
+extern "C" GUEST_FUNC(sub_8227CEF8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227CEF8)
   game::TimeAttackSetCourse(0, ctx.r4.u32);
 }
 
 // The handlers: r3 the screen, r4 the dispatcher.
-extern "C" REX_FUNC(sub_8227CFF8) {
+extern "C" GUEST_FUNC(sub_8227CFF8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227CFF8)
   guest::StackFrame frame(ctx, 96);
   game::OnAnswer(1);
 }
 
-extern "C" REX_FUNC(sub_8227D068) {
+extern "C" GUEST_FUNC(sub_8227D068) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D068)
   guest::StackFrame frame(ctx, 96);
   game::OnAnswer(0);
 }
 
-extern "C" REX_FUNC(sub_8227D0D8) {
+extern "C" GUEST_FUNC(sub_8227D0D8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D0D8)
   game::OnCancelled();
 }
 
-extern "C" REX_FUNC(sub_8227D0F8) {
+extern "C" GUEST_FUNC(sub_8227D0F8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D0F8)
   game::OnDialogClosed();
 }
 
 // OpenMovie (state 1): UiMovies::Open; its r3 returned.
-extern "C" REX_FUNC(sub_8227D160) {
+extern "C" GUEST_FUNC(sub_8227D160) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D160)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::TimeAttackWords::kMovie, game::TimeAttackWords::kAsset);
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::TimeAttackWords::kMovie, game::TimeAttackWords::kAsset);
 }
 
 // ShoulderStep: r3 the cursor; r3 returned.
-extern "C" REX_FUNC(sub_8227D170) {
+extern "C" GUEST_FUNC(sub_8227D170) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D170)
   ctx.r3.u64 = uint64_t(int64_t(game::ShoulderStep(g, At<MenuCursor>(ctx.r3.u32))));
 }
 
-extern "C" REX_FUNC(sub_8227D230) {
+extern "C" GUEST_FUNC(sub_8227D230) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D230)
   game::Create(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227D360) {
+extern "C" GUEST_FUNC(sub_8227D360) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D360)
   game::Destroy(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227D400) {
+extern "C" GUEST_FUNC(sub_8227D400) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D400)
   guest::StackFrame frame(ctx, 112);
   game::WaitForMovie(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227D4B8) {
+extern "C" GUEST_FUNC(sub_8227D4B8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D4B8)
   game::Open(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227D548) {
+extern "C" GUEST_FUNC(sub_8227D548) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D548)
   game::Close(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227D5B0) {
+extern "C" GUEST_FUNC(sub_8227D5B0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D5B0)
   game::Closed(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227D708) {
+extern "C" GUEST_FUNC(sub_8227D708) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D708)
   game::Leave(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
 // The pages: r3 the dispatcher.
-extern "C" REX_FUNC(sub_8227D7B8) {
+extern "C" GUEST_FUNC(sub_8227D7B8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227D7B8)
   game::ListPage(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227DA08) {
+extern "C" GUEST_FUNC(sub_8227DA08) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227DA08)
   game::LeavingPage(DispatcherAt(ctx.r3.u32));
 }
 
 // The transitions: r3 the pages' started word; r3 returned, 1 once done.
 #define SBX_TIME_ATTACK_STEP(name, step)                        \
-  extern "C" REX_FUNC(name) {                                   \
+  extern "C" GUEST_FUNC(name) {                                 \
     SBX_ONLINE_MODE_FALLBACK(name)                              \
     ctx.r3.u64 = game::step(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0; \
   }
@@ -753,58 +754,58 @@ SBX_TIME_ATTACK_STEP(sub_8227E7D0, VariantStep)
 SBX_TIME_ATTACK_STEP(sub_8227E848, SettingStep)
 SBX_TIME_ATTACK_STEP(sub_8227E8C0, MoveCursor)
 
-extern "C" REX_FUNC(sub_8227DBA8) {  // ShowVariant
+extern "C" GUEST_FUNC(sub_8227DBA8) {  // ShowVariant
   SBX_ONLINE_MODE_FALLBACK(sub_8227DBA8)
   game::ShowVariant(g);
 }
 
-extern "C" REX_FUNC(sub_8227DC88) {  // ShowSetting
+extern "C" GUEST_FUNC(sub_8227DC88) {  // ShowSetting
   SBX_ONLINE_MODE_FALLBACK(sub_8227DC88)
   game::ShowSetting(g);
 }
 
-extern "C" REX_FUNC(sub_8227DD30) {  // ShowCourse
+extern "C" GUEST_FUNC(sub_8227DD30) {  // ShowCourse
   SBX_ONLINE_MODE_FALLBACK(sub_8227DD30)
   game::ShowCourse(g);
 }
 
-extern "C" REX_FUNC(sub_8227DFC8) {  // SetListY: r3 the y
+extern "C" GUEST_FUNC(sub_8227DFC8) {  // SetListY: r3 the y
   SBX_ONLINE_MODE_FALLBACK(sub_8227DFC8)
   game::SetListY(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8227E038) {  // SetHelp: r3 the string
+extern "C" GUEST_FUNC(sub_8227E038) {  // SetHelp: r3 the string
   SBX_ONLINE_MODE_FALLBACK(sub_8227E038)
   game::SetHelp(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8227E0B8) {  // ShowArrows: r3 the first row shown
+extern "C" GUEST_FUNC(sub_8227E0B8) {  // ShowArrows: r3 the first row shown
   SBX_ONLINE_MODE_FALLBACK(sub_8227E0B8)
   game::ShowArrows(g, ctx.r3.s32);
 }
 
 // PageInput: r3 the screen, r4 the dispatcher.
-extern "C" REX_FUNC(sub_8227E158) {
+extern "C" GUEST_FUNC(sub_8227E158) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227E158)
   game::PageInput(g, DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227E1E0) {  // SetUp
+extern "C" GUEST_FUNC(sub_8227E1E0) {  // SetUp
   SBX_ONLINE_MODE_FALLBACK(sub_8227E1E0)
   game::SetUp(g);
 }
 
-extern "C" REX_FUNC(sub_8227EB38) {  // Tick
+extern "C" GUEST_FUNC(sub_8227EB38) {  // Tick
   SBX_ONLINE_MODE_FALLBACK(sub_8227EB38)
   game::Tick(g);
 }
 
-extern "C" REX_FUNC(sub_8227ECF0) {  // Start
+extern "C" GUEST_FUNC(sub_8227ECF0) {  // Start
   SBX_ONLINE_MODE_FALLBACK(sub_8227ECF0)
   game::Start(g);
 }
 
-extern "C" REX_FUNC(sub_8227ED48) {
+extern "C" GUEST_FUNC(sub_8227ED48) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227ED48)
   game::TimeAttackInitStates(g, ScreenAt(ctx.r3.u32));
 }

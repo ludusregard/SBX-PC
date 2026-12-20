@@ -1,12 +1,13 @@
 // The type 2 mode (the career's garage menus), its screens and dialog, and the
-// type 5 (parking area) and type 10 (replay theater) modes
-// (--native_type2_modes).
+// type 5 (parking area) and type 10 (replay theater) modes.
 
 #pragma once
 
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
 #include "game/guest_types.h"
+#include "game/ui_movie_text.h"
+#include "subtick/game_messages.h"
 
 namespace game {
 
@@ -135,10 +136,34 @@ GUEST_SIZE(ModeType10Block, 19300);
 void InitType2Hub(guest::Guest& g, FrontEndScreen* screen);
 void Type2HubSelectCarSettings();
 void Type2HubResume();
+// Type2Hub::FadeOut (sub_82220B28): true once the fade has run, `started`
+// its word. (Type2Hub::FreeImage: race_screens.h.)
+bool Type2HubFadeOut(guest::Guest& g, guest::u32_be* started);
+// Type2Hub::ImagesLoadedA and B (sub_8218C0F8, sub_8218C140): every image of
+// the hub data's first or second list is in.
+bool Type2HubFirstImagesLoaded(uint32_t hub);
+bool Type2HubSecondImagesLoaded(uint32_t hub);
 
 // HelpLine::Set (sub_82197948, car_dealer.cpp): scene 17's help line of
 // movie 4.
 void HelpLineSet(guest::Guest& g, uint32_t string);
+
+// ---- The screens (type2_screens.cpp)
+
+// The machines' InitStates: the spec sheet (PowerGraphScreen2, sub_821B7580;
+// type 12's, sub_821B7B60), the plate editor (sub_821997B0) and the build
+// screen (sub_8219FBE0).
+void SpecSheetInitStates(guest::Guest& g, FrontEndScreen* machine);
+void SpecSheet12InitStates(guest::Guest& g, FrontEndScreen* machine);
+void PlateEditorInitStates(guest::Guest& g, FrontEndScreen* machine);
+void BuildScreenInitStates(guest::Guest& g, FrontEndScreen* machine);
+// BuildScreen's pages (sub_8219D3E0, sub_8219D568, sub_8219D6E8, sub_82199E28)
+// and LeavePage (sub_8219A8C8).
+void BuildGroupsPage(guest::Guest& g);
+void BuildBuildsPage(guest::Guest& g);
+void BuildBuildPage(guest::Guest& g);
+void BuildDetailsPage(guest::Guest& g);
+void BuildLeavePage(guest::Guest& g, MessageDispatcher* dispatcher);
 
 // ---- Shared by the screens
 
@@ -177,7 +202,7 @@ bool RunPagesStep(uint32_t pages_global, RunStep run_step) {
 
 // UiMovie::Run (sub_8211E378): 0 once the animation playing has ended.
 inline uint32_t RunUiMovie(guest::Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);
+  return UiMovieRun(g, movie, 0u);
 }
 
 // The mode's next-mode delegate set to one of the slot thunks.
@@ -191,7 +216,7 @@ inline void SetModeStep(Mode* mode, uint32_t thunk) {
 
 // GameMessages::Dispatch (subtick's wrapper) on the mode's dispatcher.
 inline void DispatchMode(guest::Guest& g, Mode* mode) {
-  g.Call(sub_82106478, mode->dispatcher());
+  subtick::DispatchGameMessages(g, guest::AddressOf(mode->dispatcher()));
 }
 
 }  // namespace game

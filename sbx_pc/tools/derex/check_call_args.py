@@ -1,14 +1,15 @@
-"""Checks native calls into recompiled code for missing arguments.
+"""Checks native calls by address for missing arguments.
 
     python tools/derex/check_call_args.py [--out FILE]
 
-Run from sbx_pc/. For each recompiled function, the argument registers (r3-r10) it reads before
-writing them are its inputs: found in the order of the generated code (branches aren't followed),
-a call counting as reading its callee's inputs; a variadic function's spills don't count. Each g.Call(sub_X, ...) / Call(g, sub_X, ...) in
-src/ (not src/launcher/) that passes fewer words than sub_X reads is listed, with whether the
-lines just before the call set the missing registers on ctx (`set before`: likely fine). A missing
-argument means the callee reads whatever its caller left in the register; in a REX_FUNC wrapper
-that is often on purpose (the wrapper's own caller's argument, passed through).
+Run from sbx_pc/. For each function, the argument registers (r3-r10) its original reads before
+writing them are its inputs: found in the order of the old recompiled code (generated/default,
+kept as data; branches aren't followed), a call counting as reading its callee's inputs; a
+variadic function's spills don't count. Each g.Call(sub_X, ...) / Call(g, sub_X, ...) in src/
+(not src/launcher/) that passes fewer words than sub_X reads is listed, with whether the lines
+just before the call set the missing registers on ctx (`set before`: likely fine). A missing
+argument means the callee reads whatever its caller left in the register; in a GUEST_FUNC adapter
+that is often on purpose (the adapter's own caller's argument, passed through).
 """
 
 import argparse

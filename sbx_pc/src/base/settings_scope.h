@@ -15,9 +15,10 @@ namespace sbx::settings {
 inline bool ProfileScoped(std::string_view tab, std::string_view group, std::string_view name) {
   // The PC's, though their group is the player's: the audio device's queue
   // depth, the controller mappings file, the online backend and socket setup,
-  // the game's language (one for every profile).
+  // the game's language (one for every profile),
+  // the storage backend.
   if (name == "audio_maxqframes" || name == "hid_mappings_file" || name == "language" || name == "online_backend" ||
-      name == "online_socket_fixes") {
+      name == "online_socket_fixes" || name == "storage_backend") {
     return false;
   }
   // The player's, though their group is the PC's: the camera's field of
@@ -27,14 +28,11 @@ inline bool ProfileScoped(std::string_view tab, std::string_view group, std::str
   }
   if (tab == "Game") {
     return group == "Title" || group == "Cars" || group == "Saves" || group == "Language" ||
-           group == "Audio" || group == "Achievements";
+           group == "Audio" || group == "Achievements" || group == "Input" ||
+           group.starts_with("Input/") || group == "Console";
   }
   if (tab == "Online") {
     return group == "General";  // the name and region
-  }
-  if (tab == "ReXGlue") {
-    // Input and its subgroups (key binds); the console's language and country.
-    return group == "Input" || group.starts_with("Input/") || group == "Kernel";
   }
   return false;
 }

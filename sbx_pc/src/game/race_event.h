@@ -100,6 +100,16 @@ int32_t SectionRivalCurrent(guest::Guest& g, const track_route::Place* place);
 // RaceEvent::PlaceUnlockedCurrent (sub_82142C60)
 int32_t PlaceUnlockedCurrent(guest::Guest& g, const track_route::Place* place,
                              const guest::i32_be* place_them);
+// RaceEvent::GroupItem (sub_82141B48): the item at `index` of the location's group.
+uint32_t GroupItem(guest::Guest& g, const RaceEvent* event, const guest::i32_be* location,
+                   const guest::i32_be* index);
+// RaceEvent::RefreshCurrent (sub_821430A8)
+int32_t RefreshCurrent(guest::Guest& g);
+// RaceEvent::Destroy (sub_82143780)
+void Destroy(guest::Guest& g);
+// RaceEvent::Make (sub_821437E8): the first owned item out.
+bool Make(guest::Guest& g, const guest::i32_be* mode, const guest::i32_be* location,
+          guest::i32_be* first_owned);
 
 }  // namespace race_event
 

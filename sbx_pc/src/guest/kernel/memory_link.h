@@ -1,12 +1,10 @@
-// The kernel's link to guest memory (memory_link.cpp): SBX's with
-// --sbx_memory (guest/memory.h), else ReXGlue's; and, during the transition,
-// what SBX's memory takes from ReXGlue's loaded image.
+// The kernel's link to guest memory (memory_link.cpp): its own blocks and the
+// physical page counts, from SBX's memory (guest/memory.h), and the image's
+// thread local slots as title.cpp reads them from the image map.
 
 #pragma once
 
 #include <cstdint>
-
-#include <rex/ppc/func.h>
 
 namespace guest::kernel::memory_link {
 
@@ -22,20 +20,12 @@ struct PhysicalPages {
 };
 PhysicalPages PhysicalPageUse();
 
-// --- ReXGlue's side, for SBX's memory's set-up (title.cpp) until the cut ---
-
-// The thread local slots the image asks for (its header's TLS field), as
-// ReXGlue's loader read them from default.xex. False when it has none.
+// The thread local slots the image asks for (its header's TLS field).
 struct ImageTls {
   uint32_t slot_count = 0;
   uint32_t raw_data_address = 0;
   uint32_t data_size = 0;
   uint32_t raw_data_size = 0;
 };
-bool SdkImageTls(ImageTls* tls);
-
-// What ReXGlue's function table has for a code address (the import thunks'
-// answers among them), or null.
-PPCFunc* SdkDispatch(uint32_t address);
 
 }  // namespace guest::kernel::memory_link

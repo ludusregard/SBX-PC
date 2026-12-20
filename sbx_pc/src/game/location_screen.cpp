@@ -1,13 +1,19 @@
 // The location screen (the parking area): its reset and scene set-up
-// (--native_location_screen) and its small pages, messages, transitions and pictures
-// (--native_car_screens). Everything is read from guest memory on every call.
+// and its small pages, messages, transitions and pictures.
+// Everything is read from guest memory on every call.
 
+#include "debug/frame_state_diff.h"
+#include "game/car_registry.h"
+#include "game/archive.h"
+#include "game/car_models.h"
+#include "game/career.h"
 #include "game/matrix_math.h"
 #include "game/location_screen.h"
 
 #include <cstring>
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/camera_modes.h"
 #include "game/car_spec.h"
 #include "game/course_scenery.h"
@@ -15,6 +21,8 @@
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
+#include "game/memory.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
 #include "game/model.h"
@@ -31,11 +39,13 @@
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
-#include "hooks/native_calls.h"
-
-SBX_SETTING_BOOL(native_location_screen, true, "Overrides", "Menus and UI",
-                 "Location screen reset and scene set-up.");
-SBX_SETTING_DECLARE(bool, native_car_screens);
+#include "game/xapi.h"
+#include "game/career.h"
+#include "game/ui_movie_text.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "renderer/resource_hooks.h"
+#include "subtick/per_frame_logic.h"
 
 namespace game {
 namespace {
@@ -45,7 +55,6 @@ using guest::Element;
 using guest::Guest;
 using guest::StackFrame;
 
-bool On() { return SBX_GET(native_car_screens); }
 
 constexpr uint32_t kMenusMovie = 21;
 constexpr uint32_t kCardMovie = 30;
@@ -63,10 +72,10 @@ void SetStates(FrontEndScreen* machine, uint32_t kept, uint32_t state) {
 
 // UiMovie::ShowNode and HideNode (sub_8211ADD0, sub_8211AE18).
 void ShowNode(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
-  g.Call(sub_8211ADD0, movie, scene, child);
+  UiMovieShowNode(movie, scene, child);
 }
 void HideNode(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
-  g.Call(sub_8211AE18, movie, scene, child);
+  UiMovieHideNode(movie, scene, child);
 }
 
 // The scene the location screen draws in ([0x826B2B24]).
@@ -79,19 +88,19 @@ constexpr uint32_t kScene = 0x826B2B24;
 bool PollSceneTeardown(Guest& g, LocationScreen* screen) {
   const uint32_t scene = *At<u32_be>(kScene);
   if (screen->teardown_started == 0) {
-    const uint32_t ready = g.Call(sub_820C5550, scene);
+    const uint32_t ready = CarSceneLoadsDone(g, *At<CarScene>(scene));
     if (ready == 0) {
       return false;
     }
     screen->teardown_started = 1;
     screen->teardown_polls = 5;
-    g.Call(sub_820C4B80, ready);
+    CarSceneStartTeardown(g);
     return false;
   }
   const int32_t left = screen->teardown_polls - 1;
   screen->teardown_polls = left;
   if (left > 0) {
-    g.Call(sub_820C93A8, scene);
+    CarSceneUpdate(g);
     return false;
   }
   screen->teardown_started = 0;
@@ -103,8 +112,8 @@ bool PollSceneTeardown(Guest& g, LocationScreen* screen) {
 // sub_8211A8D8) and the list's texts (children 6 to 9, 13 and 14) hidden.
 void HidePictures(Guest& g) {
   UiMovie* movie = FindMovie(kMenusMovie);
-  g.Call(sub_8211A8D8, movie, 1, 4, 0);  // UiMovie::SetNodeTexture
-  g.Call(sub_8211A8D8, movie, 1, 5, 0);
+  UiMovieSetNodeTexture(movie, 1, 4, 0);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, 1, 5, 0);
   for (const uint32_t child : {6u, 7u, 8u, 9u, 13u, 14u}) {
     HideNode(g, movie, 1, child);
   }
@@ -157,7 +166,7 @@ void Page8(Guest& g, FrontEndScreen* machine) {
   if (*count < 9999) {
     *count = int16_t(*count + 1);
   }
-  g.Call(sub_821166F0, save);
+  game::ProgressAfterRace(g, save);
   SetStates(machine, 13, 10);
 }
 
@@ -166,8 +175,8 @@ void Page8(Guest& g, FrontEndScreen* machine) {
 void Page9(Guest& g, FrontEndScreen* machine) {
   StackFrame frame(g.ctx, 112);
   SaveData* save = SaveDataOf(0);
-  g.Call(sub_821115A8, save, 0u);
-  g.Call(sub_82115F18, save, -1);
+  CareerEventQuery(g, save, 0u);
+  game::race_setup::SetUp(g, save, -1);
   SetStates(machine, 11, 10);
 }
 
@@ -211,8 +220,7 @@ bool HasMoreUnlocks() {
 // next entry (its +8 the step); false and the entry cleared at the end.
 bool NextUnlockEntry(Guest& g) {
   StackFrame frame(g.ctx, 96);
-  const DataEntry56* entry = At<DataEntry56>(g.Call(
-      sub_821172F8, Screen()->unlock_table, Screen()->unlock_entry));  // DataTables::Entry56
+  const DataEntry56* entry = DataTableEntry56(Screen()->unlock_table, Screen()->unlock_entry);  // DataTables::Entry56
   const int32_t step = int32_t(uint32_t(entry->unknown_4[1]));
   if (step == 0) {
     Screen()->unlock_table = 0;
@@ -259,7 +267,7 @@ void FreePicture(Guest& g, LocationPicture* picture) {
     words[0] = 0;
     words[1] = 0;
     words[2] = 0;
-    g.Call(sub_8258C868, texture);  // operator delete
+    memory::OperatorDelete(g, texture);  // operator delete
   }
   if (picture->xpr != 0) {
     ReleaseXpr(g, &picture->xpr);
@@ -276,7 +284,7 @@ void FreePictures(Guest& g, LocationScreen* screen) {
       set->count = set->count - 1;
       const uint32_t picture = set->pictures[uint32_t(set->count)];
       FreePicture(g, At<LocationPicture>(picture));
-      g.Call(sub_82292D70, picture, 0u, kMemRelease);  // VirtualFree
+      memory::FreeVirtual(g, picture, 0u, kMemRelease);  // VirtualFree
     }
   }
 }
@@ -287,7 +295,7 @@ void FreePictures(Guest& g, LocationScreen* screen) {
 void Destroy(Guest& g, FrontEndScreen* machine) {
   StackFrame frame(g.ctx, 96);
   machine->machine.state = machine->kept_state;
-  g.Call(sub_8214EE58);  // CameraAnims::FreeAll
+  CameraAnimsFreeAll(g);
   ViewportsRelease(g);
   SceneryDestroy(g);
   FreePictures(g, Screen());
@@ -302,7 +310,7 @@ bool FreeScreen(Guest& g) {
   }
   for (uint32_t global : {kLocationPages, kLocationMenu, kLocationMenu2, kLocationScreen,
                           kLocationMenu3, kLocationMenu4}) {
-    g.Call(sub_82292D70, *At<u32_be>(global), 0u, kMemRelease);  // VirtualFree
+    memory::FreeVirtual(g, *At<u32_be>(global), 0u, kMemRelease);  // VirtualFree
   }
   for (uint32_t global : {kLocationPages, kLocationMenu, kLocationScreen, kLocationMenu2,
                           kLocationMenu3, kLocationMenu4}) {
@@ -482,7 +490,7 @@ void UpdateView(Guest& g) {
   }
   const uint32_t time = *Element<u32_be>(kAnimationTimes, *At<u32_be>(*At<u32_be>(kLocationMenu3)));
   const uint32_t asset = Element<LocationAnimation>(kLocationAnimations, Screen()->location)->object;
-  g.Call(sub_8214F090, frame.Local(208), asset, time);  // CameraAnims::ObjectMatrix
+  CameraAnimsObjectMatrix(g, frame.Local(208), asset, time);
   const Quad a = *At<Quad>(kLightA);
   const Quad b = *At<Quad>(kLightB);
   const Quad c = *At<Quad>(kLightC);
@@ -513,8 +521,10 @@ bool OpponentHasCard(Guest& g) {
   StackFrame frame(g.ctx, 3120);
   *At<u32_be>(frame.Local(80)) = uint32_t(Screen()->opponent);
   const uint32_t event = guest::AddressOf(race_event::Current());
-  const uint32_t item = g.Call(sub_82141B48, event, guest::AddressOf(&Screen()->group), frame.Local(80));
-  g.Call(sub_8258CB90, frame.Local(96), item, 3004u);  // memcpy
+  const uint32_t item = race_event::GroupItem(g, At<RaceEvent>(event),
+                                              At<guest::i32_be>(guest::AddressOf(&Screen()->group)),
+                                              At<guest::i32_be>(frame.Local(80)));
+  renderer::Memcpy(g, frame.Local(96), item, 3004u);  // memcpy
   const int16_t kind = *At<guest::i16_be>(frame.Local(184));
   return kind == 4 || kind == 5;
 }
@@ -533,12 +543,12 @@ void Page14(Guest& g) {
 // its loaded callback OnPictureLoadedA (kind 0) or B (kind 1) handed
 // `owner`; other kinds allocate only.
 void LoadPicture(Guest& g, uint32_t owner, uint32_t path, int32_t kind) {
-  const uint32_t size = g.Call(sub_820A0860, path);
-  const uint32_t buffer = g.Call(sub_82292DD8, 0u, size, 0x1000u, 4u);  // VirtualAlloc
-  g.Call(sub_82293CF8, buffer, 0u, size);
+  const uint32_t size = ArchiveAssetSize(path);
+  const uint32_t buffer = memory::AllocateVirtual(g, 0u, size, 0x1000u, 4u);  // VirtualAlloc
+  game::xapi::FillMemory(buffer, 0u, size);
   if (kind == 0 || kind == 1) {
     const uint32_t loaded = kind == 0 ? 0x82226968u : 0x82226AA8u;
-    g.Call(sub_8209DF80, path, buffer, loaded, owner, 0u, 0u);  // Archive::Load
+    ArchiveLoad(g, path, buffer, loaded, owner, 0u, 0u);  // Archive::Load
   }
 }
 
@@ -548,8 +558,10 @@ void LoadPicture(Guest& g, uint32_t owner, uint32_t path, int32_t kind) {
 int16_t CopyGroupItem(Guest& g, StackFrame& frame, uint32_t index, uint32_t to, uint32_t index_at = 80) {
   *At<u32_be>(frame.Local(index_at)) = index;
   const uint32_t event = guest::AddressOf(race_event::Current());
-  const uint32_t item = g.Call(sub_82141B48, event, guest::AddressOf(&Screen()->group), frame.Local(index_at));
-  g.Call(sub_8258CB90, frame.Local(to), item, 3004u);  // memcpy
+  const uint32_t item = race_event::GroupItem(g, At<RaceEvent>(event),
+                                              At<guest::i32_be>(guest::AddressOf(&Screen()->group)),
+                                              At<guest::i32_be>(frame.Local(index_at)));
+  renderer::Memcpy(g, frame.Local(to), item, 3004u);  // memcpy
   return *At<guest::i16_be>(frame.Local(to));
 }
 
@@ -581,7 +593,7 @@ bool RivalsWon(Guest& g, const SaveData* save, uint32_t copy) {
       return true;
     }
     const int32_t rival = chain->rivals[listed];
-    g.Call(sub_8258CB90, copy, DataItem(rival), 3004u);  // memcpy
+    renderer::Memcpy(g, copy, guest::AddressOf(DataItem(rival)), 3004u);  // memcpy
     if (save->item_results[rival].wins == 0) {
       return false;
     }
@@ -593,7 +605,7 @@ const SaveLocationRecord* CopyLocationRecord(Guest& g, StackFrame& frame) {
   SaveData* save = SaveDataOf(0);
   const SaveLocationRecord* record =
       Element<SaveLocationRecord>(guest::AddressOf(save->locations), Screen()->location);
-  g.Call(sub_8258CB90, frame.Local(96), record, 100u);  // memcpy
+  renderer::Memcpy(g, frame.Local(96), guest::AddressOf(record), 100u);  // memcpy
   return At<SaveLocationRecord>(frame.Local(96));
 }
 
@@ -612,9 +624,9 @@ bool WonRace(const RaceEntry* entry) { return entry->unknown_3924 == 1; }
 // screen's +872 on: steps to the next (its +4 the step) and answers true;
 // false and +872/+876 cleared at the end.
 bool NextTextEntry(Guest& g, uint64_t id, uint32_t kind) {
-  const uint32_t first = g.Call(sub_82117318, id, kind);  // DataTables::Find20
+  const uint32_t first = FindDataEntry20(id, kind);  // DataTables::Find20
   const DataEntry20* entry =
-      At<DataEntry20>(g.Call(sub_82117378, Screen()->unlock_entry + first));  // DataTables::Entry20
+      DataTableEntry20(Screen()->unlock_entry + first);  // DataTables::Entry20
   const int32_t step = int32_t(uint32_t(entry->unknown_4));
   if (step == 0) {
     Screen()->unlock_table = 0;
@@ -636,7 +648,7 @@ bool NextResultText(Guest& g) {
   RaceData* race = At<RaceData>(*At<u32_be>(kRaceDataPointer));
   const RaceEntry* last = RaceEntriesAt(&race->entries, -1);
   const uint32_t opponent = OpponentOf(RaceEntriesAt(&race->entries, 0));
-  g.Call(sub_8258CB90, frame.Local(80), DataItem(int32_t(opponent)), 3004u);  // memcpy
+  renderer::Memcpy(g, frame.Local(80), guest::AddressOf(DataItem(int32_t(opponent))), 3004u);  // memcpy
   const ItemRecord* item = At<ItemRecord>(frame.Local(80));
   const uint32_t counted = uint16_t(item->race_kind) == 3 ? OpponentOf(last) : opponent;
   uint32_t kind = 12;
@@ -694,7 +706,7 @@ bool NextOpponentText(Guest& g) {
   }
   const ItemRecord* item = At<ItemRecord>(frame.Local(96));
   if (uint16_t(item->race_kind) == 3 && standing == 2) {
-    g.Call(sub_8258CB90, frame.Local(3104), frame.Local(96), 3004u);  // memcpy
+    renderer::Memcpy(g, frame.Local(3104), frame.Local(96), 3004u);  // memcpy
     if (!RivalsWon(g, save, frame.Local(3104))) {
       kind = 7;
     }
@@ -711,10 +723,10 @@ bool NextOpponentText(Guest& g) {
 void ShowPictures(Guest& g) {
   StackFrame frame(g.ctx, 112);
   UiMovie* movie = MenusMovie();
-  g.Call(sub_8211A8D8, movie, 1, 4, 0);  // UiMovie::SetNodeTexture
-  g.Call(sub_8211A8D8, movie, 1, 6, 1);
-  g.Call(sub_8211A8D8, movie, 1, 5, 0);
-  g.Call(sub_8211A8D8, movie, 1, 7, 1);
+  UiMovieSetNodeTexture(movie, 1, 4, 0);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, 1, 6, 1);
+  UiMovieSetNodeTexture(movie, 1, 5, 0);
+  UiMovieSetNodeTexture(movie, 1, 7, 1);
   ShowNode(g, movie, 1, 6);
   ShowNode(g, movie, 1, 7);
   for (const uint32_t child : {8u, 9u, 13u, 14u}) {
@@ -724,7 +736,7 @@ void ShowPictures(Guest& g) {
 
 // UiMovie::SetText (sub_8211C3C8) of a string with no arguments.
 void SetText(Guest& g, UiMovie* movie, int32_t scene, uint32_t child, uint64_t string) {
-  g.Call(sub_8211C3C8, movie, scene, child, string);
+  UiMovieSetText(g, movie, scene, child, string);
 }
 
 // LocationScreen::ResetMovie (sub_8222A838): movie 21 back to its pose and
@@ -775,8 +787,8 @@ void Page11(Guest& g, FrontEndScreen* machine) {
   StackFrame frame(g.ctx, 3136);
   SaveData* save = SaveDataOf(0);
   const int16_t id = CopyOpponentItem(g, frame);
-  g.Call(sub_821115A8, save, 1u);
-  g.Call(sub_82115F18, save, int32_t(id));
+  CareerEventQuery(g, save, 1u);
+  game::race_setup::SetUp(g, save, int32_t(id));
   RaceData* race = At<RaceData>(*At<u32_be>(kRaceDataPointer));
   race->camera_flags = race->camera_flags | 16;
   SetStates(machine, 11, 10);
@@ -839,10 +851,10 @@ void Page2(Guest& g) {
     return;
   }
   PlayMenuSound(g, 0);
-  if (g.Call(sub_8211DA40, movie, 4, 2) == 0) {  // UiMovie::RevealText
+  if (UiMovieRevealText(g, movie, 4, 2) == 0) {
     Cursor(kLocationMenu2)->up_down_locked = 0;
     StartTransition(Pages(), 8, kNoPage, 1);
-  } else if (g.Call(sub_8211DA98, movie, 4, 2) != 0) {  // UiMovie::HasMoreText
+  } else if (UiMovieHasMoreText(g, movie, 4, 2) != 0) {
     ShowNode(g, movie, 4, 0);
   } else {
     HideNode(g, movie, 4, 0);
@@ -875,8 +887,8 @@ bool Transition27(Guest& g, u32_be* started) {
   if (*started == 0) {
     const int16_t id = CopyOpponentItem(g, frame);
     PlayNamed(g, movie, 6);
-    const int32_t entry = int32_t(g.Call(sub_82117318, int32_t(id), 9u));  // DataTables::Find20
-    g.Call(sub_82117378, entry);  // DataTables::Entry20
+    const int32_t entry = int32_t(FindDataEntry20(int32_t(id), 9u));  // DataTables::Find20
+    DataTableEntry20(entry);  // DataTables::Entry20
     SetText(g, movie, 5, 1, uint64_t(int64_t(entry) + 6093));
     *started = 1;
   }
@@ -985,8 +997,8 @@ void Page4(Guest& g) {
     return;
   }
   PlayMenuSound(g, 0);
-  if (g.Call(sub_8211DA40, movie, 5, 1) != 0) {  // UiMovie::RevealText
-    if (g.Call(sub_8211DA98, movie, 5, 1) != 0) {  // UiMovie::HasMoreText
+  if (UiMovieRevealText(g, movie, 5, 1) != 0) {
+    if (UiMovieHasMoreText(g, movie, 5, 1) != 0) {
       ShowNode(g, movie, 5, 0);
     } else {
       HideNode(g, movie, 5, 0);
@@ -1017,7 +1029,7 @@ bool Fading() {
 
 // UiMovie::SetPictureTexture (sub_8211AC78): a picture node's texture.
 void SetPictureTexture(Guest& g, UiMovie* movie, int32_t scene, uint32_t child, uint32_t texture) {
-  g.Call(sub_8211AC78, movie, scene, child, texture);
+  UiMovieSetPictureTexture(movie, scene, child, texture);
 }
 
 // The two pictures with id `picture` on movie 21's scene 6: child 1 from
@@ -1048,14 +1060,14 @@ void ShowUnlockEntry(Guest& g) {
   }
   const SaveUnlock& unlock = save->unlocks[shown];
   const DataEntry56* entry =
-      At<DataEntry56>(g.Call(sub_821172F8, unlock.table, unlock.entry));  // DataTables::Entry56
+      DataTableEntry56(unlock.table, unlock.entry);  // DataTables::Entry56
   Screen()->unlock_table = unlock.table;
   Screen()->unlock_entry = unlock.entry;
   SetText(g, movie, 4, 1, uint64_t(uint32_t(entry->unknown_4[2])) + 4651);
   SetText(g, movie, 4, 2, uint64_t(uint32_t(unlock.entry)) + 6858);
   ShowEntryPictures(g, movie, entry);
   Screen()->unknown_868 = Screen()->unknown_868 + 1;
-  if (g.Call(sub_8211DA98, movie, 4, 2) != 0) {  // UiMovie::HasMoreText
+  if (UiMovieHasMoreText(g, movie, 4, 2) != 0) {
     ShowNode(g, movie, 4, 0);
   } else {
     HideNode(g, movie, 4, 0);
@@ -1082,7 +1094,7 @@ void ShowListEntry(Guest& g) {
   for (uint32_t row = 0; row < count; row++) {
     const SaveLocationEntry& listed = record->entries[row];
     const DataEntry56* entry =
-        At<DataEntry56>(g.Call(sub_821172F8, listed.table, listed.entry));  // DataTables::Entry56
+        DataTableEntry56(listed.table, listed.entry);  // DataTables::Entry56
     const bool marked = save->entry_marks[listed.table][listed.entry] == 2;
     ShowNode(g, movie, 10, 5 + row);
     ShowNode(g, movie, -1, 27 + row);
@@ -1100,7 +1112,7 @@ void ShowListEntry(Guest& g) {
 
 // UiMovie::ResetNode (sub_8211A3B0)
 void ResetNode(Guest& g, UiMovie* movie, int32_t scene, uint32_t child) {
-  g.Call(sub_8211A3B0, movie, scene, child);
+  UiMovieResetNode(movie, scene, child);
 }
 
 // LocationScreen::Transition8 (sub_8222B6E0): page 2 back to the list: node
@@ -1164,7 +1176,7 @@ bool Transition3(Guest& g, u32_be* started) {
     PlayNamed(g, movie, row + 13);
     LoopLastStarted(g, movie);
     SetText(g, movie, 0, 0, *Element<u32_be>(hints, uint32_t(Cursor(kLocationMenu)->row)));
-    g.Call(sub_8211C7C8, movie, 0, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 0, 0);
     *started = 1;
   }
   RunMovie(g, movie);
@@ -1188,9 +1200,8 @@ bool Transition29(Guest& g, u32_be* started) {
   RunMovie(g, movie);
   if (done) {
     SetText(g, movie, 0, 0, 574);
-    g.ctx.f1.f64 = double(*At<f32_be>(kOne));
-    g.Call(sub_8211C6C0, movie, 0, 0, 300);
-    g.Call(sub_8211C740, movie, 0, 0, 1);  // UiMovie::SetTextScroll
+    UiMovieSetTextScroll(g, movie, 0, 0, 300, float(*At<f32_be>(kOne)));
+    UiMovieScrollText(g, movie, 0, 0, 1);  // UiMovie::SetTextScroll
     SetCarColor(g);
   }
   return done;
@@ -1239,10 +1250,10 @@ bool RevealResultText(Guest& g, UiMovie* movie) {
     return false;
   }
   PlayMenuSound(g, 0);
-  if (g.Call(sub_8211DA40, movie, 4, 2) == 0) {  // UiMovie::RevealText
+  if (UiMovieRevealText(g, movie, 4, 2) == 0) {
     return true;
   }
-  if (g.Call(sub_8211DA98, movie, 4, 2) != 0) {  // UiMovie::HasMoreText
+  if (UiMovieHasMoreText(g, movie, 4, 2) != 0) {
     ShowNode(g, movie, 4, 0);
   } else {
     HideNode(g, movie, 4, 0);
@@ -1342,14 +1353,14 @@ void ShowOpponentPictures(Guest& g) {
     ShowNode(g, movie, 14, i);
     const int standing = OpponentStanding(save, id);
     const uint32_t node = *Element<u32_be>(nodes, i);
-    g.Call(sub_8211A8D8, movie, 14, node, standing);  // UiMovie::SetNodeTexture
+    UiMovieSetNodeTexture(movie, 14, node, standing);  // UiMovie::SetNodeTexture
     const ItemRecord* item = At<ItemRecord>(frame.Local(128));
     if (uint16_t(item->race_kind) != 3 || standing != 2) {
       continue;
     }
-    g.Call(sub_8258CB90, frame.Local(3136), frame.Local(128), 3004u);  // memcpy
+    renderer::Memcpy(g, frame.Local(3136), frame.Local(128), 3004u);  // memcpy
     if (!RivalsWon(g, save, frame.Local(3136))) {
-      g.Call(sub_8211A8D8, movie, 14, node, 1);  // UiMovie::SetNodeTexture
+      UiMovieSetNodeTexture(movie, 14, node, 1);  // UiMovie::SetNodeTexture
     }
   }
 }
@@ -1397,9 +1408,8 @@ bool Transition0(Guest& g, u32_be* started) {
     text = 574;
   }
   SetText(g, movie, 0, 0, text);
-  g.ctx.f1.f64 = double(*At<f32_be>(kOne));
-  g.Call(sub_8211C6C0, movie, 0, 0, 300);
-  g.Call(sub_8211C740, movie, 0, 0, 1);  // UiMovie::SetTextScroll
+  UiMovieSetTextScroll(g, movie, 0, 0, 300, float(*At<f32_be>(kOne)));
+  UiMovieScrollText(g, movie, 0, 0, 1);  // UiMovie::SetTextScroll
   SetCarColor(g);
   HidePictures(g);
   return true;
@@ -1586,7 +1596,7 @@ void UnloadScreen(Guest& g, FrontEndScreen* machine, MessageDispatcher* dispatch
     FinishMovie(g, card);
     DeleteMovie(g, kCardMovie);
   }
-  g.Call(sub_8209DCB0, 1u);  // Archive::CancelQueued
+  ArchiveCancelQueued(g, 1u);  // Archive::CancelQueued
   SceneryUnload(g, At<SceneryManager>(uint32_t(Screen()->scenery)));
   QueueMessage(dispatcher, ScreenMessage::kClose);
 }
@@ -1605,19 +1615,19 @@ void OnPictureLoaded(Guest& g, uint32_t file, LocationScreen::Pictures* set,
     u32_be height;
   };
   StackFrame frame(g.ctx, 160);
-  const uint32_t address = g.Call(sub_82292DD8, 0u, 16u, 0x1000u, 4u);  // VirtualAlloc
+  const uint32_t address = memory::AllocateVirtual(g, 0u, 16u, 0x1000u, 4u);  // VirtualAlloc
   LocationPicture* picture = At<LocationPicture>(address);
   picture->loaded = 0;
   picture->id = 0xFFFFFFFF;
   picture->texture = 0;
   picture->xpr = 0;
-  const uint32_t xpr = g.Call(sub_8258C000, 24u);  // operator new
+  const uint32_t xpr = memory::OperatorNew(g, 24u);  // operator new
   if (xpr != 0) {
     XprConstruct(At<XPR>(xpr));
   }
   picture->xpr = xpr;
-  g.Call(sub_8257C880, xpr, file);  // XPR::Create (wrapped)
-  const uint32_t record = g.Call(sub_8258C000, 12u);  // operator new
+  texture_library::CreateXpr(g, At<game::XPR>(xpr), file);  // XPR::Create (wrapped)
+  const uint32_t record = memory::OperatorNew(g, 12u);  // operator new
   if (record != 0) {
     MovieTexture* texture = At<MovieTexture>(record);
     texture->texture = 0;
@@ -1625,7 +1635,7 @@ void OnPictureLoaded(Guest& g, uint32_t file, LocationScreen::Pictures* set,
     texture->height = 0;
   }
   picture->texture = record;
-  const uint32_t texture = g.Call(sub_8257CA30, uint32_t(picture->xpr), 0u);  // XPR::GetTexture
+  const uint32_t texture = game::XprGetTexture(At<game::XPR>(uint32_t(picture->xpr)), 0u);  // XPR::GetTexture
   MovieTexture* texture_record = At<MovieTexture>(uint32_t(picture->texture));
   texture_record->texture = texture;
   queue->count = queue->count - 1;
@@ -1633,10 +1643,12 @@ void OnPictureLoaded(Guest& g, uint32_t file, LocationScreen::Pictures* set,
   queue->start = front + 1;
   picture->id = queue->ids[front & 31];
   const uint32_t description = frame.Local(80);
-  g.Call(sub_822A3160, uint32_t(texture_record->texture), 0u, description);  // Texture::GetLevelDesc
+  renderer::device::GetTextureLevelDesc(
+      At<renderer::device::TextureHeader>(uint32_t(texture_record->texture)), 0u,
+      At<renderer::device::SurfaceDescription>(description));  // Texture::GetLevelDesc
   At<MovieTexture>(uint32_t(picture->texture))->width = uint32_t(At<LevelDescription>(description)->width);
   At<MovieTexture>(uint32_t(picture->texture))->height = uint32_t(At<LevelDescription>(description)->height);
-  g.Call(sub_82292D70, file, 0u, kMemRelease);  // VirtualFree
+  memory::FreeVirtual(g, file, 0u, kMemRelease);  // VirtualFree
   picture->loaded = 1;
   set->pictures[set->count] = address;
   set->count = set->count + 1;
@@ -1652,8 +1664,7 @@ bool Transition30(Guest& g, u32_be* started) {
   UiMovie* movie = MenusMovie();
   if (*started == 0) {
     const int32_t number = Screen()->unlock_entry;
-    const DataEntry56* entry = At<DataEntry56>(
-        g.Call(sub_821172F8, uint32_t(Screen()->unlock_table), number));  // DataTables::Entry56
+    const DataEntry56* entry = DataTableEntry56(uint32_t(Screen()->unlock_table), number);  // DataTables::Entry56
     SetText(g, movie, 4, 1, uint64_t(uint32_t(entry->unknown_4[2])) + 4651);
     SetText(g, movie, 4, 2, uint64_t(uint32_t(Screen()->unlock_entry)) + 6858);
     ShowEntryPictures(g, movie, entry);
@@ -1666,7 +1677,7 @@ bool Transition30(Guest& g, u32_be* started) {
   }
   const bool done = RunMovie(g, movie) == 0;
   if (done) {
-    if (g.Call(sub_8211DA98, movie, 4, 2) != 0) {  // UiMovie::HasMoreText
+    if (UiMovieHasMoreText(g, movie, 4, 2) != 0) {
       ShowNode(g, movie, 4, 0);
     } else {
       HideNode(g, movie, 4, 0);
@@ -1700,8 +1711,8 @@ void ResetView(Guest& g, LocationView* view) {
   identity->up = {0.0f, 1.0f, 0.0f, 0.0f};
   identity->forward = {0.0f, 0.0f, 1.0f, 0.0f};
   identity->position = {0.0f, 0.0f, 0.0f, 1.0f};
-  g.Call(sub_8258CB90, &view->unknown_112, identity, 64u);  // memcpy (wrapped)
-  g.Call(sub_8258CB90, &view->unknown_176, identity, 64u);  // memcpy (wrapped)
+  renderer::Memcpy(g, guest::AddressOf(&view->unknown_112), guest::AddressOf(identity), 64u);  // memcpy (wrapped)
+  renderer::Memcpy(g, guest::AddressOf(&view->unknown_176), guest::AddressOf(identity), 64u);  // memcpy (wrapped)
 }
 
 
@@ -1719,9 +1730,9 @@ void ShowOpponentSpecs(Guest& g) {
   MovieNode* kind_node = UiMovieFindNode(movie, 12, 9);
   MovieNode* name_node = UiMovieFindNode(movie, 12, 10);
   MovieNode* maker_node = UiMovieFindNode(movie, 12, 11);
-  g.Call(sub_8211C9B0, movie, kind_node, uint32_t(spec->block2.unknown_129) + 1935);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, name_node, car + 1647);   // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, maker_node, car + 1719);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, kind_node, uint32_t(spec->block2.unknown_129) + 1935);
+  UiMovieSetNodeText(g, movie, name_node, CarString(CarText::kMaker, int32_t(uint32_t(car))));
+  UiMovieSetNodeText(g, movie, maker_node, CarString(CarText::kName, int32_t(uint32_t(car))));
 }
 
 // The pose record on a transition's frame (+128): two points at (0, 0, 0,
@@ -1749,7 +1760,7 @@ void SetViewPose(const AnimView* pose) {
 void PoseViewFromAnimation(Guest& g, StackFrame& frame, uint32_t time) {
   AnimView* pose = StartPose(frame);
   const uint32_t asset = Element<LocationAnimation>(kLocationAnimations, Screen()->location)->view;
-  g.Call(sub_8214EFE0, pose, asset, time);  // CameraAnims::Evaluate
+  CameraAnimsEvaluate(g, pose, asset, time);
   SetViewPose(pose);
 }
 
@@ -1766,9 +1777,9 @@ bool Transition10(Guest& g, u32_be* started) {
     HidePictures(g);
     HideNode(g, movie, -1, 18);
     HideNode(g, movie, -1, 17);
-    g.Call(sub_8211DFF8, movie, -1, 13);  // UiMovie::Finish
+    UiMovieFinish(g, movie, -1, 13);
     SetText(g, movie, 0, 0, 575);
-    g.Call(sub_8211C7C8, movie, 0, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 0, 0);
     SetRowY(9, 40);
     PoseViewFromAnimation(g, frame, 0);
     PlayMovie(g, movie, 0);
@@ -1802,7 +1813,7 @@ bool Transition4(Guest& g, u32_be* started) {
     PlayNamed(g, movie, Cursor(kLocationMenu2)->row + 52);
     LoopLastStarted(g, movie);
     SetText(g, movie, 0, 0, 579);
-    g.Call(sub_8211C7C8, movie, 0, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 0, 0);
     PoseViewFromAnimation(g, frame, 1);
     *started = 1;
   }
@@ -1822,7 +1833,7 @@ bool Transition5(Guest& g, u32_be* started) {
     ResetMovie(g);
     HidePictures(g);
     SetText(g, movie, 0, 0, 574);
-    g.Call(sub_8211C7C8, movie, 0, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 0, 0);
     PlayMovie(g, movie, 0);
     PoseViewFromAnimation(g, frame, 0);
     *started = 1;
@@ -1876,7 +1887,7 @@ bool Transition6(Guest& g, u32_be* started) {
     const SaveLocationRecord* record = CopyLocationRecord(g, frame);
     const SaveLocationEntry& listed = record->entries[Cursor(kLocationMenu2)->row];
     const DataEntry56* entry =
-        At<DataEntry56>(g.Call(sub_821172F8, listed.table, listed.entry));  // DataTables::Entry56
+        DataTableEntry56(listed.table, listed.entry);  // DataTables::Entry56
     ShowEntryPictures(g, movie, entry);
     FinishNamed(g, movie, 9);
     PlayNamed(g, movie, 9);
@@ -1917,7 +1928,7 @@ bool Transition16(Guest& g, u32_be* started) {
       SetNodeColor(g, movie, 9, 6, 2);
     }
     SetText(g, movie, 0, 0, hint);
-    g.Call(sub_8211C7C8, movie, 0, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 0, 0);
     *started = 1;
   }
   RunMovie(g, movie);
@@ -1953,7 +1964,7 @@ bool Transition14(Guest& g, u32_be* started) {
       FinishNamed(g, movie, 13 + row);
     }
     SetText(g, movie, 0, 0, 580);
-    g.Call(sub_8211C7C8, movie, 0, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 0, 0);
     GrayCardRow(g, movie);
     PlayMovie(g, movie, 11);
     ShowPictures(g);
@@ -1998,7 +2009,7 @@ bool Transition2(Guest& g, u32_be* started) {
       PlayNamed(g, movie, highlight);
       LoopLastStarted(g, movie);
     }
-    g.Call(sub_8211C7C8, movie, 0, 0);  // UiMovie::RestartTextScroll
+    UiMovieRestartTextScroll(g, movie, 0, 0);
     *started = 1;
   }
   RunMovie(g, movie);
@@ -2029,7 +2040,7 @@ bool Transition7(Guest& g, u32_be* started) {
     const uint32_t table = listed.table;
     const int32_t number = listed.entry;
     const DataEntry56* entry =
-        At<DataEntry56>(g.Call(sub_821172F8, table, number));  // DataTables::Entry56
+        DataTableEntry56(table, number);  // DataTables::Entry56
     listed.unknown_0 = 1;
     const int32_t chosen_row = Cursor(kLocationMenu2)->row;
     Element<SaveLocationRecord>(guest::AddressOf(save->locations), Screen()->location)
@@ -2045,7 +2056,7 @@ bool Transition7(Guest& g, u32_be* started) {
       save->stats.days_closed = 0;
     }
     if (newly_marked) {
-      g.Call(sub_821129B0, save, uint32_t(entry->unknown_4[11]), uint32_t(entry->unknown_4[12]));  // ItemFlags::Set
+      ItemFlagsSet(save, uint32_t(entry->unknown_4[11]), uint32_t(entry->unknown_4[12]));
     }
     const uint32_t kind_text = KindText(int32_t(table), uint32_t(number));
     FinishNamed(g, movie, Cursor(kLocationMenu2)->row + 52);
@@ -2062,7 +2073,7 @@ bool Transition7(Guest& g, u32_be* started) {
   const bool done = RunMovie(g, movie) == 0;
   if (done) {
     HideNode(g, movie, -1, uint32_t(Cursor(kLocationMenu2)->row + 19));
-    if (g.Call(sub_8211DA98, movie, 4, 2) != 0) {  // UiMovie::HasMoreText
+    if (UiMovieHasMoreText(g, movie, 4, 2) != 0) {
       ShowNode(g, movie, 4, 0);
     }
   }
@@ -2071,7 +2082,7 @@ bool Transition7(Guest& g, u32_be* started) {
 
 // The more sign (4, 0) shown while text (4, 2) has more (UiMovie::HasMoreText).
 void ShowMoreSign(Guest& g, UiMovie* movie) {
-  if (g.Call(sub_8211DA98, movie, 4, 2) != 0) {  // UiMovie::HasMoreText
+  if (UiMovieHasMoreText(g, movie, 4, 2) != 0) {
     ShowNode(g, movie, 4, 0);
   } else {
     HideNode(g, movie, 4, 0);
@@ -2084,9 +2095,9 @@ void ShowMoreSign(Guest& g, UiMovie* movie) {
 // first entry when `text_from_list`); the more sign (4, 0) hidden, the
 // entry's pictures (by its +16) shown and named 5 restarted and looped.
 void ShowResultTitle(Guest& g, UiMovie* movie, uint32_t opponent, uint32_t kind, bool text_from_list) {
-  const uint32_t first = g.Call(sub_82117318, uint64_t(opponent), kind);  // DataTables::Find20
+  const uint32_t first = FindDataEntry20(uint64_t(opponent), kind);  // DataTables::Find20
   const DataEntry20* entry =
-      At<DataEntry20>(g.Call(sub_82117378, Screen()->unlock_entry + first));  // DataTables::Entry20
+      DataTableEntry20(Screen()->unlock_entry + first);  // DataTables::Entry20
   uint64_t text = uint64_t(uint32_t(Screen()->unlock_entry)) + 6093;
   if (text_from_list) {
     text = uint64_t(uint32_t(Screen()->unlock_entry + first)) + 6093;
@@ -2124,7 +2135,7 @@ bool Transition32(Guest& g, u32_be* started) {
   if (*started == 0) {
     const SaveData* save = SaveDataOf(0);
     const uint32_t opponent = OpponentOf(LastRaceEntry());
-    g.Call(sub_8258CB90, frame.Local(96), DataItem(int32_t(opponent)), 3004u);  // memcpy
+    renderer::Memcpy(g, frame.Local(96), guest::AddressOf(DataItem(int32_t(opponent))), 3004u);  // memcpy
     const ItemRecord* item = At<ItemRecord>(frame.Local(96));
     uint32_t kind = 12;
     if (WonRace(LastRaceEntry())) {
@@ -2159,7 +2170,7 @@ bool OpponentResultTexts(Guest& g, u32_be* started, bool fade) {
     RaceData* race = At<RaceData>(*At<u32_be>(kRaceDataPointer));
     const RaceEntry* last = RaceEntriesAt(&race->entries, -1);
     const uint32_t opponent = OpponentOf(RaceEntriesAt(&race->entries, 0));
-    g.Call(sub_8258CB90, frame.Local(96), DataItem(int32_t(opponent)), 3004u);  // memcpy
+    renderer::Memcpy(g, frame.Local(96), guest::AddressOf(DataItem(int32_t(opponent))), 3004u);  // memcpy
     const ItemRecord* item = At<ItemRecord>(frame.Local(96));
     const uint32_t counted = uint16_t(item->race_kind) == 3 ? OpponentOf(last) : opponent;
     uint32_t kind = 12;
@@ -2272,7 +2283,7 @@ void ShowOpponentInfo(Guest& g) {
     if (race_kind == 3) {
       // Each rival's first rival, from the opponent's own item on.
       ItemRecord* link = At<ItemRecord>(frame.Local(3136));
-      g.Call(sub_8258CB90, frame.Local(3136), frame.Local(128), 3004u);  // memcpy
+      renderer::Memcpy(g, frame.Local(3136), frame.Local(128), 3004u);  // memcpy
       followed_chain = true;
       uint32_t child = 5;
       for (int i = first_rival(link); i < 3; i = first_rival(link)) {
@@ -2280,7 +2291,7 @@ void ShowOpponentInfo(Guest& g) {
         *chain++ = rival;
         ShowNode(g, movie, 13, child);
         SetText(g, movie, 13, child, uint64_t(int64_t(rival) + 4651));
-        g.Call(sub_8258CB90, frame.Local(3136), guest::AddressOf(DataItem(rival)), 3004u);  // memcpy
+        renderer::Memcpy(g, frame.Local(3136), guest::AddressOf(DataItem(rival)), 3004u);  // memcpy
         child++;
       }
     }
@@ -2294,12 +2305,12 @@ void ShowOpponentInfo(Guest& g) {
   }
 
   const uint32_t mark = ResultMark(ItemResultOf(save, id));
-  g.Call(sub_8211A8D8, movie, 12, 17, mark);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, 12, 17, mark);  // UiMovie::SetNodeTexture
   if (followed_chain && mark == 2) {
     const i32_be* rivals = At<i32_be>(frame.Local(96));
     for (int i = 0; i < 5 && rivals[i] != -1; i++) {
       if (ItemResultOf(save, rivals[i])->wins == 0) {
-        g.Call(sub_8211A8D8, movie, 12, 17, 1u);  // UiMovie::SetNodeTexture
+        UiMovieSetNodeTexture(movie, 12, 17, 1u);  // UiMovie::SetNodeTexture
         break;
       }
     }
@@ -2345,8 +2356,10 @@ bool Transition11(Guest& g, u32_be* started) {
     const int32_t opponent = int32_t(Screen()->opponent);
     const uint32_t from = *Element<u32_be>(kAnimationTimes, uint32_t(opponent - Cursor(kLocationMenu3)->side));
     const uint32_t to = *Element<u32_be>(kAnimationTimes, uint32_t(opponent));
-    g.ctx.f1.f64 = double(*At<f32_be>(kBlendPasses));
-    g.Call(sub_8214E6B0, from, to, uint32_t(Element<LocationAnimation>(kLocationAnimations, Screen()->location)->blend));  // CameraAnims::SetGlobals
+    CameraAnimsSetGlobals(
+        g, from, to,
+        uint32_t(Element<LocationAnimation>(kLocationAnimations, Screen()->location)->blend),
+        float(*At<f32_be>(kBlendPasses)));
     ShowArrows(g);
     ShowOpponentInfo(g);
     ShowOpponentSpecs(g);
@@ -2358,11 +2371,13 @@ bool Transition11(Guest& g, u32_be* started) {
     *started = 1;
   }
   RunMovie(g, movie);
-  const bool done = g.Call(sub_8214F200, pose) != 0;  // CameraAnims::Blend
+  const bool done = CameraAnimsBlend(g, pose) != 0;
   SetViewPose(pose);
   if (done) {
     const uint32_t time = *Element<u32_be>(kAnimationTimes, Screen()->opponent);
-    g.Call(sub_8214EFE0, pose, uint32_t(Element<LocationAnimation>(kLocationAnimations, Screen()->location)->blend), time);  // CameraAnims::Evaluate
+    CameraAnimsEvaluate(
+        g, pose,
+        uint32_t(Element<LocationAnimation>(kLocationAnimations, Screen()->location)->blend), time);
     SetViewPose(pose);
   }
   return done;
@@ -2405,7 +2420,9 @@ bool Transition9(Guest& g, u32_be* started) {
     ShowOpponentInfo(g);
     AnimView* pose = StartPose(frame);
     const uint32_t time = *Element<u32_be>(kAnimationTimes, Screen()->opponent);
-    g.Call(sub_8214EFE0, pose, uint32_t(Element<LocationAnimation>(kLocationAnimations, Screen()->location)->blend), time);  // CameraAnims::Evaluate
+    CameraAnimsEvaluate(
+        g, pose,
+        uint32_t(Element<LocationAnimation>(kLocationAnimations, Screen()->location)->blend), time);
     SetViewPose(pose);
     ShowOpponentSpecs(g);
     ShowOpponentPictures(g);
@@ -2440,7 +2457,7 @@ bool RivalsWonFromInfoPage(Guest& g, const SaveData* save, uint32_t copy) {
     }
     if (listed < 3) {
       rival = chain->rivals[listed];
-      g.Call(sub_8258CB90, copy, DataItem(rival), 3004u);  // memcpy
+      renderer::Memcpy(g, copy, guest::AddressOf(DataItem(rival)), 3004u);  // memcpy
     }
     const ItemResult* result =
         Element<ItemResult>(guest::AddressOf(save->item_results), uint32_t(rival));
@@ -2471,7 +2488,7 @@ bool Transition12(Guest& g, u32_be* started) {
     for (uint32_t i = 0; i < Screen()->opponent_count; i++) {
       FinishNamed(g, movie, int32_t(i + 84));
     }
-    g.Call(sub_8211DFF8, movie, -1, 13);  // UiMovie::Finish
+    UiMovieFinish(g, movie, -1, 13);
     HideNode(g, movie, -1, 17);
     HideNode(g, movie, -1, 18);
     PlayMovie(g, movie, 9);
@@ -2483,14 +2500,13 @@ bool Transition12(Guest& g, u32_be* started) {
     }
     const ItemRecord* item = At<ItemRecord>(frame.Local(96));
     if (uint16_t(item->race_kind) == 3 && standing == 2) {
-      g.Call(sub_8258CB90, frame.Local(3104), frame.Local(96), 3004u);  // memcpy
+      renderer::Memcpy(g, frame.Local(3104), frame.Local(96), 3004u);  // memcpy
       if (!RivalsWonFromInfoPage(g, save, frame.Local(3104))) {
         kind = 7;
       }
     }
-    const uint32_t first = g.Call(sub_82117318, uint64_t(int64_t(id)), kind);  // DataTables::Find20
-    const DataEntry20* entry = At<DataEntry20>(
-        g.Call(sub_82117378, uint32_t(Screen()->unlock_entry) + first));  // DataTables::Entry20
+    const uint32_t first = FindDataEntry20(uint64_t(int64_t(id)), kind);  // DataTables::Find20
+    const DataEntry20* entry = DataTableEntry20(uint32_t(Screen()->unlock_entry) + first);  // DataTables::Entry20
     SetText(g, movie, 5, 1, uint32_t(Screen()->unlock_entry) + first + 6093);
     HideNode(g, movie, 5, 0);
     ShowPicturePair(g, movie, entry->unknown_12[1]);
@@ -2499,7 +2515,7 @@ bool Transition12(Guest& g, u32_be* started) {
   }
   const bool done = RunMovie(g, movie) == 0;
   if (done) {
-    if (g.Call(sub_8211DA98, movie, 5, 1) != 0) {  // UiMovie::HasMoreText
+    if (UiMovieHasMoreText(g, movie, 5, 1) != 0) {
       ShowNode(g, movie, 5, 0);
     } else {
       HideNode(g, movie, 5, 0);
@@ -2559,7 +2575,7 @@ void Start(Guest& g) {
   const SaveData* after = SaveDataOf(0);
   RaceData* race = At<RaceData>(*At<u32_be>(kRaceDataPointer));
   const RaceEntry* last = RaceEntriesAt(&race->entries, -1);
-  const bool raced = g.Call(sub_820FFDB8, &race->stages) != 0;  // Stages::Word808
+  const bool raced = game::StagesWord808(&race->stages) != 0;  // Stages::Word808
   if (raced && last != nullptr && Screen()->leaving == 0) {
     Screen()->unlock_entry = 0;
     Screen()->unlock_table = 0;
@@ -2629,17 +2645,19 @@ void Update(Guest& g) {
   if (!stepped) {
     RunMovie(g, MenusMovie());
   }
-  g.Call(sub_82225DE0, Screen());  // CourseView::Draw (wrapped)
+  subtick::PerFrameLogic_DrawCourseView(g,
+                                        guest::AddressOf(Screen()));  // CourseView::Draw (wrapped)
   CarScene* scene = TheCarScene();
   scene->unknown_5004 = 1;
   UpdateView(g);
-  g.Call(sub_820C93A8);             // CarScene::Update (wrapped)
-  g.Call(sub_820C5BA0, scene, 0u);  // CarScene::DrawObjects (wrapped)
+  CarSceneUpdate(g);
+  debug::FrameStateDiff_DrawCarScene(g, guest::AddressOf(scene),
+                                     0u);  // CarScene::DrawObjects (wrapped)
 }
 
 // Matrix::Multiply (sub_8209BE70): out = a x b (out may be either).
 void MultiplyMatrices(Guest& g, uint32_t out, uint32_t a, uint32_t b) {
-  g.Call(sub_8209BE70, out, a, b);
+  game::MatrixMultiply(g, At<game::Matrix>(out), At<game::Matrix>(a), At<game::Matrix>(b));
 }
 
 // Scalar float math runs with denormals kept (the vector code the matrix
@@ -2650,18 +2668,15 @@ void ScalarFloats(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
 // sub_820A3088): `matrix` made a rotation by `angle` radians.
 void RotateX(Guest& g, uint32_t matrix, float angle) {
   ScalarFloats(g);
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_820A6818, matrix);
+  game::MatrixRotationX(g, At<game::Matrix>(matrix), double(angle));
 }
 void RotateY(Guest& g, uint32_t matrix, float angle) {
   ScalarFloats(g);
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_820A68E8, matrix);
+  game::MatrixRotationY(g, At<game::Matrix>(matrix), double(angle));
 }
 void RotateZ(Guest& g, uint32_t matrix, float angle) {
   ScalarFloats(g);
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_820A3088, matrix);
+  game::MatrixRotationZ(g, At<game::Matrix>(matrix), double(angle));
 }
 
 constexpr float kDegreesToRadians = 0.017453292f;  // .rdata 0x82002920
@@ -2709,10 +2724,10 @@ void PoseCar(Guest& g, SceneModel* model, uint32_t opponent) {
   const float rear_rise = rear.radius - data->rear_height;
   // The game takes sin of both axles' camber in degrees and drops the answers.
   g.ctx.f1.f64 = double(front.camber_angle * kDegreesToRadians);
-  g.Call(sub_8258E140);  // sin
+  g.ctx.f1.f64 = crt::Sin(g, g.ctx.f1.f64);  // sin
   ScalarFloats(g);
   g.ctx.f1.f64 = double(rear.camber_angle * kDegreesToRadians);
-  g.Call(sub_8258E140);  // sin
+  g.ctx.f1.f64 = crt::Sin(g, g.ctx.f1.f64);  // sin
   ScalarFloats(g);
   const float rise = (rear_rise + front_rise) * 0.5f;
 
@@ -2741,8 +2756,8 @@ void PoseCar(Guest& g, SceneModel* model, uint32_t opponent) {
       const uint32_t wheel = axle * 2 + side;
       const uint32_t spin = guest::AddressOf(&model->wheel_spins[wheel]);
       const uint32_t mount = guest::AddressOf(&model->wheel_mounts[wheel]);
-      g.Call(sub_8258CB90, spin, WriteIdentity(frame.Local(80)), 64u);    // memcpy (wrapped)
-      g.Call(sub_8258CB90, mount, WriteIdentity(frame.Local(288)), 64u);  // memcpy (wrapped)
+      renderer::Memcpy(g, spin, WriteIdentity(frame.Local(80)), 64u);    // memcpy (wrapped)
+      renderer::Memcpy(g, mount, WriteIdentity(frame.Local(288)), 64u);  // memcpy (wrapped)
       const CarAxle& on = axle == 0 ? front : rear;
       const float camber = side == 0 ? float(on.camber_angle) : -float(on.camber_angle);
       const float toe = side == 0 ? float(on.toe) : -float(on.toe);
@@ -2785,7 +2800,7 @@ void PollLoad(Guest& g, FrontEndScreen* machine) {
   auto animation = [] {
     return Element<LocationAnimation>(kLocationAnimations, Screen()->location);
   };
-  if (g.Call(sub_8214E970, animation()->view) == 0) {  // CameraAnims::Find
+  if (CameraAnimsFind(animation()->view) == 0) {
     return;
   }
   // The pose's two points are built at +112 and +96 first, then copied in.
@@ -2793,26 +2808,27 @@ void PollLoad(Guest& g, FrontEndScreen* machine) {
   *At<Vector>(frame.Local(112)) = point;
   *At<Vector>(frame.Local(96)) = point;
   AnimView* pose = StartPose(frame);
-  g.Call(sub_8214EFE0, pose, animation()->view, 0u);  // CameraAnims::Evaluate
+  CameraAnimsEvaluate(g, pose, animation()->view, 0u);
   SetViewPose(pose);
 
   CarScene* scene = TheCarScene();
-  g.Call(sub_820C93A8);             // CarScene::Update (wrapped)
-  g.Call(sub_820C5BA0, scene, 0u);  // CarScene::DrawObjects (wrapped)
+  CarSceneUpdate(g);
+  debug::FrameStateDiff_DrawCarScene(g, guest::AddressOf(scene),
+                                     0u);  // CarScene::DrawObjects (wrapped)
   for (uint32_t i = 0; i < Screen()->opponent_count; i++) {
     // The opponent's parked car. The original places a missing one (0) at
     // address 0's offsets before PoseCar stops on it.
     const uint32_t car =
         guest::AddressOf(CarScenePoolObject(scene, 7, int32_t(Screen()->models[i])));
     SceneModel* model = At<SceneModel>(car);
-    if (g.Call(sub_8214E970, animation()->object) == 0) {  // CameraAnims::Find
+    if (CameraAnimsFind(animation()->object) == 0) {
       return;
     }
     const uint32_t placement =
         guest::AddressOf(&reinterpret_cast<SceneModel*>(guest::Host(car))->transform);
-    g.Call(sub_8258CB90, placement, WriteIdentity(frame.Local(176)), 64u);  // memcpy (wrapped)
+    renderer::Memcpy(g, placement, WriteIdentity(frame.Local(176)), 64u);  // memcpy (wrapped)
     const uint32_t time = *Element<u32_be>(kAnimationTimes, i);
-    g.Call(sub_8214F090, placement, animation()->object, time);  // CameraAnims::ObjectMatrix
+    CameraAnimsObjectMatrix(g, placement, animation()->object, time);
     PoseCar(g, model, i);
     if (SceneModelPollLoad(g, model) == 0) {
       return;
@@ -2835,8 +2851,8 @@ void PollLoad(Guest& g, FrontEndScreen* machine) {
     Screen()->fade_started = 1;
   }
   // UiMovie::GetPictureTexture
-  Screen()->unknown_544[0] = g.Call(sub_8211ACF8, MenusMovie(), 6, 1);
-  Screen()->unknown_544[1] = g.Call(sub_8211ACF8, MenusMovie(), 6, 0);
+  Screen()->unknown_544[0] = UiMovieGetPictureTexture(MenusMovie(), 6, 1);
+  Screen()->unknown_544[1] = UiMovieGetPictureTexture(MenusMovie(), 6, 0);
   machine->movie_loaded = 1;
   machine->machine.state = 4;  // Start
 }
@@ -2874,7 +2890,7 @@ void LoadPicturePair(Guest& g, const u32_be& picture) {
 // entry's picture (+16) of -1 is skipped.
 void LoadEntry56Pictures(Guest& g, uint32_t table, uint32_t index) {
   for (;;) {
-    const DataEntry56* entry = At<DataEntry56>(g.Call(sub_821172F8, table, index));
+    const DataEntry56* entry = DataTableEntry56(table, index);
     if (int32_t(uint32_t(entry->unknown_4[3])) != -1) {
       LoadPicturePair(g, entry->unknown_4[3]);
     }
@@ -2892,8 +2908,8 @@ void LoadEntry56Pictures(Guest& g, uint32_t table, uint32_t index) {
 // of -1 are loaded as the game does.
 void LoadOpponentPictures(Guest& g, int32_t id) {
   for (uint32_t kind = 0; kind < 13; kind++) {
-    uint32_t index = g.Call(sub_82117318, id, kind);
-    const DataEntry20* entry = At<DataEntry20>(g.Call(sub_82117378, index));
+    uint32_t index = FindDataEntry20(id, kind);
+    const DataEntry20* entry = DataTableEntry20(index);
     if (int32_t(uint32_t(entry->unknown_12[1])) == -1) {
       continue;
     }
@@ -2906,7 +2922,7 @@ void LoadOpponentPictures(Guest& g, int32_t id) {
         break;
       }
       index += step;
-      entry = At<DataEntry20>(g.Call(sub_82117378, index));
+      entry = DataTableEntry20(index);
     }
   }
 }
@@ -2921,7 +2937,7 @@ void LoadResultPictures(Guest& g, StackFrame& frame, const SaveData* save) {
   const RaceEntry* last = RaceEntriesAt(&race->entries, -1);
   if (last != nullptr) {
     const uint32_t opponent = OpponentOf(RaceEntriesAt(&race->entries, 0));
-    g.Call(sub_8258CB90, frame.Local(4176), DataItem(int32_t(opponent)), 3004u);  // memcpy
+    renderer::Memcpy(g, frame.Local(4176), guest::AddressOf(DataItem(int32_t(opponent))), 3004u);  // memcpy
     const ItemRecord* item = At<ItemRecord>(frame.Local(4176));
     const uint32_t counted = uint16_t(item->race_kind) == 3 ? OpponentOf(last) : opponent;
     uint32_t kind = 12;
@@ -2929,9 +2945,9 @@ void LoadResultPictures(Guest& g, StackFrame& frame, const SaveData* save) {
       kind = save->item_results[int32_t(counted)].wins == 1 ? 10 : 11;
     }
     for (;;) {
-      const uint32_t first = g.Call(sub_82117318, opponent, kind);  // DataTables::Find20
+      const uint32_t first = FindDataEntry20(opponent, kind);  // DataTables::Find20
       const DataEntry20* entry =
-          At<DataEntry20>(g.Call(sub_82117378, Screen()->unlock_entry + first));  // DataTables::Entry20
+          DataTableEntry20(Screen()->unlock_entry + first);  // DataTables::Entry20
       const uint32_t picture = entry->unknown_12[1];
       if (!IsPictureQueued(picture) && int32_t(picture) != -1) {
         LoadPicturePair(g, entry->unknown_12[1]);
@@ -2964,7 +2980,7 @@ void ParkOpponentCars(Guest& g, StackFrame& frame, CarScene* scene) {
     race_setup::FromBuild(g, car, &item->build);
     car->unknown_3888 = car->unknown_3888 | 2;
     RefreshCar(g, *car);
-    g.Call(sub_82159880, record, car, int32_t(int16_t(uint16_t(car->unknown_0))));  // SceneModelRecord::FromCar
+    SceneModelRecordFromCar(g, record, car, int32_t(int16_t(uint16_t(car->unknown_0))));  // SceneModelRecord::FromCar
     u32_be* model_index = At<u32_be>(guest::AddressOf(Screen()->models) + 4 * opponent);
     *model_index = uint32_t(CarScenePoolClaim(scene, CarScene::kModelPool));
     model_index = At<u32_be>(guest::AddressOf(Screen()->models) + 4 * opponent);
@@ -3010,9 +3026,9 @@ void SetUp(Guest& g) {
   StackFrame frame(g.ctx, 11536);
   SaveData* save = SaveDataOf(0);
   const uint32_t animations = kLocationAnimations;
-  g.Call(sub_8214F190, Element<LocationAnimation>(animations, Screen()->location)->view);    // CameraAnims::Load
-  g.Call(sub_8214F190, Element<LocationAnimation>(animations, Screen()->location)->blend);   // CameraAnims::Load
-  g.Call(sub_8214F190, Element<LocationAnimation>(animations, Screen()->location)->object);  // CameraAnims::Load
+  CameraAnimsLoad(g, Element<LocationAnimation>(animations, Screen()->location)->view);
+  CameraAnimsLoad(g, Element<LocationAnimation>(animations, Screen()->location)->blend);
+  CameraAnimsLoad(g, Element<LocationAnimation>(animations, Screen()->location)->object);
 
   for (uint32_t i = 0; i < save->unknown_117168; i++) {
     const SaveUnlock& unlock = save->unlocks[i];
@@ -3020,13 +3036,14 @@ void SetUp(Guest& g) {
     LoadEntry56Pictures(g, unlock.table, uint32_t(int32_t(unlock.entry)));
   }
 
-  g.Call(sub_8258CB90, frame.Local(160), &save->locations[Screen()->location], 100u);  // memcpy
+  renderer::Memcpy(g, frame.Local(160), guest::AddressOf(&save->locations[Screen()->location]),
+                   100u);  // memcpy
   const SaveLocationRecord* list = At<SaveLocationRecord>(frame.Local(160));
   const uint32_t rows = list->count;
   for (uint32_t row = 0; row < rows; row++) {
     const SaveLocationEntry& listed = list->entries[row];
     const DataEntry56* entry =
-        At<DataEntry56>(g.Call(sub_821172F8, listed.table, listed.entry));  // DataTables::Entry56
+        DataTableEntry56(listed.table, listed.entry);  // DataTables::Entry56
     if (int32_t(uint32_t(entry->unknown_4[3])) != -1) {
       LoadPicturePair(g, entry->unknown_4[3]);
     }
@@ -3041,8 +3058,8 @@ void SetUp(Guest& g) {
   scene->unknown_5004 = 1;
   ParkOpponentCars(g, frame, scene);
   LoadScenery(g, frame);
-  g.Call(sub_8211E9C8, kMenusMovie, kMenusMovieFile);  // UiMovies::Open
-  g.Call(sub_8211E9C8, kCardMovie, kCardMovieFile);    // UiMovies::Open
+  UiMoviesOpen(g, kMenusMovie, kMenusMovieFile);
+  UiMoviesOpen(g, kCardMovie, kCardMovieFile);
   ScreenFadesFadeIn(*At<i32_be>(kFadeInPasses), 0, 0, 0, 0);
   Screen()->fade_started = 0;
 }
@@ -3136,7 +3153,7 @@ void SetUpScene(Guest& g, FrontEndScreen* machine) {
   LocationScreen* screen = Screen();
   const SaveLocationRecord* list =
       Element<SaveLocationRecord>(guest::AddressOf(save->locations), screen->location);
-  g.Call(sub_8258CB90, frame.Local(128), list, 100u);  // memcpy
+  renderer::Memcpy(g, frame.Local(128), guest::AddressOf(list), 100u);  // memcpy
   screen->list_count = At<SaveLocationRecord>(frame.Local(128))->count;
   const RaceEvent* event = race_event::Current();
   const uint32_t group = Screen()->group;
@@ -3155,7 +3172,7 @@ void SetUpScene(Guest& g, FrontEndScreen* machine) {
 
   SceneryCreate(g);
   Screen()->scenery = *At<u32_be>(kSceneryManager);
-  g.Call(sub_820C8808);  // CarScene::Create
+  CarSceneCreate(g);
   const uint32_t car_scene = *At<u32_be>(kScene);
   CarSceneRecord* record = At<CarSceneRecord>(frame.Local(80));
   record->model_set = kParkedModelSet;
@@ -3169,9 +3186,9 @@ void SetUpScene(Guest& g, FrontEndScreen* machine) {
   record->traffic_cars = 0;
   record->load_buffer = 0;
   record->load_buffer_size = 0;
-  g.Call(sub_820C8B88, car_scene, record, 1u);  // CarScene::SetUp
+  game::CarSceneSetUp(g, At<game::CarScene>(car_scene), record, 1u);  // CarScene::SetUp
   ViewportsInit(g);
-  g.Call(sub_820AA160);  // CameraPasses::EnableForView (wrapped)
+  debug::FrameStateDiff_EnableCameraPassesForView(g);  // CameraPasses::EnableForView (wrapped)
   TheCameraAnimations()->count = 0;  // CameraAnims::Clear
   machine->machine.state = machine->open_at_start != 0 ? 1 : 9;
 }
@@ -3221,162 +3238,149 @@ void InitStates(Guest& g, FrontEndScreen* machine) {
 using guest::At;
 
 #define SBX_LOCATION_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();              \
-  if (!game::On()) {                \
-    __imp__##name(ctx, base);       \
-    return;                         \
-  }                                 \
+  GUEST_FUNC_PROLOGUE();            \
   guest::Guest g(ctx, base);        \
   (void)g;
 
 // LocationScreen::Reset
-extern "C" REX_FUNC(sub_822254A0) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_location_screen)) {
-    __imp__sub_822254A0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_822254A0) {
+  GUEST_FUNC_PROLOGUE();
   guest::Guest g(ctx, base);
   game::ResetScreen(g, At<game::LocationScreen>(ctx.r3.u32));
 }
 
 // ParkingArea::SetUpScene's original's work, for hooks/parking_area_wheels.cpp's
-// wrapper: r3 the screen's machine.
-void hooks::NativeLocationScreen_SetUpScene(PPCContext& ctx, uint8_t* base) {
-  if (!SBX_GET(native_location_screen)) {
-    __imp__sub_82225548(ctx, base);
-    return;
-  }
-  guest::Guest g(ctx, base);
-  game::SetUpScene(g, At<game::FrontEndScreen>(ctx.r3.u32));
+// wrapper.
+void game::ParkingAreaSetUpScene(guest::Guest& g, FrontEndScreen* machine) {
+  SetUpScene(g, machine);
 }
 
 // Messages: r3 the machine, r4 the dispatcher.
-extern "C" REX_FUNC(sub_82224C50) {
+extern "C" GUEST_FUNC(sub_82224C50) {
   SBX_LOCATION_FALLBACK(sub_82224C50)
   game::OnMessage14();
 }
-extern "C" REX_FUNC(sub_82224CB0) {
+extern "C" GUEST_FUNC(sub_82224CB0) {
   SBX_LOCATION_FALLBACK(sub_82224CB0)
   game::QueuePage(0);
 }
-extern "C" REX_FUNC(sub_82224CD0) {
+extern "C" GUEST_FUNC(sub_82224CD0) {
   SBX_LOCATION_FALLBACK(sub_82224CD0)
   game::QueuePage(10);
 }
-extern "C" REX_FUNC(sub_822270F0) {
+extern "C" GUEST_FUNC(sub_822270F0) {
   SBX_LOCATION_FALLBACK(sub_822270F0)
   game::OnMessage3(At<game::FrontEndScreen>(ctx.r3.u32), At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // Pages: r3 the dispatcher, r4 the machine.
-extern "C" REX_FUNC(sub_82227618) {
+extern "C" GUEST_FUNC(sub_82227618) {
   SBX_LOCATION_FALLBACK(sub_82227618)
   game::Page7(At<game::MessageDispatcher>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82225B60) {
+extern "C" GUEST_FUNC(sub_82225B60) {
   SBX_LOCATION_FALLBACK(sub_82225B60)
   game::Page8(g, At<game::FrontEndScreen>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_82225BD0) {
+extern "C" GUEST_FUNC(sub_82225BD0) {
   SBX_LOCATION_FALLBACK(sub_82225BD0)
   game::Page9(g, At<game::FrontEndScreen>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_8222A488) {
+extern "C" GUEST_FUNC(sub_8222A488) {
   SBX_LOCATION_FALLBACK(sub_8222A488)
   game::ApplyQueuedPage(g);
 }
 
-extern "C" REX_FUNC(sub_82225CD0) {
+extern "C" GUEST_FUNC(sub_82225CD0) {
   SBX_LOCATION_FALLBACK(sub_82225CD0)
   ctx.r3.u64 = game::HasMoreUnlocks() ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82225110) {
+extern "C" GUEST_FUNC(sub_82225110) {
   SBX_LOCATION_FALLBACK(sub_82225110)
   ctx.r3.u64 = game::NextUnlockEntry(g) ? 1 : 0;
 }
 
 // r3 the picture's id.
-extern "C" REX_FUNC(sub_82226BE8) {
+extern "C" GUEST_FUNC(sub_82226BE8) {
   SBX_LOCATION_FALLBACK(sub_82226BE8)
   game::LocationScreen* screen = game::TheLocationScreen();
   ctx.r3.u64 = game::FindPictureTexture(screen->pictures_a, screen->unknown_544[0], ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_82226C38) {
+extern "C" GUEST_FUNC(sub_82226C38) {
   SBX_LOCATION_FALLBACK(sub_82226C38)
   game::LocationScreen* screen = game::TheLocationScreen();
   ctx.r3.u64 = game::FindPictureTexture(screen->pictures_b, screen->unknown_544[1], ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_82226CC8) {
+extern "C" GUEST_FUNC(sub_82226CC8) {
   SBX_LOCATION_FALLBACK(sub_82226CC8)
   ctx.r3.u64 = game::IsPictureQueued(ctx.r3.u32) ? 1 : 0;
 }
 // r3 the picture; the screen.
-extern "C" REX_FUNC(sub_82225F30) {
+extern "C" GUEST_FUNC(sub_82225F30) {
   SBX_LOCATION_FALLBACK(sub_82225F30)
   game::FreePicture(g, At<game::LocationPicture>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82225F90) {
+extern "C" GUEST_FUNC(sub_82225F90) {
   SBX_LOCATION_FALLBACK(sub_82225F90)
   game::FreePictures(g, At<game::LocationScreen>(ctx.r3.u32));
 }
 // r3 the machine.
-extern "C" REX_FUNC(sub_82226D18) {
+extern "C" GUEST_FUNC(sub_82226D18) {
   SBX_LOCATION_FALLBACK(sub_82226D18)
   game::PollLoad(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
 // r3 the machine.
-extern "C" REX_FUNC(sub_82226040) {
+extern "C" GUEST_FUNC(sub_82226040) {
   SBX_LOCATION_FALLBACK(sub_82226040)
   game::Destroy(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82225D18) {
+extern "C" GUEST_FUNC(sub_82225D18) {
   SBX_LOCATION_FALLBACK(sub_82225D18)
   ctx.r3.u64 = game::FreeScreen(g) ? 1 : 0;
 }
 // r3 the answer, r4 the mode; answers r3.
-extern "C" REX_FUNC(sub_8222D758) {
+extern "C" GUEST_FUNC(sub_8222D758) {
   SBX_LOCATION_FALLBACK(sub_8222D758)
   const uint32_t answer = ctx.r3.u32;
   game::ModeType5NextMode(g, At<game::NextMode>(answer), ctx.r4.u32);
   ctx.r3.u64 = answer;
 }
 
-extern "C" REX_FUNC(sub_82226C88) {
+extern "C" GUEST_FUNC(sub_82226C88) {
   SBX_LOCATION_FALLBACK(sub_82226C88)
   ctx.r3.u64 = game::RunCardMovie(g);
 }
 // r3 the row.
-extern "C" REX_FUNC(sub_82229AC0) {
+extern "C" GUEST_FUNC(sub_82229AC0) {
   SBX_LOCATION_FALLBACK(sub_82229AC0)
   game::SetRowY(9, ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_82229B30) {
+extern "C" GUEST_FUNC(sub_82229B30) {
   SBX_LOCATION_FALLBACK(sub_82229B30)
   game::SetRowY(10, ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_822286F8) {
+extern "C" GUEST_FUNC(sub_822286F8) {
   SBX_LOCATION_FALLBACK(sub_822286F8)
   game::SetCarColor(g);
 }
 // r3 the kind, r4 the base string.
-extern "C" REX_FUNC(sub_82225188) {
+extern "C" GUEST_FUNC(sub_82225188) {
   SBX_LOCATION_FALLBACK(sub_82225188)
   ctx.r3.u64 = game::KindText(ctx.r3.s32, ctx.r4.u32);
 }
-extern "C" REX_FUNC(sub_82229BA0) {
+extern "C" GUEST_FUNC(sub_82229BA0) {
   SBX_LOCATION_FALLBACK(sub_82229BA0)
   game::ShowArrows(g);
 }
 // LocationScreen::SceneryConfig (sub_8228C488): (r3 + 2) x 3 + r4.
-extern "C" REX_FUNC(sub_8228C488) {
+extern "C" GUEST_FUNC(sub_8228C488) {
   SBX_LOCATION_FALLBACK(sub_8228C488)
   ctx.r3.u64 = uint64_t((ctx.r3.u64 + 2) * 3 + ctx.r4.u64);
 }
 
 // Transitions: r3 the started word; answer done.
 #define SBX_LOCATION_TRANSITION(name, call)                                  \
-  extern "C" REX_FUNC(name) {                                                \
+  extern "C" GUEST_FUNC(name) {                                              \
     SBX_LOCATION_FALLBACK(name)                                              \
     [[maybe_unused]] guest::u32_be* started = At<guest::u32_be>(ctx.r3.u32); \
     ctx.r3.u64 = (call) ? 1 : 0;                                             \
@@ -3387,83 +3391,85 @@ SBX_LOCATION_TRANSITION(sub_822299F0, game::RunMenus(g, started, true))
 SBX_LOCATION_TRANSITION(sub_82229A58, game::RunMenus(g, started, false))
 
 // No arguments; r3 the last array (sign-extended), as the original leaves it.
-extern "C" REX_FUNC(sub_82225918) {
+void game::LocationScreenUpdateView(Guest& g) { UpdateView(g); }
+
+extern "C" GUEST_FUNC(sub_82225918) {
   SBX_LOCATION_FALLBACK(sub_82225918)
-  game::UpdateView(g);
+  game::LocationScreenUpdateView(g);
   ctx.r3.s64 = int32_t(game::kLightsOne2);
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_82225278) {
+extern "C" GUEST_FUNC(sub_82225278) {
   SBX_LOCATION_FALLBACK(sub_82225278)
   game::LocationScreen* screen = At<game::LocationScreen>(ctx.r3.u32);
   ctx.r3.u64 = game::PollSceneTeardown(g, screen) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82227C30) {
+extern "C" GUEST_FUNC(sub_82227C30) {
   SBX_LOCATION_FALLBACK(sub_82227C30)
   game::HidePictures(g);
 }
 
-extern "C" REX_FUNC(sub_82225200) {
+extern "C" GUEST_FUNC(sub_82225200) {
   SBX_LOCATION_FALLBACK(sub_82225200)
   ctx.r3.u64 = game::OpponentHasCard(g) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_822268F8) {
+extern "C" GUEST_FUNC(sub_822268F8) {
   SBX_LOCATION_FALLBACK(sub_822268F8)
   game::Page14(g);
 }
 
 // r3 the owner, r4 the file, r5 the kind.
-extern "C" REX_FUNC(sub_82229D48) {
+extern "C" GUEST_FUNC(sub_82229D48) {
   SBX_LOCATION_FALLBACK(sub_82229D48)
   game::LoadPicture(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82227B40) {
+extern "C" GUEST_FUNC(sub_82227B40) {
   SBX_LOCATION_FALLBACK(sub_82227B40)
   game::ShowPictures(g);
 }
-extern "C" REX_FUNC(sub_8222A838) {
+extern "C" GUEST_FUNC(sub_8222A838) {
   SBX_LOCATION_FALLBACK(sub_8222A838)
   game::ResetMovie(g);
 }
 // r3 the machine.
-extern "C" REX_FUNC(sub_82227058) {
+extern "C" GUEST_FUNC(sub_82227058) {
   SBX_LOCATION_FALLBACK(sub_82227058)
   game::OnMessage6(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82225C30) {
+extern "C" GUEST_FUNC(sub_82225C30) {
   SBX_LOCATION_FALLBACK(sub_82225C30)
   game::Page11(g, At<game::FrontEndScreen>(ctx.r4.u32));
 }
 SBX_LOCATION_TRANSITION(sub_8222ACB0, game::CloseCard(g, started, false))
 SBX_LOCATION_TRANSITION(sub_8222AE90, game::CloseCard(g, started, true))
 
-extern "C" REX_FUNC(sub_82226570) {
+extern "C" GUEST_FUNC(sub_82226570) {
   SBX_LOCATION_FALLBACK(sub_82226570)
   game::Page1(g);
 }
-extern "C" REX_FUNC(sub_82227278) {
+extern "C" GUEST_FUNC(sub_82227278) {
   SBX_LOCATION_FALLBACK(sub_82227278)
   game::Page2(g);
 }
-extern "C" REX_FUNC(sub_82227528) {
+extern "C" GUEST_FUNC(sub_82227528) {
   SBX_LOCATION_FALLBACK(sub_82227528)
   game::Page6(g, At<game::MessageDispatcher>(ctx.r3.u32));
 }
 SBX_LOCATION_TRANSITION(sub_82228758, game::Transition27(g, started))
 SBX_LOCATION_TRANSITION(sub_8222C2B8, game::Transition13(g, started))
-extern "C" REX_FUNC(sub_82226660) {
+extern "C" GUEST_FUNC(sub_82226660) {
   SBX_LOCATION_FALLBACK(sub_82226660)
   game::Page3(g);
 }
-extern "C" REX_FUNC(sub_822267A0) {
+extern "C" GUEST_FUNC(sub_822267A0) {
   SBX_LOCATION_FALLBACK(sub_822267A0)
   game::Page5(g);
 }
-extern "C" REX_FUNC(sub_82227368) {
+extern "C" GUEST_FUNC(sub_82227368) {
   SBX_LOCATION_FALLBACK(sub_82227368)
   game::Page4(g);
 }
@@ -3472,45 +3478,45 @@ SBX_LOCATION_TRANSITION(sub_8222ABE0, game::Transition24(g, started))
 SBX_LOCATION_TRANSITION(sub_8222AFD0, game::Transition3(g, started))
 SBX_LOCATION_TRANSITION(sub_8222AAC8, game::Transition29(g, started))
 SBX_LOCATION_TRANSITION(sub_8222AD50, game::Transition25(g, started))
-extern "C" REX_FUNC(sub_82227678) {
+extern "C" GUEST_FUNC(sub_82227678) {
   SBX_LOCATION_FALLBACK(sub_82227678)
   game::Page15(g);
 }
-extern "C" REX_FUNC(sub_822277D0) {
+extern "C" GUEST_FUNC(sub_822277D0) {
   SBX_LOCATION_FALLBACK(sub_822277D0)
   game::Page12(g);
 }
-extern "C" REX_FUNC(sub_82227978) {
+extern "C" GUEST_FUNC(sub_82227978) {
   SBX_LOCATION_FALLBACK(sub_82227978)
   game::Page13(g);
 }
 
 // The texts after a race: answer whether another text follows.
-extern "C" REX_FUNC(sub_82224CF0) {
+extern "C" GUEST_FUNC(sub_82224CF0) {
   SBX_LOCATION_FALLBACK(sub_82224CF0)
   ctx.r3.u64 = game::NextResultText(g) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82224E08) {
+extern "C" GUEST_FUNC(sub_82224E08) {
   SBX_LOCATION_FALLBACK(sub_82224E08)
   ctx.r3.u64 = game::NextResultTextB(g) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_82224F28) {
+extern "C" GUEST_FUNC(sub_82224F28) {
   SBX_LOCATION_FALLBACK(sub_82224F28)
   ctx.r3.u64 = game::NextOpponentText(g) ? 1 : 0;
 }
-extern "C" REX_FUNC(sub_8222A520) {
+extern "C" GUEST_FUNC(sub_8222A520) {
   SBX_LOCATION_FALLBACK(sub_8222A520)
   game::Page0(g, At<game::MessageDispatcher>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82228458) {
+extern "C" GUEST_FUNC(sub_82228458) {
   SBX_LOCATION_FALLBACK(sub_82228458)
   game::ShowUnlockEntry(g);
 }
-extern "C" REX_FUNC(sub_82228B20) {
+extern "C" GUEST_FUNC(sub_82228B20) {
   SBX_LOCATION_FALLBACK(sub_82228B20)
   game::ShowListEntry(g);
 }
-extern "C" REX_FUNC(sub_82228CD8) {
+extern "C" GUEST_FUNC(sub_82228CD8) {
   SBX_LOCATION_FALLBACK(sub_82228CD8)
   game::ShowOpponentPictures(g);
 }
@@ -3519,24 +3525,24 @@ SBX_LOCATION_TRANSITION(sub_8222A988, game::Transition0(g, started))
 SBX_LOCATION_TRANSITION(sub_8222C5A8, game::Transition17(g, started))
 
 // r3 the machine, r4 the dispatcher.
-extern "C" REX_FUNC(sub_82227158) {
+extern "C" GUEST_FUNC(sub_82227158) {
   SBX_LOCATION_FALLBACK(sub_82227158)
   game::UnloadScreen(g, At<game::FrontEndScreen>(ctx.r3.u32), At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // The archive's loaded callbacks: r4 the file, r6 the screen.
-extern "C" REX_FUNC(sub_82226968) {
+extern "C" GUEST_FUNC(sub_82226968) {
   SBX_LOCATION_FALLBACK(sub_82226968)
   game::LocationScreen* screen = At<game::LocationScreen>(ctx.r6.u32);
   game::OnPictureLoaded(g, ctx.r4.u32, &screen->pictures_a, &screen->queue_a);
 }
-extern "C" REX_FUNC(sub_82226AA8) {
+extern "C" GUEST_FUNC(sub_82226AA8) {
   SBX_LOCATION_FALLBACK(sub_82226AA8)
   game::LocationScreen* screen = At<game::LocationScreen>(ctx.r6.u32);
   game::OnPictureLoaded(g, ctx.r4.u32, &screen->pictures_b, &screen->queue_b);
 }
 SBX_LOCATION_TRANSITION(sub_82228590, game::Transition30(g, started))
-extern "C" REX_FUNC(sub_82225310) {
+extern "C" GUEST_FUNC(sub_82225310) {
   SBX_LOCATION_FALLBACK(sub_82225310)
   game::ResetView(g, At<game::LocationView>(ctx.r3.u32));
 }
@@ -3547,14 +3553,16 @@ SBX_LOCATION_TRANSITION(sub_8222B7C0, game::Transition6(g, started))
 SBX_LOCATION_TRANSITION(sub_8222C3B0, game::Transition16(g, started))
 SBX_LOCATION_TRANSITION(sub_8222C0C0, game::Transition14(g, started))
 // r3 the machine (state 1's handler).
-extern "C" REX_FUNC(sub_82229DD8) {
+extern "C" GUEST_FUNC(sub_82229DD8) {
   SBX_LOCATION_FALLBACK(sub_82229DD8)
   game::SetUp(g);
 }
 // r3 the machine.
-extern "C" REX_FUNC(sub_8222CD00) {
+void game::LocationScreenInitStates(Guest& g, FrontEndScreen* machine) { InitStates(g, machine); }
+
+extern "C" GUEST_FUNC(sub_8222CD00) {
   SBX_LOCATION_FALLBACK(sub_8222CD00)
-  game::InitStates(g, At<game::FrontEndScreen>(ctx.r3.u32));
+  game::LocationScreenInitStates(g, At<game::FrontEndScreen>(ctx.r3.u32));
 }
 SBX_LOCATION_TRANSITION(sub_8222B0E8, game::Transition2(g, started))
 SBX_LOCATION_TRANSITION(sub_822288E0, game::Transition7(g, started))
@@ -3564,38 +3572,38 @@ SBX_LOCATION_TRANSITION(sub_82227F50, game::OpponentResultTexts(g, started, true
 SBX_LOCATION_TRANSITION(sub_8222BE40, game::Transition11(g, started))
 SBX_LOCATION_TRANSITION(sub_8222B9B8, game::Transition9(g, started))
 SBX_LOCATION_TRANSITION(sub_82229380, game::Transition12(g, started))
-extern "C" REX_FUNC(sub_822296A8) {
+extern "C" GUEST_FUNC(sub_822296A8) {
   SBX_LOCATION_FALLBACK(sub_822296A8)
   game::ShowCard(g);
 }
-extern "C" REX_FUNC(sub_82229C60) {
+extern "C" GUEST_FUNC(sub_82229C60) {
   SBX_LOCATION_FALLBACK(sub_82229C60)
   game::ShowOpponentSpecs(g);
 }
 
 // r3 the machine, r4 the dispatcher.
-extern "C" REX_FUNC(sub_8222C6E0) {
+extern "C" GUEST_FUNC(sub_8222C6E0) {
   SBX_LOCATION_FALLBACK(sub_8222C6E0)
   game::UpdatePage(g, At<game::FrontEndScreen>(ctx.r3.u32), At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8222CB58) {
+extern "C" GUEST_FUNC(sub_8222CB58) {
   SBX_LOCATION_FALLBACK(sub_8222CB58)
   game::Start(g);
 }
 
-extern "C" REX_FUNC(sub_8222C840) {
+extern "C" GUEST_FUNC(sub_8222C840) {
   SBX_LOCATION_FALLBACK(sub_8222C840)
   game::Update(g);
 }
 
-extern "C" REX_FUNC(sub_82228F10) {
+extern "C" GUEST_FUNC(sub_82228F10) {
   SBX_LOCATION_FALLBACK(sub_82228F10)
   game::ShowOpponentInfo(g);
 }
 
 // r3 the model's +4288 (its pose block), r4 the opponent.
-extern "C" REX_FUNC(sub_82226080) {
+extern "C" GUEST_FUNC(sub_82226080) {
   SBX_LOCATION_FALLBACK(sub_82226080)
   const uint32_t model = ctx.r3.u32 - uint32_t(offsetof(game::SceneModel, draw_flags));
   game::PoseCar(g, At<game::SceneModel>(model), ctx.r4.u32);

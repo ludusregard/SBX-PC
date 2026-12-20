@@ -10,13 +10,13 @@ draws with them (the pipeline, the G-buffer targets the hand-written
 shaders write, the post effects SBX adds) is in `docs/renderer.md`.
 
 Status: all 160 shaders found are ported (39 vertex, 121 pixel), and all
-160 have hand-written versions. Each port was run against the SDK's
+160 have hand-written versions. Each port was run against the ReXGlue SDK's
 translation of the same microcode with random inputs, and every pixel and
-vertex output matched bit for bit (`tools/shader_port/check`). The 160
+vertex output matched bit for bit (a check tool, removed with the SDK). The 160
 ports were written by `tools/shader_port/port_all.py` and are maintained by
-hand now ("Changing and checking the ports"). The renderer uses them with
-`--native_shaders` (on by default; `--native_shaders=false` translates the
-microcode instead).
+hand now ("Changing and checking the ports"). The renderer draws only with
+ports: there is no translator in the build, and a shader with no port logs
+once and its draws are skipped.
 
 The ports are the reference. The shaders the renderer ships are all
 hand-written GLSL that says what the shader does instead of what the
@@ -131,7 +131,8 @@ exponent in both. Fixing it is one line in `xe_texture_result`, once the
 translation is no longer the reference.
 
 The ports don't do what no game shader uses; `ucode_to_glsl.py` refuses it
-(`Unsupported`), and the renderer keeps translating such a shader: 3D or
+(`Unsupported`), and the renderer has no shader for one (its draws are
+skipped): 3D or
 stacked textures, unnormalized coordinates, register LOD or gradients,
 texture fetch opcodes other than `tfetch`, mini vertex fetches, predicated
 vertex fetches, subroutine calls, registers relative to the loop index,
@@ -141,8 +142,7 @@ sprites' generated coordinates (`param_gen_point`) aren't made either.
 ## In the renderer
 
 `src/renderer/shader_ports.cpp` finds a shader's port and fits it to the draw;
-`ShaderCache::Get` (`shaders.cpp`) uses it in place of a translation with
-`--native_shaders`:
+`ShaderCache::Get` (`shaders.cpp`) uses it:
 
 - A pixel shader's port is found by its microcode hash (the table,
   `game_shader_ports.h`, is written by `port_all.py`). A vertex shader's is
@@ -160,11 +160,11 @@ sprites' generated coordinates (`param_gen_point`) aren't made either.
 - The constants and vertex buffers a shader reads still come from the
   microcode's analysis; the texture and sampler lists from the table.
 - Ported vertex shaders read guest memory as one buffer, as the translator
-  does when the device allows a 512 MB storage buffer; on a device that
-  doesn't, vertex shaders are translated.
-- `--native_shaders_off=<hash>,<hash>` keeps the listed shaders translated (until the cut, which drops the translator: a shader with no port then logs once and its draws are skipped)
-  (the hash at run time or the port's), to find which port a difference
-  comes from. Ports aren't written to the disk cache.
+  did when the device allows a 512 MB storage buffer; on a device that
+  doesn't, vertex shaders have no shader and their draws are skipped. No
+  port makes point sprite coordinates (`param_gen_point`): those draws are
+  skipped too.
+- Ports aren't written to the disk cache.
 - `SystemConstants`' offsets the ports read are `static_assert`ed in
   `shaders.cpp`.
 
@@ -312,8 +312,7 @@ weights (38), the four levels combined (40, 42) and added to the scene
 field (64); the final color adjustments from the display settings (66:
 HSV, brightness, gamma, contrast, saturation); and textured or constant
 colors (4, 6, 12, 18-22). Three take more samples than the game's when set
-(F4, Graphics > Enhancements > Post-Process; with `--native_shaders`, a
-renderer reload):
+(F4, Graphics > Enhancements > Post-Process; a renderer reload):
 `--motion_blur_quality` (1-8) splits each of the motion blur's three taps
 into that many along its third of the path, sharing its weight;
 `--bloom_quality` (1-8) gives the glow's Gaussian blurs that many taps per
@@ -440,19 +439,19 @@ undefined. They also read every interpolator they declare, without the
 port's interpolator mask: an interpolator the vertex shader doesn't write
 reads 0 on the console and in a port, but is undefined here.
 
-### Checking them
+### How they were checked
 
-`check_ports.py --tolerance <relative>` compares the
-shipped shaders (`--emit`'s sources, or with `--hookup` the renderer's own
-lookup) against the translation. The inputs then have no infinities and
-every interpolator written; a value counts as the same when it's within
+While the SDK was in the tree, `check_ports.py --tolerance <relative>`
+compared the shipped shaders (`--emit`'s sources, or with `--hookup` the
+renderer's own lookup) against the SDK's translation. The inputs had no
+infinities and every interpolator written; a value counted as the same when it was within
 the tolerance of the other (relative to the largest value in its pixel, and
 at least 1), or when either is infinite or NaN. `--outliers` (default
-0.2%) is the share of values that may be further off, for random inputs
+0.2%) was the share of values that could be further off, for random inputs
 that make a result ill-conditioned (a falloff near a pole, a highlight's
-exponent on a cosine near 0). `--levels 1` makes the random textures one
-level, so the level picked doesn't matter: the course's projected shaders
-are checked that way. All 104 earlier hand-written shaders pass at 1e-4 (seed 1)
+exponent on a cosine near 0). `--levels 1` made the random textures one
+level, so the level picked didn't matter: the course's projected shaders
+were checked that way. All 104 earlier hand-written shaders pass at 1e-4 (seed 1)
 and 1e-3 (seeds 2 and 3), 6 cases each, also through the renderer's lookup
 (`--hookup`); the earlier ones also on seeds 4-7. 22803 has 10 values past
 1e-4 on seed 1 (8 allowed): a point light's falloff near a pole, in the
@@ -518,10 +517,10 @@ Running it again writes over the ports in `game/`. Its command line, and
 `write_doc.py` for the two generated tables, are in
 `tools/shader_port/README.md`.
 
-`tools/shader_port/check` runs ports against translations (on any Vulkan
-device; lavapipe is enough) and is how a change to a port or to the
-interface is checked. With `--tolerance` it checks the hand-written
-shaders instead ("Checking them" above).
+There is no automatic check of a changed port any more: the comparison
+tool (`tools/shader_port/check`) ran ports against the ReXGlue SDK's
+translation and was removed with the SDK ("How they were checked" above).
+Check a change in the game, and with a frame dump (`docs/renderer.md`).
 
 ## Catalog
 

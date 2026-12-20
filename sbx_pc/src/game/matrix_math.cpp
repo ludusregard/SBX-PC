@@ -1,4 +1,4 @@
-// Matrix helpers and the vector library (game/math.h, --native_matrix_math).
+// Matrix helpers and the vector library (game/math.h).
 // The other math kernels are still recompiled.
 //
 // Replays depend on these floats: each step matches the game's, in order.
@@ -18,14 +18,13 @@
 #include "game/physics.h"
 #include "game/vector_ops.h"
 #include "game/vector_unit.h"
+#include "renderer/buffers.h"
 
 // No multiply and add may be fused unless written so.
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
 
-SBX_SETTING_BOOL(native_matrix_math, true, "Overrides", "Runtime", "Matrix helpers.");
-SBX_SETTING_DECLARE(bool, native_library_leftovers);
 
 namespace {
 
@@ -47,7 +46,6 @@ struct InvertibleObject {
 };
 GUEST_OFFSET(InvertibleObject, inverse, 560);
 
-bool On() { return SBX_GET(native_matrix_math); }
 
 constexpr float kOne = 1.0f;   // 0x82000A20
 constexpr float kZero = 0.0f;  // 0x82000A24
@@ -59,11 +57,11 @@ float MulSub(float a, float b, float c) { return float(std::fma(double(a), doubl
 // The vector unit's flush to zero for the scope.
 class FlushToZero {
  public:
-  using Fpscr = rex::ppc::FPSCRRegister;
-  FlushToZero() : saved_(Fpscr::Platform::getcsr()) {
-    Fpscr::Platform::setcsr(saved_ | uint32_t(Fpscr::FlushMask));
+  using Fpscr = guest::FloatMode;
+  FlushToZero() : saved_(Fpscr::getcsr()) {
+    Fpscr::setcsr(saved_ | uint32_t(Fpscr::kFlushMask));
   }
-  ~FlushToZero() { Fpscr::Platform::setcsr(saved_); }
+  ~FlushToZero() { Fpscr::setcsr(saved_); }
   FlushToZero(const FlushToZero&) = delete;
   FlushToZero& operator=(const FlushToZero&) = delete;
 
@@ -255,11 +253,7 @@ void Lerp(Vector& out, const Vector& a, const Vector& b, double t) {
 }  // namespace game::vec
 
 #define SBX_MATRIX_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();              \
-  if (!On()) {                      \
-    __imp__##name(ctx, base);       \
-    return;                         \
-  }                                 \
+  GUEST_FUNC_PROLOGUE();            \
   Guest g(ctx, base);
 
 namespace game {
@@ -414,18 +408,10 @@ void MatrixRotationZ(Matrix* m, double angle) {
 namespace game {
 
 void MatrixMultiplyLibrary(Guest& g, Matrix* out, const Matrix* a, const Matrix* b) {
-  if (!SBX_GET(native_library_leftovers)) {
-    g.Call(sub_822B36E0, out, a, b);  // the graphics library's matrix multiply
-    return;
-  }
   library::MatrixMultiply(g, AddressOf(out), AddressOf(a), AddressOf(b));
 }
 
 void MatrixTransposeLibrary(Guest& g, Matrix* out, const Matrix* m) {
-  if (!SBX_GET(native_library_leftovers)) {
-    g.Call(sub_822B38C0, out, m);  // the graphics library's transpose
-    return;
-  }
   library::MatrixTranspose(g, AddressOf(out), AddressOf(m));
 }
 
@@ -483,7 +469,8 @@ void MatrixFromQuaternionAndRow(Matrix* m, const Vector* q) {
   m->position = *At<Vector>(kOrigin);
 }
 
-void MatrixInverseRotate(Guest& g, Vector* out, const Matrix* m, const Vector* v) {
+Vector* MatrixInverseRotate(Guest& g, Vector* out, const Matrix* m, const Vector* v) {
+  g.ctx.fpscr.disableFlushMode();
   // The transpose goes through the library, into the original's frame.
   guest::StackFrame frame(g.ctx, 176);
   Matrix* t = At<Matrix>(frame.Local(80));
@@ -503,6 +490,7 @@ void MatrixInverseRotate(Guest& g, Vector* out, const Matrix* m, const Vector* v
   out->y = ry;
   rz = MulAdd(y, t->up.z, rz);
   out->z = rz;
+  return out;
 }
 
 float QuaternionLengthSquared(const Vector* q) {
@@ -596,6 +584,7 @@ void QuaternionXAxis(Vector* out, const Vector* q) {
 }
 
 void QuaternionFromAxisAngle(Guest& g, Vector* out, const Vector* axis, double angle) {
+  g.ctx.fpscr.disableFlushMode();
   constexpr float kHalf = 0.5f;  // 0x82001BDC
   if (angle == double(kZero)) {
     out->x = kZero;
@@ -609,7 +598,7 @@ void QuaternionFromAxisAngle(Guest& g, Vector* out, const Vector* axis, double a
   const uint32_t sine = frame.Local(80);
   const uint32_t cosine = frame.Local(84);
   g.ctx.f1.f64 = double(float(angle * double(kHalf)));
-  g.Call(sub_820B0CF8, out, sine, cosine);  // SinCos through the C runtime
+  RuntimeSinCos(g, g.ctx.f1.f64, At<f32_be>(sine), At<f32_be>(cosine));  // SinCos through the C runtime
   const float s = *guest::At<f32_be>(sine);
   out->x = axis->x * s;
   out->y = axis->y * s;
@@ -647,7 +636,7 @@ float LerpScalar(double t, double a, double b) {
 }  // namespace game
 
 // SetWsToOne
-extern "C" REX_FUNC(sub_8209B158) {
+extern "C" GUEST_FUNC(sub_8209B158) {
   SBX_MATRIX_FALLBACK(sub_8209B158)
   Matrix* m = At<Matrix>(ctx.r3.u32);
   m->right.w = 1.0f;
@@ -657,26 +646,26 @@ extern "C" REX_FUNC(sub_8209B158) {
 }
 
 // ObjectInverse
-extern "C" REX_FUNC(sub_820A9B80) {
+extern "C" GUEST_FUNC(sub_820A9B80) {
   SBX_MATRIX_FALLBACK(sub_820A9B80)
   InvertibleObject* object = At<InvertibleObject>(ctx.r3.u32);
   game::MatrixInverse(g, &object->inverse, &object->matrix);
 }
 
 // Matrix::Set
-extern "C" REX_FUNC(sub_82290FE0) {
+extern "C" GUEST_FUNC(sub_82290FE0) {
   SBX_MATRIX_FALLBACK(sub_82290FE0)
   ctx.r3.u64 = game::MatrixSet(At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // Matrix::SetIdentity
-extern "C" REX_FUNC(sub_82291120) {
+extern "C" GUEST_FUNC(sub_82291120) {
   SBX_MATRIX_FALLBACK(sub_82291120)
   game::MatrixSetIdentity(At<Matrix>(ctx.r3.u32));
 }
 
 // Matrix::FromQuaternionAndRow: returns its position row.
-extern "C" REX_FUNC(sub_82291218) {
+extern "C" GUEST_FUNC(sub_82291218) {
   SBX_MATRIX_FALLBACK(sub_82291218)
   ctx.fpscr.disableFlushMode();
   Matrix* m = At<Matrix>(ctx.r3.u32);
@@ -685,27 +674,27 @@ extern "C" REX_FUNC(sub_82291218) {
 }
 
 // Matrix::MultiplyReversed: r3 = r5 x r4.
-extern "C" REX_FUNC(sub_822913C8) {
+extern "C" GUEST_FUNC(sub_822913C8) {
   SBX_MATRIX_FALLBACK(sub_822913C8)
   game::MatrixMultiplyLibrary(g, At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r5.u32),
                               At<Matrix>(ctx.r4.u32));
 }
 
 // Matrix::Multiply: r3 = r4 x r5 (the library's).
-extern "C" REX_FUNC(sub_82290FD8) {
+extern "C" GUEST_FUNC(sub_82290FD8) {
   SBX_MATRIX_FALLBACK(sub_82290FD8)
   game::MatrixMultiplyLibrary(g, At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32),
                               At<Matrix>(ctx.r5.u32));
 }
 
 // Matrix::Transpose: r3 = r4 transposed (the library's).
-extern "C" REX_FUNC(sub_82291118) {
+extern "C" GUEST_FUNC(sub_82291118) {
   SBX_MATRIX_FALLBACK(sub_82291118)
   game::MatrixTransposeLibrary(g, At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // Vec3::SwapXZ
-extern "C" REX_FUNC(sub_820AB640) {
+extern "C" GUEST_FUNC(sub_820AB640) {
   SBX_MATRIX_FALLBACK(sub_820AB640)
   game::Vec3SwapXZ(At<Vector>(ctx.r3.u32));
 }
@@ -724,13 +713,13 @@ Matrix& MatrixAt(const PPCRegister& r) { return *At<Matrix>(r.u32); }
 }  // namespace
 
 // sqrtf
-extern "C" REX_FUNC(sub_82290FD0) {
+extern "C" GUEST_FUNC(sub_82290FD0) {
   SBX_VECTOR_FALLBACK(sub_82290FD0)
   ctx.f1.f64 = double(game::vec::Sqrt(ctx.f1.f64));
 }
 
 // Matrix::SetTranslation: returns its position row.
-extern "C" REX_FUNC(sub_82291258) {
+extern "C" GUEST_FUNC(sub_82291258) {
   SBX_VECTOR_FALLBACK(sub_82291258)
   Matrix& m = MatrixAt(ctx.r3);
   game::vec::SetTranslation(m, VectorAt(ctx.r4));
@@ -738,137 +727,160 @@ extern "C" REX_FUNC(sub_82291258) {
 }
 
 // Matrix::Rotate
-extern "C" REX_FUNC(sub_822912C0) {
+extern "C" GUEST_FUNC(sub_822912C0) {
   SBX_VECTOR_FALLBACK(sub_822912C0)
   game::vec::Rotate(VectorAt(ctx.r3), MatrixAt(ctx.r4), VectorAt(ctx.r5));
 }
 
 // Matrix::TransformPoint
-extern "C" REX_FUNC(sub_82291330) {
+Vector* game::MatrixTransformPoint(Guest& g, Vector* out, const Matrix* m, const Vector* v) {
+  g.ctx.fpscr.disableFlushMode();
+  vec::TransformPoint(*out, *m, *v);
+  return out;
+}
+extern "C" GUEST_FUNC(sub_82291330) {
   SBX_VECTOR_FALLBACK(sub_82291330)
-  game::vec::TransformPoint(VectorAt(ctx.r3), MatrixAt(ctx.r4), VectorAt(ctx.r5));
+  game::MatrixTransformPoint(g, At<Vector>(ctx.r3.u32), At<Matrix>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // Vec3::Add, Sub
-extern "C" REX_FUNC(sub_82291A68) {
+extern "C" GUEST_FUNC(sub_82291A68) {
   SBX_VECTOR_FALLBACK(sub_82291A68)
   game::vec::Add(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
 }
-extern "C" REX_FUNC(sub_82291AA8) {
+extern "C" GUEST_FUNC(sub_82291AA8) {
   SBX_VECTOR_FALLBACK(sub_82291AA8)
   game::vec::Sub(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
 }
 
 // Vec4::ScaleTo
-extern "C" REX_FUNC(sub_82291AE8) {
+extern "C" GUEST_FUNC(sub_82291AE8) {
   SBX_VECTOR_FALLBACK(sub_82291AE8)
   game::vec::ScaleTo(VectorAt(ctx.r3), VectorAt(ctx.r4), ctx.f1.f64);
 }
 
 // Vec3::CrossW1, Cross
-extern "C" REX_FUNC(sub_82291B48) {
+extern "C" GUEST_FUNC(sub_82291B48) {
   SBX_VECTOR_FALLBACK(sub_82291B48)
   game::vec::CrossW1(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
 }
-extern "C" REX_FUNC(sub_82291F58) {
+extern "C" GUEST_FUNC(sub_82291F58) {
   SBX_VECTOR_FALLBACK(sub_82291F58)
   game::vec::Cross(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
 }
 
 // Vec3::Dot, Vec3::DotOf
-extern "C" REX_FUNC(sub_82291BB0) {
+extern "C" GUEST_FUNC(sub_82291BB0) {
   SBX_VECTOR_FALLBACK(sub_82291BB0)
   ctx.f1.f64 = double(game::vec::Dot(VectorAt(ctx.r3), VectorAt(ctx.r4)));
 }
-extern "C" REX_FUNC(sub_82292048) {
+extern "C" GUEST_FUNC(sub_82292048) {
   SBX_VECTOR_FALLBACK(sub_82292048)
   ctx.f1.f64 = double(game::vec::Dot(VectorAt(ctx.r3), VectorAt(ctx.r4)));
 }
 
 // Vec3::Normalize
-extern "C" REX_FUNC(sub_82291BF0) {
+extern "C" GUEST_FUNC(sub_82291BF0) {
   SBX_VECTOR_FALLBACK(sub_82291BF0)
   ctx.f1.f64 = double(game::vec::Normalize(VectorAt(ctx.r3), VectorAt(ctx.r4)));
 }
 
 // Vec3::Direction
-extern "C" REX_FUNC(sub_82291C40) {
+extern "C" GUEST_FUNC(sub_82291C40) {
   SBX_VECTOR_FALLBACK(sub_82291C40)
   ctx.f1.f64 = double(game::vec::Direction(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5)));
 }
 
 // Vec3::Length
-extern "C" REX_FUNC(sub_82291CB0) {
+extern "C" GUEST_FUNC(sub_82291CB0) {
   SBX_VECTOR_FALLBACK(sub_82291CB0)
   ctx.f1.f64 = double(game::vec::Length(VectorAt(ctx.r3)));
 }
 
 // Vec3::NormalizeSelf
-extern "C" REX_FUNC(sub_82291CD8) {
+float game::Vec3NormalizeSelf(Guest& g, Vector* v) {
+  g.ctx.fpscr.disableFlushMode();
+  return vec::NormalizeSelf(*v);
+}
+extern "C" GUEST_FUNC(sub_82291CD8) {
   SBX_VECTOR_FALLBACK(sub_82291CD8)
-  ctx.f1.f64 = double(game::vec::NormalizeSelf(VectorAt(ctx.r3)));
+  ctx.f1.f64 = double(game::Vec3NormalizeSelf(g, At<Vector>(ctx.r3.u32)));
 }
 
 // Vec3::Sum, Difference, DifferenceW1, SumW1
-extern "C" REX_FUNC(sub_82291CE0) {
+Vector* game::Vec3Sum(Guest& g, Vector* out, const Vector* a, const Vector* b) {
+  g.ctx.fpscr.disableFlushMode();
+  vec::Sum(*out, *a, *b);
+  return out;
+}
+Vector* game::Vec3Difference(Guest& g, Vector* out, const Vector* a, const Vector* b) {
+  g.ctx.fpscr.disableFlushMode();
+  vec::Difference(*out, *a, *b);
+  return out;
+}
+extern "C" GUEST_FUNC(sub_82291CE0) {
   SBX_VECTOR_FALLBACK(sub_82291CE0)
-  game::vec::Sum(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
+  game::Vec3Sum(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
-extern "C" REX_FUNC(sub_82291D20) {
+extern "C" GUEST_FUNC(sub_82291D20) {
   SBX_VECTOR_FALLBACK(sub_82291D20)
-  game::vec::Difference(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
+  game::Vec3Difference(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
-extern "C" REX_FUNC(sub_82291D90) {
+extern "C" GUEST_FUNC(sub_82291D90) {
   SBX_VECTOR_FALLBACK(sub_82291D90)
   game::vec::DifferenceW1(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
 }
-extern "C" REX_FUNC(sub_82291E08) {
+extern "C" GUEST_FUNC(sub_82291E08) {
   SBX_VECTOR_FALLBACK(sub_82291E08)
   game::vec::SumW1(VectorAt(ctx.r3), VectorAt(ctx.r4), VectorAt(ctx.r5));
 }
 
 // Vec3::SubFrom, AddTo
-extern "C" REX_FUNC(sub_82291D60) {
+extern "C" GUEST_FUNC(sub_82291D60) {
   SBX_VECTOR_FALLBACK(sub_82291D60)
   game::vec::SubFrom(VectorAt(ctx.r3), VectorAt(ctx.r4));
 }
-extern "C" REX_FUNC(sub_82291DF8) {
+void game::Vec3AddTo(Guest& g, Vector* v, const Vector* offset) {
+  g.ctx.fpscr.disableFlushMode();
+  vec::AddTo(*v, *offset);
+}
+extern "C" GUEST_FUNC(sub_82291DF8) {
   SBX_VECTOR_FALLBACK(sub_82291DF8)
-  game::vec::AddTo(VectorAt(ctx.r3), VectorAt(ctx.r4));
+  game::Vec3AddTo(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Vec4::ScaleBy, DivideBy: DivideBy returns the scale it used in f1.
-extern "C" REX_FUNC(sub_82291D70) {
+extern "C" GUEST_FUNC(sub_82291D70) {
   SBX_VECTOR_FALLBACK(sub_82291D70)
   game::vec::ScaleBy(VectorAt(ctx.r3), ctx.f1.f64);
 }
-extern "C" REX_FUNC(sub_82291D78) {
+extern "C" GUEST_FUNC(sub_82291D78) {
   SBX_VECTOR_FALLBACK(sub_82291D78)
   ctx.f1.f64 = double(game::vec::DivideBy(VectorAt(ctx.r3), ctx.f1.f64));
 }
 
 // Vec4::Scaled (sub_82291EB0 takes the vector in r5), ScaledW1
-extern "C" REX_FUNC(sub_82291E70) {
+extern "C" GUEST_FUNC(sub_82291E70) {
   SBX_VECTOR_FALLBACK(sub_82291E70)
   game::vec::Scaled(VectorAt(ctx.r3), VectorAt(ctx.r4), ctx.f1.f64);
 }
-extern "C" REX_FUNC(sub_82291EB0) {
+extern "C" GUEST_FUNC(sub_82291EB0) {
   SBX_VECTOR_FALLBACK(sub_82291EB0)
   game::vec::Scaled(VectorAt(ctx.r3), VectorAt(ctx.r5), ctx.f1.f64);
 }
-extern "C" REX_FUNC(sub_82291EF0) {
+extern "C" GUEST_FUNC(sub_82291EF0) {
   SBX_VECTOR_FALLBACK(sub_82291EF0)
   game::vec::ScaledW1(VectorAt(ctx.r3), VectorAt(ctx.r4), ctx.f1.f64);
 }
 
 // Vec3::Lerp: r3 out, r5 a, r6 b, f1 t.
-extern "C" REX_FUNC(sub_82291FA8) {
+extern "C" GUEST_FUNC(sub_82291FA8) {
   SBX_VECTOR_FALLBACK(sub_82291FA8)
   game::vec::Lerp(VectorAt(ctx.r3), VectorAt(ctx.r5), VectorAt(ctx.r6), ctx.f1.f64);
 }
 
 // SinCos: f1 the angle, r3 and r4 where the sine and cosine go.
-extern "C" REX_FUNC(sub_820A0CA8) {
+extern "C" GUEST_FUNC(sub_820A0CA8) {
   SBX_MATRIX_FALLBACK(sub_820A0CA8)
   ctx.fpscr.disableFlushMode();
   float sine, cosine;
@@ -878,26 +890,38 @@ extern "C" REX_FUNC(sub_820A0CA8) {
 }
 
 // Matrix::RotationX, RotationY and RotationZ: r3 the matrix, f1 the angle.
-extern "C" REX_FUNC(sub_820A6818) {
+void game::MatrixRotationX(Guest& g, Matrix* m, double angle) {
+  g.ctx.fpscr.disableFlushMode();
+  MatrixRotationX(m, angle);
+}
+
+extern "C" GUEST_FUNC(sub_820A6818) {
   SBX_MATRIX_FALLBACK(sub_820A6818)
-  ctx.fpscr.disableFlushMode();
-  game::MatrixRotationX(At<Matrix>(ctx.r3.u32), ctx.f1.f64);
+  game::MatrixRotationX(g, At<Matrix>(ctx.r3.u32), ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_820A68E8) {
+void game::MatrixRotationY(Guest& g, Matrix* m, double angle) {
+  g.ctx.fpscr.disableFlushMode();
+  MatrixRotationY(m, angle);
+}
+
+extern "C" GUEST_FUNC(sub_820A68E8) {
   SBX_MATRIX_FALLBACK(sub_820A68E8)
-  ctx.fpscr.disableFlushMode();
-  game::MatrixRotationY(At<Matrix>(ctx.r3.u32), ctx.f1.f64);
+  game::MatrixRotationY(g, At<Matrix>(ctx.r3.u32), ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_820A3088) {
+void game::MatrixRotationZ(Guest& g, Matrix* m, double angle) {
+  g.ctx.fpscr.disableFlushMode();
+  MatrixRotationZ(m, angle);
+}
+
+extern "C" GUEST_FUNC(sub_820A3088) {
   SBX_MATRIX_FALLBACK(sub_820A3088)
-  ctx.fpscr.disableFlushMode();
-  game::MatrixRotationZ(At<Matrix>(ctx.r3.u32), ctx.f1.f64);
+  game::MatrixRotationZ(g, At<Matrix>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // Quaternion::Rotate: r3 out, r4 the quaternion, r5 the vector.
-extern "C" REX_FUNC(sub_82291718) {
+extern "C" GUEST_FUNC(sub_82291718) {
   SBX_MATRIX_FALLBACK(sub_82291718)
   ctx.fpscr.disableFlushMode();
   Vector rotated;
@@ -906,7 +930,7 @@ extern "C" REX_FUNC(sub_82291718) {
 }
 
 // Pose::TransformPoint: r3 out, r4 the pose, r5 the point. Returns r3.
-extern "C" REX_FUNC(sub_822919A8) {
+extern "C" GUEST_FUNC(sub_822919A8) {
   SBX_MATRIX_FALLBACK(sub_822919A8)
   ctx.fpscr.disableFlushMode();
   const uint32_t out = ctx.r3.u32;
@@ -1004,7 +1028,7 @@ void VectorTransform(Guest& g, Vector* result, const Matrix* m, const Vector* ve
 void MatrixInverse(Guest& g, Matrix* inverse, const Matrix* m) {
   using namespace v4;
   StackFrame frame(g.ctx, 208);
-  g.Call(sub_8258CB90, frame.Local(80), &m->position, 16);  // memcpy
+  renderer::Memcpy(g, frame.Local(80), AddressOf(&m->position), 16);  // memcpy
   vu::VectorFloats(g);
   const Vec4 r0 = Load(m->right), r1 = Load(m->up), r2 = Load(m->forward), r3 = Load(m->position);
   // The transposed rows (the columns).
@@ -1059,7 +1083,7 @@ void MatrixTransposeRotation(Guest& g, Matrix* out, const Matrix* m) {
   identity->up = Vector{0.0f, 1.0f, 0.0f, 0.0f};
   identity->forward = Vector{0.0f, 0.0f, 1.0f, 0.0f};
   identity->position = Vector{0.0f, 0.0f, 0.0f, 1.0f};
-  g.Call(sub_8258CB90, out, identity, 64);  // memcpy
+  renderer::Memcpy(g, AddressOf(out), AddressOf(identity), 64);  // memcpy
   vu::ScalarFloats(g);
   out->right.x = m->right.x;
   out->right.y = m->up.x;
@@ -1098,7 +1122,7 @@ void MatrixLookTo(Guest& g, Matrix* view, const Vector* eye, const Vector* direc
 
 // Matrix::FromValues: r3 the matrix, r4 to r10 the first seven values
 // addresses, the other nine in the caller's argument words (+84, +92, ...).
-extern "C" REX_FUNC(sub_82090000) {
+extern "C" GUEST_FUNC(sub_82090000) {
   SBX_MATRIX_FALLBACK(sub_82090000)
   const PPCRegister* registers[] = {&ctx.r4, &ctx.r5, &ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
   const guest::f32_be* values[16];
@@ -1112,95 +1136,123 @@ extern "C" REX_FUNC(sub_82090000) {
 }
 
 // Matrix::Copy: r3 the copy, r4 the matrix.
-extern "C" REX_FUNC(sub_820A0E18) {
+extern "C" GUEST_FUNC(sub_820A0E18) {
   SBX_MATRIX_FALLBACK(sub_820A0E18)
   game::MatrixCopy(g, At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // Matrix::Multiply: r3 the product, r4 and r5 the factors.
-extern "C" REX_FUNC(sub_8209BE70) {
+extern "C" GUEST_FUNC(sub_8209BE70) {
   SBX_MATRIX_FALLBACK(sub_8209BE70)
   game::MatrixMultiply(g, At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32), At<Matrix>(ctx.r5.u32));
 }
 
 // Vec4::Transform: r3 the result, r4 the matrix, r5 the vector.
-extern "C" REX_FUNC(sub_820AB518) {
+extern "C" GUEST_FUNC(sub_820AB518) {
   SBX_MATRIX_FALLBACK(sub_820AB518)
   game::VectorTransform(g, At<Vector>(ctx.r3.u32), At<Matrix>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // Matrix::ProjectPoint: r3 out, r4 the matrix, r5 the point.
-extern "C" REX_FUNC(sub_82291040) {
+extern "C" GUEST_FUNC(sub_82291040) {
   SBX_VECTOR_FALLBACK(sub_82291040)
   game::MatrixProjectPoint(&VectorAt(ctx.r3), &MatrixAt(ctx.r4), &VectorAt(ctx.r5));
 }
 
 // Matrix::FromQuaternion: r3 the matrix, r4 the quaternion.
-extern "C" REX_FUNC(sub_82291130) {
+void game::MatrixFromQuaternion(Guest& g, Matrix* m, const Vector* q) {
+  g.ctx.fpscr.disableFlushMode();
+  MatrixFromQuaternion(m, q);
+}
+extern "C" GUEST_FUNC(sub_82291130) {
   SBX_VECTOR_FALLBACK(sub_82291130)
-  game::MatrixFromQuaternion(&MatrixAt(ctx.r3), &VectorAt(ctx.r4));
+  game::MatrixFromQuaternion(g, At<Matrix>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Matrix::InverseRotate: r3 out, r4 the matrix, r5 the direction. Returns r3.
-extern "C" REX_FUNC(sub_822913D8) {
+extern "C" GUEST_FUNC(sub_822913D8) {
   SBX_VECTOR_FALLBACK(sub_822913D8)
-  const uint32_t out = ctx.r3.u32;
-  game::MatrixInverseRotate(g, At<Vector>(out), &MatrixAt(ctx.r4), &VectorAt(ctx.r5));
-  ctx.r3.u64 = out;  // Callers read it.
+  ctx.r3.u64 = AddressOf(game::MatrixInverseRotate(g, At<Vector>(ctx.r3.u32), At<Matrix>(ctx.r4.u32),
+                                                   At<Vector>(ctx.r5.u32)));  // Callers read it.
 }
 
 // Quaternion::FromMatrix: r3 out, r4 the matrix.
-extern "C" REX_FUNC(sub_82291518) {
+void game::QuaternionFromMatrix(Guest& g, Vector* out, const Matrix* m) {
+  g.ctx.fpscr.disableFlushMode();
+  QuaternionFromMatrix(out, m);
+}
+extern "C" GUEST_FUNC(sub_82291518) {
   SBX_VECTOR_FALLBACK(sub_82291518)
-  game::QuaternionFromMatrix(&VectorAt(ctx.r3), &MatrixAt(ctx.r4));
+  game::QuaternionFromMatrix(g, At<Vector>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // Quaternion::LengthSquared: r3 the quaternion.
-extern "C" REX_FUNC(sub_822916F0) {
+extern "C" GUEST_FUNC(sub_822916F0) {
   SBX_VECTOR_FALLBACK(sub_822916F0)
   ctx.f1.f64 = double(game::QuaternionLengthSquared(&VectorAt(ctx.r3)));
 }
 
 // Quaternion::Multiply: r3 out, r4 and r5 the quaternions.
-extern "C" REX_FUNC(sub_822917B8) {
+Vector* game::QuaternionMultiply(Guest& g, Vector* out, const Vector* a, const Vector* b) {
+  g.ctx.fpscr.disableFlushMode();
+  QuaternionMultiply(out, a, b);
+  return out;
+}
+extern "C" GUEST_FUNC(sub_822917B8) {
   SBX_VECTOR_FALLBACK(sub_822917B8)
-  game::QuaternionMultiply(&VectorAt(ctx.r3), &VectorAt(ctx.r4), &VectorAt(ctx.r5));
+  game::QuaternionMultiply(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // Quaternion::XAxis: r3 out, r4 the quaternion.
-extern "C" REX_FUNC(sub_82291830) {
+void game::QuaternionXAxis(Guest& g, Vector* out, const Vector* q) {
+  g.ctx.fpscr.disableFlushMode();
+  QuaternionXAxis(out, q);
+}
+extern "C" GUEST_FUNC(sub_82291830) {
   SBX_VECTOR_FALLBACK(sub_82291830)
-  game::QuaternionXAxis(&VectorAt(ctx.r3), &VectorAt(ctx.r4));
+  game::QuaternionXAxis(g, At<Vector>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Quaternion::FromAxisAngle: r3 out, r4 the axis, f1 the angle.
-extern "C" REX_FUNC(sub_822918A8) {
+extern "C" GUEST_FUNC(sub_822918A8) {
   SBX_VECTOR_FALLBACK(sub_822918A8)
   game::QuaternionFromAxisAngle(g, &VectorAt(ctx.r3), &VectorAt(ctx.r4), ctx.f1.f64);
 }
 
 // Quaternion::NormalizeSelf: r3 the quaternion.
-extern "C" REX_FUNC(sub_82291950) {
+void game::QuaternionNormalizeSelf(Guest& g, Vector* q) {
+  g.ctx.fpscr.disableFlushMode();
+  QuaternionNormalizeSelf(q);
+}
+extern "C" GUEST_FUNC(sub_82291950) {
   SBX_VECTOR_FALLBACK(sub_82291950)
-  game::QuaternionNormalizeSelf(&VectorAt(ctx.r3));
+  game::QuaternionNormalizeSelf(g, At<Vector>(ctx.r3.u32));
 }
 
 // Pose::RotatePoint: r3 out, r4 the pose, r5 the point. Returns r3.
-extern "C" REX_FUNC(sub_82291A10) {
+Vector* game::PoseRotatePoint(Guest& g, Vector* out, const ScaledPose* pose, const Vector* point) {
+  g.ctx.fpscr.disableFlushMode();
+  PoseRotatePoint(out, pose, point);
+  return out;
+}
+extern "C" GUEST_FUNC(sub_82291A10) {
   SBX_VECTOR_FALLBACK(sub_82291A10)
-  const uint32_t out = ctx.r3.u32;
-  game::PoseRotatePoint(At<Vector>(out), At<game::ScaledPose>(ctx.r4.u32), &VectorAt(ctx.r5));
-  ctx.r3.u64 = out;
+  ctx.r3.u64 = AddressOf(game::PoseRotatePoint(g, At<Vector>(ctx.r3.u32),
+                                               At<game::ScaledPose>(ctx.r4.u32), At<Vector>(ctx.r5.u32)));
 }
 
 // Lerp: f1 t, f2 a, f3 b.
-extern "C" REX_FUNC(sub_82292038) {
+float game::LerpScalar(Guest& g, double t, double a, double b) {
+  g.ctx.fpscr.disableFlushMode();
+  return LerpScalar(t, a, b);
+}
+extern "C" GUEST_FUNC(sub_82292038) {
   SBX_VECTOR_FALLBACK(sub_82292038)
-  ctx.f1.f64 = double(game::LerpScalar(ctx.f1.f64, ctx.f2.f64, ctx.f3.f64));
+  ctx.f1.f64 = double(game::LerpScalar(g, ctx.f1.f64, ctx.f2.f64, ctx.f3.f64));
 }
 
 // Matrix::Inverse: r3 the result, r4 the matrix.
-extern "C" REX_FUNC(sub_820A9AD8) {
+extern "C" GUEST_FUNC(sub_820A9AD8) {
   SBX_MATRIX_FALLBACK(sub_820A9AD8)
   const uint32_t out = ctx.r3.u32;
   game::MatrixInverse(g, At<Matrix>(out), At<Matrix>(ctx.r4.u32));
@@ -1208,13 +1260,13 @@ extern "C" REX_FUNC(sub_820A9AD8) {
 }
 
 // Matrix::TransposeRotation: r3 the result, r4 the matrix.
-extern "C" REX_FUNC(sub_820D18F8) {
+extern "C" GUEST_FUNC(sub_820D18F8) {
   SBX_MATRIX_FALLBACK(sub_820D18F8)
   game::MatrixTransposeRotation(g, At<Matrix>(ctx.r3.u32), At<Matrix>(ctx.r4.u32));
 }
 
 // Matrix::LookTo: r3 the view matrix, r4 the eye, r5 the direction, r6 up.
-extern "C" REX_FUNC(sub_820D19B8) {
+extern "C" GUEST_FUNC(sub_820D19B8) {
   SBX_MATRIX_FALLBACK(sub_820D19B8)
   const uint32_t out = ctx.r3.u32;
   game::MatrixLookTo(g, At<Matrix>(out), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),

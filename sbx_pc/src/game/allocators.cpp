@@ -1,9 +1,13 @@
-// The game's own allocators over SBX's memory (--native_memory): the memory
+// The game's own allocators over SBX's memory: the memory
 // blocks the model files load into, and the word vector's storage.
 
+#include "game/critical_section.h"
 #include "game/memory.h"
+#include "game/threads.h"
 
+#include "game/app.h"
 #include "game/race_camera.h"
+#include "game/sound_cues.h"
 
 namespace game::memory {
 
@@ -54,8 +58,10 @@ using guest::Guest;
 
 constexpr uint32_t kLargestWordCount = 0x3FFFFFFF;
 
+}  // namespace
+
 // The word vector's storage for `count` words; false for none (count 0).
-bool AllocateWords(Guest& g, game::WordVector* vector, uint32_t count) {
+bool game::memory::AllocateWords(Guest& g, game::WordVector* vector, uint32_t count) {
   vector->first = nullptr;
   vector->last = nullptr;
   vector->end = nullptr;
@@ -63,42 +69,36 @@ bool AllocateWords(Guest& g, game::WordVector* vector, uint32_t count) {
     return false;
   }
   if (count > kLargestWordCount) {
-    g.Call(sub_821193E8);  // throws length_error
+    game::ThrowLengthError(g);  // throws length_error
     return true;
   }
-  const uint32_t first = g.Call(sub_82118650, count, 0u);  // the words' allocation (no hint)
+  const uint32_t first = game::app::AllocateMessageWords(g, count);  // the words' allocation (no hint)
   vector->first.address = first;
   vector->last.address = first;
   vector->end.address = first + count * 4;
   return true;
 }
 
-}  // namespace
-
 #define SBX_ALLOCATORS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!On()) {                        \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // Memory::Alloc
-extern "C" REX_FUNC(sub_82573B80) {
+extern "C" GUEST_FUNC(sub_82573B80) {
   SBX_ALLOCATORS_FALLBACK(sub_82573B80)
   ctx.r3.u64 = game::memory::AllocateBlock(g, ctx.r3.u32);
 }
 
 // Memory::AllocPhysicalEx: r3 the size, r4 and r5 the physical range, r6 the
 // alignment, r7 the protection
-extern "C" REX_FUNC(sub_82573C28) {
+extern "C" GUEST_FUNC(sub_82573C28) {
   SBX_ALLOCATORS_FALLBACK(sub_82573C28)
   ctx.r3.u64 = game::memory::AllocatePhysicalBlock(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
                                                    ctx.r6.u32, ctx.r7.u32);
 }
 
 // WordVector::Allocate: r3 the vector, r4 the count
-extern "C" REX_FUNC(sub_82119590) {
+extern "C" GUEST_FUNC(sub_82119590) {
   SBX_ALLOCATORS_FALLBACK(sub_82119590)
-  ctx.r3.u64 = AllocateWords(g, At<game::WordVector>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
+  ctx.r3.u64 = game::memory::AllocateWords(g, At<game::WordVector>(ctx.r3.u32), ctx.r4.u32) ? 1 : 0;
 }

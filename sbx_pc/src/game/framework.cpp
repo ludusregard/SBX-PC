@@ -1,4 +1,4 @@
-// The app framework (--native_framework): main, the run loop (App::Run), the
+// The app framework: main, the run loop (App::Run), the
 // framework's set-up and service factories, the frame start, its getters and
 // interface thunks, and the C++ library containers the run loop and the app
 // use (game/app.h).
@@ -9,17 +9,32 @@
 
 #include "base/settings.h"
 #include "game/app.h"
+#include "game/app_states.h"
+#include "game/c_runtime.h"
 #include "game/command_list.h"
+#include "game/critical_section.h"
 #include "game/input.h"
+#include "game/library_leftovers.h"
 #include "game/memory.h"
+#include "game/mode_tick.h"
 #include "game/model.h"
 #include "game/platform_objects.h"
 #include "game/race_camera.h"
 #include "game/render_queue.h"
 #include "game/render_services.h"
+#include "game/scene_points.h"
+#include "game/system_library.h"
+#include "game/threads.h"
 #include "game/video_output.h"
 #include "game/save_interface.h"
-#include "hooks/native_calls.h"
+#include "game/file_layer.h"
+#include "game/post_effect_objects.h"
+#include "game/sound_cues.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "renderer/device_link.h"
+#include "renderer/replay_hooks.h"
+#include "subtick/renderer_hooks.h"
 
 #ifdef SBX_RENDERER
 #include "renderer/renderer.h"
@@ -29,31 +44,26 @@
 #include <bit>
 #include <cstring>
 
-SBX_SETTING_BOOL(native_framework, true, "Overrides", "Runtime", "App framework and run loop.");
 
 #define SBX_FRAMEWORK_FALLBACK(name)       \
-  REX_FUNC_PROLOGUE();                     \
-  if (!SBX_GET(native_framework)) {        \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   guest::Guest g(ctx, base);
 
 // Getters: the object's byte or word at `offset`.
 #define SBX_FRAMEWORK_BYTE(name, offset)                         \
-  extern "C" REX_FUNC(name) {                                    \
+  extern "C" GUEST_FUNC(name) {                                  \
     SBX_FRAMEWORK_FALLBACK(name)                                 \
     ctx.r3.u64 = *guest::At<uint8_t>(ctx.r3.u32 + (offset));     \
   }
 #define SBX_FRAMEWORK_WORD(name, offset)                             \
-  extern "C" REX_FUNC(name) {                                        \
+  extern "C" GUEST_FUNC(name) {                                      \
     SBX_FRAMEWORK_FALLBACK(name)                                     \
     ctx.r3.u64 = *guest::At<guest::u32_be>(ctx.r3.u32 + (offset));   \
   }
 // r3 is an interface `adjust` bytes into the framework; returns the
 // framework's word at `offset`.
 #define SBX_FRAMEWORK_THUNK(name, adjust, offset)                                 \
-  extern "C" REX_FUNC(name) {                                                     \
+  extern "C" GUEST_FUNC(name) {                                                   \
     SBX_FRAMEWORK_FALLBACK(name)                                                  \
     ctx.r3.u64 = *guest::At<guest::u32_be>(ctx.r3.u32 - (adjust) + (offset));     \
   }
@@ -99,10 +109,8 @@ using guest::Guest;
 using guest::ptr;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_framework); }
-
-uint32_t OperatorNew(Guest& g, uint32_t bytes) { return g.Call(sub_8258C000, bytes); }
-void OperatorDelete(Guest& g, uint32_t block) { g.Call(sub_8258C868, block); }
+uint32_t OperatorNew(Guest& g, uint32_t bytes) { return game::memory::OperatorNew(g, bytes); }
+void OperatorDelete(Guest& g, uint32_t block) { game::memory::OperatorDelete(g, block); }
 
 // --- Jobs: the job interface, the pool job, deleting and clearing ---
 
@@ -201,14 +209,12 @@ using game::PtrList;
 using game::PtrListIterator;
 using game::PtrListNode;
 
-uint64_t PackIterator(const PtrList* list, const PtrListNode* node) {
-  return uint64_t(AddressOf(list)) << 32 | AddressOf(node);
-}
-
 // PtrList::Erase (sub_82118970): `result` gets the iterator after the node.
 PtrListIterator EraseListNode(Guest& g, uint32_t result, PtrList* list, PtrListNode* node) {
-  g.Call(sub_82118970, result, list, PackIterator(list, node));
-  return *At<PtrListIterator>(result);
+  PtrListIterator where;
+  where.list = list;
+  where.node = node;
+  return *game::PtrListErase(g, At<PtrListIterator>(result), list, where);
 }
 
 // PtrList::Erase(first, last) (sub_82095910): the list cleared at once when
@@ -218,7 +224,7 @@ PtrListIterator EraseListRange(Guest& g, PtrList* list, PtrListIterator first,
   constexpr uint32_t kEraseResult = 80;
   guest::StackFrame frame(g.ctx, 144);
   if (first.node.get() == list->head->next.get() && last.node.get() == list->head.get()) {
-    g.Call(sub_82118900, list);  // PtrList::Clear
+    game::ListClear(g, list);  // PtrList::Clear
     PtrListIterator end;
     end.list = list;
     end.node = list->head;
@@ -294,12 +300,13 @@ uint32_t DebugFontInit(Guest& g, uint32_t xpr_file) {
   font->color[1] = 255;
   font->color[2] = 255;
   font->color[3] = 255;
-  game::XPR* xpr = At<game::XPR>(g.Call(sub_8258C000, uint32_t(sizeof(game::XPR))));  // operator new
+  game::XPR* xpr =
+      At<game::XPR>(game::memory::OperatorNew(g, uint32_t(sizeof(game::XPR))));  // operator new
   if (xpr != nullptr) {
     game::XprConstruct(xpr);
   }
   font->xpr = AddressOf(xpr);
-  const uint32_t created = g.Call(sub_8257C880, xpr, xpr_file);  // XPR::Create (wrapped)
+  const uint32_t created = texture_library::CreateXpr(g, xpr, xpr_file);  // XPR::Create (wrapped)
   font->texture_width = kTextureSize;
   font->texture_height = kTextureSize;
   return created;
@@ -310,7 +317,7 @@ void DebugFontDeleteTexture(Guest& g) {
   DebugFont* font = TheDebugFont();
   if (game::XPR* xpr = At<game::XPR>(font->xpr)) {
     game::XprFree(g, xpr);
-    g.Call(sub_8258C868, xpr);  // operator delete
+    game::memory::OperatorDelete(g, xpr);  // operator delete
     font->xpr = 0;
   }
 }
@@ -376,7 +383,7 @@ bool DebugFontBeginText(Guest& g, game::CommandList* list, const char* text) {
   put({{2, 0}, {0, 4}, {1, 1}});
   slot = TakeSlot(g, list);
   SlotWords(slot)[0] = 0;
-  SlotWords(slot)[1] = g.Call(sub_8257C7A0, uint32_t(font->xpr), kFontTextureName);  // XPR::FindTexture
+  SlotWords(slot)[1] = game::XprFindTexture(g, At<game::XPR>(uint32_t(font->xpr)), kFontTextureName);  // XPR::FindTexture
   put({{0, 1}, {1, 4}, {2, 0}});
   put({{1, 1}, {0, 60}});
   put({{0, 72}, {1, 6}});
@@ -997,7 +1004,7 @@ void InsertN(Guest& g, Vector<T>* vector, uint32_t where, uint32_t count, const 
   }
   if (VectorLimits<T>::kMaxSize - Size(vector) < count) {
     guest::StackFrame frame(g.ctx, VectorLimits<T>::kInsertNFrame);  // So the error's sits as it did.
-    g.Call(sub_821193E8);  // "vector<T> too long"
+    game::ThrowLengthError(g);  // "vector<T> too long"
     return;
   }
 
@@ -1261,7 +1268,7 @@ void DestroyRunLoop(Guest& g, RunLoop* loop) {
   constexpr uint32_t kBaseVtable = 0x82000FC0;
   loop->vtable = RunLoop::kVtable;
   if (loop->requests.first != nullptr) {
-    g.Call(sub_8258C868, loop->requests.first);  // operator delete
+    game::memory::OperatorDelete(g, loop->requests.first);  // operator delete
   }
   loop->requests.first = nullptr;
   loop->requests.last = nullptr;
@@ -1480,7 +1487,8 @@ void ConstructUsers(Guest& g, game::Users* users, const UsersSetUp* set_up) {
   g.CallVirtual(run_loop, RunLoop::kAddListenerSlot, &users->listener_key, &frame->on_event);
   frame->on_event.vtable = Delegate::kBaseVtable;
 
-  users->listener = g.Call(sub_82292CF8, kSignInAndInviteAreas);  // XNotifyCreateListener
+  users->listener =
+      game::system_library::CreateListener(kSignInAndInviteAreas);  // XNotifyCreateListener
   if (users->listener == 0 || users->listener == 0xFFFFFFFFu) {
     users->no_listener = 1;
   }
@@ -1514,7 +1522,9 @@ uint32_t CreateSaveDevices(Guest& g, uint32_t set_up, uint32_t setting) {
   if (object == 0) {
     return 0;
   }
-  return g.Call(sub_820A6388, object, set_up, setting);  // SaveDevices::SaveDevices
+  game::SaveDevicesConstruct(g, At<game::SaveDevices>(object), At<game::SaveDevicesSetUp>(set_up),
+                             setting);  // SaveDevices::SaveDevices
+  return object;
 }
 
 // The worker pool's runtime objects, built by the recompiled library code:
@@ -1522,7 +1532,7 @@ uint32_t CreateSaveDevices(Guest& g, uint32_t set_up, uint32_t setting) {
 void ConstructEvent(Guest& g, game::GameEvent* event) { game::EventCreate(g, event); }
 
 void ConstructCriticalSection(Guest& g, void* section) {
-  g.Call(sub_82574148, section);  // CriticalSection::CriticalSection
+  game::CriticalSectionInit(g, AddressOf(section));  // CriticalSection::CriticalSection
 }
 
 // The pool's job queue (sub_82095470 builds it).
@@ -1787,7 +1797,7 @@ GUEST_OFFSET(RenderService, queue, 64);
 void DestroyRenderService(Guest& g, RenderService* service) {
   service->vtable = RenderService::kVtable;
   game::FreeDrawBlocks(g);
-  g.Call(sub_82576938, &service->queue);  // RenderQueue::~RenderQueue
+  RenderQueueDestruct(g, &service->queue);  // RenderQueue::~RenderQueue
   game::CommandListRelease(g, &service->device);
   service->vtable = Delegate::kBaseVtable;
 }
@@ -1846,7 +1856,7 @@ void ConstructRenderService(Guest& g, RenderService* service, const ServiceSetUp
   RenderServiceFrame* frame = At<RenderServiceFrame>(stack.Local(0));
   service->vtable = RenderService::kVtable;
   game::CommandListConstruct(&service->device);
-  g.Call(sub_82576E60, &service->queue);  // RenderQueue::RenderQueue
+  RenderQueueConstruct(g, &service->queue);
   service->interface = set_up->interface;
   const uint32_t frame_driver = g.CallVirtual(At<void>(service->interface), kGetFrameDriverSlot);
   game::DisplaySettings* display =
@@ -1854,11 +1864,11 @@ void ConstructRenderService(Guest& g, RenderService* service, const ServiceSetUp
   frame->device = game::VideoOutputLockDevice(g, display);
   game::CommandListInit(g, &service->device, kCommandListSlots);
   g.CallVirtual(&service->queue, game::RenderQueueClassSlots::kInit, uint32_t(frame->device));
-  g.Call(sub_82176B78, &service->queue, &service->device);  // FlatDraw::Set
+  game::FlatDrawSet(guest::AddressOf(&service->queue), guest::AddressOf(&service->device));  // FlatDraw::Set
   game::DrawGlobalsInit(g, kDrawWorkBytes, kDrawWorkVertices);
   *At<u32_be>(kCommandListHolder) = AddressOf(&service->device);
   *At<u32_be>(kRenderQueueHolder) = AddressOf(&service->queue);
-  g.Call(sub_825770D8);  // PrimitiveDecl::Init
+  game::PrimitiveDeclInit(g);
   *At<u32_be>(kCommandListHolder2) = AddressOf(&service->device);
   *At<u32_be>(kRenderQueueHolder2) = AddressOf(&service->queue);
   game::VideoOutputUnlockDevice(g, display, &frame->device);
@@ -2148,13 +2158,13 @@ uint32_t Main(Guest& g) {
 }  // namespace
 
 // GraphicsService's deleting destructor: r3 the service, r4 the flags.
-extern "C" REX_FUNC(sub_82098D18) {
+extern "C" GUEST_FUNC(sub_82098D18) {
   SBX_FRAMEWORK_FALLBACK(sub_82098D18)
   ctx.r3.u64 = DeleteGraphicsService(g, At<GraphicsService>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // The render service's destructor (probably): r3 the service.
-extern "C" REX_FUNC(sub_82098D90) {
+extern "C" GUEST_FUNC(sub_82098D90) {
   SBX_FRAMEWORK_FALLBACK(sub_82098D90)
   DestroyRenderService(g, At<RenderService>(ctx.r3.u32));
 }
@@ -2227,51 +2237,53 @@ using game::app::HandlerMapInsert;
 
 // --- Adapters ---
 
-// main: recompiled xstart calls it.
-extern "C" REX_FUNC(sub_82090108) {
+// main: the start-up calls it (argc and argv unused).
+uint32_t game::app::GameMain(Guest& g) { return Main(g); }
+
+extern "C" GUEST_FUNC(sub_82090108) {
   SBX_FRAMEWORK_FALLBACK(sub_82090108)
-  ctx.r3.u64 = Main(g);
+  ctx.r3.u64 = game::app::GameMain(g);
 }
 
 // The framework holder's destructor
-extern "C" REX_FUNC(sub_820903E0) {
+extern "C" GUEST_FUNC(sub_820903E0) {
   SBX_FRAMEWORK_FALLBACK(sub_820903E0)
   ctx.r3.u64 = DestroyFrameworkHolder(g, guest::At<u32_be>(ctx.r3.u32));
 }
 
 // std::copy_backward of requests: r5 where the copies end.
-extern "C" REX_FUNC(sub_82091E28) {
+extern "C" GUEST_FUNC(sub_82091E28) {
   SBX_FRAMEWORK_FALLBACK(sub_82091E28)
   ctx.r3.u64 = CopyRequestsBackward(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // Framework::Start (slot 2)
-extern "C" REX_FUNC(sub_82090340) {
+extern "C" GUEST_FUNC(sub_82090340) {
   SBX_FRAMEWORK_FALLBACK(sub_82090340)
   constexpr uint32_t kAppStartSlot = 9;
   g.CallVirtual(At<void>(At<Framework>(ctx.r3.u32)->app), kAppStartSlot);
 }
 
 // Framework::OnTick: r4 the run loop.
-extern "C" REX_FUNC(sub_82090358) {
+extern "C" GUEST_FUNC(sub_82090358) {
   SBX_FRAMEWORK_FALLBACK(sub_82090358)
   FrameworkOnTick(g, At<Framework>(ctx.r3.u32), At<RunLoop>(ctx.r4.u32));
 }
 
 // RunFrameworkAt: r3 the holder.
-extern "C" REX_FUNC(sub_82090408) {
+extern "C" GUEST_FUNC(sub_82090408) {
   SBX_FRAMEWORK_FALLBACK(sub_82090408)
   ctx.r3.u64 = RunFramework(g, *At<u32_be>(ctx.r3.u32));
 }
 
 // Framework::Framework
-extern "C" REX_FUNC(sub_82090500) {
+extern "C" GUEST_FUNC(sub_82090500) {
   SBX_FRAMEWORK_FALLBACK(sub_82090500)
   ConstructFramework(At<Framework>(ctx.r3.u32));
 }
 
 // Framework::Create: r3 the holder.
-extern "C" REX_FUNC(sub_82090A88) {
+extern "C" GUEST_FUNC(sub_82090A88) {
   SBX_FRAMEWORK_FALLBACK(sub_82090A88)
   const uint32_t holder = ctx.r3.u32;
   CreateFramework(g, At<u32_be>(holder));
@@ -2279,14 +2291,14 @@ extern "C" REX_FUNC(sub_82090A88) {
 }
 
 // Framework::Init (slot 1): r4 the run loop.
-extern "C" REX_FUNC(sub_82090B48) {
+extern "C" GUEST_FUNC(sub_82090B48) {
   SBX_FRAMEWORK_FALLBACK(sub_82090B48)
   ctx.r3.u64 = InitFramework(g, At<Framework>(ctx.r3.u32), At<RunLoop>(ctx.r4.u32));
 }
 
 // DebugText::SetPosition (slot 2): r4, r5 the x and y words' addresses.
 // Leaves r3, r4 and r11 as the original does; callers may read them.
-extern "C" REX_FUNC(sub_82091120) {
+extern "C" GUEST_FUNC(sub_82091120) {
   SBX_FRAMEWORK_FALLBACK(sub_82091120)
   const uint32_t x = *At<u32_be>(ctx.r4.u32);
   const uint32_t y = *At<u32_be>(ctx.r5.u32);
@@ -2297,38 +2309,38 @@ extern "C" REX_FUNC(sub_82091120) {
 }
 
 // DebugFont::Init: r3 the font's loaded XPR file.
-extern "C" REX_FUNC(sub_825718D8) {
+extern "C" GUEST_FUNC(sub_825718D8) {
   SBX_FRAMEWORK_FALLBACK(sub_825718D8)
   ctx.r3.u64 = DebugFontInit(g, ctx.r3.u32);
 }
 
 // DebugFont::SetSortKey: r3 the key.
-extern "C" REX_FUNC(sub_825719C8) {
+extern "C" GUEST_FUNC(sub_825719C8) {
   SBX_FRAMEWORK_FALLBACK(sub_825719C8)
   TheDebugFont()->sort_key = ctx.r3.u32;
 }
 
 // DebugFont::AddGlyph: f1, f2 the pen, r7 the character.
-extern "C" REX_FUNC(sub_825719D8) {
+extern "C" GUEST_FUNC(sub_825719D8) {
   SBX_FRAMEWORK_FALLBACK(sub_825719D8)
   ctx.fpscr.disableFlushMode();
   DebugFontAddGlyph(ctx.f1.f64, ctx.f2.f64, ctx.r7.u32);
 }
 
 // DebugFont::EndText: r3 the command list, r4 the render queue.
-extern "C" REX_FUNC(sub_82571B20) {
+extern "C" GUEST_FUNC(sub_82571B20) {
   SBX_FRAMEWORK_FALLBACK(sub_82571B20)
   DebugFontEndText(g, At<game::CommandList>(ctx.r3.u32), At<void>(ctx.r4.u32));
 }
 
 // DebugFont::DeleteTexture
-extern "C" REX_FUNC(sub_82571BE0) {
+extern "C" GUEST_FUNC(sub_82571BE0) {
   SBX_FRAMEWORK_FALLBACK(sub_82571BE0)
   DebugFontDeleteTexture(g);
 }
 
 // DebugFont::BeginText: r3 the command list, r5 the text; 1 when begun.
-extern "C" REX_FUNC(sub_82571C38) {
+extern "C" GUEST_FUNC(sub_82571C38) {
   SBX_FRAMEWORK_FALLBACK(sub_82571C38)
   ctx.r3.u64 = DebugFontBeginText(g, At<game::CommandList>(ctx.r3.u32), At<char>(ctx.r5.u32)) ? 1 : 0;
 }
@@ -2336,8 +2348,8 @@ extern "C" REX_FUNC(sub_82571C38) {
 // DebugFont::Print: r3 the command list, r4 the render queue, r5 the format,
 // r6 to r10 the first arguments, stored in the caller's argument area as the
 // original does (the rest follow them there). Nothing without Init.
-extern "C" REX_FUNC(sub_82571F28) {
-  SBX_FRAMEWORK_FALLBACK(sub_82571F28)
+void game::app::DebugFontPrint(Guest& g, uint32_t list, uint32_t queue, uint32_t format) {
+  PPCContext& ctx = g.ctx;
   const uint32_t arguments = ctx.r1.u32 + 40;
   const PPCRegister* registers[] = {&ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
   for (uint32_t i = 0; i < 5; i++) {
@@ -2346,21 +2358,23 @@ extern "C" REX_FUNC(sub_82571F28) {
   if (*At<uint8_t>(kDebugFontEnabled) == 0) {
     return;
   }
-  const uint32_t list = ctx.r3.u32;
-  const uint32_t queue = ctx.r4.u32;
-  const uint32_t format = ctx.r5.u32;
   const uint32_t lock = AddressOf(TheDebugFont()->lock);
   guest::StackFrame frame(ctx, 2208);
-  g.Call(sub_82574178, lock);  // Lock
+  game::CriticalSectionEnter(g, lock);  // Lock
   const uint32_t text = frame.Local(96);
   *At<u32_be>(frame.Local(80)) = arguments;  // The va_list.
-  g.Call(sub_8258C930, text, format, arguments);  // vsprintf
+  game::crt::FormatToBuffer(g, text, format, arguments);  // vsprintf
   DebugFontDraw(g, At<game::CommandList>(list), At<void>(queue), text);
-  g.Call(sub_8258C4A8, lock);  // Unlock
+  game::kernel::LeaveCriticalSection(g, lock);  // Unlock
+}
+
+extern "C" GUEST_FUNC(sub_82571F28) {
+  SBX_FRAMEWORK_FALLBACK(sub_82571F28)
+  game::app::DebugFontPrint(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // DebugFont::SetPosition: r3, r4 x, y.
-extern "C" REX_FUNC(sub_82571988) {
+extern "C" GUEST_FUNC(sub_82571988) {
   SBX_FRAMEWORK_FALLBACK(sub_82571988)
   SetDebugFontPosition(ctx.r3.u32, ctx.r4.u32);
   ctx.r11.u64 = kDebugFontPosition;
@@ -2368,100 +2382,100 @@ extern "C" REX_FUNC(sub_82571988) {
 
 // The factories: r3 the set-up block.
 // DebugText::DebugText: r4 its set-up.
-extern "C" REX_FUNC(sub_82090F78) {
+extern "C" GUEST_FUNC(sub_82090F78) {
   SBX_FRAMEWORK_FALLBACK(sub_82090F78)
   const uint32_t text = ctx.r3.u32;
   ConstructDebugText(g, At<DebugText>(text), At<DebugTextSetUp>(ctx.r4.u32));
   ctx.r3.u64 = text;
 }
 
-extern "C" REX_FUNC(sub_82091230) {  // DebugText::Create
+extern "C" GUEST_FUNC(sub_82091230) {  // DebugText::Create
   SBX_FRAMEWORK_FALLBACK(sub_82091230)
   ctx.r3.u64 = CreateDebugText(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_820934C8) {  // FrameDriver::Create
+extern "C" GUEST_FUNC(sub_820934C8) {  // FrameDriver::Create
   SBX_FRAMEWORK_FALLBACK(sub_820934C8)
   ctx.r3.u64 = CreateFrameDriver(g, ctx.r3.u32);
 }
 
 // JobQueue::JobQueue, WorkerPool::WorkerPool, GraphicsService::GraphicsService:
 // each returns the object.
-extern "C" REX_FUNC(sub_82095470) {
+extern "C" GUEST_FUNC(sub_82095470) {
   SBX_FRAMEWORK_FALLBACK(sub_82095470)
   const uint32_t queue = ctx.r3.u32;
   ConstructJobQueue(g, At<JobQueue>(queue));
   ctx.r3.u64 = queue;
 }
 
-extern "C" REX_FUNC(sub_820954C0) {
+extern "C" GUEST_FUNC(sub_820954C0) {
   SBX_FRAMEWORK_FALLBACK(sub_820954C0)
   const uint32_t pool = ctx.r3.u32;
   ConstructWorkerPool(g, At<WorkerPool>(pool), At<WorkerPoolSetUp>(ctx.r4.u32));
   ctx.r3.u64 = pool;
 }
 
-extern "C" REX_FUNC(sub_82098B60) {
+extern "C" GUEST_FUNC(sub_82098B60) {
   SBX_FRAMEWORK_FALLBACK(sub_82098B60)
   const uint32_t service = ctx.r3.u32;
   ConstructGraphicsService(g, At<GraphicsService>(service), At<ServiceSetUp>(ctx.r4.u32));
   ctx.r3.u64 = service;
 }
 
-extern "C" REX_FUNC(sub_82095BC0) {  // WorkerPool::Create
+extern "C" GUEST_FUNC(sub_82095BC0) {  // WorkerPool::Create
   SBX_FRAMEWORK_FALLBACK(sub_82095BC0)
   ctx.r3.u64 = CreateWorkerPool(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_82099198) {  // Scene::Create
+extern "C" GUEST_FUNC(sub_82099198) {  // Scene::Create
   SBX_FRAMEWORK_FALLBACK(sub_82099198)
   ctx.r3.u64 = CreateScene(g, ctx.r3.u32);
 }
 
 // FrameDriver::Init, Scene::Scene and Users::Users: r4 the set-up; each
 // returns the object.
-extern "C" REX_FUNC(sub_82093280) {
+extern "C" GUEST_FUNC(sub_82093280) {
   SBX_FRAMEWORK_FALLBACK(sub_82093280)
   ctx.r3.u64 = ConstructFrameDriver(g, ctx.r3.u32, At<ServiceSetUp>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82098FC0) {
+extern "C" GUEST_FUNC(sub_82098FC0) {
   SBX_FRAMEWORK_FALLBACK(sub_82098FC0)
   const uint32_t service = ctx.r3.u32;
   ConstructRenderService(g, At<RenderService>(service), At<ServiceSetUp>(ctx.r4.u32));
   ctx.r3.u64 = service;
 }
 
-extern "C" REX_FUNC(sub_82099FE0) {
+extern "C" GUEST_FUNC(sub_82099FE0) {
   SBX_FRAMEWORK_FALLBACK(sub_82099FE0)
   const uint32_t users = ctx.r3.u32;
   ConstructUsers(g, At<game::Users>(users), At<UsersSetUp>(ctx.r4.u32));
   ctx.r3.u64 = users;
 }
 
-extern "C" REX_FUNC(sub_8209A130) {  // Users::Create
+extern "C" GUEST_FUNC(sub_8209A130) {  // Users::Create
   SBX_FRAMEWORK_FALLBACK(sub_8209A130)
   ctx.r3.u64 = CreateUsers(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_820A65F0) {  // SaveDevices::Create: r4 a setting.
+extern "C" GUEST_FUNC(sub_820A65F0) {  // SaveDevices::Create: r4 a setting.
   SBX_FRAMEWORK_FALLBACK(sub_820A65F0)
   ctx.r3.u64 = CreateSaveDevices(g, ctx.r3.u32, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820950E0) {  // App::Create
+extern "C" GUEST_FUNC(sub_820950E0) {  // App::Create
   SBX_FRAMEWORK_FALLBACK(sub_820950E0)
   ctx.r3.u64 = CreateApp(g, ctx.r3.u32);
 }
 
 // FrameStart::OnTick (slot 0)
-extern "C" REX_FUNC(sub_82093520) {
+extern "C" GUEST_FUNC(sub_82093520) {
   SBX_FRAMEWORK_FALLBACK(sub_82093520)
   FrameStartOnTick(g, At<FrameStart>(ctx.r3.u32));
 }
 
 // FrameStart::FrameStart: r4 the set-up block.
-extern "C" REX_FUNC(sub_82093638) {
+extern "C" GUEST_FUNC(sub_82093638) {
   SBX_FRAMEWORK_FALLBACK(sub_82093638)
   FrameStart* start = At<FrameStart>(ctx.r3.u32);
   ConstructFrameStart(g, start, At<ServiceSetUp>(ctx.r4.u32));
@@ -2470,25 +2484,25 @@ extern "C" REX_FUNC(sub_82093638) {
 
 // The frame start's delegates' targets: slot 0 or 1, other registers passed
 // on.
-extern "C" REX_FUNC(sub_82096818) {
+extern "C" GUEST_FUNC(sub_82096818) {
   SBX_FRAMEWORK_FALLBACK(sub_82096818)
   g.CallVirtual(At<void>(ctx.r3.u32), 0);
 }
 
-extern "C" REX_FUNC(sub_82096828) {
+extern "C" GUEST_FUNC(sub_82096828) {
   SBX_FRAMEWORK_FALLBACK(sub_82096828)
   g.CallVirtual(At<void>(ctx.r3.u32), 1);
 }
 
 // The pool makers' constructors: r4 a framework interface.
-extern "C" REX_FUNC(sub_820AC800) {
+extern "C" GUEST_FUNC(sub_820AC800) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC800)
   PoolMaker* maker = At<PoolMaker>(ctx.r3.u32);
   ConstructPoolMaker(g, maker, PoolMaker::kVtable, ctx.r4.u32);
   ctx.r3.u64 = AddressOf(maker);
 }
 
-extern "C" REX_FUNC(sub_820AC8B0) {  // PoolMaker::PoolMaker
+extern "C" GUEST_FUNC(sub_820AC8B0) {  // PoolMaker::PoolMaker
   SBX_FRAMEWORK_FALLBACK(sub_820AC8B0)
   PoolMaker* maker = At<PoolMaker>(ctx.r3.u32);
   ConstructPoolMaker(g, maker, PoolMaker::kVtable2, ctx.r4.u32);
@@ -2498,7 +2512,7 @@ extern "C" REX_FUNC(sub_820AC8B0) {  // PoolMaker::PoolMaker
 // --- The run loop ---
 
 // RunLoop::RunLoop
-extern "C" REX_FUNC(sub_8209AAC0) {
+extern "C" GUEST_FUNC(sub_8209AAC0) {
   SBX_FRAMEWORK_FALLBACK(sub_8209AAC0)
   RunLoop* loop = At<RunLoop>(ctx.r3.u32);
   ConstructRunLoop(g, loop);
@@ -2506,32 +2520,26 @@ extern "C" REX_FUNC(sub_8209AAC0) {
 }
 
 // RunFramework
-extern "C" REX_FUNC(sub_8209ACB8) {
+extern "C" GUEST_FUNC(sub_8209ACB8) {
   SBX_FRAMEWORK_FALLBACK(sub_8209ACB8)
   ctx.r3.u64 = RunFramework(g, ctx.r3.u32);
 }
 
 // App::Run: r4 the framework.
-extern "C" REX_FUNC(sub_8209A8F0) {
+extern "C" GUEST_FUNC(sub_8209A8F0) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A8F0)
   ctx.r3.u64 = RunApp(g, At<RunLoop>(ctx.r3.u32), ctx.r4.u32);
 }
 
-// TickHandler::Invoke (sub_8209A1C0): r4 the key and delegate. Called from
-// the frame state diff's wrapper.
-void hooks::NativeFramework_TickHandlerInvoke(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8209A1C0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  const uint32_t loop = ctx.r3.u32;
-  g.CallVirtual(At<void>(Element(ctx.r4)), Delegate::kInvokeSlot, loop);
+// TickHandler::Invoke (sub_8209A1C0). Called from the frame state diff's
+// wrapper.
+void game::app::TickHandlerInvoke(Guest& g, uint32_t loop, uint32_t delegate) {
+  g.CallVirtual(At<void>(delegate), Delegate::kInvokeSlot, loop);
 }
 
 // ForEachTickHandler: r3 the result, r4 / r5 the range, r6 the functor
 // (function, object).
-extern "C" REX_FUNC(sub_8209A400) {
+extern "C" GUEST_FUNC(sub_8209A400) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A400)
   const uint32_t result = ctx.r3.u32;
   const uint64_t functor_word = ctx.r6.u64;
@@ -2546,7 +2554,7 @@ extern "C" REX_FUNC(sub_8209A400) {
 
 // ForEachRequest: r3 the result, r4 / r5 the range (vector iterators), r6
 // the functor.
-extern "C" REX_FUNC(sub_8209A530) {
+extern "C" GUEST_FUNC(sub_8209A530) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A530)
   const uint32_t result = ctx.r3.u32;
   const uint64_t functor_word = ctx.r6.u64;
@@ -2557,7 +2565,7 @@ extern "C" REX_FUNC(sub_8209A530) {
 }
 
 // RunLoop::ApplyRequest: r4 the type and key, r5 the delegate (high word).
-extern "C" REX_FUNC(sub_8209A6C8) {
+extern "C" GUEST_FUNC(sub_8209A6C8) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A6C8)
   ApplyRunLoopRequest(g, At<RunLoop>(ctx.r3.u32), uint32_t(ctx.r4.u64 >> 32), Element(ctx.r4),
                       uint32_t(ctx.r5.u64 >> 32));
@@ -2565,12 +2573,12 @@ extern "C" REX_FUNC(sub_8209A6C8) {
 
 // RunLoop::AddTickHandler and AddListener (slots 2 and 1): r4 the key's
 // address, r5 the delegate.
-extern "C" REX_FUNC(sub_8209AB78) {
+extern "C" GUEST_FUNC(sub_8209AB78) {
   SBX_FRAMEWORK_FALLBACK(sub_8209AB78)
   QueueAdd(g, At<RunLoop>(ctx.r3.u32), 0, At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_8209AC18) {
+extern "C" GUEST_FUNC(sub_8209AC18) {
   SBX_FRAMEWORK_FALLBACK(sub_8209AC18)
   QueueAdd(g, At<RunLoop>(ctx.r3.u32), 2, At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
@@ -2578,26 +2586,26 @@ extern "C" REX_FUNC(sub_8209AC18) {
 // --- The handler maps ---
 
 // HandlerMap::AllocateNodes
-extern "C" REX_FUNC(sub_8209A330) {
+extern "C" GUEST_FUNC(sub_8209A330) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A330)
   ctx.r3.u64 = AddressOf(AllocateNodes(g, ctx.r3.u32));
 }
 
 // HandlerMap::NewHead
-extern "C" REX_FUNC(sub_8209A4D0) {
+extern "C" GUEST_FUNC(sub_8209A4D0) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A4D0)
   ctx.r3.u64 = AddressOf(NewHead(g));
 }
 
 // HandlerMap::HandlerMap: returns its head.
-extern "C" REX_FUNC(sub_8209A5F8) {
+extern "C" GUEST_FUNC(sub_8209A5F8) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A5F8)
   ctx.r3.u64 = AddressOf(ConstructMap(g, At<HandlerMap>(ctx.r3.u32)));
 }
 
 // HandlerMap::NewNode: r4 left, r5 parent, r6 right, r7 the value's
 // address, r8 the color.
-extern "C" REX_FUNC(sub_82093A58) {
+extern "C" GUEST_FUNC(sub_82093A58) {
   SBX_FRAMEWORK_FALLBACK(sub_82093A58)
   const u32_be* value = At<u32_be>(ctx.r7.u32);
   ctx.r3.u64 = AddressOf(NewNode(g, At<HandlerNode>(ctx.r4.u32), At<HandlerNode>(ctx.r5.u32),
@@ -2606,30 +2614,30 @@ extern "C" REX_FUNC(sub_82093A58) {
 }
 
 // HandlerMap::Iterator::operator++ and operator--
-extern "C" REX_FUNC(sub_8209A240) {
+extern "C" GUEST_FUNC(sub_8209A240) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A240)
   Increment(*At<HandlerMapIterator>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82091BE8) {
+extern "C" GUEST_FUNC(sub_82091BE8) {
   SBX_FRAMEWORK_FALLBACK(sub_82091BE8)
   Decrement(*At<HandlerMapIterator>(ctx.r3.u32));
 }
 
 // HandlerMap::RotateRight and RotateLeft: r4 the node.
-extern "C" REX_FUNC(sub_820938E0) {
+extern "C" GUEST_FUNC(sub_820938E0) {
   SBX_FRAMEWORK_FALLBACK(sub_820938E0)
   RotateRight(At<HandlerMap>(ctx.r3.u32), At<HandlerNode>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820939F0) {
+extern "C" GUEST_FUNC(sub_820939F0) {
   SBX_FRAMEWORK_FALLBACK(sub_820939F0)
   RotateLeft(At<HandlerMap>(ctx.r3.u32), At<HandlerNode>(ctx.r4.u32));
 }
 
 // HandlerMap::InsertNode: r3 the result, r4 the map, r5 low byte add on the
 // left, r6 where, r7 the value's address.
-extern "C" REX_FUNC(sub_82092548) {
+extern "C" GUEST_FUNC(sub_82092548) {
   SBX_FRAMEWORK_FALLBACK(sub_82092548)
   HandlerMap* map = At<HandlerMap>(ctx.r4.u32);
   const uint32_t result = ctx.r3.u32;
@@ -2640,7 +2648,7 @@ extern "C" REX_FUNC(sub_82092548) {
 }
 
 // HandlerMap::Insert: r3 the result, r4 the map, r5 the value's address.
-extern "C" REX_FUNC(sub_82092888) {
+extern "C" GUEST_FUNC(sub_82092888) {
   SBX_FRAMEWORK_FALLBACK(sub_82092888)
   HandlerMap* map = At<HandlerMap>(ctx.r4.u32);
   const uint32_t result = ctx.r3.u32;
@@ -2663,7 +2671,7 @@ MemberFunctor FunctorFrom(const PPCRegister& high, const PPCRegister& low) {
 }
 
 // HandlerMap::ForEach: r3 the result, r4 / r5 the range, r6 / r7 the functor.
-extern "C" REX_FUNC(sub_82091D48) {
+extern "C" GUEST_FUNC(sub_82091D48) {
   SBX_FRAMEWORK_FALLBACK(sub_82091D48)
   const uint32_t result = ctx.r3.u32;
   const MemberFunctor functor = FunctorFrom(ctx.r6, ctx.r7);
@@ -2678,19 +2686,19 @@ extern "C" REX_FUNC(sub_82091D48) {
 // --- The request and message vectors ---
 
 // Vector::InsertN: r4 where, r5 the count, r6 the value's address.
-extern "C" REX_FUNC(sub_82092A08) {  // RequestVector::InsertN
+extern "C" GUEST_FUNC(sub_82092A08) {  // RequestVector::InsertN
   SBX_FRAMEWORK_FALLBACK(sub_82092A08)
   InsertN(g, At<RequestVector>(ctx.r3.u32), Element(ctx.r4), ctx.r5.u32, *At<Request>(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_82093EE0) {  // MessageVector::InsertN
+extern "C" GUEST_FUNC(sub_82093EE0) {  // MessageVector::InsertN
   SBX_FRAMEWORK_FALLBACK(sub_82093EE0)
   InsertN(g, At<MessageVector>(ctx.r3.u32), Element(ctx.r4), ctx.r5.u32, *At<u32_be>(ctx.r6.u32));
 }
 
 // Vector::Insert: r3 the result, r4 the vector, r5 where, r6 the value's
 // address.
-extern "C" REX_FUNC(sub_82092F30) {  // RequestVector::Insert
+extern "C" GUEST_FUNC(sub_82092F30) {  // RequestVector::Insert
   SBX_FRAMEWORK_FALLBACK(sub_82092F30)
   const uint32_t result = ctx.r3.u32;
   *At<VectorIterator<Request>>(result) =
@@ -2698,7 +2706,7 @@ extern "C" REX_FUNC(sub_82092F30) {  // RequestVector::Insert
   ctx.r3.u64 = result;
 }
 
-extern "C" REX_FUNC(sub_82094728) {  // MessageVector::Insert
+extern "C" GUEST_FUNC(sub_82094728) {  // MessageVector::Insert
   SBX_FRAMEWORK_FALLBACK(sub_82094728)
   const uint32_t result = ctx.r3.u32;
   *At<VectorIterator<u32_be>>(result) =
@@ -2707,53 +2715,52 @@ extern "C" REX_FUNC(sub_82094728) {  // MessageVector::Insert
 }
 
 // Vector::PushBack: r4 the value's address.
-extern "C" REX_FUNC(sub_820930D0) {  // RequestVector::PushBack
+extern "C" GUEST_FUNC(sub_820930D0) {  // RequestVector::PushBack
   SBX_FRAMEWORK_FALLBACK(sub_820930D0)
   PushBack(g, At<RequestVector>(ctx.r3.u32), *At<Request>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82094B08) {  // MessageVector::PushBack
+extern "C" GUEST_FUNC(sub_82094B08) {  // MessageVector::PushBack
   SBX_FRAMEWORK_FALLBACK(sub_82094B08)
   PushBack(g, At<MessageVector>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32));
 }
 
 // Vector::Erase: r3 the result, r4 the vector, r5 / r6 the range.
-extern "C" REX_FUNC(sub_82093D70) {  // RequestVector::Erase
+extern "C" GUEST_FUNC(sub_82093D70) {  // RequestVector::Erase
   SBX_FRAMEWORK_FALLBACK(sub_82093D70)
   Erase(At<RequestVector>(ctx.r4.u32), Element(ctx.r5), Element(ctx.r6));
   *At<guest::be<uint64_t>>(ctx.r3.u32) = ctx.r5.u64;
 }
 
-extern "C" REX_FUNC(sub_82093CE8) {  // MessageVector::Erase
+extern "C" GUEST_FUNC(sub_82093CE8) {  // MessageVector::Erase
   SBX_FRAMEWORK_FALLBACK(sub_82093CE8)
   Erase(At<MessageVector>(ctx.r4.u32), Element(ctx.r5), Element(ctx.r6));
   *At<guest::be<uint64_t>>(ctx.r3.u32) = ctx.r5.u64;
 }
 
 // Vector::Clear
-extern "C" REX_FUNC(sub_82093E78) {  // RequestVector::Clear
+extern "C" GUEST_FUNC(sub_82093E78) {  // RequestVector::Clear
   SBX_FRAMEWORK_FALLBACK(sub_82093E78)
   Clear(At<RequestVector>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82093E10) {  // MessageVector::Clear
+extern "C" GUEST_FUNC(sub_82093E10) {  // MessageVector::Clear
   SBX_FRAMEWORK_FALLBACK(sub_82093E10)
   Clear(At<MessageVector>(ctx.r3.u32));
 }
 
 // MessageVector::Allocate: r3 the count.
-extern "C" REX_FUNC(sub_82118650) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82118650(ctx, base);
-    return;
-  }
+uint32_t game::app::AllocateMessageWords(Guest& g,
+                                         uint32_t count) { return AllocateMessages(g, count); }
+
+extern "C" GUEST_FUNC(sub_82118650) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  ctx.r3.u64 = AllocateMessages(g, ctx.r3.u32);
+  ctx.r3.u64 = game::app::AllocateMessageWords(g, ctx.r3.u32);
 }
 
 // RunLoop::~RunLoop
-extern "C" REX_FUNC(sub_8209A870) {
+extern "C" GUEST_FUNC(sub_8209A870) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A870)
   DestroyRunLoop(g, At<RunLoop>(ctx.r3.u32));
 }
@@ -2854,7 +2861,7 @@ void DestroyDebugText(Guest& g, DebugText* text) {
   DebugFontDeleteTexture(g);
   *At<u32_be>(kDebugTextInstance) = 0;
   if (text->font_block != 0) {
-    g.Call(sub_8258C940, uint32_t(text->font_block));  // free
+    game::memory::OperatorDeleteArray(g, uint32_t(text->font_block));  // free
     text->font_block = 0;
   }
   text->call.vtable = Delegate::kBaseVtable;
@@ -2883,8 +2890,8 @@ void PrintDebugText(Guest& g, DebugText* text, uint32_t format, uint32_t argumen
       g.CallVirtual(At<void>(g.CallVirtual(interface, kGetServiceSlot)), kTargetSlot);
   const uint32_t buffer = frame.Local(kBufferOffset);
   *At<u32_be>(frame.Local(80)) = arguments;  // The va_list.
-  g.Call(sub_8258C930, buffer, format, arguments);  // vsprintf
-  g.Call(sub_82571F28, output, target, buffer);  // Writes it out.
+  game::crt::FormatToBuffer(g, buffer, format, arguments);  // vsprintf
+  game::app::DebugFontPrint(g, output, target, buffer);  // Writes it out.
 }
 
 // --- The frame start ---
@@ -2909,10 +2916,10 @@ void FrameStartOnEvent(Guest& g, RunLoop* loop, const u32_be* event) {
 void DestroyJobQueue(Guest& g, JobQueue* queue) {
   constexpr uint32_t kBaseVtable = 0x82000AC0;
   queue->vtable = JobQueue::kVtable;
-  g.Call(sub_82118900, &queue->jobs);  // List::Clear
+  game::ListClear(g, &queue->jobs);  // List::Clear
   OperatorDelete(g, queue->jobs.head.address);
   queue->jobs.head = nullptr;
-  g.Call(sub_821611F0, queue->critical_section);  // CriticalSection::~CriticalSection
+  game::crt::EmptyFunction();  // CriticalSection::~CriticalSection
   game::EventClose(g, &queue->event);
   queue->vtable = kBaseVtable;
 }
@@ -2921,19 +2928,21 @@ void DestroyJobQueue(Guest& g, JobQueue* queue) {
 uint32_t PopJob(Guest& g, JobQueue* queue) {
   guest::StackFrame frame(g.ctx, 128);
   void* section = queue->critical_section;
-  g.Call(sub_82574178, section);  // EnterCriticalSection
+  game::CriticalSectionEnter(g, AddressOf(section));  // EnterCriticalSection
   while (queue->jobs.size == 0) {
-    g.Call(sub_8258C4A8, section);  // LeaveCriticalSection
+    game::kernel::LeaveCriticalSection(g, AddressOf(section));  // LeaveCriticalSection
     u32_be* timeout = At<u32_be>(frame.Local(80));
     *timeout = 0xFFFFFFFFu;
     game::EventWait(g, &queue->event, timeout);  // forever
-    g.Call(sub_82574178, section);
+    game::CriticalSectionEnter(g, AddressOf(section));
   }
   game::PtrListNode* first = queue->jobs.head->next;
   const uint32_t job = first->value;
-  const uint64_t where = uint64_t(AddressOf(&queue->jobs)) << 32 | AddressOf(first);
-  g.Call(sub_82118970, frame.Local(80), &queue->jobs, where);  // PtrList::Erase
-  g.Call(sub_8258C4A8, section);
+  PtrListIterator where;
+  where.list = &queue->jobs;
+  where.node = first;
+  game::PtrListErase(g, At<PtrListIterator>(frame.Local(80)), &queue->jobs, where);  // PtrList::Erase
+  game::kernel::LeaveCriticalSection(g, AddressOf(section));
   return job;
 }
 
@@ -2944,7 +2953,7 @@ bool RemoveQueuedJob(Guest& g, JobQueue* queue, const u32_be* job) {
   constexpr uint32_t kLock = 80;
   constexpr uint32_t kEraseResult = 96;
   guest::StackFrame frame(g.ctx, 128);
-  g.Call(sub_82574180, frame.Local(kLock), queue->critical_section);  // ScopedLock::ScopedLock
+  game::ScopedLockConstruct(g, At<game::ScopedLock>(frame.Local(kLock)), AddressOf(queue->critical_section));  // ScopedLock::ScopedLock
   PtrList* jobs = &queue->jobs;
   PtrListNode* first = jobs->head->next;
   if (first != jobs->head.get()) {
@@ -2955,7 +2964,7 @@ bool RemoveQueuedJob(Guest& g, JobQueue* queue, const u32_be* job) {
   if (found) {
     EraseListNode(g, frame.Local(kEraseResult), jobs, first);
   }
-  g.Call(sub_825741B8, frame.Local(kLock));  // ScopedLock::~ScopedLock
+  game::ScopedLockDestruct(g, At<game::ScopedLock>(frame.Local(kLock)));  // ScopedLock::~ScopedLock
   return found;
 }
 
@@ -2983,9 +2992,8 @@ void RemoveJobsIf(Guest& g, JobQueue* queue, uint32_t predicate) {
   guest::StackFrame frame(g.ctx, 144);
   const uint32_t lock = frame.Local(80);
   const uint32_t result = frame.Local(96);
-  g.Call(sub_82574180, lock, queue->critical_section);  // ScopedLock::ScopedLock
+  game::ScopedLockConstruct(g, At<game::ScopedLock>(lock), AddressOf(queue->critical_section));  // ScopedLock::ScopedLock
   game::PtrList* jobs = &queue->jobs;
-  const uint64_t list_word = uint64_t(AddressOf(jobs)) << 32;
   if (predicate == 0) {
     PtrListIterator first;
     first.list = jobs;
@@ -2998,14 +3006,17 @@ void RemoveJobsIf(Guest& g, JobQueue* queue, uint32_t predicate) {
     game::PtrListNode* node = jobs->head->next;
     while (node != jobs->head.get()) {
       if ((g.CallAddress(predicate, &node->value) & 0xFF) != 0) {
-        g.Call(sub_82118970, result, jobs, list_word | AddressOf(node));  // PtrList::Erase
+        PtrListIterator where;
+        where.list = jobs;
+        where.node = node;
+        game::PtrListErase(g, At<PtrListIterator>(result), jobs, where);  // PtrList::Erase
         node = At<game::PtrListIterator>(result)->node;
       } else {
         node = node->next;
       }
     }
   }
-  g.Call(sub_825741B8, lock);  // ScopedLock::~ScopedLock
+  game::ScopedLockDestruct(g, At<game::ScopedLock>(lock));  // ScopedLock::~ScopedLock
 }
 
 // std::find over a PtrList range: the first node from `first` to `last`
@@ -3110,7 +3121,7 @@ void SendEvent(Guest& g, RunLoop* loop, const u32_be* event) {
 
 // The base classes' deleting destructors: r4 the flags; return r3.
 #define SBX_FRAMEWORK_DELETE_WITH_VTABLE(name, vtable)                     \
-  extern "C" REX_FUNC(name) {                                              \
+  extern "C" GUEST_FUNC(name) {                                            \
     SBX_FRAMEWORK_FALLBACK(name)                                           \
     ctx.r3.u64 = DeleteWithVtable(g, ctx.r3.u32, vtable, ctx.r4.u32);      \
   }
@@ -3149,13 +3160,13 @@ SBX_FRAMEWORK_THUNK(sub_820909D0, 12, 80)
 
 // Framework::~Framework, and its deleting destructor (slot 0) with the
 // interfaces' thunks: r3 `adjust` bytes into the framework, r4 the flags.
-extern "C" REX_FUNC(sub_820906C0) {
+extern "C" GUEST_FUNC(sub_820906C0) {
   SBX_FRAMEWORK_FALLBACK(sub_820906C0)
   DestroyFramework(At<Framework>(ctx.r3.u32));
 }
 
 #define SBX_FRAMEWORK_DELETE(name, adjust)                                              \
-  extern "C" REX_FUNC(name) {                                                           \
+  extern "C" GUEST_FUNC(name) {                                                         \
     SBX_FRAMEWORK_FALLBACK(name)                                                        \
     ctx.r3.u64 = DeleteFramework(g, At<Framework>(ctx.r3.u32 - (adjust)), ctx.r4.u32);  \
   }
@@ -3180,19 +3191,19 @@ SBX_FRAMEWORK_DELETE(sub_82090970, 60)
 #undef SBX_FRAMEWORK_DELETE
 
 // Framework::ShutDown (slot 3): r4 the run loop, unused.
-extern "C" REX_FUNC(sub_820909E0) {
+extern "C" GUEST_FUNC(sub_820909E0) {
   SBX_FRAMEWORK_FALLBACK(sub_820909E0)
   ShutDownFramework(g, At<Framework>(ctx.r3.u32));
 }
 
 // Releases the frame start in the slot at r3.
-extern "C" REX_FUNC(sub_820904B0) {
+extern "C" GUEST_FUNC(sub_820904B0) {
   SBX_FRAMEWORK_FALLBACK(sub_820904B0)
   ReleaseFrameStart(g, At<u32_be>(ctx.r3.u32));
 }
 
 // MemberDelegate::Clone (slot 2)
-extern "C" REX_FUNC(sub_82090AD8) {
+extern "C" GUEST_FUNC(sub_82090AD8) {
   SBX_FRAMEWORK_FALLBACK(sub_82090AD8)
   ctx.r3.u64 = CloneMemberDelegate(g, At<MemberDelegate>(ctx.r3.u32));
 }
@@ -3200,7 +3211,7 @@ extern "C" REX_FUNC(sub_82090AD8) {
 // DebugText::Print (slot 1): r4 the format, r5 to r10 the first arguments.
 // They're stored in the caller's argument area as the original does, and
 // the rest follow them there.
-extern "C" REX_FUNC(sub_82091058) {
+extern "C" GUEST_FUNC(sub_82091058) {
   SBX_FRAMEWORK_FALLBACK(sub_82091058)
   const uint32_t arguments = ctx.r1.u32 + 32;
   const PPCRegister* registers[] = {&ctx.r5, &ctx.r6, &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
@@ -3211,12 +3222,12 @@ extern "C" REX_FUNC(sub_82091058) {
 }
 
 // DebugText::~DebugText, and its deleting destructor (slot 0).
-extern "C" REX_FUNC(sub_82091140) {
+extern "C" GUEST_FUNC(sub_82091140) {
   SBX_FRAMEWORK_FALLBACK(sub_82091140)
   DestroyDebugText(g, At<DebugText>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820911E0) {
+extern "C" GUEST_FUNC(sub_820911E0) {
   SBX_FRAMEWORK_FALLBACK(sub_820911E0)
   const uint32_t text = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3228,18 +3239,18 @@ extern "C" REX_FUNC(sub_820911E0) {
 }
 
 // FrameStart::OnEvent (slot 1): r4 the run loop, r5 the event's address.
-extern "C" REX_FUNC(sub_82093578) {
+extern "C" GUEST_FUNC(sub_82093578) {
   SBX_FRAMEWORK_FALLBACK(sub_82093578)
   FrameStartOnEvent(g, At<RunLoop>(ctx.r4.u32), At<u32_be>(ctx.r5.u32));
 }
 
 // JobQueue::~JobQueue, and its deleting destructor (slot 0).
-extern "C" REX_FUNC(sub_820952F8) {
+extern "C" GUEST_FUNC(sub_820952F8) {
   SBX_FRAMEWORK_FALLBACK(sub_820952F8)
   DestroyJobQueue(g, At<JobQueue>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82095370) {
+extern "C" GUEST_FUNC(sub_82095370) {
   SBX_FRAMEWORK_FALLBACK(sub_82095370)
   const uint32_t queue = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3251,13 +3262,13 @@ extern "C" REX_FUNC(sub_82095370) {
 }
 
 // JobQueue::Pop (slot 2)
-extern "C" REX_FUNC(sub_820953C0) {
+extern "C" GUEST_FUNC(sub_820953C0) {
   SBX_FRAMEWORK_FALLBACK(sub_820953C0)
   ctx.r3.u64 = PopJob(g, At<JobQueue>(ctx.r3.u32));
 }
 
 // WorkerPool::Cancel: r3 the pool's interface (+8), r4 the job.
-extern "C" REX_FUNC(sub_82095A08) {
+extern "C" GUEST_FUNC(sub_82095A08) {
   SBX_FRAMEWORK_FALLBACK(sub_82095A08)
   constexpr uint32_t kInterfaceOffset = 8;
   constexpr uint32_t kJobWord = 28;  // r4's word in the caller's argument area.
@@ -3265,14 +3276,14 @@ extern "C" REX_FUNC(sub_82095A08) {
 }
 
 // JobQueue::RemoveIf: r3 the queue, r4 the predicate (0: all).
-extern "C" REX_FUNC(sub_82095A98) {
+extern "C" GUEST_FUNC(sub_82095A98) {
   SBX_FRAMEWORK_FALLBACK(sub_82095A98)
   RemoveJobsIf(g, At<JobQueue>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // std::find over the jobs: r3 the result, r4 and r5 the range (list in the
 // high word, node in the low), r6 the value's address.
-extern "C" REX_FUNC(sub_82095C18) {
+extern "C" GUEST_FUNC(sub_82095C18) {
   SBX_FRAMEWORK_FALLBACK(sub_82095C18)
   game::PtrListIterator* result = At<game::PtrListIterator>(ctx.r3.u32);
   game::PtrListNode* found = FindJob(At<game::PtrListNode>(Element(ctx.r4)),
@@ -3285,7 +3296,7 @@ extern "C" REX_FUNC(sub_82095C18) {
 
 // HandlerMap::Erase(first, last): r3 the result, r4 the map, r5 and r6 the
 // range (map in the high word, node in the low).
-extern "C" REX_FUNC(sub_82092780) {
+extern "C" GUEST_FUNC(sub_82092780) {
   SBX_FRAMEWORK_FALLBACK(sub_82092780)
   HandlerMapIterator* result = At<HandlerMapIterator>(ctx.r3.u32);
   HandlerMapIterator first;
@@ -3299,19 +3310,19 @@ extern "C" REX_FUNC(sub_82092780) {
 }
 
 // HandlerMap::~HandlerMap
-extern "C" REX_FUNC(sub_82092998) {
+extern "C" GUEST_FUNC(sub_82092998) {
   SBX_FRAMEWORK_FALLBACK(sub_82092998)
   game::app::HandlerMapDestroy(g, At<HandlerMap>(ctx.r3.u32));
 }
 
 // HandlerMap::Clear
-extern "C" REX_FUNC(sub_8209A3A8) {
+extern "C" GUEST_FUNC(sub_8209A3A8) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A3A8)
   ClearMap(g, At<HandlerMap>(ctx.r3.u32));
 }
 
 // HandlerMap::LowerBound: r3 the result, r4 the map, r5 the key's address.
-extern "C" REX_FUNC(sub_8209A598) {
+extern "C" GUEST_FUNC(sub_8209A598) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A598)
   HandlerMapIterator* result = At<HandlerMapIterator>(ctx.r3.u32);
   *result = LowerBound(g, At<HandlerMap>(ctx.r4.u32), At<u32_be>(ctx.r5.u32));
@@ -3320,20 +3331,20 @@ extern "C" REX_FUNC(sub_8209A598) {
 
 // RunLoop::OnListener: the functor SendEvent's for_each calls, r4 the key
 // and the listener's delegate.
-extern "C" REX_FUNC(sub_8209A200) {
+extern "C" GUEST_FUNC(sub_8209A200) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A200)
   RunLoop* loop = At<RunLoop>(ctx.r3.u32);
   g.CallVirtual(At<void>(Element(ctx.r4)), Delegate::kInvokeSlot, loop, &loop->unknown_44);
 }
 
 // RunLoop::SendEvent (slot 7): r4 the event's address.
-extern "C" REX_FUNC(sub_8209A650) {
+extern "C" GUEST_FUNC(sub_8209A650) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A650)
   SendEvent(g, At<RunLoop>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
 // RunLoop's deleting destructor (slot 0).
-extern "C" REX_FUNC(sub_8209AB28) {
+extern "C" GUEST_FUNC(sub_8209AB28) {
   SBX_FRAMEWORK_FALLBACK(sub_8209AB28)
   const uint32_t loop = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -3346,12 +3357,12 @@ extern "C" REX_FUNC(sub_8209AB28) {
 
 // RunLoop::RemoveTickHandler (slot 4) and RemoveListener (slot 3): r4 the
 // key's address.
-extern "C" REX_FUNC(sub_8209ABD8) {
+extern "C" GUEST_FUNC(sub_8209ABD8) {
   SBX_FRAMEWORK_FALLBACK(sub_8209ABD8)
   QueueRemove(g, At<RunLoop>(ctx.r3.u32), 1, At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8209AC78) {
+extern "C" GUEST_FUNC(sub_8209AC78) {
   SBX_FRAMEWORK_FALLBACK(sub_8209AC78)
   QueueRemove(g, At<RunLoop>(ctx.r3.u32), 3, At<u32_be>(ctx.r4.u32));
 }
@@ -3373,8 +3384,10 @@ void* DoneLock(WorkerPool* pool) { return pool->critical_sections[1]; }
 game::GameEvent* PendingEvent(WorkerPool* pool) { return &pool->events[0]; }
 game::GameEvent* DoneEvent(WorkerPool* pool) { return &pool->events[1]; }
 
-void EnterLock(Guest& g, void* section) { g.Call(sub_82574178, section); }  // EnterCriticalSection
-void LeaveLock(Guest& g, void* section) { g.Call(sub_8258C4A8, section); }  // LeaveCriticalSection
+void EnterLock(Guest& g, void* section) { game::CriticalSectionEnter(g, AddressOf(section)); }  // EnterCriticalSection
+void LeaveLock(Guest& g, void* section) {
+  game::kernel::LeaveCriticalSection(g, AddressOf(section));
+}  // LeaveCriticalSection
 void SignalEvent(Guest& g, game::GameEvent* event) { game::EventSignal(g, event); }
 
 int32_t WorkerPoolMode() { return int32_t(uint32_t(*At<u32_be>(kWorkerPoolMode))); }
@@ -3658,14 +3671,14 @@ void DestroyWorkerPool(Guest& g, WorkerPool* pool) {
     game::ThreadDestroy(&pool->threads[i]);
   }
   for (int i = 1; i >= 0; i--) {
-    g.Call(sub_821611F0, pool->critical_sections[i]);  // CriticalSection::~CriticalSection
+    game::crt::EmptyFunction();  // CriticalSection::~CriticalSection
   }
   for (int i = 1; i >= 0; i--) {
     game::EventClose(g, &pool->events[i]);
   }
   for (int i = 1; i >= 0; i--) {
     PtrList& list = pool->lists[i];
-    g.Call(sub_82118900, &list);  // PtrList::Clear
+    game::ListClear(g, &list);  // PtrList::Clear
     OperatorDelete(g, list.head.address);
     list.head = nullptr;
   }
@@ -3679,101 +3692,108 @@ void DestroyWorkerPool(Guest& g, WorkerPool* pool) {
 }  // namespace
 
 // The release helpers: r3 the slot.
-extern "C" REX_FUNC(sub_82090410) {
-  SBX_FRAMEWORK_FALLBACK(sub_82090410)
-  DeleteAndClear(g, At<u32_be>(ctx.r3.u32));
+void game::app::DeleteAndClearSlot(Guest& g, u32_be* slot) { DeleteAndClear(g, slot); }
+void game::app::DeleteGraphicsAndClearSlot(Guest& g, u32_be* slot) {
+  DeleteAndClear(g, slot, kGraphicsDeleteSlot);
 }
 
-extern "C" REX_FUNC(sub_82090460) {
+extern "C" GUEST_FUNC(sub_82090410) {
+  SBX_FRAMEWORK_FALLBACK(sub_82090410)
+  game::app::DeleteAndClearSlot(g, At<u32_be>(ctx.r3.u32));
+}
+
+extern "C" GUEST_FUNC(sub_82090460) {
   SBX_FRAMEWORK_FALLBACK(sub_82090460)
-  DeleteAndClear(g, At<u32_be>(ctx.r3.u32), kGraphicsDeleteSlot);
+  game::app::DeleteGraphicsAndClearSlot(g, At<u32_be>(ctx.r3.u32));
 }
 
 // PoolJob::IsSkipped (slot 6), and the second interface's thunk.
-extern "C" REX_FUNC(sub_82090DF8) {
+extern "C" GUEST_FUNC(sub_82090DF8) {
   SBX_FRAMEWORK_FALLBACK(sub_82090DF8)
   ctx.r3.u64 = At<PoolJob>(ctx.r3.u32)->unknown_16;
 }
 
-extern "C" REX_FUNC(sub_82090F08) {
+extern "C" GUEST_FUNC(sub_82090F08) {
   SBX_FRAMEWORK_FALLBACK(sub_82090F08)
   ctx.r3.u64 = At<PoolJob>(ctx.r3.u32 - 4)->unknown_16;
 }
 
 // PoolJob::Posted (slot 1): r4 the owner, r5 the wait flag.
-extern "C" REX_FUNC(sub_82090F10) {
+extern "C" GUEST_FUNC(sub_82090F10) {
   SBX_FRAMEWORK_FALLBACK(sub_82090F10)
   JobPosted(At<PoolJob>(ctx.r3.u32), ctx.r4.u32, uint8_t(ctx.r5.u32));
 }
 
 // PoolJob::Started (slot 2): r4 the worker.
-extern "C" REX_FUNC(sub_82090F28) {
+extern "C" GUEST_FUNC(sub_82090F28) {
   SBX_FRAMEWORK_FALLBACK(sub_82090F28)
   JobStarted(At<PoolJob>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PoolJob::Finished (slot 3)
-extern "C" REX_FUNC(sub_82090F38) {
+extern "C" GUEST_FUNC(sub_82090F38) {
   SBX_FRAMEWORK_FALLBACK(sub_82090F38)
   At<PoolJob>(ctx.r3.u32)->state = 3;
 }
 
 // PoolJob::Skip (slot 4)
-extern "C" REX_FUNC(sub_82090F48) {
+extern "C" GUEST_FUNC(sub_82090F48) {
   SBX_FRAMEWORK_FALLBACK(sub_82090F48)
   At<PoolJob>(ctx.r3.u32)->unknown_16 = 1;
 }
 
 // PoolJob::Run (slot 5)
-extern "C" REX_FUNC(sub_82090F58) {
+extern "C" GUEST_FUNC(sub_82090F58) {
   SBX_FRAMEWORK_FALLBACK(sub_82090F58)
   RunJob(g, At<PoolJob>(ctx.r3.u32));
 }
 
 // DelegateJob::Call (slot 7): the delegate's Invoke, r4 passed on.
-extern "C" REX_FUNC(sub_8209DEB8) {
+extern "C" GUEST_FUNC(sub_8209DEB8) {
   SBX_FRAMEWORK_FALLBACK(sub_8209DEB8)
   g.CallVirtual(&At<DelegateJob>(ctx.r3.u32)->call, Delegate::kInvokeSlot, ctx.r4.u32);
 }
 
 // Job::Wait: r3 the job.
-extern "C" REX_FUNC(sub_82095138) {
+void game::app::WaitForJob(Guest& g, PoolJob* job) { JobWait(g, job); }
+
+extern "C" GUEST_FUNC(sub_82095138) {
   SBX_FRAMEWORK_FALLBACK(sub_82095138)
-  JobWait(g, At<PoolJob>(ctx.r3.u32));
+  game::app::WaitForJob(g, At<PoolJob>(ctx.r3.u32));
 }
 
 // The deleting destructors (r4 the flags; return the object): the job
 // interface's (slot 0 of 0x82000EB0), the pool job's without a payload (with
 // its second interface's thunk, r3 at +4), DelegateJob's (likewise).
-extern "C" REX_FUNC(sub_82095190) {
+extern "C" GUEST_FUNC(sub_82095190) {
   SBX_FRAMEWORK_FALLBACK(sub_82095190)
   const uint32_t job = ctx.r3.u32;
   *At<u32_be>(job) = kJobBaseVtable;
   ctx.r3.u64 = DeleteIfFlagged(g, job, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82090EA8) {
+extern "C" GUEST_FUNC(sub_82090EA8) {
   SBX_FRAMEWORK_FALLBACK(sub_82090EA8)
   const uint32_t job = ctx.r3.u32;
   DestroyJob(At<PoolJob>(job));
   ctx.r3.u64 = DeleteIfFlagged(g, job, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82090EA0) {
+extern "C" GUEST_FUNC(sub_82090EA0) {
   SBX_FRAMEWORK_FALLBACK(sub_82090EA0)
   const uint32_t job = ctx.r3.u32 - 4;
   DestroyJob(At<PoolJob>(job));
   ctx.r3.u64 = DeleteIfFlagged(g, job, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820AC998) {
+extern "C" GUEST_FUNC(sub_820AC998) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC998)
   const uint32_t job = ctx.r3.u32;
   DestroyDelegateJob(At<DelegateJob>(job));
   ctx.r3.u64 = DeleteIfFlagged(g, job, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820AC990) {
+extern "C" GUEST_FUNC(sub_820AC990) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC990)
   const uint32_t job = ctx.r3.u32 - 4;
   DestroyDelegateJob(At<DelegateJob>(job));
@@ -3781,13 +3801,13 @@ extern "C" REX_FUNC(sub_820AC990) {
 }
 
 // JobQueue::Push (slot 1): r4 the job's address.
-extern "C" REX_FUNC(sub_82095EB8) {
+extern "C" GUEST_FUNC(sub_82095EB8) {
   SBX_FRAMEWORK_FALLBACK(sub_82095EB8)
   PushJob(g, At<JobQueue>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
 
 // JobQueue::Remove: r4 the job's address; returns whether it was queued.
-extern "C" REX_FUNC(sub_82095838) {
+extern "C" GUEST_FUNC(sub_82095838) {
   SBX_FRAMEWORK_FALLBACK(sub_82095838)
   ctx.r3.u64 = RemoveQueuedJob(g, At<JobQueue>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
@@ -3795,7 +3815,7 @@ extern "C" REX_FUNC(sub_82095838) {
 // The queue's search for Remove (std::find, with the original's loop that
 // doesn't step on): r3 the result, r4 and r5 the range (list in the high
 // word, node in the low), r6 the value's address.
-extern "C" REX_FUNC(sub_820957B8) {
+extern "C" GUEST_FUNC(sub_820957B8) {
   SBX_FRAMEWORK_FALLBACK(sub_820957B8)
   PtrListNode* first = At<PtrListNode>(Element(ctx.r4));
   PtrListNode* last = At<PtrListNode>(Element(ctx.r5));
@@ -3808,7 +3828,7 @@ extern "C" REX_FUNC(sub_820957B8) {
 }
 
 // PtrList::Erase(first, last): r3 the result, r4 the list, r5 and r6 the range.
-extern "C" REX_FUNC(sub_82095910) {
+extern "C" GUEST_FUNC(sub_82095910) {
   SBX_FRAMEWORK_FALLBACK(sub_82095910)
   PtrListIterator* result = At<PtrListIterator>(ctx.r3.u32);
   PtrListIterator first;
@@ -3823,7 +3843,7 @@ extern "C" REX_FUNC(sub_82095910) {
 
 // std::for_each over a job list: r3 the result (the function), r4 and r5 the
 // range, r6 the function.
-extern "C" REX_FUNC(sub_82095C90) {
+extern "C" GUEST_FUNC(sub_82095C90) {
   SBX_FRAMEWORK_FALLBACK(sub_82095C90)
   const uint32_t result = ctx.r3.u32;
   const uint32_t function = ctx.r6.u32;
@@ -3833,14 +3853,14 @@ extern "C" REX_FUNC(sub_82095C90) {
 }
 
 // The pool's skip-all predicate: r3 the job's address.
-extern "C" REX_FUNC(sub_820951D8) {
+extern "C" GUEST_FUNC(sub_820951D8) {
   SBX_FRAMEWORK_FALLBACK(sub_820951D8)
   ctx.r3.u64 = SkipQueuedJob(g, At<u32_be>(ctx.r3.u32));
 }
 
 // Calls r3's virtual 4 (the job delegate's target for pool tasks; the
 // skip-all's function).
-extern "C" REX_FUNC(sub_82095798) {
+extern "C" GUEST_FUNC(sub_82095798) {
   SBX_FRAMEWORK_FALLBACK(sub_82095798)
   constexpr uint32_t kSlot = 4;
   g.CallVirtual(At<void>(ctx.r3.u32), kSlot);
@@ -3848,34 +3868,34 @@ extern "C" REX_FUNC(sub_82095798) {
 
 // WorkerPool's interface (r3 the pool + 8): Post (slot 1: r4 the job, r5 the
 // wait flag), SkipAll (2), IsBusy (4), ResetLoad (5), LoadPerThread (6).
-extern "C" REX_FUNC(sub_82095F10) {
+extern "C" GUEST_FUNC(sub_82095F10) {
   SBX_FRAMEWORK_FALLBACK(sub_82095F10)
   constexpr uint32_t kJobWord = 28;  // r4's word in the caller's argument area.
   PostJob(g, At<WorkerPool>(ctx.r3.u32 - 8), ctx.r4.u32, ctx.r5.u32, ctx.r1.u32 + kJobWord);
 }
 
-extern "C" REX_FUNC(sub_82095DF0) {
+extern "C" GUEST_FUNC(sub_82095DF0) {
   SBX_FRAMEWORK_FALLBACK(sub_82095DF0)
   SkipAllJobs(g, At<WorkerPool>(ctx.r3.u32 - 8));
 }
 
-extern "C" REX_FUNC(sub_820956F8) {
+extern "C" GUEST_FUNC(sub_820956F8) {
   SBX_FRAMEWORK_FALLBACK(sub_820956F8)
   ctx.r3.u64 = PoolIsBusy(At<WorkerPool>(ctx.r3.u32 - 8));
 }
 
-extern "C" REX_FUNC(sub_82095718) {
+extern "C" GUEST_FUNC(sub_82095718) {
   SBX_FRAMEWORK_FALLBACK(sub_82095718)
   ResetPoolLoad(g, At<WorkerPool>(ctx.r3.u32 - 8));
 }
 
-extern "C" REX_FUNC(sub_82095768) {
+extern "C" GUEST_FUNC(sub_82095768) {
   SBX_FRAMEWORK_FALLBACK(sub_82095768)
   ctx.f1.f64 = double(PoolLoadPerThread(At<WorkerPool>(ctx.r3.u32 - 8)));
 }
 
 // WorkerPool::WaitForJob (owner slot 1, r3 the pool + 4): r4 the job.
-extern "C" REX_FUNC(sub_82095CF0) {
+extern "C" GUEST_FUNC(sub_82095CF0) {
   SBX_FRAMEWORK_FALLBACK(sub_82095CF0)
   constexpr uint32_t kJobWord = 28;  // r4's word in the caller's argument area.
   WaitForJob(g, At<WorkerPool>(ctx.r3.u32 - kPoolOwnerOffset), ctx.r4.u32,
@@ -3883,26 +3903,26 @@ extern "C" REX_FUNC(sub_82095CF0) {
 }
 
 // WorkerPool::OnMessage: r3 the pool, r4 the run loop, r5 the message's address.
-extern "C" REX_FUNC(sub_82095210) {
+extern "C" GUEST_FUNC(sub_82095210) {
   SBX_FRAMEWORK_FALLBACK(sub_82095210)
   PoolOnMessage(g, At<WorkerPool>(ctx.r3.u32), At<RunLoop>(ctx.r4.u32), At<u32_be>(ctx.r5.u32));
 }
 
 // WorkerPool's own job: r3 the pool.
-extern "C" REX_FUNC(sub_820952A8) {
+extern "C" GUEST_FUNC(sub_820952A8) {
   SBX_FRAMEWORK_FALLBACK(sub_820952A8)
   PoolRunJob(g, At<WorkerPool>(ctx.r3.u32));
 }
 
 // WorkerPool::~WorkerPool, and its deleting destructor (slot 0) with the
 // thunks of its +4 and +8 interfaces.
-extern "C" REX_FUNC(sub_820962E0) {
+extern "C" GUEST_FUNC(sub_820962E0) {
   SBX_FRAMEWORK_FALLBACK(sub_820962E0)
   DestroyWorkerPool(g, At<WorkerPool>(ctx.r3.u32));
 }
 
 #define SBX_FRAMEWORK_DELETE_POOL(name, adjust)                       \
-  extern "C" REX_FUNC(name) {                                         \
+  extern "C" GUEST_FUNC(name) {                                       \
     SBX_FRAMEWORK_FALLBACK(name)                                      \
     const uint32_t pool = ctx.r3.u32 - (adjust);                      \
     const uint32_t flags = ctx.r4.u32;                                \
@@ -3933,26 +3953,26 @@ void LoadDebugFont(Guest& g, DebugText* text) {
   constexpr uint32_t kDebugOutputMode = 679;
   guest::StackFrame frame(g.ctx, 128);
   const uint32_t file = frame.Local(kFile);
-  g.Call(sub_820A69B8, file);  // GameFile::GameFile
+  game::GameFileConstruct(file);
   *At<uint8_t>(frame.Local(kOpenFlag)) = 0;
-  if (uint8_t(g.Call(sub_820A6A70, file, kFontPath, frame.Local(kOpenFlag))) != 0) {  // GameFile::OpenRead
-    const uint32_t size = g.Call(sub_822B8A88, file);  // File::Size
+  if (uint8_t(game::GameFileOpenRead(g, file, kFontPath, frame.Local(kOpenFlag))) != 0) {
+    const uint32_t size = game::library::WordAt12(file);  // File::Size
     text->font_size = size;
-    const uint32_t block = g.Call(sub_8258C0C0, size);  // operator new[]
+    const uint32_t block = game::memory::OperatorNewArray(g, size);  // operator new[]
     *At<u32_be>(frame.Local(kSize)) = text->font_size;
     text->font_block = block;
-    g.Call(sub_82572370, file, block, frame.Local(kSize));  // File::ReadAll
-    g.Call(sub_82572250, file);                             // File::Close
+    game::FileRead(g, file, block, At<u32_be>(frame.Local(kSize)));  // File::ReadAll
+    game::FileClose(g, file);
     DebugFontInit(g, text->font_block);
     TheDebugFont()->sort_key = kDebugOutputMode;
   }
-  g.Call(sub_820A69F8, file);  // GameFile::~GameFile
+  game::GameFileDestruct(file);  // GameFile::~GameFile
 }
 
 }  // namespace
 
 // DebugText's job: r3 the debug text.
-extern "C" REX_FUNC(sub_82090E00) {
+extern "C" GUEST_FUNC(sub_82090E00) {
   SBX_FRAMEWORK_FALLBACK(sub_82090E00)
   LoadDebugFont(g, At<DebugText>(ctx.r3.u32));
 }
@@ -4078,7 +4098,7 @@ void FrameDriverLoop(Guest& g, FrameDriver* driver) {
       *timeout = 0xFFFFFFFFu;
       game::EventWait(g, &driver->frame_event, timeout);  // forever
     }
-    g.Call(sub_82091FB0, driver);  // Renderer::DrawFrame (subtick wraps it)
+    subtick::DrawFrame(g, AddressOf(driver));  // Renderer::DrawFrame (subtick wraps it)
     game::EventSignal(g, &driver->done_event);
   }
 #ifdef SBX_RENDERER
@@ -4220,7 +4240,7 @@ uint32_t ConstructFrameDriver(Guest& g, uint32_t address, const ServiceSetUp* se
   driver->interface = set_up->interface;
   driver->running = 1;
   const uint32_t device = game::VideoOutputSetUpDisplay(g, &driver->device, kDisplayMode);
-  g.Call(sub_8229B410, device);  // ReleaseThreadOwnership
+  renderer::device::link::ReleaseThreadOwnership(device);  // ReleaseThreadOwnership
 
   // Each delegate's member pointer goes through the frame's processor word
   // and the one after it, as the original copies it.
@@ -4287,26 +4307,21 @@ void DestroyFrameDriver(Guest& g, FrameDriver* driver) {
 // A word's address 44 bytes into the object (identical code in several
 // vtables: the frame driver interface's slot 3 (its device), and two at
 // 0x8204AF64 and 0x8204AFB4).
-extern "C" REX_FUNC(sub_82091B50) {
+extern "C" GUEST_FUNC(sub_82091B50) {
   SBX_FRAMEWORK_FALLBACK(sub_82091B50)
   ctx.r3.u64 = ctx.r3.u32 + 44;
 }
 
 // FrameDriver::StartFrame: its frame event signaled. Tick replay then waits
 // for the next tick (subtick/frame_pacer.h).
-extern "C" REX_FUNC(sub_82091B58) {
-  REX_FUNC_PROLOGUE();
-  if (!SBX_GET(native_framework)) {
-    __imp__sub_82091B58(ctx, base);
-  } else {
-    guest::Guest g(ctx, base);
-    game::EventSignal(g, &At<FrameDriver>(ctx.r3.u32)->frame_event);
-  }
+extern "C" GUEST_FUNC(sub_82091B58) {
+  SBX_FRAMEWORK_FALLBACK(sub_82091B58)
+  game::EventSignal(g, &At<FrameDriver>(ctx.r3.u32)->frame_event);
   subtick::FramePacer_AfterFrameKick();
 }
 
 // FrameDriver::Present: the device wrapper's two calls.
-extern "C" REX_FUNC(sub_82091B60) {
+extern "C" GUEST_FUNC(sub_82091B60) {
   SBX_FRAMEWORK_FALLBACK(sub_82091B60)
   FrameDriver* driver = At<FrameDriver>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 96);
@@ -4316,67 +4331,57 @@ extern "C" REX_FUNC(sub_82091B60) {
 
 // FrameDriver::CallListener (the draw's functor): r4 the key and the
 // listener's delegate; Invoke with the interface and the frame.
-extern "C" REX_FUNC(sub_82091B98) {
+extern "C" GUEST_FUNC(sub_82091B98) {
   SBX_FRAMEWORK_FALLBACK(sub_82091B98)
   CallFrameListener(g, At<FrameDriver>(ctx.r3.u32), Element(ctx.r4));
 }
 
-// Renderer::DrawFrame and Renderer::WaitForFrame: r3 the frame driver. Called
-// from subtick's wrappers (src/subtick/renderer_hooks.cpp).
-void hooks::NativeFramework_DrawFrame(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82091FB0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  DrawFrame(g, At<FrameDriver>(ctx.r3.u32));
+// Renderer::DrawFrame and Renderer::WaitForFrame. Called from subtick's
+// wrappers (src/subtick/renderer_hooks.cpp).
+void game::app::RendererDrawFrame(Guest& g, uint32_t driver) {
+  DrawFrame(g, At<FrameDriver>(driver));
 }
 
-void hooks::NativeFramework_WaitForFrame(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82092E60(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  WaitForFrame(g, At<FrameDriver>(ctx.r3.u32));
+void game::app::RendererWaitForFrame(Guest& g, uint32_t driver) {
+  WaitForFrame(g, At<FrameDriver>(driver));
 }
 
 // The release's functor: r4 the key and the listener's delegate.
-extern "C" REX_FUNC(sub_82091C98) {
+extern "C" GUEST_FUNC(sub_82091C98) {
   SBX_FRAMEWORK_FALLBACK(sub_82091C98)
   DeleteListener(g, Element(ctx.r4));
 }
 
 // A frame driver tick handler: the device wrapper's begin, then the engine's
 // call with r5.
-extern "C" REX_FUNC(sub_82091CC0) {
+extern "C" GUEST_FUNC(sub_82091CC0) {
   SBX_FRAMEWORK_FALLBACK(sub_82091CC0)
   FrameDriver* driver = At<FrameDriver>(ctx.r3.u32);
   const uint32_t argument = ctx.r5.u32;
   guest::StackFrame frame(g.ctx, 96);
-  g.Call(sub_82573538, &driver->device);  // VideoOutput::ResolveFrontBuffer (wrapped)
-  g.Call(sub_8229CB08, argument);
+  renderer::ResolveFrontBuffer(g, guest::AddressOf(&driver->device));  // VideoOutput::ResolveFrontBuffer (wrapped)
+  renderer::device::link::FinishCommands(g, argument);
 }
 
-extern "C" REX_FUNC(sub_82091E80) {
+extern "C" GUEST_FUNC(sub_82091E80) {
   SBX_FRAMEWORK_FALLBACK(sub_82091E80)
   ReleaseListeners(g, At<FrameDriver>(ctx.r3.u32));
 }
 
 // FrameDriver::OnEvent: r4 the run loop, r5 the event's address.
-extern "C" REX_FUNC(sub_82091F18) {
+extern "C" GUEST_FUNC(sub_82091F18) {
   SBX_FRAMEWORK_FALLBACK(sub_82091F18)
   FrameDriverOnEvent(g, At<FrameDriver>(ctx.r3.u32), At<RunLoop>(ctx.r4.u32),
                      At<u32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82092050) {
+extern "C" GUEST_FUNC(sub_82092050) {
   SBX_FRAMEWORK_FALLBACK(sub_82092050)
   FrameDriverLoop(g, At<FrameDriver>(ctx.r3.u32));
 }
 
 // FrameDriver::ApplyRequest: r4 the type and key, r5's high word the delegate.
-extern "C" REX_FUNC(sub_82092D78) {
+extern "C" GUEST_FUNC(sub_82092D78) {
   SBX_FRAMEWORK_FALLBACK(sub_82092D78)
   ApplyFrameDriverRequest(g, At<FrameDriver>(ctx.r3.u32), uint32_t(ctx.r4.u64 >> 32),
                           Element(ctx.r4), uint32_t(ctx.r5.u64 >> 32));
@@ -4384,13 +4389,13 @@ extern "C" REX_FUNC(sub_82092D78) {
 
 // FrameDriver::~FrameDriver, its deleting destructor (slot 0) and the
 // interface's thunk (r3 at +20).
-extern "C" REX_FUNC(sub_82093010) {
+extern "C" GUEST_FUNC(sub_82093010) {
   SBX_FRAMEWORK_FALLBACK(sub_82093010)
   DestroyFrameDriver(g, At<FrameDriver>(ctx.r3.u32));
 }
 
 #define SBX_FRAMEWORK_DELETE_DRIVER(name, adjust)                \
-  extern "C" REX_FUNC(name) {                                    \
+  extern "C" GUEST_FUNC(name) {                                  \
     SBX_FRAMEWORK_FALLBACK(name)                                 \
     const uint32_t driver = ctx.r3.u32 - (adjust);               \
     const uint32_t flags = ctx.r4.u32;                           \
@@ -4406,13 +4411,13 @@ SBX_FRAMEWORK_DELETE_DRIVER(sub_820930C8, FrameDriver::kInterfaceOffset)
 
 // FrameDriver's interface (r3 at +20): AddListener (r4 the key's address, r5
 // the delegate) and RemoveListener (r4 the key's address).
-extern "C" REX_FUNC(sub_820931E0) {
+extern "C" GUEST_FUNC(sub_820931E0) {
   SBX_FRAMEWORK_FALLBACK(sub_820931E0)
   FrameDriverAddListener(g, At<FrameDriver>(ctx.r3.u32 - FrameDriver::kInterfaceOffset),
                          At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82093240) {
+extern "C" GUEST_FUNC(sub_82093240) {
   SBX_FRAMEWORK_FALLBACK(sub_82093240)
   FrameDriverRemoveListener(g, At<FrameDriver>(ctx.r3.u32 - FrameDriver::kInterfaceOffset),
                             At<u32_be>(ctx.r4.u32));
@@ -4421,19 +4426,19 @@ extern "C" REX_FUNC(sub_82093240) {
 // The handler maps' lower bound (r3 the map, r4 the key's address), find (r3
 // the result, r4 the map, r5 the key's address), erase (r3 the result, r4 the
 // map, r5 the iterator) and erase of a subtree (r3 the map, r4 the node).
-extern "C" REX_FUNC(sub_82091CF8) {
+extern "C" GUEST_FUNC(sub_82091CF8) {
   SBX_FRAMEWORK_FALLBACK(sub_82091CF8)
   ctx.r3.u64 = AddressOf(LowerBoundNode(At<HandlerMap>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32)));
 }
 
-extern "C" REX_FUNC(sub_820920B0) {
+extern "C" GUEST_FUNC(sub_820920B0) {
   SBX_FRAMEWORK_FALLBACK(sub_820920B0)
   HandlerMapIterator* result = At<HandlerMapIterator>(ctx.r3.u32);
   *result = FindInMap(g, At<HandlerMap>(ctx.r4.u32), *At<u32_be>(ctx.r5.u32));
   ctx.r3.u64 = AddressOf(result);
 }
 
-extern "C" REX_FUNC(sub_82092148) {
+extern "C" GUEST_FUNC(sub_82092148) {
   SBX_FRAMEWORK_FALLBACK(sub_82092148)
   HandlerMapIterator* result = At<HandlerMapIterator>(ctx.r3.u32);
   HandlerMapIterator where;
@@ -4443,7 +4448,7 @@ extern "C" REX_FUNC(sub_82092148) {
   ctx.r3.u64 = AddressOf(result);
 }
 
-extern "C" REX_FUNC(sub_8209A2D0) {
+extern "C" GUEST_FUNC(sub_8209A2D0) {
   SBX_FRAMEWORK_FALLBACK(sub_8209A2D0)
   EraseSubtree(g, At<HandlerMap>(ctx.r3.u32), At<HandlerNode>(ctx.r4.u32));
 }
@@ -4467,10 +4472,10 @@ void BootGraphicsService(Guest& g, GraphicsService* service) {
   guest::StackFrame frame(g.ctx, 112);
   const uint32_t renderer = g.CallVirtual(At<void>(service->interface), kGetRendererSlot);
   const uint32_t display = g.CallVirtual(At<void>(renderer), kGetDisplaySlot);
-  const uint32_t device = g.Call(sub_82573468, display);  // Holds the device.
+  const uint32_t device = game::VideoOutputLockDevice(g, At<game::DisplaySettings>(display));  // Holds the device.
   *At<u32_be>(frame.Local(kDevice)) = device;
-  g.Call(sub_82137710, device);
-  g.Call(sub_825734A8, display, frame.Local(kDevice));  // Lets the device go.
+  game::PostEffectsInitBoot(g, device);
+  game::VideoOutputUnlockDevice(g, At<game::DisplaySettings>(display), At<guest::u32_be>(frame.Local(kDevice)));  // Lets the device go.
 }
 
 // GraphicsService::OnEvent (slot 3, sub_82096708): on event 1 (quit) its
@@ -4507,7 +4512,7 @@ void RecordGraphicsConstants(Guest& g, uint32_t commands) {
   const uint32_t values[2] = {kFirstValue, kSecondValue};
   const uint32_t targets[2] = {kFirstRegister, kSecondRegister};
   for (int i = 0; i < 2; i++) {
-    ConstantRecord* record = At<ConstantRecord>(g.Call(sub_82572638, commands, 1u));  // Reserve
+    ConstantRecord* record = At<ConstantRecord>(game::CommandListTake(g, At<game::CommandList>(commands), 1u));  // Reserve
     if (i == 0) {
       record->target = targets[i];
       record->command = kSetConstants;
@@ -4517,7 +4522,7 @@ void RecordGraphicsConstants(Guest& g, uint32_t commands) {
       record->count = 1;
       record->target = targets[i];
     }
-    uint8_t* value = At<uint8_t>(g.Call(sub_82572638, commands, 1u));
+    uint8_t* value = At<uint8_t>(game::CommandListTake(g, At<game::CommandList>(commands), 1u));
     std::memcpy(value, At<uint8_t>(values[i]), 16);
   }
 }
@@ -4531,7 +4536,7 @@ void RecordGraphicsSamplers(Guest& g, uint32_t commands) {
     u32_be words[3];
   };
   auto record = [&](uint32_t a, uint32_t b, uint32_t c) {
-    Record* r = At<Record>(g.Call(sub_82572638, commands, 1u));  // Reserve
+    Record* r = At<Record>(game::CommandListTake(g, At<game::CommandList>(commands), 1u));  // Reserve
     r->words[1] = b;
     r->words[0] = a;
     r->words[2] = c;
@@ -4548,7 +4553,7 @@ void RecordGraphicsSamplers(Guest& g, uint32_t commands) {
     record(i, 24, 2);
   }
   record(1, 1, 0);
-  Record* last = At<Record>(g.Call(sub_82572638, commands, 1u));
+  Record* last = At<Record>(game::CommandListTake(g, At<game::CommandList>(commands), 1u));
   last->words[1] = 0;
   last->words[0] = 328;
 }
@@ -5091,83 +5096,70 @@ void SceneDraw(Guest& g, RenderService* scene, uint32_t frame_driver, uint32_t f
 
 }  // namespace
 
-// Scene::Update (r3 the scene) and Scene::Draw (r3 the scene, r4 the frame
-// driver's interface, r5 the frame). Called from their wrappers
+// Scene::Update and Scene::Draw. Called from their wrappers
 // (src/hooks/title_screen.cpp, src/subtick/game_messages.cpp).
-void hooks::NativeFramework_SceneUpdate(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82098DF0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  SceneUpdate(g, At<RenderService>(ctx.r3.u32));
+void game::app::UpdateScene(Guest& g, uint32_t scene) { SceneUpdate(g, At<RenderService>(scene)); }
+
+void game::app::DrawScene(Guest& g, uint32_t scene, uint32_t frame_driver, uint32_t frame) {
+  SceneDraw(g, At<RenderService>(scene), frame_driver, frame);
 }
 
-void hooks::NativeFramework_SceneDraw(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82098E68(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  SceneDraw(g, At<RenderService>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
-}
-
-extern "C" REX_FUNC(sub_820967A0) {
+extern "C" GUEST_FUNC(sub_820967A0) {
   SBX_FRAMEWORK_FALLBACK(sub_820967A0)
   BootGraphicsService(g, At<GraphicsService>(ctx.r3.u32));
 }
 
 // GraphicsService::FlipWorkMemory (slot 2): the draw work memory's flip.
-extern "C" REX_FUNC(sub_82096700) {
+extern "C" GUEST_FUNC(sub_82096700) {
   SBX_FRAMEWORK_FALLBACK(sub_82096700)
   game::FlipDrawWorkMemory();
 }
 
 // GraphicsService::OnEvent (slot 3): r4 the run loop, r5 the event's address.
-extern "C" REX_FUNC(sub_82096708) {
+extern "C" GUEST_FUNC(sub_82096708) {
   SBX_FRAMEWORK_FALLBACK(sub_82096708)
   GraphicsServiceOnEvent(g, At<RunLoop>(ctx.r4.u32), At<u32_be>(ctx.r5.u32));
 }
 
 // The graphics service's listener 8 and tick handler 20: its own slots 3
 // and 2 (the rest passed on).
-extern "C" REX_FUNC(sub_82096808) {
+extern "C" GUEST_FUNC(sub_82096808) {
   SBX_FRAMEWORK_FALLBACK(sub_82096808)
   g.CallVirtual(At<void>(ctx.r3.u32), GraphicsServiceSlots::kOnEvent);
 }
 
-extern "C" REX_FUNC(sub_82096838) {
+extern "C" GUEST_FUNC(sub_82096838) {
   SBX_FRAMEWORK_FALLBACK(sub_82096838)
   g.CallVirtual(At<void>(ctx.r3.u32), GraphicsServiceSlots::kFlipWorkMemory);
 }
 
 // GraphicsService::RecordSamplers: r4 the command list.
-extern "C" REX_FUNC(sub_82096518) {
+extern "C" GUEST_FUNC(sub_82096518) {
   SBX_FRAMEWORK_FALLBACK(sub_82096518)
   RecordGraphicsSamplers(g, ctx.r4.u32);
 }
 
 // GraphicsService::RecordDefaultStates (slot 1).
-extern "C" REX_FUNC(sub_82096900) {
+extern "C" GUEST_FUNC(sub_82096900) {
   SBX_FRAMEWORK_FALLBACK(sub_82096900)
   RecordDefaultStates(g, At<GraphicsService>(ctx.r3.u32));
 }
 
 // GraphicsService::RecordConstants (slot 5): r4 the command list.
-extern "C" REX_FUNC(sub_82096848) {
+extern "C" GUEST_FUNC(sub_82096848) {
   SBX_FRAMEWORK_FALLBACK(sub_82096848)
   RecordGraphicsConstants(g, ctx.r4.u32);
 }
 
 // RenderService::OnEvent: r4 the run loop, r5 the event's address. Its
 // deleting destructor (slot 0): r4 the flags.
-extern "C" REX_FUNC(sub_82098ED0) {
+extern "C" GUEST_FUNC(sub_82098ED0) {
   SBX_FRAMEWORK_FALLBACK(sub_82098ED0)
   RenderServiceOnEvent(g, At<RenderService>(ctx.r3.u32), At<RunLoop>(ctx.r4.u32),
                        At<u32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82098F70) {
+extern "C" GUEST_FUNC(sub_82098F70) {
   SBX_FRAMEWORK_FALLBACK(sub_82098F70)
   const uint32_t service = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -5230,9 +5222,10 @@ void ConstructPoolTask(Guest& g, PoolTask* task, uint32_t pool, uint32_t set_up,
   task->job.call.object = 0;
   task->job.call.function = 0;
   if (kind == PoolTask::kSkin) {
-    g.Call(sub_8258CB90, &task->skin_set_up, set_up, uint32_t(sizeof(task->skin_set_up)));  // memcpy
+    renderer::Memcpy(g, AddressOf(&task->skin_set_up), set_up, uint32_t(sizeof(task->skin_set_up)));  // memcpy
   } else {
-    g.Call(sub_8258CB90, task->morph_set_up, set_up, uint32_t(sizeof(task->morph_set_up)));
+    renderer::Memcpy(g, AddressOf(task->morph_set_up), set_up,
+                     uint32_t(sizeof(task->morph_set_up)));
   }
   task->kind = kind;
   job.result = *At<u32_be>(frame.Local(kUnwrittenWord));
@@ -5285,21 +5278,21 @@ void RunPoolTask(Guest& g, PoolTask* task) {
   if (task->kind == PoolTask::kSkin) {
     RunSkinning(g, &task->skin_set_up);
   } else {
-    g.Call(sub_825718A8, task->morph_set_up);  // Morph (engine)
+    game::MorphBlend(g, At<game::Morph>(AddressOf(task->morph_set_up)));  // Morph (engine)
   }
 }
 
 }  // namespace
 
 // PoolTask::PoolTask: r4 the worker pool, r5 the set-up.
-extern "C" REX_FUNC(sub_820ACA00) {
+extern "C" GUEST_FUNC(sub_820ACA00) {
   SBX_FRAMEWORK_FALLBACK(sub_820ACA00)
   PoolTask* task = At<PoolTask>(ctx.r3.u32);
   ConstructPoolTask(g, task, ctx.r4.u32, ctx.r5.u32, PoolTask::kSkin);
   ctx.r3.u64 = AddressOf(task);
 }
 
-extern "C" REX_FUNC(sub_820ACB60) {
+extern "C" GUEST_FUNC(sub_820ACB60) {
   SBX_FRAMEWORK_FALLBACK(sub_820ACB60)
   PoolTask* task = At<PoolTask>(ctx.r3.u32);
   ConstructPoolTask(g, task, ctx.r4.u32, ctx.r5.u32, PoolTask::kMorph);
@@ -5307,48 +5300,48 @@ extern "C" REX_FUNC(sub_820ACB60) {
 }
 
 // The pool makers' Make (slot 1): r3 the maker, r4 the set-up.
-extern "C" REX_FUNC(sub_820AC858) {
+extern "C" GUEST_FUNC(sub_820AC858) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC858)
   ctx.r3.u64 = MakePoolTask(g, At<PoolMaker>(ctx.r3.u32), ctx.r4.u32, PoolTask::kSkin);
 }
 
-extern "C" REX_FUNC(sub_820AC7A8) {
+extern "C" GUEST_FUNC(sub_820AC7A8) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC7A8)
   ctx.r3.u64 = MakePoolTask(g, At<PoolMaker>(ctx.r3.u32), ctx.r4.u32, PoolTask::kMorph);
 }
 
 // PoolTask::Run (slot 4), Wait (slot 1: its job's), IsDone and SetDone
 // (slots 2 and 3, also the base's).
-extern "C" REX_FUNC(sub_820AC908) {
+extern "C" GUEST_FUNC(sub_820AC908) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC908)
   RunPoolTask(g, At<PoolTask>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820AC928) {
+extern "C" GUEST_FUNC(sub_820AC928) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC928)
   JobWait(g, &At<PoolTask>(ctx.r3.u32)->job.job);
 }
 
-extern "C" REX_FUNC(sub_820AC930) {
+extern "C" GUEST_FUNC(sub_820AC930) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC930)
   ctx.r3.u64 = At<PoolTask>(ctx.r3.u32)->done;
 }
 
-extern "C" REX_FUNC(sub_820AC938) {
+extern "C" GUEST_FUNC(sub_820AC938) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC938)
   At<PoolTask>(ctx.r3.u32)->done = 1;
 }
 
 // The deleting destructors (r4 the flags): the task's base (vtable
 // 0x82002808) and the task's own, whose job goes back to its bases first.
-extern "C" REX_FUNC(sub_820AC948) {
+extern "C" GUEST_FUNC(sub_820AC948) {
   SBX_FRAMEWORK_FALLBACK(sub_820AC948)
   const uint32_t task = ctx.r3.u32;
   At<PoolTask>(task)->vtable = PoolTask::kBaseVtable;
   ctx.r3.u64 = DeleteIfFlagged(g, task, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820ACAE8) {
+extern "C" GUEST_FUNC(sub_820ACAE8) {
   SBX_FRAMEWORK_FALLBACK(sub_820ACAE8)
   const uint32_t task = ctx.r3.u32;
   DestroyDelegateJob(&At<PoolTask>(task)->job);
@@ -5357,13 +5350,15 @@ extern "C" REX_FUNC(sub_820ACAE8) {
 }
 
 // Skinning::Run: r3 the set-up.
-extern "C" REX_FUNC(sub_82571858) {
+void game::app::SkinningRun(Guest& g, SkinningSetUp* set_up) { RunSkinning(g, set_up); }
+
+extern "C" GUEST_FUNC(sub_82571858) {
   SBX_FRAMEWORK_FALLBACK(sub_82571858)
-  RunSkinning(g, At<SkinningSetUp>(ctx.r3.u32));
+  game::app::SkinningRun(g, At<SkinningSetUp>(ctx.r3.u32));
 }
 
 // WorkerPool::Run (virtual 1): r3 the pool.
-extern "C" REX_FUNC(sub_82095FD8) {
+extern "C" GUEST_FUNC(sub_82095FD8) {
   SBX_FRAMEWORK_FALLBACK(sub_82095FD8)
   WorkerRun(g, At<WorkerPool>(ctx.r3.u32));
 }

@@ -1,4 +1,4 @@
-// Voice chat's engine (--native_voice, voice.cpp). The game makes one voice
+// Voice chat's engine (voice.cpp). The game makes one voice
 // engine at start-up (Network::SetUpVoice) and calls it through its vtable
 // without null checks. With the flag on the engine is SBX's null engine: it
 // keeps the talkers the game registers and answers each call as the voice

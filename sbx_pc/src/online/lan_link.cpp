@@ -29,7 +29,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr uint8_t kMagic[4] = {'S', 'B', 'X', 'D'};
-constexpr uint16_t kProtocol = 1;  // bump when the wire format changes
+constexpr uint16_t kProtocol = 2;  // bump when the wire format changes (2: addon cars' key message)
 constexpr Address kBroadcast = 0xFFFFFFFF;
 constexpr auto kBeaconEvery = std::chrono::seconds(1);
 constexpr auto kSessionTimeout = std::chrono::seconds(3);

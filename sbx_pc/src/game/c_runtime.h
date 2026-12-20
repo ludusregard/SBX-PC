@@ -1,4 +1,4 @@
-// The game's C runtime as native code (--native_c_runtime): the math library,
+// The game's C runtime as native code: the math library,
 // its floating-point environment and error reporting, the formatters and the
 // float-to-text conversion, the number parsers and the scanf core, the string
 // and memory functions, and the C++ library's locks. Each function gives the
@@ -39,7 +39,7 @@ struct ThreadData {
   guest::u32_be time_fields;
   guest::u32_be conversion_buffer;
   uint8_t unknown_76[16];
-  guest::u32_be multibyte_info;
+  guest::u32_be exception_actions;  // the exception action table (_pxcptacttab)
   uint8_t unknown_96[100];
 };
 GUEST_OFFSET(ThreadData, errno_value, 8);
@@ -50,7 +50,7 @@ GUEST_OFFSET(ThreadData, wide_name_buffer, 52);
 GUEST_OFFSET(ThreadData, time_text, 60);
 GUEST_OFFSET(ThreadData, time_fields, 68);
 GUEST_OFFSET(ThreadData, conversion_buffer, 72);
-GUEST_OFFSET(ThreadData, multibyte_info, 92);
+GUEST_OFFSET(ThreadData, exception_actions, 92);
 GUEST_SIZE(ThreadData, 196);
 // _getptd_noexit (sub_8258FEB0): the thread's data, made on its first call; null when that
 // fails. GetLastError's value survives the call.
@@ -69,6 +69,17 @@ void Unlock(Guest& g, int32_t number);
 // _onexit (sub_8258C6E0): `function` added to the exit table (grown on the heap); the
 // function, or 0 when the table couldn't grow. atexit (sub_8258C7E8) over it.
 uint32_t RegisterExitFunction(Guest& g, uint32_t function);
+int32_t AtExit(Guest& g, uint32_t function);  // atexit (sub_8258C7E8): 0, or -1
+
+// wcslen and wcscmp (sub_8258F2F8, sub_8258D630) and rand (sub_8258F558: 0 to 32767).
+int32_t Wcslen(const guest::u16_be* text);
+int32_t Wcscmp(const guest::u16_be* a, const guest::u16_be* b);
+int32_t Rand(Guest& g);
+// _cfltcvt_init and _init_pointers (sub_8258C530, sub_8258FD88: 0).
+void InitFloatConversion();
+uint32_t InitPointers();
+// An empty function many classes share as their destructor (sub_821611F0).
+void EmptyFunction();
 
 // The floating-point environment.
 
@@ -221,6 +232,18 @@ int32_t FormatToBuffer(Guest& g, uint32_t buffer, uint32_t format, uint32_t argu
 // _vsnprintf_l (sub_82590980): at most `size` characters; -1 when they didn't all fit.
 int32_t FormatToBufferCounted(Guest& g, uint32_t buffer, uint32_t size, uint32_t format,
                               uint32_t arguments);
+// sprintf (sub_8258ED70): the arguments' words stored to the caller's home
+// slots (its stack + 32), where the original's va_list reads them. The
+// buffer, the format and the arguments as guest pointers or words.
+int32_t FormatToBufferFromWords(Guest& g, uint32_t buffer, uint32_t format, const uint64_t* words,
+                                int count);
+template <typename Buffer, typename Format, typename... Args>
+int32_t Sprintf(Guest& g, Buffer buffer, Format format, Args... args) {
+  static_assert(sizeof...(Args) <= 6);
+  const uint64_t words[] = {Guest::Word(args)..., 0};
+  return FormatToBufferFromWords(g, uint32_t(Guest::Word(buffer)), uint32_t(Guest::Word(format)),
+                                 words, int(sizeof...(Args)));
+}
 
 // The wide write_char (sub_82596DD8).
 void WriteWideChar(Guest& g, uint16_t ch, Stream* stream, int32_t* written);
@@ -256,6 +279,11 @@ constexpr uint32_t kScanCore = 0x82597A28;
 // _snscanf's body (sub_8258F9A0): `scanner` (the scanf core) over a string stream.
 int32_t ScanString(Guest& g, uint32_t scanner, uint32_t text, uint32_t count, uint32_t format,
                    uint32_t locale, uint32_t arguments);
+// _snscanf (sub_8258FA50): the first five arguments go to the caller's home
+// slots (its frame's +40, as the original stores them), the rest follow on
+// its frame.
+int32_t ScanText(Guest& g, uint32_t text, uint32_t count, uint32_t format,
+                 const uint64_t (&arguments)[5]);
 
 
 // Extended precision (c_runtime_long_double.cpp)
@@ -411,5 +439,7 @@ int32_t ScanFormat(Guest& g, Stream* stream, uint32_t format, uint32_t arguments
 uint32_t LockLibrary(Guest& g, uint32_t lock, uint32_t kind);
 // std::_Lockit::~_Lockit (sub_8258C488): the record's lock left.
 void UnlockLibrary(Guest& g, uint32_t lock);
+// InitializeCriticalSection (sub_8258C4A0): the kernel's RtlInitializeCriticalSection.
+void InitializeCriticalSection(Guest& g, uint32_t section);
 
 }  // namespace game::crt

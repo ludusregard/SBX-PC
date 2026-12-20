@@ -1,22 +1,30 @@
 // The session room (Type12Screen7, UI movie 39): the private match's and the
 // host's settings, the private sessions' list, the waiting room of the host
 // and the guest, the online waits, the race's set-up and the messages to the
-// other console; the machine, its pages, transitions and panels
-// (--native_online_screens, defined in online_results.cpp).
+// other console; the machine, its pages, transitions and panels.
 
 #include "base/float_convert.h"
+#include "game/car_registry.h"
+#include "hooks/online_cars.h"
+#include "game/c_runtime.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
 #include "game/online_screens.h"
 
+#include "game/car_makers.h"
 #include "game/front_end_movies.h"
 #include "game/game_modes.h"
 #include "game/career.h"
+#include "game/garage_stage.h"
 #include "game/mode_tick.h"
 #include "game/network.h"
 #include "game/online_mode.h"
+#include "game/race_overlays.h"
 #include "game/save_data.h"
 #include "game/system_events.h"
 #include "game/race_setup.h"
+#include "game/system_library.h"
+#include "game/threads.h"
 #include "game/tuning_pages.h"
 #include "game/type12_screens.h"
 #include "game/race_screens.h"
@@ -25,6 +33,9 @@
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movies.h"
+#include "game/xapi.h"
+#include "online/sockets.h"
+#include "renderer/buffers.h"
 
 namespace game {
 namespace {
@@ -199,13 +210,13 @@ UiMovie* LobbyMovie() { return FindMovie(kLobbyMovie); }
 MenuCursor* LobbyCursor() { return At<MenuCursor>(*At<u32_be>(kSessionRoomCursor)); }
 
 void ShowRoomNode(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  g.Call(sub_8211ADD0, movie, scene, child);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, child);  // UiMovie::ShowNode
 }
 void HideRoomNode(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  g.Call(sub_8211AE18, movie, scene, child);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, child);  // UiMovie::HideNode
 }
 void SetRoomNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t child, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, child, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, child, entry);  // UiMovie::SetNodeTexture
 }
 
 // sub_8226DC48: the row after `row`, `first` past the last (`count` rows).
@@ -362,33 +373,28 @@ constexpr uint32_t kRowRaces = 0x20000005;
 // The highest figures shown.
 constexpr uint32_t kMaxPoints = 9999999;
 constexpr uint32_t kMaxCount = 9999;
-// The cars with names (ids past this show none).
-constexpr uint32_t kLastNamedCar = 71;
-constexpr uint32_t kMakerStrings = 1647;
-constexpr uint32_t kCarStrings = 1719;
-constexpr uint32_t kCarClassStrings = 1791;
 
 UiMovie* RoomMovie() { return FindMovie(kSessionRoomMovie); }
 MenuCursor* RoomCursor() { return At<MenuCursor>(Word(kSessionRoomCursor)); }
 
 bool NamedActive(Guest& g, UiMovie* movie, int32_t named) {
-  return g.Call(sub_8211BDE8, movie, named) != 0;  // UiMovie::IsNamedActive
+  return UiMovieIsNamedActive(movie, named) != 0;  // UiMovie::IsNamedActive
 }
 void PlayAndLoop(Guest& g, UiMovie* movie, int32_t named) {
   PlayNamed(g, movie, named);
   LoopNamed(movie, named);
 }
 void ClearText(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211C640, movie, scene, node);  // UiMovie::ClearText
+  UiMovieClearText(g, movie, scene, node);
 }
 void ClearNodeText(Guest& g, UiMovie* movie, MovieNode* node) {
-  g.Call(sub_8211CE18, movie, node);  // UiMovie::ClearNodeText
+  UiMovieClearNodeText(g, movie, node);
 }
 void SetNodeCharText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t text) {
-  g.Call(sub_8211CA68, movie, node, text);  // UiMovie::SetNodeCharText
+  UiMovieSetNodeCharText(g, movie, node, text);
 }
 void ResetNodeFields(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211A300, movie, scene, node);  // UiMovie::ResetNodeFields
+  UiMovieResetNodeFields(movie, scene, node);  // UiMovie::ResetNodeFields
 }
 MovieGroup* Group(UiMovie* movie, int32_t scene, int32_t node) {
   return reinterpret_cast<MovieGroup*>(UiMovieFindNode(movie, scene, node));
@@ -398,10 +404,9 @@ float RowY(int32_t row) { return float(int32_t(uint32_t(row) * 40)); }
 // The help line (scene 2's text), `string` set first when not 0, scrolled
 // from its start.
 void ScrollHelp(Guest& g, UiMovie* movie) {
-  g.Call(sub_8211C7C8, movie, 2, 0);  // UiMovie::RestartTextScroll
-  g.ctx.f1.f64 = kHelpScrollSpeed;
-  g.Call(sub_8211C6C0, movie, 2, 0, kHelpScrollDelay);  // UiMovie::SetTextScroll
-  g.Call(sub_8211C740, movie, 2, 0, 1u);                // UiMovie::ScrollText
+  UiMovieRestartTextScroll(g, movie, 2, 0);
+  UiMovieSetTextScroll(g, movie, 2, 0, kHelpScrollDelay, float(kHelpScrollSpeed));
+  UiMovieScrollText(g, movie, 2, 0, 1u);
 }
 void Help(Guest& g, UiMovie* movie, uint32_t string) {
   if (string != 0) {
@@ -515,7 +520,7 @@ void SessionRoomShowCard(Guest& g, const CardNodes& nodes, uint32_t other, int32
   StackFrame frame(g.ctx, kFrame);
   UiMovie* movie = RoomMovie();
   MovieGroup* card = Group(movie, 8, nodes.group);
-  g.Call(sub_8258C950, frame.Local(kRecordAt), 0u, uint32_t(sizeof(NetPlayers)));  // memset
+  game::crt::FillMemory(frame.Local(kRecordAt), 0u, uint32_t(sizeof(NetPlayers)));  // memset
   online_mode::SetNodeText(g, movie, Child(card, 10), 317);
   online_mode::SetNodeText(g, movie, Child(card, 11), 318);
   online_mode::SetNodeText(g, movie, Child(card, 12), 319);
@@ -537,12 +542,12 @@ void SessionRoomShowCard(Guest& g, const CardNodes& nodes, uint32_t other, int32
   uint32_t slot;
   bool ready;
   if (local == 1) {
-    g.Call(sub_8258CB90, record, NetPlayers::kAddress, uint32_t(sizeof(NetPlayers)));  // memcpy
+    renderer::Memcpy(g, AddressOf(record), NetPlayers::kAddress, uint32_t(sizeof(NetPlayers)));  // memcpy
     car = *At<u32_be>(Word(Type12Words::kGarageStage) + 844);
-    slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+    slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
     ready = SlotWord(record->talk_privileges, slot) == 1;
   } else {
-    g.Call(sub_8258CB90, record, other, uint32_t(sizeof(NetPlayers)));  // memcpy
+    renderer::Memcpy(g, AddressOf(record), other, uint32_t(sizeof(NetPlayers)));  // memcpy
     slot = 0;
     ready = *At<uint8_t>(kJoinerReady) == 1;
     car = *At<u32_be>(kJoinerCar + 12);
@@ -551,8 +556,8 @@ void SessionRoomShowCard(Guest& g, const CardNodes& nodes, uint32_t other, int32
   const uint32_t picture = LeaderboardCarLogo(int32_t(SlotWord(record->regions, slot)));
   reinterpret_cast<MoviePicture*>(Child(flag, 0))->texture_entry = picture;
   online::SetNodeTexture(g, movie, 8, nodes.ready, ready ? 0 : 1);
-  g.Call(sub_82294168, 0u, 0u, SlotName(record, slot), -1, frame.Local(kNameAt), kNameBytes, 0u,
-         0u);  // WideCharToMultiByte
+  game::xapi::WideCharToMultiByte(g, 0u, SlotName(record, slot), -1, frame.Local(kNameAt), kNameBytes,
+                                  nullptr);  // WideCharToMultiByte
   SetNodeCharText(g, movie, Child(card, 3), frame.Local(kNameAt));
   const uint32_t points = SlotWord(record->unknown_332, slot);
   uint32_t races = SlotWord(record->unknown_348, slot);
@@ -568,15 +573,16 @@ void SessionRoomShowCard(Guest& g, const CardNodes& nodes, uint32_t other, int32
   online_mode::SetNodeText(g, movie, Child(card, 7), 8, points_shown);
   online_mode::SetNodeText(g, movie, Child(card, 8), 8, average);
   online_mode::SetNodeText(g, movie, Child(card, 9), 325, wins, races);
-  if (car > kLastNamedCar) {
+  // A car this PC doesn't have shows no name (the original: ids past 71).
+  if (!IsCarId(int32_t(car))) {
     for (int32_t i = 0; i < 3; i++) {
       ClearText(g, movie, 8, nodes.car_text + i);
     }
     return;
   }
-  online::SetText(g, movie, 8, nodes.car_text, car + kMakerStrings);
-  online::SetText(g, movie, 8, nodes.car_text + 1, car + kCarClassStrings);
-  online::SetText(g, movie, 8, nodes.car_text + 2, car + kCarStrings);
+  online::SetText(g, movie, 8, nodes.car_text, CarString(CarText::kMaker, int32_t(uint32_t(car))));
+  online::SetText(g, movie, 8, nodes.car_text + 1, CarString(CarText::kClass, int32_t(uint32_t(car))));
+  online::SetText(g, movie, 8, nodes.car_text + 2, CarString(CarText::kName, int32_t(uint32_t(car))));
 }
 
 void SessionRoomShowHostCard(Guest& g, int32_t local, int32_t shown) {
@@ -627,7 +633,7 @@ void SessionRoomShowSessions(Guest& g, SessionRoomScreen* room, int32_t first) {
       const uint32_t picture = LeaderboardCarLogo(int32_t(LeaderboardRowWord(uint32_t(index), kRowRegion)));
       reinterpret_cast<MoviePicture*>(Child(flag, 0))->texture_entry = picture;
       LeaderboardRowIds(At<uint8_t>(frame.Local(kNameAt)), uint32_t(index));
-      g.Call(sub_8258CB90, frame.Local(kNameCopyAt), frame.Local(kNameAt), kNameBytes);  // memcpy
+      renderer::Memcpy(g, frame.Local(kNameCopyAt), frame.Local(kNameAt), kNameBytes);  // memcpy
       SetNodeCharText(g, movie, Child(row, 0), frame.Local(kNameCopyAt));
     } else {
       online::HideNode(g, movie, 7, node_id);
@@ -647,7 +653,7 @@ void SessionRoomShowSession(Guest& g, SessionRoomScreen* room, uint32_t index) {
   UiMovie* movie = RoomMovie();
   MovieGroup* card = Group(movie, 7, 4);
   LeaderboardRowIds(At<uint8_t>(frame.Local(kNameAt)), index);
-  g.Call(sub_8258CB90, frame.Local(kNameCopyAt), frame.Local(kNameAt), kNameBytes);  // memcpy
+  renderer::Memcpy(g, frame.Local(kNameCopyAt), frame.Local(kNameAt), kNameBytes);  // memcpy
   SetNodeCharText(g, movie, Child(card, 3), frame.Local(kNameCopyAt));
   MovieGroup* flag = Group(movie, 7, 0);
   const uint32_t picture = LeaderboardCarLogo(int32_t(LeaderboardRowWord(index, kRowRegion)));
@@ -938,7 +944,7 @@ bool SessionRoomIntroSessions(Guest& g, SessionRoomScreen* room, u32_be* started
     } else {
       online::HideNode(g, movie, 7, 2);
     }
-    if (g.Call(sub_8211BDE8, movie, 251) == 1) {  // UiMovie::IsNamedActive
+    if (UiMovieIsNamedActive(movie, 251) == 1) {  // UiMovie::IsNamedActive
       FinishNamed(g, movie, 251);
     }
     FinishNamed(g, movie, room->row_animations + 3);
@@ -1244,7 +1250,7 @@ bool SessionRoomGuestJoined(Guest& g, SessionRoomScreen* room, u32_be* started) 
       SessionRoomHostHelp(g, room, 3);
     }
     SessionRoomShowGuestCard(g, 0, 1);
-    if (g.Call(sub_8211BDE8, movie, room->row_animations + 3) == 1) {  // UiMovie::IsNamedActive
+    if (UiMovieIsNamedActive(movie, room->row_animations + 3) == 1) {  // UiMovie::IsNamedActive
       FinishNamed(g, movie, room->row_animations + 3);
     }
     TabColor(movie, 8, kGray);
@@ -1450,7 +1456,7 @@ void PostAnswer(SessionRoomScreen* room, MessageDispatcher* dispatcher, uint32_t
 }
 bool RequestPending() { return Word(OnlineRequestWords::kRequest) == kRequestPending; }
 // Xbox Live: XGetOverlappedExtendedError: below 0 a failure.
-int32_t RequestError(Guest& g) { return int32_t(g.Call(sub_82293140, OnlineRequestWords::kRequest)); }
+int32_t RequestError(Guest& g) { return int32_t(threads::SystemOverlappedExtendedError(g, At<OverlappedRecord>(OnlineRequestWords::kRequest))); }
 
 // The cursor's list: its rows, its picture's node and its animations.
 void SetUpList(SessionRoomScreen* room, uint32_t rows, int32_t scene, int32_t node, uint32_t child,
@@ -1503,7 +1509,8 @@ void SwitchCue(Guest& g, StackFrame& frame, uint32_t bank_at, uint32_t cue_at, u
                 frame.Local(cue_at));
   *At<u32_be>(frame.Local(play_bank_at)) = kMenuBank;
   *At<u32_be>(frame.Local(play_cue_at)) = play_cue;
-  g.Call(sub_82173710, frame.Local(play_bank_at), frame.Local(play_cue_at));  // Sound::Play
+  PlaySoundCue(g, At<guest::u32_be>(frame.Local(play_bank_at)),
+               At<guest::u32_be>(frame.Local(play_cue_at)));  // Sound::Play
 }
 
 // The session left from the waiting room: the session ended, offline.
@@ -1512,7 +1519,7 @@ void LeaveEndedSession(Guest& g) {
   online::ShowPage(RoomPages(), 14);
   ShowOneButton(g);
   Session()->status_text = 0;
-  g.Call(sub_82149B80, kNetOffline);  // Network::SetState
+  sbx::online::NetStateSet(g, kNetOffline);  // Network::SetState
 }
 
 // A message to the other console built on the caller's frame at `at` (only
@@ -1564,7 +1571,7 @@ void SessionRoomStart(Guest& g, SessionRoomScreen* room) {
   SessionRoomSetUpFrame(g);
   if (Word(kOnlineBackToRoom) == 1) {
     SavedCar* car = At<SavedCar>(Word(Type12Words::kGarageStage) + 832);
-    g.Call(sub_82110370, car);  // GarageCar::Reset
+    GarageCarReset(g, reinterpret_cast<GarageCar*>(car));  // GarageCar::Reset
     CarSetModelAndClass(g, car, 0);
     SetUpList(room, 3, 8, 1, 0, 210, 221, 220);
     StartTransition(RoomPages(), 16, 17, 5);
@@ -1849,8 +1856,8 @@ void SessionRoomHostOptionsTick(Guest& g, SessionRoomScreen* room) {
         Word(kGameMode) = room->settings[1];
         Word(kRaceCount) = LeaderboardBoardOf(room->settings[2]);
         Word(kPropertyUnknown6D4C) = 0;
-        g.Call(sub_821473B0);  // Network::SetSessionDetails
-        g.Call(sub_8214CDE8, Session(), uint32_t(Session()->flags));  // NetSession::Modify
+        network::SetSessionDetails(g);  // Network::SetSessionDetails
+        network::ModifySession(g, Session(), uint32_t(Session()->flags));  // NetSession::Modify
         OnlineEventsNote(5);
         OnlineEventsNote(4);
       }
@@ -1913,7 +1920,7 @@ void SessionRoomSessionsTick(Guest& g, SessionRoomScreen* room, MessageDispatche
     LeaderboardReadAroundPlayer(g, 0);
   } else if (MenuCursorPressed(g, RoomCursor(), kProfileCard)) {
     const uint64_t user = LeaderboardRowValue64(uint32_t(int32_t(RoomCursor()->row)));
-    g.Call(sub_82292D10, Word(kCardUser), user);  // Xbox Live: XShowGamerCardUI
+    system_library::ShowProfileCard(Word(kCardUser), user);  // Xbox Live: XShowGamerCardUI
   }
   if (RoomCursor()->moved != 0) {
     PlayMenuSound(g, 4);
@@ -1930,7 +1937,7 @@ void SessionRoomWaitForRank(Guest& g, SessionRoomScreen* room, MessageDispatcher
     return;
   }
   if (RequestError(g) < 0) {
-    g.Call(sub_82149B80, kNetOffline);  // Network::SetState
+    sbx::online::NetStateSet(g, kNetOffline);  // Network::SetState
     PostAnswer(room, dispatcher, kMessageRequestFailed);
     return;
   }
@@ -1970,7 +1977,7 @@ void SessionRoomWaitForHosting(Guest& g, SessionRoomScreen* room, MessageDispatc
     answer = kMessageRequestOk;
   } else if (Session()->status_text != 0) {
     answer = kMessageRequestFailed;
-  } else if (g.Call(sub_82293130) - Word(kLastContact) > kServiceTimeout) {  // GetTickCount
+  } else if (game::xapi::TickCount() - Word(kLastContact) > kServiceTimeout) {  // GetTickCount
     answer = kMessageRequestFailed;
   } else {
     return;
@@ -1985,11 +1992,11 @@ void SessionRoomWaitForJoin(Guest& g, SessionRoomScreen* room, MessageDispatcher
   if (room->unknown_9648 != 0) {
     return;
   }
-  g.Call(sub_8214BFC0);  // Network::Receive
-  const uint32_t now = g.Call(sub_82293130);  // GetTickCount
+  network::Receive(g);                        // Network::Receive
+  const uint32_t now = game::xapi::TickCount();  // GetTickCount
   if (now - Word(kLastContact) > kServiceTimeout) {
     Session()->status_text = 0;
-    g.Call(sub_82149B80, kNetOffline);  // Network::SetState
+    sbx::online::NetStateSet(g, kNetOffline);  // Network::SetState
     PostAnswer(room, dispatcher, kMessageRequestFailed);
     OnlineEventsNote(0);
     Word(0x8280F138) = 0;
@@ -2008,7 +2015,7 @@ void SessionRoomWaitForJoin(Guest& g, SessionRoomScreen* room, MessageDispatcher
 void SessionRoomStartSearch(Guest& g, SessionRoomScreen* room) {
   StackFrame frame(g.ctx, 144);
   const uint32_t player = Word(kPlayerEntryIndex);
-  g.Call(sub_8209F750, 0u);  // Players::SignedInSlot (its answer unused here)
+  game::PlayersSignedInSlot(0);  // Players::SignedInSlot (its answer unused here)
   At<NetPlayers>(kJoinerPeerRecord)->address = 0;
   NetSession* session = Session();
   session->status_text = 0;
@@ -2028,7 +2035,7 @@ void SessionRoomStartSearch(Guest& g, SessionRoomScreen* room) {
   *At<i32_be>(kSearchHigh) = base::TruncateToInt32(points * kSearchHighScale);
   session->user = player;
   Word(kSearchSetting) = room->settings[0];
-  g.Call(sub_82149B80, kNetSearching);  // Network::SetState
+  sbx::online::NetStateSet(g, kNetSearching);  // Network::SetState
   online::ShowPage(RoomPages(), 8);
   room->pages_active = 0;
   room->unknown_9648 = 0;
@@ -2042,7 +2049,7 @@ void SessionRoomStartHosting(Guest& g, SessionRoomScreen* room) {
   constexpr uint32_t kNameBytes = 16;
   StackFrame frame(g.ctx, 192);
   const uint32_t player = Word(kPlayerEntryIndex);
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   NetSession* session = Session();
   session->status_text = 0;
   if (Word(Type12Words::kPrivateMatch) == 1) {
@@ -2065,8 +2072,8 @@ void SessionRoomStartHosting(Guest& g, SessionRoomScreen* room) {
   Word(kVoiceOn) = room->settings[3];
   *At<guest::be<uint64_t>>(kPropertyRaces) = uint64_t(SlotWord(players->unknown_348, slot));
   *At<guest::be<uint64_t>>(kPropertyWins) = uint64_t(SlotWord(players->unknown_364, slot));
-  g.Call(sub_82294168, 0u, 0u, SlotName(players, slot), -1, frame.Local(kNameAt), kNameBytes, 0u,
-         0u);  // WideCharToMultiByte
+  game::xapi::WideCharToMultiByte(g, 0u, SlotName(players, slot), -1, frame.Local(kNameAt), kNameBytes,
+                                  nullptr);  // WideCharToMultiByte
   for (uint32_t half = 0; half < 2; half++) {
     uint64_t packed = 0;
     for (uint32_t i = 0; i < 8; i++) {
@@ -2075,11 +2082,11 @@ void SessionRoomStartHosting(Guest& g, SessionRoomScreen* room) {
     *At<guest::be<uint64_t>>(kPropertyName + 8 * half) = packed;
   }
   *At<guest::be<uint64_t>>(kPropertyUserId) = SlotId(players, slot);
-  const uint32_t now = g.Call(sub_82293130);  // GetTickCount
+  const uint32_t now = game::xapi::TickCount();  // GetTickCount
   session->user = player;
   Word(kLastContact) = now;
   *At<uint8_t>(kJoinerReady) = 0;
-  g.Call(sub_82149B80, kNetHosting);  // Network::SetState
+  sbx::online::NetStateSet(g, kNetHosting);  // Network::SetState
   online::ShowPage(RoomPages(), 9);
   room->pages_active = 0;
   room->unknown_9648 = 0;
@@ -2090,7 +2097,7 @@ void SessionRoomStartHosting(Guest& g, SessionRoomScreen* room) {
 void SessionRoomJoinSession(Guest& g, SessionRoomScreen* room, MessageDispatcher* dispatcher) {
   constexpr uint32_t kSessionInfoBytes = 60;
   const uint32_t player = Word(kPlayerEntryIndex);
-  g.Call(sub_8209F750, 0u);  // Players::SignedInSlot (its answer unused here)
+  game::PlayersSignedInSlot(0);  // Players::SignedInSlot (its answer unused here)
   Word(Type12DialogWords::kDialog10Kind) = 5;
   QueueMessage(dispatcher, kMessageWaitNotice);
   online::ShowPage(RoomPages(), 10);
@@ -2100,8 +2107,8 @@ void SessionRoomJoinSession(Guest& g, SessionRoomScreen* room, MessageDispatcher
   *At<uint8_t>(kJoinerReady) = 0;
   session->user = player;
   const uint32_t row = At<StatsRows>(Word(kStatsRows))->rows.address + Word(kPickedSession) * uint32_t(sizeof(StatsRow));
-  g.Call(sub_8258CB90, AddressOf(session->info), row, kSessionInfoBytes);  // memcpy
-  g.Call(sub_82147828, 0u);  // Network::BeginSession
+  renderer::Memcpy(g, AddressOf(session->info), row, kSessionInfoBytes);  // memcpy
+  network::BeginSession(g, 0u);                                            // Network::BeginSession
 }
 
 // The match's race set up (SessionRoom::SetUpRace, sub_82266920): online
@@ -2117,15 +2124,15 @@ void SessionRoomSetUpRace(Guest& g) {
   constexpr uint32_t kUnpackAt = 13680;
   constexpr float kStartSpeed = 0.0f;  // 0x82000A24
   StackFrame frame(g.ctx, kFrame);
-  g.Call(sub_82102330);  // RaceData::ResetGlobal
+  game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   race_setup::ClearStages(g, &At<RaceData>(Word(kRaceDataPointer))->stages);
   RaceData* race = At<RaceData>(Word(kRaceDataPointer));
   race->play_mode = kPlayOnline;
   At<RaceData>(Word(kRaceDataPointer))->race_mode = kRaceModeVersus;
   const uint32_t course_word = Word(kSessionCourse);
   const uint32_t course = course_word >= 1 && course_word <= 5 ? course_word : 0;
-  g.Call(sub_82101EC0, course, kRouteByCourse);  // Race::SetRoute
-  g.Call(sub_820FFAB8, 0u);                      // RaceData::SetWord32
+  game::race_setup::RaceSetRoute(g, course, kRouteByCourse);  // Race::SetRoute
+  game::RaceDataSetCourseVariant(0);                      // RaceData::SetWord32
   const uint32_t hosting = Session()->hosting;
   // The local player's car (from the garage stage) or the other's (unpacked
   // from its three messages), added as the racer `side`.
@@ -2133,21 +2140,19 @@ void SessionRoomSetUpRace(Guest& g) {
     Car* car = At<Car>(frame.Local(at));
     race_setup::InitCar(g, car);
     SaveData* save = SaveDataOf(0);
-    g.Call(sub_8258CB90, car, Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
+    renderer::Memcpy(g, AddressOf(car), Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
     car->unknown_3892 = save->options.unknown_0[5];
     RefreshCar(g, *car);
-    g.ctx.f1.f64 = double(kStartSpeed);
-    g.Call(sub_82101910, car, 0u, side, 0u);  // Race::AddRacer
+    game::race_setup::RaceAddRacer(g, car, side, float(double(kStartSpeed)), 0u);  // Race::AddRacer
   };
   auto add_received = [&](uint32_t at, uint32_t side) {
     const uint32_t unpacked = OnlineCarUnpack(g, At<Car>(frame.Local(kUnpackAt)));
-    g.Call(sub_8258CB90, frame.Local(kCopyAt), unpacked, kCarBytes);  // memcpy
+    renderer::Memcpy(g, frame.Local(kCopyAt), unpacked, kCarBytes);  // memcpy
     Car* car = At<Car>(frame.Local(at));
     race_setup::InitCar(g, car);
-    g.Call(sub_8258CB90, car, frame.Local(kCopyAt), kCarBytes);  // memcpy
+    renderer::Memcpy(g, AddressOf(car), frame.Local(kCopyAt), kCarBytes);  // memcpy
     RefreshCar(g, *car);
-    g.ctx.f1.f64 = double(kStartSpeed);
-    g.Call(sub_82101910, car, 0u, side, 0u);  // Race::AddRacer
+    game::race_setup::RaceAddRacer(g, car, side, float(double(kStartSpeed)), 0u);  // Race::AddRacer
   };
   if (hosting != 0) {
     add_local(1968, 0);
@@ -2156,7 +2161,7 @@ void SessionRoomSetUpRace(Guest& g) {
     add_received(9776, 1);
     add_local(5872, 0);
   }
-  g.Call(sub_820FFA68, 0u);  // RaceData::SetWord59618
+  game::RaceDataSetWord59618(0u);  // RaceData::SetWord59618
   At<RaceData>(Word(kRaceDataPointer))->stages.unknown_808 = 1;
   const int32_t stages = int32_t(Word(kRaceCount) * 2) + 3;
   for (int32_t i = 0; i < stages; i++) {
@@ -2165,10 +2170,10 @@ void SessionRoomSetUpRace(Guest& g) {
     race = At<RaceData>(Word(kRaceDataPointer));
     race_setup::StagesAddRacer(&race->stages, 1, 2, -1);
     race = At<RaceData>(Word(kRaceDataPointer));
-    g.Call(sub_82102018, &race->stages, course, kRouteByCourse, -1);  // Stages::SetRoute
-    g.Call(sub_82101978, 0u);                                          // Race::AddStage
+    game::race_setup::StagesSetRoute(g, &race->stages, course, kRouteByCourse, -1);  // Stages::SetRoute
+    game::race_setup::AddStage(0u);                                          // Race::AddStage
   }
-  g.Call(sub_821021D0);  // Race::PlaceRacers
+  game::race_setup::PlaceRacers(g);  // Race::PlaceRacers
 }
 
 // Page 18 (SessionRoom::StartRace, sub_82268450): the race asked for (27)
@@ -2213,8 +2218,8 @@ bool AskMissingCarPart(Guest& g, StackFrame& frame, const uint32_t at[3], uint32
 void KeepOpponent(Guest& g, StackFrame& frame, NetPlayers* peer) {
   constexpr uint32_t kNameAt = 80;
   constexpr uint32_t kNameBytes = 256;
-  g.Call(sub_82294168, 0u, 0u, AddressOf(peer->names[0]), -1, frame.Local(kNameAt), kNameBytes, 0u,
-         0u);  // WideCharToMultiByte
+  game::xapi::WideCharToMultiByte(g, 0u, AddressOf(peer->names[0]), -1, frame.Local(kNameAt), kNameBytes,
+                                  nullptr);  // WideCharToMultiByte
   OnlineSessionSet(At<uint8_t>(frame.Local(kNameAt)), uint64_t(peer->user_ids[0]),
                    uint32_t(peer->unknown_332[0]));
 }
@@ -2240,7 +2245,8 @@ void SessionRoomHostRoomTick(Guest& g, SessionRoomScreen* room, MessageDispatche
   const uint32_t ready = Word(kGuestReady);
   bool handled = false;
   if (ready == 1 && room->unknown_9716 == 0 && room->unknown_9708 == 1) {
-    if (!AskMissingCarPart(g, frame, kAskAt, FirstPeerAddress())) {
+    // A guest whose addon car isn't here (or not the same) can't be taken as ready.
+    if (!AskMissingCarPart(g, frame, kAskAt, FirstPeerAddress()) && hooks::online_cars::PeerCarReady(kPeerCarId)) {
       room->unknown_9716 = 1;
       StartTransition(RoomPages(), 21, kNoPage, 4);
     }
@@ -2278,9 +2284,9 @@ void SessionRoomHostRoomTick(Guest& g, SessionRoomScreen* room, MessageDispatche
         if (room->unknown_9716 == 1) {
           KeepOpponent(g, frame, Peers()->first);
           if (Word(OnlineWords::kRanked) == 1) {
-            g.Call(sub_82149838);  // Network::SendStart
+            network::SendStart(g);  // Network::SendStart
           } else {
-            g.Call(sub_821498F8);  // Network::SendReadyCheck
+            network::SendReadyCheck(g);  // Network::SendReadyCheck
           }
           PlayMenuSound(g, 0);
           StartTransition(RoomPages(), 28, kNoPage, 18);
@@ -2302,7 +2308,7 @@ void SessionRoomHostRoomTick(Guest& g, SessionRoomScreen* room, MessageDispatche
       case 3:
         if (room->unknown_9708 == 0 && Word(OnlineWords::kRanked) == 1) {
           PlayMenuSound(g, 0);
-          g.Call(sub_821477D0, Word(kPlayerEntryIndex));  // Network::ShowFriends
+          system_library::ShowFriends(Word(kPlayerEntryIndex));  // Network::ShowFriends
         } else {
           PlayMenuSound(g, 3);
         }
@@ -2325,7 +2331,8 @@ void SessionRoomHostRoomTick(Guest& g, SessionRoomScreen* room, MessageDispatche
     }
   }
   if (MenuCursorPressed(g, RoomCursor(), kProfileCard) && room->unknown_9708 == 1) {
-    g.Call(sub_82292D10, Word(kCardUser), uint64_t(Peers()->first->user_ids[0]));  // Xbox Live: XShowGamerCardUI
+    system_library::ShowProfileCard(
+        Word(kCardUser), uint64_t(Peers()->first->user_ids[0]));  // Xbox Live: XShowGamerCardUI
   }
   if (RoomCursor()->moved != 0) {
     // The row change, after the ready transition under way when there is one.
@@ -2382,7 +2389,9 @@ void SessionRoomGuestRoomTick(Guest& g, SessionRoomScreen* room, MessageDispatch
       StartTransition(RoomPages(), 17, kNoPage, 5);
     }
   } else if (MenuCursorPressed(g, RoomCursor(), kProfileCard)) {
-    g.Call(sub_82292D10, Word(kCardUser), uint64_t(At<NetPlayers>(kJoinerPeerRecord)->user_ids[0]));  // Xbox Live: XShowGamerCardUI
+    system_library::ShowProfileCard(
+        Word(kCardUser),
+        uint64_t(At<NetPlayers>(kJoinerPeerRecord)->user_ids[0]));  // Xbox Live: XShowGamerCardUI
   }
   if (RoomCursor()->moved != 0) {
     PlayMenuSound(g, 4);
@@ -2418,6 +2427,10 @@ void SessionRoomGuestReadyTick(Guest& g, SessionRoomScreen* room, MessageDispatc
   if (AskMissingCarPart(g, frame, kAskAt, host->address)) {
     return;
   }
+  // The host's addon car isn't here (or not the same): no ready (a notice says why).
+  if (!hooks::online_cars::PeerCarReady(kPeerCarId)) {
+    return;
+  }
   if (Word(kGuestReady) == 0) {
     if (int32_t(Word(kJoinerWait)) != -1) {
       network::SendReliable(g, MessageAt(frame, kReadyAt, RoomMessage::kReady), host->address);
@@ -2431,7 +2444,8 @@ void SessionRoomGuestReadyTick(Guest& g, SessionRoomScreen* room, MessageDispatc
     Word(kGuestReady) = 0;
     StartTransition(RoomPages(), 20, kNoPage, 5);
   } else if (MenuCursorPressed(g, RoomCursor(), kProfileCard)) {
-    g.Call(sub_82292D10, Word(kCardUser), uint64_t(host->user_ids[0]));  // Xbox Live: XShowGamerCardUI
+    system_library::ShowProfileCard(Word(kCardUser),
+                                    uint64_t(host->user_ids[0]));  // Xbox Live: XShowGamerCardUI
   }
 }
 
@@ -2485,24 +2499,35 @@ void SessionRoomSendCarPartA(Guest& g) {
   constexpr uint32_t kCarBytes = 1880;
   constexpr uint32_t kPartBytes = 760;
   StackFrame frame(g.ctx, 4032);
-  g.Call(sub_8258CB90, frame.Local(kCarAt), Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+  renderer::Memcpy(g, frame.Local(kCarAt), Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   const uint8_t* car = At<uint8_t>(frame.Local(kCarAt));
   uint8_t* pack = At<uint8_t>(frame.Local(kPackAt));
   std::memcpy(pack + 0, car + 0, 6);   // Three halves
   std::memcpy(pack + 6, car + 8, 4);   // The third word as two halves
   std::memcpy(pack + 12, car + 12, 4);
-  g.Call(sub_8258CB90, frame.Local(kPackAt + 16), frame.Local(kCarAt + 16), 80u);   // memcpy: the settings
-  g.Call(sub_8258CB90, frame.Local(kPackAt + 96), frame.Local(kCarAt + 96), 192u);  // memcpy: decals 96
+  renderer::Memcpy(g, frame.Local(kPackAt + 16), frame.Local(kCarAt + 16), 80u);  // memcpy: the settings
+  renderer::Memcpy(g, frame.Local(kPackAt + 96), frame.Local(kCarAt + 96), 192u);  // memcpy: decals 96
   std::memcpy(pack + 288, car + 1568, 16);
-  g.Call(sub_8258CB90, frame.Local(kPackAt + 364), frame.Local(kCarAt + 1644), 236u);  // memcpy: the set-up
+  renderer::Memcpy(g, frame.Local(kPackAt + 364), frame.Local(kCarAt + 1644), 236u);  // memcpy: the set-up
   std::memcpy(pack + 304, car + 1584, 60);
   std::memcpy(pack + 600, car + 288, 160);
+  // SBX's car key first (reliable): an addon car goes as its base car's id
+  // with its key, a stock car with none (hooks/online_cars.h). In the frame's
+  // unused words between the message and the car.
+  constexpr uint32_t kKeyAt = 1640;
+  NetMessage* key = At<NetMessage>(frame.Local(kKeyAt));
+  CarMessageHeader(key, hooks::online_cars::kCarKeyMessage, slot);
+  const uint32_t car_id = uint32_t(LoadU16Bytes(pack + 12)) << 16 | LoadU16Bytes(pack + 14);
+  const uint32_t sent_id = hooks::online_cars::PrepareCarKey(car_id, key->payload + 16);
+  StoreU16Bytes(pack + 12, uint16_t(sent_id >> 16));
+  StoreU16Bytes(pack + 14, uint16_t(sent_id));
   NetMessage* message = At<NetMessage>(frame.Local(kMessageAt));
   CarMessageHeader(message, RoomMessage::kCarPartA, slot);
-  g.Call(sub_8258CB90, frame.Local(kMessageAt + 19), frame.Local(kPackAt), kPartBytes);  // memcpy
+  renderer::Memcpy(g, frame.Local(kMessageAt + 19), frame.Local(kPackAt), kPartBytes);  // memcpy
   uint32_t address = 0;
   if (OtherConsole(&address)) {
+    network::SendReliable(g, key, address);
     network::Send(g, message, address);
   }
 }
@@ -2515,17 +2540,17 @@ void SessionRoomSendCarPartB(Guest& g) {
   constexpr uint32_t kCarBytes = 1880;
   constexpr uint32_t kPartBytes = 480;
   StackFrame frame(g.ctx, 3744);
-  g.Call(sub_8258CB90, frame.Local(kCarAt), Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
-  g.Call(sub_8258C950, frame.Local(kPackAt), 0u, kPartBytes);  // memset
+  renderer::Memcpy(g, frame.Local(kCarAt), Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
+  game::crt::FillMemory(frame.Local(kPackAt), 0u, kPartBytes);  // memset
   for (uint32_t i = 0; i < 160; i += 32) {
-    g.Call(sub_8258CB90, frame.Local(kPackAt + i), frame.Local(kCarAt + 448 + i), 32u);         // memcpy
-    g.Call(sub_8258CB90, frame.Local(kPackAt + 160 + i), frame.Local(kCarAt + 608 + i), 32u);   // memcpy
+    renderer::Memcpy(g, frame.Local(kPackAt + i), frame.Local(kCarAt + 448 + i), 32u);  // memcpy
+    renderer::Memcpy(g, frame.Local(kPackAt + 160 + i), frame.Local(kCarAt + 608 + i), 32u);  // memcpy
   }
   std::memcpy(At<uint8_t>(frame.Local(kPackAt + 320)), At<uint8_t>(frame.Local(kCarAt + 768)), 160);
   NetMessage* message = At<NetMessage>(frame.Local(kMessageAt));
   CarMessageHeader(message, RoomMessage::kCarPartB, slot);
-  g.Call(sub_8258CB90, frame.Local(kMessageAt + 19), frame.Local(kPackAt), kPartBytes);  // memcpy
+  renderer::Memcpy(g, frame.Local(kMessageAt + 19), frame.Local(kPackAt), kPartBytes);  // memcpy
   uint32_t address = 0;
   if (OtherConsole(&address)) {
     network::Send(g, message, address);
@@ -2540,18 +2565,18 @@ void SessionRoomSendCarPartC(Guest& g) {
   constexpr uint32_t kCarBytes = 1880;
   constexpr uint32_t kPartBytes = 640;
   StackFrame frame(g.ctx, 3904);
-  g.Call(sub_8258CB90, frame.Local(kCarAt), Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
-  g.Call(sub_8258C950, frame.Local(kPackAt), 0u, kPartBytes);  // memset
+  renderer::Memcpy(g, frame.Local(kCarAt), Word(Type12Words::kGarageStage) + 832, kCarBytes);  // memcpy
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
+  game::crt::FillMemory(frame.Local(kPackAt), 0u, kPartBytes);  // memset
   std::memcpy(At<uint8_t>(frame.Local(kPackAt)), At<uint8_t>(frame.Local(kCarAt + 928)), 160);
   std::memcpy(At<uint8_t>(frame.Local(kPackAt + 160)), At<uint8_t>(frame.Local(kCarAt + 1088)), 160);
   for (uint32_t i = 0; i < 160; i += 32) {
-    g.Call(sub_8258CB90, frame.Local(kPackAt + 320 + i), frame.Local(kCarAt + 1248 + i), 32u);  // memcpy
-    g.Call(sub_8258CB90, frame.Local(kPackAt + 480 + i), frame.Local(kCarAt + 1408 + i), 32u);  // memcpy
+    renderer::Memcpy(g, frame.Local(kPackAt + 320 + i), frame.Local(kCarAt + 1248 + i), 32u);  // memcpy
+    renderer::Memcpy(g, frame.Local(kPackAt + 480 + i), frame.Local(kCarAt + 1408 + i), 32u);  // memcpy
   }
   NetMessage* message = At<NetMessage>(frame.Local(kMessageAt));
   CarMessageHeader(message, RoomMessage::kCarPartC, slot);
-  g.Call(sub_8258CB90, frame.Local(kMessageAt + 19), frame.Local(kPackAt), kPartBytes);  // memcpy
+  renderer::Memcpy(g, frame.Local(kMessageAt + 19), frame.Local(kPackAt), kPartBytes);  // memcpy
   uint32_t address = 0;
   if (OtherConsole(&address)) {
     network::Send(g, message, address);
@@ -2568,7 +2593,7 @@ void SessionRoomSendCourse(Guest& g) {
   NetMessage* message = MessageAt(frame, 80, RoomMessage::kCourse);
   uint32_t course = Word(kGameMode);
   if (course == 6) {
-    course = uint32_t(int32_t(g.Call(sub_82290FA8)) % 6);  // rand
+    course = uint32_t(game::Random() % 6);  // rand
   }
   Word(kSessionCourse) = course;
   message->payload[0] = uint8_t(course);
@@ -2593,7 +2618,7 @@ void SessionRoomSendRules(Guest& g) {
 // a console that has an address.
 void SessionRoomSendStatus(Guest& g) {
   StackFrame frame(g.ctx, 1376);
-  const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+  const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
   NetMessage* message = MessageAt(frame, 80, RoomMessage::kLobbyStatus);
   message->payload[0] = uint8_t(SlotWord(At<NetPlayers>(NetPlayers::kAddress)->talk_privileges, slot));
   uint32_t address = 0;
@@ -2817,58 +2842,58 @@ namespace {
 SessionRoomScreen* RoomAt(uint32_t address) { return At<SessionRoomScreen>(address); }
 }  // namespace
 
-extern "C" REX_FUNC(sub_822661C0) {
+extern "C" GUEST_FUNC(sub_822661C0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822661C0)
-  g.Call(sub_8211E9C8, game::kSessionRoomMovie, game::kSessionRoomAsset);  // UiMovies::Open
+  game::UiMoviesOpen(g, game::kSessionRoomMovie, game::kSessionRoomAsset);
 }
 
-extern "C" REX_FUNC(sub_82266620) {
+extern "C" GUEST_FUNC(sub_82266620) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82266620)
   game::SessionRoomCreate(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822667D0) {
+extern "C" GUEST_FUNC(sub_822667D0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822667D0)
   game::SessionRoomDestroy(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82266878) {
+extern "C" GUEST_FUNC(sub_82266878) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82266878)
   game::SessionRoomWaitForMovie(RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822668D0) {
+extern "C" GUEST_FUNC(sub_822668D0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822668D0)
   game::SessionRoomOpen(RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82267018) {
+extern "C" GUEST_FUNC(sub_82267018) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82267018)
   game::SessionRoomFinishMovie(g);
 }
 
-extern "C" REX_FUNC(sub_82267058) {
+extern "C" GUEST_FUNC(sub_82267058) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82267058)
   game::SessionRoomClosed(RoomAt(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822670E0) {
+extern "C" GUEST_FUNC(sub_822670E0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822670E0)
   game::SessionRoomLeave(g, RoomAt(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822661F0) {
+extern "C" GUEST_FUNC(sub_822661F0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822661F0)
   game::SessionRoomOnRematch(RoomAt(ctx.r3.u32));
 }
 
 // Messages 39 and 40: accept goes on, or not.
-extern "C" REX_FUNC(sub_822661D0) {
+extern "C" GUEST_FUNC(sub_822661D0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822661D0)
   RoomAt(ctx.r3.u32)->accept_open = 1;
 }
 
-extern "C" REX_FUNC(sub_822661E0) {
+extern "C" GUEST_FUNC(sub_822661E0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822661E0)
   RoomAt(ctx.r3.u32)->accept_open = 0;
 }
@@ -2878,27 +2903,27 @@ extern "C" REX_FUNC(sub_822661E0) {
 using namespace game;
 
 // r3 the lobby (unread), r4 the count, r5 the first row, r6 the row.
-extern "C" REX_FUNC(sub_8226DC48) {
+extern "C" GUEST_FUNC(sub_8226DC48) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DC48)
   (void)g;
   ctx.r3.s64 = NextRow(ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_8226DC60) {
+extern "C" GUEST_FUNC(sub_8226DC60) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DC60)
   (void)g;
   ctx.r3.s64 = PreviousRow(ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
 // r4 a course: its name's string.
-extern "C" REX_FUNC(sub_8226DC78) {
+extern "C" GUEST_FUNC(sub_8226DC78) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DC78)
   (void)g;
   ctx.r3.s64 = ctx.r4.s32 + 417;
 }
 
 // r4 the kind, r5 the variant.
-extern "C" REX_FUNC(sub_8226DC80) {
+extern "C" GUEST_FUNC(sub_8226DC80) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DC80)
   (void)g;
   ctx.r3.u64 = KindString(ctx.r4.s32, ctx.r5.s32, ctx.r1.u32 - 32);
@@ -2906,7 +2931,7 @@ extern "C" REX_FUNC(sub_8226DC80) {
 
 // r4 0 or 1: 1 and 0 (a setting's on/off picture), from a table below the
 // stack pointer as the original keeps it.
-extern "C" REX_FUNC(sub_8226DCE0) {
+extern "C" GUEST_FUNC(sub_8226DCE0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DCE0)
   (void)g;
   u32_be* table = At<u32_be>(ctx.r1.u32 - 16);
@@ -2916,43 +2941,43 @@ extern "C" REX_FUNC(sub_8226DCE0) {
 }
 
 // r3 the lobby, r4 1: also the previous row's.
-extern "C" REX_FUNC(sub_8226DD00) {
+extern "C" GUEST_FUNC(sub_8226DD00) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DD00)
   (void)g;
   FinishCursorAnimations(g, At<SessionRoomScreen>(ctx.r3.u32), ctx.r4.s32 == 1);
 }
 
-extern "C" REX_FUNC(sub_8226DD78) {
+extern "C" GUEST_FUNC(sub_8226DD78) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DD78)
   (void)g;
   ShowCursorMove(g, At<SessionRoomScreen>(ctx.r3.u32), ctx.r4.s32 == 1);
 }
 
-extern "C" REX_FUNC(sub_8226DED8) {
+extern "C" GUEST_FUNC(sub_8226DED8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DED8)
   (void)g;
   ShowHostPicture(g);
 }
 
-extern "C" REX_FUNC(sub_8226DF38) {
+extern "C" GUEST_FUNC(sub_8226DF38) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DF38)
   (void)g;
   ShowOneButton(g);
 }
 
-extern "C" REX_FUNC(sub_8226DFE0) {
+extern "C" GUEST_FUNC(sub_8226DFE0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226DFE0)
   (void)g;
   ShowTwoButtons(g, 1, 1);
 }
 
-extern "C" REX_FUNC(sub_8226E0B0) {
+extern "C" GUEST_FUNC(sub_8226E0B0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226E0B0)
   (void)g;
   ShowTwoButtons(g, 2, 8);
 }
 
-extern "C" REX_FUNC(sub_8226E180) {
+extern "C" GUEST_FUNC(sub_8226E180) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226E180)
   (void)g;
   ShowThreeButtons(g);
@@ -2964,52 +2989,52 @@ namespace {
 MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>(address); }
 }  // namespace
 
-extern "C" REX_FUNC(sub_8226C178) {  // InitStates
+extern "C" GUEST_FUNC(sub_8226C178) {  // InitStates
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226C178)
   InitSessionRoom(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226A248) {  // Start
+extern "C" GUEST_FUNC(sub_8226A248) {  // Start
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226A248)
   SessionRoomStart(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226A7A8) {  // Answer (message 38)
+extern "C" GUEST_FUNC(sub_8226A7A8) {  // Answer (message 38)
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226A7A8)
   SessionRoomAnswer(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226D778) {  // Tick
+extern "C" GUEST_FUNC(sub_8226D778) {  // Tick
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226D778)
   SessionRoomTick(g, RoomAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8226D9E0) {  // Draw
+extern "C" GUEST_FUNC(sub_8226D9E0) {  // Draw
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226D9E0)
   SessionRoomDraw(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226ED80) {  // Events
+extern "C" GUEST_FUNC(sub_8226ED80) {  // Events
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226ED80)
   SessionRoomEvents(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822671A0) {
+extern "C" GUEST_FUNC(sub_822671A0) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_822671A0)
   SessionRoomSetUpFrame(g);
 }
 
-extern "C" REX_FUNC(sub_82266920) {
+extern "C" GUEST_FUNC(sub_82266920) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82266920)
   SessionRoomSetUpRace(g);
 }
 
 // The page ticks: r3 the room, r4 the dispatcher.
 #define SBX_ROOM_PAGE(name, call)          \
-  extern "C" REX_FUNC(name) {              \
+  extern "C" GUEST_FUNC(name) {            \
     SBX_ONLINE_SCREENS_FALLBACK(name)      \
-    SessionRoomScreen* room = RoomAt(ctx.r3.u32);              \
-    MessageDispatcher* dispatcher = DispatcherAt(ctx.r4.u32);  \
+    SessionRoomScreen* room = RoomAt(ctx.r3.u32); \
+    MessageDispatcher* dispatcher = DispatcherAt(ctx.r4.u32); \
     (void)dispatcher;                      \
     call;                                  \
   }
@@ -3032,7 +3057,7 @@ SBX_ROOM_PAGE(sub_82268450, SessionRoomStartRace(g, room, dispatcher))
 
 // The transitions: r3 the room, r4 the started word; r3 1 once ended.
 #define SBX_ROOM_STEP(name, call)                   \
-  extern "C" REX_FUNC(name) {                       \
+  extern "C" GUEST_FUNC(name) {                     \
     SBX_ONLINE_SCREENS_FALLBACK(name)               \
     SessionRoomScreen* room = RoomAt(ctx.r3.u32);   \
     u32_be* started = At<u32_be>(ctx.r4.u32);       \
@@ -3069,74 +3094,74 @@ SBX_ROOM_STEP(sub_82269088, SessionRoomFadeOut(g, started))
 #undef SBX_ROOM_STEP
 
 // The panels: r3 the room (most unread), then their arguments.
-extern "C" REX_FUNC(sub_82269538) {  // ShowHostCard: r4 local, r5 shown
+extern "C" GUEST_FUNC(sub_82269538) {  // ShowHostCard: r4 local, r5 shown
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269538)
   SessionRoomShowHostCard(g, ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8226C500) {  // ShowGuestCard: r4 local, r5 shown
+extern "C" GUEST_FUNC(sub_8226C500) {  // ShowGuestCard: r4 local, r5 shown
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226C500)
   SessionRoomShowGuestCard(g, ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_82269438) {
+extern "C" GUEST_FUNC(sub_82269438) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269438)
   SessionRoomShowRules(g);
 }
 
-extern "C" REX_FUNC(sub_82269138) {  // r4 the first session shown
+extern "C" GUEST_FUNC(sub_82269138) {  // r4 the first session shown
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269138)
   SessionRoomShowSessions(g, RoomAt(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_82269248) {  // r4 the session
+extern "C" GUEST_FUNC(sub_82269248) {  // r4 the session
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269248)
   SessionRoomShowSession(g, RoomAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82269938) {  // r4 the row, r5 the value, r6 the one before
+extern "C" GUEST_FUNC(sub_82269938) {  // r4 the row, r5 the value, r6 the one before
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269938)
   SessionRoomShowPrivateSetting(g, RoomAt(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_82269AB8) {
+extern "C" GUEST_FUNC(sub_82269AB8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269AB8)
   SessionRoomShowHostSetting(g, RoomAt(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32, ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_82269C08) {  // r4 the row
+extern "C" GUEST_FUNC(sub_82269C08) {  // r4 the row
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269C08)
   SessionRoomHostHelp(g, RoomAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82269D20) {
+extern "C" GUEST_FUNC(sub_82269D20) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269D20)
   SessionRoomGuestHelp(g, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82269DE8) {
+extern "C" GUEST_FUNC(sub_82269DE8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269DE8)
   SessionRoomMenuHelp(g, RoomAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82269EA0) {  // r5 editing the last row
+extern "C" GUEST_FUNC(sub_82269EA0) {  // r5 editing the last row
   SBX_ONLINE_SCREENS_FALLBACK(sub_82269EA0)
   SessionRoomSettingsHelp(g, RoomAt(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_8226E278) {
+extern "C" GUEST_FUNC(sub_8226E278) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226E278)
   SessionRoomSetUpHostRoom(g, RoomAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8226E3F8) {
+extern "C" GUEST_FUNC(sub_8226E3F8) {
   SBX_ONLINE_SCREENS_FALLBACK(sub_8226E3F8)
   SessionRoomSetUpGuestRoom(g, RoomAt(ctx.r3.u32));
 }
 
 // The messages to the other console (r3 the room, unread).
 #define SBX_ROOM_SEND(name, call)       \
-  extern "C" REX_FUNC(name) {           \
+  extern "C" GUEST_FUNC(name) {         \
     SBX_ONLINE_SCREENS_FALLBACK(name)   \
     call(g);                            \
   }

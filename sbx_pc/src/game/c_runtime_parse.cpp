@@ -1,4 +1,4 @@
-// The C runtime's number parsing (--native_c_runtime): text to the library's
+// The C runtime's number parsing: text to the library's
 // 12-byte float (__strgtold12), its digits to binary (__mtold12), the 12-byte
 // float rounded to a double or a float (_ld12tod, _ld12tof), and atof's
 // helpers the scanf core assigns %f with (_atodbl, _atoflt, _fassign). Each
@@ -10,11 +10,12 @@
 
 #include "base/settings.h"
 #include "game/memory.h"
+#include "game/start_up.h"
+#include "renderer/buffers.h"
 
 #include <type_traits>
 #include <vector>
 
-SBX_SETTING_DECLARE(bool, native_c_runtime);
 
 namespace game::crt {
 
@@ -43,7 +44,7 @@ uint8_t& Byte(uint32_t address) { return *At<uint8_t>(address); }
 
 // memcpy, wrapped (renderer/buffers.cpp).
 void CopyBytes(Guest& g, uint32_t destination, uint32_t source, uint32_t size) {
-  g.Call(sub_8258CB90, destination, source, size);
+  renderer::Memcpy(g, destination, source, size);
 }
 
 bool IsDigit(int8_t c) { return c >= '0' && c <= '9'; }
@@ -611,12 +612,12 @@ int32_t FillBuffer(Guest& g, Stream* stream) {
   flags |= kStreamRead;
   stream->flags = flags;
   if ((flags & (kStreamNoBuffer | kStreamOwnBuffer | kStreamUserBuffer)) == 0) {
-    g.Call(sub_8259A200, stream);  // _getbuf
+    game::crt::GiveStreamBuffer(g, stream);  // _getbuf
   } else {
     stream->ptr = stream->base;
   }
   const int32_t handle = StreamFile(g, stream);
-  const int32_t got = int32_t(g.Call(sub_8259E1E8, handle, stream->base, stream->buffer_size));  // _read
+  const int32_t got = int32_t(crt::ReadHandle(g, handle, stream->base, stream->buffer_size));  // _read
   stream->count = got;
   if (got == 0 || got == -1) {
     stream->count = 0;
@@ -652,7 +653,7 @@ int32_t UngetChar(Guest& g, int32_t ch, Stream* stream) {
     return kEndOfFile;
   }
   if (stream->base == 0) {
-    g.Call(sub_8259A200, stream);  // _getbuf
+    game::crt::GiveStreamBuffer(g, stream);  // _getbuf
   }
   if (stream->ptr == stream->base) {
     if (stream->count != 0) {
@@ -1311,11 +1312,7 @@ int32_t ScanFormat(Guest& g, Stream* stream, uint32_t format, uint32_t arguments
 // The overrides
 
 #define SBX_CRT_PARSE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!SBX_GET(native_c_runtime)) {  \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 using game::crt::Guest;
@@ -1339,7 +1336,7 @@ void StoreBinary(uint32_t address, const crt::BinaryResult& result) {
 }  // namespace
 
 // __mtold12: r3 the digits (0-9 a byte), r4 their count, r5 the result.
-extern "C" REX_FUNC(sub_8259D980) {
+extern "C" GUEST_FUNC(sub_8259D980) {
   SBX_CRT_PARSE_FALLBACK(sub_8259D980)
   const uint32_t count = ctx.r4.u32;
   std::vector<int8_t> digits(count);
@@ -1351,7 +1348,7 @@ extern "C" REX_FUNC(sub_8259D980) {
 
 // __strgtold12_l: r3 the 12-byte result, r4 where the end goes, r5 the text, r6 keep the
 // rounding word, r7 the scale, r8 the decimal shift, r9 an implicit E, r10 the locale.
-extern "C" REX_FUNC(sub_82599128) {
+extern "C" GUEST_FUNC(sub_82599128) {
   SBX_CRT_PARSE_FALLBACK(sub_82599128)
   const uint32_t result = ctx.r3.u32, end = ctx.r4.u32;
   crt::ParsedLongDouble parsed;
@@ -1366,7 +1363,7 @@ extern "C" REX_FUNC(sub_82599128) {
 }
 
 // _ld12tod: r3 the 12-byte value, r4 the double.
-extern "C" REX_FUNC(sub_8259C428) {
+extern "C" GUEST_FUNC(sub_8259C428) {
   SBX_CRT_PARSE_FALLBACK(sub_8259C428)
   const crt::BinaryResult result =
       crt::LongDouble12ToBinary(crt::LongDouble12::Load(ctx.r3.u32), 0x8265C204);
@@ -1375,7 +1372,7 @@ extern "C" REX_FUNC(sub_8259C428) {
 }
 
 // _ld12tof
-extern "C" REX_FUNC(sub_8259CB40) {
+extern "C" GUEST_FUNC(sub_8259CB40) {
   SBX_CRT_PARSE_FALLBACK(sub_8259CB40)
   const crt::BinaryResult result =
       crt::LongDouble12ToBinary(crt::LongDouble12::Load(ctx.r3.u32), 0x8265C21C);
@@ -1384,7 +1381,7 @@ extern "C" REX_FUNC(sub_8259CB40) {
 }
 
 // _atodbl_l: r3 the double, r4 the text.
-extern "C" REX_FUNC(sub_8259BB08) {
+extern "C" GUEST_FUNC(sub_8259BB08) {
   SBX_CRT_PARSE_FALLBACK(sub_8259BB08)
   const uint32_t result = ctx.r3.u32;
   uint64_t bits;
@@ -1394,7 +1391,7 @@ extern "C" REX_FUNC(sub_8259BB08) {
 }
 
 // _atoflt_l: r3 the float, r4 the text.
-extern "C" REX_FUNC(sub_8259BBB0) {
+extern "C" GUEST_FUNC(sub_8259BBB0) {
   SBX_CRT_PARSE_FALLBACK(sub_8259BBB0)
   const uint32_t result = ctx.r3.u32;
   uint32_t bits;
@@ -1405,31 +1402,31 @@ extern "C" REX_FUNC(sub_8259BBB0) {
 
 // _fassign_l: r3 nonzero for a double, r4 where it goes, r5 the text. r3 is left with the
 // conversion's status, as the original leaves it.
-extern "C" REX_FUNC(sub_82593928) {
+extern "C" GUEST_FUNC(sub_82593928) {
   SBX_CRT_PARSE_FALLBACK(sub_82593928)
   ctx.r3.s64 = crt::AssignFloat(g, ctx.r3.u32 != 0, ctx.r4.u32, ctx.r5.u32);
 }
 
 // _fassign
-extern "C" REX_FUNC(sub_82593988) {
+extern "C" GUEST_FUNC(sub_82593988) {
   SBX_CRT_PARSE_FALLBACK(sub_82593988)
   ctx.r3.s64 = crt::AssignFloat(g, ctx.r3.u32 != 0, ctx.r4.u32, ctx.r5.u32);
 }
 
 // isdigit
-extern "C" REX_FUNC(sub_82590BB0) {
+extern "C" GUEST_FUNC(sub_82590BB0) {
   SBX_CRT_PARSE_FALLBACK(sub_82590BB0)
   ctx.r3.u64 = crt::CharacterClass(ctx.r3.u32) & crt::kDigitClass;
 }
 
 // isxdigit
-extern "C" REX_FUNC(sub_82590BD0) {
+extern "C" GUEST_FUNC(sub_82590BD0) {
   SBX_CRT_PARSE_FALLBACK(sub_82590BD0)
   ctx.r3.u64 = crt::CharacterClass(ctx.r3.u32) & crt::kHexDigitClass;
 }
 
 // isspace
-extern "C" REX_FUNC(sub_82590BF0) {
+extern "C" GUEST_FUNC(sub_82590BF0) {
   SBX_CRT_PARSE_FALLBACK(sub_82590BF0)
   ctx.r3.u64 = crt::CharacterClass(ctx.r3.u32) & crt::kSpaceClass;
 }
@@ -1437,32 +1434,32 @@ extern "C" REX_FUNC(sub_82590BF0) {
 // The scanf core and its stream reads
 
 // _input_l: r3 the stream, r4 the format, r6 the va_list.
-extern "C" REX_FUNC(sub_82597A28) {
+extern "C" GUEST_FUNC(sub_82597A28) {
   SBX_CRT_PARSE_FALLBACK(sub_82597A28)
   ctx.r3.s64 = crt::ScanFormat(g, At<crt::Stream>(ctx.r3.u32), ctx.r4.u32, ctx.r6.u32);
 }
 
 // _filbuf
-extern "C" REX_FUNC(sub_82599F00) {
+extern "C" GUEST_FUNC(sub_82599F00) {
   SBX_CRT_PARSE_FALLBACK(sub_82599F00)
   ctx.r3.s64 = crt::FillBuffer(g, At<crt::Stream>(ctx.r3.u32));
 }
 
 // _ungetc_nolock: r3 the character, r4 the stream.
-extern "C" REX_FUNC(sub_82592508) {
+extern "C" GUEST_FUNC(sub_82592508) {
   SBX_CRT_PARSE_FALLBACK(sub_82592508)
   ctx.r3.s64 = crt::UngetChar(g, ctx.r3.s32, At<crt::Stream>(ctx.r4.u32));
 }
 
 // _recalloc
-extern "C" REX_FUNC(sub_82594738) {
+extern "C" GUEST_FUNC(sub_82594738) {
   SBX_CRT_PARSE_FALLBACK(sub_82594738)
   ctx.r3.u64 = crt::Recalloc(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // The scanf core's float text growth: r3 the characters used, r4 the size, r5 the buffer,
 // r6 the stack buffer, r7 the heap flag (the last three in memory).
-extern "C" REX_FUNC(sub_82597988) {
+extern "C" GUEST_FUNC(sub_82597988) {
   SBX_CRT_PARSE_FALLBACK(sub_82597988)
   guest::u32_be* size = At<guest::u32_be>(ctx.r4.u32);
   guest::u32_be* text = At<guest::u32_be>(ctx.r5.u32);
@@ -1478,7 +1475,7 @@ extern "C" REX_FUNC(sub_82597988) {
 }
 
 // isleadbyte: the class bit itself.
-extern "C" REX_FUNC(sub_8259C308) {
+extern "C" GUEST_FUNC(sub_8259C308) {
   SBX_CRT_PARSE_FALLBACK(sub_8259C308)
   ctx.r3.u64 = crt::IsLeadByte(uint8_t(ctx.r3.u32)) ? 0x8000 : 0;
 }

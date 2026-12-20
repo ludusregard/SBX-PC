@@ -1,29 +1,31 @@
-// The replayed render commands (--native_device): the handlers of the
+// The replayed render commands: the handlers of the
 // command table at 0x8264EB40, which the render queue's chain walker runs for
 // each command of a replayed chunk. Each gets the command's items, their
 // count and a second argument, and returns how many 16-byte slots the items
 // took. They set the graphics device's state through renderer::device's
-// calls (device_calls.h: the device answers them, or with --device_compare
-// the library does and the device compares its state at each draw) and draw
+// calls (device_calls.h) and draw
 // through the graphics library as the game does.
 //
 // renderer/replay_hooks.cpp wraps each handler (the renderer's command
 // hooks) and calls these. Default off until frames are compared.
 
 #include "game/model.h"
+#include "game/render_commands.h"
 #include "game/render_queue.h"
-#include "hooks/native_calls.h"
+#include "game/xapi.h"
+#include "renderer/buffers.h"
 #include "renderer/device.h"
 #include "renderer/device_calls.h"
 #include "renderer/device_object.h"
 
 #include "base/settings.h"
+#include "renderer/device_resolves.h"
+#include "renderer/device_resources.h"
+#include "renderer/replay_hooks.h"
 
 #include <cstddef>
 #include <cstdint>
 
-SBX_SETTING_BOOL(native_device, false, "Overrides", "Renderer",
-                 "Render commands: the replay's handlers through SBX's device API.");
 
 namespace game {
 namespace {
@@ -38,7 +40,6 @@ using guest::u16_be;
 namespace device = renderer::device;
 namespace calls = renderer::device::calls;
 
-bool On() { return SBX_GET(native_device); }
 
 // The graphics device the replay draws with.
 constexpr uint32_t kDevice = 0x8296E1F0;
@@ -238,7 +239,7 @@ uint32_t SetShaderConstants(Guest& g, uint32_t data, uint32_t count, uint32_t pa
       calls::SetBoolConstants(g, Device(), device_stage, first, data, count);
       break;
     case 3:
-      g.Call(sub_82293CB8, kConstantTypeWarning, count, packed);  // A debug print
+      game::xapi::OutputDebugText(g, kConstantTypeWarning);  // A debug print (the count and value not read)
       break;
     default:
       break;
@@ -291,7 +292,8 @@ uint32_t SetIndexBuffers(Guest& g, const ObjectItem* items, uint32_t count) {
 uint32_t ReleaseResources(Guest& g, const ObjectItem* items, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     if (items[i].object != 0) {
-      g.Call(sub_822A3DB8, uint32_t(items[i].object));  // Resource::Release
+      renderer::device::Release(
+          g, At<renderer::device::ResourceHeader>(uint32_t(items[i].object)));  // Resource::Release
     }
   }
   return count;
@@ -423,12 +425,12 @@ uint32_t Resolve(Guest& g, ResolveItem* items, uint32_t count) {
     const uint32_t flags = item.flags;
     *At<u32_be>(frame.Local(100)) = (flags & 16) != 0 ? AddressOf(&item.color_format) : 0;
     *At<u32_be>(frame.Local(92)) = uint32_t(item.unknown_52);
-    g.ctx.f1.f64 = double(float(item.clear_z));
-    g.Call(sub_822AC858, Device(), uint32_t(item.resolve_flags),
-           (flags & 1) != 0 ? AddressOf(&item.source_rect) : 0u,
-           (flags & 2) != 0 ? uint32_t(item.texture) : 0u,
-           (flags & 4) != 0 ? AddressOf(item.point) : 0u, uint32_t(item.level),
-           uint32_t(item.slice), (flags & 8) != 0 ? AddressOf(color) : 0u);  // Device::Resolve
+    renderer::Resolve(g, Device(), uint32_t(item.resolve_flags),
+                      (flags & 1) != 0 ? AddressOf(&item.source_rect) : 0u,
+                      (flags & 2) != 0 ? uint32_t(item.texture) : 0u,
+                      (flags & 4) != 0 ? AddressOf(item.point) : 0u, uint32_t(item.level),
+                      uint32_t(item.slice), (flags & 8) != 0 ? AddressOf(color) : 0u,
+                      double(float(item.clear_z)));  // Device::Resolve
   }
   return Slots(count * uint32_t(sizeof(ResolveItem)));
 }
@@ -442,8 +444,8 @@ uint32_t Clear(Guest& g, ClearItem* items, uint32_t count) {
     g.ctx.f1.f64 = double(float(item.z));
     g.ctx.r9.u64 = uint32_t(item.stencil);
     g.ctx.r10.u64 = 0;
-    g.Call(sub_8229DB38, Device(), uint32_t(item.rect_count), rects, uint32_t(item.flags),
-           uint32_t(item.color));  // Device::Clear
+    renderer::device::calls::Clear(g, Device(), uint32_t(item.rect_count), rects, uint32_t(item.flags),
+           uint32_t(item.color), g.ctx.f1.f64, g.ctx.r9.u32);  // Device::Clear
   }
   return Slots(count * uint32_t(sizeof(ClearItem)));
 }
@@ -459,8 +461,8 @@ uint32_t BeginTiling(Guest& g, const TilingItem* item, uint32_t count) {
     // Z in f1 (its slot, r8, isn't set), the stencil in r9.
     g.ctx.f1.f64 = 0.0;
     g.ctx.r9.u64 = 0;
-    g.Call(sub_825A4460, Device(), uint32_t(item->flags), uint32_t(item->count),
-           uint32_t(item->rects), color);  // Device::BeginTiling
+    renderer::device::calls::BeginTiling(g, Device(), uint32_t(item->flags), uint32_t(item->count),
+           uint32_t(item->rects), AddressOf(color), g.ctx.f1.f64, g.ctx.r9.u32);  // Device::BeginTiling
     device::BeginTiling();
   }
   return count;
@@ -478,8 +480,8 @@ uint32_t EndTiling(Guest& g, const EndTilingItem* item, uint32_t count) {
     g.ctx.f1.f64 = 0.0;
     g.ctx.r9.u64 = 0;
     g.ctx.r10.u64 = 0;
-    g.Call(sub_825A47F0, Device(), uint32_t(item->flags), 0u, uint32_t(item->destination),
-           color);  // Device::EndTiling
+    renderer::device::calls::EndTiling(g, Device(), uint32_t(item->flags), 0u, uint32_t(item->destination),
+           AddressOf(color), g.ctx.f1.f64, g.ctx.r9.u32, g.ctx.r10.u32);  // Device::EndTiling
     device::EndTiling();
   }
   return count;
@@ -491,8 +493,8 @@ uint32_t EndTiling(Guest& g, const EndTilingItem* item, uint32_t count) {
 uint32_t DrawVertices(Guest& g, const DrawItem* items, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     const uint32_t type = items[i].type;
-    g.Call(sub_825A3B00, Device(), type, uint32_t(items[i].start),
-           VertexCount(type, items[i].primitives));  // Device::DrawVertices
+    renderer::DrawVertices(g, Device(), type, uint32_t(items[i].start),
+                           VertexCount(type, items[i].primitives));  // Device::DrawVertices
     device::Draw(g.base, device::DrawKind::kVertices, 17);
   }
   return count;
@@ -503,8 +505,8 @@ uint32_t DrawIndexedVertices(Guest& g, const IndexedDrawItem* items, uint32_t co
   for (uint32_t i = 0; i < count; i++) {
     const uint32_t type = items[i].type;
     const uint32_t starts = items[i].starts;
-    g.Call(sub_825A3ED0, Device(), type, int32_t(starts) >> 16, starts & 0xFFFF,
-           VertexCount(type, items[i].primitives));  // Device::DrawIndexedVertices
+    renderer::DrawIndexedVertices(g, Device(), type, int32_t(starts) >> 16, starts & 0xFFFF,
+                                  VertexCount(type, items[i].primitives));  // Device::DrawIndexedVertices
     device::Draw(g.base, device::DrawKind::kIndexed, 18);
   }
   return count;
@@ -514,12 +516,12 @@ uint32_t DrawIndexedVertices(Guest& g, const IndexedDrawItem* items, uint32_t co
 uint32_t DrawPrimitivesUp(Guest& g, const InlineDrawItem* items, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     const InlineDrawItem& item = items[i];
-    const uint32_t to = g.Call(sub_825A31A0, Device(), uint32_t(item.type), uint32_t(item.count),
-                               uint32_t(item.stride));  // Device::BeginVertices
+    const uint32_t to = renderer::BeginVertices(g, Device(), uint32_t(item.type),
+                                                uint32_t(item.count), uint32_t(item.stride));  // Device::BeginVertices
     if (to != 0) {
-      g.Call(sub_8258CB90, to, uint32_t(item.vertices),
+      renderer::Memcpy(g, to, uint32_t(item.vertices),
              uint32_t(item.stride) * uint32_t(item.count));  // memcpy (wrapped)
-      g.Call(sub_825A3AE0, Device());  // Device::EndVertices
+      renderer::EndVertices(g, Device());  // Device::EndVertices
       device::Draw(g.base, device::DrawKind::kInlineVertices, 19);
     }
   }
@@ -536,18 +538,17 @@ uint32_t DrawIndexedPrimitivesUp(Guest& g, const InlineIndexedDrawItem* items, u
     const InlineIndexedDrawItem& item = items[i];
     *At<u32_be>(index_to) = 0;
     *At<u32_be>(vertex_to) = 0;
-    *At<u32_be>(frame.Local(84)) = vertex_to;  // The ninth argument, on the stack.
-    const uint32_t failed =
-        g.Call(sub_825A35F0, Device(), uint32_t(item.type), uint32_t(item.min_index),
-               uint32_t(item.vertex_count), uint32_t(item.index_count), uint32_t(item.index_format),
-               uint32_t(item.stride), index_to);  // Device::BeginIndexedVertices
+    const uint32_t failed = renderer::BeginIndexedVertices(
+        g, Device(), uint32_t(item.type), uint32_t(item.min_index), uint32_t(item.vertex_count),
+        uint32_t(item.index_count), uint32_t(item.index_format), uint32_t(item.stride), index_to,
+        vertex_to, 0x82576180);  // Device::BeginIndexedVertices, from command 27
     if (failed == 0) {
       const uint32_t index_size = item.index_format == 1 ? 2 : 4;
-      g.Call(sub_8258CB90, uint32_t(*At<u32_be>(index_to)), uint32_t(item.indices),
+      renderer::Memcpy(g, uint32_t(*At<u32_be>(index_to)), uint32_t(item.indices),
              item.index_count * index_size);  // memcpy (wrapped)
-      g.Call(sub_8258CB90, uint32_t(*At<u32_be>(vertex_to)), uint32_t(item.vertices),
+      renderer::Memcpy(g, uint32_t(*At<u32_be>(vertex_to)), uint32_t(item.vertices),
              item.stride * item.vertex_count);
-      g.Call(sub_825A3AE0, Device());  // Device::EndVertices
+      renderer::EndVertices(g, Device());  // Device::EndVertices
       device::Draw(g.base, device::DrawKind::kInlineIndexed, 27);
     }
   }
@@ -642,21 +643,15 @@ uint32_t RunCallbacks(Guest& g, const CallbackItem* items, uint32_t count) {
 
 using namespace game;
 
-// Each handler: r3 the items, r4 their count, r5 the second argument; r3
-// back the slots used. With the flag off the recompiled handler runs.
-#define SBX_RENDER_COMMAND(address, name, call)                \
-  void hooks::NativeDevice_##name(PPCContext& ctx, uint8_t* base) { \
-    if (!On()) {                                                \
-      __imp__sub_##address(ctx, base);                          \
-      return;                                                   \
-    }                                                           \
-    Guest g(ctx, base);                                         \
-    const uint32_t items = ctx.r3.u32;                          \
-    const uint32_t count = ctx.r4.u32;                          \
-    const uint32_t argument = ctx.r5.u32;                       \
-    (void)items;                                                \
-    (void)argument;                                             \
-    ctx.r3.u64 = (call);                                        \
+// Each handler (game/render_commands.h): the items, their count and the
+// second argument; the slots used back.
+#define SBX_RENDER_COMMAND(address, name, call)                                    \
+  uint32_t game::RenderCommand##name(Guest& g, uint32_t items, uint32_t count,    \
+                                     uint32_t argument) {                         \
+    (void)g;                                                                      \
+    (void)items;                                                                  \
+    (void)argument;                                                               \
+    return (call);                                                                \
   }
 
 SBX_RENDER_COMMAND(82575740, SetRenderStates, SetRenderStates(g, At<StateItem>(items), count))

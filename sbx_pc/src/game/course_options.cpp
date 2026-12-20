@@ -7,7 +7,6 @@
 #include "game/guest_types.h"
 #include "game/memory.h"
 #include "game/race_camera.h"
-#include "hooks/kd3_test.h"
 #include "hooks/patch_loader.h"
 #include "hooks/toc_xml.h"
 #include "renderer/renderer.h"
@@ -53,10 +52,7 @@ void LoadCourseOptions(int32_t areas) {
   std::string text;
   std::filesystem::path file;
   if (areas >= 0) {
-    if (const std::filesystem::path own = kd3_test::OptionsFile(uint32_t(areas)); !own.empty()) {
-      file = own;  // temporary: F4's KD3 tab
-    } else if (const std::filesystem::path served = patch_loader::FileOf(uint32_t(areas));
-               !served.empty()) {
+    if (const std::filesystem::path served = patch_loader::FileOf(uint32_t(areas)); !served.empty()) {
       file = toc_xml::FileIn(served.parent_path(), "COURSE.xml");
     }
   }

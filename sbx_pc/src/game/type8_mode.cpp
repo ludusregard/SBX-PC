@@ -1,14 +1,22 @@
-// The type 8 front-end mode (--native_type8_mode): the mode's slots, its first
+// The type 8 front-end mode: the mode's slots, its first
 // screen (Type8Screen0: the menu over the stand with both players' cars) and
 // its dialog (Type8Dialog: the quit question and the notice).
 
+#include "game/car_registry.h"
+#include "game/car_screens.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
+#include "game/race_screens.h"
 #include "game/strings.h"
+#include "game/race_screens.h"
+#include "game/type67_screens.h"
 #include "game/type8_mode.h"
 
 #include "base/settings.h"
 #include "game/car_makers.h"
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
+#include "game/garage_stage.h"
 #include "game/mode_tick.h"
 #include "game/race_setup.h"
 #include "game/race_states.h"
@@ -16,14 +24,17 @@
 #include "game/screen_constructors.h"
 #include "game/sound_layer.h"
 #include "game/stand_models.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/xact.h"
+#include "hooks/parking_area_wheels.h"
+#include "renderer/buffers.h"
+#include "subtick/game_messages.h"
 
 #include <cstring>
 
-SBX_SETTING_BOOL(native_type8_mode, true, "Overrides", "Menus",
-                 "The type 8 (two-player) mode and its screens.");
 
 namespace game {
 namespace {
@@ -33,7 +44,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type8_mode); }
 
 // ---- Shared
 
@@ -64,7 +74,7 @@ GarageStageHolder* StageHolder(uint32_t index) {
 u32_be* SoundManager() { return At<u32_be>(*At<u32_be>(kSoundManager)); }
 
 void Dispatch(Guest& g, MessageDispatcher* dispatcher) {
-  g.Call(sub_82106478, dispatcher);  // GameMessages::Dispatch
+  subtick::DispatchGameMessages(g, AddressOf(dispatcher));  // GameMessages::Dispatch
 }
 
 // The mode's next-mode delegate set to one of its steps.
@@ -187,17 +197,17 @@ void BuildTable(uint32_t guard, uint32_t table, const uint32_t (&functions)[4]) 
 }
 
 uint32_t MenuSelection(Guest& g, MenuList* menu) {
-  return g.Call(sub_8242B828, menu);  // MenuList::Selection
+  return game::MenuListSelection(menu);  // MenuList::Selection
 }
 
 void HideNode(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  g.Call(sub_8211AE18, movie, scene, child);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, child);  // UiMovie::HideNode
 }
 void ShowNode(Guest& g, UiMovie* movie, int32_t scene, int32_t child) {
-  g.Call(sub_8211ADD0, movie, scene, child);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, child);  // UiMovie::ShowNode
 }
 void SetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t child, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, child, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, child, entry);  // UiMovie::SetNodeTexture
 }
 void PlayNamedOnce(Guest& g, UiMovie* movie, int32_t named) { PlayNamed(g, movie, named); }
 void PlayNamedLooped(Guest& g, UiMovie* movie, int32_t named) {
@@ -205,7 +215,7 @@ void PlayNamedLooped(Guest& g, UiMovie* movie, int32_t named) {
   LoopNamed(movie, named);
 }
 uint32_t RunScreenMovie(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 
 // Type8Screen0::Type8Screen0 (sub_8223B680)
@@ -233,12 +243,12 @@ void ConstructScreen0(Guest& g, Type8Screen0* screen) {
 // Type8Screen0::~Type8Screen0 (sub_8223A290)
 void DestroyScreen0(Guest& g, Type8Screen0* screen) {
   screen->vtable = Type8Screen0::kVtable;
-  g.Call(sub_82209958, &screen->menu);  // MenuList::Release
+  game::ReleaseMenuList(g, &screen->menu);  // MenuList::Release
 }
 
 // Type8Screen0::OpenMovie (sub_822398C0)
 uint32_t OpenScreen0Movie(Guest& g) {
-  return g.Call(sub_8211E9C8, kScreen0Movie, kScreen0Asset);  // UiMovies::Open
+  return UiMoviesOpen(g, kScreen0Movie, kScreen0Asset);
 }
 
 // Type8Screen0::Suspend (sub_822398D0)
@@ -278,7 +288,7 @@ void EnterScreen0(Guest& g, Type8Screen0* screen) {
   screen->pages.pending = kNoPage;
   screen->pages.unknown_24 = 0;
   InitMenuList(g, &screen->menu, 5, 5, 1);
-  g.Call(sub_822099C8, &screen->menu, 0u);  // MenuList::SetSelection
+  game::MenuListSetSelection(&screen->menu, 0u);  // MenuList::SetSelection
   screen->screen.machine.state =
       screen->screen.open_at_start != 0 ? Type8State::kOpenMovie : Type8State::kWaiting;
 }
@@ -320,8 +330,8 @@ void UpdateScreen0Stand(Guest& g, Type8Screen0* screen) {
       continue;
     }
     GarageCar* garage = GarageCarOf(player);
-    const uint32_t model = g.Call(sub_82158AD0, uint32_t(GarageCarRecord(garage)->car_id));  // CarMakers::ModelOf
-    const uint32_t made = g.Call(sub_8217D768, holder, model);  // GarageStage::ReloadModel
+    const uint32_t model = CarModelBlock(uint32_t(GarageCarRecord(garage)->car_id));  // CarMakers::ModelOf
+    const uint32_t made = GarageStageReloadModel(g, holder, model);  // GarageStage::ReloadModel
     reloaded = true;
     block.model_made = made;
     if (made == 0) {
@@ -329,18 +339,18 @@ void UpdateScreen0Stand(Guest& g, Type8Screen0* screen) {
     }
     Car* car = At<Car>(frame.Local(96));
     race_setup::InitCar(g, car);
-    g.Call(sub_8258CB90, car, garage, 1880u);  // memcpy
+    renderer::Memcpy(g, AddressOf(car), AddressOf(garage), 1880u);  // memcpy
     car->unknown_3888 = car->unknown_3888 | stage->car_flags;
     RefreshCar(g, *car);
-    g.Call(sub_82176E38, StageHolder(stage->holder), uint32_t(garage->from_garage));
-    g.Call(sub_8217DC40, StageHolder(stage->holder), car, int32_t(int16_t(uint16_t(GarageCarRecord(garage)->unknown_0))));
+    GarageStageSetPlates(StageHolder(stage->holder), uint32_t(garage->from_garage));
+    GarageStageSetCar(g, StageHolder(stage->holder), AddressOf(car), int32_t(int16_t(uint16_t(GarageCarRecord(garage)->unknown_0))));
   }
   for (uint32_t player = 0; player < 2; player++) {
     const StandStage* stage = Element<StandStage>(kStandStages, player);
     Type8StandBlock& block = screen->stand[player];
     GarageStageHolder* holder = StageHolder(stage->holder);
     uint32_t draw = 0;
-    if (g.Call(sub_82177C30, holder) == 0 && !reloaded) {  // GarageStage::IsReady
+    if (GarageStageIsBusy(g, holder) == 0 && !reloaded) {  // GarageStage::IsReady
       if (block.shown != 0) {
         UiMovieFinishNamed(g, movie, block.shown_animation);
         UiMovieFinishNamed(g, movie, block.move_animation);
@@ -348,7 +358,7 @@ void UpdateScreen0Stand(Guest& g, Type8Screen0* screen) {
         block.shown = 0;
       }
       holder->stage->reflection = 0;
-      g.Call(sub_8217DFF0, holder, uint32_t(stage->command));  // GarageStage::Command
+      GarageStageCommand(g, holder, uint32_t(stage->command));  // GarageStage::Command
       draw = 1;
     } else if (block.shown == 0) {
       UiMovieFinishNamed(g, movie, block.hidden_animation);
@@ -358,9 +368,9 @@ void UpdateScreen0Stand(Guest& g, Type8Screen0* screen) {
       LoopNamed(movie, block.shown_animation);
       block.shown = 1;
     }
-    g.Call(sub_82176B90, holder, draw);  // GarageStage::SetDrawWord
+    GarageStageSetDrawWord(g, holder, draw);  // GarageStage::SetDrawWord
   }
-  g.Call(sub_8217E6C8);  // GarageStages::DrawAll
+  GarageStagesDrawAll(g);  // GarageStages::DrawAll
 }
 
 // Type8Screen0::Leave (sub_82239DD8)
@@ -412,9 +422,9 @@ void SetScreen0CarCard(Guest& g, uint32_t player, uint32_t model, uint32_t maker
   UiMovie* movie = Screen0Movie();
   MovieNode* card = UiMovieFindNode(movie, -1, kCards[player]);
   MovieGroup* group = reinterpret_cast<MovieGroup*>(card);
-  g.Call(sub_8211C9B0, movie, Child(group, 6), maker + 1935);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, Child(group, 10), model + 1647);
-  g.Call(sub_8211C9B0, movie, Child(group, 8), model + 1719);
+  UiMovieSetNodeText(g, movie, Child(group, 6), maker + 1935);
+  UiMovieSetNodeText(g, movie, Child(group, 10), CarString(CarText::kMaker, int32_t(uint32_t(model))));
+  UiMovieSetNodeText(g, movie, Child(group, 8), CarString(CarText::kName, int32_t(uint32_t(model))));
 }
 
 // Type8Screen0::ShowPage (sub_8223A0B0): the menu's frame (scene 6), its
@@ -484,7 +494,7 @@ void ShowScreen0(Guest& g, Type8Screen0* screen) {
     u32_be* bank = At<u32_be>(frame.Local(108));
     *cue = 2;
     *bank = 1;
-    g.Call(sub_82173710, bank, cue);  // MenuMusic::Play
+    PlaySoundCue(g, bank, cue);  // MenuMusic::Play
   }
 }
 
@@ -516,7 +526,7 @@ uint32_t Screen0OpeningStep(Guest& g, Type8Screen0* screen) {
   UiMovie* movie = Screen0Movie();
   if (screen->pages.unknown_24 == 0) {
     PlayNamedOnce(g, movie, 55);
-    if (g.Call(sub_8211BDE8, movie, 39) == 0) {  // UiMovie::IsNamedActive
+    if (UiMovieIsNamedActive(movie, 39) == 0) {  // UiMovie::IsNamedActive
       PlayNamedLooped(g, movie, 39);
     }
     const uint32_t item = MenuSelection(g, &screen->menu);
@@ -542,7 +552,8 @@ uint32_t Screen0CursorStep(Guest& g, Type8Screen0* screen) {
   UiMovie* movie = Screen0Movie();
   if (screen->pages.unknown_24 == 0) {
     const uint32_t item = MenuSelection(g, &screen->menu);
-    const uint32_t previous = g.Call(sub_8242B820, &screen->menu);  // MenuList::PreviousSelection
+    const uint32_t previous =
+        MenuListPreviousSelection(&screen->menu);  // MenuList::PreviousSelection
     const int32_t moved = int32_t(item - previous);
     UiMovieFinishNamed(g, movie, int32_t(previous + 2));
     UiMovieFinishNamed(g, movie, 12);
@@ -616,7 +627,7 @@ void Screen0MenuPage(Guest& g, Type8Screen0* screen, MessageDispatcher* dispatch
   } else if (game::MenuListCancelled(g, menu)) {
     PlayMenuSound(g, 2);
     if (MenuSelection(g, menu) != kQuitItem) {
-      g.Call(sub_822099C8, menu, kQuitItem);  // MenuList::SetSelection
+      game::MenuListSetSelection(menu, kQuitItem);  // MenuList::SetSelection
       StartTransition(&pages, kCursorStep, kItemStep, kMenuPage);
     }
   } else if (menu->unknown_24[0] != 0) {  // The cursor moved.
@@ -626,9 +637,9 @@ void Screen0MenuPage(Guest& g, Type8Screen0* screen, MessageDispatcher* dispatch
   }
   UiMovie* movie = Screen0Movie();
   SetSceneText(g, movie, 5, 0, MenuSelection(g, menu) + 915);  // The item's help line.
-  g.Call(sub_8211C740, movie, 5, 0, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 5, 0, 1u);
   if (moved) {
-    g.Call(sub_8211C7C8, movie, 5, 0);  // UiMovie::RestartScroll
+    UiMovieRestartTextScroll(g, movie, 5, 0);  // UiMovie::RestartScroll
   }
 }
 
@@ -658,7 +669,7 @@ enum DialogStep : int32_t {
 // Type8Dialog::OpenMovies (sub_822387F8)
 void OpenDialogMovies(Guest& g) {
   for (size_t i = 0; i < std::size(kDialogMovies); i++) {
-    g.Call(sub_8211E9C8, kDialogMovies[i], kDialogAssets[i]);  // UiMovies::Open
+    UiMoviesOpen(g, kDialogMovies[i], kDialogAssets[i]);
   }
 }
 
@@ -825,16 +836,16 @@ void UpdateDialog(Guest& g, Type8Dialog* dialog, MessageDispatcher* dispatcher) 
         done = DialogOpenQuestionStep(g, dialog);
         break;
       case kCloseQuestion:
-        done = g.Call(sub_82238EF8, dialog);  // Dialog::CloseConfirmStep
+        done = DialogCloseConfirmStep(g, reinterpret_cast<Dialog*>(dialog));  // Dialog::CloseConfirmStep
         break;
       case kOpenNotice:
-        done = g.Call(sub_82230288, dialog);  // Dialog::OpenNoticeStep
+        done = DialogOpenNoticeStep(g, reinterpret_cast<Dialog*>(dialog));  // Dialog::OpenNoticeStep
         break;
       case kCloseNotice:
-        done = g.Call(sub_8223FC88, dialog);  // Dialog::CloseNoticeStep
+        done = DialogCloseNoticeStep(g, reinterpret_cast<Dialog*>(dialog));  // Dialog::CloseNoticeStep
         break;
       case kMoveCursor:
-        done = g.Call(sub_82230320, dialog);  // Dialog::MoveCursorStep
+        done = DialogMoveCursorStep(g, reinterpret_cast<Dialog*>(dialog));  // Dialog::MoveCursorStep
         break;
       default:  // Past the table (the original has no others).
         done = 0;
@@ -880,38 +891,38 @@ void TearDownMode(Guest& g, NextMode* next, ModeType8* mode) {
   ClearNext(next);
   StopCueIfPlaying(g, frame, 80, 1, 0);
   StopCueIfPlaying(g, frame, 96, 1, 2);
-  g.Call(sub_8210A668, uint32_t(*At<u32_be>(kStringTable)), kType8Strings);  // Strings::Release
-  g.Call(sub_8211E530);  // UiMovies::DeleteAll
+  game::StringsRelease(g, At<game::StringTable>(uint32_t(*At<u32_be>(kStringTable))), kType8Strings);  // Strings::Release
+  UiMoviesDeleteAll(g);
   std::memcpy(next, LeavingTo(mode), sizeof(NextMode));
 }
 
 // Player 0's options copied to or from the two-player save block.
 void CopyTwoPlayerOptions(Guest& g, bool to_block) {
-  const uint32_t block = g.Call(sub_821057E8);  // SaveData::TwoPlayerBlock
-  const uint32_t first = g.Call(sub_82105790, 0u);  // SaveData::Of
+  const uint32_t block = TwoPlayerBlock();          // SaveData::TwoPlayerBlock
+  const uint32_t first = guest::AddressOf(game::SaveDataOf(0u));  // SaveData::Of
   // Guest addresses: either may be 0 before the saves are made.
   const uint32_t two_options = block + uint32_t(offsetof(TwoPlayerSave, options));
   const uint32_t options = first + uint32_t(offsetof(SaveData, options));
   constexpr uint32_t kBytes = sizeof(SaveOptions);
   if (to_block) {
-    g.Call(sub_8258CB90, two_options, options, kBytes);  // memcpy
+    renderer::Memcpy(g, two_options, options, kBytes);  // memcpy
   } else {
-    g.Call(sub_8258CB90, options, two_options, kBytes);  // memcpy
+    renderer::Memcpy(g, options, two_options, kBytes);  // memcpy
   }
 }
 
 // ModeType8::Init (sub_8223B8F8)
 void InitMode(Guest& g, ModeType8* mode) {
   guest::StackFrame frame(g.ctx, 176);  // The game's frame, so the Inits' frames sit where its do.
-  g.Call(sub_8211AED0, mode);  // Mode::StartScreen
+  ResetUiMovies(g);  // Mode::StartScreen
   game::StringsLoad(g, At<game::StringTable>(uint32_t(*At<u32_be>(kStringTable))), kType8Strings);  // Strings::Load
-  g.Call(sub_8217E9F0, 3u);  // StandScene::Create
+  hooks::CreateStandScene(g, 3u);  // StandScene::Create
   for (uint32_t player = 0; player < 2; player++) {
-    const uint32_t model = g.Call(sub_82158AD0, uint32_t(GarageCarRecord(GarageCarOf(player))->car_id));
-    g.Call(sub_8217DB98, StageHolder(1 + player), model, 0u);  // GarageStage::MakeModel
+    const uint32_t model = CarModelBlock(uint32_t(GarageCarRecord(GarageCarOf(player))->car_id));
+    GarageStageMakeModel(g, StageHolder(1 + player), model, 0u);  // GarageStage::MakeModel
   }
-  if (g.Call(sub_821057E8) == 0) {  // SaveData::TwoPlayerBlock
-    g.Call(sub_821058B0);  // SaveData::CreateTwoPlayerBlock
+  if (TwoPlayerBlock() == 0) {  // SaveData::TwoPlayerBlock
+    CreateTwoPlayerBlock(g);    // SaveData::CreateTwoPlayerBlock
     CopyTwoPlayerOptions(g, true);
   }
   ModeType8Member* member = &mode->member;
@@ -922,9 +933,9 @@ void InitMode(Guest& g, ModeType8* mode) {
   MachineScreen* panel = PanelScreenOf(member);
   InitType8Screen0(g, screen0);
   InitType8Dialog(g, dialog);
-  g.Call(sub_822469C8, panel);       // PanelScreen::Init
-  g.Call(sub_8224EF18, color_list);  // ListScreen::Init
-  g.Call(sub_8224EF18, list);
+  game::InitPanelScreen(g, guest::At<game::PanelScreen>(guest::AddressOf(panel)));  // PanelScreen::Init
+  game::InitListScreen(g, color_list);  // ListScreen::Init
+  game::InitListScreen(g, list);
   InitType8Options(g, ScreenOf(&member->screen_57992));
   InitType8ControllerOptions(g, ScreenOf(&member->screen_67632));
   InitType8SaveScreen(g, ScreenOf(&member->screen_77272));
@@ -951,7 +962,7 @@ void InitMode(Guest& g, ModeType8* mode) {
     ScreenOf(other)->open_at_start = 1;
     ScreenOf(other)->deletes_movie = 0;
   }
-  g.Call(sub_82245470, 1u, 0u, -1);  // LoadingScreen::Show
+  game::LoadingScreenShow(g, 1u, 0u, -1);  // LoadingScreen::Show
   ScreenFadesFadeIn(kFadeInPasses, 0, 0, 0, 0);
   SetModeStep(&mode->mode, ModeType8Steps::kWaitForLoads);
 }
@@ -959,7 +970,7 @@ void InitMode(Guest& g, ModeType8* mode) {
 // ModeType8::PollTeardown (sub_8223BC20)
 void PollModeTeardown(Guest& g, NextMode* next, ModeType8* mode) {
   ClearNext(next);
-  if (g.Call(sub_82177B38) != 0) {  // StandScene::PollTeardown
+  if (StandScenePollTeardown(g) != 0) {  // StandScene::PollTeardown
     SetModeStep(&mode->mode, ModeType8Steps::kTearDown);
   }
 }
@@ -985,9 +996,9 @@ void ForceExitMode(Guest& g, ModeType8* mode, uint32_t reason) {
     StageHolder(stage)->stage->reflection = 0;
   }
   for (uint32_t stage = 1; stage <= 2; stage++) {
-    g.Call(sub_82176B90, StageHolder(stage), 0u);  // GarageStage::SetDrawWord
+    GarageStageSetDrawWord(g, StageHolder(stage), 0u);  // GarageStage::SetDrawWord
   }
-  g.Call(sub_8217E6C8);  // GarageStages::DrawAll
+  GarageStagesDrawAll(g);  // GarageStages::DrawAll
   if (reason >= 4) {
     return;
   }
@@ -1016,14 +1027,14 @@ void WaitForModeLoads(Guest& g, NextMode* next, ModeType8* mode) {
     const bool busy = (g.CallVirtual(SoundManager(), kSoundBankBusySlot, bank) & 0xFF) != 0;
     if (!busy && StageHolder(1)->stage->camera.shown != 0 &&
         StageHolder(2)->stage->camera.shown != 0) {
-      g.Call(sub_8217DFF0, StageHolder(1), 56u);  // GarageStage::Command
-      g.Call(sub_8217DFF0, StageHolder(2), 57u);
+      GarageStageCommand(g, StageHolder(1), 56u);  // GarageStage::Command
+      GarageStageCommand(g, StageHolder(2), 57u);
       LoadingScreenFinish(g, -1);
       u32_be* cue = At<u32_be>(frame.Local(84));
       u32_be* music_bank = At<u32_be>(frame.Local(88));
       *cue = 2;
       *music_bank = 1;
-      g.Call(sub_82173710, music_bank, cue);  // MenuMusic::Play
+      PlaySoundCue(g, music_bank, cue);  // MenuMusic::Play
       QueueMessage(mode->mode.dispatcher(), Type8Message::kLoaded);
       SetModeStep(&mode->mode, ModeType8Steps::kNextMode);
     }
@@ -1036,7 +1047,7 @@ void WaitForModeLoads(Guest& g, NextMode* next, ModeType8* mode) {
 void FreeTwoPlayerBlock(Guest& g) {
   u32_be* slot = Element<u32_be>(kSaveDataSlots, 1);
   if (*slot != 0) {
-    g.Call(sub_8258C868, uint32_t(*slot));  // operator delete
+    memory::OperatorDelete(g, uint32_t(*slot));  // operator delete
     *slot = 0;
   }
 }
@@ -1184,11 +1195,7 @@ void InitType8Dialog(Guest& g, Type8Dialog* dialog) {
 using namespace game;
 
 #define SBX_TYPE8_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!On()) {                   \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);
 
 namespace {
@@ -1198,237 +1205,241 @@ MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>
 }  // namespace
 
 // SaveData::FreeTwoPlayerBlock
-extern "C" REX_FUNC(sub_821057A8) {
+extern "C" GUEST_FUNC(sub_821057A8) {
   SBX_TYPE8_FALLBACK(sub_821057A8)
   FreeTwoPlayerBlock(g);
 }
 
 // ---- Type8Dialog: r3 the dialog, r4 the dispatcher.
 
-extern "C" REX_FUNC(sub_822387F8) {
+extern "C" GUEST_FUNC(sub_822387F8) {
   SBX_TYPE8_FALLBACK(sub_822387F8)
   OpenDialogMovies(g);
 }
 
-extern "C" REX_FUNC(sub_82238850) {
+extern "C" GUEST_FUNC(sub_82238850) {
   SBX_TYPE8_FALLBACK(sub_82238850)
   EnterDialog(DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822388E8) {
+extern "C" GUEST_FUNC(sub_822388E8) {
   SBX_TYPE8_FALLBACK(sub_822388E8)
   OpenDialogNotice(DialogAt(ctx.r3.u32));
 }
 
 // Type8Dialog::OpenConfirm
-extern "C" REX_FUNC(sub_82238958) {
+extern "C" GUEST_FUNC(sub_82238958) {
   SBX_TYPE8_FALLBACK(sub_82238958)
   OpenDialogQuestion(g, DialogAt(ctx.r3.u32), true);
 }
 
-extern "C" REX_FUNC(sub_82238A38) {
+extern "C" GUEST_FUNC(sub_82238A38) {
   SBX_TYPE8_FALLBACK(sub_82238A38)
   DialogDrawWaiting(g, DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82238BA0) {
+extern "C" GUEST_FUNC(sub_82238BA0) {
   SBX_TYPE8_FALLBACK(sub_82238BA0)
   DialogQuestionPage(g, DialogAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82238D40) {
+extern "C" GUEST_FUNC(sub_82238D40) {
   SBX_TYPE8_FALLBACK(sub_82238D40)
   DialogNoticePage(g, DialogAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82238E28) {
+extern "C" GUEST_FUNC(sub_82238E28) {
   SBX_TYPE8_FALLBACK(sub_82238E28)
   ctx.r3.u64 = DialogOpenQuestionStep(g, DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82238F90) {
+extern "C" GUEST_FUNC(sub_82238F90) {
   SBX_TYPE8_FALLBACK(sub_82238F90)
   DrawDialog(g, DialogAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82238FE8) {
+extern "C" GUEST_FUNC(sub_82238FE8) {
   SBX_TYPE8_FALLBACK(sub_82238FE8)
   UpdateDialog(g, DialogAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82239150) {
+extern "C" GUEST_FUNC(sub_82239150) {
   SBX_TYPE8_FALLBACK(sub_82239150)
   WaitForDialogMovies(DialogAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822391F0) {
+extern "C" GUEST_FUNC(sub_822391F0) {
   SBX_TYPE8_FALLBACK(sub_822391F0)
   InitType8Dialog(g, DialogAt(ctx.r3.u32));
 }
 
 // ---- Type8Screen0: r3 the screen, r4 the dispatcher.
 
-extern "C" REX_FUNC(sub_822398C0) {
+extern "C" GUEST_FUNC(sub_822398C0) {
   SBX_TYPE8_FALLBACK(sub_822398C0)
   ctx.r3.u64 = OpenScreen0Movie(g);
 }
 
-extern "C" REX_FUNC(sub_822398D0) {
+extern "C" GUEST_FUNC(sub_822398D0) {
   SBX_TYPE8_FALLBACK(sub_822398D0)
   SuspendScreen0(g, Screen0At(ctx.r3.u32));
 }
 
 // Type8Screen0::OnLeft
-extern "C" REX_FUNC(sub_82239918) {
+extern "C" GUEST_FUNC(sub_82239918) {
   SBX_TYPE8_FALLBACK(sub_82239918)
-  g.Call(sub_82209958, &Screen0At(ctx.r3.u32)->menu);  // MenuList::Release
+  game::ReleaseMenuList(g, &Screen0At(ctx.r3.u32)->menu);  // MenuList::Release
 }
 
 // Type8Screen0::PickYes, PickNo and PickBack: the dialog's answer.
-extern "C" REX_FUNC(sub_82239920) {
+extern "C" GUEST_FUNC(sub_82239920) {
   SBX_TYPE8_FALLBACK(sub_82239920)
   Screen0At(ctx.r3.u32)->answer = 1;
 }
 
-extern "C" REX_FUNC(sub_82239930) {
+extern "C" GUEST_FUNC(sub_82239930) {
   SBX_TYPE8_FALLBACK(sub_82239930)
   Screen0At(ctx.r3.u32)->answer = 0;
 }
 
-extern "C" REX_FUNC(sub_82239940) {
+extern "C" GUEST_FUNC(sub_82239940) {
   SBX_TYPE8_FALLBACK(sub_82239940)
   Screen0At(ctx.r3.u32)->answer = 2;
 }
 
-extern "C" REX_FUNC(sub_82239950) {
+extern "C" GUEST_FUNC(sub_82239950) {
   SBX_TYPE8_FALLBACK(sub_82239950)
   Screen0ConfirmPage(Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822399C0) {
+extern "C" GUEST_FUNC(sub_822399C0) {
   SBX_TYPE8_FALLBACK(sub_822399C0)
   EnterScreen0(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82239A68) {
+extern "C" GUEST_FUNC(sub_82239A68) {
   SBX_TYPE8_FALLBACK(sub_82239A68)
   WaitForScreen0Movie(Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82239AF0) {
+extern "C" GUEST_FUNC(sub_82239AF0) {
   SBX_TYPE8_FALLBACK(sub_82239AF0)
   SetScreen0Texts(g);
 }
 
-extern "C" REX_FUNC(sub_82239B98) {
+extern "C" GUEST_FUNC(sub_82239B98) {
   SBX_TYPE8_FALLBACK(sub_82239B98)
   UpdateScreen0Stand(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82239DD8) {
+extern "C" GUEST_FUNC(sub_82239DD8) {
   SBX_TYPE8_FALLBACK(sub_82239DD8)
   LeaveScreen0(g, DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82239E80) {
+extern "C" GUEST_FUNC(sub_82239E80) {
   SBX_TYPE8_FALLBACK(sub_82239E80)
   ctx.r3.u64 = Screen0FadeOutStep(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82239F58) {
+extern "C" GUEST_FUNC(sub_82239F58) {
   SBX_TYPE8_FALLBACK(sub_82239F58)
   ctx.r3.u64 = Screen0ItemStep(g, Screen0At(ctx.r3.u32));
 }
 
 // Type8Screen0::CarCard: r4 the player, r5 the car, r6 its maker.
-extern "C" REX_FUNC(sub_82239FF8) {
+extern "C" GUEST_FUNC(sub_82239FF8) {
   SBX_TYPE8_FALLBACK(sub_82239FF8)
   SetScreen0CarCard(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // Type8Screen0::ShowPage: r4 the arrows, r5 the question.
-extern "C" REX_FUNC(sub_8223A0B0) {
+extern "C" GUEST_FUNC(sub_8223A0B0) {
   SBX_TYPE8_FALLBACK(sub_8223A0B0)
   ShowScreen0Page(g, ctx.r4.u32 != 0, ctx.r5.u32 != 0);
 }
 
 // Type8Screen0::PlaceCursor: r4 the item.
-extern "C" REX_FUNC(sub_8223A218) {
+extern "C" GUEST_FUNC(sub_8223A218) {
   SBX_TYPE8_FALLBACK(sub_8223A218)
   PlaceScreen0Cursor(ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8223A290) {
+void game::Type8Screen0Destruct(Guest& g, Type8Screen0* screen) { DestroyScreen0(g, screen); }
+
+extern "C" GUEST_FUNC(sub_8223A290) {
   SBX_TYPE8_FALLBACK(sub_8223A290)
-  DestroyScreen0(g, Screen0At(ctx.r3.u32));
+  Type8Screen0Destruct(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223A2A8) {
+extern "C" GUEST_FUNC(sub_8223A2A8) {
   SBX_TYPE8_FALLBACK(sub_8223A2A8)
   ShowScreen0(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223A428) {
+extern "C" GUEST_FUNC(sub_8223A428) {
   SBX_TYPE8_FALLBACK(sub_8223A428)
   Screen0DialogClosed(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223A450) {
+extern "C" GUEST_FUNC(sub_8223A450) {
   SBX_TYPE8_FALLBACK(sub_8223A450)
   Screen0ChosenPage(g, Screen0At(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8223A530) {
+extern "C" GUEST_FUNC(sub_8223A530) {
   SBX_TYPE8_FALLBACK(sub_8223A530)
   ctx.r3.u64 = Screen0OpeningStep(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223A6C0) {
+extern "C" GUEST_FUNC(sub_8223A6C0) {
   SBX_TYPE8_FALLBACK(sub_8223A6C0)
   ctx.r3.u64 = Screen0CursorStep(g, Screen0At(ctx.r3.u32));
 }
 
 // Type8Screen0::Confirm: r5 the dispatcher.
-extern "C" REX_FUNC(sub_8223A7C0) {
+extern "C" GUEST_FUNC(sub_8223A7C0) {
   SBX_TYPE8_FALLBACK(sub_8223A7C0)
   AskQuit(g, Screen0At(ctx.r3.u32), DispatcherAt(ctx.r5.u32));
 }
 
 // Type8Screen0::DeletingDestructor
-extern "C" REX_FUNC(sub_8223A8B8) {
+extern "C" GUEST_FUNC(sub_8223A8B8) {
   SBX_TYPE8_FALLBACK(sub_8223A8B8)
   const uint32_t screen = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
   DestroyScreen0(g, At<Type8Screen0>(screen));
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, screen);  // operator delete
+    memory::OperatorDelete(g, screen);  // operator delete
   }
   ctx.r3.u64 = screen;
 }
 
-extern "C" REX_FUNC(sub_8223A918) {
+extern "C" GUEST_FUNC(sub_8223A918) {
   SBX_TYPE8_FALLBACK(sub_8223A918)
   UpdateScreen0(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223AA48) {
+extern "C" GUEST_FUNC(sub_8223AA48) {
   SBX_TYPE8_FALLBACK(sub_8223AA48)
   Screen0MenuPage(g, Screen0At(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8223AC18) {
+extern "C" GUEST_FUNC(sub_8223AC18) {
   SBX_TYPE8_FALLBACK(sub_8223AC18)
   DrawScreen0(g, Screen0At(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8223ACE0) {
+extern "C" GUEST_FUNC(sub_8223ACE0) {
   SBX_TYPE8_FALLBACK(sub_8223ACE0)
   InitType8Screen0(g, Screen0At(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223B680) {
+void game::Type8Screen0Construct(Guest& g, Type8Screen0* screen) { ConstructScreen0(g, screen); }
+
+extern "C" GUEST_FUNC(sub_8223B680) {
   SBX_TYPE8_FALLBACK(sub_8223B680)
-  ConstructScreen0(g, Screen0At(ctx.r3.u32));
+  Type8Screen0Construct(g, Screen0At(ctx.r3.u32));
   ctx.r3.u64 = AddressOf(Screen0At(ctx.r3.u32));
 }
 
@@ -1436,53 +1447,53 @@ extern "C" REX_FUNC(sub_8223B680) {
 // interface's r3 the mode + 32.
 
 // ModeType8::Release: StandScene::Release.
-extern "C" REX_FUNC(sub_8223B748) {
+extern "C" GUEST_FUNC(sub_8223B748) {
   SBX_TYPE8_FALLBACK(sub_8223B748)
-  g.Call(sub_8217E628);
+  game::StandSceneRelease(g);
 }
 
-extern "C" REX_FUNC(sub_8223B750) {
+extern "C" GUEST_FUNC(sub_8223B750) {
   SBX_TYPE8_FALLBACK(sub_8223B750)
   ctx.r3.u64 = Type8AllLoaded(At<ModeType8Member>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8223B7F0) {
+extern "C" GUEST_FUNC(sub_8223B7F0) {
   SBX_TYPE8_FALLBACK(sub_8223B7F0)
   const uint32_t next = ctx.r3.u32;
   TearDownMode(g, At<NextMode>(next), ModeOf(ctx.r4.u32));
   ctx.r3.u64 = next;
 }
 
-extern "C" REX_FUNC(sub_8223B8F8) {
+extern "C" GUEST_FUNC(sub_8223B8F8) {
   SBX_TYPE8_FALLBACK(sub_8223B8F8)
   InitMode(g, ModeOf(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223BC20) {
+extern "C" GUEST_FUNC(sub_8223BC20) {
   SBX_TYPE8_FALLBACK(sub_8223BC20)
   const uint32_t next = ctx.r3.u32;
   PollModeTeardown(g, At<NextMode>(next), ModeOf(ctx.r4.u32));
   ctx.r3.u64 = next;
 }
 
-extern "C" REX_FUNC(sub_8223BC98) {
+extern "C" GUEST_FUNC(sub_8223BC98) {
   SBX_TYPE8_FALLBACK(sub_8223BC98)
   ctx.r3.u64 = InterruptMode(ModeOf(ctx.r3.u32 - 32));
 }
 
-extern "C" REX_FUNC(sub_8223BD38) {
+extern "C" GUEST_FUNC(sub_8223BD38) {
   SBX_TYPE8_FALLBACK(sub_8223BD38)
   ForceExitMode(g, ModeOf(ctx.r3.u32 - 32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8223BEF8) {
+extern "C" GUEST_FUNC(sub_8223BEF8) {
   SBX_TYPE8_FALLBACK(sub_8223BEF8)
   const uint32_t next = ctx.r3.u32;
   WaitForModeLoads(g, At<NextMode>(next), ModeOf(ctx.r4.u32));
   ctx.r3.u64 = next;
 }
 
-extern "C" REX_FUNC(sub_8223C0C8) {
+extern "C" GUEST_FUNC(sub_8223C0C8) {
   SBX_TYPE8_FALLBACK(sub_8223C0C8)
   const uint32_t next = ctx.r3.u32;
   NextModeTick(g, At<NextMode>(next), ModeOf(ctx.r4.u32));
@@ -1490,7 +1501,7 @@ extern "C" REX_FUNC(sub_8223C0C8) {
 }
 
 // Empty functions (a lone return; nothing in the image refers to them).
-extern "C" REX_FUNC(sub_8223A448) {
+extern "C" GUEST_FUNC(sub_8223A448) {
   SBX_TYPE8_FALLBACK(sub_8223A448)
   (void)g;
 }

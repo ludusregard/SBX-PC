@@ -1,5 +1,5 @@
 // The type 8 front-end mode (two players, never made in play: the main menu's
-// split screen item is off) and its screens (--native_type8_mode).
+// split screen item is off) and its screens.
 
 #pragma once
 
@@ -376,5 +376,19 @@ void InitType8Screen0(guest::Guest& g, Type8Screen0* screen);
 void InitType8Dialog(guest::Guest& g, Type8Dialog* dialog);
 // ModeType8::AllLoaded (sub_8223B750): every screen's movie loaded.
 bool Type8AllLoaded(ModeType8Member* member);
+
+// Type8PanelScreen::~ and ::Type8PanelScreen (sub_822367C8, sub_82236B50),
+// Type8ListScreen's and Type8ColorListScreen's constructors (sub_8223D480,
+// sub_8223C2F8) and Type8ListBase::~ (sub_82254F90); the constructors return
+// the screen.
+void Type8PanelScreenDestroy(guest::Guest& g, Type8PanelScreen* screen);
+Type8PanelScreen* Type8PanelScreenConstruct(guest::Guest& g, Type8PanelScreen* screen);
+Type8ListScreen* Type8ListScreenConstruct(guest::Guest& g, Type8ListScreen* screen);
+Type8ColorListScreen* Type8ColorListScreenConstruct(guest::Guest& g, Type8ColorListScreen* screen);
+void Type8ListBaseDestroy(guest::Guest& g, Type8ListBase* screen);
+
+// Type8Screen0::Type8Screen0 and ~Type8Screen0 (sub_8223B680, sub_8223A290).
+void Type8Screen0Construct(guest::Guest& g, Type8Screen0* screen);
+void Type8Screen0Destruct(guest::Guest& g, Type8Screen0* screen);
 
 }  // namespace game

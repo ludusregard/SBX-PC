@@ -1,17 +1,19 @@
-// Native app update and state stack (--native_app_states): App::Update, the
+// Native app update and state stack: App::Update, the
 // app's requests, and AppStates (a tree of state layers).
 //
 // The std::for_each functors are called by guest address, as the game calls
 // them.
 
+#include "game/app_states.h"
+
 #include "base/settings.h"
+#include "game/memory.h"
 #include "game/movie_player.h"
 #include "game/app.h"
 #include "game/game_modes.h"
 #include "game/input.h"
 #include "game/std_types.h"
 
-SBX_SETTING_BOOL(native_app_states, true, "Overrides", "Runtime", "App update and state stack.");
 
 namespace {
 
@@ -37,9 +39,7 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_app_states); }
-
-uint32_t OperatorNew(Guest& g, uint32_t bytes) { return g.Call(sub_8258C000, bytes); }
+uint32_t OperatorNew(Guest& g, uint32_t bytes) { return game::memory::OperatorNew(g, bytes); }
 
 void CallState(Guest& g, uint32_t state, uint32_t slot, StateLayer* layer) {
   g.CallVirtual(At<void>(state), slot, layer);
@@ -98,7 +98,7 @@ void ClearOpList(Guest& g, OpList* list) {
   list->size = 0;
   while (node != list->head.get()) {
     OpNode* next = node->next;
-    g.Call(sub_8258C868, node);  // operator delete
+    game::memory::OperatorDelete(g, node);  // operator delete
     node = next;
   }
 }
@@ -205,7 +205,7 @@ void ClearPtrList(Guest& g, PtrList* list) {
   list->size = 0;
   while (node != list->head.get()) {
     PtrListNode* next = node->next;
-    g.Call(sub_8258C868, node);  // operator delete
+    game::memory::OperatorDelete(g, node);  // operator delete
     node = next;
   }
 }
@@ -238,8 +238,8 @@ uint32_t AddChild(Guest& g, StateLayer* layer, uint32_t child) {
   guest::StackFrame frame(g.ctx, 112);
   *At<u32_be>(frame.Local(80)) = child;
   PtrList* children = &layer->children;
-  const uint64_t end = uint64_t(AddressOf(children)) << 32 | children->head.address;
-  return g.Call(sub_82099AE0, children, end, frame.Local(80));  // PtrList::Insert
+  game::PtrListInsert(g, children, children->head, child);  // PtrList::Insert
+  return g.ctx.r3.u32;  // Its new node, from operator new.
 }
 
 // Pop and Replace: the top state is erased from the stack, leaves and is
@@ -252,10 +252,9 @@ void PopTopState(Guest& g, StateLayer* layer, const guest::StackFrame& frame) {
   game::PtrListIterator* where = At<game::PtrListIterator>(frame.Local(88));
   where->list = states;
   where->node = states->head->next;
-  const uint64_t word = uint64_t(AddressOf(states)) << 32 | states->head->next.address;
-  g.Call(sub_82118970, where, states, word);  // PtrList::Erase, its result over the iterator
+  game::PtrListErase(g, where, states, *where);  // PtrList::Erase, its result over the iterator
   CallState(g, state, StateSlot::kOnExit, layer);
-  g.Call(sub_82090410, held);  // Deleted through its virtual 0, the slot cleared
+  game::app::DeleteAndClearSlot(g, held);  // Deleted through its virtual 0, the slot cleared
 }
 
 // Push and Replace: the new state on top, then it enters.
@@ -616,48 +615,44 @@ uint32_t Element(const PPCRegister& reg) { return uint32_t(reg.u64); }
 }  // namespace
 
 #define SBX_APP_STATES_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // The app
 
 // App::SendMessage (interface slot 10)
-extern "C" REX_FUNC(sub_820950D8) {
+extern "C" GUEST_FUNC(sub_820950D8) {
   SBX_APP_STATES_FALLBACK(sub_820950D8)
   App* app = App::FromInterface(ctx.r3.u32);
   game::app::MessagesPushBack(g, &app->messages, *At<u32_be>(ctx.r4.u32));
 }
 
 // App::Start
-extern "C" REX_FUNC(sub_820937A0) {
+extern "C" GUEST_FUNC(sub_820937A0) {
   SBX_APP_STATES_FALLBACK(sub_820937A0)
   StartApp(g, App::FromInterface(ctx.r3.u32));
 }
 
 // App::IsRunning
-extern "C" REX_FUNC(sub_82093808) {
+extern "C" GUEST_FUNC(sub_82093808) {
   SBX_APP_STATES_FALLBACK(sub_82093808)
   ctx.r3.u64 = IsAppRunning(g, App::FromInterface(ctx.r3.u32));
 }
 
 // App::RunHandler and RunListener: r4 the key and delegate.
-extern "C" REX_FUNC(sub_82093848) {
+extern "C" GUEST_FUNC(sub_82093848) {
   SBX_APP_STATES_FALLBACK(sub_82093848)
   RunHandler(g, ctx.r3.u32, Element(ctx.r4));
 }
 
-extern "C" REX_FUNC(sub_82093890) {
+extern "C" GUEST_FUNC(sub_82093890) {
   SBX_APP_STATES_FALLBACK(sub_82093890)
   RunListener(g, ctx.r3.u32, Element(ctx.r4));
 }
 
 // App::ForEachMessage: r3 receives the functor, r4/r5 the range, r6/r7 the
 // functor.
-extern "C" REX_FUNC(sub_82093AC0) {
+extern "C" GUEST_FUNC(sub_82093AC0) {
   SBX_APP_STATES_FALLBACK(sub_82093AC0)
   const uint32_t result = ctx.r3.u32;
   const MemberFunctor functor = FunctorFrom(ctx.r6, ctx.r7);
@@ -670,7 +665,7 @@ extern "C" REX_FUNC(sub_82093AC0) {
 }
 
 // App::ForEachRequest
-extern "C" REX_FUNC(sub_82093B40) {
+extern "C" GUEST_FUNC(sub_82093B40) {
   SBX_APP_STATES_FALLBACK(sub_82093B40)
   const uint32_t result = ctx.r3.u32;
   const MemberFunctor functor = FunctorFrom(ctx.r6, ctx.r7);
@@ -686,68 +681,68 @@ extern "C" REX_FUNC(sub_82093B40) {
 }
 
 // App::DeliverMessage
-extern "C" REX_FUNC(sub_82093BC8) {
+extern "C" GUEST_FUNC(sub_82093BC8) {
   SBX_APP_STATES_FALLBACK(sub_82093BC8)
   DeliverMessage(g, At<App>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // App::OnRunLoopEvent
-extern "C" REX_FUNC(sub_82093C58) {
+extern "C" GUEST_FUNC(sub_82093C58) {
   SBX_APP_STATES_FALLBACK(sub_82093C58)
   OnRunLoopEvent(g, At<App>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32));
 }
 
 // App::ApplyRequest: r4 the type and key, r5's high word the delegate.
-extern "C" REX_FUNC(sub_820941F8) {
+extern "C" GUEST_FUNC(sub_820941F8) {
   SBX_APP_STATES_FALLBACK(sub_820941F8)
   ApplyRequest(g, At<App>(ctx.r3.u32), uint32_t(ctx.r4.u64 >> 32), Element(ctx.r4),
                uint32_t(ctx.r5.u64 >> 32));
 }
 
 // App::Update
-extern "C" REX_FUNC(sub_820943D8) {
+extern "C" GUEST_FUNC(sub_820943D8) {
   SBX_APP_STATES_FALLBACK(sub_820943D8)
   UpdateApp(g, At<App>(ctx.r3.u32));
 }
 
 // App::AddHandler, AddToggledHandler, AddAlwaysHandler, AddListener
-extern "C" REX_FUNC(sub_82094E58) {
+extern "C" GUEST_FUNC(sub_82094E58) {
   SBX_APP_STATES_FALLBACK(sub_82094E58)
   QueueAdd(g, App::FromInterface(ctx.r3.u32), 0, At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82094EF8) {
+extern "C" GUEST_FUNC(sub_82094EF8) {
   SBX_APP_STATES_FALLBACK(sub_82094EF8)
   QueueAdd(g, App::FromInterface(ctx.r3.u32), 2, At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82094F98) {
+extern "C" GUEST_FUNC(sub_82094F98) {
   SBX_APP_STATES_FALLBACK(sub_82094F98)
   QueueAdd(g, App::FromInterface(ctx.r3.u32), 4, At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82095038) {
+extern "C" GUEST_FUNC(sub_82095038) {
   SBX_APP_STATES_FALLBACK(sub_82095038)
   QueueAdd(g, App::FromInterface(ctx.r3.u32), 6, At<u32_be>(ctx.r4.u32), At<Delegate>(ctx.r5.u32));
 }
 
 // App::RemoveTickHandler and the others: r4 the key's address.
-extern "C" REX_FUNC(sub_82094EB8) {
+extern "C" GUEST_FUNC(sub_82094EB8) {
   SBX_APP_STATES_FALLBACK(sub_82094EB8)
   QueueRemove(g, App::FromInterface(ctx.r3.u32), 1, At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82094F58) {
+extern "C" GUEST_FUNC(sub_82094F58) {
   SBX_APP_STATES_FALLBACK(sub_82094F58)
   QueueRemove(g, App::FromInterface(ctx.r3.u32), 3, At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82094FF8) {
+extern "C" GUEST_FUNC(sub_82094FF8) {
   SBX_APP_STATES_FALLBACK(sub_82094FF8)
   QueueRemove(g, App::FromInterface(ctx.r3.u32), 5, At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82095098) {
+extern "C" GUEST_FUNC(sub_82095098) {
   SBX_APP_STATES_FALLBACK(sub_82095098)
   QueueRemove(g, App::FromInterface(ctx.r3.u32), 7, At<u32_be>(ctx.r4.u32));
 }
@@ -755,63 +750,63 @@ extern "C" REX_FUNC(sub_82095098) {
 // The state layers
 
 // The children's functors.
-extern "C" REX_FUNC(sub_820ACCB8) {
+extern "C" GUEST_FUNC(sub_820ACCB8) {
   SBX_APP_STATES_FALLBACK(sub_820ACCB8)
   ToggleOffChild(g, At<StateLayer>(ctx.r3.u32), At<StateLayer>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820ACC90) {
+extern "C" GUEST_FUNC(sub_820ACC90) {
   SBX_APP_STATES_FALLBACK(sub_820ACC90)
   ToggleLayer(g, At<StateLayer>(ctx.r4.u32), StateSlot::kToggleOn, kToggleOnChild);
 }
 
-extern "C" REX_FUNC(sub_820ACC98) {
+extern "C" GUEST_FUNC(sub_820ACC98) {
   SBX_APP_STATES_FALLBACK(sub_820ACC98)
   StepChild(g, At<StateLayer>(ctx.r3.u32), At<StateLayer>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820ACE20) {
+extern "C" GUEST_FUNC(sub_820ACE20) {
   SBX_APP_STATES_FALLBACK(sub_820ACE20)
   ExitState(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820ACDD8) {
+extern "C" GUEST_FUNC(sub_820ACDD8) {
   SBX_APP_STATES_FALLBACK(sub_820ACDD8)
   ExitChild(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820ACCD8) {
+extern "C" GUEST_FUNC(sub_820ACCD8) {
   SBX_APP_STATES_FALLBACK(sub_820ACCD8)
   UpdateChild(g, At<StateLayer>(ctx.r3.u32), At<StateLayer>(ctx.r4.u32), StateSlot::kUpdate);
 }
 
-extern "C" REX_FUNC(sub_820ACD40) {
+extern "C" GUEST_FUNC(sub_820ACD40) {
   SBX_APP_STATES_FALLBACK(sub_820ACD40)
   UpdateChild(g, At<StateLayer>(ctx.r3.u32), At<StateLayer>(ctx.r4.u32),
               StateSlot::kUpdateToggled);
 }
 
 // StateLayer::IsEmpty (state slot 11): r3 the layer + 4.
-extern "C" REX_FUNC(sub_820ACDA8) {
+extern "C" GUEST_FUNC(sub_820ACDA8) {
   SBX_APP_STATES_FALLBACK(sub_820ACDA8)
   ctx.r3.u64 = IsLayerEmpty(At<StateLayer>(ctx.r3.u32 - 4)) ? 1 : 0;
 }
 
 // OpList::AllocateNodes
-extern "C" REX_FUNC(sub_820ACE68) {
+extern "C" GUEST_FUNC(sub_820ACE68) {
   SBX_APP_STATES_FALLBACK(sub_820ACE68)
   ctx.r3.u64 = AddressOf(AllocateOpNodes(g, ctx.r3.u32));
 }
 
 // OpList::BuyNode
-extern "C" REX_FUNC(sub_820ACEE0) {
+extern "C" GUEST_FUNC(sub_820ACEE0) {
   SBX_APP_STATES_FALLBACK(sub_820ACEE0)
   ctx.r3.u64 = AddressOf(BuyOpNode(g, At<OpNode>(ctx.r4.u32), At<OpNode>(ctx.r5.u32),
                                    *At<StateOp>(ctx.r6.u32)));
 }
 
 // OpList::OpList
-extern "C" REX_FUNC(sub_820ACF40) {
+extern "C" GUEST_FUNC(sub_820ACF40) {
   SBX_APP_STATES_FALLBACK(sub_820ACF40)
   OpList* list = At<OpList>(ctx.r3.u32);
   ConstructOpList(g, list);
@@ -819,7 +814,7 @@ extern "C" REX_FUNC(sub_820ACF40) {
 }
 
 // PtrList::ForEach and OpList::ForEach: as App::ForEachMessage.
-extern "C" REX_FUNC(sub_820AD228) {
+extern "C" GUEST_FUNC(sub_820AD228) {
   SBX_APP_STATES_FALLBACK(sub_820AD228)
   const uint32_t result = ctx.r3.u32;
   const MemberFunctor functor = FunctorFrom(ctx.r6, ctx.r7);
@@ -831,7 +826,7 @@ extern "C" REX_FUNC(sub_820AD228) {
   ctx.r3.u64 = result;
 }
 
-extern "C" REX_FUNC(sub_820AD2C8) {
+extern "C" GUEST_FUNC(sub_820AD2C8) {
   SBX_APP_STATES_FALLBACK(sub_820AD2C8)
   const uint32_t result = ctx.r3.u32;
   const MemberFunctor functor = FunctorFrom(ctx.r6, ctx.r7);
@@ -847,7 +842,7 @@ extern "C" REX_FUNC(sub_820AD2C8) {
 // PtrList's std::for_each over reverse iterators (r4-r5 the first, r6-r7 the
 // last: 12 bytes each, the node in r5's and r7's high words); r8-r9 the
 // functor by value, copied whole into r3's.
-extern "C" REX_FUNC(sub_820AD690) {
+extern "C" GUEST_FUNC(sub_820AD690) {
   SBX_APP_STATES_FALLBACK(sub_820AD690)
   const uint32_t result = ctx.r3.u32;
   const MemberFunctor functor = FunctorFrom(ctx.r8, ctx.r9);
@@ -861,41 +856,41 @@ extern "C" REX_FUNC(sub_820AD690) {
 }
 
 // StateLayer::OnStep and TearDown
-extern "C" REX_FUNC(sub_820AD438) {
+extern "C" GUEST_FUNC(sub_820AD438) {
   SBX_APP_STATES_FALLBACK(sub_820AD438)
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32), StateSlot::kStep, kStepChild);
 }
 
-extern "C" REX_FUNC(sub_820AD758) {
+extern "C" GUEST_FUNC(sub_820AD758) {
   SBX_APP_STATES_FALLBACK(sub_820AD758)
   TearDownLayer(g, At<StateLayer>(ctx.r3.u32));
 }
 
 // StateLayer::OnToggleOn and OnToggleOff
-extern "C" REX_FUNC(sub_820AD368) {
+extern "C" GUEST_FUNC(sub_820AD368) {
   SBX_APP_STATES_FALLBACK(sub_820AD368)
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32), StateSlot::kToggleOn, kToggleOnChild);
 }
 
-extern "C" REX_FUNC(sub_820AD508) {
+extern "C" GUEST_FUNC(sub_820AD508) {
   SBX_APP_STATES_FALLBACK(sub_820AD508)
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32), StateSlot::kToggleOff, kToggleOffChild);
 }
 
 // OpList::IncSize: r4 how many.
-extern "C" REX_FUNC(sub_820AD5F0) {
+extern "C" GUEST_FUNC(sub_820AD5F0) {
   SBX_APP_STATES_FALLBACK(sub_820AD5F0)
   IncreaseOpCount(g, At<OpList>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // StateLayer::AddChild
-extern "C" REX_FUNC(sub_820AD890) {
+extern "C" GUEST_FUNC(sub_820AD890) {
   SBX_APP_STATES_FALLBACK(sub_820AD890)
   ctx.r3.u64 = AddChild(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // StateLayer::Push
-extern "C" REX_FUNC(sub_820AD958) {
+extern "C" GUEST_FUNC(sub_820AD958) {
   SBX_APP_STATES_FALLBACK(sub_820AD958)
   StateLayer* layer = At<StateLayer>(ctx.r3.u32);
   PushState(g, layer, ctx.r4.u32);
@@ -903,7 +898,7 @@ extern "C" REX_FUNC(sub_820AD958) {
 }
 
 // StateLayer::ApplyOp
-extern "C" REX_FUNC(sub_820ADAE8) {
+extern "C" GUEST_FUNC(sub_820ADAE8) {
   SBX_APP_STATES_FALLBACK(sub_820ADAE8)
   StateOp op;
   op.type = uint32_t(ctx.r4.u64 >> 32);
@@ -912,23 +907,23 @@ extern "C" REX_FUNC(sub_820ADAE8) {
 }
 
 // StateLayer::ApplyOps, Update and UpdateToggled
-extern "C" REX_FUNC(sub_820ADCF0) {
+extern "C" GUEST_FUNC(sub_820ADCF0) {
   SBX_APP_STATES_FALLBACK(sub_820ADCF0)
   ApplyOps(g, At<StateLayer>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820ADD88) {
+extern "C" GUEST_FUNC(sub_820ADD88) {
   SBX_APP_STATES_FALLBACK(sub_820ADD88)
   UpdateLayer(g, At<StateLayer>(ctx.r3.u32), StateSlot::kUpdate, kUpdateChild);
 }
 
-extern "C" REX_FUNC(sub_820ADE98) {
+extern "C" GUEST_FUNC(sub_820ADE98) {
   SBX_APP_STATES_FALLBACK(sub_820ADE98)
   UpdateLayer(g, At<StateLayer>(ctx.r3.u32), StateSlot::kUpdateToggled, kUpdateToggledChild);
 }
 
 // StateLayer::StateLayer
-extern "C" REX_FUNC(sub_820ACFA0) {
+extern "C" GUEST_FUNC(sub_820ACFA0) {
   SBX_APP_STATES_FALLBACK(sub_820ACFA0)
   StateLayer* layer = At<StateLayer>(ctx.r3.u32);
   ConstructStateLayer(g, layer, ctx.r4.u32);
@@ -936,7 +931,7 @@ extern "C" REX_FUNC(sub_820ACFA0) {
 }
 
 // StateLayer::StateLayer(state)
-extern "C" REX_FUNC(sub_820ADA60) {
+extern "C" GUEST_FUNC(sub_820ADA60) {
   SBX_APP_STATES_FALLBACK(sub_820ADA60)
   StateLayer* layer = At<StateLayer>(ctx.r3.u32);
   ConstructStateLayerWith(g, layer, ctx.r4.u32, ctx.r5.u32);
@@ -944,80 +939,82 @@ extern "C" REX_FUNC(sub_820ADA60) {
 }
 
 // The layer's state interface thunks: r3 the layer + 4.
-extern "C" REX_FUNC(sub_820AD888) {  // StateLayer_state_slot_2
+extern "C" GUEST_FUNC(sub_820AD888) {  // StateLayer_state_slot_2
   SBX_APP_STATES_FALLBACK(sub_820AD888)
   TearDownLayer(g, At<StateLayer>(ctx.r3.u32 - 4));
 }
 
-extern "C" REX_FUNC(sub_820AD5E0) {  // StateLayer_state_slot_4
+extern "C" GUEST_FUNC(sub_820AD5E0) {  // StateLayer_state_slot_4
   SBX_APP_STATES_FALLBACK(sub_820AD5E0)
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kStep, kStepChild);
 }
 
-extern "C" REX_FUNC(sub_820AD5E8) {  // StateLayer_state_slot_5
+extern "C" GUEST_FUNC(sub_820AD5E8) {  // StateLayer_state_slot_5
   SBX_APP_STATES_FALLBACK(sub_820AD5E8)
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kToggleOff, kToggleOffChild);
 }
 
-extern "C" REX_FUNC(sub_820ADFA8) {  // StateLayer_state_slot_8
+extern "C" GUEST_FUNC(sub_820ADFA8) {  // StateLayer_state_slot_8
   SBX_APP_STATES_FALLBACK(sub_820ADFA8)
   UpdateLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kUpdate, kUpdateChild);
 }
 
-extern "C" REX_FUNC(sub_820ADFB0) {  // StateLayer_state_slot_9
+extern "C" GUEST_FUNC(sub_820ADFB0) {  // StateLayer_state_slot_9
   SBX_APP_STATES_FALLBACK(sub_820ADFB0)
   UpdateLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kUpdateToggled, kUpdateToggledChild);
 }
 
+void game::ListClear(Guest& g, PtrList* list) { ClearPtrList(g, list); }
+
 // List::Clear
-extern "C" REX_FUNC(sub_82118900) {
+extern "C" GUEST_FUNC(sub_82118900) {
   SBX_APP_STATES_FALLBACK(sub_82118900)
-  OpList* list = At<OpList>(ctx.r3.u32);
-  ClearOpList(g, list);
+  PtrList* list = At<PtrList>(ctx.r3.u32);
+  game::ListClear(g, list);
   ctx.r3.u64 = list->head.address;  // As the original's walk leaves it.
 }
 
 // The state stack
 
 // AppStates::AddLayer (slot 1)
-extern "C" REX_FUNC(sub_820ADFB8) {
+extern "C" GUEST_FUNC(sub_820ADFB8) {
   SBX_APP_STATES_FALLBACK(sub_820ADFB8)
   ctx.r3.u64 = AddLayer(g, At<AppStates>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // AppStates::IsEmpty (slot 3): a tail call.
-extern "C" REX_FUNC(sub_820AE028) {
+extern "C" GUEST_FUNC(sub_820AE028) {
   SBX_APP_STATES_FALLBACK(sub_820AE028)
   StateLayer* root = At<AppStates>(ctx.r3.u32)->root;
   g.CallVirtual(&root->state_vtable, StateSlot::kIsEmpty);
 }
 
 // AppStates::OnUpdate and OnUpdateToggled
-extern "C" REX_FUNC(sub_820AE040) {
+extern "C" GUEST_FUNC(sub_820AE040) {
   SBX_APP_STATES_FALLBACK(sub_820AE040)
   UpdateLayer(g, At<AppStates>(ctx.r3.u32)->root, StateSlot::kUpdate, kUpdateChild);
 }
 
-extern "C" REX_FUNC(sub_820AE048) {
+extern "C" GUEST_FUNC(sub_820AE048) {
   SBX_APP_STATES_FALLBACK(sub_820AE048)
   UpdateLayer(g, At<AppStates>(ctx.r3.u32)->root, StateSlot::kUpdateToggled,
               kUpdateToggledChild);
 }
 
 // AppStates::OnMessage
-extern "C" REX_FUNC(sub_820AE050) {
+extern "C" GUEST_FUNC(sub_820AE050) {
   SBX_APP_STATES_FALLBACK(sub_820AE050)
   OnMessage(g, At<AppStates>(ctx.r3.u32), ctx.r4.u32, *At<u32_be>(ctx.r5.u32));
 }
 
 // Delegate::Clone (slot 2)
-extern "C" REX_FUNC(sub_820AE1D0) {
+extern "C" GUEST_FUNC(sub_820AE1D0) {
   SBX_APP_STATES_FALLBACK(sub_820AE1D0)
   ctx.r3.u64 = CloneDelegate(g, At<Delegate>(ctx.r3.u32));
 }
 
 // AppStates::AppStates
-extern "C" REX_FUNC(sub_820AE230) {
+extern "C" GUEST_FUNC(sub_820AE230) {
   SBX_APP_STATES_FALLBACK(sub_820AE230)
   AppStates* states = At<AppStates>(ctx.r3.u32);
   ConstructAppStates(g, states, At<u32_be>(ctx.r4.u32));
@@ -1025,7 +1022,7 @@ extern "C" REX_FUNC(sub_820AE230) {
 }
 
 // AppStates::Create
-extern "C" REX_FUNC(sub_820AE380) {
+extern "C" GUEST_FUNC(sub_820AE380) {
   SBX_APP_STATES_FALLBACK(sub_820AE380)
   ctx.r3.u64 = CreateAppStates(g, ctx.r3.u32);
 }
@@ -1040,7 +1037,7 @@ constexpr uint32_t kStateBaseVtable = 0x82002854;  // A state's base.
 // the clear leaves it).
 void FreePtrList(Guest& g, PtrList* list) {
   ClearOpList(g, reinterpret_cast<OpList*>(list));  // The same walk over the same nodes' links.
-  g.Call(sub_8258C868, list->head.address);  // operator delete
+  game::memory::OperatorDelete(g, list->head.address);  // operator delete
   list->head = nullptr;
 }
 
@@ -1051,7 +1048,7 @@ void DestroyStateLayer(Guest& g, StateLayer* layer) {
   layer->vtable = StateLayer::kVtable;
   layer->state_vtable = StateLayer::kStateVtable;
   ClearOpList(g, &layer->ops);
-  g.Call(sub_8258C868, layer->ops.head.address);  // operator delete
+  game::memory::OperatorDelete(g, layer->ops.head.address);  // operator delete
   layer->ops.head = nullptr;
   FreePtrList(g, &layer->states);
   FreePtrList(g, &layer->children);
@@ -1062,7 +1059,7 @@ void DestroyStateLayer(Guest& g, StateLayer* layer) {
 uint32_t DeleteStateLayer(Guest& g, StateLayer* layer, uint32_t flags) {
   DestroyStateLayer(g, layer);
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, layer);  // operator delete
+    game::memory::OperatorDelete(g, layer);  // operator delete
   }
   return AddressOf(layer);
 }
@@ -1091,7 +1088,7 @@ uint32_t CountStates(StateLayer* layer) {
 void DestroyAppStates(Guest& g, AppStates* states) {
   constexpr uint32_t kBaseVtable = 0x82000A7C;
   states->vtable = AppStates::kVtable;
-  g.Call(sub_82090410, &states->root);  // Through its virtual 0, then cleared.
+  game::app::DeleteAndClearSlot(g, &states->root.address);  // Through its virtual 0, then cleared.
   states->vtable = kBaseVtable;
 }
 
@@ -1099,35 +1096,35 @@ void DestroyAppStates(Guest& g, AppStates* states) {
 
 // StateLayer::~StateLayer, its deleting destructor (slot 0) and the state
 // interface's thunk.
-extern "C" REX_FUNC(sub_820AD018) {
+extern "C" GUEST_FUNC(sub_820AD018) {
   SBX_APP_STATES_FALLBACK(sub_820AD018)
   DestroyStateLayer(g, At<StateLayer>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820AD1D8) {
+extern "C" GUEST_FUNC(sub_820AD1D8) {
   SBX_APP_STATES_FALLBACK(sub_820AD1D8)
   ctx.r3.u64 = DeleteStateLayer(g, At<StateLayer>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820AD010) {
+extern "C" GUEST_FUNC(sub_820AD010) {
   SBX_APP_STATES_FALLBACK(sub_820AD010)
   ctx.r3.u64 = DeleteStateLayer(g, At<StateLayer>(ctx.r3.u32 - 4), ctx.r4.u32);
 }
 
 // A state's base deleting destructor.
-extern "C" REX_FUNC(sub_820ACC48) {
+extern "C" GUEST_FUNC(sub_820ACC48) {
   SBX_APP_STATES_FALLBACK(sub_820ACC48)
   const uint32_t state = ctx.r3.u32;
   *At<u32_be>(state) = kStateBaseVtable;
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, state);  // operator delete
+    game::memory::OperatorDelete(g, state);  // operator delete
   }
   ctx.r3.u64 = state;
 }
 
 // StateLayer::AddLayer (slot 2), Replace (slot 4) and Pop (slot 5): queued.
 #define SBX_APP_STATES_QUEUE_OP(name, type, state)  \
-  extern "C" REX_FUNC(name) {                       \
+  extern "C" GUEST_FUNC(name) {                     \
     SBX_APP_STATES_FALLBACK(name)                   \
     StateLayer* layer = At<StateLayer>(ctx.r3.u32); \
     QueueOp(g, layer, type, state);                 \
@@ -1141,56 +1138,56 @@ SBX_APP_STATES_QUEUE_OP(sub_820AD8F8, StateOp::kPop, 0u)
 #undef SBX_APP_STATES_QUEUE_OP
 
 // StateLayer::OnToggleOn as a state (state slot 3).
-extern "C" REX_FUNC(sub_820AD5D8) {
+extern "C" GUEST_FUNC(sub_820AD5D8) {
   SBX_APP_STATES_FALLBACK(sub_820AD5D8)
   ToggleLayer(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kToggleOn, kToggleOnChild);
 }
 
 // StateLayer::OnCovered and OnUncovered (state slots 6 and 7): r3 the layer + 4.
-extern "C" REX_FUNC(sub_820AD138) {
+extern "C" GUEST_FUNC(sub_820AD138) {
   SBX_APP_STATES_FALLBACK(sub_820AD138)
   ForwardToFirstState(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kOnCovered);
 }
 
-extern "C" REX_FUNC(sub_820AD188) {
+extern "C" GUEST_FUNC(sub_820AD188) {
   SBX_APP_STATES_FALLBACK(sub_820AD188)
   ForwardToFirstState(g, At<StateLayer>(ctx.r3.u32 - 4), StateSlot::kOnUncovered);
 }
 
 // StateLayer::CountStates, and AppStates' (slot 2) from its root.
-extern "C" REX_FUNC(sub_820AD0B0) {
+extern "C" GUEST_FUNC(sub_820AD0B0) {
   SBX_APP_STATES_FALLBACK(sub_820AD0B0)
   ctx.r3.u64 = CountStates(At<StateLayer>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820AE020) {
+extern "C" GUEST_FUNC(sub_820AE020) {
   SBX_APP_STATES_FALLBACK(sub_820AE020)
   ctx.r3.u64 = CountStates(At<AppStates>(ctx.r3.u32)->root);
 }
 
 // AppStates::~AppStates and its deleting destructor (slot 0).
-extern "C" REX_FUNC(sub_820AE138) {
+extern "C" GUEST_FUNC(sub_820AE138) {
   SBX_APP_STATES_FALLBACK(sub_820AE138)
   DestroyAppStates(g, At<AppStates>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820AE180) {
+extern "C" GUEST_FUNC(sub_820AE180) {
   SBX_APP_STATES_FALLBACK(sub_820AE180)
   const uint32_t states = ctx.r3.u32;
   DestroyAppStates(g, At<AppStates>(states));
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, states);  // operator delete
+    game::memory::OperatorDelete(g, states);  // operator delete
   }
   ctx.r3.u64 = states;
 }
 
 // The movie's deleting destructor in slot 0 of the vtable at 0x82002914.
-extern "C" REX_FUNC(sub_820AEAA8) {
+extern "C" GUEST_FUNC(sub_820AEAA8) {
   SBX_APP_STATES_FALLBACK(sub_820AEAA8)
   const uint32_t object = ctx.r3.u32;
   game::MovieDestruct(g, object);
   if ((ctx.r4.u32 & 1) != 0) {
-    g.Call(sub_8258C868, object);  // operator delete
+    game::memory::OperatorDelete(g, object);  // operator delete
   }
   ctx.r3.u64 = object;
 }

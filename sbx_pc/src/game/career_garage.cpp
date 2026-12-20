@@ -1,4 +1,4 @@
-// Native garage (--native_career): the garage's list of cars (a car inserted,
+// Native garage: the garage's list of cars (a car inserted,
 // removed, sold).
 
 #include <cstdint>
@@ -9,8 +9,8 @@
 #include "game/guest_types.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_career);
 
 namespace {
 
@@ -19,7 +19,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_career); }
 
 }  // namespace
 
@@ -87,7 +86,7 @@ void GarageListInsert(SaveListIndex* list, int16_t place) {
 // copied into its slot.
 void GarageInsertCar(Guest& g, SaveGarage* garage, const SavedCar* car, uint32_t place) {
   GarageListInsert(&garage->list, int16_t(place));
-  g.Call(sub_8258CB90, &garage->CarAt(place), car, uint32_t(sizeof(SavedCar)));  // memcpy
+  renderer::Memcpy(g, AddressOf(&garage->CarAt(place)), AddressOf(car), uint32_t(sizeof(SavedCar)));  // memcpy
 }
 
 // The car object a garage car's first 1,880 bytes hold.
@@ -160,51 +159,47 @@ void GarageSell(SaveData* save, uint32_t place) {
 }  // namespace game
 
 #define SBX_CAREER_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();            \
-  if (!On()) {                    \
-    __imp__##name(ctx, base);     \
-    return;                       \
-  }                               \
+  GUEST_FUNC_PROLOGUE();          \
   Guest g(ctx, base);
 
 using namespace game;
 
 // GarageList::Remove and Insert: r3 the garage, r4 the place.
-extern "C" REX_FUNC(sub_82113550) {
+extern "C" GUEST_FUNC(sub_82113550) {
   SBX_CAREER_FALLBACK(sub_82113550)
   GarageListRemove(&At<SaveGarage>(ctx.r3.u32)->list, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_821135B8) {
+extern "C" GUEST_FUNC(sub_821135B8) {
   SBX_CAREER_FALLBACK(sub_821135B8)
   GarageListInsert(&At<SaveGarage>(ctx.r3.u32)->list, int16_t(ctx.r4.u32));
 }
 
 // Garage::InsertCar: r3 the garage, r4 the car, r5 the place.
-extern "C" REX_FUNC(sub_82115660) {
+extern "C" GUEST_FUNC(sub_82115660) {
   SBX_CAREER_FALLBACK(sub_82115660)
   GarageInsertCar(g, At<SaveGarage>(ctx.r3.u32), At<SavedCar>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // Car::SetModelAndClass: r3 the garage car, r4 the car id.
-extern "C" REX_FUNC(sub_82110400) {
+extern "C" GUEST_FUNC(sub_82110400) {
   SBX_CAREER_FALLBACK(sub_82110400)
   CarSetModelAndClass(g, At<SavedCar>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Garage::Add: r3 the save, r4 the car.
-extern "C" REX_FUNC(sub_82116E48) {
+extern "C" GUEST_FUNC(sub_82116E48) {
   SBX_CAREER_FALLBACK(sub_82116E48)
   GarageAdd(g, At<SaveData>(ctx.r3.u32), At<SavedCar>(ctx.r4.u32));
 }
 
 // Garage::Remove and Sell: r3 the save, r4 the place.
-extern "C" REX_FUNC(sub_82116D48) {
+extern "C" GUEST_FUNC(sub_82116D48) {
   SBX_CAREER_FALLBACK(sub_82116D48)
   GarageRemove(At<SaveData>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82116EF0) {
+extern "C" GUEST_FUNC(sub_82116EF0) {
   SBX_CAREER_FALLBACK(sub_82116EF0)
   GarageSell(At<SaveData>(ctx.r3.u32), ctx.r4.u32);
 }

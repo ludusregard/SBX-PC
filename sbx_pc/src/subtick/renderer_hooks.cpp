@@ -6,13 +6,15 @@
 // and the pass is render-only (Update skipped). The menus do so too once
 // settled (game_messages.h). The present's 2-vblank wait is dropped.
 
+#include "subtick/renderer_hooks.h"
+
 #include "base/log.h"
 #include "base/settings.h"
 #include "debug/frame_state_diff.h"
 #include "guest.h"
 #include "hooks/intro_movie.h"
-#include "hooks/native_calls.h"
 #include "online/tick_sync.h"
+#include "renderer/device_present.h"
 #include "subtick/car_transforms.h"
 #include "subtick/frame_pacer.h"
 #include "subtick/game_messages.h"
@@ -20,6 +22,8 @@
 #include "subtick/tick_tags.h"
 
 #ifdef SBX_RENDERER
+#include "game/app.h"
+#include "game/guest_types.h"
 #include "renderer/debug_camera.h"
 #include "renderer/overlay.h"
 #include "renderer/renderer.h"
@@ -188,7 +192,8 @@ void DebugCameraPass(uint8_t* base) {
 #endif
 
 // Main thread, after the game's wait for the frame in flight.
-void PaceNextPass(PPCContext& ctx, uint8_t* base) {
+void PaceNextPass(guest::Guest& g) {
+  uint8_t* base = g.base;
   subtick::CarTransforms_EndFrame(base);
   subtick::FramePacer& pacer = subtick::GetFramePacer();
   if (g_tick_wait_after_kick) {
@@ -243,7 +248,7 @@ void PaceNextPass(PPCContext& ctx, uint8_t* base) {
   subtick::GameMessages_SetRenderOnlyPass(render_only);
   debug::FrameStateDiff_OnPassStart(base, render_only, subtick::GameMessages_InRace());
   if (render_only && !pacer.paused()) {
-    subtick::Input_OnRenderOnlyPass(ctx, base, pacer.TickProgress());
+    subtick::Input_OnRenderOnlyPass(g, pacer.TickProgress());
   }
 }
 
@@ -260,8 +265,8 @@ void subtick::FramePacer_AfterFrameKick() {
 
 // Renderer::WaitForFrame (sub_82092E60): r3 = renderer, main thread. The
 // pass's command list is handed over first.
-extern "C" REX_FUNC(sub_82092E60) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_82092E60) {
+  GUEST_FUNC_PROLOGUE();
 #ifdef SBX_RENDERER
   {
     // While the debug camera holds the game (no ticks), tick replay takes
@@ -278,7 +283,10 @@ extern "C" REX_FUNC(sub_82092E60) {
     renderer::Renderer_OnListHandedOver(logic_pass, camera, std::move(info));
   }
 #endif
-  hooks::NativeFramework_WaitForFrame(ctx, base);
+  {
+    guest::Guest g(ctx, base);
+    game::app::RendererWaitForFrame(g, ctx.r3.u32);
+  }
   if (!SBX_GET(subtick)) {
 #ifdef SBX_RENDERER
     subtick::GameMessages_OnPassFinished(base);  // tells when a race ends
@@ -306,30 +314,42 @@ extern "C" REX_FUNC(sub_82092E60) {
     return;
   }
   uint32_t r1 = ctx.r1.u32;
-  PaceNextPass(ctx, base);
+  guest::Guest g(ctx, base);
+  PaceNextPass(g);
   ctx.r1.u32 = r1;
 }
 
 // Renderer::DrawFrame (sub_82091FB0, render thread): r3 = renderer.
 #ifdef SBX_RENDERER
-extern "C" REX_FUNC(sub_82091FB0) {
-  REX_FUNC_PROLOGUE();
+void subtick::DrawFrame(guest::Guest& g, uint32_t driver) {
   renderer::Renderer_OnReplayStart();
-  hooks::NativeFramework_DrawFrame(ctx, base);
+  game::app::RendererDrawFrame(g, driver);
   renderer::Renderer_EndFrame();
+}
+
+extern "C" GUEST_FUNC(sub_82091FB0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::DrawFrame(g, ctx.r3.u32);
 }
 #endif
 
-// VideoOutput::WaitForVblank (sub_82573638): r3 = the video output. The
-// renderer gets no vblanks: keeps the device call, drops the 2-vblank wait.
-extern "C" REX_FUNC(sub_82573638) {
-  REX_FUNC_PROLOGUE();
-  ctx.r3.u64 = guest::LoadU32(base, ctx.r3.u32 + kVideoOutputDeviceOffset);
-  sub_8229DD58(ctx, base);
+void subtick::WaitForVblank(guest::Guest& g, uint32_t output) {
+  // The present interval's wait (sub_8229DD58) on the output's device.
+  renderer::device::present::WaitForPresentInterval(
+      g, guest::LoadU32(g.base, output + kVideoOutputDeviceOffset));
   // Without --subtick, hold 30 Hz here.
   if (!SBX_GET(subtick)) {
     subtick::FramePacer& pacer = subtick::GetFramePacer();
     pacer.WaitForNextTick();
     pacer.OnTickReleased();
   }
+}
+
+// VideoOutput::WaitForVblank (sub_82573638): r3 = the video output. The
+// renderer gets no vblanks: keeps the device call, drops the 2-vblank wait.
+extern "C" GUEST_FUNC(sub_82573638) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::WaitForVblank(g, ctx.r3.u32);
 }

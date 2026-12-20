@@ -1,5 +1,4 @@
-// UI movie drawing, key curves and the movie file's load fix-ups
-// (--native_ui_movies, defined in ui_movies.cpp).
+// UI movie drawing, key curves and the movie file's load fix-ups.
 //
 // Quads and their vertices are built on the guest stack, as the game does,
 // because the recompiled matrix math works on them there. UiMovie::ApplyTrack
@@ -7,11 +6,15 @@
 
 #include "game/ui_movie_draw.h"
 #include "base/float_convert.h"
+#include "game/command_list.h"
+#include "game/matrix_math.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
+#include "game/memory.h"
 #include "game/render_services.h"
 #include "game/ui_movies.h"
 
-#include "hooks/native_calls.h"
+#include "subtick/per_frame_logic.h"
 #include "subtick/ui_samples.h"
 
 #include <algorithm>
@@ -23,7 +26,6 @@
 #include <iterator>
 #include <utility>
 
-SBX_SETTING_DECLARE(bool, native_ui_movies);
 
 namespace game {
 namespace {
@@ -35,7 +37,6 @@ using guest::f32_be;
 using guest::u16_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_ui_movies); }
 
 // Set by UiMovie::SetRenderer; read each time.
 constexpr uint32_t kRenderer = 0x82973078;
@@ -173,18 +174,18 @@ namespace {
 // --- Recording quads on the command list ---
 
 
-uint32_t CommandList() { return *At<u32_be>(kCommandList); }
+uint32_t Commands() { return *At<u32_be>(kCommandList); }
 
 CommandChunkHeader* OpenChunk(Guest& g) {
-  g.Call(sub_82572568, CommandList());  // CommandList::OpenChunk
-  CommandChunkHeader* header = At<CommandChunkHeader>(g.Call(sub_82572638, CommandList(), 1u));  // AllocateSlots
+  game::CommandListOpenChunk(g, At<game::CommandList>(Commands()));  // CommandList::OpenChunk
+  CommandChunkHeader* header = At<CommandChunkHeader>(game::CommandListTake(g, At<game::CommandList>(Commands()), 1u));  // AllocateSlots
   header->kind = 5;
   header->link = 0;
   return header;
 }
 
 Command* NextSlot(Guest& g) {
-  return At<Command>(g.Call(sub_82572638, CommandList(), 1u));  // CommandList::AllocateSlots
+  return At<Command>(game::CommandListTake(g, At<game::CommandList>(Commands()), 1u));  // CommandList::AllocateSlots
 }
 
 // Leaves the slot's third word as it is.
@@ -202,7 +203,7 @@ void Put(Guest& g, uint32_t command, uint32_t a, uint32_t b) {
 }
 
 void CloseAndSubmit(Guest& g, CommandChunkHeader* header, uint64_t key, float depth) {
-  g.Call(sub_825725E8, CommandList());  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(Commands()));  // CommandList::CloseChunk
   void* renderer = At<u32_be>(*At<u32_be>(kRenderer));
   g.ctx.f1.f64 = double(depth);
   g.CallVirtual(renderer, kRendererSubmitSlot, header, key);
@@ -299,7 +300,7 @@ void RecordQuad(Guest& g, MovieQuad* quad, uint64_t key, bool textured) {
   Put(g, 5, quad->vertex_count, 0);
 
   PrimitiveVertex* vertices = At<PrimitiveVertex>(
-      g.Call(sub_825726A0, CommandList(), uint32_t(quad->vertex_count), 0u));  // AllocateVertices
+      game::CommandListTakeVertices(g, At<game::CommandList>(Commands()), uint32_t(quad->vertex_count), 0u));  // AllocateVertices
   for (uint32_t i = 0; i < quad->vertex_count; i++) {
     const Vector& position = quad->positions[i];
     const MovieColorWords& color = quad->colors[i];
@@ -360,7 +361,7 @@ void CopyContext(Guest& g, MovieDrawContext* to, const MovieDrawContext* from) {
   to->matrix.up.w = 1.0f;
   to->matrix.forward.w = 1.0f;
   to->matrix.position.w = 1.0f;
-  g.Call(sub_820A0E18, &to->matrix, &from->matrix);  // Matrix::Copy
+  game::MatrixCopy(g, &to->matrix, &from->matrix);  // Matrix::Copy
   to->clip = from->clip;
   to->red = from->red;
   to->green = from->green;
@@ -382,7 +383,7 @@ void IntersectClip(MovieClip* clip, const MovieClip& other) {
 
 // Matrix::Multiply (sub_8209BE70)
 void Multiply(Guest& g, Matrix* to, const Matrix* a, const Matrix* b) {
-  g.Call(sub_8209BE70, to, a, b);
+  game::MatrixMultiply(g, to, a, b);
   g.ctx.fpscr.disableFlushMode();
 }
 
@@ -439,8 +440,7 @@ void ApplyTransform(Guest& g, MovieDrawContext* context, const MovieNode* node) 
   const float rotation = node->rotation;
   if (!NearZero(rotation)) {
     frame->turn = Identity();
-    g.ctx.f1.f64 = double(rotation * kDegreesToRadians);
-    g.Call(sub_820A3088, &local);  // Matrix::RotateZ
+    game::MatrixRotationZ(g, &local, double(rotation * kDegreesToRadians));  // Matrix::RotateZ
     Multiply(g, &frame->turn, &frame->turn, &local);
     Multiply(g, &context->matrix, &frame->turn, &context->matrix);
   }
@@ -545,7 +545,7 @@ void DrawPicture(Guest& g, MovieDrawContext* context, MoviePicture* picture) {
   corners[3].x = picture->width;
   corners[3].y = picture->height;
   for (int i = 0; i < 4; i++) {
-    g.Call(sub_820AB518, &corners[i], context, &corners[i]);  // Vector::Transform
+    game::VectorTransform(g, &corners[i], &context->matrix, &corners[i]);  // Vector::Transform
   }
   g.ctx.fpscr.disableFlushMode();
 
@@ -642,7 +642,7 @@ void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitiv
     position.y = vertex->y;
     position.z = 0.0f;
     position.w = 1.0f;
-    g.Call(sub_820AB518, &position, context, &position);  // Vector::Transform
+    game::VectorTransform(g, &position, &context->matrix, &position);  // Vector::Transform
     g.ctx.fpscr.disableFlushMode();
 
     Vector& uv = *guest::Element<Vector>(AddressOf(frame->texcoords), i);
@@ -682,7 +682,7 @@ void DrawPrimitive(Guest& g, MovieDrawContext* context, MoviePrimitive* primitiv
 
 void CopyText(Guest& g, MovieTextItem* to, const MovieTextItem* from) {
   to->node = from->node;
-  g.Call(sub_820A0E18, &to->matrix, &from->matrix);  // Matrix::Copy
+  game::MatrixCopy(g, &to->matrix, &from->matrix);  // Matrix::Copy
   to->depth = from->depth;
   to->red = from->red;
   to->green = from->green;
@@ -713,7 +713,7 @@ void QueueText(Guest& g, MovieDrawContext* context, MovieNode* node, uint32_t la
   }
   MakeTextItem(item);
   item->node = node;
-  g.Call(sub_820A0E18, &item->matrix, &context->matrix);  // Matrix::Copy
+  game::MatrixCopy(g, &item->matrix, &context->matrix);  // Matrix::Copy
   g.ctx.fpscr.disableFlushMode();
   item->depth = float(LayerDepth(layer));
   item->red = context->red;
@@ -806,10 +806,10 @@ double Cubic(Guest& g, const MovieTrackKey* from, const MovieTrackKey* to, doubl
   const double rest = Single(one - t);
   const double span = Single(double(float(to->time)) - double(float(from->time)));
   g.ctx.f1.f64 = double(float(to->curve_16));
-  g.Call(sub_8258E2F0);  // tan
+  g.ctx.f1.f64 = crt::Tan(g, g.ctx.f1.f64);  // tan
   const double tan_out = Single(g.ctx.f1.f64);
   g.ctx.f1.f64 = double(float(to->curve_12));
-  g.Call(sub_8258E2F0);  // tan
+  g.ctx.f1.f64 = crt::Tan(g, g.ctx.f1.f64);  // tan
   g.ctx.fpscr.disableFlushMode();
   const double tan_in = Single(g.ctx.f1.f64);
 
@@ -870,7 +870,7 @@ void GrowTextList(Guest& g, MovieTextList* list, uint32_t capacity) {
   // operator new[]'s size: the count word's 16 bytes, all ones on overflow.
   const uint32_t item_bytes = capacity <= 0x1FFFFFFu ? capacity * kItemBytes : 0xFFFFFFFFu;
   const uint32_t bytes = item_bytes <= 0xFFFFFFEFu ? item_bytes + 16 : 0xFFFFFFFFu;
-  const uint32_t block = g.Call(sub_8258C0C0, bytes);  // operator new[]
+  const uint32_t block = memory::OperatorNewArray(g, bytes);  // operator new[]
   uint32_t items = 0;
   if (block != 0) {
     items = block + 16;
@@ -1030,7 +1030,7 @@ MovieTrackProperty* TrackProperty(Guest& g, uint32_t id) {
       table[i].set = 0;
       table[i].in_array = 0;
     }
-    g.Call(sub_8258C7E8, kTrackPropertiesCleanUp);  // atexit
+    game::crt::AtExit(g, kTrackPropertiesCleanUp);  // atexit
   }
   uint8_t* ready = At<uint8_t>(kTrackPropertiesReady);
   if (*ready == 0) {
@@ -1054,8 +1054,8 @@ namespace {
 // UiMovie::ApplyTrack (sub_82585C40): through Guest::Call so subtick's wrapper runs.
 void ApplyTrack(Guest& g, MovieNode* node, MovieTrack* track, MovieTrackKey* from,
                 MovieTrackKey* to, float t) {
-  g.ctx.f1.f64 = double(t);
-  g.Call(sub_82585C40, node, track, from, to);
+  subtick::PerFrameLogic_ApplyUiMovieTrack(g, AddressOf(node), AddressOf(track), AddressOf(from),
+                                           AddressOf(to), double(t));
 }
 
 // The animation's length stands in for a missing second key's time.
@@ -1173,76 +1173,72 @@ void SetMovieRenderer(uint32_t renderer, uint32_t command_list) {
 using namespace game;
 
 #define SBX_UI_MOVIE_DRAW_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                   \
-  if (!On()) {                           \
-    __imp__##name(ctx, base);            \
-    return;                              \
-  }                                      \
+  GUEST_FUNC_PROLOGUE();                 \
   Guest g(ctx, base);
 
 // MovieChunks::Find
-extern "C" REX_FUNC(sub_82582CC0) {
+extern "C" GUEST_FUNC(sub_82582CC0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582CC0)
   ctx.r3.u64 = AddressOf(FindChunk(At<MovieChunk>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // Primitive::TextureEntry
-extern "C" REX_FUNC(sub_82582D10) {
+extern "C" GUEST_FUNC(sub_82582D10) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D10)
   ctx.r3.u64 = AddressOf(At<MoviePrimitive>(ctx.r3.u32)->TextureEntryAt(ctx.r4.u32));
 }
 
 // Primitive::Vertex
-extern "C" REX_FUNC(sub_82582D20) {
+extern "C" GUEST_FUNC(sub_82582D20) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D20)
   ctx.r3.u64 = AddressOf(At<MoviePrimitive>(ctx.r3.u32)->VertexAt(ctx.r4.u32));
 }
 
 // Picture::TextureEntry
-extern "C" REX_FUNC(sub_82582D40) {
+extern "C" GUEST_FUNC(sub_82582D40) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D40)
   ctx.r3.u64 = AddressOf(At<MoviePicture>(ctx.r3.u32)->TextureEntryAt(ctx.r4.u32));
 }
 
 // UiMovie::Child
-extern "C" REX_FUNC(sub_82582D50) {
+extern "C" GUEST_FUNC(sub_82582D50) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D50)
   ctx.r3.u64 = AddressOf(Child(At<MovieGroup>(ctx.r3.u32), ctx.r4.u32));
 }
 
 // Scene::Animation
-extern "C" REX_FUNC(sub_82582D68) {
+extern "C" GUEST_FUNC(sub_82582D68) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D68)
   ctx.r3.u64 = At<MovieGroup>(ctx.r3.u32)->Animation(ctx.r4.u32);
 }
 
 // UiMovie::FixUpScene
-extern "C" REX_FUNC(sub_82582D80) {
+extern "C" GUEST_FUNC(sub_82582D80) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582D80)
   FixUpScene(At<MovieGroup>(ctx.r3.u32), At<MovieFile>(ctx.r4.u32));
   ctx.r3.u64 = 1;
 }
 
 // Clip::Intersect
-extern "C" REX_FUNC(sub_82582E28) {
+extern "C" GUEST_FUNC(sub_82582E28) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582E28)
   IntersectClip(At<MovieClip>(ctx.r3.u32), *At<MovieClip>(ctx.r4.u32));
 }
 
 // UiMovie::ResetClip: the key is the whole 64-bit register.
-extern "C" REX_FUNC(sub_82582EA8) {
+extern "C" GUEST_FUNC(sub_82582EA8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582EA8)
   ResetClip(g, ctx.r3.u64);
 }
 
 // DrawContext::DrawContext
-extern "C" REX_FUNC(sub_82583028) {
+extern "C" GUEST_FUNC(sub_82583028) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82583028)
   InitContext(At<MovieDrawContext>(ctx.r3.u32));
 }
 
 // DrawContext::Copy
-extern "C" REX_FUNC(sub_825830F0) {
+extern "C" GUEST_FUNC(sub_825830F0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825830F0)
   const uint32_t to = ctx.r3.u32;
   CopyContext(g, At<MovieDrawContext>(to), At<MovieDrawContext>(ctx.r4.u32));
@@ -1250,24 +1246,24 @@ extern "C" REX_FUNC(sub_825830F0) {
 }
 
 // UiMovie::ResetClipAfter: the movie update's last draws use keys 676 and 148.
-extern "C" REX_FUNC(sub_825831B8) {
+extern "C" GUEST_FUNC(sub_825831B8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825831B8)
   ResetClip(g, ctx.r4.u64);
 }
 
 // UiMovie::RecordTexturedQuad and RecordQuad
-extern "C" REX_FUNC(sub_825831C8) {
+extern "C" GUEST_FUNC(sub_825831C8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825831C8)
   RecordQuad(g, At<MovieQuad>(ctx.r3.u32), ctx.r4.u64, true);
 }
 
-extern "C" REX_FUNC(sub_82583790) {
+extern "C" GUEST_FUNC(sub_82583790) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82583790)
   RecordQuad(g, At<MovieQuad>(ctx.r3.u32), ctx.r4.u64, false);
 }
 
 // TextItem::Copy
-extern "C" REX_FUNC(sub_82583D18) {
+extern "C" GUEST_FUNC(sub_82583D18) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82583D18)
   const uint32_t to = ctx.r3.u32;
   CopyText(g, At<MovieTextItem>(to), At<MovieTextItem>(ctx.r4.u32));
@@ -1275,69 +1271,69 @@ extern "C" REX_FUNC(sub_82583D18) {
 }
 
 // UiMovie::ApplyTransform
-extern "C" REX_FUNC(sub_82583DC0) {
+extern "C" GUEST_FUNC(sub_82583DC0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82583DC0)
   ApplyTransform(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieNode>(ctx.r4.u32));
 }
 
 // UiMovie::DrawQuad: f1 (a depth) isn't read.
-extern "C" REX_FUNC(sub_825842E0) {
+extern "C" GUEST_FUNC(sub_825842E0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825842E0)
   DrawQuad(g, At<MovieQuad>(ctx.r3.u32), ctx.r4.u64);
 }
 
 // UiMovie::DrawPicture: r6 (the layer) only gives a depth nothing reads.
-extern "C" REX_FUNC(sub_82584438) {
+extern "C" GUEST_FUNC(sub_82584438) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584438)
   DrawPicture(g, At<MovieDrawContext>(ctx.r3.u32), At<MoviePicture>(ctx.r5.u32));
 }
 
 // UiMovie::DrawPrimitive
-extern "C" REX_FUNC(sub_82584A40) {
+extern "C" GUEST_FUNC(sub_82584A40) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584A40)
   DrawPrimitive(g, At<MovieDrawContext>(ctx.r3.u32), At<MoviePrimitive>(ctx.r5.u32));
 }
 
 // TextList::Append
-extern "C" REX_FUNC(sub_82584DF8) {
+extern "C" GUEST_FUNC(sub_82584DF8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584DF8)
   AppendText(g, At<MovieTextList>(ctx.r3.u32), At<MovieTextItem>(ctx.r4.u32));
 }
 
 // UiMovie::QueueText
-extern "C" REX_FUNC(sub_82584E68) {
+extern "C" GUEST_FUNC(sub_82584E68) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584E68)
   QueueText(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieNode>(ctx.r5.u32), uint32_t(ctx.r6.u64));
 }
 
 // UiMovie::DrawNode
-extern "C" REX_FUNC(sub_82584F40) {
+extern "C" GUEST_FUNC(sub_82584F40) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584F40)
   DrawNode(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieGroup>(ctx.r4.u32),
            At<MovieGroup>(ctx.r5.u32), ctx.r6.u64);
 }
 
 // UiMovie::Draw
-extern "C" REX_FUNC(sub_825850F8) {
+extern "C" GUEST_FUNC(sub_825850F8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825850F8)
   DrawMovie(g, At<MovieDrawContext>(ctx.r3.u32), At<MovieGroup>(ctx.r4.u32),
             At<MovieWords>(ctx.r5.u32), At<MovieTextList>(ctx.r6.u32), ctx.r7.u32);
 }
 
 // Key curves: integers return in r3, the float in f1.
-extern "C" REX_FUNC(sub_82585118) {
+extern "C" GUEST_FUNC(sub_82585118) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585118)
   ctx.r3.u64 = uint32_t(
       EaseInteger(g, At<MovieTrackKey>(ctx.r3.u32), At<MovieTrackKey>(ctx.r4.u32), ctx.f1.f64));
 }
 
-extern "C" REX_FUNC(sub_82585228) {
+extern "C" GUEST_FUNC(sub_82585228) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585228)
   const double t = ctx.f1.f64;
   ctx.f1.f64 = CubicFloat(g, At<MovieTrackKey>(ctx.r3.u32), At<MovieTrackKey>(ctx.r4.u32), t);
 }
 
-extern "C" REX_FUNC(sub_82585310) {
+extern "C" GUEST_FUNC(sub_82585310) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585310)
   const double t = ctx.f1.f64;
   ctx.r3.u64 =
@@ -1345,57 +1341,57 @@ extern "C" REX_FUNC(sub_82585310) {
 }
 
 // XmdFile::Entry
-extern "C" REX_FUNC(sub_825863C8) {
+extern "C" GUEST_FUNC(sub_825863C8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825863C8)
   ctx.r3.u64 = XmdEntry(At<XmdFile>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // XmdFile::Check
-extern "C" REX_FUNC(sub_825863F0) {
+extern "C" GUEST_FUNC(sub_825863F0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825863F0)
   ctx.r3.u64 = CheckXmd(At<XmdFile>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // MovieFile::Scene
-extern "C" REX_FUNC(sub_825865A8) {
+extern "C" GUEST_FUNC(sub_825865A8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825865A8)
   ctx.r3.u64 = AddressOf(FileScene(At<MovieFile>(ctx.r3.u32)));
 }
 
 // UiMovie::FixUpFile
-extern "C" REX_FUNC(sub_825865E8) {
+extern "C" GUEST_FUNC(sub_825865E8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825865E8)
   ctx.r3.u64 = FixUpFile(At<MovieFile>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // UiMovie::FixUpAnimation
-extern "C" REX_FUNC(sub_8258BD30) {
+extern "C" GUEST_FUNC(sub_8258BD30) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_8258BD30)
   FixUpAnimation(At<MovieAnimation>(ctx.r3.u32), At<MovieFile>(ctx.r4.u32));
   ctx.r3.u64 = 1;
 }
 
 // UiMovie::RestorePose: r3 (the movie) isn't read.
-extern "C" REX_FUNC(sub_82119D50) {
+extern "C" GUEST_FUNC(sub_82119D50) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82119D50)
   RestorePose(At<MovieGroup>(ctx.r4.u32), At<MovieGroup>(ctx.r5.u32), At<MovieGroup>(ctx.r6.u32),
               At<MovieGroup>(ctx.r7.u32));
 }
 
 // UiMovie::SetRenderer
-extern "C" REX_FUNC(sub_82582E90) {
+extern "C" GUEST_FUNC(sub_82582E90) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82582E90)
   SetMovieRenderer(ctx.r3.u32, ctx.r4.u32);
 }
 
 // UiMovie::TrackProperty
-extern "C" REX_FUNC(sub_82585560) {
+extern "C" GUEST_FUNC(sub_82585560) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585560)
   ctx.r3.u64 = AddressOf(TrackProperty(g, ctx.r3.u32));
 }
 
 // UiMovie::ApplyAnimation
-extern "C" REX_FUNC(sub_82585FD8) {
+extern "C" GUEST_FUNC(sub_82585FD8) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585FD8)
   const double time = ctx.f1.f64;
   ctx.r3.u64 =
@@ -1406,18 +1402,18 @@ extern "C" REX_FUNC(sub_82585FD8) {
 }
 
 // The unsigned key curves: r3 the key, r4 the next, f1 t; the word in r3.
-extern "C" REX_FUNC(sub_825851A0) {
+extern "C" GUEST_FUNC(sub_825851A0) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_825851A0)
   ctx.r3.u64 = EaseUnsigned(g, At<MovieTrackKey>(ctx.r3.u32), At<MovieTrackKey>(ctx.r4.u32), ctx.f1.f64);
 }
 
-extern "C" REX_FUNC(sub_82585438) {
+extern "C" GUEST_FUNC(sub_82585438) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82585438)
   ctx.r3.u64 = CubicUnsigned(g, At<MovieTrackKey>(ctx.r3.u32), At<MovieTrackKey>(ctx.r4.u32), ctx.f1.f64);
 }
 
 // TextList::Grow: r4 the new capacity.
-extern "C" REX_FUNC(sub_82584350) {
+extern "C" GUEST_FUNC(sub_82584350) {
   SBX_UI_MOVIE_DRAW_FALLBACK(sub_82584350)
   GrowTextList(g, At<MovieTextList>(ctx.r3.u32), ctx.r4.u32);
 }

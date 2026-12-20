@@ -1,19 +1,22 @@
-// SceneModel::PollLoad (--native_load_poll) and the per-part finishers it
+// SceneModel::PollLoad and the per-part finishers it
 // runs as files arrive. Materials, point searches and model functions are
 // still recompiled and called through the guest.
 
 #include "game/load_poll.h"
+#include "game/car_registry.h"
 #include "game/material_passes.h"
 
 #include "base/settings.h"
 #include "game/car_models.h"
 #include "game/model.h"
 #include "game/scene_models.h"
+#include "game/second_set.h"
+#include "hooks/parking_area_wheels.h"
 #include "hooks/unlock_cut_cars.h"
+#include "renderer/buffers.h"
 
 #include <cstring>
 
-SBX_SETTING_BOOL(native_load_poll, true, "Overrides", "Data and Saves", "Scene model load poll.");
 
 namespace {
 using game::CarModelReady;
@@ -47,7 +50,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_load_poll); }
 
 constexpr uint32_t kCarScene = 0x826B2B24;
 constexpr uint32_t kGauges = 0x820035E0;    // 16 bytes an entry, two a gauge.
@@ -123,13 +125,13 @@ void BuildParts(Guest& g, SceneParts* parts) {
     parts->part_models[kind] =
         game::CarPartsPart(parts->parts, int32_t(kind), words[kind][0], words[kind][1]);
   }
-  g.Call(sub_820DFC98, &parts->points);  // PartsPoints::Reset
+  game::PartsPointsReset(g, parts);  // PartsPoints::Reset
   CarModel* model = FirstSetModel(parts->car_model);
   parts->points_car_model = parts->car_model.address;
   parts->record_address = AddressOf(&parts->record);
   parts->car_record = AddressOf(&model->record);
   parts->points_skeleton = AddressOf(model->loads.model.skeleton);
-  g.Call(sub_820DFE00, &parts->points, parts->part_models);  // PartsPoints::Find
+  game::PartsPointsFind(g, parts, parts->part_models);  // PartsPoints::Find
   game::CarPartsWalkMaterials(g, parts->parts);
   SetSelectedTexture(g, parts);
 }
@@ -193,7 +195,8 @@ uint32_t SetGauge(Guest& g, InteriorMeters* meters, uint32_t gauge, uint32_t pro
 uint32_t SetGauges(Guest& g, SceneInterior* interior) {
   uint32_t result = AddressOf(interior);
   for (uint32_t gauge = 0; gauge < InteriorMeters::kGauges; gauge++) {
-    if (uint32_t(FirstSetModel(interior->car_model)->record.unknown_0) == 5 && gauge == 1) {
+    // Block 5's model (the SIL15's; an addon car's base's) has no second gauge.
+    if (game::ModelAssetBlock(uint32_t(FirstSetModel(interior->car_model)->record.unknown_0)) == 5 && gauge == 1) {
       continue;
     }
     const GaugeChoice& choice = interior->record.Gauge(gauge);
@@ -234,7 +237,7 @@ uint32_t FinishInterior(Guest& g, SceneInterior* interior) {
   interior->record_address = AddressOf(&interior->record);
   interior->seat = AddressOf(&FirstSetModel(interior->car_model)->seat_positions[0]);
   interior->skeleton_points = AddressOf(FirstSetModel(interior->car_model)->loads.model.skeleton);
-  g.Call(sub_820E3228, &interior->points, interior->part_models);  // InteriorPoints::Find
+  game::InteriorPointsFind(g, interior, interior->part_models);  // InteriorPoints::Find
   SetGauges(g, interior);
   interior->finished = 1;
   return loaded;
@@ -256,7 +259,7 @@ uint32_t FinishCockpit(Guest& g, SceneCockpit* cockpit) {
   for (int i = 0; i < 6; i++) {
     cockpit->part_models[i] = AddressOf(&cockpit->body->loads.parts[i]);
   }
-  g.Call(sub_820DB8F8, &cockpit->points, cockpit->part_models);  // CockpitPoints::Find
+  game::CockpitPointsFind(g, &cockpit->points, cockpit->part_models);  // CockpitPoints::Find
   return 1;
 }
 
@@ -278,7 +281,7 @@ uint32_t FinishLights(Guest& g, SceneLights* lights) {
 
 // SceneLights::SetRecord
 void SetLightsRecord(Guest& g, SceneLights* lights, uint32_t record) {
-  g.Call(sub_8258CB90, &lights->record, record, uint32_t(sizeof(lights->record)));  // memcpy
+  renderer::Memcpy(g, AddressOf(&lights->record), record, uint32_t(sizeof(lights->record)));  // memcpy
   game::Pool4ObjectSetRecord(g, lights->object, record);
 }
 
@@ -306,7 +309,7 @@ uint32_t FinishTraffic(Guest& g, SceneTraffic* traffic) {
   }
   traffic->points.plate_header_b = traffic->body->plate.header_b;
   traffic->points.plate_header = traffic->body->plate.header;
-  g.Call(sub_820E54B8, &traffic->points, traffic->part_models);  // TrafficPoints::Find
+  game::TrafficPointsFind(g, &traffic->points, traffic->part_models);  // TrafficPoints::Find
   return 1;
 }
 
@@ -409,7 +412,7 @@ uint32_t FinishWheels(Guest& g, SceneWheels* wheels) {
 
 // Wheels::SetRecord
 uint32_t SetWheelsRecord(Guest& g, Wheels* wheels, uint32_t record) {
-  return g.Call(sub_8258CB90, &wheels->record, record, uint32_t(sizeof(wheels->record)));  // memcpy
+  return renderer::Memcpy(g, AddressOf(&wheels->record), record, uint32_t(sizeof(wheels->record)));  // memcpy
 }
 
 // Wheels::SetCaliperTexture
@@ -437,7 +440,7 @@ void SetUpWheelPoints(Guest& g, SceneWheels* wheels) {
   wheels->points.links.tires = AddressOf(&first->loads.parts_48[0]);
   wheels->points.links.rims = AddressOf(&first->loads.parts_1024[0]);
   wheels->points.links.calipers = AddressOf(&first->loads.parts_2144[0]);
-  g.Call(sub_820E8250, &wheels->points.links);  // WheelPoints::SetUp
+  hooks::WheelPointsSetUp(g, guest::At<game::WheelPoints>(guest::AddressOf(&wheels->points.links)));  // WheelPoints::SetUp
   SetWheelsRecord(g, wheels->wheels, AddressOf(&wheels->record));
   SetCaliperTexture(g, wheels->wheels);
   wheels->points_set = 1;
@@ -695,6 +698,21 @@ uint32_t WheelsSetRecord(Guest& g, Wheels* wheels, uint32_t record) {
   return SetWheelsRecord(g, wheels, record);
 }
 uint32_t WheelsSetCaliperTexture(Guest& g, Wheels* wheels) { return SetCaliperTexture(g, wheels); }
+uint32_t ScenePartsFinish(Guest& g, SceneParts* parts) { return FinishParts(g, parts); }
+uint32_t SceneInteriorFinish(Guest& g, SceneInterior* interior) {
+  return FinishInterior(g, interior);
+}
+uint32_t SceneCockpitFinish(Guest& g, SceneCockpit* cockpit) { return FinishCockpit(g, cockpit); }
+uint32_t SceneLightsFinish(Guest& g, SceneLights* lights) { return FinishLights(g, lights); }
+uint32_t SceneTrafficFinish(Guest& g, SceneTraffic* traffic) { return FinishTraffic(g, traffic); }
+uint32_t SceneWheelsFinish(Guest& g, SceneWheels* wheels) { return FinishWheels(g, wheels); }
+void SceneLightsApplyRecord(Guest& g, SceneLights* lights, uint32_t record) {
+  ApplyLightsRecord(g, lights, record);
+}
+void WheelsApplyPalette(Guest& g, Wheels* wheels) { ApplyWheelPalette(g, wheels); }
+void SceneWheelsSetUpPoints(Guest& g, SceneWheels* wheels) { SetUpWheelPoints(g, wheels); }
+void SceneModelApplyPalettes(Guest& g, SceneModel* model) { ApplyPalettes(g, model); }
+void CarPartsSetVinylTextures(Guest& g, CarParts* parts) { SetPartsVinylTextures(g, parts); }
 
 // CarModel::IsReady: only sets a and b.
 uint32_t CarModelReady(CarModel* model) {
@@ -707,183 +725,175 @@ uint32_t CarModelReady(CarModel* model) {
 }  // namespace game
 
 #define SBX_LOAD_POLL_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // SceneModel::PollLoad
-extern "C" REX_FUNC(sub_820D9FE0) {
+extern "C" GUEST_FUNC(sub_820D9FE0) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9FE0)
   ctx.r3.u64 = game::SceneModelPollLoad(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // CarModel::IsReady
-extern "C" REX_FUNC(sub_820D3CE8) {
+extern "C" GUEST_FUNC(sub_820D3CE8) {
   SBX_LOAD_POLL_FALLBACK(sub_820D3CE8)
   ctx.r3.u64 = CarModelReady(At<CarModel>(ctx.r3.u32));
 }
 
 // The finishers: r3 the second-set object.
-extern "C" REX_FUNC(sub_820E2A30) {  // SceneParts::Finish
+extern "C" GUEST_FUNC(sub_820E2A30) {  // SceneParts::Finish
   SBX_LOAD_POLL_FALLBACK(sub_820E2A30)
-  ctx.r3.u64 = FinishParts(g, At<SceneParts>(ctx.r3.u32));
+  ctx.r3.u64 = game::ScenePartsFinish(g, At<SceneParts>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820E3D08) {  // SceneInterior::Finish
+extern "C" GUEST_FUNC(sub_820E3D08) {  // SceneInterior::Finish
   SBX_LOAD_POLL_FALLBACK(sub_820E3D08)
-  ctx.r3.u64 = FinishInterior(g, At<SceneInterior>(ctx.r3.u32));
+  ctx.r3.u64 = game::SceneInteriorFinish(g, At<SceneInterior>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820DBC68) {  // SceneCockpit::Finish
+extern "C" GUEST_FUNC(sub_820DBC68) {  // SceneCockpit::Finish
   SBX_LOAD_POLL_FALLBACK(sub_820DBC68)
-  ctx.r3.u64 = FinishCockpit(g, At<SceneCockpit>(ctx.r3.u32));
+  ctx.r3.u64 = game::SceneCockpitFinish(g, At<SceneCockpit>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820DD6D8) {  // SceneLights::Finish
+extern "C" GUEST_FUNC(sub_820DD6D8) {  // SceneLights::Finish
   SBX_LOAD_POLL_FALLBACK(sub_820DD6D8)
-  ctx.r3.u64 = FinishLights(g, At<SceneLights>(ctx.r3.u32));
+  ctx.r3.u64 = game::SceneLightsFinish(g, At<SceneLights>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820E5658) {  // SceneTraffic::Finish
+extern "C" GUEST_FUNC(sub_820E5658) {  // SceneTraffic::Finish
   SBX_LOAD_POLL_FALLBACK(sub_820E5658)
-  ctx.r3.u64 = FinishTraffic(g, At<SceneTraffic>(ctx.r3.u32));
+  ctx.r3.u64 = game::SceneTrafficFinish(g, At<SceneTraffic>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820E6F10) {  // SceneWheels::Finish
+extern "C" GUEST_FUNC(sub_820E6F10) {  // SceneWheels::Finish
   SBX_LOAD_POLL_FALLBACK(sub_820E6F10)
-  ctx.r3.u64 = FinishWheels(g, At<SceneWheels>(ctx.r3.u32));
+  ctx.r3.u64 = game::SceneWheelsFinish(g, At<SceneWheels>(ctx.r3.u32));
 }
 
 // SceneParts::Build and SetSelectedTexture
-extern "C" REX_FUNC(sub_820E0188) {
+extern "C" GUEST_FUNC(sub_820E0188) {
   SBX_LOAD_POLL_FALLBACK(sub_820E0188)
   game::ScenePartsBuild(g, At<SceneParts>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820DF018) {
+extern "C" GUEST_FUNC(sub_820DF018) {
   SBX_LOAD_POLL_FALLBACK(sub_820DF018)
   SetSelectedTexture(g, At<SceneParts>(ctx.r3.u32));
 }
 
 // InteriorDials::SetBlock
-extern "C" REX_FUNC(sub_820E2C08) {
+extern "C" GUEST_FUNC(sub_820E2C08) {
   SBX_LOAD_POLL_FALLBACK(sub_820E2C08)
   SetDialsBlock(g, At<InteriorDials>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // SceneInterior::SetGauges
-extern "C" REX_FUNC(sub_820E3500) {
+extern "C" GUEST_FUNC(sub_820E3500) {
   SBX_LOAD_POLL_FALLBACK(sub_820E3500)
   ctx.r3.u64 = game::SceneInteriorSetGauges(g, At<SceneInterior>(ctx.r3.u32));
 }
 
 // InteriorMeters::SetGauge: r3 the meters, r4 the gauge, r5 the provider.
-extern "C" REX_FUNC(sub_820E2EB0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820E2EB0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820E2EB0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = SetGauge(g, At<InteriorMeters>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // GaugeTableEntry
-extern "C" REX_FUNC(sub_820D32A0) {
+extern "C" GUEST_FUNC(sub_820D32A0) {
   SBX_LOAD_POLL_FALLBACK(sub_820D32A0)
   ctx.r3.u64 = GaugeTableEntry(ctx.r3.u32, ctx.r4.s32);
 }
 
 // SceneLights::SetRecord and ApplyRecord: the record is 52 bytes.
-extern "C" REX_FUNC(sub_820DC7E8) {
+extern "C" GUEST_FUNC(sub_820DC7E8) {
   SBX_LOAD_POLL_FALLBACK(sub_820DC7E8)
   SetLightsRecord(g, At<SceneLights>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_820DC838) {
+extern "C" GUEST_FUNC(sub_820DC838) {
   SBX_LOAD_POLL_FALLBACK(sub_820DC838)
-  ApplyLightsRecord(g, At<SceneLights>(ctx.r3.u32), ctx.r4.u32);
+  game::SceneLightsApplyRecord(g, At<SceneLights>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SceneModel::ApplyLightKit
-extern "C" REX_FUNC(sub_820D99D8) {
+extern "C" GUEST_FUNC(sub_820D99D8) {
   SBX_LOAD_POLL_FALLBACK(sub_820D99D8)
   ctx.r3.u64 = game::SceneModelApplyLightKit(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // Wheels::BindTextures
-extern "C" REX_FUNC(sub_820D9300) {
+extern "C" GUEST_FUNC(sub_820D9300) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9300)
   ctx.r3.u64 = BindWheelTextures(g, At<Wheels>(ctx.r3.u32));
 }
 
 // Wheels::ApplyPalette
-extern "C" REX_FUNC(sub_820D8F68) {
+extern "C" GUEST_FUNC(sub_820D8F68) {
   SBX_LOAD_POLL_FALLBACK(sub_820D8F68)
-  ApplyWheelPalette(g, At<Wheels>(ctx.r3.u32));
+  game::WheelsApplyPalette(g, At<Wheels>(ctx.r3.u32));
 }
 
 // SceneWheels::SetUpPoints
-extern "C" REX_FUNC(sub_820E84F0) {
+extern "C" GUEST_FUNC(sub_820E84F0) {
   SBX_LOAD_POLL_FALLBACK(sub_820E84F0)
-  SetUpWheelPoints(g, At<SceneWheels>(ctx.r3.u32));
+  game::SceneWheelsSetUpPoints(g, At<SceneWheels>(ctx.r3.u32));
 }
 
 // Wheels::SetRecord: the record is 156 bytes.
-extern "C" REX_FUNC(sub_820D8B88) {
+extern "C" GUEST_FUNC(sub_820D8B88) {
   SBX_LOAD_POLL_FALLBACK(sub_820D8B88)
   game::WheelsSetRecord(g, At<Wheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Wheels::SetCaliperTexture
-extern "C" REX_FUNC(sub_820D8B98) {
+extern "C" GUEST_FUNC(sub_820D8B98) {
   SBX_LOAD_POLL_FALLBACK(sub_820D8B98)
   game::WheelsSetCaliperTexture(g, At<Wheels>(ctx.r3.u32));
 }
 
 // SceneModel::ApplyPalettes
-extern "C" REX_FUNC(sub_820D9B68) {
+extern "C" GUEST_FUNC(sub_820D9B68) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9B68)
-  ApplyPalettes(g, At<SceneModel>(ctx.r3.u32));
+  game::SceneModelApplyPalettes(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // CarParts::SetVinylTextures
-extern "C" REX_FUNC(sub_820D6F88) {
+extern "C" GUEST_FUNC(sub_820D6F88) {
   SBX_LOAD_POLL_FALLBACK(sub_820D6F88)
-  SetPartsVinylTextures(g, At<CarParts>(ctx.r3.u32));
+  game::CarPartsSetVinylTextures(g, At<CarParts>(ctx.r3.u32));
 }
 
 // SceneModel::ApplyPaint and ApplyWheelPaint
-extern "C" REX_FUNC(sub_820D9830) {
+extern "C" GUEST_FUNC(sub_820D9830) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9830)
   game::SceneModelApplyPaint(g, At<SceneModel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D9918) {
+extern "C" GUEST_FUNC(sub_820D9918) {
   SBX_LOAD_POLL_FALLBACK(sub_820D9918)
   game::SceneModelApplyWheelPaint(g, At<SceneModel>(ctx.r3.u32));
 }
 
 // The objects' paints: r4 to r9 the three paints.
-extern "C" REX_FUNC(sub_820E04B0) {  // SceneParts::ApplyPaint
+extern "C" GUEST_FUNC(sub_820E04B0) {  // SceneParts::ApplyPaint
   SBX_LOAD_POLL_FALLBACK(sub_820E04B0)
   ApplyPartsPaint(g, At<SceneParts>(ctx.r3.u32), BodyPaintArguments(ctx));
 }
 
-extern "C" REX_FUNC(sub_820E3E18) {  // SceneInterior::ApplyPaint
+extern "C" GUEST_FUNC(sub_820E3E18) {  // SceneInterior::ApplyPaint
   SBX_LOAD_POLL_FALLBACK(sub_820E3E18)
   ApplyInteriorPaint(g, At<SceneInterior>(ctx.r3.u32), BodyPaintArguments(ctx));
 }
 
-extern "C" REX_FUNC(sub_820DBDA8) {  // SceneCockpit::ApplyPaint
+extern "C" GUEST_FUNC(sub_820DBDA8) {  // SceneCockpit::ApplyPaint
   SBX_LOAD_POLL_FALLBACK(sub_820DBDA8)
   ApplyCockpitPaint(g, At<SceneCockpit>(ctx.r3.u32), BodyPaintArguments(ctx));
 }
 
-extern "C" REX_FUNC(sub_820E5DC0) {  // SceneTraffic::ApplyPaint
+extern "C" GUEST_FUNC(sub_820E5DC0) {  // SceneTraffic::ApplyPaint
   SBX_LOAD_POLL_FALLBACK(sub_820E5DC0)
   SceneTraffic* traffic = At<SceneTraffic>(ctx.r3.u32);
   const PartPaint paint = BodyPaintArguments(ctx);
@@ -891,18 +901,18 @@ extern "C" REX_FUNC(sub_820E5DC0) {  // SceneTraffic::ApplyPaint
   ApplyTrafficPaint(g, traffic, paint);
 }
 
-extern "C" REX_FUNC(sub_820D7AC8) {  // TrafficCar::SetPaint
+extern "C" GUEST_FUNC(sub_820D7AC8) {  // TrafficCar::SetPaint
   SBX_LOAD_POLL_FALLBACK(sub_820D7AC8)
   SetTrafficPaint(g, At<TrafficCarObject>(ctx.r3.u32), BodyPaintArguments(ctx));
 }
 
 // SceneWheels::ApplyPaint and Wheels::ApplyPaint
-extern "C" REX_FUNC(sub_820E85E8) {
+extern "C" GUEST_FUNC(sub_820E85E8) {
   SBX_LOAD_POLL_FALLBACK(sub_820E85E8)
   ApplyWheelsPaint(g, At<SceneWheels>(ctx.r3.u32)->wheels, WheelPaintArguments(ctx));
 }
 
-extern "C" REX_FUNC(sub_820D8EA8) {
+extern "C" GUEST_FUNC(sub_820D8EA8) {
   SBX_LOAD_POLL_FALLBACK(sub_820D8EA8)
   ApplyWheelsPaint(g, At<Wheels>(ctx.r3.u32), WheelPaintArguments(ctx));
 }

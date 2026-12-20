@@ -1,8 +1,10 @@
-// The type 2 and type 5 modes' dialogs (--native_type2_modes): two yes/no
+// The type 2 and type 5 modes' dialogs: two yes/no
 // questions and two notices over UI movies 16 to 19. Each dialog's blocks
 // (its pages, its two-button menu and its data) are globals the dialog's
 // OnEnter allocates. The type 2 dialog also keeps two words for the mode:
 // the dialog showing and its status.
+
+#include "game/type2_dialog.h"
 
 #include "base/settings.h"
 #include "game/front_end_movies.h"
@@ -12,7 +14,6 @@
 #include "game/type2_screens.h"
 #include "game/ui_movies.h"
 
-SBX_SETTING_DECLARE(bool, native_type2_modes);
 
 namespace {
 
@@ -21,7 +22,6 @@ using guest::AddressOf;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type2_modes); }
 
 // The dialog's data block (68 bytes).
 struct DialogData {
@@ -627,19 +627,32 @@ constexpr FunctorSlots kType5DialogSlots[] = {
     {548, 580}, {452, 932}, {196, 676}, {388, 868}, {260, 740}, {516, 996}, {324, 804}, {132, 612},
     {164, 644}, {228, 708}, {292, 772}, {356, 836}, {420, 900}, {484, 964}, {100, 1028}};
 
+bool TakesInput() {
+  if (Status() == Type2DialogStatus::kShown) {
+    SetStatus(Type2DialogStatus::kAsked);
+  }
+  return Status() == Type2DialogStatus::kTakingInput;
+}
+
 }  // namespace
 
+bool game::Type2DialogTakesInput() { return ::TakesInput(); }
+
+void game::Type2DialogInit(Guest& g, FrontEndScreen* machine) {
+  AddTransitionsOnFrame(g, machine, kType2DialogTransitions, kType2DialogSlots, 1168);
+}
+
+void game::Type5DialogInit(Guest& g, FrontEndScreen* machine) {
+  AddTransitionsOnFrame(g, machine, kType5DialogTransitions, kType5DialogSlots, 1104);
+}
+
 #define SBX_TYPE2_DIALOG_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // The machines' handlers: r3 the machine, r4 the mode's dispatcher.
 #define SBX_DIALOG_HANDLER(name, body)                              \
-  extern "C" REX_FUNC(name) {                                       \
+  extern "C" GUEST_FUNC(name) {                                     \
     SBX_TYPE2_DIALOG_FALLBACK(name)                                 \
     [[maybe_unused]] FrontEndScreen* machine = At<FrontEndScreen>(ctx.r3.u32); \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r4.u32); \
@@ -648,7 +661,7 @@ constexpr FunctorSlots kType5DialogSlots[] = {
 
 // A page: r3 the dispatcher.
 #define SBX_DIALOG_PAGE(name, body)                                       \
-  extern "C" REX_FUNC(name) {                                             \
+  extern "C" GUEST_FUNC(name) {                                           \
     SBX_TYPE2_DIALOG_FALLBACK(name)                                       \
     [[maybe_unused]] MessageDispatcher* dispatcher = At<MessageDispatcher>(ctx.r3.u32); \
     body;                                                                 \
@@ -656,7 +669,7 @@ constexpr FunctorSlots kType5DialogSlots[] = {
 
 // A step: r3 the started word; answers done.
 #define SBX_DIALOG_STEP(name, function)                         \
-  extern "C" REX_FUNC(name) {                                   \
+  extern "C" GUEST_FUNC(name) {                                 \
     SBX_TYPE2_DIALOG_FALLBACK(name)                             \
     ctx.r3.u64 = function(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;   \
   }
@@ -666,12 +679,9 @@ SBX_DIALOG_HANDLER(sub_82184390, SetStatus(Type2DialogStatus::kShown))
 
 // Type2Dialog::TakesInput: 1 while the dialog takes input; a dialog just
 // shown is marked asked.
-extern "C" REX_FUNC(sub_821843A0) {
+extern "C" GUEST_FUNC(sub_821843A0) {
   SBX_TYPE2_DIALOG_FALLBACK(sub_821843A0)
-  if (Status() == Type2DialogStatus::kShown) {
-    SetStatus(Type2DialogStatus::kAsked);
-  }
-  ctx.r3.u64 = Status() == Type2DialogStatus::kTakingInput ? 1 : 0;
+  ctx.r3.u64 = game::Type2DialogTakesInput() ? 1 : 0;
 }
 
 SBX_DIALOG_HANDLER(sub_821848B8, EnterDialog(g, kType2Dialog, machine, true))
@@ -699,8 +709,7 @@ SBX_DIALOG_STEP(sub_82223FC8, OpenNotice2Step)
 SBX_DIALOG_HANDLER(sub_82185CB8, Type2Draw(g, dispatcher))
 SBX_DIALOG_HANDLER(sub_82185D30, Type2Update(g, machine, dispatcher))
 SBX_DIALOG_HANDLER(sub_82185F38, WaitForMovies(kType2Dialog, machine, true))
-SBX_DIALOG_HANDLER(sub_82185FE0,
-                   AddTransitionsOnFrame(g, machine, kType2DialogTransitions, kType2DialogSlots, 1168))
+SBX_DIALOG_HANDLER(sub_82185FE0, game::Type2DialogInit(g, machine))
 
 // Type5Dialog::OnInterrupt (message 18): the page showing closes.
 SBX_DIALOG_HANDLER(sub_82223360, Data(kType5Dialog)->interrupted = 1)
@@ -725,5 +734,4 @@ SBX_DIALOG_STEP(sub_822241C8, Type5Step9)
 SBX_DIALOG_HANDLER(sub_822241F0, Type5Draw(g, dispatcher))
 SBX_DIALOG_HANDLER(sub_82224280, Type5Update(g, machine, dispatcher))
 SBX_DIALOG_HANDLER(sub_82224470, WaitForMovies(kType5Dialog, machine, false))
-SBX_DIALOG_HANDLER(sub_82224508,
-                   AddTransitionsOnFrame(g, machine, kType5DialogTransitions, kType5DialogSlots, 1104))
+SBX_DIALOG_HANDLER(sub_82224508, game::Type5DialogInit(g, machine))

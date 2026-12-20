@@ -1,4 +1,4 @@
-// Vehicles (--native_vehicle): the per-tick input, physics steps and status,
+// Vehicles: the per-tick input, physics steps and status,
 // placing on the route, and construction and teardown.
 //
 // The physics step, the route positions' own update, the collision world,
@@ -9,7 +9,11 @@
 
 #include "base/float_convert.h"
 #include "game/ai_drivers.h"
+#include "game/c_runtime.h"
 #include "game/math.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
+#include "game/minimap.h"
 #include "game/physics.h"
 #include "game/std_types.h"
 #include "game/track_collision.h"
@@ -18,6 +22,8 @@
 #include "game/vehicle.h"
 
 #include "base/settings.h"
+#include "game/c_runtime.h"
+#include "renderer/buffers.h"
 
 #include <climits>
 #include <cmath>
@@ -25,7 +31,6 @@
 
 #include <simde/x86/sse4.1.h>
 
-SBX_SETTING_BOOL(native_vehicle, true, "Overrides", "Cars", "");
 
 namespace {
 using game::VehicleRemoveFromWorld;
@@ -54,7 +59,6 @@ using guest::GuestFrame;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_vehicle); }
 
 // 1/60 s; writable data, read each time.
 constexpr uint32_t kStepLength = 0x825F17E8;
@@ -120,7 +124,7 @@ void ConstructDynamics(Guest& g, game::VehicleDynamics* d) { (game::VehicleConst
 void DestroyDynamics(Guest& g, game::VehicleDynamics* d) { game::DestroyVehiclePhysics(g, d); }
 void ConstructCarData(Guest& g, game::CarData* data) { (game::CarDataConstruct(g, data)); }
 const Vector* BodyPosition(Guest& g, game::RigidBody* body) {
-  return At<Vector>(g.Call(sub_82249148, body));
+  return game::RigidBodyPosition(body);
 }
 void UpdateRoutePosition(Guest& g, RoutePosition* position) { game::RoutePositionUpdate(g, position); }
 void RemoveFromCollisionWorld(Guest& g, game::CollisionObject* object) {
@@ -132,7 +136,7 @@ void DestroyArray(Guest& g, T (&array)[N], uint32_t destructor) {
 }
 constexpr uint32_t kRoutePositionDestructor = 0x821611F0;
 void Memcpy(Guest& g, void* to, const void* from, uint32_t size) {
-  g.Call(sub_8258CB90, to, from, size);
+  renderer::Memcpy(g, AddressOf(to), AddressOf(from), size);
 }
 // The route's point of a slice: 0 its center, 1 and 2 its edges (x, y, z).
 void SlicePoint(Guest& g, Vector* out, uint32_t which, const Place& place) {
@@ -179,12 +183,12 @@ void CrossW1(Guest& g, Vector* out, const Vector* a, const Vector* b) {
   game::vec::CrossW1(*out, *a, *b);
 }
 void QuaternionXAxis(Guest& g, Vector* out, const Vector* q) {
-  g.Call(sub_82291830, out, q);
+  game::QuaternionXAxis(g, out, q);
   Scalar(g);
 }
 double Cos(Guest& g, double angle) {
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E218);
+  g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);
   Scalar(g);
   return g.ctx.f1.f64;
 }
@@ -516,7 +520,7 @@ game::SurfaceGrip* SetUpSurfaceGrip(Guest& g, Vehicle* vehicle, const Car* car) 
       r.values[5] = kSixth[s];
       r.values[4] = squared / divisor * kQuarter;
       record = &records[s];
-      g.Call(sub_8258CB90, record, &r, uint32_t(sizeof(game::SurfaceGrip)));  // memcpy
+      renderer::Memcpy(g, AddressOf(record), AddressOf(&r), uint32_t(sizeof(game::SurfaceGrip)));  // memcpy
       Scalar(g);
       pointers[s] = AddressOf(record);
     }
@@ -762,8 +766,7 @@ void VehicleApplyInput(Guest& g, Vehicle* vehicle, CarInput* input) {
     game::VehicleRampHandbrake(&vehicle->dynamics, uint16_t(input->handbrake) == 32767,
                                double(step * kTwo));
   } else {
-    g.ctx.f1.f64 = double(ToFloat(input->handbrake));
-    g.Call(sub_820B3CD0, vehicle);  // Vehicle::SetHandbrake
+    game::VehicleSetHandbrake(&vehicle->dynamics, ToFloat(input->handbrake));  // Vehicle::SetHandbrake
   }
   Scalar(g);
 
@@ -937,7 +940,7 @@ void VehicleTick(Guest& g, Vehicle* vehicle, uint32_t racer, Car* car, bool coun
     VehicleApplyInput(g, vehicle, input);
     input->flags = input->flags & ~CarInput::kOneShot;
     g.ctx.f1.f64 = double(float(*At<f32_be>(kStepLength)));
-    g.Call(sub_820B6330, vehicle);  // Vehicle::PhysicsStep
+    VehiclePhysicsStep(g, reinterpret_cast<VehicleDynamics*>(vehicle), float(g.ctx.f1.f64));  // Vehicle::PhysicsStep
     UpdateRoutePositions(g, vehicle);
   }
   VehicleStatusUpdate(g, status, vehicle, car, count_distance);
@@ -945,20 +948,20 @@ void VehicleTick(Guest& g, Vehicle* vehicle, uint32_t racer, Car* car, bool coun
 
 // Each vehicle is constructed, then the block cleared, as the game does.
 void VehiclesCreate(Guest& g) {
-  Vehicles* all = At<Vehicles>(g.Call(sub_8258C000, uint32_t(sizeof(Vehicles))));  // operator new
+  Vehicles* all = At<Vehicles>(memory::OperatorNew(g, uint32_t(sizeof(Vehicles))));  // operator new
   if (all != nullptr) {
     for (Vehicle& vehicle : all->vehicles) {
       Construct(g, &vehicle);
     }
   }
   *At<u32_be>(game::kVehicles) = AddressOf(all);
-  g.Call(sub_8258C950, all, 0u, uint32_t(sizeof(Vehicles)));  // memset
+  game::crt::FillMemory(guest::AddressOf(all), 0u, uint32_t(sizeof(Vehicles)));  // memset
 }
 
 void VehiclesDestroy(Guest& g) {
   if (Vehicles* all = At<Vehicles>(*At<u32_be>(game::kVehicles))) {
     DestroyAll(g, all);
-    g.Call(sub_8258C868, all);  // operator delete
+    memory::OperatorDelete(g, all);  // operator delete
   }
   *At<u32_be>(game::kVehicles) = 0;
 }
@@ -1113,7 +1116,7 @@ void PlaceOnRoute(Guest& g, Vehicle* vehicle, const Place* at, double speed_kmh,
 
   game::MatrixFromRows(&t->orientation, &t->forward_row, &t->up_row, &t->third_row,
                        At<Vector>(kOrientationRow));
-  g.Call(sub_82291518, &t->rotation, &t->orientation);  // Quaternion::FromMatrix
+  game::QuaternionFromMatrix(g, &t->rotation, &t->orientation);  // Quaternion::FromMatrix
   game::RigidBodySetOrientation(g, body, &t->rotation);             // RigidBody::SetRotation
   game::SyncVehicleFromBody(g, &vehicle->dynamics);
   game::CollisionObjectResetTransform(g, vehicle->dynamics.collision_object.get());
@@ -1254,7 +1257,7 @@ namespace {
 constexpr int kNearestSlots = 7;
 
 int32_t RacerCount(Guest& g) { return game::RaceRacerCount(); }
-Vehicle* RacerVehicle(Guest& g, int32_t racer) { return At<Vehicle>(g.Call(sub_8216E420, racer)); }
+Vehicle* RacerVehicle(Guest& g, int32_t racer) { return game::RaceRacerVehicle(uint32_t(racer)); }
 
 // The original's frame. The table has seven slots and the found list eight,
 // but with more racers both run on over the slots after them (the found list,
@@ -1339,27 +1342,23 @@ Vehicle* NearestHumanVehicle(Guest& g, const Vector* point, int32_t n) {
 // --- The overrides
 
 #define SBX_VEHICLE_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();             \
-  if (!On()) {                     \
-    __imp__##name(ctx, base);      \
-    return;                        \
-  }                                \
+  GUEST_FUNC_PROLOGUE();           \
   Guest g(ctx, base);
 
 // Vehicle::Refresh
-extern "C" REX_FUNC(sub_820BFF50) {
+extern "C" GUEST_FUNC(sub_820BFF50) {
   SBX_VEHICLE_FALLBACK(sub_820BFF50)
   game::VehicleRefreshFromBody(g, &At<Vehicle>(ctx.r3.u32)->dynamics);
 }
 
 // Vehicles::DestroyAll
-extern "C" REX_FUNC(sub_820C2000) {
+extern "C" GUEST_FUNC(sub_820C2000) {
   SBX_VEHICLE_FALLBACK(sub_820C2000)
   DestroyAll(g, At<Vehicles>(ctx.r3.u32));
 }
 
 // Vehicle::Construct
-extern "C" REX_FUNC(sub_820C2EF8) {
+extern "C" GUEST_FUNC(sub_820C2EF8) {
   SBX_VEHICLE_FALLBACK(sub_820C2EF8)
   Vehicle* vehicle = At<Vehicle>(ctx.r3.u32);
   Construct(g, vehicle);
@@ -1367,134 +1366,157 @@ extern "C" REX_FUNC(sub_820C2EF8) {
 }
 
 // RoutePosition::Copy: r4 into r3.
-extern "C" REX_FUNC(sub_820C1F70) {
+extern "C" GUEST_FUNC(sub_820C1F70) {
   SBX_VEHICLE_FALLBACK(sub_820C1F70)
   At<RoutePosition>(ctx.r3.u32)->CopyFrom(*At<RoutePosition>(ctx.r4.u32));
 }
 
 // Vehicle::UpdateTrackPositions
-extern "C" REX_FUNC(sub_820C1B98) {
+extern "C" GUEST_FUNC(sub_820C1B98) {
   SBX_VEHICLE_FALLBACK(sub_820C1B98)
   UpdateRoutePositions(g, At<Vehicle>(ctx.r3.u32));
 }
 
 // Vehicle::RemoveFromWorld
-extern "C" REX_FUNC(sub_820C1F00) {
+extern "C" GUEST_FUNC(sub_820C1F00) {
   SBX_VEHICLE_FALLBACK(sub_820C1F00)
   VehicleRemoveFromWorld(g, At<Vehicle>(ctx.r3.u32));
 }
 
 // Matrix::FromRows
-extern "C" REX_FUNC(sub_820BF9F0) {
+extern "C" GUEST_FUNC(sub_820BF9F0) {
   SBX_VEHICLE_FALLBACK(sub_820BF9F0)
   game::MatrixFromRows(At<Matrix>(ctx.r3.u32), At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
                        At<Vector>(ctx.r6.u32), At<Vector>(ctx.r7.u32));
 }
 
 // CameraCurve::Load
-extern "C" REX_FUNC(sub_820BFB20) {
+extern "C" GUEST_FUNC(sub_820BFB20) {
   SBX_VEHICLE_FALLBACK(sub_820BFB20)
   ctx.fpscr.disableFlushMode();
   LoadCameraCurve(At<game::CameraCurve>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // RoutePosition::Step
-extern "C" REX_FUNC(sub_8216EE38) {
+extern "C" GUEST_FUNC(sub_8216EE38) {
   SBX_VEHICLE_FALLBACK(sub_8216EE38)
   RoutePositionStep(g, At<Place>(ctx.r3.u32), ctx.r4.s32, int16_t(ctx.r5.u32));
 }
 
 // Vehicle::ApplyInput
-extern "C" REX_FUNC(sub_820BFB68) {
+extern "C" GUEST_FUNC(sub_820BFB68) {
   SBX_VEHICLE_FALLBACK(sub_820BFB68)
   game::VehicleApplyInput(g, At<Vehicle>(ctx.r3.u32), At<CarInput>(ctx.r4.u32));
 }
 
 // VehicleStatus::Update
-extern "C" REX_FUNC(sub_820C2208) {
+extern "C" GUEST_FUNC(sub_820C2208) {
   SBX_VEHICLE_FALLBACK(sub_820C2208)
   game::VehicleStatusUpdate(g, At<VehicleTrackState>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32),
                             At<Car>(ctx.r5.u32), ctx.r6.u32 != 0);
 }
 
 // Vehicle::Tick: r4's low byte is the racer.
-extern "C" REX_FUNC(sub_820C2E40) {
+extern "C" GUEST_FUNC(sub_820C2E40) {
   SBX_VEHICLE_FALLBACK(sub_820C2E40)
   game::VehicleTick(g, At<Vehicle>(ctx.r3.u32), ctx.r4.u32, At<Car>(ctx.r5.u32), ctx.r6.u32 != 0);
 }
 
 // VehicleStatus::Reset
-extern "C" REX_FUNC(sub_820BFA80) {
+extern "C" GUEST_FUNC(sub_820BFA80) {
   SBX_VEHICLE_FALLBACK(sub_820BFA80)
   ResetStatus(g, At<VehicleTrackState>(ctx.r3.u32), At<Vehicle>(ctx.r4.u32));
 }
 
 // Vehicle::LinkTrackPositions
-extern "C" REX_FUNC(sub_820C1B28) {
+extern "C" GUEST_FUNC(sub_820C1B28) {
   SBX_VEHICLE_FALLBACK(sub_820C1B28)
   LinkTrackPositions(g, At<Vehicle>(ctx.r3.u32));
 }
 
 // Vehicles::Create and Destroy
-extern "C" REX_FUNC(sub_820C39E0) {
+extern "C" GUEST_FUNC(sub_820C39E0) {
   SBX_VEHICLE_FALLBACK(sub_820C39E0)
   VehiclesCreate(g);
 }
 
-extern "C" REX_FUNC(sub_820C3988) {
+extern "C" GUEST_FUNC(sub_820C3988) {
   SBX_VEHICLE_FALLBACK(sub_820C3988)
   VehiclesDestroy(g);
 }
 
 // Route::PointAlong (RoutePointAlong): r3 the point out, r4 which slice point,
 // f1 the distance back from the route's end.
-extern "C" REX_FUNC(sub_820FA7D8) {
+extern "C" GUEST_FUNC(sub_820FA7D8) {
   SBX_VEHICLE_FALLBACK(sub_820FA7D8)
   RoutePointAlong(g, At<Vector>(ctx.r3.u32), ctx.r4.u32, ctx.f1.f64);
 }
 
-// Vehicle::PlaceOnRoute: r4 the place, f1 the speed (km/h), f2 the distance
-// back from the route's end (0.0: at the place), r6 the lane, r7 along.
-extern "C" REX_FUNC(sub_820C3418) {
+// Vehicle::PlaceOnRoute
+void game::PlaceVehicleOnRoute(Guest& g, Vehicle* vehicle, const Place* place, double speed_kmh,
+                               double distance, int32_t lane, bool along) {
+  PlaceOnRoute(g, vehicle, place, speed_kmh, distance, lane, along);
+}
+
+// r4 the place, f1 the speed (km/h), f2 the distance back from the route's
+// end (0.0: at the place), r6 the lane, r7 along.
+extern "C" GUEST_FUNC(sub_820C3418) {
   SBX_VEHICLE_FALLBACK(sub_820C3418)
-  PlaceOnRoute(g, At<Vehicle>(ctx.r3.u32), At<Place>(ctx.r4.u32), ctx.f1.f64, ctx.f2.f64,
-               ctx.r6.s32, ctx.r7.u32 != 0);
+  game::PlaceVehicleOnRoute(g, At<Vehicle>(ctx.r3.u32), At<Place>(ctx.r4.u32), ctx.f1.f64,
+                            ctx.f2.f64, ctx.r6.s32, ctx.r7.u32 != 0);
 }
 
 // Racers::NearestHumanVehicle. The original saves the caller's r23-r31 and its
 // return address at the top of its frame, where the sort reads them as table
 // entries past 16 racers: they're stored there as it does.
-extern "C" REX_FUNC(sub_820C2068) {
-  SBX_VEHICLE_FALLBACK(sub_820C2068)
+Vehicle* game::NearestHumanVehicleTo(Guest& g, const Vector* point, int32_t n) {
+  PPCContext& ctx = g.ctx;
   const PPCRegister* saved[] = {&ctx.r23, &ctx.r24, &ctx.r25, &ctx.r26, &ctx.r27,
                                 &ctx.r28, &ctx.r29, &ctx.r30, &ctx.r31};
   for (uint32_t i = 0; i < 9; i++) {
     *At<guest::be<uint64_t>>(ctx.r1.u32 - 80 + 8 * i) = saved[i]->u64;
   }
   *At<u32_be>(ctx.r1.u32 - 8) = uint32_t(ctx.lr);
-  ctx.r3.u64 = AddressOf(NearestHumanVehicle(g, At<Vector>(ctx.r3.u32), ctx.r4.s32));
+  return NearestHumanVehicle(g, point, n);
+}
+
+extern "C" GUEST_FUNC(sub_820C2068) {
+  SBX_VEHICLE_FALLBACK(sub_820C2068)
+  ctx.r3.u64 = AddressOf(game::NearestHumanVehicleTo(g, At<Vector>(ctx.r3.u32), ctx.r4.s32));
 }
 
 // Vehicle::SetUp and ResetForCar
-extern "C" REX_FUNC(sub_820C2F70) {
+void game::VehicleSetUp(Guest& g, Vehicle* vehicle, Car* car) {
+  SetUpForCar(g, vehicle, car, false);
+}
+void game::VehicleResetForCar(Guest& g, Vehicle* vehicle, Car* car) {
+  SetUpForCar(g, vehicle, car, true);
+}
+
+extern "C" GUEST_FUNC(sub_820C2F70) {
   SBX_VEHICLE_FALLBACK(sub_820C2F70)
-  SetUpForCar(g, At<Vehicle>(ctx.r3.u32), At<Car>(ctx.r4.u32), false);
+  game::VehicleSetUp(g, At<Vehicle>(ctx.r3.u32), At<Car>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820C31D0) {
+extern "C" GUEST_FUNC(sub_820C31D0) {
   SBX_VEHICLE_FALLBACK(sub_820C31D0)
-  SetUpForCar(g, At<Vehicle>(ctx.r3.u32), At<Car>(ctx.r4.u32), true);
+  game::VehicleResetForCar(g, At<Vehicle>(ctx.r3.u32), At<Car>(ctx.r4.u32));
 }
 
-// PowerCurve::ShiftPeak: r3 is left as is; four callers return it.
-extern "C" REX_FUNC(sub_820CDF98) {
+// PowerCurve::ShiftPeak
+void game::ShiftPowerCurvePeak(Guest& g, PowerCurve* curve, int32_t shift) {
+  g.ctx.fpscr.disableFlushMode();
+  PowerCurveShiftPeak(g, curve, shift);
+}
+
+// r3 is left as is; four callers return it.
+extern "C" GUEST_FUNC(sub_820CDF98) {
   SBX_VEHICLE_FALLBACK(sub_820CDF98)
-  ctx.fpscr.disableFlushMode();
-  PowerCurveShiftPeak(g, At<game::PowerCurve>(ctx.r3.u32), ctx.r4.s32);
+  game::ShiftPowerCurvePeak(g, At<game::PowerCurve>(ctx.r3.u32), ctx.r4.s32);
 }
 
 // PowerCurve::Build: r4 the torque curve's 33 numbers.
-extern "C" REX_FUNC(sub_820CE1F0) {
+extern "C" GUEST_FUNC(sub_820CE1F0) {
   SBX_VEHICLE_FALLBACK(sub_820CE1F0)
   ctx.fpscr.disableFlushMode();
   PowerCurveBuild(g, At<game::PowerCurve>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
@@ -1502,13 +1524,13 @@ extern "C" REX_FUNC(sub_820CE1F0) {
 
 // PowerCurve::FromEngineStage, and Build from an engine stage (scale at +24,
 // points from +28).
-extern "C" REX_FUNC(sub_820CE5B0) {
+extern "C" GUEST_FUNC(sub_820CE5B0) {
   SBX_VEHICLE_FALLBACK(sub_820CE5B0)
   ctx.fpscr.disableFlushMode();
   PowerCurveFromEngineStage(g, At<game::PowerCurve>(ctx.r3.u32), At<game::EngineStage>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820CE3C0) {
+extern "C" GUEST_FUNC(sub_820CE3C0) {
   SBX_VEHICLE_FALLBACK(sub_820CE3C0)
   ctx.fpscr.disableFlushMode();
   const game::EngineStage* stage = At<game::EngineStage>(ctx.r4.u32);
@@ -1516,64 +1538,72 @@ extern "C" REX_FUNC(sub_820CE3C0) {
 }
 
 // Vehicle::SetUpSurfaceGrip
-extern "C" REX_FUNC(sub_820C1C20) {
+extern "C" GUEST_FUNC(sub_820C1C20) {
   SBX_VEHICLE_FALLBACK(sub_820C1C20)
   ctx.fpscr.disableFlushMode();
   ctx.r3.u64 = AddressOf(SetUpSurfaceGrip(g, At<Vehicle>(ctx.r3.u32), At<Car>(ctx.r4.u32)));
 }
 
-// Vehicle::SlipWheelValue
-extern "C" REX_FUNC(sub_820C0148) {
+// Vehicle::SlipWheelValue: f1 in and out.
+double game::VehicleSlipWheel(Guest& g, Vehicle* vehicle, double speed) {
+  g.ctx.fpscr.disableFlushMode();
+  return double(VehicleSlipWheelValue(g, vehicle, speed));
+}
+
+extern "C" GUEST_FUNC(sub_820C0148) {
   SBX_VEHICLE_FALLBACK(sub_820C0148)
-  ctx.fpscr.disableFlushMode();
-  ctx.f1.f64 = double(VehicleSlipWheelValue(g, At<Vehicle>(ctx.r3.u32), ctx.f1.f64));
+  ctx.f1.f64 = game::VehicleSlipWheel(g, At<Vehicle>(ctx.r3.u32), ctx.f1.f64);
 }
 
 // PowerCurve::FromEngine
-extern "C" REX_FUNC(sub_820CE598) {
+void game::PowerCurveForEngine(Guest& g, PowerCurve* curve, const f32_be* engine) {
+  g.ctx.fpscr.disableFlushMode();
+  PowerCurveFromEngine(g, curve, engine);
+}
+
+extern "C" GUEST_FUNC(sub_820CE598) {
   SBX_VEHICLE_FALLBACK(sub_820CE598)
-  ctx.fpscr.disableFlushMode();
-  PowerCurveFromEngine(g, At<game::PowerCurve>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
+  game::PowerCurveForEngine(g, At<game::PowerCurve>(ctx.r3.u32), At<f32_be>(ctx.r4.u32));
 }
 
 // Vehicle::RequestShiftUp, RequestShiftDown, HoldGear
-extern "C" REX_FUNC(sub_820AFF80) {
+extern "C" GUEST_FUNC(sub_820AFF80) {
   SBX_VEHICLE_FALLBACK(sub_820AFF80)
   game::RequestShiftUp(At<VehicleDynamics>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820AFF90) {
+extern "C" GUEST_FUNC(sub_820AFF90) {
   SBX_VEHICLE_FALLBACK(sub_820AFF90)
   game::RequestShiftDown(At<VehicleDynamics>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820AFFA0) {
+extern "C" GUEST_FUNC(sub_820AFFA0) {
   SBX_VEHICLE_FALLBACK(sub_820AFFA0)
   game::HoldGear(At<VehicleDynamics>(ctx.r3.u32));
 }
 
 // Vehicle::RampBrake, RampThrottle: r4 held (its low byte), f1 the step.
-extern "C" REX_FUNC(sub_820B02C8) {
+extern "C" GUEST_FUNC(sub_820B02C8) {
   SBX_VEHICLE_FALLBACK(sub_820B02C8)
   ctx.fpscr.disableFlushMode();
   game::RampBrake(*At<VehicleDynamics>(ctx.r3.u32), uint8_t(ctx.r4.u32) != 0, float(ctx.f1.f64));
 }
 
-extern "C" REX_FUNC(sub_820B0310) {
+extern "C" GUEST_FUNC(sub_820B0310) {
   SBX_VEHICLE_FALLBACK(sub_820B0310)
   ctx.fpscr.disableFlushMode();
   game::RampThrottle(*At<VehicleDynamics>(ctx.r3.u32), uint8_t(ctx.r4.u32) != 0, float(ctx.f1.f64));
 }
 
 // Vehicle::SteerWheel: f1 the target, f2 the step, f3 the sensitivity.
-extern "C" REX_FUNC(sub_820B6008) {
+extern "C" GUEST_FUNC(sub_820B6008) {
   SBX_VEHICLE_FALLBACK(sub_820B6008)
   game::SteerWheel(g, *At<VehicleDynamics>(ctx.r3.u32), float(ctx.f1.f64), float(ctx.f2.f64),
                    float(ctx.f3.f64));
 }
 
 // Shape::SetGroups
-extern "C" REX_FUNC(sub_820B9838) {
+extern "C" GUEST_FUNC(sub_820B9838) {
   SBX_VEHICLE_FALLBACK(sub_820B9838)
   ShapeSetGroups(At<Shape>(ctx.r3.u32), ctx.r4.u32);
 }

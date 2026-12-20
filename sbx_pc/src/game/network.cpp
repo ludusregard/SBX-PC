@@ -4,20 +4,31 @@
 // or the system library's, called as the game calls them.
 
 #include "game/network.h"
+#include "hooks/online_cars.h"
+#include "game/c_runtime.h"
 
 #include "base/float_convert.h"
 #include "base/integer_ops.h"
 #include "base/settings.h"
 #include "game/ai_drivers.h"
+#include "game/memory.h"
+#include "game/mode_tick.h"
 #include "game/online_requests.h"
 #include "game/std_types.h"
+#include "game/threads.h"
 #include "game/voice.h"
-#include "hooks/native_calls.h"
+#include "game/xapi.h"
+#include "game/files.h"
+#include "game/sound_cues.h"
+#include "game/voice.h"
+#include "online/offline_answers.h"
+#include "online/sessions.h"
+#include "online/sockets.h"
+#include "online/stats.h"
+#include "renderer/buffers.h"
 
 #include <cstring>
 
-SBX_SETTING_BOOL(native_network, true, "Overrides", "System",
-                 "The game's network layer: session steps, linked consoles, messages, voice chat.");
 
 namespace game::network {
 namespace {
@@ -116,13 +127,13 @@ VoiceChat* Voice() { return At<VoiceChat>(VoiceChat::kAddress); }
 bool Hosting() { return Session()->hosting != 0; }
 
 // GetTickCount (sub_82293130)
-uint32_t Ticks(Guest& g) { return g.Call(sub_82293130); }
+uint32_t Ticks(Guest& g) { return game::xapi::TickCount(); }
 // XGetOverlappedExtendedError (sub_82293140): also called with 0 after a
 // failed call, which the game ignores.
 int32_t RequestError(Guest& g, OverlappedRecord* request) {
-  return int32_t(g.Call(sub_82293140, request));
+  return int32_t(threads::SystemOverlappedExtendedError(g, request));
 }
-void NoteFailure(Guest& g) { g.Call(sub_82293140, 0u); }
+void NoteFailure(Guest& g) { threads::SystemOverlappedExtendedError(g, 0u); }
 
 void ClearRequest(OverlappedRecord* request) { std::memset(request, 0, sizeof(OverlappedRecord)); }
 
@@ -180,6 +191,8 @@ uint32_t PayloadSize(const NetMessage* message) {
       return 4;
     case 26:
       return 5;
+    case hooks::online_cars::kCarKeyMessage:  // SBX's car key (hooks/online_cars.h)
+      return hooks::online_cars::kCarKeyMessageBytes;
     default:
       return 1;
   }
@@ -212,7 +225,8 @@ SocketAddress* Destination(StackFrame& frame, uint32_t address, bool set_port, u
 
 // sendto (sub_82442C60): the bytes sent.
 int32_t SendTo(Guest& g, uint32_t socket, NetMessage* message, uint32_t bytes, SocketAddress* to) {
-  return int32_t(g.Call(sub_82442C60, socket, message, bytes, 0u, to, uint32_t(sizeof(SocketAddress))));
+  return int32_t(sbx::online::SocketSendTo(g, socket, guest::AddressOf(message), bytes, 0u,
+                                           guest::AddressOf(to), uint32_t(sizeof(SocketAddress))));
 }
 
 }  // namespace
@@ -247,7 +261,7 @@ void SendReliable(Guest& g, NetMessage* message, uint32_t address) {
   }
   const int32_t sent = SendTo(g, socket, message, bytes, to);
   if (sent != int32_t(SetLength(message))) {
-    g.Call(sub_82442C80);  // WSAGetLastError
+    sbx::online::SocketLastError(g);  // WSAGetLastError
     DropPeer(g, address);
   }
 }
@@ -374,8 +388,6 @@ void SendVoice(Guest& g) {
   SendToAll(g, message);
 }
 
-namespace {
-
 // Network::SendStart (sub_82149838): the start to every linked console and
 // this one, on the streams.
 void SendStart(Guest& g) {
@@ -402,14 +414,12 @@ void SendReadyCheck(Guest& g) {
   }
 }
 
-}  // namespace
-
 // --- Sockets ---
 
 namespace {
 
 uint32_t OpenSocket(Guest& g, uint32_t type, uint32_t protocol) {
-  return g.Call(sub_82442B88, uint32_t(kInternet), type, protocol);  // socket
+  return sbx::online::SocketOpen(g, uint32_t(kInternet), type, protocol);  // socket
 }
 
 // bind (sub_82442BC8) to `port` on any address, then ioctlsocket
@@ -420,10 +430,10 @@ void BindNonBlocking(Guest& g, StackFrame& frame, uint32_t socket, uint32_t sock
   at->family = kInternet;
   at->address = 0;
   at->port = port;
-  g.Call(sub_82442BC8, socket, at, uint32_t(sizeof(SocketAddress)));
+  sbx::online::SocketBind(g, socket, guest::AddressOf(at), uint32_t(sizeof(SocketAddress)));
   u32_be* on = At<u32_be>(frame.Local(80));
   *on = 1;
-  g.Call(sub_82442BB0, uint32_t(Word(socket_word)), kNonBlocking, on);
+  sbx::online::SocketIoctl(g, uint32_t(Word(socket_word)), kNonBlocking, guest::AddressOf(on));
 }
 
 // Network::OpenDatagramSocket (sub_82147200): port 1000.
@@ -434,22 +444,26 @@ void OpenDatagramSocket(Guest& g) {
   BindNonBlocking(g, frame, socket, kDatagramSocket, kDatagramPort);
 }
 
+}  // namespace
+
 // Network::CloseStreams (sub_82147280): closesocket (sub_82442BA0) on the
 // host's accepted stream and the stream.
 void CloseStreams(Guest& g) {
   if (Hosting() && Word(kAcceptedSocket) != 0xFFFFFFFF) {
-    g.Call(sub_82442BA0, uint32_t(Word(kAcceptedSocket)));
+    sbx::online::SocketClose(g, uint32_t(Word(kAcceptedSocket)));
   }
   if (Word(kStreamSocket) != 0xFFFFFFFF) {
-    g.Call(sub_82442BA0, uint32_t(Word(kStreamSocket)));
+    sbx::online::SocketClose(g, uint32_t(Word(kStreamSocket)));
   }
 }
+
+namespace {
 
 // Network::OpenStreamSocket (sub_821472D8): port 1006, the old one closed.
 void OpenStreamSocket(Guest& g) {
   StackFrame frame(g.ctx, 128);
   if (Word(kStreamSocket) != 0xFFFFFFFF) {
-    g.Call(sub_82442BA0, uint32_t(Word(kStreamSocket)));  // closesocket
+    sbx::online::SocketClose(g, uint32_t(Word(kStreamSocket)));  // closesocket
   }
   const uint32_t socket = OpenSocket(g, 1, 6);  // SOCK_STREAM, TCP
   Word(kStreamSocket) = socket;
@@ -464,7 +478,8 @@ void Connect(Guest& g, uint32_t address) {
   to->address = address;
   to->port = kStreamPort;
   to->family = kInternet;
-  g.Call(sub_82442BE0, uint32_t(Word(kStreamSocket)), to, uint32_t(sizeof(SocketAddress)));
+  sbx::online::SocketConnect(g, uint32_t(Word(kStreamSocket)), guest::AddressOf(to),
+                             uint32_t(sizeof(SocketAddress)));
 }
 
 }  // namespace
@@ -477,7 +492,7 @@ namespace {
 // made, the state cleared; `host` kept.
 void StartUp(Guest& g, uint32_t host) {
   StackFrame frame(g.ctx, 96);  // The original's frame, so callees' records sit where they did.
-  g.Call(sub_8255B950);  // The network start-up (WSAStartup and the secure layer)
+  sbx::online::offline::StartNetwork(g);  // The network start-up (WSAStartup and the secure layer)
   Word(kInviteListener) = system_library::CreateListener(2);
   Word(kNetListener) = system_library::CreateListener(1);
   Word(kNetBuffer) = 0;
@@ -491,11 +506,13 @@ void StartUp(Guest& g, uint32_t host) {
 
 // XUserSetProperty (sub_82292A58) and XUserSetContext (sub_822929B0).
 void SetProperty(Guest& g, const SessionProperty& property) {
-  g.Call(sub_82292A58, uint32_t(Session()->user), property.id, property.size, property.value);
+  game::xapi::SetUserProperty(g, uint32_t(Session()->user), property.id, property.size, property.value);
 }
 void SetContext(Guest& g, uint32_t id, uint32_t value) {
-  g.Call(sub_822929B0, uint32_t(Session()->user), id, value);
+  game::xapi::SetUserContext(g, uint32_t(Session()->user), id, value);
 }
+
+}  // namespace
 
 // Network::SetSessionDetails (sub_821473B0): the properties and contexts the
 // session is created with.
@@ -511,6 +528,8 @@ void SetSessionDetails(Guest& g) {
   SetContext(g, kUnrankedContext, Word(kUnranked));
 }
 
+namespace {
+
 // Network::OnFlagMessage (sub_821477D8)
 void OnFlagMessage(const NetMessage* message) {
   if (message->type == NetMessage::kFlag18) {
@@ -523,6 +542,8 @@ void OnFlagMessage(const NetMessage* message) {
     Word(kFlag20) = 1;
   }
 }
+
+}  // namespace
 
 // Network::BeginSession (sub_82147828): a session made (this console not
 // yet hosting), its users private or not.
@@ -539,8 +560,6 @@ void BeginSession(Guest& g, uint32_t is_private) {
   }
   SetSessionStep(g, session, NetSession::kCreate, 0);
 }
-
-}  // namespace
 
 // --- Stats ---
 
@@ -593,12 +612,12 @@ struct StatsResults {
 void ReadSkill(Guest& g, NetPeer* peer) {
   StackFrame frame(g.ctx, 160);
   if (Word(kStatsResults) != 0) {
-    g.Call(sub_8258C940, uint32_t(Word(kStatsResults)));  // operator delete[]
+    memory::OperatorDeleteArray(g, uint32_t(Word(kStatsResults)));  // operator delete[]
     Word(kStatsResults) = 0;
   }
   u64_be* ids = At<u64_be>(frame.Local(96));
   if (peer->count != 0) {
-    g.Call(sub_8258CFB0, ids, peer->user_ids, uint32_t(peer->count) * 8);  // memcpy
+    game::crt::CopyForward(guest::AddressOf(ids), guest::AddressOf(peer->user_ids), uint32_t(peer->count) * 8);  // memcpy
   }
   StatsSpec* spec = At<StatsSpec>(kStatsSpec);
   spec->view = kStatsView;
@@ -607,12 +626,13 @@ void ReadSkill(Guest& g, NetPeer* peer) {
   spec->columns[1] = kSkillSigmaColumn;
   u32_be* size = At<u32_be>(frame.Local(80));
   *size = 0;
-  if (g.Call(sub_82292B00, 0u, uint32_t(peer->count), ids, 1u, spec, size, 0u, 0u) != kMoreData) {
+  if (sbx::online::UserReadStats(g, 0u, uint32_t(peer->count), AddressOf(ids), 1u, AddressOf(spec),
+                                 AddressOf(size), 0u, 0u) != kMoreData) {
     return;
   }
-  Word(kStatsResults) = g.Call(sub_8258C0C0, uint32_t(*size));  // operator new[]
-  if (g.Call(sub_82292B00, 0u, uint32_t(peer->count), ids, 1u, spec, size,
-             uint32_t(Word(kStatsResults)), 0u) != 0) {
+  Word(kStatsResults) = memory::OperatorNewArray(g, uint32_t(*size));  // operator new[]
+  if (sbx::online::UserReadStats(g, 0u, uint32_t(peer->count), AddressOf(ids), 1u, AddressOf(spec),
+                                 AddressOf(size), uint32_t(Word(kStatsResults)), 0u) != 0) {
     return;
   }
   const StatsViewResult* view = At<StatsResults>(Word(kStatsResults))->views;
@@ -668,9 +688,13 @@ void WriteStats(Guest& g, NetPeer* peer, uint32_t slot) {
   }
   OverlappedRecord* request = At<OverlappedRecord>(kRequest);
   ClearRequest(request);
-  g.Call(sub_8255C520, uint32_t(Session()->handle), user_id, view_count, views, request);
+  // Xbox Live: XSessionWriteStats
+  sbx::online::SessionWriteStats(g, uint32_t(Session()->handle), user_id, view_count, kStatsViews,
+                                 AddressOf(request));
   *At<uint8_t>(kRaceIndex) += 1;
 }
+
+}  // namespace
 
 // Network::ReadRankings (sub_82147E38): the time-attack rankings from `rank`,
 // or around `user_id` (rank 0). XUserCreateStatsEnumeratorByRank
@@ -678,7 +702,7 @@ void WriteStats(Guest& g, NetPeer* peer, uint32_t slot) {
 void ReadRankings(Guest& g, uint32_t rank, uint64_t user_id) {
   StackFrame frame(g.ctx, 128);
   if (Word(kStatsResults) != 0) {
-    g.Call(sub_8258C940, uint32_t(Word(kStatsResults)));  // operator delete[]
+    memory::OperatorDeleteArray(g, uint32_t(Word(kStatsResults)));  // operator delete[]
     Word(kStatsResults) = 0;
   }
   StatsSpec* spec = At<StatsSpec>(kStatsSpec);
@@ -696,15 +720,17 @@ void ReadRankings(Guest& g, uint32_t rank, uint64_t user_id) {
   u32_be* size = At<u32_be>(frame.Local(80));
   u32_be* handle = At<u32_be>(frame.Local(84));
   if (rank != 0) {
-    g.Call(sub_82292BE8, 0u, rank, 100u, 1u, spec, size, handle);
+    sbx::online::UserCreateStatsEnumeratorByRank(g, 0u, rank, 100u, 1u, AddressOf(spec),
+                                                 AddressOf(size), AddressOf(handle));
   } else {
-    g.Call(sub_82292C48, 0u, user_id, 100u, 1u, spec, size, handle);
+    sbx::online::UserCreateStatsEnumeratorByXuid(g, 0u, user_id, 100u, 1u, AddressOf(spec),
+                                                 AddressOf(size), AddressOf(handle));
   }
-  const uint32_t results = g.Call(sub_8258C0C0, uint32_t(*size));  // operator new[]
+  const uint32_t results = memory::OperatorNewArray(g, uint32_t(*size));  // operator new[]
   Word(kStatsResults) = results;
   OverlappedRecord* request = At<OverlappedRecord>(kRequest);
   ClearRequest(request);
-  g.Call(sub_82293778, uint32_t(*handle), results, uint32_t(*size), 0u, request);
+  sbx::online::Enumerate(g, uint32_t(*handle), results, uint32_t(*size), 0u, AddressOf(request));
   Word(kRankingPending) = 1;
 }
 
@@ -722,7 +748,7 @@ bool WriteAllStats(Guest& g) {
   PeerList* list = Peers();
   PeerIterator* next = At<PeerIterator>(kStatsWritePeer);
   if (step == 0) {
-    WriteStats(g, &Local()->players, g.Call(sub_8209F750, 0u));  // Players::SignedInSlot
+    WriteStats(g, &Local()->players, uint32_t(game::PlayersSignedInSlot(0)));  // Players::SignedInSlot
     if (!Hosting()) {
       Word(kStatsWriteStep) = 1;
       return true;
@@ -748,8 +774,6 @@ bool WriteAllStats(Guest& g) {
   next->peer = list->first;
   return true;
 }
-
-}  // namespace
 
 // --- The linked consoles ---
 
@@ -880,7 +904,8 @@ void OnRaceState(Guest& g, const NetMessage* message) {
     return;
   }
   RaceStateCopy* state = At<RaceStateCopy>(frame.Local(96));
-  g.Call(sub_8258CB90, state, message->payload, uint32_t(sizeof(RaceStateCopy)));  // memcpy
+  renderer::Memcpy(g, AddressOf(state), AddressOf(message->payload),
+                   uint32_t(sizeof(RaceStateCopy)));  // memcpy
   const uint64_t id = state->id;
   if (id != LoadU64Bytes(DefaultPeer()->machine_id) &&
       id != LoadU64Bytes(Local()->players.machine_id)) {
@@ -906,7 +931,7 @@ void OnRaceState(Guest& g, const NetMessage* message) {
     rotation[i] = std::bit_cast<float>(base::QuietNaNWord(state->rotation[i]));
   }
   Word(kReceivedTime) = state->time;
-  g.Call(sub_8258CB90, kReceivedInput, state->input, 20u);  // memcpy
+  renderer::Memcpy(g, kReceivedInput, AddressOf(state->input), 20u);  // memcpy
 }
 
 // Network::OnReady (sub_82148E68): `address` answered the ready check; once
@@ -1083,7 +1108,7 @@ void EraseTree(Guest& g, IdSet* set, IdSetNode* node) {
   while (node->is_nil == 0) {
     EraseTree(g, set, node->right);
     IdSetNode* left = node->left;
-    g.Call(sub_8258C868, node);  // operator delete
+    memory::OperatorDelete(g, node);  // operator delete
     node = left;
   }
 }
@@ -1109,6 +1134,8 @@ IdSetNode* NewHead(Guest& g) {
   return node;
 }
 
+}  // namespace
+
 // IdSet::IdSet (sub_82149268)
 void Construct(Guest& g, IdSet* set) {
   set->head = NewHead(g);
@@ -1119,6 +1146,8 @@ void Construct(Guest& g, IdSet* set) {
   head->right = head;
   set->size = 0;
 }
+
+namespace {
 
 // std::distance over a set (sub_821483B8), added to *count.
 void Distance(IdSetIterator first, IdSetIterator last, u32_be* count) {
@@ -1143,7 +1172,7 @@ IdSetIterator Find(IdSet* set, uint64_t key) {
 uint32_t CopyPeers(Guest& g, uint32_t first, uint32_t last, uint32_t to) {
   const uint32_t end = uint32_t(int32_t(last - first) / int32_t(sizeof(NetPeer))) * sizeof(NetPeer) + to;
   for (uint32_t from = first; from != last; from += sizeof(NetPeer)) {
-    g.Call(sub_8258CB90, to + (from - first), from, uint32_t(sizeof(NetPeer)));  // memcpy
+    renderer::Memcpy(g, to + (from - first), from, uint32_t(sizeof(NetPeer)));  // memcpy
   }
   return end;
 }
@@ -1151,7 +1180,7 @@ uint32_t CopyPeersBackward(Guest& g, uint32_t first, uint32_t last, uint32_t to_
   const uint32_t begin = to_end - uint32_t(int32_t(last - first) / int32_t(sizeof(NetPeer))) * sizeof(NetPeer);
   for (uint32_t from = last; from != first;) {
     from -= sizeof(NetPeer);
-    g.Call(sub_8258CB90, to_end - (last - from), from, uint32_t(sizeof(NetPeer)));  // memcpy
+    renderer::Memcpy(g, to_end - (last - from), from, uint32_t(sizeof(NetPeer)));  // memcpy
   }
   return begin;
 }
@@ -1159,7 +1188,7 @@ uint32_t FillPeers(Guest& g, uint32_t to, uint32_t count, uint32_t value) {
   uint32_t at = to;
   for (uint32_t i = 0; i < count; i++, at += sizeof(NetPeer)) {
     if (at != 0) {
-      g.Call(sub_8258CB90, at, value, uint32_t(sizeof(NetPeer)));  // memcpy
+      renderer::Memcpy(g, at, value, uint32_t(sizeof(NetPeer)));  // memcpy
     }
   }
   return to + count * sizeof(NetPeer);
@@ -1182,6 +1211,8 @@ namespace {
 void CreateSession(Guest& g, NetSession* session, uint32_t ranked);
 void Register(Guest& g, NetSession* session);
 
+}  // namespace
+
 // NetSession::NetSession (sub_8214CC78)
 void ConstructSession(NetSession* session) {
   session->handle = 0xFFFFFFFF;
@@ -1202,12 +1233,10 @@ void CloseSession(Guest& g, NetSession* session) {
   if (session->handle == 0xFFFFFFFF) {
     return;
   }
-  g.Call(sub_8255BEB8, uint32_t(session->handle), 0u);
-  g.Call(sub_82292860, uint32_t(session->handle));
+  sbx::online::SessionDelete(g, uint32_t(session->handle), 0u);
+  game::files::CloseAnyHandle(g, uint32_t(session->handle));
   session->handle = 0xFFFFFFFF;
 }
-
-}  // namespace
 
 namespace {
 
@@ -1227,10 +1256,13 @@ void CreateSession(Guest& g, NetSession* session, uint32_t ranked) {
     session->flags |= 1;
   }
   ClearRequest(&session->request);
-  g.Call(sub_8255BC88, uint32_t(session->flags), uint32_t(session->user),
-         uint32_t(session->public_slots), uint32_t(session->private_slots), &session->nonce,
-         session->info, &session->request, session);
+  sbx::online::SessionCreate(g, uint32_t(session->flags), uint32_t(session->user),
+                             uint32_t(session->public_slots), uint32_t(session->private_slots),
+                             guest::AddressOf(&session->nonce), guest::AddressOf(session->info),
+                             guest::AddressOf(&session->request), guest::AddressOf(session));
 }
+
+}  // namespace
 
 // NetSession::Modify (sub_8214CDE8): the flags' join bits (0x10, 0x700) from
 // `flags` (XSessionModify, sub_8255BE18).
@@ -1241,13 +1273,15 @@ void ModifySession(Guest& g, NetSession* session, uint32_t flags) {
   }
   session->flags = (session->flags & ~0x710u) | (flags & 0x710u);
   ClearRequest(&session->request);
-  if (g.Call(sub_8255BE18, uint32_t(session->handle), uint32_t(session->flags),
-             uint32_t(session->public_slots), uint32_t(session->private_slots),
-             &session->request) != system_library::kIoPending) {
+  if (sbx::online::SessionModify(g, uint32_t(session->handle), uint32_t(session->flags),
+                                 uint32_t(session->public_slots), uint32_t(session->private_slots),
+                                 guest::AddressOf(&session->request)) != system_library::kIoPending) {
     NoteFailure(g);
   }
   session->state = NetSession::kModified;
 }
+
+namespace {
 
 // NetSession::InfoDiffers (sub_8214CE88): whether the 8 bytes at `id` differ
 // from the session's id (its info's first 8 bytes).
@@ -1284,7 +1318,7 @@ void JoinLocal(Guest& g, NetSession* session, NetPeer* peer) {
   u32_be* is_private = At<u32_be>(frame.Local(96));
   *user = Word(kPlayerUsers);
   *is_private = peer->is_private;
-  if (g.Call(sub_8255BF68, uint32_t(session->handle), 1u, user, is_private, 0u) != 0) {
+  if (sbx::online::offline::UpdateSession(g, nullptr) != 0) {  // XSessionJoinLocal (the handle, the users and slots not read)
     NoteFailure(g);
     return;
   }
@@ -1302,9 +1336,9 @@ void JoinRemote(Guest& g, NetSession* session, NetPeer* peer) {
     for (uint32_t i = 0; i < count; i++) {
       is_private[i] = peer->is_private;
     }
-    g.Call(sub_8258CFB0, ids, peer->user_ids, count * 8);  // memcpy
+    game::crt::CopyForward(ids, guest::AddressOf(peer->user_ids), count * 8);  // memcpy
   }
-  if (g.Call(sub_8255C010, uint32_t(session->handle), count, ids, is_private, 0u) != 0) {
+  if (sbx::online::offline::UpdateSession(g, nullptr) != 0) {  // XSessionJoinRemote (the handle, the ids and slots not read)
     NoteFailure(g);
     return;
   }
@@ -1331,7 +1365,8 @@ void WriteLeaveStats(Guest& g, StackFrame& frame, NetSession* session, uint32_t 
   view->view = kStatsView;
   view->properties = properties;
   stats[1].Value32() = uint32_t(user_id >> 32) ^ uint32_t(user_id);
-  if (g.Call(sub_8255C520, uint32_t(session->handle), user, 1u, view, 0u) != 0) {
+  // Xbox Live: XSessionWriteStats
+  if (sbx::online::SessionWriteStats(g, uint32_t(session->handle), user, 1u, AddressOf(view), 0u) != 0) {
     NoteFailure(g);
   }
 }
@@ -1346,7 +1381,7 @@ void LeaveLocal(Guest& g, NetSession* session, NetPeer* peer) {
     WriteLeaveStats(g, frame, session, frame.Local(112), uint32_t(peer->user_indexes[i]),
                     peer->user_ids[i]);
   }
-  if (g.Call(sub_8255C0B8, uint32_t(session->handle), uint32_t(peer->count), users, 0u) != 0) {
+  if (sbx::online::offline::LeaveSession(g, nullptr) != 0) {  // XSessionLeaveLocal (the handle and users not read)
     NoteFailure(g);
     return;
   }
@@ -1362,7 +1397,7 @@ void LeaveRemote(Guest& g, NetSession* session, NetPeer* peer) {
     ids[i] = peer->user_ids[i];
     WriteLeaveStats(g, frame, session, frame.Local(128), peer->user_ids[i], peer->user_ids[i]);
   }
-  if (g.Call(sub_8255C160, uint32_t(session->handle), uint32_t(peer->count), ids, 0u) != 0) {
+  if (sbx::online::offline::LeaveSession(g, nullptr) != 0) {  // XSessionLeaveRemote (the handle and ids not read)
     NoteFailure(g);
     return;
   }
@@ -1377,11 +1412,14 @@ void Register(Guest& g, NetSession* session) {
   *size = 0;
   session->registrants = 0;
   ClearRequest(&session->request);
-  g.Call(sub_8255C208, uint32_t(session->handle), 0u, uint64_t(session->nonce), size, 0u, 0u);
-  const uint32_t results = g.Call(sub_8258C0C0, uint32_t(*size));  // operator new[]
+  sbx::online::SessionArbitrationRegister(g, uint32_t(session->handle), 0u,
+                                          uint64_t(session->nonce), AddressOf(size), 0u, 0u);
+  const uint32_t results = memory::OperatorNewArray(g, uint32_t(*size));  // operator new[]
   session->registrants = results;
-  if (g.Call(sub_8255C208, uint32_t(session->handle), 0u, uint64_t(session->nonce), size, results,
-             &session->request) != system_library::kIoPending) {
+  if (sbx::online::SessionArbitrationRegister(g, uint32_t(session->handle), 0u,
+                                              uint64_t(session->nonce), AddressOf(size), results,
+                                              AddressOf(&session->request)) !=
+      system_library::kIoPending) {
     NoteFailure(g);
   }
   session->state = NetSession::kRegister;
@@ -1394,7 +1432,7 @@ void SetSessionStep(Guest& g, NetSession* session, uint32_t step, uint32_t ranke
   switch (uint32_t(session->state)) {
     case NetSession::kRegistered:
       if (session->registrants != 0) {
-        g.Call(sub_8258C940, uint32_t(session->registrants));  // operator delete[]
+        memory::OperatorDeleteArray(g, uint32_t(session->registrants));  // operator delete[]
         session->registrants = 0;
       }
       break;
@@ -1417,16 +1455,18 @@ void SetSessionStep(Guest& g, NetSession* session, uint32_t step, uint32_t ranke
       break;
     case NetSession::kStart:
       ClearRequest(&session->request);
-      g.Call(sub_8255C2E0, uint32_t(session->handle), 0u, &session->request);  // XSessionStart
+      sbx::online::SessionStart(g, uint32_t(session->handle), 0u,
+                                guest::AddressOf(&session->request));  // XSessionStart
       break;
     case NetSession::kEnd:
       ClearRequest(&session->request);
-      g.Call(sub_8255C378, uint32_t(session->handle), &session->request);  // XSessionEnd
+      sbx::online::offline::UpdateSession(g, &session->request);  // XSessionEnd
       break;
     case NetSession::kDelete:
       ClearRequest(&session->request);
       if (session->handle != 0xFFFFFFFF) {
-        g.Call(sub_8255BEB8, uint32_t(session->handle), &session->request);  // XSessionDelete
+        sbx::online::SessionDelete(g, uint32_t(session->handle),
+                                   guest::AddressOf(&session->request));  // XSessionDelete
       }
       break;
     default:
@@ -1497,7 +1537,7 @@ void FinishDelete(Guest& g, NetSession* session) {
   if (session->request.result == OverlappedRecord::kPending) {
     return;
   }
-  g.Call(sub_82292860, uint32_t(session->handle));  // CloseHandle
+  game::files::CloseAnyHandle(g, uint32_t(session->handle));  // CloseHandle
   session->handle = 0xFFFFFFFF;
   SetSessionStep(g, session, NetSession::kIdle, 0);
   OnSessionEvent(g, 7);
@@ -1555,19 +1595,18 @@ void SetUpSignIn(uint32_t fewest, uint32_t most, uint32_t online_only, uint32_t 
   }
 }
 
+}  // namespace
+
 // Network::CheckPrivilege (sub_8214DC90): whether `user` has `privilege`
 // (XUserCheckPrivilege, sub_82292A70).
 bool CheckPrivilege(Guest& g, uint32_t user, uint32_t privilege) {
   StackFrame frame(g.ctx, 96);
   u32_be* result = At<u32_be>(frame.Local(80));
-  return g.Call(sub_82292A70, user, privilege, result) == 0 && *result != 0;
+  return sbx::online::UserCheckPrivilege(g, user, privilege,
+                                         guest::AddressOf(result)) == 0 && *result != 0;
 }
 
-}  // namespace
-
 // --- The voice chat ---
-
-namespace {
 
 // VoiceChat::Shutdown (sub_8214DD00): the engine released, the handle closed.
 void ShutDownVoice(Guest& g, VoiceChat* voice) {
@@ -1575,8 +1614,10 @@ void ShutDownVoice(Guest& g, VoiceChat* voice) {
     g.CallVirtual(Engine(voice), VoiceEngineSlots::kRelease);
     voice->engine = 0;
   }
-  g.Call(sub_82292860, uint32_t(voice->handle));  // CloseHandle
+  game::files::CloseAnyHandle(g, uint32_t(voice->handle));  // CloseHandle
 }
+
+namespace {
 
 // Network::SetUpVoice (sub_8214DD58): the voice engine made (Voice::Init,
 // sub_8255EA98): 8 remote and 4 local talkers, the chat and loopback modes locally, chat
@@ -1597,7 +1638,7 @@ void SetUpVoice(Guest& g, VoiceChat* voice, LocalPlayers* players) {
   params[4] = AddressOf(remote_modes);
   params[3] = 2;
   params[5] = 1;
-  g.Call(sub_8255EA98, params, 0u, &voice->engine);
+  voice::CreateEngine(g, reinterpret_cast<const VoiceEngineParams*>(params), 0u, &voice->engine);
   voice->last_sent = Ticks(g);
 }
 
@@ -1629,7 +1670,7 @@ namespace {
 
 // XUserMuteListQuery (sub_8255CD20): whether `user` muted `id`, into *muted.
 void QueryMuted(Guest& g, uint32_t user, uint64_t id, u32_be* muted) {
-  g.Call(sub_8255CD20, user, id, muted);
+  sbx::online::offline::QueryMuteList();  // XUserMuteListQuery (nothing written to `muted`)
 }
 
 // VoiceChat::CopyRegistered (sub_8214DF80): the four registered words, for
@@ -1721,7 +1762,7 @@ uint32_t TakeVoiceData(Guest& g, VoiceChat* voice, uint8_t* out, uint32_t space)
     StoreU16Bytes(out + 1, uint16_t(length));
     out += 3;
     const uint32_t left = uint16_t(space - 3);
-    g.Call(sub_8258C9F0, out, left, voice->chat_data[user], uint32_t(voice->chat_length[user]));  // memcpy_s
+    game::crt::CopyMemoryChecked(g, guest::AddressOf(out), left, guest::AddressOf(voice->chat_data[user]), uint32_t(voice->chat_length[user]));  // memcpy_s
     const uint32_t copied = voice->chat_length[user];
     voice->chat_length[user] = 0;
     total = uint16_t(copied + uint16_t(total) + 3);
@@ -1802,11 +1843,6 @@ void UpdatePriority(Guest& g, VoiceChat* voice, uint32_t user, uint64_t id) {
   g.CallVirtual(Engine(voice), VoiceEngineSlots::kSetPlaybackPriority, id, user, priority);
 }
 
-// NetworkManager::NetworkManager (sub_8214DCD0): nine words cleared.
-struct NetworkManager {
-  u32_be unknown[9];
-};
-
 }  // namespace
 
 // --- The sets' and the peer list's inserts and erases ---
@@ -1823,11 +1859,12 @@ constexpr uint32_t kMostPeers = 0xAAAAAA;          // The peer vector's max_size
 void ThrowLogicError(Guest& g, StackFrame& frame, uint32_t text) {
   const uint32_t message = frame.Local(80);
   const uint32_t error = frame.Local(112);
-  g.Call(sub_82091AD8, message, text);   // std::string::string
-  g.Call(sub_82091A80, error, message);  // std::logic_error::logic_error
-  g.Call(sub_820912C8);  // exception::_Raise, with the registers the constructor leaves
+  game::ConstructString(g, At<game::String>(message), At<char>(text));  // std::string::string
+  game::LogicError* made = game::ConstructRangeError(g, At<game::LogicError>(error),
+                                                     At<game::String>(message));  // std::logic_error::logic_error
+  game::RaiseException(g, &made->base);  // exception::_Raise, of the error the constructor returned
   *At<u32_be>(error) = kLogicErrorVtable;
-  g.Call(sub_820916C0, error);  // throw
+  game::DestroyLogicError(g, At<game::LogicError>(error));  // throw
   StringTidy(g, At<String>(message), true, 0);
 }
 
@@ -2043,7 +2080,7 @@ IdSetIterator EraseNode(Guest& g, IdSet* set, IdSetIterator where) {
     }
     fix->color = 1;
   }
-  g.Call(sub_8258C868, erased);  // operator delete
+  memory::OperatorDelete(g, erased);  // operator delete
   if (set->size != 0) {
     set->size -= 1;
   }
@@ -2094,14 +2131,18 @@ IdSetIterator EraseRange(Guest& g, IdSet* set, IdSetIterator first, IdSetIterato
   return first;
 }
 
+}  // namespace
+
 // IdSet::~IdSet (sub_8214B150)
 void DestroySet(Guest& g, IdSet* set) {
   StackFrame frame(g.ctx, 112);  // The original's frame, so callees' records sit where they did.
   EraseRange(g, set, {set, set->head->left}, {set, set->head});
-  g.Call(sub_8258C868, set->head.address);  // operator delete
+  memory::OperatorDelete(g, set->head.address);  // operator delete
   set->head = nullptr;
   set->size = 0;
 }
+
+namespace {
 
 // IdSet::EraseKey (sub_8214B4D8): the count erased.
 uint32_t EraseKey(Guest& g, IdSet* set, uint64_t key) {
@@ -2120,7 +2161,7 @@ void InsertPeers(Guest& g, PeerList* list, uint32_t where, uint32_t count, uint3
   constexpr uint32_t kSize = sizeof(NetPeer);
   StackFrame frame(g.ctx, 544);
   const uint32_t copy = frame.Local(80);
-  g.Call(sub_8258CB90, copy, value, kSize);  // memcpy
+  renderer::Memcpy(g, copy, value, kSize);  // memcpy
   auto elements = [&](uint32_t from, uint32_t to) { return uint32_t(int32_t(to - from) / int32_t(kSize)); };
   const uint32_t first = list->first.address;
   const uint32_t capacity = first == 0 ? 0 : elements(first, list->end.address);
@@ -2129,7 +2170,7 @@ void InsertPeers(Guest& g, PeerList* list, uint32_t where, uint32_t count, uint3
   }
   const uint32_t size = first == 0 ? 0 : elements(first, list->last.address);
   if (kMostPeers - size < count) {
-    g.Call(sub_821193E8);  // std::vector::_Xlen (throws)
+    ThrowLengthError(g);  // std::vector::_Xlen (throws)
     return;
   }
   if (capacity < size + count) {
@@ -2144,7 +2185,7 @@ void InsertPeers(Guest& g, PeerList* list, uint32_t where, uint32_t count, uint3
     uint32_t to = block;
     for (uint32_t from = list->first.address; from != where; from += kSize, to += kSize) {
       if (to != 0) {
-        g.Call(sub_8258CB90, to, from, kSize);  // memcpy
+        renderer::Memcpy(g, to, from, kSize);  // memcpy
       }
     }
     uint32_t after = FillPeers(g, to, count, copy);
@@ -2153,7 +2194,7 @@ void InsertPeers(Guest& g, PeerList* list, uint32_t where, uint32_t count, uint3
       const uint32_t shift = where - after;
       do {
         if (after != 0) {
-          g.Call(sub_8258CB90, after, shift + after, kSize);  // memcpy
+          renderer::Memcpy(g, after, shift + after, kSize);  // memcpy
         }
         after += kSize;
       } while (shift + after != last);
@@ -2161,7 +2202,7 @@ void InsertPeers(Guest& g, PeerList* list, uint32_t where, uint32_t count, uint3
     const uint32_t old = list->first.address;
     const uint32_t new_size = (old == 0 ? 0 : elements(old, list->last.address)) + count;
     if (old != 0) {
-      g.Call(sub_8258C868, old);  // operator delete
+      memory::OperatorDelete(g, old);  // operator delete
     }
     list->first = At<NetPeer>(block);
     list->end = At<NetPeer>(new_capacity * kSize + block);
@@ -2174,14 +2215,14 @@ void InsertPeers(Guest& g, PeerList* list, uint32_t where, uint32_t count, uint3
     const uint32_t bytes = count * kSize;
     for (uint32_t from = where, to = where + bytes; from != last; from += kSize, to += kSize) {
       if (to != 0) {
-        g.Call(sub_8258CB90, to, from, kSize);  // memcpy
+        renderer::Memcpy(g, to, from, kSize);  // memcpy
       }
     }
     FillPeers(g, list->last.address, count - elements(where, list->last.address), copy);
     const uint32_t new_last = bytes + list->last.address;
     list->last = At<NetPeer>(new_last);
     for (uint32_t at = where; at != new_last - bytes; at += kSize) {
-      g.Call(sub_8258CB90, at, copy, kSize);  // memcpy
+      renderer::Memcpy(g, at, copy, kSize);  // memcpy
     }
     return;
   }
@@ -2190,13 +2231,13 @@ void InsertPeers(Guest& g, PeerList* list, uint32_t where, uint32_t count, uint3
   uint32_t to = list->last.address;
   for (uint32_t from = moved; from != last; from += kSize, to += kSize) {
     if (to != 0) {
-      g.Call(sub_8258CB90, to, from, kSize);  // memcpy
+      renderer::Memcpy(g, to, from, kSize);  // memcpy
     }
   }
   list->last = At<NetPeer>(to);
   CopyPeersBackward(g, where, moved, last);
   for (uint32_t at = where; at != bytes + where; at += kSize) {
-    g.Call(sub_8258CB90, at, copy, kSize);  // memcpy
+    renderer::Memcpy(g, at, copy, kSize);  // memcpy
   }
 }
 
@@ -2219,7 +2260,7 @@ void PushBack(Guest& g, PeerList* list, uint32_t value) {
   if (first != 0 && PeerCount(list) < uint32_t(int32_t(list->end.address - first) / int32_t(sizeof(NetPeer)))) {
     const uint32_t at = list->last.address;
     if (at != 0) {
-      g.Call(sub_8258CB90, at, value, uint32_t(sizeof(NetPeer)));  // memcpy
+      renderer::Memcpy(g, at, value, uint32_t(sizeof(NetPeer)));  // memcpy
     }
     list->last = At<NetPeer>(at + sizeof(NetPeer));
     return;
@@ -2272,7 +2313,7 @@ uint32_t LoadU32Bytes(const uint8_t* p) {
 template <typename To, typename From>
 void CopyArray(Guest& g, To& to, const From& from) {
   static_assert(sizeof(To) == sizeof(From));
-  g.Call(sub_8258C9F0, &to, uint32_t(sizeof(To)), &from, uint32_t(sizeof(To)));
+  game::crt::CopyMemoryChecked(g, guest::AddressOf(&to), uint32_t(sizeof(To)), guest::AddressOf(&from), uint32_t(sizeof(To)));
 }
 
 // A console's users between a record and a message (`Users` a payload with
@@ -2308,7 +2349,7 @@ void BuildConsoleInfo(Guest& g, NetMessage* message, const NetPeer* peer) {
   CopyUsersTo(g, *info, peer);
 }
 
-void SetNetState(Guest& g, uint32_t state) { g.Call(sub_82149B80, state); }  // NetState::Set (online/sockets.cpp)
+void SetNetState(Guest& g, uint32_t state) { sbx::online::NetStateSet(g, state); }  // NetState::Set (online/sockets.cpp)
 
 // Network::OnJoinAnswer (sub_8214A0A0): while joining (net state 10), the
 // host's answer: refused (4108 and a debug text) or the host's record, the
@@ -2319,7 +2360,7 @@ void OnJoinAnswer(Guest& g, const NetMessage* message) {
     return;
   }
   JoinAnswerPayload* answer = At<JoinAnswerPayload>(frame.Local(80));
-  g.Call(sub_8258CB90, answer, message->payload, 281u);  // memcpy
+  renderer::Memcpy(g, AddressOf(answer), AddressOf(message->payload), 281u);  // memcpy
   const uint32_t result = LoadU32Bytes(answer->result);
   if (result != 0) {
     if (result < 3) {
@@ -2354,6 +2395,8 @@ struct InviteInfo {
 };
 GUEST_OFFSET(InviteInfo, unknown_80, 80);
 
+}  // namespace
+
 // Network::AcceptInvite (sub_8214A290): an accepted invite's session
 // (XInviteGetAcceptedInfo, sub_8255C610) joined as a player match.
 void AcceptInvite(Guest& g) {
@@ -2363,14 +2406,16 @@ void AcceptInvite(Guest& g) {
   session->flags &= ~0x10u;
   SetNetState(g, 3);
   InviteInfo* info = At<InviteInfo>(frame.Local(80));
-  g.Call(sub_8255C610, uint32_t(Word(kInviteUser)), info);
+  sbx::online::offline::GetAcceptedInvite(g);  // XInviteGetAcceptedInfo (the user and info not read)
   if (!InfoDiffers(session, info->session_info)) {
     return;
   }
-  g.Call(sub_8258CB90, session->info, info->session_info, 60u);  // memcpy
+  renderer::Memcpy(g, AddressOf(session->info), AddressOf(info->session_info), 60u);  // memcpy
   session->user = Word(kInviteUser);
   BeginSession(g, info->unknown_80);
 }
+
+namespace {
 
 // A won race's message (type 7), as copied to the frame.
 struct WinCopy {
@@ -2387,7 +2432,7 @@ void OnWin(Guest& g, const NetMessage* message) {
     return;
   }
   WinCopy* win = At<WinCopy>(frame.Local(80));
-  g.Call(sub_8258CB90, win, message->payload, uint32_t(sizeof(WinCopy)));  // memcpy
+  renderer::Memcpy(g, AddressOf(win), AddressOf(message->payload), uint32_t(sizeof(WinCopy)));  // memcpy
   const uint64_t console = win->console;
   NetPeer* peer = nullptr;
   if (console == LoadU64Bytes(DefaultPeer()->machine_id)) {
@@ -2427,7 +2472,7 @@ void OnWin(Guest& g, const NetMessage* message) {
 void OnMuteList(Guest& g, const NetMessage* message) {
   StackFrame frame(g.ctx, 496);
   MuteListPayload* list = At<MuteListPayload>(frame.Local(96));
-  g.Call(sub_8258CB90, list, message->payload, 301u);  // memcpy
+  renderer::Memcpy(g, AddressOf(list), AddressOf(message->payload), 301u);  // memcpy
   LocalPlayers* local = Local();
   for (uint32_t user = 0; user < 4; user++) {
     IdSet* muted = &local->muted[user];
@@ -2471,7 +2516,7 @@ void OnJoinRequest(Guest& g, const NetMessage* message, uint32_t from) {
       StoreU32Bytes(answer->game_mode, Word(kGameMode));
       StoreU32Bytes(answer->unknown_28, Word(kUnknown6D4C));
       // This console's one user (player 0), in the first entries.
-      const uint32_t slot = g.Call(sub_8209F750, 0u);  // Players::SignedInSlot
+      const uint32_t slot = uint32_t(game::PlayersSignedInSlot(0));  // Players::SignedInSlot
       std::memset(answer->user_ids, 0, sizeof(answer->user_ids));
       std::memset(answer->names, 0, sizeof(answer->names));
       std::memset(answer->regions, 0, sizeof(answer->regions));
@@ -2481,7 +2526,7 @@ void OnJoinRequest(Guest& g, const NetMessage* message, uint32_t from) {
       answer->count = 1;
       LocalPlayers* local = Local();
       StoreU64Bytes(answer->user_ids[0], *Element<u64_be>(AddressOf(local->players.user_ids), slot));
-      g.Call(sub_8258CFB0, answer->names[0], Element<u16_be>(AddressOf(local->players.names), slot * 16),
+      game::crt::CopyForward(guest::AddressOf(answer->names[0]), guest::AddressOf(Element<u16_be>(AddressOf(local->players.names), slot * 16)),
              32u);  // memcpy
       StoreU32Bytes(answer->regions[0], *Element<u32_be>(AddressOf(local->players.regions), slot));
       StoreU32Bytes(answer->words332[0], *Element<u32_be>(AddressOf(local->players.unknown_332), slot));
@@ -2537,7 +2582,7 @@ void OnJoinRequest(Guest& g, const NetMessage* message, uint32_t from) {
 void OnConsoleInfo(Guest& g, const NetMessage* message) {
   StackFrame frame(g.ctx, 768);
   ConsoleInfoPayload* info = At<ConsoleInfoPayload>(frame.Local(96));
-  g.Call(sub_8258CB90, info, message->payload, 249u);  // memcpy
+  renderer::Memcpy(g, AddressOf(info), AddressOf(message->payload), 249u);  // memcpy
   const uint64_t id = LoadU64Bytes(info->id);
   PeerList* list = Peers();
   NetPeer* peer = nullptr;
@@ -2656,7 +2701,12 @@ void Dispatch(Guest& g, NetMessage* message, uint32_t from, int32_t received, bo
       if (!stream) {
         const uint32_t to = message->type == 13 ? kCarData13 : message->type == 14 ? kCarData14 : kCarData15;
         const uint32_t size = message->type == 13 ? 760 : message->type == 14 ? 480 : 640;
-        g.Call(sub_8258CB90, to, reinterpret_cast<CarDataPayload*>(message->payload)->data, size);  // memcpy
+        renderer::Memcpy(g, to,
+                         AddressOf(reinterpret_cast<CarDataPayload*>(message->payload)->data),
+                         size);  // memcpy
+        if (message->type == 13) {
+          hooks::online_cars::OnCarPartA(kCarData13 + 12);  // an addon car's id put in
+        }
       }
       break;
     case 16:
@@ -2681,7 +2731,7 @@ void Dispatch(Guest& g, NetMessage* message, uint32_t from, int32_t received, bo
       }
       break;
     case 23:
-      g.Call(sub_8258CB90, kLobbyStatus, message->payload, 6u);  // memcpy
+      renderer::Memcpy(g, kLobbyStatus, AddressOf(message->payload), 6u);  // memcpy
       break;
     case 24:
       Word(kLobbySetup) = message->payload[0];
@@ -2694,6 +2744,11 @@ void Dispatch(Guest& g, NetMessage* message, uint32_t from, int32_t received, bo
     case 26:
       Word(kMessage26) = LoadU32Bytes(message->payload);
       break;
+    case hooks::online_cars::kCarKeyMessage:
+      if (stream) {
+        hooks::online_cars::OnCarKey(message->payload + 16, kCarData13 + 12);
+      }
+      break;
     default:
       break;
   }
@@ -2705,19 +2760,18 @@ void ReadSocket(Guest& g, StackFrame& frame, uint32_t socket_word, uint16_t port
   SocketAddress* from = At<SocketAddress>(frame.Local(80));
   NetMessage* message = At<NetMessage>(frame.Local(112));
   do {
-    const int32_t received = int32_t(g.Call(sub_82442C40, uint32_t(Word(socket_word)), message, 1277u,
-                                            0u, from, frame.Local(96)));
+    const int32_t received = int32_t(sbx::online::SocketReceiveFrom(g, uint32_t(Word(socket_word)), guest::AddressOf(message), 1277u, 0u, guest::AddressOf(from), frame.Local(96)));
     if (received == -1 || received <= 0) {
       return;
     }
-    if (from->port == port && message->type <= 26) {
+    if (from->port == port && (message->type <= 26 || message->type == hooks::online_cars::kCarKeyMessage)) {
       Dispatch(g, message, from->address, received, stream);
     }
   } while (from->port == port);
 }
 
 // __WSAFDIsSet (sub_82442C88)
-bool Readable(Guest& g, uint32_t socket) { return g.Call(sub_82442C88, socket, kReadable) != 0; }
+bool Readable(Guest& g, uint32_t socket) { return sbx::online::SocketIsSet(g, socket, kReadable) != 0; }
 
 }  // namespace
 
@@ -2729,14 +2783,14 @@ void Receive(Guest& g) {
   timeout[0] = 0;
   timeout[1] = 0;
   *At<u32_be>(frame.Local(96)) = sizeof(SocketAddress);
-  g.Call(sub_8258CB90, kReadable, kSockets, uint32_t(sizeof(SocketSet)));  // memcpy
+  renderer::Memcpy(g, kReadable, kSockets, uint32_t(sizeof(SocketSet)));  // memcpy
   AddSocket(sockets, Word(kDatagramSocket));
   if (Word(kLinked) != 0) {
     if (Hosting()) {
       if (Word(kAcceptedSocket) == 0xFFFFFFFF) {
         // accept (sub_82442C08) the joiner's stream.
-        Word(kAcceptedSocket) = g.Call(sub_82442C08, uint32_t(Word(kStreamSocket)),
-                                       frame.Local(80), frame.Local(96));
+        Word(kAcceptedSocket) = sbx::online::SocketAccept(g, uint32_t(Word(kStreamSocket)),
+                                                          frame.Local(80), frame.Local(96));
         AddSocket(sockets, Word(kAcceptedSocket) == 0xFFFFFFFF ? uint32_t(Word(kStreamSocket))
                                                                : uint32_t(Word(kAcceptedSocket)));
       } else {
@@ -2747,7 +2801,7 @@ void Receive(Guest& g) {
     }
   }
   if (Word(kNetState) != 4108) {
-    g.Call(sub_82442C20, 0u, kReadable, 0u, 0u, timeout);  // select
+    sbx::online::SocketSelect(g, 0u, kReadable, 0u, 0u, guest::AddressOf(timeout));  // select
   }
   if (Readable(g, Word(kDatagramSocket))) {
     ReadSocket(g, frame, kDatagramSocket, kDatagramPort, false);
@@ -2783,7 +2837,9 @@ void OnSessionEvent(Guest& g, uint32_t event) {
         return;
       }
       // XNetXnAddrToInAddr (sub_82442C90): the host's address from the session's info.
-      if (g.Call(sub_82442C90, session->info + 8, session->info, &DefaultPeer()->address) != 0) {
+      if (sbx::online::XNetXnAddrToInAddr(g, guest::AddressOf(session->info + 8),
+                                          guest::AddressOf(session->info),
+                                          guest::AddressOf(&DefaultPeer()->address)) != 0) {
         session->status_text = kAddressText;
         SetNetState(g, 4096);
         return;
@@ -2811,13 +2867,13 @@ void OnSessionEvent(Guest& g, uint32_t event) {
       if (Word(kInviteTaken) == 1 && Word(kInviteUser) != Word(kPlayerUsers)) {
         player = Word(kInviteUser);
       }
-      const uint32_t slot = g.Call(sub_8209F750, player);  // Players::SignedInSlot
+      const uint32_t slot = uint32_t(game::PlayersSignedInSlot(player));  // Players::SignedInSlot
       const uint32_t user = *Element<u32_be>(kPlayerUsers, player);
       uint8_t* name = At<uint8_t>(frame.Local(80));
-      g.Call(sub_82292CA8, user, request->user_ids[0]);  // XUserGetXUID
-      g.Call(sub_82292A60, user, name, 16u);             // XUserGetName
+      sbx::online::UserGetXuid(g, user, guest::AddressOf(request->user_ids[0]));  // XUserGetXUID
+      sbx::online::UserGetName(g, user, guest::AddressOf(name), 16u);             // XUserGetName
       name[15] = 0;
-      g.Call(sub_82294090, 0u, 0u, name, -1, request->names[0], 16u);  // MultiByteToWideChar
+      game::xapi::MultiByteToWideChar(g, 0u, AddressOf(name), -1, AddressOf(request->names[0]), 16u);  // MultiByteToWideChar
       request->slots[0] = uint8_t(slot);
       StoreU32Bytes(request->regions[0], *Element<u32_be>(AddressOf(local->players.regions), slot));
       StoreU32Bytes(request->words332[0], *Element<u32_be>(AddressOf(local->players.unknown_332), slot));
@@ -2900,8 +2956,6 @@ void OnSessionEvent(Guest& g, uint32_t event) {
   }
 }
 
-namespace {
-
 // Network::SetUp (sub_8214C7F8): sign-in limits (0 to 4 users), the
 // network, the datagram socket, this console's machine id (once it has an
 // address), the voice chat; the state cleared.
@@ -2910,9 +2964,10 @@ void SetUp(Guest& g, uint32_t host) {
   SetUpSignIn(0, 4, 0, 1, host);
   StartUp(g, host);
   OpenDatagramSocket(g);
-  while (g.Call(sub_82442CB8, frame.Local(80)) == 0) {  // XNetGetTitleXnAddr
+  while (sbx::online::XNetGetTitleXnAddr(g, frame.Local(80)) == 0) {  // XNetGetTitleXnAddr
   }
-  g.Call(sub_82442CA8, frame.Local(80), Local()->players.machine_id);  // XNetXnAddrToMachineId
+  sbx::online::XNetXnAddrToMachineId(g, frame.Local(80),
+                                     guest::AddressOf(Local()->players.machine_id));  // XNetXnAddrToMachineId
   SetUpVoice(g, Voice(), Local());
   Word(kNetState) = 0;
   Word(kStatsResults) = 0;
@@ -2921,8 +2976,6 @@ void SetUp(Guest& g, uint32_t host) {
   sign_in->profile_read = 0;
   sign_in->privileges_changed = 0;
 }
-
-}  // namespace
 
 // --- The net state ---
 
@@ -2953,20 +3006,16 @@ constexpr uint32_t kSearchResultsMost = 10;
 constexpr uint32_t kBacklog = 5;
 
 // The checked vector iterators' failure, as the game's (a trap).
-void IteratorTrap(Guest& g) { ppc_trap(g.ctx, g.base, 22); }
+void IteratorTrap(Guest& g) { ::guest::Trap(g.ctx, g.base, 22); }
 
 // Network::SearchSessions (sub_82147550): XSessionSearchEx (Xbox Live; SBX's
 // sessions.cpp under it) asked for the results' size, a buffer made for them
 // ([kNetBuffer]), then asked again with the match's properties and contexts.
 // The search procedure follows the points range in a ranked match. The
-// call's stack words (the size's address, the results, the request) are
-// on the original's 192-byte frame.
+// results' size is on the original's 192-byte frame.
 void SearchSessions(Guest& g) {
   StackFrame frame(g.ctx, 192);
   u32_be* size = At<u32_be>(frame.Local(112));
-  u32_be* size_word = At<u32_be>(frame.Local(84));
-  u32_be* results_word = At<u32_be>(frame.Local(92));
-  u32_be* request_word = At<u32_be>(frame.Local(100));
   *size = 0;
   const bool ranked = Word(kUnranked) == 0;
   uint32_t procedure = 0;
@@ -2983,12 +3032,10 @@ void SearchSessions(Guest& g) {
     }
   }
   ClearRequest(At<OverlappedRecord>(kRequest));
-  *results_word = 0;
-  *request_word = kRequest;
-  *size_word = frame.Local(112);
-  g.Call(sub_8255C428, procedure, uint32_t(Session()->user), kSearchResultsMost, 1u, 0u, 0u, 0u,
-         0u);  // XSessionSearchEx (wrapped by online/sessions.cpp)
-  const uint32_t buffer = g.Call(sub_8258C0C0, uint32_t(*size));  // operator new[]
+  sbx::online::SessionSearch(g, procedure, uint32_t(Session()->user), kSearchResultsMost, 1u, 0u,
+                             0u, 0u, 0u, frame.Local(112), 0u,
+                             kRequest);  // XSessionSearchEx (wrapped by online/sessions.cpp)
+  const uint32_t buffer = memory::OperatorNewArray(g, uint32_t(*size));  // operator new[]
   Word(kNetBuffer) = buffer;
 
   StatsProperty* properties = At<StatsProperty>(kSearchProperties);
@@ -3028,11 +3075,10 @@ void SearchSessions(Guest& g) {
     contexts[2].value = game_mode;
     context_count = 3;
   }
-  *results_word = buffer;
-  *request_word = kRequest;
-  *size_word = frame.Local(112);
-  g.Call(sub_8255C428, procedure, uint32_t(Session()->user), kSearchResultsMost, 1u,
-         uint32_t(count), context_count, properties, contexts);  // XSessionSearchEx
+  sbx::online::SessionSearch(g, procedure, uint32_t(Session()->user), kSearchResultsMost, 1u,
+                             uint32_t(count), context_count, guest::AddressOf(properties),
+                             guest::AddressOf(contexts), frame.Local(112), buffer,
+                             kRequest);  // XSessionSearchEx
 }
 
 // PeerList::Clear (sub_82149B18): every linked console erased.
@@ -3119,13 +3165,13 @@ void ChangeNetState(Guest& g, int32_t state) {
   switch (int32_t(Word(kNetState))) {
     case 8:
       if (Word(kNetBuffer) != 0) {
-        g.Call(sub_8258C940, uint32_t(Word(kNetBuffer)));  // operator delete[]
+        memory::OperatorDeleteArray(g, uint32_t(Word(kNetBuffer)));  // operator delete[]
         Word(kNetBuffer) = 0;
       }
       break;
     case 11:
       if (Word(kStatsResults) != 0) {
-        g.Call(sub_8258C940, uint32_t(Word(kStatsResults)));  // operator delete[]
+        memory::OperatorDeleteArray(g, uint32_t(Word(kStatsResults)));  // operator delete[]
         Word(kStatsResults) = 0;
       }
       break;
@@ -3165,7 +3211,7 @@ void ChangeNetState(Guest& g, int32_t state) {
       OpenStreamSocket(g);
       const uint32_t stream = Word(kStreamSocket);
       Word(kAcceptedSocket) = 0xFFFFFFFF;
-      g.Call(sub_82442BF8, stream, kBacklog);  // listen
+      sbx::online::SocketListen(g, stream, kBacklog);  // listen
       Word(kSockets) = 0;
       Word(kReadable) = 0;
       Word(kReady16) = 0;
@@ -3265,7 +3311,6 @@ using game::PeerIterator;
 using game::PeerList;
 using game::VoiceChat;
 
-bool On() { return SBX_GET(native_network); }
 
 // An iterator passed by value in one register: the container in the high
 // word, the element in the low.
@@ -3281,264 +3326,260 @@ uint64_t Key(uint32_t address) { return *At<game::u64_be>(address); }
 }  // namespace
 
 #define SBX_NETWORK_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();             \
-  if (!On()) {                     \
-    __imp__##name(ctx, base);      \
-    return;                        \
-  }                                \
+  GUEST_FUNC_PROLOGUE();           \
   Guest g(ctx, base);
 
 // Message::PayloadSize
-extern "C" REX_FUNC(sub_82147010) {
+extern "C" GUEST_FUNC(sub_82147010) {
   SBX_NETWORK_FALLBACK(sub_82147010)
   ctx.r3.u64 = net::PayloadSize(At<NetMessage>(ctx.r3.u32));
 }
 
 // Message::PayloadSize's type 0 (a separate entry the switch jumps to).
-extern "C" REX_FUNC(sub_82147048) {
+extern "C" GUEST_FUNC(sub_82147048) {
   SBX_NETWORK_FALLBACK(sub_82147048)
   ctx.r3.u64 = 258;
 }
 
 // Message::SetLength
-extern "C" REX_FUNC(sub_821470B8) {
+extern "C" GUEST_FUNC(sub_821470B8) {
   SBX_NETWORK_FALLBACK(sub_821470B8)
   ctx.r3.u64 = net::SetLength(At<NetMessage>(ctx.r3.u32));
 }
 
 // Network::StartUp
-extern "C" REX_FUNC(sub_82147110) {
+extern "C" GUEST_FUNC(sub_82147110) {
   SBX_NETWORK_FALLBACK(sub_82147110)
   net::StartUp(g, ctx.r3.u32);
 }
 
 // Network::OpenDatagramSocket
-extern "C" REX_FUNC(sub_82147200) {
+extern "C" GUEST_FUNC(sub_82147200) {
   SBX_NETWORK_FALLBACK(sub_82147200)
   net::OpenDatagramSocket(g);
 }
 
 // Network::CloseStreams
-extern "C" REX_FUNC(sub_82147280) {
+extern "C" GUEST_FUNC(sub_82147280) {
   SBX_NETWORK_FALLBACK(sub_82147280)
   net::CloseStreams(g);
 }
 
 // Network::OpenStreamSocket
-extern "C" REX_FUNC(sub_821472D8) {
+extern "C" GUEST_FUNC(sub_821472D8) {
   SBX_NETWORK_FALLBACK(sub_821472D8)
   net::OpenStreamSocket(g);
 }
 
 // Network::Connect
-extern "C" REX_FUNC(sub_82147368) {
+extern "C" GUEST_FUNC(sub_82147368) {
   SBX_NETWORK_FALLBACK(sub_82147368)
   net::Connect(g, ctx.r3.u32);
 }
 
 // Network::SetSessionDetails
-extern "C" REX_FUNC(sub_821473B0) {
+extern "C" GUEST_FUNC(sub_821473B0) {
   SBX_NETWORK_FALLBACK(sub_821473B0)
   net::SetSessionDetails(g);
 }
 
 // Network::ShowFriends: the system's friends screen.
-extern "C" REX_FUNC(sub_821477D0) {
+extern "C" GUEST_FUNC(sub_821477D0) {
   SBX_NETWORK_FALLBACK(sub_821477D0)
   ctx.r3.u64 = game::system_library::ShowFriends(ctx.r3.u32);
 }
 
 // Network::OnFlagMessage
-extern "C" REX_FUNC(sub_821477D8) {
+extern "C" GUEST_FUNC(sub_821477D8) {
   SBX_NETWORK_FALLBACK(sub_821477D8)
   net::OnFlagMessage(At<NetMessage>(ctx.r3.u32));
 }
 
 // Network::BeginSession
-extern "C" REX_FUNC(sub_82147828) {
+extern "C" GUEST_FUNC(sub_82147828) {
   SBX_NETWORK_FALLBACK(sub_82147828)
   net::BeginSession(g, ctx.r3.u32);
 }
 
 // Network::ReadSkill
-extern "C" REX_FUNC(sub_82147B08) {
+extern "C" GUEST_FUNC(sub_82147B08) {
   SBX_NETWORK_FALLBACK(sub_82147B08)
   net::ReadSkill(g, At<NetPeer>(ctx.r3.u32));
 }
 
 // Network::WriteStats
-extern "C" REX_FUNC(sub_82147C80) {
+extern "C" GUEST_FUNC(sub_82147C80) {
   SBX_NETWORK_FALLBACK(sub_82147C80)
   net::WriteStats(g, At<NetPeer>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Network::ReadRankings
-extern "C" REX_FUNC(sub_82147E38) {
+extern "C" GUEST_FUNC(sub_82147E38) {
   SBX_NETWORK_FALLBACK(sub_82147E38)
   net::ReadRankings(g, ctx.r3.u32, ctx.r4.u64);
 }
 
 // IdSet::Decrement
-extern "C" REX_FUNC(sub_82147F48) {
+extern "C" GUEST_FUNC(sub_82147F48) {
   SBX_NETWORK_FALLBACK(sub_82147F48)
   net::Decrement(At<IdSetIterator>(ctx.r3.u32));
 }
 
 // IdSet::Increment
-extern "C" REX_FUNC(sub_82147FF8) {
+extern "C" GUEST_FUNC(sub_82147FF8) {
   SBX_NETWORK_FALLBACK(sub_82147FF8)
   net::Increment(At<IdSetIterator>(ctx.r3.u32));
 }
 
 // IdSet::LowerBound
-extern "C" REX_FUNC(sub_82148080) {
+extern "C" GUEST_FUNC(sub_82148080) {
   SBX_NETWORK_FALLBACK(sub_82148080)
   ctx.r3.u64 = guest::AddressOf(net::LowerBound(At<IdSet>(ctx.r3.u32), Key(ctx.r4.u32)));
 }
 
 // IdSet::RotateLeft
-extern "C" REX_FUNC(sub_821480D8) {
+extern "C" GUEST_FUNC(sub_821480D8) {
   SBX_NETWORK_FALLBACK(sub_821480D8)
   net::RotateLeft(At<IdSet>(ctx.r3.u32), At<IdSetNode>(ctx.r4.u32));
 }
 
 // IdSet::RotateRight
-extern "C" REX_FUNC(sub_82148140) {
+extern "C" GUEST_FUNC(sub_82148140) {
   SBX_NETWORK_FALLBACK(sub_82148140)
   net::RotateRight(At<IdSet>(ctx.r3.u32), At<IdSetNode>(ctx.r4.u32));
 }
 
 // IdSet::UpperBound
-extern "C" REX_FUNC(sub_821481B0) {
+extern "C" GUEST_FUNC(sub_821481B0) {
   SBX_NETWORK_FALLBACK(sub_821481B0)
   ctx.r3.u64 = guest::AddressOf(net::UpperBound(At<IdSet>(ctx.r3.u32), Key(ctx.r4.u32)));
 }
 
 // PeerList::Allocate
-extern "C" REX_FUNC(sub_82148208) {
+extern "C" GUEST_FUNC(sub_82148208) {
   SBX_NETWORK_FALLBACK(sub_82148208)
   ctx.r3.u64 = net::AllocatePeers(g, ctx.r3.u32);
 }
 
 // IdSet::AllocateNodes
-extern "C" REX_FUNC(sub_82148280) {
+extern "C" GUEST_FUNC(sub_82148280) {
   SBX_NETWORK_FALLBACK(sub_82148280)
   ctx.r3.u64 = net::AllocateNodes(g, ctx.r3.u32);
 }
 
 // IdSet::EraseTree
-extern "C" REX_FUNC(sub_821482F8) {
+extern "C" GUEST_FUNC(sub_821482F8) {
   SBX_NETWORK_FALLBACK(sub_821482F8)
   net::EraseTree(g, At<IdSet>(ctx.r3.u32), At<IdSetNode>(ctx.r4.u32));
 }
 
 // PeerList::Copy
-extern "C" REX_FUNC(sub_82148358) {
+extern "C" GUEST_FUNC(sub_82148358) {
   SBX_NETWORK_FALLBACK(sub_82148358)
   ctx.r3.u64 = net::CopyPeers(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // IdSet::Distance: r3 and r4 the iterators, r5 the count to add to.
-extern "C" REX_FUNC(sub_821483B8) {
+extern "C" GUEST_FUNC(sub_821483B8) {
   SBX_NETWORK_FALLBACK(sub_821483B8)
   net::Distance(SetIterator(ctx.r3.u64), SetIterator(ctx.r4.u64), At<u32_be>(ctx.r5.u32));
 }
 
 // PeerIterator::Minus: r3 the result, r4 the iterator, r5 the count.
-extern "C" REX_FUNC(sub_82148440) {
+extern "C" GUEST_FUNC(sub_82148440) {
   SBX_NETWORK_FALLBACK(sub_82148440)
   const PeerIterator it = *At<PeerIterator>(ctx.r4.u32);
   Store(ctx.r3.u32, PeerIterator{it.list, At<NetPeer>(it.peer.address - ctx.r5.u32 * sizeof(NetPeer))});
 }
 
 // IdSet::Clear
-extern "C" REX_FUNC(sub_82148498) {
+extern "C" GUEST_FUNC(sub_82148498) {
   SBX_NETWORK_FALLBACK(sub_82148498)
   net::Clear(g, At<IdSet>(ctx.r3.u32));
 }
 
 // IdSet::UpperBoundIterator: r3 the result.
-extern "C" REX_FUNC(sub_821484F0) {
+extern "C" GUEST_FUNC(sub_821484F0) {
   SBX_NETWORK_FALLBACK(sub_821484F0)
   IdSet* set = At<IdSet>(ctx.r4.u32);
   Store(ctx.r3.u32, IdSetIterator{set, net::UpperBound(set, Key(ctx.r5.u32))});
 }
 
 // IdSet::NewHead
-extern "C" REX_FUNC(sub_82148550) {
+extern "C" GUEST_FUNC(sub_82148550) {
   SBX_NETWORK_FALLBACK(sub_82148550)
   ctx.r3.u64 = guest::AddressOf(net::NewHead(g));
 }
 
 // PeerList::CopyBackward
-extern "C" REX_FUNC(sub_821485B0) {
+extern "C" GUEST_FUNC(sub_821485B0) {
   SBX_NETWORK_FALLBACK(sub_821485B0)
   ctx.r3.u64 = net::CopyPeersBackward(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // Network::DropPeer
-extern "C" REX_FUNC(sub_82148610) {
+extern "C" GUEST_FUNC(sub_82148610) {
   SBX_NETWORK_FALLBACK(sub_82148610)
   net::DropPeer(g, ctx.r3.u32);
 }
 
 // Network::DropUnregistered
-extern "C" REX_FUNC(sub_82148810) {
+extern "C" GUEST_FUNC(sub_82148810) {
   SBX_NETWORK_FALLBACK(sub_82148810)
   net::DropUnregistered(g);
 }
 
 // Network::CountSlots
-extern "C" REX_FUNC(sub_821489E8) {
+extern "C" GUEST_FUNC(sub_821489E8) {
   SBX_NETWORK_FALLBACK(sub_821489E8)
   net::CountSlots();
 }
 
 // Network::Heard: r3 the message, r4 its sender.
-extern "C" REX_FUNC(sub_82148AD0) {
+extern "C" GUEST_FUNC(sub_82148AD0) {
   SBX_NETWORK_FALLBACK(sub_82148AD0)
   net::Heard(g, ctx.r4.u32);
 }
 
 // Network::OnVoice
-extern "C" REX_FUNC(sub_82148C00) {
+extern "C" GUEST_FUNC(sub_82148C00) {
   SBX_NETWORK_FALLBACK(sub_82148C00)
   net::OnVoice(g, At<NetMessage>(ctx.r3.u32));
 }
 
 // Network::OnRaceState
-extern "C" REX_FUNC(sub_82148CD8) {
+extern "C" GUEST_FUNC(sub_82148CD8) {
   SBX_NETWORK_FALLBACK(sub_82148CD8)
   net::OnRaceState(g, At<NetMessage>(ctx.r3.u32));
 }
 
 // Network::OnReady: r3 the message, r4 its sender.
-extern "C" REX_FUNC(sub_82148E68) {
+extern "C" GUEST_FUNC(sub_82148E68) {
   SBX_NETWORK_FALLBACK(sub_82148E68)
   net::OnReady(g, ctx.r4.u32);
 }
 
 // Network::WriteAllStats
-extern "C" REX_FUNC(sub_82148F78) {
+extern "C" GUEST_FUNC(sub_82148F78) {
   SBX_NETWORK_FALLBACK(sub_82148F78)
   ctx.r3.u64 = net::WriteAllStats(g) ? 1 : 0;
 }
 
 // PeerList::Back: the last record.
-extern "C" REX_FUNC(sub_82149130) {
+extern "C" GUEST_FUNC(sub_82149130) {
   SBX_NETWORK_FALLBACK(sub_82149130)
   ctx.r3.u64 = At<PeerList>(ctx.r3.u32)->last.address - uint32_t(sizeof(NetPeer));
 }
 
 // IdSet::LowerBoundIterator: r3 the result.
-extern "C" REX_FUNC(sub_821491A0) {
+extern "C" GUEST_FUNC(sub_821491A0) {
   SBX_NETWORK_FALLBACK(sub_821491A0)
   IdSet* set = At<IdSet>(ctx.r4.u32);
   Store(ctx.r3.u32, IdSetIterator{set, net::LowerBound(set, Key(ctx.r5.u32))});
 }
 
 // IdSet::EqualRange: r3 the result (two iterators).
-extern "C" REX_FUNC(sub_82149200) {
+extern "C" GUEST_FUNC(sub_82149200) {
   SBX_NETWORK_FALLBACK(sub_82149200)
   IdSet* set = At<IdSet>(ctx.r4.u32);
   const uint64_t key = Key(ctx.r5.u32);
@@ -3549,61 +3590,61 @@ extern "C" REX_FUNC(sub_82149200) {
 }
 
 // IdSet::IdSet
-extern "C" REX_FUNC(sub_82149268) {
+extern "C" GUEST_FUNC(sub_82149268) {
   SBX_NETWORK_FALLBACK(sub_82149268)
   net::Construct(g, At<IdSet>(ctx.r3.u32));
 }
 
 // Network::Send
-extern "C" REX_FUNC(sub_821492C0) {
+extern "C" GUEST_FUNC(sub_821492C0) {
   SBX_NETWORK_FALLBACK(sub_821492C0)
   net::Send(g, At<NetMessage>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Network::SendReliable
-extern "C" REX_FUNC(sub_82149398) {
+extern "C" GUEST_FUNC(sub_82149398) {
   SBX_NETWORK_FALLBACK(sub_82149398)
   net::SendReliable(g, At<NetMessage>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Network::SendMuteList
-extern "C" REX_FUNC(sub_821494B8) {
+extern "C" GUEST_FUNC(sub_821494B8) {
   SBX_NETWORK_FALLBACK(sub_821494B8)
   net::SendMuteList(g);
 }
 
 // Network::PingPeer
-extern "C" REX_FUNC(sub_821495A0) {
+extern "C" GUEST_FUNC(sub_821495A0) {
   SBX_NETWORK_FALLBACK(sub_821495A0)
   ctx.r3.u64 = net::PingPeer(g, At<NetPeer>(ctx.r3.u32));
 }
 
 // Network::SendKeepAlives
-extern "C" REX_FUNC(sub_82149610) {
+extern "C" GUEST_FUNC(sub_82149610) {
   SBX_NETWORK_FALLBACK(sub_82149610)
   net::SendKeepAlives(g);
 }
 
 // Network::SendVoice
-extern "C" REX_FUNC(sub_821496F8) {
+extern "C" GUEST_FUNC(sub_821496F8) {
   SBX_NETWORK_FALLBACK(sub_821496F8)
   net::SendVoice(g);
 }
 
 // Network::SendStart
-extern "C" REX_FUNC(sub_82149838) {
+extern "C" GUEST_FUNC(sub_82149838) {
   SBX_NETWORK_FALLBACK(sub_82149838)
   net::SendStart(g);
 }
 
 // Network::SendReadyCheck
-extern "C" REX_FUNC(sub_821498F8) {
+extern "C" GUEST_FUNC(sub_821498F8) {
   SBX_NETWORK_FALLBACK(sub_821498F8)
   net::SendReadyCheck(g);
 }
 
 // PeerList::Erase: r3 the result, r4 the list, r5 and r6 the iterators.
-extern "C" REX_FUNC(sub_821499D8) {
+extern "C" GUEST_FUNC(sub_821499D8) {
   SBX_NETWORK_FALLBACK(sub_821499D8)
   const uint32_t out = ctx.r3.u32;
   const uint64_t first = ctx.r5.u64;
@@ -3613,37 +3654,37 @@ extern "C" REX_FUNC(sub_821499D8) {
 }
 
 // PeerList::Fill: r4 the first, r5 the count, r6 the value.
-extern "C" REX_FUNC(sub_82149A50) {
+extern "C" GUEST_FUNC(sub_82149A50) {
   SBX_NETWORK_FALLBACK(sub_82149A50)
   ctx.r3.u64 = net::FillPeers(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // Network::AddToSession
-extern "C" REX_FUNC(sub_82149AB0) {
+extern "C" GUEST_FUNC(sub_82149AB0) {
   SBX_NETWORK_FALLBACK(sub_82149AB0)
   net::AddToSession(g, At<NetPeer>(ctx.r3.u32));
 }
 
 // Network::OnJoinAnswer
-extern "C" REX_FUNC(sub_8214A0A0) {
+extern "C" GUEST_FUNC(sub_8214A0A0) {
   SBX_NETWORK_FALLBACK(sub_8214A0A0)
   net::OnJoinAnswer(g, At<NetMessage>(ctx.r3.u32));
 }
 
 // Network::AcceptInvite
-extern "C" REX_FUNC(sub_8214A290) {
+extern "C" GUEST_FUNC(sub_8214A290) {
   SBX_NETWORK_FALLBACK(sub_8214A290)
   net::AcceptInvite(g);
 }
 
 // Network::OnWin
-extern "C" REX_FUNC(sub_8214A328) {
+extern "C" GUEST_FUNC(sub_8214A328) {
   SBX_NETWORK_FALLBACK(sub_8214A328)
   net::OnWin(g, At<NetMessage>(ctx.r3.u32));
 }
 
 // IdSet::Insert: r3 the result, r4 the set, r5 on the left, r6 the parent, r7 the key.
-extern "C" REX_FUNC(sub_8214A510) {
+extern "C" GUEST_FUNC(sub_8214A510) {
   SBX_NETWORK_FALLBACK(sub_8214A510)
   const uint32_t out = ctx.r3.u32;
   Store(out, net::InsertNode(g, At<IdSet>(ctx.r4.u32), (ctx.r5.u32 & 0xFF) != 0,
@@ -3652,7 +3693,7 @@ extern "C" REX_FUNC(sub_8214A510) {
 }
 
 // IdSet::Erase: r3 the result, r4 the set, r5 the iterator.
-extern "C" REX_FUNC(sub_8214A750) {
+extern "C" GUEST_FUNC(sub_8214A750) {
   SBX_NETWORK_FALLBACK(sub_8214A750)
   const uint32_t out = ctx.r3.u32;
   Store(out, net::EraseNode(g, At<IdSet>(ctx.r4.u32), SetIterator(ctx.r5.u64)));
@@ -3660,13 +3701,13 @@ extern "C" REX_FUNC(sub_8214A750) {
 }
 
 // Network::OnSessionEvent
-extern "C" REX_FUNC(sub_8214AB50) {
+extern "C" GUEST_FUNC(sub_8214AB50) {
   SBX_NETWORK_FALLBACK(sub_8214AB50)
   net::OnSessionEvent(g, ctx.r3.u32);
 }
 
 // IdSet::InsertUnique: r3 the result (the iterator, then the added byte).
-extern "C" REX_FUNC(sub_8214AF28) {
+extern "C" GUEST_FUNC(sub_8214AF28) {
   SBX_NETWORK_FALLBACK(sub_8214AF28)
   const uint32_t out = ctx.r3.u32;
   const net::InsertResult result = net::InsertUnique(g, At<IdSet>(ctx.r4.u32), Key(ctx.r5.u32));
@@ -3682,7 +3723,7 @@ extern "C" REX_FUNC(sub_8214AF28) {
 }
 
 // IdSet::EraseRange: r3 the result, r4 the set, r5 and r6 the iterators.
-extern "C" REX_FUNC(sub_8214B048) {
+extern "C" GUEST_FUNC(sub_8214B048) {
   SBX_NETWORK_FALLBACK(sub_8214B048)
   const uint32_t out = ctx.r3.u32;
   Store(out, net::EraseRange(g, At<IdSet>(ctx.r4.u32), SetIterator(ctx.r5.u64),
@@ -3691,25 +3732,25 @@ extern "C" REX_FUNC(sub_8214B048) {
 }
 
 // IdSet::~IdSet
-extern "C" REX_FUNC(sub_8214B150) {
+extern "C" GUEST_FUNC(sub_8214B150) {
   SBX_NETWORK_FALLBACK(sub_8214B150)
   net::DestroySet(g, At<IdSet>(ctx.r3.u32));
 }
 
 // PeerList::InsertCopies: r4 the iterator, r5 the count, r6 the value.
-extern "C" REX_FUNC(sub_8214B1C0) {
+extern "C" GUEST_FUNC(sub_8214B1C0) {
   SBX_NETWORK_FALLBACK(sub_8214B1C0)
   net::InsertPeers(g, At<PeerList>(ctx.r3.u32), Low(ctx.r4.u64), ctx.r5.u32, ctx.r6.u32);
 }
 
 // IdSet::EraseKey: the count erased.
-extern "C" REX_FUNC(sub_8214B4D8) {
+extern "C" GUEST_FUNC(sub_8214B4D8) {
   SBX_NETWORK_FALLBACK(sub_8214B4D8)
   ctx.r3.u64 = net::EraseKey(g, At<IdSet>(ctx.r3.u32), Key(ctx.r4.u32));
 }
 
 // PeerList::Insert: r3 the result, r4 the list, r5 the iterator, r6 the value.
-extern "C" REX_FUNC(sub_8214B540) {
+extern "C" GUEST_FUNC(sub_8214B540) {
   SBX_NETWORK_FALLBACK(sub_8214B540)
   const uint32_t out = ctx.r3.u32;
   Store(out, net::InsertPeer(g, At<PeerList>(ctx.r4.u32), Low(ctx.r5.u64), ctx.r6.u32));
@@ -3717,110 +3758,110 @@ extern "C" REX_FUNC(sub_8214B540) {
 }
 
 // Network::OnMuteList
-extern "C" REX_FUNC(sub_8214B620) {
+extern "C" GUEST_FUNC(sub_8214B620) {
   SBX_NETWORK_FALLBACK(sub_8214B620)
   net::OnMuteList(g, At<NetMessage>(ctx.r3.u32));
 }
 
 // PeerList::PushBack
-extern "C" REX_FUNC(sub_8214B710) {
+extern "C" GUEST_FUNC(sub_8214B710) {
   SBX_NETWORK_FALLBACK(sub_8214B710)
   net::PushBack(g, At<PeerList>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Network::OnJoinRequest: r3 the message, r4 its sender.
-extern "C" REX_FUNC(sub_8214B7D8) {
+extern "C" GUEST_FUNC(sub_8214B7D8) {
   SBX_NETWORK_FALLBACK(sub_8214B7D8)
   net::OnJoinRequest(g, At<NetMessage>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Network::OnConsoleInfo
-extern "C" REX_FUNC(sub_8214BD80) {
+extern "C" GUEST_FUNC(sub_8214BD80) {
   SBX_NETWORK_FALLBACK(sub_8214BD80)
   net::OnConsoleInfo(g, At<NetMessage>(ctx.r3.u32));
 }
 
 // Network::Receive
-extern "C" REX_FUNC(sub_8214BFC0) {
+extern "C" GUEST_FUNC(sub_8214BFC0) {
   SBX_NETWORK_FALLBACK(sub_8214BFC0)
   net::Receive(g);
 }
 
 // Network::SetUp
-extern "C" REX_FUNC(sub_8214C7F8) {
+extern "C" GUEST_FUNC(sub_8214C7F8) {
   SBX_NETWORK_FALLBACK(sub_8214C7F8)
   net::SetUp(g, ctx.r3.u32);
 }
 
 // NetSession::NetSession
-extern "C" REX_FUNC(sub_8214CC78) {
+extern "C" GUEST_FUNC(sub_8214CC78) {
   SBX_NETWORK_FALLBACK(sub_8214CC78)
   net::ConstructSession(At<NetSession>(ctx.r3.u32));
 }
 
 // NetSession::Close
-extern "C" REX_FUNC(sub_8214CCE8) {
+extern "C" GUEST_FUNC(sub_8214CCE8) {
   SBX_NETWORK_FALLBACK(sub_8214CCE8)
   net::CloseSession(g, At<NetSession>(ctx.r3.u32));
 }
 
 // NetSession::Create
-extern "C" REX_FUNC(sub_8214CD38) {
+extern "C" GUEST_FUNC(sub_8214CD38) {
   SBX_NETWORK_FALLBACK(sub_8214CD38)
   net::CreateSession(g, At<NetSession>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // NetSession::Modify
-extern "C" REX_FUNC(sub_8214CDE8) {
+extern "C" GUEST_FUNC(sub_8214CDE8) {
   SBX_NETWORK_FALLBACK(sub_8214CDE8)
   net::ModifySession(g, At<NetSession>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // NetSession::InfoDiffers
-extern "C" REX_FUNC(sub_8214CE88) {
+extern "C" GUEST_FUNC(sub_8214CE88) {
   SBX_NETWORK_FALLBACK(sub_8214CE88)
   ctx.r3.u64 = net::InfoDiffers(At<NetSession>(ctx.r3.u32), At<uint8_t>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // NetSession::JoinLocal
-extern "C" REX_FUNC(sub_8214CEC0) {
+extern "C" GUEST_FUNC(sub_8214CEC0) {
   SBX_NETWORK_FALLBACK(sub_8214CEC0)
   net::JoinLocal(g, At<NetSession>(ctx.r3.u32), At<NetPeer>(ctx.r4.u32));
 }
 
 // NetSession::JoinRemote
-extern "C" REX_FUNC(sub_8214CF78) {
+extern "C" GUEST_FUNC(sub_8214CF78) {
   SBX_NETWORK_FALLBACK(sub_8214CF78)
   net::JoinRemote(g, At<NetSession>(ctx.r3.u32), At<NetPeer>(ctx.r4.u32));
 }
 
 // NetSession::LeaveLocal
-extern "C" REX_FUNC(sub_8214D038) {
+extern "C" GUEST_FUNC(sub_8214D038) {
   SBX_NETWORK_FALLBACK(sub_8214D038)
   net::LeaveLocal(g, At<NetSession>(ctx.r3.u32), At<NetPeer>(ctx.r4.u32));
 }
 
 // NetSession::LeaveRemote
-extern "C" REX_FUNC(sub_8214D198) {
+extern "C" GUEST_FUNC(sub_8214D198) {
   SBX_NETWORK_FALLBACK(sub_8214D198)
   net::LeaveRemote(g, At<NetSession>(ctx.r3.u32), At<NetPeer>(ctx.r4.u32));
 }
 
 // NetSession::Register
-extern "C" REX_FUNC(sub_8214D2F0) {
+extern "C" GUEST_FUNC(sub_8214D2F0) {
   SBX_NETWORK_FALLBACK(sub_8214D2F0)
   net::Register(g, At<NetSession>(ctx.r3.u32));
 }
 
 // NetSession::SetStep
-extern "C" REX_FUNC(sub_8214D3A0) {
+extern "C" GUEST_FUNC(sub_8214D3A0) {
   SBX_NETWORK_FALLBACK(sub_8214D3A0)
   net::SetSessionStep(g, At<NetSession>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // The session steps' completions.
 #define SBX_NETWORK_FINISH(name, function)        \
-  extern "C" REX_FUNC(name) {                     \
+  extern "C" GUEST_FUNC(name) {                   \
     SBX_NETWORK_FALLBACK(name)                    \
     net::function(g, At<NetSession>(ctx.r3.u32)); \
   }
@@ -3837,80 +3878,84 @@ SBX_NETWORK_FINISH(sub_8214D7D0, PollSession)
 #undef SBX_NETWORK_FINISH
 
 // SignIn::SetUp
-extern "C" REX_FUNC(sub_8214D830) {
+extern "C" GUEST_FUNC(sub_8214D830) {
   SBX_NETWORK_FALLBACK(sub_8214D830)
   net::SetUpSignIn(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
 }
 
 // Network::CheckPrivilege
-extern "C" REX_FUNC(sub_8214DC90) {
+extern "C" GUEST_FUNC(sub_8214DC90) {
   SBX_NETWORK_FALLBACK(sub_8214DC90)
   ctx.r3.u64 = net::CheckPrivilege(g, ctx.r3.u32, ctx.r4.u32) ? 1 : 0;
 }
 
-// NetworkManager::NetworkManager
-extern "C" REX_FUNC(sub_8214DCD0) {
+// NetworkManager::NetworkManager: nine words cleared.
+void game::network::ConstructNetworkManager(NetworkManager* manager) {
+  *manager = NetworkManager{};
+}
+
+extern "C" GUEST_FUNC(sub_8214DCD0) {
   SBX_NETWORK_FALLBACK(sub_8214DCD0)
-  *At<net::NetworkManager>(ctx.r3.u32) = net::NetworkManager{};
+  net::ConstructNetworkManager(At<game::NetworkManager>(ctx.r3.u32));
 }
 
 // VoiceChat::Shutdown
-extern "C" REX_FUNC(sub_8214DD00) {
+extern "C" GUEST_FUNC(sub_8214DD00) {
   SBX_NETWORK_FALLBACK(sub_8214DD00)
   net::ShutDownVoice(g, At<VoiceChat>(ctx.r3.u32));
 }
 
 // Network::SetUpVoice
-extern "C" REX_FUNC(sub_8214DD58) {
+extern "C" GUEST_FUNC(sub_8214DD58) {
   SBX_NETWORK_FALLBACK(sub_8214DD58)
   net::SetUpVoice(g, At<VoiceChat>(ctx.r3.u32), At<game::LocalPlayers>(ctx.r4.u32));
 }
 
 // VoiceChat::UpdateUsers
-extern "C" REX_FUNC(sub_8214DE80) {
+extern "C" GUEST_FUNC(sub_8214DE80) {
   SBX_NETWORK_FALLBACK(sub_8214DE80)
   net::UpdateVoiceUsers(g, At<VoiceChat>(ctx.r3.u32));
 }
 
 // VoiceChat::CopyRegistered
-extern "C" REX_FUNC(sub_8214DF80) {
+extern "C" GUEST_FUNC(sub_8214DF80) {
   SBX_NETWORK_FALLBACK(sub_8214DF80)
   net::CopyRegistered(At<VoiceChat>(ctx.r3.u32), At<uint8_t>(ctx.r4.u32));
 }
 
 // VoiceChat::AddTalkers
-extern "C" REX_FUNC(sub_8214DFA8) {
+extern "C" GUEST_FUNC(sub_8214DFA8) {
   SBX_NETWORK_FALLBACK(sub_8214DFA8)
   net::AddTalkers(g, At<VoiceChat>(ctx.r3.u32), At<NetPeer>(ctx.r4.u32));
 }
 
 // VoiceChat::RemoveTalkers
-extern "C" REX_FUNC(sub_8214E090) {
+extern "C" GUEST_FUNC(sub_8214E090) {
   SBX_NETWORK_FALLBACK(sub_8214E090)
   net::RemoveTalkers(g, At<VoiceChat>(ctx.r3.u32), At<NetPeer>(ctx.r4.u32));
 }
 
 // VoiceChat::HasData
-extern "C" REX_FUNC(sub_8214E0E8) {
+extern "C" GUEST_FUNC(sub_8214E0E8) {
   SBX_NETWORK_FALLBACK(sub_8214E0E8)
   ctx.r3.u64 = net::VoiceHasData(g, At<VoiceChat>(ctx.r3.u32)) ? 1 : 0;
 }
 
 // VoiceChat::TakeData
-extern "C" REX_FUNC(sub_8214E1D8) {
+extern "C" GUEST_FUNC(sub_8214E1D8) {
   SBX_NETWORK_FALLBACK(sub_8214E1D8)
   ctx.r3.u64 = net::TakeVoiceData(g, At<VoiceChat>(ctx.r3.u32), At<uint8_t>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // VoiceChat::SubmitData
-extern "C" REX_FUNC(sub_8214E2B0) {
+extern "C" GUEST_FUNC(sub_8214E2B0) {
   SBX_NETWORK_FALLBACK(sub_8214E2B0)
   net::SubmitVoice(g, At<VoiceChat>(ctx.r3.u32), At<uint8_t>(ctx.r4.u32), ctx.r5.u32,
                    At<NetPeer>(ctx.r6.u32));
 }
 
 // IdSet::Find: r3 the result.
-extern "C" REX_FUNC(sub_8214E338) {
+extern "C" GUEST_FUNC(sub_8214E338) {
   SBX_NETWORK_FALLBACK(sub_8214E338)
   const uint32_t out = ctx.r3.u32;
   Store(out, net::Find(At<IdSet>(ctx.r4.u32), Key(ctx.r5.u32)));
@@ -3918,48 +3963,40 @@ extern "C" REX_FUNC(sub_8214E338) {
 }
 
 // VoiceChat::IsMuted
-extern "C" REX_FUNC(sub_8214E3D8) {
+extern "C" GUEST_FUNC(sub_8214E3D8) {
   SBX_NETWORK_FALLBACK(sub_8214E3D8)
   ctx.r3.u64 = net::IsMuted(At<game::LocalPlayers>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u64) ? 1 : 0;
 }
 
 // VoiceChat::BuildMuteList
-extern "C" REX_FUNC(sub_8214E468) {
+extern "C" GUEST_FUNC(sub_8214E468) {
   SBX_NETWORK_FALLBACK(sub_8214E468)
   net::BuildMuteList(g, At<VoiceChat>(ctx.r3.u32), At<game::MuteListPayload>(ctx.r4.u32));
 }
 
 // VoiceChat::UpdatePriority
-extern "C" REX_FUNC(sub_8214E5E8) {
+extern "C" GUEST_FUNC(sub_8214E5E8) {
   SBX_NETWORK_FALLBACK(sub_8214E5E8)
   net::UpdatePriority(g, At<VoiceChat>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u64);
 }
 
-// NetState::Set's original's work, for online/sockets.cpp's wrapper: r3 the
-// new state.
-void hooks::NativeNetwork_SetState(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_82149B80(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  net::ChangeNetState(g, ctx.r3.s32);
-}
+// NetState::Set's original's work, for online/sockets.cpp's wrapper.
+void game::network::ApplyNetState(Guest& g, int32_t state) { net::ChangeNetState(g, state); }
 
 // Network::SearchSessions
-extern "C" REX_FUNC(sub_82147550) {
+extern "C" GUEST_FUNC(sub_82147550) {
   SBX_NETWORK_FALLBACK(sub_82147550)
   net::SearchSessions(g);
 }
 
 // PeerList::Clear: r3 the list.
-extern "C" REX_FUNC(sub_82149B18) {
+extern "C" GUEST_FUNC(sub_82149B18) {
   SBX_NETWORK_FALLBACK(sub_82149B18)
   net::ClearPeers(g, At<PeerList>(ctx.r3.u32));
 }
 
 // VoiceChat::UnregisterAll: r3 the voice chat.
-extern "C" REX_FUNC(sub_8214DE00) {
+extern "C" GUEST_FUNC(sub_8214DE00) {
   SBX_NETWORK_FALLBACK(sub_8214DE00)
   net::UnregisterRemoteTalkers(g, At<VoiceChat>(ctx.r3.u32));
 }

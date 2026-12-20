@@ -1,4 +1,4 @@
-// The car scene's part draws (--native_part_draws): Model::Draw and
+// The car scene's part draws: Model::Draw and
 // CarPart::Draw, and the point tables' draws: the body's parts, the cockpit,
 // the interior and the light kits (neon, LEDs and spots, with their blink
 // and chase levels).
@@ -20,11 +20,16 @@
 // runtime's cos.
 
 #include "game/part_draws.h"
+#include "game/command_list.h"
+#include "game/model.h"
 
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/accessories.h"
+#include "game/c_runtime.h"
+#include "game/car_models.h"
 #include "game/course_scenery.h"
+#include "game/lights.h"
 #include "game/load_poll.h"
 #include "game/material_passes.h"
 #include "game/race_camera.h"
@@ -34,18 +39,23 @@
 #include "game/scene_models.h"
 #include "game/matrix_math.h"
 #include "game/physics.h"
+#include "game/scene_points.h"
+#include "game/second_set.h"
+#include "game/table_refs.h"
 #include "game/track_zones.h"
 #include "game/vector_ops.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
-#include "hooks/native_calls.h"
+#include "game/wheel_setups.h"
+#include "hooks/parking_area_wheels.h"
+#include "renderer/buffers.h"
+#include "subtick/car_transforms.h"
+#include "subtick/per_frame_logic.h"
 #include "subtick/tick_tags.h"
 
 #include <cmath>
 #include <initializer_list>
 
-SBX_SETTING_BOOL(native_part_draws, true, "Overrides", "Scene",
-                 "Car part draws and light kits.");
 
 namespace {
 
@@ -67,7 +77,6 @@ using guest::Guest;
 using guest::f32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_part_draws); }
 
 constexpr uint32_t kCommandList = 0x8296DD78;  // Holds the scene's command list.
 constexpr uint32_t kRenderQueue = 0x8296DD7C;  // Holds the render queue.
@@ -92,7 +101,7 @@ bool HasFlag(const SceneModelBlock* block, uint64_t flag) {
   return (uint64_t(block->draw_flags) & flag) != 0;
 }
 
-uint32_t CommandList() { return *At<u32_be>(kCommandList); }
+uint32_t Commands() { return *At<u32_be>(kCommandList); }
 
 void Submit(Guest& g, CommandChunkHeader* entry, uint32_t key, float depth) {
   g.ctx.f1.f64 = double(depth);
@@ -133,18 +142,19 @@ void ModelDraw(Guest& g, Model* model, Matrix* view_projection, Matrix* world, u
     return;
   }
   // Model::IsShapeVisible
-  if ((g.Call(sub_8257AAE0, model, view_projection, world, shape) & 0xFF) == 0) {
+  if ((ModelIsShapeVisible(g, model, view_projection, world, shape) & 0xFF) == 0) {
     return;
   }
-  g.Call(sub_82572568, CommandList());  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(Commands()));  // CommandList::OpenChunk
   CommandChunkHeader* entries[2];
-  entries[0] = At<CommandChunkHeader>(g.Call(sub_82572638, CommandList(), 3u));  // AllocateSlots
-  entries[1] = At<CommandChunkHeader>(g.Call(sub_82572638, CommandList(), 3u));
-  g.Call(sub_825725E8, CommandList());  // CommandList::CloseChunk
+  entries[0] = At<CommandChunkHeader>(game::CommandListTake(g, At<game::CommandList>(Commands()), 3u));  // AllocateSlots
+  entries[1] = At<CommandChunkHeader>(game::CommandListTake(g, At<game::CommandList>(Commands()), 3u));
+  game::CommandListCloseChunk(At<game::CommandList>(Commands()));  // CommandList::CloseChunk
   uint32_t object;
   {
     guest::ReturnAddress from(g, kModelDrawRecordReturn);
-    object = g.Call(sub_8257ACD0, model, view_projection, world);  // Recorder::RecordObject
+    object = subtick::RecordObject(g, AddressOf(model), AddressOf(view_projection),
+                                   AddressOf(world));  // Recorder::RecordObject
   }
   const uint32_t lights = RecordSceneLights(g);
   auto depth = [object] {
@@ -161,15 +171,16 @@ void ModelDraw(Guest& g, Model* model, Matrix* view_projection, Matrix* world, u
     entry[1].kind = CommandChunkHeader::kConstants;
     entry[1].link = lights;
     entry[2].kind = CommandChunkHeader::kDraw;
-    entry[2].link = g.Call(sub_820CEA60, model, shape, group, 1u);  // Model::RecordMaterials
+    entry[2].link = game::ModelRecordMaterials(g, reinterpret_cast<game::PartModel*>(model), shape, group,
+                                               1u);  // Model::RecordMaterials (the model is the part's first)
     Submit(g, entry, keys[group], depth());
   }
   if (depth_pass == 0) {
     return;
   }
-  g.Call(sub_82572568, CommandList());  // CommandList::OpenChunk
-  CommandChunkHeader* entry = At<CommandChunkHeader>(g.Call(sub_82572638, CommandList(), 2u));
-  g.Call(sub_825725E8, CommandList());  // CommandList::CloseChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(Commands()));  // CommandList::OpenChunk
+  CommandChunkHeader* entry = At<CommandChunkHeader>(game::CommandListTake(g, At<game::CommandList>(Commands()), 2u));
+  game::CommandListCloseChunk(At<game::CommandList>(Commands()));  // CommandList::CloseChunk
   if (MaterialCount(model, shape, 0) == 0) {
     return;
   }
@@ -421,7 +432,7 @@ void DrawGroup(Guest& g, LightGroup* group, int which, int64_t time, SceneModelB
   // memcpy (wrapped): the copy at the original's place for each kind.
   auto copy = [&](uint32_t offset) {
     Matrix* local = At<Matrix>(frame.Local(offset));
-    g.Call(sub_8258CB90, local, view_projection, uint32_t(sizeof(Matrix)));
+    renderer::Memcpy(g, AddressOf(local), AddressOf(view_projection), uint32_t(sizeof(Matrix)));
     return local;
   };
   if (pattern == 1) {
@@ -805,7 +816,9 @@ void InteriorDrawDigitalSpeed(Guest& g, game::InteriorDials* dials, SceneModelBl
 void InteriorDrawReadouts(Guest& g, game::InteriorDials* dials, SceneModelBlock* block,
                           CameraPass* pass) {
   if (dials->group.records[0].unknown_4 != 0) {
-    g.Call(sub_820E3EB0, dials, block, pass);  // InteriorDials::DrawNeedles (wrapped)
+    subtick::PerFrameLogic_DrawDialNeedles(
+        g, AddressOf(dials), AddressOf(block),
+        AddressOf(pass));  // InteriorDials::DrawNeedles (wrapped)
   }
   if (dials->group.records[9].unknown_4 != 0) {
     InteriorDrawDigitalSpeed(g, dials, block, pass);
@@ -912,13 +925,11 @@ void CarLightingGather(Guest& g, CarLighting* lighting, const Matrix* world, uin
 
   vu::ScalarFloats(g);
   g.ctx.f1.f64 = double(scene_lighting.cone_240.angle * 0.7f);
-  g.Call(sub_8258E218);  // cos
-  g.ctx.f3.f64 = double(float(g.ctx.f1.f64));
-  g.ctx.f1.f64 = double(kAmbient);
-  g.ctx.f2.f64 = double(10000.0f);
-  g.ctx.r9.u64 = AddressOf(&t->up);
-  const uint32_t found = g.Call(sub_820F3FF8, *At<u32_be>(kLightSets), t->lights, &t->position,
-                                10);  // Lights::FindNearest
+  g.ctx.f1.f64 = crt::Cos(g, g.ctx.f1.f64);  // cos
+  const double least_dot = double(float(g.ctx.f1.f64));
+  const uint32_t found = uint32_t(game::LightsFindNearest(  // Lights::FindNearest
+      g, At<game::LightSetOwner>(*At<u32_be>(kLightSets)), At<game::FoundLight>(AddressOf(t->lights)),
+      &t->position, 10, &t->up, double(kAmbient), double(10000.0f), least_dot));
   float weights[3] = {0.0f, 0.0f, 0.0f};
   for (uint32_t k = 0; k < found; k++) {
     // Element: the count is FindNearest's, at most the 10 asked for.
@@ -932,7 +943,7 @@ void CarLightingGather(Guest& g, CarLighting* lighting, const Matrix* world, uin
     g.ctx.f1.f64 = double(float(Scene()->lighting.cone_240.angle));
     vu::VectorFloats(g);
     v4::Store(t->direction, v4::Normalize(v4::Load(t->direction)));
-    g.Call(sub_8258E218);  // cos
+    g.ctx.f1.f64 = crt::Cos(g, g.ctx.f1.f64);  // cos
     vu::ScalarFloats(g);
     const float above = float(g.ctx.f1.f64);
     if (projected != 0 && !(float(t->direction.y) <= above)) {
@@ -1032,7 +1043,7 @@ void DrawWithShadow(Guest& g, PointRecord* record, CameraPass* pass, Matrix* wor
   }
   Matrix* product = At<Matrix>(frame.Local(80));
   Matrix* view_projection = At<Matrix>(frame.Local(144));
-  g.Call(sub_8258CB90, view_projection, &shadow->view_projection, 64);  // memcpy
+  renderer::Memcpy(g, AddressOf(view_projection), AddressOf(&shadow->view_projection), 64);  // memcpy
   MatrixMultiply(g, product, &scene->shadow_view, view_projection);
   MatrixCopy(g, view_projection, product);
   u32_be* depth_key = At<u32_be>(kDepthKey);
@@ -1174,7 +1185,8 @@ void InteriorDrawRace(Guest& g, SceneInterior* interior, SceneModelBlock* block)
   InteriorDrawDialFaces(g, &points->dials, block, pass);
   MetersDrawFaces(g, &points->meters, block, pass);
   InteriorDrawReadouts(g, &points->dials, block, pass);
-  g.Call(sub_820E4178, &points->meters, block, pass);  // InteriorMeters::DrawNeedles
+  subtick::PerFrameLogic_DrawMeterNeedles(g, AddressOf(&points->meters), AddressOf(block),
+                                          AddressOf(pass));  // InteriorMeters::DrawNeedles
   if (interior->cockpit_points == 0) {
     DrawSteeringWheel(g, points, block, pass);
   }
@@ -1247,8 +1259,8 @@ void Pivot(Guest& g, StackFrame& frame, PointRecord& record, Matrix* turn, uint3
   game::MatrixMultiply(g, turned_matrix, turned_matrix, turn);
   Matrix* hinge = At<Matrix>(frame.Local(hinge_at));
   Matrix* pivot = At<Matrix>(frame.Local(pivot_at));
-  g.Call(sub_8258CB90, hinge, HingeMatrix(record), 64);  // memcpy
-  g.Call(sub_8258CB90, pivot, PivotMatrix(record), 64);  // memcpy
+  renderer::Memcpy(g, AddressOf(hinge), AddressOf(HingeMatrix(record)), 64);  // memcpy
+  renderer::Memcpy(g, AddressOf(pivot), AddressOf(PivotMatrix(record)), 64);  // memcpy
   Matrix* product = At<Matrix>(frame.Local(product_at));
   game::MatrixMultiply(g, product, pivot, turned_matrix);
   game::MatrixMultiply(g, out, product, hinge);
@@ -1313,8 +1325,8 @@ void DoorDrawOpened(Guest& g, DoorPoints* door, SceneModelBlock* block, CameraPa
     game::MatrixMultiply(g, turned, turned, turn);
     Matrix* hinge = At<Matrix>(frame.Local(528));
     Matrix* pivot = At<Matrix>(frame.Local(144));
-    g.Call(sub_8258CB90, hinge, HingeMatrix(door->records[1]), 64);  // memcpy
-    g.Call(sub_8258CB90, pivot, PivotMatrix(door->records[1]), 64);  // memcpy
+    renderer::Memcpy(g, AddressOf(hinge), AddressOf(HingeMatrix(door->records[1])), 64);  // memcpy
+    renderer::Memcpy(g, AddressOf(pivot), AddressOf(PivotMatrix(door->records[1])), 64);  // memcpy
     Matrix* product = At<Matrix>(frame.Local(336));
     game::MatrixMultiply(g, product, pivot, turned);
     opened = At<Matrix>(frame.Local(208));
@@ -1471,7 +1483,7 @@ bool LampProjection(Guest& g, CameraPass* camera, Matrix* lamp, Matrix* scale,
   game::MatrixInverse(g, inverse_view, &camera->view);
   game::MatrixMultiply(g, projection, inverse_view, look);
   *identity = Identity();
-  g.Call(sub_8258CB90, scale, identity, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(scale), AddressOf(identity), 64u);  // memcpy
   vu::ScalarFloats(g);
   const float scaled = size * facing;
   scale->forward.z = facing;
@@ -1530,7 +1542,7 @@ void SetGlowColor(Guest& g, StackFrame& frame, const GlowLayout& layout, Model* 
   args->shared_pair = -1;
   args->category = -1;
   args->guard = -1;
-  g.Call(sub_8258CB90, args->stack_tail, frame.Local(304), 32u);  // memcpy
+  renderer::Memcpy(g, AddressOf(args->stack_tail), frame.Local(304), 32u);  // memcpy
   const auto* flags = At<guest::be<uint64_t>>(frame.Local(layout.flags_at));
   const auto* color = At<guest::be<uint64_t>>(frame.Local(kColorAt));
   const uint64_t words[7] = {flags[0], flags[1], flags[2], color[0], color[1], color[2], color[3]};
@@ -1561,7 +1573,7 @@ void DrawGlow(Guest& g, StackFrame& frame, const GlowLayout& layout, PointRecord
   game::MatrixCopy(g, world, Transform(block));
   *vector(layout.zero_at) = Vector{0.0f, 0.0f, 0.0f, 1.0f};
   world->position = *vector(layout.zero_at);
-  g.Call(sub_8258CB90, matrix(kProjectorWorldAt), world, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(matrix(kProjectorWorldAt)), AddressOf(world), 64u);  // memcpy
   if (!game::LampProjection(g, pass, matrix(kProjectorWorldAt), scale, matrix(kProjectionAt),
                             &move->position, layout.headlights)) {
     return;
@@ -1782,7 +1794,7 @@ void PartsDrawShadows(Guest& g, PointRecord* shadows, SceneModelBlock* block) {
   }
   Model* model = &At<PartModel>(shadows[0].unknown_4)->model;
   Matrix* world = matrix(80);
-  g.Call(sub_8258CB90, world, Transform(block), 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(world), AddressOf(Transform(block)), 64u);  // memcpy
   // The scene's pass and key words from +5024 (the current pass) on.
   auto words = [scene](uint32_t i) -> uint32_t {
     return *guest::Element<u32_be>(AddressOf(&scene->current_pass), i);
@@ -1810,7 +1822,7 @@ void PartsDrawShadows(Guest& g, PointRecord* shadows, SceneModelBlock* block) {
   CameraPass* ground = ScenePass(words(1));
   if (IsPass(ground) && (options & 0x4u) != 0) {
     Matrix* view_projection = matrix(976);
-    g.Call(sub_8258CB90, view_projection, &ground->view_projection, 64u);  // memcpy
+    renderer::Memcpy(g, AddressOf(view_projection), AddressOf(&ground->view_projection), 64u);  // memcpy
     scene->saved_depth_key = uint32_t(*depth_key);
     Matrix* const worlds[4] = {world, world, world, world};
     with_key(words(8), [&] { draw(view_projection, worlds); });
@@ -1823,7 +1835,7 @@ void PartsDrawShadows(Guest& g, PointRecord* shadows, SceneModelBlock* block) {
     return;
   }
   Matrix* view_projection = matrix(144);
-  g.Call(sub_8258CB90, view_projection, &body->view_projection, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(view_projection), AddressOf(&body->view_projection), 64u);  // memcpy
   if ((options & 0x10u) != 0) {
     scene->saved_depth_key = saved;
     Matrix* const worlds[4] = {world, world, world, world};
@@ -1893,9 +1905,9 @@ void PartsDrawFrontEnd(Guest& g, PartsPoints* parts, SceneModelBlock* block) {
   draw(parts->side_skirts);
   // The doors' mirrors with the doors' matrices.
   Matrix* door = At<Matrix>(frame.Local(80));
-  g.Call(sub_8258CB90, door, parts->left_door.points, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(door), AddressOf(parts->left_door.points), 64u);  // memcpy
   DrawWithShadow(g, &parts->unknown_23760, pass, door);
-  g.Call(sub_8258CB90, door, parts->right_door.points, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(door), AddressOf(parts->right_door.points), 64u);  // memcpy
   DrawWithShadow(g, &parts->unknown_24000, pass, door);
   PartsDrawRearBumper(g, parts, block, pass);
   DrawWithShadow(g, &parts->rear_spoiler[0], pass, world);
@@ -1994,7 +2006,8 @@ void SceneInteriorDraw(Guest& g, SceneInterior* interior, SceneModelBlock* block
       return;
     }
     if (At<game::Accessory>(accessory)->unknown_1040 != interior->record.unknown_116) {
-      g.Call(sub_820EF3D8, accessory, uint32_t(interior->record.unknown_116), -1);  // Accessory::SetTexture
+      game::AccessorySetTexture(g, guest::At<game::Accessory>(accessory),
+                                uint32_t(interior->record.unknown_116), -1);  // Accessory::SetTexture
     }
   } else if (model_set == 1) {
     InteriorDrawRace(g, interior, block);
@@ -2005,7 +2018,7 @@ void SceneInteriorDraw(Guest& g, SceneInterior* interior, SceneModelBlock* block
     return;
   }
   CameraPass* pass = ScenePass(Scene()->current_pass);
-  g.Call(sub_820EF8F8, accessory, pass);  // Accessory::Draw
+  game::AccessoryDraw(g, guest::At<game::Accessory>(accessory), AddressOf(pass));  // Accessory::Draw
 }
 
 }  // namespace game
@@ -2142,7 +2155,7 @@ void DrawGroundShadow(Guest& g, const WheelFrame& m, CarScene* scene, PointRecor
     return;
   }
   Matrix* view_projection = m(copy_at);
-  g.Call(sub_8258CB90, view_projection, &pass->view_projection, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(view_projection), AddressOf(&pass->view_projection), 64u);  // memcpy
   u32_be* depth_key = At<u32_be>(kDepthKey);
   u32_be* depth_key2 = At<u32_be>(kDepthKey2);
   const uint32_t key = scene->ground_shadow_key;
@@ -2227,25 +2240,25 @@ void TireMorphFor(Guest& g, TirePoints* tire, const WheelsRecord& record) {
   const game::Record12& spec = front ? record.unknown_44 : record.unknown_56;
   int32_t rim;
   if (spec.unknown_0 != -1) {
-    g.ctx.f1.f64 = double(float(spec.unknown_8));
-    g.Call(sub_820E6B18, tire->sizes, int32_t(spec.unknown_0), &spec.unknown_4);  // FillTireSizes
+    game::FillTireSizes(g, tire->sizes, int32_t(spec.unknown_0), &spec.unknown_4,
+                        double(float(spec.unknown_8)));
     rim = spec.unknown_0;
   } else {
     const uint32_t step = front ? record.unknown_68[1] : record.unknown_68[2];
-    constexpr uint32_t kCarWheels = 0x82004490;  // Each car's stock wheels, 44 bytes, its rim first.
-    const uint32_t car = *At<u32_be>(tire->unknown_0[1]);
-    rim = int32_t(uint32_t(*At<i32_be>(kCarWheels + car * 44)) + step);
+    const uint32_t car = *At<u32_be>(tire->unknown_0[1]);  // CarWheels by car number: its rim
+    rim = int32_t(uint32_t(game::tables::kCarWheels[car].rim) + step);
   }
-  g.Call(sub_820E6C00, rim, tire->sizes, tire->unknown_328, &tire->unknown_352[0],
-         &tire->unknown_352[1]);  // TireMorphWeights
+  game::TireMorphWeights(g, rim, tire->sizes, tire->unknown_328, &tire->unknown_352[0],
+                         &tire->unknown_352[1]);
 }
 
 // A mesh morphed for this draw (Morph::SetUp, then Model::MorphShape) with the
 // morph at the frame's `morph_at`.
 void MorphShape(Guest& g, const WheelFrame& m, uint32_t model, int32_t mesh, uint32_t morph_at,
                 uint32_t targets, uint32_t weights, uint32_t count) {
-  g.Call(sub_8257A518, model, m.Local(morph_at), mesh, targets, weights, count);  // Morph::SetUp
-  g.Call(sub_8257AA10, model, m.Local(morph_at), mesh);                          // Model::MorphShape
+  game::MorphSetUp(g, guest::At<game::Model>(model), guest::At<game::Morph>(m.Local(morph_at)), mesh,
+                   At<guest::i32_be>(targets), At<guest::f32_be>(weights), count);  // Morph::SetUp
+  game::ModelMorphShape(g, At<game::Model>(model), At<game::Morph>(m.Local(morph_at)), mesh);                          // Model::MorphShape
 }
 
 // WheelPoints::DrawTireMorphed (sub_820E8F00): the tire morphed toward its
@@ -2676,11 +2689,7 @@ void BrakesDrawMorphed(Guest& g, BrakePoints* brakes, CameraPass* pass, SceneMod
 
 
 #define SBX_PART_DRAWS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!On()) {                        \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 #define R3(Type) At<Type>(ctx.r3.u32)
@@ -2690,7 +2699,7 @@ void BrakesDrawMorphed(Guest& g, BrakePoints* brakes, CameraPass* pass, SceneMod
 
 // Model::Draw: r3 the model, r4 the view-projection, r5 the world matrix, r6
 // the shape, r7 the depth pass.
-extern "C" REX_FUNC(sub_820D02A8) {
+extern "C" GUEST_FUNC(sub_820D02A8) {
   SBX_PART_DRAWS_FALLBACK(sub_820D02A8)
   game::ModelDraw(g, R3(Model), At<Matrix>(ctx.r4.u32), At<Matrix>(ctx.r5.u32), ctx.r6.u32,
                   ctx.r7.u32);
@@ -2698,14 +2707,14 @@ extern "C" REX_FUNC(sub_820D02A8) {
 
 // CarPart::Draw: r3 the record, r4 the view-projection, r5 the world matrix,
 // r6 the depth pass, r7 depth only.
-extern "C" REX_FUNC(sub_820D04B0) {
+extern "C" GUEST_FUNC(sub_820D04B0) {
   SBX_PART_DRAWS_FALLBACK(sub_820D04B0)
   game::CarPartDraw(g, R3(PointRecord), At<Matrix>(ctx.r4.u32), At<Matrix>(ctx.r5.u32),
                     ctx.r6.u32, ctx.r7.u32);
 }
 
 // LightKit::BlinkLevel: r3 the time, f1 the start, f2 the fade, f3 the rate.
-extern "C" REX_FUNC(sub_820DC120) {
+extern "C" GUEST_FUNC(sub_820DC120) {
   SBX_PART_DRAWS_FALLBACK(sub_820DC120)
   ctx.fpscr.disableFlushMode();
   ctx.f1.f64 = double(game::LightKitBlinkLevel(ctx.r3.s64, float(ctx.f1.f64), float(ctx.f2.f64),
@@ -2713,7 +2722,7 @@ extern "C" REX_FUNC(sub_820DC120) {
 }
 
 // LightKit::ChaseLevel: r3 the time, f3 the rate, r7 the count, r8 the light.
-extern "C" REX_FUNC(sub_820DC238) {
+extern "C" GUEST_FUNC(sub_820DC238) {
   SBX_PART_DRAWS_FALLBACK(sub_820DC238)
   ctx.fpscr.disableFlushMode();
   ctx.f1.f64 = double(game::LightKitChaseLevel(ctx.r3.s64, float(ctx.f3.f64), ctx.r7.s32,
@@ -2722,9 +2731,9 @@ extern "C" REX_FUNC(sub_820DC238) {
 
 // The light kits' draws: r3 the group, r4 the time, r5 the pose block, r6 the
 // view-projection.
-#define SBX_LIGHT_DRAW(name, call)                                    \
-  extern "C" REX_FUNC(name) {                                   \
-    SBX_PART_DRAWS_FALLBACK(name)                               \
+#define SBX_LIGHT_DRAW(name, call)                                       \
+  extern "C" GUEST_FUNC(name) {                                          \
+    SBX_PART_DRAWS_FALLBACK(name)                                        \
     ctx.fpscr.disableFlushMode();                                        \
     LightGroup* group = R3(LightGroup);                                  \
     [[maybe_unused]] const int64_t time = ctx.r4.s64;                    \
@@ -2752,10 +2761,10 @@ SBX_LIGHT_DRAW(sub_820DD8C0, DrawGroup(g, group, 2, time, block, view_projection
 
 // The points tables' draws: r3 the records (or their group), r4 the pose
 // block, r5 the camera pass.
-#define SBX_POINTS_DRAW(name, call)     \
-  extern "C" REX_FUNC(name) {     \
+#define SBX_POINTS_DRAW(name, call) \
+  extern "C" GUEST_FUNC(name) {   \
     SBX_PART_DRAWS_FALLBACK(name) \
-    call;                                  \
+    call;                         \
   }
 
 SBX_POINTS_DRAW(sub_820DB538, CockpitDrawFenders(g, R3(PointRecord), BLOCK, PASS))
@@ -2789,15 +2798,15 @@ SBX_POINTS_DRAW(sub_820E4DC0, InteriorDrawReadouts(g, R3(game::InteriorDials), B
 
 // SceneModel::BeamColor, Beam, BeamShape: r3 the vector, r4 the scene model;
 // r3 the vector.
-extern "C" REX_FUNC(sub_820DA700) {
+extern "C" GUEST_FUNC(sub_820DA700) {
   SBX_PART_DRAWS_FALLBACK(sub_820DA700)
   ctx.r3.u64 = AddressOf(game::SceneModelBeamColor(R3(Vector), At<game::SceneModel>(ctx.r4.u32)));
 }
-extern "C" REX_FUNC(sub_820DA790) {
+extern "C" GUEST_FUNC(sub_820DA790) {
   SBX_PART_DRAWS_FALLBACK(sub_820DA790)
   game::SceneModelBeam(R3(Vector), At<game::SceneModel>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_820DA7D8) {
+extern "C" GUEST_FUNC(sub_820DA7D8) {
   SBX_PART_DRAWS_FALLBACK(sub_820DA7D8)
   game::SceneModelBeamShape(R3(Vector), At<game::SceneModel>(ctx.r4.u32));
 }
@@ -2809,7 +2818,7 @@ SBX_POINTS_DRAW(sub_820E2ADC, (void)g)
 SBX_POINTS_DRAW(sub_820D9A08, (void)g)
 
 // CarLighting::Gather: r3 the result, r4 the world matrix, r5 projected.
-extern "C" REX_FUNC(sub_820C8F10) {
+extern "C" GUEST_FUNC(sub_820C8F10) {
   SBX_PART_DRAWS_FALLBACK(sub_820C8F10)
   game::CarLightingGather(g, R3(CarLighting), At<Matrix>(ctx.r4.u32), ctx.r5.u32);
 }
@@ -2842,7 +2851,7 @@ SBX_POINTS_DRAW(sub_820E6410, TrafficDraw(g, R3(TrafficPoints), BLOCK))
 
 // Projector::Matrices: r3 the camera pass, r4 the lamp, r5 the scale, r6 the
 // projection, r7 the point, r9 headlights. r3 1 when it faces the camera.
-extern "C" REX_FUNC(sub_820D1B00) {
+extern "C" GUEST_FUNC(sub_820D1B00) {
   SBX_PART_DRAWS_FALLBACK(sub_820D1B00)
   ctx.r3.u64 = game::LampProjection(g, At<CameraPass>(ctx.r3.u32), At<Matrix>(ctx.r4.u32), At<Matrix>(ctx.r5.u32),
                                     At<Matrix>(ctx.r6.u32), At<Vector>(ctx.r7.u32), ctx.r9.u32) ? 1 : 0;
@@ -2897,15 +2906,8 @@ void LightPointsAdvanceBlinks(Guest& g, game::LightPoints* lights) {
 
 }  // namespace
 
-// LightPoints::AdvanceBlinks: r3 the light points. Called from subtick's
-// wrapper, which skips it on render-only passes.
-void hooks::NativePartDraws_AdvanceBlinks(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820DC5C8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  LightPointsAdvanceBlinks(g, At<game::LightPoints>(ctx.r3.u32));
+void game::LightPointsAdvanceBlinks(Guest& g, LightPoints* lights) {
+  ::LightPointsAdvanceBlinks(g, lights);
 }
 
 // --- The cockpit's needles (wrapped: src/subtick/per_frame_logic.cpp) ---
@@ -3012,8 +3014,10 @@ void DrawNeedle(Guest& g, const guest::StackFrame& frame, uint32_t world_at,
   game::MatrixRotationZ(local(slots.rotation), angle);
   game::MatrixMultiply(g, world, world, local(slots.rotation));
   // memcpy (wrapped): the pivot's matrices onto the frame.
-  g.Call(sub_8258CB90, local(slots.pivot_a), &pivot->points[0], uint32_t(sizeof(Matrix)));
-  g.Call(sub_8258CB90, local(slots.pivot_b), &pivot->points[4], uint32_t(sizeof(Matrix)));
+  renderer::Memcpy(g, AddressOf(local(slots.pivot_a)), AddressOf(&pivot->points[0]),
+                   uint32_t(sizeof(Matrix)));
+  renderer::Memcpy(g, AddressOf(local(slots.pivot_b)), AddressOf(&pivot->points[4]),
+                   uint32_t(sizeof(Matrix)));
   game::MatrixMultiply(g, local(slots.turned), local(slots.pivot_b), world);
   game::MatrixMultiply(g, local(slots.pivoted), local(slots.turned), local(slots.pivot_a));
   game::MatrixCopy(g, world, local(slots.pivoted));
@@ -3109,27 +3113,14 @@ void MetersDrawNeedles(Guest& g, InteriorMeters* meters, SceneModelBlock* block,
 
 }  // namespace
 
-// InteriorDials::DrawNeedles and InteriorMeters::DrawNeedles: r3 the dials or
-// meters, r4 the block, r5 the camera pass. Called from subtick's wrappers,
-// which hold the gauge values steady between ticks.
-void hooks::NativePartDraws_DialNeedles(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820E3EB0(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  InteriorDrawDialNeedles(g, At<InteriorDials>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32),
-                          At<CameraPass>(ctx.r5.u32));
+void game::InteriorDialsDrawNeedles(Guest& g, InteriorDials* dials, SceneModelBlock* block,
+                                    CameraPass* pass) {
+  InteriorDrawDialNeedles(g, dials, block, pass);
 }
 
-void hooks::NativePartDraws_MeterNeedles(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820E4178(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  MetersDrawNeedles(g, At<InteriorMeters>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32),
-                    At<CameraPass>(ctx.r5.u32));
+void game::InteriorMetersDrawNeedles(Guest& g, InteriorMeters* meters, SceneModelBlock* block,
+                                     CameraPass* pass) {
+  MetersDrawNeedles(g, meters, block, pass);
 }
 
 // --- The scene wheels' draw (wrapped: src/hooks/parking_area_wheels.cpp) ---
@@ -3208,15 +3199,8 @@ void SceneWheelsDraw(Guest& g, game::SceneWheels* wheels, SceneModelBlock* block
 
 }  // namespace
 
-// SceneWheels::Draw: r3 the scene wheels, r4 the block. Called from the
-// parking area's wrapper, which may run it as set a.
-void hooks::NativePartDraws_SceneWheelsDraw(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820ECA60(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  SceneWheelsDraw(g, At<game::SceneWheels>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32));
+void game::SceneWheelsDraw(Guest& g, SceneWheels* wheels, SceneModelBlock* block) {
+  ::SceneWheelsDraw(g, wheels, block);
 }
 
 // The needles' and wheels' steps on their own (their callers above are native):
@@ -3224,14 +3208,14 @@ void hooks::NativePartDraws_SceneWheelsDraw(PPCContext& ctx, uint8_t* base) {
 // Dial::TachometerAngles (r3 the marks, r4 the block, r5 the interior record,
 // r6 and r7 the angles' addresses), WheelPoints::Draw and DrawMorphed (r3 the
 // points, r4 the block).
-extern "C" REX_FUNC(sub_820D32D0) {
+extern "C" GUEST_FUNC(sub_820D32D0) {
   SBX_PART_DRAWS_FALLBACK(sub_820D32D0)
   ctx.fpscr.disableFlushMode();
   ctx.f1.f64 = double(DialAngle(At<DialRange>(ctx.r3.u32), ctx.r4.u32,
                                 At<SceneModelBlock>(ctx.r5.u32)));
 }
 
-extern "C" REX_FUNC(sub_820D3388) {
+extern "C" GUEST_FUNC(sub_820D3388) {
   SBX_PART_DRAWS_FALLBACK(sub_820D3388)
   float speed_angle = 0.0f;
   float revs_angle = 0.0f;
@@ -3242,12 +3226,12 @@ extern "C" REX_FUNC(sub_820D3388) {
   *At<f32_be>(ctx.r7.u32) = revs_angle;
 }
 
-extern "C" REX_FUNC(sub_820EC668) {
+extern "C" GUEST_FUNC(sub_820EC668) {
   SBX_PART_DRAWS_FALLBACK(sub_820EC668)
   WheelPointsDraw(g, At<WheelPoints>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820EC7A0) {
+extern "C" GUEST_FUNC(sub_820EC7A0) {
   SBX_PART_DRAWS_FALLBACK(sub_820EC7A0)
   WheelPointsDrawMorphed(g, At<WheelPoints>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32));
 }
@@ -3326,7 +3310,8 @@ bool CarShadowsInView(Guest& g, uint32_t pass, const Vector* position) {
   Matrix* matrix = At<Matrix>(frame.Local(96));
   vu::ScalarFloats(g);
   *viewer = Vector{0.0f, 0.0f, 0.0f, 1.0f};
-  g.Call(sub_8258CB90, matrix, &At<Vehicle>(vehicle)->dynamics.matrix_3312, 64u);  // memcpy
+  renderer::Memcpy(g, AddressOf(matrix), AddressOf(&At<Vehicle>(vehicle)->dynamics.matrix_3312),
+                   64u);  // memcpy
   VectorTransform(g, viewer, matrix, viewer);
   vu::ScalarFloats(g);
   const float height = std::fabs(viewer->y - position->y);
@@ -3394,7 +3379,7 @@ void SceneTrafficDraw(Guest& g, SceneTraffic* traffic, SceneModelBlock* block) {
       CameraPass* ground = ScenePass(words(1));
       if (IsPass(ground) && (scene->draw_options & 0x4u) != 0) {
         Matrix* view_projection = matrix(400);
-        g.Call(sub_8258CB90, view_projection, ViewProjection(ground), 64u);  // memcpy
+        renderer::Memcpy(g, AddressOf(view_projection), AddressOf(ViewProjection(ground)), 64u);  // memcpy
         with_key(words(8), [&] {
           game::ModelDrawShapeDepth(g, model(), view_projection, world, uint32_t(shape), 0, 0, 0);
           game::ModelDrawShapeDepth(g, model(), view_projection, world, uint32_t(shape), 1, 0, 0);
@@ -3405,7 +3390,7 @@ void SceneTrafficDraw(Guest& g, SceneTraffic* traffic, SceneModelBlock* block) {
         continue;
       }
       Matrix* view_projection = matrix(336);
-      g.Call(sub_8258CB90, view_projection, ViewProjection(body), 64u);  // memcpy
+      renderer::Memcpy(g, AddressOf(view_projection), AddressOf(ViewProjection(body)), 64u);  // memcpy
       if ((scene->draw_options & 0x10u) != 0) {
         with_key(words(9), [&] {
           game::ModelDrawShapeDepth(g, model(), view_projection, world, uint32_t(shape), 0, 0, 0);
@@ -3440,7 +3425,7 @@ void SceneLightsDraw(Guest& g, SceneLights* lights, SceneModelBlock* block) {
   StackFrame frame(g.ctx, 976);
   CarScene* scene = Scene();
   SceneModelBlock* pose = At<SceneModelBlock>(frame.Local(208));
-  g.Call(sub_820D9DD0, pose);  // SceneModelBlock::SceneModelBlock
+  game::SceneModelBlockConstruct(pose);  // SceneModelBlock::SceneModelBlock
   Matrix* view_projection = At<Matrix>(frame.Local(144));
   vu::ScalarFloats(g);
   view_projection->right.w = 1.0f;
@@ -3450,7 +3435,7 @@ void SceneLightsDraw(Guest& g, SceneLights* lights, SceneModelBlock* block) {
   if ((scene->draw_options & kLightKitOption) == 0) {
     return;
   }
-  g.Call(sub_8258CB90, pose, block, uint32_t(sizeof(SceneModelBlock)));  // memcpy
+  renderer::Memcpy(g, AddressOf(pose), AddressOf(block), uint32_t(sizeof(SceneModelBlock)));  // memcpy
   if (lights->scene->model_set == 0) {
     game::MatrixCopy(g, view_projection, ViewProjection(At<CameraPass>(game::kCameraPasses)));
     vu::ScalarFloats(g);
@@ -3465,12 +3450,13 @@ void SceneLightsDraw(Guest& g, SceneLights* lights, SceneModelBlock* block) {
     game::MatrixCopy(g, view_projection, ViewProjection(ScenePass(scene->light_kit_pass)));
   }
   if (lights->scene->unknown_5000 == 0) {
-    g.Call(sub_820DC5C8, &lights->points);  // LightPoints::AdvanceBlinks (wrapped)
+    subtick::PerFrameLogic_AdvanceBlinks(
+        g, AddressOf(&lights->points));  // LightPoints::AdvanceBlinks (wrapped)
   }
   FlipGlowPass();
   Matrix* copy = At<Matrix>(frame.Local(80));
   for (int which = 0; which < 3; which++) {
-    g.Call(sub_8258CB90, copy, view_projection, 64u);  // memcpy
+    renderer::Memcpy(g, AddressOf(copy), AddressOf(view_projection), 64u);  // memcpy
     DrawGroup(g, &lights->points.groups[which], which,
               int64_t(lights->points.blink_frames[which + 1]), pose, copy);
   }
@@ -3501,13 +3487,13 @@ void ScenePartsDraw(Guest& g, SceneParts* parts, SceneModelBlock* block) {
 // palettes. False while either is loading.
 bool FinishTrafficModel(Guest& g, SceneModel* model) {
   if (model->traffic_ready == 0) {
-    model->traffic_ready = g.Call(sub_820E5658, model->traffic);  // SceneTraffic::Finish
+    model->traffic_ready = SceneTrafficFinish(g, model->traffic);  // SceneTraffic::Finish
     if (model->traffic_ready != 0) {
       model->wheels->tire_positions = AddressOf(model->traffic->body->tire_positions);
     }
   }
   if (model->wheels_ready == 0) {
-    model->wheels_ready = g.Call(sub_820E6F10, model->wheels);  // SceneWheels::Finish
+    model->wheels_ready = SceneWheelsFinish(g, model->wheels);  // SceneWheels::Finish
   }
   if (model->traffic_ready != 0 && model->wheels_ready != 0) {
     model->ready = 1;
@@ -3516,9 +3502,9 @@ bool FinishTrafficModel(Guest& g, SceneModel* model) {
     return false;
   }
   if (model->wheels_ready != 0) {
-    g.Call(sub_820E84F0, model->wheels);  // SceneWheels::SetUpPoints
+    SceneWheelsSetUpPoints(g, model->wheels);  // SceneWheels::SetUpPoints
   }
-  g.Call(sub_820D9B68, model);  // SceneModel::ApplyPalettes
+  SceneModelApplyPalettes(g, model);  // SceneModel::ApplyPalettes
   return true;
 }
 
@@ -3534,19 +3520,19 @@ bool FinishCarModel(Guest& g, SceneModel* model) {
     model->decals_ready = 1;
   }
   if (model->parts_ready == 0) {
-    model->parts_ready = g.Call(sub_820E2A30, model->parts);  // SceneParts::Finish
+    model->parts_ready = ScenePartsFinish(g, model->parts);  // SceneParts::Finish
   }
   if (model->interior_ready == 0) {
-    model->interior_ready = g.Call(sub_820E3D08, model->interior);  // SceneInterior::Finish
+    model->interior_ready = SceneInteriorFinish(g, model->interior);  // SceneInterior::Finish
   }
   if (model->cockpit_ready == 0) {
-    model->cockpit_ready = g.Call(sub_820DBC68, model->cockpit);  // SceneCockpit::Finish
+    model->cockpit_ready = SceneCockpitFinish(g, model->cockpit);  // SceneCockpit::Finish
   }
   if (model->lights_ready == 0) {
-    model->lights_ready = g.Call(sub_820DD6D8, model->lights);  // SceneLights::Finish
+    model->lights_ready = SceneLightsFinish(g, model->lights);  // SceneLights::Finish
   }
   if (model->wheels_ready == 0) {
-    model->wheels_ready = g.Call(sub_820E6F10, model->wheels);  // SceneWheels::Finish
+    model->wheels_ready = SceneWheelsFinish(g, model->wheels);  // SceneWheels::Finish
   }
   const bool cockpit_needed = model->scene->model_set != 0;
   if (model->car_model_ready != 0 && model->parts_ready != 0 && model->interior_ready != 0 &&
@@ -3557,14 +3543,15 @@ bool FinishCarModel(Guest& g, SceneModel* model) {
   if (model->ready == 0) {
     return false;
   }
-  g.Call(sub_820D9B68, model);  // SceneModel::ApplyPalettes
+  SceneModelApplyPalettes(g, model);  // SceneModel::ApplyPalettes
   if (model->wheels_ready != 0) {
-    g.Call(sub_820E84F0, model->wheels);  // SceneWheels::SetUpPoints
+    SceneWheelsSetUpPoints(g, model->wheels);  // SceneWheels::SetUpPoints
   }
-  g.Call(sub_820D6F88, model->parts->parts);  // CarParts::SetVinylTextures
+  CarPartsSetVinylTextures(g, model->parts->parts);  // CarParts::SetVinylTextures
   game::SceneModelApplyPaint(g, model);
   if (model->ready != 0 && model->record.kind != SceneModel::kTraffic && model->lights != nullptr) {
-    g.Call(sub_820DC838, model->lights, &model->record.pool4);  // SceneLights::ApplyRecord
+    SceneLightsApplyRecord(g, model->lights,
+                           AddressOf(&model->record.pool4));  // SceneLights::ApplyRecord
   }
   game::SceneModelApplyWheelPaint(g, model);
   return true;
@@ -3574,7 +3561,7 @@ bool FinishCarModel(Guest& g, SceneModel* model) {
 // the first go back to their pool, and the new ones get their points, their
 // palette and the wheels' paint.
 void SwapInSecondWheels(Guest& g, SceneModel* model) {
-  model->unknown_5112 = g.Call(sub_820E6F10, model->second_wheels);  // SceneWheels::Finish
+  model->unknown_5112 = SceneWheelsFinish(g, model->second_wheels);  // SceneWheels::Finish
   if (model->unknown_5112 == 0) {
     return;
   }
@@ -3584,8 +3571,8 @@ void SwapInSecondWheels(Guest& g, SceneModel* model) {
   model->unknown_5112 = 0;
   model->second_wheels = nullptr;
   model->wheels = wheels;
-  g.Call(sub_820E84F0, wheels);  // SceneWheels::SetUpPoints
-  g.Call(sub_820D8F68, model->wheels->wheels);  // Wheels::ApplyPalette
+  SceneWheelsSetUpPoints(g, wheels);             // SceneWheels::SetUpPoints
+  WheelsApplyPalette(g, model->wheels->wheels);  // Wheels::ApplyPalette
   game::SceneModelApplyWheelPaint(g, model);
 }
 
@@ -3650,7 +3637,7 @@ void SceneModelDrawUpdate(Guest& g, SceneModel* model) {
       return;
     }
     SceneTrafficDraw(g, model->traffic, block);
-    g.Call(sub_820ECA60, model->wheels, block);  // SceneWheels::Draw (wrapped)
+    hooks::SceneWheelsDraw(g, model->wheels, block);  // SceneWheels::Draw (wrapped)
     return;
   }
   if (model->ready == 0 && !FinishCarModel(g, model)) {
@@ -3666,7 +3653,7 @@ void SceneModelDrawUpdate(Guest& g, SceneModel* model) {
       return;
     }
     if (model->cockpit_ready == 0) {
-      model->cockpit_ready = g.Call(sub_820DBC68, cockpit);  // SceneCockpit::Finish
+      model->cockpit_ready = SceneCockpitFinish(g, cockpit);  // SceneCockpit::Finish
     }
     if (model->cockpit_ready != 0) {
       SceneCockpitDraw(g, model->cockpit, block);
@@ -3691,47 +3678,36 @@ void SceneModelDrawUpdate(Guest& g, SceneModel* model) {
     *At<game::LightCone>(kLightCones + slot) = scene->lighting.cone_176;
     CopyVector(kLightCones2 + slot, cleared->shape);
   }
-  g.Call(sub_820ECA60, model->wheels, block);  // SceneWheels::Draw (wrapped)
+  hooks::SceneWheelsDraw(g, model->wheels, block);  // SceneWheels::Draw (wrapped)
   SceneInteriorDraw(g, model->interior, block);
 }
 
 }  // namespace game
 
-// SceneModel::DrawUpdate: r3 the scene model. Called from subtick's
-// wrapper (src/subtick/per_frame_logic.cpp).
-void hooks::NativePartDraws_DrawUpdate(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820DA930(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  game::SceneModelDrawUpdate(g, At<SceneModel>(ctx.r3.u32));
-}
-
 // sub_820DA820: r3 the car scene's +5024 (its current pass), r4 the car's
 // position.
-extern "C" REX_FUNC(sub_820DA820) {
+extern "C" GUEST_FUNC(sub_820DA820) {
   SBX_PART_DRAWS_FALLBACK(sub_820DA820)
   ctx.r3.u64 = game::CarShadowsInView(g, *At<u32_be>(ctx.r3.u32), At<Vector>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // The car's draws: r3 the object, r4 the pose block.
-extern "C" REX_FUNC(sub_820E6630) {
+extern "C" GUEST_FUNC(sub_820E6630) {
   SBX_PART_DRAWS_FALLBACK(sub_820E6630)
   SceneTrafficDraw(g, At<SceneTraffic>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820DDAD0) {
+extern "C" GUEST_FUNC(sub_820DDAD0) {
   SBX_PART_DRAWS_FALLBACK(sub_820DDAD0)
   SceneLightsDraw(g, At<SceneLights>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820DC108) {
+extern "C" GUEST_FUNC(sub_820DC108) {
   SBX_PART_DRAWS_FALLBACK(sub_820DC108)
   SceneCockpitDraw(g, At<SceneCockpit>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_820E2AB0) {
+extern "C" GUEST_FUNC(sub_820E2AB0) {
   SBX_PART_DRAWS_FALLBACK(sub_820E2AB0)
   ScenePartsDraw(g, At<SceneParts>(ctx.r3.u32), At<SceneModelBlock>(ctx.r4.u32));
 }

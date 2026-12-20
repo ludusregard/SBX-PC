@@ -1,4 +1,4 @@
-// SBX's kernel sync (--sbx_kernel_sync): critical sections, events and
+// SBX's kernel sync: critical sections, events and
 // semaphores in guest memory, spin locks, the interrupt level, waits on those
 // and delays.
 //
@@ -9,16 +9,10 @@
 // condition for every waitable object, so a wait on several is decided at
 // once.
 //
-// What stays ReXGlue's in this group: every wait or call by handle on
-// anything but SBX's threads (NtWaitForSingleObjectEx and the Nt*Event calls:
-// ReXGlue's XAM and file calls complete requests by setting events through
-// its handle table), waits on ReXGlue's own thread objects, and alertable
-// waits and delays on threads ReXGlue made (queued calls are its per-thread
-// queue there). With --sbx_kernel_threads on, SBX's thread objects are
-// waitable here too (signalled when the thread ends), and alertable waits and
-// delays on SBX's threads run their queued calls (threads.h). With
-// --sbx_kernel_handles on, the events and timers the game makes by handle
-// are SBX's (handles.h) and waited on here.
+// SBX's thread objects are waitable here too (signalled when the thread
+// ends), and alertable waits and delays on SBX's threads run their queued
+// calls (threads.h). The events and timers the game makes by handle are SBX's
+// (handles.h) and waited on here.
 
 #pragma once
 
@@ -26,6 +20,10 @@
 
 #include <cstdint>
 #include <mutex>
+
+namespace game {
+struct ProcessorBlock;
+}  // namespace game
 
 namespace guest::kernel {
 
@@ -36,8 +34,11 @@ std::mutex& DispatchLock();
 // lock, or a call was queued for a waiting thread.
 void WakeWaiters();
 
-// The answers for the guest objects at these addresses. `ctx` is the calling
-// thread's (its processor block is in r13).
+// The answers for the guest objects at these addresses. `processor` is the
+// calling thread's processor block (its r13).
+
+// The interrupt level spin locks raise to.
+constexpr uint8_t kDispatchLevel = 2;
 
 // KeWaitForSingleObject / KeWaitForMultipleObjects on SBX's objects:
 // STATUS_WAIT_0 + the index satisfied (0 for all), or STATUS_TIMEOUT.
@@ -47,17 +48,21 @@ void WakeWaiters();
 uint32_t WaitForObjects(const uint32_t* objects, uint32_t count, bool wait_any,
                         const int64_t* timeout, bool alertable = false);
 // Whether an import's alertable wait on SBX's objects is alertable: on SBX's
-// threads; on ReXGlue's the first is logged and the wait isn't (ReXGlue's
-// queued calls are its own).
+// threads; on any other the first is logged and the wait isn't (it has no
+// queued calls).
 bool AlertableWait(const char* import, uint32_t alertable);
-// Before ReXGlue's wait on one of its own objects (`alertable` the import's
-// register): on SBX's threads ReXGlue can't run the queued calls, so those
-// already queued run now (true: the answer is STATUS_USER_APC) or the wait
-// goes to ReXGlue unalertable (the first is logged).
-bool PrepareSdkWait(PPCRegister& alertable, const char* import);
 // Whether the object is one SBX's waits serve (an event, a semaphore, one of
-// SBX's threads, or with --sbx_kernel_handles a timer).
+// SBX's threads, or a timer).
 bool IsSyncObject(uint32_t object);
+
+// The imports' waits: KeWaitForSingleObject on one object, and
+// KeWaitForMultipleObjects on the `count` objects listed at `objects` (any
+// or all); the timeout at `timeout_address` (0 for none). An object SBX
+// doesn't serve stops the game; `caller` is the return address for that log.
+uint32_t WaitForObject(uint32_t object, uint32_t alertable, uint32_t timeout_address,
+                       uint32_t caller);
+uint32_t WaitForObjectList(uint32_t count, uint32_t objects, bool wait_any, uint32_t alertable,
+                           uint32_t timeout_address, uint32_t caller);
 
 // KeSetEvent, KeResetEvent: 1, as ReXGlue's kernel gives (the console gives
 // the previous state; no caller reads it).
@@ -71,24 +76,32 @@ void InitializeSemaphore(uint32_t semaphore, int32_t count, int32_t limit);
 uint32_t ReleaseSemaphore(uint32_t semaphore, int32_t adjustment, uint32_t caller = 0);
 
 // KeRaiseIrqlToDpcLevel / KfLowerIrql: the previous level.
-uint8_t RaiseInterruptLevel(const PPCContext& ctx, uint8_t level);
-void LowerInterruptLevel(const PPCContext& ctx, uint8_t level);
+uint8_t RaiseInterruptLevel(game::ProcessorBlock* processor, uint8_t level);
+void LowerInterruptLevel(game::ProcessorBlock* processor, uint8_t level);
 
 // Spin locks: the word holds the owner's processor block address, 0 when free.
-void AcquireSpinLock(const PPCContext& ctx, uint32_t lock);
-bool TryToAcquireSpinLock(const PPCContext& ctx, uint32_t lock);
+void AcquireSpinLock(game::ProcessorBlock* processor, uint32_t lock);
+bool TryToAcquireSpinLock(game::ProcessorBlock* processor, uint32_t lock);
 void ReleaseSpinLock(uint32_t lock);
+// KfAcquireSpinLock: raises to the dispatch level and takes the lock; the
+// previous level. KfReleaseSpinLock: frees it and goes back to that level.
+uint8_t AcquireSpinLockAtDispatchLevel(game::ProcessorBlock* processor, uint32_t lock);
+void ReleaseSpinLockToLevel(game::ProcessorBlock* processor, uint32_t lock,
+                            uint32_t previous_level);
 
 // RtlInitializeCriticalSection, RtlEnterCriticalSection,
 // RtlTryEnterCriticalSection, RtlLeaveCriticalSection.
 void InitializeCriticalSection(uint32_t section);
-void EnterCriticalSection(const PPCContext& ctx, uint32_t section);
-bool TryToEnterCriticalSection(const PPCContext& ctx, uint32_t section);
-void LeaveCriticalSection(const PPCContext& ctx, uint32_t section);
+void EnterCriticalSection(game::ProcessorBlock* processor, uint32_t section);
+bool TryToEnterCriticalSection(game::ProcessorBlock* processor, uint32_t section);
+void LeaveCriticalSection(uint32_t section);
 
 // KeDelayExecutionThread: STATUS_SUCCESS after the interval (100 ns steps,
 // negative relative); 0 gives the processor up once. Alertable (only on one
 // of SBX's threads): STATUS_USER_APC as soon as its queued calls have run.
 uint32_t Delay(int64_t interval, bool alertable = false);
+// The import: the interval at `interval_address`; an alertable delay from a
+// thread SBX didn't make stops the game (`caller` for the log).
+uint32_t DelayThread(uint32_t alertable, uint32_t interval_address, uint32_t caller);
 
 }  // namespace guest::kernel

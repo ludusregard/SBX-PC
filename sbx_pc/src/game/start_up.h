@@ -40,6 +40,8 @@ uint32_t RunSystemInitializers(Guest& g);
 uint32_t RunRuntimeInitializers(Guest& g);
 // The command line the kernel hands the title (sub_822953F0).
 uint32_t CommandLine();
+// _cexit (sub_8258FD78): doexit(0, 0, 1), the exit functions then back.
+void CleanUpForExit(Guest& g);
 
 // Calls each function of a guest table of initializers [begin, end): the
 // one SBX has as C++ directly (RunKnownInitializer), the rest by address.
@@ -130,6 +132,39 @@ void GiveStreamBuffer(Guest& g, Stream* stream);
 
 // The unhandled exception filter set before the C++ one, put back at exit.
 constexpr uint32_t kPreviousExceptionFilter = 0x829737A8;
+
+// The runtime's ends (c_runtime_exit.cpp): each logs the reason and its
+// caller (the return address in `g`), then stops the game.
+// doexit (sub_8258FC08), _amsg_exit (sub_8258FB48), the first exit routine
+// (sub_8258FB90), _invoke_watson (sub_82595788).
+[[noreturn]] void Exit(Guest& g, int32_t code);
+[[noreturn]] void RuntimeErrorExit(Guest& g, uint32_t number);
+[[noreturn]] void ExitRoutine(Guest& g, int32_t code);
+[[noreturn]] void InvokeWatson(Guest& g);
+// _CxxThrowException (sub_82592C10) and std::_Throw (sub_8258C158).
+[[noreturn]] void ThrowCxxException(Guest& g, uint32_t object, uint32_t throw_info);
+[[noreturn]] void Throw(Guest& g, uint32_t exception);
+// The file streams' calls the game doesn't use: _lseeki64 (sub_8259C040),
+// _read (sub_8259E1E8), _putwc_nolock (sub_8259D4F0), _flswbuf (sub_8259F2F8).
+[[noreturn]] uint32_t SeekHandle(Guest& g, int32_t handle, uint64_t offset, int32_t origin);
+[[noreturn]] int32_t ReadHandle(Guest& g, int32_t handle, uint32_t buffer, uint32_t count);
+[[noreturn]] uint32_t PutWideChar(Guest& g, uint32_t ch, Stream* stream);
+[[noreturn]] uint32_t FlushWideBuffer(Guest& g, uint32_t ch, Stream* stream);
+// std::_Xlen (sub_8258C1A0) and std::_Xran (sub_8258C2D8): a string too long,
+// a position past its end.
+[[noreturn]] void LengthError(Guest& g);
+[[noreturn]] void RangeError(Guest& g);
+// _write (sub_82596C18) to the standard streams: to the log.
+int32_t Write(Guest& g, int32_t handle, uint32_t buffer, uint32_t count);
+// printf (sub_82591FE0): the arguments' words in the caller's parameter area
+// (its stack + 24), where the stack ones would follow; to the log.
+int32_t PrintFromWords(Guest& g, uint32_t format, const uint64_t* words, int count);
+template <typename Format, typename... Args>
+int32_t Print(Guest& g, Format format, Args... args) {
+  static_assert(sizeof...(Args) <= 7);
+  const uint64_t words[] = {Guest::Word(args)..., 0};
+  return PrintFromWords(g, uint32_t(Guest::Word(format)), words, int(sizeof...(Args)));
+}
 
 }  // namespace crt
 

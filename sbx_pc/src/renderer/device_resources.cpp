@@ -7,15 +7,20 @@
 #include "renderer/device_resources.h"
 
 #include "base/integer_ops.h"
+#include "game/memory.h"
+#include "renderer/buffers.h"
 #include "renderer/device_link.h"
 #include "renderer/device_object.h"
 
 #include "game/c_runtime.h"
 #include "game/shader_objects.h"
 #include "game/threads.h"
+#include "guest/kernel/sync.h"
 
 #include "base/log.h"
 #include "base/settings.h"
+#include "game/app_start_up.h"
+#include "renderer/draw_packets.h"
 
 #include <algorithm>
 #include <atomic>
@@ -25,9 +30,6 @@
 #include <mutex>
 #include <unordered_map>
 #include <format>
-
-
-SBX_SETTING_DECLARE(bool, device_compare);  // renderer/device.cpp
 
 namespace renderer::device {
 namespace {
@@ -58,13 +60,13 @@ constexpr uint32_t kTileBytes = 5120;
 constexpr uint32_t kDepthFormat = 22, kDepthFloatFormat = 23, kFormat54 = 54;
 
 uint32_t Allocate(Guest& g, uint32_t bytes, uint32_t attributes) {
-  return g.Call(sub_82295118, bytes, attributes);  // XMemAlloc
+  return game::memory::AllocateByAttributes(g, bytes, attributes);  // XMemAlloc
 }
 void Free(Guest& g, uint32_t block, uint32_t attributes) {
-  g.Call(sub_822951B0, block, attributes);  // XMemFree
+  game::memory::FreeByAttributes(g, block, attributes);  // XMemFree
 }
 void CopyGuest(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) {
-  g.Call(sub_8258CB90, to, from, bytes);  // memcpy (wrapped: the buffer mirror's writes)
+  renderer::Memcpy(g, to, from, bytes);  // memcpy (wrapped: the buffer mirror's writes)
 }
 
 // 1 << amount as the GPU code shifts: 0 from 32 on (the amount's low six
@@ -114,38 +116,7 @@ void Forget(uint32_t object) {
 std::atomic<uint64_t> g_resources_compared{0}, g_resources_differing{0}, g_resource_lines{0};
 constexpr uint64_t kMostLogged = 200;
 
-// Logs the first word of `count` that differs (the device's at `ours`, the
-// library's at `library`, both guest memory or host copies in guest order).
-void CompareWords(const char* what, uint32_t object, const uint8_t* ours, const uint8_t* library,
-                  uint32_t count, const std::string& extra = {}) {
-  g_resources_compared++;
-  for (uint32_t i = 0; i < count; i++) {
-    uint32_t a, b;
-    std::memcpy(&a, ours + 4 * i, 4);
-    std::memcpy(&b, library + 4 * i, 4);
-    if (a != b) {
-      g_resources_differing++;
-      if (g_resource_lines++ < kMostLogged) {
-        SBX_LOG_INFO("renderer: device: {} {:08X} differs at +{}: device {:08X}, library {:08X}{}",
-                     what, object, 4 * i, std::byteswap(a), std::byteswap(b), extra);
-      }
-      return;
-    }
-  }
-  if (!extra.empty()) {
-    g_resources_differing++;
-    if (g_resource_lines++ < kMostLogged) {
-      SBX_LOG_INFO("renderer: device: {} {:08X} differs:{}", what, object, extra);
-    }
-  }
-}
 
-// " name: device X, library Y" when they differ.
-void CompareValue(std::string& extra, const char* name, uint32_t ours, uint32_t library) {
-  if (ours != library) {
-    extra += std::format(" {}: device {:08X}, library {:08X}", name, ours, library);
-  }
-}
 
 }  // namespace
 
@@ -379,9 +350,6 @@ uint32_t CreateTexture(Guest& g, const TextureDescription& description) {
   d.exponent_bias = 0;
   d.pitch_bytes = 0;
   const TextureSizes sizes = SetTextureHeader(header, d);
-  if (CompareOn()) {
-    CompareTextureHeader(g, object, d, sizes, before);
-  }
 
   // Write-combined memory unless the usage asks for cached.
   const uint32_t memory = kTextureMemory | (((d.usage & 4) != 0 ? 2u : 3u) << 28);
@@ -469,9 +437,6 @@ uint32_t FillTextureHeader(Guest& g, const TextureDescription& d,
     Record(placement.header, ResourceKind::kTexture, 13);
   }
   const uint32_t total = base_bytes + sizes.mip_bytes;
-  if (CompareOn()) {
-    CompareFilledTextureHeader(g, d, placement, total, made);
-  }
   return total;
 }
 
@@ -537,7 +502,7 @@ SurfaceSizes SetSurfaceHeader(Guest& g, SurfaceHeader* header, uint32_t width, u
   header->flags = uint32_t(ResourceKind::kSurface);
   header->base_flush = kFlushRangeEmpty;
   SurfaceSizes sizes;
-  sizes.tiles = g.Call(sub_8209AE88, width, height, format,
+  sizes.tiles = game::EdramTiles(width, height, format,
                        multisample);  // Surface::EdramTiles (game/app_start_up.cpp)
   if (depth) {
     // Hi-stencil: a bit per 32x16 block of samples (multisampling doubles
@@ -605,9 +570,6 @@ uint32_t CreateSurface(Guest& g, uint32_t width, uint32_t height, uint32_t forma
   std::memcpy(before, At<SurfaceHeader>(object), sizeof before);
   const SurfaceSizes sizes = SetSurfaceHeader(g, At<SurfaceHeader>(object), width, height, format,
                                               multisample, At<SurfaceParameters>(parameters));
-  if (CompareOn()) {
-    CompareSurfaceHeader(g, object, width, height, format, multisample, parameters, sizes, before);
-  }
   SurfaceHeader* header = At<SurfaceHeader>(object);
   header->flags = header->flags | kFlagMadeByDevice;
   if (parameters == 0) {
@@ -704,7 +666,6 @@ uint32_t Release(Guest& g, ResourceHeader* resource) {
 // --- Destroying resources ---
 
 namespace {
-
 
 // Holds the address of the library's device pointer (set when the image is
 // loaded).
@@ -1214,13 +1175,13 @@ uint32_t Lock(Guest& g, ResourceHeader* resource, uint32_t wait_reason, uint32_t
     DeviceObject* device = At<DeviceObject>(LibraryDeviceAddress());
     const uint32_t start = GpuAddress(address);
     const uint32_t end = start + bytes;
-    const uint32_t thread = g.Call(sub_8259F4D0);  // GetCurrentThreadId
+    const uint32_t thread = game::threads::CurrentThreadId(g);  // GetCurrentThreadId
     if (device->owner_thread != thread) {
       WidenDeferredFlush(guest::AddressOf(&device->deferred_flush_end), start, end);
     } else {
       uint32_t write = device->command_write;
       if (write > device->command_limit) {
-        write = g.Call(sub_8229C8D8, device);  // ends the command segment (renderer/draw_packets.cpp)
+        write = renderer::EndCommandSegment(g, guest::AddressOf(device));  // ends the command segment (renderer/draw_packets.cpp)
       }
       const uint32_t first_page = start & 0xFFFFF000;
       // The coherency registers' size and base, then a wait until the flush
@@ -1349,7 +1310,7 @@ bool AllocateTiles(Guest& g, uint32_t count, u32_be* base_out) {
     if (made == 0) {
       return false;
     }
-    g.Call(__imp__RtlInitializeCriticalSection, made);
+    guest::kernel::InitializeCriticalSection(made);
     TileMemoryMap* fresh = At<TileMemoryMap>(made);
     fresh->free_tiles = kTileMemoryMapTiles;
     fresh->end_marker = kTileMemoryEndMarker;
@@ -1457,15 +1418,6 @@ void MarkTiles(uint32_t map, uint32_t start, uint32_t end, bool used) {
   *word = used ? (*word | ~from_end) : (*word & from_end);
 }
 
-bool FindResource(uint32_t object, ResourceRecord& record) {
-  std::lock_guard lock(g_records_lock);
-  const auto it = g_records.find(object);
-  if (it == g_records.end()) {
-    return false;
-  }
-  record = it->second;
-  return true;
-}
 
 uint32_t ResourceCount() {
   std::lock_guard lock(g_records_lock);
@@ -1474,140 +1426,17 @@ uint32_t ResourceCount() {
 
 // --- Compares ---
 
-bool CompareOn() { return SBX_GET(device_compare); }
-
 void TakeResourceCounts(uint64_t& compared, uint64_t& differing) {
   compared = g_resources_compared.exchange(0);
   differing = g_resources_differing.exchange(0);
 }
 
-void CompareTextureHeader(Guest& g, uint32_t header, const TextureDescription& d,
-                          const TextureSizes& sizes, const uint8_t before[52]) {
-  // TextureHeader::Set on a copy of the header as it was, its stack
-  // arguments and answers in the frame.
-  guest::StackFrame frame(g.ctx, 256);
-  const uint32_t copy = frame.Local(128), base_out = frame.Local(184), mip_out = frame.Local(188);
-  std::memcpy(At<uint8_t>(copy), before, sizeof(TextureHeader));
-  *At<u32_be>(frame.Local(84)) = d.border;
-  *At<u32_be>(frame.Local(92)) = d.exponent_bias;
-  *At<u32_be>(frame.Local(100)) = d.pitch_bytes;
-  *At<u32_be>(frame.Local(108)) = copy;
-  *At<u32_be>(frame.Local(116)) = base_out;
-  *At<u32_be>(frame.Local(124)) = mip_out;
-  // The library's own, with --device_compare only. reach: unused with native_device
-  g.Call(__imp__sub_822A2BF0, d.type, d.width, d.height, d.depth, d.levels, d.usage, d.format,
-         d.packed_mips);
-  std::string extra;
-  CompareValue(extra, "base bytes", sizes.base_bytes, *At<u32_be>(base_out));
-  CompareValue(extra, "mip bytes", sizes.mip_bytes, *At<u32_be>(mip_out));
-  CompareWords("texture header", header, At<uint8_t>(header), At<uint8_t>(copy), 13, extra);
-}
 
-void CompareFilledTextureHeader(Guest& g, const TextureDescription& d,
-                                const TextureHeaderPlacement& placement, uint32_t total,
-                                const uint8_t* header_written) {
-  // XGSetTextureHeaderEx into scratch answers.
-  guest::StackFrame frame(g.ctx, 208);
-  const uint32_t copy = frame.Local(144), base_out = frame.Local(196), mip_out = frame.Local(200);
-  *At<u32_be>(frame.Local(84)) = d.exponent_bias;
-  *At<u32_be>(frame.Local(92)) = placement.base_address;
-  *At<u32_be>(frame.Local(100)) = placement.mip_address;
-  *At<u32_be>(frame.Local(108)) = d.pitch_bytes;
-  *At<u32_be>(frame.Local(116)) = d.type;
-  *At<u32_be>(frame.Local(124)) = copy;
-  *At<u32_be>(frame.Local(132)) = base_out;
-  *At<u32_be>(frame.Local(140)) = mip_out;
-  // The library's own, with --device_compare only.
-  const uint32_t library_total =
-      g.Call(__imp__sub_82354858, d.width, d.height, d.depth, d.levels, d.usage, d.format,  // reach: unused with native_device
-             d.packed_mips, d.border);
-  std::string extra;
-  CompareValue(extra, "total bytes", total, library_total);
-  if (placement.base_bytes_out != 0) {
-    CompareValue(extra, "base bytes", *At<u32_be>(placement.base_bytes_out), *At<u32_be>(base_out));
-  }
-  if (placement.mip_bytes_out != 0) {
-    CompareValue(extra, "mip bytes", *At<u32_be>(placement.mip_bytes_out), *At<u32_be>(mip_out));
-  }
-  CompareWords("texture header (made in place)", placement.header, header_written,
-               At<uint8_t>(copy), 13, extra);
-}
 
-void CompareVertexBufferHeader(Guest& g, uint32_t header, uint32_t length, uint32_t usage,
-                               uint32_t offset) {
-  guest::StackFrame frame(g.ctx, 128);
-  const uint32_t copy = frame.Local(80);
-  // The library's own, with --device_compare only.
-  // reach: unused with native_device
-  g.Call(__imp__sub_823547C8, length, usage, 0u, offset, copy);
-  CompareWords("vertex buffer header", header, At<uint8_t>(header), At<uint8_t>(copy), 8);
-}
 
-void CompareSurfaceHeader(Guest& g, uint32_t header, uint32_t width, uint32_t height,
-                          uint32_t format, uint32_t multisample, uint32_t parameters,
-                          const SurfaceSizes& sizes, const uint8_t before[48]) {
-  guest::StackFrame frame(g.ctx, 144);
-  const uint32_t copy = frame.Local(80), tiles_out = frame.Local(128),
-                 hi_stencil_out = frame.Local(132);
-  std::memcpy(At<uint8_t>(copy), before, sizeof(SurfaceHeader));
-  // The library's own, with --device_compare only. reach: unused with native_device
-  g.Call(__imp__sub_822A2EF8, width, height, format, multisample, parameters, copy, tiles_out,
-         hi_stencil_out);
-  std::string extra;
-  CompareValue(extra, "tiles", sizes.tiles, *At<u32_be>(tiles_out));
-  CompareValue(extra, "hi-stencil tiles", sizes.hi_stencil_tiles, *At<u32_be>(hi_stencil_out));
-  CompareWords("surface header", header, At<uint8_t>(header), At<uint8_t>(copy), 12, extra);
-}
 
-void CompareTextureLevelDescription(Guest& g, uint32_t texture, uint32_t level,
-                                    const SurfaceDescription& ours) {
-  guest::StackFrame frame(g.ctx, 128);
-  const uint32_t copy = frame.Local(80);
-  // The library's own, with --device_compare only. reach: unused with native_device
-  g.Call(__imp__sub_822A2548, texture, level, copy);
-  CompareWords("texture level description", texture,
-               reinterpret_cast<const uint8_t*>(&ours), At<uint8_t>(copy), 8);
-}
 
-void CompareSurfaceDescription(Guest& g, uint32_t surface, const SurfaceDescription& ours) {
-  guest::StackFrame frame(g.ctx, 128);
-  const uint32_t copy = frame.Local(80);
-  // The library's own, with --device_compare only. reach: unused with native_device
-  g.Call(__imp__sub_822A3538, surface, copy);
-  CompareWords("surface description", surface, reinterpret_cast<const uint8_t*>(&ours),
-               At<uint8_t>(copy), 8);
-}
 
-void CompareTextureLevelPlace(Guest& g, uint32_t texture, uint32_t face, uint32_t level,
-                              const LevelPlace& ours) {
-  // The library's answers in the frame: five by registers, three through
-  // its stack arguments.
-  guest::StackFrame frame(g.ctx, 176);
-  const uint32_t answers = frame.Local(112);
-  *At<u32_be>(frame.Local(84)) = answers + 20;
-  *At<u32_be>(frame.Local(92)) = answers + 24;
-  *At<u32_be>(frame.Local(100)) = answers + 28;
-  // The library's own, with --device_compare only. reach: unused with native_device
-  g.Call(__imp__sub_822A25D8, texture, face, level, answers, answers + 4, answers + 8,
-         answers + 12, answers + 16);
-  const u32_be words[8] = {ours.row_bytes,   ours.slice_bytes, ours.level_bytes,
-                           ours.tail_offset, ours.width,       ours.height,
-                           ours.depth,       ours.address};
-  CompareWords("texture level place", texture, reinterpret_cast<const uint8_t*>(words),
-               At<uint8_t>(answers), 8);
-}
 
-void CompareLocks(uint32_t object) {
-  ResourceRecord record;
-  if (!FindResource(object, record)) {
-    return;
-  }
-  const uint32_t locks = (*At<u32_be>(object) & kLockCountMask) / kOneLock;
-  std::string extra;
-  CompareValue(extra, "locks", record.locks, locks);
-  const uint32_t none = 0;
-  CompareWords("lock count", object, reinterpret_cast<const uint8_t*>(&none),
-               reinterpret_cast<const uint8_t*>(&none), 1, extra);
-}
 
 }  // namespace renderer::device

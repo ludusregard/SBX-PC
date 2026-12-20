@@ -1,6 +1,8 @@
 // Launcher and installer tests on disc images made here, so no game data is
 // needed. The installs from the real discs are run by run_image_tests.ps1.
 
+#include "launcher/car_addons.h"
+#include "launcher/car_saves.h"
 #include "launcher/engine_info.h"
 #include "launcher/game_data.h"
 #include "launcher/hashing.h"
@@ -9,11 +11,15 @@
 #include "launcher/image_translation.h"
 #include "launcher/install.h"
 #include "launcher/manifests.h"
+#include "launcher/mods.h"
 #include "launcher/paths.h"
 #include "launcher/profiles.h"
 #include "launcher/settings_files.h"
 #include "launcher/table_dump.h"
+#include "launcher/table_patch.h"
 #include "launcher/xml.h"
+
+#include "game/table_rows.h"
 
 #include "base/settings_scope.h"
 
@@ -1328,14 +1334,15 @@ void TestSettingsSplit() {
   CHECK(ProfileScoped("Game", "Title", "skip_splash") && !ProfileScoped("Game", "Language", "language"));
   CHECK(ProfileScoped("Game", "Audio", "custom_music") && !ProfileScoped("Game", "Audio", "audio_maxqframes"));
   CHECK(ProfileScoped("Online", "General", "online_name") && !ProfileScoped("Online", "LAN", "online_lan_port"));
-  CHECK(ProfileScoped("ReXGlue", "Input", "mnk_mode") && !ProfileScoped("ReXGlue", "Log", "log_level"));
+  CHECK(ProfileScoped("Game", "Input", "mnk_mode") && !ProfileScoped("Logging", "Log", "log_level"));
   CHECK(!ProfileScoped("Graphics", "Window", "width") && !ProfileScoped("Game", "Fixes: Race", "post_race_check_cycles"));
-  CHECK(!ProfileScoped("Overrides", "System", "native_files") && !ProfileScoped("Renderer", "Caching", "x"));
-  CHECK(ProfileScoped("ReXGlue", "Input/Keybinds/Controller", "keybind_a") && !ProfileScoped("ReXGlue", "Input", "hid_mappings_file"));
+  CHECK(ProfileScoped("Game", "Console", "user_language") && !ProfileScoped("Renderer", "Caching", "x"));
+  CHECK(ProfileScoped("Game", "Input/Keybinds/Controller", "keybind_a") && !ProfileScoped("Game", "Input", "hid_mappings_file"));
   CHECK(ProfileScoped("Graphics", "Game/Camera", "camera_fov") && ProfileScoped("Graphics", "Game/Frame Rate", "subtick_input"));
   CHECK(!ProfileScoped("Graphics", "Game/Frame Rate", "max_fps") && ProfileScoped("Game", "Achievements", "achievement_popups"));
   CHECK(!ProfileScoped("Online", "General", "online_backend") && ProfileScoped("Online", "General", "online_region"));
-  CHECK(!ProfileScoped("Game", "Patches", "enable_mods_patches") && !ProfileScoped("Game", "Movies", "play_movies_with_ffmpeg"));
+  CHECK(!ProfileScoped("Game", "Saves", "storage_backend") && ProfileScoped("Game", "Saves", "autosave"));
+  CHECK(!ProfileScoped("Game", "Patches", "mods") && !ProfileScoped("Game", "Movies", "x"));
 
   EngineInfo info;
   std::string error;
@@ -1343,7 +1350,7 @@ void TestSettingsSplit() {
   const fs::path folder = TempFolder("settings");
   const fs::path pc = folder / "SBX/sbx.toml";
   const fs::path profile = folder / "profiles/Default/sbx.toml";
-  WriteBytes(pc, Bytes("# mine\r\nwidth = 1920  # kept comment\r\nonline_name = \"From PC\"\r\nsdk_thing = 3\r\n"
+  WriteBytes(pc, Bytes("# mine\r\nwidth = 1920  # kept comment\r\nonline_name = \"From PC\"\r\nother_thing = 3\r\n"
                        "\r\n[log.levels]\r\nx = \"y\"\r\n"));
   const auto pc_values = settings_files::Read(pc);
   CHECK(pc_values.at("width") == "1920" && pc_values.at("online_name") == "From PC" && !pc_values.contains("x"));
@@ -1361,7 +1368,7 @@ void TestSettingsSplit() {
   CHECK(pc_file.find("width = 2560  # kept comment\r\n") != std::string::npos);
   CHECK(pc_file.find("# Graphics / Graphics API\r\nvsync = \"off\"\r\n") != std::string::npos);
   CHECK(pc_file.find("fullscreen") == std::string::npos);  // a default adds no line
-  CHECK(pc_file.find("sdk_thing = 3") != std::string::npos && pc_file.find("vsync") < pc_file.find("[log.levels]"));
+  CHECK(pc_file.find("other_thing = 3") != std::string::npos && pc_file.find("vsync") < pc_file.find("[log.levels]"));
   CHECK(pc_file.find("online_name = \"From PC\"") != std::string::npos);  // not the PC's to change
   const auto profile_values = settings_files::Read(profile);
   CHECK(profile_values.at("online_name") == "Racer \"1\"");
@@ -1455,7 +1462,10 @@ void TestRealImages() {
   CHECK(ReadExecutable(PathFromUtf8(sbx_path), sbx_file));
   CHECK(ReadExecutable(PathFromUtf8(itc_path), itc_file));
   const auto table_bytes = ReadBytes(table_file);
-  CHECK(!table_bytes.empty());
+  if (table_bytes.empty()) {
+    std::printf("Golden image test skipped (no install table %s).\n", Utf8(table_file).c_str());
+    return;
+  }
   ImageTranslation table;
   std::string error;
   CHECK(ParseImageTranslation(std::string(table_bytes.begin(), table_bytes.end()), table, error));
@@ -1463,8 +1473,7 @@ void TestRealImages() {
   const KnownBuild* itc = FindBuild(KnownBuilds(), "itc");
   if (const char* schema = std::getenv("SBX_TEST_TABLES")) {
     std::vector<TableSchema> tables;
-    const auto text = ReadBytes(PathFromUtf8(schema));
-    CHECK(ParseTableSchema(std::string(text.begin(), text.end()), tables, error));
+    CHECK(ReadTableSchema(PathFromUtf8(schema), tables, error));
     SetTableSchema(tables);
   } else {
     SetTableSchema({});
@@ -1510,6 +1519,224 @@ void TestRealImages() {
               from_sbx.size(), from_sbx.empty() ? 0 : from_sbx.size() - 1);
 }
 
+
+// The golden test of the tables from the other disc (tables mode, no install
+// table): with SBX_TEST_SBX_XEX and SBX_TEST_ITC_XEX, every table file dumped
+// from ITC's executable through TABLES.xml's itc builds (SBX_TEST_TABLES, else
+// the repo's, with its corrections file) must be SBX's own, byte for byte; the
+// tables with no itc build are counted, and the install from ITC must refuse
+// while there are any (none since the deltas).
+// SBX_TEST_TABLES_OUT: a folder to write ITC's dumps to (for
+// tools/derex/image_coverage.py, which builds SBX's image from them).
+void TestRealTablesFromOtherDisc() {
+  const char* sbx_path = std::getenv("SBX_TEST_SBX_XEX");
+  const char* itc_path = std::getenv("SBX_TEST_ITC_XEX");
+  if (!sbx_path || !itc_path) {
+    std::printf("Golden tables test skipped (set SBX_TEST_SBX_XEX and SBX_TEST_ITC_XEX).\n");
+    return;
+  }
+  const char* schema_path = std::getenv("SBX_TEST_TABLES");
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ReadTableSchema(schema_path ? PathFromUtf8(schema_path) : fs::path(SBX_TEST_SCHEMA), schema, error));
+  SetTableSchema(schema);
+  std::vector<uint8_t> sbx_file, itc_file;
+  CHECK(ReadExecutable(PathFromUtf8(sbx_path), sbx_file));
+  CHECK(ReadExecutable(PathFromUtf8(itc_path), itc_file));
+  const KnownBuild* sbx = FindBuild(KnownBuilds(), "sbx");
+  const KnownBuild* itc = FindBuild(KnownBuilds(), "itc");
+
+  // SBX's dumps, and ITC's own image map dumped through the itc builds.
+  std::vector<WrittenFile> from_sbx, from_itc, install;
+  CHECK(GameDataFromExecutable(sbx_file, *sbx, {}, from_sbx, error));
+  XexImage image;
+  ImageMap map;
+  CHECK(LoadXexImage(itc_file, image, error));
+  CHECK(ImageMapFromSbx(itc_file, image, itc->image_digest, map, error));
+  CHECK(DumpAvailableTables(map, itc->id, std::string(kImageTablesFolder), from_itc, error));
+  std::map<std::string, const WrittenFile*> mine;
+  for (const WrittenFile& f : from_itc) {
+    mine[f.path] = &f;
+  }
+  size_t same = 0, differ = 0, missing = 0, corrected = 0, with_deltas = 0;
+  uint64_t same_bytes = 0, missing_bytes = 0, moves = 0, pointers = 0, shifts = 0, deltas = 0;
+  for (const TableSchema& t : schema) {
+    if (!t.Address(sbx->id)) {
+      continue;
+    }
+    const std::string path = std::string(kImageTablesFolder) + "/" + t.name + ".xml";
+    const auto theirs =
+        std::find_if(from_sbx.begin(), from_sbx.end(), [&](const WrittenFile& f) { return f.path == path; });
+    CHECK(theirs != from_sbx.end());
+    if (!t.Address(itc->id)) {
+      ++missing;
+      missing_bytes += t.Bytes();
+      continue;
+    }
+    if (const TableBuild* b = t.Build(itc->id)) {
+      ++corrected;
+      moves += b->moves.size();
+      for (const TableFix& f : b->fixes) {
+        ++(f.kind == TableFix::Kind::kPointer ? pointers : shifts);
+      }
+      with_deltas += !b->deltas.empty();
+      deltas += b->deltas.size();
+    }
+    if (theirs != from_sbx.end() && mine.contains(path) && mine[path]->data == theirs->data) {
+      ++same;
+      same_bytes += t.Bytes();
+    } else {
+      ++differ;
+      std::fprintf(stderr, "  %s differs\n", path.c_str());
+    }
+  }
+  CHECK(differ == 0);
+  // The install (tables mode) refuses while a table can't be made; else it dumps every table.
+  error.clear();
+  const bool installed = GameDataFromExecutable(itc_file, *itc, {}, install, error);
+  CHECK(installed == (missing == 0));
+  if (!installed) {
+    std::printf("  the install from ITC refuses: %s\n", error.c_str());
+  } else {
+    const std::string tables = std::string(kImageTablesFolder) + "/";
+    const size_t dumped = size_t(std::count_if(install.begin(), install.end(), [&](const WrittenFile& f) {
+      return f.path.starts_with(tables) && f.group == kImageGroup;
+    }));
+    CHECK(dumped == same + differ);
+    std::printf("  the install from ITC dumps %zu tables\n", dumped);
+  }
+  if (const char* out = std::getenv("SBX_TEST_TABLES_OUT")) {
+    for (const WrittenFile& f : from_itc) {
+      const fs::path to = PathFromUtf8(out) / fs::path(f.path).filename();
+      std::ofstream(to, std::ios::binary)
+          .write(reinterpret_cast<const char*>(f.data.data()), std::streamsize(f.data.size()));
+    }
+  }
+  std::printf("Golden tables test (ITC's executable): %zu tables the same as SBX's (%llu bytes; %zu of them with "
+              "corrections: %llu moved pieces, %llu pointers, %llu id shifts; %zu with %llu deltas), %zu differ, "
+              "%zu can't be made (%llu bytes).\n",
+              same, static_cast<unsigned long long>(same_bytes), corrected, static_cast<unsigned long long>(moves),
+              static_cast<unsigned long long>(pointers), static_cast<unsigned long long>(shifts), with_deltas,
+              static_cast<unsigned long long>(deltas), differ, missing, static_cast<unsigned long long>(missing_bytes));
+}
+
+// Another build's tables (made-up layout): a table at another place, a moved
+// piece, a pointer, an archive id shift, a constants table's own place, and a
+// table the build doesn't have (DumpTables refuses, DumpAvailableTables skips).
+void TestOtherBuildTables() {
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ParseTableSchema(R"(<Tables Schema="1">
+  <Table Name="Rows" Count="2" Stride="8"><Build Id="sbx" Address="82000010"/>
+    <Build Id="itc" Address="82000110"><Move Offset="8" Size="4" Address="82000180"/>
+      <Pointer Offset="4" Value="82000020"/><IdShift Offset="12" Shift="2"/></Build>
+    <Field Name="a" Offset="0" Type="u32"/><Field Name="b" Offset="4" Type="ptr"/></Table>
+  <Table Name="Target" Size="4"><Build Id="sbx" Address="82000020"/><Build Id="itc" Address="82000120"/></Table>
+  <Table Name="Numbers" Kind="constants"><Build Id="sbx"/><Build Id="itc" Address="82000140"/>
+    <Constant Name="x" Address="82000030" Type="u16"/><Constant Name="y" Address="82000036" Type="u16"/></Table>
+  <Table Name="Gone" Size="4"><Build Id="sbx" Address="82000040"/></Table>
+</Tables>)", schema, error));
+  CHECK(schema.size() == 4 && schema[0].Build("itc") && schema[0].Build("itc")->fixes.size() == 2);
+  CHECK(schema[2].Address("sbx") == 0x82000030 && schema[2].Address("itc") == 0x82000140);
+  CHECK(schema[2].Spans("itc").size() == 2 && schema[2].Spans("itc")[1].address == 0x82000146);
+  ImageMap sbx, itc;
+  for (ImageMap* m : {&sbx, &itc}) {
+    m->base = 0x82000000;
+    m->image_size = 0x1000;
+    m->sections.push_back({".rdata", 0x82000000, 0x200, false, std::vector<uint8_t>(0x200, 0)});
+  }
+  const uint8_t rows[16] = {0, 0, 0, 1, 0x82, 0, 0, 0x20, 0, 0, 0, 3, 0, 0, 0x58, 0x60};
+  const uint8_t numbers[8] = {0x12, 0x34, 0, 0, 0, 0, 0x56, 0x78};
+  std::memcpy(sbx.sections[0].bytes.data() + 0x10, rows, 16);
+  std::memcpy(sbx.sections[0].bytes.data() + 0x30, numbers, 8);
+  // The other build: the pointer to its own place, the id two higher, row 1's first word elsewhere.
+  uint8_t moved[16];
+  std::memcpy(moved, rows, 16);
+  moved[7] = 0x99;
+  moved[11] = 0xEE;
+  moved[15] = 0x62;
+  std::memcpy(itc.sections[0].bytes.data() + 0x110, moved, 16);
+  itc.sections[0].bytes[0x183] = 3;
+  std::memcpy(itc.sections[0].bytes.data() + 0x140, numbers, 8);
+  std::vector<uint8_t> a, b;
+  for (size_t i = 0; i < 3; ++i) {
+    CHECK(BuildTableBytes(schema[i], "sbx", sbx, a, error));
+    CHECK(BuildTableBytes(schema[i], "itc", itc, b, error));
+    CHECK(a == b);
+  }
+  CHECK(!BuildTableBytes(schema[3], "itc", itc, b, error) && error.find("Gone") != std::string::npos);
+  SetTableSchema(schema);
+  std::vector<WrittenFile> from_sbx, from_itc;
+  CHECK(DumpTables(sbx, "sbx", "T", from_sbx, error) && from_sbx.size() == 4);
+  CHECK(!DumpTables(itc, "itc", "T", from_itc, error) && error.find("1 table can't be made") == 0);
+  CHECK(TablesMissingFrom("itc") == std::vector<std::string>{"Gone"});
+  CHECK(DumpAvailableTables(itc, "itc", "T", from_itc, error) && from_itc.size() == 3);
+  for (size_t i = 0; i < 3 && i < from_itc.size(); ++i) {
+    CHECK(from_itc[i].path == from_sbx[i].path && from_itc[i].data == from_sbx[i].data);
+  }
+  CHECK(std::string(from_itc[0].data.begin(), from_itc[0].data.end()).find("b=\"Target\"") != std::string::npos);
+  SetTableSchema({});
+}
+
+// Deltas (made-up layout): data that differs in the other build, from the
+// corrections file beside TABLES.xml (a column of numbers with wrap-around, a
+// float's bits, repeats) and inline (bytes mod 256); without the file the
+// table can't be made from that build, and a file that doesn't match is refused.
+void TestOtherBuildDeltas() {
+  const fs::path folder = TempFolder("deltas");
+  const std::string tables = R"(<Tables Schema="1">
+  <Corrections Build="itc" File="fixes/itc.xml"/>
+  <Table Name="Rows" Count="3" Stride="8"><Build Id="sbx" Address="82000010"/>
+    <Build Id="itc" Address="82000110" Deltas="2"/>
+    <Field Name="a" Offset="0" Type="s32"/><Field Name="b" Offset="4" Type="f32"/></Table>
+  <Table Name="Text" Size="4"><Build Id="sbx" Address="82000040"/>
+    <Build Id="itc" Address="82000140"><Delta Offset="1" Bytes="ff01"/></Build></Table>
+</Tables>)";
+  WriteBytes(folder / "TABLES.xml", Bytes(tables));
+  fs::create_directories(folder / "fixes");
+  WriteBytes(folder / "fixes/itc.xml", Bytes(R"(<Corrections Build="itc"><Deltas Table="Rows">
+    <Delta Offset="0" Stride="8" Type="s32" Values="-2 1*2"/><Delta Offset="12" Type="f32" Values="-8388608"/>
+  </Deltas></Corrections>)"));
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ReadTableSchema(folder / "TABLES.xml", schema, error));
+  CHECK(schema.size() == 2 && schema[0].Build("itc") && schema[0].Build("itc")->deltas.size() == 2);
+  ImageMap sbx, itc;
+  for (ImageMap* m : {&sbx, &itc}) {
+    m->base = 0x82000000;
+    m->image_size = 0x1000;
+    m->sections.push_back({".rdata", 0x82000000, 0x200, false, std::vector<uint8_t>(0x200, 0)});
+  }
+  // SBX: a = 1, 2, 3; row 1's b = 1.0. The other build: a = 3, 1, 2 (-2, +1, +1); b = 2.0. Text "Abcd" against "Acbd".
+  const uint8_t rows[24] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0x3F, 0x80, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0};
+  const uint8_t other[24] = {0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0x40, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0};
+  std::memcpy(sbx.sections[0].bytes.data() + 0x10, rows, 24);
+  std::memcpy(itc.sections[0].bytes.data() + 0x110, other, 24);
+  std::memcpy(sbx.sections[0].bytes.data() + 0x40, "Abcd", 4);
+  std::memcpy(itc.sections[0].bytes.data() + 0x140, "Acbd", 4);
+  std::vector<uint8_t> a, b;
+  for (size_t i = 0; i < schema.size(); ++i) {
+    CHECK(BuildTableBytes(schema[i], "sbx", sbx, a, error));
+    CHECK(BuildTableBytes(schema[i], "itc", itc, b, error));
+    CHECK(a == b);
+  }
+  // Without the corrections file Rows can't be made; Text keeps its own deltas.
+  fs::remove(folder / "fixes/itc.xml");
+  CHECK(ReadTableSchema(folder / "TABLES.xml", schema, error));
+  CHECK(schema[0].Address("itc") == 0 && schema[1].Address("itc") == 0x82000140);
+  SetTableSchema(schema);
+  CHECK(TablesMissingFrom("itc") == std::vector<std::string>{"Rows"});
+  SetTableSchema({});
+  // A file with too few deltas, or deltas past the table's end, is refused.
+  WriteBytes(folder / "fixes/itc.xml", Bytes(R"(<Corrections Build="itc"><Deltas Table="Rows">
+    <Delta Offset="0" Type="s32" Values="1"/></Deltas></Corrections>)"));
+  CHECK(!ReadTableSchema(folder / "TABLES.xml", schema, error) && error.find("1 deltas for 2") != std::string::npos);
+  WriteBytes(folder / "fixes/itc.xml", Bytes(R"(<Corrections Build="itc"><Deltas Table="Rows">
+    <Delta Offset="0" Type="s32" Values="1"/><Delta Offset="16" Stride="8" Type="s32" Values="1 1"/>
+  </Deltas></Corrections>)"));
+  CHECK(!ReadTableSchema(folder / "TABLES.xml", schema, error) && error.find("past the table") != std::string::npos);
+  fs::remove_all(folder);
+}
 
 // Tables written and read back: every type, hex and float forms, an edit, a
 // field left out, and files that don't match the schema.
@@ -1596,12 +1823,81 @@ void TestTableFiles() {
   bad.replace(bad.find("A5"), 2, "");
   CHECK(!ReadTable(schema[2], bad, raw, error));
 
+  // Strings tables, constants, text fields and pointers between tables.
+  std::vector<TableSchema> kinds;
+  CHECK(ParseTableSchema(R"(<Tables Schema="1">
+  <Table Name="Names" Kind="strings" Size="16" Align="4"><Build Id="sbx" Address="82000060"/></Table>
+  <Table Name="Wide" Kind="strings" Size="12" Encoding="utf16"><Build Id="sbx" Address="82000070"/></Table>
+  <Table Name="Cars" Count="2" Stride="16"><Build Id="sbx" Address="82000080"/>
+    <Field Name="name" Offset="0" Type="ptr"/><Field Name="tag" Offset="4" Type="ascii" Size="4"/>
+    <Field Name="title" Offset="8" Type="utf16" Size="8"/></Table>
+  <Table Name="Values" Kind="constants"><Build Id="sbx"/>
+    <Constant Name="scale" Address="820000A8" Type="f64"/><Constant Name="next" Address="820000A0" Type="ptr"/></Table>
+</Tables>)", kinds, error));
+  CHECK(kinds.size() == 4 && kinds[1].align == 2 && kinds[3].Bytes() == 12 && kinds[3].Address("sbx") == 0x820000A0);
+  ImageMap small;
+  small.base = 0x82000000;
+  small.image_size = 0x1000;
+  small.sections.push_back({".rdata", 0x82000000, 0x100, false, std::vector<uint8_t>(0xB0, 0)});
+  const uint8_t image_bytes[][2] = {
+      {0x60, 'A'}, {0x61, 'B'}, {0x64, 'C'}, {0x65, 'D'}, {0x66, 'E'},              // "AB", "CDE"
+      {0x71, 0xE9}, {0x74, 0xD8}, {0x75, 0x3D}, {0x76, 0xDE}, {0x77, 0x00},        // U+00E9, U+1F600
+      {0x80, 0x82}, {0x82, 0x00}, {0x83, 0x64}, {0x84, 'x'}, {0x85, 0x01},         // Names[1], "x\x01"
+      {0x89, 'H'}, {0x8B, 'i'},                                                    // "Hi"
+      {0x90, 0x82}, {0x93, 0x61}, {0x94, 'a'}, {0x95, 'b'}, {0x96, 'c'}, {0x97, 'd'},  // Names+1, "abcd"
+      {0xA0, 0x82}, {0xA3, 0x90}, {0xA8, 0x3F}, {0xA9, 0xE0}};                     // Cars[1], 0.5
+  for (const auto& [at, v] : image_bytes) {
+    small.sections[0].bytes[at] = v;
+  }
+  TableLinks links;
+  CHECK(LinksFromImage(kinds, "sbx", small, links, error));
+  std::vector<std::string> texts;
+  for (const TableSchema& t : kinds) {
+    std::vector<uint8_t> table;
+    CHECK(ReadTableBytes(t, "sbx", small, table));
+    texts.push_back(WriteTable(t, "sbx", t.Address("sbx"), table, &links));
+  }
+  CHECK(texts[0].find("<String Value=\"AB\" />\n  <String Value=\"CDE\" />") != std::string::npos);
+  CHECK(texts[1].find("<String Value=\"\xC3\xA9\" />\n  <String Value=\"\xF0\x9F\x98\x80\" />") != std::string::npos);
+  CHECK(texts[2].find("<Row name=\"Names[1]\" tag=\"x\\x01\" title=\"Hi\" />") != std::string::npos);
+  CHECK(texts[2].find("<Row name=\"Names+1\" tag=\"abcd\" title=\"\" />") != std::string::npos);
+  CHECK(texts[3].find("<Constant Name=\"scale\" Address=\"820000A8\" Value=\"0.5\" />") != std::string::npos);
+  CHECK(texts[3].find("Value=\"Cars[1]\"") != std::string::npos);
+  // Read back over zeros: the same bytes. Then a longer first string: the
+  // second moves and the pointer to it follows.
+  ImageMap cleared = small;
+  std::fill(cleared.sections[0].bytes.begin() + 0x60, cleared.sections[0].bytes.end(), uint8_t(0));
+  std::vector<TableLoad> loads = LoadTables(kinds, "sbx", texts, cleared);
+  CHECK(loads[0].loaded && loads[1].loaded && loads[2].loaded && loads[3].loaded);
+  CHECK(cleared.sections[0].bytes == small.sections[0].bytes);
+  texts[0].replace(texts[0].find("\"AB\""), 4, "\"ABCDEFG\"");
+  loads = LoadTables(kinds, "sbx", texts, cleared);
+  CHECK(loads[0].loaded && loads[2].loaded && loads[0].changed > 0);
+  CHECK(cleared.sections[0].bytes[0x68] == 'C' && cleared.sections[0].bytes[0x83] == 0x68 &&
+        cleared.sections[0].bytes[0x93] == 0x61);
+  // Too long for the table, a reference to nothing, text too long for its field.
+  bad = texts[0];
+  bad.replace(bad.find("\"ABCDEFG\""), 9, "\"ABCDEFGHIJKL\"");
+  CHECK(!LoadTables(kinds, "sbx", {bad, texts[1], texts[2], texts[3]}, cleared)[0].error.empty());
+  bad = texts[2];
+  bad.replace(bad.find("Names[1]"), 8, "Names[7]");
+  CHECK(!LoadTables(kinds, "sbx", {texts[0], texts[1], bad, texts[3]}, cleared)[2].error.empty());
+  bad = texts[2];
+  bad.replace(bad.find("\"abcd\""), 6, "\"abcde\"");
+  CHECK(!LoadTables(kinds, "sbx", {texts[0], texts[1], bad, texts[3]}, cleared)[2].error.empty());
+
   // Schemas that don't read.
   std::vector<TableSchema> refused;
   CHECK(!ParseTableSchema(R"(<Tables Endian="middle"><Table Name="T" Size="4"/></Tables>)", refused, error));
   CHECK(!ParseTableSchema(R"(<Tables><Table Name="T" Size="4"/><Table Name="T" Size="4"/></Tables>)", refused, error));
   CHECK(!ParseTableSchema(R"(<Tables><Table Name="T" Count="1" Stride="4">
     <Field Name="a" Offset="2" Type="u32"/></Table></Tables>)", refused, error));
+  CHECK(!ParseTableSchema(R"(<Tables><Table Name="T" Kind="strings" Size="4" Encoding="latin1"/></Tables>)", refused,
+                          error));
+  CHECK(!ParseTableSchema(R"(<Tables><Table Name="T" Kind="constants"><Build Id="sbx"/>
+    <Constant Name="a" Type="u32"/></Table></Tables>)", refused, error));
+  CHECK(!ParseTableSchema(R"(<Tables><Table Name="T" Count="1" Stride="8">
+    <Field Name="a" Offset="0" Type="ascii"/></Table></Tables>)", refused, error));
 }
 
 // The shipped schema on the real executable (SBX_TEST_SBX_XEX: a disc image, a
@@ -1633,37 +1929,28 @@ void TestRealTables() {
   }
   SetTableSchema(schema);
   std::vector<WrittenFile> dumped;
-  CHECK(DumpTables(FlatImage(map), kImageBuild, std::string(kImageTablesFolder), dumped, error));
+  CHECK(DumpTables(map, kImageBuild, std::string(kImageTablesFolder), dumped, error));
   SetTableSchema({});
   CHECK(dumped.size() == schema.size());
+  // Every byte the tables write cleared in a copy, then the files read back over it.
   ImageMap copy = map;
-  for (const TableSchema& t : schema) {
-    std::vector<uint8_t> zeros(t.Bytes(), 0);
-    CHECK(WriteImageBytes(copy, t.Address(kImageBuild), zeros));
-  }
   size_t rows = 0, bytes = 0;
-  for (size_t i = 0; i < schema.size() && i < dumped.size(); ++i) {
-    const TableSchema& t = schema[i];
-    std::vector<uint8_t> table(t.Bytes(), 0);
-    if (!t.typed()) {
-      // Raw tables set every byte; typed ones only their fields, so start from the image.
-    } else {
-      CHECK(ReadImageBytes(map, t.Address(kImageBuild), table));
-      for (uint32_t row = 0; row < t.count; ++row) {
-        for (const TableField& f : t.fields) {
-          const size_t size = f.type == "u8" || f.type == "s8" ? 1 : f.type == "u16" || f.type == "s16" ? 2 : 4;
-          std::fill_n(table.begin() + row * t.stride + f.offset, size * f.count, uint8_t(0));
-        }
-      }
+  std::vector<std::string> texts;
+  for (size_t i = 0; i < schema.size(); ++i) {
+    for (const TableSpan& s : schema[i].WrittenSpans(kImageBuild)) {
+      std::vector<uint8_t> zeros(s.size, 0);
+      CHECK(WriteImageBytes(copy, s.address, zeros));
+      bytes += s.size;
     }
-    const std::string text(dumped[i].data.begin(), dumped[i].data.end());
-    if (!ReadTable(t, text, table, error)) {
-      std::fprintf(stderr, "  %s: %s\n", t.name.c_str(), error.c_str());
+    rows += schema[i].typed() && !schema[i].constants() ? schema[i].count : 0;
+    texts.emplace_back(i < dumped.size() ? std::string(dumped[i].data.begin(), dumped[i].data.end()) : "");
+  }
+  const std::vector<TableLoad> loads = LoadTables(schema, kImageBuild, texts, copy);
+  for (size_t i = 0; i < loads.size(); ++i) {
+    if (!loads[i].loaded) {
+      std::fprintf(stderr, "  %s: %s\n", schema[i].name.c_str(), loads[i].error.c_str());
       ++failures;
     }
-    CHECK(WriteImageBytes(copy, t.Address(kImageBuild), table));
-    rows += t.typed() ? t.count : 0;
-    bytes += t.Bytes();
   }
   CHECK(copy.sections.size() == map.sections.size());
   for (size_t s = 0; s < copy.sections.size() && s < map.sections.size(); ++s) {
@@ -1723,7 +2010,1219 @@ void TestRedump(TestGames& games) {
   fs::remove_all(folder);
 }
 
+// Patches (made-up layout): only the changed rows, fields, constants, strings
+// and bytes, rows by index or by key, labels as comments; applying a patch
+// over the stock file gives the edited values back.
+void TestTablePatches() {
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ParseTableSchema(R"(<Tables Schema="1">
+  <Table Name="Cars" Count="3" Stride="8" Doc="By car."><Build Id="sbx" Address="82000010"/>
+    <Field Name="a" Offset="0" Type="s32" Doc="A value."/><Field Name="b" Offset="4" Type="f32"/></Table>
+  <Table Name="Named" Count="3" Stride="8" Key="id"><Build Id="sbx" Address="82000030"/>
+    <Field Name="id" Offset="0" Type="u32"/><Field Name="v" Offset="4" Type="s32"/></Table>
+  <Table Name="Odd" Count="1" Stride="4" Key="nothing"><Build Id="sbx" Address="82000050"/>
+    <Field Name="v" Offset="0" Type="s32"/></Table>
+  <Table Name="Numbers" Kind="constants"><Build Id="sbx"/>
+    <Constant Name="g" Address="82000060" Type="f32"/><Constant Name="n" Address="82000064" Type="u16"/></Table>
+  <Table Name="Words" Kind="strings" Size="16" Align="4"><Build Id="sbx" Address="82000070"/></Table>
+  <Table Name="Blob" Size="20"><Build Id="sbx" Address="82000080"/></Table>
+</Tables>)",
+                         schema, error));
+  CHECK(schema.size() == 6 && schema[0].key.empty() && schema[1].key == "id" && schema[2].key.empty());
+  TableKeys keys;
+  CHECK(ParseTableKeys(R"(<Keys Schema="1"><!-- <Set Name="commented"/> -->
+  <Set Name="car"><Key Id="0" Label="RX7"/><Key Id="2" Label="CON_X"/><Rows Table="Cars"/>
+    <Rows Table="Named" Per="2" First="1"/></Set></Keys>)",
+                       keys, error));
+  CHECK(keys.sets.size() == 1 && keys.RowLabel("Cars", 0) == "RX7" && keys.RowLabel("Cars", 1).empty() &&
+        keys.RowLabel("Named", 0).empty() && keys.RowLabel("Named", 2) == "RX7 (1)" && keys.RowLabel("Other", 0).empty());
+
+  const std::string head = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
+  const std::string cars = head + R"(<Table Name="Cars" Build="sbx" Address="82000010" Count="3">
+  <Row a="1" b="0.5" />  <!-- 0 RX7 -->
+  <Row a="2" b="1" />
+  <Row a="3" b="1.5" />  <!-- 2 CON_X -->
+</Table>
+)";
+  std::string patch, out;
+  // Unchanged, numbers spelled differently, a field left out: no patch.
+  std::string edited = cars;
+  edited.replace(edited.find("b=\"1\""), 5, "b=\"1.0\"");
+  edited.replace(edited.find(" a=\"3\""), 6, "");
+  CHECK(DiffTable(schema[0], cars, edited, patch, error, &keys) && patch.empty());
+  edited.replace(edited.find("a=\"1\""), 5, "a=\"-7\"");
+  edited.replace(edited.find("b=\"1.5\""), 7, "b=\"2\"");
+  CHECK(DiffTable(schema[0], cars, edited, patch, error, &keys));
+  CHECK(patch == head + R"(<Table Name="Cars" Mode="patch">
+  <Row Index="0" a="-7" />  <!-- 0 RX7 -->
+  <Row Index="2" b="2" />  <!-- 2 CON_X -->
+</Table>
+)");
+  CHECK(ApplyTablePatch(schema[0], cars, patch, out, error, &keys));
+  CHECK(out == head + R"(<Table Name="Cars" Build="sbx" Address="82000010" Count="3">
+  <Row a="-7" b="0.5" />  <!-- 0 RX7 -->
+  <Row a="2" b="1" />
+  <Row a="3" b="2" />  <!-- 2 CON_X -->
+</Table>
+)");
+  std::vector<uint8_t> bytes(schema[0].Bytes());
+  CHECK(ReadTable(schema[0], out, bytes, error));
+  CHECK(DiffTable(schema[0], out, edited, patch, error) && patch.empty());
+  // Mistakes: a value that doesn't read, a field or row the table doesn't have, a patch as an edited file.
+  CHECK(!DiffTable(schema[0], cars, std::string(cars).replace(cars.find("a=\"2\""), 5, "a=\"x\""), patch, error) &&
+        error.find("row 1") != std::string::npos);
+  CHECK(!DiffTable(schema[0], cars, std::string(cars).replace(cars.find("a=\"2\""), 5, "c=\"2\""), patch, error) &&
+        error.find("no field c") != std::string::npos);
+  CHECK(!DiffTable(schema[0], cars, cars.substr(0, cars.find("  <Row a=\"3\"")) + "</Table>\n", patch, error));
+  CHECK(!DiffTable(schema[0], cars, head + "<Table Name=\"Cars\" Mode=\"patch\"></Table>", patch, error));
+  CHECK(!ApplyTablePatch(schema[0], cars, head + "<Table Name=\"Cars\" Mode=\"patch\"><Row Index=\"3\" a=\"1\" /></Table>",
+                         out, error));
+  CHECK(!ApplyTablePatch(schema[0], cars, head + "<Table Name=\"Cars\" Mode=\"patch\"><Row Index=\"0\" c=\"1\" /></Table>",
+                         out, error));
+
+  // By key: the key field's stock value names the row (a duplicate key: by index).
+  const std::string named = head + R"(<Table Name="Named" Build="sbx" Address="82000030" Count="3">
+  <Row id="10" v="1" />
+  <Row id="20" v="2" />
+  <Row id="20" v="3" />
+</Table>
+)";
+  edited = named;
+  edited.replace(edited.find("v=\"1\""), 5, "v=\"5\"");
+  edited.replace(edited.find("v=\"3\""), 5, "v=\"6\"");
+  CHECK(DiffTable(schema[1], named, edited, patch, error, &keys));
+  CHECK(patch == head + R"(<Table Name="Named" Mode="patch">
+  <Row Key="10" v="5" />
+  <Row Index="2" v="6" />  <!-- 2 RX7 (1) -->
+</Table>
+)");
+  CHECK(ApplyTablePatch(schema[1], named, patch, out, error) && DiffTable(schema[1], out, edited, patch, error) &&
+        patch.empty());
+  CHECK(!ApplyTablePatch(schema[1], named, head + "<Table Name=\"Named\" Mode=\"patch\"><Row Key=\"20\" v=\"1\" /></Table>",
+                         out, error) &&
+        error.find("two rows") != std::string::npos);
+  CHECK(!ApplyTablePatch(schema[1], named, head + "<Table Name=\"Named\" Mode=\"patch\"><Row Key=\"30\" v=\"1\" /></Table>",
+                         out, error));
+
+  // Constants by name.
+  const std::string numbers = head + R"(<Table Name="Numbers" Build="sbx" Kind="constants">
+  <Constant Name="g" Address="82000060" Value="9.5" />
+  <Constant Name="n" Address="82000064" Value="7" />
+</Table>
+)";
+  edited = std::string(numbers).replace(numbers.find("Value=\"7\""), 9, "Value=\"0x8\"");
+  CHECK(DiffTable(schema[3], numbers, edited, patch, error) && patch == head + R"(<Table Name="Numbers" Mode="patch">
+  <Constant Name="n" Value="0x8" />
+</Table>
+)");
+  CHECK(ApplyTablePatch(schema[3], numbers, patch, out, error) &&
+        out == std::string(numbers).replace(numbers.find("Value=\"7\""), 9, "Value=\"0x8\""));
+  CHECK(!DiffTable(schema[3], numbers, std::string(numbers).replace(numbers.find("\"n\""), 3, "\"m\""), patch, error));
+
+  // Strings by index; one past the stock count appends; they must still fit; none removed.
+  const std::string words = head + R"(<Table Name="Words" Build="sbx" Address="82000070" Kind="strings" Size="16">
+  <String Value="ab" />
+  <String Value="cd" />
+</Table>
+)";
+  edited = std::string(words).replace(words.find("  <String Value=\"cd\" />"), 23,
+                                      "  <String Value=\"ce\" />\n  <String Value=\"x\" />");
+  CHECK(DiffTable(schema[4], words, edited, patch, error) && patch == head + R"(<Table Name="Words" Mode="patch">
+  <String Index="1" Value="ce" />
+  <String Index="2" Value="x" />
+</Table>
+)");
+  CHECK(ApplyTablePatch(schema[4], words, patch, out, error) && DiffTable(schema[4], out, edited, patch, error) &&
+        patch.empty());
+  CHECK(!DiffTable(schema[4], words, std::string(words).replace(words.find("  <String Value=\"cd\" />\n"), 24, ""),
+                   patch, error) &&
+        error.find("remove") != std::string::npos);
+  CHECK(!DiffTable(schema[4], words, std::string(words).replace(words.find("cd"), 2, "cdefghijklmnop"), patch, error));
+
+  // Raw bytes: runs of changed bytes, joined across short gaps.
+  const std::string blob = head + R"(<Table Name="Blob" Build="sbx" Address="82000080" Size="20">
+  <Bytes>0000000000000000000000000000000000000000</Bytes>
+</Table>
+)";
+  edited = std::string(blob).replace(blob.find("<Bytes>") + 7, 40, "0100000200000000000000000000000000000003");
+  CHECK(DiffTable(schema[5], blob, edited, patch, error) && patch == head + R"(<Table Name="Blob" Mode="patch">
+  <Bytes Offset="0">01000002</Bytes>
+  <Bytes Offset="19">03</Bytes>
+</Table>
+)");
+  CHECK(ApplyTablePatch(schema[5], blob, patch, out, error) && out == edited);
+}
+
+// sbx --diff-tables on an install: edited dumps against the stock dump made
+// again from the image map (an edited installed file doesn't count), labels
+// from KEYS.xml, files that aren't a table's skipped.
+void TestDiffTables(TestGames& games) {
+  SetTableSchema({});
+  const fs::path folder = TempFolder("diff_tables");
+  const fs::path game = folder / "SBX";
+  CHECK(InstallFrom(games, games.sbx_files, folder / "sbx.iso", game));
+  WriteBytes(game / "TABLES.xml", Bytes(R"(<Tables Schema="1">
+  <Table Name="Rows" Count="2" Stride="4"><Build Id="sbx" Address="82000100"/>
+    <Field Name="a" Offset="0" Type="u16"/><Field Name="b" Offset="2" Type="u8" Count="2"/></Table>
+</Tables>)"));
+  WriteBytes(game / "KEYS.xml", Bytes(R"(<Keys Schema="1"><Set Name="car"><Key Id="1" Label="RX8"/>
+  <Rows Table="Rows"/></Set></Keys>)"));
+  TableRedump redump;
+  std::string error;
+  CHECK(RedumpTables(game, "ASSETS", false, redump, error) && redump.written.size() == 1);
+  const fs::path installed = game / "ASSETS/TABLES/SBX/Rows.xml";
+  auto data = ReadBytes(installed);
+  const std::string stock(data.begin(), data.end());
+  CHECK(stock.find(" />  <!-- 1 RX8 -->\n") != std::string::npos);
+
+  // The installed file edited too: the diff still goes against the image's values.
+  std::string changed = stock;
+  changed.replace(changed.find("a=\"4113\""), 8, "a=\"5\"");
+  WriteBytes(installed, Bytes(changed));
+  const fs::path edited = folder / "edited";
+  fs::create_directories(edited);
+  WriteBytes(edited / "Rows.xml", Bytes(std::string(stock).replace(stock.rfind("a=\""), 4, "a=\"9")));
+  WriteBytes(edited / "notes.xml", Bytes("<Notes/>"));
+  TableDiffResult result;
+  CHECK(DiffTables(game, "ASSETS", edited, folder / "mod/TABLES", result, error));
+  CHECK(result.written == std::vector<std::string>{"Rows"} && result.skipped == std::vector<std::string>{"notes.xml"});
+  data = ReadBytes(folder / "mod/TABLES/Rows.xml");
+  const std::string patch(data.begin(), data.end());
+  CHECK(patch.find("<Table Name=\"Rows\" Mode=\"patch\">") != std::string::npos &&
+        patch.find("<Row Index=\"1\" a=\"9") != std::string::npos && patch.find("<!-- 1 RX8 -->") != std::string::npos &&
+        patch.find("Index=\"0\"") == std::string::npos);
+  // Unchanged: no patch.
+  WriteBytes(edited / "Rows.xml", Bytes(stock));
+  result = {};
+  CHECK(DiffTables(game, "ASSETS", edited, folder / "mod2", result, error) && result.written.empty() &&
+        result.unchanged.size() == 1 && !fs::exists(folder / "mod2"));
+  SetTableSchema({});
+  SetTableKeys({});
+  fs::remove_all(folder);
+}
+
+// --- Mod packages and table patches ------------------------------------------
+
+void WriteText(const fs::path& path, const std::string& text) { WriteBytes(path, Bytes(text)); }
+
+// A package folder with a manifest; `body` goes inside <Mod>.
+void MakePackage(const fs::path& addon_data, const std::string& folder, const std::string& head,
+                 const std::string& body = "") {
+  WriteText(addon_data / folder / "MOD.xml", "<?xml version=\"1.0\"?>\n<Mod " + head + ">\n" + body + "</Mod>\n");
+}
+
+const char kModSchema[] = R"(<Tables Schema="1" Endian="big">
+  <Table Name="Cars" Count="3" Stride="8" Gameplay="true"><Build Id="sbx" Address="82000010"/>
+    <Field Name="rim" Offset="0" Type="s32"/><Field Name="width" Offset="4" Type="f32"/></Table>
+  <Table Name="Awards" Count="2" Stride="8" Key="id"><Build Id="sbx" Address="82000030"/>
+    <Field Name="kind" Offset="0" Type="s32"/><Field Name="id" Offset="4" Type="s32"/></Table>
+  <Table Name="Names" Kind="strings" Size="12" Encoding="ascii"><Build Id="sbx" Address="82000040"/></Table>
+  <Table Name="Physics" Kind="constants"><Build Id="sbx"/>
+    <Constant Name="gravity" Address="82000050" Type="f32"/><Constant Name="drag" Address="82000054" Type="f32"/></Table>
+  <Table Name="Blob" Size="4"><Build Id="sbx" Address="82000058"/></Table>
+</Tables>)";
+
+const char kCarsDump[] = R"(<?xml version="1.0" encoding="utf-8"?>
+<Table Name="Cars" Build="sbx" Address="82000010" Count="3">
+  <Row rim="15" width="195" />
+  <Row rim="16" width="205" />
+  <Row rim="17" width="225" />
+</Table>
+)";
+const char kAwardsDump[] = R"(<Table Name="Awards" Build="sbx" Address="82000030" Count="2">
+  <Row kind="0" id="7" />
+  <Row kind="1" id="9" />
+</Table>
+)";
+const char kNamesDump[] = R"(<Table Name="Names" Build="sbx" Address="82000040" Kind="strings" Size="12">
+  <String Value="Z33" />
+  <String Value="R34" />
+</Table>
+)";
+const char kPhysicsDump[] = R"(<Table Name="Physics" Build="sbx" Kind="constants">
+  <Constant Name="gravity" Address="82000050" Value="9.8" />
+  <Constant Name="drag" Address="82000054" Value="0.3" />
+</Table>
+)";
+
+void TestModManifests() {
+  mods::Manifest m;
+  std::vector<std::string> errors;
+  CHECK(mods::ParseManifest(R"(<Mod Id="z33_tires" Name="Z33 tires" Version="1.2" Author="A &amp; B">
+  <Description>
+    Wider &lt;tires&gt;.
+  </Description>
+  <Requires Id="tire_pack"/><After Id="other"/><Conflicts Id="alt"/>
+  <Build Path="BUILD"/><BuildCrs Path="CRS"/><Tables Path="TABLES"/>
+</Mod>)", m, errors));
+  CHECK(errors.empty());
+  CHECK(m.id == "z33_tires" && m.name == "Z33 tires" && m.version == "1.2" && m.author == "A & B");
+  CHECK(m.description == "Wider <tires>.");
+  CHECK(m.needs == std::vector<std::string>{"tire_pack"} && m.after == std::vector<std::string>{"other"} &&
+        m.conflicts == std::vector<std::string>{"alt"});
+  CHECK(m.build == "BUILD" && m.build_crs == "CRS" && m.tables == "TABLES");
+  // Name defaults to the Id.
+  m = {};
+  CHECK(mods::ParseManifest(R"(<Mod Id="a.b-c"/>)", m, errors) && m.name == "a.b-c");
+  // Bad ones.
+  for (const char* text : {R"(<Mod Name="no id"/>)", R"(<Mod Id="has space"/>)", R"(<Package Id="x"/>)",
+                           R"(<Mod Id="x"><Requires Id="x"/></Mod>)", R"(<Mod Id="x"><Requires/></Mod>)",
+                           R"(<Mod Id="x"><Build/></Mod>)"}) {
+    errors.clear();
+    m = {};
+    CHECK(!mods::ParseManifest(text, m, errors) && !errors.empty());
+  }
+
+  // The mod list round trip; a missing file is an empty list.
+  const fs::path folder = TempFolder("mod_list");
+  std::vector<mods::ListEntry> list = {{"a", true}, {"b", false}, {"c", true}};
+  std::string error;
+  CHECK(xml::WriteFile(folder / "mods.xml", mods::WriteModList(list), error));
+  std::vector<mods::ListEntry> read;
+  CHECK(mods::ReadModList(folder / "mods.xml", read, error) && read.size() == 3);
+  CHECK(read[0].id == "a" && read[0].enabled && read[1].id == "b" && !read[1].enabled && read[2].id == "c");
+  CHECK(mods::ReadModList(folder / "none.xml", read, error) && read.empty());
+  WriteText(folder / "bad.xml", "<Other/>");
+  CHECK(!mods::ReadModList(folder / "bad.xml", read, error));
+}
+
+// The ids of the packages that load, in load order.
+std::vector<std::string> LoadOrder(const mods::ModSet& set) {
+  std::vector<std::string> ids;
+  for (size_t i : set.order) {
+    ids.push_back(set.packages[i].manifest.id);
+  }
+  return ids;
+}
+
+const mods::Package* PackageOf(const mods::ModSet& set, const std::string& id) {
+  for (const mods::Package& p : set.packages) {
+    if (p.manifest.id == id) {
+      return &p;
+    }
+  }
+  return nullptr;
+}
+
+bool HasText(const std::vector<std::string>& lines, const std::string& part) {
+  return std::any_of(lines.begin(), lines.end(), [&](const std::string& l) { return l.find(part) != std::string::npos; });
+}
+
+void TestModOrder() {
+  const fs::path addon = TempFolder("mod_order") / "ADDON_DATA";
+  // The built-in addons aren't packages; nor is a folder ADDON.xml names.
+  WriteText(addon / "ADDON.xml", R"(<TOC><Language Code="EN" Path="LANGUAGE/EN"/><Font Script="DEFAULT" Path="EXTRA_FONTS/DEFAULT"/></TOC>)");
+  fs::create_directories(addon / "LANGUAGE" / "EN");
+  fs::create_directories(addon / "CUSTOM_MUSIC");
+  fs::create_directories(addon / "extra_fonts" / "DEFAULT");
+  fs::create_directories(addon / ".git");
+  fs::create_directories(addon / "Loose");  // no MOD.xml
+  MakePackage(addon, "A", R"(Id="a" Name="Mod A")");
+  MakePackage(addon, "B", R"(Id="b")", R"(<Requires Id="c"/>)");
+  MakePackage(addon, "C", R"(Id="c")");
+  MakePackage(addon, "D", R"(Id="d")", R"(<After Id="a"/>)");
+  MakePackage(addon, "E", R"(Id="e")", R"(<Conflicts Id="a"/>)");
+  MakePackage(addon, "F", R"(Id="f")", R"(<Requires Id="missing"/>)");
+  MakePackage(addon, "G", R"(Id="g")", R"(<Requires Id="h"/>)");
+  MakePackage(addon, "H", R"(Id="h")", R"(<After Id="g"/>)");
+  MakePackage(addon, "I", R"(Id="a")");  // the same Id as A
+  MakePackage(addon, "J", R"(Id="j")", R"(<Requires Id="f"/>)");
+
+  std::vector<mods::Package> found = mods::FindPackages(addon);
+  std::vector<std::string> folders;
+  for (const mods::Package& p : found) {
+    folders.push_back(p.folder_name);
+  }
+  CHECK((folders == std::vector<std::string>{"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "Loose"}));
+  CHECK(!found.back().errors.empty());  // Loose: no MOD.xml
+
+  // Default: nothing enabled.
+  mods::ModSet set = mods::Resolve(mods::FindPackages(addon), {}, {});
+  CHECK(set.order.empty() && set.packages.size() == 11);
+
+  // The list's order; B moves after C (Requires), D after A (After) only when A loads.
+  set = mods::Resolve(mods::FindPackages(addon), {{"d"}, {"b"}, {"a"}, {"c"}, {"nobody"}}, {});
+  CHECK((LoadOrder(set) == std::vector<std::string>{"a", "d", "c", "b"}));
+  CHECK(HasText(PackageOf(set, "d")->notes, "loads after a"));
+  CHECK(HasText(PackageOf(set, "b")->notes, "loads after c"));
+  CHECK(HasText(set.warnings, "nobody"));
+  CHECK(set.packages[0].manifest.id == "d" && set.packages[1].manifest.id == "b");  // the list's order kept
+  set = mods::Resolve(mods::FindPackages(addon), {{"d"}, {"a", false}}, {});
+  CHECK((LoadOrder(set) == std::vector<std::string>{"d"}));
+
+  // A requirement not enabled, not installed, or not loading (and what needs that).
+  set = mods::Resolve(mods::FindPackages(addon), {{"b"}, {"f"}, {"j"}}, {});
+  CHECK(LoadOrder(set).empty());
+  CHECK(HasText(PackageOf(set, "b")->errors, "needs c (not enabled)"));
+  CHECK(HasText(PackageOf(set, "f")->errors, "needs missing (not in ADDON_DATA)"));
+  CHECK(HasText(PackageOf(set, "j")->errors, "needs f (it doesn't load)"));
+
+  // A declared conflict: the declaring package gives way.
+  set = mods::Resolve(mods::FindPackages(addon), {{"e"}, {"a"}}, {});
+  CHECK((LoadOrder(set) == std::vector<std::string>{"a"}));
+  CHECK(HasText(PackageOf(set, "e")->errors, "conflicts with a"));
+
+  // A cycle of Requires and After.
+  set = mods::Resolve(mods::FindPackages(addon), {{"g"}, {"h"}, {"c"}}, {});
+  CHECK((LoadOrder(set) == std::vector<std::string>{"c"}));
+  CHECK(HasText(PackageOf(set, "g")->errors, "cycle") && HasText(PackageOf(set, "h")->errors, "cycle"));
+
+  // Two folders with one Id: the second doesn't load.
+  set = mods::Resolve(mods::FindPackages(addon), {{"a"}}, {});
+  CHECK((LoadOrder(set) == std::vector<std::string>{"a"}) && set.packages[0].folder_name == "A");
+  size_t with_same = 0;
+  for (const mods::Package& p : set.packages) {
+    with_same += HasText(p.errors, "has the same Id");
+  }
+  CHECK(with_same == 1);
+
+  // ListOf keeps every package, in order.
+  const std::vector<mods::ListEntry> list = mods::ListOf(set);
+  CHECK(list.size() == set.packages.size() && list[0].id == "a" && list[0].enabled && !list[1].enabled);
+  CHECK(!mods::Report(set).empty());
+}
+
+void TestModTablePatches() {
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ParseTableSchema(kModSchema, schema, error));
+  CHECK(schema[0].gameplay && !schema[1].gameplay && schema[1].key == "id");
+  std::vector<TableSchema> bad;
+  CHECK(ParseTableSchema(R"(<Tables><Table Name="X" Count="1" Stride="4" Key="nope"><Build Id="sbx" Address="82000000"/>
+    <Field Name="a" Offset="0" Type="u32"/></Table></Tables>)", bad, error));
+  CHECK(bad.size() == 1 && bad[0].key.empty());  // a Key naming no field is ignored
+
+  auto read = [&](const std::string& name, const std::string& text, const std::string& base, TablePatch& patch,
+                  std::vector<std::string>& errors) {
+    patch = {};
+    patch.source = "test";
+    patch.file = name + ".xml";
+    errors.clear();
+    return ReadTablePatch(schema, name, text, base, patch, errors);
+  };
+  TablePatch patch;
+  std::vector<std::string> errors;
+  CHECK(read("Cars", R"(<Table Name="Cars" Mode="patch"><Row Index="1" rim="18"/><Row Index="2" width="235.5" rim="19"/></Table>)",
+             kCarsDump, patch, errors));
+  CHECK(patch.edits.size() == 3 && patch.edits[0].row == 1 && patch.edits[0].field == "rim" && patch.edits[0].value == "18");
+  // By key, resolved against the dump, or left for the merge without one.
+  CHECK(read("Awards", R"(<Table Name="Awards" Mode="patch"><Row Key="9" kind="5"/></Table>)", kAwardsDump, patch, errors));
+  CHECK(patch.edits.size() == 1 && patch.edits[0].row == 1 && patch.edits[0].key.empty());
+  CHECK(read("Awards", R"(<Table Name="Awards" Mode="patch"><Row Key="9" kind="5"/></Table>)", "", patch, errors));
+  CHECK(patch.edits.size() == 1 && patch.edits[0].key == "9");
+  CHECK(read("Names", R"(<Table Name="Names" Mode="patch"><String Index="1" Value="S15"/></Table>)", kNamesDump, patch, errors));
+  CHECK(read("Physics", R"(<Table Name="Physics" Mode="patch"><Constant Name="gravity" Value="9.81"/></Table>)", kPhysicsDump, patch, errors));
+
+  // What a patch can't do.
+  const std::pair<const char*, const char*> refused[] = {
+      {"Nope", R"(<Table Name="Nope" Mode="patch"><Row Index="0" a="1"/></Table>)"},                // no such table
+      {"Cars", kCarsDump},                                                          // a dump
+      {"Cars", R"(<Table Name="Cars" Mode="patch"><Row Index="3" rim="1"/></Table>)"},              // no row 3 (no adding)
+      {"Cars", R"(<Table Name="Cars" Mode="patch"><Row Index="0" diameter="1"/></Table>)"},         // no such field
+      {"Cars", R"(<Table Name="Cars" Mode="patch"><Row Index="0" rim="wide"/></Table>)"},           // doesn't read
+      {"Cars", R"(<Table Name="Awards" Mode="patch"><Row Index="0" rim="1"/></Table>)"},  // another table's
+      {"Cars", R"(<Table Name="Cars" Mode="patch"><Row Key="1" rim="1"/></Table>)"},                // no Key field
+      {"Cars", R"(<Table Name="Cars" Mode="patch"></Table>)"},                                     // nothing
+      {"Awards", R"(<Table Name="Awards" Mode="patch"><Row Key="8" kind="1"/></Table>)"},             // no row has it
+      {"Names", R"(<Table Name="Names" Mode="patch"><String Index="3" Value="x"/></Table>)"},        // past the end
+      {"Physics", R"(<Table Name="Physics" Mode="patch"><Constant Name="lift" Value="1"/></Table>)"},  // no such constant
+      {"Blob", R"(<Table Name="Blob" Mode="patch"><Row Index="0" a="1"/></Table>)"},                // raw
+  };
+  for (const auto& [name, text] : refused) {
+    const std::string base = std::string(name) == "Cars" ? kCarsDump : std::string(name) == "Awards" ? kAwardsDump
+                             : std::string(name) == "Names" ? kNamesDump : kPhysicsDump;
+    CHECK(!read(name, text, base, patch, errors) && !errors.empty());
+  }
+
+  // Merged field by field in order: the later patch wins, a conflict listed.
+  TablePatch first, second;
+  CHECK(read("Cars", R"(<Table Name="Cars" Mode="patch"><Row Index="0" rim="16"/><Row Index="2" width="230"/></Table>)", kCarsDump, first, errors));
+  first.source = "first";
+  CHECK(read("Cars", R"(<Table Name="Cars" Mode="patch"><Row Index="0" rim="18" width="200"/><Row Index="2" width="230"/></Table>)", kCarsDump, second, errors));
+  second.source = "second";
+  std::string merged;
+  std::vector<TableConflict> conflicts;
+  std::vector<std::string> problems;
+  CHECK(MergeTablePatches(schema[0], kCarsDump, {&first, &second}, merged, conflicts, problems, error));
+  CHECK(merged.find(R"(<Row rim="18" width="200" />)") != std::string::npos);
+  CHECK(merged.find(R"(<Row rim="16" width="205" />)") != std::string::npos);  // untouched
+  CHECK(merged.find(R"(<Row rim="17" width="230" />)") != std::string::npos);
+  CHECK(conflicts.size() == 1 && conflicts[0].where == "row 0 rim" && conflicts[0].first == "first" &&
+        conflicts[0].second == "second" && conflicts[0].second_value == "18");
+  CHECK(problems.empty());
+  // The merged text loads like a dump: only the patched bytes change.
+  ImageMap map;
+  map.base = 0x82000000;
+  map.image_size = 0x1000;
+  map.sections.push_back({".rdata", 0x82000000, 0x100, false, std::vector<uint8_t>(0x60)});
+  std::vector<std::string> texts(schema.size());
+  texts[0] = kCarsDump;
+  CHECK(LoadTables(schema, "sbx", texts, map)[0].error.empty());
+  const ImageMap before = map;
+  texts[0] = merged;
+  const std::vector<TableLoad> loads = LoadTables(schema, "sbx", texts, map);
+  CHECK(loads[0].error.empty() && loads[0].changed > 0);
+  std::vector<uint8_t> row0(8), row1(8);
+  CHECK(ReadImageBytes(map, 0x82000010, row0) && ReadImageBytes(map, 0x82000018, row1));
+  CHECK(row0[3] == 18);
+  std::vector<uint8_t> old1(8);
+  CHECK(ReadImageBytes(before, 0x82000018, old1) && row1 == old1);
+
+  // A key resolved at the merge; one that matches no row is left out.
+  TablePatch keyed, lost;
+  CHECK(read("Awards", R"(<Table Name="Awards" Mode="patch"><Row Key="7" kind="3"/></Table>)", "", keyed, errors));
+  CHECK(read("Awards", R"(<Table Name="Awards" Mode="patch"><Row Key="8" kind="4"/></Table>)", "", lost, errors));
+  conflicts.clear();
+  CHECK(MergeTablePatches(schema[1], kAwardsDump, {&keyed, &lost}, merged, conflicts, problems, error));
+  CHECK(merged.find(R"(<Row kind="3" id="7" />)") != std::string::npos && problems.size() == 1);
+
+  // Strings: a changed string moves the others; too long for the block is refused.
+  TablePatch name;
+  CHECK(read("Names", R"(<Table Name="Names" Mode="patch"><String Index="0" Value="GT-R"/></Table>)", kNamesDump, name, errors));
+  CHECK(MergeTablePatches(schema[2], kNamesDump, {&name}, merged, conflicts, problems, error));
+  CHECK(merged.find(R"(<String Value="GT-R" />)") != std::string::npos);
+  CHECK(!read("Names", R"(<Table Name="Names" Mode="patch"><String Index="0" Value="Skyline GT"/></Table>)", kNamesDump, name, errors));
+  CHECK(read("Names", R"(<Table Name="Names" Mode="patch"><String Index="0" Value="Skyline GT"/></Table>)", "", name, errors));
+  problems.clear();
+  CHECK(MergeTablePatches(schema[2], kNamesDump, {&name}, merged, conflicts, problems, error));
+  CHECK(problems.size() == 1 && merged.find("Skyline GT") == std::string::npos);
+  // The stock count appends a string.
+  CHECK(read("Names", R"(<Table Name="Names" Mode="patch"><String Index="2" Value="S"/></Table>)", kNamesDump, name, errors));
+  CHECK(MergeTablePatches(schema[2], kNamesDump, {&name}, merged, conflicts, problems, error));
+  CHECK(merged.find(R"(<String Value="S" />)") != std::string::npos);
+
+  // Constants by name.
+  CHECK(read("Physics", R"(<Table Name="Physics" Mode="patch"><Constant Name="drag" Value="0.25"/></Table>)", kPhysicsDump, patch, errors));
+  CHECK(MergeTablePatches(schema[3], kPhysicsDump, {&patch}, merged, conflicts, problems, error));
+  CHECK(merged.find(R"(<Constant Name="drag" Address="82000054" Value="0.25" />)") != std::string::npos &&
+        merged.find(R"(<Constant Name="gravity" Address="82000050" Value="9.8" />)") != std::string::npos);
+
+  // Raw tables by bytes.
+  TablePatch raw;
+  CHECK(read("Blob", R"(<Table Name="Blob" Mode="patch"><Bytes Offset="1">FFEE</Bytes></Table>)", "", raw, errors));
+  CHECK(raw.edits.size() == 2 && raw.edits[1].row == 2 && raw.edits[1].value == "EE");
+  CHECK(MergeTablePatches(schema[4], "<Table Name=\"Blob\" Build=\"sbx\" Address=\"82000058\" Size=\"4\">\n  <Bytes>00000000</Bytes>\n</Table>\n",
+                          {&raw}, merged, conflicts, problems, error));
+  CHECK(merged.find("<Bytes>00FFEE00</Bytes>") != std::string::npos);
+  CHECK(!read("Blob", R"(<Table Name="Blob" Mode="patch"><Bytes Offset="3">FFEE</Bytes></Table>)", "", raw, errors));
+
+  // Every field of every row: a dump written as a patch.
+  CHECK(read("Cars", R"(<Table Name="Cars" Mode="patch"><Row Index="0" rim="1" width="1"/><Row Index="1" rim="1" width="1"/>
+    <Row Index="2" rim="1" width="1"/></Table>)", kCarsDump, patch, errors));
+  CHECK(PatchSetsEverything(schema[0], patch) && !PatchSetsEverything(schema[0], first));
+}
+
+// Growable tables: the schema's Grow, Split and Fallback, rows added by
+// patches (in order, from a row), their merge, the extension blocks LoadTables
+// lays out (stock rows untouched, references to added rows), and the refs'
+// row arithmetic.
+void TestTableGrowth() {
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ParseTableSchema(R"(<Tables Schema="1">
+  <Table Name="Faces" Count="3" Stride="8" Grow="extend"><Build Id="sbx" Address="82000010"/>
+    <Field Name="a" Offset="0" Type="s32"/><Field Name="b" Offset="6" Type="u16"/></Table>
+  <Table Name="Tires" Count="4" Stride="4" Grow="extend" Split="2" Fallback="1"><Build Id="sbx" Address="82000030"/>
+    <Field Name="rim" Offset="0" Type="s32"/></Table>
+  <Table Name="Kits" Count="2" Stride="4" Grow="extend" Fallback="none"><Build Id="sbx" Address="82000040"/>
+    <Field Name="v" Offset="0" Type="s32"/></Table>
+  <Table Name="Words" Kind="strings" Size="8" Count="2" Align="4" Grow="extend"><Build Id="sbx" Address="82000048"/></Table>
+  <Table Name="List" Count="2" Stride="4" Grow="extend"><Build Id="sbx" Address="82000050"/>
+    <Field Name="name" Offset="0" Type="ptr"/></Table>
+  <Table Name="Fixed" Count="2" Stride="4"><Build Id="sbx" Address="82000058"/>
+    <Field Name="v" Offset="0" Type="s32"/></Table>
+</Tables>)",
+                         schema, error));
+  CHECK(schema.size() == 6 && schema[0].grow && !schema[0].fallback_past && schema[1].split == 2 &&
+        schema[1].fallback == 1 && schema[2].fallback_past && schema[3].grow && schema[3].count == 2 &&
+        !schema[5].grow);
+  std::vector<TableSchema> bad;
+  for (const char* table : {
+           R"(<Table Name="X" Count="2" Stride="4" Grow="yes"><Field Name="v" Offset="0" Type="s32"/></Table>)",
+           R"(<Table Name="X" Count="2" Stride="4" Split="1"><Field Name="v" Offset="0" Type="s32"/></Table>)",
+           R"(<Table Name="X" Count="2" Stride="4" Grow="extend" Split="2"><Field Name="v" Offset="0" Type="s32"/></Table>)",
+           R"(<Table Name="X" Count="2" Stride="4" Grow="extend" Fallback="2"><Field Name="v" Offset="0" Type="s32"/></Table>)",
+           R"(<Table Name="X" Kind="strings" Size="8" Grow="extend"></Table>)",
+           R"(<Table Name="X" Size="8" Grow="extend"></Table>)",
+           R"(<Table Name="X" Kind="constants" Grow="extend"><Constant Name="c" Address="82000000" Type="u32"/></Table>)"}) {
+    CHECK(!ParseTableSchema(std::string("<Tables>") + table + "</Tables>", bad, error) && !error.empty());
+  }
+
+  // The image: the tables' bytes, Faces' bytes between fields (4-5) marked.
+  ImageMap map;
+  map.base = 0x82000000;
+  map.image_size = 0x1000;
+  std::vector<uint8_t> image(0x60);
+  for (uint32_t row = 0; row < 3; ++row) {
+    Be32(image, 0x10 + row * 8, 10 + row);
+    image[0x10 + row * 8 + 4] = uint8_t(0xA0 + row);
+    image[0x10 + row * 8 + 5] = uint8_t(0xB0 + row);
+    image[0x10 + row * 8 + 7] = uint8_t(20 + row);
+  }
+  for (uint32_t row = 0; row < 4; ++row) {
+    Be32(image, 0x30 + row * 4, 15 + row);
+  }
+  Be32(image, 0x40, 1);
+  Be32(image, 0x44, 2);
+  std::memcpy(&image[0x48], "ab\0\0cd\0\0", 8);
+  Be32(image, 0x50, 0x8200004C);
+  Be32(image, 0x54, 0x82000048);
+  Be32(image, 0x58, 3);
+  map.sections.push_back({".rdata", 0x82000000, 0x100, false, image});
+  TableLinks links;
+  CHECK(LinksFromImage(schema, "sbx", map, links, error));
+  std::vector<std::string> dumps;
+  for (const TableSchema& t : schema) {
+    std::vector<uint8_t> bytes;
+    CHECK(ReadTableBytes(t, "sbx", map, bytes));
+    dumps.push_back(WriteTable(t, "sbx", t.Address("sbx"), bytes, &links));
+  }
+  CHECK(dumps[4].find(R"(<Row name="Words[1]" />)") != std::string::npos);
+
+  // Rows added in order, each from its From row (default the fallback, 0).
+  std::string out;
+  CHECK(ApplyTablePatch(schema[0], dumps[0], R"(<Table Name="Faces" Mode="patch">
+  <Row Index="3" Add="true" From="1" a="7" />
+  <Row Add="true" b="9" />
+  <Row Index="4" a="8" />
+</Table>)", out, error));
+  CHECK(out.find(R"(<Row From="1" a="7" b="21" />)") != std::string::npos &&
+        out.find(R"(<Row From="0" a="8" b="9" />)") != std::string::npos);
+  std::string twice;
+  CHECK(ApplyTablePatch(schema[0], out, R"(<Table Name="Faces" Mode="patch"><Row Index="3" b="1" /><Row Add="true" From="4" /></Table>)",
+                        twice, error));
+  CHECK(twice.find(R"(<Row From="1" a="7" b="1" />)") != std::string::npos &&
+        twice.find(R"(<Row From="4" a="8" b="9" />)") != std::string::npos);
+  for (const char* patch : {
+           R"(<Table Name="Faces" Mode="patch"><Row Index="5" Add="true" a="1" /></Table>)",   // not the next row
+           R"(<Table Name="Faces" Mode="patch"><Row Index="0" Add="true" a="1" /></Table>)",   // a stock row
+           R"(<Table Name="Faces" Mode="patch"><Row Add="true" From="3" a="1" /></Table>)",    // From past the rows
+           R"(<Table Name="Faces" Mode="patch"><Row Index="1" From="0" a="1" /></Table>)"}) {  // From on a stock row
+    CHECK(!ApplyTablePatch(schema[0], dumps[0], patch, out, error) && !error.empty());
+  }
+  CHECK(!ApplyTablePatch(schema[5], dumps[5], R"(<Table Name="Fixed" Mode="patch"><Row Index="2" v="1" /></Table>)",
+                         out, error) &&
+        error.find("growable") != std::string::npos);
+  CHECK(!ApplyTablePatch(schema[5], dumps[5], R"(<Table Name="Fixed" Mode="patch"><Row Add="true" v="1" /></Table>)",
+                         out, error));
+
+  // An edited dump with more rows: the patch adds them, every field given.
+  std::string edited = dumps[0];
+  edited.insert(edited.find("</Table>"), "  <Row a=\"30\" b=\"31\" />\n");
+  std::string patch;
+  CHECK(DiffTable(schema[0], dumps[0], edited, patch, error));
+  CHECK(patch.find(R"(<Row Index="3" Add="true" a="30" b="31" />)") != std::string::npos);
+  CHECK(ApplyTablePatch(schema[0], dumps[0], patch, out, error) && out.find(R"(<Row From="0" a="30" b="31" />)") != std::string::npos);
+  edited = dumps[5];
+  edited.insert(edited.find("</Table>"), "  <Row v=\"30\" />\n");
+  CHECK(!DiffTable(schema[5], dumps[5], edited, patch, error));
+
+  // The validator: adding only to a growable table; each package's appended rows its own.
+  auto read = [&](const std::string& name, const std::string& text, const std::string& base, TablePatch& p,
+                  const std::string& source) {
+    std::vector<std::string> errors;
+    p = {};
+    p.source = source;
+    p.file = name + ".xml";
+    return ReadTablePatch(schema, name, text, base, p, errors);
+  };
+  TablePatch first, second, third;
+  CHECK(!read("Fixed", R"(<Table Name="Fixed" Mode="patch"><Row Index="2" v="1" /></Table>)", dumps[5], first, "a"));
+  CHECK(!read("Fixed", R"(<Table Name="Fixed" Mode="patch"><Row Add="true" v="1" /></Table>)", dumps[5], first, "a"));
+  CHECK(!read("Faces", R"(<Table Name="Faces" Mode="patch"><Row Index="4" Add="true" a="1" /></Table>)", dumps[0], first, "a"));
+  CHECK(read("Faces", R"(<Table Name="Faces" Mode="patch"><Row Add="true" From="2" /></Table>)", dumps[0], first, "a"));
+  CHECK(first.edits.empty());  // a copy of row 2: adds a row, sets no field
+  CHECK(read("Faces", R"(<Table Name="Faces" Mode="patch"><Row Add="true" a="5" /><Row Index="0" a="6" /></Table>)",
+             dumps[0], second, "b"));
+  CHECK(second.edits.size() == 2 && second.edits[0].appended && !second.edits[1].appended);
+  CHECK(read("Faces", R"(<Table Name="Faces" Mode="patch"><Row Add="true" a="9" /><Row Index="0" a="7" /></Table>)",
+             dumps[0], third, "c"));
+  std::string merged;
+  std::vector<TableConflict> conflicts;
+  std::vector<std::string> problems;
+  CHECK(MergeTablePatches(schema[0], dumps[0], {&first, &second, &third}, merged, conflicts, problems, error));
+  CHECK(problems.empty() && conflicts.size() == 1 && conflicts[0].where == "row 0 a");
+  CHECK(AddedRows(schema[0], merged) == 3 && merged.find(R"(<Row From="2" a="12" b="22" />)") != std::string::npos &&
+        merged.find(R"(<Row From="0" a="5" b="20" />)") != std::string::npos &&
+        merged.find(R"(<Row From="0" a="9" b="20" />)") != std::string::npos);
+  CHECK(PatchSetsEverything(schema[0], second) == false);
+
+  // Loaded: the stock rows over the image, the added rows in blocks in the
+  // area (16-byte steps, schema order), references to added rows resolved.
+  std::vector<std::string> texts = dumps;
+  CHECK(ApplyTablePatch(schema[0], dumps[0], R"(<Table Name="Faces" Mode="patch">
+  <Row Add="true" From="1" a="7" /><Row Add="true" b="9" /></Table>)", texts[0], error));
+  CHECK(ApplyTablePatch(schema[1], dumps[1], R"(<Table Name="Tires" Mode="patch"><Row Add="true" rim="40" /></Table>)",
+                        texts[1], error));
+  CHECK(ApplyTablePatch(schema[3], dumps[3], R"(<Table Name="Words" Mode="patch"><String Index="2" Value="LONGNAME" /></Table>)",
+                        texts[3], error));
+  CHECK(ApplyTablePatch(schema[4], dumps[4], R"(<Table Name="List" Mode="patch"><Row Add="true" name="Words[2]" /><Row Index="0" name="Words[2]+1" /></Table>)",
+                        texts[4], error));
+  const ImageMap before = map;
+  TableExtensionArea area{0x83000000, 0x100, {}};
+  std::vector<TableLoad> loads = LoadTables(schema, "sbx", texts, map, &area);
+  for (const TableLoad& load : loads) {
+    CHECK(load.error.empty());
+  }
+  CHECK(loads[0].changed == 0 && loads[1].changed == 0 && loads[3].changed == 0 && loads[4].changed == 2);
+  CHECK(area.blocks.size() == 4);
+  if (area.blocks.size() == 4) {
+    const TableExtension& faces = area.blocks[0];
+    CHECK(faces.table == "Faces" && faces.address == 0x83000000 && faces.added == 2 && faces.bytes.size() == 16);
+    // Row 3: row 1's bytes (0xA1 0xB1 between the fields) with a = 7; row 4: row 0's with b = 9.
+    const std::vector<uint8_t> row3{0, 0, 0, 7, 0xA1, 0xB1, 0, 21}, row4{0, 0, 0, 10, 0xA0, 0xB0, 0, 9};
+    CHECK(std::vector<uint8_t>(faces.bytes.begin(), faces.bytes.begin() + 8) == row3);
+    CHECK(std::vector<uint8_t>(faces.bytes.begin() + 8, faces.bytes.end()) == row4);
+    CHECK(area.blocks[1].table == "Tires" && area.blocks[1].address == 0x83000010 && area.blocks[1].bytes.size() == 4 &&
+          area.blocks[1].bytes[3] == 40);
+    CHECK(area.blocks[2].table == "Words" && area.blocks[2].address == 0x83000020 &&
+          area.blocks[2].bytes == std::vector<uint8_t>({'L', 'O', 'N', 'G', 'N', 'A', 'M', 'E', 0, 0, 0, 0}));
+    CHECK(area.blocks[3].table == "List" && area.blocks[3].address == 0x83000030 &&
+          area.blocks[3].bytes == std::vector<uint8_t>({0x83, 0, 0, 0x20}));
+  }
+  std::vector<uint8_t> word(4);
+  CHECK(ReadImageBytes(map, 0x82000050, word) && word == std::vector<uint8_t>({0x83, 0, 0, 0x21}));
+  // Without an area a file with added rows is an error; with one too small, too.
+  ImageMap other = before;
+  loads = LoadTables(schema, "sbx", texts, other);
+  CHECK(!loads[0].error.empty() && loads[5].error.empty());
+  TableExtensionArea small{0x83000000, 8, {}};
+  loads = LoadTables(schema, "sbx", texts, other, &small);
+  CHECK(!loads[0].error.empty() && loads[1].error.empty());
+  // No added rows: no blocks, the same bytes as without the area.
+  other = before;
+  loads = LoadTables(schema, "sbx", dumps, other, &area);
+  CHECK(area.blocks.empty() && loads[0].error.empty() && loads[0].changed == 0);
+
+  // Links: references to and names of added rows.
+  TableLinks grown;
+  for (const TableSchema& t : schema) {
+    grown.Add(t, t.Address("sbx"), t.strings() ? std::vector<uint32_t>{0, 4} : std::vector<uint32_t>{});
+  }
+  grown.AddExtension(schema[0], 0x83000000, 2);
+  grown.AddExtension(schema[3], 0x83000020, 12, {0});
+  uint32_t address = 0;
+  CHECK(grown.Resolve("Faces[4]+2", address) && address == 0x8300000A);
+  CHECK(grown.Resolve("Faces[2]", address) && address == 0x82000020);
+  CHECK(!grown.Resolve("Faces[5]", address));
+  CHECK(grown.Resolve("Words[2]", address) && address == 0x83000020 && !grown.Resolve("Words[3]", address));
+  CHECK(grown.Name(0x83000008) == "Faces[4]" && grown.Name(0x83000020) == "Words[2]" && grown.Name(0x82000018) == "Faces[1]");
+
+  // The refs' arithmetic (game/table_rows.h): stock rows, added rows, past them.
+  bool in_rows = true;
+  const game::TableRows faces = game::PartRows(0x82000010, 3, 8, 0, 0x83000000, 2, 1, false, false);
+  CHECK(game::RowAddress(faces, 2, in_rows) == 0x82000020 && in_rows);
+  CHECK(game::RowAddress(faces, 3, in_rows) == 0x83000000 && in_rows);
+  CHECK(game::RowAddress(faces, 4, in_rows) == 0x83000008 && in_rows);
+  CHECK(game::RowAddress(faces, 5, in_rows) == 0x82000018 && !in_rows);  // the fallback, row 1
+  CHECK(game::RowAddress(faces, 0xFFFFFFFFu, in_rows) == 0x82000018 && !in_rows);
+  const game::TableRows cars = game::PartRows(0x82000030, 4, 4, 2, 0x83000010, 1, 1, false, false);
+  const game::TableRows traffic = game::PartRows(0x82000030, 4, 4, 2, 0x83000010, 1, 1, false, true);
+  CHECK(cars.count == 2 && cars.added == 1 && traffic.count == 2 && traffic.added == 0 && traffic.address == 0x82000038);
+  CHECK(game::RowAddress(cars, 2, in_rows) == 0x83000010 && in_rows);   // the first part's added row
+  CHECK(game::RowAddress(traffic, 1, in_rows) == 0x8200003C && in_rows);
+  CHECK(game::RowAddress(traffic, 2, in_rows) == 0x82000038 && !in_rows);
+  // Fallback="none": past the rows reads on as the original (up to as many rows again).
+  const game::TableRows kits = game::PartRows(0x82000040, 2, 4, 0, 0, 0, 0, true, false);
+  CHECK(game::RowAddress(kits, 3, in_rows) == 0x8200004C && !in_rows);
+  CHECK(game::RowAddress(kits, 4, in_rows) == 0x82000040 && !in_rows);
+  const game::TableRows kits_added = game::PartRows(0x82000040, 2, 4, 0, 0x83000040, 1, 0, true, false);
+  CHECK(game::RowAddress(kits_added, 2, in_rows) == 0x83000040 && in_rows);
+}
+
+void TestModContents() {
+  const fs::path root = TempFolder("mod_contents");
+  const fs::path addon = root / "ADDON_DATA";
+  const fs::path tables = root / "TABLES";
+  WriteText(tables / "Cars.xml", kCarsDump);
+  WriteText(tables / "Awards.xml", kAwardsDump);
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ParseTableSchema(kModSchema, schema, error));
+  const mods::TableContext context{&schema, tables};
+
+  // Two packages giving the same archive id, table field and redraw; one by a TOC.
+  MakePackage(addon, "One", R"(Id="one")", R"(<Build Path="BUILD"/><Tables Path="TABLES"/>)");
+  WriteText(addon / "One" / "BUILD" / "00000072.bin", "specs one");
+  WriteText(addon / "One" / "BUILD" / "BUILD.xml", R"(<TOC><File Id="73" Path="cars/wheels.bin"/>
+  <ByHash><Bitmap Hash="00000000000000AA" File="a.dds"/></ByHash></TOC>)");
+  WriteText(addon / "One" / "BUILD" / "cars" / "wheels.bin", "wheels");
+  WriteText(addon / "One" / "BUILD" / "a.dds", "DDS");
+  WriteText(addon / "One" / "TABLES" / "Cars.xml", R"(<Table Name="Cars" Mode="patch"><Row Index="0" rim="16"/></Table>)");
+  MakePackage(addon, "Two", R"(Id="two")", R"(<Build Path="build"/><Tables Path="tables"/>)");
+  WriteText(addon / "Two" / "build" / "72.bin", "specs two");
+  WriteText(addon / "Two" / "build" / "BUILD.xml", R"(<TOC><ByHash><Bitmap Hash="00000000000000aa" File="b.dds"/></ByHash></TOC>)");
+  WriteText(addon / "Two" / "build" / "b.dds", "DDS");
+  WriteText(addon / "Two" / "tables" / "Cars.xml", R"(<Table Name="Cars" Mode="patch"><Row Index="0" rim="18"/></Table>)");
+  // A package whose table patch doesn't fit the schema doesn't load at all.
+  MakePackage(addon, "Bad", R"(Id="bad")", R"(<Build Path="BUILD"/><Tables Path="TABLES"/>)");
+  WriteText(addon / "Bad" / "BUILD" / "00000074.bin", "aero");
+  WriteText(addon / "Bad" / "TABLES" / "Cars.xml", R"(<Table Name="Cars" Mode="patch"><Row Index="9" rim="16"/></Table>)");
+  // A whole dump and the game's own file.
+  MakePackage(addon, "Lazy", R"(Id="lazy")", R"(<Build Path="BUILD"/><Tables Path="TABLES"/>)");
+  WriteText(addon / "Lazy" / "BUILD" / "00000075.bin", "the disc's own");
+  WriteText(addon / "Lazy" / "TABLES" / "Cars.xml", kCarsDump);
+  // A missing content folder.
+  MakePackage(addon, "Gone", R"(Id="gone")", R"(<Build Path="NOPE"/>)");
+
+  mods::ModSet set = mods::Resolve(mods::FindPackages(addon), {{"one"}, {"two"}, {"bad"}, {"lazy"}, {"gone"}}, context);
+  CHECK((LoadOrder(set) == std::vector<std::string>{"one", "two"}));
+  const mods::Package& one = *PackageOf(set, "one");
+  CHECK(one.build.files.size() == 2 && one.build.by_toc == 1 && one.build_guest == "ADDON_DATA\\One\\BUILD");
+  CHECK(one.table_patches.size() == 1 && one.table_patches[0].table == "Cars");
+  CHECK(HasText(PackageOf(set, "bad")->errors, "Row Index=\"9\""));
+  CHECK(HasText(PackageOf(set, "lazy")->errors, "a dumped table"));
+  CHECK(HasText(PackageOf(set, "gone")->errors, "NOPE"));
+  std::set<std::string> what;
+  for (const mods::Conflict& c : set.conflicts) {
+    CHECK(c.first == "one" && c.second == "two");
+    what.insert(c.what);
+  }
+  CHECK(what.count("archive id 72") && what.count("table Cars row 0 rim") && what.count("redraw hash 00000000000000AA"));
+  CHECK(what.size() == 3);
+  CHECK(HasText(one.notes, "two wins") && HasText(PackageOf(set, "two")->notes, "this one wins"));
+
+  // Without a schema a package with table patches can't load.
+  set = mods::Resolve(mods::FindPackages(addon), {{"one"}}, {});
+  CHECK(LoadOrder(set).empty() && HasText(PackageOf(set, "one")->errors, "TABLES.xml"));
+
+  // The validator: a file the install has, a whole dump, a language's id.
+  InstallManifest install;
+  ContentHash own;
+  own.Update(Bytes("the disc's own"));
+  install.files.push_back({"DATA/BUILD/TXR/x.bin", 14, ToHex(own.Finish()), "sbx", ""});
+  set = mods::Resolve(mods::FindPackages(addon), {{"lazy"}, {"one"}}, context);
+  std::vector<std::string> lines = mods::CheckContents(*PackageOf(set, "lazy"), &install, {}, &schema);
+  CHECK(HasText(lines, "00000075.bin: the same as a file the install has"));
+  CHECK(HasText(lines, "a whole dumped table"));
+  lines = mods::CheckContents(*PackageOf(set, "one"), &install, {72}, &schema);
+  CHECK(lines.size() == 1 && HasText(lines, "id 72 is a language's"));
+
+  // The language ids ADDON.xml's folders serve.
+  WriteText(addon / "ADDON.xml", R"(<TOC><Language Code="EN" Path="LANGUAGE/EN"/><Font Script="DEFAULT" Path="LANGUAGE/FONTS/DEFAULT"/></TOC>)");
+  WriteText(addon / "LANGUAGE" / "EN" / "00022637.bin", "text");
+  WriteText(addon / "LANGUAGE" / "FONTS" / "DEFAULT" / "SDF" / "TYPEFACE" / "00022654.dat", "font");
+  CHECK((mods::LanguageIds(addon) == std::vector<uint32_t>{22637, 22654}));
+  CHECK(mods::GameplayArchiveId(72) && mods::GameplayArchiveId(96) && !mods::GameplayArchiveId(97) &&
+        mods::GameplayArchiveId(23009) && !mods::GameplayArchiveId(22637));
+}
+
+void TestModNewContent() {
+  const fs::path root = TempFolder("mod_new_content");
+  const fs::path addon = root / "ADDON_DATA";
+  MakePackage(addon, "One", R"(Id="one")", R"(<Asset Key="MYCAR.body" Path="cars/mycar/BODY.bin"/>
+<Asset Key="MYCAR.spec" Path="CARS/MYCAR/spec.bin" Gameplay="true"/>
+<Assets Path="NEW"/><Strings Path="STRINGS"/>)");
+  WriteText(addon / "One" / "CARS" / "MYCAR" / "body.bin", "body one");
+  WriteText(addon / "One" / "CARS" / "MYCAR" / "spec.bin", "spec");
+  WriteText(addon / "One" / "NEW" / "zeta.bin", "zeta");
+  WriteText(addon / "One" / "NEW" / "GAMEPLAY" / "route.bin", "route");
+  WriteText(addon / "One" / "NEW" / ".hidden", "skipped");
+  WriteText(addon / "One" / "NEW" / "bad name.bin", "not a key");
+  WriteText(addon / "One" / "STRINGS" / "EN.xml", "<Strings>\n  <String Key=\"car.MYCAR.name\">My Car</String>\n"
+            "  <String Key=\"car.MYCAR.help\">Line&#xFFD6;x &amp; y\r\nb</String>\n</Strings>\n");
+  WriteText(addon / "One" / "STRINGS" / "jp.xml", "<Strings><String Key=\"car.MYCAR.name\">\xE3\x83\x9E\xE3\x82\xA4</String>"
+            "<String Key=\"only.jp\">JP only</String></Strings>");
+  WriteText(addon / "One" / "STRINGS" / "notes.txt", "ignored");
+  // Sorts before "one" by Id but loads after it: takes over a file and a text.
+  MakePackage(addon, "Two", R"(Id="a_two")", R"(<Asset Key="MYCAR.body" Path="body.bin"/>
+<Asset Key="TWO.file" Path="two.bin"/><Strings Path="STRINGS"/>)");
+  WriteText(addon / "Two" / "body.bin", "body two");
+  WriteText(addon / "Two" / "two.bin", "two");
+  WriteText(addon / "Two" / "STRINGS" / "EN.xml", R"(<Strings><String Key="car.MYCAR.name">Their Car</String>
+<String Key="two.title">Two</String></Strings>)");
+  // Bad keys, a missing file, text that isn't UTF-8, a key given twice.
+  MakePackage(addon, "Bad", R"(Id="bad")", R"(<Asset Key="bad key" Path="x.bin"/><Asset Key="gone" Path="gone.bin"/>
+<Strings Path="STRINGS"/>)");
+  WriteText(addon / "Bad" / "x.bin", "x");
+  WriteText(addon / "Bad" / "STRINGS" / "EN.xml", "<String Key=\"a\">\xFF</String><String Key=\"b\">1</String>"
+            "<String Key=\"b\">2</String><String Key=\"c\">&bogus;</String>");
+
+  mods::ModSet set = mods::Resolve(mods::FindPackages(addon), {{"one"}, {"a_two"}, {"bad"}}, {});
+  CHECK((LoadOrder(set) == std::vector<std::string>{"one", "a_two"}));
+  const mods::Package& one = *PackageOf(set, "one");
+  CHECK(one.new_files.size() == 4 && one.errors.empty());
+  CHECK(HasText(one.notes, "bad name.bin") && HasText(one.notes, "notes.txt"));
+  const mods::Package& bad = *PackageOf(set, "bad");
+  CHECK(HasText(bad.errors, "the Key isn't a key") && HasText(bad.errors, "no such file"));
+  CHECK(HasText(bad.errors, "a: the text isn't UTF-8") && HasText(bad.errors, "b is given twice") &&
+        HasText(bad.errors, "c: the text"));
+  std::vector<std::string> errors;
+  mods::Manifest m;
+  CHECK(!mods::ParseManifest(R"(<Mod Id="x"><Asset Key="k"/></Mod>)", m, errors) && HasText(errors, "without a Path"));
+
+  // Ids: by the first package giving a key (its Id), then the key.
+  const mods::NewContent content = mods::AssignNewContent(set);
+  CHECK(content.files.size() == 5 && content.errors.empty());
+  CHECK(content.FileId("TWO.file") == 24368u && content.FileId("GAMEPLAY/route.bin") == 24369u &&
+        content.FileId("MYCAR.body") == 24370u && content.FileId("MYCAR.spec") == 24371u &&
+        content.FileId("zeta.bin") == 24372u && !content.FileId("nothing"));
+  for (const mods::AssignedFile& f : content.files) {
+    if (f.file.key == "MYCAR.body") {
+      CHECK(set.packages[f.package].manifest.id == "a_two" && f.file.guest_path == "ADDON_DATA\\Two\\body.bin" &&
+            f.file.size == 8 && !f.file.gameplay);
+    }
+    if (f.file.key == "MYCAR.spec" || f.file.key == "GAMEPLAY/route.bin") {
+      CHECK(f.file.gameplay);
+    }
+    if (f.file.key == "zeta.bin") {
+      CHECK(f.file.guest_path == "ADDON_DATA\\One\\NEW\\zeta.bin" && !f.file.gameplay);
+    }
+  }
+  CHECK(content.StringId("two.title") == 8192u && content.StringId("car.MYCAR.help") == 8193u &&
+        content.StringId("car.MYCAR.name") == 8194u && content.StringId("only.jp") == 8195u);
+  // The same packages give the same ids.
+  const mods::NewContent again = mods::AssignNewContent(mods::Resolve(mods::FindPackages(addon), {{"one"}, {"a_two"}}, {}));
+  CHECK(again.files.size() == content.files.size() && again.strings.size() == content.strings.size());
+  for (size_t i = 0; i < again.files.size() && i < content.files.size(); ++i) {
+    CHECK(again.files[i].file.key == content.files[i].file.key && again.files[i].id == content.files[i].id);
+  }
+
+  // Lookups: the language, else English, else the key.
+  auto text = [&](const std::string& key, const std::string& language) {
+    for (const mods::AssignedString& s : content.strings) {
+      if (s.key == key) {
+        return mods::StringText(s, language);
+      }
+    }
+    return std::u16string();
+  };
+  CHECK(text("car.MYCAR.name", "JP") == u"マイ" && text("car.MYCAR.name", "jp") == u"マイ");
+  CHECK(text("car.MYCAR.name", "EN") == u"Their Car" && text("car.MYCAR.name", "FR") == u"Their Car");
+  CHECK(text("car.MYCAR.help", "JP") == u"Lineￖx & y\nb");
+  CHECK(text("only.jp", "FR") == u"only.jp" && text("only.jp", "JP") == u"JP only");
+
+  // Conflicts: a later package's key wins.
+  std::set<std::string> what;
+  for (const mods::Conflict& c : set.conflicts) {
+    CHECK(c.first == "one" && c.second == "a_two");
+    what.insert(c.what);
+  }
+  CHECK((what == std::set<std::string>{"new file MYCAR.body", "text car.MYCAR.name (EN)"}));
+
+  // The report and the validator's lines.
+  CHECK(HasText(mods::Report(set), "4 new files, 3 new strings"));
+  const std::vector<std::string> lines = mods::NewContentLines(set, content, size_t(&one - set.packages.data()));
+  CHECK(HasText(lines, "new file MYCAR.body: id 24370, CARS/MYCAR/body.bin (8 bytes); a later package's is served"));
+  CHECK(HasText(lines, "new file MYCAR.spec: id 24371, CARS/MYCAR/spec.bin (4 bytes), gameplay"));
+  CHECK(HasText(lines, "text car.MYCAR.name: id 8194 (EN, JP)"));
+  InstallManifest install;
+  ContentHash own;
+  own.Update(Bytes("zeta"));
+  install.files.push_back({"DATA/x.bin", 4, ToHex(own.Finish()), "sbx", ""});
+  CHECK(HasText(mods::CheckContents(one, &install, {}, nullptr), "NEW/zeta.bin: the same as a file the install has"));
+}
+
 }  // namespace
+
+
+// --- Addon cars -----------------------------------------------------------------
+
+void TestCarIds() {
+  using namespace launcher::cars;
+  CHECK(RangeOf(-1) == IdRange::kNone && RangeOf(0) == IdRange::kStock && RangeOf(71) == IdRange::kStock);
+  CHECK(RangeOf(72) == IdRange::kNoCarYet && RangeOf(73) == IdRange::kGuard && RangeOf(1023) == IdRange::kGuard);
+  CHECK(RangeOf(1024) == IdRange::kAddon && RangeOf(32767) == IdRange::kAddon && RangeOf(32768) == IdRange::kInvalid);
+  CHECK(Fnv1a32("") == 2166136261u && Fnv1a32("a") == 0xE40C292Cu);
+  // Deterministic, whatever order the keys come in; every id in the addon range.
+  const std::map<std::string, int32_t> a = AssignIds({"ECLI_GSX", "Z33_NISMO", "AE86_TRUENO"});
+  const std::map<std::string, int32_t> b = AssignIds({"AE86_TRUENO", "ECLI_GSX", "Z33_NISMO", "ECLI_GSX"});
+  CHECK(a == b && a.size() == 3);
+  for (const auto& [key, id] : a) {
+    CHECK(id == kFirstAddonId + int32_t(Fnv1a32(key) % uint32_t(kAddonIdCount)));
+  }
+  // Two keys on one slot: the later key (sorted) probes to the next free id.
+  std::map<uint32_t, std::string> seen;
+  std::string first, second;
+  for (int i = 0; first.empty() && i < 100000; ++i) {
+    const std::string key = "K" + std::to_string(i);
+    const uint32_t slot = Fnv1a32(key) % uint32_t(kAddonIdCount);
+    if (const auto it = seen.find(slot); it != seen.end()) {
+      first = std::min(it->second, key);
+      second = std::max(it->second, key);
+    }
+    seen.emplace(slot, key);
+  }
+  CHECK(!first.empty());
+  const std::map<std::string, int32_t> clash = AssignIds({second, first});
+  const int32_t home = kFirstAddonId + int32_t(Fnv1a32(first) % uint32_t(kAddonIdCount));
+  CHECK(clash.at(first) == home);
+  CHECK(clash.at(second) == (home == kLastAddonId ? kFirstAddonId : home + 1));
+  // Labels.
+  CHECK(StockCarByLabel("ECLI") == 3 && StockCarByLabel("WON06") == 71 && StockCarByLabel("7") == 7 &&
+        StockCarByLabel("72") == kNoCar && StockCarByLabel("ecli") == kNoCar && StockCarLabel(20) == "T86");
+  CHECK(ValidKey("ECLI_GSX-2.0") && !ValidKey("") && !ValidKey("a b") && !ValidKey(std::string(33, 'A')));
+  // The leaderboards' rule.
+  CHECK(RankedRun(7, false, true) == Ranked::kYes);
+  CHECK(RankedRun(7, true, false) == Ranked::kGameplayMods);
+  CHECK(RankedRun(3, false, true) == Ranked::kCutCarOff && RankedRun(3, true, true) == Ranked::kYes);
+  CHECK(RankedRun(20, false, true) == Ranked::kCutCarOff && RankedRun(9, true, true) == Ranked::kYes);
+  CHECK(RankedRun(1500, true, true) == Ranked::kAddonCar && RankedRun(500, true, true) == Ranked::kNotACar);
+  CHECK(RankedRun(-1, true, true) == Ranked::kNotACar && !RankedReason(Ranked::kAddonCar).empty());
+}
+
+std::string Hex8(uint32_t v) {
+  char text[12];
+  std::snprintf(text, sizeof(text), "%08X", v);
+  return text;
+}
+
+void TestCarPackages() {
+  using namespace launcher::cars;
+  // The spec patch: named fields, arrays, groups and raw bytes, big-endian.
+  SpecEdit edit;
+  std::string error;
+  CHECK(SpecField("mass", "1250", edit, error) && edit.offset == 532 && edit.bytes == (std::vector<uint8_t>{0x44, 0x9C, 0x40, 0}));
+  CHECK(SpecField("gear_ratios[2]", "1.5", edit, error) && edit.offset == 384 + 8);
+  CHECK(SpecField("stages[3].max_rpm", "8000", edit, error) && edit.offset == 980 + 3 * 204 + 12);
+  CHECK(SpecField("rear_tires[20].grip_forward", "1", edit, error) && edit.offset == 6176 + 20 * 92 + 64);
+  CHECK(SpecField("value", "0x10", edit, error) && edit.bytes == (std::vector<uint8_t>{0, 0, 0, 0x10}));
+  CHECK(SpecField("turbo", "1", edit, error) && edit.offset == 709 && edit.bytes.size() == 1);
+  CHECK(!SpecField("mass2", "1", edit, error) && !SpecField("gear_ratios[9]", "1", edit, error) &&
+        !SpecField("mass", "heavy", edit, error) && !SpecField("turbo", "256", edit, error) &&
+        !SpecField("stages[16].max_rpm", "1", edit, error) && !SpecField("gear_ratios", "1", edit, error));
+  CHECK(SpecFieldNames().size() > 80);
+
+  const fs::path folder = TempFolder("cars");
+  const fs::path addon_data = folder / "ADDON_DATA";
+  MakePackage(addon_data, "gsx", R"(Id="gsx")", R"(  <Car Key="ECLI_GSX" Base="ECLI" Path="CARS/GSX/CAR.xml"/>
+)");
+  WriteText(addon_data / "gsx" / "CARS" / "GSX" / "CAR.xml", R"(<Car Unlocked="false">
+  <Spec>
+    <Field Name="mass" Value="1290"/>
+    <Field Name="stages[0].max_rpm" Value="7800"/>
+    <Bytes Offset="0x10">3F800000</Bytes>
+  </Spec>
+  <Aero Car="Z33"/>
+  <Picture Frame="12"/>
+  <Row Table="TachFaces" From="7"/>
+  <Row Table="AreaLayouts" Index="3"/>
+</Car>
+)");
+  MakePackage(addon_data, "dup", R"(Id="dup")", R"(<Car Key="ECLI_GSX" Base="Z33" Path="CAR.xml"/>)");
+  WriteText(addon_data / "dup" / "CAR.xml", "<Car/>");
+  MakePackage(addon_data, "bad", R"(Id="bad")", R"(<Car Key="X" Base="BUS" Path="CAR.xml"/><Car Key="RX7" Base="RX7" Path="CAR.xml"/>
+<Car Key="Y" Base="RX8" Path="CAR.xml"/>)");
+  WriteText(addon_data / "bad" / "CAR.xml", R"(<Car><Spec><Field Name="nope" Value="1"/></Spec><Row Table="CarTires" Index="1"/></Car>)");
+  std::vector<launcher::mods::Package> found = launcher::mods::FindPackages(addon_data);
+  CHECK(found.size() == 3);
+  const launcher::mods::ModSet set = launcher::mods::Resolve(
+      std::move(found), {{"gsx", true}, {"dup", true}, {"bad", true}}, {});
+  const launcher::mods::Package* gsx = nullptr;
+  const launcher::mods::Package* dup = nullptr;
+  const launcher::mods::Package* bad = nullptr;
+  for (const launcher::mods::Package& p : set.packages) {
+    (p.manifest.id == "gsx" ? gsx : p.manifest.id == "dup" ? dup : bad) = &p;
+  }
+  CHECK(gsx && gsx->active && gsx->cars.size() == 1);
+  CHECK(dup && !dup->active && !dup->errors.empty());  // the same key as gsx, later in the list
+  CHECK(bad && !bad->active && bad->errors.size() >= 4);  // traffic base, a stock label as key, a bad field, a bad row
+  if (gsx && gsx->cars.size() == 1) {
+    const CarDef& car = gsx->cars[0];
+    CHECK(car.key == "ECLI_GSX" && car.base_id == 3 && car.package == "gsx" && !car.unlocked && car.aero_id == 7 &&
+          car.picture_frame == 12 && car.spec.size() == 3 && car.rows.size() == 2 && car.content_hash != 0);
+    // Over a base record: only the patched bytes change.
+    std::vector<uint8_t> spec(kSpecBytes, 0xAB);
+    ApplySpecEdits(spec, car.spec);
+    CHECK(spec[532] == 0x44 && spec[0x10] == 0x3F && spec[0x13] == 0 && spec[0] == 0xAB && spec[531] == 0xAB);
+
+    // Its rows: one patch per table, each car's rows appended from its base's.
+    std::string schema_text = "<Tables Schema=\"1\">\n";
+    uint32_t address = 0x82000000;
+    for (const CarTable& t : CarTables()) {
+      const uint32_t count = std::string(t.name) == "CarTires" ? 6 : 24 * t.per;
+      schema_text += std::string("<Table Name=\"") + t.name + "\" Count=\"" + std::to_string(count) +
+                     "\" Stride=\"4\" Grow=\"extend\"" + (std::string(t.name) == "CarTires" ? " Split=\"5\"" : "") +
+                     "><Build Id=\"sbx\" Address=\"" + Hex8(address) + "\"/><Field Name=\"v\" Offset=\"0\" Type=\"s32\"/></Table>\n";
+      address += 0x1000;
+    }
+    schema_text += "</Tables>";
+    std::vector<TableSchema> schema;
+    CHECK(ParseTableSchema(schema_text, schema, error));
+    CarDef other;
+    other.key = "Z33_NISMO";
+    const std::vector<CarRowsSource> sources = {{&car, 3, 19}, {&other, 7, 10}};
+    std::vector<std::string> errors;
+    const std::vector<TablePatch> patches = CarTablePatches(schema, sources, errors);
+    CHECK(errors.empty() && patches.size() == CarTables().size());
+    for (const TablePatch& patch : patches) {
+      const TableSchema* t = nullptr;
+      for (const TableSchema& s : schema) {
+        if (s.name == patch.table) t = &s;
+      }
+      std::string dump = "<Table Name=\"" + t->name + "\" Build=\"sbx\" Address=\"" + Hex8(t->Address("sbx")) +
+                         "\" Count=\"" + std::to_string(t->count) + "\">\n";
+      for (uint32_t r = 0; r < t->count; ++r) dump += "  <Row v=\"" + std::to_string(r) + "\" />\n";
+      dump += "</Table>\n";
+      std::string out;
+      CHECK(ApplyTablePatch(*t, dump, patch.text, out, error));
+      CHECK(AddedRows(*t, out) == 2 * FindCarTable(t->name)->per);
+      if (t->name == "TachFaces") {
+        // The car's own From, then the second car's base's row.
+        CHECK(out.find(R"(<Row From="7" v="7" />)") != std::string::npos);
+      }
+      if (t->name == "CarTires") {
+        // Block 19 and 10 are past the 5 rows of the first part: the fallback row.
+        CHECK(patch.text.find("From=") == std::string::npos);
+      }
+      if (t->name == "PageLayouts") {
+        CHECK(patch.text.find(R"(From="6")") != std::string::npos && patch.text.find(R"(From="15")") != std::string::npos);
+      }
+    }
+  }
+  fs::remove_all(folder);
+
+  // The sample package (tests/addon_cars) against the shipped schema: its cars read, and
+  // their rows patch every table a car has rows in.
+  const fs::path schema_file = fs::path(SBX_TEST_SCHEMA);
+  std::vector<TableSchema> real;
+  if (ReadTableSchema(schema_file, real, error)) {
+    std::vector<launcher::mods::Package> sample = launcher::mods::FindPackages(schema_file.parent_path().parent_path() / "tests" / "addon_cars");
+    CHECK(sample.size() == 1 && sample[0].errors.empty() && sample[0].cars.size() == 2);
+    CHECK(sample.size() == 1 && sample[0].new_strings.size() == 7);
+    CHECK(sample.size() == 1 && sample[0].cars.size() == 2 && sample[0].cars[1].name_keys[0] == "sample.gsx.maker" &&
+          sample[0].cars[1].name_keys[3].empty() && sample[0].cars[0].name_keys[1].empty());
+    if (sample.size() == 1 && sample[0].cars.size() == 2) {
+      const std::vector<CarRowsSource> sources = {{&sample[0].cars[0], sample[0].cars[0].base_id, 10},
+                                                  {&sample[0].cars[1], sample[0].cars[1].base_id, 19}};
+      std::vector<std::string> errors;
+      CHECK(CarTablePatches(real, sources, errors).size() == CarTables().size() && errors.empty());
+      for (const std::string& e : errors) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+  }
+}
+
+// A save with a garage of three cars (the second an addon), the selected the
+// third, and an addon id in the last results and the course records.
+std::vector<uint8_t> MakeAddonSave() {
+  namespace cs = launcher::car_saves;
+  std::vector<uint8_t> save(cs::kSaveBytes, 0);
+  auto be16 = [&](uint32_t at, int16_t v) {
+    save[at] = uint8_t(uint16_t(v) >> 8);
+    save[at + 1] = uint8_t(v);
+  };
+  // Nodes 0-2 hold slots 0-2 in order; 3-49 free.
+  for (uint32_t n = 0; n < 50; ++n) {
+    be16(cs::kGarageList + 4 * n, int16_t(n + 1 < 50 ? n + 1 : -1));
+    be16(cs::kGarageList + 4 * n + 2, int16_t(n));
+  }
+  be16(cs::kGarageList + 4 * 2, -1);
+  be16(cs::kGarageFreeHead, 3);
+  be16(cs::kGarageHead, 0);
+  be16(cs::kGarageCount, 3);
+  const int32_t ids[3] = {7, 1500, 3};
+  for (uint32_t slot = 0; slot < 3; ++slot) {
+    for (uint32_t i = 0; i < cs::kSavedCarBytes; ++i) save[cs::kGarageCars + cs::kSavedCarBytes * slot + i] = uint8_t(slot + 1);
+    Be32(save, cs::kGarageCars + cs::kSavedCarBytes * slot + cs::kSavedCarId, uint32_t(ids[slot]));
+  }
+  Be32(save, cs::kGarageSelected, 2);
+  Be32(save, cs::kResultCarIds + cs::kResultBytes * 1, 1500);
+  Be32(save, cs::kResultCarIds + cs::kResultBytes * 2, 7);
+  Be32(save, cs::kRecordCarIds + cs::kRecordBytes * 3 + cs::kRecordEntryBytes * 4, 1500);
+  return save;
+}
+
+void TestCarSidecar() {
+  namespace cs = launcher::car_saves;
+  bool installed = true;
+  cs::Resolver resolver;
+  resolver.addon_of = [](int32_t id, std::string& key, uint64_t& hash, int32_t& base) {
+    if (id != 1500) return false;
+    key = "ECLI_GSX";
+    hash = 42;
+    base = 3;
+    return true;
+  };
+  resolver.id_of = [&](const std::string& key) { return installed && key == "ECLI_GSX" ? 1500 : -1; };
+  auto be32 = [](const std::vector<uint8_t>& b, uint32_t at) {
+    return uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | b[at + 3];
+  };
+
+  const std::vector<uint8_t> live = MakeAddonSave();
+  std::vector<uint8_t> stock;
+  cs::Sidecar sidecar;
+  cs::SplitSave(live, resolver, {}, stock, sidecar);
+  // The stock file: two cars, no addon id anywhere, the selection moved with its car.
+  CHECK(sidecar.cars.size() == 1 && sidecar.cars[0].place == 1 && !sidecar.cars[0].selected &&
+        sidecar.cars[0].key == "ECLI_GSX" && sidecar.cars[0].record.size() == cs::kSavedCarBytes);
+  CHECK(sidecar.results.size() == 1 && sidecar.results[0].index == 1 && sidecar.records.size() == 1 &&
+        sidecar.records[0].index == 34);
+  CHECK(be32(stock, cs::kGarageCount) >> 16 == 2 && be32(stock, cs::kGarageSelected) == 1);
+  CHECK(be32(stock, cs::kResultCarIds + cs::kResultBytes) == 3 && be32(stock, cs::kResultCarIds + cs::kResultBytes * 2) == 7);
+  CHECK(be32(stock, cs::kRecordCarIds + cs::kRecordBytes * 3 + cs::kRecordEntryBytes * 4) == 3);
+  for (uint32_t at = 0; at + 4 <= stock.size(); at += 4) {
+    if (be32(stock, at) == 1500) {
+      CHECK(!"an addon id left in the stock file");
+      break;
+    }
+  }
+  CHECK(sidecar.stock_hash == cs::StockHash(stock));
+
+  // Written and read back, then merged: the live save again, byte for byte.
+  sidecar.unlocks.push_back({"ECLI_GSX", true});
+  cs::Sidecar read;
+  std::string error;
+  CHECK(cs::ReadSidecar(cs::WriteSidecar(sidecar), read, error));
+  CHECK(read.cars.size() == 1 && read.cars[0].record == sidecar.cars[0].record && read.unlocks.size() == 1 &&
+        read.stock_hash == sidecar.stock_hash);
+  std::vector<uint8_t> merged = stock;
+  cs::Sidecar parked;
+  cs::MergeReport report;
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(report.cars == 1 && report.results == 1 && report.records == 1 && !report.stock_changed && parked.cars.empty());
+  CHECK(merged == live);
+
+  // The addon missing: the stock file as it is, the car parked, and written again as it was.
+  installed = false;
+  merged = stock;
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(merged == stock && report.parked == 1 && parked.cars.size() == 1);
+  std::vector<uint8_t> again;
+  cs::Sidecar next;
+  cs::SplitSave(merged, resolver, parked, again, next);
+  CHECK(again == stock && next.cars.size() == 1 && next.cars[0].record == sidecar.cars[0].record);
+  installed = true;
+
+  // A stock file changed since (the other game saved it): the car comes back, the results stay the base car's.
+  merged = stock;
+  merged[100] ^= 1;
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(report.cars == 1 && report.stock_changed && report.results == 0 &&
+        be32(merged, cs::kResultCarIds + cs::kResultBytes) == 3);
+
+  // Damaged files are refused.
+  std::vector<uint8_t> cut = cs::WriteSidecar(sidecar);
+  cut.resize(cut.size() - 3);
+  CHECK(!cs::ReadSidecar(cut, read, error) && !error.empty());
+  CHECK(!cs::ReadSidecar(Bytes("nothing"), read, error));
+
+  // Replay keys.
+  std::vector<cs::ReplayKey> keys;
+  CHECK(cs::ReadReplayKeys(cs::WriteReplayKeys({{1, "ECLI_GSX", 42}, {3, "Z33_NISMO", 7}}), keys, error));
+  CHECK(keys.size() == 2 && keys[1].racer == 3 && keys[1].key == "Z33_NISMO" && keys[1].hash == 7);
+
+  // A replay: the racer's and the header's addon car as the base car, put back by key and hash.
+  resolver.hash_of = [](const std::string&) { return uint64_t(42); };
+  std::vector<uint8_t> replay(cs::kReplayBytes, 0);
+  Be32(replay, cs::kReplayHeaderCars + 4, 1500);
+  Be32(replay, cs::kReplayRacerCars + cs::kReplayRacerBytes * 5, 1500);
+  Be32(replay, cs::kReplayRacerCars + cs::kReplayRacerBytes * 6, 7);
+  std::vector<uint8_t> stock_replay;
+  cs::SplitReplay(replay, resolver, stock_replay, keys);
+  CHECK(keys.size() == 2 && keys[0].racer == cs::kReplayHeaderKey + 1 && keys[1].racer == 5);
+  CHECK(be32(stock_replay, cs::kReplayHeaderCars + 4) == 3 && be32(stock_replay, cs::kReplayRacerCars + cs::kReplayRacerBytes * 5) == 3);
+  std::string missing;
+  std::vector<uint8_t> back = stock_replay;
+  CHECK(cs::MergeReplay(back, keys, resolver, missing) && back == replay);
+  keys[1].hash = 43;  // another version of the car: refused, untouched
+  back = stock_replay;
+  CHECK(!cs::MergeReplay(back, keys, resolver, missing) && missing == "ECLI_GSX" && back == stock_replay);
+  installed = false;
+  keys[1].hash = 42;
+  CHECK(!cs::MergeReplay(back, keys, resolver, missing));
+  installed = true;
+}
 
 int main() {
   TestGames games;
@@ -1744,9 +3243,23 @@ int main() {
   TestSettingsSplit();
   TestImageMap(games);
   TestRealImages();
+  TestRealTablesFromOtherDisc();
   TestTableFiles();
+  TestOtherBuildTables();
+  TestOtherBuildDeltas();
   TestRealTables();
   TestRedump(games);
+  TestTablePatches();
+  TestDiffTables(games);
+  TestModManifests();
+  TestModOrder();
+  TestModTablePatches();
+  TestModContents();
+  TestModNewContent();
+  TestTableGrowth();
+  TestCarIds();
+  TestCarPackages();
+  TestCarSidecar();
   if (failures) {
     std::fprintf(stderr, "%d checks failed\n", failures);
     return 1;

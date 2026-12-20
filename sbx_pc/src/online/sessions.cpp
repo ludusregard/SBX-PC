@@ -9,8 +9,9 @@
 // XUserCheckPrivilege refuses local profiles.
 //
 // What the system answers underneath (and alone with online off) is
-// offline_answers.cpp's with --sbx_system_offline, else ReXGlue's apps under
-// the recompiled session layer.
+// offline_answers.cpp's.
+
+#include "online/sessions.h"
 
 #include "online/host_net.h"
 #include "online/offline_answers.h"
@@ -239,42 +240,50 @@ void RefreshAdvertisement() {
 }  // namespace sbx::online
 
 using namespace sbx::online;
+using guest::At;
+using offline::OverlappedRecord;
 
-// With online off, the system's answer alone.
-#define SBX_ONLINE_OFF_ANSWER(answer) \
-  if (!Enabled()) {                   \
-    offline::answer(ctx, base);       \
-    return;                           \
-  }
+// The calls below: with online off, the system's answer alone
+// (offline_answers.h); else ours over or instead of it.
 
 // XUserSetContext(user, id, value, overlapped)
-extern "C" REX_FUNC(sub_82292918) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerSetContext);
+uint32_t sbx::online::UserSetContext(guest::Guest& g, uint32_t user, uint32_t id, uint32_t value,
+                                     uint32_t overlapped) {
+  if (!Enabled()) {
+    return offline::SetContext(g, At<OverlappedRecord>(overlapped));
+  }
   std::lock_guard hold(Lock());
-  if (ctx.r3.u32 == 0) {
-    Log("XUserSetContext {:#x} = {}", ctx.r4.u32, ctx.r5.u32);
-    SetContext(g_user_contexts, ctx.r4.u32, ctx.r5.u32);
+  if (user == 0) {
+    Log("XUserSetContext {:#x} = {}", id, value);
+    SetContext(g_user_contexts, id, value);
     UpdateHostedRules();
   }
-  offline::AnswerSetContext(ctx, base);
+  return offline::SetContext(g, At<OverlappedRecord>(overlapped));
+}
+
+extern "C" GUEST_FUNC(sub_82292918) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::UserSetContext(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // XUserSetProperty(user, id, size, value, overlapped)
-extern "C" REX_FUNC(sub_822929B8) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerSetProperty);
+uint32_t sbx::online::UserSetProperty(guest::Guest& g, uint32_t user, uint32_t id, uint32_t size,
+                                      uint32_t value, uint32_t overlapped) {
+  if (!Enabled()) {
+    return offline::SetProperty(g, At<OverlappedRecord>(overlapped));
+  }
+  uint8_t* base = g.base;
   std::lock_guard hold(Lock());
-  const uint32_t size = ctx.r5.u32;
-  if (ctx.r3.u32 == 0 && ctx.r6.u32 && (size == 4 || size == 8)) {
+  if (user == 0 && value && (size == 4 || size == 8)) {
     SessionProperty property;
-    property.id = ctx.r4.u32;
+    property.id = id;
     property.size = uint8_t(size);
-    LoadBytes(base, ctx.r6.u32, property.value, size);
+    LoadBytes(base, value, property.value, size);
     Log("XUserSetProperty {:#x} = {}", property.id,
-        size == 4 ? std::to_string(guest::LoadU32(base, ctx.r6.u32))
-                  : std::format("{:#018x}", (uint64_t(guest::LoadU32(base, ctx.r6.u32)) << 32) |
-                                                guest::LoadU32(base, ctx.r6.u32 + 4)));
+        size == 4 ? std::to_string(guest::LoadU32(base, value))
+                  : std::format("{:#018x}", (uint64_t(guest::LoadU32(base, value)) << 32) |
+                                                guest::LoadU32(base, value + 4)));
     auto it = std::find_if(g_user_properties.begin(), g_user_properties.end(),
                            [&](const SessionProperty& p) { return p.id == property.id; });
     if (it == g_user_properties.end()) {
@@ -284,31 +293,39 @@ extern "C" REX_FUNC(sub_822929B8) {
     }
     UpdateHostedRules();
   }
-  offline::AnswerSetProperty(ctx, base);
+  return offline::SetProperty(g, At<OverlappedRecord>(overlapped));
+}
+
+extern "C" GUEST_FUNC(sub_822929B8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::UserSetProperty(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                            ctx.r7.u32);
 }
 
 // XSessionCreate(flags, user, public slots, private slots, nonce*, info*,
 // overlapped, handle*)
-extern "C" REX_FUNC(sub_8255BC88) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerCreateSession);
+uint32_t sbx::online::SessionCreate(guest::Guest& g, uint32_t flags, uint32_t user,
+                                    uint32_t public_slots, uint32_t private_slots, uint32_t nonce,
+                                    uint32_t info, uint32_t overlapped, uint32_t handle_out) {
+  auto answer = [&] {
+    return offline::CreateSession(g, flags, user, nonce, info, At<OverlappedRecord>(overlapped),
+                                  At<guest::u32_be>(handle_out));
+  };
+  if (!Enabled()) {
+    return answer();
+  }
+  uint8_t* base = g.base;
   std::lock_guard hold(Lock());
   Pump();
-  const uint32_t flags = ctx.r3.u32;
-  const uint32_t public_slots = ctx.r5.u32;
-  const uint32_t private_slots = ctx.r6.u32;
-  const uint32_t nonce = ctx.r7.u32;
-  const uint32_t info = ctx.r8.u32;
-  const uint32_t handle_out = ctx.r10.u32;
-
-  offline::AnswerCreateSession(ctx, base);
-  if (!Succeeded(ctx.r3.u32) || !handle_out) return;
+  const uint32_t result = answer();
+  if (!Succeeded(result) || !handle_out) return result;
 
   LocalSession session;
   session.handle = guest::LoadU32(base, handle_out);
   session.host = (flags & kCreateHost) != 0;
   const bool networked = (flags & (kCreateMatchmaking | kCreatePeerNetwork)) != 0;
-  if (!networked) return;  // stats only (time records)
+  if (!networked) return result;  // stats only (time records)
 
   if (session.host) {
     SessionAd& ad = session.ad;
@@ -338,14 +355,22 @@ extern "C" REX_FUNC(sub_8255BC88) {
     Log("joining the session at {}", host::ToString(host));
   }
   g_sessions.push_back(std::move(session));
+  return result;
+}
+
+extern "C" GUEST_FUNC(sub_8255BC88) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::SessionCreate(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                          ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32);
 }
 
 // XSessionDelete(handle, overlapped)
-extern "C" REX_FUNC(sub_8255BEB8) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerDeleteSession);
+uint32_t sbx::online::SessionDelete(guest::Guest& g, uint32_t handle, uint32_t overlapped) {
+  if (!Enabled()) {
+    return offline::UpdateSession(g, At<OverlappedRecord>(overlapped));
+  }
   std::lock_guard hold(Lock());
-  const uint32_t handle = ctx.r3.u32;
   if (LocalSession* s = FindSession(handle)) {
     if (s->host) {
       GetLink().Advertise(nullptr);
@@ -353,52 +378,82 @@ extern "C" REX_FUNC(sub_8255BEB8) {
     }
     std::erase_if(g_sessions, [&](const LocalSession& x) { return x.handle == handle; });
   }
-  offline::AnswerDeleteSession(ctx, base);
+  return offline::UpdateSession(g, At<OverlappedRecord>(overlapped));
+}
+
+extern "C" GUEST_FUNC(sub_8255BEB8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::SessionDelete(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // XSessionModify(handle, flags, public slots, private slots, overlapped)
-extern "C" REX_FUNC(sub_8255BE18) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerModifySession);
+uint32_t sbx::online::SessionModify(guest::Guest& g, uint32_t handle, uint32_t flags,
+                                    uint32_t public_slots, uint32_t private_slots,
+                                    uint32_t overlapped) {
+  if (!Enabled()) {
+    return offline::UpdateSession(g, At<OverlappedRecord>(overlapped));
+  }
   std::lock_guard hold(Lock());
-  if (LocalSession* s = FindSession(ctx.r3.u32); s && s->host) {
-    s->ad.max_public = uint8_t(std::min<uint32_t>(ctx.r5.u32, 255));
-    s->ad.max_private = uint8_t(std::min<uint32_t>(ctx.r6.u32, 255));
+  if (LocalSession* s = FindSession(handle); s && s->host) {
+    s->ad.max_public = uint8_t(std::min<uint32_t>(public_slots, 255));
+    s->ad.max_private = uint8_t(std::min<uint32_t>(private_slots, 255));
     s->ad.contexts = g_user_contexts;
     s->ad.properties = g_user_properties;
     if (s->listed) s->changed = true;  // sent by RefreshAdvertisement
   }
-  offline::AnswerModifySession(ctx, base);
+  return offline::UpdateSession(g, At<OverlappedRecord>(overlapped));
+}
+
+extern "C" GUEST_FUNC(sub_8255BE18) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::SessionModify(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                          ctx.r7.u32);
 }
 
 // XSessionStart(handle, flags, overlapped): unlisted until the lobby after the race.
-extern "C" REX_FUNC(sub_8255C2E0) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerStartSession);
+uint32_t sbx::online::SessionStart(guest::Guest& g, uint32_t handle, uint32_t flags,
+                                   uint32_t overlapped) {
+  if (!Enabled()) {
+    return offline::UpdateSession(g, At<OverlappedRecord>(overlapped));
+  }
   std::lock_guard hold(Lock());
-  if (LocalSession* s = FindSession(ctx.r3.u32); s && s->host && !s->started) {
+  if (LocalSession* s = FindSession(handle); s && s->host && !s->started) {
     s->started = true;
     s->listed = false;
     GetLink().Advertise(nullptr);
     Log("hosted session started");
   }
-  offline::AnswerStartSession(ctx, base);
+  return offline::UpdateSession(g, At<OverlappedRecord>(overlapped));
+}
+
+extern "C" GUEST_FUNC(sub_8255C2E0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::SessionStart(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // XSessionSearchEx(procedure, user, max results, users, property count,
-// context count, properties*, contexts*, [stack] results size*, results*,
+// context count, properties*, contexts*, results size*, results*,
 // overlapped). The wrapper clears the result count, so ours go in after it.
-extern "C" REX_FUNC(sub_8255C428) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerSearchSessions);
+uint32_t sbx::online::SessionSearch(guest::Guest& g, uint32_t procedure, uint32_t user,
+                                    uint32_t max_results, uint32_t users, uint32_t property_count,
+                                    uint32_t context_count, uint32_t properties,
+                                    uint32_t contexts, uint32_t size_address, uint32_t results,
+                                    uint32_t overlapped) {
+  auto answer = [&] {
+    return offline::SearchSessions(g, max_results, At<guest::u32_be>(size_address),
+                                   At<offline::SessionSearchResults>(results),
+                                   At<OverlappedRecord>(overlapped));
+  };
+  if (!Enabled()) {
+    return answer();
+  }
+  uint8_t* base = g.base;
   std::lock_guard hold(Lock());
-  const uint32_t max_results = ctx.r5.u32;
-  const uint32_t property_count = ctx.r7.u32 & 0xFFFF;
-  const uint32_t context_count = ctx.r8.u32 & 0xFFFF;
-  const uint32_t properties = ctx.r9.u32;
-  const uint32_t contexts = ctx.r10.u32;
-  const uint32_t size_address = guest::LoadU32(base, ctx.r1.u32 + 84);
-  const uint32_t results = guest::LoadU32(base, ctx.r1.u32 + 92);
+  property_count &= 0xFFFF;
+  context_count &= 0xFFFF;
 
   std::vector<SessionContext> search_contexts;
   for (uint32_t i = 0; contexts && i < context_count; ++i) {
@@ -407,8 +462,8 @@ extern "C" REX_FUNC(sub_8255C428) {
   }
   const auto search_properties = LoadProperties(base, properties, property_count);
 
-  offline::AnswerSearchSessions(ctx, base);
-  if (!Succeeded(ctx.r3.u32) || !results || !size_address) return;
+  const uint32_t result = answer();
+  if (!Succeeded(result) || !results || !size_address) return result;
 
   std::vector<SessionAd> found;
   for (auto& ad : GetLink().Search()) {
@@ -464,57 +519,83 @@ extern "C" REX_FUNC(sub_8255C428) {
   guest::StoreU32(base, results, uint32_t(found.size()));
   guest::StoreU32(base, results + 4, array);
   Log("search: {} session(s) listed", found.size());
+  return result;
+}
+
+// The last three arguments on the caller's stack (+84, +92, +100).
+extern "C" GUEST_FUNC(sub_8255C428) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::SessionSearch(
+      g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32,
+      ctx.r10.u32, guest::LoadU32(base, ctx.r1.u32 + 84), guest::LoadU32(base, ctx.r1.u32 + 92),
+      guest::LoadU32(base, ctx.r1.u32 + 100));
 }
 
 // XUserGetSigninState(user): 2, signed in to Live.
-extern "C" REX_FUNC(sub_82292A68) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerSignInState);
-  ctx.r3.u64 = ctx.r3.u32 == 0 ? 2 : 0;
+uint32_t sbx::online::UserSigninState(guest::Guest& g, uint32_t user) {
+  if (!Enabled()) {
+    return offline::SignInState(user);
+  }
+  return user == 0 ? 2 : 0;
+}
+
+extern "C" GUEST_FUNC(sub_82292A68) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::UserSigninState(g, ctx.r3.u32);
 }
 
 // XUserCheckPrivilege(user, privilege, result*): every privilege granted.
-extern "C" REX_FUNC(sub_82292A70) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerCheckPrivilege);
-  const uint32_t user = ctx.r3.u32;
-  if (user != 0 && user != 0xFF) {
-    offline::AnswerCheckPrivilege(ctx, base);
-    return;
+uint32_t sbx::online::UserCheckPrivilege(guest::Guest& g, uint32_t user, uint32_t privilege,
+                                         uint32_t result) {
+  if (!Enabled() || (user != 0 && user != 0xFF)) {
+    return offline::CheckPrivilege(user, privilege, At<guest::u32_be>(result));
   }
-  if (ctx.r5.u32) guest::StoreU32(base, ctx.r5.u32, 1);
-  ctx.r3.u64 = 0;
+  if (result) guest::StoreU32(g.base, result, 1);
+  return 0;
+}
+
+extern "C" GUEST_FUNC(sub_82292A70) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::UserCheckPrivilege(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // XUserGetXUID(user, xuid*)
-extern "C" REX_FUNC(sub_82292CA8) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerGetProfileId);
-  if (ctx.r3.u32 != 0 || !ctx.r4.u32) {
-    offline::AnswerGetProfileId(ctx, base);
-    return;
+uint32_t sbx::online::UserGetXuid(guest::Guest& g, uint32_t user, uint32_t xuid) {
+  if (!Enabled() || user != 0 || !xuid) {
+    return offline::GetProfileId(user, At<offline::u64_be>(xuid));
   }
-  const uint64_t xuid = LocalXuid();
-  guest::StoreU32(base, ctx.r4.u32, uint32_t(xuid >> 32));
-  guest::StoreU32(base, ctx.r4.u32 + 4, uint32_t(xuid));
-  ctx.r3.u64 = 0;
+  const uint64_t id = LocalXuid();
+  guest::StoreU32(g.base, xuid, uint32_t(id >> 32));
+  guest::StoreU32(g.base, xuid + 4, uint32_t(id));
+  return 0;
+}
+
+extern "C" GUEST_FUNC(sub_82292CA8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::UserGetXuid(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // XUserGetName(user, buffer, size)
-extern "C" REX_FUNC(sub_82292A60) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerGetProfileName);
-  const uint32_t buffer = ctx.r4.u32;
-  const uint32_t size = std::min<uint32_t>(ctx.r5.u32, 16);
-  if (ctx.r3.u32 != 0 || !buffer || size == 0) {
-    offline::AnswerGetProfileName(ctx, base);
-    return;
+uint32_t sbx::online::UserGetName(guest::Guest& g, uint32_t user, uint32_t buffer, uint32_t size) {
+  const uint32_t room = std::min<uint32_t>(size, 16);
+  if (!Enabled() || user != 0 || !buffer || room == 0) {
+    return offline::GetProfileName(user, buffer, size);
   }
   const std::string& name = LocalName();
   uint32_t i = 0;
-  for (; i + 1 < size && i < name.size(); ++i) guest::StoreU8(base, buffer + i, uint8_t(name[i]));
-  guest::StoreU8(base, buffer + i, 0);
-  ctx.r3.u64 = 0;
+  for (; i + 1 < room && i < name.size(); ++i) guest::StoreU8(g.base, buffer + i, uint8_t(name[i]));
+  guest::StoreU8(g.base, buffer + i, 0);
+  return 0;
+}
+
+extern "C" GUEST_FUNC(sub_82292A60) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::UserGetName(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
 // XUserReadProfileSettings(title, user, count, ids*, size*, results*,
@@ -523,18 +604,19 @@ extern "C" REX_FUNC(sub_82292A60) {
 // 0. The system fills the results before it returns, so online_region goes over
 // them afterwards. XUSER_READ_PROFILE_SETTING_RESULT (count, settings*), then
 // 40-byte XUSER_PROFILE_SETTINGs: source +0, ID +16, type +24, value +32.
-extern "C" REX_FUNC(sub_8255CCB8) {
-  REX_FUNC_PROLOGUE();
-  SBX_ONLINE_OFF_ANSWER(AnswerReadProfileSettings);
-  const uint32_t user = ctx.r4.u32;
-  const uint32_t results = ctx.r8.u32;
-  offline::AnswerReadProfileSettings(ctx, base);
-  if (user != 0 || !results || !Succeeded(ctx.r3.u32)) return;
+uint32_t sbx::online::UserReadProfileSettings(guest::Guest& g, uint32_t title, uint32_t user,
+                                              uint32_t count, uint32_t ids, uint32_t size,
+                                              uint32_t results, uint32_t overlapped) {
+  const uint32_t result =
+      offline::ReadProfileSettings(g, title, user, count, At<guest::u32_be>(ids),
+                                   At<guest::u32_be>(size), results, At<OverlappedRecord>(overlapped));
+  if (!Enabled() || user != 0 || !results || !Succeeded(result)) return result;
+  uint8_t* base = g.base;
   constexpr uint32_t kGamercardRegion = 0x10040005;
   constexpr uint32_t kSettingSize = 40;
-  const uint32_t count = guest::LoadU32(base, results);
+  const uint32_t setting_count = guest::LoadU32(base, results);
   const uint32_t settings = guest::LoadU32(base, results + 4);
-  for (uint32_t i = 0; settings && i < count && i < 32; ++i) {
+  for (uint32_t i = 0; settings && i < setting_count && i < 32; ++i) {
     const uint32_t setting = settings + i * kSettingSize;
     if (guest::LoadU32(base, setting + 16) != kGamercardRegion) continue;
     const uint32_t region = LocalRegion();
@@ -542,4 +624,13 @@ extern "C" REX_FUNC(sub_8255CCB8) {
     guest::StoreU32(base, setting + 32, region);
     Log("profile: gamercard region {}", region);
   }
+  return result;
+}
+
+extern "C" GUEST_FUNC(sub_8255CCB8) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = sbx::online::UserReadProfileSettings(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
+                                                    ctx.r6.u32, ctx.r7.u32, ctx.r8.u32,
+                                                    ctx.r9.u32);
 }

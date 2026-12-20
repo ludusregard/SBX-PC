@@ -7,14 +7,16 @@
 // (sub_82442B88..sub_82442CB8): plain Winsock arguments in r3 on, the
 // XNCALLER argument added inside. See docs/online.md.
 
+#include "online/sockets.h"
+
 #include "online/host_net.h"
 #include "online/offline_answers.h"
 #include "online/online.h"
 #include "online/tick_sync.h"
 
 #include "base/settings.h"
+#include "game/network.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 
 #include <algorithm>
 #include <chrono>
@@ -268,30 +270,24 @@ int AcceptedStreamCount() {
 using namespace sbx::online;
 
 // Runs `answer` with the online lock held and the link pumped; with online
-// off, the system's `offline` answer (offline_answers.h) with
-// --sbx_system_offline, else the recompiled original.
-#define SBX_ONLINE_SOCKET_CALL_OFFLINE(name, answer, offline) \
-  extern "C" REX_FUNC(name) {                                 \
-    REX_FUNC_PROLOGUE();                                      \
-    if (!Enabled()) {                                         \
-      if (!SBX_GET(sbx_system_offline)) {                     \
-        __imp__##name(ctx, base);                             \
-        return;                                               \
-      }                                                       \
-      guest::Guest g(ctx, base);                              \
-      ctx.r3.u64 = offline(g);                                \
-      return;                                                 \
-    }                                                         \
-    std::lock_guard hold(Lock());                             \
-    Pump();                                                   \
-    ctx.r3.s64 = int64_t(answer(ctx, base));                  \
+// off, the system's `offline` answer (offline_answers.h). The answer is the
+// call's r3 word: a failure's -1 sign-extended, as the game's wrappers left it.
+template <typename Answer, typename Offline>
+int64_t SocketCall(Answer answer, Offline offline) {
+  if (!Enabled()) {
+    return offline();
   }
+  std::lock_guard hold(Lock());
+  Pump();
+  return answer();
+}
 
 namespace {
 
+using guest::At;
+
 // socket(af, type, protocol)
-int64_t Socket(PPCContext& ctx, uint8_t*) {
-  const int32_t type = ctx.r4.s32;
+int64_t Socket(int32_t type) {
   if (type != kSockStream && type != kSockDatagram) return int64_t(int32_t(kInvalidSocket));
   VirtualSocket s;
   s.stream = type == kSockStream;
@@ -304,8 +300,8 @@ int64_t Socket(PPCContext& ctx, uint8_t*) {
 }
 
 // closesocket(s)
-int64_t CloseSocket(PPCContext& ctx, uint8_t*) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t CloseSocket(uint32_t socket) {
+  VirtualSocket* s = Find(socket);
   if (!s) return Fail(kNotSocket);
   if (s->stream && s->connected && !s->reset && !s->peer_closed) {
     Packet close;
@@ -315,51 +311,51 @@ int64_t CloseSocket(PPCContext& ctx, uint8_t*) {
     SendPacket(s->peer, std::move(close));
   }
   if (SBX_GET(online_log_packets)) {
-    Log("socket {} closed ({} on port {}{})", ctx.r3.u32, s->stream ? "stream" : "datagram",
+    Log("socket {} closed ({} on port {}{})", socket, s->stream ? "stream" : "datagram",
         s->port, s->listening ? ", listening" : s->accepted ? ", accepted" : "");
   }
-  g_sockets.erase(ctx.r3.u32);
+  g_sockets.erase(socket);
   return 0;
 }
 
 // ioctlsocket(s, cmd, argp)
-int64_t IoctlSocket(PPCContext& ctx, uint8_t* base) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t IoctlSocket(uint8_t* base, uint32_t socket, uint32_t command, uint32_t argument) {
+  VirtualSocket* s = Find(socket);
   if (!s) return Fail(kNotSocket);
-  if (ctx.r4.u32 == kFionread && ctx.r5.u32) {
-    guest::StoreU32(base, ctx.r5.u32, s->queue.empty() ? 0 : uint32_t(s->queue.front().data.size()));
+  if (command == kFionread && argument) {
+    guest::StoreU32(base, argument, s->queue.empty() ? 0 : uint32_t(s->queue.front().data.size()));
   }
   // FIONBIO (0x8004667E): our sockets never block.
   return 0;
 }
 
 // bind(s, name, namelen)
-int64_t Bind(PPCContext& ctx, uint8_t* base) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t Bind(uint8_t* base, uint32_t socket, uint32_t address) {
+  VirtualSocket* s = Find(socket);
   if (!s) return Fail(kNotSocket);
   Address ip;
   uint16_t port;
-  ReadSockaddr(base, ctx.r4.u32, ip, port);
+  ReadSockaddr(base, address, ip, port);
   if (port == 0) port = EphemeralPort();
   for (const auto& [handle, other] : g_sockets) {
     if (&other != s && other.stream == s->stream && other.port == port && !other.accepted) {
       if (SBX_GET(online_log_packets)) {
-        Log("socket {}: port {} is in use by socket {}", ctx.r3.u32, port, handle);
+        Log("socket {}: port {} is in use by socket {}", socket, port, handle);
       }
       return Fail(kAddressInUse);
     }
   }
   s->port = port;
-  if (SBX_GET(online_log_packets)) Log("socket {} bound to port {}", ctx.r3.u32, port);
+  if (SBX_GET(online_log_packets)) Log("socket {} bound to port {}", socket, port);
   return 0;
 }
 
 // connect(s, name, namelen)
-int64_t Connect(PPCContext& ctx, uint8_t* base) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t Connect(uint8_t* base, uint32_t socket, uint32_t address) {
+  VirtualSocket* s = Find(socket);
   if (!s) return Fail(kNotSocket);
   if (!s->stream) return Fail(kInvalid);
-  ReadSockaddr(base, ctx.r4.u32, s->peer, s->peer_port);
+  ReadSockaddr(base, address, s->peer, s->peer_port);
   if (s->port == 0) s->port = EphemeralPort();
   s->connected = true;
   s->peer_closed = s->reset = false;
@@ -374,8 +370,8 @@ int64_t Connect(PPCContext& ctx, uint8_t* base) {
 }
 
 // listen(s, backlog)
-int64_t Listen(PPCContext& ctx, uint8_t*) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t Listen(uint32_t socket) {
+  VirtualSocket* s = Find(socket);
   if (!s) return Fail(kNotSocket);
   if (!s->stream || s->port == 0) return Fail(kInvalid);
   s->listening = true;
@@ -383,8 +379,8 @@ int64_t Listen(PPCContext& ctx, uint8_t*) {
 }
 
 // accept(s, addr, addrlen)
-int64_t Accept(PPCContext& ctx, uint8_t* base) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t Accept(uint8_t* base, uint32_t socket, uint32_t address, uint32_t length) {
+  VirtualSocket* s = Find(socket);
   if (!s) return int64_t(int32_t(Fail(kNotSocket)));
   if (!s->listening) return Fail(kInvalid);
   if (s->accept_queue.empty()) return Fail(kWouldBlock);
@@ -392,7 +388,7 @@ int64_t Accept(PPCContext& ctx, uint8_t* base) {
   s->accept_queue.pop_front();
   const VirtualSocket* joined = Find(handle);
   if (!joined) return Fail(kWouldBlock);
-  StoreSockaddr(base, ctx.r4.u32, ctx.r5.u32, joined->peer, joined->peer_port);
+  StoreSockaddr(base, address, length, joined->peer, joined->peer_port);
   return handle;
 }
 
@@ -412,16 +408,17 @@ int FilterFdSet(uint8_t* base, uint32_t set, bool (*ready)(const VirtualSocket&)
 
 // select(nfds, readfds, writefds, exceptfds, timeout). Never waits: the
 // game polls it each frame with a zero timeout.
-int64_t Select(PPCContext& ctx, uint8_t* base) {
-  int ready = FilterFdSet(base, ctx.r4.u32, Readable);
-  ready += FilterFdSet(base, ctx.r5.u32, Writable);
-  ready += FilterFdSet(base, ctx.r6.u32, [](const VirtualSocket& s) { return s.reset; });
+int64_t Select(uint8_t* base, uint32_t read, uint32_t write, uint32_t except) {
+  int ready = FilterFdSet(base, read, Readable);
+  ready += FilterFdSet(base, write, Writable);
+  ready += FilterFdSet(base, except, [](const VirtualSocket& s) { return s.reset; });
   return ready;
 }
 
 // recvfrom(s, buf, len, flags, from, fromlen)
-int64_t RecvFrom(PPCContext& ctx, uint8_t* base) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t RecvFrom(uint8_t* base, uint32_t socket, uint32_t buffer, uint32_t room, uint32_t from,
+                 uint32_t from_length) {
+  VirtualSocket* s = Find(socket);
   if (!s) return Fail(kNotSocket);
   if (s->stream && s->reset) return Fail(kConnectionReset);
   if (s->queue.empty()) {
@@ -429,10 +426,9 @@ int64_t RecvFrom(PPCContext& ctx, uint8_t* base) {
     return Fail(kWouldBlock);
   }
   Received& front = s->queue.front();
-  const uint32_t room = ctx.r5.u32;
   const size_t size = std::min<size_t>(front.data.size(), room);
-  CopyToGuest(base, ctx.r4.u32, front.data.data(), size);
-  StoreSockaddr(base, ctx.r7.u32, ctx.r8.u32, front.from, front.from_port);
+  CopyToGuest(base, buffer, front.data.data(), size);
+  StoreSockaddr(base, from, from_length, front.from, front.from_port);
   if (!s->stream) TickSync_OnReceived(base, front.data.data(), size);
   if (s->stream && size < front.data.size()) {
     front.data.erase(front.data.begin(), front.data.begin() + size);  // rest on the next recv
@@ -443,11 +439,11 @@ int64_t RecvFrom(PPCContext& ctx, uint8_t* base) {
 }
 
 // sendto(s, buf, len, flags, to, tolen)
-int64_t SendTo(PPCContext& ctx, uint8_t* base) {
-  VirtualSocket* s = Find(ctx.r3.u32);
+int64_t SendTo(uint8_t* base, uint32_t socket, uint32_t buffer, uint32_t length, uint32_t to_address) {
+  VirtualSocket* s = Find(socket);
   if (!s) return Fail(kNotSocket);
   Packet packet;
-  packet.data = CopyFromGuest(base, ctx.r4.u32, ctx.r5.u32);
+  packet.data = CopyFromGuest(base, buffer, length);
   Address to;
   if (s->stream) {
     if (s->reset) return Fail(kConnectionReset);
@@ -456,137 +452,263 @@ int64_t SendTo(PPCContext& ctx, uint8_t* base) {
     packet.to_port = s->peer_port;
     to = s->peer;
   } else {
-    if (!ctx.r7.u32) return Fail(kNotConnected);
-    ReadSockaddr(base, ctx.r7.u32, to, packet.to_port);
+    if (!to_address) return Fail(kNotConnected);
+    ReadSockaddr(base, to_address, to, packet.to_port);
     if (s->port == 0) s->port = EphemeralPort();
     packet.kind = PacketKind::kDatagram;
   }
   packet.from_port = s->port;
   SendPacket(to, std::move(packet));
-  return int64_t(ctx.r5.u32);
+  return int64_t(length);
 }
 
 // __WSAFDIsSet(s, set)
-int64_t FdIsSet(PPCContext& ctx, uint8_t* base) {
-  const uint32_t set = ctx.r4.u32;
+int64_t FdIsSet(uint8_t* base, uint32_t socket, uint32_t set) {
   if (!set) return 0;
   const uint32_t count = std::min(guest::LoadU32(base, set), kMaxFdSet);
   for (uint32_t i = 0; i < count; ++i) {
-    if (guest::LoadU32(base, set + 4 + i * 4) == ctx.r3.u32) return 1;
+    if (guest::LoadU32(base, set + 4 + i * 4) == socket) return 1;
   }
   return 0;
 }
 
 // XNetXnAddrToInAddr(xnaddr, xnkid, in_addr*): a peer's address is its XNADDR's ina.
-int64_t XnAddrToInAddr(PPCContext& ctx, uint8_t* base) {
-  if (!ctx.r3.u32 || !ctx.r5.u32) return 0x80070057;  // E_INVALIDARG
-  guest::StoreU32(base, ctx.r5.u32, guest::LoadU32(base, ctx.r3.u32));
+int64_t XnAddrToInAddr(uint8_t* base, uint32_t xnaddr, uint32_t in_addr) {
+  if (!xnaddr || !in_addr) return 0x80070057;  // E_INVALIDARG
+  guest::StoreU32(base, in_addr, guest::LoadU32(base, xnaddr));
   return 0;
 }
 
 // XNetXnAddrToMachineId(xnaddr, u64*)
-int64_t XnAddrToMachineId(PPCContext& ctx, uint8_t* base) {
-  if (!ctx.r3.u32 || !ctx.r4.u32) return 0x80070057;
-  const uint32_t ip = guest::LoadU32(base, ctx.r3.u32);
-  guest::StoreU32(base, ctx.r4.u32, 0xFA000000);
-  guest::StoreU32(base, ctx.r4.u32 + 4, ip);
+int64_t XnAddrToMachineId(uint8_t* base, uint32_t xnaddr, uint32_t machine_id) {
+  if (!xnaddr || !machine_id) return 0x80070057;
+  const uint32_t ip = guest::LoadU32(base, xnaddr);
+  guest::StoreU32(base, machine_id, 0xFA000000);
+  guest::StoreU32(base, machine_id + 4, ip);
   return 0;
 }
 
 // XNetGetTitleXnAddr(xnaddr): with the status bits a signed-in Xbox reports.
-int64_t GetTitleXnAddr(PPCContext& ctx, uint8_t* base) {
-  if (ctx.r3.u32) StoreXnAddr(base, ctx.r3.u32, GetLink().LocalAddress());
+int64_t GetTitleXnAddr(uint8_t* base, uint32_t xnaddr) {
+  if (xnaddr) StoreXnAddr(base, xnaddr, GetLink().LocalAddress());
   // ETHERNET | STATIC | GATEWAY | DNS | ONLINE
   return 0x02 | 0x04 | 0x20 | 0x40 | 0x80;
 }
 
-int64_t GetLastError(PPCContext&, uint8_t*) { return g_last_error; }
+// The calls' answers as r3 words, online or offline.
 
-// The system's answers with online off.
-uint32_t OfflineFdIsSet(guest::Guest& g) {
-  return offline::SocketSetHas(g.ctx.r3.u32, guest::At<offline::SocketSet>(g.ctx.r4.u32));
+int64_t SocketWord(guest::Guest& g, uint32_t family, uint32_t type, uint32_t protocol) {
+  return SocketCall([&] { return Socket(int32_t(type)); },
+                    [&] { return int64_t(offline::OpenSocket(g, family, type, protocol)); });
 }
-uint32_t OfflineXnAddrToInAddr(guest::Guest&) { return offline::NetworkAddressToIp(); }
-uint32_t OfflineXnAddrToMachineId(guest::Guest&) { return offline::NetworkAddressToMachineId(); }
-uint32_t OfflineGetTitleXnAddr(guest::Guest& g) {
-  return offline::GetTitleNetworkAddress(guest::At<offline::NetworkAddress>(g.ctx.r3.u32));
-}
-uint32_t OfflineGetLastError(guest::Guest& g) { return offline::SocketError(g); }
 
-// The game's own sockets with online off: plain sockets of this PC.
-uint32_t OfflineSocket(guest::Guest& g) {
-  return offline::OpenSocket(g, g.ctx.r3.u32, g.ctx.r4.u32, g.ctx.r5.u32);
+int64_t CloseSocketWord(guest::Guest& g, uint32_t socket) {
+  return SocketCall([&] { return CloseSocket(socket); },
+                    [&] { return int64_t(offline::CloseSocket(g, socket)); });
 }
-uint32_t OfflineCloseSocket(guest::Guest& g) { return offline::CloseSocket(g, g.ctx.r3.u32); }
-uint32_t OfflineIoctlSocket(guest::Guest& g) {
-  return offline::ControlSocket(g, g.ctx.r3.u32, g.ctx.r4.u32, guest::At<uint8_t>(g.ctx.r5.u32));
+
+int64_t IoctlSocketWord(guest::Guest& g, uint32_t socket, uint32_t command, uint32_t argument) {
+  return SocketCall([&] { return IoctlSocket(g.base, socket, command, argument); }, [&] {
+    return int64_t(offline::ControlSocket(g, socket, command, At<uint8_t>(argument)));
+  });
 }
-uint32_t OfflineBind(guest::Guest& g) {
-  return offline::BindSocket(g, g.ctx.r3.u32, guest::At<offline::SocketAddress>(g.ctx.r4.u32),
-                             g.ctx.r5.u32);
+
+int64_t BindWord(guest::Guest& g, uint32_t socket, uint32_t address, uint32_t length) {
+  return SocketCall([&] { return Bind(g.base, socket, address); }, [&] {
+    return int64_t(offline::BindSocket(g, socket, At<offline::SocketAddress>(address), length));
+  });
 }
-uint32_t OfflineConnect(guest::Guest& g) {
-  return offline::ConnectSocket(g, g.ctx.r3.u32, guest::At<offline::SocketAddress>(g.ctx.r4.u32),
-                                g.ctx.r5.u32);
+
+int64_t ConnectWord(guest::Guest& g, uint32_t socket, uint32_t address, uint32_t length) {
+  return SocketCall([&] { return Connect(g.base, socket, address); }, [&] {
+    return int64_t(offline::ConnectSocket(g, socket, At<offline::SocketAddress>(address), length));
+  });
 }
-uint32_t OfflineListen(guest::Guest& g) {
-  return offline::ListenSocket(g, g.ctx.r3.u32, g.ctx.r4.s32);
+
+int64_t ListenWord(guest::Guest& g, uint32_t socket, uint32_t backlog) {
+  return SocketCall([&] { return Listen(socket); },
+                    [&] { return int64_t(offline::ListenSocket(g, socket, int32_t(backlog))); });
 }
-uint32_t OfflineAccept(guest::Guest& g) {
-  return offline::AcceptSocket(g, g.ctx.r3.u32, guest::At<offline::SocketAddress>(g.ctx.r4.u32),
-                               guest::At<guest::u32_be>(g.ctx.r5.u32));
+
+int64_t AcceptWord(guest::Guest& g, uint32_t socket, uint32_t address, uint32_t length) {
+  return SocketCall([&] { return Accept(g.base, socket, address, length); }, [&] {
+    return int64_t(offline::AcceptSocket(g, socket, At<offline::SocketAddress>(address),
+                                         At<guest::u32_be>(length)));
+  });
 }
-// select returns a signed count (sign-extended into r3).
-int32_t OfflineSelect(guest::Guest& g) {
-  return offline::SelectSockets(g.ctx.r3.s32, guest::At<offline::SocketSet>(g.ctx.r4.u32),
-                                guest::At<offline::SocketSet>(g.ctx.r5.u32),
-                                guest::At<offline::SocketSet>(g.ctx.r6.u32),
-                                guest::At<guest::i32_be>(g.ctx.r7.u32));
+
+// select's offline count is signed (sign-extended into r3).
+int64_t SelectWord(guest::Guest& g, uint32_t count, uint32_t read, uint32_t write,
+                   uint32_t except, uint32_t timeout) {
+  return SocketCall([&] { return Select(g.base, read, write, except); }, [&] {
+    return int64_t(offline::SelectSockets(int32_t(count), At<offline::SocketSet>(read),
+                                          At<offline::SocketSet>(write),
+                                          At<offline::SocketSet>(except),
+                                          At<guest::i32_be>(timeout)));
+  });
 }
-uint32_t OfflineRecvFrom(guest::Guest& g) {
-  return offline::ReceiveFrom(g, g.ctx.r3.u32, guest::At<uint8_t>(g.ctx.r4.u32), g.ctx.r5.u32,
-                              g.ctx.r6.u32, guest::At<offline::SocketAddress>(g.ctx.r7.u32),
-                              guest::At<guest::u32_be>(g.ctx.r8.u32));
+
+int64_t RecvFromWord(guest::Guest& g, uint32_t socket, uint32_t buffer, uint32_t length,
+                     uint32_t flags, uint32_t from, uint32_t from_length) {
+  return SocketCall([&] { return RecvFrom(g.base, socket, buffer, length, from, from_length); },
+                    [&] {
+                      return int64_t(offline::ReceiveFrom(
+                          g, socket, At<uint8_t>(buffer), length, flags,
+                          At<offline::SocketAddress>(from), At<guest::u32_be>(from_length)));
+                    });
 }
-uint32_t OfflineSendTo(guest::Guest& g) {
-  return offline::SendTo(g, g.ctx.r3.u32, guest::At<uint8_t>(g.ctx.r4.u32), g.ctx.r5.u32,
-                         g.ctx.r6.u32, guest::At<offline::SocketAddress>(g.ctx.r7.u32),
-                         g.ctx.r8.u32);
+
+int64_t SendToWord(guest::Guest& g, uint32_t socket, uint32_t buffer, uint32_t length,
+                   uint32_t flags, uint32_t to, uint32_t to_length) {
+  return SocketCall([&] { return SendTo(g.base, socket, buffer, length, to); }, [&] {
+    return int64_t(offline::SendTo(g, socket, At<uint8_t>(buffer), length, flags,
+                                   At<offline::SocketAddress>(to), to_length));
+  });
+}
+
+int64_t LastErrorWord(guest::Guest& g) {
+  return SocketCall([&] { return int64_t(g_last_error); },
+                    [&] { return int64_t(offline::SocketError(g)); });
+}
+
+int64_t FdIsSetWord(guest::Guest& g, uint32_t socket, uint32_t set) {
+  return SocketCall([&] { return FdIsSet(g.base, socket, set); }, [&] {
+    return int64_t(offline::SocketSetHas(socket, At<offline::SocketSet>(set)));
+  });
+}
+
+int64_t XnAddrToInAddrWord(guest::Guest& g, uint32_t xnaddr, uint32_t in_addr) {
+  return SocketCall([&] { return XnAddrToInAddr(g.base, xnaddr, in_addr); },
+                    [&] { return int64_t(offline::NetworkAddressToIp()); });
+}
+
+int64_t XnAddrToMachineIdWord(guest::Guest& g, uint32_t xnaddr, uint32_t machine_id) {
+  return SocketCall([&] { return XnAddrToMachineId(g.base, xnaddr, machine_id); },
+                    [&] { return int64_t(offline::NetworkAddressToMachineId()); });
+}
+
+int64_t GetTitleXnAddrWord(guest::Guest& g, uint32_t xnaddr) {
+  return SocketCall([&] { return GetTitleXnAddr(g.base, xnaddr); }, [&] {
+    return int64_t(offline::GetTitleNetworkAddress(At<offline::NetworkAddress>(xnaddr)));
+  });
 }
 
 }  // namespace
 
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442B88, Socket, OfflineSocket)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BA0, CloseSocket, OfflineCloseSocket)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BB0, IoctlSocket, OfflineIoctlSocket)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BC8, Bind, OfflineBind)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BE0, Connect, OfflineConnect)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442BF8, Listen, OfflineListen)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C08, Accept, OfflineAccept)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C20, Select, OfflineSelect)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C40, RecvFrom, OfflineRecvFrom)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C60, SendTo, OfflineSendTo)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C80, GetLastError, OfflineGetLastError)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C88, FdIsSet, OfflineFdIsSet)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442C90, XnAddrToInAddr, OfflineXnAddrToInAddr)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442CA8, XnAddrToMachineId, OfflineXnAddrToMachineId)
-SBX_ONLINE_SOCKET_CALL_OFFLINE(sub_82442CB8, GetTitleXnAddr, OfflineGetTitleXnAddr)
+// The typed entries: the answer's low word.
+
+uint32_t sbx::online::SocketOpen(guest::Guest& g, uint32_t family, uint32_t type,
+                                 uint32_t protocol) {
+  return uint32_t(SocketWord(g, family, type, protocol));
+}
+
+uint32_t sbx::online::SocketClose(guest::Guest& g, uint32_t socket) {
+  return uint32_t(CloseSocketWord(g, socket));
+}
+
+uint32_t sbx::online::SocketIoctl(guest::Guest& g, uint32_t socket, uint32_t command,
+                                  uint32_t argument) {
+  return uint32_t(IoctlSocketWord(g, socket, command, argument));
+}
+
+uint32_t sbx::online::SocketBind(guest::Guest& g, uint32_t socket, uint32_t address,
+                                 uint32_t length) {
+  return uint32_t(BindWord(g, socket, address, length));
+}
+
+uint32_t sbx::online::SocketConnect(guest::Guest& g, uint32_t socket, uint32_t address,
+                                    uint32_t length) {
+  return uint32_t(ConnectWord(g, socket, address, length));
+}
+
+uint32_t sbx::online::SocketListen(guest::Guest& g, uint32_t socket, uint32_t backlog) {
+  return uint32_t(ListenWord(g, socket, backlog));
+}
+
+uint32_t sbx::online::SocketAccept(guest::Guest& g, uint32_t socket, uint32_t address,
+                                   uint32_t length) {
+  return uint32_t(AcceptWord(g, socket, address, length));
+}
+
+uint32_t sbx::online::SocketSelect(guest::Guest& g, uint32_t count, uint32_t read, uint32_t write,
+                                   uint32_t except, uint32_t timeout) {
+  return uint32_t(SelectWord(g, count, read, write, except, timeout));
+}
+
+uint32_t sbx::online::SocketReceiveFrom(guest::Guest& g, uint32_t socket, uint32_t buffer,
+                                        uint32_t length, uint32_t flags, uint32_t from,
+                                        uint32_t from_length) {
+  return uint32_t(RecvFromWord(g, socket, buffer, length, flags, from, from_length));
+}
+
+uint32_t sbx::online::SocketSendTo(guest::Guest& g, uint32_t socket, uint32_t buffer,
+                                   uint32_t length, uint32_t flags, uint32_t to,
+                                   uint32_t to_length) {
+  return uint32_t(SendToWord(g, socket, buffer, length, flags, to, to_length));
+}
+
+uint32_t sbx::online::SocketLastError(guest::Guest& g) {
+  return uint32_t(LastErrorWord(g));
+}
+
+uint32_t sbx::online::SocketIsSet(guest::Guest& g, uint32_t socket, uint32_t set) {
+  return uint32_t(FdIsSetWord(g, socket, set));
+}
+
+uint32_t sbx::online::XNetXnAddrToInAddr(guest::Guest& g, uint32_t xnaddr, uint32_t xnkid,
+                                         uint32_t in_addr) {
+  return uint32_t(XnAddrToInAddrWord(g, xnaddr, in_addr));
+}
+
+uint32_t sbx::online::XNetXnAddrToMachineId(guest::Guest& g, uint32_t xnaddr, uint32_t machine_id) {
+  return uint32_t(XnAddrToMachineIdWord(g, xnaddr, machine_id));
+}
+
+uint32_t sbx::online::XNetGetTitleXnAddr(guest::Guest& g, uint32_t xnaddr) {
+  return uint32_t(GetTitleXnAddrWord(g, xnaddr));
+}
+
+// The game's one-line wrappers: r3 on, the answer's word back in r3.
+#define SBX_SOCKET_ADAPTER(name, word)        \
+  extern "C" GUEST_FUNC(name) {               \
+    GUEST_FUNC_PROLOGUE();                    \
+    guest::Guest g(ctx, base);                \
+    ctx.r3.s64 = word;                        \
+  }
+
+SBX_SOCKET_ADAPTER(sub_82442B88, SocketWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32))
+SBX_SOCKET_ADAPTER(sub_82442BA0, CloseSocketWord(g, ctx.r3.u32))
+SBX_SOCKET_ADAPTER(sub_82442BB0, IoctlSocketWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32))
+SBX_SOCKET_ADAPTER(sub_82442BC8, BindWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32))
+SBX_SOCKET_ADAPTER(sub_82442BE0, ConnectWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32))
+SBX_SOCKET_ADAPTER(sub_82442BF8, ListenWord(g, ctx.r3.u32, ctx.r4.u32))
+SBX_SOCKET_ADAPTER(sub_82442C08, AcceptWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32))
+SBX_SOCKET_ADAPTER(sub_82442C20, SelectWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                            ctx.r7.u32))
+SBX_SOCKET_ADAPTER(sub_82442C40, RecvFromWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                              ctx.r7.u32, ctx.r8.u32))
+SBX_SOCKET_ADAPTER(sub_82442C60, SendToWord(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                            ctx.r7.u32, ctx.r8.u32))
+SBX_SOCKET_ADAPTER(sub_82442C80, LastErrorWord(g))
+SBX_SOCKET_ADAPTER(sub_82442C88, FdIsSetWord(g, ctx.r3.u32, ctx.r4.u32))
+SBX_SOCKET_ADAPTER(sub_82442C90, XnAddrToInAddrWord(g, ctx.r3.u32, ctx.r5.u32))
+SBX_SOCKET_ADAPTER(sub_82442CA8, XnAddrToMachineIdWord(g, ctx.r3.u32, ctx.r4.u32))
+SBX_SOCKET_ADAPTER(sub_82442CB8, GetTitleXnAddrWord(g, ctx.r3.u32))
 
 // NetState::Set (sub_82149B80): lobby, connecting, race start 4102 from a
 // type 4 message... The menu page is the first word of the object at
-// [0x8280F168]. The state's own work is game/network.cpp's.
-extern "C" REX_FUNC(sub_82149B80) {
-  REX_FUNC_PROLOGUE();
+// [0x8280F168]. The state's own work is game/network.cpp's. `caller` names
+// the call in the log.
+void sbx::online::NetStateSet(guest::Guest& g, uint32_t state, uint32_t caller) {
+  uint8_t* base = g.base;
   if (!Enabled()) {
-    hooks::NativeNetwork_SetState(ctx, base);
+    game::network::ApplyNetState(g, int32_t(state));
     return;
   }
   constexpr uint32_t kNetState = 0x826B6574;
   constexpr uint32_t kMenu = 0x8280F168;
   const uint32_t before = guest::LoadU32(base, kNetState);
-  const uint32_t wanted = ctx.r3.u32;
-  const uint32_t caller = uint32_t(ctx.lr);
-  hooks::NativeNetwork_SetState(ctx, base);
+  game::network::ApplyNetState(g, int32_t(state));
   const uint32_t after = guest::LoadU32(base, kNetState);
   std::lock_guard hold(Lock());
   OnNetState(after);
@@ -595,6 +717,12 @@ extern "C" REX_FUNC(sub_82149B80) {
     const uint32_t page = menu ? guest::LoadU32(base, menu) : 0;
     const uint32_t previous = menu ? guest::LoadU32(base, menu + 8) : 0;
     Log("net state {} -> {} (asked {}, from {:08X}, menu page {}, was {})", before, after,
-        wanted, caller, page, previous);
+        state, caller, page, previous);
   }
+}
+
+extern "C" GUEST_FUNC(sub_82149B80) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  sbx::online::NetStateSet(g, ctx.r3.u32, uint32_t(ctx.lr));
 }

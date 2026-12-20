@@ -7,6 +7,8 @@
 
 namespace game {
 
+struct MenuList;  // race_screens.h
+
 using guest::f32_be;
 using guest::i16_be;
 using guest::i32_be;
@@ -488,5 +490,29 @@ void CreateSave(guest::Guest& g, uint32_t slot);
 void TearDownBootObjects(guest::Guest& g);
 void SaveDataDelete(guest::Guest& g, uint32_t slot);
 void PlayersResetControllers();
+// BootData::Load (sub_821067A0) and the static initializers of the replays
+// at 0x826D8520 and 0x82816E50 (sub_825BF238, sub_825BF340).
+void LoadBootData(guest::Guest& g);
+void StaticInitReplay826D8520(guest::Guest& g);
+void StaticInitReplay82816E50(guest::Guest& g);
+
+// SaveData::NewGame and NewGameKeepCars (sub_82113FB0, sub_82114278),
+// without the cut cars' unlocks (hooks/unlock_cut_cars.h's add them).
+void SaveDataNewGame(guest::Guest& g, SaveData* save);
+void SaveDataNewGameKeepCars(guest::Guest& g, SaveData* save);
+
+// SaveData::ClearProgress (sub_82113D28)
+void ClearProgress(SaveData& save);
+// SaveData::TwoPlayerBlock (sub_821057E8): the two-player save block, or 0.
+uint32_t TwoPlayerBlock();
+// SaveData::CreateTwoPlayerBlock (sub_821058B0)
+void CreateTwoPlayerBlock(guest::Guest& g);
+// MenuList::Init (sub_82209868): `wraps` 1 when moves wrap past the ends;
+// `actions` the down, up, left, right, accept and cancel actions. Reallocates
+// the enabled flags, a word per entry.
+void InitMenuList(guest::Guest& g, MenuList* list, uint32_t count, uint32_t shown, uint32_t wraps,
+                  const uint32_t (&actions)[6]);
+// TitleScreen::ResetPlayer (sub_8221F7A8)
+void ResetTitlePlayer(guest::Guest& g);
 
 }  // namespace game

@@ -1,17 +1,14 @@
 // renderer::device: SBX's graphics device API, in the shape of a D3D9
-// device. The game's replay handlers (game/render_commands.cpp, with
-// --native_device) and the render queue's single commands
+// device. The game's replay handlers (game/render_commands.cpp) and the
+// render queue's single commands
 // (game/render_queue.cpp) call it with what they hand the graphics library,
 // so the device holds the state the renderer reads, written by calls instead
 // of decoded from the library's device.
 //
 // The library's state calls are the device's (device_calls.h: it writes the
-// device object's words itself); its draws, resolves and clears still run.
-// With --device_compare the library's state calls run instead and at each
-// draw the device compares the groups it knows with the library's device,
-// logging the first mismatch of each group in a frame. With
-// --device_draws_from_api the renderer reads the state the device knows from
-// here (DrawsFromApi(), MergeRegisters(), LibraryWord()) and the rest from the
+// device object's words itself), and so are its draws, resolves and clears
+// (device_draws.h, device_resolves.h). The renderer reads the state the device
+// knows from here (MergeRegisters(), LibraryWord()) and the rest from the
 // device object.
 //
 // Render states become the GPU register bits the library's setters make of
@@ -266,25 +263,20 @@ struct State {
 // The device's state, for the renderer.
 const State& Current();
 
-// --device_draws_from_api: the renderer draws from the device's state where
-// the device knows it.
-bool DrawsFromApi();
-
-// With DrawsFromApi(): the bits of the GPU registers the device knows (the
-// render state registers, the blend controls, the surfaces' info words and
-// the texture and vertex fetch constants) over `register_values` (the
-// renderer's register file, indexed by register number, as read from the
-// library). Does nothing otherwise.
+// The bits of the GPU registers the device knows (the render state
+// registers, the blend controls, the surfaces' info words and the texture and
+// vertex fetch constants) over `register_values` (the renderer's register
+// file, indexed by register number, as read from the library).
 void MergeRegisters(uint32_t* register_values);
 // Every register MergeRegisters can write (tick replay keeps them per draw).
 void MergedRegisterNumbers(std::vector<uint32_t>& out);
 
 // A word of the library's device the renderer reads (its render targets,
-// depth surface, shaders, index buffer, scissor), at `offset`: with
-// DrawsFromApi() the device's own value when it knows it, else the library's.
+// depth surface, shaders, index buffer, scissor), at `offset`: the device's
+// own value when it knows it, else the library's.
 uint32_t LibraryWord(uint8_t* base, uint32_t device, uint32_t offset);
 
-// With DrawsFromApi(): the stage's float constants first .. first + count - 1
+// The stage's float constants first .. first + count - 1
 // as the GPU takes them (four words each) into `out` when the device knows
 // them all; returns false otherwise (read the library's). `changed` is set
 // when a word differs from what `out` held.
@@ -334,8 +326,7 @@ enum class DrawKind : uint32_t { kIndexed, kVertices, kInlineVertices, kInlineIn
 
 // After the library's draw (command `command`; `single`: the render queue's
 // single command of that id, not the replayed one): makes the vertex fetch
-// constants as the library does at a draw, then compares the known state
-// with the library's device (with --device_compare).
+// constants as the library does at a draw.
 void Draw(uint8_t* base, DrawKind kind, uint32_t command, bool single = false);
 
 // At the frame's end (the front buffer resolve): the per-frame logs start

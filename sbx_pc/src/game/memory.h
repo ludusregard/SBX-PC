@@ -1,10 +1,10 @@
-// SBX's own memory (--native_memory): the game's heap, the C runtime's and
+// SBX's own memory: the game's heap, the C runtime's and
 // XAPI's allocation calls over it, and the virtual and physical page calls,
-// all in guest memory so native and recompiled code share pointers.
+// all in guest memory.
 //
 // Three layers:
 // - Pages (memory_pages.cpp): virtual and physical pages over guest memory's
-//   page tables (SBX's with --sbx_memory, else the SDK's), with the console's
+//   page tables (guest/memory.h), with the console's
 //   placement (the page size picks the view, physical pages are where the GPU
 //   reads them).
 // - The process heap (heap.cpp): one thread-safe heap for every small-block
@@ -14,26 +14,20 @@
 
 #pragma once
 
+#include "game/app.h"
 #include "game/critical_section.h"
 #include "game/guest_types.h"
+#include "game/threads.h"
 
 #include <cstdint>
-
-namespace rex::memory {
-class Memory;
-}
 
 namespace game::memory {
 
 // The setting, read once: an allocator can't change at run time.
 bool On();
 
-// The SDK's guest memory (memory_system.cpp).
-rex::memory::Memory* GuestMemory();
-
 // A block of the system's own memory (committed, zeroed, read-write; the
-// audio layer's buffers and handles): SBX's with --sbx_memory, else the
-// SDK's system heap. 0 when there's none.
+// audio layer's buffers and handles): SBX's system heap. 0 when there's none.
 uint32_t AllocateSystemBlock(uint32_t bytes);
 void FreeSystemBlock(uint32_t address);
 
@@ -88,7 +82,7 @@ constexpr uint32_t kMemoryBlocksLock = 0x8296E198;
 class MemoryBlocksLock {
  public:
   explicit MemoryBlocksLock(guest::Guest& g) : g_(g) { CriticalSectionEnter(g_, kMemoryBlocksLock); }
-  ~MemoryBlocksLock() { g_.Call(sub_8258C4A8, kMemoryBlocksLock); }  // LeaveCriticalSection
+  ~MemoryBlocksLock() { kernel::LeaveCriticalSection(g_, kMemoryBlocksLock); }
   MemoryBlocksLock(const MemoryBlocksLock&) = delete;
   MemoryBlocksLock& operator=(const MemoryBlocksLock&) = delete;
 
@@ -153,6 +147,12 @@ uint32_t HeapReallocate(uint32_t block, uint32_t bytes, uint32_t flags);
 // The size asked for, or 0xFFFFFFFF for an address that isn't a busy block.
 uint32_t HeapBlockSize(uint32_t block);
 
+// GetProcessHeap: the process heap's handle (0 before its set-up).
+uint32_t ProcessHeapHandle();
+// The process heap's set-up (XAPI's, from xstart): 1 when there is a heap
+// or the image asks for none.
+uint32_t SetUpProcessHeap(guest::Guest& g);
+
 // The C runtime over the heap. A failure runs the recompiled function's own
 // error path (the new handler, errno, bad_alloc).
 uint32_t Malloc(guest::Guest& g, uint32_t bytes);
@@ -164,6 +164,18 @@ void OperatorDelete(guest::Guest& g, uint32_t block);
 // The end of a deleting destructor: `object` freed when its flags' bit 0 is
 // set. Returns `object`.
 uint32_t DeleteIfFlagged(guest::Guest& g, uint32_t object, uint32_t flags);
+// operator new[] and delete[]: the same heap calls.
+inline uint32_t OperatorNewArray(guest::Guest& g, uint32_t bytes) { return OperatorNew(g, bytes); }
+inline void OperatorDeleteArray(guest::Guest& g, uint32_t block) { OperatorDelete(g, block); }
+// The same for a block by pointer.
+inline void OperatorDelete(guest::Guest& g, const void* block) {
+  OperatorDelete(g, guest::AddressOf(block));
+}
+inline void OperatorDeleteArray(guest::Guest& g, const void* block) {
+  OperatorDelete(g, guest::AddressOf(block));
+}
+// _msize: the block's size; -1 with EINVAL for a null block.
+uint32_t Msize(guest::Guest& g, uint32_t block);
 
 // XMemAlloc and XMemFree: bit 31 of the attributes picks physical memory
 // (bits 24-27 the alignment's power of two, bits 28-29 the protection),
@@ -172,6 +184,10 @@ uint32_t AllocateByAttributes(guest::Guest& g, uint32_t bytes, uint32_t attribut
 void FreeByAttributes(guest::Guest& g, uint32_t block, uint32_t attributes);
 
 // --- The game's allocators (allocators.cpp) ---
+
+// WordVector::Allocate: the vector's storage for `count` words; false for
+// none (count 0).
+bool AllocateWords(guest::Guest& g, app::Vector<guest::u32_be>* vector, uint32_t count);
 
 // Memory::Alloc: page-aligned virtual memory with a block header, not zeroed.
 uint32_t AllocateBlock(guest::Guest& g, uint32_t bytes);

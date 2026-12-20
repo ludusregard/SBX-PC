@@ -13,6 +13,14 @@ using guest::i32_be;
 using guest::ptr;
 using guest::u32_be;
 
+// A model block's garage camera presets (GarageCameraPresets;
+// game/table_refs.h): an index into the loaded presets per stage command.
+struct GarageCameraPresetList {
+  static constexpr uint32_t kCommands = 290;
+  u32_be presets[kCommands];
+};
+GUEST_SIZE(GarageCameraPresetList, 1160);
+
 // The shown car's sizes are used by the stand's camera, floor and wheels.
 // The garage stage's camera (stage +112): orbits `position` at `distance`, turned by
 // pitch and yaw in radians. GarageCamera::Update (camera_modes.cpp).
@@ -44,7 +52,7 @@ struct GarageCamera {
   u32_be mode;  // 2: only command 20 is taken (GarageStage::CameraCommand).
   uint8_t unknown_276[16];
   // The presets: an index per car model block (290 each) into the loaded presets
-  // (GarageCamera::Init sets the table to 0x82609388).
+  // (GarageCamera::Init sets the stock table; the reads go through its ref).
   u32_be preset_table;
   u32_be presets[1024];
   u32_be preset_count;
@@ -195,5 +203,37 @@ GUEST_OFFSET(StandScreens, tearing_down, 12);
 GUEST_OFFSET(StandScreens, unknown_20, 20);
 
 constexpr uint32_t kStandScreens = 0x826C7E88;  // Holds the StandScreens' address.
+
+// GarageCamera::Update (sub_82179EE8) and GarageStage::SetCameraPreset
+// (sub_8217B198; `preset` a stage command minus 14), in camera_modes.cpp.
+void UpdateGarageCamera(guest::Guest& g, GarageCamera* camera);
+void SetGarageCameraPreset(guest::Guest& g, GarageStage* stage, int32_t preset,
+                           uint32_t scene_model);
+
+// GarageStage::Step (sub_8217DD48; wrapped by subtick): `turn` turns the car
+// a step.
+void GarageStageStep(guest::Guest& g, GarageStageHolder* holder, bool turn);
+
+// An aero set's part levels for a model block (AeroSets: two rows a block, the
+// set's; game/table_refs.h): -1 keeps the car's own.
+struct AeroSetEntry {
+  i32_be words[6];
+};
+GUEST_SIZE(AeroSetEntry, 24);
+
+// A model block's garage stage opening limits (CarOpenings, blocks 0-17;
+// writable; game/table_refs.h).
+struct CarOpenings {
+  f32_be lid;
+  uint8_t unknown_4[16];
+  f32_be door;
+  uint8_t unknown_24[12];
+  f32_be fold_first;   // A folding door's first stage.
+  f32_be fold_second;  // And its second.
+  uint8_t unknown_44[4];
+};
+GUEST_OFFSET(CarOpenings, door, 20);
+GUEST_OFFSET(CarOpenings, fold_first, 36);
+GUEST_SIZE(CarOpenings, 48);
 
 }  // namespace game

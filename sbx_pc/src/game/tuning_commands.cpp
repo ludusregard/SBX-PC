@@ -1,23 +1,30 @@
-// The tuning screen's commands and the menu's small display steps
-// (--native_tuning_screen).
+// The tuning screen's commands and the menu's small display steps.
 
 #include <optional>
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/car_registry.h"
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
+#include "game/garage_stage.h"
 #include "game/input.h"
 #include "game/menu.h"
 #include "game/race_setup.h"
+#include "game/sticker_editor.h"
+#include "game/tuning_pages.h"
 #include "game/tuning_screen.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "game/power_graph.h"
+#include "game/sticker_editor.h"
+#include "game/vinyl_editor.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 #include "game/units.h"
-
-SBX_SETTING_DECLARE(bool, native_tuning_screen);
 
 namespace game {
 namespace {
@@ -27,7 +34,6 @@ using guest::At;
 using guest::Guest;
 using base::TruncateToInt32;
 
-bool On() { return SBX_GET(native_tuning_screen); }
 
 constexpr uint32_t kNumberString = 8;
 constexpr float kRowHeight = 40.0f;  // 0x82001F88
@@ -68,7 +74,7 @@ void SetNodeVisible(UiMovie* movie, int32_t scene, int32_t index, uint32_t visib
 }
 
 void SetNodeTexture(Guest& g, UiMovie* movie, int32_t scene, int32_t index, uint32_t entry) {
-  g.Call(sub_8211A8D8, movie, scene, index, entry);  // UiMovie::SetNodeTexture
+  UiMovieSetNodeTexture(movie, scene, index, entry);  // UiMovie::SetNodeTexture
 }
 
 // A named animation restarted.
@@ -89,7 +95,7 @@ void HideChildren(MovieNode* node, std::initializer_list<uint32_t> children) {
 // TuningScreen::Command35: the sticker slots animated, then the command ends.
 void TuningCommand35(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 96);
-  g.Call(sub_821F6D70, screen, 1u);  // TuningScreen::AnimateStickerSlots
+  AnimateStickerSlots(g, screen, 1u);
   FinishCommand(screen->pages);
 }
 
@@ -109,8 +115,8 @@ void TuningCommand46(Guest& g, TuningScreen* screen) {
   const uint32_t slot = screen->editor_slot;
   const uint32_t area = screen->editor_page;
   const uint32_t id = *guest::Element<u32_be>(AddressOf(screen->sticker_ids), area * 5 + slot);
-  g.Call(sub_821F6480, screen, id, slot, &screen->decal);  // TuningScreen::PlaceStickerNode
-  g.Call(sub_821F6240, screen);                            // TuningScreen::SetStickerEditTexts
+  game::PlaceStickerNode(g, screen, id, slot, &screen->decal);  // TuningScreen::PlaceStickerNode
+  game::SetStickerEditTexts(g, screen);  // TuningScreen::SetStickerEditTexts
   FinishCommand(screen->pages);
 }
 
@@ -166,10 +172,10 @@ void RefitAxles(Guest& g, TuningScreen* screen) {
   const SavedCar& saved = TuningGarageCar(screen);
   Car* car = At<Car>(frame.Local(80));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, &saved, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(&saved), SavedCar::kCarBytes);  // memcpy
   car->unknown_3888 = car->unknown_3888 | 1;
   RefreshCar(g, *car);
-  g.Call(sub_82176BE8, Stand(), car);  // GarageStage::FitAxles
+  GarageStageFitAxles(g, Stand(), AddressOf(car));  // GarageStage::FitAxles
 }
 
 // TuningScreen::ShowInteriorPicture: the picture node shown with the type's texture
@@ -285,7 +291,7 @@ void PreviewLightKit(Guest& g, TuningScreen* screen) {
   g.ctx.f1.f64 = float(red) * kLightKitScale;
   g.ctx.f2.f64 = float(green) * kLightKitScale;
   g.ctx.f3.f64 = float(blue) * kLightKitScale;
-  g.Call(sub_821776C8, Stand(), group, kind, value);  // GarageStage::SetLightKit
+  GarageStageSetLightKit(g, Stand(), group, kind, value, float(g.ctx.f1.f64), float(g.ctx.f2.f64), float(g.ctx.f3.f64));  // GarageStage::SetLightKit
 }
 
 
@@ -296,7 +302,7 @@ void UpdateBusyIcon(Guest& g, TuningScreen* screen) {
     return;
   }
   UiMovie* movie = FindMovie(screen->busy_icon[1]);
-  const uint32_t busy = g.Call(sub_82177C30, Stand());  // GarageStage::IsBusy
+  const uint32_t busy = GarageStageIsBusy(g, Stand());  // GarageStage::IsBusy
   const uint32_t shown = screen->busy_icon[0];
   if (busy != 0) {
     if (shown == 0) {
@@ -375,9 +381,9 @@ void FitSelectedCar(Guest& g, GarageStageHolder* holder, uint8_t level_16, uint8
   settings.levels[17] = level_17;
   Car* car = At<Car>(frame.Local(96));
   race_setup::InitCar(g, car);
-  g.Call(sub_8258CB90, car, &saved, SavedCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(&saved), SavedCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
-  g.Call(sub_82176C90, holder, car);  // GarageStage::FitCar
+  GarageStageFitCar(g, holder, AddressOf(car));  // GarageStage::FitCar
   settings.levels[16] = old_16;
   settings.levels[17] = old_17;
 }
@@ -412,17 +418,17 @@ void PlayTuningIntro(Guest& g, TuningScreen* screen) {
   if (screen->unknown_9716 == 0) {
     return;
   }
-  g.Call(sub_8211DFF8, movie, 9, 0);                  // UiMovie::Finish
-  g.Call(sub_8211DB38, movie, 9, 0, 1u, 0u, 0u, 0u);  // UiMovie::Play
-  g.Call(sub_8211DF98, movie, 9, 0);                  // UiMovie::Loop
+  UiMovieFinish(g, movie, 9, 0);
+  UiMoviePlay(g, movie, 9, 0, 1u, 0u, 0u, 0u);
+  UiMovieLoop(movie, 9, 0);
   if (screen->unknown_9720 != 0) {
-    g.Call(sub_8211DB38, movie, -1, 0, 0u, 0u, 0u, 0u);  // UiMovie::Play
-    g.Call(sub_8211DFF8, movie, -1, 0);                  // UiMovie::Finish
+    UiMoviePlay(g, movie, -1, 0, 0u, 0u, 0u, 0u);
+    UiMovieFinish(g, movie, -1, 0);
     FinishCommand(screen->pages);
     screen->unknown_9720 = 0;
   } else {
-    g.Call(sub_8211DFF8, movie, -1, 0);                  // UiMovie::Finish
-    g.Call(sub_8211DB38, movie, -1, 0, 0u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMovieFinish(g, movie, -1, 0);
+    UiMoviePlay(g, movie, -1, 0, 0u, 0u, 0u, 0u);
   }
   screen->unknown_9716 = 0;
 }
@@ -441,12 +447,12 @@ void TuningCommand44(Guest& g, TuningScreen* screen) {
   if (moved != 0) {
     const bool right = moved == 1 || moved < -1;
     UiMoviePlayNamed(g, movie, right ? 162 : 161, 1, 0, 0, 0);
-    row = int32_t(g.Call(sub_821F5718, screen, previous, right ? 1 : -1));  // TuningScreen::StepUnlockedSticker
+    row = int32_t(game::StepUnlockedSticker(screen, previous, right ? 1 : -1));  // TuningScreen::StepUnlockedSticker
   }
   const int32_t old_row = menu->row;
   menu->row = row;
   menu->previous_row = old_row;
-  g.Call(sub_821F9CA0, screen, 1u);  // TuningScreen::ShowStickerPicker
+  ShowStickerPicker(g, screen, 1u);  // TuningScreen::ShowStickerPicker
   FinishCommand(screen->pages);
 }
 
@@ -508,12 +514,13 @@ void PreviewParts(Guest& g, TuningScreen* screen, int32_t which) {
   }
   int32_t action;
   if (which == 0) {
-    g.Call(sub_821777F8, Stand(), uint32_t(t.aero[0].current), uint32_t(t.aero[2].current),
-           uint32_t(t.aero[1].current), uint32_t(t.aero_5_to_8[3].current),
-           uint32_t(t.unknown_36368), bonnet);  // GarageStage::SetParts
+    GarageStageSetParts(g, Stand(), {uint32_t(t.aero[0].current), uint32_t(t.aero[2].current),
+                                           uint32_t(t.aero[1].current),
+                                           uint32_t(t.aero_5_to_8[3].current),
+                                           uint32_t(t.unknown_36368), uint32_t(bonnet)});  // GarageStage::SetParts
     action = 9;
   } else {
-    g.Call(sub_8217BAA8, Stand(), which - 1, uint32_t(t.unknown_36368), bonnet);  // GarageStage::SetAeroSet
+    GarageStageSetAeroSet(g, Stand(), which - 1, uint32_t(t.unknown_36368), bonnet);  // GarageStage::SetAeroSet
     action = 10;
   }
   if (t.aero_4_current == 1 && t.unknown_36376 == 0) {
@@ -650,9 +657,9 @@ void TuningCommand56(Guest& g, TuningScreen* screen) {
 
 // A help line (scene `scene`'s node 0) set to `string` and scrolled from its start.
 void SetHelpLine(Guest& g, UiMovie* movie, int32_t scene, uint32_t string) {
-  g.Call(sub_8211C7C8, movie, scene, 0);      // UiMovie::RestartScroll
+  UiMovieRestartTextScroll(g, movie, scene, 0);      // UiMovie::RestartScroll
   SetText(g, movie, scene, 0, string);
-  g.Call(sub_8211C740, movie, scene, 0, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, scene, 0, 1u);
 }
 
 // The editors' help line (scene 2).
@@ -704,7 +711,7 @@ void TuningCommand33(Guest& g, TuningScreen* screen) {
       SetHelpLine(g, movie, locked ? 859 : 826);
     }
   }
-  g.Call(sub_821F8820, screen, 1u);  // TuningScreen::AnimateStickerAreas
+  AnimateStickerAreas(g, screen, true);  // TuningScreen::AnimateStickerAreas
   FinishCommand(screen->pages);
 }
 
@@ -740,9 +747,9 @@ void TuningCommand19(Guest& g, TuningScreen* screen) {
     }
     screen->unknown_9716 = 0;
   }
-  g.Call(sub_8211C7C8, movie, 2, 0);       // UiMovie::RestartScroll
+  UiMovieRestartTextScroll(g, movie, 2, 0);       // UiMovie::RestartScroll
   SetText(g, movie, 2, 0, 811);
-  g.Call(sub_8211C740, movie, 2, 0, 1u);   // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 2, 0, 1u);
 }
 
 // TuningScreen::Command18: the vinyl editor's edit menu: on its first run its animation
@@ -810,7 +817,7 @@ void TuningCommand8(Guest& g, TuningScreen* screen) {
   LoopNamed(movie, 69);
   PlayGroupAnimation(g, screen);
   SetPartName(g, screen);
-  g.Call(sub_821F2F18, screen);  // TuningScreen::FillPartRows
+  game::FillPartRows(g, screen);  // TuningScreen::FillPartRows
   if (screen->unknown_9724 != 0) {
     FinishCommand(screen->pages);
     screen->unknown_9724 = 0;
@@ -851,14 +858,14 @@ void ShowStickerSlots(Guest& g, TuningScreen* screen) {
       return uint32_t(*guest::Element<u32_be>(AddressOf(screen->sticker_ids),
                                               area * 5 + uint32_t(slot)));
     };
-    g.Call(sub_821F8778, screen, id(), slot);  // TuningScreen::ShowStickerListImage
-    g.Call(sub_821F8720, screen, id(), slot);  // TuningScreen::ShowSlotImage
+    game::ShowStickerListImage(g, screen, id(), slot);  // TuningScreen::ShowStickerListImage
+    ShowSlotImage(g, screen, id(), slot);
     const uint32_t area = uint32_t(int32_t(screen->editor_page));
     const TuningDecal* placed =
         slot == screen->editor_slot
             ? &screen->decal
             : guest::Element<TuningDecal>(AddressOf(screen->stickers), area * 5 + uint32_t(slot));
-    g.Call(sub_821F6480, screen, id(), slot, placed);  // TuningScreen::PlaceStickerNode
+    game::PlaceStickerNode(g, screen, id(), slot, placed);  // TuningScreen::PlaceStickerNode
   }
 }
 
@@ -875,7 +882,7 @@ void StickerEditPage(Guest& g, TuningScreen* screen, int32_t animation, uint32_t
     Replay(g, movie, animation, 1);
   }
   ShowStickerSlots(g, screen);
-  g.Call(sub_821F6240, screen);  // TuningScreen::SetStickerEditTexts
+  game::SetStickerEditTexts(g, screen);  // TuningScreen::SetStickerEditTexts
   SetHelpLine(g, movie, help);
   SetNodeVisible(movie, 1, 1, 1);
 }
@@ -893,7 +900,7 @@ void TuningCommand51(Guest& g, TuningScreen* screen) {
     Replay(g, movie, 225, 1);
   }
   for (int32_t slot = 0; slot < 5; slot++) {
-    g.Call(sub_821F8720, screen, -1, slot);  // TuningScreen::ShowSlotImage
+    ShowSlotImage(g, screen, -1, slot);
   }
   SetHelpLine(g, movie, 846);
   SetNodeTexture(g, movie, 1, 4, 0);
@@ -915,7 +922,7 @@ void TuningDecalCommand(Guest& g, TuningScreen* screen) {
       screen->unknown_9720 = 0;
     } else {
       Replay(g, movie, 240, 1);
-      g.Call(sub_8217DFF0, Stand(), 58u);  // GarageStage::Command
+      GarageStageCommand(g, Stand(), 58u);  // GarageStage::Command
     }
     screen->unknown_9716 = 0;
   }
@@ -1015,7 +1022,7 @@ void PreviewWheels(Guest& g, TuningScreen* screen) {
     const uint32_t which = uint32_t(screen->wheel_part);
     if (which <= 2) {
       const int32_t number = WheelNumber(uint32_t(screen->wheel_brand), screen->wheel_model);
-      g.Call(sub_821DDE78, screen, number, which);  // TuningScreen::PreviewWheel
+      TuningScreenPreviewWheel(g, screen, number, which);  // TuningScreen::PreviewWheel
     }
   }
   if (screen->state != 17) {
@@ -1243,14 +1250,14 @@ struct MeterTables {
 
   // GarageStage::SetChoice with the tables' words for `kind` and `variant`.
   void SetChoice(Guest& g, int32_t position, int32_t kind, int32_t variant) const {
-    g.Call(sub_82177360, Stand(), position, *guest::Element<i32_be>(kinds, uint32_t(kind)),
+    GarageStageSetChoice(g, Stand(), position, *guest::Element<i32_be>(kinds, uint32_t(kind)),
            *guest::Element<i32_be>(variants, uint32_t(variant)));  // GarageStage::SetChoice
   }
 
   // The meter word at `position`, or the position cleared when it's -1.
   void SetMeter(Guest& g, int32_t position, int32_t meter) const {
     if (meter == -1) {
-      g.Call(sub_821773C8, Stand(), position);  // GarageStage::ClearChoice
+      GarageStageClearChoice(g, Stand(), position);  // GarageStage::ClearChoice
     } else {
       SetChoice(g, position, meter / 10, meter % 10);
     }
@@ -1269,7 +1276,7 @@ void PreviewInteriorChoices(Guest& g, TuningScreen* screen) {
     position = MeterPosition(screen, slot);
     if (slot >= 3) {
       const int32_t unused = MeterPosition(screen, slot) ^ 2;  // The other of 0/2 or 1/3.
-      g.Call(sub_821773C8, Stand(), unused);  // GarageStage::ClearChoice
+      GarageStageClearChoice(g, Stand(), unused);  // GarageStage::ClearChoice
     }
     tables.SetMeter(g, position, screen->parts.meter_slots[slot]);
   }
@@ -1329,10 +1336,10 @@ void ShowOrderSlots(Guest& g, TuningScreen* screen) {
                       int32_t(*guest::Element<i32_be>(order, uint32_t(slot))));
     };
     const int32_t id = *guest::Element<i32_be>(AddressOf(screen->sticker_ids), index());
-    g.Call(sub_821F8720, screen, id, slot);  // TuningScreen::ShowSlotImage
+    ShowSlotImage(g, screen, id, slot);
     const TuningDecal* placed = guest::Element<TuningDecal>(AddressOf(screen->stickers), index());
-    g.Call(sub_821F6480, screen, id, slot, placed);  // TuningScreen::PlaceStickerNode
-    g.Call(sub_821F6390, screen, id, slot, row);     // TuningScreen::ShowSlotNode
+    game::PlaceStickerNode(g, screen, id, slot, placed);  // TuningScreen::PlaceStickerNode
+    ShowSlotNode(g, screen, id, slot, row);
   }
 }
 
@@ -1365,7 +1372,7 @@ void TuningCommand41(Guest& g, TuningScreen* screen) {
 
 // UiMovie::SetNodeText with no argument words (the rest passed as 0).
 void SetNodeText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string, 0u, 0u, 0u, 0u, 0u);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, node, string, 0u, 0u, 0u, 0u, 0u);
 }
 
 // TuningScreen::RefreshPaint: the paint page's texts: on the first run its two pictures'
@@ -1408,8 +1415,8 @@ void OpenItems(Guest& g, TuningScreen* screen) {
   const int32_t animation = aero ? 2 : 1;
   if (screen->unknown_9716 != 0) {
     if (screen->unknown_9720 != 0) {
-      g.Call(sub_8211DB38, movie, -1, animation, 0u, 0u, 0u, 0u);  // UiMovie::Play
-      g.Call(sub_8211DFF8, movie, -1, animation);                  // UiMovie::Finish
+      UiMoviePlay(g, movie, -1, animation, 0u, 0u, 0u, 0u);
+      UiMovieFinish(g, movie, -1, animation);
       UiMoviePlayNamed(g, movie, 1012, 0, 0, 0, 0);
       UiMovieFinishNamed(g, movie, 1012);
       if (!aero) {
@@ -1419,8 +1426,8 @@ void OpenItems(Guest& g, TuningScreen* screen) {
       FinishCommand(screen->pages);
       screen->unknown_9720 = 0;
     } else {
-      g.Call(sub_8211DFF8, movie, -1, animation);                  // UiMovie::Finish
-      g.Call(sub_8211DB38, movie, -1, animation, 1u, 0u, 0u, 0u);  // UiMovie::Play
+      UiMovieFinish(g, movie, -1, animation);
+      UiMoviePlay(g, movie, -1, animation, 1u, 0u, 0u, 0u);
     }
     screen->unknown_9716 = 0;
   }
@@ -1441,10 +1448,10 @@ void MoveCategory(Guest& g, TuningScreen* screen) {
   ActionMapperEntry* player = PlayerMapper();
   UiMovie* movie = FindMovie(kTuningMovie);
   auto finish = [&](int32_t index) {
-    g.Call(sub_8211DFF8, movie, 27, index);  // UiMovie::Finish
+    UiMovieFinish(g, movie, 27, index);
   };
   auto play = [&](int32_t index) {
-    g.Call(sub_8211DB38, movie, 27, index, 1u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMoviePlay(g, movie, 27, index, 1u, 0u, 0u, 0u);
   };
   const MenuCursor* cursor = screen->category_menu;
   const int32_t moved = cursor->moved;
@@ -1465,7 +1472,7 @@ void MoveCategory(Guest& g, TuningScreen* screen) {
     finish(left);
     finish(screen->category + 2);
     play(screen->category + 2);
-    g.Call(sub_8211DF98, movie, 27, screen->category + 2);  // UiMovie::Loop
+    UiMovieLoop(movie, 27, screen->category + 2);
     return;
   }
   if (player->disabled == 1) {
@@ -1526,7 +1533,7 @@ void TuningCommand40(Guest& g, TuningScreen* screen) {
   for (int32_t slot = 0; slot < 5; slot++) {
     const uint32_t index = uint32_t(int32_t(screen->editor_page) * 5 + slot);
     const int32_t id = *guest::Element<i32_be>(AddressOf(screen->sticker_ids), index);
-    g.Call(sub_821F8778, screen, id, slot);  // TuningScreen::ShowStickerListImage
+    game::ShowStickerListImage(g, screen, id, slot);  // TuningScreen::ShowStickerListImage
   }
   SetNodeVisible(movie, 1, 1, 1);
   ShowOrderSlots(g, screen);
@@ -1543,7 +1550,7 @@ void SetStateTexts(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 224);
   UiMovie* movie = FindMovie(kTuningMovie);
   auto stopped = [&](int32_t named) {
-    g.Call(sub_8211BCE8, movie, named);  // UiMovie::NamedAnimationTime
+    g.ctx.f1.f64 = UiMovieNamedAnimationTime(movie, named);  // UiMovie::NamedAnimationTime
     return g.ctx.f1.f64 == -1.0;
   };
   switch (int32_t(screen->state)) {
@@ -1627,14 +1634,14 @@ void TuningCommand32(Guest& g, TuningScreen* screen) {
   for (uint32_t child = 5; child < 13; child++) {
     SetText(g, movie, 3, child, 271 + child);
   }
-  g.Call(sub_8211DAF0, movie, 0, 6, &screen->save_copy);  // UiMovie::SetChildNameText
-  g.Call(sub_8211C7C8, movie, 2, 0);                      // UiMovie::RestartScroll
+  UiMovieSetChildNameText(g, movie, 0, 6, AddressOf(&screen->save_copy));
+  UiMovieRestartTextScroll(g, movie, 2, 0);                      // UiMovie::RestartScroll
   const int32_t area = screen->editor_menu->row;
   const bool locked = screen->unknown_33508 != 0 && area >= 6 && area <= 7;
   SetText(g, movie, 2, 0, locked ? 859 : 826);
-  g.Call(sub_8211C740, movie, 2, 0, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, 2, 0, 1u);
   SetNodeVisible(movie, 1, 1, 1);
-  g.Call(sub_821F8820, screen, 1u);  // TuningScreen::AnimateStickerAreas
+  AnimateStickerAreas(g, screen, true);  // TuningScreen::AnimateStickerAreas
   screen->unknown_9716 = 0;
 }
 
@@ -1669,16 +1676,16 @@ void TuningCommand43(Guest& g, TuningScreen* screen) {
   for (int32_t slot = 0; slot < 5; slot++) {
     auto index = [&] { return uint32_t(int32_t(screen->editor_page) * 5 + slot); };
     auto id = [&] { return int32_t(*guest::Element<i32_be>(AddressOf(screen->sticker_ids), index())); };
-    g.Call(sub_821F8778, screen, id(), slot);  // TuningScreen::ShowStickerListImage
+    game::ShowStickerListImage(g, screen, id(), slot);  // TuningScreen::ShowStickerListImage
     if (screen->editor_slot != slot) {
-      g.Call(sub_821F8720, screen, id(), slot);  // TuningScreen::ShowSlotImage
+      ShowSlotImage(g, screen, id(), slot);
       const TuningDecal* placed = guest::Element<TuningDecal>(AddressOf(screen->stickers), index());
-      g.Call(sub_821F6480, screen, id(), slot, placed);  // TuningScreen::PlaceStickerNode
+      game::PlaceStickerNode(g, screen, id(), slot, placed);  // TuningScreen::PlaceStickerNode
     }
   }
   SetHelpLine(g, movie, 833);
   SetNodeVisible(movie, 1, 1, 1);
-  g.Call(sub_821F9CA0, screen, 1u);  // TuningScreen::ShowStickerPicker
+  ShowStickerPicker(g, screen, 1u);  // TuningScreen::ShowStickerPicker
 }
 
 // TuningScreen::ShowTireMarks: the tire page's marks (scene 30's front and 33's rear
@@ -1772,10 +1779,10 @@ void ShowStickerAreaSlots(Guest& g, TuningScreen* screen) {
   for (int32_t slot = 0; slot < 5; slot++) {
     auto index = [&] { return uint32_t(int32_t(screen->editor_page) * 5 + slot); };
     auto id = [&] { return int32_t(*guest::Element<i32_be>(AddressOf(screen->sticker_ids), index())); };
-    g.Call(sub_821F8778, screen, id(), slot);  // TuningScreen::ShowStickerListImage
-    g.Call(sub_821F8720, screen, id(), slot);  // TuningScreen::ShowSlotImage
+    game::ShowStickerListImage(g, screen, id(), slot);  // TuningScreen::ShowStickerListImage
+    ShowSlotImage(g, screen, id(), slot);
     const TuningDecal* placed = guest::Element<TuningDecal>(AddressOf(screen->stickers), index());
-    g.Call(sub_821F6480, screen, id(), slot, placed);  // TuningScreen::PlaceStickerNode
+    game::PlaceStickerNode(g, screen, id(), slot, placed);  // TuningScreen::PlaceStickerNode
   }
 }
 
@@ -1817,7 +1824,7 @@ void TuningCommand36(Guest& g, TuningScreen* screen) {
     SetText(g, movie, 10, child, 332 + child);
   }
   SetNodeVisible(movie, 1, 1, 1);
-  g.Call(sub_821F5838, screen, 1u);  // TuningScreen::AnimateStickerOperate
+  game::AnimateStickerOperate(g, screen, true);  // TuningScreen::AnimateStickerOperate
 }
 
 // TuningScreen::Command14: the light kit's kind 1 page: on its first run animations 987
@@ -1843,7 +1850,7 @@ void TuningCommand14(Guest& g, TuningScreen* screen) {
   MovieNode* bar = FindNode(movie, 24, 3);
   ChildNode(bar, 6)->x = bar_x();
   ChildNode(bar, 7)->x = bar_x();
-  g.Call(sub_8211C9B0, movie, FindNode(movie, 24, 14), 451,
+  UiMovieSetNodeText(g, movie, FindNode(movie, 24, 14), 451,
          uint32_t(screen->light_kit_b[0] + 1), 0u, 0u, 0u, 0u);  // UiMovie::SetNodeText
   auto loop = [&](int32_t named) {
     Replay(g, movie, named, 1);
@@ -1864,7 +1871,7 @@ void TuningCommand14(Guest& g, TuningScreen* screen) {
       loop(screen->unknown_30560[0] + 309);
       break;
   }
-  g.Call(sub_821E9370, screen);  // TuningScreen::SetLightKind1Bar
+  SetLightKind1Bar(screen);  // TuningScreen::SetLightKind1Bar
   if (screen->unknown_9724 != 0) {
     FinishCommand(screen->pages);
     screen->unknown_9724 = 0;
@@ -1952,17 +1959,17 @@ void ApplyDecals(Guest& g, TuningScreen* screen) {
           SetStandVinyl(g, which, layer, uint32_t(-1), 0, kZero, kZero, kZero, kZero);
         }
       }
-      g.Call(sub_82176F10, Stand());  // GarageStage::ReloadDecals
+      GarageStageReloadDecals(g, Stand());  // GarageStage::ReloadDecals
       break;
     case 6: {
       SavedCar& saved = TuningGarageCar(screen);
       Car* car = At<Car>(frame.Local(144));
       race_setup::InitCar(g, car);
-      g.Call(sub_8258CB90, car, &saved, SavedCar::kCarBytes);  // memcpy
+      renderer::Memcpy(g, AddressOf(car), AddressOf(&saved), SavedCar::kCarBytes);  // memcpy
       car->unknown_3888 = car->unknown_3888 | 1;
       RefreshCar(g, *car);
       const int32_t id = int16_t(uint16_t(reinterpret_cast<Car*>(saved.car)->unknown_0));
-      g.Call(sub_8217DC40, Stand(), car, id);  // GarageStage::SetCar
+      GarageStageSetCar(g, Stand(), AddressOf(car), id);  // GarageStage::SetCar
       break;
     }
     case 7:
@@ -1976,7 +1983,7 @@ void ApplyDecals(Guest& g, TuningScreen* screen) {
           SetStandVinyl(g, page, layer, uint32_t(ids[page * 3 + layer]), screen->decal);
         }
       }
-      g.Call(sub_82176F10, Stand());  // GarageStage::ReloadDecals
+      GarageStageReloadDecals(g, Stand());  // GarageStage::ReloadDecals
       break;
   }
   screen->stand_action = -1;
@@ -2097,9 +2104,13 @@ void UpdateItems(Guest& g, TuningScreen* screen) {
   picture->flip_x = 0;
 }
 
-// The sticker slot menu's rows (scene 30 nodes 2 to 6) at their places (0x8200C248).
-constexpr float kSlotRowX[5] = {0.0f, 32.0f, 64.0f, 96.0f, 128.0f};
-constexpr float kSlotRowY[5] = {0.0f, 56.0f, 112.0f, 168.0f, 224.0f};
+// StickerSlotRows (.rdata): the sticker slot menu's rows (scene 30 nodes 2 to
+// 6) at their places.
+struct StickerSlotRow {
+  f32_be x, y;
+};
+GUEST_SIZE(StickerSlotRow, 8);
+constexpr uint32_t kStickerSlotRows = 0x8200C248;
 constexpr float kSlotRowShift = 64.0f;  // 0x82006788: the held slot's row, to the left.
 
 // TuningScreen::Command34: the sticker slot menu opened: the menu reset to the five slots
@@ -2123,8 +2134,9 @@ void TuningCommand34(Guest& g, TuningScreen* screen) {
       case 42:
         for (int32_t row = 0; row < 5; row++) {
           MovieNode* node = FindNode(movie, 30, row + 2);
-          node->x = kSlotRowX[row];
-          node->y = kSlotRowY[row];
+          const StickerSlotRow& place = *guest::Element<StickerSlotRow>(kStickerSlotRows, uint32_t(row));
+          node->x = float(place.x);
+          node->y = float(place.y);
           if (row == screen->editor_slot) {
             node->x = float(node->x) - kSlotRowShift;
           }
@@ -2149,7 +2161,7 @@ void TuningCommand34(Guest& g, TuningScreen* screen) {
   SetText(g, movie, 9, 5, 5);
   SetHelpLine(g, movie, 827);
   SetNodeVisible(movie, 1, 1, 0);
-  g.Call(sub_821F6D70, screen, 1u);  // TuningScreen::AnimateStickerSlots
+  AnimateStickerSlots(g, screen, 1u);
 }
 
 // TuningScreen::Command38: the sticker edit menu opened: the menu reset to its six rows
@@ -2203,7 +2215,7 @@ void TuningCommand38(Guest& g, TuningScreen* screen) {
   SetNodeTexture(g, movie, 1, 7, 1);
   SetNodeVisible(movie, 1, 1, 0);
   SetNodeVisible(movie, 1, 10, 0);
-  g.Call(sub_821F7088, screen, 1u);  // TuningScreen::AnimateStickerEditMenu
+  AnimateStickerEditMenu(g, screen, true);  // TuningScreen::AnimateStickerEditMenu
 }
 
 // TuningScreen::Command5: the pages that pick by the option cursor (bonnet_choice): power
@@ -2216,8 +2228,8 @@ void TuningCommand5(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 128);
   UiMovie* movie = FindMovie(kTuningMovie);
   auto first_run = [&](int32_t animation) {
-    g.Call(sub_8211DFF8, movie, -1, animation);                  // UiMovie::Finish
-    g.Call(sub_8211DB38, movie, -1, animation, 0u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMovieFinish(g, movie, -1, animation);
+    UiMoviePlay(g, movie, -1, animation, 0u, 0u, 0u, 0u);
   };
   auto row_y = [&](int32_t row) { return float(row) * kRowHeight; };
   auto loop = [&](int32_t named, uint32_t with_next) {
@@ -2271,14 +2283,16 @@ void TuningCommand5(Guest& g, TuningScreen* screen) {
 // caller's parameter area (+96) where the stand reads it.
 void SetStandSticker(Guest& g, guest::StackFrame& frame, uint32_t position, uint32_t size,
                      int32_t area, int32_t slot, uint32_t id, uint32_t flag, float angle) {
-  g.Call(sub_8258CB90, frame.Local(96), size, 16u);  // memcpy
-  auto doubleword = [](uint32_t address) {
-    const u32_be* words = At<u32_be>(address);
-    return uint64_t(uint32_t(words[0])) << 32 | uint32_t(words[1]);
-  };
-  g.ctx.f1.f64 = double(angle);
-  g.Call(sub_82179428, Stand(), area, slot, id, flag, doubleword(position),
-         doubleword(position + 8));  // GarageStage::SetSticker
+  renderer::Memcpy(g, frame.Local(96), size, 16u);  // memcpy
+  GarageSticker sticker;
+  sticker.area = area;
+  sticker.slot = uint32_t(slot);
+  sticker.id = id;
+  sticker.flag = flag;
+  sticker.position = *At<Vector>(position);
+  sticker.angle = angle;
+  sticker.size = *At<Vector>(frame.Local(96));
+  GarageStageSetSticker(g, Stand(), sticker);  // GarageStage::SetSticker
 }
 
 // TuningScreen::ApplyAreaDecals: the sticker editor's stand action, then none: 1 clears
@@ -2301,9 +2315,9 @@ void ApplyAreaDecals(Guest& g, TuningScreen* screen) {
     case 1:
     case 4: {
       if (action == 4) {
-        g.Call(sub_8217DFF0, Stand(), 1u);                         // GarageStage::Command
-        g.Call(sub_8217E7E0, Stand(), 20u);                        // GarageStage's camera step
-        g.Call(sub_8217DFF0, Stand(), screen->editor_page + 42);  // GarageStage::Command
+        GarageStageCommand(g, Stand(), 1u);                         // GarageStage::Command
+        GarageStageCameraCommand(g, Stand(), 20u);                        // GarageStage's camera step
+        GarageStageCommand(g, Stand(), screen->editor_page + 42);  // GarageStage::Command
       }
       const uint32_t size = frame.Local(action == 1 ? 144 : 128);
       set_vector(position, kZero, kZero, kZero, kOne);
@@ -2312,7 +2326,7 @@ void ApplyAreaDecals(Guest& g, TuningScreen* screen) {
         SetStandSticker(g, frame, position, size, screen->editor_page, slot, uint32_t(-1), 0,
                         kZero);
       }
-      g.Call(sub_82176F10, Stand());  // GarageStage::ReloadDecals
+      GarageStageReloadDecals(g, Stand());  // GarageStage::ReloadDecals
       if (action == 1) {
         FitSelectedCar(g, Stand(), 0, 0);
       }
@@ -2322,15 +2336,15 @@ void ApplyAreaDecals(Guest& g, TuningScreen* screen) {
       SavedCar& saved = TuningGarageCar(screen);
       Car* car = At<Car>(frame.Local(176));
       race_setup::InitCar(g, car);
-      g.Call(sub_8258CB90, car, &saved, SavedCar::kCarBytes);  // memcpy
+      renderer::Memcpy(g, AddressOf(car), AddressOf(&saved), SavedCar::kCarBytes);  // memcpy
       car->unknown_3888 = car->unknown_3888 | 1;
       RefreshCar(g, *car);
       const int32_t id = int16_t(uint16_t(reinterpret_cast<Car*>(saved.car)->unknown_0));
-      g.Call(sub_8217DC40, Stand(), car, id);  // GarageStage::SetCar
+      GarageStageSetCar(g, Stand(), AddressOf(car), id);  // GarageStage::SetCar
       break;
     }
     case 3: {
-      g.Call(sub_8217DFF0, Stand(), 58u);  // GarageStage::Command
+      GarageStageCommand(g, Stand(), 58u);  // GarageStage::Command
       const uint32_t size = frame.Local(128);
       At<f32_be>(position)[2] = kZero;
       At<f32_be>(size)[2] = kZero;
@@ -2360,7 +2374,7 @@ void ApplyAreaDecals(Guest& g, TuningScreen* screen) {
                                                     uint32_t(area * 5 + slot));
         SetStandSticker(g, frame, position, size, area, slot, id, flag, radians);
       }
-      g.Call(sub_82176F10, Stand());  // GarageStage::ReloadDecals
+      GarageStageReloadDecals(g, Stand());  // GarageStage::ReloadDecals
       break;
     }
   }
@@ -2402,10 +2416,10 @@ void SetStandOpen(Guest& g, uint32_t flag, bool open, uint32_t open_command,
   i32_be* is_open = At<i32_be>(flag);
   if (open && *is_open == 0) {
     *is_open = 1;
-    g.Call(sub_8217DFF0, Stand(), open_command);  // GarageStage::Command
+    GarageStageCommand(g, Stand(), open_command);  // GarageStage::Command
   } else if (!open && *is_open != 0) {
     *is_open = 0;
-    g.Call(sub_8217DFF0, Stand(), close_command);  // GarageStage::Command
+    GarageStageCommand(g, Stand(), close_command);  // GarageStage::Command
   }
 }
 
@@ -2440,7 +2454,7 @@ void UpdateStand(Guest& g, TuningScreen* screen) {
     PaintStand(g, &screen->picked_hue);
   }
 
-  if (screen->stand_action != -1 && uint32_t(g.Call(sub_82177C30, Stand())) == 0) {  // IsBusy
+  if (screen->stand_action != -1 && uint32_t(GarageStageIsBusy(g, Stand())) == 0) {  // IsBusy
     const int32_t action = screen->stand_action;
     if (action >= 1 && action < 5) {
       ApplyAreaDecals(g, screen);
@@ -2450,9 +2464,9 @@ void UpdateStand(Guest& g, TuningScreen* screen) {
       ApplyDecalWord(g, screen);
     }
   }
-  g.Call(sub_821CADC8, screen);           // TuningScreen::StepSecondWheels
-  g.Call(sub_82177A68, Stand(), 1u);      // GarageStage::SetWheelWord
-  g.Call(sub_8217DD48, Stand(), 1u, 0u);  // GarageStage::Step
+  TuningScreenStepSecondWheels(g, screen);           // TuningScreen::StepSecondWheels
+  GarageStageSetWheelWord(g, Stand(), 1u);      // GarageStage::SetWheelWord
+  subtick::PerFrameLogic_GarageStageStep(g, AddressOf(Stand()), 1u, 0u);  // GarageStage::Step
 }
 
 // TuningScreen::Command16: the vinyl editor's layer page: on its first run animation 219
@@ -2545,7 +2559,7 @@ void TuningCommand13(Guest& g, TuningScreen* screen) {
       loop(int32_t(screen->unknown_30528[0]) + 219);
       break;
   }
-  g.Call(sub_821E8638, screen);  // TuningScreen::SetLightKind0Bar
+  game::SetLightKind0Bars(screen);  // TuningScreen::SetLightKind0Bar
   if (screen->unknown_9724 != 0) {
     FinishCommand(screen->pages);
     screen->unknown_9724 = 0;
@@ -2554,7 +2568,7 @@ void TuningCommand13(Guest& g, TuningScreen* screen) {
 
 // UiMovie::NamedAnimationTime is -1.0: the named animation isn't playing.
 bool NamedAnimationStopped(Guest& g, UiMovie* movie, int32_t named) {
-  g.Call(sub_8211BCE8, movie, named);  // UiMovie::NamedAnimationTime
+  g.ctx.f1.f64 = UiMovieNamedAnimationTime(movie, named);  // UiMovie::NamedAnimationTime
   return g.ctx.f1.f64 == double(kMinusOne);
 }
 
@@ -2596,7 +2610,7 @@ void TuningCommand57(Guest& g, TuningScreen* screen) {
   if (screen->unknown_33564 != 4) {
     for (int32_t slot = 0; slot < 5; slot++) {
       MovieNode* node = FindNode(movie, 2, slot + 9);
-      g.Call(sub_8211C9B0, movie, ChildNode(node, 2), 380, uint32_t(slot + 1), 0u, 0u, 0u,
+      UiMovieSetNodeText(g, movie, ChildNode(node, 2), 380, uint32_t(slot + 1), 0u, 0u, 0u,
              0u);  // UiMovie::SetNodeText
       MovieNode* mark = ChildNode(node, 5);
       mark->visible = GetChoiceFlag(screen, uint32_t(slot)) != 0 ? 1 : 0;
@@ -2629,7 +2643,7 @@ void PickCameraPreset(Guest& g, TuningScreen* screen) {
     const CarSettings& settings =
         reinterpret_cast<const Car*>(TuningGarageCar(screen).car)->settings;
     FitSelectedCar(g, Stand(), settings.levels[16], settings.levels[17]);
-    g.Call(sub_821775E8, Stand(), 0u);  // GarageStage::SetWord5016
+    GarageStageSetWord5016(g, Stand(), 0u);  // GarageStage::SetWord5016
   } else if (state == 62) {
     pick(15);
   } else {
@@ -2714,13 +2728,13 @@ void PickCameraPreset(Guest& g, TuningScreen* screen) {
       } else if (state == 6 && item < 3) {
         pick(item == 1 ? 51 : 52);
         FitSelectedCar(g, Stand(), 0, 0);
-        g.Call(sub_821775E8, Stand(), 1u);  // GarageStage::SetWord5016
+        GarageStageSetWord5016(g, Stand(), 1u);  // GarageStage::SetWord5016
       }
     }
   }
   const int32_t camera = screen->unknown_25072;
   if (camera >= 0) {
-    g.Call(sub_8217DFF0, Stand(), camera);  // GarageStage::Command
+    GarageStageCommand(g, Stand(), camera);  // GarageStage::Command
   }
 }
 
@@ -2740,8 +2754,8 @@ void TuningCommand21(Guest& g, TuningScreen* screen) {
   auto step = [&](int32_t higher, int32_t lower) {
     screen->unknown_9644 = *index(higher);
     screen->unknown_9648 = *index(lower);
-    g.Call(sub_821FB658, screen, higher, lower);  // The two layers' records swapped
-    g.Call(sub_82205D38, screen);
+    SwapLayerRecords(g, screen, higher, lower);  // The two layers' records swapped
+    game::SwapOrderTextures(screen);
     const int32_t page = screen->editor_page;
     if (page == 0 || page == 1) {
       const uint32_t images = AddressOf(screen->decal_images.images);
@@ -2849,7 +2863,7 @@ void TuningCommand10(Guest& g, TuningScreen* screen) {
     loop(screen->unknown_30460[0] == 0 ? 178 : 179);
   }
   SetHelpLine(g, movie, 10, 795);
-  g.Call(sub_821E7990, screen);  // The paint bars' colors set
+  SetPaintGradients(g, screen);  // The paint bars' colors set
   if (screen->unknown_9724 != 0) {
     FinishCommand(screen->pages);
     screen->unknown_9724 = 0;
@@ -2901,8 +2915,8 @@ void MarkPick(Guest& g, TuningScreen* screen) {
 // UiMovie::Finish and Play for every animation of scene `scene` (sub_8211DFF8,
 // sub_8211DB38).
 void ReplayScene(Guest& g, UiMovie* movie, int32_t scene) {
-  g.Call(sub_8211DFF8, movie, -1, scene);                  // UiMovie::Finish
-  g.Call(sub_8211DB38, movie, -1, scene, 0u, 0u, 0u, 0u);  // UiMovie::Play
+  UiMovieFinish(g, movie, -1, scene);
+  UiMoviePlay(g, movie, -1, scene, 0u, 0u, 0u, 0u);
 }
 
 // TuningScreen::ShowOptions: the option page of the tires (scene 33), aero item 4
@@ -2998,13 +3012,13 @@ void PreviewAero(Guest& g, TuningScreen* screen) {
       if (item == 3 && screen->has_sixth_type != 0 && type != 0) {
         type = type == 1 ? 13 : type - 1;
       } else if (item == 5) {
-        g.Call(sub_82176F50, Stand(), 8, type);  // GarageStage::SetPart
+        GarageStageSetPart(g, Stand(), 8, type);  // GarageStage::SetPart
         screen->unknown_25076 = 9;
       } else if (item == 8) {
         RefitAxles(g, screen);
       }
     }
-    g.Call(sub_82176F50, Stand(), int32_t(screen->unknown_25076), type);  // GarageStage::SetPart
+    GarageStageSetPart(g, Stand(), int32_t(screen->unknown_25076), type);  // GarageStage::SetPart
   } else if (state == 7 || state == 8) {
     if (screen->unknown_9712 == 0 && screen->item == 4) {
       // 9 and 10 the stand's decal word on and off (ApplyDecalWord).
@@ -3034,7 +3048,7 @@ void PreviewInterior(Guest& g, TuningScreen* screen) {
       SetStandInteriorPair(g, screen->type, 0);
     } else if (item == 1) {
       screen->unknown_25080 = 5;
-      g.Call(sub_821770A0, Stand(), 5, uint32_t(screen->type));  // GarageStage::SetInteriorWord
+      GarageStageSetInteriorWord(g, Stand(), 5, uint32_t(screen->type));  // GarageStage::SetInteriorWord
     } else if (item == 2) {
       SetStandRecordWord(g, Stand(), screen->type);
     }
@@ -3053,7 +3067,7 @@ void PreviewItem(Guest& g, TuningScreen* screen) {
     return;
   }
   auto set_part = [&](int32_t slot, uint32_t word) {
-    g.Call(sub_82176F50, Stand(), slot, word);  // GarageStage::SetPart
+    GarageStageSetPart(g, Stand(), slot, word);  // GarageStage::SetPart
   };
   // Power: the engine parts (state 5), the turbine (state 6).
   if (screen->category == 0 && state == 5) {
@@ -3062,7 +3076,7 @@ void PreviewItem(Guest& g, TuningScreen* screen) {
       const uint8_t level = screen->level;
       if (IsItemAvailable(screen, level) != 0) {
         screen->unknown_25076 = 14;
-        g.Call(sub_82177038, Stand(), uint32_t(level));  // GarageStage::SetInteriorClass
+        GarageStageSetInteriorClass(g, Stand(), uint32_t(level));  // GarageStage::SetInteriorClass
         set_part(screen->unknown_25076, level);
       }
     } else if (item == 1) {
@@ -3103,16 +3117,16 @@ void PreviewItem(Guest& g, TuningScreen* screen) {
       return;
     }
     const MeterTables tables(frame);
-    g.Call(sub_82177210, Stand(), uint32_t(level));  // GarageStage::SetInteriorLevel
+    GarageStageSetInteriorLevel(g, Stand(), uint32_t(level));  // GarageStage::SetInteriorLevel
     int32_t last;
     if (level < 3) {
-      g.Call(sub_821773C8, Stand(), 2u);  // GarageStage::ClearChoice
-      g.Call(sub_821773C8, Stand(), 3u);  // GarageStage::ClearChoice
+      GarageStageClearChoice(g, Stand(), 2u);  // GarageStage::ClearChoice
+      GarageStageClearChoice(g, Stand(), 3u);  // GarageStage::ClearChoice
       tables.SetMeter(g, 0, screen->parts.meter_slots[3]);
       last = 1;
     } else {
-      g.Call(sub_821773C8, Stand(), 0u);  // GarageStage::ClearChoice
-      g.Call(sub_821773C8, Stand(), 1u);  // GarageStage::ClearChoice
+      GarageStageClearChoice(g, Stand(), 0u);  // GarageStage::ClearChoice
+      GarageStageClearChoice(g, Stand(), 1u);  // GarageStage::ClearChoice
       tables.SetMeter(g, 2, screen->parts.meter_slots[3]);
       last = 3;
     }
@@ -3124,7 +3138,7 @@ void PreviewItem(Guest& g, TuningScreen* screen) {
     }
     const uint8_t level = screen->level;
     if (IsItemAvailable(screen, level) != 0) {
-      g.Call(sub_821CAF70, screen, uint32_t(screen->item), uint32_t(level));  // GarageStage's tire setter
+      SetTuningTireGrade(g, uint32_t(screen->item), uint32_t(level));  // GarageStage's tire setter
     }
   } else if (category == 4) {
     PreviewAero(g, screen);
@@ -3132,9 +3146,9 @@ void PreviewItem(Guest& g, TuningScreen* screen) {
     // Exterior items 1 and 2: the aero words.
     const uint8_t item = screen->item;
     if (item == 1) {
-      g.Call(sub_82177548, Stand(), uint32_t(screen->option));  // GarageStage::SetAero2
+      GarageStageSetAero2(g, Stand(), uint32_t(screen->option));  // GarageStage::SetAero2
     } else if (item == 2) {
-      g.Call(sub_821774F8, Stand(), uint32_t(screen->type));  // GarageStage::SetAero
+      GarageStageSetAero(g, Stand(), uint32_t(screen->type));  // GarageStage::SetAero
     }
   } else if (category == 6) {
     PreviewInterior(g, screen);
@@ -3179,8 +3193,8 @@ void FillPartRows(Guest& g, TuningScreen* screen) {
     MovieNode* mark = ChildNode(row, 1);
     auto* picture = reinterpret_cast<MoviePicture*>(ChildNode(row, 2));
     if (screen->wheel_brand == 0) {
-      // The stock wheels: the car's own picture.
-      const uint32_t car_id = reinterpret_cast<const Car*>(saved.car)->car_id;
+      // The stock wheels: the car's own picture (an addon car's base car's).
+      const uint32_t car_id = uint32_t(CarBaseId(int32_t(uint32_t(reinterpret_cast<const Car*>(saved.car)->car_id))));
       if (car_id <= 22) {
         picture->texture_entry = 184 + car_id;
       }
@@ -3330,11 +3344,11 @@ void SetLightKitLabels(Guest& g, TuningScreen* screen, UiMovie* movie, int32_t s
 // A page's help line (scene `scene`'s node 0, 10 for the menu pages): restarted, set to
 // `string` (none when the row is past the page's) and scrolled.
 void SetPageHelp(Guest& g, UiMovie* movie, int32_t scene, std::optional<uint32_t> string) {
-  g.Call(sub_8211C7C8, movie, scene, 0);  // UiMovie::RestartScroll
+  UiMovieRestartTextScroll(g, movie, scene, 0);  // UiMovie::RestartScroll
   if (string) {
     SetText(g, movie, scene, 0, *string);
   }
-  g.Call(sub_8211C740, movie, scene, 0, 1u);  // UiMovie::ScrollText
+  UiMovieScrollText(g, movie, scene, 0, 1u);
 }
 
 // A page's on/off row help: 594 (off) or 595.
@@ -3452,7 +3466,7 @@ void RefreshInterior(Guest& g, TuningScreen* screen) {
       for (uint32_t row = 1; row < 4; row++) {
         label = ChildNode(FindNode(movie, 28, 1), row + 5);
         label->visible = 1;
-        g.Call(sub_8211C9B0, movie, label, 380, row, 0u, 0u, 0u, 0u);  // UiMovie::SetNodeText
+        UiMovieSetNodeText(g, movie, label, 380, row, 0u, 0u, 0u, 0u);
       }
       for (uint32_t k = 26; k < 36; k++) {
         MovieNode* slots = FindNode(movie, 28, 0);
@@ -3516,7 +3530,7 @@ void RefreshInterior(Guest& g, TuningScreen* screen) {
       const int32_t slot = int32_t(screen->unknown_33576[0]);
       SetNodeVisible(movie, 2, slot + 4, 1);
       // TuningScreen::IsSlotAvailable
-      const bool available = int32_t(g.Call(sub_821CC6C0, screen, slot)) != 0;
+      const bool available = int32_t(TuningSlotAvailable(screen, slot)) != 0;
       const int32_t row = screen->unknown_33564;
       if (!available) {
         SetPageHelp(g, movie, 10, row == 4 ? 865 : 860);
@@ -3563,8 +3577,8 @@ void SetVinylColorTextures(UiMovie* movie, TuningScreen* screen, int32_t page) {
 void RefreshVinylEditor(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 128);
   UiMovie* movie = FindMovie(kVinylMovie);
-  g.Call(sub_8211DAF0, movie, 0, 6, AddressOf(screen->save_copy));  // UiMovie::SetChildNameText
-  g.Call(sub_8211C908, movie, 0, 9, uint32_t(int32_t(screen->money)));  // UiMovie::SetNumberText
+  UiMovieSetChildNameText(g, movie, 0, 6, AddressOf(screen->save_copy));
+  UiMovieSetNumberText(g, movie, 0, 9, uint32_t(int32_t(screen->money)));
   SetText(g, movie, 0, 13, kNumberString, uint32_t(int32_t(screen->day)));
   SetNodeTexture(g, movie, 0, 11, uint32_t(int32_t(screen->weekday)));
   SetNodeVisible(movie, 1, 0, 1);
@@ -3696,15 +3710,15 @@ uint32_t BodyKitTypeHelp(Guest& g, TuningScreen* screen, const guest::StackFrame
   const uint32_t parts = frame.Local(176), copy = frame.Local(96);
   const uint32_t type_part = frame.Local(144), kit_part = frame.Local(224);
   const uint32_t car_id = reinterpret_cast<const Car*>(TuningGarageCar(screen).car)->car_id;
-  const uint32_t found = g.Call(sub_820C9BA0, parts, car_id);  // Params::GetCarParts
-  g.Call(sub_8258CB90, copy, found, 36u);                      // memcpy
+  const uint32_t found = guest::AddressOf(GetCarPartsInto(At<u32_be>(parts), car_id));  // Params::GetCarParts
+  renderer::Memcpy(g, copy, found, 36u);                      // memcpy
   auto flags = [](uint32_t record) {  // A record's flags, address 0 included.
     return uint32_t(reinterpret_cast<const AeroPart*>(guest::Host(record))->unknown_24);
   };
   const uint32_t type_flags =
-      flags(g.Call(sub_820CB780, type_part, copy, type));  // AeroParts::Get77
-  const uint32_t kit_flags = flags(g.Call(sub_820CBA30, kit_part, copy,
-                                          screen->parts.aero_9_current));  // AeroParts::Get82
+      flags(guest::AddressOf(GetAeroPartOf(g, 77, At<AeroPart36>(type_part), At<u32_be>(copy), type)));  // AeroParts::Get77
+  const uint32_t kit_flags = flags(guest::AddressOf(GetAeroPartOf(g, 82, At<AeroPart36>(kit_part), At<u32_be>(copy),
+                                          screen->parts.aero_9_current)));  // AeroParts::Get82
   if (screen->parts.aero_9_current == 0 && type == -1) {
     return 866;
   }
@@ -3739,8 +3753,8 @@ void ShowTypes(Guest& g, TuningScreen* screen) {
     screen->unknown_9716 = 0;
   };
   auto play_scene = [&](int32_t scene, uint32_t with_next) {
-    g.Call(sub_8211DFF8, movie, -1, scene);                          // UiMovie::Finish
-    g.Call(sub_8211DB38, movie, -1, scene, with_next, 0u, 0u, 0u);  // UiMovie::Play
+    UiMovieFinish(g, movie, -1, scene);
+    UiMoviePlay(g, movie, -1, scene, with_next, 0u, 0u, 0u);
   };
   auto mark_current = [&](int32_t current) {
     ChildNode(FindNode(movie, 28, 0), 2)->y = row_y(current);
@@ -3774,13 +3788,13 @@ void ShowTypes(Guest& g, TuningScreen* screen) {
     // Item 3 (0 here) is BodyKitTypeHelp's.
     static constexpr uint32_t kHelp[10] = {627, 628, 629, 0, 632, 633, 634, 635, 636, 637};
     const uint8_t help_item = screen->item;
-    g.Call(sub_8211C7C8, movie, 10, 0);  // UiMovie::RestartScroll
+    UiMovieRestartTextScroll(g, movie, 10, 0);  // UiMovie::RestartScroll
     if (help_item <= 9) {
       const uint32_t help = help_item == 3 ? BodyKitTypeHelp(g, screen, frame, screen->type)
                                         : kHelp[help_item];
       SetText(g, movie, 10, 0, help);
     }
-    g.Call(sub_8211C740, movie, 10, 0, 1u);  // UiMovie::ScrollText
+    UiMovieScrollText(g, movie, 10, 0, 1u);
   } else if ((category == 5 || category == 6) && item == 2) {
     if (screen->unknown_9716 != 0) {
       play_scene(8, 0);
@@ -3818,7 +3832,7 @@ void SetStandLightKit(Guest& g, int32_t group, int32_t kind, int32_t value, floa
   g.ctx.f1.f64 = red;
   g.ctx.f2.f64 = green;
   g.ctx.f3.f64 = blue;
-  g.Call(sub_821776C8, Stand(), group, kind, value);  // GarageStage::SetLightKit
+  GarageStageSetLightKit(g, Stand(), group, kind, value, float(g.ctx.f1.f64), float(g.ctx.f2.f64), float(g.ctx.f3.f64));  // GarageStage::SetLightKit
 }
 
 // The garage car's light slot `group` back on the stand: its kind 0 kit (the group's
@@ -3844,7 +3858,7 @@ void RestoreLightKit(Guest& g, TuningScreen* screen, int32_t group, bool kind_1_
   } else if (kind_1_first ? has_kind_0() : has_kind_1()) {
     kind_1_first ? kind_0() : kind_1();
   } else {
-    g.Call(sub_82177630, Stand(), group);  // GarageStage::ClearLightKit
+    GarageStageClearLightKit(g, Stand(), group);  // GarageStage::ClearLightKit
   }
 }
 
@@ -3856,7 +3870,7 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 224);
   TuningPartTables& t = screen->parts;
   auto set_part = [&](int32_t slot, uint32_t word) {
-    g.Call(sub_82176F50, Stand(), slot, word);  // GarageStage::SetPart
+    GarageStageSetPart(g, Stand(), slot, word);  // GarageStage::SetPart
   };
   auto by_class = [&](i32_be* table) {
     return uint32_t(*guest::Element<i32_be>(AddressOf(table), uint32_t(t.price_class)));
@@ -3865,7 +3879,7 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
   switch (screen->category) {
     case 0:
       if (item == 0) {
-        g.Call(sub_82177038, Stand(), by_class(t.power_current));  // GarageStage::SetInteriorClass
+        GarageStageSetInteriorClass(g, Stand(), by_class(t.power_current));  // GarageStage::SetInteriorClass
         set_part(14, by_class(t.power_current));
       } else if (item == 1) {
         set_part(1, by_class(t.power_1_current));
@@ -3880,17 +3894,17 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
       break;
     case 2: {
       // The weight level, which moves meter slots 3 and 4.
-      g.Call(sub_82177210, Stand(), uint32_t(t.body.current));  // GarageStage::SetInteriorLevel
+      GarageStageSetInteriorLevel(g, Stand(), uint32_t(t.body.current));  // GarageStage::SetInteriorLevel
       const MeterTables tables(frame, 112);
       int32_t last;
       if (t.body.current < 3) {
-        g.Call(sub_821773C8, Stand(), 2u);  // GarageStage::ClearChoice
-        g.Call(sub_821773C8, Stand(), 3u);  // GarageStage::ClearChoice
+        GarageStageClearChoice(g, Stand(), 2u);  // GarageStage::ClearChoice
+        GarageStageClearChoice(g, Stand(), 3u);  // GarageStage::ClearChoice
         tables.SetMeter(g, 0, t.meter_slots[3]);
         last = 1;
       } else {
-        g.Call(sub_821773C8, Stand(), 0u);  // GarageStage::ClearChoice
-        g.Call(sub_821773C8, Stand(), 1u);  // GarageStage::ClearChoice
+        GarageStageClearChoice(g, Stand(), 0u);  // GarageStage::ClearChoice
+        GarageStageClearChoice(g, Stand(), 1u);  // GarageStage::ClearChoice
         tables.SetMeter(g, 2, t.meter_slots[3]);
         last = 3;
       }
@@ -3905,7 +3919,7 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
         *guest::Element<i32_be>(words, uint32_t(i++)) = word;
       }
       auto set_tires = [&](uint32_t axle, int32_t level) {
-        g.Call(sub_82177180, Stand(), axle,
+        GarageStageSetTireGrade(g, Stand(), axle,
                uint32_t(*guest::Element<i32_be>(words, uint32_t(level))));  // GarageStage::SetTires
       };
       if (item == 0) {
@@ -3973,7 +3987,7 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
     case 5:
       if (item == 0) {
         auto preview_wheel = [&](int32_t number, uint32_t which) {
-          g.Call(sub_821DDE78, screen, number, which);  // TuningScreen::PreviewWheel
+          TuningScreenPreviewWheel(g, screen, number, which);  // TuningScreen::PreviewWheel
         };
         switch (uint32_t(screen->wheel_part)) {
           case 0:
@@ -3994,9 +4008,9 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
         }
         screen->second_wheels_step = 1;
       } else if (item == 1) {
-        g.Call(sub_82177548, Stand(), uint32_t(t.exterior_1.current));  // GarageStage::SetAero2
+        GarageStageSetAero2(g, Stand(), uint32_t(t.exterior_1.current));  // GarageStage::SetAero2
       } else if (item == 2) {
-        g.Call(sub_821774F8, Stand(), uint32_t(t.exterior_2.current));  // GarageStage::SetAero
+        GarageStageSetAero(g, Stand(), uint32_t(t.exterior_2.current));  // GarageStage::SetAero
       } else if (item == 4) {
         PaintStand(g, &screen->paint_hue);
       } else if (item == 5) {
@@ -4007,7 +4021,7 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
           }
         } else {
           // GarageStage::ClearLightKit
-          g.Call(sub_82177630, Stand(), int32_t(screen->light_kit_group));
+          GarageStageClearLightKit(g, Stand(), int32_t(screen->light_kit_group));
         }
       }
       break;
@@ -4016,7 +4030,7 @@ void RestoreStand(Guest& g, TuningScreen* screen) {
         SetStandInteriorPair(g, uint32_t(t.interior_0_current), uint32_t(t.unknown_36712));
       } else if (item == 1) {
         // GarageStage::SetInteriorWord
-        g.Call(sub_821770A0, Stand(), 5, uint32_t(t.interior_1.current));
+        GarageStageSetInteriorWord(g, Stand(), 5, uint32_t(t.interior_1.current));
       } else if (item == 2) {
         SetStandRecordWord(g, Stand(), uint32_t(t.interior_2.current));
       } else if (item == 3) {
@@ -4161,7 +4175,9 @@ int32_t AeroPartPicture(Guest& g, const TuningScreen* screen, int32_t row, int32
       *word(frame.Local(table.at + 4u * k)) = 0;
     }
   }
-  const uint32_t car_id = reinterpret_cast<const Car*>(TuningGarageCar(screen).car)->car_id;
+  // An addon car shows its base car's (its aero parts are the base's).
+  const uint32_t car_id =
+      uint32_t(CarBaseId(int32_t(uint32_t(reinterpret_cast<const Car*>(TuningGarageCar(screen).car)->car_id))));
   if (car_id > 22 || kAeroPictureTableOfCar[car_id] == -1) {
     return -1;
   }
@@ -4179,21 +4195,21 @@ constexpr float kMeterRow4Y = 200.0f;  // 0x8200275C
 
 // UiMovie::NamedAnimationTime is `time`.
 bool NamedAnimationAt(Guest& g, UiMovie* movie, int32_t named, float time) {
-  g.Call(sub_8211BCE8, movie, named);  // UiMovie::NamedAnimationTime
+  g.ctx.f1.f64 = UiMovieNamedAnimationTime(movie, named);  // UiMovie::NamedAnimationTime
   return g.ctx.f1.f64 == double(time);
 }
 
 // UiMovie::AnimationTime of the live scene's `animation` is `time`.
 bool AnimationAt(Guest& g, UiMovie* movie, int32_t animation, float time) {
-  g.Call(sub_8211BBD0, movie, -1, animation);  // UiMovie::AnimationTime
+  g.ctx.f1.f64 = UiMovieAnimationTime(movie, -1, animation);  // UiMovie::AnimationTime
   return g.ctx.f1.f64 == double(time);
 }
 
 // A scene's animation restarted (with the next) and looped.
 void ReplayLooped(Guest& g, UiMovie* movie, int32_t scene, int32_t animation) {
-  g.Call(sub_8211DFF8, movie, scene, animation);                  // UiMovie::Finish
-  g.Call(sub_8211DB38, movie, scene, animation, 1u, 0u, 0u, 0u);  // UiMovie::Play
-  g.Call(sub_8211DF98, movie, scene, animation);                  // UiMovie::Loop
+  UiMovieFinish(g, movie, scene, animation);
+  UiMoviePlay(g, movie, scene, animation, 1u, 0u, 0u, 0u);
+  UiMovieLoop(movie, scene, animation);
 }
 
 // A named animation restarted (with the next) and looped.
@@ -4233,7 +4249,7 @@ MovieNode* ShowListRow(Guest& g, UiMovie* movie, MovieNode* list, uint32_t child
                        uint32_t string, uint32_t argument = 0) {
   MovieNode* row = ChildNode(list, child);
   row->visible = 1;
-  g.Call(sub_8211C9B0, movie, row, string, argument, 0u, 0u, 0u, 0u);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, row, string, argument, 0u, 0u, 0u, 0u);
   return row;
 }
 
@@ -4407,9 +4423,9 @@ void RefreshMeterSlots(Guest& g, TuningScreen* screen, UiMovie* movie) {
     const bool meter_page =
         screen->category == 6 && screen->item == 3 && screen->interior_3_mode == 1;
     if ((meter_page ? uint32_t(screen->slot_available[slot]) : 1) == 0) {
-      g.Call(sub_8211A800, movie, row, 2u);  // UiMovie::SetColor
+      UiMovieSetColor(row, 2u);  // UiMovie::SetColor
     }
-    g.Call(sub_8211C9B0, movie, row, kLabels[slot][0], kLabels[slot][1], 0u, 0u, 0u,
+    UiMovieSetNodeText(g, movie, row, kLabels[slot][0], kLabels[slot][1], 0u, 0u, 0u,
            0u);  // UiMovie::SetNodeText
   }
   ReplayNamedLooped(g, movie, int32_t(screen->unknown_33576[0]) + 74);
@@ -4517,8 +4533,8 @@ void ShowCarNumbers(Guest& g, TuningScreen* screen, UiMovie* movie) {
 // nodes 20, 17 and 0 hidden, the camera and the stand's preview, and the stand's lights
 // (on for aero item 6 in states 6 and 9 to 11).
 void ShowShopFrame(Guest& g, TuningScreen* screen, UiMovie* movie) {
-  g.Call(sub_8211DAF0, movie, 9, 6, AddressOf(screen->save_copy));  // UiMovie::SetChildNameText
-  g.Call(sub_8211C908, movie, 9, 9, uint32_t(int32_t(screen->money)));  // UiMovie::SetNumberText
+  UiMovieSetChildNameText(g, movie, 9, 6, AddressOf(screen->save_copy));
+  UiMovieSetNumberText(g, movie, 9, 9, uint32_t(int32_t(screen->money)));
   SetText(g, movie, 9, 13, kNumberString, uint32_t(int32_t(screen->day)));
   SetNodeTexture(g, movie, 9, 11, uint32_t(int32_t(screen->weekday)));
   SetNodeVisible(movie, 8, 1, 1);
@@ -4549,7 +4565,7 @@ void ShowShopFrame(Guest& g, TuningScreen* screen, UiMovie* movie) {
   const int32_t lit_state = screen->state;
   const bool lights = (lit_state == 6 || lit_state == 9 || lit_state == 10 || lit_state == 11) &&
                       screen->category == 4 && screen->item == 6;
-  g.Call(sub_82177470, Stand(), lights ? 1u : 0u);  // GarageStage::SetLightsOn
+  GarageStageSetLightsOn(g, Stand(), lights ? 1u : 0u);  // GarageStage::SetLightsOn
 }
 
 // The page header's second picture for a category's item: power 8, power train 12, tires
@@ -4587,12 +4603,12 @@ void HideScrollArrows(UiMovie* movie) {
 
 // UiMovie::SetColor (2 grays a row, 0 clears it).
 void SetRowColor(Guest& g, UiMovie* movie, MovieNode* row, uint32_t color) {
-  g.Call(sub_8211A800, movie, row, color);  // UiMovie::SetColor
+  UiMovieSetColor(row, color);  // UiMovie::SetColor
 }
 
 // UiMovie::SetNodeText with one argument word.
 void SetRowText(Guest& g, UiMovie* movie, MovieNode* row, uint32_t string, int32_t argument) {
-  g.Call(sub_8211C9B0, movie, row, string, argument, 0u, 0u, 0u, 0u);  // UiMovie::SetNodeText
+  UiMovieSetNodeText(g, movie, row, string, argument, 0u, 0u, 0u, 0u);
 }
 
 // Scene `scene`'s list (node 1) row `child` hidden and uncolored.
@@ -5016,7 +5032,7 @@ void RefreshTypePage(Guest& g, TuningScreen* screen, UiMovie* movie,
       SetPageHelp(g, movie, 10, item == 2 ? std::optional(729u) : std::nullopt);
       break;
     case 4:
-      g.Call(sub_8211C7C8, movie, 10, 0);  // UiMovie::RestartScroll
+      UiMovieRestartTextScroll(g, movie, 10, 0);  // UiMovie::RestartScroll
       if (item == 3) {
         // With the sixth type, type 1 has no body kit (-1) and types 2 to 5 are 1 to 4.
         int32_t type = screen->type;
@@ -5025,7 +5041,7 @@ void RefreshTypePage(Guest& g, TuningScreen* screen, UiMovie* movie,
         }
         SetText(g, movie, 10, 0, BodyKitTypeHelp(g, screen, frame, type));
       }
-      g.Call(sub_8211C740, movie, 10, 0, 1u);  // UiMovie::ScrollText
+      UiMovieScrollText(g, movie, 10, 0, 1u);
       break;
     case 5:
       SetPageHelp(g, movie, 10, item == 2   ? std::optional(793u)
@@ -5171,7 +5187,7 @@ void RefreshOptionPage(Guest& g, TuningScreen* screen, UiMovie* movie) {
     ShowChoiceMarks(screen, movie, 28, screen->option_count);
   }
   if (exterior_1()) {
-    g.Call(sub_8217DFF0, Stand(), 4u);  // GarageStage::Command
+    GarageStageCommand(g, Stand(), 4u);  // GarageStage::Command
   }
   if (aero_4()) {
     ShowBonnetPicture(g, screen, movie);
@@ -5350,10 +5366,7 @@ void UpdateTuningScreen(Guest& g, TuningScreen* screen, MessageDispatcher* dispa
   const int32_t command = pages->pending;
   UiMovie* movie = FindMovie(StateMovie(screen));
   UpdateBusyIcon(g, screen);
-  auto run_movie = [&] {
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
-    return g.ctx.r3.u32 == 0;
-  };
+  auto run_movie = [&] { return UiMovieRun(g, movie, 0u) == 0; };
   if (command == -1) {
     run_movie();
   } else if (uint32_t(command) > 64) {
@@ -5373,7 +5386,7 @@ void UpdateTuningScreen(Guest& g, TuningScreen* screen, MessageDispatcher* dispa
     }
   }
   UpdateItems(g, screen);
-  g.Call(sub_821DD790, screen);  // TuningScreen::DrawPowerGraph
+  TuningScreenDrawPowerGraph(g, screen);
   RefreshMenu(g, screen);
   UpdateListDots(g, screen);
   UpdateListCounter(g, screen);
@@ -5389,521 +5402,517 @@ void UpdateTuningScreen(Guest& g, TuningScreen* screen, MessageDispatcher* dispa
 }  // namespace game
 
 #define SBX_TUNING_COMMANDS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                     \
-  if (!game::On()) {                       \
-    __imp__##name(ctx, base);              \
-    return;                                \
-  }                                        \
+  GUEST_FUNC_PROLOGUE();                   \
   guest::Guest g(ctx, base);
 
 #define SBX_TUNING_SCREEN_ARG guest::At<game::TuningScreen>(ctx.r3.u32)
 
-extern "C" REX_FUNC(sub_821F8CD8) {
+extern "C" GUEST_FUNC(sub_821F8CD8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F8CD8)
   game::TuningCommand35(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F57B8) {
+extern "C" GUEST_FUNC(sub_821F57B8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F57B8)
   game::TuningCommand32Done(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F72E0) {
+extern "C" GUEST_FUNC(sub_821F72E0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F72E0)
   game::TuningCommand46(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821ECA20) {
+extern "C" GUEST_FUNC(sub_821ECA20) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821ECA20)
   game::HidePartMarks(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821ED050) {
+extern "C" GUEST_FUNC(sub_821ED050) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821ED050)
   game::UpdateListCounter(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F0388) {
+extern "C" GUEST_FUNC(sub_821F0388) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F0388)
   game::SetPartName(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_82200C90) {
+extern "C" GUEST_FUNC(sub_82200C90) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_82200C90)
   game::TuningCommand31(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821DDDD0) {
+extern "C" GUEST_FUNC(sub_821DDDD0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821DDDD0)
   game::RefitAxles(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r4 shown, r5 the picture.
-extern "C" REX_FUNC(sub_821D8838) {
+extern "C" GUEST_FUNC(sub_821D8838) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D8838)
   game::ShowInteriorPicture(g, SBX_TUNING_SCREEN_ARG, ctx.r4.s32 != 0, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_821E7558) {
+extern "C" GUEST_FUNC(sub_821E7558) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E7558)
   game::TuningCommand9(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r3 not read.
-extern "C" REX_FUNC(sub_821DDF20) {
+extern "C" GUEST_FUNC(sub_821DDF20) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821DDF20)
   game::HideTireMarks(g);
 }
 
 // r4 and r5 the two animations' pages.
-extern "C" REX_FUNC(sub_822003B0) {
+extern "C" GUEST_FUNC(sub_822003B0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822003B0)
   game::TuningCommand20(g, SBX_TUNING_SCREEN_ARG, ctx.r4.s32, ctx.r5.s32);
 }
 
-extern "C" REX_FUNC(sub_821F5DB8) {
+extern "C" GUEST_FUNC(sub_821F5DB8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F5DB8)
   game::RefreshStickerHeader(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821CAE68) {
+extern "C" GUEST_FUNC(sub_821CAE68) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821CAE68)
   game::PreviewLightKit(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821D4608) {
+extern "C" GUEST_FUNC(sub_821D4608) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D4608)
   game::UpdateBusyIcon(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r4 the row's node, r5 the group, r6 the index.
-extern "C" REX_FUNC(sub_821ECAB0) {
+extern "C" GUEST_FUNC(sub_821ECAB0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821ECAB0)
   game::ShowPartMarks(SBX_TUNING_SCREEN_ARG, guest::At<game::MovieNode>(ctx.r4.u32), ctx.r5.u32,
                       ctx.r6.s32);
 }
 
-extern "C" REX_FUNC(sub_821F5CA8) {
+extern "C" GUEST_FUNC(sub_821F5CA8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F5CA8)
   game::StickerDialogNo(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r3 the stand's holder, r4 and r5 the two levels.
-extern "C" REX_FUNC(sub_8217B9A8) {
+extern "C" GUEST_FUNC(sub_8217B9A8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_8217B9A8)
   game::FitSelectedCar(g, guest::At<game::GarageStageHolder>(ctx.r3.u32), uint8_t(ctx.r4.u32),
                        uint8_t(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_821E9DF0) {
+extern "C" GUEST_FUNC(sub_821E9DF0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E9DF0)
   game::TuningCommand54(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821CEBE8) {
+extern "C" GUEST_FUNC(sub_821CEBE8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821CEBE8)
   game::PlayTuningIntro(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FB538) {
+extern "C" GUEST_FUNC(sub_821FB538) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FB538)
   game::TuningCommand44(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r4 the mode's dispatcher.
-extern "C" REX_FUNC(sub_821F5B10) {
+extern "C" GUEST_FUNC(sub_821F5B10) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F5B10)
   game::TuningCommand52(g, SBX_TUNING_SCREEN_ARG, guest::At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // r4 the mode's dispatcher.
-extern "C" REX_FUNC(sub_82200B60) {
+extern "C" GUEST_FUNC(sub_82200B60) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_82200B60)
   game::TuningCommand30(g, SBX_TUNING_SCREEN_ARG, guest::At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
 // r4 which part (0 all).
-extern "C" REX_FUNC(sub_821CAFE0) {
+extern "C" GUEST_FUNC(sub_821CAFE0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821CAFE0)
   game::PreviewParts(g, SBX_TUNING_SCREEN_ARG, ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_821DDFE8) {
+extern "C" GUEST_FUNC(sub_821DDFE8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821DDFE8)
   game::HideNode19(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821EBEC0) {
+extern "C" GUEST_FUNC(sub_821EBEC0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821EBEC0)
   game::TuningCommand58(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FE240) {
+extern "C" GUEST_FUNC(sub_821FE240) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FE240)
   game::TuningCommand17(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821E81A8) {
+extern "C" GUEST_FUNC(sub_821E81A8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E81A8)
   game::TuningCommand12(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821EAA38) {
+extern "C" GUEST_FUNC(sub_821EAA38) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821EAA38)
   game::TuningCommand56(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F6F50) {
+extern "C" GUEST_FUNC(sub_821F6F50) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F6F50)
   game::TuningCommand37(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F93D0) {
+extern "C" GUEST_FUNC(sub_821F93D0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F93D0)
   game::TuningCommand39(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_82200068) {
+extern "C" GUEST_FUNC(sub_82200068) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_82200068)
   game::TuningCommand19(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FE740) {
+extern "C" GUEST_FUNC(sub_821FE740) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FE740)
   game::TuningCommand18(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821ECBD0) {
+extern "C" GUEST_FUNC(sub_821ECBD0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821ECBD0)
   game::PlayGroupAnimation(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F4290) {
+extern "C" GUEST_FUNC(sub_821F4290) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F4290)
   game::TuningCommand8(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821E7070) {
+extern "C" GUEST_FUNC(sub_821E7070) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E7070)
   game::TuningCommand7(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // TuningScreen::Command45, 47 and 49.
-extern "C" REX_FUNC(sub_821F9508) {
+extern "C" GUEST_FUNC(sub_821F9508) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F9508)
   game::StickerEditPage(g, SBX_TUNING_SCREEN_ARG, 212, 842);
 }
 
-extern "C" REX_FUNC(sub_821F96B8) {
+extern "C" GUEST_FUNC(sub_821F96B8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F96B8)
   game::StickerEditPage(g, SBX_TUNING_SCREEN_ARG, 214, 843);
 }
 
-extern "C" REX_FUNC(sub_821F9868) {
+extern "C" GUEST_FUNC(sub_821F9868) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F9868)
   game::StickerEditPage(g, SBX_TUNING_SCREEN_ARG, 215, 844);
 }
 
-extern "C" REX_FUNC(sub_821F9A18) {
+extern "C" GUEST_FUNC(sub_821F9A18) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F9A18)
   game::TuningCommand51(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FFDE0) {
+extern "C" GUEST_FUNC(sub_821FFDE0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FFDE0)
   game::TuningDecalCommand(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r4 all, r5 the row.
-extern "C" REX_FUNC(sub_822014E8) {
+extern "C" GUEST_FUNC(sub_822014E8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822014E8)
   game::HighlightLayerRows(g, SBX_TUNING_SCREEN_ARG, ctx.r4.u32 != 0, ctx.r5.s32);
 }
 
 // r4 all.
-extern "C" REX_FUNC(sub_82201658) {
+extern "C" GUEST_FUNC(sub_82201658) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_82201658)
   game::HighlightSelectedLayer(g, SBX_TUNING_SCREEN_ARG, ctx.r4.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_82200778) {
+extern "C" GUEST_FUNC(sub_82200778) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_82200778)
   game::TuningCommand23(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821DF200) {
+extern "C" GUEST_FUNC(sub_821DF200) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821DF200)
   game::PreviewWheels(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F5938) {
+extern "C" GUEST_FUNC(sub_821F5938) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F5938)
   game::TuningCommand42(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821EA2D0) {
+extern "C" GUEST_FUNC(sub_821EA2D0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821EA2D0)
   game::TuningCommand55(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FD310) {
+extern "C" GUEST_FUNC(sub_821FD310) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FD310)
   game::TuningCommand15(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FABC0) {
+extern "C" GUEST_FUNC(sub_821FABC0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FABC0)
   game::TuningCommand33(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r4 show.
-extern "C" REX_FUNC(sub_82201018) {
+extern "C" GUEST_FUNC(sub_82201018) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_82201018)
   game::ShowOptionMarks(g, SBX_TUNING_SCREEN_ARG, ctx.r4.u32 != 0);
 }
 
 // r4 the mode's dispatcher.
-extern "C" REX_FUNC(sub_821D4738) {
+extern "C" GUEST_FUNC(sub_821D4738) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D4738)
   game::ShowDialog(g, SBX_TUNING_SCREEN_ARG, guest::At<game::MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821E7C38) {
+extern "C" GUEST_FUNC(sub_821E7C38) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E7C38)
   game::TuningCommand11(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821E6208) {
+extern "C" GUEST_FUNC(sub_821E6208) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E6208)
   game::PreviewInteriorChoices(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // r4 show.
-extern "C" REX_FUNC(sub_82201BE8) {
+extern "C" GUEST_FUNC(sub_82201BE8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_82201BE8)
   game::ShowItems(g, SBX_TUNING_SCREEN_ARG, ctx.r4.u32 != 0);
 }
 
-extern "C" REX_FUNC(sub_821FB010) {
+extern "C" GUEST_FUNC(sub_821FB010) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FB010)
   game::TuningCommand41(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F0430) {
+extern "C" GUEST_FUNC(sub_821F0430) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F0430)
   game::RefreshPaint(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821CEF80) {
+extern "C" GUEST_FUNC(sub_821CEF80) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821CEF80)
   game::OpenItems(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821CED10) {
+extern "C" GUEST_FUNC(sub_821CED10) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821CED10)
   game::MoveCategory(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FAD88) {
+extern "C" GUEST_FUNC(sub_821FAD88) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FAD88)
   game::TuningCommand40(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F0100) {
+extern "C" GUEST_FUNC(sub_821F0100) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F0100)
   game::SetStateTexts(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FA8F8) {
+extern "C" GUEST_FUNC(sub_821FA8F8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FA8F8)
   game::TuningCommand32(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_822004A0) {
+extern "C" GUEST_FUNC(sub_822004A0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822004A0)
   game::TuningCommand22(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FB268) {
+extern "C" GUEST_FUNC(sub_821FB268) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FB268)
   game::TuningCommand43(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821E06E8) {
+extern "C" GUEST_FUNC(sub_821E06E8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E06E8)
   game::ShowTireMarks(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F8D40) {
+extern "C" GUEST_FUNC(sub_821F8D40) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F8D40)
   game::TuningCommand36(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821E94A8) {
+extern "C" GUEST_FUNC(sub_821E94A8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E94A8)
   game::TuningCommand14(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_822011F8) {
+extern "C" GUEST_FUNC(sub_822011F8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822011F8)
   game::LayOutItems(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_822023C0) {
+extern "C" GUEST_FUNC(sub_822023C0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822023C0)
   game::ApplyDecals(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821ECD00) {
+extern "C" GUEST_FUNC(sub_821ECD00) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821ECD00)
   game::UpdateListDots(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_822017D0) {
+extern "C" GUEST_FUNC(sub_822017D0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822017D0)
   game::UpdateItems(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F8970) {
+extern "C" GUEST_FUNC(sub_821F8970) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F8970)
   game::TuningCommand34(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F9018) {
+extern "C" GUEST_FUNC(sub_821F9018) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F9018)
   game::TuningCommand38(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821D2690) {
+extern "C" GUEST_FUNC(sub_821D2690) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D2690)
   game::TuningCommand5(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F5EB0) {
+extern "C" GUEST_FUNC(sub_821F5EB0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F5EB0)
   game::ApplyAreaDecals(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821D8350) {
+extern "C" GUEST_FUNC(sub_821D8350) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D8350)
   game::UpdateStand(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FD830) {
+extern "C" GUEST_FUNC(sub_821FD830) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FD830)
   game::TuningCommand16(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821E8968) {
+extern "C" GUEST_FUNC(sub_821E8968) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E8968)
   game::TuningCommand13(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821EAFB8) {
+extern "C" GUEST_FUNC(sub_821EAFB8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821EAFB8)
   game::TuningCommand57(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821D7DE0) {
+extern "C" GUEST_FUNC(sub_821D7DE0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D7DE0)
   game::PickCameraPreset(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_822065C8) {
+extern "C" GUEST_FUNC(sub_822065C8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822065C8)
   game::TuningCommand21(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F18E0) {
+extern "C" GUEST_FUNC(sub_821F18E0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F18E0)
   game::TuningCommand10(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821D4928) {
+extern "C" GUEST_FUNC(sub_821D4928) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D4928)
   game::MarkPick(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821D3538) {
+extern "C" GUEST_FUNC(sub_821D3538) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D3538)
   game::ShowOptions(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821DEBB0) {
+extern "C" GUEST_FUNC(sub_821DEBB0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821DEBB0)
   game::PreviewItem(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F2F18) {
+extern "C" GUEST_FUNC(sub_821F2F18) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F2F18)
   game::FillPartRows(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821CF7F8) {
+extern "C" GUEST_FUNC(sub_821CF7F8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821CF7F8)
   game::ShowLevels(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F0698) {
+extern "C" GUEST_FUNC(sub_821F0698) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F0698)
   game::RefreshLightKits(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821F0DF8) {
+extern "C" GUEST_FUNC(sub_821F0DF8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821F0DF8)
   game::RefreshInterior(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_822054E8) {
+extern "C" GUEST_FUNC(sub_822054E8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_822054E8)
   game::RefreshVinylEditor(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821D0FA8) {
+extern "C" GUEST_FUNC(sub_821D0FA8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D0FA8)
   game::ShowTypes(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821DF3B0) {
+extern "C" GUEST_FUNC(sub_821DF3B0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821DF3B0)
   game::RestoreStand(g, SBX_TUNING_SCREEN_ARG);
 }
 
 // TuningScreen::AeroPartValue: r3 the screen, r4 the row, r5 the aero item.
-extern "C" REX_FUNC(sub_821DC718) {
+extern "C" GUEST_FUNC(sub_821DC718) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821DC718)
   const int32_t picture = game::AeroPartPicture(g, SBX_TUNING_SCREEN_ARG, ctx.r4.s32, ctx.r5.s32);
   ctx.r3.u64 = uint32_t(picture);
 }
 
-extern "C" REX_FUNC(sub_821D6DB8) {
+extern "C" GUEST_FUNC(sub_821D6DB8) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821D6DB8)
   game::RefreshMenu(g, SBX_TUNING_SCREEN_ARG);
 }
 
-extern "C" REX_FUNC(sub_821FEF00) {
+extern "C" GUEST_FUNC(sub_821FEF00) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FEF00)
   game::VinylEditorPage(g, SBX_TUNING_SCREEN_ARG, 227, 821);
 }
 
-extern "C" REX_FUNC(sub_821FF518) {
+extern "C" GUEST_FUNC(sub_821FF518) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FF518)
   game::VinylEditorPage(g, SBX_TUNING_SCREEN_ARG, 229, 822);
 }
 
-extern "C" REX_FUNC(sub_821FF940) {
+extern "C" GUEST_FUNC(sub_821FF940) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821FF940)
   game::VinylEditorPage(g, SBX_TUNING_SCREEN_ARG, 230, 823);
 }
 
 // TuningScreen::Update: r3 the screen, r4 the mode's dispatcher.
 // Returns 1 when drawn, 0 for the states that keep asking.
-extern "C" REX_FUNC(sub_821E1ED0) {
+extern "C" GUEST_FUNC(sub_821E1ED0) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E1ED0)
   ctx.r3.u64 = game::RefreshTuningScreen(g, SBX_TUNING_SCREEN_ARG) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821E5010) {
+extern "C" GUEST_FUNC(sub_821E5010) {
   SBX_TUNING_COMMANDS_FALLBACK(sub_821E5010)
   game::UpdateTuningScreen(g, SBX_TUNING_SCREEN_ARG, guest::At<game::MessageDispatcher>(ctx.r4.u32));
 }

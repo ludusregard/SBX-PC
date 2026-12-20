@@ -4,6 +4,7 @@
 // textures gets its XPR2 rebuilt at Archive::Init. See docs/game_data.md.
 
 #include "hooks/texture_library.h"
+#include "game/model.h"
 
 #include "base/byte_order.h"
 #include "base/hash.h"
@@ -11,7 +12,6 @@
 #include "base/settings.h"
 #include "base/text.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 #include "hooks/toc_xml.h"
 #include "renderer/material_names.h"
 #include "renderer/replaced_textures.h"
@@ -37,7 +37,6 @@
 
 SBX_SETTING_BOOL(log_texture_library, false, "Logging", "Mods",
                  "Texture library redraws and pack counts.");
-SBX_SETTING_DECLARE(bool, native_shaders);
 
 namespace {
 
@@ -194,7 +193,7 @@ std::set<std::pair<uint32_t, size_t>> g_logged;
 // The redraw at `path`, read once (two lines may name one file). Returns
 // its number, or nothing if it can't be used (logged).
 std::optional<size_t> AddRedraw(const std::filesystem::path& path, const std::string& shown,
-                                bool sdf, bool sdf_allowed) {
+                                bool sdf) {
   if (auto it = g_redraw_by_path.find(path); it != g_redraw_by_path.end()) {
     return it->second;
   }
@@ -229,9 +228,6 @@ std::optional<size_t> AddRedraw(const std::filesystem::path& path, const std::st
   } else if (sdf) {
     r.spread = kDefaultSpread;
   }
-  if (sdf && !sdf_allowed) {
-    return std::nullopt;  // counted by the caller
-  }
   g_redraw_by_path.emplace(path, g_redraws.size());
   g_redraws.push_back(std::move(r));
   return g_redraws.size() - 1;
@@ -261,7 +257,7 @@ std::pair<uint32_t, uint32_t> ParseSize(const std::string& text) {
 
 // Adds a TOC's ByHash and ById lines unless an earlier TOC has them.
 void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
-            const std::string& root_label, bool sdf_allowed, size_t& skipped) {
+            const std::string& root_label, size_t& skipped) {
   const std::filesystem::path dir = toc.parent_path();
   const std::string label = root_label + "/" + toc.lexically_relative(root).generic_string();
   const std::string text = toc_xml::Read(toc);
@@ -286,7 +282,7 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
         sdf = true;
       }
     }
-    auto r = AddRedraw(path, root_label + "/" + relative.generic_string(), sdf, sdf_allowed);
+    auto r = AddRedraw(path, root_label + "/" + relative.generic_string(), sdf);
     if (!r) {
       skipped++;
     }
@@ -779,11 +775,10 @@ void Scan(const std::vector<Source>& sources) {
   g_by_id.clear();
   g_scoped_ids.clear();
   g_packs.clear();
-  const bool sdf_allowed = SBX_GET(native_shaders);
   size_t skipped = 0;
   for (const Source& s : sources) {
     for (const std::filesystem::path& toc : s.tocs) {
-      AddToc(toc, s.root, s.label, sdf_allowed, skipped);
+      AddToc(toc, s.root, s.label, skipped);
     }
   }
   for (const Source& s : sources) {
@@ -804,9 +799,8 @@ void Scan(const std::vector<Source>& sources) {
     by_id += lines.size();
   }
   SBX_LOG_INFO("texture library: {} redraws ({} distance fields), {} hashes, {} textures by id "
-               "in {} packs; {} lines skipped{}",
-               g_redraws.size(), fields, g_by_hash.size(), by_id, g_by_id.size(), skipped,
-               sdf_allowed ? "" : " (distance fields need native_shaders)");
+               "in {} packs; {} lines skipped",
+               g_redraws.size(), fields, g_by_hash.size(), by_id, g_by_id.size(), skipped);
 }
 
 std::vector<uint32_t> Ids() {
@@ -818,7 +812,7 @@ std::vector<uint32_t> Ids() {
 }
 
 std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
-                             const std::string& base_label, bool can_add) {
+                             const std::string& base_label) {
   std::vector<uint8_t> file = base;
   bool made_again = false;
   const std::vector<uint32_t> offsets = XprsIn(file);
@@ -871,11 +865,7 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
     const size_t replaced_count = listed.size();
     if (!added.empty()) {
       const size_t wanted = last + 1 - x.count;
-      if (!can_add) {
-        SBX_LOG_WARN("texture library: {}: {} added textures need --native_archive; none added "
-                     "(a number past the pack's {} gives texture 0)",
-                     label, wanted, x.count);
-      } else if (!AtTheEnd(file, x)) {
+      if (!AtTheEnd(file, x)) {
         SBX_LOG_WARN("texture library: {}: the pack isn't at the end of its file, so it can't "
                      "grow; {} added textures not added",
                      label, wanted);
@@ -936,10 +926,9 @@ uint32_t PhysicalPage(uint32_t address) {
 // XPR::Create (sub_8257C880): r3 the XPR object, r4 the XPR2 as loaded.
 // Textures are hashed before the original relocates them, and registered after:
 // by number first, then by hash (id-scoped lines before global ones).
-extern "C" REX_FUNC(sub_8257C880) {
-  REX_FUNC_PROLOGUE();
-  const uint32_t object = ctx.r3.u32;
-  const uint32_t file = ctx.r4.u32;
+uint32_t texture_library::CreateXpr(guest::Guest& g, game::XPR* xpr, uint32_t file) {
+  uint8_t* base = g.base;
+  const uint32_t object = guest::AddressOf(xpr);
   const Pack* pack = nullptr;
   std::vector<texture_library::Hashed> hashed;
   if (file && (!g_packs.empty() || !g_by_hash.empty()) &&
@@ -959,12 +948,12 @@ extern "C" REX_FUNC(sub_8257C880) {
       }
     }
   }
-  hooks::NativeModels_XprCreate(ctx, base);
+  const uint32_t created = game::XprCreate(g, xpr, file);
   if (file && guest::LoadU32(base, file) == kXpr2Magic) {
     NoteTextures(base, object, file);
   }
   if (!pack && hashed.empty()) {
-    return;
+    return created;
   }
 
   std::set<uint32_t> done;
@@ -998,4 +987,10 @@ extern "C" REX_FUNC(sub_8257C880) {
                                   line->id == kAnyId ? "" : " in id " + std::to_string(line->id)));
     }
   }
+  return created;
+}
+extern "C" GUEST_FUNC(sub_8257C880) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = texture_library::CreateXpr(g, guest::At<game::XPR>(ctx.r3.u32), ctx.r4.u32);
 }

@@ -353,12 +353,23 @@ constexpr uint32_t kPadReadHolds = 0x826B7420;
 bool InputProcessorAllHeld(const InputProcessor* processor, uint32_t mask);
 // InputProcessor::AnyPressed (sub_82577D80): this tick.
 bool InputProcessorAnyPressed(const InputProcessor* processor, uint32_t mask);
+// Input::Update (sub_82099700), from subtick's wrapper.
+void InputManagerUpdate(guest::Guest& g, InputManager* manager);
 
 // --- game/racer_controllers.cpp ---
 
 // RacerControl::DriveByAi (sub_8215D8B8): stop nonzero holds the car, unless
 // the race holds the records.
 void RacerDriveByAi(guest::Guest& g, uint32_t vehicle, uint32_t stop);
+// PlayerInput::Control (sub_82102610): `player`'s answer for a control, of
+// `kind`, into the word at `out`; whether the control counts.
+bool PlayerInputControl(guest::Guest& g, uint32_t player, uint32_t control, uint32_t kind,
+                        uint32_t out);
+struct MessageDispatcher;  // game_modes.h
+// PlayerControl::ReadPad (sub_8215DBF8; wrapped by subtick): `racer` the
+// vehicle, `player` the pad. Returns whether it paused.
+uint32_t PlayerControlReadPad(guest::Guest& g, CarInput* record, uint32_t racer, uint32_t player,
+                              MessageDispatcher* dispatcher, uint32_t may_pause);
 uint32_t InputProcessorConstruct(InputProcessor* processor);  // sub_825729F8
 void CarInputsDestroy(guest::Guest& g);  // sub_82102488
 void AiDriverSetup(guest::Guest& g, uint32_t racer, int32_t item, bool hold);
@@ -366,10 +377,18 @@ uint32_t ClientListCount(ClientList* list, uint32_t type, bool add);
 ClientNode* ClientListFind(uint32_t type, uint32_t n);
 // ActionMappers::Init (sub_8209F568)
 void ActionMappersInit(guest::Guest& g, uint32_t owner, uint32_t index);
+// Pad::IsConnected and Pad::IsWheel (sub_8209F478) and
+// InputRecording::HasRoom (sub_82102AF0).
+bool PadIsConnected(guest::Guest& g, ActionMapperEntry* entry);
+bool RecordingHasRoom(uint32_t player);
 InputManager* InputCreate(guest::Guest& g, const InputSetUp* setup);
 bool ProcessorPressedOrRepeat(const InputProcessor* processor, uint32_t mask);
 // InputProcessor::~InputProcessor (sub_82572A38)
 void InputProcessorDestroy(guest::Guest& g, InputProcessor* processor);
+// PhysicalPad::~PhysicalPad (sub_82577438) and InputProcessorBase::~InputProcessorBase
+// (sub_825779F8): the base vtables back.
+void PhysicalPadDestroy(PhysicalPad* pad);
+void InputProcessorBaseDestroy(InputProcessor* processor);
 
 // --- game/app_start_up.cpp ---
 
@@ -378,5 +397,17 @@ void CopyTableEntry(Vector* out, const Vector* table, const guest::i32_be* index
 
 // ActionMapper::Unbind (sub_8210B4B0)
 void ActionMapperUnbind(guest::Guest& g, ActionMapper* mapper);
+
+// --- game/action_mappers.cpp ---
+
+// ActionMappers::Update (sub_8210B140): the bound mappers' count back.
+// ActionMapper::Update (sub_8210C4A8). Both from subtick's wrappers.
+uint32_t ActionMappersUpdate(guest::Guest& g, ClientList* list);
+void ActionMapperUpdate(guest::Guest& g, ActionMapper* mapper);
+
+// PhysicalPad::Read (sub_82577498) and LogicalPad::Build (sub_82577150), for
+// subtick's rereads between ticks.
+void ReadPhysicalPad(guest::Guest& g, PhysicalPad* pad, uint32_t user);
+void BuildLogicalPad(guest::Guest& g, LogicalPad* pad);
 
 }  // namespace game

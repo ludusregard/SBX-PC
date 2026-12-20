@@ -1,17 +1,21 @@
-// The rankings' screen (NetRanking, --native_online_screens): the courses,
+// The rankings' screen (NetRanking): the courses,
 // the board's request and read, the rows' window and texts, the ghost's
 // download and race; its machine, pages and transitions. UI movie 36.
 
+#include "game/car_registry.h"
 #include "game/online_mode.h"
 
 #include "game/menu.h"
 #include "game/mode_tick.h"
+#include "game/race_states.h"
 #include "game/replay_snapshots.h"
 #include "game/type12_screens.h"
 #include "game/type2_screens.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
+#include "game/save_screen.h"
+#include "online/sessions.h"
 
 namespace game {
 
@@ -61,7 +65,7 @@ LeaderboardRow* Row(LeaderboardResults* board, int32_t index) {
 LeaderboardColumn* Column(LeaderboardRow* row, int column) { return &row->columns->column[column]; }
 
 // Xbox Live: XUserGetSigninState (the game's wrapper) of the menu player.
-uint32_t SigninState(Guest& g) { return g.Call(sub_82292A68, Global(kPlayerEntryIndex)); }
+uint32_t SigninState(Guest& g) { return sbx::online::UserSigninState(g, Global(kPlayerEntryIndex)); }
 
 }  // namespace
 
@@ -466,8 +470,6 @@ void ClearRows(Guest& g) {
 void ShowRows(Guest& g) {
   constexpr uint32_t kTimeString = 529;
   constexpr uint32_t kRankString = 8;
-  constexpr uint32_t kMakers = 1647;
-  constexpr uint32_t kCars = 1719;
   StackFrame frame(g.ctx, 208);
   UiMovie* movie = Movie();
   LeaderboardResults* board = Board();
@@ -494,7 +496,7 @@ void ShowRows(Guest& g) {
     MovieNode* time_text = Child(row, 6);
     board = Board();
     const uint32_t region = board != nullptr ? Column(Row(board, index), RankingColumn::kRegion)->Word() : 0xFFFFFFFF;
-    const uint32_t flag = g.Call(sub_8225D9E0, region);  // Leaderboard::FlagTexture
+    const uint32_t flag = game::LeaderboardCarLogo(region);  // Leaderboard::FlagTexture
     board = Board();
     const int32_t car = board != nullptr ? int32_t(Column(Row(board, index), RankingColumn::kCar)->Word()) : -1;
     time[2] = 0;
@@ -502,10 +504,10 @@ void ShowRows(Guest& g) {
     time[0] = 0;
     RankingRowTime(index, time);
     online_mode::SetNodeText(g, movie, time_text, kTimeString, time[2], time[1], time[0]);
-    online_mode::SetNodeText(g, movie, Child(row, 7), uint32_t(car + int32_t(kMakers)));
-    online_mode::SetNodeText(g, movie, Child(row, 8), uint32_t(car + int32_t(kCars)));
+    online_mode::SetNodeText(g, movie, Child(row, 7), CarString(CarText::kMaker, int32_t(uint32_t(car))));
+    online_mode::SetNodeText(g, movie, Child(row, 8), CarString(CarText::kName, int32_t(uint32_t(car))));
     board = Board();
-    g.Call(sub_8211CA68, movie, Child(row, 1),
+    UiMovieSetNodeCharText(g, movie, Child(row, 1),
            board != nullptr ? AddressOf(Row(board, index)->name) : 0u);  // UiMovie::SetNodeCharText
     board = Board();
     online_mode::SetNodeText(g, movie, Child(row, 0), kRankString,
@@ -691,8 +693,6 @@ void ShowCourseRows(Guest& g) {
 void ShowOwnRow(Guest& g) {
   constexpr uint32_t kTimeString = 529;
   constexpr uint32_t kRankString = 8;
-  constexpr uint32_t kMakers = 1647;
-  constexpr uint32_t kCars = 1719;
   StackFrame frame(g.ctx, 192);
   UiMovie* movie = RankingMovie();
   const int32_t index = State()->rank - State()->first_rank + 1;
@@ -724,9 +724,9 @@ void ShowOwnRow(Guest& g) {
     online_mode::SetNodeText(g, movie, Child(row, 6), 532);
     online_mode::SetNodeText(g, movie, Child(row, 0), 534);
   }
-  online_mode::SetNodeText(g, movie, Child(row, 7), uint32_t(car + int32_t(kMakers)));
-  online_mode::SetNodeText(g, movie, Child(row, 8), uint32_t(car + int32_t(kCars)));
-  g.Call(sub_8211CA68, movie, Child(row, 1), AddressOf(Match()->profile_name));  // UiMovie::SetNodeCharText
+  online_mode::SetNodeText(g, movie, Child(row, 7), CarString(CarText::kMaker, int32_t(uint32_t(car))));
+  online_mode::SetNodeText(g, movie, Child(row, 8), CarString(CarText::kName, int32_t(uint32_t(car))));
+  UiMovieSetNodeCharText(g, movie, Child(row, 1), AddressOf(Match()->profile_name));
   MovieGroup* flag_group = reinterpret_cast<MovieGroup*>(Child(row, 2));
   reinterpret_cast<MoviePicture*>(Child(flag_group, 0))->texture_entry = flag;
 }
@@ -1017,7 +1017,7 @@ bool RankingToBoard(Guest& g, u32_be* started) {
   if (*started == 0) {
     ShowBoardFrame(g, true);
     ClearRows(g);
-    g.Call(sub_8211A3B0, movie, -1, 18);  // UiMovie::ResetNode
+    UiMovieResetNode(movie, -1, 18);  // UiMovie::ResetNode
     PlayNamed(g, movie, 135);
     UiMovieFinishNamed(g, movie, 132);
     PlayAndLoopLast(g, movie, 132);
@@ -1344,7 +1344,7 @@ bool RankingIntroBoard(Guest& g, u32_be* started) {
   UiMovie* movie = RankingMovie();
   if (*started == 0) {
     ClearRows(g);
-    g.Call(sub_8211A3B0, movie, -1, 18);  // UiMovie::ResetNode
+    UiMovieResetNode(movie, -1, 18);  // UiMovie::ResetNode
     PlayNamed(g, movie, 138);
     PlayNamed(g, movie, 33);
     UiMovieFinishNamed(g, movie, 132);
@@ -1616,7 +1616,7 @@ void RankingDownloadGhost(Guest& g, MessageDispatcher* dispatcher) {
 void RankingStartGhostRace(Guest& g, FrontEndScreen* screen) {
   StackFrame frame(g.ctx, 112);
   Replay* replay = At<Replay>(Global(kGhostReplay));
-  g.Call(sub_821A4BF0, replay, AddressOf(Match()->ghost));  // Replay::CopyFrom
+  ReplayCopyFrom(g, replay, At<Replay>(AddressOf(Match()->ghost)));
   ReplaySetUpRace(g, At<Replay>(Global(kGhostReplay)), At<RaceData>(Global(kRaceDataPointer)),
                   At<InputRecordings>(Global(kGhostRecordings)));
   screen->machine.state = 11;
@@ -1787,7 +1787,7 @@ void RankingTick(Guest& g, FrontEndScreen* screen, MessageDispatcher* dispatcher
     case 13: RankingRaceWait(g); break;
     default: break;  // 1, 2 and 5 do nothing (a debug print).
   }
-  g.Call(sub_82290810);  // SystemRequest::AnswerPending
+  game::AnswerSystemRequest(g);  // SystemRequest::AnswerPending
 }
 
 // Ranking::Draw (sub_822843C0, the run state's message 0): the running
@@ -1880,206 +1880,206 @@ MessageDispatcher* DispatcherAt(uint32_t address) { return At<MessageDispatcher>
 }  // namespace
 
 // OpenMovie (state 1): UiMovies::Open; its r3 returned.
-extern "C" REX_FUNC(sub_8227F588) {
+extern "C" GUEST_FUNC(sub_8227F588) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F588)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, game::RankingWords::kMovie, game::RankingWords::kAsset);
+  ctx.r3.u64 = game::UiMoviesOpen(g, game::RankingWords::kMovie, game::RankingWords::kAsset);
 }
 
-extern "C" REX_FUNC(sub_8227F598) {
+extern "C" GUEST_FUNC(sub_8227F598) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F598)
   game::OnRequestDialog();
 }
 
-extern "C" REX_FUNC(sub_8227F5E8) {
+extern "C" GUEST_FUNC(sub_8227F5E8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F5E8)
   game::OnRequestDialog2();
 }
 
 // A debug print's handler (the print does nothing).
-extern "C" REX_FUNC(sub_8227F628) {
+extern "C" GUEST_FUNC(sub_8227F628) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F628)
 }
 
 // RowTime: r3 the row, r4 the three words.
-extern "C" REX_FUNC(sub_8227F640) {
+extern "C" GUEST_FUNC(sub_8227F640) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F640)
   game::RankingRowTime(ctx.r3.s32, At<u32_be>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227F6C8) {  // ReadBoard
+extern "C" GUEST_FUNC(sub_8227F6C8) {  // ReadBoard
   SBX_ONLINE_MODE_FALLBACK(sub_8227F6C8)
   game::ReadBoard(g);
 }
 
 // SetWindow: r3 the state, r4 the rank; r3 returned.
-extern "C" REX_FUNC(sub_8227F7B0) {
+extern "C" GUEST_FUNC(sub_8227F7B0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F7B0)
   ctx.r3.u64 = game::RankingSetWindow(At<RankingState>(ctx.r3.u32), ctx.r4.s32) ? 1 : 0;
 }
 
 // The machine's handlers: r3 the screen, r4 the dispatcher.
-extern "C" REX_FUNC(sub_8227F848) {
+extern "C" GUEST_FUNC(sub_8227F848) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F848)
   game::Create(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227F9F8) {
+extern "C" GUEST_FUNC(sub_8227F9F8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227F9F8)
   game::Destroy(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227FAB0) {
+extern "C" GUEST_FUNC(sub_8227FAB0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227FAB0)
   guest::StackFrame frame(ctx, 96);
   game::WaitForMovie(ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227FB20) {
+extern "C" GUEST_FUNC(sub_8227FB20) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227FB20)
   game::Open(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227FBD8) {
+extern "C" GUEST_FUNC(sub_8227FBD8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227FBD8)
   game::StartClosing(DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227FC68) {
+extern "C" GUEST_FUNC(sub_8227FC68) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227FC68)
   game::Close(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8227FCD0) {
+extern "C" GUEST_FUNC(sub_8227FCD0) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227FCD0)
   game::BackToModeSelect(ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8227FD28) {
+extern "C" GUEST_FUNC(sub_8227FD28) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227FD28)
   game::Leave(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
 // The pages: r3 the dispatcher.
-extern "C" REX_FUNC(sub_8227FDD8) {
+extern "C" GUEST_FUNC(sub_8227FDD8) {
   SBX_ONLINE_MODE_FALLBACK(sub_8227FDD8)
   game::AnswerRequest(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82280058) {
+extern "C" GUEST_FUNC(sub_82280058) {
   SBX_ONLINE_MODE_FALLBACK(sub_82280058)
   game::AskRead(DispatcherAt(ctx.r3.u32));
 }
 
 // RequestBoard: r3 the first rank, r4 around the player, r5 ask the dialog, r6 the dispatcher.
-extern "C" REX_FUNC(sub_822800A8) {
+extern "C" GUEST_FUNC(sub_822800A8) {
   SBX_ONLINE_MODE_FALLBACK(sub_822800A8)
   game::RequestBoard(g, ctx.r3.s32, ctx.r4.u32, ctx.r5.u32, DispatcherAt(ctx.r6.u32));
 }
 
-extern "C" REX_FUNC(sub_822801D8) {
+extern "C" GUEST_FUNC(sub_822801D8) {
   SBX_ONLINE_MODE_FALLBACK(sub_822801D8)
   game::ReadDone(g, DispatcherAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822802C8) {  // ShowHeader
+extern "C" GUEST_FUNC(sub_822802C8) {  // ShowHeader
   SBX_ONLINE_MODE_FALLBACK(sub_822802C8)
   game::ShowHeader(g);
 }
 
-extern "C" REX_FUNC(sub_822803F0) {  // HideTabs
+extern "C" GUEST_FUNC(sub_822803F0) {  // HideTabs
   SBX_ONLINE_MODE_FALLBACK(sub_822803F0)
   game::HideTabs(g);
 }
 
-extern "C" REX_FUNC(sub_82280478) {  // ShowTab (pictures 0)
+extern "C" GUEST_FUNC(sub_82280478) {  // ShowTab (pictures 0)
   SBX_ONLINE_MODE_FALLBACK(sub_82280478)
   game::ShowTab(g, 0, 112);
 }
 
-extern "C" REX_FUNC(sub_82280528) {  // ShowTab (pictures 1)
+extern "C" GUEST_FUNC(sub_82280528) {  // ShowTab (pictures 1)
   SBX_ONLINE_MODE_FALLBACK(sub_82280528)
   game::ShowTab(g, 1, 128);
 }
 
-extern "C" REX_FUNC(sub_822805B8) {  // SetUp
+extern "C" GUEST_FUNC(sub_822805B8) {  // SetUp
   SBX_ONLINE_MODE_FALLBACK(sub_822805B8)
   game::SetUp(g);
 }
 
-extern "C" REX_FUNC(sub_82280948) {  // ClearRows
+extern "C" GUEST_FUNC(sub_82280948) {  // ClearRows
   SBX_ONLINE_MODE_FALLBACK(sub_82280948)
   game::ClearRows(g);
 }
 
-extern "C" REX_FUNC(sub_82280B10) {  // ShowRows
+extern "C" GUEST_FUNC(sub_82280B10) {  // ShowRows
   SBX_ONLINE_MODE_FALLBACK(sub_82280B10)
   game::ShowRows(g);
 }
 
 // ---- The rankings' pages, transitions and machine
 
-extern "C" REX_FUNC(sub_82284770) {  // InitStates
+extern "C" GUEST_FUNC(sub_82284770) {  // InitStates
   SBX_ONLINE_MODE_FALLBACK(sub_82284770)
   game::InitRanking(g, ScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82282970) {  // Start
+extern "C" GUEST_FUNC(sub_82282970) {  // Start
   SBX_ONLINE_MODE_FALLBACK(sub_82282970)
   game::RankingStart(g);
 }
 
-extern "C" REX_FUNC(sub_82282B10) {  // Answer (message 38): r4 the dispatcher
+extern "C" GUEST_FUNC(sub_82282B10) {  // Answer (message 38): r4 the dispatcher
   SBX_ONLINE_MODE_FALLBACK(sub_82282B10)
   game::RankingAnswer(g, DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_82284678) {  // Tick
+extern "C" GUEST_FUNC(sub_82284678) {  // Tick
   SBX_ONLINE_MODE_FALLBACK(sub_82284678)
   game::RankingTick(g, ScreenAt(ctx.r3.u32), DispatcherAt(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_822843C0) {  // Draw
+extern "C" GUEST_FUNC(sub_822843C0) {  // Draw
   SBX_ONLINE_MODE_FALLBACK(sub_822843C0)
   game::RankingDraw(g);
 }
 
 // The page ticks: r3 the dispatcher (page 11: r4 the screen).
-extern "C" REX_FUNC(sub_82282DB8) {
+extern "C" GUEST_FUNC(sub_82282DB8) {
   SBX_ONLINE_MODE_FALLBACK(sub_82282DB8)
   game::RankingCoursesTick(g, DispatcherAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_822834A8) {
+extern "C" GUEST_FUNC(sub_822834A8) {
   SBX_ONLINE_MODE_FALLBACK(sub_822834A8)
   game::RankingBoardTick(g, DispatcherAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82283060) {
+extern "C" GUEST_FUNC(sub_82283060) {
   SBX_ONLINE_MODE_FALLBACK(sub_82283060)
   game::RankingAskGhost(g, DispatcherAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82283198) {
+extern "C" GUEST_FUNC(sub_82283198) {
   SBX_ONLINE_MODE_FALLBACK(sub_82283198)
   game::RankingGhostHeaderRead(g, DispatcherAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82283328) {
+extern "C" GUEST_FUNC(sub_82283328) {
   SBX_ONLINE_MODE_FALLBACK(sub_82283328)
   game::RankingDownloadGhost(g, DispatcherAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_822845F0) {
+extern "C" GUEST_FUNC(sub_822845F0) {
   SBX_ONLINE_MODE_FALLBACK(sub_822845F0)
   game::RankingStartGhostRace(g, ScreenAt(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_82283A10) {
+extern "C" GUEST_FUNC(sub_82283A10) {
   SBX_ONLINE_MODE_FALLBACK(sub_82283A10)
   game::RankingAskOwnRows(g, DispatcherAt(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82282F68) {
+extern "C" GUEST_FUNC(sub_82282F68) {
   SBX_ONLINE_MODE_FALLBACK(sub_82282F68)
   game::RankingRaceWait(g);
 }
 
 // The transitions: r3 the started word; r3 1 once ended.
 #define SBX_RANKING_STEP(name, call)              \
-  extern "C" REX_FUNC(name) {                     \
+  extern "C" GUEST_FUNC(name) {                   \
     SBX_ONLINE_MODE_FALLBACK(name)                \
     u32_be* started = At<u32_be>(ctx.r3.u32);     \
     ctx.r3.u64 = (call) ? 1 : 0;                  \
@@ -2103,31 +2103,31 @@ SBX_RANKING_STEP(sub_82281738, game::RankingIntroBoard(g, started))
 #undef SBX_RANKING_STEP
 
 // The helpers.
-extern "C" REX_FUNC(sub_82280D98) {  // ShowOwnRow
+extern "C" GUEST_FUNC(sub_82280D98) {  // ShowOwnRow
   SBX_ONLINE_MODE_FALLBACK(sub_82280D98)
   game::ShowOwnRow(g);
 }
-extern "C" REX_FUNC(sub_82280FE8) {  // SetUpBoard
+extern "C" GUEST_FUNC(sub_82280FE8) {  // SetUpBoard
   SBX_ONLINE_MODE_FALLBACK(sub_82280FE8)
   game::SetUpBoard(g);
 }
-extern "C" REX_FUNC(sub_82281898) {  // ShowCourseRows
+extern "C" GUEST_FUNC(sub_82281898) {  // ShowCourseRows
   SBX_ONLINE_MODE_FALLBACK(sub_82281898)
   game::ShowCourseRows(g);
 }
-extern "C" REX_FUNC(sub_82281B48) {  // ShowVariant
+extern "C" GUEST_FUNC(sub_82281B48) {  // ShowVariant
   SBX_ONLINE_MODE_FALLBACK(sub_82281B48)
   game::ShowVariant(g);
 }
-extern "C" REX_FUNC(sub_822827B8) {  // SetCourseY: r3 the y
+extern "C" GUEST_FUNC(sub_822827B8) {  // SetCourseY: r3 the y
   SBX_ONLINE_MODE_FALLBACK(sub_822827B8)
   game::SetCourseY(ctx.r3.u32);
 }
-extern "C" REX_FUNC(sub_82282828) {  // ShowCourseArrows: r3 the first row shown
+extern "C" GUEST_FUNC(sub_82282828) {  // ShowCourseArrows: r3 the first row shown
   SBX_ONLINE_MODE_FALLBACK(sub_82282828)
   game::ShowCourseArrows(g, ctx.r3.s32);
 }
-extern "C" REX_FUNC(sub_822828C8) {  // ShowBoardFrame: r3 shown
+extern "C" GUEST_FUNC(sub_822828C8) {  // ShowBoardFrame: r3 shown
   SBX_ONLINE_MODE_FALLBACK(sub_822828C8)
   game::ShowBoardFrame(g, ctx.r3.u32 != 0);
 }

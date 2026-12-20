@@ -139,6 +139,8 @@ std::vector<size_t> Apply(std::span<const std::string> args) {
       g_options.settings = PathFromUtf8(value);
     } else if (Take(args, i, "profile", value, taken)) {
       g_options.profile = PathFromUtf8(value);
+    } else if (Take(args, i, "mod-list", value, taken)) {
+      g_options.mod_list = PathFromUtf8(value);
     } else if (Take(args, i, "course-source", value, taken)) {
       for (char& c : value) {
         c = char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);

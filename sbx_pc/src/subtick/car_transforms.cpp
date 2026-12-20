@@ -43,7 +43,8 @@
 #include "base/settings.h"
 #include "renderer/debug_camera.h"
 #include "renderer/renderer.h"
-#include "hooks/native_calls.h"
+#include "game/cameras.h"
+#include "game/scenery_lists.h"
 #include "subtick/frame_pacer.h"
 #include "subtick/game_messages.h"
 #include "subtick/tick_tags.h"
@@ -742,7 +743,7 @@ void CarTransforms_EndFrame(uint8_t* base) {
   }
 }
 
-void CarTransforms_RebuildCamera(PPCContext& ctx, uint8_t* base) {
+void CarTransforms_RebuildCamera(guest::Guest& g) {
   if (!CameraEnabled() || !GameMessages_IsRenderOnlyPass()) {
     return;
   }
@@ -752,14 +753,10 @@ void CarTransforms_RebuildCamera(PPCContext& ctx, uint8_t* base) {
       passes.push_back(address);
     }
   }
-  uint64_t r3 = ctx.r3.u64;
-  uint64_t lr = ctx.lr;
   for (uint32_t address : passes) {
-    ctx.r3.u64 = address;
-    sub_820A3B98(ctx, base);  // through the wrapper below: built from the blend
+    // Through the wrapper below: built from the blend.
+    subtick::CameraPassUpdate(g, guest::At<game::CameraPass>(address));
   }
-  ctx.r3.u64 = r3;
-  ctx.lr = lr;
 }
 
 void CarTransforms_DrawStepBegin() {
@@ -1000,7 +997,10 @@ bool CarTransforms_CameraEnds(PPCContext& ctx, uint8_t* base, uint32_t address, 
   for (int end = 0; end < 2; end++) {
     WriteFloats(base, address + kCameraState, end == 0 ? pose.prev : pose.cur, kCameraFloats);
     ctx.r3.u64 = address;
-    hooks::NativeCameras_PassUpdate(ctx, base);
+    {
+      guest::Guest g(ctx, base);
+      game::CameraPassUpdate(g, guest::At<game::CameraPass>(address));
+    }
     MainCameraFov(base, address);
     read(end);
   }
@@ -1017,28 +1017,37 @@ void TickTags_BlendPose(const float* a, const float* b, float t, float* out) {
 
 }  // namespace subtick
 
-// CameraPass::Update (sub_820A3B98): r3 = the camera pass.
-extern "C" REX_FUNC(sub_820A3B98) {
-  REX_FUNC_PROLOGUE();
-  const uint32_t pass = ctx.r3.u32;
-  subtick::CarTransforms_DebugCameraBeforeUpdate(base, pass);  // the debug camera's pose
-  if (subtick::CarTransforms_CameraEnabled()) {
-    subtick::CarTransforms_CameraBegin(base, pass);
+// CameraPass::Update (sub_820A3B98).
+void subtick::CameraPassUpdate(guest::Guest& g, game::CameraPass* pass_object) {
+  uint8_t* base = g.base;
+  const uint32_t pass = guest::AddressOf(pass_object);
+  CarTransforms_DebugCameraBeforeUpdate(base, pass);  // the debug camera's pose
+  if (CarTransforms_CameraEnabled()) {
+    CarTransforms_CameraBegin(base, pass);
   }
-  hooks::NativeCameras_PassUpdate(ctx, base);  // Our C++ (--native_cameras)
-  subtick::CarTransforms_CameraFov(base, pass);  // after the game's update
-  subtick::CarTransforms_DebugCameraAfterUpdate(base, pass);
-  if (subtick::g_menu_scene_depth > 0) {
-    subtick::NoteMenuSceneCamera(pass);
+  game::CameraPassUpdate(g, pass_object);  // Our C++
+  CarTransforms_CameraFov(base, pass);  // after the game's update
+  CarTransforms_DebugCameraAfterUpdate(base, pass);
+  if (g_menu_scene_depth > 0) {
+    NoteMenuSceneCamera(pass);
   }
 }
 
-// Recorder::RecordObject (sub_8257ACD0): r4 = the object's view-projection.
-extern "C" REX_FUNC(sub_8257ACD0) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_820A3B98) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  subtick::CameraPassUpdate(g, guest::At<game::CameraPass>(ctx.r3.u32));
+}
+
+// Recorder::RecordObject (sub_8257ACD0): `object` (the model) isn't read; the
+// log names the caller by lr.
+uint32_t subtick::RecordObject(guest::Guest& g, uint32_t object, uint32_t view_projection,
+                               uint32_t world) {
+  uint8_t* base = g.base;
+  PPCContext& ctx = g.ctx;
   if (SBX_GET(log_record_matrix)) {
     static std::set<uint32_t> seen;
-    uint32_t matrix = ctx.r4.u32;
+    uint32_t matrix = view_projection;
     if (seen.size() < 40 && seen.insert(matrix).second) {
       int pass = -1;
       uint32_t offset = matrix - 0x826AA8E0u;
@@ -1053,16 +1062,22 @@ extern "C" REX_FUNC(sub_8257ACD0) {
   }
   // Tick replay: a car's object, by the view-projection it's recorded with
   // (read first: it may sit in the caller's frame).
-  float view_projection[16];
-  const uint32_t matrix = ctx.r4.u32;
-  const bool note = subtick::TickReplay_Mode() != subtick::TickReplayMode::kOff && matrix != 0;
+  float values[16];
+  const bool note = subtick::TickReplay_Mode() != subtick::TickReplayMode::kOff && view_projection != 0;
   if (note) {
     for (int i = 0; i < 16; i++) {
-      view_projection[i] = guest::LoadFloat(base, matrix + 4u * uint32_t(i));
+      values[i] = guest::LoadFloat(base, view_projection + 4u * uint32_t(i));
     }
   }
-  hooks::NativeSceneryLists_RecordObject(ctx, base);  // Our C++ (--native_scenery_lists)
+  const uint32_t recorded = game::RecorderRecordObject(g, view_projection, world);
   if (note) {
-    subtick::TickTags_NoteObject(ctx.r3.u32, view_projection);
+    subtick::TickTags_NoteObject(recorded, values);
   }
+  return recorded;
+}
+
+extern "C" GUEST_FUNC(sub_8257ACD0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  ctx.r3.u64 = subtick::RecordObject(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }

@@ -1,4 +1,4 @@
-// The career's records and progress (--native_career): the stats' results
+// The career's records and progress: the stats' results
 // (career.cpp), the item tests, the picks, the day's end and the garage
 // (career_progress.cpp, career_garage.cpp).
 
@@ -19,6 +19,22 @@ void StatsAddLoss(SaveStats* stats, const RaceOpponent* opponent, int32_t mode);
 void StatsAddOutcome3(SaveStats* stats, const RaceOpponent* opponent, int32_t mode);
 // Stage::Of (sub_82112188): the career stage (0 to 4).
 uint32_t CareerStage(const SaveData* save);
+// Stats::AddPoints (sub_82110A88): at most 9,999,999.
+void StatsAddPoints(SaveStats* stats, int32_t amount);
+// Bits24::SetAll (sub_821129F0)
+void Bits24SetAll(guest::u32_be* bits);
+// ItemFlags::Set (sub_821129B0): only for player 0 (the flag 0).
+void ItemFlagsSet(SaveData* save, int32_t flag, int32_t item);
+// PlayTime::Mark (sub_82111598): the play clock kept in the save's stats.
+void PlayTimeMark(SaveData* save);
+// DayResults::WinStreak, Word4832 and AddWord4832 (sub_821104A8,
+// sub_821104C8, sub_821104B8).
+uint16_t DayResultsWinStreak(const DayResults* day);
+uint32_t DayResultsWord4832(const DayResults* day);
+void DayResultsAddWord4832(DayResults* day, uint32_t amount);
+// Career::EventQuery (sub_821115A8): -1 when `none` is nonzero, else the race
+// event's answer.
+uint32_t CareerEventQuery(guest::Guest& g, SaveData* save, uint32_t none);
 // RunningMean::MergeTwo (sub_821120D8): into the stats' two race means.
 void StatsMergeMeans(guest::Guest& g, SaveStats* stats, float other_mean, int32_t other_count);
 // RunningMean::Merge (sub_82111C40): another mean and its count folded in.
@@ -87,6 +103,13 @@ int32_t CountPrizeStickers(const Decal* decals, int32_t slot);
 // won, returning the event it brings (2 to 8) or -1.
 void ProgressCheckUnlocks(guest::Guest& g, SaveData* save);
 int32_t ProgressAfterRace(guest::Guest& g, SaveData* save);
+// Career::AddRivalWin (sub_82111650, `id` -1 for none), Career::PickFromCar
+// (sub_82115E40), Career::NextDay (sub_82116C58) and Stats::AddRaceResult
+// (sub_82115310).
+void CareerAddRivalWin(SaveData* save, int32_t id);
+void CareerPickFromCar(SaveData* save);
+void CareerNextDay(guest::Guest& g, SaveData* save);
+void StatsAddRaceResult(guest::Guest& g, SaveData* save, RaceData* race);
 
 // --- career_picks.cpp ---
 

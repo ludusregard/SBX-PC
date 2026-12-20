@@ -1,23 +1,30 @@
-// Small helpers Modes::Tick and mode changes call (--native_mode_tick):
+// Small helpers Modes::Tick and mode changes call:
 // screen fades, sign-in watch, scene target mode, presence, lstrcmpA.
 
 #include "game/mode_tick.h"
+#include "game/command_list.h"
+#include "game/c_runtime.h"
 
 #include "base/float_convert.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/front_end_screens.h"
 #include "game/input.h"
 #include "game/menu.h"
+#include "game/network.h"
 #include "game/online_requests.h"
 #include "game/race_setup.h"
+#include "game/race_states.h"
 #include "game/render_services.h"
 #include "game/save_data.h"
+#include "game/threads.h"
+#include "game/type12_screens.h"
 #include "game/ui_movie_text.h"
+#include "game/xapi.h"
 
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_mode_tick, true, "Overrides", "Race", "Mode tick helpers.");
 
 namespace {
 using game::SignInWatchOnModeChange;
@@ -33,7 +40,6 @@ using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_mode_tick); }
 
 
 // Billboards::BuildVertices writes one half while the other is drawn.
@@ -144,7 +150,9 @@ void Play(Guest& g, game::UiMovie* movie, int32_t named) {
 }
 
 // UiMovie::Run: 0 once the animation playing has ended.
-uint32_t RunMovie(Guest& g, uint32_t movie) { return g.Call(sub_8211E378, movie, 0u); }
+uint32_t RunMovie(Guest& g, uint32_t movie) {
+  return game::UiMovieRun(g, At<game::UiMovie>(movie), 0u);
+}
 
 // Notice::Reset (sub_8228DF80): each movie's in and out animations finished,
 // and every show or hide still counted played to its end, so the movies are
@@ -191,7 +199,7 @@ void ShowNotice(Guest& g, uint32_t kind) {
   if (kind <= 8) {
     const int index = kind == uint32_t(kNoticeSecondMovieKind) ? 1 : 0;
     const uint32_t movie = movies.movies[index];
-    g.Call(sub_8211C3C8, movie, -1, 0u, kStrings[kind]);  // UiMovie::SetText
+    game::UiMovieSetText(g, At<game::UiMovie>(movie), -1, 0u, kStrings[kind]);
     movies.steps[index] += 1;
     Play(g, NoticeMovie(index), index == 1 ? 5 : 2);
   }
@@ -237,7 +245,7 @@ void SetNoticeFramesOnce(Guest& g, uint32_t kind, uint32_t frames, uint32_t text
   }
   guest::StackFrame frame(g.ctx, 96);
   set = 1;
-  g.Call(sub_8228DF18, MovieForKind(uint32_t(TheNotice().kind), frame.Local(80)), frames,
+  game::SetMovieFrames(MovieForKind(uint32_t(TheNotice().kind), frame.Local(80)), frames,
          text_frames);  // UiMovie::SetFrames
 }
 
@@ -462,7 +470,7 @@ void WaitForPressDevice(Guest& g) {
   if (AnyPlayerAccepted(g)) {
     *At<i32_be>(kSaveDeviceLost) = 0;
     *At<i32_be>(game::kOnlineBackToRoom) = 1;
-    g.Call(sub_8225DDF0, 1u);  // SaveDevices::Ask
+    game::LeaderboardReadAroundPlayer(g, 1u);  // SaveDevices::Ask
     CloseNotice(g, 2);
     Watch().state = 4;
   }
@@ -483,18 +491,18 @@ void WaitForPress(Guest& g) {
     if (*At<u32_be>(device) == 997) {
       return;
     }
-    const int32_t opened = int32_t(g.Call(sub_82293140, device));  // The request's result
+    const int32_t opened = int32_t(game::threads::SystemOverlappedExtendedError(g, At<game::OverlappedRecord>(device)));  // The request's result
     if (opened < 0) {
       CloseNotice(g, 3);
       watch.state = 6;
       return;
     }
     *At<uint8_t>(kLinkSide) = 0;
-    *At<u32_be>(kSaveHandle) = g.Call(sub_82293130);  // Its device (recompiled)
-    g.Call(sub_8225DC08, 1u);
+    *At<u32_be>(kSaveHandle) = game::xapi::TickCount();  // Its device (recompiled)
+    game::LeaderboardReadPlayerRank(g, 1u);
     watch.unknown_56 = *At<u32_be>(kSaveWord);
     At<SignInLinkMode>(kLinkMode)->unknown_88 = 0;
-    g.Call(sub_8214A290);  // r5 to r9 as left
+    game::network::AcceptInvite(g);  // r5 to r9 as left
     watch.state = 5;
     return;
   }
@@ -513,7 +521,7 @@ void WaitForSaveDevice(Guest& g) {
   guest::StackFrame frame(g.ctx, 96);
   u32_be* answer = At<u32_be>(frame.Local(80));
   *answer = 0;
-  if (g.Call(sub_8225E170, answer) != 1) {  // SaveDevices::Poll
+  if (game::OnlineEventsPoll(g, answer) != 1) {  // SaveDevices::Poll
     return;
   }
   if (*answer == 1) {
@@ -589,7 +597,7 @@ void WaitForFade(Guest& g, uint32_t mode) {
 // Player 0's profile name into `name` (zeros when not signed in).
 void CopyProfileName(Guest& g, uint32_t name) {
   if (SignedInSlot(0) >= 0) {
-    g.Call(sub_8258D6B0, name, ProfileNameOf(SignedInSlot(0)));  // wcscpy
+    game::crt::CopyWideString(name, ProfileNameOf(SignedInSlot(0)));  // wcscpy
   } else {
     for (uint32_t i = 0; i < kProfileNameBytes; i++) {
       At<uint8_t>(name)[i] = 0;
@@ -619,7 +627,8 @@ void UpdateSignInWatch(Guest& g, uint32_t mode_object) {
   }
   if (was_signed_in) {
     if ((user_bit & signed_in) == 0 ||
-        g.Call(sub_8258D630, kPreviousProfileName, name) != 0) {  // wcscmp
+        game::crt::Wcscmp(guest::At<guest::u16_be>(kPreviousProfileName),
+                          guest::At<guest::u16_be>(name)) != 0) {  // wcscmp
       watch.changed = 1;
     }
   }
@@ -650,9 +659,9 @@ void UpdateSignInWatch(Guest& g, uint32_t mode_object) {
   watch.previous_user_count = *At<u32_be>(kSignInUserCount);
   watch.previous_users = *At<u32_be>(kSignedInUsers);
   if (SignedInSlot(0) >= 0) {
-    g.Call(sub_8258D6B0, kPreviousProfileName, ProfileNameOf(SignedInSlot(0)));  // wcscpy
+    game::crt::CopyWideString(kPreviousProfileName, ProfileNameOf(SignedInSlot(0)));  // wcscpy
   } else {
-    g.Call(sub_8258C950, kPreviousProfileName, 0u, kProfileNameBytes);  // memset
+    game::crt::FillMemory(kPreviousProfileName, 0u, kProfileNameBytes);  // memset
   }
 }
 
@@ -687,14 +696,14 @@ void StepFade(ScreenFades& fades, int layer) {
 }
 
 game::CommandChunkHeader* AddChunkHeader(Guest& g, uint32_t list) {
-  auto* header = At<game::CommandChunkHeader>(g.Call(sub_82572638, list, 1u));  // CommandList::AllocateSlots
+  auto* header = At<game::CommandChunkHeader>(game::CommandListTake(g, At<game::CommandList>(list), 1u));  // CommandList::AllocateSlots
   header->kind = 5;
   header->link = 0;
   return header;
 }
 
 game::Command* AddFadeCommand(Guest& g, uint32_t list, uint32_t command) {
-  auto* slot = At<game::Command>(g.Call(sub_82572638, list, 1u));
+  auto* slot = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(list), 1u));
   slot->argument = 0;
   slot->command = command;
   slot->count = 1;
@@ -702,7 +711,7 @@ game::Command* AddFadeCommand(Guest& g, uint32_t list, uint32_t command) {
 }
 
 void AddChunkEnd(Guest& g, uint32_t list) {
-  auto* end = At<game::Command>(g.Call(sub_82572638, list, 1u));
+  auto* end = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(list), 1u));
   end->count = 0;
   end->command = 36;
   end->argument = 0;
@@ -727,26 +736,26 @@ void RecordFadeScissor(Guest& g, uint32_t key) {
   manager = At<void>(*At<u32_be>(game::kRenderManager));
   const uint32_t queue = g.CallVirtual(At<void>(g.CallVirtual(manager, game::RenderManagerSlots::kScene)),
                                        game::RenderSceneSlots::kRenderQueue);
-  g.Call(sub_82572568, list);  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(list));  // CommandList::OpenChunk
   game::CommandChunkHeader* header = AddChunkHeader(g, list);
   AddFadeCommand(g, list, 31);
-  Rect16* scissor = At<Rect16>(g.Call(sub_82572638, list, 1u));
+  Rect16* scissor = At<Rect16>(game::CommandListTake(g, At<game::CommandList>(list), 1u));
   scissor->x = 0;
   scissor->y = 0;
   scissor->width = 1280;
   scissor->height = 720;
   AddChunkEnd(g, list);
-  g.Call(sub_825725E8, list);  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(list));  // CommandList::CloseChunk
   SubmitChunk(g, queue, header, key, kScissorDepth);
 
-  g.Call(sub_82572568, list);
+  game::CommandListOpenChunk(g, At<game::CommandList>(list));
   header = AddChunkHeader(g, list);
   AddFadeCommand(g, list, 1);
-  u32_be* value = At<u32_be>(g.Call(sub_82572638, list, 1u));
+  u32_be* value = At<u32_be>(game::CommandListTake(g, At<game::CommandList>(list), 1u));
   value[1] = 0;
   value[0] = 200;
   AddChunkEnd(g, list);
-  g.Call(sub_825725E8, list);
+  game::CommandListCloseChunk(At<game::CommandList>(list));
   SubmitChunk(g, queue, header, key, kCommand1Depth);
 }
 
@@ -761,7 +770,7 @@ constexpr uint32_t kFlatDraw = 0x826C7E78;
 
 // A render state slot: the state and its value.
 void AddState(Guest& g, uint32_t list, uint32_t state, uint32_t value) {
-  u32_be* slot = At<u32_be>(g.Call(sub_82572638, list, 1u));
+  u32_be* slot = At<u32_be>(game::CommandListTake(g, At<game::CommandList>(list), 1u));
   slot[0] = state;
   slot[1] = value;
 }
@@ -771,9 +780,9 @@ void AddState(Guest& g, uint32_t list, uint32_t state, uint32_t value) {
 // above 0, queued at `key`.
 void RecordFlatRect(Guest& g, const ColorRect* rect, uint32_t key) {
   FlatDraw* draw = At<FlatDraw>(kFlatDraw);
-  g.Call(sub_82572568, uint32_t(draw->list));  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(uint32_t(draw->list)));  // CommandList::OpenChunk
   game::CommandChunkHeader* header = AddChunkHeader(g, draw->list);
-  game::Command* states = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* states = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   if (int32_t(uint32_t(rect->color[3])) > 0) {
     states->argument = 0;
     states->count = 5;
@@ -792,15 +801,15 @@ void RecordFlatRect(Guest& g, const ColorRect* rect, uint32_t key) {
     AddState(g, draw->list, 60, 0);
   }
   AddFadeCommand(g, draw->list, 13);
-  game::Command* primitive = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* primitive = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   primitive->command = 6;
   primitive->count = 1;
   primitive->argument = 0;
-  game::Command* vertex_count = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* vertex_count = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   vertex_count->command = 5;
   vertex_count->count = 4;
   vertex_count->argument = 0;
-  game::PrimitiveVertex* vertices = At<game::PrimitiveVertex>(g.Call(sub_825726A0, uint32_t(draw->list), 4u, 0u));  // CommandList::AllocateVertices
+  game::PrimitiveVertex* vertices = At<game::PrimitiveVertex>(game::CommandListTakeVertices(g, At<game::CommandList>(uint32_t(draw->list)), 4u, 0u));  // CommandList::AllocateVertices
 
   const int32_t left = rect->unknown_80;
   const int32_t top = rect->unknown_84;
@@ -821,9 +830,9 @@ void RecordFlatRect(Guest& g, const ColorRect* rect, uint32_t key) {
   }
 
   AddFadeCommand(g, draw->list, 15);
-  g.Call(sub_82572638, uint32_t(draw->list), 1u);  // A slot left as it is.
+  game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u);  // A slot left as it is.
   AddChunkEnd(g, draw->list);
-  g.Call(sub_825725E8, uint32_t(draw->list));  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(uint32_t(draw->list)));  // CommandList::CloseChunk
   SubmitChunk(g, draw->queue, header, key, 0.0f);
 }
 
@@ -832,9 +841,9 @@ void RecordFlatRect(Guest& g, const ColorRect* rect, uint32_t key) {
 // states), queued at `key`.
 void RecordOutlineRect(Guest& g, const ColorRect* rect, uint32_t key) {
   FlatDraw* draw = At<FlatDraw>(kFlatDraw);
-  g.Call(sub_82572568, uint32_t(draw->list));  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(uint32_t(draw->list)));  // CommandList::OpenChunk
   game::CommandChunkHeader* header = AddChunkHeader(g, draw->list);
-  game::Command* states = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* states = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   states->argument = 0;
   states->count = 2;
   states->command = 1;
@@ -842,11 +851,11 @@ void RecordOutlineRect(Guest& g, const ColorRect* rect, uint32_t key) {
   AddState(g, draw->list, 60, 0);
   AddFadeCommand(g, draw->list, 13);
   AddFadeCommand(g, draw->list, 3);
-  game::Command* vertex_count = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* vertex_count = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   vertex_count->command = 5;
   vertex_count->count = 5;
   vertex_count->argument = 0;
-  game::PrimitiveVertex* vertices = At<game::PrimitiveVertex>(g.Call(sub_825726A0, uint32_t(draw->list), 5u, 0u));  // CommandList::AllocateVertices
+  game::PrimitiveVertex* vertices = At<game::PrimitiveVertex>(game::CommandListTakeVertices(g, At<game::CommandList>(uint32_t(draw->list)), 5u, 0u));  // CommandList::AllocateVertices
 
   const int32_t left = rect->unknown_80;
   const int32_t top = rect->unknown_84;
@@ -867,9 +876,9 @@ void RecordOutlineRect(Guest& g, const ColorRect* rect, uint32_t key) {
   }
 
   AddFadeCommand(g, draw->list, 15);
-  g.Call(sub_82572638, uint32_t(draw->list), 1u);  // A slot left as it is.
+  game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u);  // A slot left as it is.
   AddChunkEnd(g, draw->list);
-  g.Call(sub_825725E8, uint32_t(draw->list));  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(uint32_t(draw->list)));  // CommandList::CloseChunk
   SubmitChunk(g, draw->queue, header, key, 0.0f);
 }
 
@@ -878,16 +887,16 @@ void RecordOutlineRect(Guest& g, const ColorRect* rect, uint32_t key) {
 // blended when it asks, queued at `key`.
 void RecordTexturedRect(Guest& g, const game::TexturedRect* rect, uint32_t key) {
   FlatDraw* draw = At<FlatDraw>(kFlatDraw);
-  g.Call(sub_82572568, uint32_t(draw->list));  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(uint32_t(draw->list)));  // CommandList::OpenChunk
   game::CommandChunkHeader* header = AddChunkHeader(g, draw->list);
-  game::Command* texture = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* texture = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   texture->argument = 0;
   texture->command = 4;
   texture->count = 1;
-  u32_be* texture_slot = At<u32_be>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  u32_be* texture_slot = At<u32_be>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   texture_slot[0] = 0;
   texture_slot[1] = rect->texture;
-  game::Command* states = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* states = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   states->command = 1;
   states->count = 5;
   states->argument = 0;
@@ -897,26 +906,26 @@ void RecordTexturedRect(Guest& g, const game::TexturedRect* rect, uint32_t key) 
   AddState(g, draw->list, 60, blended ? 1 : 0);
   AddState(g, draw->list, 72, blended ? 6 : 1);
   AddState(g, draw->list, 76, blended ? 7 : 0);
-  game::Command* samplers = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* samplers = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   samplers->argument = 0;
   samplers->command = 2;
   samplers->count = 2;
   for (uint32_t sampler_state : {20u, 16u}) {
-    u32_be* slot = At<u32_be>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+    u32_be* slot = At<u32_be>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
     slot[0] = 0;
     slot[1] = sampler_state;
     slot[2] = 1;
   }
   AddFadeCommand(g, draw->list, 13);
-  game::Command* primitive = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* primitive = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   primitive->command = 6;
   primitive->count = 1;
   primitive->argument = 2;
-  game::Command* vertex_count = At<game::Command>(g.Call(sub_82572638, uint32_t(draw->list), 1u));
+  game::Command* vertex_count = At<game::Command>(game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u));
   vertex_count->command = 5;
   vertex_count->count = 4;
   vertex_count->argument = 0;
-  game::PrimitiveVertex* vertices = At<game::PrimitiveVertex>(g.Call(sub_825726A0, uint32_t(draw->list), 4u, 0u));  // CommandList::AllocateVertices
+  game::PrimitiveVertex* vertices = At<game::PrimitiveVertex>(game::CommandListTakeVertices(g, At<game::CommandList>(uint32_t(draw->list)), 4u, 0u));  // CommandList::AllocateVertices
 
   const int32_t left = rect->left;
   const int32_t top = rect->top;
@@ -937,9 +946,9 @@ void RecordTexturedRect(Guest& g, const game::TexturedRect* rect, uint32_t key) 
   }
 
   AddFadeCommand(g, draw->list, 15);
-  g.Call(sub_82572638, uint32_t(draw->list), 1u);  // A slot left as it is.
+  game::CommandListTake(g, At<game::CommandList>(uint32_t(draw->list)), 1u);  // A slot left as it is.
   AddChunkEnd(g, draw->list);
-  g.Call(sub_825725E8, uint32_t(draw->list));  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(uint32_t(draw->list)));  // CommandList::CloseChunk
   SubmitChunk(g, draw->queue, header, key, 0.0f);
 }
 
@@ -976,7 +985,7 @@ bool UpdateScreenFades(Guest& g) {
     rect->color[3] = uint32_t(alpha);
     if (alpha > 0) {
       RecordFadeScissor(g, kFadeKeys[layer]);
-      g.Call(sub_8217A260, rect, kFadeRecordTarget, kFadeKeys[layer] + 1);  // ColorRect::Record
+      game::ColorRectRecord(g, rect, kFadeKeys[layer] + 1);  // ColorRect::Record
     }
   }
   return (fades.out_count[0] | fades.in_count[0]) != 0 ||
@@ -1028,7 +1037,7 @@ void SetChecks(Guest& g, int32_t type) {
 
 // lstrcmpA: CompareStringA less 2, with a byte compare when that fails.
 int32_t Lstrcmp(Guest& g, uint32_t first, uint32_t second) {
-  const int32_t compared = int32_t(g.Call(sub_82294B20, 0u, first, -1, second, -1));  // CompareStringA
+  const int32_t compared = int32_t(game::xapi::CompareText(g, 0u, first, -1, second, -1));  // CompareStringA
   if (compared != 0) {
     return compared - 2;
   }
@@ -1137,9 +1146,9 @@ void SetPresenceForMode(Guest& g, uint32_t type) {
   }
   // The wrapper also reads r8, left as the caller had it.
   if (mode_context >= 0) {
-    g.Call(sub_822929B0, user, kContextMode, uint32_t(mode_context));
+    game::xapi::SetUserContext(g, user, kContextMode, uint32_t(mode_context));
   }
-  g.Call(sub_822929B0, user, kContextPresence, presence);
+  game::xapi::SetUserContext(g, user, kContextPresence, presence);
 }
 
 // Modes::SetSceneTargetMode
@@ -1186,243 +1195,255 @@ void SignInWatchOnModeChange(Guest& g) {
 }  // namespace game
 
 #define SBX_MODE_TICK_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();               \
-  if (!On()) {                       \
-    __imp__##name(ctx, base);        \
-    return;                          \
-  }                                  \
+  GUEST_FUNC_PROLOGUE();             \
   Guest g(ctx, base);
 
 // ScreenFades::Init
-extern "C" REX_FUNC(sub_8209CF08) {
+extern "C" GUEST_FUNC(sub_8209CF08) {
   SBX_MODE_TICK_FALLBACK(sub_8209CF08)
   TheScreenFades() = ScreenFades{};
 }
 
 // ActionMappers::SetBlocked
-extern "C" REX_FUNC(sub_8209F450) {
+extern "C" GUEST_FUNC(sub_8209F450) {
   SBX_MODE_TICK_FALLBACK(sub_8209F450)
   game::ActionMappersSetBlocked(ctx.r3.s32);
 }
 
 // Billboards::FlipRing
-extern "C" REX_FUNC(sub_8209BE38) {
+extern "C" GUEST_FUNC(sub_8209BE38) {
   SBX_MODE_TICK_FALLBACK(sub_8209BE38)
   FlipBillboardRing();
 }
 
 // ScreenFades::FadeIn and FadeOut: r3 the passes, r4 to r6 the color, r7
 // the layer. r3 is left as it came.
-extern "C" REX_FUNC(sub_8209D158) {
+extern "C" GUEST_FUNC(sub_8209D158) {
   SBX_MODE_TICK_FALLBACK(sub_8209D158)
   game::ScreenFadesFadeIn(ctx.r3.s32, ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.u32);
 }
 
-extern "C" REX_FUNC(sub_8209D1E8) {
+extern "C" GUEST_FUNC(sub_8209D1E8) {
   SBX_MODE_TICK_FALLBACK(sub_8209D1E8)
   game::ScreenFadesFadeOut(ctx.r3.s32, ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.u32);
 }
 
 // SignInWatch::OnModeChange
-extern "C" REX_FUNC(sub_8209E920) {
+extern "C" GUEST_FUNC(sub_8209E920) {
   SBX_MODE_TICK_FALLBACK(sub_8209E920)
   SignInWatchOnModeChange(g);
 }
 
 // Players::SignedInSlot
-extern "C" REX_FUNC(sub_8209F750) {
+int32_t game::PlayersSignedInSlot(uint32_t player) { return SignedInSlot(player); }
+
+extern "C" GUEST_FUNC(sub_8209F750) {
   SBX_MODE_TICK_FALLBACK(sub_8209F750)
-  ctx.r3.s64 = SignedInSlot(ctx.r3.u32);
+  ctx.r3.s64 = game::PlayersSignedInSlot(ctx.r3.u32);
 }
 
 // Modes::SetSceneTargetMode: r4 the type.
-extern "C" REX_FUNC(sub_821068C8) {
+extern "C" GUEST_FUNC(sub_821068C8) {
   SBX_MODE_TICK_FALLBACK(sub_821068C8)
   SetSceneTargetMode(ctx.r4.u32);
 }
 
 // Modes::SetSceneTargetMode's type 3 (reached only from its switch).
-extern "C" REX_FUNC(sub_82106900) {
+extern "C" GUEST_FUNC(sub_82106900) {
   SBX_MODE_TICK_FALLBACK(sub_82106900)
   SetSceneTargetMode(3);
 }
 
 // Modes::SetChecks: r4 the type.
-extern "C" REX_FUNC(sub_821069F0) {
+extern "C" GUEST_FUNC(sub_821069F0) {
   SBX_MODE_TICK_FALLBACK(sub_821069F0)
   SetChecks(g, ctx.r4.s32);
 }
 
 // lstrcmpA
-extern "C" REX_FUNC(sub_82293B78) {
+int32_t game::LstrcmpA(Guest& g, uint32_t first,
+                       uint32_t second) { return Lstrcmp(g, first, second); }
+
+extern "C" GUEST_FUNC(sub_82293B78) {
   SBX_MODE_TICK_FALLBACK(sub_82293B78)
-  ctx.r3.s64 = Lstrcmp(g, ctx.r3.u32, ctx.r4.u32);
+  ctx.r3.s64 = game::LstrcmpA(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // Presence::SetForMode
-extern "C" REX_FUNC(sub_82290868) {
+extern "C" GUEST_FUNC(sub_82290868) {
   SBX_MODE_TICK_FALLBACK(sub_82290868)
   SetPresenceForMode(g, ctx.r3.u32);
 }
 
-// ColorRect::Record: r4 to r9 passed on as they came.
-extern "C" REX_FUNC(sub_8217A260) {
-  SBX_MODE_TICK_FALLBACK(sub_8217A260)
-  const uint32_t kind = At<ColorRect>(ctx.r3.u32)->kind;
-  if (kind == 0) {
-    RecordFlatRect(g, At<ColorRect>(ctx.r3.u32), ctx.r5.u32);
-  } else if (kind == 1) {
-    RecordOutlineRect(g, At<ColorRect>(ctx.r3.u32), ctx.r5.u32);
+// ColorRect::Record: r4 to r9 passed on as they came (only r5, the sort key, read).
+void game::ColorRectRecord(Guest& g, const ColorRect* rect, uint32_t key) {
+  if (rect->kind == 0) {
+    RecordFlatRect(g, rect, key);
+  } else if (rect->kind == 1) {
+    RecordOutlineRect(g, rect, key);
   }
 }
 
+extern "C" GUEST_FUNC(sub_8217A260) {
+  SBX_MODE_TICK_FALLBACK(sub_8217A260)
+  game::ColorRectRecord(g, At<ColorRect>(ctx.r3.u32), ctx.r5.u32);
+}
+
 // ColorRect::RecordOutline: r3 the rect, r5 the sort key.
-extern "C" REX_FUNC(sub_821787A8) {
+extern "C" GUEST_FUNC(sub_821787A8) {
   SBX_MODE_TICK_FALLBACK(sub_821787A8)
   RecordOutlineRect(g, At<ColorRect>(ctx.r3.u32), ctx.r5.u32);
 }
 
 // TexturedRect::RecordFlat and TexturedRect::Record (which goes straight on to
 // it): r3 the rect, r5 the sort key.
-extern "C" REX_FUNC(sub_82178AE8) {
+extern "C" GUEST_FUNC(sub_82178AE8) {
   SBX_MODE_TICK_FALLBACK(sub_82178AE8)
   RecordTexturedRect(g, At<game::TexturedRect>(ctx.r3.u32), ctx.r5.u32);
 }
-extern "C" REX_FUNC(sub_8217A280) {
+void game::TexturedRectRecord(Guest& g, const TexturedRect* rect, uint32_t key) {
+  RecordTexturedRect(g, rect, key);
+}
+
+extern "C" GUEST_FUNC(sub_8217A280) {
   SBX_MODE_TICK_FALLBACK(sub_8217A280)
-  RecordTexturedRect(g, At<game::TexturedRect>(ctx.r3.u32), ctx.r5.u32);
+  game::TexturedRectRecord(g, At<game::TexturedRect>(ctx.r3.u32), ctx.r5.u32);
 }
 
 // FlatDraw::Set: r3 the render queue, r4 the command list the 2D draws use.
-extern "C" REX_FUNC(sub_82176B78) {
-  SBX_MODE_TICK_FALLBACK(sub_82176B78)
+void game::FlatDrawSet(uint32_t queue, uint32_t list) {
   FlatDraw* draw = At<FlatDraw>(kFlatDraw);
-  draw->queue = ctx.r3.u32;
-  draw->list = ctx.r4.u32;
+  draw->queue = queue;
+  draw->list = list;
+}
+
+extern "C" GUEST_FUNC(sub_82176B78) {
+  SBX_MODE_TICK_FALLBACK(sub_82176B78)
+  game::FlatDrawSet(ctx.r3.u32, ctx.r4.u32);
 }
 
 // --- The sign-in watch and its notice ---
 
 // SignInWatch::Update: r4 the mode (0 for none).
-extern "C" REX_FUNC(sub_8209F000) {
+extern "C" GUEST_FUNC(sub_8209F000) {
   SBX_MODE_TICK_FALLBACK(sub_8209F000)
   game::SignInWatchUpdate(g, ctx.r4.u32);
 }
 
 // Its steps: r4 the mode's interface at +32 (those that use it).
-extern "C" REX_FUNC(sub_8209EE90) {
+extern "C" GUEST_FUNC(sub_8209EE90) {
   SBX_MODE_TICK_FALLBACK(sub_8209EE90)
   CheckIdle();
 }
 
-extern "C" REX_FUNC(sub_8209E628) {
+extern "C" GUEST_FUNC(sub_8209E628) {
   SBX_MODE_TICK_FALLBACK(sub_8209E628)
   WaitForPads();
 }
 
-extern "C" REX_FUNC(sub_8209E678) {
+extern "C" GUEST_FUNC(sub_8209E678) {
   SBX_MODE_TICK_FALLBACK(sub_8209E678)
   OpenPrompt(g, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8209E998) {
+extern "C" GUEST_FUNC(sub_8209E998) {
   SBX_MODE_TICK_FALLBACK(sub_8209E998)
   WaitForPressDevice(g);
 }
 
-extern "C" REX_FUNC(sub_8209EAE0) {
+extern "C" GUEST_FUNC(sub_8209EAE0) {
   SBX_MODE_TICK_FALLBACK(sub_8209EAE0)
   WaitForPress(g);
 }
 
-extern "C" REX_FUNC(sub_8209E868) {
+extern "C" GUEST_FUNC(sub_8209E868) {
   SBX_MODE_TICK_FALLBACK(sub_8209E868)
   WaitForSaveDevice(g);
 }
 
-extern "C" REX_FUNC(sub_8209EE00) {
+extern "C" GUEST_FUNC(sub_8209EE00) {
   SBX_MODE_TICK_FALLBACK(sub_8209EE00)
   WaitForAccept(g);
 }
 
-extern "C" REX_FUNC(sub_8209E748) {
+extern "C" GUEST_FUNC(sub_8209E748) {
   SBX_MODE_TICK_FALLBACK(sub_8209E748)
   FinishPrompt(g, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8209E7D0) {
+extern "C" GUEST_FUNC(sub_8209E7D0) {
   SBX_MODE_TICK_FALLBACK(sub_8209E7D0)
   ChooseUser(g);
 }
 
-extern "C" REX_FUNC(sub_8209E8C8) {
+extern "C" GUEST_FUNC(sub_8209E8C8) {
   SBX_MODE_TICK_FALLBACK(sub_8209E8C8)
   WaitForFade(g, ctx.r4.u32);
 }
 
 // The notice: Status returns 0, 1 or 2; Open, Close, Show and Hide take the
 // kind in r3 (Close: the next, or -1).
-extern "C" REX_FUNC(sub_8228DEA0) {
+extern "C" GUEST_FUNC(sub_8228DEA0) {
   SBX_MODE_TICK_FALLBACK(sub_8228DEA0)
   ctx.r3.u64 = uint64_t(int64_t(NoticeStatus()));
 }
 
-extern "C" REX_FUNC(sub_8228DF80) {
+extern "C" GUEST_FUNC(sub_8228DF80) {
   SBX_MODE_TICK_FALLBACK(sub_8228DF80)
   ResetNoticeMovies(g);
 }
 
-extern "C" REX_FUNC(sub_8228E130) {
+extern "C" GUEST_FUNC(sub_8228E130) {
   SBX_MODE_TICK_FALLBACK(sub_8228E130)
   ShowNotice(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8228E258) {
+extern "C" GUEST_FUNC(sub_8228E258) {
   SBX_MODE_TICK_FALLBACK(sub_8228E258)
   HideNotice(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8228E330) {
+extern "C" GUEST_FUNC(sub_8228E330) {
   SBX_MODE_TICK_FALLBACK(sub_8228E330)
   NoticeShown(g);
 }
 
 // Notice::SetFramesOnce: r3 the kind, r4 and r5 the frame counts.
-extern "C" REX_FUNC(sub_8228E398) {
+extern "C" GUEST_FUNC(sub_8228E398) {
   SBX_MODE_TICK_FALLBACK(sub_8228E398)
   SetNoticeFramesOnce(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8228E418) {
+extern "C" GUEST_FUNC(sub_8228E418) {
   SBX_MODE_TICK_FALLBACK(sub_8228E418)
   OpenNotice(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_8228E468) {
+extern "C" GUEST_FUNC(sub_8228E468) {
   SBX_MODE_TICK_FALLBACK(sub_8228E468)
   CloseNotice(g, ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_8228E4A8) {
+extern "C" GUEST_FUNC(sub_8228E4A8) {
   SBX_MODE_TICK_FALLBACK(sub_8228E4A8)
   UpdateNotice(g);
 }
 
 // ScreenFades::Update: returns 1 while a fade runs.
-extern "C" REX_FUNC(sub_8209D250) {
+extern "C" GUEST_FUNC(sub_8209D250) {
   SBX_MODE_TICK_FALLBACK(sub_8209D250)
   ctx.r3.u64 = game::ScreenFadesUpdate(g) ? 1 : 0;
 }
 
 // ScreenFades::RecordScissor: r3 the layer's sort key.
-extern "C" REX_FUNC(sub_8209CF88) {
+extern "C" GUEST_FUNC(sub_8209CF88) {
   SBX_MODE_TICK_FALLBACK(sub_8209CF88)
   RecordFadeScissor(g, ctx.r3.u32);
 }
 
 // ColorRect::RecordFlat: r3 the rect, r5 the sort key (r4 to r9 reach its
 // first callee as they came).
-extern "C" REX_FUNC(sub_821783C0) {
+extern "C" GUEST_FUNC(sub_821783C0) {
   SBX_MODE_TICK_FALLBACK(sub_821783C0)
   RecordFlatRect(g, At<ColorRect>(ctx.r3.u32), ctx.r5.u32);
 }

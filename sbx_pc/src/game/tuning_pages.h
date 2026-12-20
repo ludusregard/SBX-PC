@@ -1,4 +1,4 @@
-// The tuning screen's pages (--native_tuning_pages): their plain C++ that
+// The tuning screen's pages: their plain C++ that
 // other files call.
 
 #pragma once
@@ -26,8 +26,6 @@ void SetWheelListEnd(TuningScreen* screen);                               // sub
 uint32_t TuningSlotAvailable(const TuningScreen* screen, int32_t slot);   // sub_821CC6C0
 
 // tuning_menu_pages.cpp's.
-// Color::HsvToRgb (sub_821E6F28): hue, saturation, value (and a word) to RGBA.
-void HsvToRgb(guest::f32_be* rgb, const guest::f32_be* hsv);
 // TuningScreen::TestAndSetWheelFlag (sub_821CC4D0): a wheel's owned flag set; the flag before.
 int32_t TestAndSetWheelFlag(TuningScreen* screen, int32_t wheel);
 // Menu::StepList (sub_821CC708): a menu cursor's step on a list longer than its rows shown.
@@ -117,6 +115,21 @@ void ShowPartMarks(TuningScreen* screen, MovieNode* row, uint32_t group, int32_t
 void SetPartName(guest::Guest& g, TuningScreen* screen);         // sub_821F0388
 void PlayGroupAnimation(guest::Guest& g, TuningScreen* screen);  // sub_821ECBD0
 void FillPartRows(guest::Guest& g, TuningScreen* screen);        // sub_821F2F18
+// TuningScreen::MoveCategory (sub_821CED10, the categories animated),
+// PreviewWheels (sub_821DF200), ShowOptionMarks (sub_82201018) and
+// HighlightSelectedLayer (sub_82201658).
+void MoveCategory(guest::Guest& g, TuningScreen* screen);
+void PreviewWheels(guest::Guest& g, TuningScreen* screen);
+void ShowOptionMarks(guest::Guest& g, TuningScreen* screen, bool show);
+void HighlightSelectedLayer(guest::Guest& g, TuningScreen* screen, bool all);
+// TuningScreen::SetLightKind0Bars (sub_821E8638, tuning_menu_pages.cpp),
+// StepUnlockedSticker (sub_821F5718) and PlaceStickerNode (sub_821F6480,
+// sticker_editor.cpp).
+void SetLightKind0Bars(TuningScreen* screen);
+int32_t StepUnlockedSticker(const TuningScreen* screen, int32_t sticker, int32_t steps);
+struct TuningDecal;
+void PlaceStickerNode(guest::Guest& g, TuningScreen* screen, int32_t sticker, int32_t slot,
+                      const TuningDecal* decal);
 // tuning_menu_input.cpp's.
 void HandleTuningInput(guest::Guest& g, TuningScreen* screen,
                        MessageDispatcher* dispatcher);            // sub_821E4D10
@@ -145,5 +158,14 @@ void DecalImagesScroll(guest::Guest& g, DecalImages* images, int32_t direction, 
 void DecalImagesReload(guest::Guest& g, DecalImages* images, uint32_t id, uint32_t index);  // sub_821FCAA0
 void SetGroupImage(TuningScreen* screen, uint32_t group);  // sub_821FB700
 void SetImageGroup(TuningScreen* screen, int32_t image);   // sub_821FB798
+// tuning_menu_pages.cpp's, sticker_editor.cpp's and vinyl_editor.cpp's that
+// tuning_commands.cpp and tuning_machine.cpp call.
+void SetAeroAvailability(guest::Guest& g, TuningScreen* screen);              // sub_821DC5A0
+void AnimateStickerOperate(guest::Guest& g, TuningScreen* screen, bool show);  // sub_821F5838
+void SetStickerEditTexts(guest::Guest& g, TuningScreen* screen);              // sub_821F6240
+// `index` the list's index.
+void ShowStickerListImage(guest::Guest& g, TuningScreen* screen, int32_t sticker,
+                          int32_t index);         // sub_821F8778
+void SwapOrderTextures(TuningScreen* screen);  // sub_82205D38
 
 }  // namespace game

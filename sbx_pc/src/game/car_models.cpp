@@ -1,24 +1,37 @@
-// Native car model loads (--native_car_models): load slots, the car model's
+// Native car model loads: load slots, the car model's
 // sets, decals and release, vinyl sheet textures, interior, cockpit and wheel
 // loads, and the TGA reader for decals.
 //
-// Vinyl::Compress's encoder is the host's with --native_vinyl_sheet
-// (vinyl_sheet.cpp), which also draws each decal into the sheet's host copy
-// at sheet_resolution; else the texture library's.
+// Vinyl::Compress's encoder is the host's (vinyl_sheet.cpp), which also draws
+// each decal into the sheet's host copy at sheet_resolution.
 
 #include "game/car_models.h"
+#include "game/car_registry.h"
+#include "game/c_runtime.h"
 
 #include "base/float_convert.h"
 #include "base/settings.h"
 #include "game/archive.h"
+#include "game/c_runtime.h"
 #include "game/load_poll.h"
+#include "game/matrix_math.h"
+#include "game/memory.h"
 #include "game/model.h"
 #include "game/model_animation.h"
 #include "game/scene.h"
+#include "game/scene_loads.h"
 #include "game/scene_models.h"
+#include "game/std_types.h"
+#include "game/table_refs.h"
+#include "game/threads.h"
 #include "game/vinyl_sheet.h"
-#include "hooks/native_calls.h"
+#include "game/xapi.h"
+#include "hooks/cut_car_wheels.h"
 #include "hooks/parking_area_wheels.h"
+#include "hooks/texture_library.h"
+#include "renderer/buffers.h"
+#include "renderer/device_resources.h"
+#include "renderer/resource_hooks.h"
 
 #include <algorithm>
 #include <array>
@@ -27,8 +40,6 @@
 #include <cstring>
 #include <utility>
 #include <vector>
-
-SBX_SETTING_BOOL(native_car_models, true, "Overrides", "Cars", "Car model loads.");
 
 namespace {
 using game::TextureFree;
@@ -59,8 +70,6 @@ using guest::At;
 using guest::Guest;
 using guest::i32_be;
 using guest::u32_be;
-
-bool On() { return SBX_GET(native_car_models); }
 
 constexpr uint32_t kCarScene = 0x826B2B24;  // Holds the car scene.
 
@@ -102,28 +111,28 @@ constexpr uint32_t kTire = 581, kAftermarketTire = 583, kCaliper = 886;
 constexpr uint32_t kEmblemKind = 9;
 
 uint32_t Memcpy(Guest& g, uint32_t to, uint32_t from, uint32_t bytes) {
-  return g.Call(sub_8258CB90, to, from, bytes);
+  return renderer::Memcpy(g, to, from, bytes);
 }
 void Memset(Guest& g, uint32_t to, uint32_t value, uint32_t bytes) {
-  g.Call(sub_8258C950, to, value, bytes);
+  game::crt::FillMemory(to, value, bytes);
 }
 
 constexpr uint32_t kMemCommit = 0x1000, kPageReadWrite = 4, kMemRelease = 0x8000;
 uint32_t VirtualAlloc(Guest& g, uint32_t bytes) {
-  return g.Call(sub_82292DD8, 0u, bytes, kMemCommit, kPageReadWrite);
+  return game::memory::AllocateVirtual(g, 0u, bytes, kMemCommit, kPageReadWrite);
 }
 uint32_t VirtualFree(Guest& g, uint32_t address) {
-  return g.Call(sub_82292D70, address, 0u, kMemRelease);
+  return game::memory::FreeVirtual(g, address, 0u, kMemRelease);
 }
 
 uint32_t FreePagesAt(Guest& g, const u32_be* where) { return VirtualFree(g, *where); }
 
-uint32_t AssetSize(Guest& g, uint32_t id) { return g.Call(sub_820A0860, id); }
+uint32_t AssetSize(Guest& g, uint32_t id) { return game::ArchiveAssetSize(id); }
 
 // Archive::Load: returns the request's serial.
 int32_t ArchiveLoad(Guest& g, uint32_t id, uint32_t destination, uint32_t callback,
                     uint32_t context) {
-  return int32_t(g.Call(sub_8209DF80, id, destination, callback, context, 0u, 0u));
+  return game::ArchiveLoad(g, id, destination, callback, context, 0u, 0u);
 }
 
 CarScene& SceneLoads() { return *At<CarScene>(*At<u32_be>(kCarScene)); }
@@ -178,7 +187,7 @@ uint32_t LoadAllocated(Guest& g, LoadSlot* slot, uint32_t id, uint32_t context,
   }
   slot->block = VirtualAlloc(g, size);
   if (slot->block == 0) {
-    g.Call(sub_82293960);  // GetLastError (its answer isn't used)
+    game::threads::LastError(g);  // GetLastError (its answer isn't used)
   }
   slot->unknown_4 = ArchiveLoad(g, slot->unknown_0, slot->block, callback, context);
   slot->state = kSlotLoading;
@@ -228,31 +237,13 @@ void CreateTexture(Guest& g, uint32_t format, uint32_t width, uint32_t height, u
   guest::StackFrame frame(g.ctx, 160);
   *header_out = VirtualAlloc(g, kHeaderBytes);
   Memset(g, *header_out, 0, kHeaderBytes);
-  // XGSetTextureHeader's arguments past r10 go on the stack.
-  struct StackArguments {
-    u32_be unknown_80;
-    u32_be base_address;
-    u32_be unknown_88;
-    u32_be header;
-    u32_be unknown_96;
-    u32_be mip_address;
-    u32_be unknown_104;
-    u32_be pitch;
-  };
-  // Only the four words the original stores; the slots' high words are the
-  // frame's.
-  StackArguments* arguments = At<StackArguments>(frame.Local(80));
-  arguments->base_address = 0;
-  arguments->header = *header_out;
-  arguments->mip_address = 0;
-  arguments->pitch = 0;
   constexpr uint32_t kLevels = 1, kUsage = 2;
-  const uint32_t size =
-      g.Call(sub_82354A58, width, height, kLevels, kUsage, format, 0u, 0u, 0u);  // XGSetTextureHeader
+  const uint32_t size = renderer::device::SetTextureHeader(
+      g, width, height, kLevels, kUsage, format, 0u, 0u, 0u, 0u, *header_out, 0u, 0u);
   constexpr uint32_t kWriteCombine = 0x404;  // PAGE_READWRITE | PAGE_WRITECOMBINE.
-  *data_out = g.Call(sub_82293F10, size, -1, 0u, kWriteCombine);  // XPhysicalAlloc
+  *data_out = game::memory::AllocatePhysical(g, size, -1, 0u, kWriteCombine);  // XPhysicalAlloc
   Memset(g, *data_out, 0, size);
-  g.Call(sub_82354B30, uint32_t(*header_out), uint32_t(*data_out));  // Resource::Relocate
+  game::RelocateResource(g, At<game::GpuResource>(uint32_t(*header_out)), uint32_t(*data_out));  // Resource::Relocate
 }
 
 void CreateSheet(Guest& g, CarModel* model) {
@@ -272,9 +263,10 @@ int32_t TeamEmblem(int32_t block) {
   return index < 27 ? kEmblems[index] : -1;
 }
 
-// Sticker group 7's first record becomes the team emblem.
+// Sticker group 7's first record becomes the team emblem (an addon car's
+// base block's).
 void SetTeamEmblem(CarModel* model) {
-  const int32_t block = model->record.unknown_0;
+  const int32_t block = int32_t(game::ModelAssetBlock(uint32_t(model->record.unknown_0)));
   if (block < 18) {
     return;
   }
@@ -331,7 +323,7 @@ void LoadSetA(Guest& g, CarModel* model) {
   game::ArchiveCallbackHold hold;
   const uint32_t context = AddressOf(model);
   LoadSlot& node = model->loads.model.node_slot;
-  node.unknown_0 = uint32_t(model->record.unknown_0) * kSetAStride + kSetANodeFile;
+  node.unknown_0 = game::CarModelAsset(kSetANodeFile, kSetAStride, uint32_t(model->record.unknown_0));
   node.unknown_8 = AssetSize(g, node.unknown_0);
   game::CarModelAllocPages(g, &node.block, uint32_t(node.unknown_8));
   if (node.unknown_8 > 0) {
@@ -340,7 +332,7 @@ void LoadSetA(Guest& g, CarModel* model) {
     node.unknown_4 = serial;
   }
   LoadSlot& body = model->loads.model.body_slots[0];
-  body.unknown_0 = uint32_t(model->record.unknown_0) * kSetAStride + kSetABody;
+  body.unknown_0 = game::CarModelAsset(kSetABody, kSetAStride, uint32_t(model->record.unknown_0));
   body.unknown_8 = AssetSize(g, body.unknown_0);
   game::CarModelAllocPages(g, &body.block, uint32_t(body.unknown_8));
   if (body.unknown_8 != 0) {
@@ -357,10 +349,10 @@ void LoadSetB(Guest& g, CarModel* model) {
   game::ArchiveCallbackHold hold;
   const uint32_t context = AddressOf(model);
   LoadAllocated(g, &model->loads.model.node_slot,
-                uint32_t(model->record.unknown_0) * kSetBStride + kSetBNodeFile, context,
+                game::CarModelAsset(kSetBNodeFile, kSetBStride, uint32_t(model->record.unknown_0)), context,
                 kOnFileLoadedB);
   const uint32_t buffer = SceneLoads().load_buffer;
-  const uint32_t id = uint32_t(model->record.unknown_0) * kSetBStride + kSetBBody;
+  const uint32_t id = game::CarModelAsset(kSetBBody, kSetBStride, uint32_t(model->record.unknown_0));
   LoadSlot& body = model->loads.model.body_slots[0];
   body.unknown_0 = id;
   body.unknown_8 = AssetSize(g, id);
@@ -466,7 +458,8 @@ void ReloadDecals(Guest& g, CarModel* model) {
 // CarModel::Release
 void Release(Guest& g, CarModel* model) {
   ReleaseBuffer(g, &model->loads.model.node_slot);
-  g.Call(sub_8257EF38, model->loads.model.skeleton);  // Skeleton::FreeNodeValues
+  SkeletonFreeNodeValues(g, reinterpret_cast<game::Skeleton*>(
+                                model->loads.model.skeleton));  // Skeleton::FreeNodeValues
   for (LoadSlot& body : model->loads.model.body_slots) {
     ReleaseBuffer(g, &body);
   }
@@ -556,12 +549,12 @@ uint32_t OnDecalLoaded(Guest& g, CarModel* model, uint32_t request) {
 // Interior::LoadParts: six consecutive ids from base + block * stride + offset.
 uint32_t LoadInteriorParts(Guest& g, InteriorObject* interior, int32_t base, int32_t stride,
                            int32_t offset) {
-  const int32_t first = interior->head.car_model->record.unknown_0 * stride + base + offset;
+  const uint32_t block = uint32_t(interior->head.car_model->record.unknown_0);
   game::ArchiveCallbackHold hold;
   uint32_t loading = 0;
   for (int i = 0; i < 6; i++) {
-    loading = LoadShared(g, &interior->part_slots[i], uint32_t(first + i), AddressOf(interior),
-                         kOnInteriorPartLoaded);
+    const uint32_t id = game::CarModelAsset(uint32_t(base), uint32_t(stride), block, uint32_t(offset + i));
+    loading = LoadShared(g, &interior->part_slots[i], id, AddressOf(interior), kOnInteriorPartLoaded);
   }
   return loading;
 }
@@ -605,9 +598,9 @@ uint32_t LoadCockpit(Guest& g, CockpitObject* cockpit, uint32_t setup) {
   const uint32_t block = uint32_t(cockpit->head.car_model->record.unknown_0);
   game::ArchiveCallbackHold hold;
   // When the node file is empty the original formats a message nothing reads.
-  LoadAllocated(g, &cockpit->loads.model.node_slot, block * kSetCStride + kSetCNodeFile, context,
+  LoadAllocated(g, &cockpit->loads.model.node_slot, game::CarModelAsset(kSetCNodeFile, kSetCStride, block), context,
                 kOnCockpitLoaded);
-  const uint32_t body_id = block * kSetCStride + kSetCBody;
+  const uint32_t body_id = game::CarModelAsset(kSetCBody, kSetCStride, block);
   const uint32_t buffer = SceneLoads().load_buffer;
   LoadSlot& body = cockpit->loads.model.body_slots[0];
   body.unknown_0 = body_id;
@@ -616,9 +609,10 @@ uint32_t LoadCockpit(Guest& g, CockpitObject* cockpit, uint32_t setup) {
   body.state = kSlotLoading;
   // Body id + part offset + the record's choice; the cabin has no choice.
   const u32_be* choices = cockpit->record.unknown_0;
+  auto part = [&](uint32_t index) { return game::CarModelAsset(kSetCBody, kSetCStride, block, index); };
   const uint32_t parts[6] = {
-      body_id + choices[0] + 3,  body_id + choices[1] + 16, body_id + choices[2] + 19,
-      body_id + choices[3] + 31, body_id + choices[4] + 36, body_id + 35,
+      part(choices[0] + 3),  part(choices[1] + 16), part(choices[2] + 19),
+      part(choices[3] + 31), part(choices[4] + 36), part(35),
   };
   uint32_t loading = 0;
   for (int i = 0; i < 6; i++) {
@@ -632,9 +626,9 @@ uint32_t LoadCockpit(Guest& g, CockpitObject* cockpit, uint32_t setup) {
 uint32_t SetUpWheels(Guest& g, Wheels* wheels, uint32_t setup) {
   Memcpy(g, AddressOf(&wheels->record), setup, uint32_t(sizeof(wheels->record)));
   if (wheels->first_set->model_set == 0 || hooks::ParkingArea_GarageWheels()) {
-    g.Call(sub_820D8860, wheels);  // Wheels::PickSetA
+    hooks::CutCarWheels_PickSetA(g, AddressOf(wheels));  // Wheels::PickSetA
   } else {
-    g.Call(sub_820D8900, wheels);  // Wheels::PickSetB
+    hooks::CutCarWheels_PickSetB(g, AddressOf(wheels));  // Wheels::PickSetB
   }
   const uint32_t context = AddressOf(wheels);
   game::ArchiveCallbackHold hold;
@@ -655,7 +649,6 @@ uint32_t SetUpWheels(Guest& g, Wheels* wheels, uint32_t setup) {
 
 // --- Node file and body arrival ---
 
-constexpr uint32_t kCarNames = 0x825F1878;   // Name address per block (writable).
 constexpr uint32_t kNameFormat = 0x82004FC8;  // "%s%s"
 constexpr uint32_t kNumberedFormat = 0x82004F84;  // "%s%s%d"
 
@@ -701,7 +694,7 @@ void NodePointFrom(Guest& g, game::Vector* point, const game::Vector& position,
   point->x = point->x * scale;
   point->y = point->y * scale;
   point->z = point->z * scale;
-  g.Call(sub_820AB518, point, &transform, point);  // Vec4::Transform
+  game::VectorTransform(g, point, &transform, point);  // Vec4::Transform
 }
 
 // Node file arrived: binds and poses the skeleton, keeps the tire, seat and
@@ -727,7 +720,7 @@ void NodeFileLoaded(Guest& g, CarModel* model, FileLoadedFrame* frame) {
     const char* name = reinterpret_cast<const char*>(skeleton->Node(uint32_t(k))->unknown_0);
     for (const Kept& keep : kept) {
       if (strcmp(At<char>(keep.name), name) == 0) {
-        g.Call(sub_820A0E18, keep.matrix, skeleton->MatrixAt(uint32_t(k)));  // Matrix::Copy
+        game::MatrixCopy(g, keep.matrix, skeleton->MatrixAt(uint32_t(k)));  // Matrix::Copy
         found++;
       }
     }
@@ -744,9 +737,8 @@ void NodeFileLoaded(Guest& g, CarModel* model, FileLoadedFrame* frame) {
   identity.position = {0.0f, 0.0f, 0.0f, 1.0f};
   frame->turn = identity;
   frame->transform = frame->turn;
-  g.ctx.f1.f64 = double(Constant(kQuarterTurn));
-  g.Call(sub_820A68E8, &frame->turn);  // Matrix::RotationY
-  g.Call(sub_8209BE70, &frame->transform, &frame->transform, &frame->turn);  // Matrix::Multiply
+  game::MatrixRotationY(g, &frame->turn, double(Constant(kQuarterTurn)));  // Matrix::RotationY
+  game::MatrixMultiply(g, &frame->transform, &frame->transform, &frame->turn);  // Matrix::Multiply
 
   for (int i = 0; i < 4; i++) {
     NodePointFrom(g, &model->tire_positions[i], model->tire_matrices[i].position, frame->transform);
@@ -778,7 +770,7 @@ void MakePlate(Guest& g, u32_be* header_a, u32_be* data_a, u32_be* header_b, u32
 void BodyLoaded(Guest& g, CarModel* model, FileLoadedFrame* frame, int i, bool set_b,
                 uint32_t buffer, const InteriorSuffixes& suffixes) {
   LoadSlot& body = model->loads.model.body_slots[i];
-  g.Call(sub_8257C880, &model->loads.model.xprs[i], set_b ? buffer : uint32_t(body.block));  // XPR::Create
+  texture_library::CreateXpr(g, &model->loads.model.xprs[i], set_b ? buffer : uint32_t(body.block));  // XPR::Create
   constexpr uint32_t kSetXpr = 4;
   g.CallVirtual(&model->loads.model.texture_providers[i], kSetXpr, 0u, &model->loads.model.xprs[i]);
   if (set_b) {
@@ -804,8 +796,8 @@ void BodyLoaded(Guest& g, CarModel* model, FileLoadedFrame* frame, int i, bool s
   XPR* xpr = &model->loads.model.xprs[0];
   model->interior_textures[0] = game::XprFindByName(xpr, frame->name);
   for (uint32_t n = 1; n < 6; n++) {
-    const uint32_t car = *guest::Element<u32_be>(kCarNames, uint32_t(model->record.unknown_0));
-    g.Call(sub_8258ED70, frame->name, kNumberedFormat, car, suffixes.numbered, n);  // sprintf
+    const uint32_t car = game::tables::kCarModelNameList[uint32_t(model->record.unknown_0)];
+    game::crt::Sprintf(g, frame->name, kNumberedFormat, car, suffixes.numbered, n);  // sprintf
     model->interior_textures[n] = game::XprFindByName(xpr, frame->name);
   }
 }
@@ -816,8 +808,8 @@ void FileLoaded(Guest& g, CarModel* model, uint32_t request, uint32_t buffer, bo
   const InteriorSuffixes& suffixes = set_b ? kSetBSuffixes : kSetASuffixes;
   guest::StackFrame stack(g.ctx, uint32_t(sizeof(FileLoadedFrame)));
   FileLoadedFrame* frame = At<FileLoadedFrame>(stack.Local(0));
-  const uint32_t car = *guest::Element<u32_be>(kCarNames, uint32_t(model->record.unknown_0));
-  g.Call(sub_8258ED70, frame->name, kNameFormat, car, suffixes.name);  // sprintf
+  const uint32_t car = game::tables::kCarModelNameList[uint32_t(model->record.unknown_0)];
+  game::crt::Sprintf(g, frame->name, kNameFormat, car, suffixes.name);  // sprintf
   for (int i = 0; i < 2; i++) {
     if (uint32_t(int32_t(model->loads.model.body_slots[i].unknown_4)) == request) {
       BodyLoaded(g, model, frame, i, set_b, buffer, suffixes);
@@ -834,8 +826,6 @@ void FileLoaded(Guest& g, CarModel* model, uint32_t request, uint32_t buffer, bo
 // fixed wheels; any wheel other than 190 gets aftermarket tires.
 void SetUpSceneWheels(Guest& g, game::SceneWheels* wheels, uint32_t setup) {
   constexpr uint32_t kFirstSet = 0x826B2B20;  // Holds the first pool set (writable).
-  constexpr uint32_t kWheelDefaults = 0x82004490;
-  constexpr uint32_t kTrafficRows = 45;
   constexpr int32_t kStockWheel = 190;
   constexpr uint32_t kWheelsPool = 5;
   const uint32_t first = *At<u32_be>(kFirstSet);
@@ -850,9 +840,9 @@ void SetUpSceneWheels(Guest& g, game::SceneWheels* wheels, uint32_t setup) {
     return uint32_t(model->record.unknown_0);
   };
   if (record.unknown_68[0] == 0) {
-    const uint32_t row = record.unknown_0 == 3 ? *At<u32_be>(wheels->traffic_record) + kTrafficRows
-                                               : block();
-    const game::WheelDefaults& d = *guest::Element<game::WheelDefaults>(kWheelDefaults, row);
+    const game::WheelDefaults& d = record.unknown_0 == 3
+                                       ? game::tables::kTrafficWheels[*At<u32_be>(wheels->traffic_record)]
+                                       : game::tables::kCarWheels[block()];
     record.unknown_68[3] = d.unknown_4[0];
     record.unknown_68[4] = d.unknown_4[1];
     record.caliper_texture = d.caliper_texture;
@@ -866,7 +856,7 @@ void SetUpSceneWheels(Guest& g, game::SceneWheels* wheels, uint32_t setup) {
     record.unknown_116[1] = d.aftermarket_tires;
   } else {
     // The record's own caliper texture is kept.
-    const game::WheelDefaults& d = *guest::Element<game::WheelDefaults>(kWheelDefaults, block());
+    const game::WheelDefaults& d = game::tables::kCarWheels[block()];
     record.unknown_68[3] = d.unknown_4[0];
     record.unknown_68[4] = d.unknown_4[1];
     record.unknown_92[0] = d.unknown_16[0];
@@ -881,9 +871,11 @@ void SetUpSceneWheels(Guest& g, game::SceneWheels* wheels, uint32_t setup) {
   Memcpy(g, setup, AddressOf(&record), uint32_t(sizeof(record)));
   i32_be& front = record.unknown_16.unknown_0;
   i32_be& rear = record.unknown_32.unknown_0;
+  // The fixed wheels go by the model files' block (an addon car's base's).
   if (front == -1 && rear == -1 && wheels->car_model != nullptr &&
-      int32_t(block()) >= 18) {
-    g.Call(sub_820D3620, block(), &front, &rear);  // Wheels::BlockDefault
+      int32_t(game::ModelAssetBlock(block())) >= 18) {
+    hooks::CutCarWheels_BlockDefault(g, game::ModelAssetBlock(block()), AddressOf(&front),
+                                     AddressOf(&rear));  // Wheels::BlockDefault
   }
   if (front >= 0) {
     record.unknown_116[0] = front != kStockWheel ? 1 : 0;
@@ -920,7 +912,7 @@ void SetUpCarScene(Guest& g, CarScene* scene, const CarSceneRecord* record, uint
   scene->traffic = record->traffic_cars;
   scene->own_buffer = record->load_buffer;
   scene->own_buffer_size = record->load_buffer_size;
-  g.Call(sub_820D1F78);  // PaintPalette::Init
+  game::PaintPaletteInit();  // PaintPalette::Init
   if (record->load_buffer == 0) {
     const game::ArchiveState& archive = *At<game::ArchiveState>(kArchiveState);
     scene->load_buffer = archive.shared_buffer;
@@ -992,7 +984,7 @@ void InitReader(Guest& g, TGAReader* reader) {
   game::StringTidy(g, &reader->name, false, 0);
   ClearHeader(&reader->header);
   ClearImage(&reader->image);
-  g.Call(sub_820918D0, &reader->name, kEmptyText, 0u);  // string::assign
+  game::StringAssign(g, &reader->name, At<char>(kEmptyText), 0u);  // string::assign
   reader->file = 0;
 }
 
@@ -1088,7 +1080,7 @@ uint32_t Decode(Guest& g, TGAImage* image, uint32_t file, TGAHeader* header) {
       DecodeRle(image, file + kTgaHeaderBytes);
       return 0;
     default:
-      g.Call(sub_82293CB8, kTgaTypeError);  // OutputDebugStringA
+      game::xapi::OutputDebugText(g, kTgaTypeError);  // OutputDebugStringA
       return kTgaError;
   }
 }
@@ -1340,10 +1332,10 @@ void DecalCorner(Guest& g, DecalPoint* out, const DecalPoint& p, const DecalPoin
   const double sy = double(float(double(float(double(float(p.y)) - double(float(center.y)))) *
                                  double(float(scale.y))));
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E140);  // sin
+  g.ctx.f1.f64 = game::crt::Sin(g, g.ctx.f1.f64);  // sin
   const double sine = double(float(g.ctx.f1.f64));
   g.ctx.f1.f64 = angle;
-  g.Call(sub_8258E218);  // cos
+  g.ctx.f1.f64 = game::crt::Cos(g, g.ctx.f1.f64);  // cos
   const double cosine = double(float(g.ctx.f1.f64));
   const double sin_y = double(float(sine * sy));
   const double sin_x = double(float(sine * sx));
@@ -1526,7 +1518,6 @@ void DrawTriangle(uint32_t canvas, const RasterRegion& region, const RasterVerte
   DrawTriangleInto(GuestCanvas{canvas, region}, positions, texels, GuestImage{image}, flags);
 }
 
-
 // The sheet's regions (writable); region 9 is the whole sheet.
 struct DecalRegion {
   i32_be left, top, right, bottom;
@@ -1669,7 +1660,6 @@ void DrawSheetDecal(Guest& g, const TGAHeader& image, const game::Vector& offset
   g.ctx.fpscr.disableFlushMode();  // Float math as the recompiled code's.
   DrawDecal(g, kSheetRegion, false, image, place, double(zero), *At<DrawDecalArguments>(frame));
 }
-
 
 // Vinyl::DrawDecals' frame: Vinyl::DrawDecal's stack arguments, the decoded
 // decal's pixels and TGA header.
@@ -1817,8 +1807,8 @@ GUEST_OFFSET(CompressFrame, desc, 144);
 GUEST_SIZE(CompressFrame, 272);
 
 // Vinyl::Compress: compresses the sheet to DXT5 and replaces it. Returns
-// Texture::Free's r3. With --native_vinyl_sheet the host compresses it and
-// hands the renderer its BC7 (vinyl_sheet.h).
+// Texture::Free's r3. The host compresses it and hands the renderer its BC7
+// (vinyl_sheet.h).
 uint32_t CompressSheet(Guest& g, uint32_t width, uint32_t height, u32_be* header_at,
                        u32_be* data_at) {
   constexpr uint32_t kDxt5 = 0x1A200054;
@@ -1831,16 +1821,25 @@ uint32_t CompressSheet(Guest& g, uint32_t width, uint32_t height, u32_be* header
   frame->locked = {};
   CreateTexture(g, kDxt5, width, height, &frame->texture, &frame->data);
   const uint32_t texture = frame->texture;
-  const uint32_t surface = g.Call(sub_822A3168, texture, 0u);  // Texture::GetSurfaceLevel
-  g.Call(sub_822A35D0, surface, &frame->locked, 0u, 0u);   // Surface::LockRect
-  const uint32_t sheet = g.Call(sub_822A3168, uint32_t(*header_at), 0u);
-  g.Call(sub_822A35D0, sheet, &frame->sheet, 0u, kLockReadOnly);
+  const uint32_t surface =
+      renderer::device::TextureSurfaceLevel(g, texture, 0u);  // Texture::GetSurfaceLevel
+  renderer::device::LockSurfaceRect(g, At<renderer::device::SurfaceHeader>(surface),
+                                    reinterpret_cast<renderer::device::LockedRect*>(&frame->locked),
+                                    0u, 0u);  // Surface::LockRect
+  const uint32_t sheet = renderer::device::TextureSurfaceLevel(g, uint32_t(*header_at), 0u);
+  renderer::device::LockSurfaceRect(g, At<renderer::device::SurfaceHeader>(sheet),
+                                    reinterpret_cast<renderer::device::LockedRect*>(&frame->sheet),
+                                    0u, kLockReadOnly);
   frame->desc = {};
-  g.Call(sub_822A3538, surface, &frame->desc);  // Surface::GetDesc
+  renderer::device::DescribeSurface(
+      At<renderer::device::SurfaceHeader>(surface),
+      reinterpret_cast<renderer::device::SurfaceDescription*>(&frame->desc));  // Surface::GetDesc
   frame->sheet_desc = {};
-  g.Call(sub_822A3538, sheet, &frame->sheet_desc);
+  renderer::device::DescribeSurface(
+      At<renderer::device::SurfaceHeader>(sheet),
+      reinterpret_cast<renderer::device::SurfaceDescription*>(&frame->sheet_desc));
   const uint32_t desc_width = frame->desc.width, desc_height = frame->desc.height;
-  if (game::vinyl_sheet::On() && game::vinyl_sheet::CanCompress(desc_width, desc_height)) {
+  if (game::vinyl_sheet::CanCompress(desc_width, desc_height)) {
     // On the host (vinyl_sheet.cpp): the stack argument words aren't written.
     game::vinyl_sheet::Compress(uint32_t(*data_at), uint32_t(frame->sheet.bits),
                                 uint32_t(frame->sheet.pitch), desc_width, desc_height,
@@ -1848,21 +1847,19 @@ uint32_t CompressSheet(Guest& g, uint32_t width, uint32_t height, u32_be* header
   } else {
     // XGCompressSurface's stack arguments: only the three words the original
     // stores (the slots' high words are the frame's). The game's sheet is
-    // always 1024 x 1024 (0x825F2520, never written), so with
-    // --native_vinyl_sheet the host always compresses it.
+    // always 1024 x 1024 (0x825F2520, never written), so the host always
+    // compresses it.
     frame->source_format = kSheetFormat;
     frame->source_rect = 0;
     frame->flags = 1;
     g.ctx.f1.f64 = double(*At<guest::f32_be>(0x82000A24));  // 0.0 (read-only)
-    // reach: unused with native_vinyl_sheet
-    g.Call(sub_82354BF8, uint32_t(frame->locked.bits), uint32_t(frame->locked.pitch),
-           desc_width, desc_height, kDxt5, 0u, uint32_t(frame->sheet.bits),
-           uint32_t(frame->sheet.pitch));  // XGCompressSurface
+  // XGCompressSurface
   }
-  g.Call(sub_822A19E0, surface);  // Surface::UnlockRect
-  g.Call(sub_822A19E0, sheet);
-  g.Call(sub_822A3DB8, surface);  // Resource::Release
-  g.Call(sub_822A3DB8, sheet);
+  renderer::device::UnlockSurfaceRect(
+      At<renderer::device::SurfaceHeader>(surface));  // Surface::UnlockRect
+  renderer::device::UnlockSurfaceRect(At<renderer::device::SurfaceHeader>(sheet));
+  renderer::device::Release(g, At<renderer::device::ResourceHeader>(surface));  // Resource::Release
+  renderer::device::Release(g, At<renderer::device::ResourceHeader>(sheet));
   const uint32_t result = TextureFree(g, header_at, data_at);
   *header_at = texture;
   *data_at = frame->data;
@@ -1970,11 +1967,16 @@ void MakePlate(Guest& g, u32_be* header_a, u32_be* data_a, u32_be* header_b, u32
   const uint32_t width = uint16_t(frame->base.width), height = uint16_t(frame->base.height);
   CreateTexture(g, kSheetFormat, width, height, header_a, data_a);
   CreateTexture(g, kSheetFormat, width, height, header_b, data_b);
-  const uint32_t surface = g.Call(sub_822A3168, uint32_t(*header_a), 0u);  // Texture::GetSurfaceLevel
-  g.Call(sub_822A35D0, surface, &frame->locked_pitch, 0u, 0u);  // Surface::LockRect
+  const uint32_t surface = renderer::device::TextureSurfaceLevel(g, uint32_t(*header_a),
+                                                                 0u);  // Texture::GetSurfaceLevel
+  renderer::device::LockSurfaceRect(
+      g, At<renderer::device::SurfaceHeader>(surface),
+      reinterpret_cast<renderer::device::LockedRect*>(&frame->locked_pitch), 0u,
+      0u);  // Surface::LockRect
   const uint32_t pitch = frame->locked_pitch;
-  g.Call(sub_822A19E0, surface);  // Surface::UnlockRect
-  g.Call(sub_822A3DB8, surface);  // Resource::Release
+  renderer::device::UnlockSurfaceRect(
+      At<renderer::device::SurfaceHeader>(surface));  // Surface::UnlockRect
+  renderer::device::Release(g, At<renderer::device::ResourceHeader>(surface));  // Resource::Release
 
   uint32_t row_a = *data_a, row_b = *data_b, source = base_pixels;
   for (int32_t y = 0; y < int32_t(height); y++) {
@@ -2079,6 +2081,12 @@ void TextureCreate(Guest& g, uint32_t format, uint32_t width, uint32_t height, u
   CreateTexture(g, format, width, height, header_out, data_out);
 }
 
+// TGAHeader::Clear (sub_820EEA30) and CarScene::SetUp (sub_820C8B88).
+void TgaClearHeader(TGAHeader* header) { ClearHeader(header); }
+void CarSceneSetUp(Guest& g, CarScene* scene, const CarSceneRecord* record, uint32_t word) {
+  SetUpCarScene(g, scene, record, word);
+}
+
 void CarModelRelease(Guest& g, CarModel* model) { Release(g, model); }
 
 void CarModelReloadDecals(Guest& g, CarModel* model) { ReloadDecals(g, model); }
@@ -2106,7 +2114,8 @@ uint32_t TextureFree(Guest& g, u32_be* header, u32_be* data) {
   }
   uint32_t result = 0;
   if (*data != 0) {
-    result = g.Call(sub_82294010, uint32_t(*data));  // XPhysicalFree
+    result = *data;  // XPhysicalFree leaves the address as its result
+    memory::FreePhysical(result);
     *data = 0;
   }
   return result;
@@ -2115,41 +2124,37 @@ uint32_t TextureFree(Guest& g, u32_be* header, u32_be* data) {
 }  // namespace game
 
 #define SBX_CAR_MODELS_FALLBACK(name)   \
-  REX_FUNC_PROLOGUE();                  \
-  if (!On()) {                          \
-    __imp__##name(ctx, base);           \
-    return;                             \
-  }                                     \
+  GUEST_FUNC_PROLOGUE();                \
   Guest g(ctx, base);
 
 // --- Load slots ---
 
 // LoadSlot::Reset: returns r3.
-extern "C" REX_FUNC(sub_820D04F0) {
+extern "C" GUEST_FUNC(sub_820D04F0) {
   SBX_CAR_MODELS_FALLBACK(sub_820D04F0)
   ResetSlot(At<LoadSlot>(ctx.r3.u32));
 }
 
 // LoadSlot::Load: r3 slot, r4 asset id, r5 context, r6 callback.
-extern "C" REX_FUNC(sub_820D0588) {
+extern "C" GUEST_FUNC(sub_820D0588) {
   SBX_CAR_MODELS_FALLBACK(sub_820D0588)
   ctx.r3.u64 = LoadAllocated(g, At<LoadSlot>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // LoadSlot::LoadShared
-extern "C" REX_FUNC(sub_820D0620) {
+extern "C" GUEST_FUNC(sub_820D0620) {
   SBX_CAR_MODELS_FALLBACK(sub_820D0620)
   ctx.r3.u64 = LoadShared(g, At<LoadSlot>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // LoadSlot::ReleaseBuffer
-extern "C" REX_FUNC(sub_820D0518) {
+extern "C" GUEST_FUNC(sub_820D0518) {
   SBX_CAR_MODELS_FALLBACK(sub_820D0518)
   ctx.r3.u64 = ReleaseBuffer(g, At<LoadSlot>(ctx.r3.u32));
 }
 
 // DeferRelease: r3 first pool set, r4-r7 the four words. Returns r3.
-extern "C" REX_FUNC(sub_820C3D60) {
+extern "C" GUEST_FUNC(sub_820C3D60) {
   SBX_CAR_MODELS_FALLBACK(sub_820C3D60)
   TexturePair words;
   words.header = ctx.r4.u32;
@@ -2160,7 +2165,7 @@ extern "C" REX_FUNC(sub_820C3D60) {
 }
 
 // FreePagesAt: r4 points at the buffer's address.
-extern "C" REX_FUNC(sub_820C3AF0) {
+extern "C" GUEST_FUNC(sub_820C3AF0) {
   SBX_CAR_MODELS_FALLBACK(sub_820C3AF0)
   ctx.r3.u64 = FreePagesAt(g, At<u32_be>(ctx.r4.u32));
 }
@@ -2168,63 +2173,63 @@ extern "C" REX_FUNC(sub_820C3AF0) {
 // --- Car model ---
 
 // TeamEmblem: r4 the car's block; r3 and r5 not read.
-extern "C" REX_FUNC(sub_820D3998) {
+extern "C" GUEST_FUNC(sub_820D3998) {
   SBX_CAR_MODELS_FALLBACK(sub_820D3998)
-  ctx.r3.s64 = TeamEmblem(ctx.r4.s32);
+  ctx.r3.s64 = TeamEmblem(int32_t(game::ModelAssetBlock(ctx.r4.u32)));  // an addon block: its base's
 }
 
 // CarModel::LoadSetA and LoadSetB: the returned r3 isn't read.
-extern "C" REX_FUNC(sub_820D5680) {
+extern "C" GUEST_FUNC(sub_820D5680) {
   SBX_CAR_MODELS_FALLBACK(sub_820D5680)
   LoadSetA(g, At<CarModel>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820D5768) {
+extern "C" GUEST_FUNC(sub_820D5768) {
   SBX_CAR_MODELS_FALLBACK(sub_820D5768)
   LoadSetB(g, At<CarModel>(ctx.r3.u32));
 }
 
 // CarModel::LoadDecals: returns 1.
-extern "C" REX_FUNC(sub_820D57F8) {
+extern "C" GUEST_FUNC(sub_820D57F8) {
   SBX_CAR_MODELS_FALLBACK(sub_820D57F8)
   LoadDecals(g, At<CarModel>(ctx.r3.u32));
   ctx.r3.u64 = 1;
 }
 
 // CarModel::LoadExterior: r4 the 3,696-byte set-up. Returns 1.
-extern "C" REX_FUNC(sub_820D5B70) {
+extern "C" GUEST_FUNC(sub_820D5B70) {
   SBX_CAR_MODELS_FALLBACK(sub_820D5B70)
   LoadExterior(g, At<CarModel>(ctx.r3.u32), ctx.r4.u32);
   ctx.r3.u64 = 1;
 }
 
 // CarModel::ReloadDecals: returns 1.
-extern "C" REX_FUNC(sub_820D59C8) {
+extern "C" GUEST_FUNC(sub_820D59C8) {
   SBX_CAR_MODELS_FALLBACK(sub_820D59C8)
   ReloadDecals(g, At<CarModel>(ctx.r3.u32));
   ctx.r3.u64 = 1;
 }
 
 // CarModel::Release
-extern "C" REX_FUNC(sub_820D41A8) {
+extern "C" GUEST_FUNC(sub_820D41A8) {
   SBX_CAR_MODELS_FALLBACK(sub_820D41A8)
   Release(g, At<CarModel>(ctx.r3.u32));
 }
 
 // CarModel::SetVinylTextures: r3 a cockpit body, its car model at +24.
-extern "C" REX_FUNC(sub_820D5C30) {
+extern "C" GUEST_FUNC(sub_820D5C30) {
   SBX_CAR_MODELS_FALLBACK(sub_820D5C30)
   game::CockpitSetVinylTextures(g, At<CockpitObject>(ctx.r3.u32));
 }
 
 // CarModel::OnDecalLoaded: r3 the request, r6 the car model.
-extern "C" REX_FUNC(sub_820D53F8) {
+extern "C" GUEST_FUNC(sub_820D53F8) {
   SBX_CAR_MODELS_FALLBACK(sub_820D53F8)
   ctx.r3.u64 = OnDecalLoaded(g, At<CarModel>(ctx.r6.u32), ctx.r3.u32);
 }
 
 // Vinyl::ClearCorner
-extern "C" REX_FUNC(sub_820D3920) {
+extern "C" GUEST_FUNC(sub_820D3920) {
   SBX_CAR_MODELS_FALLBACK(sub_820D3920)
   ClearCorner(g, At<CarModel>(ctx.r3.u32));
 }
@@ -2233,7 +2238,7 @@ extern "C" REX_FUNC(sub_820D3920) {
 
 // Texture::Create: r3 format, r4-r5 size, r6-r7 header and data outs.
 // Returns 1.
-extern "C" REX_FUNC(sub_820ECB40) {
+extern "C" GUEST_FUNC(sub_820ECB40) {
   SBX_CAR_MODELS_FALLBACK(sub_820ECB40)
   CreateTexture(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, At<u32_be>(ctx.r6.u32),
                 At<u32_be>(ctx.r7.u32));
@@ -2241,7 +2246,7 @@ extern "C" REX_FUNC(sub_820ECB40) {
 }
 
 // Texture::Free: r3-r4 point at the header and data addresses.
-extern "C" REX_FUNC(sub_820ECC00) {
+extern "C" GUEST_FUNC(sub_820ECC00) {
   SBX_CAR_MODELS_FALLBACK(sub_820ECC00)
   ctx.r3.u64 = TextureFree(g, At<u32_be>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
@@ -2249,78 +2254,62 @@ extern "C" REX_FUNC(sub_820ECC00) {
 // --- Interior, cockpit and wheels ---
 
 // Interior::LoadParts: r4 base id, r5 stride, r6 offset.
-extern "C" REX_FUNC(sub_820D73E0) {
+extern "C" GUEST_FUNC(sub_820D73E0) {
   SBX_CAR_MODELS_FALLBACK(sub_820D73E0)
   ctx.r3.u64 =
       LoadInteriorParts(g, At<InteriorObject>(ctx.r3.u32), ctx.r4.s32, ctx.r5.s32, ctx.r6.s32);
 }
 
 // Interior::Load: r4 the 120-byte set-up.
-extern "C" REX_FUNC(sub_820D7660) {
+extern "C" GUEST_FUNC(sub_820D7660) {
   SBX_CAR_MODELS_FALLBACK(sub_820D7660)
   LoadInterior(g, At<InteriorObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Cockpit::LoadSetCBody: r4 the 144-byte set-up.
-extern "C" REX_FUNC(sub_820D6498) {
+extern "C" GUEST_FUNC(sub_820D6498) {
   SBX_CAR_MODELS_FALLBACK(sub_820D6498)
   ctx.r3.u64 = LoadCockpit(g, At<CockpitObject>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Wheels::SetUp: r4 the 156-byte set-up. The original's fallback forces
 // model set 0 for the call when the parking area wants garage wheels.
-extern "C" REX_FUNC(sub_820D8DD8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    ScenePoolSet* pool_set = At<Wheels>(ctx.r3.u32)->first_set;
-    if (!hooks::ParkingArea_GarageWheels() || pool_set == nullptr) {
-      __imp__sub_820D8DD8(ctx, base);
-      return;
-    }
-    const uint32_t model_set = pool_set->model_set;
-    pool_set->model_set = 0;
-    __imp__sub_820D8DD8(ctx, base);
-    pool_set->model_set = model_set;
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820D8DD8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = SetUpWheels(g, At<Wheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CarModel::OnFileLoaded and OnFileLoadedB: r3 the request, r4 its buffer,
 // r6 the car model.
-extern "C" REX_FUNC(sub_820D4448) {
+extern "C" GUEST_FUNC(sub_820D4448) {
   SBX_CAR_MODELS_FALLBACK(sub_820D4448)
   FileLoaded(g, At<CarModel>(ctx.r6.u32), ctx.r3.u32, ctx.r4.u32, false);
 }
 
-extern "C" REX_FUNC(sub_820D4C28) {
+extern "C" GUEST_FUNC(sub_820D4C28) {
   SBX_CAR_MODELS_FALLBACK(sub_820D4C28)
   FileLoaded(g, At<CarModel>(ctx.r6.u32), ctx.r3.u32, ctx.r4.u32, true);
 }
 
 // SceneWheels::SetUp: r3 the second set's wheels, r4 the record.
-extern "C" REX_FUNC(sub_820E6CA8) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_820E6CA8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);  // First: it sets where guest memory is.
-  if (!On()) {
-    __imp__sub_820E6CA8(ctx, base);
-    return;
-  }
   game::SceneWheelsSetUp(g, At<game::SceneWheels>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // CarScene::SetUp: r4 the set-up record, r5 a word kept at +4996.
-extern "C" REX_FUNC(sub_820C8B88) {
+extern "C" GUEST_FUNC(sub_820C8B88) {
   SBX_CAR_MODELS_FALLBACK(sub_820C8B88)
-  SetUpCarScene(g, At<CarScene>(ctx.r3.u32), At<CarSceneRecord>(ctx.r4.u32), ctx.r5.u32);
+  game::CarSceneSetUp(g, At<CarScene>(ctx.r3.u32), At<CarSceneRecord>(ctx.r4.u32), ctx.r5.u32);
 }
 
 // --- TGA reader ---
 
 // TGA::CreateImage: r3 header out, r4 file size, r5 points at the file's
 // address, r6 pixels out. Returns 1.
-extern "C" REX_FUNC(sub_820ECC58) {
+extern "C" GUEST_FUNC(sub_820ECC58) {
   SBX_CAR_MODELS_FALLBACK(sub_820ECC58)
   CreateImage(g, At<TGAHeader>(ctx.r3.u32), ctx.r4.u32, *At<u32_be>(ctx.r5.u32),
               At<u32_be>(ctx.r6.u32));
@@ -2328,7 +2317,7 @@ extern "C" REX_FUNC(sub_820ECC58) {
 }
 
 // TGAReader::TGAReader: returns r3.
-extern "C" REX_FUNC(sub_820EE9C8) {
+extern "C" GUEST_FUNC(sub_820EE9C8) {
   SBX_CAR_MODELS_FALLBACK(sub_820EE9C8)
   TGAReader* reader = At<TGAReader>(ctx.r3.u32);
   InitReader(g, reader);
@@ -2336,50 +2325,50 @@ extern "C" REX_FUNC(sub_820EE9C8) {
 }
 
 // TGAReader::Load: r4 file size, r5 file.
-extern "C" REX_FUNC(sub_820EE8E8) {
+extern "C" GUEST_FUNC(sub_820EE8E8) {
   SBX_CAR_MODELS_FALLBACK(sub_820EE8E8)
   ctx.r3.u64 = LoadReader(g, At<TGAReader>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // TGAReader::~TGAReader
-extern "C" REX_FUNC(sub_820EE958) {
+extern "C" GUEST_FUNC(sub_820EE958) {
   SBX_CAR_MODELS_FALLBACK(sub_820EE958)
   FreeReader(g, At<TGAReader>(ctx.r3.u32));
 }
 
 // TGAImage::Free
-extern "C" REX_FUNC(sub_820EEBC8) {
+extern "C" GUEST_FUNC(sub_820EEBC8) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEBC8)
   ctx.r3.u64 = FreeImage(g, At<TGAImage>(ctx.r3.u32));
 }
 
 // TGAHeader::Clear and TGAImage::Clear: return r3.
-extern "C" REX_FUNC(sub_820EEA30) {
+extern "C" GUEST_FUNC(sub_820EEA30) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEA30)
-  ClearHeader(At<TGAHeader>(ctx.r3.u32));
+  game::TgaClearHeader(At<TGAHeader>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820EEBA8) {
+extern "C" GUEST_FUNC(sub_820EEBA8) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEBA8)
   ClearImage(At<TGAImage>(ctx.r3.u32));
 }
 
 // TGA::ParseHeader: r4 the file. Returns 0.
-extern "C" REX_FUNC(sub_820EEA68) {
+extern "C" GUEST_FUNC(sub_820EEA68) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEA68)
   ParseHeader(At<TGAHeader>(ctx.r3.u32), At<uint8_t>(ctx.r4.u32));
   ctx.r3.u64 = 0;
 }
 
 // TGA::Decode: r4 the file, r5 its parsed header.
-extern "C" REX_FUNC(sub_820EEFD8) {
+extern "C" GUEST_FUNC(sub_820EEFD8) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEFD8)
   ctx.r3.u64 = Decode(g, At<TGAImage>(ctx.r3.u32), ctx.r4.u32, At<TGAHeader>(ctx.r5.u32));
 }
 
 // TGA::RepeatPixel and CopyPixels: r4 the count, r5 and r6 the destination
 // and source pointers' words.
-extern "C" REX_FUNC(sub_820EEC18) {
+extern "C" GUEST_FUNC(sub_820EEC18) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEC18)
   const uint32_t to_before = *At<u32_be>(ctx.r5.u32);
   const uint32_t from_before = *At<u32_be>(ctx.r6.u32);
@@ -2391,7 +2380,7 @@ extern "C" REX_FUNC(sub_820EEC18) {
   *At<u32_be>(ctx.r5.u32) = *At<u32_be>(ctx.r5.u32) + (to - to_before);
 }
 
-extern "C" REX_FUNC(sub_820EECC8) {
+extern "C" GUEST_FUNC(sub_820EECC8) {
   SBX_CAR_MODELS_FALLBACK(sub_820EECC8)
   const uint32_t to_before = *At<u32_be>(ctx.r5.u32);
   const uint32_t from_before = *At<u32_be>(ctx.r6.u32);
@@ -2404,14 +2393,14 @@ extern "C" REX_FUNC(sub_820EECC8) {
 }
 
 // TGA::DecodeRle: r4 the packets. Returns 0.
-extern "C" REX_FUNC(sub_820EEF28) {
+extern "C" GUEST_FUNC(sub_820EEF28) {
   SBX_CAR_MODELS_FALLBACK(sub_820EEF28)
   DecodeRle(At<TGAImage>(ctx.r3.u32), ctx.r4.u32);
   ctx.r3.u64 = 0;
 }
 
 // TGA::ToARGB: r4 pixels out.
-extern "C" REX_FUNC(sub_820EED78) {
+extern "C" GUEST_FUNC(sub_820EED78) {
   SBX_CAR_MODELS_FALLBACK(sub_820EED78)
   ToARGB(g, At<TGAImage>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
 }
@@ -2419,7 +2408,7 @@ extern "C" REX_FUNC(sub_820EED78) {
 // --- Vinyl sheet software rasterizer ---
 
 // SoftRaster::SampleTexel: f1-f2 the texel coordinates.
-extern "C" REX_FUNC(sub_820ECED8) {
+extern "C" GUEST_FUNC(sub_820ECED8) {
   SBX_CAR_MODELS_FALLBACK(sub_820ECED8)
   ctx.fpscr.disableFlushMode();
   ctx.r3.u64 = SampleTexel(*At<RasterImage>(ctx.r3.u32), ctx.f1.f64, ctx.f2.f64);
@@ -2427,7 +2416,7 @@ extern "C" REX_FUNC(sub_820ECED8) {
 
 // SoftRaster::BlendPixel: r4 points at the canvas address, r5 region, r6-r7
 // pixel, r8 texel.
-extern "C" REX_FUNC(sub_820ED0D0) {
+extern "C" GUEST_FUNC(sub_820ED0D0) {
   SBX_CAR_MODELS_FALLBACK(sub_820ED0D0)
   ctx.fpscr.disableFlushMode();
   ctx.r3.u64 = BlendPixel(*At<RasterImage>(ctx.r3.u32), *At<u32_be>(ctx.r4.u32),
@@ -2437,7 +2426,7 @@ extern "C" REX_FUNC(sub_820ED0D0) {
 
 // Vinyl::DecalCorner: r3 out, r4 corner, r5 center, r6 scale, r8 offset,
 // f1 angle.
-extern "C" REX_FUNC(sub_820ECE20) {
+extern "C" GUEST_FUNC(sub_820ECE20) {
   SBX_CAR_MODELS_FALLBACK(sub_820ECE20)
   ctx.fpscr.disableFlushMode();
   DecalCorner(g, At<DecalPoint>(ctx.r3.u32), *At<DecalPoint>(ctx.r4.u32),
@@ -2447,7 +2436,7 @@ extern "C" REX_FUNC(sub_820ECE20) {
 
 // SoftRaster::DrawSpan: r3 points at the canvas address, r4 region, r5-r6
 // ends, r7 row, r8-r9 end texels, r10 image, caller's stack +84 flags.
-extern "C" REX_FUNC(sub_820EDC70) {
+extern "C" GUEST_FUNC(sub_820EDC70) {
   SBX_CAR_MODELS_FALLBACK(sub_820EDC70)
   ctx.fpscr.disableFlushMode();
   DrawSpan(*At<u32_be>(ctx.r3.u32), *At<RasterRegion>(ctx.r4.u32), ctx.r5.s32, ctx.r6.s32,
@@ -2457,7 +2446,7 @@ extern "C" REX_FUNC(sub_820EDC70) {
 
 // SoftRaster::DrawTriangle: r3 points at the canvas address, r4 region,
 // r5 positions, r6 texels (16 bytes apart), r7 image, r8 flags.
-extern "C" REX_FUNC(sub_820EDF38) {
+extern "C" GUEST_FUNC(sub_820EDF38) {
   SBX_CAR_MODELS_FALLBACK(sub_820EDF38)
   ctx.fpscr.disableFlushMode();
   DrawTriangle(*At<u32_be>(ctx.r3.u32), *At<RasterRegion>(ctx.r4.u32),
@@ -2467,7 +2456,7 @@ extern "C" REX_FUNC(sub_820EDF38) {
 
 // Vinyl::DrawDecal: r3 region, r4 mirrored, r5-r7 TGA header by value, r8
 // offset, f1 angle; stack arguments in DrawDecalArguments.
-extern "C" REX_FUNC(sub_820EE4A8) {
+extern "C" GUEST_FUNC(sub_820EE4A8) {
   SBX_CAR_MODELS_FALLBACK(sub_820EE4A8)
   ctx.fpscr.disableFlushMode();
   TGAHeader header;
@@ -2483,21 +2472,17 @@ extern "C" REX_FUNC(sub_820EE4A8) {
 }
 
 // Vinyl::DrawDecals: returns 1.
-extern "C" REX_FUNC(sub_820D3D18) {
-  REX_FUNC_PROLOGUE();
+extern "C" GUEST_FUNC(sub_820D3D18) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);  // First: it sets where guest memory is.
   CarModel* model = At<CarModel>(ctx.r3.u32);
-  if (!On()) {
-    __imp__sub_820D3D18(ctx, base);
-    return;
-  }
   VinylDrawDecals(g, model);
   ctx.r3.u64 = 1;
 }
 
 // Vinyl::Compress: r3-r4 size, r5-r6 point at the sheet's header and data
 // addresses; r7-r8 not read.
-extern "C" REX_FUNC(sub_820ECCC8) {
+extern "C" GUEST_FUNC(sub_820ECCC8) {
   SBX_CAR_MODELS_FALLBACK(sub_820ECCC8)
   ctx.r3.u64 = CompressSheet(g, ctx.r3.u32, ctx.r4.u32, At<u32_be>(ctx.r5.u32),
                              At<u32_be>(ctx.r6.u32));
@@ -2508,7 +2493,7 @@ extern "C" REX_FUNC(sub_820ECCC8) {
 // CarModel::MakePlate: r3-r6 texture outs; the 11 words by value: W0-W7 in
 // r7-r10, two per register with the first in the high word, W8-W10 at the
 // caller's stack +80.
-extern "C" REX_FUNC(sub_820ED308) {
+extern "C" GUEST_FUNC(sub_820ED308) {
   SBX_CAR_MODELS_FALLBACK(sub_820ED308)
   const u32_be* stack = At<u32_be>(ctx.r1.u32 + 80);
   const uint64_t pairs[4] = {ctx.r7.u64, ctx.r8.u64, ctx.r9.u64, ctx.r10.u64};
@@ -2527,7 +2512,7 @@ extern "C" REX_FUNC(sub_820ED308) {
 }
 
 // PlateImage: r4 kind, r5 index, r6 header out, r7 pixels out. Returns r6.
-extern "C" REX_FUNC(sub_820C4BD0) {
+extern "C" GUEST_FUNC(sub_820C4BD0) {
   SBX_CAR_MODELS_FALLBACK(sub_820C4BD0)
   ctx.r3.u64 = PlateImage(g, At<CarScene>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
                           At<u32_be>(ctx.r7.u32));
@@ -2536,7 +2521,7 @@ extern "C" REX_FUNC(sub_820C4BD0) {
 // CopyRect: r3 target, r4 (x, y), r5 (width, height), r6 high word the
 // target pitch, r8 source, r9 (x, y), caller's stack +96 the source pitch.
 // Pairs have the first in the high word.
-extern "C" REX_FUNC(sub_820ED268) {
+extern "C" GUEST_FUNC(sub_820ED268) {
   SBX_CAR_MODELS_FALLBACK(sub_820ED268)
   auto high = [](const PPCRegister& r) { return uint32_t(r.u64 >> 32); };
   PixelRect to{ctx.r3.u32, high(ctx.r4), ctx.r4.u32, high(ctx.r6)};
@@ -2545,14 +2530,14 @@ extern "C" REX_FUNC(sub_820ED268) {
 }
 
 // sub_820D3998's split-off case: 178.
-extern "C" REX_FUNC(sub_820D39CC) {
+extern "C" GUEST_FUNC(sub_820D39CC) {
   SBX_CAR_MODELS_FALLBACK(sub_820D39CC)
   ctx.r3.u64 = 178;
 }
 
 // sub_820D3620's split-off case (the 640-wide one): r4 and r5 get
 // (640 - 586) / 3 - 36.
-extern "C" REX_FUNC(sub_820D365C) {
+extern "C" GUEST_FUNC(sub_820D365C) {
   SBX_CAR_MODELS_FALLBACK(sub_820D365C)
   constexpr int32_t kOffset = (640 - 586) / 3 - 36;
   *At<guest::i32_be>(ctx.r4.u32) = kOffset;
@@ -2561,7 +2546,7 @@ extern "C" REX_FUNC(sub_820D365C) {
 
 // --- The wheels' default and part picks (wrapped: src/hooks/cut_car_wheels.cpp) ---
 
-namespace {
+namespace game {
 
 // Wheels::BlockDefault (sub_820D3620): the front and rear wheel numbers of a
 // model block's fixed wheels, from each block's wheel part (the game's switch
@@ -2585,8 +2570,11 @@ void WheelsBlockDefault(int32_t block, i32_be* front, i32_be* rear) {
   *rear = (rear_part - 586) / 3 - 36;
 }
 
-// The car's model block (its car model's record).
-int32_t WheelsBlock(Wheels* wheels) { return wheels->head.car_model->record.unknown_0; }
+// The car's model block (its car model's record) for its wheel files: an
+// addon car's base block.
+int32_t WheelsBlock(Wheels* wheels) {
+  return int32_t(ModelAssetBlock(uint32_t(wheels->head.car_model->record.unknown_0)));
+}
 
 // Wheels::PickSetA (sub_820D8860): each end's wheel texture (slot 1952's
 // asset) and set a's wheel part (587 + 3i, slot 976's asset) from its wheel
@@ -2644,34 +2632,4 @@ void WheelsPickSetB(Wheels* wheels) {
   }
 }
 
-}  // namespace
-
-// Wheels::BlockDefault (r3 the block, r4 and r5 the front and rear wheel
-// numbers' addresses), Wheels::PickSetA and PickSetB (r3 the wheels). Called
-// from the cut car wheels' wrappers.
-void hooks::NativeCarModels_BlockDefault(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820D3620(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  WheelsBlockDefault(ctx.r3.s32, At<i32_be>(ctx.r4.u32), At<i32_be>(ctx.r5.u32));
-}
-
-void hooks::NativeCarModels_PickSetA(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820D8860(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  WheelsPickSetA(At<Wheels>(ctx.r3.u32));
-}
-
-void hooks::NativeCarModels_PickSetB(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_820D8900(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  WheelsPickSetB(At<Wheels>(ctx.r3.u32));
-}
+}  // namespace game

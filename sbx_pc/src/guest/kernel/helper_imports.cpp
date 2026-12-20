@@ -1,4 +1,4 @@
-// More of SBX's kernel helpers (--sbx_kernel_helpers): the word compare and
+// More of SBX's kernel helpers: the word compare and
 // fill, the raised exceptions, the debugger break, the fatal stops, the
 // return to the dashboard, the video mode and the console's language. Each gives what ReXGlue's
 // kernel gives for the same input, except where ReXGlue's would break into a
@@ -22,10 +22,6 @@ SBX_SETTING_DECLARE(int32_t, user_language);  // helpers.cpp
 
 namespace guest::kernel {
 
-namespace {
-
-// RtlCompareMemoryUlong: how many of the words at `source` are `pattern`;
-// 0 when the address or the length isn't whole words.
 uint32_t CompareMemoryWords(uint32_t source, uint32_t length, uint32_t pattern) {
   if (source % 4 != 0 || length % 4 != 0) {
     return 0;
@@ -39,12 +35,13 @@ uint32_t CompareMemoryWords(uint32_t source, uint32_t length, uint32_t pattern) 
   return matches;
 }
 
-// RtlFillMemoryUlong: `pattern` into each whole word of the range.
 void FillMemoryWords(uint32_t destination, uint32_t length, uint32_t pattern) {
   for (uint32_t i = 0; i < length / 4; ++i) {
     *At<u32_be>(destination + 4 * i) = pattern;
   }
 }
+
+namespace {
 
 // What SetThreadName raises (its parameters).
 struct ThreadNameInfo {
@@ -70,9 +67,8 @@ std::string GuestText(uint32_t address, size_t limit = 128) {
   return text;
 }
 
-// RtlRaiseException: a thread's name is noted and the call returns, as the
-// console's kernel does with no debugger; a C++ throw or any other exception
-// has nobody to catch it here: logged, and the game stops.
+}  // namespace
+
 void RaiseException(uint32_t record_address, uint32_t caller) {
   const game::ExceptionRecord* record = At<game::ExceptionRecord>(record_address);
   switch (uint32_t(record->code)) {
@@ -83,7 +79,7 @@ void RaiseException(uint32_t record_address, uint32_t caller) {
       return;
     }
     case kCppException:
-      // (Its type is logged by _CxxThrowException with --native_c_runtime_exit.)
+      // (_CxxThrowException logs its type.)
       SBX_LOG_ERROR("kernel: a C++ exception (object 0x{:08X}, throw information 0x{:08X}) "
                     "thrown from 0x{:08X} has no handler; the game can't go on",
                     uint32_t(record->parameters[1]), uint32_t(record->parameters[2]), caller);
@@ -97,44 +93,25 @@ void RaiseException(uint32_t record_address, uint32_t caller) {
   std::abort();
 }
 
-// --- The imports: arguments from the guest registers, answers in r3 ---
-
-void AnswerCompareMemoryUlong(PPCContext& ctx, uint8_t*) {
-  ctx.r3.u64 = CompareMemoryWords(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
-}
-void AnswerFillMemoryUlong(PPCContext& ctx, uint8_t*) {
-  FillMemoryWords(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
-}
-void AnswerRaiseException(PPCContext& ctx, uint8_t*) {
-  RaiseException(ctx.r3.u32, uint32_t(ctx.lr));
-}
-void AnswerDbgBreakPoint(PPCContext& ctx, uint8_t*) {
+void BreakIntoDebugger(uint32_t caller) {
   SBX_LOG_ERROR("kernel: DbgBreakPoint from 0x{:08X} (a debugger break); the game can't go on",
-                uint32_t(ctx.lr));
+                caller);
   std::abort();
 }
-void AnswerBugCheckEx(PPCContext& ctx, uint8_t*) {
+
+void BugCheck(uint32_t code, uint32_t parameter1, uint32_t parameter2, uint32_t parameter3,
+              uint32_t parameter4, uint32_t caller) {
   SBX_LOG_ERROR("kernel: *** STOP 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}) from "
                 "0x{:08X}; the game can't go on",
-                ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, uint32_t(ctx.lr));
+                code, parameter1, parameter2, parameter3, parameter4, caller);
   std::abort();
 }
-void AnswerBugCheck(PPCContext& ctx, uint8_t*) {
-  SBX_LOG_ERROR("kernel: *** STOP 0x{:08X} (0x00000000, 0x00000000, 0x00000000, 0x00000000) "
-                "from 0x{:08X}; the game can't go on",
-                ctx.r3.u32, uint32_t(ctx.lr));
-  std::abort();
-}
-// HalReturnToFirmware: the game asks to go back to the dashboard; the
-// process ends, as ReXGlue's does.
-void AnswerReturnToFirmware(PPCContext& ctx, uint8_t*) {
+
+void ReturnToFirmware(uint32_t routine, uint32_t caller) {
   SBX_LOG_ERROR("kernel: the game asked to go back to the dashboard (routine {}) from 0x{:08X}",
-                ctx.r3.u32, uint32_t(ctx.lr));
+                routine, caller);
   std::exit(0);
 }
-void AnswerGetVideoMode(PPCContext& ctx, uint8_t*) { WriteVideoMode(ctx.r3.u32); }
-
-}  // namespace
 
 void WriteVideoMode(uint32_t mode_address) {
   VideoMode* mode = At<VideoMode>(mode_address);
@@ -152,7 +129,7 @@ void WriteVideoMode(uint32_t mode_address) {
 
 // XGetLanguage: the console language of SBX's language setting (its
 // ADDON.xml code), else user_language (1 English).
-void AnswerGetLanguage(PPCContext& ctx, uint8_t*) {
+uint32_t ConsoleLanguage() {
   struct Code {
     const char* code;
     uint32_t language;
@@ -170,19 +147,7 @@ void AnswerGetLanguage(PPCContext& ctx, uint8_t*) {
       language = code.language;
     }
   }
-  ctx.r3.u64 = language;
+  return language;
 }
 
 }  // namespace guest::kernel
-
-using guest::kernel::Group;
-
-SBX_KERNEL_IMPORT(RtlCompareMemoryUlong, Group::kHelpers, guest::kernel::AnswerCompareMemoryUlong)
-SBX_KERNEL_IMPORT(RtlFillMemoryUlong, Group::kHelpers, guest::kernel::AnswerFillMemoryUlong)
-SBX_KERNEL_IMPORT(RtlRaiseException, Group::kHelpers, guest::kernel::AnswerRaiseException)
-SBX_KERNEL_IMPORT(DbgBreakPoint, Group::kHelpers, guest::kernel::AnswerDbgBreakPoint)
-SBX_KERNEL_IMPORT(KeBugCheckEx, Group::kHelpers, guest::kernel::AnswerBugCheckEx)
-SBX_KERNEL_IMPORT(KeBugCheck, Group::kHelpers, guest::kernel::AnswerBugCheck)
-SBX_KERNEL_IMPORT(HalReturnToFirmware, Group::kHelpers, guest::kernel::AnswerReturnToFirmware)
-SBX_KERNEL_IMPORT(XGetVideoMode, Group::kHelpers, guest::kernel::AnswerGetVideoMode)
-SBX_KERNEL_IMPORT(XGetLanguage, Group::kHelpers, guest::kernel::AnswerGetLanguage)

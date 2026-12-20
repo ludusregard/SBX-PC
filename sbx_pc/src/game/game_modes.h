@@ -247,6 +247,8 @@ GUEST_SIZE(MessageDispatcher, 812);
 
 // Arguments 0.
 void QueueMessage(MessageDispatcher* dispatcher, uint32_t message);
+// GameMessages::Dispatch (sub_82106478), from subtick's wrapper.
+void GameMessagesDispatch(guest::Guest& g, MessageDispatcher* dispatcher);
 
 // Added after the others.
 void AddMessageHandler(MessageDispatcher* dispatcher, StateTable* machine);
@@ -317,6 +319,8 @@ struct Modes {
 GUEST_SIZE(Modes, 8);
 
 void ConstructModes(Modes* modes, uint32_t owner);
+// Modes::Tick (sub_82107A38), from subtick's wrapper: `layer` the frame layer.
+void ModesTick(guest::Guest& g, Modes* modes, uint32_t layer);
 // Mode::NextModeThunk on the mode.
 void SetNextModeDelegate(Mode* mode);
 
@@ -511,6 +515,10 @@ struct Block1104 {
   uint8_t unknown_1092[12];
 };
 GUEST_SIZE(Block1104, 1104);
+// The zones' set-up for the followed vehicle (sub_82290970) and their tick
+// (sub_82290E38, flush-to-zero off first), race_mode_zones.cpp.
+void RaceModeZonesSetUp(guest::Guest& g, Block1104* zones, uint32_t vehicle);
+void RaceModeZonesTick(guest::Guest& g, Block1104* zones);
 GUEST_OFFSET(Block1104, unknown_1072, 1072);
 
 // The cockpit camera (mode 1).
@@ -524,6 +532,8 @@ GUEST_SIZE(CockpitCameraObject, 1120);
 // Member56896::Member56896 (sub_82106BC8)
 void ConstructScriptedCamera(Member56896* camera);
 void Buffer28Reset(guest::Guest& g, Buffer28* buffer);
+// Buffer28::Free (sub_821506B8): its block freed.
+void Buffer28Free(guest::Guest& g, Buffer28* buffer);
 void ScriptedNextCamera(game::Member56896* scripted);
 void ScriptedPreviousCamera(game::Member56896* scripted);
 void TvCameraTrack(guest::Guest& g, game::Member13360* tv, uint32_t place);
@@ -762,5 +772,16 @@ struct BootMode {
   BootMachine machine;
 };
 GUEST_SIZE(BootMode, 10460);
+
+// Boot::WaitForMovie (sub_82107D80; boot_mode.cpp), from title_screen.cpp's
+// wrapper.
+void BootWaitForMovie(guest::Guest& g, BootMachine* machine, MessageDispatcher* dispatcher);
+
+// StateTable::Handle (sub_82106410): moves the table to the message's next
+// state, if its entry has one; the entry back.
+Handler* StateTableHandleMessage(StateTable* machine, const Message* message);
+// Bgm::Load (sub_82106540), from custom music's wrapper: the sound manager's
+// answer back.
+uint32_t BgmLoadBanks(guest::Guest& g, uint32_t kind, uint32_t name, uint32_t flag);
 
 }  // namespace game

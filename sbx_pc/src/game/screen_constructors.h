@@ -391,4 +391,27 @@ GUEST_OFFSET(Type7Screens, unknown_71280, 71280);
 void ConstructPairedNodeTable(PairedNodeTable* table, uint32_t vtable);
 void ConstructPanelGroupBase(PanelGroup* group);
 
+// The screens' and panels' constructors (their guest addresses' adapters call
+// these; the originals return the object).
+struct ColorListScreen;
+struct PanelScreen;
+struct Type6ListScreen;
+void ConstructPanelCBase(PanelC* panel);                                // sub_8224B148
+void ConstructPanelDBase(PanelD* panel);                                // sub_8224A9F0
+void ConstructPanelEBase(PanelE* panel);                                // sub_8224C958
+void ConstructPanelFBase(PanelF* panel);                                // sub_8224D468
+void ConstructPanelSetBase(PanelSet* set);                              // sub_82248770
+void ConstructListPartBase(ListPart* part);                             // sub_8224FD70
+void ConstructListPartInnerBase(ListPartInner* inner);                  // sub_8224FF58
+void ConstructMachineScreen(guest::Guest& g, MachineScreen* screen);    // sub_8224A9A8
+void ConstructNodeListScreen(guest::Guest& g, NodeListScreen* screen);  // sub_822549B0
+void ConstructType6Screens(guest::Guest& g, Type6Screens* screens);     // sub_82234B50
+void ConstructType7Screens(guest::Guest& g, Type7Screens* screens);     // sub_822446C8
+// These return what the originals leave in r3.
+uint32_t ConstructType6PanelScreen(guest::Guest& g, PanelScreen* screen);     // sub_8222E480
+uint32_t ConstructType7PanelScreen(guest::Guest& g, PanelScreen* screen);     // sub_8223DF38
+uint32_t ConstructType6ListScreen(guest::Guest& g, Type6ListScreen* screen);  // sub_82230D80
+uint32_t ConstructType7ListScreen(guest::Guest& g, ColorListScreen* screen);  // sub_82240758
+uint32_t ConstructColorListScreen(guest::Guest& g, ColorListScreen* screen);  // sub_82252A70
+
 }  // namespace game

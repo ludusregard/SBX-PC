@@ -5,6 +5,7 @@
 
 #include "base/float_convert.h"
 #include "base/integer_ops.h"
+#include "renderer/buffers.h"
 #include "renderer/device_link.h"
 #include "renderer/device_object.h"
 #include "renderer/device_resources.h"
@@ -16,8 +17,6 @@
 #include <cmath>
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_device);   // game/render_commands.cpp
-SBX_SETTING_DECLARE(bool, device_compare);  // renderer/device.cpp
 
 
 namespace renderer::device {
@@ -999,7 +998,7 @@ void ApplyShaderFetchConstants(Guest& g, DeviceObject& d, uint32_t info,
     if (count == 0) {
       break;
     }
-    g.Call(sub_8258CB90, to, at, count * 4);  // memcpy
+    renderer::Memcpy(g, to, at, count * 4);  // memcpy
     at += count * 4;
   }
   while (at < end) {
@@ -1054,50 +1053,27 @@ uint64_t ConstantGroups(uint32_t first, uint32_t count) {
   return ShiftRight64(ShiftRightSigned64(kTopBit, last_group - first_group), first_group);
 }
 
-// The library answers with --native_device off and, under the device's
-// compare, with --device_compare.
-bool LibraryAnswers() { return !SBX_GET(native_device) || SBX_GET(device_compare); }
 
 }  // namespace
 
 // --- The calls ---
-//
-// With --native_device off or --device_compare on, each goes to the
-// library's entry point (state_hooks.cpp), which runs the library's code
-// (and with the compare tells the device).
 
 void SetRenderState(Guest& g, uint32_t device, uint32_t state, uint32_t value) {
-  if (LibraryAnswers()) {
-    // The device's setter table (the library's, filled at start-up).
-    g.CallAddress(Object(device).render_state_setters[state / 4], device, value);
-    return;
-  }
   WriteRenderState(g, Object(device), state, value);
   device::SetRenderState(state, value);
 }
 
 void SetSamplerState(Guest& g, uint32_t device, uint32_t sampler, uint32_t state,
                      uint32_t value) {
-  if (LibraryAnswers()) {
-    g.CallAddress(Object(device).sampler_state_setters[state / 4], device, sampler, value);
-    return;
-  }
   WriteSamplerState(g, Object(device), sampler, state, value);
   device::SetSamplerState(g.base, sampler, state, value);
 }
 
 uint32_t ViewportEnable(Guest& g, uint32_t device) {
-  if (LibraryAnswers()) {
-    return g.Call(sub_8229FAE0, device);
-  }
   return Object(device).Register(kViewportTransform) & 1;
 }
 
 void SetBlendControl(Guest& g, uint32_t device, uint32_t target, uint32_t value) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A1210, device, target, value);
-    return;
-  }
   DeviceObject& d = Object(device);
   const uint32_t reg = target == 0 ? kBlendControl0 : kBlendControl1 + target - 1;
   d.Register(reg) = value;
@@ -1107,37 +1083,21 @@ void SetBlendControl(Guest& g, uint32_t device, uint32_t target, uint32_t value)
 }
 
 void SetTexture(Guest& g, uint32_t device, uint32_t sampler, uint32_t texture) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A35F0, device, sampler, texture);
-    return;
-  }
   WriteTexture(g, device, sampler, texture);
   device::SetTexture(g.base, sampler, texture);
 }
 
 void SetVertexShader(Guest& g, uint32_t device, uint32_t shader) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A5F00, device, shader);
-    return;
-  }
   WriteVertexShader(g, device, shader);
   device::SetVertexShader(shader);
 }
 
 void SetPixelShader(Guest& g, uint32_t device, uint32_t shader) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A5BB8, device, shader);
-    return;
-  }
   WritePixelShader(g, device, shader);
   device::SetPixelShader(shader);
 }
 
 void SetVertexDeclaration(Guest& g, uint32_t device, uint32_t declaration) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A5F08, device, declaration);
-    return;
-  }
   DeviceObject& d = Object(device);
   d.vertex_declaration = declaration;
   MarkOther(d, other_state::kVertexShader | other_state::kVertexFetch);
@@ -1146,10 +1106,6 @@ void SetVertexDeclaration(Guest& g, uint32_t device, uint32_t declaration) {
 
 void SetStreamSource(Guest& g, uint32_t device, uint32_t stream, uint32_t buffer,
                      uint32_t offset, uint32_t stride) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A0DE8, device, stream, buffer, offset, stride);
-    return;
-  }
   DeviceObject& d = Object(device);
   if (buffer != 0) {
     MarkOther(d, other_state::kVertexFetch);
@@ -1163,10 +1119,6 @@ void SetStreamSource(Guest& g, uint32_t device, uint32_t stream, uint32_t buffer
 }
 
 void SetIndices(Guest& g, uint32_t device, uint32_t index_buffer) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A0F10, device, index_buffer);
-    return;
-  }
   DeviceObject& d = Object(device);
   LetGo(g, device, d.index_buffer);
   d.index_buffer = index_buffer;
@@ -1176,10 +1128,6 @@ void SetIndices(Guest& g, uint32_t device, uint32_t index_buffer) {
 void SetFloatConstants(Guest& g, uint32_t device, Stage stage, uint32_t first, uint32_t data,
                        uint32_t count) {
   const uint32_t s = uint32_t(stage);
-  if (LibraryAnswers()) {
-    g.Call(s == 0 ? sub_822A5728 : sub_822A5870, device, first, data, count);
-    return;
-  }
   DeviceObject& d = Object(device);
   std::memcpy(&d.float_constants[s][first][0], At<uint8_t>(data), size_t(count) * 16);
   (s == 0 ? d.vertex_constants_dirty : d.pixel_constants_dirty) |= ConstantGroups(first, count);
@@ -1189,10 +1137,6 @@ void SetFloatConstants(Guest& g, uint32_t device, Stage stage, uint32_t first, u
 void SetIntConstants(Guest& g, uint32_t device, Stage stage, uint32_t first, uint32_t data,
                      uint32_t count) {
   const uint32_t s = uint32_t(stage);
-  if (LibraryAnswers()) {
-    g.Call(s == 0 ? sub_822A5A68 : sub_822A5AB8, device, first, data, count);
-    return;
-  }
   DeviceObject& d = Object(device);
   // x, y and z a byte each (their low bytes), x lowest.
   u32_be* to = &d.loop_constants[s][first];
@@ -1209,10 +1153,6 @@ void SetIntConstants(Guest& g, uint32_t device, Stage stage, uint32_t first, uin
 void SetBoolConstants(Guest& g, uint32_t device, Stage stage, uint32_t first, uint32_t data,
                       uint32_t count) {
   const uint32_t s = uint32_t(stage);
-  if (LibraryAnswers()) {
-    g.Call(s == 0 ? sub_822A59B8 : sub_822A5A10, device, first, data, count);
-    return;
-  }
   DeviceObject& d = Object(device);
   u32_be* words = &d.bool_constants[s][0];
   uint32_t at = data, index = first, left = count;
@@ -1228,30 +1168,18 @@ void SetBoolConstants(Guest& g, uint32_t device, Stage stage, uint32_t first, ui
 }
 
 void SetRenderTarget(Guest& g, uint32_t device, uint32_t index, uint32_t surface) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A1928, device, index, surface);
-    return;
-  }
   g.ctx.fpscr.disableFlushMode();
   WriteRenderTarget(Object(device), index, surface);
   device::SetRenderTarget(index, surface);
 }
 
 void SetDepthStencil(Guest& g, uint32_t device, uint32_t surface) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A1710, device, surface);
-    return;
-  }
   g.ctx.fpscr.disableFlushMode();
   WriteDepthStencil(Object(device), surface);
   device::SetDepthStencil(surface);
 }
 
 void SetViewport(Guest& g, uint32_t device, uint32_t viewport) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A0B78, device, viewport);
-    return;
-  }
   const DeviceViewport* given = At<DeviceViewport>(viewport);
   g.ctx.fpscr.disableFlushMode();
   WriteViewport(Object(device), *given);
@@ -1260,18 +1188,11 @@ void SetViewport(Guest& g, uint32_t device, uint32_t viewport) {
 }
 
 void GetViewport(Guest& g, uint32_t device, uint32_t out) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A0DD0, device, out);
-    return;
-  }
-  g.Call(sub_8258CB90, out, guest::AddressOf(&Object(device).viewport),
+  renderer::Memcpy(g, out, guest::AddressOf(&Object(device).viewport),
          uint32_t(sizeof(DeviceViewport)));  // memcpy
 }
 
 uint32_t GetRenderTarget(Guest& g, uint32_t device, uint32_t index) {
-  if (LibraryAnswers()) {
-    return g.Call(sub_822A0FA0, device, index);
-  }
   const uint32_t surface = Object(device).render_targets[index];
   if (surface != 0) {
     AddRef(At<ResourceHeader>(surface));
@@ -1280,9 +1201,6 @@ uint32_t GetRenderTarget(Guest& g, uint32_t device, uint32_t index) {
 }
 
 uint32_t GetDepthStencil(Guest& g, uint32_t device) {
-  if (LibraryAnswers()) {
-    return g.Call(sub_822A0FE8, device);
-  }
   const uint32_t surface = Object(device).depth_stencil;
   if (surface != 0) {
     AddRef(At<ResourceHeader>(surface));
@@ -1295,10 +1213,6 @@ void SetScissorEnable(Guest& g, uint32_t device, uint32_t enable) {
 }
 
 void SetScissorRect(Guest& g, uint32_t device, uint32_t rect) {
-  if (LibraryAnswers()) {
-    g.Call(sub_822A0AB0, device, rect);
-    return;
-  }
   const DeviceRect* given = At<DeviceRect>(rect);
   WriteScissor(Object(device), *given);
   device::SetScissorRect({given->left, given->top, given->right, given->bottom});

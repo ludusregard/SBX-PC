@@ -1,5 +1,5 @@
-// The graphics library's present path, answered by renderer::device
-// (--native_device): the shader register split and the state reset the
+// The graphics library's present path, answered by renderer::device:
+// the shader register split and the state reset the
 // present makes (SetShaderGprAllocation), and the wait for the present
 // interval (its GPU wait and interrupt, and the interrupt's callback that
 // tells the GPU when the display reaches the present's line).

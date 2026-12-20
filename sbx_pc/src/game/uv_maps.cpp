@@ -1,4 +1,4 @@
-// The screen object's ring point trees (--native_screen_objects): the game's
+// The screen object's ring point trees: the game's
 // std::map<double, std::map<double, (u, v)>>, UvMap and its UvColumns, as red-black
 // trees over the same nodes on the game's heap (types in screen_objects.h).
 // operator new and delete are still recompiled.
@@ -7,6 +7,7 @@
 // that overflows) build and raise an exception, then carry on as the game does.
 // The checked iterators' traps only log and are not kept.
 
+#include "game/memory.h"
 #include "game/screen_objects.h"
 
 #include "base/settings.h"
@@ -14,7 +15,6 @@
 
 #include <type_traits>
 
-SBX_SETTING_DECLARE(bool, native_screen_objects);
 
 namespace {
 
@@ -32,10 +32,10 @@ using game::UvPoint;
 using guest::At;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_screen_objects); }
-
-void* OperatorNew(Guest& g, uint32_t bytes) { return At<void>(g.Call(sub_8258C000, bytes)); }
-void OperatorDelete(Guest& g, void* block) { g.Call(sub_8258C868, block); }
+void* OperatorNew(Guest& g, uint32_t bytes) {
+  return At<void>(game::memory::OperatorNew(g, bytes));
+}
+void OperatorDelete(Guest& g, void* block) { game::memory::OperatorDelete(g, block); }
 
 // --- Moving through a tree ---
 
@@ -641,85 +641,81 @@ uint32_t AnswerErase(Guest& g, UvIterator<Tree>* result, Tree* tree, uint64_t fi
 }  // namespace
 
 #define SBX_UV_MAPS_FALLBACK(address) \
-  REX_FUNC_PROLOGUE();                \
-  if (!On()) {                        \
-    __imp__##address(ctx, base);      \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   Guest g(ctx, base);
 
 // UvColumn::LowerBoundNode and UvMap::LowerBoundNode: r3 the tree, r4 the
 // key's address. Returns the node.
-extern "C" REX_FUNC(sub_8212E528) {
+extern "C" GUEST_FUNC(sub_8212E528) {
   SBX_UV_MAPS_FALLBACK(sub_8212E528)
   ctx.r3.u64 = guest::AddressOf(LowerBound(At<UvColumn>(ctx.r3.u32), *At<Key>(ctx.r4.u32)));
 }
-extern "C" REX_FUNC(sub_8212E658) {
+extern "C" GUEST_FUNC(sub_8212E658) {
   SBX_UV_MAPS_FALLBACK(sub_8212E658)
   ctx.r3.u64 = guest::AddressOf(LowerBound(At<UvMap>(ctx.r3.u32), *At<Key>(ctx.r4.u32)));
 }
 
 // RotateLeft and RotateRight: r3 the tree, r4 the node.
-extern "C" REX_FUNC(sub_8212E580) {
+extern "C" GUEST_FUNC(sub_8212E580) {
   SBX_UV_MAPS_FALLBACK(sub_8212E580)
   RotateLeft(At<UvColumn>(ctx.r3.u32), At<UvColumnNode>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_8212E5E8) {
+extern "C" GUEST_FUNC(sub_8212E5E8) {
   SBX_UV_MAPS_FALLBACK(sub_8212E5E8)
   RotateRight(At<UvColumn>(ctx.r3.u32), At<UvColumnNode>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_8212E6B0) {
+extern "C" GUEST_FUNC(sub_8212E6B0) {
   SBX_UV_MAPS_FALLBACK(sub_8212E6B0)
   RotateLeft(At<UvMap>(ctx.r3.u32), At<UvMapNode>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_8212E718) {
+extern "C" GUEST_FUNC(sub_8212E718) {
   SBX_UV_MAPS_FALLBACK(sub_8212E718)
   RotateRight(At<UvMap>(ctx.r3.u32), At<UvMapNode>(ctx.r4.u32));
 }
 
 // UvColumn::Decrement, UvMap::Decrement, UvMap::Increment, UvColumn::Increment:
 // r3 the iterator.
-extern "C" REX_FUNC(sub_8212DC20) {
+extern "C" GUEST_FUNC(sub_8212DC20) {
   SBX_UV_MAPS_FALLBACK(sub_8212DC20)
   Step(At<UvIterator<UvColumn>>(ctx.r3.u32), false);
 }
-extern "C" REX_FUNC(sub_8212E788) {
+extern "C" GUEST_FUNC(sub_8212E788) {
   SBX_UV_MAPS_FALLBACK(sub_8212E788)
   Step(At<UvIterator<UvMap>>(ctx.r3.u32), false);
 }
-extern "C" REX_FUNC(sub_8212DCD0) {
+extern "C" GUEST_FUNC(sub_8212DCD0) {
   SBX_UV_MAPS_FALLBACK(sub_8212DCD0)
   Step(At<UvIterator<UvMap>>(ctx.r3.u32), true);
 }
-extern "C" REX_FUNC(sub_8212DD58) {
+extern "C" GUEST_FUNC(sub_8212DD58) {
   SBX_UV_MAPS_FALLBACK(sub_8212DD58)
   Step(At<UvIterator<UvColumn>>(ctx.r3.u32), true);
 }
 
 // UvColumn::AllocateNodes and UvMap::AllocateNodes: r3 the count. Returns the
 // block.
-extern "C" REX_FUNC(sub_8212E838) {
+extern "C" GUEST_FUNC(sub_8212E838) {
   SBX_UV_MAPS_FALLBACK(sub_8212E838)
   ctx.r3.u64 = game::AllocateArray(g, ctx.r3.u32, uint32_t(sizeof(UvColumnNode)));
 }
-extern "C" REX_FUNC(sub_8212E8B0) {
+extern "C" GUEST_FUNC(sub_8212E8B0) {
   SBX_UV_MAPS_FALLBACK(sub_8212E8B0)
   ctx.r3.u64 = game::AllocateArray(g, ctx.r3.u32, uint32_t(sizeof(UvMapNode)));
 }
 
 // UvColumn::EraseSubtree and UvMap::EraseSubtree: r3 the tree, r4 the node.
-extern "C" REX_FUNC(sub_8212E9B0) {
+extern "C" GUEST_FUNC(sub_8212E9B0) {
   SBX_UV_MAPS_FALLBACK(sub_8212E9B0)
   EraseSubtree(g, At<UvColumn>(ctx.r3.u32), At<UvColumnNode>(ctx.r4.u32));
 }
-extern "C" REX_FUNC(sub_82131310) {
+extern "C" GUEST_FUNC(sub_82131310) {
   SBX_UV_MAPS_FALLBACK(sub_82131310)
   EraseSubtree(g, At<UvMap>(ctx.r3.u32), At<UvMapNode>(ctx.r4.u32));
 }
 
 // UvColumn::NewNode: r3 the tree, r4 left, r5 parent, r6 right, r7 the value's
 // address, r8 the color. Returns the node.
-extern "C" REX_FUNC(sub_8212EA10) {
+extern "C" GUEST_FUNC(sub_8212EA10) {
   SBX_UV_MAPS_FALLBACK(sub_8212EA10)
   ctx.r3.u64 = guest::AddressOf(NewColumnNode(
       g, At<UvColumnNode>(ctx.r4.u32), At<UvColumnNode>(ctx.r5.u32), At<UvColumnNode>(ctx.r6.u32),
@@ -728,7 +724,7 @@ extern "C" REX_FUNC(sub_8212EA10) {
 
 // UvMap::ConstructNode: r3 the node, r4 left, r5 parent, r6 right, r7 the
 // value's address, r8 the color. Returns the node.
-extern "C" REX_FUNC(sub_82130B40) {
+extern "C" GUEST_FUNC(sub_82130B40) {
   SBX_UV_MAPS_FALLBACK(sub_82130B40)
   UvMapNode* node = At<UvMapNode>(ctx.r3.u32);
   ConstructMapNode(g, node, At<UvMapNode>(ctx.r4.u32), At<UvMapNode>(ctx.r5.u32),
@@ -737,18 +733,18 @@ extern "C" REX_FUNC(sub_82130B40) {
 }
 
 // UvColumn::Clear and UvMap::Clear: r3 the tree.
-extern "C" REX_FUNC(sub_8212EA88) {
+extern "C" GUEST_FUNC(sub_8212EA88) {
   SBX_UV_MAPS_FALLBACK(sub_8212EA88)
   Clear(g, At<UvColumn>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82131550) {
+extern "C" GUEST_FUNC(sub_82131550) {
   SBX_UV_MAPS_FALLBACK(sub_82131550)
   Clear(g, At<UvMap>(ctx.r3.u32));
 }
 
 // UvColumn::CopySubtree: r3 the tree, r4 the node copied, r5 the copy's
 // parent. Returns the copy's root.
-extern "C" REX_FUNC(sub_8212EAE0) {
+extern "C" GUEST_FUNC(sub_8212EAE0) {
   SBX_UV_MAPS_FALLBACK(sub_8212EAE0)
   ctx.r3.u64 = guest::AddressOf(CopySubtree(g, At<UvColumn>(ctx.r3.u32),
                                             At<UvColumnNode>(ctx.r4.u32),
@@ -756,39 +752,39 @@ extern "C" REX_FUNC(sub_8212EAE0) {
 }
 
 // UvColumn::NewHead and UvMap::NewHead. Return the node.
-extern "C" REX_FUNC(sub_8212EB68) {
+extern "C" GUEST_FUNC(sub_8212EB68) {
   SBX_UV_MAPS_FALLBACK(sub_8212EB68)
   ctx.r3.u64 = guest::AddressOf(NewHead<UvColumnNode>(g));
 }
-extern "C" REX_FUNC(sub_8212EBC8) {
+extern "C" GUEST_FUNC(sub_8212EBC8) {
   SBX_UV_MAPS_FALLBACK(sub_8212EBC8)
   ctx.r3.u64 = guest::AddressOf(NewHead<UvMapNode>(g));
 }
 
 // LowerBound and Find of each tree: r3 the result iterator, r4 the tree, r5
 // the key's address. Return the result.
-extern "C" REX_FUNC(sub_8212EC28) {
+extern "C" GUEST_FUNC(sub_8212EC28) {
   SBX_UV_MAPS_FALLBACK(sub_8212EC28)
   UvIterator<UvColumn>* result = At<UvIterator<UvColumn>>(ctx.r3.u32);
   UvColumn* tree = At<UvColumn>(ctx.r4.u32);
   const double key = *At<Key>(ctx.r5.u32);
   ctx.r3.u64 = AnswerIterator(result, tree, LowerBound(tree, key));
 }
-extern "C" REX_FUNC(sub_8212EC88) {
+extern "C" GUEST_FUNC(sub_8212EC88) {
   SBX_UV_MAPS_FALLBACK(sub_8212EC88)
   UvIterator<UvMap>* result = At<UvIterator<UvMap>>(ctx.r3.u32);
   UvMap* tree = At<UvMap>(ctx.r4.u32);
   const double key = *At<Key>(ctx.r5.u32);
   ctx.r3.u64 = AnswerIterator(result, tree, LowerBound(tree, key));
 }
-extern "C" REX_FUNC(sub_8212EE50) {
+extern "C" GUEST_FUNC(sub_8212EE50) {
   SBX_UV_MAPS_FALLBACK(sub_8212EE50)
   UvIterator<UvColumn>* result = At<UvIterator<UvColumn>>(ctx.r3.u32);
   UvColumn* tree = At<UvColumn>(ctx.r4.u32);
   const double key = *At<Key>(ctx.r5.u32);
   ctx.r3.u64 = AnswerIterator(result, tree, Find(tree, key));
 }
-extern "C" REX_FUNC(sub_8212EEF0) {
+extern "C" GUEST_FUNC(sub_8212EEF0) {
   SBX_UV_MAPS_FALLBACK(sub_8212EEF0)
   UvIterator<UvMap>* result = At<UvIterator<UvMap>>(ctx.r3.u32);
   UvMap* tree = At<UvMap>(ctx.r4.u32);
@@ -797,25 +793,25 @@ extern "C" REX_FUNC(sub_8212EEF0) {
 }
 
 // UvColumn::Copy: r3 the column (empty), r4 the one copied.
-extern "C" REX_FUNC(sub_8212ECE8) {
+extern "C" GUEST_FUNC(sub_8212ECE8) {
   SBX_UV_MAPS_FALLBACK(sub_8212ECE8)
   game::UvColumnCopy(g, At<UvColumn>(ctx.r3.u32), At<UvColumn>(ctx.r4.u32));
 }
 
 // The constructors and destructors: r3 the tree.
-extern "C" REX_FUNC(sub_8212EDA0) {
+extern "C" GUEST_FUNC(sub_8212EDA0) {
   SBX_UV_MAPS_FALLBACK(sub_8212EDA0)
   game::UvColumnConstruct(g, At<UvColumn>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_8212EDF8) {
+extern "C" GUEST_FUNC(sub_8212EDF8) {
   SBX_UV_MAPS_FALLBACK(sub_8212EDF8)
   game::UvMapConstruct(g, At<UvMap>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82130AD0) {
+extern "C" GUEST_FUNC(sub_82130AD0) {
   SBX_UV_MAPS_FALLBACK(sub_82130AD0)
   game::UvColumnDestroy(g, At<UvColumn>(ctx.r3.u32));
 }
-extern "C" REX_FUNC(sub_82131B28) {
+extern "C" GUEST_FUNC(sub_82131B28) {
   SBX_UV_MAPS_FALLBACK(sub_82131B28)
   game::UvMapDestroy(g, At<UvMap>(ctx.r3.u32));
 }
@@ -823,7 +819,7 @@ extern "C" REX_FUNC(sub_82131B28) {
 // UvColumn::Insert and UvMap::Insert: r3 the result iterator, r4 the tree,
 // r5 add on the left (a byte), r6 the parent, r7 the value's address. Return
 // the result.
-extern "C" REX_FUNC(sub_82130270) {
+extern "C" GUEST_FUNC(sub_82130270) {
   SBX_UV_MAPS_FALLBACK(sub_82130270)
   auto* result = At<UvIterator<UvColumn>>(ctx.r3.u32);
   UvColumn* tree = At<UvColumn>(ctx.r4.u32);
@@ -831,7 +827,7 @@ extern "C" REX_FUNC(sub_82130270) {
                       At<UvPoint>(ctx.r7.u32));
   ctx.r3.u64 = AnswerIterator(result, tree, node);
 }
-extern "C" REX_FUNC(sub_82130BA0) {
+extern "C" GUEST_FUNC(sub_82130BA0) {
   SBX_UV_MAPS_FALLBACK(sub_82130BA0)
   auto* result = At<UvIterator<UvMap>>(ctx.r3.u32);
   UvMap* tree = At<UvMap>(ctx.r4.u32);
@@ -842,12 +838,12 @@ extern "C" REX_FUNC(sub_82130BA0) {
 
 // UvColumn::InsertUnique and UvMap::InsertUnique: r3 the result, r4 the tree,
 // r5 the value's address. Return the result.
-extern "C" REX_FUNC(sub_821308A8) {
+extern "C" GUEST_FUNC(sub_821308A8) {
   SBX_UV_MAPS_FALLBACK(sub_821308A8)
   ctx.r3.u64 = AnswerInsertUnique(g, At<UvInsertResult<UvColumn>>(ctx.r3.u32),
                                   At<UvColumn>(ctx.r4.u32), At<UvPoint>(ctx.r5.u32));
 }
-extern "C" REX_FUNC(sub_82130DE8) {
+extern "C" GUEST_FUNC(sub_82130DE8) {
   SBX_UV_MAPS_FALLBACK(sub_82130DE8)
   ctx.r3.u64 = AnswerInsertUnique(g, At<UvInsertResult<UvMap>>(ctx.r3.u32),
                                   At<UvMap>(ctx.r4.u32), At<UvMapEntry>(ctx.r5.u32));
@@ -856,14 +852,14 @@ extern "C" REX_FUNC(sub_82130DE8) {
 // UvColumn::EraseNode and UvMap::EraseNode: r3 the result iterator, r4 the
 // tree, r5 the iterator (its tree in the high word). Return the result: the
 // next node, with the iterator's tree.
-extern "C" REX_FUNC(sub_821304A8) {
+extern "C" GUEST_FUNC(sub_821304A8) {
   SBX_UV_MAPS_FALLBACK(sub_821304A8)
   auto* result = At<UvIterator<UvColumn>>(ctx.r3.u32);
   const uint64_t where = ctx.r5.u64;
   auto* next = EraseNode(g, At<UvColumn>(ctx.r4.u32), NodeOf<UvColumn>(where));
   ctx.r3.u64 = AnswerIterator(result, TreeOf<UvColumn>(where), next);
 }
-extern "C" REX_FUNC(sub_82130F08) {
+extern "C" GUEST_FUNC(sub_82130F08) {
   SBX_UV_MAPS_FALLBACK(sub_82130F08)
   auto* result = At<UvIterator<UvMap>>(ctx.r3.u32);
   const uint64_t where = ctx.r5.u64;
@@ -873,12 +869,12 @@ extern "C" REX_FUNC(sub_82130F08) {
 
 // UvColumn::Erase and UvMap::Erase: r3 the result iterator, r4 the tree, r5
 // and r6 the first and last iterators. Return the result.
-extern "C" REX_FUNC(sub_821309C8) {
+extern "C" GUEST_FUNC(sub_821309C8) {
   SBX_UV_MAPS_FALLBACK(sub_821309C8)
   ctx.r3.u64 = AnswerErase(g, At<UvIterator<UvColumn>>(ctx.r3.u32), At<UvColumn>(ctx.r4.u32),
                            ctx.r5.u64, ctx.r6.u64);
 }
-extern "C" REX_FUNC(sub_821317C8) {
+extern "C" GUEST_FUNC(sub_821317C8) {
   SBX_UV_MAPS_FALLBACK(sub_821317C8)
   ctx.r3.u64 = AnswerErase(g, At<UvIterator<UvMap>>(ctx.r3.u32), At<UvMap>(ctx.r4.u32),
                            ctx.r5.u64, ctx.r6.u64);

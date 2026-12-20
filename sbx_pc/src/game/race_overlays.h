@@ -663,9 +663,29 @@ bool ModelSpriteShow(guest::Guest& g, ModelSprite* sprite, const Vector* positio
                      int32_t racer_id, int32_t car_kind);
 // RandomRange (sub_8211F2D8): low + (high - low) x rand() / 32767.
 float RandomRange(double low, double high);
+// rand (sub_82290FA8): 0 to 32767.
+int32_t Random();
+// Overlay::Overlay (sub_82126068; destructors call it too): the base vtable.
+void OverlayConstruct(Overlay* overlay);
+// Smoke::~Smoke (sub_8212AD18): returns the smoke.
+Smoke* SmokeDestruct(guest::Guest& g, Smoke* smoke);
+// RaceOverlays::Destroy (sub_8215C120): r3 the race's list of 25.
+void RaceOverlaysDestroy(guest::Guest& g, ptr<CarOverlays>* list);
+// Sprite::ResetStyle2 (sub_82123AE0)
+void SingleSpriteResetStyle2(SingleSprite* sprite);
+struct SceneModel;
+// SceneModel::HasPoint (sub_820D9A78)
+uint32_t SceneModelHasPoint(const SceneModel* model, int32_t point);
 // Sparks::UpdateStreak (sub_8212D4A0)
 void SparksUpdateStreak(guest::Guest& g, Sparks* sparks, const Vector* point, uint32_t touching,
                         double speed);
+// RaceOverlays::Run (sub_8215BE00) and Record (sub_8215BE80): r3 the race's
+// list of 25. Wrapped by subtick.
+void RaceOverlaysRun(guest::Guest& g, ptr<CarOverlays>* list);
+void RaceOverlaysRecord(guest::Guest& g, ptr<CarOverlays>* list);
+// Marker::Record (sub_8212BDA0, vtable slot 7): `pass_index` the camera
+// pass. Wrapped by subtick (race_overlay_vectors.cpp).
+void MarkerRecord(guest::Guest& g, Marker* marker, uint32_t pass_index);
 
 
 }  // namespace game

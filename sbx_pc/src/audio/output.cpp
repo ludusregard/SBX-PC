@@ -19,8 +19,6 @@
 #include "movies/player.h"
 #endif
 
-#include <rex/system/xmemory.h>
-
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -31,8 +29,7 @@
 #include <mutex>
 #include <vector>
 
-// The names and places ReXGlue's cvars had; base/log_sdk.cpp hands them on to
-// the SDK too (its audio system read audio_maxqframes).
+// The names the SDK's cvars had (old settings files keep working).
 SBX_SETTING_INT(audio_maxqframes, 8, "Game", "Audio",
                 "Max buffered audio frames (range 4-64). Lower reduces latency but may cause "
                 "stuttering.",
@@ -200,8 +197,8 @@ bool OpenStream(size_t index, SDL_AudioStream** out_stream, int* out_channels) {
   return true;
 }
 
-// The argument word lives in the kernel's own heap, as the SDK kept it (the game's
-// memory: ReXGlue's or SBX's with sbx_memory).
+// The argument word lives in the kernel's own heap (SBX's memory), as the SDK
+// kept it.
 uint32_t AllocateArgumentWord(uint32_t value) {
   const uint32_t word = game::memory::AllocateSystemBlock(4);
   *guest::At<guest::u32_be>(word) = value;
@@ -401,7 +398,7 @@ bool Output::Submit(size_t index, uint32_t samples) {
   const float* input = reinterpret_cast<const float*>(guest::Host(samples));
   std::unique_ptr<OutputFrame> frame = TakeFrame(client);
   std::memcpy(frame->data(), input, sizeof(OutputFrame));
-  // SBX's cue runtime's voices (--native_audio_runtime) added to XAudio's mix, and
+  // SBX's cue runtime's voices added to XAudio's mix, and
   // the frame recorded (--audio_record).
   cues::MixIntoGameFrame(reinterpret_cast<uint8_t*>(frame->data()));
   client.queued.push_back(std::move(frame));

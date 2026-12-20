@@ -1,4 +1,4 @@
-// The static initializers (--native_start_up): the 153 constructors the C
+// The static initializers: the 153 constructors the C
 // runtime's _initterm runs before main, in its order (start_up.h), and the
 // destructors they register with atexit.
 //
@@ -12,22 +12,34 @@
 // tools/native_gen/gen_static_init.py from the image's table and the
 // original code (the part between its markers); the rest is written by hand.
 
+#include "game/archive.h"
+#include "game/model.h"
+#include "game/network.h"
+#include "game/save_data.h"
 #include "game/start_up.h"
 
 #include "base/settings.h"
 #include "game/c_runtime.h"
+#include "game/car_makers.h"
 #include "game/critical_section.h"
+#include "game/garage_stage.h"
 #include "game/math.h"
 #include "game/matrix_math.h"
 #include "game/memory.h"
 #include "game/platform_objects.h"
 #include "game/race_camera.h"
+#include "game/replay_snapshots.h"
 #include "game/std_types.h"
+#include "game/strings.h"
+#include "game/table_refs.h"
+#include "game/threads.h"
+#include "guest/kernel/sync.h"
+#include "game/ui_movie_nodes.h"
 #include "game/vehicle.h"
+#include "game/app_start_up.h"
 
 #include <cstring>
 
-SBX_SETTING_DECLARE(bool, native_start_up);
 
 namespace game::static_init {
 
@@ -100,7 +112,7 @@ void ConstructIdentityMatrix(Guest&) {
 void ConstructArchiveList(Guest& g) {
   constexpr uint32_t kList = 0x826AA7E8;
   constexpr uint32_t kVtable = 0x82001DB0;
-  g.Call(sub_822925C0, kList, 0u);  // List::List(deletes_nodes)
+  ConstructList(At<List>(kList), 0u);  // List::List(deletes_nodes)
   Word(kList) = kVtable;
 }
 
@@ -109,14 +121,14 @@ void ConstructNodePool(Guest& g) {
   constexpr uint32_t kVtable = 0x82010804;
   for (int i = 0; i < kNodePoolCount; i++) {
     const uint32_t node = kNodePool + i * kNodePoolStride;
-    g.Call(sub_822925A8, node, 0u);  // ListNode::ListNode(next)
+    ConstructListNode(At<ListNode>(node), 0u);  // ListNode::ListNode(next)
     Word(node) = kVtable;
   }
 }
 
 // The archive's four semaphores.
 void ConstructSemaphore(Guest& g, uint32_t semaphore) {
-  g.Call(sub_82577E70, semaphore);  // Semaphore::Semaphore
+  SemaphoreInit(g, At<GuestSemaphore>(semaphore));  // Semaphore::Semaphore
 }
 void ConstructSemaphore1(Guest& g) { ConstructSemaphore(g, 0x826AA7C0); }
 void ConstructSemaphore2(Guest& g) { ConstructSemaphore(g, 0x826AA770); }
@@ -136,7 +148,7 @@ void ConstructCameraPasses(Guest& g) {
   const float one = *At<f32_be>(kOne);
   for (int i = 0; i < kCameraPassCount; i++) {
     CameraPass* pass = &At<CameraPass>(kCameraPasses)[i];
-    g.Call(sub_82578EB0, pass);  // CameraPass::CameraPass
+    game::CameraConstruct(g, pass);  // CameraPass::CameraPass
     pass->vtable = kCameraPassVtable;
     pass->eye.w = one;
     pass->target.w = one;
@@ -194,7 +206,7 @@ void BuildTexts829733A4(Guest&) { BuildTextTable(0x829733A4, 0x8265B084, 5); }
 // 0x826B59AC: the movie's text pairs, empty.
 void ConstructMoviePairs(Guest& g) {
   constexpr uint32_t kPairs = 0x826B59AC;
-  g.Call(sub_8211B2B8, kPairs);  // MakePairs
+  MakeMoviePairs(g, At<MoviePairs>(kPairs));  // MakePairs
   Word(kPairs + 8) = 0;
 }
 
@@ -220,17 +232,19 @@ void Clear826B5AA0(Guest&) {
 // 0x826B5A98: the render target tiles of a 1024 x 576 buffer.
 void SetTargetTiles(Guest& g) {
   constexpr uint32_t kFormat = 0x1A2201BF;
-  Word(0x826B5A98) = g.Call(sub_8209AE88, 1024u, 576u, kFormat, 1u);  // EdramTiles
+  Word(0x826B5A98) = EdramTiles(1024u, 576u, kFormat, 1u);
 }
 
-void ConstructNetSession(Guest& g) { g.Call(sub_8214CC78, 0x826B72E0u); }
-void ConstructNetworkManager(Guest& g) { g.Call(sub_8214DCD0, 0x826B6F60u); }
+void ConstructNetSession(Guest& g) { network::ConstructSession(At<NetSession>(0x826B72E0u)); }
+void ConstructNetworkManager(Guest& g) {
+  network::ConstructNetworkManager(At<NetworkManager>(0x826B6F60u));
+}
 
 // 0x826B7130: 384 bytes cleared, then four id sets of 12 bytes after them.
 void ConstructIdSets(Guest& g) {
   crt::FillMemory(0x826B7130, 0, 384);
   for (int i = 0; i < 4; i++) {
-    g.Call(sub_82149268, 0x826B72B0u + i * 12);  // IdSet::IdSet
+    network::Construct(g, At<IdSet>(0x826B72B0u + i * 12));  // IdSet::IdSet
   }
 }
 
@@ -290,8 +304,8 @@ void ConstructStateLink(uint32_t link, uint32_t record) {
 void ConstructStateRecord8295722C(Guest&) { ConstructStateRecord(0x8295722C, 108); }
 void ConstructStateLink82957250(Guest&) { ConstructStateLink(0x82957250, 0x8295722C); }
 
-void InitSection8263D238(Guest& g) { g.Call(__imp__RtlInitializeCriticalSection, 0x8263D238u); }
-void InitSection8263D258(Guest& g) { g.Call(__imp__RtlInitializeCriticalSection, 0x8263D258u); }
+void InitSection8263D238(Guest&) { guest::kernel::InitializeCriticalSection(0x8263D238u); }
+void InitSection8263D258(Guest&) { guest::kernel::InitializeCriticalSection(0x8263D258u); }
 
 void Clear82959AE0(Guest&) { crt::FillMemory(0x82959AE0, 0, 44); }
 
@@ -326,7 +340,7 @@ void ConstructList8296E1B4(Guest& g) {
 
 // Two std::strings given their text.
 void AssignString(Guest& g, uint32_t string, uint32_t text, uint32_t length) {
-  g.Call(sub_820918D0, string, text, length);  // std::string::assign
+  game::StringAssign(g, At<game::String>(string), At<char>(text), length);  // std::string::assign
 }
 void ConstructString8264EBDC(Guest& g) { AssignString(g, 0x8264EBDC, 0x82069A54, 9); }
 void ConstructString8264EBF8(Guest& g) { AssignString(g, 0x8264EBF8, 0x82069A60, 13); }
@@ -368,12 +382,12 @@ void SetCxxExceptionFilter(Guest& g) {
   constexpr uint32_t kRestoreFilter = 0x8259A800;
   constexpr uint32_t kCxxFilter = 0x8259A740;
   crt::RegisterExitFunction(g, kRestoreFilter);
-  Word(crt::kPreviousExceptionFilter) = g.Call(sub_82295290, kCxxFilter);  // SetUnhandledExceptionFilter
+  Word(crt::kPreviousExceptionFilter) = threads::SetUnhandledExceptionFilter(kCxxFilter);  // SetUnhandledExceptionFilter
 }
 
 // --- Destructors written by hand ---
 
-void DestroyThreadOwner825F0328(Guest& g) { g.Call(sub_82574130, 0x825F0328u); }
+void DestroyThreadOwner825F0328(Guest& g) { game::ThreadOwnerBaseDestruct(0x825F0328u); }
 
 // 0x825F0B30: its three vtables put back to the bases'.
 void Destroy825F0B30(Guest&) {
@@ -392,16 +406,20 @@ void DestroyCameraPasses(Guest& g) {
   }
 }
 
-// 0x825F19B0: 45 records of 64 bytes, last first.
+// PaintVectors (0x825F19B0): its 45 stock rows of four vectors, last first.
 void Destroy825F19B0(Guest& g) {
-  for (int i = 44; i >= 0; i--) {
-    ArrayDestroy(g, At<void>(0x825F19B0 + i * 64), 16, 4, kEmptyDestructor);
+  for (int i = int(tables::kPaintVectors.StockCount()) - 1; i >= 0; i--) {
+    ArrayDestroy(g, At<void>(tables::kPaintVectors.Address(uint32_t(i))), 16, 4, kEmptyDestructor);
   }
 }
 
 void DestroyMoviePairs(Guest& g) { memory::OperatorDelete(g, Word(0x826B59AC)); }
-void DestroyNetSession(Guest& g) { g.Call(sub_8214CCE8, 0x826B72E0u); }   // CloseSession
-void DestroyNetworkManager(Guest& g) { g.Call(sub_8214DD00, 0x826B6F60u); }  // ShutDownVoice
+void DestroyNetSession(Guest& g) {
+  network::CloseSession(g, At<NetSession>(0x826B72E0u));
+}  // CloseSession
+void DestroyNetworkManager(Guest& g) {
+  network::ShutDownVoice(g, At<VoiceChat>(0x826B6F60u));
+}  // ShutDownVoice
 
 // 0x826B6DC4: a vector: its storage freed, its pointers cleared.
 void DestroyVector826B6DC4(Guest& g) {
@@ -418,12 +436,12 @@ void DestroyVector826B6DC4(Guest& g) {
 // The four id sets, last first.
 void DestroyIdSets(Guest& g) {
   for (int i = 3; i >= 0; i--) {
-    g.Call(sub_8214B150, 0x826B72B0u + i * 12);  // DestroySet
+    network::DestroySet(g, At<IdSet>(0x826B72B0u + i * 12));  // DestroySet
   }
 }
 
-void DestroySnapshot826FC910(Guest& g) { g.Call(sub_821047A0, 0x826FC910u); }
-void DestroySnapshot828447A0(Guest& g) { g.Call(sub_821047A0, 0x828447A0u); }
+void DestroySnapshot826FC910(Guest& g) { game::RaceSnapshotDestroy(g, guest::At<game::RaceSnapshot>(0x826FC910u)); }
+void DestroySnapshot828447A0(Guest& g) { game::RaceSnapshotDestroy(g, guest::At<game::RaceSnapshot>(0x828447A0u)); }
 
 // The two critical sections' owners: their vtable put back.
 void Destroy8263D234(Guest&) { Word(0x8263D234) = 0x820476DC; }
@@ -434,7 +452,7 @@ void DestroyEvent8296E194(Guest& g) { EventClose(g, At<GameEvent>(0x8296E194)); 
 // The std::list at 0x8296E1B4: its nodes freed, then its head.
 void DestroyList8296E1B4(Guest& g) {
   constexpr uint32_t kList = 0x8296E1B4;
-  g.Call(sub_82573D68, kList);  // ClearPendingFrees
+  game::ClearPendingFrees(g, At<game::PtrList>(kList));  // ClearPendingFrees
   memory::OperatorDelete(g, Word(kList + 4));
   Word(kList + 4) = 0;
 }
@@ -472,7 +490,7 @@ void ReleaseLocaleFacet(Guest& g) {
   if (facet == 0) {
     return;
   }
-  const uint32_t release = g.Call(sub_82578180, facet);  // FacetRelease
+  const uint32_t release = game::FacetRelease(g, At<game::LocaleFacet>(facet));  // FacetRelease
   if (release != 0) {
     g.CallVirtual(At<void>(release), guest::kDeletingDestructorSlot, 1u);
   }
@@ -486,27 +504,23 @@ void DestroyNothing(Guest&) {}
 // The overrides (their lines are generated below)
 
 #define SBX_STATIC_INIT_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!SBX_GET(native_start_up)) {     \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }
+  GUEST_FUNC_PROLOGUE();
 
 // An initializer: its table row.
 #define SBX_STATIC_INITIALIZER(name, address)                     \
-  extern "C" REX_FUNC(name) {                                     \
+  extern "C" GUEST_FUNC(name) {                                   \
     SBX_STATIC_INIT_FALLBACK(name)                                \
     guest::Guest g(ctx, base);                                    \
     game::static_init::Run(g, *game::static_init::Find(address)); \
   }
 // A destructor with nothing to do.
 #define SBX_EMPTY_DESTRUCTOR(name) \
-  extern "C" REX_FUNC(name) {      \
+  extern "C" GUEST_FUNC(name) {    \
     SBX_STATIC_INIT_FALLBACK(name) \
   }
 // A destructor written by hand.
 #define SBX_DESTRUCTOR(name, function) \
-  extern "C" REX_FUNC(name) {          \
+  extern "C" GUEST_FUNC(name) {        \
     SBX_STATIC_INIT_FALLBACK(name)     \
     guest::Guest g(ctx, base);         \
     game::static_init::function(g);    \
@@ -515,10 +529,10 @@ void DestroyNothing(Guest&) {}
 // --- Generated by tools/native_gen/gen_static_init.py: do not edit by hand ---
 
 // Initializers native in other files (they register their own destructors).
-void RunNative825BE990(Guest& g) { g.Call(sub_825BE990); }  // strings_and_font.cpp
-void RunNative825BF238(Guest& g) { g.Call(sub_825BF238); }  // data_load.cpp
-void RunNative825BF2C8(Guest& g) { g.Call(sub_825BF2C8); }  // car_makers.cpp
-void RunNative825BF340(Guest& g) { g.Call(sub_825BF340); }  // data_load.cpp
+void RunNative825BE990(Guest& g) { game::SetFontShaderSources(); }  // strings_and_font.cpp
+void RunNative825BF238(Guest& g) { game::StaticInitReplay826D8520(g); }  // data_load.cpp
+void RunNative825BF2C8(Guest& g) { InitGarageCars(g); }  // car_makers.cpp
+void RunNative825BF340(Guest& g) { game::StaticInitReplay82816E50(g); }  // data_load.cpp
 
 // Constructors that store a float times itself times a scale.
 void ScaleSquare826B5834(Guest&) { StoreScaledSquare(0x826B5834, 0x825F3230, 0x82006934); }
@@ -997,13 +1011,13 @@ SBX_DESTRUCTOR(sub_825C0820, RunLibraryExitFunctions)
 
 // A render state record's constructor (in the device library's range, only
 // the static initializers call it): r3 the record, returned; r4 its kind.
-extern "C" REX_FUNC(sub_823FC408) {
+extern "C" GUEST_FUNC(sub_823FC408) {
   SBX_STATIC_INIT_FALLBACK(sub_823FC408)
   ctx.r3.u64 = game::static_init::ConstructStateRecord(ctx.r3.u32, ctx.r4.u32);
 }
 
 // A link to such a record: r3 the link, r4 the record.
-extern "C" REX_FUNC(sub_823FA608) {
+extern "C" GUEST_FUNC(sub_823FA608) {
   SBX_STATIC_INIT_FALLBACK(sub_823FA608)
   game::static_init::ConstructStateLink(ctx.r3.u32, ctx.r4.u32);
 }

@@ -1,4 +1,4 @@
-// The vinyl editor (--native_tuning_pages): exterior item 6's two pages of three
+// The vinyl editor: exterior item 6's two pages of three
 // layers, their images, order, position, angle and scale. Its movie is movie 13.
 
 #include <bit>
@@ -6,23 +6,27 @@
 #include <cstring>
 
 #include "base/float_convert.h"
+#include "game/vinyl_editor.h"
 #include "base/settings.h"
 #include "game/car_makers.h"
 #include "game/front_end_screens.h"
+#include "game/garage_stage.h"
 #include "game/input.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
 #include "game/race_setup.h"
 #include "game/save_data.h"
 #include "game/stand_models.h"
+#include "game/table_refs.h"
 #include "game/tuning_pages.h"
 #include "game/tuning_screen.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
+#include "renderer/buffers.h"
 
-SBX_SETTING_DECLARE(bool, native_tuning_pages);
 
 namespace game {
 namespace {
@@ -33,10 +37,7 @@ using guest::Element;
 using guest::Guest;
 using base::TruncateToInt32;
 
-bool On() { return SBX_GET(native_tuning_pages); }
 
-// The editors' layouts by car id and editor (vinyl, sticker).
-constexpr uint32_t kPageLayouts = 0x8200C288;
 
 // -1, 0 and the angle conversions, read from the image as the game reads them
 // (a multiply by -1 keeps a NaN as it is, where a negation would flip its sign).
@@ -82,11 +83,11 @@ UiMovie* VinylMovie() {
 }
 
 void Show(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211ADD0, movie, scene, node);  // UiMovie::ShowNode
+  UiMovieShowNode(movie, scene, node);  // UiMovie::ShowNode
 }
 
 void Hide(Guest& g, UiMovie* movie, int32_t scene, int32_t node) {
-  g.Call(sub_8211AE18, movie, scene, node);  // UiMovie::HideNode
+  UiMovieHideNode(movie, scene, node);  // UiMovie::HideNode
 }
 
 uint32_t StandStage() { return At<StandScreens>(*At<u32_be>(kStandScreens))->holder.address; }
@@ -240,8 +241,8 @@ Decal* VinylDecal(TuningScreen* screen, int32_t layer) {
 void LoadPageLayouts(TuningScreen* screen) {
   const uint32_t car_id = reinterpret_cast<const Car*>(TuningGarageCar(screen).car)->car_id;
   for (uint32_t k = 0; k < 2; k++) {
-    std::memcpy(&screen->layouts[k], Element<TuningLayout>(kPageLayouts, car_id * 2 + k),
-                sizeof(TuningLayout));
+    // PageLayouts: by car id and editor (vinyl, sticker).
+    std::memcpy(&screen->layouts[k], &tables::kPageLayouts[car_id * 2 + k], sizeof(TuningLayout));
   }
 }
 
@@ -260,9 +261,9 @@ void SwapLayerRecords(Guest& g, TuningScreen* screen, int32_t a, int32_t b) {
   const uint32_t layer_a = first + uint32_t(a) * sizeof(TuningDecal);
   const uint32_t layer_b = first + uint32_t(b) * sizeof(TuningDecal);
   const uint32_t temp = frame.Local(80);
-  g.Call(sub_8258CB90, temp, layer_a, uint32_t(sizeof(TuningDecal)));  // memcpy
-  g.Call(sub_8258CB90, layer_a, layer_b, uint32_t(sizeof(TuningDecal)));
-  g.Call(sub_8258CB90, layer_b, temp, uint32_t(sizeof(TuningDecal)));
+  renderer::Memcpy(g, temp, layer_a, uint32_t(sizeof(TuningDecal)));  // memcpy
+  renderer::Memcpy(g, layer_a, layer_b, uint32_t(sizeof(TuningDecal)));
+  renderer::Memcpy(g, layer_b, temp, uint32_t(sizeof(TuningDecal)));
 }
 
 // TuningScreen::ShowOrderNodes (sub_82201B18): the order page's three rows
@@ -296,13 +297,13 @@ void LeaveVinylView(Guest& g, TuningScreen* screen) {
     return;
   }
   screen->stand_action = kStandLeaveView;
-  g.Call(sub_8217B9A8, StandStage(), 0u, 0u);  // The selected car fitted to the stand
+  game::FitSelectedCar(g, At<game::GarageStageHolder>(StandStage()), 0u, 0u);  // The selected car fitted to the stand
   UiMovieFinishNamed(g, movie, kViewAnimation);
   UiMoviePlayNamed(g, movie, kViewAnimation, 1, 0, 0, 0);
   if (screen->editor_page == 0) {
-    g.Call(sub_8217DFF0, StandStage(), kVinylPage0Camera);  // GarageStage::Command
+    GarageStageCommand(g, At<GarageStageHolder>(StandStage()), kVinylPage0Camera);  // GarageStage::Command
   } else if (screen->editor_page == 1) {
-    g.Call(sub_8217DFF0, StandStage(), kVinylPage1Camera);
+    GarageStageCommand(g, At<GarageStageHolder>(StandStage()), kVinylPage1Camera);
   }
 }
 
@@ -312,10 +313,10 @@ void InputVinylView(Guest& g, TuningScreen* screen) {
   constexpr int32_t kOpenPageBefore = 18;
   ActionMapperEntry* mapper = PlayerMapper();
   const auto camera = [&](uint32_t step) {
-    g.Call(sub_8217E7E0, StandStage(), step);  // GarageStage's camera step
+    GarageStageCameraCommand(g, At<GarageStageHolder>(StandStage()), step);  // GarageStage's camera step
   };
   const auto command = [&](uint32_t step) {
-    g.Call(sub_8217DFF0, StandStage(), step);  // GarageStage::Command
+    GarageStageCommand(g, At<GarageStageHolder>(StandStage()), step);  // GarageStage::Command
   };
   if (MapperReads(g, mapper, ActionMapperSlots::kPressed, kAccept) ||
       MapperReads(g, mapper, ActionMapperSlots::kPressed, kBack)) {
@@ -496,7 +497,7 @@ void MoveVinylMenu(Guest& g, TuningScreen* screen) {
     UiMovieFinishNamed(g, movie, kSlideDown);
     UiMovieFinishNamed(g, movie, screen->editor_page + kFirstPage);
     screen->stand_action = kStandEditor;
-    g.Call(sub_8217B9A8, StandStage(), 0u, 0u);  // The selected car fitted to the stand
+    game::FitSelectedCar(g, At<game::GarageStageHolder>(StandStage()), 0u, 0u);  // The selected car fitted to the stand
   } else if (MapperReads(g, mapper, ActionMapperSlots::kPressed, kBack)) {
     UiMovieFinishNamed(g, movie, kSlideUp);
     UiMovieFinishNamed(g, movie, kSlideDown);
@@ -615,7 +616,7 @@ void LoadVinyls(Guest& g, TuningScreen* screen) {
     screen->saved_vinyl_ids[layer] = int32_t(screen->vinyl_ids[layer]);
   }
   for (int32_t layer = 0; layer < TuningScreen::kVinyls; layer++) {
-    g.Call(sub_8258CB90, &screen->saved_vinyls[layer], &screen->vinyls[layer],
+    renderer::Memcpy(g, AddressOf(&screen->saved_vinyls[layer]), AddressOf(&screen->vinyls[layer]),
            uint32_t(sizeof(TuningDecal)));  // memcpy
   }
 }
@@ -669,9 +670,9 @@ bool Pressed(Guest& g, ActionMapperEntry* mapper, uint32_t action) {
 // The hold button: held, only the edited layer shows; released, all of them.
 void UpdateLayerHold(Guest& g, TuningScreen* screen, ActionMapperEntry* mapper) {
   if (MapperReads(g, mapper, ActionMapperSlots::kHeld, kHold)) {
-    g.Call(sub_82201658, screen, 0u);  // TuningScreen::HighlightSelectedLayer
+    game::HighlightSelectedLayer(g, screen, 0u);  // TuningScreen::HighlightSelectedLayer
   } else if (MapperReads(g, mapper, ActionMapperSlots::kReleased, kHold)) {
-    g.Call(sub_82201658, screen, 1u);
+    game::HighlightSelectedLayer(g, screen, 1u);
   }
 }
 
@@ -692,7 +693,7 @@ void LeaveVinylDecalPage(Guest& g, TuningScreen* screen, ActionMapperEntry* mapp
   } else if (Pressed(g, mapper, kBack) && !Holding(g, mapper)) {
     PlayMenuSound(g, 2);
     BackToPageBefore(screen);
-    g.Call(sub_8258CB90, &screen->decal, &screen->vinyl_backup,
+    renderer::Memcpy(g, AddressOf(&screen->decal), AddressOf(&screen->vinyl_backup),
            uint32_t(sizeof(TuningDecal)));  // memcpy
   } else {
     return;
@@ -876,8 +877,8 @@ void InputVinylPages(Guest& g, TuningScreen* screen) {
         const uint32_t layer = PageLayer(screen, int32_t(k));
         *Element<i32_be>(AddressOf(screen->saved_vinyl_ids), layer) =
             int32_t(*Element<i32_be>(AddressOf(screen->vinyl_ids), layer));
-        g.Call(sub_8258CB90, Element<TuningDecal>(AddressOf(screen->saved_vinyls), layer),
-               Element<TuningDecal>(AddressOf(screen->vinyls), layer),
+        renderer::Memcpy(g, AddressOf(Element<TuningDecal>(AddressOf(screen->saved_vinyls), layer)),
+               AddressOf(Element<TuningDecal>(AddressOf(screen->vinyls), layer)),
                uint32_t(sizeof(TuningDecal)));  // memcpy
       }
       screen->editor_slot = 0;
@@ -1308,8 +1309,8 @@ void InputLayerActions(Guest& g, TuningScreen* screen) {
       const uint32_t layer = PageLayer(screen, screen->editor_slot);
       switch (uint32_t(int32_t(operation))) {
         case kEdit:
-          g.Call(sub_8258CB90, &screen->decal,
-                 Element<TuningDecal>(AddressOf(screen->saved_vinyls), layer),
+          renderer::Memcpy(g, AddressOf(&screen->decal),
+                 AddressOf(Element<TuningDecal>(AddressOf(screen->saved_vinyls), layer)),
                  uint32_t(sizeof(TuningDecal)));  // memcpy
           screen->refresh = 1;
           screen->unknown_9716 = 1;
@@ -1411,7 +1412,7 @@ void InputLayerEdit(Guest& g, TuningScreen* screen) {
   };
   const auto back_up_decal = [&] {
     screen->unknown_9716 = 1;
-    g.Call(sub_8258CB90, &screen->vinyl_backup, &screen->decal,
+    renderer::Memcpy(g, AddressOf(&screen->vinyl_backup), AddressOf(&screen->decal),
            uint32_t(sizeof(TuningDecal)));  // memcpy
   };
   if (Fired(g, mapper, kUp, kUpAlt)) {
@@ -1463,9 +1464,8 @@ void InputLayerEdit(Guest& g, TuningScreen* screen) {
         PopHistoryTo(screen, VinylPage::kLayers);
         ResetCommandQueue(screen->pages, screen->state);
         QueueCommands(screen->pages, kOpenLayers, -1, screen->state);
-        g.Call(sub_8258CB90,
-               Element<TuningDecal>(AddressOf(screen->saved_vinyls), PageLayer(screen, screen->editor_slot)),
-               &screen->decal, uint32_t(sizeof(TuningDecal)));  // memcpy
+        renderer::Memcpy(g, AddressOf(Element<TuningDecal>(AddressOf(screen->saved_vinyls), PageLayer(screen, screen->editor_slot))),
+               AddressOf(&screen->decal), uint32_t(sizeof(TuningDecal)));  // memcpy
         break;
       case kReturn:
         // Back to the actions (from the image picker's way in, past it).
@@ -1513,7 +1513,7 @@ void ShowNewLayerOrder(Guest& g, TuningScreen* screen, UiMovie* movie) {
                                     {kZero, 0x82001E64, 0x82008178}};
   constexpr int32_t kFirstEntry[2] = {0, 21};
   constexpr uint32_t kRowSlots[2][3] = {{181, 183, 184}, {175, 177, 178}};
-  g.Call(sub_82201018, screen, 0u);  // TuningScreen::ShowOptionMarks
+  game::ShowOptionMarks(g, screen, 0u);  // TuningScreen::ShowOptionMarks
   uint32_t page;
   if (!VinylPageOf(screen, &page)) {
     return;
@@ -1718,9 +1718,9 @@ void CopyTexture(DecalImage* to, const DecalImage* from) {
 // Two entries swapped whole through the spare entry.
 void SwapThroughSpare(Guest& g, DecalImages* images, int32_t a, int32_t b) {
   constexpr uint32_t kSize = sizeof(DecalImage);
-  g.Call(sub_8258CB90, &images->spare, ImageEntry(images, a), kSize);  // memcpy
-  g.Call(sub_8258CB90, ImageEntry(images, a), ImageEntry(images, b), kSize);
-  g.Call(sub_8258CB90, ImageEntry(images, b), &images->spare, kSize);
+  renderer::Memcpy(g, AddressOf(&images->spare), AddressOf(ImageEntry(images, a)), kSize);  // memcpy
+  renderer::Memcpy(g, AddressOf(ImageEntry(images, a)), AddressOf(ImageEntry(images, b)), kSize);
+  renderer::Memcpy(g, AddressOf(ImageEntry(images, b)), AddressOf(&images->spare), kSize);
 }
 
 // Left or right: the picked image steps (wrapping over the list), the list
@@ -1809,7 +1809,7 @@ void PickImage(Guest& g, TuningScreen* screen, ActionMapperEntry* mapper) {
     screen->state = VinylPage::kEdit;
     TuningDecal* saved = Element<TuningDecal>(AddressOf(screen->saved_vinyls),
                                               PageLayer(screen, screen->editor_slot));
-    g.Call(sub_8258CB90, &screen->decal, saved, uint32_t(sizeof(TuningDecal)));  // memcpy
+    renderer::Memcpy(g, AddressOf(&screen->decal), AddressOf(saved), uint32_t(sizeof(TuningDecal)));  // memcpy
   } else if (Pressed(g, mapper, kAccept)) {
     screen->state = VinylPage::kEdit;
     const float angle = ImageFloat(kZero);
@@ -2075,14 +2075,10 @@ using game::TuningScreen;
 using guest::At;
 
 #define SBX_VINYL_EDITOR(address, body)                                    \
-  extern "C" REX_FUNC(sub_##address) {                                     \
-    REX_FUNC_PROLOGUE();                                                   \
-    if (!game::On()) {                                                     \
-      __imp__sub_##address(ctx, base);                                     \
-      return;                                                              \
-    }                                                                      \
+  extern "C" GUEST_FUNC(sub_##address) {                                   \
+    GUEST_FUNC_PROLOGUE();                                                 \
     guest::Guest g(ctx, base);                                             \
-    [[maybe_unused]] TuningScreen* screen = At<TuningScreen>(ctx.r3.u32); \
+    [[maybe_unused]] TuningScreen* screen = At<TuningScreen>(ctx.r3.u32);  \
     body;                                                                  \
   }
 

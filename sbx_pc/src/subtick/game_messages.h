@@ -10,7 +10,16 @@
 
 #include <cstdint>
 
+namespace guest {
+struct Guest;
+}
+
 namespace subtick {
+
+// GameMessages::Dispatch (sub_82106478) and Race::DrawStep (sub_82159540),
+// as wrapped here: `dispatcher` the message dispatcher, `scene` the race's.
+void DispatchGameMessages(guest::Guest& g, uint32_t dispatcher);
+void RaceDrawStep(guest::Guest& g, uint32_t scene);
 
 // Main thread, in WaitForFrame.
 void GameMessages_OnPassFinished(uint8_t* base);

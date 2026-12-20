@@ -1,16 +1,19 @@
-// Native C runtime helpers (--native_c_runtime): the array loops, the wide
+// Native C runtime helpers: the array loops, the wide
 // string helpers, rand, the start-up tables, the per-thread data, errno, the
 // runtime's locks and the exit table. The math library is in
 // c_runtime_math.cpp, the formatters in c_runtime_format.cpp, the string and
-// memory functions in c_runtime_strings.cpp; the heap is native_memory's.
+// memory functions in c_runtime_strings.cpp; the heap is in heap.cpp.
 
 #include "base/settings.h"
 #include "game/guest_types.h"
+#include "game/start_up.h"
 #include "game/std_types.h"
 #include "game/c_runtime.h"
 #include "game/memory.h"
+#include "game/threads.h"
+#include "guest/kernel/imports.h"
+#include "guest/kernel/sync.h"
 
-SBX_SETTING_BOOL(native_c_runtime, true, "Overrides", "Runtime", "C runtime helpers.");
 
 namespace {
 
@@ -20,7 +23,6 @@ using guest::u16_be;
 using guest::u32_be;
 
 
-bool On() { return SBX_GET(native_c_runtime); }
 
 uint32_t ToLowerAscii(uint32_t c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
@@ -45,67 +47,52 @@ void ArrayDestroy(Guest& g, void* first, uint32_t size, int32_t count, uint32_t 
 }  // namespace game
 
 // The vector constructor iterator
-extern "C" REX_FUNC(sub_82091278) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82091278(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82091278) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::ArrayConstruct(g, At<void>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32, ctx.r6.u32);
 }
 
 // The vector destructor iterator: last to first.
-extern "C" REX_FUNC(sub_820900C0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_820900C0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_820900C0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::ArrayDestroy(g, At<void>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32, ctx.r6.u32);
 }
 
 // wcslen
-extern "C" REX_FUNC(sub_8258F2F8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258F2F8(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  const u16_be* text = At<u16_be>(ctx.r3.u32);
+int32_t game::crt::Wcslen(const u16_be* text) {
   int32_t length = 0;
   while (text[length] != 0) {
     length++;
   }
-  ctx.r3.s64 = length;
+  return length;
+}
+
+extern "C" GUEST_FUNC(sub_8258F2F8) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.s64 = game::crt::Wcslen(At<u16_be>(ctx.r3.u32));
 }
 
 // wcscmp
-extern "C" REX_FUNC(sub_8258D630) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258D630(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  const u16_be* a = At<u16_be>(ctx.r3.u32);
-  const u16_be* b = At<u16_be>(ctx.r4.u32);
+int32_t game::crt::Wcscmp(const u16_be* a, const u16_be* b) {
   while (*a == *b && *b != 0) {
     a++;
     b++;
   }
-  ctx.r3.s64 = *a < *b ? -1 : *a > *b ? 1 : 0;
+  return *a < *b ? -1 : *a > *b ? 1 : 0;
+}
+
+extern "C" GUEST_FUNC(sub_8258D630) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.s64 = game::crt::Wcscmp(At<u16_be>(ctx.r3.u32), At<u16_be>(ctx.r4.u32));
 }
 
 // ASCII case-blind strncmp.
-extern "C" REX_FUNC(sub_82592128) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82592128(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82592128) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   const uint8_t* a = At<uint8_t>(ctx.r3.u32);
   const uint8_t* b = At<uint8_t>(ctx.r4.u32);
@@ -121,19 +108,18 @@ extern "C" REX_FUNC(sub_82592128) {
 }
 
 // rand
-extern "C" REX_FUNC(sub_8258F558) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258F558(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
+int32_t game::crt::Rand(Guest& g) {
   // _getptd ends the program when it has no data; the address stays 0 as the original reads it.
-  auto* thread = reinterpret_cast<game::crt::ThreadData*>(
-      guest::Host(guest::AddressOf(game::crt::GetThreadData(g))));
+  auto* thread = reinterpret_cast<ThreadData*>(guest::Host(guest::AddressOf(GetThreadData(g))));
   const uint32_t seed = thread->rand_seed * 214013u + 2531011u;
   thread->rand_seed = seed;
-  ctx.r3.u64 = (seed >> 16) & 0x7FFF;
+  return int32_t((seed >> 16) & 0x7FFF);
+}
+
+extern "C" GUEST_FUNC(sub_8258F558) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  ctx.r3.u64 = uint32_t(game::crt::Rand(g));
 }
 
 // Start-up and handlers
@@ -160,64 +146,53 @@ void SetWord(uint32_t address, uint32_t value) { *At<u32_be>(address) = value; }
 
 }  // namespace
 
-// RoutePosition::~RoutePosition (an empty destructor): r3 left as it is.
-extern "C" REX_FUNC(sub_821611F0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_821611F0(ctx, base);
-    return;
-  }
+// RoutePosition::~RoutePosition (an empty destructor, shared by many): r3 left as it is.
+void game::crt::EmptyFunction() {}
+
+extern "C" GUEST_FUNC(sub_821611F0) {
+  GUEST_FUNC_PROLOGUE();
+  game::crt::EmptyFunction();
 }
 
 // _cfltcvt_init
-extern "C" REX_FUNC(sub_8258C530) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258C530(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
+void game::crt::InitFloatConversion() {
   for (int i = 0; i < 10; i++) {
     At<u32_be>(kFloatConversionTable)[i] = kFloatConversionHelpers[i];
   }
 }
 
-// _init_pointers
-extern "C" REX_FUNC(sub_8258FD88) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258FD88(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
+extern "C" GUEST_FUNC(sub_8258C530) {
+  GUEST_FUNC_PROLOGUE();
+  game::crt::InitFloatConversion();
+}
+
+// _init_pointers: 0.
+uint32_t game::crt::InitPointers() {
   SetWord(kHandler829735D0, 0);
   SetWord(kHandler8297378C, 0);
   SetWord(kHandler8297A760, 0);
   SetWord(kHandler829735D8, 0);
   SetWord(kHandler82973788, kHandler82973788Default);
   SetWord(kHandler8265B490, kHandler8265B490Default);
-  ctx.r3.u64 = 0;
+  return 0;
+}
+
+extern "C" GUEST_FUNC(sub_8258FD88) {
+  GUEST_FUNC_PROLOGUE();
+  ctx.r3.u64 = game::crt::InitPointers();
 }
 
 // _vsnprintf: _vsnprintf_l with no locale.
-extern "C" REX_FUNC(sub_82590A78) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82590A78(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82590A78) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  g.Call(sub_82590980, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, 0u, ctx.r6.u32);
+  game::crt::FormatToBufferCounted(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // The handlers' setters. Return r3.
 #define SBX_HANDLER_SETTER(address, global)   \
-  extern "C" REX_FUNC(sub_##address) {        \
-    REX_FUNC_PROLOGUE();                      \
-    if (!On()) {                              \
-      __imp__sub_##address(ctx, base);        \
-      return;                                 \
-    }                                         \
+  extern "C" GUEST_FUNC(sub_##address) {      \
+    GUEST_FUNC_PROLOGUE();                    \
     Guest g(ctx, base);                       \
     SetWord(global, ctx.r3.u32);              \
   }
@@ -230,12 +205,8 @@ SBX_HANDLER_SETTER(82598FD0, kHandler8297378C)
 #undef SBX_HANDLER_SETTER
 
 // Returns r3.
-extern "C" REX_FUNC(sub_82598FB8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82598FB8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82598FB8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   SetWord(kHandler82973788, kHandler82973788Default);
 }
@@ -253,8 +224,8 @@ constexpr uint32_t kDataIndex = 0x8265B494;
 // The getter and setter (FlsGetValue and FlsSetValue, or their TLS stand-ins).
 constexpr uint32_t kDataGetter = 0x829735C0;
 constexpr uint32_t kDataSetter = 0x829735C4;
-// The multibyte information a new thread starts with (__initialmbcinfo).
-constexpr uint32_t kInitialMultibyteInfo = 0x8265BB40;
+// The exception action table a new thread starts with (_XcptActTab).
+constexpr uint32_t kExceptionActionTable = 0x8265BB40;
 // errno and _doserrno when a thread has no data.
 constexpr uint32_t kFallbackErrno = 0x8265B338, kFallbackDosErrno = 0x8265B33C;
 // The OS error to errno table (45 pairs).
@@ -274,16 +245,18 @@ constexpr uint32_t kExitTableBegin = 0x8297A774, kExitTableEnd = 0x8297A770;
 
 // TlsSetValue on the getter's slot when it's empty (__set_flsgetvalue).
 void SetDataGetter(Guest& g) {
-  if (g.Call(__imp__KeTlsGetValue, uint32_t(*At<u32_be>(kGetterIndex))) == 0) {
-    g.Call(__imp__KeTlsSetValue, uint32_t(*At<u32_be>(kGetterIndex)),
-           uint32_t(*At<u32_be>(kDataGetter)));
+  ProcessorBlock* processor = kernel::CurrentProcessor(g);
+  if (guest::kernel::ThreadSlotValue(processor, *At<u32_be>(kGetterIndex)) == 0) {
+    guest::kernel::SetThreadSlotValue(processor, *At<u32_be>(kGetterIndex),
+                                      *At<u32_be>(kDataGetter));
   }
 }
 
 ThreadData* GetThreadDataOrNull(Guest& g) {
-  const uint32_t last_error = g.Call(sub_82293960);  // GetLastError
+  const uint32_t last_error = threads::LastError(g);  // GetLastError
   SetDataGetter(g);
-  const uint32_t getter = g.Call(__imp__KeTlsGetValue, uint32_t(*At<u32_be>(kGetterIndex)));
+  const uint32_t getter =
+      guest::kernel::ThreadSlotValue(kernel::CurrentProcessor(g), *At<u32_be>(kGetterIndex));
   uint32_t data = g.CallAddress(getter, uint32_t(*At<u32_be>(kDataIndex)));
   if (data == 0) {
     // The thread's first call: a zeroed block of its own.
@@ -292,8 +265,8 @@ ThreadData* GetThreadDataOrNull(Guest& g) {
       if (g.CallAddress(*At<u32_be>(kDataSetter), uint32_t(*At<u32_be>(kDataIndex)), data) != 0) {
         ThreadData* thread = At<ThreadData>(data);
         thread->rand_seed = 1;
-        thread->multibyte_info = kInitialMultibyteInfo;
-        thread->thread_id = g.Call(sub_8259F4D0);  // GetCurrentThreadId
+        thread->exception_actions = kExceptionActionTable;
+        thread->thread_id = threads::CurrentThreadId(g);  // GetCurrentThreadId
         thread->handle = 0xFFFFFFFFu;
       } else {
         memory::Free(g, data);
@@ -301,14 +274,14 @@ ThreadData* GetThreadDataOrNull(Guest& g) {
       }
     }
   }
-  g.Call(sub_822949F8, last_error);  // SetLastError
+  threads::SetLastError(g, last_error);  // SetLastError
   return At<ThreadData>(data);
 }
 
 ThreadData* GetThreadData(Guest& g) {
   ThreadData* thread = GetThreadDataOrNull(g);
   if (thread == nullptr) {
-    g.Call(sub_8258FB48, 16);  // _amsg_exit(_RT_THREAD)
+    crt::RuntimeErrorExit(g, 16);  // _amsg_exit(_RT_THREAD)
   }
   return thread;
 }
@@ -347,14 +320,14 @@ void SetErrnoFromOsError(Guest& g, uint32_t error) {
 
 void Lock(Guest& g, int32_t number) {
   const uint32_t entry = kLockTable + uint32_t(number) * 8;
-  if (*At<u32_be>(entry) == 0u && g.Call(sub_82598D60, number) == 0) {  // _mtinitlocknum
-    g.Call(sub_8258FB48, 17);  // _amsg_exit(_RT_LOCK)
+  if (*At<u32_be>(entry) == 0u && game::crt::InitLock(g, number) == 0) {  // _mtinitlocknum
+    crt::RuntimeErrorExit(g, 17);  // _amsg_exit(_RT_LOCK)
   }
-  g.Call(__imp__RtlEnterCriticalSection, uint32_t(*At<u32_be>(entry)));
+  guest::kernel::EnterCriticalSection(kernel::CurrentProcessor(g), *At<u32_be>(entry));
 }
 
-void Unlock(Guest& g, int32_t number) {
-  g.Call(__imp__RtlLeaveCriticalSection, uint32_t(*At<u32_be>(kLockTable + uint32_t(number) * 8)));
+void Unlock(Guest&, int32_t number) {
+  guest::kernel::LeaveCriticalSection(*At<u32_be>(kLockTable + uint32_t(number) * 8));
 }
 
 uint32_t RegisterExitFunction(Guest& g, uint32_t function) {
@@ -365,7 +338,7 @@ uint32_t RegisterExitFunction(Guest& g, uint32_t function) {
   const uint32_t used = end - begin;
   if (end >= begin && used + 4 >= 4) {
     bool room = true;
-    const uint32_t size = g.Call(sub_825947A8, begin);  // _msize
+    const uint32_t size = memory::Msize(g, begin);  // _msize
     if (size < used + 4) {
       // Grown by up to 2 KB at a time, or by 16 bytes when that fails.
       const uint32_t grow = size < 2048 ? size : 2048;
@@ -398,154 +371,102 @@ uint32_t RegisterExitFunction(Guest& g, uint32_t function) {
 using game::crt::Guest;
 
 // _getptd_noexit
-extern "C" REX_FUNC(sub_8258FEB0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258FEB0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258FEB0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = guest::AddressOf(game::crt::GetThreadDataOrNull(g));
 }
 
 // _getptd
-extern "C" REX_FUNC(sub_8258FF70) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258FF70(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258FF70) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = guest::AddressOf(game::crt::GetThreadData(g));
 }
 
 // __set_flsgetvalue
-extern "C" REX_FUNC(sub_8258FDF0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258FDF0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258FDF0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::crt::SetDataGetter(g);
 }
 
 // _errno
-extern "C" REX_FUNC(sub_8258DA80) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258DA80(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258DA80) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = game::crt::ErrnoAddress(g);
 }
 
 // __doserrno
-extern "C" REX_FUNC(sub_8258DAB8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258DAB8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258DAB8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = game::crt::DosErrnoAddress(g);
 }
 
 // _get_errno_from_oserr
-extern "C" REX_FUNC(sub_8258DA18) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258DA18(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258DA18) {
+  GUEST_FUNC_PROLOGUE();
   ctx.r3.s64 = game::crt::ErrnoFromOsError(ctx.r3.u32);
 }
 
 // _dosmaperr
-extern "C" REX_FUNC(sub_8258DAF0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258DAF0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258DAF0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::crt::SetErrnoFromOsError(g, ctx.r3.u32);
 }
 
 // _lock
-extern "C" REX_FUNC(sub_82598EA0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82598EA0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82598EA0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::crt::Lock(g, ctx.r3.s32);
 }
 
 // _unlock
-extern "C" REX_FUNC(sub_82598D40) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82598D40(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82598D40) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::crt::Unlock(g, ctx.r3.s32);
 }
 
 // _lockexit
-extern "C" REX_FUNC(sub_8258FB98) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258FB98(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258FB98) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::crt::Lock(g, 8);
 }
 
 // _unlockexit
-extern "C" REX_FUNC(sub_8258FBA0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258FBA0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258FBA0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::crt::Unlock(g, 8);
 }
 
 // _onexit's __finally: _unlockexit.
-extern "C" REX_FUNC(sub_8258C7C4) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258C7C4(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258C7C4) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   game::crt::Unlock(g, 8);
 }
 
 // _onexit
-extern "C" REX_FUNC(sub_8258C6E0) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258C6E0(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_8258C6E0) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
   ctx.r3.u64 = game::crt::RegisterExitFunction(g, ctx.r3.u32);
 }
 
 // atexit: 0, or -1 when the table couldn't take it.
-extern "C" REX_FUNC(sub_8258C7E8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_8258C7E8(ctx, base);
-    return;
-  }
+int32_t game::crt::AtExit(Guest& g, uint32_t function) {
+  return RegisterExitFunction(g, function) != 0 ? 0 : -1;
+}
+
+extern "C" GUEST_FUNC(sub_8258C7E8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  ctx.r3.s64 = game::crt::RegisterExitFunction(g, ctx.r3.u32) != 0 ? 0 : -1;
+  ctx.r3.s64 = game::crt::AtExit(g, ctx.r3.u32);
 }

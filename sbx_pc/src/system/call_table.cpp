@@ -1,51 +1,41 @@
-// SBX's call table (see call_table.h).
+// SBX's call table (see call_table.h) and the guest's calls by address.
 
 #include "system/call_table.h"
 
 #include "base/log.h"
-#include "base/settings.h"
-
-#include <rex/image_info.h>
-#include <rex/runtime.h>
-#include <rex/system/xmemory.h>
 
 #include <algorithm>
-#include <format>
-#include <functional>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <string>
-
-SBX_SETTING_BOOL(check_call_table, false, "Overrides", "System",
-                 "Checks SBX's call table against the SDK's function table at start-up and logs "
-                 "every difference",
-                 sbx::kRestart);
-
-extern const rex::PPCImageInfo PPCImageConfig;
 
 namespace sbx::call_table {
 namespace {
 
-// The most differences of one kind written out; the rest are counted.
-constexpr size_t kMaxListed = 32;
+constexpr uint32_t kCodeBase = uint32_t(GUEST_CODE_BASE);
+constexpr uint32_t kCodeSize = uint32_t(GUEST_CODE_SIZE);
 
-std::string Describe(uint32_t address, const char* name) {
-  return name != nullptr && name[0] != '\0' ? std::format("{:08X} ({})", address, name)
-                                            : std::format("{:08X}", address);
+// One function pointer per 4 bytes of code, made from kEntries at the first
+// call by address (11 MB of host memory).
+PPCFunc** Lookup() {
+  static std::once_flag once;
+  static std::unique_ptr<PPCFunc*[]> table;
+  std::call_once(once, [] {
+    table = std::make_unique<PPCFunc*[]>(kCodeSize / 4 + 1);
+    for (size_t i = 0; i < kEntryCount; ++i) {
+      const uint32_t at = kEntries[i].address - kCodeBase;
+      if (at < kCodeSize) {
+        table[at / 4] = kEntries[i].function;
+      }
+    }
+  });
+  return table.get();
 }
 
-// The function the game's indirect calls (g.CallAddress, g.CallVirtual and the
-// recompiled code's) reach for `address`: the slot in the SDK's table after the
-// image (REX_LOOKUP_FUNC), else the SDK's dispatcher, which answers an address
-// it has nothing for with its trap.
-PPCFunc* SdkFunction(const uint8_t* membase, uint32_t address) {
-  const rex::PPCImageInfo& image = PPCImageConfig;
-  if (address - uint32_t(image.code_base) < uint32_t(image.code_size)) {
-    const uint64_t slot = image.image_base + image.image_size + uint64_t(address - image.code_base) * 2;
-    PPCFunc* function = *reinterpret_cast<PPCFunc* const*>(membase + slot);
-    if (function != nullptr) {
-      return function;
-    }
-  }
-  return rex::runtime::ResolveIndirectFunction(address);
+const char* NameOf(uint32_t address) {
+  const Entry* entry = Find(address);
+  return entry != nullptr && entry->name[0] != '\0' ? entry->name : "no name";
 }
 
 }  // namespace
@@ -57,82 +47,48 @@ const Entry* Find(uint32_t address) {
   return it != end && it->address == address ? it : nullptr;
 }
 
-CheckResult Check(const std::function<PPCFunc*(uint32_t)>& dispatch, PPCFunc* trap) {
-  CheckResult r;
+}  // namespace sbx::call_table
 
-  // The table is sorted and has one entry an address.
-  for (size_t i = 1; i < kEntryCount; ++i) {
-    if (kEntries[i - 1].address >= kEntries[i].address && r.unsorted++ < kMaxListed) {
-      SBX_LOG_ERROR("call table: {:08X} out of order or twice", kEntries[i].address);
-    }
-  }
+namespace guest {
 
-  // Each entry's function is the one dispatched to for its address.
-  for (size_t i = 0; i < kEntryCount; ++i) {
-    const Entry& entry = kEntries[i];
-    PPCFunc* function = dispatch(entry.address);
-    if (function == entry.function) {
-      ++r.same;
-    } else if (function == trap) {
-      if (r.missing++ < kMaxListed) {
-        SBX_LOG_ERROR("call table: {}: not in the SDK's function table", Describe(entry.address, entry.name));
-      }
-    } else if (r.other++ < kMaxListed) {
-      SBX_LOG_ERROR("call table: {}: the SDK's function table has another function",
-                    Describe(entry.address, entry.name));
-    }
+Function* FindFunction(uint32_t address) {
+  const uint32_t at = address - uint32_t(GUEST_CODE_BASE);
+  if (at >= uint32_t(GUEST_CODE_SIZE) || at % 4 != 0) {
+    return nullptr;
   }
-
-  // Every address dispatched to SBX's code is in the table, and every entry
-  // really replaced its original. An address is overridden when the function
-  // dispatched to isn't the recompiled original: the original's weak name is
-  // an alias of it, so without an override the two are the same.
-  for (size_t i = 0; i < kOriginalCount; ++i) {
-    const Original& original = kOriginals[i];
-    const bool overridden = dispatch(original.address) != original.function;
-    const Entry* entry = Find(original.address);
-    if (overridden && entry == nullptr) {
-      if (r.not_listed++ < kMaxListed) {
-        SBX_LOG_ERROR("call table: {:08X}: the SDK runs another function than the recompiled one, and the "
-                      "table has none",
-                      original.address);
-      }
-    } else if (!overridden && entry != nullptr) {
-      if (r.not_linked++ < kMaxListed) {
-        SBX_LOG_ERROR("call table: {}: the SDK still runs the recompiled function (SBX's isn't linked)",
-                      Describe(original.address, entry->name));
-      }
-    }
-  }
-  // A build whose linker gives the weak names their own address (macOS) makes
-  // every recompiled function look overridden.
-  if (r.not_listed > kOriginalCount / 2) {
-    SBX_LOG_WARN("call table: the recompiled functions' names aren't aliases of their originals in this "
-                 "build, so which addresses are native couldn't be told ({} looked native without an entry)",
-                 r.not_listed);
-    r.not_listed = 0;
-    r.aliases_unknown = true;
-  }
-  return r;
+  return sbx::call_table::Lookup()[at / 4];
 }
 
-void CheckAgainstSdk() {
-  if (!SBX_GET(check_call_table)) {
+void CallIndirect(Context& ctx, uint8_t* base, uint32_t address) {
+  if (Function* function = FindFunction(address)) {
+    function(ctx, base);
     return;
   }
-  SBX_LOG_INFO("call table: {} native functions, {} recompiled", kEntryCount, kOriginalCount);
-  // The SDK answers an address it has nothing for with its trap (0 is never
-  // code).
-  const uint8_t* membase = rex::Runtime::instance()->memory()->virtual_membase();
-  const CheckResult r = Check([membase](uint32_t address) { return SdkFunction(membase, address); },
-                              rex::runtime::ResolveIndirectFunction(0));
-  if (r.clean()) {
-    SBX_LOG_INFO("call table: all {} entries match the SDK's function table", r.same);
-  } else {
-    SBX_LOG_ERROR("call table: {} match; {} out of order, {} another function, {} not in the SDK's table, "
-                  "{} native without an entry, {} not linked",
-                  r.same, r.unsorted, r.other, r.missing, r.not_listed, r.not_linked);
+  SBX_LOG_ERROR("call to 0x{:08X} ({}) from 0x{:08X}: no native function; the game can't go on",
+                address, sbx::call_table::NameOf(address), uint32_t(ctx.lr));
+  std::abort();
+}
+
+uint32_t NoNativeFunction(Context& ctx, std::string_view function) {
+  SBX_LOG_ERROR("{} called from 0x{:08X} (r3 {:08X}, r4 {:08X}, r5 {:08X}): its recompiled original "
+                "isn't in SBX PC and nothing native covers this case; the game can't go on",
+                function, uint32_t(ctx.lr), ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+  std::abort();
+}
+
+void Trap(Context& ctx, uint8_t* base, uint32_t type) {
+  switch (type) {
+    case 20:
+    case 26:
+      SBX_LOG_DEBUG("guest: service trap: {}",
+                    std::string_view(reinterpret_cast<const char*>(GUEST_RAW_ADDR(ctx.r3.u32)), ctx.r4.u16));
+      break;
+    case 25:
+      break;
+    default:
+      SBX_LOG_WARN("guest: trap (type {}) from 0x{:08X}", type, uint32_t(ctx.lr));
+      break;
   }
 }
 
-}  // namespace sbx::call_table
+}  // namespace guest

@@ -6,11 +6,24 @@
 #include <cstdint>
 #include <vector>
 
+#include "game/guest_types.h"
 #include "guest.h"
 #include "renderer/debug_camera.h"
 #include "subtick/tick_tags.h"
 
+namespace game {
+struct CameraPass;
+}  // namespace game
+
 namespace subtick {
+
+// CameraPass::Update (sub_820A3B98) with the subtick's camera steps around
+// the native update.
+void CameraPassUpdate(guest::Guest& g, game::CameraPass* pass);
+// Recorder::RecordObject (sub_8257ACD0): `object`
+// the model, the matrices guest addresses; the record's address. Logged by
+// the caller's lr with --log_record_matrix.
+uint32_t RecordObject(guest::Guest& g, uint32_t object, uint32_t view_projection, uint32_t world);
 
 // A car's world matrix (car+16) and wheel matrices (car+80) as they were
 // before they were blended, to put back. Each part is put back only if it
@@ -45,7 +58,7 @@ void CarTransforms_DrawEnd(uint8_t* base, const CarTransformRestore& restore);
 // Before Race::DrawStep on a render-only pass in a race: reruns
 // CameraPass::Update on the passes the last Update message updated, so this
 // frame's view-projections are built from the blend.
-void CarTransforms_RebuildCamera(PPCContext& ctx, uint8_t* base);
+void CarTransforms_RebuildCamera(guest::Guest& g);
 
 // Camera updates in between belong to the draw step, not the Update message.
 void CarTransforms_DrawStepBegin();

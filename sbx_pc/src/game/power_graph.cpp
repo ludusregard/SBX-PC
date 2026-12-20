@@ -1,32 +1,39 @@
 // The power graph: the torque and power curves' lines, the screens that draw
-// them, and the type 6 and 7 modes' power graph screen (--native_race_screens).
+// them, and the type 6 and 7 modes' power graph screen.
 // PowerGraph::Draw (sub_8217A620) is called through Guest::Call: subtick wraps it.
 
 #include "base/float_convert.h"
+#include "game/power_graph.h"
+#include "game/car_registry.h"
 #include "base/settings.h"
 #include "game/car_makers.h"
 #include "game/career.h"
+#include "game/command_list.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/math.h"
+#include "game/memory.h"
 #include "game/menu.h"
+#include "game/menu_sounds.h"
+#include "game/minimap.h"
 #include "game/physics.h"
 #include "game/race_camera.h"
+#include "game/race_overlays.h"
 #include "game/race_screens.h"
 #include "game/spec_sheet.h"
 #include "game/render_services.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
-#include "hooks/native_calls.h"
+#include "subtick/per_frame_logic.h"
 #include "game/units.h"
 
 #include <bit>
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_DECLARE(bool, native_race_screens);
 
 namespace game {
 namespace {
@@ -38,7 +45,6 @@ using guest::f32_be;
 using guest::Guest;
 using guest::u16_be;
 
-bool On() { return SBX_GET(native_race_screens); }
 
 // ---- The lines
 
@@ -97,28 +103,28 @@ void RecordLine(Guest& g, GraphLine* line, uint32_t pass, uint32_t sort_key) {
   *At<u32_be>(kLineCommandList) = list;
   auto command_list = [] { return uint32_t(*At<u32_be>(kLineCommandList)); };
 
-  g.Call(sub_82572568, list);  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(list));  // CommandList::OpenChunk
   CommandChunkHeader* header =
-      At<CommandChunkHeader>(g.Call(sub_82572638, command_list(), 1u));  // CommandList::AllocateSlots
-  g.Call(sub_82178EF8, pass, line);  // Primitive::RecordTransform
+      At<CommandChunkHeader>(game::CommandListTake(g, At<game::CommandList>(command_list()), 1u));  // CommandList::AllocateSlots
+  game::PrimitiveRecordTransform(g, At<game::CameraPass>(pass), &line->world);  // Primitive::RecordTransform
   LineCommand* command =
-      At<LineCommand>(g.Call(sub_82572638, command_list(), 1u));  // CommandList::AllocateSlots
+      At<LineCommand>(game::CommandListTake(g, At<game::CommandList>(command_list()), 1u));  // CommandList::AllocateSlots
   command->command = kDrawPrimitive;
   command->primitive = kLineList;
   command->unknown_8 = 1;
   command->unknown_12 = 0;
   PrimitiveVertex* vertices =
-      At<PrimitiveVertex>(g.Call(sub_825726A0, command_list(), 2u, 1u));  // CommandList::AllocateVertices
+      At<PrimitiveVertex>(game::CommandListTakeVertices(g, At<game::CommandList>(command_list()), 2u, 1u));  // CommandList::AllocateVertices
   for (int i = 0; i < 2; i++) {
     vertices[i].x = line->ends[i].x;
     vertices[i].y = line->ends[i].y;
     vertices[i].z = line->ends[i].z;
     vertices[i].color = ArgbOf(line->colors[i]);
   }
-  u32_be* end = At<u32_be>(g.Call(sub_82572638, command_list(), 1u));  // CommandList::AllocateSlots
+  u32_be* end = At<u32_be>(game::CommandListTake(g, At<game::CommandList>(command_list()), 1u));  // CommandList::AllocateSlots
   *end = kEndChunk;
-  g.Call(sub_825725E8, command_list());  // CommandList::CloseChunk
-  const uint32_t slots = g.Call(sub_82572620, command_list());  // CommandList::ChunkSlots
+  game::CommandListCloseChunk(At<game::CommandList>(command_list()));  // CommandList::CloseChunk
+  const uint32_t slots = game::CommandListChunkSlots(At<game::CommandList>(command_list()));  // CommandList::ChunkSlots
   header->unknown_0 = 0;
   header->kind = 0;
   header->link = 0;
@@ -173,10 +179,10 @@ void DrawPowerGraph(Guest& g, double x, double y, const CarData* car) {
   guest::StackFrame frame(g.ctx, kPowerGraphFrame);
   PowerGraphFrame* locals = At<PowerGraphFrame>(frame.Local(0));
   for (int i = 0; i < 32; i++) {
-    g.Call(sub_82123AE0, &locals->torque_line[i]);  // Sprite::ResetStyle2
+    game::SingleSpriteResetStyle2(At<game::SingleSprite>(AddressOf(&locals->torque_line[i])));  // Sprite::ResetStyle2
   }
   for (int i = 0; i < 32; i++) {
-    g.Call(sub_82123AE0, &locals->power_line[i]);
+    game::SingleSpriteResetStyle2(At<game::SingleSprite>(AddressOf(&locals->power_line[i])));
   }
   for (int i = 0; i < kSegments; i++) {
     const float start = float(i) * kPointSpacing;
@@ -233,10 +239,7 @@ constexpr uint32_t kGraphShown = 0x8280EEC8;
 
 // PowerGraph::Draw (wrapped by subtick): x the graph's left, y its baseline.
 void DrawGraph(Guest& g, float x, float y, uint32_t car_data) {
-    g.ctx.f1.f64 = x;
-  g.ctx.f2.f64 = y;
-  g.ctx.r6.u64 = car_data;
-  g.Call(sub_8217A620, Stage());
+  subtick::PerFrameLogic_DrawPowerGraph(g, Stage(), x, y, car_data);
 }
 
 constexpr int32_t kTuningMovie = 2;
@@ -246,7 +249,7 @@ constexpr int32_t kTuningMovie = 2;
 void DrawTuningGraph(Guest& g, TuningScreen* screen) {
   const uint32_t movie = AddressOf(FindMovie(kTuningMovie));
   auto animation_time = [&] {
-    g.Call(sub_8211BBD0, movie, -1, 5);  // UiMovie::AnimationTime
+    g.ctx.f1.f64 = UiMovieAnimationTime(At<UiMovie>(movie), -1, 5);  // UiMovie::AnimationTime
     return g.ctx.f1.f64;
   };
   bool show = false;
@@ -277,10 +280,10 @@ void DrawEntryGraph(Guest& g, CarDealerEntry* entry) {
   guest::StackFrame frame(g.ctx, 3920);
   EntryGraphFrame* locals = At<EntryGraphFrame>(frame.Local(0));
   const uint32_t model = entry->car_id;
-  g.Call(sub_82110370, locals->car);         // GarageCar::Reset
+  GarageCarReset(g, At<GarageCar>(AddressOf(locals->car)));         // GarageCar::Reset
   CarSetModelAndClass(g, At<SavedCar>(AddressOf(locals->car)), model);
-  g.Call(sub_820AEE68, locals->car_data);    // CarData::CarData
-    g.Call(sub_82177AB0, Stage(), locals->car, locals->car_data);  // CarData::FromGarageCar
+  CarDataConstruct(g, reinterpret_cast<game::CarData*>(locals->car_data));    // CarData::CarData
+    CarDataFromGarageCar(g, AddressOf(locals->car), AddressOf(locals->car_data));  // CarData::FromGarageCar
   DrawGraph(g, 1042.0f, 500.0f, AddressOf(locals->car_data));
 }
 
@@ -291,8 +294,8 @@ void DrawCarGraph(Guest& g, uint32_t car) {
   }
   guest::StackFrame frame(g.ctx, 1952);
   const uint32_t car_data = frame.Local(80);
-  g.Call(sub_820AEE68, car_data);  // CarData::CarData
-    g.Call(sub_82177AB0, Stage(), car, car_data);  // CarData::FromGarageCar
+  CarDataConstruct(g, At<CarData>(car_data));  // CarData::CarData
+    CarDataFromGarageCar(g, car, car_data);  // CarData::FromGarageCar
   DrawGraph(g, 1042.0f, 500.0f, car_data);
 }
 
@@ -312,7 +315,7 @@ void UpdateSpecSheet(Guest& g, StateTable* machine) {
     return step == 0 ? SpecSheetOpen(g, started) : step == 1 && SpecSheetClose(g, started);
   });
   if (!stepped) {
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+    UiMovieRun(g, At<UiMovie>(movie), 0u);
   }
   SpecSheetData* data = At<SpecSheetData>(*At<u32_be>(kSpecSheetData));
   if (data->next_state != PowerGraphData::kNoState) {
@@ -445,7 +448,7 @@ void LeaveGraphScreen(Guest& g, PowerGraphScreen* screen, uint32_t dispatcher) {
 // PowerGraphScreen67::OnLeft (sub_8224DC90)
 void FreeGraphScreen(Guest& g) {
   for (uint32_t block : {kGraphPages, kGraphMenu, kGraphData}) {
-    g.Call(sub_82292D70, uint32_t(*At<u32_be>(block)), 0u, kMemRelease);  // VirtualFree
+    memory::FreeVirtual(g, uint32_t(*At<u32_be>(block)), 0u, kMemRelease);  // VirtualFree
   }
   for (uint32_t block : {kGraphPages, kGraphMenu, kGraphData}) {
     *At<u32_be>(block) = 0;
@@ -457,9 +460,11 @@ void FreeGraphScreen(Guest& g) {
 // opened it, from 6 none).
 void GraphButtonsPage(Guest& g, PowerGraphScreen* screen, uint32_t dispatcher) {
   const uint32_t menu = *At<u32_be>(kGraphMenu);
-  g.Call(sub_82184468, menu);  // MenuCursor::Update
+  game::MenuCursorUpdate(g, guest::At<game::MenuCursor>(menu));  // MenuCursor::Update
   auto pressed = [&](uint32_t button) {
-    return g.Call(sub_821843C8, uint32_t(*At<u32_be>(kGraphMenu)), button) != 0;  // MenuCursor::Pressed
+    return game::MenuCursorPressed(g,
+                                   guest::At<game::MenuCursor>(uint32_t(*At<u32_be>(kGraphMenu))),
+                                   button);  // MenuCursor::Pressed
   };
   const uint32_t kind = GraphData()->kind;
   bool close = false;
@@ -471,7 +476,7 @@ void GraphButtonsPage(Guest& g, PowerGraphScreen* screen, uint32_t dispatcher) {
   if (!close) {
     return;
   }
-  g.Call(sub_82110318, kCloseSound);  // MenuSound::Play
+  PlayMenuCue(g, kCloseSound);  // MenuSound::Play
   StartTransition(GraphPages(), kCloseStep, kNoPage, kClosedPage);
   g.CallVirtual(screen, PowerGraphScreenSlots::kPostClosing, dispatcher);
 }
@@ -497,7 +502,7 @@ void DrawGraphScreen(Guest& g, PowerGraphScreen* screen, uint32_t dispatcher) {
 
 // UiMovie::SetText: r7 on are the string's arguments (0 where none).
 void SetText(Guest& g, UiMovie* movie, int32_t node, uint32_t string, uint64_t argument = 0) {
-  g.Call(sub_8211C3C8, movie, -1, node, string, argument, 0u, 0u, 0u);
+  UiMovieSetText(g, movie, -1, node, string, argument, 0u, 0u, 0u);
 }
 
 constexpr uint32_t kNumberString = 8;
@@ -590,9 +595,9 @@ void SetGraphTexts(Guest& g) {
     SetText(g, movie, 10 + i, kNumberString, figure);
   }
   SetText(g, movie, 20, GraphData()->unknown_32 + 1935);
-  SetText(g, movie, 21, GraphData()->car + 1647);
-  SetText(g, movie, 22, GraphData()->car + 1791);
-  SetText(g, movie, 29, GraphData()->car + 1719);
+  SetText(g, movie, 21, CarString(CarText::kMaker, int32_t(uint32_t(GraphData()->car))));
+  SetText(g, movie, 22, CarString(CarText::kClass, int32_t(uint32_t(GraphData()->car))));
+  SetText(g, movie, 29, CarString(CarText::kName, int32_t(uint32_t(GraphData()->car))));
   SetText(g, movie, 30, GraphData()->unknown_36 + 422);
   SetText(g, movie, 31, GraphData()->unknown_40 + 429);
   SetText(g, movie, 32, GraphData()->unknown_44 + 427);
@@ -620,10 +625,10 @@ bool GraphOpenStep(Guest& g, u32_be* started) {
   UiMovie* movie = FindMovie(kGraphMovie);
   if (*started == 0) {
     SetGraphTexts(g);
-    g.Call(sub_8211DB38, movie, -1, 0, 0u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMoviePlay(g, movie, -1, 0, 0u, 0u, 0u, 0u);
     *started = 1;
   }
-  if (g.Call(sub_8211E378, movie, 0u) != 0) {  // UiMovie::Run
+  if (UiMovieRun(g, movie, 0u) != 0) {
     return false;
   }
   SetGraphShown(1);
@@ -635,11 +640,11 @@ bool GraphOpenStep(Guest& g, u32_be* started) {
 bool GraphCloseStep(Guest& g, u32_be* started) {
   UiMovie* movie = FindMovie(kGraphMovie);
   if (*started == 0) {
-    g.Call(sub_8211DB38, movie, -1, 1, 0u, 0u, 0u, 0u);  // UiMovie::Play
+    UiMoviePlay(g, movie, -1, 1, 0u, 0u, 0u, 0u);
     *started = 1;
     SetGraphShown(0);
   }
-  return g.Call(sub_8211E378, movie, 0u) == 0;  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u) == 0;
 }
 
 // PowerGraphScreen67::Update (sub_8224ED30): the step, then the state the
@@ -656,7 +661,7 @@ void UpdateGraphScreen(Guest& g, PowerGraphScreen* screen) {
     return false;  // Past the table (the original calls a word of its frame).
   });
   if (!stepped) {
-    g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+    UiMovieRun(g, movie, 0u);
   }
   PowerGraphData* data = GraphData();
   if (data->next_state != PowerGraphData::kNoState) {
@@ -670,59 +675,56 @@ void UpdateGraphScreen(Guest& g, PowerGraphScreen* screen) {
 
 using namespace game;
 
-// PowerGraph::Draw: f1 the left x, f2 the base y, r6 the car data (r3, the
-// stage, unread). Called from subtick's wrapper (src/subtick/per_frame_logic.cpp).
-void hooks::NativeRaceScreens_PowerGraphDraw(PPCContext& ctx, uint8_t* base) {
-  if (!On()) {
-    __imp__sub_8217A620(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  ctx.fpscr.disableFlushMode();
-  DrawPowerGraph(g, ctx.f1.f64, ctx.f2.f64, At<CarData>(ctx.r6.u32));
+void game::PowerGraphDraw(Guest& g, double x, double y, const CarData* car) {
+  g.ctx.fpscr.disableFlushMode();
+  DrawPowerGraph(g, x, y, car);
 }
 
 #define SBX_POWER_GRAPH_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // Line::RecordFlat: r4 the line, r5 the camera pass, r6 the sort key.
-extern "C" REX_FUNC(sub_82179558) {
+extern "C" GUEST_FUNC(sub_82179558) {
   SBX_POWER_GRAPH_FALLBACK(sub_82179558)
   RecordLine(g, At<GraphLine>(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32);
 }
 
 // SpecSheet::Update: r3 the machine.
-extern "C" REX_FUNC(sub_821B7408) {
+extern "C" GUEST_FUNC(sub_821B7408) {
   SBX_POWER_GRAPH_FALLBACK(sub_821B7408)
   UpdateSpecSheet(g, At<StateTable>(ctx.r3.u32));
 }
 
 // TuningScreen::DrawPowerGraph
-extern "C" REX_FUNC(sub_821DD790) {
+void game::TuningScreenDrawPowerGraph(Guest& g, TuningScreen* screen) {
+  DrawTuningGraph(g, screen);
+}
+
+extern "C" GUEST_FUNC(sub_821DD790) {
   SBX_POWER_GRAPH_FALLBACK(sub_821DD790)
-  DrawTuningGraph(g, At<TuningScreen>(ctx.r3.u32));
+  TuningScreenDrawPowerGraph(g, At<TuningScreen>(ctx.r3.u32));
 }
 
-// CarList::DrawEntryPowerGraph: r3 the list's entry.
-extern "C" REX_FUNC(sub_8224E050) {
+// CarList::DrawEntryPowerGraph: the list's entry.
+void game::CarListDrawEntryPowerGraph(Guest& g, CarDealerEntry* entry) { DrawEntryGraph(g, entry); }
+
+extern "C" GUEST_FUNC(sub_8224E050) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E050)
-  DrawEntryGraph(g, At<CarDealerEntry>(ctx.r3.u32));
+  CarListDrawEntryPowerGraph(g, At<CarDealerEntry>(ctx.r3.u32));
 }
 
-// CarList::DrawCarPowerGraph: r3 a garage car.
-extern "C" REX_FUNC(sub_8224E0E0) {
+// CarList::DrawCarPowerGraph: a garage car.
+void game::CarListDrawCarPowerGraph(Guest& g, uint32_t car) { DrawCarGraph(g, car); }
+
+extern "C" GUEST_FUNC(sub_8224E0E0) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E0E0)
-  DrawCarGraph(g, ctx.r3.u32);
+  CarListDrawCarPowerGraph(g, ctx.r3.u32);
 }
 
 // The member's slots: r4 the mode's dispatcher.
 #define SBX_POST_MESSAGE(address, message)                                \
-  extern "C" REX_FUNC(sub_##address) {                                    \
+  extern "C" GUEST_FUNC(sub_##address) {                                  \
     SBX_POWER_GRAPH_FALLBACK(sub_##address)                               \
     QueueMessage(At<MessageDispatcher>(ctx.r4.u32), message);             \
   }
@@ -738,109 +740,109 @@ SBX_POST_MESSAGE(82244BA8, 20)  // PowerGraphScreen7::PostClosing
 // The machine's handlers: r3 the member, r4 the mode's dispatcher.
 
 // PowerGraphScreen67::OnLeft
-extern "C" REX_FUNC(sub_8224DC90) {
+extern "C" GUEST_FUNC(sub_8224DC90) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224DC90)
   FreeGraphScreen(g);
 }
 
 // PowerGraphScreen67::Shown
-extern "C" REX_FUNC(sub_8224DD08) {
+extern "C" GUEST_FUNC(sub_8224DD08) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224DD08)
   SetGraphShown(0);
 }
 
 // PowerGraphScreen67::ClosedPage
-extern "C" REX_FUNC(sub_8224DD18) {
+extern "C" GUEST_FUNC(sub_8224DD18) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224DD18)
   GraphClosedPage(g, At<PowerGraphScreen>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PowerGraphScreen67::OnEnter
-extern "C" REX_FUNC(sub_8224E158) {
+extern "C" GUEST_FUNC(sub_8224E158) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E158)
   EnterGraphScreen(g, At<PowerGraphScreen>(ctx.r3.u32));
 }
 
 // PowerGraphScreen67::Open
-extern "C" REX_FUNC(sub_8224E270) {
+extern "C" GUEST_FUNC(sub_8224E270) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E270)
   OpenGraphScreen(At<PowerGraphScreen>(ctx.r3.u32));
 }
 
 // PowerGraphScreen67::Leave
-extern "C" REX_FUNC(sub_8224E2E0) {
+extern "C" GUEST_FUNC(sub_8224E2E0) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E2E0)
   LeaveGraphScreen(g, At<PowerGraphScreen>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PowerGraphScreen67::MenuPage
-extern "C" REX_FUNC(sub_8224E328) {
+extern "C" GUEST_FUNC(sub_8224E328) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E328)
   GraphButtonsPage(g, At<PowerGraphScreen>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PowerGraphScreen67::Draw
-extern "C" REX_FUNC(sub_8224E400) {
+extern "C" GUEST_FUNC(sub_8224E400) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E400)
   DrawGraphScreen(g, At<PowerGraphScreen>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // PowerGraphScreen67::Step1: r4 the started word. Returns 1 when done.
-extern "C" REX_FUNC(sub_8224E488) {
+extern "C" GUEST_FUNC(sub_8224E488) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E488)
   ctx.r3.u64 = GraphCloseStep(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // PowerGraphScreen67::WaitForLoad
-extern "C" REX_FUNC(sub_8224E7E0) {
+extern "C" GUEST_FUNC(sub_8224E7E0) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E7E0)
   WaitForGraphMovie(At<PowerGraphScreen>(ctx.r3.u32));
 }
 
 // PowerGraphScreen67::Step0: r4 the started word. Returns 1 when done.
-extern "C" REX_FUNC(sub_8224EC98) {
+extern "C" GUEST_FUNC(sub_8224EC98) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224EC98)
   ctx.r3.u64 = GraphOpenStep(g, At<u32_be>(ctx.r4.u32)) ? 1 : 0;
 }
 
 // PowerGraphScreen67::Update
-extern "C" REX_FUNC(sub_8224ED30) {
+extern "C" GUEST_FUNC(sub_8224ED30) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224ED30)
   UpdateGraphScreen(g, At<PowerGraphScreen>(ctx.r3.u32));
 }
 
 // PowerGraphScreen67::SetPartIcon: r4 the frame (group 0).
-extern "C" REX_FUNC(sub_8224E528) {
+extern "C" GUEST_FUNC(sub_8224E528) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E528)
   SetPartIcon(0, ctx.r4.s32);
 }
 
 // PowerGraphScreen67::SetPartIcon2: r4 the frame (group 1).
-extern "C" REX_FUNC(sub_8224E620) {
+extern "C" GUEST_FUNC(sub_8224E620) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E620)
   SetPartIcon(1, ctx.r4.s32);
 }
 
 // PowerGraphScreen67::SetPartRow2: r4 the row's words.
-extern "C" REX_FUNC(sub_8224E678) {
+extern "C" GUEST_FUNC(sub_8224E678) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E678)
   SetPartRow2(At<i32_be>(ctx.r4.u32));
 }
 
 // PowerGraphScreen67::SetPartRow: r4 the row's words.
-extern "C" REX_FUNC(sub_8224E580) {
+extern "C" GUEST_FUNC(sub_8224E580) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E580)
   SetPartRow(At<i32_be>(ctx.r4.u32));
 }
 
 // PowerGraphScreen67::SetParts: r4 the parts' bytes.
-extern "C" REX_FUNC(sub_8224E720) {
+extern "C" GUEST_FUNC(sub_8224E720) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E720)
   SetParts(g, At<int8_t>(ctx.r4.u32));
 }
 
 // PowerGraphScreen67::SetTexts
-extern "C" REX_FUNC(sub_8224E848) {
+extern "C" GUEST_FUNC(sub_8224E848) {
   SBX_POWER_GRAPH_FALLBACK(sub_8224E848)
   SetGraphTexts(g);
 }

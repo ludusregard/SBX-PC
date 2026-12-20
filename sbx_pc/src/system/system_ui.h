@@ -68,6 +68,17 @@ std::optional<OpenDialog> FrontDialog();
 // The player's answer to dialog `id`.
 void Answer(uint64_t id, uint32_t choice);
 
+// --- Notices ---
+
+// A short message of SBX's over the game for a few seconds (why a time isn't
+// ranked, why a replay or a lobby refuses an addon car); logged. Any thread.
+void ShowNotice(const std::string& title, const std::string& text);
+// The overlay's side: the oldest notice not yet shown.
+struct Notice {
+  std::string title, text;
+};
+std::optional<Notice> TakeNotice();
+
 // The profile card: opens F4's Online settings (the profile name and region).
 // The overlay takes the request on its next frame.
 void RequestProfileCard();

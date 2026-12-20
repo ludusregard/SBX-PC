@@ -5,16 +5,22 @@
 
 #include "game/accessories.h"
 #include "base/float_convert.h"
+#include "game/app.h"
 #include "game/archive.h"
 #include "game/c_runtime.h"
+#include "game/command_list.h"
 #include "game/course_scenery.h"
+#include "game/critical_section.h"
 #include "game/data_file.h"
 #include "game/matrix_math.h"
 #include "game/memory.h"
 #include "game/model.h"
+#include "game/model_animation.h"
 #include "game/vector_unit.h"
 
 #include "base/settings.h"
+#include "renderer/buffers.h"
+#include "subtick/car_transforms.h"
 
 #include <simde/x86/sse4.1.h>
 
@@ -23,8 +29,6 @@
 #include <climits>
 #include <cmath>
 
-SBX_SETTING_BOOL(native_accessories, true, "Overrides", "Cars",
-                 "Interior accessories, their skinning and skeleton.");
 
 namespace {
 using game::StepSkeleton;
@@ -41,7 +45,6 @@ using guest::Guest;
 using guest::ptr;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_accessories); }
 
 constexpr uint32_t kSet = 0x826B51F0;  // [it] the set (writable)
 constexpr uint32_t kEmptyVtable = 0x82000A40;  // What a destroyed base is left with.
@@ -54,7 +57,7 @@ constexpr uint32_t kMemRelease = 0x8000;
 
 // VirtualAlloc (sub_82292DD8).
 uint32_t AllocPages(Guest& g, uint32_t bytes) {
-  return g.Call(sub_82292DD8, 0u, bytes, kAllocType, kPageReadWrite);
+  return game::memory::AllocateVirtual(g, 0u, bytes, kAllocType, kPageReadWrite);
 }
 
 // AccessoryFile::FreeData (sub_820F0760): r3 is left as the word, as the original leaves it.
@@ -63,7 +66,7 @@ void FreeData(Guest& g, u32_be& block) {
   if (block == 0) {
     return;
   }
-  g.Call(sub_82292D70, block, 0u, kMemRelease);
+  game::memory::FreeVirtual(g, block, 0u, kMemRelease);
   block = 0;
 }
 
@@ -83,7 +86,7 @@ void ClearFile(AccessoryFile* file) {
 void LoadFile(Guest& g, AccessoryFile* file, int32_t asset, uint32_t buffer, uint32_t callback,
               uint32_t context) {
   file->asset = asset;
-  file->size = g.Call(sub_820A0860, asset);
+  file->size = game::ArchiveAssetSize(asset);
   if (buffer != 0) {
     file->data = buffer;
     file->owns_data = 0;
@@ -93,7 +96,8 @@ void LoadFile(Guest& g, AccessoryFile* file, int32_t asset, uint32_t buffer, uin
   }
   // OnArchiveDone matches the serial and calls the file's callback.
   game::ArchiveCallbackHold hold;
-  const uint32_t serial = g.Call(sub_8209DF80, file->asset, file->data, kFileOnArchiveDone, file, 0u, 0u);
+  const uint32_t serial = game::ArchiveLoad(g, file->asset, file->data, kFileOnArchiveDone,
+                                            guest::AddressOf(file), 0u, 0u);
   file->state = AccessoryFile::kLoading;
   file->callback = callback;
   file->context = context;
@@ -190,7 +194,7 @@ uint32_t SetUpSkeleton(Guest& g, AccessorySkeleton* skeleton) {
     if (skeleton->node_file.file->node_count > 0) {
       for (int32_t i = 0; i < skeleton->node_file.file->node_count; i++) {
         const uint32_t name = skeleton->node_file.nodes.address + uint32_t(sizeof(game::NodeRecord)) * uint32_t(i);
-        if (g.Call(sub_8258F248, name, kAnchorNodeName) != 0) {  // strstr
+        if (game::crt::FindString(name, kAnchorNodeName) != 0) {  // strstr
           skeleton->anchor_node = i;
           break;
         }
@@ -222,9 +226,9 @@ uint32_t FinishAccessory(Guest& g, Accessory* accessory, bool release_files) {
 
 // AccessorySkeleton::Move
 void MoveSkeleton(Guest& g, AccessorySkeleton* skeleton, uint32_t matrix) {
-  g.Call(sub_820A0E18, &skeleton->anchor_matrix, matrix);  // Matrix::Copy
+  game::MatrixCopy(g, &skeleton->anchor_matrix, At<game::Matrix>(matrix));  // Matrix::Copy
   if (int32_t(skeleton->steps()) == 0) {
-    g.Call(sub_820A0E18, &skeleton->start_matrix, matrix);
+    game::MatrixCopy(g, &skeleton->start_matrix, At<game::Matrix>(matrix));
     SetPoint(skeleton->unknown_416, 0.0f, 0.0f, 0.0f, 1.0f);
   }
 }
@@ -240,7 +244,7 @@ GUEST_SIZE(ConstantSlot, 16);
 
 ConstantSlot* NewConstantSlot(Guest& g, uint16_t kind, uint32_t address) {
   ConstantSlot* slot =
-      At<ConstantSlot>(g.Call(sub_82572638, uint32_t(*At<u32_be>(kCommandList)), 1u));  // CommandList::AllocateSlots
+      At<ConstantSlot>(game::CommandListTake(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))), 1u));  // CommandList::AllocateSlots
   slot->address = address;
   slot->kind = kind;
   return slot;
@@ -248,11 +252,11 @@ ConstantSlot* NewConstantSlot(Guest& g, uint16_t kind, uint32_t address) {
 
 // Accessory::RecordEntry: kind 3 is a constant block, kind 4 a shape's record.
 uint32_t RecordEntry(Guest& g, uint32_t constants, uint32_t constants_2, uint32_t record) {
-  g.Call(sub_82572568, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::OpenChunk
+  game::CommandListOpenChunk(g, At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));  // CommandList::OpenChunk
   ConstantSlot* first = NewConstantSlot(g, 3, constants);
   NewConstantSlot(g, 3, constants_2);
   NewConstantSlot(g, 4, record);
-  g.Call(sub_825725E8, uint32_t(*At<u32_be>(kCommandList)));  // CommandList::CloseChunk
+  game::CommandListCloseChunk(At<game::CommandList>(uint32_t(*At<u32_be>(kCommandList))));  // CommandList::CloseChunk
   return guest::AddressOf(first);
 }
 
@@ -351,17 +355,17 @@ void FromScaleRotationTranslation(Guest& g, uint32_t out_address, const Vector* 
   SetPoint(identity->up, 0.0f, 1.0f, 0.0f, 0.0f);
   SetPoint(identity->forward, 0.0f, 0.0f, 1.0f, 0.0f);
   SetPoint(identity->position, 0.0f, 0.0f, 0.0f, 1.0f);
-  g.Call(sub_8258CB90, out_address, rotation, 64u);  // memcpy (wrapped)
+  renderer::Memcpy(g, out_address, rotation, 64u);  // memcpy (wrapped)
   game::Matrix* out = At<game::Matrix>(out_address);
   out->right.x.raw = scale->x.raw;
   out->up.y.raw = scale->y.raw;
   out->forward.z.raw = scale->z.raw;
-  Guest::Function* rotations[3] = {sub_820A6818, sub_820A68E8, sub_820A3088};  // Matrix::RotateX, Y, Z
+  void (*rotations[3])(Guest&, game::Matrix*, double) = {
+      game::MatrixRotationX, game::MatrixRotationY, game::MatrixRotationZ};  // Matrix::RotateX, Y, Z
   const guest::f32_be* angle[3] = {&angles->x, &angles->y, &angles->z};
   for (int i = 0; i < 3; i++) {
-    g.ctx.f1.f64 = double(float(*angle[i]));
-    g.Call(rotations[i], rotation);
-    g.Call(sub_8209BE70, out_address, out_address, rotation);  // Matrix::Multiply
+    rotations[i](g, At<game::Matrix>(rotation), double(float(*angle[i])));
+    game::MatrixMultiply(g, At<game::Matrix>(out_address), At<game::Matrix>(out_address), At<game::Matrix>(rotation));  // Matrix::Multiply
   }
   out->position.x.raw = position->x.raw;
   out->position.y.raw = position->y.raw;
@@ -376,7 +380,7 @@ void DrawShapes(Guest& g, Accessory* accessory, uint32_t view_projection, uint32
 void DrawAccessory(Guest& g, Accessory* accessory, uint32_t pass) {
   constexpr uint32_t kPassViewProjection = 144;
   AccessorySkeleton* skeleton = &accessory->skeleton;
-  g.Call(sub_82095138, &skeleton->member_216);  // Job::Wait
+  game::app::WaitForJob(g, At<game::app::PoolJob>(AddressOf(&skeleton->member_216)));  // Job::Wait
   guest::StackFrame frame(g.ctx, 176);
   game::Matrix* world = At<game::Matrix>(frame.Local(80));
   world->right.w = 1.0f;
@@ -438,7 +442,7 @@ void ConstructSkeleton(Guest& g, AccessorySkeleton* skeleton) {
     SetPoint(identity->up, 0.0f, 1.0f, 0.0f, 0.0f);
     SetPoint(identity->forward, 0.0f, 0.0f, 1.0f, 0.0f);
     SetPoint(identity->position, 0.0f, 0.0f, 0.0f, 1.0f);
-    g.Call(sub_8258CB90, m, identity, 64u);  // memcpy (wrapped)
+    renderer::Memcpy(g, guest::AddressOf(m), guest::AddressOf(identity), 64u);  // memcpy (wrapped)
   }
   SetPoint(skeleton->unknown_416, 0.0f, 0.0f, 0.0f, 1.0f);
   SetPoint(skeleton->swing, 0.0f, 0.0f, 0.0f, 1.0f);
@@ -488,7 +492,7 @@ void SumBoneNormals(Guest& g, game::SkeletonBase* skeleton);
 void AimBonesAlongNormals(Guest& g, game::SkeletonBase* skeleton);
 
 void MultiplyInto(Guest& g, game::Matrix* matrix, game::Matrix* by) {
-  g.Call(sub_8209BE70, matrix, matrix, by);  // Matrix::Multiply
+  game::MatrixMultiply(g, matrix, matrix, by);  // Matrix::Multiply
 }
 
 // `angle(k)` is read only when its turn comes.
@@ -496,14 +500,11 @@ template <typename Angle>
 void PoseMatrix(Guest& g, game::Matrix* matrix, game::Matrix* rotation, Angle angle,
                 game::Matrix* by, const Vector& translation) {
   *matrix = kIdentity;
-  g.ctx.f1.f64 = double(angle(0));
-  g.Call(sub_820A6818, rotation);  // Matrix::RotateX
+  game::MatrixRotationX(g, rotation, double(angle(0)));  // Matrix::RotateX
   MultiplyInto(g, matrix, rotation);
-  g.ctx.f1.f64 = double(angle(1));
-  g.Call(sub_820A68E8, rotation);  // Matrix::RotateY
+  game::MatrixRotationY(g, rotation, double(angle(1)));  // Matrix::RotateY
   MultiplyInto(g, matrix, rotation);
-  g.ctx.f1.f64 = double(angle(2));
-  g.Call(sub_820A3088, rotation);  // Matrix::RotateZ
+  game::MatrixRotationZ(g, rotation, double(angle(2)));  // Matrix::RotateZ
   MultiplyInto(g, matrix, rotation);
   MultiplyInto(g, matrix, by);
   matrix->position.x = translation.x;
@@ -529,8 +530,8 @@ void ResetSkeleton(Guest& g, AccessorySkeleton* skeleton) {
   guest::StackFrame frame(g.ctx, 192);
   game::Matrix* identity = At<game::Matrix>(frame.Local(80));
   *identity = kIdentity;
-  g.Call(sub_8258CB90, &skeleton->anchor_matrix, identity, 64u);  // memcpy (wrapped)
-  g.Call(sub_8258CB90, &skeleton->start_matrix, identity, 64u);
+  renderer::Memcpy(g, guest::AddressOf(&skeleton->anchor_matrix), guest::AddressOf(identity), 64u);  // memcpy (wrapped)
+  renderer::Memcpy(g, guest::AddressOf(&skeleton->start_matrix), guest::AddressOf(identity), 64u);
   SetPoint(skeleton->unknown_416, 0.0f, 0.0f, 0.0f, 1.0f);
   SetPoint(skeleton->swing, 0.0f, 0.0f, 0.0f, 1.0f);
   skeleton->steps() = 0;
@@ -580,10 +581,10 @@ void BoneMatrices(Guest& g, AccessorySkeleton* skeleton) {
 }
 
 // The C runtime's atan2 and pow, still recompiled.
-float CallMath(Guest& g, Guest::Function* function, double x, double y) {
+float CallMath(Guest& g, double (*function)(Guest&, double, double), double x, double y) {
   g.ctx.f1.f64 = x;
   g.ctx.f2.f64 = y;
-  g.Call(function);
+  g.ctx.f1.f64 = function(g, g.ctx.f1.f64, g.ctx.f2.f64);
   ScalarFloats(g);
   return float(g.ctx.f1.f64);
 }
@@ -611,7 +612,7 @@ void SwingNode(Guest& g, AccessorySkeleton* skeleton, int32_t bone, const Vector
   }
   game::BoneMatrix* point = guest::Element<game::BoneMatrix>(skeleton->bone_matrices.address, bone);
   game::Matrix* matrix = MatrixOf(skeleton, NodeFileOf(skeleton)->first_bone + uint32_t(bone));
-  g.Call(sub_820A0E18, matrix, MatrixOf(skeleton, uint32_t(node->parent)));  // Matrix::Copy
+  game::MatrixCopy(g, matrix, MatrixOf(skeleton, uint32_t(node->parent)));  // Matrix::Copy
   ScalarFloats(g);
   Vector& position = point->position;
   Vector& velocity = point->velocity;
@@ -677,9 +678,9 @@ void SwingSkeleton(Guest& g, AccessorySkeleton* skeleton) {
   const float moved_y = (anchor.y - start.y) - skeleton->unknown_416.y;
   const float moved_z = (anchor.z - start.z) - skeleton->unknown_416.z;
   // The game's max calls pow twice; a NaN gives 1.
-  float rise = CallMath(g, sub_8258E778, kPowBase, double(moved_y));  // pow
+  float rise = CallMath(g, game::crt::Pow, kPowBase, double(moved_y));  // pow
   if (rise > 1.0f) {
-    rise = CallMath(g, sub_8258E778, kPowBase, double(moved_y));
+    rise = CallMath(g, game::crt::Pow, kPowBase, double(moved_y));
   } else {
     rise = 1.0f;
   }
@@ -711,7 +712,7 @@ void SwingSkeleton(Guest& g, AccessorySkeleton* skeleton) {
     skeleton->angle_speed = speed;
     skeleton->angle = MultiplyAdd(angle, kDamping, speed * kSpeedScale);
     SetPoint(skeleton->unknown_416, anchor.x - start.x, anchor.y - start.y, anchor.z - start.z, 1.0f);
-    g.Call(sub_820A0E18, &skeleton->start_matrix, &skeleton->anchor_matrix);  // Matrix::Copy
+    game::MatrixCopy(g, &skeleton->start_matrix, &skeleton->anchor_matrix);  // Matrix::Copy
   }
   SumBoneNormals(g, skeleton);
   AimBonesAlongNormals(g, skeleton);
@@ -732,7 +733,7 @@ void UpdateSkeleton(Guest& g, AccessorySkeleton* skeleton) {
       game::NodeState* state =
           guest::Element<game::NodeState>(skeleton->node_states.address, node_index);
       state->angles.y = kQuarterTurn;
-      const float heading = CallMath(g, sub_8258E010, double(float(skeleton->anchor_matrix.forward.x)),
+      const float heading = CallMath(g, game::crt::ArcTan2, double(float(skeleton->anchor_matrix.forward.x)),
                                      double(float(skeleton->anchor_matrix.forward.z)));  // atan2
       state->angles.y = heading + state->angles.y;
       state->angles.y = skeleton->angle + state->angles.y;
@@ -766,19 +767,19 @@ constexpr uint32_t kSkinPoolFullMessage = 0x82068D9C;
 uint32_t AllocateSkinMatrices(Guest& g, uint32_t count) {
   guest::StackFrame frame(g.ctx, 112);
   const uint32_t lock = frame.Local(80);
-  g.Call(sub_82574180, lock, kSkinMatrixLock);  // ScopedLock::ScopedLock
+  game::ScopedLockConstruct(g, At<game::ScopedLock>(lock), kSkinMatrixLock);  // ScopedLock::ScopedLock
   SkinMatrixPool* pool = At<SkinMatrixPool>(kSkinMatrixPool);
   const uint32_t index = pool->index;
   const uint32_t used = *guest::Element<u32_be>(guest::AddressOf(pool->used), index);
   const uint32_t new_used = used + count;
   if (new_used >= pool->limit) {
-    g.Call(sub_82586A00, kSkinPoolFullMessage);  // The error print
-    g.Call(sub_825741B8, lock);  // ScopedLock::~ScopedLock
+    game::DebugPrintf(g, kSkinPoolFullMessage);  // The error print
+    game::ScopedLockDestruct(g, At<game::ScopedLock>(lock));  // ScopedLock::~ScopedLock
     return 0;
   }
   const uint32_t block = *guest::Element<u32_be>(guest::AddressOf(pool->blocks), index);
   *guest::Element<u32_be>(guest::AddressOf(pool->used), index) = new_used;
-  g.Call(sub_825741B8, lock);
+  game::ScopedLockDestruct(g, At<game::ScopedLock>(lock));
   return block + used * uint32_t(sizeof(game::Matrix));
 }
 
@@ -878,11 +879,12 @@ void DrawShape(Guest& g, Accessory* accessory, uint32_t shape, uint32_t object,
 void DrawShapes(Guest& g, Accessory* accessory, uint32_t view_projection, uint32_t world,
                 uint32_t view_projection_2, uint32_t world_2, uint32_t second_sort_key_0,
                 uint32_t second_sort_key_1, int32_t shape) {
-  const uint32_t object = g.Call(sub_8257ACD0, accessory, view_projection, world);
+  const uint32_t object = subtick::RecordObject(g, guest::AddressOf(accessory), view_projection,
+                                                world);
   const uint32_t world_constants = game::RecordSceneLights(g);
   uint32_t object_2 = 0;
   if (view_projection_2 != 0) {
-    object_2 = g.Call(sub_8257ACD0, accessory, view_projection_2, world_2);
+    object_2 = subtick::RecordObject(g, guest::AddressOf(accessory), view_projection_2, world_2);
   }
   int32_t first = shape;
   int32_t end = 1;
@@ -964,8 +966,8 @@ void TurnZAxisTo(Guest& g, game::Matrix* m, const Vector* direction) {
   ScalarFloats(g);
   const float z = direction->z;
   const float across = float(std::sqrt(double(MultiplyAdd(direction->x, direction->x, z * z))));
-  const float pitch = -CallMath(g, sub_8258E010, double(float(direction->y)), double(across));  // atan2
-  const float yaw = CallMath(g, sub_8258E010, double(float(direction->x)), double(z));            // atan2
+  const float pitch = -CallMath(g, game::crt::ArcTan2, double(float(direction->y)), double(across));  // atan2
+  const float yaw = CallMath(g, game::crt::ArcTan2, double(float(direction->x)), double(z));            // atan2
   *m = kIdentity;
   game::MatrixRotationX(turn, double(pitch));
   game::MatrixMultiply(g, m, m, turn);
@@ -982,8 +984,8 @@ void TurnXAxisTo(Guest& g, game::Matrix* m, const Vector* direction) {
   ScalarFloats(g);
   const float y = direction->y;
   const float across = float(std::sqrt(double(MultiplyAdd(direction->x, direction->x, y * y))));
-  const float pitch = -CallMath(g, sub_8258E010, double(float(direction->z)), double(across));  // atan2
-  const float yaw = CallMath(g, sub_8258E010, double(y), double(float(direction->x)));             // atan2
+  const float pitch = -CallMath(g, game::crt::ArcTan2, double(float(direction->z)), double(across));  // atan2
+  const float yaw = CallMath(g, game::crt::ArcTan2, double(y), double(float(direction->x)));             // atan2
   *m = kIdentity;
   game::MatrixRotationY(turn, double(pitch));
   game::MatrixMultiply(g, m, m, turn);
@@ -1304,11 +1306,7 @@ void SkeletonSwing(Guest& g, game::SkeletonBase* skeleton, const Vector* drift) 
 }  // namespace
 
 #define SBX_ACCESSORIES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                 \
-  if (!On()) {                         \
-    __imp__##name(ctx, base);          \
-    return;                            \
-  }                                    \
+  GUEST_FUNC_PROLOGUE();               \
   Guest g(ctx, base);
 
 // --- AccessoryFile ---
@@ -1546,7 +1544,7 @@ void AccessoriesBaseDestruct(Guest& g, Accessories* set) {
 void AccessoryFileReset(Guest& g, AccessoryFile* file) {
   if (file->owns_data != 0) {
     if (file->state == AccessoryFile::kLoading) {
-      g.Call(sub_8209DC40, file->serial);
+      ArchiveCancel(g, file->serial);
     } else if (file->state == AccessoryFile::kLoaded) {
       FreeData(g, file->data);
     }
@@ -1617,32 +1615,32 @@ void AccessoriesDestroy(Guest& g) {
 }  // namespace game
 
 // AccessoryFile::AccessoryFile
-extern "C" REX_FUNC(sub_820F0AE0) {
+extern "C" GUEST_FUNC(sub_820F0AE0) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0AE0)
   game::AccessoryFileConstruct(At<AccessoryFile>(ctx.r3.u32));
 }
 
 // AccessoryFile::~AccessoryFile
-extern "C" REX_FUNC(sub_820F0C48) {
+extern "C" GUEST_FUNC(sub_820F0C48) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0C48)
   game::AccessoryFileDestruct(g, At<AccessoryFile>(ctx.r3.u32));
 }
 
 // AccessoryFile::SetData
-extern "C" REX_FUNC(sub_820F0A80) {
+extern "C" GUEST_FUNC(sub_820F0A80) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0A80)
   game::AccessoryFileSetData(At<AccessoryFile>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
 }
 
 // AccessoryFile::Load
-extern "C" REX_FUNC(sub_820F0B20) {
+extern "C" GUEST_FUNC(sub_820F0B20) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0B20)
   LoadFile(g, At<AccessoryFile>(ctx.r3.u32), int32_t(ctx.r4.u32), ctx.r5.u32, ctx.r6.u32,
            ctx.r7.u32);
 }
 
 // AccessoryFile::OnArchiveDone: the archive's callback. r3 to r5 pass through to the file's.
-extern "C" REX_FUNC(sub_820F0AB0) {
+extern "C" GUEST_FUNC(sub_820F0AB0) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0AB0)
   AccessoryFile* file = At<AccessoryFile>(ctx.r6.u32);
   if (int32_t(ctx.r3.u32) != file->serial) {
@@ -1657,13 +1655,13 @@ extern "C" REX_FUNC(sub_820F0AB0) {
 }
 
 // AccessoryFile::FreeData
-extern "C" REX_FUNC(sub_820F0760) {
+extern "C" GUEST_FUNC(sub_820F0760) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0760)
   FreeData(g, *At<u32_be>(ctx.r3.u32));
 }
 
 // AccessoryFile::Reset
-extern "C" REX_FUNC(sub_820F0BC0) {
+extern "C" GUEST_FUNC(sub_820F0BC0) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0BC0)
   game::AccessoryFileReset(g, At<AccessoryFile>(ctx.r3.u32));
 }
@@ -1671,19 +1669,19 @@ extern "C" REX_FUNC(sub_820F0BC0) {
 // --- The accessory ---
 
 // Accessory::Accessory
-extern "C" REX_FUNC(sub_820EF0C8) {
+extern "C" GUEST_FUNC(sub_820EF0C8) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF0C8)
   ctx.r3.u64 = game::AccessoryConstruct(g, At<Accessory>(ctx.r3.u32));
 }
 
 // Accessory::~Accessory
-extern "C" REX_FUNC(sub_820EF180) {
+extern "C" GUEST_FUNC(sub_820EF180) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF180)
   game::AccessoryDestruct(g, At<Accessory>(ctx.r3.u32));
 }
 
 // AccessorySkeleton::~AccessorySkeleton
-extern "C" REX_FUNC(sub_820EFE58) {
+extern "C" GUEST_FUNC(sub_820EFE58) {
   SBX_ACCESSORIES_FALLBACK(sub_820EFE58)
   game::AccessorySkeletonDestruct(g, At<AccessorySkeleton>(ctx.r3.u32));
 }
@@ -1691,7 +1689,7 @@ extern "C" REX_FUNC(sub_820EFE58) {
 // --- The set ---
 
 // AccessoriesBase::AccessoriesBase
-extern "C" REX_FUNC(sub_820F0648) {
+extern "C" GUEST_FUNC(sub_820F0648) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0648)
   Accessories* set = At<Accessories>(ctx.r3.u32);
   set->vtable = Accessories::kBaseVtable;
@@ -1701,19 +1699,19 @@ extern "C" REX_FUNC(sub_820F0648) {
 }
 
 // AccessoriesBase::~AccessoriesBase
-extern "C" REX_FUNC(sub_820F09E8) {
+extern "C" GUEST_FUNC(sub_820F09E8) {
   SBX_ACCESSORIES_FALLBACK(sub_820F09E8)
   game::AccessoriesBaseDestruct(g, At<Accessories>(ctx.r3.u32));
 }
 
 // Accessories::Accessories
-extern "C" REX_FUNC(sub_820F0CF0) {
+extern "C" GUEST_FUNC(sub_820F0CF0) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0CF0)
   ConstructSet(At<Accessories>(ctx.r3.u32));
 }
 
 // Accessories::New
-extern "C" REX_FUNC(sub_820F0DD8) {
+extern "C" GUEST_FUNC(sub_820F0DD8) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0DD8)
   const uint32_t set = AllocPages(g, sizeof(Accessories));
   if (set != 0) {
@@ -1723,7 +1721,7 @@ extern "C" REX_FUNC(sub_820F0DD8) {
 }
 
 // Accessories::Create
-extern "C" REX_FUNC(sub_820F0EC8) {
+extern "C" GUEST_FUNC(sub_820F0EC8) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0EC8)
   if (*At<u32_be>(kSet) != 0) {
     return;
@@ -1732,33 +1730,33 @@ extern "C" REX_FUNC(sub_820F0EC8) {
 }
 
 // Accessories::SetScale
-extern "C" REX_FUNC(sub_820F0D90) {
+extern "C" GUEST_FUNC(sub_820F0D90) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0D90)
   game::AccessoriesSetScale(At<Accessories>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }
 
 // Accessories::Free
-extern "C" REX_FUNC(sub_820F0E20) {
+extern "C" GUEST_FUNC(sub_820F0E20) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0E20)
   FreeSet(g, *At<u32_be>(ctx.r3.u32));
 }
 
 // Accessories::Destroy: r3 is left as the slot's address, sign-extended as the
 // original's lis/addi leave it.
-extern "C" REX_FUNC(sub_820F0F08) {
+extern "C" GUEST_FUNC(sub_820F0F08) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0F08)
   ctx.r3.u64 = uint64_t(int64_t(int32_t(kSet)));
   game::AccessoriesDestroy(g);
 }
 
 // Accessories::ReleaseAll
-extern "C" REX_FUNC(sub_820F0968) {
+extern "C" GUEST_FUNC(sub_820F0968) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0968)
   game::AccessoriesReleaseAll(g, At<Accessories>(ctx.r3.u32));
 }
 
 // Accessories::Release: r3 is left as the entry's slot unless it's destroyed.
-extern "C" REX_FUNC(sub_820F0920) {
+extern "C" GUEST_FUNC(sub_820F0920) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0920)
   if (ctx.r4.u32 == Accessories::kNone) {
     return;
@@ -1769,14 +1767,14 @@ extern "C" REX_FUNC(sub_820F0920) {
 }
 
 // Accessories::AcquireEntry
-extern "C" REX_FUNC(sub_820F0870) {
+extern "C" GUEST_FUNC(sub_820F0870) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0870)
   Accessory* accessory = AcquireEntry(g, At<Accessories>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32);
   ctx.r3.u64 = guest::AddressOf(accessory);
 }
 
 // Accessories::Acquire
-extern "C" REX_FUNC(sub_820F0D48) {
+extern "C" GUEST_FUNC(sub_820F0D48) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0D48)
   Accessories* set = At<Accessories>(ctx.r3.u32);
   Accessory* accessory = AcquireEntry(g, set, ctx.r4.u32, ctx.r5.u32);
@@ -1789,19 +1787,19 @@ extern "C" REX_FUNC(sub_820F0D48) {
 // --- The entries ---
 
 // AccessoryEntry::New
-extern "C" REX_FUNC(sub_820F07B0) {
+extern "C" GUEST_FUNC(sub_820F07B0) {
   SBX_ACCESSORIES_FALLBACK(sub_820F07B0)
   ctx.r3.u64 = NewEntry(g);
 }
 
 // AccessoryEntry::Destroy
-extern "C" REX_FUNC(sub_820F0818) {
+extern "C" GUEST_FUNC(sub_820F0818) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0818)
   DestroyEntry(g, *At<u32_be>(ctx.r3.u32));
 }
 
 // AccessoryEntry::OnLoaded: the entry file's callback.
-extern "C" REX_FUNC(sub_820F06B0) {
+extern "C" GUEST_FUNC(sub_820F06B0) {
   SBX_ACCESSORIES_FALLBACK(sub_820F06B0)
   OnEntryLoaded(g, At<AccessoryEntry>(ctx.r6.u32));
 }
@@ -1809,99 +1807,102 @@ extern "C" REX_FUNC(sub_820F06B0) {
 // --- The accessory ---
 
 // Accessory::Step
-extern "C" REX_FUNC(sub_820EF0C0) {
+extern "C" GUEST_FUNC(sub_820EF0C0) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF0C0)
   StepSkeleton(g, &At<Accessory>(ctx.r3.u32)->skeleton, ctx.r4.u32);
 }
 
 // AccessorySkeleton::Step
-extern "C" REX_FUNC(sub_820F05A8) {
+extern "C" GUEST_FUNC(sub_820F05A8) {
   SBX_ACCESSORIES_FALLBACK(sub_820F05A8)
   StepSkeleton(g, At<AccessorySkeleton>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // Accessory::Finish
-extern "C" REX_FUNC(sub_820EF1D8) {
+extern "C" GUEST_FUNC(sub_820EF1D8) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF1D8)
   ctx.r3.u64 = FinishAccessory(g, At<Accessory>(ctx.r3.u32), ctx.r4.s32 != 0);
 }
 
 // Accessory::SetAnchor
-extern "C" REX_FUNC(sub_820EF288) {
+void game::AccessorySetAnchor(Guest& g, Accessory* accessory, const Matrix* matrix) {
+  MoveSkeleton(g, &accessory->skeleton, guest::AddressOf(matrix));
+  accessory->position = matrix->position;
+}
+
+extern "C" GUEST_FUNC(sub_820EF288) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF288)
-  Accessory* accessory = At<Accessory>(ctx.r3.u32);
-  const uint32_t matrix = ctx.r4.u32;
-  MoveSkeleton(g, &accessory->skeleton, matrix);
-  accessory->position = At<game::Matrix>(matrix)->position;
+  game::AccessorySetAnchor(g, At<Accessory>(ctx.r3.u32), At<game::Matrix>(ctx.r4.u32));
 }
 
 // Accessory::BindSkin
-extern "C" REX_FUNC(sub_820EF2D8) {
+extern "C" GUEST_FUNC(sub_820EF2D8) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF2D8)
   BindSkin(g, At<Accessory>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // Accessory::RecordEntry
-extern "C" REX_FUNC(sub_820EF358) {
+extern "C" GUEST_FUNC(sub_820EF358) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF358)
   ctx.r3.u64 = RecordEntry(g, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
 }
 
 // AccessorySkeleton::WaitForStep: a tail call; the other registers pass through.
-extern "C" REX_FUNC(sub_820EF9A8) {
+extern "C" GUEST_FUNC(sub_820EF9A8) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF9A8)
-  g.Call(sub_82095138, &At<AccessorySkeleton>(ctx.r3.u32)->member_216);  // Job::Wait
+  game::app::WaitForJob(g,  // Job::Wait
+                        At<game::app::PoolJob>(guest::AddressOf(&At<AccessorySkeleton>(ctx.r3.u32)->member_216)));
 }
 
 // AccessorySkeleton::Move
-extern "C" REX_FUNC(sub_820EFB78) {
+extern "C" GUEST_FUNC(sub_820EFB78) {
   SBX_ACCESSORIES_FALLBACK(sub_820EFB78)
   MoveSkeleton(g, At<AccessorySkeleton>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // AccessorySkeleton::SetUp
-extern "C" REX_FUNC(sub_820EFEF0) {
+extern "C" GUEST_FUNC(sub_820EFEF0) {
   SBX_ACCESSORIES_FALLBACK(sub_820EFEF0)
   ctx.r3.u64 = SetUpSkeleton(g, At<AccessorySkeleton>(ctx.r3.u32));
 }
 
 // The deleting destructors: r4 bit 0 frees the object.
-extern "C" REX_FUNC(sub_820EF5C0) {  // Accessory
+extern "C" GUEST_FUNC(sub_820EF5C0) {  // Accessory
   SBX_ACCESSORIES_FALLBACK(sub_820EF5C0)
   const uint32_t object = ctx.r3.u32, flags = ctx.r4.u32;
   game::AccessoryDestruct(g, At<Accessory>(object));  // Accessory::~Accessory
   ctx.r3.u64 = DeleteIfFlagged(g, object, flags);
 }
 
-extern "C" REX_FUNC(sub_820F0458) {  // AccessorySkeleton
+extern "C" GUEST_FUNC(sub_820F0458) {  // AccessorySkeleton
   SBX_ACCESSORIES_FALLBACK(sub_820F0458)
   const uint32_t object = ctx.r3.u32, flags = ctx.r4.u32;
   game::AccessorySkeletonDestruct(g, At<AccessorySkeleton>(object));  // AccessorySkeleton::~AccessorySkeleton
   ctx.r3.u64 = DeleteIfFlagged(g, object, flags);
 }
 
-extern "C" REX_FUNC(sub_820EFEE8) {  // AccessorySkeleton, through its +176 base
+extern "C" GUEST_FUNC(sub_820EFEE8) {  // AccessorySkeleton, through its +176 base
   SBX_ACCESSORIES_FALLBACK(sub_820EFEE8)
   const uint32_t object = ctx.r3.u32 - 176, flags = ctx.r4.u32;
   game::AccessorySkeletonDestruct(g, At<AccessorySkeleton>(object));
   ctx.r3.u64 = DeleteIfFlagged(g, object, flags);
 }
 
-extern "C" REX_FUNC(sub_820F0A30) {  // AccessoriesBase
+extern "C" GUEST_FUNC(sub_820F0A30) {  // AccessoriesBase
   SBX_ACCESSORIES_FALLBACK(sub_820F0A30)
   const uint32_t object = ctx.r3.u32, flags = ctx.r4.u32;
   game::AccessoriesBaseDestruct(g, At<Accessories>(object));  // AccessoriesBase::~AccessoriesBase
   ctx.r3.u64 = DeleteIfFlagged(g, object, flags);
 }
 
-extern "C" REX_FUNC(sub_820F0C90) {  // AccessoryFile
+extern "C" GUEST_FUNC(sub_820F0C90) {  // AccessoryFile
   SBX_ACCESSORIES_FALLBACK(sub_820F0C90)
   const uint32_t object = ctx.r3.u32, flags = ctx.r4.u32;
   game::AccessoryFileDestruct(g, At<AccessoryFile>(object));  // AccessoryFile::~AccessoryFile
   ctx.r3.u64 = DeleteIfFlagged(g, object, flags);
 }
 
-extern "C" REX_FUNC(sub_820F0E70) {  // Accessories
+extern "C" GUEST_FUNC(sub_820F0E70) {  // Accessories
   SBX_ACCESSORIES_FALLBACK(sub_820F0E70)
   const uint32_t object = ctx.r3.u32, flags = ctx.r4.u32;
   At<Accessories>(object)->vtable = Accessories::kVtable;
@@ -1910,31 +1911,43 @@ extern "C" REX_FUNC(sub_820F0E70) {  // Accessories
 }
 
 // An empty slot.
-extern "C" REX_FUNC(sub_820F0960) {
+extern "C" GUEST_FUNC(sub_820F0960) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0960)
 }
 
 // Accessory::SetTexture
-extern "C" REX_FUNC(sub_820EF3D8) {
+void game::AccessorySetTexture(Guest& g, Accessory* accessory, uint32_t texture, int32_t shape) {
+  SetAccessoryTexture(g, accessory, texture, shape);
+}
+
+extern "C" GUEST_FUNC(sub_820EF3D8) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF3D8)
-  SetAccessoryTexture(g, At<Accessory>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
+  game::AccessorySetTexture(g, At<Accessory>(ctx.r3.u32), ctx.r4.u32, ctx.r5.s32);
 }
 
 // Matrix::FromScaleRotationTranslation
-extern "C" REX_FUNC(sub_820EF4D0) {
+void game::MatrixFromScaleRotationTranslation(Guest& g, Matrix* out, const Vector* angles,
+                                              const Vector* position, const Vector* scale) {
+  FromScaleRotationTranslation(g, guest::AddressOf(out), angles, position, scale);
+}
+
+extern "C" GUEST_FUNC(sub_820EF4D0) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF4D0)
-  FromScaleRotationTranslation(g, ctx.r3.u32, At<Vector>(ctx.r4.u32), At<Vector>(ctx.r5.u32),
-                               At<Vector>(ctx.r6.u32));
+  game::MatrixFromScaleRotationTranslation(g, At<game::Matrix>(ctx.r3.u32), At<Vector>(ctx.r4.u32),
+                                           At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32));
 }
 
 // Accessory::Draw
-extern "C" REX_FUNC(sub_820EF8F8) {
+void game::AccessoryDraw(Guest& g, Accessory* accessory,
+                         uint32_t pass) { DrawAccessory(g, accessory, pass); }
+
+extern "C" GUEST_FUNC(sub_820EF8F8) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF8F8)
-  DrawAccessory(g, At<Accessory>(ctx.r3.u32), ctx.r4.u32);
+  game::AccessoryDraw(g, At<Accessory>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // AccessorySkeleton::AccessorySkeleton
-extern "C" REX_FUNC(sub_820F0270) {
+extern "C" GUEST_FUNC(sub_820F0270) {
   SBX_ACCESSORIES_FALLBACK(sub_820F0270)
   AccessorySkeleton* skeleton = At<AccessorySkeleton>(ctx.r3.u32);
   ConstructSkeleton(g, skeleton);
@@ -1944,58 +1957,58 @@ extern "C" REX_FUNC(sub_820F0270) {
 // --- The skeleton's pose and swing, the skin and the draws ---
 
 // AccessorySkeleton::Reset, NodeMatrices, BoneMatrices, Swing and Update
-extern "C" REX_FUNC(sub_820EF9B0) {
+extern "C" GUEST_FUNC(sub_820EF9B0) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF9B0)
   ResetSkeleton(g, At<AccessorySkeleton>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82580398) {
+extern "C" GUEST_FUNC(sub_82580398) {
   SBX_ACCESSORIES_FALLBACK(sub_82580398)
   NodeMatrices(g, At<AccessorySkeleton>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_825805F0) {
+extern "C" GUEST_FUNC(sub_825805F0) {
   SBX_ACCESSORIES_FALLBACK(sub_825805F0)
   BoneMatrices(g, At<AccessorySkeleton>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820EFFA0) {
+extern "C" GUEST_FUNC(sub_820EFFA0) {
   SBX_ACCESSORIES_FALLBACK(sub_820EFFA0)
   SwingSkeleton(g, At<AccessorySkeleton>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_820F04A8) {
+extern "C" GUEST_FUNC(sub_820F04A8) {
   SBX_ACCESSORIES_FALLBACK(sub_820F04A8)
   UpdateSkeleton(g, At<AccessorySkeleton>(ctx.r3.u32));
 }
 
 // AccessorySkeleton::SwingNode
-extern "C" REX_FUNC(sub_820EFBF0) {
+extern "C" GUEST_FUNC(sub_820EFBF0) {
   SBX_ACCESSORIES_FALLBACK(sub_820EFBF0)
   SwingNode(g, At<AccessorySkeleton>(ctx.r3.u32), ctx.r4.s32, *At<Vector>(ctx.r5.u32));
 }
 
 // SkinMatrices::Allocate
-extern "C" REX_FUNC(sub_8256F630) {
+extern "C" GUEST_FUNC(sub_8256F630) {
   SBX_ACCESSORIES_FALLBACK(sub_8256F630)
   ctx.r3.u64 = AllocateSkinMatrices(g, ctx.r3.u32);
 }
 
 // The skin's matrices
-extern "C" REX_FUNC(sub_82570698) {
+extern "C" GUEST_FUNC(sub_82570698) {
   SBX_ACCESSORIES_FALLBACK(sub_82570698)
   ctx.r3.u64 = SkinMatrices(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.s32);
 }
 
 // Accessory::DrawShapes
-extern "C" REX_FUNC(sub_820EF838) {
+extern "C" GUEST_FUNC(sub_820EF838) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF838)
   DrawShapes(g, At<Accessory>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
              ctx.r8.u32, ctx.r9.u32, ctx.r10.s32);
 }
 
 // Accessory::DrawShape: r8 is unused; the last sort key is a stack argument.
-extern "C" REX_FUNC(sub_820EF610) {
+extern "C" GUEST_FUNC(sub_820EF610) {
   SBX_ACCESSORIES_FALLBACK(sub_820EF610)
   const uint32_t second_sort_key_1 = *At<u32_be>(ctx.r1.u32 + 84);
   DrawShape(g, At<Accessory>(ctx.r3.u32), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
@@ -2004,33 +2017,33 @@ extern "C" REX_FUNC(sub_820EF610) {
 
 // --- Skeletons: r3 the skeleton (the aims: r4 the matrix, r5 the direction) ---
 
-extern "C" REX_FUNC(sub_8257FBD8) {
+extern "C" GUEST_FUNC(sub_8257FBD8) {
   SBX_ACCESSORIES_FALLBACK(sub_8257FBD8)
   SumBoneNormals(g, At<game::SkeletonBase>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82580D60) {
+extern "C" GUEST_FUNC(sub_82580D60) {
   SBX_ACCESSORIES_FALLBACK(sub_82580D60)
   AimBonesAlongNormals(g, At<game::SkeletonBase>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8257FA88) {
+extern "C" GUEST_FUNC(sub_8257FA88) {
   SBX_ACCESSORIES_FALLBACK(sub_8257FA88)
   KeepBonesAtLength(g, At<game::SkeletonBase>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82580878) {
+extern "C" GUEST_FUNC(sub_82580878) {
   SBX_ACCESSORIES_FALLBACK(sub_82580878)
   TurnZAxisTo(g, At<game::Matrix>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_82580768) {
+extern "C" GUEST_FUNC(sub_82580768) {
   SBX_ACCESSORIES_FALLBACK(sub_82580768)
   TurnXAxisTo(g, At<game::Matrix>(ctx.r4.u32), At<Vector>(ctx.r5.u32));
 }
 
 // sub_82581168: r4 the aim matrix, r5 and r6 the bones' turns, r7 the target, r8 the two lengths.
-extern "C" REX_FUNC(sub_82581168) {
+extern "C" GUEST_FUNC(sub_82581168) {
   SBX_ACCESSORIES_FALLBACK(sub_82581168)
   SolveTwoBones(g, At<game::Matrix>(ctx.r4.u32), At<game::Matrix>(ctx.r5.u32), At<game::Matrix>(ctx.r6.u32),
                 At<Vector>(ctx.r7.u32), At<f32_be>(ctx.r8.u32));
@@ -2038,25 +2051,25 @@ extern "C" REX_FUNC(sub_82581168) {
 
 // sub_82580988: r4 the matrix, r5 the direction turned from, r6 the axis, r7
 // the direction turned to, f1 the angle.
-extern "C" REX_FUNC(sub_82580988) {
+extern "C" GUEST_FUNC(sub_82580988) {
   SBX_ACCESSORIES_FALLBACK(sub_82580988)
   TwistMatrix(g, At<game::Matrix>(ctx.r4.u32), At<Vector>(ctx.r5.u32), At<Vector>(ctx.r6.u32),
               At<Vector>(ctx.r7.u32), ctx.f1.f64);
 }
 
 // sub_82580E48 and sub_82581540: r4 the node.
-extern "C" REX_FUNC(sub_82580E48) {
+extern "C" GUEST_FUNC(sub_82580E48) {
   SBX_ACCESSORIES_FALLBACK(sub_82580E48)
   game::SkeletonAimNode(g, At<game::SkeletonBase>(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82581540) {
+extern "C" GUEST_FUNC(sub_82581540) {
   SBX_ACCESSORIES_FALLBACK(sub_82581540)
   game::SkeletonChainNode(g, At<game::SkeletonBase>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SkeletonBase::Swing: r4 the drift (0 for none).
-extern "C" REX_FUNC(sub_82581298) {
+extern "C" GUEST_FUNC(sub_82581298) {
   SBX_ACCESSORIES_FALLBACK(sub_82581298)
   SkeletonSwing(g, At<game::SkeletonBase>(ctx.r3.u32), At<Vector>(ctx.r4.u32));
 }

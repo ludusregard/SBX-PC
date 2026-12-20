@@ -1,4 +1,4 @@
-// The process heap (--native_memory): the game's one heap, made at start-up,
+// The process heap: the game's one heap, made at start-up,
 // under every small-block call. HeapAlloc, LocalAlloc, malloc, calloc,
 // operator new and XMemAlloc's heap blocks all come from it, and any of their
 // frees takes any of their blocks, as in the original (it has one heap too).
@@ -17,13 +17,12 @@
 #include "game/c_runtime.h"
 #include "game/start_up.h"
 #include "game/threads.h"
+#include "guest/kernel/imports.h"
 
 #include <array>
 #include <bit>
 #include <cstring>
 #include <mutex>
-
-SBX_SETTING_DECLARE(bool, native_library_leftovers);
 
 namespace game::memory {
 
@@ -180,8 +179,6 @@ uint32_t CreateHeap() {
 
 bool HeapOn(uint32_t handle) { return handle != 0 && handle == ProcessHeap().handle; }
 
-uint32_t ProcessHeapHandle() { return *At<u32_be>(kProcessHeap); }
-
 // LocalAlloc's LMEM_ZEROINIT (0x40) is HeapAlloc's HEAP_ZERO_MEMORY (8).
 uint32_t LocalAllocate(uint32_t flags, uint32_t bytes) {
   return HeapAllocate(bytes, (flags >> 3) & kHeapZeroMemory);
@@ -204,6 +201,8 @@ uint32_t TryCalloc(uint32_t count, uint32_t size) {
 }
 
 }  // namespace
+
+uint32_t ProcessHeapHandle() { return *At<u32_be>(kProcessHeap); }
 
 // --- The heap ---
 
@@ -306,10 +305,10 @@ constexpr uint32_t kBadAllocGuard = 0x82973464;
 constexpr uint32_t kBadAlloc = 0x82973458;
 constexpr uint32_t kBadAllocText = 0x8265B09C;  // A word: the address of "bad allocation".
 constexpr uint32_t kBadAllocDestructor = 0x825C0780;
-// What _CxxThrowException is handed for bad_alloc. With --native_c_runtime_exit
-// on the throw reads only its type's name; the copy constructor and
+// What _CxxThrowException is handed for bad_alloc. The throw reads only its
+// type's name; the copy constructor and
 // type_info's destructor in it run only from the exception dispatch.
-constexpr uint32_t kBadAllocThrowInfo = 0x820740FC;  // reach: target unused with native_c_runtime_exit
+constexpr uint32_t kBadAllocThrowInfo = 0x820740FC;
 
 void SetErrno(Guest& g, int32_t value) { *At<i32_be>(crt::ErrnoAddress(g)) = value; }
 
@@ -324,14 +323,14 @@ void SetErrnoFromLastError(Guest& g) {
 // passes GetProcessHeap's handle) by the original.
 uint32_t HeapAllocCall(Guest& g, uint32_t heap, uint32_t flags, uint32_t bytes) {
   if (!HeapOn(heap)) {
-    return g.Call(__imp__sub_82297780, heap, flags, bytes);  // reach: unused with native_memory
+    return ::guest::NoNativeFunction(g.ctx, "sub_82297780");
   }
   return HeapAllocate(bytes, flags);
 }
 
 uint32_t HeapFreeCall(Guest& g, uint32_t heap, uint32_t flags, uint32_t block) {
   if (!HeapOn(heap)) {
-    return g.Call(__imp__sub_82298068, heap, flags, block);  // reach: unused with native_memory
+    return ::guest::NoNativeFunction(g.ctx, "sub_82298068");
   }
   return block == 0 || HeapRelease(block) ? 1 : 0;
 }
@@ -339,14 +338,14 @@ uint32_t HeapFreeCall(Guest& g, uint32_t heap, uint32_t flags, uint32_t block) {
 uint32_t HeapReAllocCall(Guest& g, uint32_t heap, uint32_t flags, uint32_t block,
                          uint32_t bytes) {
   if (!HeapOn(heap)) {
-    return g.Call(__imp__sub_82298350, heap, flags, block, bytes);  // reach: unused with native_memory
+    return ::guest::NoNativeFunction(g.ctx, "sub_82298350");
   }
   return HeapReallocate(block, bytes, flags);
 }
 
 uint32_t HeapSizeCall(Guest& g, uint32_t heap, uint32_t flags, uint32_t block) {
   if (!HeapOn(heap)) {
-    return g.Call(__imp__sub_82296A18, heap, flags, block);  // reach: unused with native_memory
+    return ::guest::NoNativeFunction(g.ctx, "sub_82296A18");
   }
   return HeapBlockSize(block);
 }
@@ -394,7 +393,7 @@ void ThrowBadAlloc(Guest& g) {
   RuntimeException* thrown = At<RuntimeException>(frame.Local(80));
   CopyRuntimeException(g, thrown, bad_alloc);
   thrown->vtable = RuntimeException::kBadAllocVtable;
-  g.Call(sub_82592C10, thrown, kBadAllocThrowInfo);  // _CxxThrowException
+  crt::ThrowCxxException(g, guest::AddressOf(thrown), kBadAllocThrowInfo);  // _CxxThrowException
 }
 
 // _callnewh (sub_82592BC8): the new handler with the size; true when it gives
@@ -418,7 +417,7 @@ uint32_t MallocLibrary(Guest& g, uint32_t bytes) {
     if (ProcessHeapHandle() == 0) {
       crt::WriteMessageBanner(g);
       crt::WriteRuntimeMessage(g, 30);  // _RT_HEAPINIT
-      g.Call(sub_8258FB90, 255u);       // the first exit routine: KeBugCheck
+      crt::ExitRoutine(g, 255u);       // the first exit routine: KeBugCheck
     }
     if (const uint32_t block = HeapAllocCall(g, ProcessHeapHandle(), 0, bytes != 0 ? bytes : 1)) {
       return block;
@@ -537,18 +536,11 @@ uint32_t Malloc(Guest& g, uint32_t bytes) {
   if (const uint32_t block = TryMalloc(bytes)) {
     return block;
   }
-  if (!SBX_GET(native_library_leftovers)) {
-    return g.Call(__imp__sub_8258F430, bytes);  // malloc: the new handler, errno
-  }
   return MallocLibrary(g, bytes);
 }
 
 void Free(Guest& g, uint32_t block) {
   if (block != 0 && !HeapRelease(block)) {
-    if (!SBX_GET(native_library_leftovers)) {
-      g.Call(__imp__sub_8258F4F8, block);  // free: errno from the last error
-      return;
-    }
     FreeLibrary(g, block);
   }
 }
@@ -566,18 +558,12 @@ uint32_t Realloc(Guest& g, uint32_t block, uint32_t bytes) {
       return moved;
     }
   }
-  if (!SBX_GET(native_library_leftovers)) {
-    return g.Call(__imp__sub_82594640, block, bytes);  // realloc: the new handler, errno
-  }
   return ReallocLibrary(g, block, bytes);
 }
 
 uint32_t Calloc(Guest& g, uint32_t count, uint32_t size) {
   if (const uint32_t block = TryCalloc(count, size)) {
     return block;
-  }
-  if (!SBX_GET(native_library_leftovers)) {
-    return g.Call(__imp__sub_82591B38, count, size);  // calloc: the new handler, errno
   }
   // calloc: _calloc_impl with its error kept on the frame, then given to errno.
   guest::i32_be error;
@@ -593,9 +579,6 @@ uint32_t OperatorNew(Guest& g, uint32_t bytes) {
   if (const uint32_t block = TryMalloc(bytes)) {
     return block;
   }
-  if (!SBX_GET(native_library_leftovers)) {
-    return g.Call(__imp__sub_8258C000, bytes);  // operator new: the new handler, bad_alloc
-  }
   return OperatorNewLibrary(g, bytes);
 }
 
@@ -603,7 +586,7 @@ void OperatorDelete(Guest& g, uint32_t block) { Free(g, block); }
 
 uint32_t DeleteIfFlagged(Guest& g, uint32_t object, uint32_t flags) {
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, object);  // operator delete
+    OperatorDelete(g, object);
   }
   return object;
 }
@@ -644,7 +627,7 @@ uint32_t SetUpProcessHeap(Guest& g) {
   const uint32_t module = *At<u32_be>(*At<u32_be>(kModuleHandleSlot));
   if (module != 0) {
     const uint32_t header = *At<u32_be>(module + kModuleImageHeader);
-    const uint32_t field = g.Call(__imp__RtlImageXexHeaderField, header, kHeapSizeField);
+    const uint32_t field = guest::kernel::ImageHeaderField(header, kHeapSizeField);
     if (field != 0 && *At<u32_be>(field) == 0) {
       return 1;
     }
@@ -672,40 +655,36 @@ bool OurHeap(uint32_t handle) { return memory::HeapOn(handle); }
 }  // namespace
 
 #define SBX_HEAP_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();          \
-  if (!On()) {                  \
-    __imp__##name(ctx, base);   \
-    return;                     \
-  }
+  GUEST_FUNC_PROLOGUE();
 
 // GetProcessHeap
-extern "C" REX_FUNC(sub_82299090) {
+extern "C" GUEST_FUNC(sub_82299090) {
   SBX_HEAP_FALLBACK(sub_82299090)
   ctx.r3.u64 = memory::ProcessHeapHandle();
 }
 
 // The process heap's set-up (XAPI, from xstart)
-extern "C" REX_FUNC(sub_82295628) {
+extern "C" GUEST_FUNC(sub_82295628) {
   SBX_HEAP_FALLBACK(sub_82295628)
   Guest g(ctx, base);
   ctx.r3.u64 = memory::SetUpProcessHeap(g);
 }
 
 // HeapAlloc: r3 the heap, r4 the flags, r5 the size
-extern "C" REX_FUNC(sub_82297780) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || !OurHeap(ctx.r3.u32)) {
-    __imp__sub_82297780(ctx, base);  // reach: unused with native_memory
+extern "C" GUEST_FUNC(sub_82297780) {
+  GUEST_FUNC_PROLOGUE();
+  if (!OurHeap(ctx.r3.u32)) {
+    ::guest::NoNativeFunction(ctx, "sub_82297780");
     return;
   }
   ctx.r3.u64 = memory::HeapAllocate(ctx.r5.u32, ctx.r4.u32);
 }
 
 // HeapFree: r3 the heap, r4 the flags, r5 the block. Nonzero when freed.
-extern "C" REX_FUNC(sub_82298068) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || !OurHeap(ctx.r3.u32)) {
-    __imp__sub_82298068(ctx, base);  // reach: unused with native_memory
+extern "C" GUEST_FUNC(sub_82298068) {
+  GUEST_FUNC_PROLOGUE();
+  if (!OurHeap(ctx.r3.u32)) {
+    ::guest::NoNativeFunction(ctx, "sub_82298068");
     return;
   }
   const uint32_t block = ctx.r5.u32;
@@ -713,89 +692,85 @@ extern "C" REX_FUNC(sub_82298068) {
 }
 
 // HeapReAlloc: r3 the heap, r4 the flags, r5 the block, r6 the size
-extern "C" REX_FUNC(sub_82298350) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || !OurHeap(ctx.r3.u32)) {
-    __imp__sub_82298350(ctx, base);  // reach: unused with native_memory
+extern "C" GUEST_FUNC(sub_82298350) {
+  GUEST_FUNC_PROLOGUE();
+  if (!OurHeap(ctx.r3.u32)) {
+    ::guest::NoNativeFunction(ctx, "sub_82298350");
     return;
   }
   ctx.r3.u64 = memory::HeapReallocate(ctx.r5.u32, ctx.r6.u32, ctx.r4.u32);
 }
 
 // HeapSize: r3 the heap, r4 the flags, r5 the block
-extern "C" REX_FUNC(sub_82296A18) {
-  REX_FUNC_PROLOGUE();
-  if (!On() || !OurHeap(ctx.r3.u32)) {
-    __imp__sub_82296A18(ctx, base);  // reach: unused with native_memory
+extern "C" GUEST_FUNC(sub_82296A18) {
+  GUEST_FUNC_PROLOGUE();
+  if (!OurHeap(ctx.r3.u32)) {
+    ::guest::NoNativeFunction(ctx, "sub_82296A18");
     return;
   }
   ctx.r3.u64 = memory::HeapBlockSize(ctx.r5.u32);
 }
 
 // LocalAlloc: r3 the flags, r4 the size
-extern "C" REX_FUNC(sub_82295968) {
+extern "C" GUEST_FUNC(sub_82295968) {
   SBX_HEAP_FALLBACK(sub_82295968)
   ctx.r3.u64 = memory::LocalAllocate(ctx.r3.u32, ctx.r4.u32);
 }
 
 // LocalFree: 0 when freed, else the block
-extern "C" REX_FUNC(sub_822959B0) {
+extern "C" GUEST_FUNC(sub_822959B0) {
   SBX_HEAP_FALLBACK(sub_822959B0)
   const uint32_t block = ctx.r3.u32;
   ctx.r3.u64 = block == 0 || memory::HeapRelease(block) ? 0 : block;
 }
 
 // XMemAlloc: r3 the size, r4 the attributes
-extern "C" REX_FUNC(sub_82295118) {
+extern "C" GUEST_FUNC(sub_82295118) {
   SBX_HEAP_FALLBACK(sub_82295118)
   Guest g(ctx, base);
   ctx.r3.u64 = memory::AllocateByAttributes(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // XMemFree: r3 the block, r4 the attributes
-extern "C" REX_FUNC(sub_822951B0) {
+extern "C" GUEST_FUNC(sub_822951B0) {
   SBX_HEAP_FALLBACK(sub_822951B0)
   Guest g(ctx, base);
   memory::FreeByAttributes(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // malloc
-extern "C" REX_FUNC(sub_8258F430) {
+extern "C" GUEST_FUNC(sub_8258F430) {
   SBX_HEAP_FALLBACK(sub_8258F430)
   Guest g(ctx, base);
   ctx.r3.u64 = memory::Malloc(g, ctx.r3.u32);
 }
 
 // free
-extern "C" REX_FUNC(sub_8258F4F8) {
+extern "C" GUEST_FUNC(sub_8258F4F8) {
   SBX_HEAP_FALLBACK(sub_8258F4F8)
   Guest g(ctx, base);
   memory::Free(g, ctx.r3.u32);
 }
 
 // realloc
-extern "C" REX_FUNC(sub_82594640) {
+extern "C" GUEST_FUNC(sub_82594640) {
   SBX_HEAP_FALLBACK(sub_82594640)
   Guest g(ctx, base);
   ctx.r3.u64 = memory::Realloc(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // calloc
-extern "C" REX_FUNC(sub_82591B38) {
+extern "C" GUEST_FUNC(sub_82591B38) {
   SBX_HEAP_FALLBACK(sub_82591B38)
   Guest g(ctx, base);
   ctx.r3.u64 = memory::Calloc(g, ctx.r3.u32, ctx.r4.u32);
 }
 
 // _calloc_impl: r3 the count, r4 the size, r5 where its errno goes on a failure
-extern "C" REX_FUNC(sub_82591A60) {
+extern "C" GUEST_FUNC(sub_82591A60) {
   SBX_HEAP_FALLBACK(sub_82591A60)
   if (const uint32_t block = memory::TryCalloc(ctx.r3.u32, ctx.r4.u32)) {
     ctx.r3.u64 = block;
-    return;
-  }
-  if (!SBX_GET(native_library_leftovers)) {
-    __imp__sub_82591A60(ctx, base);
     return;
   }
   Guest g(ctx, base);
@@ -804,67 +779,58 @@ extern "C" REX_FUNC(sub_82591A60) {
 }
 
 // _msize: a null block gives -1 with EINVAL and the invalid parameter handler
-extern "C" REX_FUNC(sub_825947A8) {
+uint32_t game::memory::Msize(Guest& g, uint32_t block) {
+  return block == 0 ? BlockSizeLibrary(g, 0) : HeapBlockSize(block);
+}
+
+extern "C" GUEST_FUNC(sub_825947A8) {
   SBX_HEAP_FALLBACK(sub_825947A8)
-  if (ctx.r3.u32 == 0) {
-    if (!SBX_GET(native_library_leftovers)) {
-      __imp__sub_825947A8(ctx, base);
-      return;
-    }
-    Guest g(ctx, base);
-    ctx.r3.s64 = int32_t(memory::BlockSizeLibrary(g, 0));
-    return;
-  }
-  ctx.r3.u64 = memory::HeapBlockSize(ctx.r3.u32);
+  Guest g(ctx, base);
+  const uint32_t block = ctx.r3.u32;
+  const uint32_t size = memory::Msize(g, block);
+  // -1 for a null block, sign-extended as the original does.
+  ctx.r3.u64 = block == 0 ? uint64_t(int64_t(int32_t(size))) : size;
 }
 
 // operator new
-extern "C" REX_FUNC(sub_8258C000) {
+extern "C" GUEST_FUNC(sub_8258C000) {
   SBX_HEAP_FALLBACK(sub_8258C000)
   Guest g(ctx, base);
   ctx.r3.u64 = memory::OperatorNew(g, ctx.r3.u32);
 }
 
 // operator new[]
-extern "C" REX_FUNC(sub_8258C0C0) {
+extern "C" GUEST_FUNC(sub_8258C0C0) {
   SBX_HEAP_FALLBACK(sub_8258C0C0)
   Guest g(ctx, base);
-  ctx.r3.u64 = memory::OperatorNew(g, ctx.r3.u32);
+  ctx.r3.u64 = memory::OperatorNewArray(g, ctx.r3.u32);
 }
 
 // operator delete
-extern "C" REX_FUNC(sub_8258C868) {
+extern "C" GUEST_FUNC(sub_8258C868) {
   SBX_HEAP_FALLBACK(sub_8258C868)
   Guest g(ctx, base);
   memory::OperatorDelete(g, ctx.r3.u32);
 }
 
 // operator delete[]
-extern "C" REX_FUNC(sub_8258C940) {
+extern "C" GUEST_FUNC(sub_8258C940) {
   SBX_HEAP_FALLBACK(sub_8258C940)
   Guest g(ctx, base);
-  memory::OperatorDelete(g, ctx.r3.u32);
+  memory::OperatorDeleteArray(g, ctx.r3.u32);
 }
 
 // _callnewh: r3 the size; 1 when the new handler gave nonzero.
-extern "C" REX_FUNC(sub_82592BC8) {
+extern "C" GUEST_FUNC(sub_82592BC8) {
   SBX_HEAP_FALLBACK(sub_82592BC8)
-  if (!SBX_GET(native_library_leftovers)) {
-    __imp__sub_82592BC8(ctx, base);
-    return;
-  }
   Guest g(ctx, base);
   ctx.r3.u64 = memory::CallNewHandler(g, ctx.r3.u32) ? 1 : 0;
 }
 
 // The C runtime's exception, copy constructor: r3 the new one, r4 the one
 // copied. Returns r3.
-extern "C" REX_FUNC(sub_8258BF28) {
+extern "C" GUEST_FUNC(sub_8258BF28) {
   SBX_HEAP_FALLBACK(sub_8258BF28)
-  if (!SBX_GET(native_library_leftovers)) {
-    __imp__sub_8258BF28(ctx, base);
-    return;
-  }
   Guest g(ctx, base);
   ctx.r3.u64 = memory::CopyException(g, ctx.r3.u32, ctx.r4.u32);
 }

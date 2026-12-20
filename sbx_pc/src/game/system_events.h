@@ -1,7 +1,7 @@
 // The game's readers of the system notifications: the users' sign-in watch,
 // the save devices' storage watch, the network's update with its system UI
 // step (the sign-in prompt and its message box), the invite watch and the
-// profile settings' read (--native_system, defined in system_library.cpp).
+// profile settings' read.
 
 #pragma once
 

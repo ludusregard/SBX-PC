@@ -1,11 +1,11 @@
-// Menu sound and volume option helpers (--native_menu_sounds). The sound
+// Menu sound and volume option helpers. The sound
 // manager is called through its vtable and stays recompiled.
+
+#include "game/menu_sounds.h"
 
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_BOOL(native_menu_sounds, true, "Overrides", "Menus and UI",
-                 "Menu sounds and volume options.");
 
 namespace {
 
@@ -32,7 +32,6 @@ constexpr uint32_t kMusicVolume = 0x82606B74;
 
 constexpr int kMaxVolumeSetting = 15;
 
-bool On() { return SBX_GET(native_menu_sounds); }
 
 void* SoundManager() { return At<void>(*At<u32_be>(kSoundManager)); }
 
@@ -68,62 +67,59 @@ float SetCategoryVolume(Guest& g, uint32_t category_name, int setting, uint32_t 
 }  // namespace
 
 // MenuSound::Play: bank 0, full volume.
-extern "C" REX_FUNC(sub_82110318) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82110318(ctx, base);
-    return;
-  }
-  Guest g(ctx, base);
-  guest::StackFrame frame(ctx, 112);
+void game::PlayMenuCue(Guest& g, uint32_t cue_index) {
+  guest::StackFrame frame(g.ctx, 112);
   f32_be* volume = At<f32_be>(frame.Local(80));
   u32_be* cue = At<u32_be>(frame.Local(84));
   u32_be* bank = At<u32_be>(frame.Local(88));
-  *cue = ctx.r3.u32;
+  *cue = cue_index;
   *volume = 1.0f;
   *bank = 0;
   guest::ReturnAddress from(g, 0x82110360);
   g.CallVirtual(SoundManager(), kPlayCue2DSlot, bank, cue, volume);
 }
 
-// Sound::Play: full volume.
-extern "C" REX_FUNC(sub_82173710) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_82173710(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82110318) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  const uint32_t bank = ctx.r3.u32, cue = ctx.r4.u32;
-  guest::StackFrame frame(ctx, 96);
+  game::PlayMenuCue(g, ctx.r3.u32);
+}
+
+// Sound::Play: full volume.
+void game::PlaySoundCue(Guest& g, u32_be* bank, u32_be* cue) {
+  guest::StackFrame frame(g.ctx, 96);
   f32_be* volume = At<f32_be>(frame.Local(80));
   *volume = 1.0f;
   guest::ReturnAddress from(g, 0x82173750);
   g.CallVirtual(SoundManager(), kPlayCue2DSlot, bank, cue, volume);
 }
 
-// SoundOptions::SetEffectsVolume: r3 0 to 15.
-extern "C" REX_FUNC(sub_821B80C8) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_821B80C8(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_82173710) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  const float gain =
-      SetCategoryVolume(g, kDefaultCategory, int8_t(ctx.r3.u32), 0x821B8144, 0x821B816C);
+  game::PlaySoundCue(g, At<u32_be>(ctx.r3.u32), At<u32_be>(ctx.r4.u32));
+}
+
+// SoundOptions::SetEffectsVolume
+void game::SetEffectsVolumeSetting(Guest& g, int8_t setting) {
+  const float gain = SetCategoryVolume(g, kDefaultCategory, setting, 0x821B8144, 0x821B816C);
   *At<f32_be>(kEffectsVolume) = gain;
   *At<f32_be>(kEffectsVolume2) = gain;
 }
 
-// SoundOptions::SetMusicVolume: r3 0 to 15.
-extern "C" REX_FUNC(sub_821B8198) {
-  REX_FUNC_PROLOGUE();
-  if (!On()) {
-    __imp__sub_821B8198(ctx, base);
-    return;
-  }
+extern "C" GUEST_FUNC(sub_821B80C8) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  *At<f32_be>(kMusicVolume) =
-      SetCategoryVolume(g, kMusicCategory, int8_t(ctx.r3.u32), 0x821B8214, 0x821B823C);
+  game::SetEffectsVolumeSetting(g, int8_t(ctx.r3.u32));
+}
+
+// SoundOptions::SetMusicVolume
+void game::SetMusicVolumeSetting(Guest& g, int8_t setting) {
+  *At<f32_be>(kMusicVolume) = SetCategoryVolume(g, kMusicCategory, setting, 0x821B8214, 0x821B823C);
+}
+
+extern "C" GUEST_FUNC(sub_821B8198) {
+  GUEST_FUNC_PROLOGUE();
+  Guest g(ctx, base);
+  game::SetMusicVolumeSetting(g, int8_t(ctx.r3.u32));
 }

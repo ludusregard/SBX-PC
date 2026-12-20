@@ -1,13 +1,12 @@
 // The users' profile getters (Users' vtable slots 3 to 5), the save slots'
-// destructors and two of the app's interface slots (--native_save_interface,
-// defined in save_interface.cpp).
+// destructors and two of the app's interface slots.
 
 #include "base/settings.h"
 #include "game/app.h"
 #include "game/memory.h"
 #include "game/save_interface.h"
+#include "game/files.h"
 
-SBX_SETTING_DECLARE(bool, native_save_interface);
 
 namespace {
 
@@ -21,7 +20,6 @@ using guest::At;
 using guest::Guest;
 using guest::u32_be;
 
-bool On() { return SBX_GET(native_save_interface); }
 
 // SaveSlot's own vtable (the destructor leaves it).
 constexpr uint32_t kSaveSlotVtable = 0x82002150;
@@ -35,7 +33,7 @@ UserRecord* RecordOf(Users* users, uint32_t user) {
   return guest::Element<UserRecord>(AddressOf(users->records), uint32_t(controller));
 }
 
-void OperatorDelete(Guest& g, uint32_t address) { g.Call(sub_8258C868, address); }
+void OperatorDelete(Guest& g, uint32_t address) { game::memory::OperatorDelete(g, address); }
 
 }  // namespace
 
@@ -93,7 +91,7 @@ uint32_t DeleteSaveSlots(Guest& g, SaveSlot* slot, uint32_t flags) {
       DestroySaveSlot(g, guest::Element<SaveSlot>(AddressOf(slot), uint32_t(i)));
     }
     if ((flags & 1) != 0) {
-      g.Call(sub_8258C940, header);  // operator delete[]
+      memory::OperatorDeleteArray(g, header);  // operator delete[]
     }
     return AddressOf(header);
   }
@@ -107,50 +105,46 @@ uint32_t DeleteSaveSlots(Guest& g, SaveSlot* slot, uint32_t flags) {
 }  // namespace game
 
 #define SBX_USERS_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!On()) {                   \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);            \
   (void)g;
 
 // Users' slots 3 to 5: r3 the users, r4 the user.
-extern "C" REX_FUNC(sub_82099E38) {
+extern "C" GUEST_FUNC(sub_82099E38) {
   SBX_USERS_FALLBACK(sub_82099E38)
   ctx.r3.u64 = game::UsersProfileId(At<Users>(ctx.r3.u32), ctx.r4.u32);
 }
-extern "C" REX_FUNC(sub_82099E68) {
+extern "C" GUEST_FUNC(sub_82099E68) {
   SBX_USERS_FALLBACK(sub_82099E68)
   ctx.r3.u64 = game::UsersName(At<Users>(ctx.r3.u32), ctx.r4.u32);
 }
-extern "C" REX_FUNC(sub_82099EA8) {
+extern "C" GUEST_FUNC(sub_82099EA8) {
   SBX_USERS_FALLBACK(sub_82099EA8)
   ctx.r3.u64 = game::UsersSlot5(At<Users>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // SaveSlot::~SaveSlot: r3 the slot.
-extern "C" REX_FUNC(sub_820A4730) {
+extern "C" GUEST_FUNC(sub_820A4730) {
   SBX_USERS_FALLBACK(sub_820A4730)
   game::DestroySaveSlot(g, At<SaveSlot>(ctx.r3.u32));
 }
 
 // SaveSlot's deleting destructor: r3 the slot, r4 the flags.
-extern "C" REX_FUNC(sub_820A5880) {
+extern "C" GUEST_FUNC(sub_820A5880) {
   SBX_USERS_FALLBACK(sub_820A5880)
   ctx.r3.u64 = game::DeleteSaveSlots(g, At<SaveSlot>(ctx.r3.u32), ctx.r4.u32);
 }
 
 // The app services' slot 6: the framework input interface's slot 6, with the
 // caller's other arguments as they are (a tail call).
-extern "C" REX_FUNC(sub_820949B0) {
+extern "C" GUEST_FUNC(sub_820949B0) {
   SBX_USERS_FALLBACK(sub_820949B0)
   g.CallVirtual(At<u32_be>(App::FromServices(ctx.r3.u32)->framework_input), 6);
 }
 
 // The app's slot 4: the app as its services interface (a null-checked cast
 // to that base), 0 for no app.
-extern "C" REX_FUNC(sub_820949F8) {
+extern "C" GUEST_FUNC(sub_820949F8) {
   SBX_USERS_FALLBACK(sub_820949F8)
   App* app = At<App>(ctx.r3.u32);
   ctx.r3.u64 = app != nullptr ? app->Services() : 0;
@@ -168,7 +162,7 @@ void DestroyUsers(Guest& g, Users* users) {
   guest::StackFrame frame(g.ctx, 96);
   users->vtable = kUsersVtable;
   if (users->listener != 0) {
-    g.Call(sub_82292860, uint32_t(users->listener));  // CloseHandle
+    game::files::CloseAnyHandle(g, uint32_t(users->listener));  // CloseHandle
   }
   users->vtable = kUsersBaseVtable;
 }
@@ -192,12 +186,12 @@ void UsersOnEvent(Guest& g, Users* users, uint32_t run_loop, const u32_be* event
 
 // Users::~Users, its deleting destructor (slot 0) and its base's (vtable
 // 0x82000F70): r4 the flags.
-extern "C" REX_FUNC(sub_82099C50) {
+extern "C" GUEST_FUNC(sub_82099C50) {
   SBX_USERS_FALLBACK(sub_82099C50)
   DestroyUsers(g, At<Users>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82099F00) {
+extern "C" GUEST_FUNC(sub_82099F00) {
   SBX_USERS_FALLBACK(sub_82099F00)
   const uint32_t users = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -206,7 +200,7 @@ extern "C" REX_FUNC(sub_82099F00) {
   ctx.r3.u64 = DeleteIfFlagged(g, users, flags);
 }
 
-extern "C" REX_FUNC(sub_82099C08) {
+extern "C" GUEST_FUNC(sub_82099C08) {
   SBX_USERS_FALLBACK(sub_82099C08)
   const uint32_t users = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -216,13 +210,13 @@ extern "C" REX_FUNC(sub_82099C08) {
 }
 
 // Users' listener: r3 the users, r4 the run loop, r5 the event's address.
-extern "C" REX_FUNC(sub_82099CB8) {
+extern "C" GUEST_FUNC(sub_82099CB8) {
   SBX_USERS_FALLBACK(sub_82099CB8)
   UsersOnEvent(g, At<Users>(ctx.r3.u32), ctx.r4.u32, At<u32_be>(ctx.r5.u32));
 }
 
 // Users::OnlineUser (slot 7): the r4th online user's index, -1 past the count.
-extern "C" REX_FUNC(sub_82099ED8) {
+extern "C" GUEST_FUNC(sub_82099ED8) {
   SBX_USERS_FALLBACK(sub_82099ED8)
   Users* users = At<Users>(ctx.r3.u32);
   const uint32_t index = ctx.r4.u32;
@@ -235,12 +229,12 @@ extern "C" REX_FUNC(sub_82099ED8) {
 
 // Users::SignInChanged (slot 8), and InviteAccepted (slot 9: the user to r4's
 // word).
-extern "C" REX_FUNC(sub_82099CA0) {
+extern "C" GUEST_FUNC(sub_82099CA0) {
   SBX_USERS_FALLBACK(sub_82099CA0)
   ctx.r3.u64 = At<Users>(ctx.r3.u32)->sign_in_changed;
 }
 
-extern "C" REX_FUNC(sub_82099CA8) {
+extern "C" GUEST_FUNC(sub_82099CA8) {
   SBX_USERS_FALLBACK(sub_82099CA8)
   Users* users = At<Users>(ctx.r3.u32);
   *At<u32_be>(ctx.r4.u32) = users->invite_user;

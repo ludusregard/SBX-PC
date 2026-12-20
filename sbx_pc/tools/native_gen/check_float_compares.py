@@ -18,7 +18,7 @@ import paths
 gen, ov, grade = paths.load_index()
 for f in sorted(glob.glob(os.path.join(paths.SRC, '**', '*.cpp'), recursive=True)):
     s = open(f, errors='replace').read()
-    addrs = set(re.findall(r'REX_FUNC\(sub_([0-9A-F]{8})\)', s))
+    addrs = set(re.findall(r'GUEST_FUNC\(sub_([0-9A-F]{8})\)', s))
     addrs |= set(re.findall(r'^SBX_[A-Z_0-9]+\(([0-9A-F]{8})', s, re.M))
     hits = [a for a in sorted(addrs) if a in gen and '// fcmp' in gen[a]]
     if hits:

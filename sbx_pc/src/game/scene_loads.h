@@ -570,4 +570,15 @@ PoolNode* ScenePoolSetObject(ScenePoolSet* set, uint32_t pool, int32_t index);
 PoolNode* ScenePoolSetSetUp(Guest& g, ScenePoolSet* set, uint32_t pool, int32_t index,
                             uint32_t record);
 
+// scene_loaders.cpp: PoolNode::PoolNode and ~PoolNode (sub_82579600,
+// sub_82579678: the node back), the scene's pages kept at `where`
+// (sub_820D0710), ScenePools::ReleaseA (sub_820C4298: r3 left as the
+// original's), NameMatches (sub_820CE5C0) and PaintPalette::Init (sub_820D1F78).
+PoolNode* PoolNodeConstruct(PoolNode* node, PoolNodeList* list);
+PoolNode* PoolNodeDestroy(PoolNode* node);
+void AllocScenePages(Guest& g, u32_be* where, uint32_t size);
+void ScenePoolsReleaseA(Guest& g, ScenePoolSet* set, uint32_t pool, uint32_t index);
+bool ModelNameMatches(const char* a, const char* b);
+void PaintPaletteInit();
+
 }  // namespace game

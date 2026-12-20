@@ -1,4 +1,4 @@
-// The online mode's requests (--native_online_screens, online_requests.cpp):
+// The online mode's requests (online_requests.cpp):
 // the online match ([0x8280FE38]) and its session's steps, the leaderboard
 // reads and the time attack's ghost download and upload. The objects here are
 // the online service's (Xbox Live) records as the game keeps them.
@@ -8,7 +8,6 @@
 #include "base/settings.h"
 #include "game/guest_types.h"
 
-SBX_SETTING_DECLARE(bool, native_online_screens);
 
 namespace game {
 

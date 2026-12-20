@@ -11,10 +11,13 @@
 // With online_log, logs each audio object's car once: slot, +6148, the
 // path it takes, the camera mode.
 
+#include "online/car_audio_log.h"
+
 #include "online/online.h"
 
+#include "game/car_sounds.h"
+#include "game/guest_types.h"
 #include "guest.h"
-#include "hooks/native_calls.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -32,11 +35,9 @@ constexpr uint32_t kNetworkPlayer = 0x80;
 
 using namespace sbx::online;
 
-// CarSound::Update(car sound): r3 the car audio object, the car at +400.
-// Runs on the game thread, once a tick per race car.
-extern "C" REX_FUNC(sub_8210FFA0) {
-  REX_FUNC_PROLOGUE();
-  const uint32_t object = ctx.r3.u32;
+void sbx::online::UpdateCarSound(guest::Guest& g, uint32_t sound) {
+  uint8_t* base = g.base;
+  const uint32_t object = sound;
   const uint32_t car = Enabled() && object ? guest::LoadU32(base, object + 400) : 0;
   const uint32_t flags = car ? guest::LoadU32(base, car + 6148) : 0;
   const bool remote = (flags & kNetworkPlayer) && !(flags & kLocalPlayer);
@@ -59,6 +60,14 @@ extern "C" REX_FUNC(sub_8210FFA0) {
   }
 
   if (remote) guest::StoreU32(base, car + 6148, flags & ~kNetworkPlayer);
-  hooks::NativeCarSounds_Update(ctx, base);
+  game::CarSoundUpdate(g, guest::At<game::CarSound>(object));
   if (remote) guest::StoreU32(base, car + 6148, flags);
+}
+
+// CarSound::Update(car sound): r3 the car audio object, the car at +400.
+// Runs on the game thread, once a tick per race car.
+extern "C" GUEST_FUNC(sub_8210FFA0) {
+  GUEST_FUNC_PROLOGUE();
+  guest::Guest g(ctx, base);
+  sbx::online::UpdateCarSound(g, ctx.r3.u32);
 }

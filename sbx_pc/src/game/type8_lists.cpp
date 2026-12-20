@@ -1,9 +1,13 @@
-// The type 8 mode's list screens (--native_type8_mode): the course list
+// The type 8 mode's list screens: the course list
 // (Type8ListScreen over Type8ListBase, a NodeListScreen) and the color list
 // (Type8ColorListScreen, a ColorListScreen), each with its part under the list.
 
 #include "base/integer_ops.h"
+#include "game/memory.h"
+#include "game/menu_sounds.h"
 #include "game/race_screens.h"
+#include "game/save_data.h"
+#include "game/screen_constructors.h"
 #include "game/type8_mode.h"
 
 #include "base/settings.h"
@@ -11,14 +15,15 @@
 #include "game/car_spec.h"
 #include "game/front_end_movies.h"
 #include "game/mode_tick.h"
+#include "game/race_screens.h"
 #include "game/race_setup.h"
 #include "game/sound_layer.h"
 #include "game/type67_screens.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
-
-SBX_SETTING_DECLARE(bool, native_type8_mode);
+#include "game/xact.h"
+#include "renderer/buffers.h"
 
 namespace game {
 namespace {
@@ -28,7 +33,6 @@ using guest::At;
 using guest::Element;
 using guest::Guest;
 
-bool On() { return SBX_GET(native_type8_mode); }
 
 constexpr uint32_t kSoundManager = 0x826B5960;
 
@@ -100,20 +104,20 @@ MenuList* ToggleMenu(Type8ListBase* s) { return At<MenuList>(AddressOf(s->base.u
 u32_be& FirstCourse(Type8ListBase* s) { return CourseMenu(s)->unknown_4[0]; }
 
 uint32_t Selection(Guest& g, MenuList* menu) {
-  return g.Call(sub_8242B828, menu);  // MenuList::Selection
+  return game::MenuListSelection(menu);  // MenuList::Selection
 }
 uint32_t PreviousSelection(Guest& g, MenuList* menu) {
-  return g.Call(sub_8242B820, menu);  // MenuList::PreviousSelection
+  return MenuListPreviousSelection(menu);  // MenuList::PreviousSelection
 }
 void UpdateMenu(Guest& g, MenuList* menu) { game::MenuListUpdate(g, menu); }
 bool Accepted(Guest& g, MenuList* menu) { return game::MenuListAccepted(g, menu); }
 bool Cancelled(Guest& g, MenuList* menu) { return game::MenuListCancelled(g, menu); }
 void SelectItem(Guest& g, MenuList* menu, uint32_t item) {
-  g.Call(sub_822099C8, menu, item);  // MenuList::SetSelection
+  game::MenuListSetSelection(menu, item);  // MenuList::SetSelection
 }
 
 uint32_t RunAnimations(Guest& g, UiMovie* movie) {
-  return g.Call(sub_8211E378, movie, 0u);  // UiMovie::Run
+  return UiMovieRun(g, movie, 0u);
 }
 
 // A named animation finished and played (looped too when asked), if any.
@@ -152,7 +156,7 @@ void LoadCourse(Guest& g, Type8ListBase* screen) {
 
 void DeleteIf(Guest& g, uint32_t self, uint32_t flags) {
   if ((flags & 1) != 0) {
-    g.Call(sub_8258C868, self);  // operator delete
+    memory::OperatorDelete(g, self);  // operator delete
   }
 }
 
@@ -193,7 +197,8 @@ void PairedNodeTableClear(Guest& g, PairedNodeTable* paired) {
 // ---- Type8ListBase
 
 void ConstructListBase(Guest& g, Type8ListBase* screen) {
-  g.Call(sub_822549B0, screen);  // NodeListScreen::NodeListScreen
+  ConstructNodeListScreen(
+      g, reinterpret_cast<NodeListScreen*>(screen));  // NodeListScreen::NodeListScreen
   screen->base.screen.vtable = Type8ListBase::kVtable;
   screen->base.unknown_10820 = 546;
   for (uint32_t i = 0; i < 3; i++) {
@@ -205,7 +210,7 @@ void ConstructListBase(Guest& g, Type8ListBase* screen) {
 
 void DestroyListBase(Guest& g, Type8ListBase* screen) {
   screen->base.screen.vtable = Type8ListBase::kVtable;
-  g.Call(sub_82254A48, screen);  // NodeListScreen::~NodeListScreen
+  game::NodeListScreenDestroy(g, guest::At<game::NodeListScreen>(guest::AddressOf(screen)));  // NodeListScreen::~NodeListScreen
 }
 
 // Page2: the kind list. A move steps to the new kind; accept opens the
@@ -298,12 +303,13 @@ void ListBaseDimList(Guest& g, Type8ListBase* screen, uint32_t dim) {
   }
   const int32_t node = Word(list, kDimNode);
   if (node >= 0) {
-    g.Call(dim != 0 ? sub_8211AE18 : sub_8211ADD0, movie, -1, node);  // UiMovie::HideNode, ShowNode
+    dim != 0 ? UiMovieHideNode(movie, -1, node) : UiMovieShowNode(movie, -1, node);
   }
   const int32_t scene_node = Word(list, kDimSceneNode);
   if (scene_node >= 0) {
-    g.Call(dim != 0 ? sub_8211AE18 : sub_8211ADD0, movie, int32_t(list->unknown_9712[kMainScene]),
-           scene_node);
+    const int32_t scene = int32_t(list->unknown_9712[kMainScene]);
+    dim != 0 ? UiMovieHideNode(movie, scene, scene_node)
+             : UiMovieShowNode(movie, scene, scene_node);
   }
 }
 
@@ -438,7 +444,8 @@ uint32_t ListBaseCourseStep(Guest& g, Type8ListBase* screen) {
     if (Word(list, kCourseOpen) >= 0) {
       PlayNamed(g, movie, Word(list, kCourseOpen));
     }
-    g.Call(sub_82253CA0, screen, Selection(g, CourseMenu(screen)));  // ColorListScreen::PlaceColorCursor
+    game::ColorListScreenPlaceColorCursor(guest::At<game::ColorListScreen>(guest::AddressOf(screen)),  // ColorListScreen::PlaceColorCursor
+                                          int32_t(Selection(g, CourseMenu(screen))));
     g.CallVirtual(&screen->base.nodes, kNodeTableResetSlot);
     PairedNodeTableRefresh(g, &screen->base.nodes);
     ListScreenSetScrollText(g, list, int32_t(screen->course_string), 1);
@@ -557,7 +564,7 @@ void PlayMenuMusic(Guest& g, const guest::StackFrame& frame) {
     u32_be* words = At<u32_be>(frame.Local(120));
     words[0] = kMusicCue;
     words[1] = kMenuBank;
-    g.Call(sub_82173710, &words[1], &words[0]);  // MenuMusic::Play
+    PlaySoundCue(g, &words[1], &words[0]);  // MenuMusic::Play
   }
 }
 
@@ -687,19 +694,19 @@ constexpr uint32_t kRaceMessage = 4;  // The screen leaves for the race.
 RaceData* Race() { return At<RaceData>(*At<u32_be>(kRaceDataPointer)); }
 
 void BeginRace(Guest& g) {
-  g.Call(sub_82102330);  // RaceData::ResetGlobal
+  game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   race_setup::ClearStages(g, &Race()->stages);
   Race()->play_mode = kPlayMode;
   Race()->race_mode = kRaceMode;
 }
 
 void SetRaceVariant(Guest& g, uint32_t variant) {
-  g.Call(sub_820FFAB8, variant);  // RaceData::SetCourseVariant
+  game::RaceDataSetCourseVariant(int32_t(variant));  // RaceData::SetCourseVariant
 }
 
 // The toggle's first item races with 3 (RaceData::SetWord59618), the second 0.
 void SetRaceToggle(Guest& g, MenuList* toggle) {
-  g.Call(sub_820FFA68, Selection(g, toggle) == 0 ? 3u : 0u);
+  game::RaceDataSetWord59618(Selection(g, toggle) == 0 ? 3u : 0u);
 }
 
 // A player's garage car made a racer on `car` (the original's frame), with
@@ -707,19 +714,18 @@ void SetRaceToggle(Guest& g, MenuList* toggle) {
 void AddPlayerRacer(Guest& g, Car* car, uint32_t player, uint32_t flag, uint32_t word) {
   // A garage car starts with the car's record (Car's first bytes).
   const Car* garage = reinterpret_cast<const Car*>(Element<GarageCar>(kGarageCars, player)->car);
-  g.Call(sub_820FF958, car);  // RacerRecord::Init
+  game::race_setup::InitRecord(g, reinterpret_cast<game::RacerRecord*>(car));  // RacerRecord::Init (the car is its first)
   race_setup::SetModel(g, car, garage->car_id);
   car->unknown_3892 = flag;
-  g.Call(sub_8258CB90, car, garage, GarageCar::kCarBytes);  // memcpy
+  renderer::Memcpy(g, AddressOf(car), AddressOf(garage), GarageCar::kCarBytes);  // memcpy
   RefreshCar(g, *car);
-  g.ctx.f1.f64 = double(guest::LoadFloat(g.base, kRaceZero));
-  g.Call(sub_82101910, car, 0u, 0u, 0u);  // Race::AddRacer (r4 unread; f1 the distance)
+  game::race_setup::RaceAddRacer(g, car, 0u, float(double(guest::LoadFloat(g.base, kRaceZero))), 0u);  // Race::AddRacer
   race_setup::StagesAddRacer(&Race()->stages, int32_t(player), word, -1);
 }
 
 void FinishRace(Guest& g, uint32_t type) {
-  g.Call(sub_820FFBA0, &Race()->stages, type, -1);  // Stages::SetType
-  g.Call(sub_821021D0);  // Race::PlaceRacers
+  Race()->stages.SetType(int32_t(type), -1);  // Stages::SetType
+  game::race_setup::PlaceRacers(g);  // Race::PlaceRacers
 }
 
 }  // namespace
@@ -735,8 +741,8 @@ void ListScreenSetUpRace(Guest& g, Type8ListScreen* screen, MessageDispatcher* m
   // are eight).
   const uint32_t selection = Selection(g, CourseMenu(base));
   const uint32_t route = FirstCourse(base) + selection;
-  g.Call(sub_82102018, &Race()->stages, route, kRaceRouteKind, -1);  // Stages::SetRoute
-  g.Call(sub_82101EC0, route, kRaceRouteKind);                        // Race::SetRoute
+  game::race_setup::StagesSetRoute(g, &Race()->stages, route, kRaceRouteKind, -1);  // Stages::SetRoute
+  game::race_setup::RaceSetRoute(g, route, kRaceRouteKind);                        // Race::SetRoute
   SetRaceToggle(g, ToggleMenu(base));
   Car* car = At<Car>(frame.Local(80));
   for (uint32_t player = 0; player < 2; player++) {
@@ -783,7 +789,7 @@ const ColorItem* ColorItemAt(uint32_t item) { return Element<ColorItem>(kColorIt
 
 void ConstructColorListScreen(Guest& g, Type8ColorListScreen* screen) {
   ListScreen* list = &screen->base;
-  g.Call(sub_82252A70, screen);  // ColorListScreen::ColorListScreen
+  ConstructColorListScreen(g, screen);  // ColorListScreen::ColorListScreen
   list->vtable = Type8ColorListScreen::kVtable;
   ConstructColorListPart(g, &screen->part);
   list->unknown_9676 = AddressOf(&screen->part);
@@ -845,7 +851,7 @@ void ConstructColorListScreen(Guest& g, Type8ColorListScreen* screen) {
 
 void DestroyColorListScreen(Guest& g, Type8ColorListScreen* screen) {
   DestroyColorListPart(g, &screen->part);
-  g.Call(sub_82252B10, screen);  // ColorListScreen::~ColorListScreen
+  game::ColorListScreenDestroy(g, guest::At<game::ColorListScreen>(guest::AddressOf(screen)));  // ColorListScreen::~ColorListScreen
 }
 
 // SetUpMenus: the first list (9, 3 shown), the toggle (on its second item),
@@ -859,7 +865,8 @@ void ColorListScreenSetUpMenus(Guest& g, Type8ColorListScreen* screen) {
   InitMenu(g, frame, &screen->colors, 3, 3, kUpDown);
   InitMenu(g, frame, &screen->list, 2, 2, kUpDown);
   g.CallVirtual(screen, kColorSetLabelsSlot);
-  g.Call(sub_82252BB0, screen, 0u, -1);  // ColorListScreen::LoadItem
+  game::ColorListScreenLoadItem(g, guest::At<game::ColorListScreen>(guest::AddressOf(screen)), 0u,
+                                -1);  // ColorListScreen::LoadItem
   ListScreenOnToggleMoved(g, &screen->base, &screen->toggle);
   PlayMenuMusic(g, frame);
 }
@@ -869,7 +876,7 @@ uint32_t ColorListScreenItemInfo(Guest& g, uint32_t item, uint32_t record) {
   if (item >= kColorItemCount) {
     return record;
   }
-  return g.Call(sub_8258CB90, record, ColorItemAt(item), uint32_t(sizeof(ColorItem)));  // memcpy
+  return renderer::Memcpy(g, record, AddressOf(ColorItemAt(item)), uint32_t(sizeof(ColorItem)));  // memcpy
 }
 
 // SetItemText: three rows' strings from `first` on.
@@ -886,7 +893,7 @@ void ColorListScreenClearItemText(Guest& g, Type8ColorListScreen* screen, int32_
   UiMovie* movie = ListScreenMovie(&screen->base);
   for (int32_t i = 0; i < 3; i++) {
     if (i != kept) {
-      g.Call(sub_8211C640, movie, screen->base.unknown_9712[kTextScene], 5 + i);  // UiMovie::ClearText
+      UiMovieClearText(g, movie, screen->base.unknown_9712[kTextScene], 5 + i);
     }
   }
 }
@@ -903,7 +910,7 @@ void ColorListScreenSetDetails(Guest& g, Type8ColorListScreen* screen, uint32_t 
       SetSceneText(g, movie, int32_t(kDetailScene), uint32_t(5 + i),
                    *Element<u32_be>(kColorDetailStrings, record->details[i]));
     } else {
-      g.Call(sub_8211C640, movie, kDetailScene, 5 + i);  // UiMovie::ClearText
+      UiMovieClearText(g, movie, kDetailScene, 5 + i);
     }
   }
 }
@@ -925,8 +932,8 @@ void ColorListScreenSetUpRace(Guest& g, Type8ColorListScreen* screen, MessageDis
   const uint32_t item = first + Selection(g, &screen->items);
   // Items past 8 (never: the list has nine) jump past the original's table.
   const uint32_t route = Selection(g, &screen->list) + kColorRoutes[item < kColorItemCount ? item : 0];
-  g.Call(sub_82101EC0, 0u, route);                                   // Race::SetRoute
-  g.Call(sub_82102018, &Race()->stages, 0u, route, -1);              // Stages::SetRoute
+  game::race_setup::RaceSetRoute(g, 0u, route);                                   // Race::SetRoute
+  game::race_setup::StagesSetRoute(g, &Race()->stages, 0u, route, -1);              // Stages::SetRoute
   SetRaceToggle(g, &screen->toggle);
   Car* car = At<Car>(frame.Local(80));
   for (uint32_t player = 0; player < 2; player++) {
@@ -971,11 +978,7 @@ void ColorListScreenInitMachine(Guest& g, Type8ColorListScreen* screen) {
 using namespace game;
 
 #define SBX_TYPE8_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!On()) {                   \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);
 
 namespace {
@@ -985,26 +988,28 @@ Type8ColorListScreen* ColorScreenAt(uint32_t address) { return At<Type8ColorList
 }  // namespace
 
 // PairedNodeTable::Clear
-extern "C" REX_FUNC(sub_822465D8) {
+extern "C" GUEST_FUNC(sub_822465D8) {
   SBX_TYPE8_FALLBACK(sub_822465D8)
   PairedNodeTableClear(g, At<PairedNodeTable>(ctx.r3.u32));
 }
 
 // ---- Type8ListBase: r3 the screen.
 
-extern "C" REX_FUNC(sub_82254F18) {
+extern "C" GUEST_FUNC(sub_82254F18) {
   SBX_TYPE8_FALLBACK(sub_82254F18)
   const uint32_t self = ctx.r3.u32;
   ConstructListBase(g, ListBaseAt(self));
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82254F90) {
+void game::Type8ListBaseDestroy(Guest& g, Type8ListBase* screen) { DestroyListBase(g, screen); }
+
+extern "C" GUEST_FUNC(sub_82254F90) {
   SBX_TYPE8_FALLBACK(sub_82254F90)
-  DestroyListBase(g, ListBaseAt(ctx.r3.u32));
+  game::Type8ListBaseDestroy(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82255568) {
+extern "C" GUEST_FUNC(sub_82255568) {
   SBX_TYPE8_FALLBACK(sub_82255568)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1013,83 +1018,86 @@ extern "C" REX_FUNC(sub_82255568) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_82254FD0) {
+extern "C" GUEST_FUNC(sub_82254FD0) {
   SBX_TYPE8_FALLBACK(sub_82254FD0)
   ListBaseKindPage(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822551B0) {
+extern "C" GUEST_FUNC(sub_822551B0) {
   SBX_TYPE8_FALLBACK(sub_822551B0)
   ListBaseCoursePage(g, ListBaseAt(ctx.r3.u32));
 }
 
 // Page6: leaves.
-extern "C" REX_FUNC(sub_82255320) {
+extern "C" GUEST_FUNC(sub_82255320) {
   SBX_TYPE8_FALLBACK(sub_82255320)
   ShowPage(&ListBaseAt(ctx.r3.u32)->base.screen.pages, kLeavePage);
 }
 
-extern "C" REX_FUNC(sub_82255348) {
+extern "C" GUEST_FUNC(sub_82255348) {
   SBX_TYPE8_FALLBACK(sub_82255348)
   ListBaseFadePage(ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82255B28) {
+extern "C" GUEST_FUNC(sub_82255B28) {
   SBX_TYPE8_FALLBACK(sub_82255B28)
   ctx.r3.u64 = ListBaseOpeningStep(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82255E08) {
+extern "C" GUEST_FUNC(sub_82255E08) {
   SBX_TYPE8_FALLBACK(sub_82255E08)
   ctx.r3.u64 = ListBaseBackStep(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82255F48) {
+extern "C" GUEST_FUNC(sub_82255F48) {
   SBX_TYPE8_FALLBACK(sub_82255F48)
   ctx.r3.u64 = ListBaseKindStep(g, ListBaseAt(ctx.r3.u32));
 }
 
 // Type8ListBase::DimList: r4 1 dims, 0 restores.
-extern "C" REX_FUNC(sub_82256140) {
+extern "C" GUEST_FUNC(sub_82256140) {
   SBX_TYPE8_FALLBACK(sub_82256140)
   ListBaseDimList(g, ListBaseAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_822563B8) {
+extern "C" GUEST_FUNC(sub_822563B8) {
   SBX_TYPE8_FALLBACK(sub_822563B8)
   ListBaseOpenPartPage(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82256448) {
+extern "C" GUEST_FUNC(sub_82256448) {
   SBX_TYPE8_FALLBACK(sub_82256448)
   ListBasePartPage(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82256558) {
+extern "C" GUEST_FUNC(sub_82256558) {
   SBX_TYPE8_FALLBACK(sub_82256558)
   ctx.r3.u64 = ListBaseCourseStep(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_822566D8) {
+extern "C" GUEST_FUNC(sub_822566D8) {
   SBX_TYPE8_FALLBACK(sub_822566D8)
   ListBaseDraw(g, ListBaseAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82256828) {
+extern "C" GUEST_FUNC(sub_82256828) {
   SBX_TYPE8_FALLBACK(sub_82256828)
   ctx.r3.u64 = ListBaseUpdate(g, ListBaseAt(ctx.r3.u32));
 }
 
 // ---- Type8ListScreen: r3 the screen.
 
-extern "C" REX_FUNC(sub_8223D480) {
-  SBX_TYPE8_FALLBACK(sub_8223D480)
-  const uint32_t self = ctx.r3.u32;
-  ConstructListScreen(g, ListScreenAt(self));
-  ctx.r3.u64 = self;
+game::Type8ListScreen* game::Type8ListScreenConstruct(Guest& g, Type8ListScreen* screen) {
+  ConstructListScreen(g, screen);
+  return screen;
 }
 
-extern "C" REX_FUNC(sub_8223D6C8) {
+extern "C" GUEST_FUNC(sub_8223D480) {
+  SBX_TYPE8_FALLBACK(sub_8223D480)
+  ctx.r3.u64 = AddressOf(game::Type8ListScreenConstruct(g, ListScreenAt(ctx.r3.u32)));
+}
+
+extern "C" GUEST_FUNC(sub_8223D6C8) {
   SBX_TYPE8_FALLBACK(sub_8223D6C8)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1100,58 +1108,62 @@ extern "C" REX_FUNC(sub_8223D6C8) {
 
 // Type8ListScreen::OpenMovie and IsLoaded: UiMovies::Open's and IsLoaded's
 // answers.
-extern "C" REX_FUNC(sub_8223D720) {
+extern "C" GUEST_FUNC(sub_8223D720) {
   SBX_TYPE8_FALLBACK(sub_8223D720)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, ListScreenAt(ctx.r3.u32)->list.base.screen.unknown_9680[0], kListAsset);
+  ctx.r3.u64 =
+      UiMoviesOpen(g, ListScreenAt(ctx.r3.u32)->list.base.screen.unknown_9680[0], kListAsset);
 }
 
-extern "C" REX_FUNC(sub_8223D8C8) {
+extern "C" GUEST_FUNC(sub_8223D8C8) {
   SBX_TYPE8_FALLBACK(sub_8223D8C8)
-  ctx.r3.u64 = g.Call(sub_8211C068, ListScreenAt(ctx.r3.u32)->list.base.screen.unknown_9680[0]);
+  ctx.r3.u64 = UiMoviesIsLoaded(ListScreenAt(ctx.r3.u32)->list.base.screen.unknown_9680[0]);
 }
 
-extern "C" REX_FUNC(sub_8223D730) {
+extern "C" GUEST_FUNC(sub_8223D730) {
   SBX_TYPE8_FALLBACK(sub_8223D730)
   ListScreenSetUpMenus(g, ListScreenAt(ctx.r3.u32));
 }
 
 // Type8ListScreen::ItemInfo: r4 the item, r5 the record (r3 kept).
-extern "C" REX_FUNC(sub_8223D8D0) {
+extern "C" GUEST_FUNC(sub_8223D8D0) {
   SBX_TYPE8_FALLBACK(sub_8223D8D0)
   ListScreenItemInfo(ctx.r4.u32, At<u32_be>(ctx.r5.u32));
 }
 
-extern "C" REX_FUNC(sub_8223D910) {
+extern "C" GUEST_FUNC(sub_8223D910) {
   SBX_TYPE8_FALLBACK(sub_8223D910)
   ListScreenSetItemTexts(g, ListScreenAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8223D980) {
+extern "C" GUEST_FUNC(sub_8223D980) {
   SBX_TYPE8_FALLBACK(sub_8223D980)
   ListScreenSetLabels(g, ListScreenAt(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8223DA00) {
+extern "C" GUEST_FUNC(sub_8223DA00) {
   SBX_TYPE8_FALLBACK(sub_8223DA00)
   ListScreenShowMarks(ListScreenAt(ctx.r3.u32), ctx.r4.s32);
 }
 
 // Type8ListScreen::SetUpRace: r4 the dispatcher.
-extern "C" REX_FUNC(sub_8223DAB0) {
+extern "C" GUEST_FUNC(sub_8223DAB0) {
   SBX_TYPE8_FALLBACK(sub_8223DAB0)
   ListScreenSetUpRace(g, ListScreenAt(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // ---- Type8ColorListScreen: r3 the screen.
 
-extern "C" REX_FUNC(sub_8223C2F8) {
-  SBX_TYPE8_FALLBACK(sub_8223C2F8)
-  const uint32_t self = ctx.r3.u32;
-  ConstructColorListScreen(g, ColorScreenAt(self));
-  ctx.r3.u64 = self;
+game::Type8ColorListScreen* game::Type8ColorListScreenConstruct(Guest& g, Type8ColorListScreen* screen) {
+  ConstructColorListScreen(g, screen);
+  return screen;
 }
 
-extern "C" REX_FUNC(sub_8223C5F0) {
+extern "C" GUEST_FUNC(sub_8223C2F8) {
+  SBX_TYPE8_FALLBACK(sub_8223C2F8)
+  ctx.r3.u64 = AddressOf(game::Type8ColorListScreenConstruct(g, ColorScreenAt(ctx.r3.u32)));
+}
+
+extern "C" GUEST_FUNC(sub_8223C5F0) {
   SBX_TYPE8_FALLBACK(sub_8223C5F0)
   const uint32_t self = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -1160,55 +1172,55 @@ extern "C" REX_FUNC(sub_8223C5F0) {
   ctx.r3.u64 = self;
 }
 
-extern "C" REX_FUNC(sub_8223C648) {
+extern "C" GUEST_FUNC(sub_8223C648) {
   SBX_TYPE8_FALLBACK(sub_8223C648)
-  ctx.r3.u64 = g.Call(sub_8211E9C8, ColorScreenAt(ctx.r3.u32)->base.unknown_9680[0], kColorAsset);  // UiMovies::Open
+  ctx.r3.u64 = UiMoviesOpen(g, ColorScreenAt(ctx.r3.u32)->base.unknown_9680[0], kColorAsset);
 }
 
-extern "C" REX_FUNC(sub_8223C658) {
+extern "C" GUEST_FUNC(sub_8223C658) {
   SBX_TYPE8_FALLBACK(sub_8223C658)
   ColorListScreenSetUpMenus(g, ColorScreenAt(ctx.r3.u32));
 }
 
 // Type8ColorListScreen::ItemInfo: r4 the item, r5 the record.
-extern "C" REX_FUNC(sub_8223C810) {
+extern "C" GUEST_FUNC(sub_8223C810) {
   SBX_TYPE8_FALLBACK(sub_8223C810)
   ctx.r3.u64 = ColorListScreenItemInfo(g, ctx.r4.u32, ctx.r5.u32);
 }
 
-extern "C" REX_FUNC(sub_8223C838) {
+extern "C" GUEST_FUNC(sub_8223C838) {
   SBX_TYPE8_FALLBACK(sub_8223C838)
   ColorListScreenSetItemText(g, ColorScreenAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8223C8A8) {
+extern "C" GUEST_FUNC(sub_8223C8A8) {
   SBX_TYPE8_FALLBACK(sub_8223C8A8)
   ColorListScreenClearItemText(g, ColorScreenAt(ctx.r3.u32), ctx.r4.s32);
 }
 
-extern "C" REX_FUNC(sub_8223C908) {
+extern "C" GUEST_FUNC(sub_8223C908) {
   SBX_TYPE8_FALLBACK(sub_8223C908)
   ColorListScreenSetDetails(g, ColorScreenAt(ctx.r3.u32), ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8223C9D8) {
+extern "C" GUEST_FUNC(sub_8223C9D8) {
   SBX_TYPE8_FALLBACK(sub_8223C9D8)
   ColorListScreenSetLabels(g, ColorScreenAt(ctx.r3.u32));
 }
 
 // Type8ColorListScreen::SetUpRace: r4 the dispatcher.
-extern "C" REX_FUNC(sub_8223CAA0) {
+extern "C" GUEST_FUNC(sub_8223CAA0) {
   SBX_TYPE8_FALLBACK(sub_8223CAA0)
   ColorListScreenSetUpRace(g, ColorScreenAt(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8223CD18) {
+extern "C" GUEST_FUNC(sub_8223CD18) {
   SBX_TYPE8_FALLBACK(sub_8223CD18)
   ColorListScreenInitMachine(g, ColorScreenAt(ctx.r3.u32));
 }
 
 // Empty functions (a lone return; nothing in the image refers to them).
-extern "C" REX_FUNC(sub_8223C834) {
+extern "C" GUEST_FUNC(sub_8223C834) {
   SBX_TYPE8_FALLBACK(sub_8223C834)
   (void)g;
 }

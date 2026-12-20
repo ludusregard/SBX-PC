@@ -1,6 +1,5 @@
 // The type 2 mode's car dealer screen, where a car is bought: its state
-// machine's handlers, pages and transitions (--native_car_screens, set in
-// car_list.cpp). Its blocks are found through globals on every call: the
+// machine's handlers, pages and transitions. Its blocks are found through globals on every call: the
 // pages ([kDealerPages], a ScreenPages), its two menus and its data
 // ([kCarDealer], car_makers.h's CarDealerList).
 
@@ -8,7 +7,10 @@
 #include <cstring>
 
 #include "base/float_convert.h"
+#include "game/car_dealer.h"
+#include "game/car_registry.h"
 #include "base/settings.h"
+#include "game/c_runtime.h"
 #include "game/car_makers.h"
 #include "game/car_screens.h"
 #include "game/car_spec.h"
@@ -16,20 +18,22 @@
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
 #include "game/game_modes.h"
+#include "game/garage_stage.h"
 #include "game/mode_tick.h"
 #include "game/race_setup.h"
 #include "game/race_screens.h"
+#include "game/save_data.h"
 #include "game/stand_models.h"
 #include "game/tuning_screen.h"
+#include "game/type12_mode.h"
+#include "game/type67_modes.h"
 #include "game/ui_movie_draw.h"
 #include "game/ui_movie_nodes.h"
 #include "game/ui_movie_text.h"
 #include "game/ui_movies.h"
-#include "hooks/native_calls.h"
-#include "game/units.h"
-
-SBX_SETTING_DECLARE(bool, native_car_screens);
-SBX_SETTING_DECLARE(bool, native_front_end);
+#include "hooks/paint_swatches.h"
+#include "renderer/buffers.h"
+#include "subtick/per_frame_logic.h"
 
 namespace game {
 namespace {
@@ -39,7 +43,6 @@ using guest::At;
 using guest::Guest;
 using base::TruncateToInt32;
 
-bool On() { return SBX_GET(native_car_screens); }
 
 // [each] the screen's blocks.
 constexpr uint32_t kDealerPages = 0x826C7E90;  // ScreenPages
@@ -106,7 +109,8 @@ constexpr uint32_t kCloseMessage = 4;
 constexpr uint32_t kLeaveMessage = 6;
 
 // The cars BuildLists tests against the save's unlock bits.
-constexpr int32_t kCarIds = 72;
+constexpr int32_t kCarIds = 72;  // The stock cars; addon cars after them.
+constexpr uint32_t kListRoom = 128;  // CarEntryList's entries.
 constexpr uint32_t kEntryBytes = 8448;  // The spec, its car id and its color.
 // A dealer's day shown at most.
 constexpr int32_t kMostDays = 999;
@@ -176,14 +180,21 @@ void CarDealerBuildLists(Guest& g) {
   Dealer()->garage_count = int32_t(save->garage.list.count);
   Dealer()->garage_slots = save->garage.unknown_98412;
   Dealer()->garage_empty = int32_t(save->garage.list.count) > 0 ? 0 : 1;
-  for (int32_t id = 0; id < kCarIds; id++) {
-    const u32_be& bits = *guest::Element<u32_be>(AddressOf(&save->car_unlocks), uint32_t(id >> 5));
-    if ((bits & (1u << (id & 31))) == 0) {
-      continue;
+  ForEachCarId([&](int32_t id) {
+    if (!CarUnlocked(save, id)) {
+      return;
+    }
+    // Addon cars past a list's room are left out (logged once).
+    if (id >= kCarIds) {
+      const int8_t list = int8_t(CarSpecOf(uint32_t(id))->block2.uses_car0_parts);
+      if ((list == 0 || list == 1) &&
+          !CarListHasRoom("the dealer's list", Dealer()->lists[list].count, kListRoom)) {
+        return;
+      }
     }
     const uint32_t entry = AllocPages(g, kEntryBytes);
     At<CarDealerEntry>(entry)->car_id = uint32_t(id);
-    g.Call(sub_8258CB90, entry, AddressOf(CarSpecOf(uint32_t(id))), uint32_t(sizeof(CarSpec)));  // memcpy
+    renderer::Memcpy(g, entry, AddressOf(CarSpecOf(uint32_t(id))), uint32_t(sizeof(CarSpec)));  // memcpy
     const int8_t list = int8_t(EntrySpec(entry)->block2.uses_car0_parts);
     if (list == 0 || list == 1) {
       CarEntryList& to = Dealer()->lists[list];
@@ -193,7 +204,7 @@ void CarDealerBuildLists(Guest& g) {
     } else {
       FreePages(g, entry);
     }
-  }
+  });
 }
 
 // CarDealer::StartFirstRace (sub_8217EBD8): with an empty garage, leaving
@@ -211,7 +222,7 @@ void CarDealerStartFirstRace(Guest& g) {
   movies->skippable = 1;
   movies->movies[0] = 0;
   movies->next_mode = ModeTypes::kRace;
-  g.Call(sub_821143B8, SaveDataOf(0), 0u, 0u);
+  game::CareerSetUpEvent(g, SaveDataOf(0), 0u, 0u);
   race_setup::SetUp(g, SaveDataOf(0), -1);
 }
 
@@ -265,7 +276,7 @@ void CarDealerDestroy(Guest& g, FrontEndScreen* screen) {
   } else if (dealer->garage_empty != 0) {
     screen->machine.state = kStateDestroyedEmpty;
   }
-  g.Call(sub_82209958, *At<u32_be>(kDealerMenu));
+  game::ReleaseMenuList(g, At<game::MenuList>(*At<u32_be>(kDealerMenu)));
   FreePages(g, *At<u32_be>(kDealerPages));
   FreePages(g, *At<u32_be>(kDealerMenu));
   FreePages(g, *At<u32_be>(kDealerMenu2));
@@ -322,7 +333,7 @@ void CarDealerOnYes(Guest& g) {
   }
   UiMovie* movie = Movie();
   dealer->money = int32_t(uint32_t(dealer->money) - EntrySpec(ShownEntry(dealer))->block2.words_72[kPriceWord]);
-  g.Call(sub_8211C908, movie, 15, 9, uint32_t(Dealer()->money));  // UiMovie::SetNumberText
+  UiMovieSetNumberText(g, movie, 15, 9, uint32_t(Dealer()->money));
 }
 
 // CarDealer::SetKindBar (sub_82180048) and SetColorBar (sub_82180620): the
@@ -375,31 +386,33 @@ uint32_t CarDealerSetPrompts(const int32_t (&icons)[3], const int32_t (&labels)[
 // 1935 + the name byte) and the car's two names (1647 and 1719 + its id).
 void CarDealerSetNameTexts(Guest& g, uint32_t car_id, uint32_t name_byte) {
   UiMovie* movie = Movie();
-  g.Call(sub_8211C3C8, movie, -1, 20, uint64_t(name_byte) + 1935);  // UiMovie::SetText
-  g.Call(sub_8211C3C8, movie, -1, 21, uint64_t(car_id) + 1647);
-  g.Call(sub_8211C3C8, movie, -1, 22, uint64_t(car_id) + 1719);
+  UiMovieSetText(g, movie, -1, 20, uint64_t(name_byte) + 1935);
+  UiMovieSetText(g, movie, -1, 21, CarString(CarText::kMaker, int32_t(uint32_t(car_id))));
+  UiMovieSetText(g, movie, -1, 22, CarString(CarText::kName, int32_t(uint32_t(car_id))));
 }
 
 // CarDealer::SetPriceTexts (sub_82180308): scene 19's price (a number and
 // string 528 with it) and string 436.
 void CarDealerSetPriceTexts(Guest& g, uint32_t price) {
   UiMovie* movie = Movie();
-  g.Call(sub_8211C908, movie, 19, 2, price);  // UiMovie::SetNumberText
-  g.Call(sub_8211C3C8, movie, 19, 3, 436);    // UiMovie::SetText
-  g.Call(sub_8211C3C8, movie, 19, 4, 528, price);
+  UiMovieSetNumberText(g, movie, 19, 2, price);
+  UiMovieSetText(g, movie, 19, 3, 436);
+  UiMovieSetText(g, movie, 19, 4, 528, price);
 }
 
 // CarDealer::SetSpecTexts (sub_82180398) and GarageScreen::ShowSpecTexts
 // (sub_821913A8): scene 18's spec texts.
 void ShowSpecTexts(Guest& g, UiMovie* movie, const DealerSpecTexts* texts) {
-  auto set = [&](uint32_t child, uint64_t string) { g.Call(sub_8211C3C8, movie, 18, child, string); };
-  auto number = [&](uint32_t child, uint32_t value) { g.Call(sub_8211C3C8, movie, 18, child, 8, value); };
+  auto set = [&](uint32_t child, uint64_t string) { UiMovieSetText(g, movie, 18, child, string); };
+  auto number = [&](uint32_t child, uint32_t value) {
+    UiMovieSetText(g, movie, 18, child, 8, value);
+  };
   set(5, uint64_t(texts->layout) + 422);
   set(6, uint64_t(texts->turbo) + 427);
   number(7, texts->displacement);
-  number(8, units::ShownWeight(texts->value_8));
-  number(11, units::ShownPower(uint32_t(int32_t(texts->value_16))));
-  g.Call(sub_8211C3C8, movie, 18, 12, 437, FloatArgument(float(units::ShownTorque(texts->value_20))));
+  number(8, texts->value_8);
+  number(11, uint32_t(int32_t(texts->value_16)));
+  UiMovieSetText(g, movie, 18, 12, 437, FloatArgument(texts->value_20));
   set(9, 439);
   set(10, 441);
   set(13, 438);
@@ -425,8 +438,8 @@ void CarDealerShowCarInfo(Guest& g, uint32_t index) {
 }
 
 // Swatch::SetColor (sub_8217F160): the swatch row's pill (its child 2) gets
-// the record's color.
-void CarDealerSetSwatchColor(MovieGroup* row, const SwatchRecord* record) {
+// the record's color. Called from src/hooks/paint_swatches.cpp's wrapper.
+void game::CarDealerSetSwatchColor(MovieGroup* row, const SwatchRecord* record) {
   constexpr uint32_t kPill = 2;
   MovieNode* pill = Child(row, kPill);
   pill->red = record->red;
@@ -445,7 +458,7 @@ void CarDealerShowSwatches(Guest& g) {
   for (int32_t i = 0; i < count; i++) {
     MovieNode* node = UiMovieFindNode(movie, 26, swatches->first_child + i);
     const uint32_t record = *guest::Element<u32_be>(AddressOf(Dealer()->swatches.colors), first + uint32_t(i));
-    g.Call(sub_8217F160, node, record);
+    hooks::PaintSwatches_SetColor(g, AddressOf(node), record);
   }
 }
 
@@ -462,9 +475,9 @@ void CarDealerShowDriveDialog(Guest& g) {
   MovieNode* question = UiMovieFindNode(movie, -1, 0);
   MovieNode* yes = UiMovieFindNode(movie, 1, 3);
   MovieNode* no = UiMovieFindNode(movie, 1, 4);
-  g.Call(sub_8211C9B0, movie, question, 97, 21, maker, car_id + 1647, car_id + 1719);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, yes, 2);
-  g.Call(sub_8211C9B0, movie, no, 3);
+  UiMovieSetNodeText(g, movie, question, 97, 21, maker, CarString(CarText::kMaker, int32_t(uint32_t(car_id))), CarString(CarText::kName, int32_t(uint32_t(car_id))));
+  UiMovieSetNodeText(g, movie, yes, 2);
+  UiMovieSetNodeText(g, movie, no, 3);
 }
 
 // CarDealer::ShowFirstCarDialog (sub_82180930): the dialog movie's cursor on
@@ -475,18 +488,18 @@ void CarDealerShowFirstCarDialog(Guest& g) {
   MovieNode* question = UiMovieFindNode(movie, -1, 0);
   MovieNode* yes = UiMovieFindNode(movie, 1, 3);
   MovieNode* no = UiMovieFindNode(movie, 1, 4);
-  g.Call(sub_8211C9B0, movie, question, 28);  // UiMovie::SetNodeText
-  g.Call(sub_8211C9B0, movie, yes, 2);
-  g.Call(sub_8211C9B0, movie, no, 3);
+  UiMovieSetNodeText(g, movie, question, 28);
+  UiMovieSetNodeText(g, movie, yes, 2);
+  UiMovieSetNodeText(g, movie, no, 3);
 }
 
 // HelpLine::Set (sub_82197948): scene 17's help line text, its scroll
 // restarted.
 void HelpLineSet(Guest& g, uint32_t string) {
   UiMovie* movie = Movie();
-  g.Call(sub_8211C3C8, movie, 17, 0, string);  // UiMovie::SetText
-  g.Call(sub_8211C740, movie, 17, 0, 1);       // UiMovie::SetTextScroll
-  g.Call(sub_8211C7C8, movie, 17, 0);          // UiMovie::RestartTextScroll
+  UiMovieSetText(g, movie, 17, 0, string);
+  UiMovieScrollText(g, movie, 17, 0, 1);       // UiMovie::SetTextScroll
+  UiMovieRestartTextScroll(g, movie, 17, 0);
 }
 
 // CarDealer::UpdatePage (sub_821829A0): the page shown run with the mode
@@ -529,7 +542,7 @@ void CarDealerShowBusy(Guest& g) {
   UiMovie* movie = Movie();
   Play(g, movie, kBusyShow);
   Play(g, movie, kBusyLoop);
-  g.Call(sub_8211DFA8, movie);
+  UiMovieLoopLast(movie);
 }
 
 // CarDealer::HideBusy (sub_8217F4C8) and HideBusyNow (sub_8217F530): the sign
@@ -549,9 +562,9 @@ void CarDealerHideBusy(Guest& g, bool now) {
 void CarDealerReloadStandModel(Guest& g) {
   const CarDealerList* dealer = Dealer();
   const uint32_t entry = *guest::Element<u32_be>(dealer->entries, uint32_t(dealer->first + dealer->offset));
-  const uint32_t block = g.Call(sub_82158AD0, uint32_t(At<CarDealerEntry>(entry)->car_id));
+  const uint32_t block = CarModelBlock(uint32_t(At<CarDealerEntry>(entry)->car_id));
   const uint32_t holder = At<u32_be>(*At<u32_be>(kStandScreens))[0];
-  const uint32_t loaded = g.Call(sub_8217D768, holder, block);
+  const uint32_t loaded = GarageStageReloadModel(g, At<GarageStageHolder>(holder), block);
   Dealer()->stand_loaded = loaded;
   Dealer()->color_row = 0;
   Dealer()->color_first_row = 0;
@@ -559,7 +572,7 @@ void CarDealerReloadStandModel(Guest& g) {
 
 // CarDealer::OpenMovie (sub_8217EAF8): state 1, UiMovies::Open (sub_8211E9C8)
 // of movie 4; its answer.
-uint32_t CarDealerOpenMovie(Guest& g) { return g.Call(sub_8211E9C8, kDealerMovie, kDealerMovieAsset); }
+uint32_t CarDealerOpenMovie(Guest& g) { return UiMoviesOpen(g, kDealerMovie, kDealerMovieAsset); }
 
 // CarDealer::OnMessage40 (sub_8217EB08), CloseDetail (sub_8217EB20) and OnNo
 // (sub_8217EBC0): the dialogs' replies.
@@ -727,10 +740,10 @@ void CarDealerFillStatus(Guest& g) {
   UiMovie* movie = Movie();
   ResetPose(g, movie);
   if (Dealer()->garage_empty == 0) {
-    g.Call(sub_8211DAF0, movie, 15, 6, Dealer()->player_name);  // UiMovie::SetChildNameText
+    UiMovieSetChildNameText(g, movie, 15, 6, AddressOf(Dealer()->player_name));
   }
-  g.Call(sub_8211C908, movie, 15, 9, uint32_t(Dealer()->money));    // UiMovie::SetNumberText
-  g.Call(sub_8211C3C8, movie, 15, 13, 8, uint32_t(Dealer()->day));  // UiMovie::SetText
+  UiMovieSetNumberText(g, movie, 15, 9, uint32_t(Dealer()->money));
+  UiMovieSetText(g, movie, 15, 13, 8, uint32_t(Dealer()->day));
   MovieTextNode* weekday = reinterpret_cast<MovieTextNode*>(UiMovieFindNode(movie, 15, 11));
   weekday->text_id = uint32_t(Dealer()->weekday);
   CarDealerSetPrompts({0, 1, -1}, {0, 1, -1});
@@ -771,7 +784,7 @@ void CarDealerSetUpSpecSheet(Guest& g) {
   race_setup::ClearCar(g, car);
   race_setup::SetModel(g, car, At<CarDealerEntry>(entry)->car_id);
   const uint32_t stage = At<u32_be>(*At<u32_be>(kStandScreens))[0];
-  g.Call(sub_82177AB0, stage, car, AddressOf(sheet->car_data));  // CarData::FromGarageCar
+  CarDataFromGarageCar(g, AddressOf(car), AddressOf(sheet->car_data));  // CarData::FromGarageCar
 }
 
 namespace {
@@ -835,7 +848,7 @@ void CarDealerPage2(Guest& g, MessageDispatcher* mode) {
     QueueMessage(mode, kRefusedMessage);
     HidePage(Pages());
     CarDealerSetPrompts({0, -1, -1}, {0, -1, -1});
-    g.Call(sub_8211C3C8, message, -1, 0, refusal);  // UiMovie::SetText
+    UiMovieSetText(g, message, -1, 0, refusal);
     return;
   }
   if (Cancelled(g, DealerMenu())) {
@@ -874,14 +887,13 @@ constexpr uint32_t kValueBump = 0x82002FD8;
 constexpr uint32_t kByteToUnit = 0x820021C0;
 constexpr uint32_t kUnitToByte = 0x82000C54;
 
-// MenuList::Init (sub_82209868) with its six action words, the last two on
-// a frame of the caller's size.
+// MenuList::Init (sub_82209868) with its six action words, on a frame of
+// the caller's size.
 void InitMenu(Guest& g, uint32_t frame_bytes, uint32_t menu, uint32_t count, uint32_t shown,
               uint32_t down, uint32_t up, uint32_t left, uint32_t right) {
   guest::StackFrame frame(g.ctx, frame_bytes);
-  *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-  *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
-  g.Call(sub_82209868, menu, count, shown, 1, down, up, left, right);
+  InitMenuList(g, At<MenuList>(menu), count, shown, 1,
+               {down, up, left, right, uint32_t(kMenuAccept), uint32_t(kMenuCancel)});
 }
 void InitDealerMenu(Guest& g, uint32_t frame_bytes, uint32_t menu, uint32_t count, uint32_t shown) {
   InitMenu(g, frame_bytes, menu, count, shown, kMenuDown, kMenuUp, kMenuLeft, kMenuRight);
@@ -921,7 +933,7 @@ uint32_t MakeSwatch(Guest& g, const Paint& paint, const guest::StackFrame& frame
   value_double[0] = 0;
   value_double[1] = uint32_t(value);
   swatch->value = float(value) * to_unit;
-  g.Call(sub_8226F9D8, frame.Local(128), AddressOf(&swatch->hue));  // HSV to RGB
+  HsvToRgbColor(g, At<guest::f32_be>(frame.Local(128)), &swatch->hue);  // HSV to RGB
   const guest::f32_be* rgb = At<guest::f32_be>(frame.Local(128));
   const float to_byte = *At<guest::f32_be>(kUnitToByte);
   swatch->red = TruncateToInt32(double(float(rgb[0]) * to_byte));
@@ -950,7 +962,7 @@ void CarDealerBuy(Guest& g) {
   const uint32_t car_id = At<CarDealerEntry>(ShownEntry(Dealer()))->car_id;
   SavedCar* bought = At<SavedCar>(frame.Local(96));
   Car* car = At<Car>(AddressOf(bought->car));
-  g.Call(sub_82110370, bought);          // GarageCar::Reset
+  GarageCarReset(g, reinterpret_cast<GarageCar*>(bought));          // GarageCar::Reset
   CarSetModelAndClass(g, bought, car_id);  // GarageCar::SetCar
   const uint16_t color = uint16_t(Dealer()->color_first_row + Dealer()->color_row);
   if (uint16_t(car->unknown_4) == 0xFFFF) {
@@ -959,7 +971,7 @@ void CarDealerBuy(Guest& g) {
   const uint16_t previous = car->unknown_0;
   car->unknown_0 = color;
   car->unknown_2 = previous;
-  g.Call(sub_82116E48, save, bought);  // SaveData::AddGarageCar
+  GarageAdd(g, save, bought);  // SaveData::AddGarageCar
   if (save->stats.unknown_6004 < kMostBought) {
     save->stats.unknown_6004 = int16_t(save->stats.unknown_6004 + 1);
   }
@@ -979,10 +991,10 @@ void CarDealerBuy(Guest& g) {
     for (int i = 0; i < 5; i++) {
       Dealer()->player_name[i] = name[i];
     }
-    g.Call(sub_8211DAF0, movie, 15, 6, Dealer()->player_name);  // UiMovie::SetChildNameText
+    UiMovieSetChildNameText(g, movie, 15, 6, AddressOf(Dealer()->player_name));
   }
   if (Dealer()->garage_empty != 0) {
-    g.Call(sub_82115E40, save);
+    game::CareerPickFromCar(save);
   }
 }
 
@@ -1039,7 +1051,7 @@ void CarDealerOpenListMenu(Guest& g) {
   SetSelection(DealerMenu(), Dealer()->unknown_40);
   CarDealerSetKindBar(int32_t(uint32_t(Dealer()->unknown_40) * 40));
   for (uint32_t child = 5; child < 7; child++) {
-    g.Call(sub_8211C3C8, movie, 8, child, uint64_t(child) + 119);  // UiMovie::SetText
+    UiMovieSetText(g, movie, 8, child, uint64_t(child) + 119);
   }
   MovieTextNode* second = reinterpret_cast<MovieTextNode*>(UiMovieFindNode(movie, 11, 1));
   MovieTextNode* first = reinterpret_cast<MovieTextNode*>(UiMovieFindNode(movie, 11, 0));
@@ -1061,12 +1073,10 @@ namespace {
 
 constexpr uint32_t kCarDetailMovie = 18;
 // The cards' strings: a name from the spec (string 1935 on, by the spec's
-// block-2 byte 129), the car's two names (1647 and 1719 on, by its id), the
+// block-2 byte 129), the car's two names (CarString), the
 // card's label (436), the sheet's title (20) and price label (528), and the
 // dialog's two answers (2 and 3).
 constexpr uint32_t kSpecByteStrings = 1935;
-constexpr uint32_t kCarNameStrings = 1647;
-constexpr uint32_t kCarSecondNameStrings = 1719;
 constexpr uint32_t kCardLabelString = 436;
 constexpr uint32_t kDetailTitleString = 20;
 constexpr uint32_t kDetailPriceString = 528;
@@ -1081,10 +1091,10 @@ constexpr uint32_t kMessageDetailOpened = 36;
 // UiMovie::SetNodeText (sub_8211C9B0) of a string without arguments, and
 // UiMovie::SetNodeNumberText (sub_8211CBE0).
 void SetCardText(Guest& g, UiMovie* movie, MovieNode* node, uint32_t string) {
-  g.Call(sub_8211C9B0, movie, node, string);
+  UiMovieSetNodeText(g, movie, node, string);
 }
 void SetCardNumber(Guest& g, UiMovie* movie, MovieNode* node, uint32_t value) {
-  g.Call(sub_8211CBE0, movie, node, value);
+  UiMovieSetNodeNumberText(g, movie, node, value);
 }
 
 // CarCard::Fill (sub_821800B8): a card (a group of the dealer's movie) from a
@@ -1095,10 +1105,10 @@ void FillCarCard(Guest& g, MovieGroup* card, const CarDealerEntry* entry) {
   UiMovie* movie = Movie();
   const CarSpec* spec = EntrySpec(AddressOf(entry));
   const int32_t car_id = int32_t(entry->car_id);
-  reinterpret_cast<MoviePicture*>(Child(card, 3))->texture_entry = uint32_t(CarPicture(car_id));
+  reinterpret_cast<MoviePicture*>(Child(card, 3))->texture_entry = uint32_t(CarPictureFrame(car_id));
   SetCardText(g, movie, Child(card, 5), spec->block2.unknown_129 + kSpecByteStrings);
-  SetCardText(g, movie, Child(card, 6), uint32_t(entry->car_id) + kCarNameStrings);
-  SetCardText(g, movie, Child(card, 7), uint32_t(entry->car_id) + kCarSecondNameStrings);
+  SetCardText(g, movie, Child(card, 6), CarString(CarText::kMaker, int32_t(uint32_t(entry->car_id))));
+  SetCardText(g, movie, Child(card, 7), CarString(CarText::kName, int32_t(uint32_t(entry->car_id))));
   SetCardNumber(g, movie, Child(card, 8), spec->block2.value);
   SetCardText(g, movie, Child(card, 9), kCardLabelString);
 }
@@ -1131,9 +1141,9 @@ void FillCarDetail(Guest& g) {
   movie->cursor = 0;
   SetCardText(g, movie, UiMovieFindNode(movie, -1, 4), kDetailTitleString);
   SetCardText(g, movie, UiMovieFindNode(movie, -1, 5), spec->block2.unknown_129 + kSpecByteStrings);
-  SetCardText(g, movie, UiMovieFindNode(movie, -1, 6), uint32_t(entry->car_id) + kCarNameStrings);
+  SetCardText(g, movie, UiMovieFindNode(movie, -1, 6), CarString(CarText::kMaker, int32_t(uint32_t(entry->car_id))));
   SetCardText(g, movie, UiMovieFindNode(movie, -1, 7),
-              uint32_t(entry->car_id) + kCarSecondNameStrings);
+              CarString(CarText::kName, int32_t(uint32_t(entry->car_id))));
   SetCardNumber(g, movie, UiMovieFindNode(movie, 1, 2), spec->block2.value);
   SetCardText(g, movie, UiMovieFindNode(movie, 1, 4), kDetailPriceString);
   SetCardText(g, movie, UiMovieFindNode(movie, 1, 3), kCardLabelString);
@@ -1178,7 +1188,7 @@ void CarDealerOpenCarList(Guest& g) {
   FillCarCards(g);
   const uint32_t row = DealerMenu()->selection;
   const uint32_t entry = *guest::Element<u32_be>(Dealer()->entries, DealerMenu()->unknown_4[0] + row);
-  HelpLineSet(g, At<CarDealerEntry>(entry)->car_id + 1863);
+  HelpLineSet(g, CarString(CarText::kHelp, int32_t(uint32_t(At<CarDealerEntry>(entry)->car_id))));
 }
 
 // CarDealer::OpenCar (sub_82182500): the action menu, the list's cursor
@@ -1192,13 +1202,13 @@ void CarDealerOpenCar(Guest& g) {
   At<MenuList>(*At<u32_be>(kDealerMenu2))->unknown_4[0] = uint32_t(Dealer()->offset);
   FitMenu(g, At<MenuList>(*At<u32_be>(kDealerMenu2)));
   CarDealerSetKindBar(int32_t(DealerMenu()->selection * 40));
-  g.Call(sub_8211C3C8, movie, 8, 5, 127);  // UiMovie::SetText
-  g.Call(sub_8211C3C8, movie, 8, 6, 112);
+  UiMovieSetText(g, movie, 8, 5, 127);
+  UiMovieSetText(g, movie, 8, 6, 112);
   CarDealerShowCarInfo(g, uint32_t(Dealer()->offset + Dealer()->first));
   const uint32_t shown = At<CarEntryList>(Dealer()->entries)->count == 1 ? 0 : 1;
   UiMovieFindNode(movie, -1, 23)->visible = shown;
   UiMovieFindNode(movie, -1, 24)->visible = shown;
-  g.Call(sub_82176E38, At<u32_be>(*At<u32_be>(kStandScreens))[0], 0u);
+  GarageStageSetPlates(At<GarageStageHolder>(At<u32_be>(*At<u32_be>(kStandScreens))[0]), 0u);
 }
 
 // CarDealer::OpenColors (sub_82182650): the colors' menu over the car's
@@ -1212,11 +1222,10 @@ void CarDealerOpenColors(Guest& g) {
   const CarSpec* spec = EntrySpec(ShownEntry(Dealer()));
   const int32_t count = int32_t(spec->paints.unknown_268);
   {
-    *At<u32_be>(frame.Local(84)) = uint32_t(kMenuAccept);
-    *At<u32_be>(frame.Local(92)) = uint32_t(kMenuCancel);
     const uint32_t shown = uint32_t(count > kColorsShown ? kColorsShown : count);
-    g.Call(sub_82209868, *At<u32_be>(kDealerMenu), uint32_t(count), shown, 1, uint32_t(kMenuDown),
-           uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight));  // MenuList::Init
+    InitMenuList(g, At<MenuList>(*At<u32_be>(kDealerMenu)), uint32_t(count), shown, 1,
+                 {uint32_t(kMenuDown), uint32_t(kMenuUp), uint32_t(kMenuLeft), uint32_t(kMenuRight),
+                  uint32_t(kMenuAccept), uint32_t(kMenuCancel)});  // MenuList::Init
   }
   SetSelection(DealerMenu(), Dealer()->color_row);
   DealerMenu()->unknown_4[0] = Dealer()->color_first_row;
@@ -1240,7 +1249,7 @@ void CarDealerOpenColors(Guest& g) {
     UiMovieFindNode(movie, 26, swatches->first_child + i)->visible = i < count ? 1 : 0;
   }
   CarDealerShowSwatches(g);
-  g.Call(sub_82180B40, Dealer()->color_first_row + Dealer()->color_row);  // GarageStage::ShowCarById
+  GarageStageShowCarById(g, Dealer()->color_first_row + Dealer()->color_row);  // GarageStage::ShowCarById
   HelpLineSet(g, 553);
 }
 
@@ -1263,7 +1272,7 @@ constexpr int32_t kColorHighlight = 134;
 constexpr int32_t kScrollUp = 47;
 constexpr int32_t kScrollDown = 48;
 
-void RunDealerMovie(Guest& g, UiMovie* movie) { g.Call(sub_8211E378, movie, 0u); }  // UiMovie::Run
+void RunDealerMovie(Guest& g, UiMovie* movie) { UiMovieRun(g, movie, 0u); }
 
 // Plays a named animation and moves it to the looping list (LoopNamed,
 // sub_8211DFA0).
@@ -1301,9 +1310,9 @@ void CarDealerStart(Guest& g) {
   } else {
     StartTransition(Pages(), 0, 1, 0);
   }
-  g.Call(sub_82176B90, StandStage(), 0u);
-  g.Call(sub_8217DD48, StandStage(), 0u, 1u);
-  g.Call(sub_82176B90, StandStage(), 1u);
+  GarageStageSetDrawWord(g, At<GarageStageHolder>(StandStage()), 0u);
+  subtick::PerFrameLogic_GarageStageStep(g, StandStage(), 0u, 1u);
+  GarageStageSetDrawWord(g, At<GarageStageHolder>(StandStage()), 1u);
   ScreenFadesFadeIn(int32_t(*At<u32_be>(kFadeInPasses)), 0, 0, 0, 0);
 }
 
@@ -1402,7 +1411,7 @@ bool CarDealerTransition13(Guest& g, u32_be* started) {
     const uint32_t index = first + row;
     CarDealerShowCarInfo(g, index);
     const uint32_t entry = *guest::Element<u32_be>(Dealer()->entries, index);
-    HelpLineSet(g, At<CarDealerEntry>(entry)->car_id + 1863);
+    HelpLineSet(g, CarString(CarText::kHelp, int32_t(uint32_t(At<CarDealerEntry>(entry)->car_id))));
     *started = 1;
   }
   RunDealerMovie(g, movie);
@@ -1411,7 +1420,7 @@ bool CarDealerTransition13(Guest& g, u32_be* started) {
 
 namespace {
 // UiMovie::Run's answer: 0 once the animation playing has ended.
-bool MovieDone(Guest& g, UiMovie* movie) { return g.Call(sub_8211E378, movie, 0u) == 0; }
+bool MovieDone(Guest& g, UiMovie* movie) { return UiMovieRun(g, movie, 0u) == 0; }
 }  // namespace
 
 // Transition19 (sub_82182060): the color's highlight finished, header
@@ -1507,8 +1516,6 @@ constexpr int32_t kColorScrollUp = 143;
 constexpr int32_t kColorScrollDown = 144;
 constexpr int32_t kSwatchesScrollA = 145;
 constexpr int32_t kSwatchesScrollB = 146;
-// Car names' help lines: 1863 + the car id.
-constexpr uint32_t kCarHelp = 1863;
 
 void PlayListLoops(Guest& g, UiMovie* movie) {
   UiMoviePlayNamed(g, movie, kListLoopA, 0, 0, 0, 0);
@@ -1642,7 +1649,7 @@ bool CarDealerTransition7(Guest& g, u32_be* started) {
       UiMoviePlayNamed(g, movie, scroll, 0, 0, 0, 0);
       CarDealerSetScrollArrows(int32_t(first), int32_t(count));
     }
-    HelpLineSet(g, EntryCarId(first + row) + kCarHelp);
+    HelpLineSet(g, CarString(CarText::kHelp, int32_t(uint32_t(EntryCarId(first + row)))));
     *started = 1;
   }
   RunDealerMovie(g, movie);
@@ -1728,7 +1735,7 @@ bool CarDealerTransition17(Guest& g, u32_be* started) {
     PlayLooped(g, movie, kColorHighlight + int32_t(row));
     UiMovieFinishNamed(g, movie, kColorScrollUp);
     UiMovieFinishNamed(g, movie, kColorScrollDown);
-    g.Call(sub_82180BE0, first + row);
+    GarageStageShowCarByIdWithClass(g, first + row);
     menu = DealerMenu();
     if (menu->unknown_32 == 0) {
       const int32_t step = int32_t(menu->unknown_24[0]);
@@ -1764,7 +1771,7 @@ bool CarDealerTransition18(Guest& g, u32_be* started) {
     UiMovieFinishNamed(g, movie, kColorHighlight + int32_t(row));
     UiMoviePlayNamed(g, movie, 155, 0, 0, 0, 0);
     CarDealerOpenCar(g);
-    HelpLineSet(g, car_id + kCarHelp);
+    HelpLineSet(g, CarString(CarText::kHelp, int32_t(uint32_t(car_id))));
     CarDealerSetHeader(2, 1);
     *started = 1;
   }
@@ -1843,7 +1850,7 @@ constexpr uint32_t kStandLoadedWord = 55;
 // sub_82180B40), else the stand steps (sub_8217DD48, wrapped by subtick).
 void CarDealerUpdate(Guest& g) {
   guest::StackFrame frame(g.ctx, 320);
-  g.Call(sub_821611F0, 100u, 30u, 0u, 0x82009E40u);  // Does nothing.
+  game::crt::EmptyFunction();  // Does nothing.
   UiMovie* movie = Movie();
   u32_be* table = At<u32_be>(frame.Local(96));
   for (size_t i = 0; i < std::size(kTransitionAddresses); i++) {
@@ -1860,7 +1867,7 @@ void CarDealerUpdate(Guest& g) {
   }
   CarDealerList* dealer = Dealer();
   if (dealer->stand_shown != 0 && Pages()->page != kClosingPage) {
-    const bool loading = g.Call(sub_82177C30, StandStage()) != 0;
+    const bool loading = GarageStageIsBusy(g, At<GarageStageHolder>(StandStage())) != 0;
     if (loading) {
       if (Dealer()->busy_shown == 0) {
         CarDealerShowBusy(g);
@@ -1871,14 +1878,14 @@ void CarDealerUpdate(Guest& g) {
       Dealer()->busy_shown = 0;
     }
     if (Dealer()->stand_loaded == 0) {
-      const uint32_t block = g.Call(sub_82158AD0, EntryCarId(uint32_t(Dealer()->first + Dealer()->offset)));
-      Dealer()->stand_loaded = g.Call(sub_8217D768, StandStage(), block);
+      const uint32_t block = CarModelBlock(EntryCarId(uint32_t(Dealer()->first + Dealer()->offset)));
+      Dealer()->stand_loaded = GarageStageReloadModel(g, At<GarageStageHolder>(StandStage()), block);
       if (Dealer()->stand_loaded != 0) {
-        g.Call(sub_8217DFF0, StandStage(), kStandLoadedWord);
-        g.Call(sub_82180B40, Dealer()->color_first_row + Dealer()->color_row);  // GarageStage::ShowCarById
+        GarageStageCommand(g, At<GarageStageHolder>(StandStage()), kStandLoadedWord);
+        GarageStageShowCarById(g, Dealer()->color_first_row + Dealer()->color_row);  // GarageStage::ShowCarById
       }
     } else {
-      g.Call(sub_8217DD48, StandStage(), 0u, 1u);
+      subtick::PerFrameLogic_GarageStageStep(g, StandStage(), 0u, 1u);
     }
   } else if (dealer->busy_shown != 0) {
     CarDealerHideBusy(g, true);
@@ -1987,11 +1994,7 @@ void CarDealerInitStates(Guest& g, FrontEndScreen* screen) {
 }  // namespace game
 
 #define SBX_CAR_DEALER_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();                \
-  if (!game::On()) {                  \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   guest::Guest g(ctx, base);
 
 namespace {
@@ -1999,418 +2002,404 @@ using guest::At;
 using namespace game;
 }  // namespace
 
-// Swatch::SetColor: r3 the row, r4 the record. Called from
-// src/hooks/paint_swatches.cpp's wrapper.
-void hooks::NativeCarScreens_SetSwatchColor(PPCContext& ctx, uint8_t* base) {
-  if (!game::On()) {
-    __imp__sub_8217F160(ctx, base);
-    return;
-  }
-  CarDealerSetSwatchColor(At<MovieGroup>(ctx.r3.u32), At<SwatchRecord>(ctx.r4.u32));
-}
-
-extern "C" REX_FUNC(sub_8217EAF8) {
+extern "C" GUEST_FUNC(sub_8217EAF8) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EAF8)
   ctx.r3.u64 = CarDealerOpenMovie(g);
 }
 
-extern "C" REX_FUNC(sub_8217EB08) {
+extern "C" GUEST_FUNC(sub_8217EB08) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EB08)
   CarDealerOnMessage40();
 }
 
-extern "C" REX_FUNC(sub_8217EB20) {
+extern "C" GUEST_FUNC(sub_8217EB20) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EB20)
   CarDealerCloseDetail();
 }
 
-extern "C" REX_FUNC(sub_8217EBC0) {
+extern "C" GUEST_FUNC(sub_8217EBC0) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EBC0)
   CarDealerOnNo();
 }
 
-extern "C" REX_FUNC(sub_8217EB38) {
+extern "C" GUEST_FUNC(sub_8217EB38) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EB38)
   CarDealerAfterDetail();
 }
 
-extern "C" REX_FUNC(sub_82180F28) {
+extern "C" GUEST_FUNC(sub_82180F28) {
   SBX_CAR_DEALER_FALLBACK(sub_82180F28)
   ctx.r3.u64 = CarDealerOnMessage26();
 }
 
 // r3 the mode (its dispatcher).
-extern "C" REX_FUNC(sub_8217FA88) {
+extern "C" GUEST_FUNC(sub_8217FA88) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FA88)
   CarDealerPage4(At<MessageDispatcher>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8217FAD8) {
+extern "C" GUEST_FUNC(sub_8217FAD8) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FAD8)
   CarDealerPage5(At<MessageDispatcher>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82180AD8) {
+extern "C" GUEST_FUNC(sub_82180AD8) {
   SBX_CAR_DEALER_FALLBACK(sub_82180AD8)
   CarDealerSetHeader(ctx.r3.u32, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_8217F448) {
+extern "C" GUEST_FUNC(sub_8217F448) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F448)
   CarDealerShowBusy(g);
 }
 
-extern "C" REX_FUNC(sub_8217F4C8) {
+extern "C" GUEST_FUNC(sub_8217F4C8) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F4C8)
   CarDealerHideBusy(g, false);
 }
 
-extern "C" REX_FUNC(sub_8217F530) {
+extern "C" GUEST_FUNC(sub_8217F530) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F530)
   CarDealerHideBusy(g, true);
 }
 
-extern "C" REX_FUNC(sub_8217F220) {
+extern "C" GUEST_FUNC(sub_8217F220) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F220)
   CarDealerReloadStandModel(g);
 }
 
-extern "C" REX_FUNC(sub_8217F1A8) {
+extern "C" GUEST_FUNC(sub_8217F1A8) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F1A8)
   CarDealerCheckLimits();
 }
 
-extern "C" REX_FUNC(sub_8217F2A0) {
+extern "C" GUEST_FUNC(sub_8217F2A0) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F2A0)
   CarDealerBuildLists(g);
 }
 
-extern "C" REX_FUNC(sub_8217EBD8) {
+extern "C" GUEST_FUNC(sub_8217EBD8) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EBD8)
   CarDealerStartFirstRace(g);
 }
 
 // r3 the screen, r4 the mode.
-extern "C" REX_FUNC(sub_8217F6B0) {
+extern "C" GUEST_FUNC(sub_8217F6B0) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F6B0)
   CarDealerLeave(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8217EC58) {
+extern "C" GUEST_FUNC(sub_8217EC58) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EC58)
   CarDealerCreate(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8217ED60) {
+extern "C" GUEST_FUNC(sub_8217ED60) {
   SBX_CAR_DEALER_FALLBACK(sub_8217ED60)
   CarDealerDestroy(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8217EE10) {
+extern "C" GUEST_FUNC(sub_8217EE10) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EE10)
   CarDealerWaitForLoad(At<FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8217F5A8) {
+extern "C" GUEST_FUNC(sub_8217F5A8) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F5A8)
   CarDealerUnload(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8217F728) {
+extern "C" GUEST_FUNC(sub_8217F728) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F728)
   CarDealerClose(g, At<FrontEndScreen>(ctx.r3.u32), At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_8217F858) {
+extern "C" GUEST_FUNC(sub_8217F858) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F858)
   CarDealerOnYes(g);
 }
 
-extern "C" REX_FUNC(sub_82180048) {
+extern "C" GUEST_FUNC(sub_82180048) {
   SBX_CAR_DEALER_FALLBACK(sub_82180048)
   CarDealerSetKindBar(ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_82180620) {
+extern "C" GUEST_FUNC(sub_82180620) {
   SBX_CAR_DEALER_FALLBACK(sub_82180620)
   CarDealerSetColorBar(ctx.r3.s32);
 }
 
-extern "C" REX_FUNC(sub_82180C80) {
+extern "C" GUEST_FUNC(sub_82180C80) {
   SBX_CAR_DEALER_FALLBACK(sub_82180C80)
   CarDealerSetScrollArrows(ctx.r3.s32, ctx.r4.s32);
 }
 
 // r3, r5, r7 the icons; r4, r6, r8 the labels.
-extern "C" REX_FUNC(sub_821809E0) {
+extern "C" GUEST_FUNC(sub_821809E0) {
   SBX_CAR_DEALER_FALLBACK(sub_821809E0)
   ctx.r3.u64 = CarDealerSetPrompts({ctx.r3.s32, ctx.r5.s32, ctx.r7.s32}, {ctx.r4.s32, ctx.r6.s32, ctx.r8.s32});
 }
 
-extern "C" REX_FUNC(sub_82180278) {
+extern "C" GUEST_FUNC(sub_82180278) {
   SBX_CAR_DEALER_FALLBACK(sub_82180278)
   CarDealerSetNameTexts(g, ctx.r3.u32, ctx.r4.u32);
 }
 
-extern "C" REX_FUNC(sub_82180308) {
+extern "C" GUEST_FUNC(sub_82180308) {
   SBX_CAR_DEALER_FALLBACK(sub_82180308)
   CarDealerSetPriceTexts(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_82180398) {
+extern "C" GUEST_FUNC(sub_82180398) {
   SBX_CAR_DEALER_FALLBACK(sub_82180398)
   ShowSpecTexts(g, Movie(), At<DealerSpecTexts>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821804D0) {
+extern "C" GUEST_FUNC(sub_821804D0) {
   SBX_CAR_DEALER_FALLBACK(sub_821804D0)
   CarDealerShowCarInfo(g, ctx.r3.u32);
 }
 
-extern "C" REX_FUNC(sub_82180570) {
+extern "C" GUEST_FUNC(sub_82180570) {
   SBX_CAR_DEALER_FALLBACK(sub_82180570)
   CarDealerShowSwatches(g);
 }
 
-extern "C" REX_FUNC(sub_82180840) {
+extern "C" GUEST_FUNC(sub_82180840) {
   SBX_CAR_DEALER_FALLBACK(sub_82180840)
   CarDealerShowDriveDialog(g);
 }
 
-extern "C" REX_FUNC(sub_82180930) {
+extern "C" GUEST_FUNC(sub_82180930) {
   SBX_CAR_DEALER_FALLBACK(sub_82180930)
   CarDealerShowFirstCarDialog(g);
 }
 
-extern "C" REX_FUNC(sub_82197948) {
+extern "C" GUEST_FUNC(sub_82197948) {
   SBX_CAR_DEALER_FALLBACK(sub_82197948)
   HelpLineSet(g, ctx.r3.u32);
 }
 
 // r4 the mode.
-extern "C" REX_FUNC(sub_821829A0) {
+extern "C" GUEST_FUNC(sub_821829A0) {
   SBX_CAR_DEALER_FALLBACK(sub_821829A0)
   CarDealerUpdatePage(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 
 // Page0 to Page3: r3 the mode.
-extern "C" REX_FUNC(sub_8217EE80) {
+extern "C" GUEST_FUNC(sub_8217EE80) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EE80)
   CarDealerPage0(g);
 }
 
-extern "C" REX_FUNC(sub_821812D8) {
+extern "C" GUEST_FUNC(sub_821812D8) {
   SBX_CAR_DEALER_FALLBACK(sub_821812D8)
   CarDealerPage1(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_821814B0) {
+extern "C" GUEST_FUNC(sub_821814B0) {
   SBX_CAR_DEALER_FALLBACK(sub_821814B0)
   CarDealerPage2(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_8217F900) {
+extern "C" GUEST_FUNC(sub_8217F900) {
   SBX_CAR_DEALER_FALLBACK(sub_8217F900)
   CarDealerPage3(g, At<MessageDispatcher>(ctx.r3.u32));
 }
 
-extern "C" REX_FUNC(sub_82181978) {
+extern "C" GUEST_FUNC(sub_82181978) {
   SBX_CAR_DEALER_FALLBACK(sub_82181978)
   CarDealerFillStatus(g);
 }
 
-extern "C" REX_FUNC(sub_8217EFD0) {
+extern "C" GUEST_FUNC(sub_8217EFD0) {
   SBX_CAR_DEALER_FALLBACK(sub_8217EFD0)
   CarDealerSetUpSpecSheet(g);
 }
 
-extern "C" REX_FUNC(sub_82180D18) {
+extern "C" GUEST_FUNC(sub_82180D18) {
   SBX_CAR_DEALER_FALLBACK(sub_82180D18)
   CarDealerBuy(g);
 }
 
 // r4 the mode.
-extern "C" REX_FUNC(sub_82181010) {
+extern "C" GUEST_FUNC(sub_82181010) {
   SBX_CAR_DEALER_FALLBACK(sub_82181010)
   CarDealerOnDialogDone(g, At<MessageDispatcher>(ctx.r4.u32));
 }
 
-extern "C" REX_FUNC(sub_821821E8) {
+extern "C" GUEST_FUNC(sub_821821E8) {
   SBX_CAR_DEALER_FALLBACK(sub_821821E8)
   CarDealerOpenListMenu(g);
 }
 
-extern "C" REX_FUNC(sub_82182338) {
+extern "C" GUEST_FUNC(sub_82182338) {
   SBX_CAR_DEALER_FALLBACK(sub_82182338)
   CarDealerOpenCarList(g);
 }
 
-extern "C" REX_FUNC(sub_82182500) {
+extern "C" GUEST_FUNC(sub_82182500) {
   SBX_CAR_DEALER_FALLBACK(sub_82182500)
   CarDealerOpenCar(g);
 }
 
-extern "C" REX_FUNC(sub_82182650) {
+extern "C" GUEST_FUNC(sub_82182650) {
   SBX_CAR_DEALER_FALLBACK(sub_82182650)
   CarDealerOpenColors(g);
 }
 
-extern "C" REX_FUNC(sub_82182A30) {
+extern "C" GUEST_FUNC(sub_82182A30) {
   SBX_CAR_DEALER_FALLBACK(sub_82182A30)
   CarDealerStart(g);
 }
 
 // The transitions: r3 the started word; r3 answers done.
-extern "C" REX_FUNC(sub_8217FB28) {
+extern "C" GUEST_FUNC(sub_8217FB28) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FB28)
   ctx.r3.u64 = CarDealerTransition1(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8217FC58) {
+extern "C" GUEST_FUNC(sub_8217FC58) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FC58)
   ctx.r3.u64 = CarDealerTransition3(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8217FD00) {
+extern "C" GUEST_FUNC(sub_8217FD00) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FD00)
   ctx.r3.u64 = CarDealerTransition6(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8217FDC0) {
+extern "C" GUEST_FUNC(sub_8217FDC0) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FDC0)
   ctx.r3.u64 = CarDealerTransition11(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8217FEB0) {
+extern "C" GUEST_FUNC(sub_8217FEB0) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FEB0)
   ctx.r3.u64 = CarDealerTransition12(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_8217FFB0) {
+extern "C" GUEST_FUNC(sub_8217FFB0) {
   SBX_CAR_DEALER_FALLBACK(sub_8217FFB0)
   ctx.r3.u64 = CarDealerTransition16(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82181E18) {
+extern "C" GUEST_FUNC(sub_82181E18) {
   SBX_CAR_DEALER_FALLBACK(sub_82181E18)
   ctx.r3.u64 = CarDealerTransition13(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82182060) {
+extern "C" GUEST_FUNC(sub_82182060) {
   SBX_CAR_DEALER_FALLBACK(sub_82182060)
   ctx.r3.u64 = CarDealerTransition19(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82182118) {
+extern "C" GUEST_FUNC(sub_82182118) {
   SBX_CAR_DEALER_FALLBACK(sub_82182118)
   ctx.r3.u64 = CarDealerTransition21(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82183028) {
+extern "C" GUEST_FUNC(sub_82183028) {
   SBX_CAR_DEALER_FALLBACK(sub_82183028)
   ctx.r3.u64 = CarDealerTransition10(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82182F68) {
+extern "C" GUEST_FUNC(sub_82182F68) {
   SBX_CAR_DEALER_FALLBACK(sub_82182F68)
   ctx.r3.u64 = CarDealerTransition9(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82182C50) {
+extern "C" GUEST_FUNC(sub_82182C50) {
   SBX_CAR_DEALER_FALLBACK(sub_82182C50)
   ctx.r3.u64 = CarDealerTransition4(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82182B20) {
+extern "C" GUEST_FUNC(sub_82182B20) {
   SBX_CAR_DEALER_FALLBACK(sub_82182B20)
   ctx.r3.u64 = CarDealerTransition0(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82181A88) {
+extern "C" GUEST_FUNC(sub_82181A88) {
   SBX_CAR_DEALER_FALLBACK(sub_82181A88)
   ctx.r3.u64 = CarDealerTransition2(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82182D10) {
+extern "C" GUEST_FUNC(sub_82182D10) {
   SBX_CAR_DEALER_FALLBACK(sub_82182D10)
   ctx.r3.u64 = CarDealerTransition5(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82181C90) {
+extern "C" GUEST_FUNC(sub_82181C90) {
   SBX_CAR_DEALER_FALLBACK(sub_82181C90)
   ctx.r3.u64 = CarDealerTransition7(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82182E68) {
+extern "C" GUEST_FUNC(sub_82182E68) {
   SBX_CAR_DEALER_FALLBACK(sub_82182E68)
   ctx.r3.u64 = CarDealerTransition8(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821830D0) {
+extern "C" GUEST_FUNC(sub_821830D0) {
   SBX_CAR_DEALER_FALLBACK(sub_821830D0)
   ctx.r3.u64 = CarDealerTransition14(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821831C0) {
+extern "C" GUEST_FUNC(sub_821831C0) {
   SBX_CAR_DEALER_FALLBACK(sub_821831C0)
   ctx.r3.u64 = CarDealerTransition15(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_82181EC8) {
+extern "C" GUEST_FUNC(sub_82181EC8) {
   SBX_CAR_DEALER_FALLBACK(sub_82181EC8)
   ctx.r3.u64 = CarDealerTransition17(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821832B0) {
+extern "C" GUEST_FUNC(sub_821832B0) {
   SBX_CAR_DEALER_FALLBACK(sub_821832B0)
   ctx.r3.u64 = CarDealerTransition18(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821833C8) {
+extern "C" GUEST_FUNC(sub_821833C8) {
   SBX_CAR_DEALER_FALLBACK(sub_821833C8)
   ctx.r3.u64 = CarDealerTransition20(g, At<u32_be>(ctx.r3.u32)) ? 1 : 0;
 }
 
-extern "C" REX_FUNC(sub_821834B0) {
+extern "C" GUEST_FUNC(sub_821834B0) {
   SBX_CAR_DEALER_FALLBACK(sub_821834B0)
   CarDealerUpdate(g);
 }
 
 // r3 the screen.
-extern "C" REX_FUNC(sub_821837D0) {
+extern "C" GUEST_FUNC(sub_821837D0) {
   SBX_CAR_DEALER_FALLBACK(sub_821837D0)
   CarDealerInitStates(g, At<FrontEndScreen>(ctx.r3.u32));
 }
 
-// The car cards and the spec sheet (--native_front_end).
+// The car cards and the spec sheet.
 #define SBX_CAR_CARDS_FALLBACK(name)  \
-  REX_FUNC_PROLOGUE();                \
-  if (!SBX_GET(native_front_end)) {   \
-    __imp__##name(ctx, base);         \
-    return;                           \
-  }                                   \
+  GUEST_FUNC_PROLOGUE();              \
   guest::Guest g(ctx, base);
 
 // CarCard::Fill: r3 the card, r4 the list entry.
-extern "C" REX_FUNC(sub_821800B8) {
+extern "C" GUEST_FUNC(sub_821800B8) {
   SBX_CAR_CARDS_FALLBACK(sub_821800B8)
   FillCarCard(g, At<MovieGroup>(ctx.r3.u32), At<CarDealerEntry>(ctx.r4.u32));
 }
 
 // CarCards::FillAll
-extern "C" REX_FUNC(sub_821801E8) {
+extern "C" GUEST_FUNC(sub_821801E8) {
   SBX_CAR_CARDS_FALLBACK(sub_821801E8)
   FillCarCards(g);
 }
 
 // CarCard::FillDetail
-extern "C" REX_FUNC(sub_82180690) {
+extern "C" GUEST_FUNC(sub_82180690) {
   SBX_CAR_CARDS_FALLBACK(sub_82180690)
   FillCarDetail(g);
 }
 
 // CarDetail::Open: r4 the screen's dispatcher.
-extern "C" REX_FUNC(sub_82180F70) {
+extern "C" GUEST_FUNC(sub_82180F70) {
   SBX_CAR_CARDS_FALLBACK(sub_82180F70)
   OpenCarDetail(g, At<MessageDispatcher>(ctx.r4.u32));
 }

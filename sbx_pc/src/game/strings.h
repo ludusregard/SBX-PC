@@ -224,9 +224,24 @@ uint32_t FontFromMultibyte(guest::Guest& g, uint32_t out, uint32_t text);
 void TextDraw(guest::Guest& g, TextStyle* style, uint32_t text);
 // Strings::Load (sub_8210AA00): the files in `mask` asked for and read.
 void StringsLoad(guest::Guest& g, StringTable* table, uint32_t mask);
+// Strings::Release (sub_8210A668): the files in `mask` let go of, freed when
+// no longer used.
+void StringsRelease(guest::Guest& g, StringTable* table, uint32_t mask);
+// strings_and_font.cpp: Font::TextWidth (sub_82108C50; flush-to-zero off
+// first, as the game's call), swprintf (sub_8210A5C0: the first six arguments
+// go to the caller's parameter area, its frame's +32, the rest follow on its
+// frame) and the font shader sources' static initializer (sub_825BE990).
+float FontTextWidth(guest::Guest& g, Font* font, TextStyle* style, const guest::u16_be* text);
+uint32_t FormatWideText(guest::Guest& g, uint32_t buffer, uint32_t format,
+                        const uint64_t (&arguments)[6]);
+void SetFontShaderSources();
 // XPR::Release (sub_82108980): also clears the slot.
 void ReleaseXpr(guest::Guest& g, u32_be* slot);
 Font* TheFont();
 bool FontIsLoaded(Font* font);
+struct DataFile;  // data_file.h
+// Font::LoadSheet (sub_82109280): the page's sheet from its container. Wrapped
+// by the font hook (src/hooks/font.cpp), which applies an SBXF sheet after it.
+void FontLoadSheet(guest::Guest& g, DataFile* container, FontPage* page);
 
 }  // namespace game

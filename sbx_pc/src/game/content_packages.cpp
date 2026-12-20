@@ -1,10 +1,11 @@
-// The saves as content packages (--native_files): create, open, close, delete,
-// enumerate, the thumbnail, the creator, the storage device and its selector,
-// as folders on the host in the layout the SDK's content manager used, so the
-// saves it wrote keep loading:
+// The saves as content packages: create, open, close, delete,
+// enumerate, the thumbnail, the creator, the storage devices and their
+// selector. The devices are the storage back-end's (system/storage/); each
+// device's content is a folder on the host in the layout the SDK's content
+// manager used, so the saves it wrote keep loading:
 //
-//   <content root>/<profile id, 16 hex>/<title id, 8 hex>/<content type, 8 hex>/<file name>/
-//   <content root>/<profile id>/<title id>/Headers/<content type>/<file name>.header
+//   <device folder>/<profile id, 16 hex>/<title id, 8 hex>/<content type, 8 hex>/<file name>/
+//   <device folder>/<profile id>/<title id>/Headers/<content type>/<file name>.header
 //
 // The .header file is the package's record (ContentHeader). While a package is
 // open its root name ("TXR360") is a device for the file calls (files.cpp).
@@ -17,7 +18,8 @@
 
 #include "base/settings.h"
 #include "game/save_interface.h"
-#include "hooks/native_calls.h"
+#include "guest/kernel/imports.h"
+#include "system/storage/storage_devices.h"
 
 #include <algorithm>
 #include <cctype>
@@ -27,7 +29,6 @@
 #include <map>
 #include <mutex>
 
-SBX_SETTING_DECLARE(bool, native_library_leftovers);
 #include <string>
 #include <system_error>
 #include <vector>
@@ -35,12 +36,14 @@ SBX_SETTING_DECLARE(bool, native_library_leftovers);
 namespace {
 
 using game::ContentData;
+using game::files::StorageDeviceData;
 using game::files::SystemOverlapped;
 using guest::At;
 using guest::Guest;
 using guest::u16_be;
 using guest::u32_be;
 namespace files = game::files;
+namespace storage = sbx::storage;
 
 constexpr uint32_t kTitleId = 0x474507D1;
 // The one local profile's id, as the SDK's content manager named its folders.
@@ -52,6 +55,7 @@ constexpr const char* kThumbnailFile = "__thumbnail.png";
 // Results beyond the file errors in files.h.
 constexpr uint32_t kNoSuchUser = 1301;
 constexpr uint32_t kInvalidArgument = 0x80070057;
+constexpr uint32_t kErrorCancelled = 1223;
 
 // The record in a package's .header file. The padding words are written as 0.
 struct ContentHeader {
@@ -65,43 +69,10 @@ GUEST_OFFSET(ContentHeader, profile_id, 312);
 GUEST_OFFSET(ContentHeader, title_id, 320);
 GUEST_SIZE(ContentHeader, 328);
 
-// The storage devices the game can pick: the hard drive and the disc.
-enum DeviceId : uint32_t {
-  kHardDrive = 1,
-  kDisc = 2,
-};
-
-// A storage device's description (XContentGetDeviceData's record).
-struct StorageDeviceData {
-  u32_be device_id;
-  u32_be device_type;  // 1 hard drive, 4 disc.
-  guest::be<uint64_t> total_bytes;
-  guest::be<uint64_t> free_bytes;
-  u16_be name[28];
-};
-GUEST_OFFSET(StorageDeviceData, free_bytes, 16);
-GUEST_SIZE(StorageDeviceData, 80);
-
-struct StorageDevice {
-  uint32_t id;
-  uint32_t type;
-  uint64_t total_bytes;
-  uint64_t free_bytes;
-  const char* name;
-};
-constexpr uint64_t kGigabyte = 1024ull * 1024 * 1024;
-constexpr StorageDevice kDevices[] = {
-    {kHardDrive, 1, 20 * kGigabyte, 3 * kGigabyte, "Dummy HDD"},
-    {kDisc, 4, 7 * kGigabyte, 0, "Dummy ODD"},
-};
-
-const StorageDevice* FindDevice(uint32_t id) {
-  for (const StorageDevice& device : kDevices) {
-    if (device.id == id) {
-      return &device;
-    }
-  }
-  return nullptr;
+// The folder a device's content is under; empty when the device holds none or
+// isn't connected.
+std::filesystem::path DeviceFolder(uint32_t device) {
+  return device == 0 ? std::filesystem::path() : storage::Devices().ContentFolder(device);
 }
 
 uint64_t ProfileFor(uint32_t user) { return user < kMaxUsers ? kProfileId : 0; }
@@ -156,21 +127,24 @@ uint64_t FolderProfile(uint64_t profile, uint32_t content_type) {
   return content_type == kMarketplaceContent ? 0 : profile;
 }
 
-std::filesystem::path PackageRoot(uint64_t profile, uint32_t content_type) {
-  return files::ContentRoot() / Hex(profile, 16) / Hex(kTitleId, 8) / Hex(content_type, 8);
+// `device_folder` is DeviceFolder's for the package's device.
+std::filesystem::path PackageRoot(const std::filesystem::path& device_folder, uint64_t profile,
+                                  uint32_t content_type) {
+  return device_folder / Hex(profile, 16) / Hex(kTitleId, 8) / Hex(content_type, 8);
 }
 
-std::filesystem::path PackagePath(uint64_t profile, const ContentData& data) {
+std::filesystem::path PackagePath(const std::filesystem::path& device_folder, uint64_t profile,
+                                  const ContentData& data) {
   const uint32_t type = data.content_type;
-  return PackageRoot(FolderProfile(profile, type), type) /
+  return PackageRoot(device_folder, FolderProfile(profile, type), type) /
          PathFromUtf8(FileName(data));
 }
 
-std::filesystem::path HeaderPath(const std::string& file_name, uint64_t profile,
+std::filesystem::path HeaderPath(const std::filesystem::path& device_folder,
+                                 const std::string& file_name, uint64_t profile,
                                  uint32_t content_type) {
-  return files::ContentRoot() / Hex(FolderProfile(profile, content_type), 16) /
-         Hex(kTitleId, 8) / "Headers" / Hex(content_type, 8) /
-         PathFromUtf8(file_name + ".header");
+  return device_folder / Hex(FolderProfile(profile, content_type), 16) / Hex(kTitleId, 8) /
+         "Headers" / Hex(content_type, 8) / PathFromUtf8(file_name + ".header");
 }
 
 bool Exists(const std::filesystem::path& path) {
@@ -222,8 +196,10 @@ uint32_t Mount(const std::string& root, const ContentData& data,
   return files::kErrorNone;
 }
 
-uint32_t WriteHeader(uint64_t profile, const ContentData& data) {
-  const std::filesystem::path path = HeaderPath(FileName(data), profile, data.content_type);
+uint32_t WriteHeader(const std::filesystem::path& device_folder, uint64_t profile,
+                     const ContentData& data) {
+  const std::filesystem::path path =
+      HeaderPath(device_folder, FileName(data), profile, data.content_type);
   std::error_code error;
   if (!Exists(path.parent_path()) && !std::filesystem::create_directories(path.parent_path(), error)) {
     return files::kErrorAccessDenied;
@@ -240,18 +216,19 @@ uint32_t WriteHeader(uint64_t profile, const ContentData& data) {
   return files::kErrorNone;
 }
 
-bool ReadHeader(const std::string& file_name, uint64_t profile, uint32_t content_type,
-                ContentHeader& header) {
-  std::ifstream in(HeaderPath(file_name, profile, content_type), std::ios::binary);
+bool ReadHeader(const std::filesystem::path& device_folder, const std::string& file_name,
+                uint64_t profile, uint32_t content_type, ContentHeader& header) {
+  std::ifstream in(HeaderPath(device_folder, file_name, profile, content_type), std::ios::binary);
   return in && in.read(reinterpret_cast<char*>(&header), sizeof(header)) &&
          in.gcount() == std::streamsize(sizeof(header));
 }
 
-uint32_t CreatePackage(const std::string& root, uint64_t profile, const ContentData& data) {
+uint32_t CreatePackage(const std::string& root, const std::filesystem::path& device_folder,
+                       uint64_t profile, const ContentData& data) {
   if (RootInUse(root)) {
     return files::kErrorAlreadyExists;
   }
-  const std::filesystem::path folder = PackagePath(profile, data);
+  const std::filesystem::path folder = PackagePath(device_folder, profile, data);
   if (Exists(folder)) {
     return files::kErrorAlreadyExists;
   }
@@ -262,28 +239,31 @@ uint32_t CreatePackage(const std::string& root, uint64_t profile, const ContentD
   return Mount(root, data, folder);
 }
 
-uint32_t OpenPackage(const std::string& root, uint64_t profile, const ContentData& data) {
+uint32_t OpenPackage(const std::string& root, const std::filesystem::path& device_folder,
+                     uint64_t profile, const ContentData& data) {
   if (RootInUse(root)) {
     return files::kErrorAlreadyExists;
   }
-  const std::filesystem::path folder = PackagePath(profile, data);
+  const std::filesystem::path folder = PackagePath(device_folder, profile, data);
   if (!Exists(folder)) {
     return files::kErrorFileNotFound;
   }
   return Mount(root, data, folder);
 }
 
-uint32_t DeletePackage(uint64_t profile, const ContentData& data) {
+uint32_t DeletePackage(const std::filesystem::path& device_folder, uint64_t profile,
+                       const ContentData& data) {
   if (IsOpen(data)) {
     return files::kErrorAccessDenied;
   }
   std::error_code error;
-  const auto removed = std::filesystem::remove_all(PackagePath(profile, data), error);
+  const auto removed =
+      std::filesystem::remove_all(PackagePath(device_folder, profile, data), error);
   if (error) {
     return files::kErrorAccessDenied;
   }
-  const bool header_removed =
-      std::filesystem::remove(HeaderPath(FileName(data), profile, data.content_type), error);
+  const bool header_removed = std::filesystem::remove(
+      HeaderPath(device_folder, FileName(data), profile, data.content_type), error);
   return removed > 0 || header_removed ? files::kErrorNone : files::kErrorFileNotFound;
 }
 
@@ -308,7 +288,7 @@ void CompleteNow(Guest& g, SystemOverlapped* overlapped, uint32_t result) {
 // license*, overlapped). How: 1 new, 2 always new, 3 existing, 4 either, 5
 // existing emptied. With an overlapped record a failure is 1627 there, the
 // error itself the extended error, the length the disposition (1 created, 2
-// opened).
+// opened). A device that holds no content (or isn't connected) is 1167.
 uint32_t ContentCreate(Guest& g, uint32_t user, const char* root, const ContentData* in,
                        uint32_t how, u32_be* disposition_out, u32_be* license_out,
                        SystemOverlapped* overlapped) {
@@ -320,11 +300,15 @@ uint32_t ContentCreate(Guest& g, uint32_t user, const char* root, const ContentD
   }
   const ContentData data = Normalized(*in);
   const uint64_t profile = ProfileFor(user);
-  const bool exists = Exists(PackagePath(profile, data));
+  const std::filesystem::path device_folder = DeviceFolder(data.device_id);
+  const bool exists = !device_folder.empty() && Exists(PackagePath(device_folder, profile, data));
   uint32_t result = files::kErrorInvalidParameter;
   bool create = false;
   bool open = false;
-  switch (how & 0xF) {
+  switch (device_folder.empty() ? 0 : how & 0xF) {
+    case 0:
+      result = files::kErrorDeviceNotConnected;
+      break;
     case 1:
       if (exists) {
         result = files::kErrorAlreadyExists;
@@ -334,7 +318,7 @@ uint32_t ContentCreate(Guest& g, uint32_t user, const char* root, const ContentD
       break;
     case 2:
       if (exists) {
-        DeletePackage(profile, data);
+        DeletePackage(device_folder, profile, data);
       }
       create = true;
       break;
@@ -351,7 +335,7 @@ uint32_t ContentCreate(Guest& g, uint32_t user, const char* root, const ContentD
       break;
     case 5:
       if (exists) {
-        DeletePackage(profile, data);
+        DeletePackage(device_folder, profile, data);
         create = true;
       } else {
         result = files::kErrorPathNotFound;
@@ -364,12 +348,12 @@ uint32_t ContentCreate(Guest& g, uint32_t user, const char* root, const ContentD
   }
   const std::string root_name = root != nullptr ? root : "";
   if (create) {
-    result = CreatePackage(root_name, profile, data);
+    result = CreatePackage(root_name, device_folder, profile, data);
     if (result == files::kErrorNone) {
-      WriteHeader(profile, data);
+      WriteHeader(device_folder, profile, data);
     }
   } else if (open) {
-    result = OpenPackage(root_name, profile, data);
+    result = OpenPackage(root_name, device_folder, profile, data);
   }
   if (license_out != nullptr && result == files::kErrorNone) {
     *license_out = 0;
@@ -395,7 +379,11 @@ uint32_t ContentClose(Guest& g, const std::string& root, SystemOverlapped* overl
 // XContentDelete (sub_82293630): (user, record, overlapped). Not while open.
 uint32_t ContentDelete(Guest& g, uint32_t user, const ContentData* in,
                        SystemOverlapped* overlapped) {
-  const uint32_t result = DeletePackage(ProfileFor(user), Normalized(*in));
+  const ContentData data = Normalized(*in);
+  const std::filesystem::path device_folder = DeviceFolder(data.device_id);
+  const uint32_t result = device_folder.empty()
+                              ? files::kErrorDeviceNotConnected
+                              : DeletePackage(device_folder, ProfileFor(user), data);
   if (overlapped == nullptr) {
     return result;
   }
@@ -407,16 +395,21 @@ uint32_t ContentDelete(Guest& g, uint32_t user, const ContentData* in,
 // overlapped). The image goes in the package as __thumbnail.png.
 uint32_t ContentSetThumbnail(Guest& g, uint32_t user, const ContentData* in, uint32_t image,
                              uint32_t size, SystemOverlapped* overlapped) {
-  const std::filesystem::path folder = PackagePath(ProfileFor(user), Normalized(*in));
-  std::error_code error;
-  std::filesystem::create_directories(folder, error);
-  uint32_t result = files::kErrorFileNotFound;
-  if (Exists(folder)) {
-    std::ofstream out(folder / kThumbnailFile, std::ios::binary | std::ios::trunc);
-    if (size != 0) {
-      out.write(reinterpret_cast<const char*>(At<uint8_t>(image)), std::streamsize(size));
+  const ContentData data = Normalized(*in);
+  const std::filesystem::path device_folder = DeviceFolder(data.device_id);
+  uint32_t result = files::kErrorDeviceNotConnected;
+  if (!device_folder.empty()) {
+    const std::filesystem::path folder = PackagePath(device_folder, ProfileFor(user), data);
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    result = files::kErrorFileNotFound;
+    if (Exists(folder)) {
+      std::ofstream out(folder / kThumbnailFile, std::ios::binary | std::ios::trunc);
+      if (size != 0) {
+        out.write(reinterpret_cast<const char*>(At<uint8_t>(image)), std::streamsize(size));
+      }
+      result = files::kErrorNone;
     }
-    result = files::kErrorNone;
   }
   if (overlapped == nullptr) {
     return result;
@@ -430,8 +423,11 @@ uint32_t ContentSetThumbnail(Guest& g, uint32_t user, const ContentData* in, uin
 uint32_t ContentGetCreator(Guest& g, uint32_t user, const ContentData* in, u32_be* is_creator,
                            guest::be<uint64_t>* creator, SystemOverlapped* overlapped) {
   const ContentData data = Normalized(*in);
+  const std::filesystem::path device_folder = DeviceFolder(data.device_id);
   uint32_t result = files::kErrorNone;
-  if (!Exists(PackagePath(ProfileFor(user), data))) {
+  if (device_folder.empty()) {
+    result = files::kErrorDeviceNotConnected;
+  } else if (!Exists(PackagePath(device_folder, ProfileFor(user), data))) {
     result = files::kErrorPathNotFound;
   } else if (data.content_type == 1) {
     if (is_creator != nullptr) {
@@ -459,33 +455,38 @@ uint32_t ContentGetCreator(Guest& g, uint32_t user, const ContentData* in, u32_b
   return files::kErrorIoPending;
 }
 
-// XContentGetDeviceData (sub_82293658): (device, record*).
+// XContentGetDeviceData (sub_82293658): (device, record*). 1167 for a device
+// that isn't connected.
 uint32_t ContentGetDeviceData(uint32_t device_id, StorageDeviceData* out) {
-  const StorageDevice* device = FindDevice(device_id);
-  if (device == nullptr) {
+  storage::Device device;
+  if (!storage::FindDevice(device_id, &device)) {
     return files::kErrorDeviceNotConnected;
   }
   *out = {};
-  out->device_id = device->id;
-  out->device_type = device->type;
-  out->total_bytes = device->total_bytes;
-  out->free_bytes = device->free_bytes;
-  for (size_t i = 0; device->name[i] != 0 && i < 27; i++) {
-    out->name[i] = uint16_t(device->name[i]);
+  out->device_id = device.id;
+  out->device_type = storage::GuestType(device.kind);
+  out->total_bytes = device.total_bytes;
+  out->free_bytes = device.free_bytes;
+  for (size_t i = 0; i < device.name.size() && i < 27; i++) {
+    out->name[i] = uint16_t(device.name[i]);
   }
   return files::kErrorNone;
 }
 
 // XShowDeviceSelectorUI (sub_82292D20): (user, content type, flags, bytes
-// wanted, device*, overlapped). The hard drive, picked at once.
-uint32_t ShowDeviceSelector(Guest& g, u32_be* device, SystemOverlapped* overlapped) {
+// wanted, device*, overlapped). The back-end's choice; a cancel is 1223 in the
+// record (the device left 0).
+uint32_t ShowDeviceSelector(Guest& g, const storage::SelectorRequest& request, u32_be* device,
+                            SystemOverlapped* overlapped) {
+  const storage::Selection selection = storage::Devices().Select(request);
   if (device != nullptr) {
-    *device = kHardDrive;
+    *device = selection.device;
   }
+  const uint32_t result = selection.device != 0 ? files::kErrorNone : kErrorCancelled;
   if (overlapped == nullptr) {
-    return files::kErrorNone;
+    return result;
   }
-  CompleteNow(g, overlapped, files::kErrorNone);
+  CompleteNow(g, overlapped, result);
   return files::kErrorIoPending;
 }
 
@@ -516,10 +517,16 @@ void SetDisplayName(ContentData& data, const std::string& name) {
 
 // The saves of a type: each package folder's header record, or one made from
 // the folder's name when it has none.
-std::vector<ContentData> ListPackages(uint64_t profile, uint32_t content_type) {
-  std::vector<ContentData> out;
+// Each record's device is the one it was found on.
+void ListPackages(uint32_t device_id, uint64_t profile, uint32_t content_type,
+                  std::vector<ContentData>& out) {
+  const std::filesystem::path device_folder = DeviceFolder(device_id);
+  if (device_folder.empty()) {
+    return;
+  }
   std::error_code error;
-  std::filesystem::directory_iterator it(PackageRoot(profile, content_type), error), stop;
+  std::filesystem::directory_iterator it(PackageRoot(device_folder, profile, content_type), error),
+      stop;
   for (; !error && it != stop; it.increment(error)) {
     std::error_code type_error;
     if (!it->is_directory(type_error)) {
@@ -527,18 +534,18 @@ std::vector<ContentData> ListPackages(uint64_t profile, uint32_t content_type) {
     }
     const std::string name = Utf8Name(it->path());
     ContentHeader header;
-    if (ReadHeader(name, profile, content_type, header)) {
+    if (ReadHeader(device_folder, name, profile, content_type, header)) {
+      header.data.device_id = device_id;
       out.push_back(header.data);
       continue;
     }
     ContentData data{};
-    data.device_id = kHardDrive;
+    data.device_id = device_id;
     data.content_type = content_type;
     SetDisplayName(data, name);
     std::memcpy(data.file_name, name.data(), std::min(name.size(), sizeof(data.file_name)));
     out.push_back(data);
   }
-  return out;
 }
 
 // An enumeration of saves (XContentCreateEnumerator's handle).
@@ -550,11 +557,10 @@ struct ContentList : files::HandleObject {
 };
 
 // XContentCreateEnumerator (sub_82293650): (user, device, content type, flags,
-// saves per call, buffer size*, handle*).
+// saves per call, buffer size*, handle*). Device 0: every device's.
 uint32_t CreateContentList(uint32_t user, uint32_t device_id, uint32_t content_type,
                            uint32_t per_call, u32_be* size_out, u32_be* handle_out) {
-  const StorageDevice* device = device_id == 0 ? nullptr : FindDevice(device_id);
-  if ((device_id != 0 && device == nullptr) || handle_out == nullptr) {
+  if ((device_id != 0 && !storage::FindDevice(device_id, nullptr)) || handle_out == nullptr) {
     if (size_out != nullptr) {
       *size_out = 0;
     }
@@ -565,8 +571,12 @@ uint32_t CreateContentList(uint32_t user, uint32_t device_id, uint32_t content_t
   }
   auto list = std::make_shared<ContentList>();
   list->per_call = per_call;
-  if (device == nullptr || device->id == kHardDrive) {
-    list->items = ListPackages(ProfileFor(user), content_type);
+  if (device_id != 0) {
+    ListPackages(device_id, ProfileFor(user), content_type, list->items);
+  } else {
+    for (const storage::Device& device : storage::Devices().List()) {
+      ListPackages(device.id, ProfileFor(user), content_type, list->items);
+    }
   }
   *handle_out = files::AddHandle(std::move(list));
   return files::kErrorNone;
@@ -612,92 +622,121 @@ std::string RootName(const char* text) { return text != nullptr ? text : ""; }
 }  // namespace
 
 #define SBX_FILES_FALLBACK(name) \
-  REX_FUNC_PROLOGUE();           \
-  if (!files::On()) {            \
-    __imp__##name(ctx, base);    \
-    return;                      \
-  }                              \
+  GUEST_FUNC_PROLOGUE();         \
   Guest g(ctx, base);
 
 // XEnumerate (sub_82293778), from its wrapper (online/stats.cpp): SBX's save
 // enumerations here, the rest (the online stats' with online off) to the
 // system's XamEnumerate with no flags, as XEnumerate hands them on.
-void hooks::NativeFiles_Enumerate(PPCContext& ctx, uint8_t* base) {
-  const auto list = files::Find<ContentList>(ctx.r3.u32);
+uint32_t game::files::Enumerate(Guest& g, uint32_t handle, uint32_t buffer, uint32_t size,
+                                uint32_t items_out, uint32_t overlapped) {
+  const auto list = files::Find<ContentList>(handle);
   if (list == nullptr) {
-    if (!SBX_GET(native_library_leftovers)) {
-      __imp__sub_82293778(ctx, base);
-      return;
-    }
-    Guest g(ctx, base);
     // Xbox Live: XamEnumerate(handle, flags, buffer, size, items*, overlapped)
-    ctx.r3.u64 = g.Call(__imp__XamEnumerate, ctx.r3.u32, 0u, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
-                        ctx.r7.u32);
-    return;
+    return guest::kernel::EnumerateItems(handle, 0, buffer, size, items_out, overlapped);
   }
-  Guest g(ctx, base);
-  ctx.r3.u64 = EnumerateContent(g, *list, ctx.r4.u32, At<u32_be>(ctx.r6.u32),
-                                At<SystemOverlapped>(ctx.r7.u32));
+  return EnumerateContent(g, *list, buffer, At<u32_be>(items_out), At<SystemOverlapped>(overlapped));
 }
 
-// XShowDeviceSelectorUI(user, content type, flags, bytes wanted, device*, overlapped)
-extern "C" REX_FUNC(sub_82292D20) {
+// XShowDeviceSelectorUI
+uint32_t game::files::ShowDeviceSelectorUi(Guest& g, uint32_t user, uint32_t content_type,
+                                           uint32_t flags, uint64_t bytes_wanted, u32_be* device,
+                                           SystemOverlapped* overlapped) {
+  return ShowDeviceSelector(g, {user, content_type, flags, bytes_wanted}, device, overlapped);
+}
+
+extern "C" GUEST_FUNC(sub_82292D20) {
   SBX_FILES_FALLBACK(sub_82292D20)
-  ctx.r3.u64 = ShowDeviceSelector(g, At<u32_be>(ctx.r7.u32), At<SystemOverlapped>(ctx.r8.u32));
+  ctx.r3.u64 =
+      files::ShowDeviceSelectorUi(g, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u64,
+                                  At<u32_be>(ctx.r7.u32), At<SystemOverlapped>(ctx.r8.u32));
 }
 
-// XContentCreate(user, root name, record, how, disposition*, license*, overlapped)
-extern "C" REX_FUNC(sub_82293610) {
+// XContentCreate
+uint32_t game::files::CreateContent(Guest& g, uint32_t user, const char* root,
+                                    const ContentData* record, uint32_t how, u32_be* disposition,
+                                    u32_be* license, SystemOverlapped* overlapped) {
+  return ContentCreate(g, user, root, record, how, disposition, license, overlapped);
+}
+
+extern "C" GUEST_FUNC(sub_82293610) {
   SBX_FILES_FALLBACK(sub_82293610)
-  ctx.r3.u64 = ContentCreate(g, ctx.r3.u32, At<char>(ctx.r4.u32), At<ContentData>(ctx.r5.u32),
-                             ctx.r6.u32, At<u32_be>(ctx.r7.u32), At<u32_be>(ctx.r8.u32),
-                             At<SystemOverlapped>(ctx.r9.u32));
+  ctx.r3.u64 = files::CreateContent(g, ctx.r3.u32, At<char>(ctx.r4.u32),
+                                    At<ContentData>(ctx.r5.u32), ctx.r6.u32, At<u32_be>(ctx.r7.u32),
+                                    At<u32_be>(ctx.r8.u32), At<SystemOverlapped>(ctx.r9.u32));
 }
 
-// XContentDelete(user, record, overlapped)
-extern "C" REX_FUNC(sub_82293630) {
+// XContentDelete
+uint32_t game::files::DeleteContent(Guest& g, uint32_t user, const ContentData* record,
+                                    SystemOverlapped* overlapped) {
+  return ContentDelete(g, user, record, overlapped);
+}
+
+extern "C" GUEST_FUNC(sub_82293630) {
   SBX_FILES_FALLBACK(sub_82293630)
-  ctx.r3.u64 = ContentDelete(g, ctx.r3.u32, At<ContentData>(ctx.r4.u32),
-                             At<SystemOverlapped>(ctx.r5.u32));
+  ctx.r3.u64 = files::DeleteContent(g, ctx.r3.u32, At<ContentData>(ctx.r4.u32),
+                                    At<SystemOverlapped>(ctx.r5.u32));
 }
 
-// XContentClose(root name, overlapped): SBX's packages here whatever the flag.
-extern "C" REX_FUNC(sub_82293638) {
-  REX_FUNC_PROLOGUE();
+// XContentClose: SBX's packages here whatever the flag.
+uint32_t game::files::CloseContent(Guest& g, const char* root, SystemOverlapped* overlapped) {
+  return ContentClose(g, RootName(root), overlapped);
+}
+
+extern "C" GUEST_FUNC(sub_82293638) {
+  GUEST_FUNC_PROLOGUE();
   Guest g(ctx, base);
-  const std::string root = RootName(At<char>(ctx.r3.u32));
-  if (!files::On() && !RootInUse(root)) {
-    __imp__sub_82293638(ctx, base);  // reach: unused with native_files
-    return;
-  }
-  ctx.r3.u64 = ContentClose(g, root, At<SystemOverlapped>(ctx.r4.u32));
+  ctx.r3.u64 = files::CloseContent(g, At<char>(ctx.r3.u32), At<SystemOverlapped>(ctx.r4.u32));
 }
 
-// XContentSetThumbnail(user, record, image, size, overlapped)
-extern "C" REX_FUNC(sub_82293640) {
+// XContentSetThumbnail
+uint32_t game::files::SetContentThumbnail(Guest& g, uint32_t user, const ContentData* record,
+                                          uint32_t image, uint32_t size,
+                                          SystemOverlapped* overlapped) {
+  return ContentSetThumbnail(g, user, record, image, size, overlapped);
+}
+
+extern "C" GUEST_FUNC(sub_82293640) {
   SBX_FILES_FALLBACK(sub_82293640)
-  ctx.r3.u64 = ContentSetThumbnail(g, ctx.r3.u32, At<ContentData>(ctx.r4.u32), ctx.r5.u32,
-                                   ctx.r6.u32, At<SystemOverlapped>(ctx.r7.u32));
+  ctx.r3.u64 = files::SetContentThumbnail(g, ctx.r3.u32, At<ContentData>(ctx.r4.u32), ctx.r5.u32,
+                                          ctx.r6.u32, At<SystemOverlapped>(ctx.r7.u32));
 }
 
-// XContentGetCreator(user, record, is_creator*, profile id*, overlapped)
-extern "C" REX_FUNC(sub_82293648) {
+// XContentGetCreator
+uint32_t game::files::GetContentCreator(Guest& g, uint32_t user, const ContentData* record,
+                                        u32_be* is_creator, guest::be<uint64_t>* creator,
+                                        SystemOverlapped* overlapped) {
+  return ContentGetCreator(g, user, record, is_creator, creator, overlapped);
+}
+
+extern "C" GUEST_FUNC(sub_82293648) {
   SBX_FILES_FALLBACK(sub_82293648)
-  ctx.r3.u64 = ContentGetCreator(g, ctx.r3.u32, At<ContentData>(ctx.r4.u32),
-                                 At<u32_be>(ctx.r5.u32), At<guest::be<uint64_t>>(ctx.r6.u32),
-                                 At<SystemOverlapped>(ctx.r7.u32));
+  ctx.r3.u64 = files::GetContentCreator(g, ctx.r3.u32, At<ContentData>(ctx.r4.u32),
+                                        At<u32_be>(ctx.r5.u32), At<guest::be<uint64_t>>(ctx.r6.u32),
+                                        At<SystemOverlapped>(ctx.r7.u32));
 }
 
-// XContentCreateEnumerator(user, device, content type, flags, per call, size*, handle*)
-extern "C" REX_FUNC(sub_82293650) {
+// XContentCreateEnumerator
+uint32_t game::files::CreateContentEnumerator(uint32_t user, uint32_t device, uint32_t content_type,
+                                              uint32_t flags, uint32_t per_call, u32_be* size,
+                                              u32_be* handle) {
+  return CreateContentList(user, device, content_type, per_call, size, handle);
+}
+
+extern "C" GUEST_FUNC(sub_82293650) {
   SBX_FILES_FALLBACK(sub_82293650)
-  ctx.r3.u64 = CreateContentList(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r7.u32,
-                                 At<u32_be>(ctx.r8.u32), At<u32_be>(ctx.r9.u32));
+  ctx.r3.u64 =
+      files::CreateContentEnumerator(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
+                                     At<u32_be>(ctx.r8.u32), At<u32_be>(ctx.r9.u32));
 }
 
-// XContentGetDeviceData(device, record*). r11 is left as it came: the device
-// selector's wait (sub_820A4AE0, recompiled) stores it as the free bytes.
-extern "C" REX_FUNC(sub_82293658) {
+// XContentGetDeviceData. The adapter leaves r11 as it came: the device
+// selector's wait (sub_820A4AE0) stores it as the free bytes.
+uint32_t game::files::GetContentDeviceData(uint32_t device, StorageDeviceData* out) {
+  return ContentGetDeviceData(device, out);
+}
+
+extern "C" GUEST_FUNC(sub_82293658) {
   SBX_FILES_FALLBACK(sub_82293658)
-  ctx.r3.u64 = ContentGetDeviceData(ctx.r3.u32, At<StorageDeviceData>(ctx.r4.u32));
+  ctx.r3.u64 = files::GetContentDeviceData(ctx.r3.u32, At<StorageDeviceData>(ctx.r4.u32));
 }

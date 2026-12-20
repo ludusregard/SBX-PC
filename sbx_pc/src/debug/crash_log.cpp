@@ -5,9 +5,7 @@
 #include "debug/crash_log.h"
 
 #include "base/log.h"
-#ifdef SBX_KERNEL_IMPORTS
 #include "guest/memory.h"
-#endif
 
 #include <csignal>
 #include <cstdint>
@@ -88,7 +86,6 @@ void LogHere(int skip) {
 // A fault in guest memory: its guest address, SBX's page table entry and
 // the host's page.
 void LogGuestPage(uintptr_t host_address) {
-#ifdef SBX_KERNEL_IMPORTS
   guest::Memory* memory = guest::SbxMemory();
   if (memory == nullptr) {
     return;
@@ -118,9 +115,6 @@ void LogGuestPage(uintptr_t host_address) {
                   host_info.State, host_info.Protect, host_info.BaseAddress,
                   host_info.RegionSize);
   }
-#else
-  (void)host_address;
-#endif
 }
 
 // A hardware exception nothing handled: the stack from its own context.

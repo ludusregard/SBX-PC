@@ -5,16 +5,16 @@ SBX draws the game with its own renderer, in `sbx_pc/src/renderer/`
 GPU layer of SBX's own, with one backend per graphics API: Vulkan (the
 default, and the only one on Linux) and D3D12 (Windows). The API is chosen
 with the `renderer_api` setting (F4, Graphics > Graphics API), at the next
-start. There is no D3D11 backend, as in Xenia and ReXGlue: D3D12 runs on the
-same feature level 11.0 GPUs, and D3D11 can't swizzle texture views. The
+start. There is no D3D11 backend: D3D12 runs on the same feature level 11.0
+GPUs, and D3D11 can't swizzle texture views. The
 renderer is always built (the `SBX_RENDERER` define, `CMakeLists.txt`).
 
 The game's shaders, as GLSL, are in `docs/shaders.md`; the part files'
 shaders in `docs/part_shaders.md`. Plan and reasons for the two backends: the
 Project doc `claude/sbx-renderer.md`.
 
-Many settings keep their `native_` names (`--native_shaders`,
-`--native_renderer_*`), so existing settings files still work. The F4
+Many renderer settings keep their `native_renderer_*` names, so existing
+settings files still work. The F4
 logging group is "Renderer", and the renderer's log lines start with
 "renderer:".
 
@@ -23,8 +23,8 @@ logging group is "Renderer", and the renderer's log lines start with
 | Where | What |
 |---|---|
 | `src/renderer/gpu/gpu.h` | The GPU layer: devices, buffers, textures and views, samplers, shaders, binding layouts and sets, pipelines, command lists. No API in it. `gpu.cpp` has its shared helpers. |
-| `src/renderer/` | Everything that draws: `passes.*` (drawing the list), `textures.*` (the texture cache), `shaders.*` / `shader_ports.*` / `port_spirv.*` (the game's shaders: the Xenos to SPIR-V translation and the ports), `overlay.*` (ImGui's panels), the generated SPIR-V headers, `renderer.cpp` (the frame loop: settings, dumps, stats; it implements `renderer.h`), `window.*` (the window, made on the main thread and shared by the backends, its size and the frame's shape and scale). Uses only `gpu.h` and `presenter.h`. |
-| `src/renderer/` (the front end) | `renderer.h` (the interface the game side calls: list handover, movies, frame end, exit), `command_lists.cpp` (the lists handed to the render thread: logic or render-only, and their cameras), `gpu_link.cpp`, `replay_hooks.cpp`, `draw_packets.*` and `state.*` (the device fields and the recorded command list), `buffers.*` (vertex and index data in guest memory), `app_window.*` (the SDK app's window and ours), `disk_cache.*` (the cache folder), `pipeline_list.*` (the pipelines to make at start), `frame_dump.*` (frame.json and DDS writing), `replaced_textures.*` (the texture library's redraws), `host_textures.*` (textures SBX makes on the host and draws in place of a game texture: the vinyl sheet's BC7 copy), `texture_encoding.*` (BC7/DXT5 encoding), `system_stats.*` (CPU, memory and GPU load for the F3 overlay), `frame_costs.h`, `frame_timings.h` (F3's render timings), `hitch_log.*` (`log_hitches`), `vblank_clock.*` (the display's refresh times for the pacer), `gpu_memory.*`, `xbox_gamma_table.h`. |
+| `src/renderer/` | Everything that draws: `passes.*` (drawing the list), `textures.*` (the texture cache), `shaders.*` / `shader_ports.*` / `port_spirv.*` (the game's shaders: their SPIR-V ports, fitted to each microcode; a shader with no port logs once and its draws are skipped), `overlay.*` (ImGui's panels), the generated SPIR-V headers, `renderer.cpp` (the frame loop: settings, dumps, stats; it implements `renderer.h`), `window.*` (the window, made on the main thread and shared by the backends, its size and the frame's shape and scale). Uses only `gpu.h` and `presenter.h`. |
+| `src/renderer/` (the front end) | `renderer.h` (the interface the game side calls: list handover, movies, frame end, exit), `command_lists.cpp` (the lists handed to the render thread: logic or render-only, and their cameras), `gpu_link.cpp`, `replay_hooks.cpp`, `draw_packets.*` and `state.*` (the device fields and the recorded command list), `buffers.*` (vertex and index data in guest memory), `device*.*` (`renderer::device`: the game's graphics device API, below), `disk_cache.*` (the cache folder), `pipeline_list.*` (the pipelines to make at start), `frame_dump.*` (frame.json and DDS writing), `replaced_textures.*` (the texture library's redraws), `host_textures.*` (textures SBX makes on the host and draws in place of a game texture: the vinyl sheet's BC7 copy), `texture_encoding.*` (BC7/DXT5 encoding), `system_stats.*` (CPU, memory and GPU load for the F3 overlay), `frame_costs.h`, `frame_timings.h` (F3's render timings), `hitch_log.*` (`log_hitches`), `vblank_clock.*` (the display's refresh times for the pacer), `gpu_memory.*`, `xbox_gamma_table.h`. |
 | `src/renderer/presenter.h` | What a backend gives the frame loop besides the layer: its device, swapchain, each frame's command list, and showing the frame (letterboxed, with the overlay). |
 | `src/renderer/shaders/` | The GLSL (and CMAA2's and XeGTAO's HLSL) every backend's shaders come from, and their compile scripts (`docs/shaders.md`). |
 | `src/renderer/vulkan/` | The Vulkan backend: `gpu_vulkan.*` (the layer on Vulkan), `presenter_vulkan.cpp` (instance, device, swapchain), `overlay_vulkan.*` (ImGui's Vulkan back end), `vulkan_functions.*`, `device_context.h` (the Vulkan device as the renderer's parts see it). |
@@ -62,7 +62,7 @@ logging group is "Renderer", and the renderer's log lines start with
 ### Vulkan
 
 The default backend, and the only one on Linux. Vulkan is loaded at run
-time; the build uses the SDK's own copy of the Vulkan headers. The device
+time; the headers are `sbx_pc/thirdparty/Vulkan-Headers`. The device
 enables `robustImageAccess` (CMAA2 reads and writes past the edges).
 
 ### D3D12
@@ -108,7 +108,7 @@ On the way:
   upload memory, which can't be a UAV). Pipeline creation checks each
   shader's resources against the layout and logs a mismatch.
 - A pixel shader's inputs are declared exactly as its vertex shader's
-  outputs (`LinkPixelInputs`; the translator's vertex shaders write one
+  outputs (`LinkPixelInputs`; the ported vertex shaders write one
   array), so each value is in the same register on both sides, as D3D
   wants. An input no output writes reads 0. The DXIL is cached per pair.
 - Clip space Y is flipped in the vertex shaders (Vulkan's +Y is down); the
@@ -175,28 +175,29 @@ replaces what the Xbox 360 Direct3D library did with them.
   vblanks, so the device call stays and the present's 2-vblank wait is
   dropped. Without `--subtick` it holds 30 Hz there.
 - `TextureCache_RaceLeft` when a race ends (`subtick/game_messages.cpp`).
-- `AppWindow_SetSdkWindow` in `SbxApp::SetupPresentation` (`sbx_app.h`).
-  The renderer draws in its own window; in exclusive mode the SDK's window
-  is hidden and gets our window's events, so the app's close path works
-  unchanged (`app_window.cpp`).
 - `subtick::GameMessages_PassFromAnyThread` for the buffer logs
   (`buffers.cpp`).
 - Every replay command handler is wrapped (`replay_hooks.cpp`,
   `REPLAY_COUNTED_HANDLER`), command 7 (set shader constants) included.
-- The log takes over the SDK's log file at `SbxApp::OnPostInitLogging`
-  (`base::TakeOverSdkLogFile`).
-- `Renderer_OnExit` (from `app_window.cpp`) when the game's window closes.
+- `Renderer_OnExit` (from `app/main.cpp`) when the window closes or the
+  title ends.
 
 Data addresses the renderer reads: the device pointer `0x8296E1F0`
 (`state.h`), the command tables `0x8264EB40` and `0x8264EAA8`
 (`replay_hooks.cpp`), and the constants `0x82000A24` and `0x82000940`
 (`passes_targets.cpp`, `passes_draw.cpp`).
 
-`draw_packets.cpp` can replace the library's indexed draw with one without
-packets, but it's off: `--native_renderer_library_packets` defaults to true,
-so the library's own draw runs, and its flush helpers mark what the renderer
-reads again, which doesn't depend on the dirty-mask layout. The packet-free
-draw's mask bookkeeping is not checked against SBX's library.
+**The graphics device.** The game's replay handlers
+(`game/render_commands.cpp`) and the render queue's single commands
+(`game/render_queue.cpp`) call `renderer::device` (`device.h`, the shape of
+a D3D9 device; resources in `device_resources.h`) with what they hand the
+graphics library, so the device holds the state the renderer reads,
+written by calls instead of decoded from the library's device object.
+Render states become the GPU register bits the library's setters make of
+them (the setter table at `0x82628848`). State set past the device (the
+primitive drawer, a callback command) is read from the device object.
+The library's packet writers for the indexed draw aren't reached: their
+adapters in `draw_packets.cpp` log and stop.
 
 Left out: a lock-free AddRef/Release (`refcount.cpp`; only a speed-up, and
 its patch sites `0x822A6794`/`0x822A6810`/`0x822A6818` aren't SBX's),
@@ -452,12 +453,12 @@ made before they're drawn:
 - Every pipeline a draw makes is added to `cache/pipeline_list.bin`
   (`PipelineList`, `src/renderer/pipeline_list.*`): its shaders by
   microcode hash (each shader's microcode is kept once, as the shaders are
-  made again from it: a build may translate or fit them differently), how
+  made again from it: a build may fit them differently), how
   they connect (the interface), and the backend's words for the rest (for
   Vulkan, the pipeline key after its handles). Nothing in it is Vulkan's.
 - At start (`Passes::Init`, `StartPipelineWarmUp`), the shaders, modules and
   layouts for every listed pipeline are made on the render thread (quick:
-  ports are fitted, earlier translations come from `cache/shaders.bin`),
+  ports are fitted; `cache/shaders.bin` keeps the shader interfaces),
   then worker threads (the hardware threads but two, at least one; at low
   priority, below the game's threads, since the menu's first frames can
   come while they run) make the pipelines into the shared cache, each
@@ -466,8 +467,8 @@ made before they're drawn:
   frame and when a draw needs one it doesn't have); a draw that needs one
   before the workers get to it makes it itself, and the worker's copy is
   dropped. The log says how many were made and how long it took.
-- The pipeline cache is written every 10 s and when the game's window
-  closes (`Renderer_OnExit`, from `app_window.cpp`).
+- The pipeline cache is written every 10 s and when the window closes
+  (`Renderer_OnExit`, from `app/main.cpp`).
 - `--native_renderer_warm_pipelines=false` turns the warm-up off (the list
   is still kept).
 
@@ -687,8 +688,7 @@ the frame: its color, as bright as its share of the pixel's own light
   plane doesn't occlude, fading in up to 0.2 m (`XeGtao::plane_bias`,
   passed in `GTAOConstants.Padding0`), so decals and parking markings make
   no AO.
-- Surfaces drawn by a translated shader (`--native_shaders_off`) or without
-  a pixel shader aren't in the AO's depth. Meshes authored flat (much of
+- Surfaces drawn without a pixel shader aren't in the AO's depth. Meshes authored flat (much of
   the parking area) give faceted normals, as their data has them.
 
 ## Post effects SBX adds
@@ -958,14 +958,14 @@ camera's place, in races, the garage and the parking area. Needs
 
 An ImGui overlay of SBX's own, drawn by the renderer on both backends
 (`overlay.*`, with `vulkan/overlay_vulkan.*` and `d3d12/overlay_d3d12.*`;
-ImGui's SDL3, Vulkan and DX12 back ends come from the SDK's ImGui checkout,
-and ImGui itself is the SDK's, in `rexruntime`). It is drawn each frame
+ImGui and its SDL3, Vulkan and DX12 back ends come from
+`sbx_pc/thirdparty/imgui`). It is drawn each frame
 after the game's frame and before the present, at the window's own
 resolution, in the font Intel One Mono (embedded,
 `generated_overlay_font.h`, SIL Open Font License) with a lime accent.
 
 - F4 shows and hides the settings window ("SBX (F4 to close)"): a search
-  across every setting, tabs (Graphics, Game, Overrides, Logging, ReXGlue,
+  across every setting, tabs (Graphics, Game, Overrides, Logging,
   Renderer, then any other group, then Performance: the frame's stats and
   "Dump this frame"), and a save bar for `sbx.toml`. F3 cycles the
   performance overlay (`--hud`: off, simple, advanced, verbose; CPU,
@@ -1206,9 +1206,9 @@ values on the path) and what changed:
   right before `CarScene::DrawObjects` (`game::SceneryPrewriteLightSlots`,
   `game/course_scenery.cpp`): this frame's poses, in the order the last
   pass's last `RecordHeadlightProjectors` used (the mirror's pass trades
-  slots 0 and 1), only when the scenery wrote them on the pass before, with
-  `--native_course_scenery` and with tick replay off (it has its own lag
-  fix). No projectors are recorded and nothing is noted. Also without
+  slots 0 and 1), only when the scenery wrote them on the pass before and
+  with tick replay off (it has its own lag fix). No projectors are recorded
+  and nothing is noted. Also without
   `--subtick`, where the lag was a whole tick.
 - Small changes in the projector rows (c88, c120) and the cars' c0-c3 near
   the threshold, off with the car's own WVP alike, are the car's motion
@@ -1803,11 +1803,9 @@ again (`KeptPatches_BeginFrame` once a frame between ticks):
 
 ## Build notes
 
-- How the SDK is configured for the renderer (`REXGLUE_USE_VULKAN=ON`,
-  `REXGLUE_USE_D3D12=OFF`: the renderer needs the SDK's Vulkan headers,
-  `thirdparty/vulkan-headers`), SDL as a DLL and `sbx_xenos_shaders`:
-  `docs/build_run.md`, "Windows". The SDK's own D3D12 backend is unused;
-  SBX has its own. The Vulkan SDK install isn't needed for the headers.
+- SDL3 (static), ImGui and the Vulkan headers are submodules in
+  `sbx_pc/thirdparty/` (`cmake/thirdparty.cmake`; `docs/build_run.md`,
+  "Requirements"). The Vulkan SDK install isn't needed for the headers.
 - The Vulkan ImGui back end is built with `IMGUI_IMPL_VULKAN_NO_PROTOTYPES`:
   Vulkan is loaded at run time, so it takes its functions from us.
 - Compiling the shaders needs `glslangValidator` and `spirv-opt`

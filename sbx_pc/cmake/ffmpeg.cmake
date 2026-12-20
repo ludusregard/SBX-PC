@@ -6,8 +6,7 @@
 # To add a component, run configure (n9.0.2, Linux) with the old and new options
 # and carry the difference to both platforms; the options are in each config.h's
 # FFMPEG_CONFIGURATION.
-# Static with hidden symbols, so they don't clash with the SDK's own FFmpeg in
-# rexruntime. Targets are named sbx_* to stay apart from the SDK's libav* targets.
+# Static with hidden symbols; the targets are named sbx_*.
 
 enable_language(C)
 

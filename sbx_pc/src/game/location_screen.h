@@ -143,4 +143,13 @@ inline LocationScreen* TheLocationScreen() {
   return guest::At<LocationScreen>(*guest::At<u32_be>(kLocationScreen));
 }
 
+struct FrontEndScreen;
+// LocationScreen::InitStates (sub_8222CD00): the machine's transitions.
+void LocationScreenInitStates(guest::Guest& g, FrontEndScreen* machine);
+// ParkingArea::SetUpScene (sub_82225548), from hooks/parking_area_wheels.cpp's
+// wrapper: `machine` the screen's machine.
+void ParkingAreaSetUpScene(guest::Guest& g, FrontEndScreen* machine);
+// LocationScreen::UpdateView (sub_82225918): the location's camera and the course view's lights.
+void LocationScreenUpdateView(guest::Guest& g);
+
 }  // namespace game
