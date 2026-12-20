@@ -239,14 +239,14 @@ look.
 
 SBX PC's two-tone swatches (`src/hooks/paint_swatches.cpp`,
 `--two_tone_swatches`): the five screens in
-`PATCH_DATA/BUILD/TXR/BUILD/UI/` have a `color_lower` picture in each row,
+`PATCH_DATA/BUILD/UI/` have a `color_lower` picture in each row,
 a copy of the pill last in the scene (behind the pill, under the cover,
 outside `Null_color_sel`; the other children keep their numbers), and the
 pill cut to its top half (made 2026-12-03 by a one-off script). After `Swatch::SetColor` the hook gives `color_lower`
 the pill's color, or on a two-tone car the paint's second color made the
 same way. Two-tone by default: the L86, T86 and SUPRA70 (the cars with
 pair-1004 materials, `docs/game_data.md` "Paint"); changed per car in
-`PATCH_DATA/BUILD/TXR/BUILD/CARS/PAINT.xml` (`<Car Id="SUPRA70"
+`PATCH_DATA/BUILD/CARS/PAINT.xml` (`<Car Id="SUPRA70"
 TwoTone="0"/>`). A screen without `color_lower` is left as it is; one with
 it whose rows aren't colored by `Swatch::SetColor` would show the copy's
 own color (white), so only screens that use it get the patch.

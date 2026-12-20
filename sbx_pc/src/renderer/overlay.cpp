@@ -114,8 +114,8 @@ std::string g_save_status;
 bool g_save_failed = false;
 
 // Unlisted tabs come after these.
-constexpr std::array<const char*, 5> kTabs = {"Graphics", "Game", "Overrides", "Logging",
-                                              "Renderer"};
+constexpr std::array<const char*, 6> kTabs = {"Graphics", "Game", "Input", "Overrides",
+                                              "Logging", "Renderer"};
 
 // Notify: set from any thread.
 std::mutex g_notice_mutex;

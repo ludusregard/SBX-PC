@@ -12,11 +12,13 @@
 #include "game/camera_modes.h"
 
 #include "base/float_convert.h"
+#include "base/log.h"
 #include "base/settings.h"
 #include "debug/frame_state_diff.h"
 #include "game/archive.h"
 #include "game/c_runtime.h"
 #include "game/camera_cuts.h"
+#include "game/course_tables.h"
 #include "game/matrix_math.h"
 #include "game/memory.h"
 #include "game/model.h"
@@ -176,9 +178,6 @@ constexpr uint32_t kModeScripted = 5;
 // RaceData::play_mode
 constexpr uint32_t kPlayMode2 = 2;
 constexpr uint32_t kPlayMode3 = 3;
-// Courses 8 to 10 have no race-start view.
-constexpr int32_t kSecondCourseFirst = 8;
-constexpr int32_t kSecondCourseLast = 10;
 
 // SaveOptions::camera_view
 constexpr uint32_t kSavedHood = 0;
@@ -1231,7 +1230,9 @@ void DirectorToIntroIfCourse(RaceModeMember* director) {
   if (race->play_mode != game::RaceData::kPlayCareer) {
     return;
   }
-  if (race->course >= kSecondCourseFirst && race->course <= kSecondCourseLast) {
+  // No race-start view on a place without TV cameras (CoursePlaces: the test
+  // course, courses 8 to 10).
+  if (!game::courses::RaceHasTvCameras()) {
     return;
   }
   GetViewports()->players[0]->mode = kModeIntro;
@@ -2385,25 +2386,10 @@ void HoodUpdate(Guest& g, game::GameObject1104* hood) {
 constexpr uint32_t kTvVtable = 0x820092F0;
 constexpr uint32_t kTvChaseAngle = 2;  // The inner chase camera's.
 
-// Each zone range's forks, read from the game's set-up code (one call each).
-struct ZoneForks {
-  uint32_t zone;
-  std::initializer_list<int32_t> sections;
-};
-const ZoneForks kZoneForks[] = {
-    {8, {247, 253, 258, 261, 269, 272, 277, 278, 285, 288, 280, 282}},
-    {9, {181, 188, 194, 195, 205, 207, 210, 213, 217, 220, 221, 225}},
-    {13, {103, 106}},
-    {14, {91}},
-    {16, {9, 11, 12, 15, 17, 19}},
-    {17, {26}},
-    {19, {2, 6}},
-    {20, {152}},
-    {21, {139, 142, 143, 146}},
-    {22, {113, 116, 118}},
-    {25, {31, 35, 37, 44, 42, 46}},
-    {28, {57, 69, 71, 73, 74}},
-};
+// Each zone range's forks are TvZoneForks' rows (game/course_tables.h; read
+// from the game's set-up code, one call each), in each zone's order. A range
+// keeps at most 64 (its list's room).
+constexpr uint32_t kMostForks = 64;
 
 // TvCamera::TvCamera (sub_82153280)
 void TvConstruct(Guest& g, game::Member13360* tv, uint32_t viewport, uint32_t car) {
@@ -2454,12 +2440,17 @@ void TvConstruct(Guest& g, game::Member13360* tv, uint32_t viewport, uint32_t ca
         At<game::track_route::Route>(game::track_route::kRoute)->file->sections.address;
     ends[1].slice = int16_t(RouteSection(sections, int32_t(record->last_section))->slice_count - 1);
     game::RouteRangeInit(range, ends[0], ends[1]);  // RouteRange::Init
-    for (const ZoneForks& forks : kZoneForks) {
-      if (forks.zone == i) {
-        for (int32_t section : forks.sections) {
-          game::RouteRangeAddBranch(range, int32_t(section));  // RouteRange::AddBranch
-        }
+    const uint32_t rows = game::tables::kTvZoneForks.Count();
+    for (uint32_t r = 0; r < rows; r++) {
+      const game::TvZoneForkRow& fork = game::tables::kTvZoneForks[r];
+      if (fork.zone < 0 || uint32_t(int32_t(fork.zone)) != uint32_t(i)) {
+        continue;
       }
+      if (uint32_t(int32_t(range->forks.count)) >= kMostForks) {
+        SBX_LOG_WARN("tv cameras: zone {} has more than {} forks (TvZoneForks); the rest aren't used", i, kMostForks);
+        break;
+      }
+      game::RouteRangeAddBranch(range, int32_t(fork.section));  // RouteRange::AddBranch
     }
   }
 }

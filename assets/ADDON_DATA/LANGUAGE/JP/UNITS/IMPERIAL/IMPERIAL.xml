@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- JP unit pictures for units = imperial: an SBX PC TOC (docs/game_data.md,
-     "Texture library"), read only when units = imperial (at the next start),
+     "Texture library"), always read, used while units = imperial (swapped live),
      ahead of LANGUAGE/JP's own TOC, so its lines win. Same format as JP.xml:
      ByHash lines (sbxr ui-toc rebuilds them from the files) or ById lines.
      Expected redraws (DDS files in this folder; a line whose file isn't there
@@ -15,6 +15,10 @@
        </Xpr>
      The car cockpit's gauge faces stay km/h; don't list them here. -->
 <TOC>
+  <ByHash>
+    <!-- Temporary: ITC's "mph" (from the ITC disc; not pushed, see .gitignore) until the redraw. -->
+    <Bitmap Hash="94F15B42E79AA365" File="TEXTURES/hud/race_ima_com_km.dds" Size="48x16" Name="race_ima_com_km"/>
+  </ByHash>
   <ById>
   </ById>
 </TOC>

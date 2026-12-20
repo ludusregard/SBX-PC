@@ -8,6 +8,9 @@
 #include "guest.h"
 #include "game/archive.h"
 #include "game/memory.h"
+#include "launcher/loose_data.h"
+#include "launcher/paths.h"
+#include "system/content_arena.h"
 
 #include <algorithm>
 #include <map>
@@ -35,25 +38,63 @@ std::string Shown(std::string path) {
 
 }  // namespace
 
-launcher::overlay::FolderScan ScanPatchData(const std::filesystem::path& data_root, bool crs,
-                                            std::filesystem::path& dir, std::string& label) {
-  const std::string folder = crs ? "BUILD_CRS" : "BUILD";
-  dir = sbx::launch::LayerParent(data_root, "PATCH_DATA") / "PATCH_DATA" / "BUILD" / "TXR" / folder;
-  label = "PATCH_DATA/BUILD/TXR/" + folder;
-  launcher::overlay::FolderScan scan = launcher::overlay::ScanArchiveFolder(dir, folder, label, crs);
+namespace {
+
+launcher::overlay::FolderScan Scan(const std::filesystem::path& dir, bool crs, const std::string& label) {
+  const std::string master = crs ? "BUILD_CRS" : "BUILD";
+  launcher::overlay::FolderScan scan = launcher::overlay::ScanArchiveFolder(dir, master, label, crs);
   for (const std::string& w : scan.warnings) {
     SBX_LOG_WARN("overlay: {}", w);
   }
   if (!scan.files.empty()) {
-    SBX_LOG_INFO("overlay: {}: {} files ({} by their TOCs, {} by their names)", label, scan.files.size(),
-                 scan.by_toc, scan.files.size() - scan.by_toc);
+    SBX_LOG_INFO("overlay: {}: {} files from {} TOCs ({} by their TOCs, {} by their names)", label,
+                 scan.files.size(), scan.tocs.size(), scan.by_toc, scan.files.size() - scan.by_toc);
   }
   return scan;
+}
+
+}  // namespace
+
+launcher::overlay::FolderScan ScanPatchData(const std::filesystem::path& data_root, bool crs,
+                                            std::filesystem::path& dir, std::string& label, std::string& guest) {
+  const std::string folder = crs ? "BUILD_CRS" : "BUILD";
+  bool old = false;
+  dir = launcher::loose::PatchFolder(sbx::launch::LayerParent(data_root, "PATCH_DATA") / "PATCH_DATA", crs, &old);
+  label = old ? "PATCH_DATA/BUILD/TXR/" + folder : "PATCH_DATA/" + folder;
+  guest = old ? "PATCH_DATA\\BUILD\\TXR\\" + folder : "PATCH_DATA\\" + folder;
+  static bool told = false;
+  if (old && !told) {
+    told = true;
+    SBX_LOG_INFO("overlay: PATCH_DATA has the old layout (BUILD/TXR/BUILD, BUILD/TXR/BUILD_CRS); its folders "
+                 "move to PATCH_DATA/BUILD and PATCH_DATA/BUILD_CRS (docs/loose_layout.md)");
+  }
+  return Scan(dir, crs, label);
+}
+
+launcher::overlay::FolderScan ScanStockData(const std::filesystem::path& data_root, bool crs, std::string& guest) {
+  const std::string folder = crs ? "BUILD_CRS" : "BUILD";
+  guest = "DATA\\" + folder;
+  const std::filesystem::path dir = launcher::loose::LooseFolder(data_root, crs);
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(dir / launcher::PathFromUtf8(launcher::loose::kListFile), ec)) {
+    return {};
+  }
+  if (crs) {
+    // Unpacked from SBX's course archive: not while another disc's is the course source.
+    const std::string name =
+        game::CourseFile(data_root / "DATA" / "BUILD" / "TXR", "BUILD_CRS.DAT").filename().string();
+    if (name.starts_with("ITC_")) {
+      SBX_LOG_INFO("overlay: DATA/BUILD_CRS (unpacked) isn't used: the courses come from {}", name);
+      return {};
+    }
+  }
+  return Scan(dir, crs, "DATA/" + folder);
 }
 
 std::vector<File> Collect(const std::vector<Layer>& layers) {
   std::map<uint32_t, File> by_id;
   for (const Layer& layer : layers) {
+    std::map<std::string, size_t> over;  // the layers this one takes ids over from, with a count
     const std::pair<const launcher::overlay::FolderScan*, const std::string*> folders[] = {
         {layer.build, &layer.build_guest}, {layer.build_crs, &layer.build_crs_guest}};
     for (const auto& [scan, guest] : folders) {
@@ -66,15 +107,19 @@ std::vector<File> Collect(const std::vector<Layer>& layers) {
         if (first) {
           continue;
         }
-        if (layer.package && it->second.source != "PATCH_DATA") {
+        if (layer.package && it->second.source != "PATCH_DATA" && it->second.source != "DATA") {
           SBX_LOG_WARN("overlay: conflict: id {}: {} ({}) over {} ({})", f.id, layer.name, Shown(file.path),
                        it->second.source, Shown(it->second.path));
         } else {
-          SBX_LOG_INFO("overlay: id {}: {} ({}) over {} ({})", f.id, layer.name, Shown(file.path), it->second.source,
-                       Shown(it->second.path));
+          ++over[it->second.source];
+          SBX_LOG_INFO_IF(log_patch_loads, "overlay: id {}: {} ({}) over {} ({})", f.id, layer.name,
+                          Shown(file.path), it->second.source, Shown(it->second.path));
         }
         it->second = std::move(file);
       }
+    }
+    for (const auto& [source, count] : over) {
+      SBX_LOG_INFO("overlay: {}: {} ids over {}'s", layer.name, count, source);
     }
   }
   std::vector<File> files;
@@ -102,17 +147,22 @@ void Apply(guest::Guest& g, const std::vector<File>& files) {
     return;
   }
   uint8_t* base = g.base;
-  // Guest copies of the paths for FindLooseFile to return, from the game's
+  // Guest copies of the paths for FindLooseFile to return, in the content
+  // arena (a full unpacked tree's are about 600 KB), else from the game's
   // operator new (sub_8258C000). Never freed: queued loads keep the pointer.
   uint32_t total = 0;
   for (const File& f : files) {
     total += uint32_t(f.path.size()) + 1;
   }
-  uint32_t strings = game::memory::OperatorNew(g, total);
+  uint32_t strings = sbx::content_arena::AllocateLate(total);
+  if (strings == 0) {
+    strings = game::memory::OperatorNew(g, total);
+  }
   if (strings == 0) {
     SBX_LOG_ERROR("overlay: couldn't allocate {} bytes for the paths; no files served", total);
     return;
   }
+  SBX_LOG_INFO("overlay: {} files served ({} bytes of paths at {:08X})", files.size(), total, strings);
   for (const File& f : files) {
     Served served{f, strings};
     for (char c : f.path) {

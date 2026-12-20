@@ -4,6 +4,7 @@
 
 #include "base/float_convert.h"
 #include "debug/frame_state_diff.h"
+#include "game/part_catalog.h"
 #include "game/scene.h"
 #include "game/accessories.h"
 #include "game/material_passes.h"
@@ -555,6 +556,11 @@ void SetWheel(Guest& g, GarageStageHolder* holder, int32_t number, int32_t which
   auto* save = game::SaveDataOf(0);
   const uint32_t car_id = SelectedCarId(save);
   auto* spec = game::CarSpecOf(car_id);  // Params::GetCarSpec
+  // An addon wheel: its From wheel's record, its own model (game/part_catalog.h).
+  const std::optional<int32_t> addon_model = game::part_catalog::WheelModel(number);
+  if (addon_model) {
+    number = *game::part_catalog::WheelFrom(number);
+  }
   number = std::min(number, kLastWheel);
   const game::SpecWheel* wheel = &spec->stock_wheel;
   if (number != 0) {
@@ -564,7 +570,8 @@ void SetWheel(Guest& g, GarageStageHolder* holder, int32_t number, int32_t which
     }
   }
   const int32_t wheel_model =
-      number >= 0 ? kWheelModels[number]
+      addon_model ? *addon_model
+      : number >= 0 ? kWheelModels[number]
                   : int32_t(guest::Element<WheelTableEntry>(frame.Local(kTableAt), uint32_t(number))->model);
   WheelsRecord& wheels = model->record.wheels;
   Vector* colors = model->record.car.unknown_16;

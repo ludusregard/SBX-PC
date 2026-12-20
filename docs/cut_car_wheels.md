@@ -97,7 +97,7 @@ python sbxr_tools/cut_car_wheels.py BUILD_OUT OUT [--specs 00000072.bin]
 ```
 
 writes `00000072.bin` and the eight node files below to `OUT`; copy them
-into `assets/PATCH_DATA/BUILD/TXR/BUILD/` (the repo keeps its copies of
+into `assets/PATCH_DATA/BUILD/` (the repo keeps its copies of
 these ids in `CARS/` there). With `--specs` it starts from
 another car specs file (e.g. one already in `PATCH_DATA`) instead of
 `BUILD_OUT`'s. The physics track isn't changed. By hand:

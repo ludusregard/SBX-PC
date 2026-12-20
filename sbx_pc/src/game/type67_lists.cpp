@@ -5,6 +5,7 @@
 #include "game/car_registry.h"
 #include "game/front_end_movies.h"
 #include "game/car_spec.h"
+#include "game/course_tables.h"
 #include "game/front_end_screens.h"
 #include "game/memory.h"
 #include "game/menu_sounds.h"
@@ -2028,12 +2029,15 @@ extern "C" GUEST_FUNC(sub_82240A90) {
 }
 
 // Type6ListScreen::SetUpMenus: the item list (8, 6 shown), the toggle (on
-// item 1) and the items (3, on item 0), then item 0's texts and record.
+// item 1) and the items (3, on item 0), then item 0's texts and record. The
+// races mod packages add (CourseRoutes rows past the stock ones) are rows
+// after the 8; the list scrolls as it does.
 extern "C" GUEST_FUNC(sub_82231008) {
   SBX_TYPE67_FALLBACK(sub_82231008)
   NodeListScreen* screen = At<NodeListScreen>(ctx.r3.u32);
   guest::StackFrame frame(g.ctx, 144);  // The original's: LoadItem's record sits where its does.
-  InitMenu(g, frame, game::ListMenu(screen), 8, 6, kUpDown);
+  const uint32_t rows = game::courses::kTimeAttackRows + game::courses::AddedRaceCount();
+  InitMenu(g, frame, game::ListMenu(screen), rows, 6, kUpDown);
   InitMenu(g, frame, game::ToggleMenu(screen), 2, 2, kLeftRight);
   SelectMenu(g, game::ToggleMenu(screen), 1);
   InitMenu(g, frame, game::ItemsMenu(screen), 3, 3, kShoulders);
@@ -2042,21 +2046,35 @@ extern "C" GUEST_FUNC(sub_82231008) {
   game::NodeListScreenLoadItem(g, screen, 0);
 }
 
-// Type6ListScreen::SetItemTexts: seven items' strings from `first` on.
+// Type6ListScreen::SetItemTexts: seven items' strings from `first` on. The
+// added races' rows (after the 8) are their names; the row past the last
+// reads the table's ninth word, as the stock list's does.
 extern "C" GUEST_FUNC(sub_82231368) {
   SBX_TYPE67_FALLBACK(sub_82231368)
   game::UiMovie* movie = game::ListScreenMovie(At<ListScreen>(ctx.r3.u32));
-  const uint32_t strings = guest::AddressOf(guest::Element<u32_be>(kType6ItemStrings, ctx.r4.u32));
+  const uint32_t first = ctx.r4.u32;
+  const uint32_t added = game::courses::AddedRaceCount();
   for (uint32_t i = 0; i < 7; i++) {
-    game::SetSceneText(g, movie, 8, 5 + i, *guest::Element<u32_be>(strings, i));
+    const uint32_t row = first + i;
+    uint32_t string = 0;
+    if (const int32_t course = game::courses::AddedRaceAt(row); course >= 0) {
+      string = game::courses::AddedRaceName(course);
+    } else {
+      const uint32_t index = row < game::courses::kTimeAttackRows ? row : row - added;
+      string = *guest::Element<u32_be>(kType6ItemStrings, index);
+    }
+    game::SetSceneText(g, movie, 8, 5 + i, string);
   }
 }
 
-// Type6ListScreen::ShowMarks and Type7ListScreen's.
+// Type6ListScreen::ShowMarks and Type7ListScreen's. `marks` is the first row
+// shown: the up mark unless it's 0, the down mark unless the last row shows
+// (8 rows, or 8 and the added races).
 extern "C" GUEST_FUNC(sub_822313D8) {
   SBX_TYPE67_FALLBACK(sub_822313D8)
   const uint32_t marks = ctx.r4.u32;
-  ShowMarkNodes(game::ListScreenMovie(At<ListScreen>(ctx.r3.u32)), 17, marks != 0, marks + 6 - 8 != 0);
+  const uint32_t rows = game::courses::kTimeAttackRows + game::courses::AddedRaceCount();
+  ShowMarkNodes(game::ListScreenMovie(At<ListScreen>(ctx.r3.u32)), 17, marks != 0, marks + 6 - rows != 0);
 }
 
 extern "C" GUEST_FUNC(sub_82240F88) {
@@ -3629,12 +3647,20 @@ extern "C" GUEST_FUNC(sub_82235438) {
   ctx.r3.u64 = game::UiMoviesIsLoaded(At<NodeScreen>(ctx.r3.u32)->unknown_10100) ? 1 : 0;
 }
 
-// Type6NodeScreen::ItemInfo: the course's record set from the .data table
-// (none written past the eighth).
+// Type6NodeScreen::ItemInfo (also the type 6 list screen's): the course's
+// record set from the .data table (none written past the eighth). An added
+// race's row (the list's rows after the 8) shows no map nodes (-1).
 extern "C" GUEST_FUNC(sub_82235468) {
   SBX_TYPE67_FALLBACK(sub_82235468)
   const uint32_t course = ctx.r4.u32;
   if (course >= kType6CourseCount) {
+    if (game::courses::AddedRaceAt(course) >= 0) {
+      u32_be* record = At<u32_be>(ctx.r5.u32);
+      record[0] = uint32_t(-1);
+      record[1] = uint32_t(-1);
+      record[2] = uint32_t(-1);
+      record[3] = 0;
+    }
     return;
   }
   const u32_be* from = guest::Element<u32_be>(kType6CourseRecordSets, course * 4);
@@ -3738,8 +3764,12 @@ void SetUpType6Race(Guest& g, game::Type6ListScreen* screen) {
   Race()->play_mode = 2;
   Race()->race_mode = 4;
   const uint32_t entry = MenuEntry(MenuAt(list->unknown_10216));
-  // Entries past 7 take the frame's word (the original's switch default).
-  const uint32_t route = entry <= 7 ? entry : uint32_t(*At<u32_be>(frame.Local(80)));
+  // Entries past 7 are the added races (the list's rows after the 8); past
+  // those, the frame's word (the original's switch default). The debug time
+  // attack course, when set, in place of the picked one.
+  const int32_t added = game::courses::AddedRaceAt(entry);
+  const uint32_t picked = entry <= 7 ? entry : added >= 0 ? uint32_t(added) : uint32_t(*At<u32_be>(frame.Local(80)));
+  const uint32_t route = uint32_t(game::courses::TimeAttackCourse(int32_t(picked)));
   game::race_setup::StagesSetRoute(g, &Race()->stages, route, kRaceRoute, -1);  // Stages::SetRoute
   game::race_setup::RaceSetRoute(g, route, kRaceRoute);  // Race::SetRoute
   if (MenuAt(list->unknown_10288)->selection == 0) {
@@ -3761,6 +3791,7 @@ void SetUpType7Race(Guest& g, game::ColorListScreen* screen) {
   game::race_setup::ResetRaceData(g);  // RaceData::ResetGlobal
   game::race_setup::ClearStages(g, &Race()->stages);
   game::RaceDataSetCourseVariant(int32_t(screen->colors.selection));
+  game::courses::LatchCourseMap();  // the debug course map, for this free run
   Race()->play_mode = 3;
   Race()->race_mode = 6;
   const uint32_t entry = MenuEntry(&screen->items);

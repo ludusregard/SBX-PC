@@ -6,6 +6,7 @@
 #include "game/car_spec.h"
 #include "game/garage_stage.h"
 #include "game/guest_types.h"
+#include "game/part_catalog.h"
 #include "game/save_data.h"
 #include "hooks/new_content.h"
 #include "launcher/mods.h"
@@ -97,19 +98,6 @@ void UnlockCar(SaveData* save, int32_t car_id) {
   SBX_LOG_WARN("cars: unlock of car {}: not a car (left alone)", car_id);
 }
 
-bool CarListHasRoom(const char* list, uint32_t count, uint32_t room) {
-  if (count < room) {
-    return true;
-  }
-  static std::mutex mutex;
-  static std::set<std::string> logged;
-  std::lock_guard lock(mutex);
-  if (logged.insert(list).second) {
-    SBX_LOG_WARN("cars: {} holds {} cars; the rest aren't listed (more addon cars than it has room for)", list, room);
-  }
-  return false;
-}
-
 // --- Strings ---
 
 uint32_t CarString(CarText kind, int32_t car_id, std::source_location where) {
@@ -146,6 +134,10 @@ uint32_t ModelAssetBlock(uint32_t block, std::source_location where) {
 
 uint32_t CarModelAsset(uint32_t first, uint32_t per_block, uint32_t block, uint32_t index,
                        std::source_location where) {
+  // An addon part's model at its place (game/part_catalog.h).
+  if (const std::optional<uint32_t> part = part_catalog::ModelAsset(first, per_block, block, index)) {
+    return *part;
+  }
   if (block >= uint32_t(kFirstAddonId)) {
     if (const car_registry::AddonCar* car = car_registry::Find(int32_t(block))) {
       // Its own file: the set by its run, the place in the block's run.

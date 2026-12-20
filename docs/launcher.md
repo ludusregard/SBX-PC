@@ -254,10 +254,10 @@ is the default a profile's value overrides:
 
 | Kept in the profile (player preferences) | Kept on the PC (`SBX/sbx.toml`) |
 |---|---|
-| Game: Title, Cars, Saves, Audio (music, mute), Achievements (pop-ups) | Graphics (all but the three on the left), Game: Language, Patches, `audio_maxqframes`, `hid_mappings_file` |
+| Game: Title, Cars, Saves, Audio (music, mute), Achievements (pop-ups) | Graphics (all but the three on the left), Game: Language, Patches, `audio_maxqframes`; Input: `hid_mappings_file` |
 | `camera_fov`, `subtick_input`, `subtick_input_sensitivity` | Online: `online_backend`, `online_socket_fixes`, LAN; Game: `storage_backend` |
 | Online: General (`online_region`, Home's Region list; the name online is the profile's name) | Overrides, Logging, Renderer |
-| Game: Input (controls, mouse, key binds), Console (`user_language`, `user_country`) | |
+| Input (controls, mouse, key binds) | |
 
 ## The window
 
@@ -265,12 +265,15 @@ The launcher's icon is `src/resources/app.ico`: the program's resource on Window
 icon on every system (its 256 x 256 PNG, embedded as `launcher/generated_launcher_icon.h`).
 
 Tabs: **Home** (the game folders on the left; the selected one on the right with its installed discs, each with an
-Uninstall button and a confirm, File.../Folder... to install, Verify; under them the Language list (see "Languages"), the profile area and Play), the
+Uninstall button and a confirm, File.../Folder... to install, Verify (the unpacked files too),
+Unpack data with "With the courses" and "Keep packed archives as backup" (off: the unpacked archives' `.DAT` goes;
+set-up unpacks the main archive the same way) and Restore unpacked (`--unpack-data`, `--restore-data`, below); under them the Language list (see "Languages"), the profile area and Play), the
 **settings tabs** (all but Online) and **Mods**; a log and progress bar below every tab.
 
 Tables TABLES.xml adds after a disc was set up are made from the installed image map when needed: at Verify
 and at Play (`--dump-tables` does the same from the command line). The course source is the install's own
-(`--course-source` on the command line); Home has no course list.
+(`--course-source` on the command line), or Import Tuner Challenge's map with the game's `itc_map` setting
+(Game > ITC); Home has no course list.
 
 **Mods** lists the mod packages in the selected game's `ADDON_DATA` (the game folder's, else the one in its content):
 a checkbox each, Up and Down for the load order (later wins), name, version, author and state (its place in the load
@@ -327,9 +330,9 @@ MS Gothic; Linux: Noto Sans CJK, Droid Sans Fallback), as the engine's overlay d
 
 ```
 sbx --identify <disc image or folder>
-sbx --install  <disc image or folder> [--game <folder>]
+sbx --install  <disc image or folder> [--game <folder>] [--no-unpack] [--keep-packed]
 sbx --verify   [--game <folder>]
-sbx --repair   <disc image or folder> [--game <folder>]
+sbx --repair   <disc image or folder> [--game <folder>] [--keep-packed]
 sbx --dump-tables [--game <folder>]
 sbx --diff-tables <edited folder> --out <folder> [--game <folder>]
 sbx --validate-mods [--game <folder>] [--mod-list <file>] [--all]
@@ -337,9 +340,27 @@ sbx --uninstall <sbx|itc> [--from <disc image or folder>] [--game <folder>]
 sbx --write-expected <file> [--game <folder>]
 sbx --expect   <file> [--game <folder>]
 sbx --dump-image <disc image, folder or default.xex> --out <folder>
+sbx --unpack-data [--courses] [--keep-packed] [--game <folder>]
+sbx --restore-data [--game <folder>]
+sbx --write-stock-hashes <file> [--from <PATCH_DATA folder>] [--game <folder>]
 ```
 
 The game folder defaults to `SBX` next to the launcher.
+
+`--unpack-data` writes the installed game data as loose files ([loose_layout.md](loose_layout.md),
+`src/launcher/loose_data.h`): Shutokou Battle X's main archive into `ASSETS/DATA/BUILD` (about 2.5 GB), with
+`--courses` its course archive into `ASSETS/DATA/BUILD_CRS` too (3.3 GB more), at the paths the game folder's
+`LOOSE_LAYOUT.tsv` gives, with the TOCs the engine reads and `LOOSE.tsv` (each file's stock size, hash and write
+time). The engine reads every id the loose folders lack from the packed archives; once a folder is whole and
+checks out, its archive's `.DAT` is removed unless `--keep-packed` (loose_layout.md, "Removing the packed
+archives"). `--install` unpacks the main archive the same way unless `--no-unpack` (`--keep-packed` keeps its
+`.DAT`). Only SBX's archives unpack for now (the other disc's ids differ). `--verify` checks the unpacked files too
+(a removed `.DAT` isn't missing); `--restore-data` unpacks the changed ones again from the packed archives (which
+`--repair` puts back from the disc first, then restores; a removed `.DAT` comes back for it and goes again unless
+`--keep-packed`).
+`--write-stock-hashes` is for a release: `STOCK_HASHES.tsv`, each gameplay archive file's expected hash (the
+disc's, and SBX's fix where the PATCH_DATA folder, by default the game folder's, has one), shipped beside
+`TABLES.xml` as the leaderboards' baseline (`docs/modding.md`, "The gameplay fingerprint").
 
 `--dump-image` is for the tools (`tools/xex_tables`, `docs/game_data.md`, "Import Tuner Challenge"): a known build's
 executable loaded as the console did, written as `<id>.flat` (the whole image from 0x82000000) and `<PREFIX>.image`
@@ -417,6 +438,13 @@ as comments after the rows they name, in the patches and the dumps.
   ignored, a warning in the log. Home's Achievements button: the list for the
   selected profile (Japanese texts in Japanese), Close or Esc; no Achievements tab any more.
 
+- Loose data: Unpack data (or `sbx --unpack-data`): `ASSETS\DATA\BUILD` gets `BUILD.xml`, `CARS\Z33\GARAGE\...`,
+  `GLOBALS\TABLES\car_specs.bin` and the rest, about 2.5 GB; Play: the log says "overlay: DATA/BUILD: 7937 files from
+  136 TOCs" and "overlay: PATCH_DATA: N ids over DATA's", the game plays as before (a race, the garage, the
+  dealer). Edit one loose file (a texture) and see it in game; Verify lists it, Restore unpacked puts it back. With
+  the courses: `DATA\BUILD_CRS`, the same race on the same map. The gameplay fingerprint is the same as without
+  the loose folders (`packages: gameplay fingerprint ...`). Then `sbx --write-stock-hashes SBX\STOCK_HASHES.tsv`,
+  copy it to `sbx_pc\data` to ship.
 - Mods: put a package in `SBX\ADDON_DATA\<folder>` (a `MOD.xml` and, say, `TABLES\CarTires.xml` changing one
   row, and a `BUILD\00000072.bin`): the Mods tab lists it off; tick it, check `SBX\mods.xml`; Play, and the log
   has "packages: 1. ...", "packages: table CarTires: 1 patches merged" and the gameplay fingerprint. A second

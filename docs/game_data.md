@@ -230,9 +230,15 @@ The port's patch loader replaces archive entries with loose files
 `--patches`):
 
 ```
-assets/PATCH_DATA/BUILD/TXR/BUILD/<id>.<any extension>       BUILD ids 0-23008
-assets/PATCH_DATA/BUILD/TXR/BUILD_CRS/<id>.<any extension>   BUILD_CRS ids
+assets/PATCH_DATA/BUILD/<id>.<any extension>       BUILD ids 0-23008
+assets/PATCH_DATA/BUILD_CRS/<id>.<any extension>   BUILD_CRS ids
 ```
+
+(The old layout, `PATCH_DATA/BUILD/TXR/BUILD` and `.../TXR/BUILD_CRS`, is
+read while a `PATCH_DATA/BUILD/TXR` folder exists, with a log line;
+`tools/derex/move_patch_data.py` moves a folder to the new one.) The
+launcher's unpacked game data, `assets/DATA/BUILD` and `assets/DATA/BUILD_CRS`,
+is the same kind of folder: a layer under `PATCH_DATA` ([loose_layout.md](loose_layout.md)).
 
 A file is named by its id, as GUT Archive Tools names its dumps
 (`00000072.bin`, the car specs); the extension is ignored. In
@@ -285,15 +291,19 @@ How: after `Archive::Init` reads the TOCs, each replaced id's TOC entry is
 changed in memory to start sector 0, stored size = the file's size and
 decompressed size 0, which makes it a loose file stored as is; then
 `Archive::FindLooseFile` returns the override's path for it
-(`PATCH_DATA\BUILD\TXR\BUILD\00000072.bin`, under `game:\`). The `.TOC`
+(`PATCH_DATA\BUILD\00000072.bin`, under `game:\`). The paths are kept in
+the content arena (`system/content_arena.h`, `AllocateLate`), not the
+game's heap. The `.TOC`
 and `.DAT` files aren't changed. `PATCH_DATA` and a package's `Build`
 folders replace existing ids only; new ids are a package's new files, by
 key (`docs/modding.md`, "New files"), whose TOC entries are made the same
-way in the new files' TOC. The log names each override
-at boot and each time one is loaded. Textures are replaced or added by the
+way in the new files' TOC. The log gives a count per folder and per layer
+at boot (each override, and each load, with `--log_patch_loads`; a
+conflict between two packages always). Textures are replaced or added by the
 texture library instead ("Texture library" below).
 
-In the repo, `assets/PATCH_DATA/BUILD/TXR/BUILD/` holds `BUILD.xml`,
+In the repo, `assets/PATCH_DATA/BUILD/` (still `BUILD/TXR/BUILD/` until
+it's moved) holds `BUILD.xml`,
 `CARS/` (the car specs, `00000072.bin`, and car model and texture files,
 the cut cars' among them) and `UI/` (the generic UI redraws, named by
 `UI/UI.xml`). The Restored patch's text tables (22637-22653) and its
@@ -1095,6 +1105,15 @@ with examples, is in `src/launcher/table_dump.h`; in short:
   stray numbers code reads (a gravity, a speed scale), grouped by subsystem
   (`PhysicsConstants`), each at its own address; one
   `<Constant Name Address Value/>` each in the file.
+- SBX's own tables (`Source="engine"`, rows, no `<Build>`): data the
+  original never kept as a table (it builds it on its stack or tests it in
+  code), which SBX's native code now reads as one: the course tables
+  (`CourseRoutes`, `CourseRouteRules`, `StartPositions`, `CoursePlaces`;
+  [courses.md](courses.md), "The course tables"). Their stock values are in
+  SBX's code (`src/launcher/engine_tables.cpp`), so they're the same from
+  either disc; the dump writes their files like the others, and a missing
+  file reads as the stock rows. They aren't in the image: the engine lays
+  each one out in the content arena, its stock rows then any added rows.
 
 Text: `ascii` writes bytes outside 0x20-0x7E as `\xNN` (Shift-JIS text stays
 exact that way), `utf16` writes UTF-8 with `\uXXXX` for control characters; a
@@ -1538,10 +1557,10 @@ ADDON_DATA/ADDON.xml, the chosen <Language>'s TOCs   e.g. LANGUAGE/EN/EN.xml (it
                                                     files in LANGUAGE/EN/TEXTURES/)
 ADDON_DATA/ADDON.xml, the <Font>s' TOCs             menu headers as distance fields
                                                     (the language's script, then DEFAULT)
-PATCH_DATA/BUILD/TXR/BUILD/BUILD.xml and its TOCs   UI/UI.xml: the generic UI, raster
+PATCH_DATA/BUILD/BUILD.xml and its TOCs             UI/UI.xml: the generic UI, raster
                                                     redraws in UI/TEXTURES/, distance
                                                     fields in UI/SDF/
-PATCH_DATA/BUILD/TXR/BUILD_CRS/BUILD_CRS.xml and its TOCs
+PATCH_DATA/BUILD_CRS/BUILD_CRS.xml and its TOCs
 ```
 
 The repo's EN redraws (the 22591 logos and the 22604 meters) are in
@@ -2276,8 +2295,11 @@ is the one node file missing from this dump (its interior textures,
 
 - **Outside**: `CarModel::LoadExterior` (`sub_820D5B70`) loads set a
   when a mode value (the word at +8 of the object at car model +7256) is
-  0, set b when it's 1, then the decals. What the two modes are in game
-  (presumably garage and race) isn't traced.
+  0, set b when it's 1, then the decals. The mode is the car scene's
+  model set, from its set-up record: 0 for the front end's stands (the
+  garage and the dealers, `game/type67_modes.cpp`), 1 for a race
+  (`game/race_scene.cpp`) and the parking area (`game/location_screen.cpp`).
+  So set a is the garage's and set b the race's.
 - **Interior**: `CarInterior::Load` (`sub_820D7660`) loads six
   consecutive ids, the meters, roll cage, interior, gauges, seats and
   steering wheel (`CarInterior::LoadParts`): from node id + 217 (set a),
@@ -2492,7 +2514,8 @@ So the sets aren't three detail levels of one model. **a** is the full
 car (separate opening doors and bonnet, engine bay) and **b** a lighter
 outside model with the same bolt-on parts, merged doors, no engine bay, a
 cheaper interior and a shadow; the game picks one by its mode
-(presumably garage and race; inferred). **c** is the cockpit-view model:
+(the garage's and the race's: the car scene's model set, "Outside" above).
+**c** is the cockpit-view model:
 the front half of the body, the bonnet, mirrors, headlights and a
 detailed interior, with no rear end and no wheels.
 
@@ -2596,7 +2619,6 @@ game data root (`assets/achievements/`) is taken in and left in place.
 - Where the tuning shop gets each car's part option counts (lead: its
   set-up `sub_821DFF48` reads spec block bytes +68, +69, +120, +130 and
   the body kit count, then builds the pages).
-- The car modes (what sets a and b are used for), where the paint color
-  and the environment maps are bound, and the interior textures
-  (891 ...).
+- Where the paint color and the environment maps are bound, and the
+  interior textures (891 ...).
 - What's still unknown in the course files: `courses.md`, "Not known yet".

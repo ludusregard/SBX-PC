@@ -11,6 +11,7 @@
 #include "base/log.h"
 #include "base/settings.h"
 #include "base/text.h"
+#include "game/units.h"
 #include "guest.h"
 #include "hooks/toc_xml.h"
 #include "renderer/material_names.h"
@@ -155,6 +156,7 @@ constexpr uint32_t kAnyId = UINT32_MAX;
 struct HashLine {
   uint32_t id = kAnyId;
   size_t redraw = 0;
+  bool imperial = false;  // only while units = imperial
 };
 std::unordered_map<uint64_t, std::vector<HashLine>> g_by_hash;
 
@@ -162,11 +164,16 @@ std::unordered_map<uint64_t, std::vector<HashLine>> g_by_hash;
 struct IndexLine {
   size_t redraw = 0;
   uint32_t game_width = 0, game_height = 0;
+  bool imperial = false;
 };
 // (id, pack: 0 the file's first XPR2) -> texture number -> line.
 std::map<std::pair<uint32_t, uint32_t>, std::map<uint32_t, IndexLine>> g_by_id;
 // The ids ByHash lines are kept to.
 std::set<uint32_t> g_scoped_ids;
+// Append: (id, pack) -> (handle, redraw) in order; handle -> the number it got.
+std::map<std::pair<uint32_t, uint32_t>, std::vector<std::pair<size_t, size_t>>> g_appended;
+std::map<size_t, uint32_t> g_appended_index;
+size_t g_next_handle = 0;
 
 struct Listed {
   uint32_t index = 0;
@@ -176,6 +183,7 @@ struct Listed {
   // The XPR2's own size for a replaced texture, the line's for an added one.
   uint32_t game_width = 0, game_height = 0;
   bool added = false;
+  bool imperial = false;  // a replaced texture used only while units = imperial
 };
 
 // Keyed by the hash of its header bytes.
@@ -185,6 +193,17 @@ struct Pack {
   std::vector<Listed> textures;
 };
 std::unordered_map<uint64_t, Pack> g_packs;
+
+// Textures with an imperial redraw, by page: the entry drawn while units =
+// imperial and the one drawn while metric (none: the game's own). Swapped
+// when units changes.
+struct Swap {
+  renderer::replaced::Entry imperial;
+  std::optional<renderer::replaced::Entry> metric;
+};
+std::mutex g_swap_mutex;
+std::map<uint32_t, Swap> g_swaps;
+bool g_listening = false;
 
 // (page, redraw) pairs already logged.
 std::mutex g_logged_mutex;
@@ -257,7 +276,7 @@ std::pair<uint32_t, uint32_t> ParseSize(const std::string& text) {
 
 // Adds a TOC's ByHash and ById lines unless an earlier TOC has them.
 void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
-            const std::string& root_label, size_t& skipped) {
+            const std::string& root_label, bool imperial, size_t& skipped) {
   const std::filesystem::path dir = toc.parent_path();
   const std::string label = root_label + "/" + toc.lexically_relative(root).generic_string();
   const std::string text = toc_xml::Read(toc);
@@ -316,10 +335,11 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
         continue;
       }
       auto& list = g_by_hash[*hash];
-      if (std::any_of(list.begin(), list.end(), [&](const HashLine& h) { return h.id == id; })) {
+      if (std::any_of(list.begin(), list.end(),
+                      [&](const HashLine& h) { return h.id == id && h.imperial == imperial; })) {
         continue;  // an earlier table's (or line's) wins
       }
-      list.push_back({id, *r});
+      list.push_back({id, *r, imperial});
       if (id != kAnyId) {
         g_scoped_ids.insert(id);
       }
@@ -351,7 +371,7 @@ void AddToc(const std::filesystem::path& toc, const std::filesystem::path& root,
           continue;
         }
         const auto [w, h] = ParseSize(toc_xml::Attribute(line.head, "Size"));
-        if (g_by_id[{*id, *pack}].emplace(*index, IndexLine{*r, w, h}).second) {
+        if (g_by_id[{*id, *pack}].emplace(*index, IndexLine{*r, w, h, imperial}).second) {
           used++;
         }
       }
@@ -638,9 +658,11 @@ void NoteTextures(uint8_t* base, uint32_t object, uint32_t file) {
   }
 }
 
+// The entry for texture `index` drawn from redraw `r`, or nothing (logged).
 // `game_width/height`: the size the game texture must have (0: any).
-bool RegisterTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t index, size_t r,
-                     uint32_t game_width, uint32_t game_height, const std::string& how) {
+std::optional<renderer::replaced::Entry> MakeEntry(uint8_t* base, uint32_t object, uint32_t file,
+                                                   uint32_t index, size_t r, uint32_t game_width,
+                                                   uint32_t game_height, const std::string& how) {
   const Redraw& redraw = g_redraws[r];
   std::string name;
   uint32_t fetch[6];
@@ -651,12 +673,12 @@ bool RegisterTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t ind
     SBX_LOG_WARN("texture library: {}: texture {} isn't a 2D texture after XPR::Create; {} "
                  "not used",
                  how, index, redraw.label);
-    return false;
+    return std::nullopt;
   }
   if (game_width && (entry.width != game_width || entry.height != game_height)) {
     SBX_LOG_WARN("texture library: {}: {} is {}x{}, {}x{} when prepared; skipped", how, name,
                  entry.width, entry.height, game_width, game_height);
-    return false;
+    return std::nullopt;
   }
   // The header holds the data's virtual address: the GPU's page is the
   // physical one.
@@ -673,6 +695,13 @@ bool RegisterTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t ind
   entry.spread = redraw.spread;
   entry.glow_strength = redraw.glow_strength;
   entry.glow_radius = redraw.glow_radius;
+  return entry;
+}
+
+// Registers `entry` (from redraw `r`), logged once per page and redraw.
+void Use(renderer::replaced::Entry entry, size_t r, const std::string& how) {
+  const Redraw& redraw = g_redraws[r];
+  const std::string name = entry.name;
   const uint32_t page = entry.page, width = entry.width, height = entry.height;
   renderer::replaced::Register(std::move(entry));
   std::lock_guard lock(g_logged_mutex);
@@ -687,7 +716,75 @@ bool RegisterTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t ind
                     redraw.spread > 0.0f ? ", a distance field" : "",
                     same_shape ? "" : "; not the same shape, so it's stretched");
   }
+}
+
+bool RegisterTexture(uint8_t* base, uint32_t object, uint32_t file, uint32_t index, size_t r,
+                     uint32_t game_width, uint32_t game_height, const std::string& how) {
+  auto entry = MakeEntry(base, object, file, index, r, game_width, game_height, how);
+  if (!entry) {
+    return false;
+  }
+  Use(std::move(*entry), r, how);
   return true;
+}
+
+// A texture with an imperial redraw and the redraw used while metric, if
+// any: the one units picks now is registered, and both are kept for a swap.
+bool RegisterSwap(uint8_t* base, uint32_t object, uint32_t file, uint32_t index, size_t imperial_r,
+                  std::optional<size_t> metric_r, uint32_t game_width, uint32_t game_height,
+                  const std::string& how) {
+  auto imperial = MakeEntry(base, object, file, index, imperial_r, game_width, game_height, how);
+  if (!imperial) {
+    return false;
+  }
+  std::optional<renderer::replaced::Entry> metric;
+  if (metric_r) {
+    metric = MakeEntry(base, object, file, index, *metric_r, game_width, game_height, how);
+  }
+  const uint32_t page = imperial->page;
+  {
+    std::lock_guard lock(g_swap_mutex);
+    g_swaps[page] = Swap{*imperial, metric};
+  }
+  if (units::Imperial()) {
+    Use(std::move(*imperial), imperial_r, how + " (imperial)");
+  } else if (metric) {
+    Use(std::move(*metric), *metric_r, how);
+  } else {
+    renderer::replaced::Unregister({page});  // an imperial one left from before
+  }
+  return true;
+}
+
+// Units changed: each texture with an imperial redraw gets the redraw units
+// now picks (or the game's own), on screen from the next frame.
+void SwapUnits() {
+  const bool imperial = units::Imperial();
+  std::vector<renderer::replaced::Entry> use;
+  std::vector<uint32_t> pages, dropped;
+  {
+    std::lock_guard lock(g_swap_mutex);
+    for (const auto& [page, s] : g_swaps) {
+      pages.push_back(page);
+      if (imperial) {
+        use.push_back(s.imperial);
+      } else if (s.metric) {
+        use.push_back(*s.metric);
+      } else {
+        dropped.push_back(page);
+      }
+    }
+  }
+  if (pages.empty()) {
+    return;
+  }
+  for (renderer::replaced::Entry& e : use) {
+    renderer::replaced::Register(std::move(e));
+  }
+  renderer::replaced::Unregister(dropped);
+  renderer::replaced::MarkSwapped(pages);
+  SBX_LOG_INFO("texture library: units {}: {} unit pictures swapped", imperial ? "imperial" : "metric",
+               pages.size());
 }
 
 }  // namespace
@@ -775,10 +872,24 @@ void Scan(const std::vector<Source>& sources) {
   g_by_id.clear();
   g_scoped_ids.clear();
   g_packs.clear();
+  g_appended.clear();
+  g_appended_index.clear();
+  {
+    std::lock_guard lock(g_swap_mutex);
+    g_swaps.clear();
+  }
+  if (!g_listening) {
+    g_listening = true;
+    sbx::settings::AddChangeListener([](const sbx::SettingBase& setting) {
+      if (setting.name() == "units") {
+        SwapUnits();
+      }
+    });
+  }
   size_t skipped = 0;
   for (const Source& s : sources) {
     for (const std::filesystem::path& toc : s.tocs) {
-      AddToc(toc, s.root, s.label, skipped);
+      AddToc(toc, s.root, s.label, s.imperial, skipped);
     }
   }
   for (const Source& s : sources) {
@@ -803,9 +914,31 @@ void Scan(const std::vector<Source>& sources) {
                g_redraws.size(), fields, g_by_hash.size(), by_id, g_by_id.size(), skipped);
 }
 
+std::optional<size_t> Append(uint32_t id, uint32_t pack, const std::filesystem::path& file,
+                             const std::string& label) {
+  const std::optional<size_t> redraw = AddRedraw(file, label, false);
+  if (!redraw) {
+    return std::nullopt;
+  }
+  const size_t handle = g_next_handle++;
+  g_appended[{id, pack}].push_back({handle, *redraw});
+  return handle;
+}
+
+std::optional<uint32_t> AppendedIndex(size_t handle) {
+  const auto it = g_appended_index.find(handle);
+  if (it == g_appended_index.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
 std::vector<uint32_t> Ids() {
   std::set<uint32_t> ids(g_scoped_ids);
   for (const auto& [key, lines] : g_by_id) {
+    ids.insert(key.first);
+  }
+  for (const auto& [key, lines] : g_appended) {
     ids.insert(key.first);
   }
   return {ids.begin(), ids.end()};
@@ -823,6 +956,12 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
     if (it->first.second >= offsets.size()) {
       SBX_LOG_WARN("texture library: id {} ({}) has {} XPR2s; the lines for pack {} aren't used",
                    id, base_label, offsets.size(), it->first.second);
+    }
+  }
+  for (auto it = g_appended.lower_bound({id, 0}); it != g_appended.end() && it->first.first == id; ++it) {
+    if (it->first.second >= offsets.size()) {
+      SBX_LOG_WARN("texture library: id {} ({}) has {} XPR2s; {} textures added to pack {} aren't", id, base_label,
+                   offsets.size(), it->second.size(), it->first.second);
     }
   }
   for (uint32_t pack = 0; pack < offsets.size(); pack++) {
@@ -843,6 +982,7 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
         Listed t;
         t.index = index;
         t.redraw = line.redraw;
+        t.imperial = line.imperial && index < x.count;
         t.full_width = r.width;
         t.full_height = r.height;
         if (index >= x.count) {
@@ -862,6 +1002,22 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
         listed.push_back(std::move(t));
       }
     }
+    // Appended textures: after the pack's and the TOCs' added ones.
+    std::vector<std::pair<size_t, uint32_t>> appended;  // handle, number
+    if (auto lines = g_appended.find({id, pack}); lines != g_appended.end()) {
+      uint32_t next = added.empty() ? x.count : last + 1;
+      for (const auto& [handle, redraw] : lines->second) {
+        const Redraw& r = g_redraws[redraw];
+        Listed t;
+        t.index = next;
+        t.redraw = redraw;
+        t.full_width = r.width;
+        t.full_height = r.height;
+        added.emplace(next, t);
+        appended.push_back({handle, next});
+        last = next++;
+      }
+    }
     const size_t replaced_count = listed.size();
     if (!added.empty()) {
       const size_t wanted = last + 1 - x.count;
@@ -877,6 +1033,9 @@ std::vector<uint8_t> Prepare(uint32_t id, const std::vector<uint8_t>& base,
         ReadXpr(file, offset, x, error);
         for (Listed& t : made) {
           listed.push_back(std::move(t));
+        }
+        for (const auto& [handle, number] : appended) {
+          g_appended_index[handle] = number;
         }
         if (!repeated.empty()) {
           std::string numbers;
@@ -959,8 +1118,11 @@ uint32_t texture_library::CreateXpr(guest::Guest& g, game::XPR* xpr, uint32_t fi
   std::set<uint32_t> done;
   if (pack) {
     for (const Listed& t : pack->textures) {
-      if (RegisterTexture(base, object, file, t.index, t.redraw, t.game_width, t.game_height,
-                          pack->label + " texture " + std::to_string(t.index))) {
+      const std::string how = pack->label + " texture " + std::to_string(t.index);
+      if (t.imperial ? RegisterSwap(base, object, file, t.index, t.redraw, std::nullopt, t.game_width,
+                                    t.game_height, how)
+                     : RegisterTexture(base, object, file, t.index, t.redraw, t.game_width,
+                                       t.game_height, how)) {
         done.insert(t.index);
       }
     }
@@ -973,18 +1135,33 @@ uint32_t texture_library::CreateXpr(guest::Guest& g, game::XPR* xpr, uint32_t fi
     if (it == g_by_hash.end()) {
       continue;
     }
+    // A line kept to this pack's id before one for any id; an imperial line
+    // and the line used while metric are both kept (units picks, and swaps).
     const HashLine* line = nullptr;
+    const HashLine* imperial_line = nullptr;
+    auto better = [&](const HashLine* now, const HashLine& l) {
+      return !now || (pack && l.id == pack->id && now->id == kAnyId);
+    };
     for (const HashLine& l : it->second) {
-      if (pack && l.id == pack->id) {
-        line = &l;
-      } else if (l.id == kAnyId && !line) {
-        line = &l;
+      if (l.id != kAnyId && !(pack && l.id == pack->id)) {
+        continue;
+      }
+      const HashLine*& slot = l.imperial ? imperial_line : line;
+      if (better(slot, l)) {
+        slot = &l;
       }
     }
-    if (line) {
-      RegisterTexture(base, object, file, h.record, line->redraw, 0, 0,
-                      std::format("hash {:016X}{}", h.hash,
-                                  line->id == kAnyId ? "" : " in id " + std::to_string(line->id)));
+    const HashLine* named = imperial_line ? imperial_line : line;
+    if (!named) {
+      continue;
+    }
+    const std::string how =
+        std::format("hash {:016X}{}", h.hash, named->id == kAnyId ? "" : " in id " + std::to_string(named->id));
+    if (imperial_line) {
+      RegisterSwap(base, object, file, h.record, imperial_line->redraw,
+                   line ? std::optional<size_t>(line->redraw) : std::nullopt, 0, 0, how);
+    } else {
+      RegisterTexture(base, object, file, h.record, line->redraw, 0, 0, how);
     }
   }
   return created;

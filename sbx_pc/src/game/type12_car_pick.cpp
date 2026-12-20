@@ -4,6 +4,7 @@
 // state is a block of objects VirtualAlloc'd by its Create (type12_mode.h).
 
 #include "base/float_convert.h"
+#include "game/car_entry_lists.h"
 #include "game/car_registry.h"
 #include "game/car_screens.h"
 #include "game/menu.h"
@@ -52,6 +53,8 @@ constexpr uint32_t kListAsset = 22579;
 constexpr uint32_t kSheetAsset = 22588;
 constexpr int32_t kFadeInPasses = 5;    // [0x82001BE4]
 constexpr int32_t kFadeOutPasses = 15;  // [0x82001BE8]
+// Type12CarList's table (its count after it); entries past it in SBX's extension.
+constexpr uint32_t kPickListTable = 64;
 
 // The profile request's kind for the lobby (writable; read by another screen).
 constexpr uint32_t kRequestKind = 0x8280F1BC;
@@ -97,7 +100,7 @@ Type12CarPickData* Data() { return At<Type12CarPickData>(*At<u32_be>(kCarPickDat
 
 Type12CarList* PickedList() { return At<Type12CarList>(Data()->list); }
 Type12CarEntry* EntryAt(uint32_t index) {
-  return At<Type12CarEntry>(*Element<u32_be>(AddressOf(PickedList()->entries), index));
+  return At<Type12CarEntry>(car_entry_lists::Entry(AddressOf(PickedList()), kPickListTable, index));
 }
 // The car under the car cursor.
 Type12CarEntry* CursorEntry() { return EntryAt(uint32_t(int32_t(CarCursor()->row))); }
@@ -414,23 +417,13 @@ void BuildLists(Guest& g) {
   for (Type12CarList& list : data->lists) {
     list.count = 0;
   }
+  // Past the table's 64 entries, in SBX's extension (car_entry_lists.h).
   auto append = [](Type12CarList& list, uint32_t entry) {
-    const uint32_t n = list.count;
-    list.count = n + 1;
-    *Element<u32_be>(AddressOf(list.entries), n) = entry;
+    car_entry_lists::Append(AddressOf(&list), kPickListTable, entry);
   };
-  constexpr int32_t kCarIds = 72;     // The stock cars; addon cars after them.
-  constexpr uint32_t kListRoom = 64;  // Type12CarList's entries.
   ForEachCarId([&](int32_t id) {
     if (!CarUnlocked(save, id)) {
       return;
-    }
-    // Addon cars past a list's room are left out (logged once).
-    if (id >= kCarIds) {
-      const int8_t list = int8_t(CarSpecOf(uint32_t(id))->block2.uses_car0_parts);
-      if ((list == 0 || list == 1) && !CarListHasRoom("the online car pick", Data()->lists[list].count, kListRoom)) {
-        return;
-      }
     }
     const uint32_t address = AllocPages(g, sizeof(Type12CarEntry));
     renderer::Memcpy(g, address, AddressOf(CarSpecOf(uint32_t(id))), uint32_t(sizeof(CarSpec)));  // memcpy
@@ -1590,7 +1583,7 @@ void Leave(Guest& g, FrontEndScreen* screen, MessageDispatcher* dispatcher) {
       Type12CarList& list = Data()->lists[i];
       const uint32_t n = list.count - 1;
       list.count = n;
-      FreePages(g, *Element<u32_be>(AddressOf(list.entries), n));
+      FreePages(g, car_entry_lists::Entry(AddressOf(&list), kPickListTable, n));
     }
   }
   DeleteMovie(g, kListMovie);

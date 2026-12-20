@@ -35,4 +35,8 @@ uint32_t BeforeReplayWrite(guest::Guest& g, uint32_t data, uint32_t size, const 
 // car: the replay must not load (its inputs would play another car).
 bool AfterReplayRead(guest::Guest& g, uint32_t data, uint32_t size, uint32_t read, const char* path);
 
+// The garage was entered: the notice of what the last read parked (cars and
+// parts it couldn't put back), once per read.
+void RemindParked();
+
 }  // namespace hooks::car_sidecar

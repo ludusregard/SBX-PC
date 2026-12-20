@@ -8,13 +8,15 @@
 //     <After Id="other_mod"/>       loads before this one when it's enabled
 //     <Conflicts Id="z33_alt"/>     this one doesn't load while that one does
 //     <Build Path="BUILD"/>         archive files and texture redraws, laid out like
-//     <BuildCrs Path="BUILD_CRS"/>  PATCH_DATA/BUILD/TXR/BUILD and BUILD_CRS (master
+//     <BuildCrs Path="BUILD_CRS"/>  PATCH_DATA/BUILD and BUILD_CRS (master
 //                                   TOCs BUILD.xml and BUILD_CRS.xml)
 //     <Tables Path="TABLES"/>       table patches, <Table>.xml each (table_patch.h)
 //     <Asset Key="MYCAR.body" Path="CARS/MYCAR/body.bin"/>   a new file, by key
 //     <Assets Path="NEW"/>          every file in it a new file, its key the path in it
 //     <Strings Path="STRINGS"/>     new text by key, <language code>.xml each
 //     <Car Key="ECLI_GSX" Base="ECLI" Path="CARS/ECLI_GSX/CAR.xml"/>   an addon car (car_addons.h)
+//     <Parts Car="Z33" Path="CARS/Z33/PARTS.xml"/>   parts for a car (part_addons.h)
+//     <Wheels Path="WHEELS.xml"/>                    wheels for every car (part_addons.h, "Wheels")
 //   </Mod>
 //
 // New files and new text are named by key; the loader gives them ids
@@ -46,6 +48,7 @@
 #include "launcher/car_addons.h"
 #include "launcher/manifests.h"
 #include "launcher/overlay_files.h"
+#include "launcher/part_addons.h"
 #include "launcher/table_patch.h"
 
 #include <cstdint>
@@ -116,6 +119,9 @@ struct Package {
   std::vector<NewFile> new_files;      // by key
   std::vector<NewString> new_strings;  // by language, then as the files list them
   std::vector<cars::CarDef> cars;  // its addon cars, CAR.xml read
+  std::vector<parts::PartDef> parts;        // its addon parts, PARTS.xml read (levels assigned by the engine)
+  std::vector<parts::StockEdit> part_edits; // its stock part changes per car (<Stock>)
+  std::vector<parts::WheelBrandDef> wheel_brands;  // its addon wheel brands (WHEELS.xml <Brand>)
   bool enabled = false;  // the mod list enables it
   bool active = false;   // enabled, and it loads
   std::vector<std::string> errors;  // why it doesn't load

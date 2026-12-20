@@ -10,9 +10,11 @@
 // bytes of every table TABLES.xml marks Gameplay="true" (added rows too), the files served
 // for the gameplay archive ids (mods::GameplayArchiveId), from PATCH_DATA or a
 // package, and the new files marked gameplay (by key: Gameplay="true", or
-// under GAMEPLAY/ in an <Assets> folder). Logged at Archive::Init; the
-// leaderboards rank only while it equals the stock + PATCH_DATA baseline
-// (GameplayBaseline).
+// under GAMEPLAY/ in an <Assets> folder). A served file whose hash the shipped
+// baseline STOCK_HASHES.tsv expects (the disc's or SBX's fix,
+// launcher/loose_data.h), or an unchanged unpacked stock file in DATA, isn't
+// counted: it's what the packed archives give. Logged at Archive::Init; the
+// leaderboards rank only while it equals the baseline (GameplayBaseline).
 
 #pragma once
 
@@ -46,6 +48,11 @@ void PatchTables(const std::filesystem::path& assets, const std::vector<launcher
 void HashGameplayTables(const std::vector<launcher::TableSchema>& schema, const launcher::ImageMap& map,
                         const launcher::TableExtensionArea& extensions);
 void HashGameplayArchive(const std::filesystem::path& data_root, const std::vector<overlay::File>& files);
+
+// parked_parts.xml beside the mod list (launcher/part_addons.h).
+std::filesystem::path ParkedListFile();
+// forget_parked.xml beside it: the player's Forget (launcher/part_addons.h).
+std::filesystem::path ForgetListFile();
 
 // 0 until both halves are in.
 uint64_t GameplayFingerprint();

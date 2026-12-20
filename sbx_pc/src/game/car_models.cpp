@@ -18,6 +18,7 @@
 #include "game/memory.h"
 #include "game/model.h"
 #include "game/model_animation.h"
+#include "game/part_catalog.h"
 #include "game/scene.h"
 #include "game/scene_loads.h"
 #include "game/scene_models.h"
@@ -2587,7 +2588,11 @@ void WheelsPickSetA(Wheels* wheels) {
   for (int end = 0; end < 2; end++) {
     u32_be& part = wheels->loads.slots_976[end].unknown_0;
     u32_be& texture = wheels->loads.slots_1952[end].unknown_0;
-    if (numbers[end] != -1) {
+    uint32_t addon_a = 0, addon_b = 0, addon_texture = 0;
+    if (game::part_catalog::WheelFiles(numbers[end], addon_texture, addon_a, addon_b)) {
+      part = addon_a;  // an addon wheel's own files (game/part_catalog.h)
+      texture = addon_texture;
+    } else if (numbers[end] != -1) {
       part = numbers[end] * 3 + 695;
       texture = numbers[end] * 3 + 694;
     } else if (block <= 19) {
@@ -2619,7 +2624,11 @@ void WheelsPickSetB(Wheels* wheels) {
   for (int end = 0; end < 2; end++) {
     u32_be& part = wheels->loads.slots_976[end].unknown_0;
     u32_be& texture = wheels->loads.slots_1952[end].unknown_0;
-    if (numbers[end] != -1) {
+    uint32_t addon_a = 0, addon_b = 0, addon_texture = 0;
+    if (game::part_catalog::WheelFiles(numbers[end], addon_texture, addon_a, addon_b)) {
+      part = addon_b;
+      texture = addon_texture;
+    } else if (numbers[end] != -1) {
       part = (numbers[end] + 232) * 3;
       texture = numbers[end] * 3 + 694;
     } else if (block <= 19) {

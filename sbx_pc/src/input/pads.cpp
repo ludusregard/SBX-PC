@@ -20,8 +20,8 @@
 #include <vector>
 
 // The names the SDK's cvars had (old settings files keep working).
-SBX_SETTING_BOOL(guide_button, false, "Game", "Input", "Enable guide button pass-through");
-SBX_SETTING_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Game", "Input",
+SBX_SETTING_BOOL(guide_button, false, "Input", "Controller", "Enable guide button pass-through");
+SBX_SETTING_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input", "Controller",
                    "Path to SDL gamecontroller mappings file", sbx::kRestart);
 
 namespace input {

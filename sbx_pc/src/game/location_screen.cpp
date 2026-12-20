@@ -17,6 +17,7 @@
 #include "game/camera_modes.h"
 #include "game/car_spec.h"
 #include "game/course_scenery.h"
+#include "game/course_tables.h"
 #include "game/data_tables.h"
 #include "game/front_end_movies.h"
 #include "game/front_end_screens.h"
@@ -2869,7 +2870,6 @@ constexpr uint32_t kCardMovieFile = 22572;
 constexpr uint32_t kFadeInPasses = 0x82001BE4;  // Read-only word.
 // Each course's scenery: pool 0's asset and the course record (8 bytes by
 // course index; writable data).
-constexpr uint32_t kCourseScenery = 0x825F2E40;
 
 // A picture id added at the end of a set's load queue.
 void QueuePicture(LocationPictureQueue* queue, uint32_t id) {
@@ -3006,9 +3006,9 @@ void LoadScenery(Guest& g, StackFrame& frame) {
   config->mode = 0;
   config->last_view = 0;
   std::memset(config->unknown_8, 0, sizeof(config->unknown_8));
-  const u32_be* entry = Element<u32_be>(kCourseScenery, 2 * course);
-  config->pool0_asset.address = entry[0];
-  config->course.address = entry[1];
+  const CourseTableEntry& entry = courses::EntryOf(course);
+  config->pool0_asset.address = entry.header;
+  config->course.address = entry.record;
   config->has_pool0 = 0;
   config->has_pool1 = 0;
   ScenerySetup(g, At<SceneryManager>(Screen()->scenery), guest::AddressOf(config));

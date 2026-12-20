@@ -2,6 +2,7 @@
 
 #include "launcher/mods.h"
 
+#include "launcher/game_data.h"
 #include "launcher/hashing.h"
 #include "launcher/known_files.h"
 #include "launcher/paths.h"
@@ -136,6 +137,16 @@ void ReadTablePatches(Package& p, const TableContext& tables) {
     const std::string table = Utf8(file.stem());
     if (!tables.tables_folder.empty()) {
       xml::ReadFile(tables.tables_folder / file.filename(), base);
+    }
+    if (base.empty()) {
+      // An engine table not dumped yet: its stock rows.
+      for (const TableSchema& t : *tables.schema) {
+        std::vector<uint8_t> bytes;
+        std::string ignored;
+        if (t.engine && t.name == table && EngineTableBytes(t, bytes, ignored)) {
+          base = WriteTable(t, kImageBuild, 0, bytes);
+        }
+      }
     }
     if (!ReadTablePatch(*tables.schema, table, text, base, patch, p.errors)) {
       continue;
@@ -277,6 +288,20 @@ void ReadNewFiles(Package& p, const std::filesystem::path& addon_data) {
       add(line.key, file, line.gameplay);
     }
   }
+  // Addon parts' models: "PARTS/<car>/<part>/<A|B>" (part_addons.h).
+  for (const parts::PartDef& part : p.parts) {
+    for (const parts::ModelLine& m : part.models) {
+      const std::string key = part.kind == parts::Kind::kFrontWheel ? "WHEELS/" + part.key + "/" + m.set
+                                                                    : "PARTS/" + part.car + "/" + part.key + "/" + m.set;
+      if (by_key.count(key)) {
+        p.errors.push_back("part " + part.car + "/" + part.key + ": two set " + m.set + " models");
+      } else if (const std::filesystem::path file = overlay::FileIn(p.folder, m.path); file.empty()) {
+        p.errors.push_back("part " + part.car + "/" + part.key + ": no model file " + m.path + " in the package");
+      } else {
+        add(key, file, false);
+      }
+    }
+  }
   if (!p.assets_dir.empty()) {
     std::vector<std::filesystem::path> files;
     std::error_code ec;
@@ -371,6 +396,67 @@ void ReadCars(Package& p, const std::string& manifest_text) {
     }
     if (cars::ParseCarFile(text, car, p.errors)) {
       p.cars.push_back(std::move(car));
+    }
+  }
+}
+
+// The manifest's <Parts>, each file read (errors on the package).
+// A parts file's car is a stock car's label or one of this package's cars (an
+// addon car of another package: its parts load only when that car does).
+void ReadParts(Package& p, const std::string& manifest_text) {
+  std::vector<parts::PartsLine> lines;
+  parts::ParsePartsLines(manifest_text, lines, p.errors);
+  for (const parts::PartsLine& line : lines) {
+    const int32_t stock_id = cars::StockCarByLabel(line.car);
+    const bool own = std::any_of(p.cars.begin(), p.cars.end(), [&](const cars::CarDef& c) { return c.key == line.car; });
+    if (stock_id == cars::kNoCar && !own) {
+      p.notes.push_back("parts for " + line.car + ": not a stock car or this package's car; they load when that car does");
+    }
+    const std::filesystem::path file = overlay::Resolve(p.folder, line.path);
+    std::string text;
+    if (file.empty() || !xml::ReadFile(file, text)) {
+      p.errors.push_back("parts of " + line.car + ": can't read " + line.path);
+      continue;
+    }
+    std::vector<parts::PartDef> found;
+    parts::ParsePartsFile(text, line.car, found, p.part_edits, p.errors);
+    for (parts::PartDef& part : found) {
+      part.package = p.manifest.id;
+      if (parts::Info(part.kind).aero >= 0 && stock_id != cars::kNoCar && stock_id > 22) {
+        p.errors.push_back("part " + line.car + "/" + part.key + ": only road cars (ids 0-22) have aero parts");
+        continue;
+      }
+      p.parts.push_back(std::move(part));
+    }
+  }
+}
+
+// The manifest's <Wheels> files: every car's wheels (part_addons.h, "Wheels").
+void ReadWheels(Package& p, const std::string& manifest_text) {
+  for (const std::string& path : parts::WheelsLines(manifest_text)) {
+    const std::filesystem::path file = path.empty() ? std::filesystem::path() : overlay::Resolve(p.folder, path);
+    std::string text;
+    if (file.empty() || !xml::ReadFile(file, text)) {
+      p.errors.push_back("can't read the wheels file " + path);
+      continue;
+    }
+    std::vector<parts::PartDef> wheels;
+    std::vector<parts::WheelBrandDef> brands;
+    parts::ParseWheelsFile(text, wheels, brands, p.errors);
+    for (parts::PartDef& wheel : wheels) {
+      wheel.package = p.manifest.id;
+      p.parts.push_back(std::move(wheel));
+    }
+    for (parts::WheelBrandDef& brand : brands) {
+      brand.package = p.manifest.id;
+      if (!brand.logo_path.empty()) {
+        brand.logo_file = overlay::FileIn(p.folder, brand.logo_path);
+        if (brand.logo_file.empty()) {
+          p.errors.push_back("brand " + brand.key + ": no logo file " + brand.logo_path + " in the package");
+          continue;
+        }
+      }
+      p.wheel_brands.push_back(std::move(brand));
     }
   }
 }
@@ -636,9 +722,12 @@ std::vector<Package> FindPackages(const std::filesystem::path& addon_data) {
     p.assets_dir = ContentFolder(p, p.manifest.assets_folder, "Assets");
     p.strings_dir = ContentFolder(p, p.manifest.strings, "Strings");
     ReadCars(p, text);
+    ReadParts(p, text);
+    ReadWheels(p, text);
     if (p.manifest.build.empty() && p.manifest.build_crs.empty() && p.manifest.tables.empty() &&
-        p.manifest.assets.empty() && p.manifest.assets_folder.empty() && p.manifest.strings.empty() && p.cars.empty()) {
-      p.notes.push_back("its manifest names no content (Build, BuildCrs, Tables, Asset, Assets, Strings or Car)");
+        p.manifest.assets.empty() && p.manifest.assets_folder.empty() && p.manifest.strings.empty() && p.cars.empty() &&
+        p.parts.empty() && p.part_edits.empty()) {
+      p.notes.push_back("its manifest names no content (Build, BuildCrs, Tables, Asset, Assets, Strings, Car, Parts or Wheels)");
     }
     auto scan = [&](const std::filesystem::path& dir, const char* master, bool crs, overlay::FolderScan& out,
                     std::string& guest) {
@@ -705,6 +794,23 @@ ModSet Resolve(std::vector<Package> found, const std::vector<ListEntry>& list, c
   }
   for (Package& p : packages) {
     ReadTablePatches(p, tables);
+  }
+  // Basic checks only (John, 2026-12-12): what's plainly broken keeps the
+  // package off, with the reason. A wheel's addon brand no package in
+  // ADDON_DATA declares is broken; one only a package that's off declares
+  // just isn't loaded (the engine logs it).
+  std::set<std::string> brand_keys;
+  for (const Package& p : packages) {
+    for (const parts::WheelBrandDef& b : p.wheel_brands) {
+      brand_keys.insert(b.key);
+    }
+  }
+  for (Package& p : packages) {
+    for (const parts::PartDef& wheel : p.parts) {
+      if (!wheel.brand_key.empty() && !brand_keys.contains(wheel.brand_key)) {
+        p.errors.push_back("wheel " + wheel.key + ": no package declares the brand " + wheel.brand_key);
+      }
+    }
   }
 
   auto index_of = [&](const std::string& id) -> size_t {
@@ -890,6 +996,13 @@ std::vector<std::string> Report(const ModSet& set) {
     for (const cars::CarDef& car : p.cars) {
       lines.push_back("   car " + car.key + " (base " + car.base + ")");
     }
+    for (const parts::PartDef& part : p.parts) {
+      lines.push_back("   " + (part.kind == parts::Kind::kFrontWheel ? "wheel " + part.key : "part " + part.car + "/" + part.key) +
+                      " (" + parts::Info(part.kind).name + (part.gameplay ? ", gameplay)" : ", cosmetic)"));
+    }
+    if (!p.part_edits.empty()) {
+      lines.push_back("   " + std::to_string(p.part_edits.size()) + " stock part changes (in the gameplay fingerprint)");
+    }
     for (const std::string& n : p.notes) {
       lines.push_back("   " + n);
     }
@@ -899,8 +1012,8 @@ std::vector<std::string> Report(const ModSet& set) {
       continue;
     }
     if (p.enabled || !p.errors.empty()) {
-      lines.push_back(std::string(p.enabled ? "not loaded: " : "disabled: ") + p.manifest.name + " (" + p.manifest.id +
-                      ", ADDON_DATA/" + p.folder_name + ")");
+      lines.push_back(std::string(!p.errors.empty() ? "disabled (broken): " : "not loaded: ") + p.manifest.name +
+                      " (" + p.manifest.id + ", ADDON_DATA/" + p.folder_name + ")");
       for (const std::string& e : p.errors) {
         lines.push_back("   error: " + e);
       }

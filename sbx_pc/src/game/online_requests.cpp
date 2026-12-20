@@ -9,6 +9,7 @@
 
 #include "game/memory.h"
 #include "game/menu.h"
+#include "game/part_catalog.h"
 #include "game/system_events.h"
 #include "game/system_library.h"
 #include "game/files.h"
@@ -364,7 +365,8 @@ bool UploadGhost(Guest& g, OnlineMatch* match) {
   // An unranked run (an addon car, a cut car with unlock_cut_cars off, a
   // gameplay mod) uploads no ghost: the session goes on as after a failed upload.
   const launcher::cars::Ranked ranked = launcher::cars::RankedRun(
-      int32_t(uint32_t(match->car_id)), hooks::CutCars_Unlocked(), packages::GameplayBaseline());
+      int32_t(uint32_t(match->car_id)), hooks::CutCars_Unlocked(), packages::GameplayBaseline(),
+      game::part_catalog::SelectedCarHasGameplayPart());
   if (upload != 3 && ranked != launcher::cars::Ranked::kYes) {
     SBX_LOG_INFO("online: no ghost upload: {}", launcher::cars::RankedReason(ranked));
   } else if (upload != 3) {

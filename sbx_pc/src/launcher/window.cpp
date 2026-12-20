@@ -13,7 +13,9 @@
 #include "launcher/generated_launcher_icon.h"
 #include "launcher/identify.h"
 #include "launcher/install.h"
+#include "launcher/loose_data.h"
 #include "launcher/mods.h"
+#include "launcher/part_addons.h"
 #include "launcher/paths.h"
 #include "launcher/profiles.h"
 #include "launcher/settings_files.h"
@@ -89,6 +91,8 @@ struct App {
   std::filesystem::path root;
   std::vector<GameFolder> games;
   int selected = 0;
+  bool unpack_courses = false;  // Unpack takes the course archive too
+  bool keep_packed = false;  // the unpacked archives' .DAT kept (loose_data.h, RemovePacked)
   Shared shared;
   std::thread worker;
   std::string picked;  // a file or folder chosen in a dialog, taken on the UI thread
@@ -248,7 +252,7 @@ struct App {
     std::string error;
     const std::filesystem::path file = ModListFile(games[size_t(selected)]);
     if (!xml::WriteFile(file, mods::WriteModList(list), error)) {
-      shared.Log("Mod list not saved: " + error);
+      shared.Log(F("Mod list not saved: {}", error));
     }
     LoadMods(true);
   }
@@ -448,7 +452,8 @@ struct App {
     }
     const std::filesystem::path profile_folder = ProfileFolder();
     page.Open(*info, game.folder, PcSettingsFile(game),
-              profile_folder.empty() ? std::filesystem::path() : profile_folder / "sbx.toml");
+              profile_folder.empty() ? std::filesystem::path() : profile_folder / "sbx.toml",
+              game.folder / PathFromUtf8(game.game.content));
     page_key = key;
   }
 
@@ -484,7 +489,7 @@ struct App {
   }
 
   void InstallFrom(const std::filesystem::path& location, const std::filesystem::path& game) {
-    Run([this, location, game] {
+    Run([this, location, game, keep = keep_packed] {
       std::string error;
       shared.Log(F("Reading {}...", Utf8(location)));
       auto source = OpenSource(location, error);
@@ -503,7 +508,52 @@ struct App {
         return;
       }
       shared.Log(F("{} is set up.", identified.build->name));
+      // The main archive unpacked loose by default (John, 2026-12-12); only SBX's unpacks.
+      const std::filesystem::path assets = game / PathFromUtf8(InstallOptions{}.content);
+      loose::Packed packed;
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(game / PathFromUtf8(loose::kLayoutFile), ec) &&
+          loose::FindPacked(assets, false, packed, error)) {
+        UnpackWork(game, assets, false, keep);
+      }
     });
+  }
+
+  // On the worker: unpack, then (unless Keep packed archives) remove the
+  // unpacked archives' .DAT once their folder checks out.
+  void UnpackWork(const std::filesystem::path& folder, const std::filesystem::path& assets, bool courses, bool keep) {
+    std::vector<loose::LayoutEntry> layout;
+    std::string error;
+    loose::Report report;
+    shared.Log(L(courses ? "Unpacking the game data and the courses..." : "Unpacking the game data..."));
+    if (!loose::ReadLayout(folder / PathFromUtf8(loose::kLayoutFile), layout, error) ||
+        !loose::Unpack(assets, layout, {courses}, MakeProgress(), report, error)) {
+      shared.Log(F("Not unpacked: {}", error));
+      return;
+    }
+    shared.Log(courses ? F("Unpacked {} files ({} MB) into DATA/BUILD and DATA/BUILD_CRS.", report.files, report.bytes >> 20)
+                       : F("Unpacked {} files ({} MB) into DATA/BUILD.", report.files, report.bytes >> 20));
+    if (keep) {
+      for (const bool crs : {false, true}) {
+        std::error_code ec;  // an archive that's back is no longer removed
+        const std::filesystem::path dat = loose::RemovedDat(assets, crs);
+        if (!dat.empty() && std::filesystem::is_regular_file(dat, ec)) {
+          std::filesystem::remove(loose::LooseFolder(assets, crs) / PathFromUtf8(loose::kRemovedFile), ec);
+        }
+      }
+      return;
+    }
+    for (const bool crs : {false, true}) {
+      if (crs && !courses) {
+        continue;
+      }
+      if (!loose::RemovePacked(assets, crs, MakeProgress(), error)) {
+        shared.Log(F("Packed archive kept: {}", error));
+      } else {
+        shared.Log(L(crs ? "Removed the packed course archive: the unpacked files have it all."
+                         : "Removed the packed main archive: the unpacked files have it all."));
+      }
+    }
   }
 
   // `location`: the disc that supplies the shared files next, when needed.
@@ -550,6 +600,54 @@ struct App {
       }
       shared.Log(problems.empty() ? std::string(L("Every file checks out."))
                                   : F("{} file(s) need a repair: Set up again from the same disc.", problems.size()));
+      std::vector<loose::Problem> changed;
+      if (!loose::Verify(folder / PathFromUtf8(content), MakeProgress(), changed, error)) {
+        shared.Log(F("Unpacked files not checked: {}", error));
+        return;
+      }
+      for (const loose::Problem& p : changed) {
+        shared.Log("  DATA/" + std::string(p.crs ? "BUILD_CRS/" : "BUILD/") + p.file.path + ": " +
+                   L(p.kind == loose::Problem::kMissing ? "missing" : "changed"));
+      }
+      if (!changed.empty()) {
+        shared.Log(F("{} unpacked file(s) changed: Restore unpacks them again.", changed.size()));
+      }
+    });
+  }
+
+  // The game data as loose files (loose_data.h).
+  void UnpackData(const GameFolder& game, bool courses) {
+    const std::filesystem::path folder = game.folder;
+    const std::string content = game.game.content;
+    Run([this, folder, content, courses, keep = keep_packed] {
+      UnpackWork(folder, folder / PathFromUtf8(content), courses, keep);
+    });
+  }
+
+  // The changed unpacked files unpacked again from the packed archives.
+  void RestoreData(const GameFolder& game) {
+    const std::filesystem::path folder = game.folder;
+    const std::string content = game.game.content;
+    Run([this, folder, content] {
+      const std::filesystem::path assets = folder / PathFromUtf8(content);
+      std::vector<loose::Problem> changed;
+      std::string error;
+      if (!loose::Verify(assets, MakeProgress(), changed, error)) {
+        shared.Log(F("Not restored: {}", error));
+        return;
+      }
+      if (changed.empty()) {
+        shared.Log(L("The unpacked files check out."));
+        return;
+      }
+      if (!loose::Restore(assets, changed, MakeProgress(), error)) {
+        shared.Log(F("Not restored: {}", error));
+        if (error.find("was removed after the unpack") != std::string::npos) {
+          shared.Log(L("Set up again from the same disc: it puts the archive back, unpacks and removes it again."));
+        }
+        return;
+      }
+      shared.Log(F("Unpacked {} file(s) again.", changed.size()));
     });
   }
 
@@ -702,6 +800,17 @@ void DrawGame(App& app, SDL_Window* window, bool busy) {
     ImGui::SameLine();
     if (ImGui::Button(L("Verify"))) {
       app.VerifyGame(game);
+    }
+    if (ImGui::Button(L("Unpack data"))) {
+      app.UnpackData(game, app.unpack_courses);
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox(L("With the courses (3.3 GB)"), &app.unpack_courses);
+    ImGui::SameLine();
+    ImGui::Checkbox(L("Keep packed archives as backup"), &app.keep_packed);
+    ImGui::SameLine();
+    if (ImGui::Button(L("Restore unpacked"))) {
+      app.RestoreData(game);
     }
   }
   ImGui::EndDisabled();
@@ -1169,36 +1278,129 @@ void ProfileArea(App& app, SDL_Window* window, bool busy) {
   }
 }
 
+// What the game's last load couldn't put back from the sidecar saves (its
+// parked_parts.xml beside the mod list): parked, not deleted, until the
+// package is back, the car is changed or the player forgets it here (Forget:
+// forget_parked.xml, which the game applies to that save at its next load,
+// dropping the entry from the sidecar save only).
+void DrawParked(const mods::Paths& paths) {
+  static std::filesystem::file_time_type parked_time;
+  static std::vector<parts::ParkedPart> parked;
+  static std::filesystem::file_time_type forget_time;
+  static std::vector<parts::ParkedPart> forget;
+  static parts::ParkedPart asked;  // the entry the confirmation is for
+  static std::string error;
+  const std::filesystem::path folder = paths.list_file.parent_path();
+  const std::filesystem::path parked_file = folder / parts::kParkedFile;
+  const std::filesystem::path forget_file = folder / parts::kForgetFile;
+  auto reload = [](const std::filesystem::path& file, std::filesystem::file_time_type& seen,
+                   std::vector<parts::ParkedPart>& entries, bool (*read)(const std::string&, std::vector<parts::ParkedPart>&)) {
+    std::error_code ec;
+    const auto time = std::filesystem::last_write_time(file, ec);
+    if (ec) {
+      entries.clear();
+    } else if (time != seen) {
+      seen = time;
+      std::string text;
+      if (!xml::ReadFile(file, text) || !read(text, entries)) {
+        entries.clear();
+      }
+    }
+  };
+  reload(parked_file, parked_time, parked, parts::ReadParkedList);
+  reload(forget_file, forget_time, forget, parts::ReadForgetList);
+  auto write_forget = [&] {
+    if (!xml::WriteFile(forget_file, parts::WriteForgetList(forget), error)) {
+      return;
+    }
+    error.clear();
+    std::error_code ec;
+    forget_time = std::filesystem::last_write_time(forget_file, ec);
+  };
+  if (parked.empty()) {
+    return;
+  }
+  ImGui::Separator();
+  ImGui::TextColored(kWarning, L("Missing Mods Referenced By Save File: %zu"), parked.size());
+  ImGui::TextWrapped("%s", L("Kept in the save, not deleted. Enable or install the package again, change the car in the "
+                     "game, or Delete from Save to drop an entry from the save's addon file at the game's next load "
+                     "of that save (Undo until then; the save itself is never changed)."));
+  for (size_t i = 0; i < parked.size(); ++i) {
+    const parts::ParkedPart& p = parked[i];
+    const std::string what = p.kind == "car" ? std::string(L("the car")) : p.kind + " " + p.part;
+    ImGui::PushID(int(i));
+    const auto queued = std::find_if(forget.begin(), forget.end(),
+                                     [&](const parts::ParkedPart& f) { return parts::SameParked(f, p); });
+    if (queued != forget.end()) {
+      if (ImGui::SmallButton(L("Undo"))) {
+        forget.erase(queued);
+        write_forget();
+      }
+      ImGui::SameLine();
+      ImGui::TextDisabled(L("%s: %s: deleted from the save at its next load"), parts::ParkedWhere(p).c_str(),
+                          what.c_str());
+    } else {
+      if (ImGui::SmallButton(L("Delete from Save"))) {
+        asked = p;
+        ImGui::OpenPopup(T("Delete from Save"));
+      }
+      ImGui::SameLine();
+      ImGui::TextWrapped("%s: %s: %s", parts::ParkedWhere(p).c_str(), what.c_str(), p.why.c_str());
+    }
+    if (ImGui::BeginPopupModal(T("Delete from Save"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+      const std::string asked_what = asked.kind == "car" ? F("the car {}", asked.part) : asked.kind + " " + asked.part;
+      ImGui::Text(L("Delete %s (%s) from the save?"), asked_what.c_str(), parts::ParkedWhere(asked).c_str());
+      ImGui::TextWrapped("%s", L("The game drops it from the save's addon file at its next load of that save. Installing "
+                         "the package again won't bring it back. The save itself isn't changed."));
+      if (ImGui::Button(L("Delete from Save"))) {
+        forget.push_back(asked);
+        write_forget();
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button(L("Cancel"))) {
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::EndPopup();
+    }
+    ImGui::PopID();
+  }
+  if (!error.empty()) {
+    ImGui::TextColored(kWarning, L("Couldn't write %s: %s"), parts::kForgetFile, error.c_str());
+  }
+}
+
 // The mod packages in ADDON_DATA: enabled or not, their order, their state.
 void ModsTab(App& app, float log_height) {
   ImGui::BeginChild("mods", ImVec2(0, -log_height), ImGuiChildFlags_Borders);
   if (app.games.empty()) {
-    ImGui::TextWrapped("No game folders next to the launcher (a folder with a game.xml).");
+    ImGui::TextWrapped("%s", L("No game folders next to the launcher (a folder with a game.xml)."));
     ImGui::EndChild();
     return;
   }
   const GameFolder& game = app.games[size_t(app.selected)];
   const mods::Paths paths = ModPaths(game);
-  if (ImGui::Button("Rescan", ImVec2(100, 0))) {
+  if (ImGui::Button(L("Rescan"), Fit(L("Rescan"), 100))) {
     app.LoadMods(true);
   }
   ImGui::SameLine();
-  if (ImGui::Button("Open folder", ImVec2(100, 0))) {
+  if (ImGui::Button(L("Open folder"), Fit(L("Open folder"), 100))) {
     std::error_code ec;
     std::filesystem::create_directories(paths.addon_data, ec);
     OpenFolder(paths.addon_data);
   }
   ImGui::SameLine();
-  ImGui::TextDisabled("Later in the list wins. Changes apply the next time the game starts.");
+  ImGui::TextDisabled("%s", L("Later in the list wins. Changes apply the next time the game starts."));
   if (!app.mod_error.empty()) {
-    ImGui::TextColored(kWarning, "Mod list not read: %s", app.mod_error.c_str());
+    ImGui::TextColored(kWarning, L("Mod list not read: %s"), app.mod_error.c_str());
   }
   for (const std::string& w : app.mod_set.warnings) {
     ImGui::TextColored(kWarning, "%s", w.c_str());
   }
   std::vector<mods::Package>& packages = app.mod_set.packages;
   if (packages.empty()) {
-    ImGui::TextWrapped("No packages in %s. A package is a folder there with a MOD.xml.", Utf8(paths.addon_data).c_str());
+    ImGui::TextWrapped(L("No packages in %s. A package is a folder there with a MOD.xml."), Utf8(paths.addon_data).c_str());
+    DrawParked(paths);
     ImGui::EndChild();
     return;
   }
@@ -1212,11 +1414,11 @@ void ModsTab(App& app, float log_height) {
   }
   const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
   if (ImGui::BeginTable("packages", 5, flags, ImVec2(0, 220))) {
-    ImGui::TableSetupColumn("On", ImGuiTableColumnFlags_WidthFixed, 30);
-    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-    ImGui::TableSetupColumn("Version", ImGuiTableColumnFlags_WidthFixed, 80);
-    ImGui::TableSetupColumn("Author", ImGuiTableColumnFlags_WidthFixed, 140);
-    ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn(L("On"), ImGuiTableColumnFlags_WidthFixed, 30);
+    ImGui::TableSetupColumn(L("Name"), ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn(L("Version"), ImGuiTableColumnFlags_WidthFixed, 80);
+    ImGui::TableSetupColumn(L("Author"), ImGuiTableColumnFlags_WidthFixed, 140);
+    ImGui::TableSetupColumn(L("Status"), ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
     for (size_t i = 0; i < packages.size(); ++i) {
@@ -1244,17 +1446,16 @@ void ModsTab(App& app, float log_height) {
         conflicts += c.first == p.manifest.id || c.second == p.manifest.id;
       }
       if (!p.errors.empty()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), "%s", p.errors.front().c_str());
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), L("Disabled: %s"), p.errors.front().c_str());
       } else if (p.active) {
-        const std::string text = "loads " + std::to_string(place[i]) +
-                                 (conflicts ? ", " + std::to_string(conflicts) + " conflicts" : std::string());
+        const std::string text = conflicts ? F("loads {}, {} conflicts", place[i], conflicts) : F("loads {}", place[i]);
         if (conflicts) {
           ImGui::TextColored(kWarning, "%s", text.c_str());
         } else {
           ImGui::TextUnformatted(text.c_str());
         }
       } else {
-        ImGui::TextDisabled("off");
+        ImGui::TextDisabled("%s", L("off"));
       }
       ImGui::PopID();
     }
@@ -1263,7 +1464,7 @@ void ModsTab(App& app, float log_height) {
   const int selected = app.mod_selected;
   const bool has = selected >= 0 && selected < int(packages.size());
   ImGui::BeginDisabled(!has || selected == 0);
-  if (ImGui::Button("Up", ImVec2(100, 0))) {
+  if (ImGui::Button(L("Up"), Fit(L("Up"), 100))) {
     std::swap(list[size_t(selected)], list[size_t(selected) - 1]);
     app.mod_selected = selected - 1;
     changed = true;
@@ -1271,7 +1472,7 @@ void ModsTab(App& app, float log_height) {
   ImGui::EndDisabled();
   ImGui::SameLine();
   ImGui::BeginDisabled(!has || selected + 1 >= int(packages.size()));
-  if (ImGui::Button("Down", ImVec2(100, 0))) {
+  if (ImGui::Button(L("Down"), Fit(L("Down"), 100))) {
     std::swap(list[size_t(selected)], list[size_t(selected) + 1]);
     app.mod_selected = selected + 1;
     changed = true;
@@ -1281,23 +1482,24 @@ void ModsTab(App& app, float log_height) {
   if (has && !changed) {
     const mods::Package& p = packages[size_t(selected)];
     ImGui::SeparatorText(p.manifest.name.c_str());
-    ImGui::TextDisabled("%s, ADDON_DATA/%s", p.manifest.id.c_str(), p.folder_name.c_str());
+    ImGui::TextDisabled(L("%s, ADDON_DATA/%s"), p.manifest.id.c_str(), p.folder_name.c_str());
     if (!p.manifest.description.empty()) {
       ImGui::TextWrapped("%s", p.manifest.description.c_str());
     }
     for (const std::string& e : p.errors) {
-      ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), "Error: %s", e.c_str());
+      ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), L("Error: %s"), e.c_str());
     }
     for (const std::string& n : p.notes) {
       ImGui::TextWrapped("%s", n.c_str());
     }
     const std::vector<std::string> added = mods::NewContentLines(app.mod_set, app.mod_content, size_t(selected));
-    if (!added.empty() && ImGui::CollapsingHeader(("New files and text (" + std::to_string(added.size()) + ")").c_str())) {
+    if (!added.empty() && ImGui::CollapsingHeader((F("New files and text ({})", added.size()) + "###added").c_str())) {
       for (const std::string& line : added) {
         ImGui::TextWrapped("%s", line.c_str());
       }
     }
   }
+  DrawParked(paths);
   if (changed) {
     app.SaveMods(list);
   }

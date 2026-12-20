@@ -2,7 +2,9 @@
 // commands do the same work from a command line, and the tests run them.
 //
 //   sbx --identify <disc image or folder>
-//   sbx --install  <disc image or folder> [--game <folder>]
+//   sbx --install  <disc image or folder> [--game <folder>] [--no-unpack] [--keep-packed]
+//                                                   then the main archive unpacked loose
+//                                                   and its .DAT removed (loose_data.h)
 //   sbx --verify   [--game <folder>]
 //   sbx --repair   <disc image or folder> [--game <folder>]
 //   sbx --dump-tables [--game <folder>]             the tables again, no disc needed
@@ -21,6 +23,18 @@
 //                                                   for the tools: the loaded image
 //                                                   (<id>.flat) and its image map in
 //                                                   its own layout (<PREFIX>.image)
+//   sbx --unpack-data [--courses] [--keep-packed] [--game <folder>]
+//                                                   the game data as loose files in
+//                                                   DATA/BUILD (and DATA/BUILD_CRS),
+//                                                   loose_data.h; the unpacked archives'
+//                                                   .DAT removed unless --keep-packed
+//   sbx --restore-data [--game <folder>]            the changed loose files unpacked
+//                                                   again (--repair the archives first;
+//                                                   a removed .DAT: --repair puts it
+//                                                   back, restores, removes it again)
+//   sbx --write-stock-hashes <file> [--from <PATCH_DATA folder>] [--game <folder>]
+//                                                   for a release: the gameplay files'
+//                                                   expected hashes (STOCK_HASHES.tsv)
 //
 // The game folder defaults to SBX next to the launcher.
 
@@ -29,6 +43,7 @@
 #include "launcher/identify.h"
 #include "launcher/image_map.h"
 #include "launcher/install.h"
+#include "launcher/loose_data.h"
 #include "launcher/manifests.h"
 #include "launcher/mods.h"
 #include "launcher/paths.h"
@@ -216,6 +231,48 @@ int CmdInstall(const fs::path& location, const fs::path& game, const std::set<st
   return 0;
 }
 
+int CmdUnpackData(const fs::path& game, bool courses, bool keep_packed);
+
+// An install, then (unless --no-unpack) the main archive unpacked loose, as
+// the window's install does. Only SBX's archives unpack: another disc's
+// install skips it with a line.
+int CmdInstallAndUnpack(const fs::path& location, const fs::path& game, bool unpack, bool keep_packed) {
+  const int installed = CmdInstall(location, game, {});
+  if (installed != 0 || !unpack) {
+    return installed;
+  }
+  loose::Packed packed;
+  std::string error;
+  std::error_code ec;
+  if (!fs::is_regular_file(game / PathFromUtf8(loose::kLayoutFile), ec) ||
+      !loose::FindPacked(game / "ASSETS", false, packed, error)) {
+    std::printf("Not unpacked (%s).\n", error.empty() ? "no LOOSE_LAYOUT.tsv beside the game" : error.c_str());
+    return 0;
+  }
+  return CmdUnpackData(game, false, keep_packed);
+}
+
+// The unpacked files' check (loose_data.h); `problems` gets what changed.
+bool VerifyLoose(const fs::path& game, std::vector<loose::Problem>& problems) {
+  Progress progress;
+  progress.update = PrintProgress;
+  std::string error;
+  const bool ok = loose::Verify(game / "ASSETS", progress, problems, error);
+  if (!ok) {
+    std::fprintf(stderr, "\nerror: %s\n", error.c_str());
+    return false;
+  }
+  for (const loose::Problem& p : problems) {
+    std::printf("  %s: DATA/%s/%s\n",
+                p.kind == loose::Problem::kMissing ? "missing" : p.kind == loose::Problem::kSize ? "size" : "changed",
+                p.crs ? "BUILD_CRS" : "BUILD", p.file.path.c_str());
+  }
+  if (!problems.empty()) {
+    std::printf("%zu unpacked files changed: sbx --restore-data unpacks them again.\n", problems.size());
+  }
+  return true;
+}
+
 int CmdVerify(const fs::path& game, std::vector<Problem>* out = nullptr) {
   Progress progress;
   progress.update = PrintProgress;
@@ -225,6 +282,10 @@ int CmdVerify(const fs::path& game, std::vector<Problem>* out = nullptr) {
   std::printf("\n");
   if (!ok) {
     std::fprintf(stderr, "error: %s\n", error.c_str());
+    return 1;
+  }
+  std::vector<loose::Problem> loose_problems;
+  if (!out && !VerifyLoose(game, loose_problems)) {
     return 1;
   }
   for (const Problem& p : problems) {
@@ -243,7 +304,7 @@ int CmdVerify(const fs::path& game, std::vector<Problem>* out = nullptr) {
   if (!undumped.empty()) {
     std::printf("%zu tables not dumped yet: run sbx --dump-tables.\n", undumped.size());
   }
-  const bool clean = problems.empty() && undumped.empty();
+  const bool clean = problems.empty() && undumped.empty() && loose_problems.empty();
   if (out) {
     *out = std::move(problems);
     return 0;  // the caller decides
@@ -352,7 +413,33 @@ int CmdValidateMods(const fs::path& folder, const std::optional<fs::path>& list_
   return errors ? 1 : 0;
 }
 
-int CmdRepair(const fs::path& location, const fs::path& game) {
+int CmdRestoreData(const fs::path& game);
+
+// The archives removed after an unpack (loose_data.h) whose folder has
+// changed files: their content paths, for a repair to put them back first.
+std::set<std::string> RemovedArchivesToPutBack(const fs::path& game, std::vector<bool>& folders) {
+  std::set<std::string> out;
+  folders.assign(2, false);
+  std::vector<loose::Problem> problems;
+  Progress quiet;
+  std::string error;
+  if (!loose::Verify(game / "ASSETS", quiet, problems, error)) {
+    return out;
+  }
+  for (const loose::Problem& p : problems) {
+    const fs::path dat = loose::RemovedDat(game / "ASSETS", p.crs);
+    std::error_code ec;
+    if (!dat.empty() && !fs::is_regular_file(dat, ec)) {
+      for (const std::string& path : loose::RemovedPacked(game / "ASSETS", p.crs)) {
+        out.insert(path);
+      }
+      folders[p.crs ? 1 : 0] = true;
+    }
+  }
+  return out;
+}
+
+int CmdRepair(const fs::path& location, const fs::path& game, bool keep_packed) {
   // Tables a newer schema names are made from the installed image: no disc needed.
   if (!UndumpedTables(game).empty() && CmdDumpTables(game) != 0) {
     return 1;
@@ -361,8 +448,39 @@ int CmdRepair(const fs::path& location, const fs::path& game) {
   if (CmdVerify(game, &problems) != 0) {
     return 1;
   }
+  // A removed archive whose loose folder changed comes back from the disc for
+  // the restore, and goes again after it unless --keep-packed.
+  std::vector<bool> removed_folders;
+  const std::set<std::string> put_back = RemovedArchivesToPutBack(game, removed_folders);
+  if (!put_back.empty()) {
+    if (CmdInstall(location, game, put_back) != 0 || CmdRestoreData(game) != 0) {
+      return 1;
+    }
+    int result = 0;
+    for (const bool crs : {false, true}) {
+      if (!removed_folders[crs ? 1 : 0]) {
+        continue;
+      }
+      if (keep_packed) {
+        std::error_code ec;
+        fs::remove(loose::LooseFolder(game / "ASSETS", crs) / PathFromUtf8(loose::kRemovedFile), ec);
+        continue;
+      }
+      std::string error;
+      Progress progress;
+      progress.update = PrintProgress;
+      if (!loose::RemovePacked(game / "ASSETS", crs, progress, error)) {
+        std::fprintf(stderr, "\nerror: %s\n", error.c_str());
+        result = 1;
+      }
+    }
+    std::printf("\n");
+    if (result != 0 || problems.empty()) {
+      return result;
+    }
+  }
   if (problems.empty()) {
-    return 0;
+    return CmdRestoreData(game);  // the unpacked files, from the archives that check out
   }
   Identified identified;
   auto source = OpenAndIdentify(location, identified);
@@ -382,7 +500,8 @@ int CmdRepair(const fs::path& location, const fs::path& game) {
   if (only.empty()) {
     return 1;
   }
-  return CmdInstall(location, game, only);
+  const int installed = CmdInstall(location, game, only);
+  return installed != 0 ? installed : CmdRestoreData(game);
 }
 
 // `from`: the disc that supplies the shared files next, when `disc` supplies them now.
@@ -480,20 +599,109 @@ int CmdExpect(const fs::path& file, const fs::path& game) {
   return 0;
 }
 
+// The unpacked archives' .DAT removed (loose_data.h, RemovePacked).
+int RemovePackedArchives(const fs::path& game, bool courses) {
+  Progress progress;
+  progress.update = PrintProgress;
+  int result = 0;
+  for (const bool crs : {false, true}) {
+    if (crs && !courses) {
+      continue;
+    }
+    std::string error;
+    const bool ok = loose::RemovePacked(game / "ASSETS", crs, progress, error);
+    std::printf("\n");
+    if (!ok) {
+      std::fprintf(stderr, "error: %s\n", error.c_str());
+      result = 1;
+      continue;
+    }
+    std::printf("Removed the packed %s archive: DATA/%s has it all (--keep-packed keeps it).\n",
+                crs ? "course" : "main", crs ? "BUILD_CRS" : "BUILD");
+  }
+  return result;
+}
+
+int CmdUnpackData(const fs::path& game, bool courses, bool keep_packed) {
+  std::vector<loose::LayoutEntry> layout;
+  std::string error;
+  if (!loose::ReadLayout(game / PathFromUtf8(loose::kLayoutFile), layout, error)) {
+    std::fprintf(stderr, "error: %s\n", error.c_str());
+    return 1;
+  }
+  Progress progress;
+  progress.update = PrintProgress;
+  loose::Report report;
+  const bool ok = loose::Unpack(game / "ASSETS", layout, {courses}, progress, report, error);
+  std::printf("\n");
+  if (!ok) {
+    std::fprintf(stderr, "error: %s\n", error.c_str());
+    return 1;
+  }
+  std::printf("Unpacked %zu files (%llu MB) into DATA/BUILD%s; %zu ids have no data.\n", report.files,
+              static_cast<unsigned long long>(report.bytes >> 20), courses ? " and DATA/BUILD_CRS" : "", report.empty);
+  if (keep_packed) {
+    for (const bool crs : {false, true}) {
+      std::error_code ec;  // an archive that's back is no longer removed
+      const fs::path dat = loose::RemovedDat(game / "ASSETS", crs);
+      if (!dat.empty() && fs::is_regular_file(dat, ec)) {
+        fs::remove(loose::LooseFolder(game / "ASSETS", crs) / PathFromUtf8(loose::kRemovedFile), ec);
+      }
+    }
+    return 0;
+  }
+  return RemovePackedArchives(game, courses);
+}
+
+int CmdRestoreData(const fs::path& game) {
+  std::vector<loose::Problem> problems;
+  if (!VerifyLoose(game, problems)) {
+    return 1;
+  }
+  if (problems.empty()) {
+    std::printf("\nThe unpacked files check out.\n");
+    return 0;
+  }
+  Progress progress;
+  progress.update = PrintProgress;
+  std::string error;
+  const bool ok = loose::Restore(game / "ASSETS", problems, progress, error);
+  std::printf("\n");
+  if (!ok) {
+    std::fprintf(stderr, "error: %s\n", error.c_str());
+    return 1;
+  }
+  std::printf("Unpacked %zu files again.\n", problems.size());
+  return 0;
+}
+
+int CmdWriteStockHashes(const fs::path& file, const std::optional<fs::path>& patch_data, const fs::path& game) {
+  std::string error;
+  if (!loose::WriteStockHashes(game / "ASSETS", patch_data ? *patch_data : game / "PATCH_DATA", file, error)) {
+    std::fprintf(stderr, "error: %s\n", error.c_str());
+    return 1;
+  }
+  std::printf("Wrote %s\n", Display(file).c_str());
+  return 0;
+}
+
 int Usage() {
   std::fprintf(stderr,
                "usage:\n"
                "  sbx --identify <disc image or folder>\n"
-               "  sbx --install <disc image or folder> [--game <folder>]\n"
+               "  sbx --install <disc image or folder> [--game <folder>] [--no-unpack] [--keep-packed]\n"
                "  sbx --verify [--game <folder>]\n"
-               "  sbx --repair <disc image or folder> [--game <folder>]\n"
+               "  sbx --repair <disc image or folder> [--game <folder>] [--keep-packed]\n"
                "  sbx --dump-tables [--game <folder>]\n"
                "  sbx --diff-tables <edited folder> --out <folder> [--game <folder>]\n"
                "  sbx --validate-mods [--game <folder>] [--mod-list <file>] [--all]\n"
                "  sbx --uninstall <disc: sbx or itc> [--from <disc image or folder>] [--game <folder>]\n"
                "  sbx --write-expected <file> [--game <folder>]\n"
                "  sbx --expect <file> [--game <folder>]\n"
-               "  sbx --dump-image <disc image, folder or default.xex> --out <folder>\n");
+               "  sbx --dump-image <disc image, folder or default.xex> --out <folder>\n"
+               "  sbx --unpack-data [--courses] [--keep-packed] [--game <folder>]\n"
+               "  sbx --restore-data [--game <folder>]\n"
+               "  sbx --write-stock-hashes <file> [--from <PATCH_DATA folder>] [--game <folder>]\n");
   return 2;
 }
 
@@ -505,7 +713,7 @@ int Run(const std::vector<fs::path>& args) {
 #endif
   std::string command;
   std::optional<fs::path> operand, from, out, mod_list;
-  bool all = false;
+  bool all = false, courses = false, unpack = true, keep_packed = false;
   fs::path game = ExecutableFolder(args.empty() ? fs::path() : args[0]) / "SBX";
   for (size_t i = 1; i < args.size(); ++i) {
     const std::string arg = Utf8(args[i]);
@@ -519,9 +727,16 @@ int Run(const std::vector<fs::path>& args) {
       mod_list = args[++i];
     } else if (arg == "--all") {
       all = true;
+    } else if (arg == "--courses") {
+      courses = true;
+    } else if (arg == "--no-unpack") {
+      unpack = false;
+    } else if (arg == "--keep-packed") {
+      keep_packed = true;
     } else if (arg.starts_with("--") && command.empty()) {
       command = arg;
-      if (command != "--verify" && command != "--dump-tables" && command != "--validate-mods") {
+      if (command != "--verify" && command != "--dump-tables" && command != "--validate-mods" &&
+          command != "--unpack-data" && command != "--restore-data") {
         if (i + 1 >= args.size()) {
           return Usage();
         }
@@ -532,9 +747,9 @@ int Run(const std::vector<fs::path>& args) {
     }
   }
   if (command == "--identify") return CmdIdentify(*operand);
-  if (command == "--install") return CmdInstall(*operand, game, {});
+  if (command == "--install") return CmdInstallAndUnpack(*operand, game, unpack, keep_packed);
   if (command == "--verify") return CmdVerify(game);
-  if (command == "--repair") return CmdRepair(*operand, game);
+  if (command == "--repair") return CmdRepair(*operand, game, keep_packed);
   if (command == "--dump-tables") return CmdDumpTables(game);
   if (command == "--validate-mods") return CmdValidateMods(game, mod_list, all);
   if (command == "--uninstall") return CmdUninstall(Utf8(*operand), from, game);
@@ -542,6 +757,9 @@ int Run(const std::vector<fs::path>& args) {
   if (command == "--expect") return CmdExpect(*operand, game);
   if (command == "--dump-image" && out) return CmdDumpImage(*operand, *out);
   if (command == "--diff-tables" && out) return CmdDiffTables(*operand, *out, game);
+  if (command == "--unpack-data") return CmdUnpackData(game, courses, keep_packed);
+  if (command == "--restore-data") return CmdRestoreData(game);
+  if (command == "--write-stock-hashes") return CmdWriteStockHashes(*operand, from, game);
   return Usage();
 }
 

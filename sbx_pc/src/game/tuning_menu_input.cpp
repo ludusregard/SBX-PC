@@ -9,6 +9,7 @@
 #include "game/menu.h"
 #include "game/race_screens.h"
 #include "game/race_setup.h"
+#include "game/tuning_addons.h"
 #include "game/tuning_pages.h"
 #include "game/tuning_screen.h"
 #include "game/ui_movie_draw.h"
@@ -172,16 +173,24 @@ bool ItemAvailable(const TuningScreen* screen) {
 // The level pages on movie 2's level list: power items 1 to 3, power train
 // items 0 to 3 and the body's. Power item 0 and power train item 4 scroll it
 // (with more than eight levels); the tires have their own list.
+// A whole list past ten rows (addon parts) scrolls as power item 0's
+// (game/tuning_addons.h).
 bool UsesLevelList(const TuningScreen* screen) {
   const int32_t category = screen->category;
   const uint8_t item = screen->item;
-  return (category == 0 && item >= 1 && item <= 3) || (category == 1 && item <= 3) ||
-         category == 2;
+  return ((category == 0 && item >= 1 && item <= 3) || (category == 1 && item <= 3) || category == 2) &&
+         !tuning_addons::ScrollsLevels(screen);
 }
 
-bool ScrollsLevelList(const TuningScreen* screen) {
+bool ScrollsLevelList(const TuningScreen* screen) { return tuning_addons::ScrollsLevels(screen); }
+
+// The level's row on screen for its row animations: the level, or in a
+// scrolled whole list (addon parts) the window's row.
+int32_t ShownLevelRow(const TuningScreen* screen) {
   const int32_t category = screen->category;
-  return (category == 0 && screen->item == 0) || (category == 1 && screen->item == 4);
+  const bool original_scroll = (category == 0 && screen->item == 0) || (category == 1 && screen->item == 4);
+  return tuning_addons::ScrollsLevels(screen) && !original_scroll ? int32_t(screen->unknown_25100)
+                                                                   : int32_t(screen->level);
 }
 
 // A step on a list whose rows can be unavailable (IsItemAvailable on the row):
@@ -224,13 +233,27 @@ void StepAvailableRows(Guest& g, UiMovie* movie, const TuningScreen* screen,
 
 // A step on the scrolling level list (more than eight levels, seven rows):
 // unknown_25100 is the row on screen, unknown_25104 the row before the step.
+// Aero's type list past ten rows (addon parts) steps the same way with
+// type_list_row and previous_type_list_row (StepScrolledTypes).
+void StepScrolledRows(Guest& g, UiMovie* movie, const TuningScreen* screen, int32_t count, int32_t before,
+                      int32_t row, int32_t pick, bool down);
+
 void StepScrolledLevels(Guest& g, UiMovie* movie, const TuningScreen* screen, bool down) {
+  StepScrolledRows(g, movie, screen, screen->level_count, int32_t(screen->unknown_25104),
+                   int32_t(screen->unknown_25100), screen->level, down);
+}
+
+void StepScrolledTypes(Guest& g, UiMovie* movie, const TuningScreen* screen, bool down) {
+  StepScrolledRows(g, movie, screen, screen->type_count, int32_t(uint32_t(screen->previous_type_list_row)),
+                   int32_t(uint32_t(screen->type_list_row)), screen->type, down);
+}
+
+void StepScrolledRows(Guest& g, UiMovie* movie, const TuningScreen* screen, int32_t count, int32_t before,
+                      int32_t row, int32_t pick, bool down) {
   const NamedRowList& list = kLevelRows;
-  if (screen->level_count <= 8) {
+  if (count <= 8) {
     return;
   }
-  const int32_t before = int32_t(screen->unknown_25104);
-  const int32_t row = int32_t(screen->unknown_25100);
   if (down ? (before == 0 && row == 7) : (before == 7 && row == 0)) {
     UiMovieFinishNamed(g, movie, list.up_arrow);
     UiMovieFinishNamed(g, movie, list.up_arrow + 1);
@@ -243,7 +266,7 @@ void StepScrolledLevels(Guest& g, UiMovie* movie, const TuningScreen* screen, bo
       ReplayNamed(g, movie, down ? list.up_arrow + 1 : list.up_arrow);
     }
   }
-  if (IsItemAvailable(screen, screen->level) != 0) {
+  if (IsItemAvailable(screen, pick) != 0) {
     StepNamedRows(g, movie, list.cursor + before, list.cursor + row);
     StepNamedRows(g, movie, list.labels + before, list.labels + row);
     return;
@@ -346,6 +369,8 @@ void MoveType(Guest& g, TuningScreen* screen) {
     const bool wrapped = menu->wrapped != 0;
     if (list == TypeList::kPower) {
       StepRowList(g, movie, kTypeRows, type, count, down, wrapped, false);
+    } else if (list == TypeList::kLabeled && tuning_addons::ScrollsTypes(screen)) {
+      StepScrolledTypes(g, movie, screen, down);  // aero types past ten rows (addon parts)
     } else if (list == TypeList::kLabeled) {
       StepAvailableRows(g, movie, screen, kLevelRows, type, count, down, true, false);
     } else if (list == TypeList::kPlain) {
@@ -387,9 +412,10 @@ void MoveType(Guest& g, TuningScreen* screen) {
     if (list == TypeList::kPower) {
       StopRowList(g, movie, kTypeRows);
       const int32_t level = screen->level;
-      ReplayNamed(g, movie, level + 515);
-      ReplayNamed(g, movie, level + 466);
-      ReplayNamed(g, movie, GetCurrentChoice(screen) == level ? level + 476 : 486);
+      const int32_t row = ShownLevelRow(screen);
+      ReplayNamed(g, movie, row + 515);
+      ReplayNamed(g, movie, row + 466);
+      ReplayNamed(g, movie, GetCurrentChoice(screen) == level ? row + 476 : 486);
       PlayNamedOnce(g, movie, 990);
     } else if (category == kAero) {
       StopRowList(g, movie, kLevelRows);
@@ -443,11 +469,12 @@ void MoveOptionRow(Guest& g, TuningScreen* screen) {
     // Power train item 3's choices are its levels'; the others' their types'.
     const bool aero = list == &kTireLevelRows;
     const int32_t pick = list == &kChoiceRows ? screen->level : screen->type;
-    ReplayNamed(g, movie, pick + 515);
-    ReplayNamed(g, movie, pick + 466);
+    const int32_t row = list == &kChoiceRows ? ShownLevelRow(screen) : pick;  // its row on screen
+    ReplayNamed(g, movie, row + 515);
+    ReplayNamed(g, movie, row + 466);
     // Aero item 4's fitted type (unknown_36368), or the item's current choice.
     const int32_t fitted = aero ? int32_t(screen->parts.unknown_36368) : GetCurrentChoice(screen);
-    ReplayNamed(g, movie, fitted == pick ? pick + 476 : 486);
+    ReplayNamed(g, movie, fitted == pick ? row + 476 : 486);
     PlayNamedOnce(g, movie, list == &kChoiceRows ? 992 : aero ? 996 : 1000);
   }
 }
@@ -541,9 +568,10 @@ void MoveLevel(Guest& g, TuningScreen* screen) {
     } else {
       return;
     }
-    ReplayNamed(g, movie, first + level);
-    ReplayNamed(g, movie, second + level);
-    PlayNamedOnce(g, movie, GetCurrentChoice(screen) == level ? fitted + level : not_fitted);
+    const int32_t row = ShownLevelRow(screen);
+    ReplayNamed(g, movie, first + row);
+    ReplayNamed(g, movie, second + row);
+    PlayNamedOnce(g, movie, GetCurrentChoice(screen) == level ? fitted + row : not_fitted);
   } else if (Pressed(g, mapper, kBack)) {
     StopLevelList(g, movie, screen);
     if (screen->level_count > 8) {
@@ -830,6 +858,7 @@ void StoreOwnedParts(TuningScreen* screen) {
       SetPartOwned(screen->save->unknown_104612, 189 + uint32_t(wheel));
     }
   }
+  tuning_addons::StoreWheelsOwned(screen);  // addon wheels: owned in the sidecar save
   StoreOwnedRow(car, t.exterior_1.owned, 389, 2);
   StoreOwnedRow(car, t.exterior_3.owned, 391, 4);
   StoreOwnedRow(screen->save->unknown_104612, t.interior_0_owned, 395, 5);

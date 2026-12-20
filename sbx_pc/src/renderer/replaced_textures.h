@@ -61,6 +61,13 @@ uint64_t HashGuest(uint8_t* base, uint32_t page, uint32_t size);
 
 // Any thread. Replaces what was registered at its page.
 void Register(Entry entry);
+// Any thread. Drops what was registered at these pages.
+void Unregister(const std::vector<uint32_t>& pages);
+// Any thread. Pages whose redraw was swapped (units changed): textures made
+// at them or drawn from their entries are made again, redraws included.
+void MarkSwapped(const std::vector<uint32_t>& pages);
+// Render thread. The pages marked swapped since the last call.
+std::vector<uint32_t> TakeSwapped();
 
 // The nearest registered entry of the fetch constant's format and size
 // whose data hash matches guest memory. Null with mods off.

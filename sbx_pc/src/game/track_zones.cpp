@@ -1,12 +1,16 @@
 // Track zones.
 //
 // The game hardcodes each zone's ranges in its own set-up function; here they're
-// one table (kZoneRanges, checked against the image) added by SetUpZone.
+// one of SBX's tables (TrackZoneRanges; stock rows in launcher/engine_tables.cpp,
+// checked against the image) added by SetUpZone.
 
 #include "game/track_zones.h"
+#include "base/log.h"
 #include "base/settings.h"
+#include "game/course_tables.h"
 #include "game/memory.h"
 #include "game/race_setup.h"
+#include "game/table_refs.h"
 #include "game/vehicle.h"
 #include "game/vehicle_accessors.h"
 #include "renderer/buffers.h"
@@ -300,147 +304,10 @@ constexpr ZoneSetUp kZoneSetUps[TrackZones::kZones] = {
     {0x8228BA88, 1216},  // 69
 };
 
-struct ZoneRange {
-  static constexpr int16_t kNoFork = -1;
-  struct End {
-    int16_t section;
-    int16_t slice;
-    RoutePoint Point() const { return RoutePoint{section, slice}; }
-  };
-
-  uint8_t zone;
-  End start;
-  End end;
-  int16_t fork = kNoFork;
-};
-
-// Every zone's ranges in its set-up's order (RouteRange::Init's ends,
-// RouteRange::AddBranch's section).
-constexpr ZoneRange kZoneRanges[] = {
-    {0, {248, 0}, {248, 43}},
-    {1, {186, 113}, {183, 25}},
-    {2, {287, 4}, {288, 23}},
-    {3, {288, 24}, {289, 24}},
-    {4, {224, 112}, {178, 31}},
-    {5, {119, 43}, {125, 21}},
-    {6, {115, 52}, {116, 23}},
-    {7, {95, 10}, {97, 17}},
-    {8, {139, 10}, {139, 51}},
-    {9, {109, 40}, {91, 41}},
-    {10, {6, 12}, {6, 53}},
-    {11, {9, 69}, {9, 108}},
-    {12, {2, 17}, {2, 25}},
-    {13, {270, 52}, {272, 21}},
-    {14, {206, 1}, {207, 17}},
-    {15, {25, 9}, {26, 15}},
-    {16, {265, 5}, {265, 45}},
-    {17, {199, 1}, {200, 25}},
-    {18, {260, 40}, {261, 23}},
-    {19, {203, 127}, {171, 17}},
-    {20, {46, 17}, {47, 17}},
-    {21, {252, 94}, {253, 17}},
-    {22, {194, 22}, {174, 17}},
-    {23, {76, 89}, {83, 19}},
-    {24, {30, 683}, {29, 19}},
-    {25, {56, 210}, {57, 25}},
-    {26, {276, 81}, {277, 23}},
-    {27, {219, 77}, {220, 19}},
-    {28, {140, 19}, {142, 9}},
-    {29, {14, 99}, {16, 0}},
-    {30, {33, 5}, {35, 13}},
-    {31, {72, 104}, {73, 11}},
-    {32, {246, 39}, {246, 87}},
-    {32, {181, 88}, {182, 14}},
-    {33, {246, 88}, {247, 26}},
-    {33, {181, 25}, {181, 87}},
-    {34, {248, 0}, {249, 68}},
-    {34, {186, 113}, {185, 25}},
-    {35, {249, 69}, {250, 53}},
-    {36, {251, 14}, {251, 93}},
-    {36, {186, 40}, {186, 80}},
-    {37, {252, 94}, {256, 15}},
-    {37, {252, 94}, {242, 25}, 239},
-    {37, {194, 22}, {191, 20}, 188},
-    {37, {194, 22}, {177, 25}, 174},
-    {37, {76, 89}, {82, 28}, 79},
-    {37, {76, 89}, {257, 0}, 83},
-    {38, {258, 1}, {258, 155}},
-    {38, {193, 55}, {194, 21}},
-    {39, {260, 40}, {263, 17}, 261},
-    {39, {260, 40}, {237, 15}, 235},
-    {39, {203, 127}, {197, 25}, 195},
-    {39, {203, 127}, {173, 14}, 171},
-    {39, {46, 17}, {49, 26}, 47},
-    {39, {46, 17}, {52, 15}, 50},
-    {40, {264, 45}, {264, 120}},
-    {40, {202, 5}, {203, 77}},
-    {41, {265, 5}, {267, 17}},
-    {41, {199, 1}, {202, 6}},
-    {42, {269, 74}, {269, 236}},
-    {42, {204, 119}, {205, 21}},
-    {43, {270, 52}, {274, 31}},
-    {43, {270, 52}, {234, 9}, 232},
-    {43, {206, 1}, {209, 20}, 207},
-    {43, {206, 1}, {1, 2}, 168},
-    {43, {25, 9}, {24, 22}, 22},
-    {43, {25, 9}, {28, 30}, 26},
-    {44, {276, 81}, {277, 23}},
-    {44, {210, 0}, {210, 131}},
-    {45, {278, 80}, {279, 21}},
-    {45, {215, 5}, {217, 18}},
-    {46, {223, 41}, {212, 3}},
-    {47, {280, 15}, {280, 55}},
-    {47, {281, 15}, {281, 55}},
-    {47, {221, 51}, {223, 40}},
-    {47, {222, 51}, {223, 40}},
-    {48, {282, 0}, {285, 11}},
-    {48, {283, 0}, {285, 11}},
-    {48, {219, 77}, {221, 50}},
-    {48, {219, 77}, {222, 50}},
-    {49, {286, 0}, {286, 50}},
-    {49, {219, 24}, {219, 55}},
-    {50, {287, 4}, {290, 7}, 288},
-    {50, {287, 4}, {245, 9}, 243},
-    {50, {225, 17}, {227, 13}},
-    {50, {178, 17}, {180, 9}},
-    {50, {119, 43}, {124, 14}, 122},
-    {50, {119, 43}, {127, 28}, 125},
-    {51, {290, 8}, {291, 14}},
-    {51, {224, 112}, {94, 25}, 243},
-    {52, {291, 15}, {291, 80}},
-    {52, {224, 75}, {224, 110}},
-    {53, {115, 52}, {119, 3}, 113},
-    {53, {95, 10}, {103, 17}, 96},
-    {53, {95, 10}, {103, 17}, 97},
-    {54, {115, 20}, {115, 51}},
-    {55, {0, 0}, {0, 0}},
-    {56, {113, 37}, {114, 97}},
-    {56, {105, 145}, {106, 36}},
-    {57, {112, 232}, {113, 36}},
-    {57, {107, 10}, {107, 78}},
-    {58, {107, 288}, {107, 348}},
-    {59, {111, 112}, {111, 257}},
-    {60, {139, 10}, {146, 12}, 142},
-    {60, {109, 40}, {93, 13}, 91},
-    {61, {151, 1}, {152, 45}},
-    {61, {161, 55}, {161, 149}},
-    {62, {6, 12}, {8, 69}},
-    {62, {9, 69}, {11, 16}},
-    {63, {5, 20}, {5, 90}},
-    {63, {12, 80}, {13, 70}},
-    {64, {17, 27}, {19, 13}},
-    {65, {30, 205}, {30, 292}},
-    {65, {45, 374}, {45, 504}},
-    {66, {30, 683}, {34, 20}, 31},
-    {66, {38, 0}, {44, 35}},
-    {67, {55, 258}, {55, 476}},
-    {67, {75, 271}, {75, 379}},
-    {68, {56, 75}, {56, 181}},
-    {68, {72, 104}, {74, 20}, 73},
-    {69, {56, 210}, {58, 35}, 57},
-    {69, {67, 56}, {72, 10}, 69},
-    {69, {67, 56}, {72, 10}, 70},
-};
+// Every zone's ranges are TrackZoneRanges' rows (game/course_tables.h), in
+// each zone's set-up order: RouteRange::Init's ends, RouteRange::AddBranch's
+// section. A zone keeps at most 16 (its list's room).
+constexpr uint32_t kMostRanges = 16;
 
 const ZoneSetUp* FindSetUp(uint32_t function) {
   for (const ZoneSetUp& setup : kZoneSetUps) {
@@ -458,12 +325,19 @@ void SetUpZone(Guest& g, Zone* zone, const ZoneSetUp& setup, uint32_t index, uin
   ResetZone(zone, index, vehicle);
   guest::StackFrame frame(g.ctx, setup.frame_bytes);
   RouteRange* work = At<RouteRange>(frame.Local(96));
-  for (const ZoneRange& range : kZoneRanges) {
+  const uint32_t rows = game::tables::kTrackZoneRanges.Count();
+  for (uint32_t i = 0; i < rows; i++) {
+    const game::TrackZoneRangeRow& range = game::tables::kTrackZoneRanges[i];
     if (range.zone != number) {
       continue;
     }
-    RouteRangeInit(work, range.start.Point(), range.end.Point());
-    if (range.fork != ZoneRange::kNoFork) {
+    if (uint32_t(int32_t(zone->ranges.count)) >= kMostRanges) {
+      SBX_LOG_WARN("track zones: zone {} has more than {} ranges (TrackZoneRanges); the rest aren't used", number,
+                   kMostRanges);
+      break;
+    }
+    RouteRangeInit(work, range.start, range.end);
+    if (range.fork >= 0) {
       RouteRangeAddBranch(work, range.fork);
     }
     InsertRange(g, &zone->ranges, work, uint32_t(int32_t(zone->ranges.count)));

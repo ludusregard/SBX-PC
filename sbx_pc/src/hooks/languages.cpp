@@ -6,6 +6,7 @@
 #include "base/log.h"
 #include "base/settings.h"
 #include "base/system_language.h"
+#include "game/units.h"
 #include "hooks/toc_xml.h"
 
 #include <algorithm>
@@ -254,6 +255,9 @@ void Apply(const std::filesystem::path& data_root, std::vector<overlay::File>& f
     std::lock_guard lock(g_mutex);
     g_active = chosen.code;
   }
+  const std::filesystem::path addon =
+      toc_xml::Resolve(sbx::launch::LayerParent(data_root, "ADDON_DATA"), "ADDON_DATA");
+  units::SetLanguage(addon, chosen.code);
 
   std::set<uint32_t> all_ids = language_ids;
   all_ids.insert(font_ids.begin(), font_ids.end());
@@ -262,7 +266,7 @@ void Apply(const std::filesystem::path& data_root, std::vector<overlay::File>& f
                                if (!all_ids.count(f.id)) {
                                  return false;
                                }
-                               if (f.source == "PATCH_DATA") {
+                               if (f.source == "PATCH_DATA" || f.source == "DATA") {
                                  SBX_LOG_INFO_IF(log_patch_loads,
                                                  "languages: id {}: {} ignored (a language id; the language "
                                                  "folders serve it)",
@@ -324,7 +328,12 @@ void Apply(const std::filesystem::path& data_root, std::vector<overlay::File>& f
                "the rest from the disc",
                chosen.code, chosen.name, chosen.script, text_count, font_count, all_ids.size());
 
-  // Texture library sources: the language's TOCs, then the font scripts'.
+  // Texture library sources: the language's unit pictures (used while
+  // units = imperial; docs/modding.md); the language's TOCs; then the font scripts'.
+  if (const std::filesystem::path imperial = units::ImperialTextures(addon, chosen.code); !imperial.empty()) {
+    redraws.push_back({imperial.parent_path(), "ADDON_DATA/LANGUAGE/" + Upper(chosen.code) + "/UNITS/IMPERIAL",
+                       toc_xml::Tree(addon, imperial, "ADDON_DATA"), true});
+  }
   for (const AddonLanguage& l : addon_languages) {
     if (l.info.code == chosen.code && !l.folder.tocs.empty()) {
       redraws.push_back({l.folder.dir, l.folder.label, l.folder.tocs});

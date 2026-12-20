@@ -6,6 +6,7 @@
 #include "game/car_makers.h"
 #include "game/car_registry.h"
 #include "game/car_models.h"
+#include "game/course_tables.h"
 #include "game/material_passes.h"
 #include "game/model.h"
 #include "game/race_camera.h"
@@ -107,6 +108,17 @@ const TableRef<BodyKitEntry> kBodyKits{"BodyKits", 0x82009318, 36};
 const TableRef<AeroSetEntry> kAeroSets{"AeroSets", 0x82009990, 36};
 const TableRef<CarOpenings> kCarOpenings{"CarOpenings", 0x82625DF0, 18};
 const TableRef<CarSoundIds> kEngineSoundRecords{"EngineSoundRecords", 0x826062A0, 50};
+const TableRef<CourseTableEntry> kCourseTable{"Courses", 0x825F2E40, 24};
+const TableRef<CourseRouteEntry> kCourseRoutes{"CourseRoutes", 0, 23};
+const TableRef<CourseRouteRule> kCourseRouteRules{"CourseRouteRules", 0, 23};
+const TableRef<StartPositionRow> kStartPositions{"StartPositions", 0, 47};
+const TableRef<CoursePlaceRow> kCoursePlaces{"CoursePlaces", 0, 8};
+const TableRef<CourseSceneryRow> kCourseScenery{"CourseScenery", 0, 23};
+const TableRef<SceneryAreaRow> kSceneryAreas{"SceneryAreas", 0, 5};
+const TableRef<TrackZoneRangeRow> kTrackZoneRanges{"TrackZoneRanges", 0, 123};
+const TableRef<TvZoneForkRow> kTvZoneForks{"TvZoneForks", 0, 55};
+const TableRef<FreeRunCameraZoneRow> kFreeRunCameraZones{"FreeRunCameraZones", 0, 8};
+const TableRef<ParkingAreaEntryRow> kParkingAreaEntries{"ParkingAreaEntries", 0, 6};
 
 }  // namespace tables
 

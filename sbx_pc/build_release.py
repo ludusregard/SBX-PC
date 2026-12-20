@@ -50,6 +50,10 @@ LAUNCHER_TEXT = ROOT / "data" / "LAUNCHER"
 TABLES_XML = ROOT / "data" / "TABLES.xml"
 TABLE_CORRECTIONS = ROOT / "data" / "itc_corrections"
 TABLE_KEYS = ROOT / "data" / "KEYS.xml"  # the stock ids' labels the dumps show
+# The unpacked game data's layout (ids and paths) and the leaderboards' expected
+# hashes (hashes only, once made with sbx --write-stock-hashes): docs/loose_layout.md.
+LOOSE_LAYOUT = ROOT / "data" / "LOOSE_LAYOUT.tsv"
+STOCK_HASHES = ROOT / "data" / "STOCK_HASHES.tsv"
 
 # The launcher layout (docs/launcher.md, "Layout"): the launcher at the root,
 # the game folder SBX beside it with the engine, its settings and content.
@@ -152,18 +156,26 @@ online_log = true
 
 
 def write_game_folder_files(game_dir: Path) -> None:
-    """Write the game folder's manifest and starting sbx.toml, and copy TABLES.xml, its corrections and KEYS.xml."""
+    """Write the game folder's manifest and starting sbx.toml, and copy TABLES.xml, its corrections, KEYS.xml and the
+    loose layout files."""
     with (game_dir / "game.xml").open("w", encoding="utf-8", newline="\n") as file:
         file.write(GAME_XML)
 
     copy_file(TABLES_XML, game_dir / "TABLES.xml")
     copy_tree_contents(TABLE_CORRECTIONS, game_dir / TABLE_CORRECTIONS.name)
     copy_file(TABLE_KEYS, game_dir / "KEYS.xml")
+    copy_file(LOOSE_LAYOUT, game_dir / "LOOSE_LAYOUT.tsv")
+    if STOCK_HASHES.is_file():
+        copy_file(STOCK_HASHES, game_dir / "STOCK_HASHES.tsv")
+    else:
+        print("No data/STOCK_HASHES.tsv: the leaderboards' baseline is PATCH_DATA's files "
+              "(sbx --write-stock-hashes makes it).")
 
     with (game_dir / "sbx.toml").open("w", encoding="utf-8", newline="\n") as file:
         file.write(RELEASE_SETTINGS)
 
-    print("Wrote game.xml and sbx.toml (online_backend = eos), copied TABLES.xml, itc_corrections and KEYS.xml.")
+    print("Wrote game.xml and sbx.toml (online_backend = eos), copied TABLES.xml, itc_corrections, KEYS.xml and "
+          "LOOSE_LAYOUT.tsv.")
 
 
 def copy_eos_config(build_dir: Path, game_dir: Path) -> None:
@@ -197,6 +209,7 @@ def validate_inputs() -> None:
         ADDON_DATA,
         TABLES_XML,
         TABLE_CORRECTIONS,
+        LOOSE_LAYOUT,
         LAUNCHER_TEXT,
     ]
 

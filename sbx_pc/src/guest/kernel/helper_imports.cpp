@@ -6,19 +6,14 @@
 // attached ReXGlue's ends the game there too on Windows).
 
 #include "base/log.h"
-#include "base/settings.h"
 #include "game/guest_types.h"
 #include "game/threads.h"
 #include "guest/kernel/imports.h"
 #include "guest/kernel/video.h"
-#include "hooks/patch_loader.h"
 
-#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
-
-SBX_SETTING_DECLARE(int32_t, user_language);  // helpers.cpp
 
 namespace guest::kernel {
 
@@ -125,29 +120,6 @@ void WriteVideoMode(uint32_t mode_address) {
   mode->video_standard = 1;
   mode->unknown_1C = 0x4A;
   mode->unknown_20 = 0x01;
-}
-
-// XGetLanguage: the console language of SBX's language setting (its
-// ADDON.xml code), else user_language (1 English).
-uint32_t ConsoleLanguage() {
-  struct Code {
-    const char* code;
-    uint32_t language;
-  };
-  static constexpr Code kCodes[] = {{"EN", 1}, {"JP", 2}, {"JA", 2}, {"DE", 3},  {"FR", 4},
-                                    {"ES", 5}, {"ESP", 5}, {"IT", 6}, {"KO", 7}, {"ZH", 8},
-                                    {"PT", 9}, {"PL", 11}, {"RU", 12}};
-  std::string active = patch_loader::ActiveLanguage();
-  for (char& c : active) {
-    c = char(std::toupper(static_cast<unsigned char>(c)));
-  }
-  uint32_t language = uint32_t(SBX_GET(user_language));
-  for (const Code& code : kCodes) {
-    if (active == code.code) {
-      language = code.language;
-    }
-  }
-  return language;
 }
 
 }  // namespace guest::kernel

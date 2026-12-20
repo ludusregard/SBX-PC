@@ -457,7 +457,7 @@ address	section	kind	names	type	element	count	count_from	extent	span	builders	fi
 8200C9FC	.rdata	data	kSplitPauseFinalizeError					44	44	1	src/game/race_screens.cpp	RaceTexts.split_pause_finalize_error
 8200CA28	.rdata	data	kLogoRecords	LogoRecord	12			304	304	1	src/game/camera_modes.cpp	LogoRecords
 8200CB58	.rdata	data	kLogoTextures	u32_be	4			184	696	1	src/game/camera_modes.cpp	RivalLogoTextures
-8200CE10	.rdata	data	kMovieAssets	u32_be	4	23	loop src/game/race_hud_object.cpp:2095	92	108	1	src/game/race_hud_object.cpp	RaceMovieAssets
+8200CE10	.rdata	data	kMovieAssets	u32_be	4	23	loop src/game/race_hud_object.cpp:2096	92	108	1	src/game/race_hud_object.cpp	RaceMovieAssets
 8200CE7C	.rdata	data	kFinalizeError					52	52	1	src/game/race_hud_object.cpp	RaceTexts.finalize_error
 8200CEB0	.rdata	data	kTachCurves					112	336	1	src/game/race_hud_object.cpp	TachCurves
 8200D000	.rdata	data	kBoostCurve					112	112	1	src/game/race_hud_object.cpp	BoostCurve
@@ -778,7 +778,7 @@ address	section	kind	names	type	element	count	count_from	extent	span	builders	fi
 825F299C	.data	initial values	kBrakeNames					48	100	2	src/game/second_set.cpp	WheelNames
 825F2A00	.data	zeroed	kDecalRegions	DecalRegion	16	10	constant kDecalRegionCount	8	160	1	src/game/car_models.cpp	
 825F2AA0	.data	initial values	kPlateSlots	PlateSlot	16	11	constant kPlateSlotCount	244	928	1	src/game/car_models.cpp	PlateSlots
-825F2E40	.data	initial values	kCourseEntries,kCourseScenery,kSceneryTable	u32_be	4			4	200	3	src/game/location_screen.cpp,src/game/race_scene.cpp,src/game/track_collision.cpp	Courses
+825F2E40	.data	initial values						4	200	3	src/game/table_refs.cpp	Courses
 825F2F08	.data	zeroed	kPassRecords	ScenePassRecord	16	14	loop src/game/course_scenery.cpp:1091	4	224	3	src/game/course_scenery.cpp	
 825F2FE8	.data	zeroed	kSkyPasses					4	72	1	src/game/course_scenery.cpp	Unnamed_825F2F14
 825F3030	.data	zeroed	kSetModelPasses					4	72	1	src/game/course_scenery.cpp	Unnamed_825F2F14
@@ -892,7 +892,7 @@ address	section	kind	names	type	element	count	count_from	extent	span	builders	fi
 82626FD0	.data	initial values	kType7DetailStrings	u32_be	4			32	32	1	src/game/type67_lists.cpp	Type7DetailStrings
 82626FF0	.data	zeroed	kType7Items	Type7Item	28			8	8	3	src/game/type67_lists.cpp	Type7Items
 82626FF8	.data	initial values	kType7ColorRows	ColorRow	28	15	loop src/game/screen_constructors.cpp:1065	12	244	1	src/game/screen_constructors.cpp	Type7Items
-826270EC	.data	initial values	kType7TitleStrings	u32_be	4	3	loop src/game/type67_lists.cpp:2160	12	16	1	src/game/type67_lists.cpp	Type7TitleStrings
+826270EC	.data	initial values	kType7TitleStrings	u32_be	4	3	loop src/game/type67_lists.cpp:2161	12	16	1	src/game/type67_lists.cpp	Type7TitleStrings
 826270FC	.data	initial values	kType7ListTable					44	44	1	src/game/screen_constructors.cpp	MenuConstants.type7_list_table
 82627128	.data	zeroed	kType7Car					2	1992	13	src/game/type67_screens.h	
 826278F0	.data	initial values	kLoadingAnimations	u32_be	4			28	28	2	src/game/race_loading.cpp	RaceConstants.loading_animations
@@ -1101,7 +1101,7 @@ address	section	kind	names	type	element	count	count_from	extent	span	builders	fi
 826B57F0	.data	zeroed	kRoute	Route	12			4	12	74	src/game/race_loading.cpp,src/game/track_route.cpp,src/game/track_route.h	
 826B57FC	.data	zeroed	kTrackMesh					8	12	7	src/game/race_loading.cpp,src/game/track_collision.h	
 826B5808	.data	zeroed	kTrackBlock,kTrackCollision	u32_be	4			4	4	9	src/game/race_world.cpp,src/game/track_collision.cpp	
-826B580C	.data	zeroed	kRaceData,kRaceDataHolder,kRaceDataPointer,kReplayData	u32_be	4			4	4	206	src/game/ai_drivers.cpp,src/game/car_settings.cpp,src/game/career_progress.cpp,src/game/data_load.cpp,src/game/kind6_menu.cpp,src/game/location_screen.cpp,src/game/minimap.cpp,src/game/mode_tick.cpp,src/game/part_draws.cpp,src/game/race_camera.h,src/game/race_end.cpp,src/game/race_event.cpp,src/game/race_flow.cpp,src/game/race_overlays.cpp,src/game/race_progress.cpp,src/game/race_setup.cpp,src/game/race_setup.h,src/game/race_sounds.cpp,src/game/race_states.cpp,src/game/race_update.cpp,src/game/race_world.cpp,src/game/replay_snapshots.cpp,src/game/replay_theater.cpp,src/game/save_data.cpp,src/game/scenery_lists.cpp,src/game/track_collision.h,src/game/track_zones.cpp,src/game/type8_lists.cpp	
+826B580C	.data	zeroed	kRaceData,kRaceDataHolder,kRaceDataPointer,kReplayData	u32_be	4			4	4	206	src/game/ai_drivers.cpp,src/game/car_settings.cpp,src/game/career_progress.cpp,src/game/course_tables.cpp,src/game/data_load.cpp,src/game/kind6_menu.cpp,src/game/location_screen.cpp,src/game/minimap.cpp,src/game/mode_tick.cpp,src/game/part_draws.cpp,src/game/race_camera.h,src/game/race_end.cpp,src/game/race_event.cpp,src/game/race_flow.cpp,src/game/race_overlays.cpp,src/game/race_progress.cpp,src/game/race_setup.cpp,src/game/race_setup.h,src/game/race_sounds.cpp,src/game/race_states.cpp,src/game/race_update.cpp,src/game/race_world.cpp,src/game/replay_snapshots.cpp,src/game/replay_theater.cpp,src/game/save_data.cpp,src/game/scenery_lists.cpp,src/game/track_collision.h,src/game/track_zones.cpp,src/game/type8_lists.cpp	
 826B5810	.data	zeroed	kCarInputs,kVehicleControls	u32_be	4			4	28	25	src/game/ai_drivers.cpp,src/game/race_flow.cpp,src/game/race_hud_object.cpp,src/game/race_progress.cpp,src/game/race_states.cpp,src/game/race_update.cpp,src/game/vehicle.cpp,src/game/vehicle.h	
 826B582C	.data	zeroed	kGhostRecordings,kInputRecordings,kInputRecordingsHolder,kReplayCar	u32_be	4			4	4	12	src/game/data_load.cpp,src/game/input.h,src/game/online_ranking.cpp,src/game/replay_theater.cpp	
 826B5830	.data	zeroed	kGhostReplay,kReplay,kReplayBuffer,kReplaySave	u32_be	4			4	4	9	src/game/data_load.cpp,src/game/kind6_menu.cpp,src/game/online_ranking.cpp,src/game/online_requests.cpp,src/game/replay_snapshots.h,src/game/replay_theater.cpp	

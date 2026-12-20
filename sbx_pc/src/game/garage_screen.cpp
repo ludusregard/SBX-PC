@@ -34,8 +34,10 @@
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
 #include "game/xact.h"
+#include "hooks/car_sidecar.h"
 #include "renderer/buffers.h"
 #include "subtick/per_frame_logic.h"
+#include "game/units.h"
 
 namespace game {
 namespace {
@@ -429,6 +431,7 @@ void GarageScreenSetUpView(Guest& g) {
 // 15's status: the player's name, money, day and weekday; the data's flags
 // reset.
 void GarageScreenSetHeader(Guest& g) {
+  hooks::car_sidecar::RemindParked();  // addon cars and parts the save couldn't put back
   UiMovie* movie = Movie();
   ResetPose(g, movie);
   UiMovieSetChildNameText(g, movie, 15, 6, AddressOf(Data()->player_name));

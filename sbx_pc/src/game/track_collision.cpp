@@ -10,6 +10,7 @@
 
 #include "game/archive.h"
 #include "game/collision.h"
+#include "game/course_tables.h"
 #include "game/math.h"
 #include "game/memory.h"
 #include "game/physics.h"
@@ -1267,7 +1268,8 @@ bool ModeSkips(uint32_t box_word) {
 // WallQuery::IgnoresWall: `box_word` is the template shape's +112.
 bool IgnoresWall(uint16_t kind, uint32_t box_word) {
   const RaceData* race = RaceTrack();
-  auto for_layout = [&](int32_t layout) { return ModeSkips(box_word) || race->course != layout; };
+  // The switched kinds a course keeps are CourseScenery's walls.
+  auto for_course = [&] { return ModeSkips(box_word) || !game::courses::KeepsWall(race->course, kind); };
   switch (kind) {
     case 2:
       return box_word == 2;
@@ -1279,25 +1281,10 @@ bool IgnoresWall(uint16_t kind, uint32_t box_word) {
       return box_word == 2 || RaceMode() != 2 || ((race->course_flags & 0x4) && (race->course_flags & 0x8));
     case 10:
       return box_word == 2 || RaceMode() != 2 || (race->course_flags & 0x20);
-    case 16: case 17: case 18: case 19: case 20: case 21: case 22:
-      return for_layout(kind - 16);
-    case 23: {
-      if (ModeSkips(box_word)) {
-        return true;
-      }
-      const int32_t layout = race->course;
-      return layout < 4 || (layout > 5 && layout != 7);
-    }
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23:
     case 30: case 31: case 32: case 33: case 34: case 35: case 36: case 37:
-      return for_layout(kind - 19);
-    case 38:
-      return for_layout(21);
-    case 39:
-      return for_layout(22);
-    case 40:
-      return for_layout(19);
-    case 41:
-      return for_layout(20);
+    case 38: case 39: case 40: case 41:
+      return for_course();
     case 50: case 51: case 52: case 53: case 54: case 55:
     case 56: case 57: case 58: case 59: case 60: case 61:
       return (race->route_bits & (1u << (kind - 50))) == 0;
@@ -2010,16 +1997,11 @@ constexpr uint32_t kSurfaceC = 0x04000000;
 
 constexpr uint32_t kTrackBlock = 0x826B5808;  // 4 bytes, use unknown.
 
-// By course index.
+// A course record's first words (by course index: the course table's record).
 struct CourseAssets {
   u32_be mesh;
   u32_be route;
 };
-struct CourseEntry {
-  u32_be unknown_0;
-  ptr<CourseAssets> assets;
-};
-constexpr uint32_t kCourseEntries = 0x825F2E40;
 
 // TrackCollision::Load: once per race.
 void Load(Guest& g) {
@@ -2031,17 +2013,14 @@ void Load(Guest& g) {
   game::CollisionWorldSetup(g);
   ScalarMode(g);
   *At<u32_be>(*At<u32_be>(kTrackBlock)) = 4;
-  const RaceData* race = RaceTrack();
-  const int32_t layout = race->course;
-  const int32_t course =
-      (layout == 8 || layout == 9 || layout == 10) ? CourseIndex(1, 0) : CourseIndex(0, race->course_variant);
+  const uint32_t course = game::courses::RaceCourseIndex();  // Race::CourseIndex
   TrackMesh* mesh = Mesh();
   Route* route = CourseRoute();
   FreeMesh(g, mesh);
   FreeRoute(g, route);
   PrepareMesh(g, mesh);
   PrepareRoute(route);
-  const CourseAssets* assets = Element<CourseEntry>(kCourseEntries, uint32_t(course))->assets;
+  const CourseAssets* assets = At<CourseAssets>(game::courses::EntryOf(course).record);
   LoadMesh(g, mesh, assets->mesh);
   LoadRoute(g, route, assets->route);
 }

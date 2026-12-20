@@ -26,10 +26,12 @@ inline bool ProfileScoped(std::string_view tab, std::string_view group, std::str
   if (name == "camera_fov" || name == "subtick_input" || name == "subtick_input_sensitivity") {
     return true;
   }
+  if (tab == "Input") {
+    return true;  // controls, mouse, key binds
+  }
   if (tab == "Game") {
     return group == "Title" || group == "Cars" || group == "Saves" || group == "Language" ||
-           group == "Audio" || group == "Achievements" || group == "Input" ||
-           group.starts_with("Input/") || group == "Console";
+           group == "Audio" || group == "Achievements";
   }
   if (tab == "Online") {
     return group == "General";  // the name and region

@@ -16,6 +16,8 @@
 /assets/ADDON_DATA/kd3_*/
 # Engine sounds made from the player's own disc (sbxr vehicle-audio).
 /assets/ADDON_DATA/VEHICLE_AUDIO/
+# Temporary stand-in from the ITC disc (the "mph" HUD word) until our redraw replaces it.
+/assets/ADDON_DATA/LANGUAGE/*/UNITS/IMPERIAL/TEXTURES/hud/race_ima_com_km.dds
 # Not ready to ship yet (the HD character portraits need more work).
 /assets/PATCH_DATA/BUILD/TXR/BUILD/UI/TEXTURES/
 

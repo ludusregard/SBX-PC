@@ -4,14 +4,19 @@
 #include "launcher/car_addons.h"
 #include "launcher/car_saves.h"
 #include "launcher/engine_info.h"
+#include "launcher/engine_tables.h"
 #include "launcher/game_data.h"
 #include "launcher/hashing.h"
 #include "launcher/identify.h"
 #include "launcher/image_map.h"
 #include "launcher/image_translation.h"
 #include "launcher/install.h"
+#include "launcher/loose_data.h"
 #include "launcher/manifests.h"
+#include "launcher/overlay_files.h"
 #include "launcher/mods.h"
+#include "launcher/part_addons.h"
+#include "launcher/part_tables.h"
 #include "launcher/paths.h"
 #include "launcher/profiles.h"
 #include "launcher/settings_files.h"
@@ -23,6 +28,9 @@
 
 #include "base/settings_scope.h"
 
+#include <array>
+#include <bit>
+#include <cmath>
 #include <zstd.h>
 
 #ifdef _WIN32
@@ -1334,10 +1342,10 @@ void TestSettingsSplit() {
   CHECK(ProfileScoped("Game", "Title", "skip_splash") && !ProfileScoped("Game", "Language", "language"));
   CHECK(ProfileScoped("Game", "Audio", "custom_music") && !ProfileScoped("Game", "Audio", "audio_maxqframes"));
   CHECK(ProfileScoped("Online", "General", "online_name") && !ProfileScoped("Online", "LAN", "online_lan_port"));
-  CHECK(ProfileScoped("Game", "Input", "mnk_mode") && !ProfileScoped("Logging", "Log", "log_level"));
+  CHECK(ProfileScoped("Input", "Keyboard and Mouse", "mnk_mode") && !ProfileScoped("Logging", "Log", "log_level"));
   CHECK(!ProfileScoped("Graphics", "Window", "width") && !ProfileScoped("Game", "Fixes: Race", "post_race_check_cycles"));
-  CHECK(ProfileScoped("Game", "Console", "user_language") && !ProfileScoped("Renderer", "Caching", "x"));
-  CHECK(ProfileScoped("Game", "Input/Keybinds/Controller", "keybind_a") && !ProfileScoped("Game", "Input", "hid_mappings_file"));
+  CHECK(ProfileScoped("Input", "Controller", "guide_button") && !ProfileScoped("Renderer", "Caching", "x"));
+  CHECK(ProfileScoped("Input", "Keyboard and Mouse/Keybinds", "keybind_a") && !ProfileScoped("Input", "Controller", "hid_mappings_file"));
   CHECK(ProfileScoped("Graphics", "Game/Camera", "camera_fov") && ProfileScoped("Graphics", "Game/Frame Rate", "subtick_input"));
   CHECK(!ProfileScoped("Graphics", "Game/Frame Rate", "max_fps") && ProfileScoped("Game", "Achievements", "achievement_popups"));
   CHECK(!ProfileScoped("Online", "General", "online_backend") && ProfileScoped("Online", "General", "online_region"));
@@ -1561,14 +1569,15 @@ void TestRealTablesFromOtherDisc() {
   size_t same = 0, differ = 0, missing = 0, corrected = 0, with_deltas = 0;
   uint64_t same_bytes = 0, missing_bytes = 0, moves = 0, pointers = 0, shifts = 0, deltas = 0;
   for (const TableSchema& t : schema) {
-    if (!t.Address(sbx->id)) {
+    // Engine tables: SBX's own, the same from either disc.
+    if (!t.Address(sbx->id) && !t.engine) {
       continue;
     }
     const std::string path = std::string(kImageTablesFolder) + "/" + t.name + ".xml";
     const auto theirs =
         std::find_if(from_sbx.begin(), from_sbx.end(), [&](const WrittenFile& f) { return f.path == path; });
     CHECK(theirs != from_sbx.end());
-    if (!t.Address(itc->id)) {
+    if (!t.Address(itc->id) && !t.engine) {
       ++missing;
       missing_bytes += t.Bytes();
       continue;
@@ -1945,8 +1954,11 @@ void TestRealTables() {
     rows += schema[i].typed() && !schema[i].constants() ? schema[i].count : 0;
     texts.emplace_back(i < dumped.size() ? std::string(dumped[i].data.begin(), dumped[i].data.end()) : "");
   }
-  const std::vector<TableLoad> loads = LoadTables(schema, kImageBuild, texts, copy);
+  // The engine tables go to the arena (their stock rows: nothing changes).
+  TableExtensionArea arena{0x3F000000, 0x01000000, {}};
+  const std::vector<TableLoad> loads = LoadTables(schema, kImageBuild, texts, copy, &arena);
   for (size_t i = 0; i < loads.size(); ++i) {
+    CHECK(!schema[i].engine || loads[i].changed == 0);
     if (!loads[i].loaded) {
       std::fprintf(stderr, "  %s: %s\n", schema[i].name.c_str(), loads[i].error.c_str());
       ++failures;
@@ -3113,8 +3125,12 @@ std::vector<uint8_t> MakeAddonSave() {
   be16(cs::kGarageCount, 3);
   const int32_t ids[3] = {7, 1500, 3};
   for (uint32_t slot = 0; slot < 3; ++slot) {
-    for (uint32_t i = 0; i < cs::kSavedCarBytes; ++i) save[cs::kGarageCars + cs::kSavedCarBytes * slot + i] = uint8_t(slot + 1);
-    Be32(save, cs::kGarageCars + cs::kSavedCarBytes * slot + cs::kSavedCarId, uint32_t(ids[slot]));
+    const uint32_t car = cs::kGarageCars + cs::kSavedCarBytes * slot;
+    for (uint32_t i = 0; i < cs::kSavedCarBytes; ++i) save[car + i] = uint8_t(slot + 1);
+    // Stock levels (0) and owned bits within the stock map, as a real garage car has.
+    std::fill(save.begin() + car + cs::kSavedCarSetup, save.begin() + car + cs::kSavedCarSetup + 236, uint8_t(0));
+    std::fill(save.begin() + car + cs::kSavedCarOwned, save.begin() + car + cs::kSavedCarOwned + 60, uint8_t(0));
+    Be32(save, car + cs::kSavedCarId, uint32_t(ids[slot]));
   }
   Be32(save, cs::kGarageSelected, 2);
   Be32(save, cs::kResultCarIds + cs::kResultBytes * 1, 1500);
@@ -3143,12 +3159,16 @@ void TestCarSidecar() {
   std::vector<uint8_t> stock;
   cs::Sidecar sidecar;
   cs::SplitSave(live, resolver, {}, stock, sidecar);
-  // The stock file: two cars, no addon id anywhere, the selection moved with its car.
+  // The stock file: the stand-in (car 0) in the addon car's slot, no addon id anywhere, the
+  // list and the selection as they were.
   CHECK(sidecar.cars.size() == 1 && sidecar.cars[0].place == 1 && !sidecar.cars[0].selected &&
-        sidecar.cars[0].key == "ECLI_GSX" && sidecar.cars[0].record.size() == cs::kSavedCarBytes);
+        sidecar.cars[0].key == "ECLI_GSX" && sidecar.cars[0].record.size() == cs::kSavedCarBytes &&
+        sidecar.cars[0].stand_in && sidecar.cars[0].stand_in_slot == 1);
   CHECK(sidecar.results.size() == 1 && sidecar.results[0].index == 1 && sidecar.records.size() == 1 &&
         sidecar.records[0].index == 34);
-  CHECK(be32(stock, cs::kGarageCount) >> 16 == 2 && be32(stock, cs::kGarageSelected) == 1);
+  CHECK(be32(stock, cs::kGarageCount) >> 16 == 3 && be32(stock, cs::kGarageSelected) == 2);
+  CHECK(be32(stock, cs::kGarageCars + cs::kSavedCarBytes + cs::kSavedCarId) == uint32_t(cs::kStandInCar));
+  CHECK(cs::CheckStockSave(stock).empty() && !cs::CheckStockSave(live).empty());
   CHECK(be32(stock, cs::kResultCarIds + cs::kResultBytes) == 3 && be32(stock, cs::kResultCarIds + cs::kResultBytes * 2) == 7);
   CHECK(be32(stock, cs::kRecordCarIds + cs::kRecordBytes * 3 + cs::kRecordEntryBytes * 4) == 3);
   for (uint32_t at = 0; at + 4 <= stock.size(); at += 4) {
@@ -3173,11 +3193,13 @@ void TestCarSidecar() {
   CHECK(report.cars == 1 && report.results == 1 && report.records == 1 && !report.stock_changed && parked.cars.empty());
   CHECK(merged == live);
 
-  // The addon missing: the stock file as it is, the car parked, and written again as it was.
+  // The addon missing: the stock file as it is (the stand-in shows), the car parked and
+  // listed for the notice, and written again as it was.
   installed = false;
   merged = stock;
   cs::MergeSave(merged, read, resolver, parked, report);
-  CHECK(merged == stock && report.parked == 1 && parked.cars.size() == 1);
+  CHECK(merged == stock && report.parked == 1 && parked.cars.size() == 1 && report.parked_parts.size() == 1 &&
+        report.parked_parts[0].kind == "car" && report.parked_parts[0].part == "ECLI_GSX");
   std::vector<uint8_t> again;
   cs::Sidecar next;
   cs::SplitSave(merged, resolver, parked, again, next);
@@ -3224,6 +3246,872 @@ void TestCarSidecar() {
   installed = true;
 }
 
+void TestPartAddons() {
+  namespace lp = launcher::parts;
+  std::vector<std::string> errors;
+  // MOD.xml's lines.
+  std::vector<lp::PartsLine> lines;
+  CHECK(lp::ParsePartsLines("<Mod Id=\"m\"><Parts Car=\"Z33\" Path=\"CARS/Z33/PARTS.xml\"/></Mod>", lines, errors));
+  CHECK(lines.size() == 1 && lines[0].car == "Z33" && errors.empty());
+
+  const std::string file = R"(<Parts>
+  <Part Key="RS_BRAKES" Kind="brakes" Gameplay="true" From="6" Price="0.5" Value="0.4">
+    <Effect strength="1.8" heat="+20" mass="x0.9"/>
+  </Part>
+  <Part Key="STAGE_X" Kind="engine" Gameplay="true" From="9" Price="flat:90000">
+    <Effect stage_factor="1.5"/>
+    <Stage rev_limit="8400" turbo="1"/>
+    <Point Rpm="5600" Power="+30"/>
+  </Part>
+  <Part Key="VOLTEX_FB" Kind="front_bumper" Gameplay="true" From="2">
+    <Aero drag="x0.98" front_lift="-0.2"/>
+    <Model Set="A" Path="MODELS/fb_a.bin"/>
+  </Part>
+  <Part Key="LIP" Kind="front_bumper" Gameplay="false"/>
+  <Part Key="WIDE" Kind="body_kit" Gameplay="true" From="1" Doors="2"/>
+  <Stock Kind="brakes" Level="3"><Effect strength="1.3"/></Stock>
+  <Stock Kind="front_bumper" Level="4" Hidden="true"/>
+</Parts>)";
+  std::vector<lp::PartDef> parts;
+  std::vector<lp::StockEdit> stock;
+  CHECK(lp::ParsePartsFile(file, "Z33", parts, stock, errors));
+  CHECK(errors.empty() && parts.size() == 5 && stock.size() == 2);
+  CHECK(parts[0].kind == lp::Kind::kBrakes && parts[0].from == 6 && parts[0].effects.size() == 3 && parts[0].price.set &&
+        !parts[0].price.flat && parts[0].hash != 0);
+  CHECK(parts[1].price.flat && parts[1].price.value == 90000 && parts[1].stage.size() == 2 && parts[1].points.size() == 1);
+  CHECK(parts[2].aero.size() == 2 && parts[2].models.size() == 1 && parts[2].models[0].set == 'A');
+  CHECK(!parts[3].gameplay && parts[3].hash == 0 && parts[3].from == 0);
+  CHECK(parts[4].doors == 2 && parts[4].from == 1);
+  CHECK(stock[0].gameplay() && stock[1].hidden && !stock[1].gameplay());
+
+  // Problems: no Gameplay, a cosmetic part with physics, a From the shop lacks, a kit from no kit,
+  // a field the kind hasn't, a model place a kind hasn't.
+  const std::string bad = R"(<Parts>
+  <Part Key="A" Kind="brakes"/>
+  <Part Key="B" Kind="brakes" Gameplay="false"><Effect strength="2"/></Part>
+  <Part Key="C" Kind="intake" Gameplay="true" From="7"/>
+  <Part Key="D" Kind="body_kit" Gameplay="true"/>
+  <Part Key="E" Kind="brakes" Gameplay="true"><Effect grip="2"/></Part>
+  <Part Key="F" Kind="mirrors" Gameplay="false"><Model Set="A" Path="m.bin"/></Part>
+  <Part Key="G" Kind="wings" Gameplay="true"/>
+</Parts>)";
+  errors.clear();
+  std::vector<lp::PartDef> bad_parts;
+  CHECK(!lp::ParsePartsFile(bad, "Z33", bad_parts, stock, errors));
+  CHECK(errors.size() == 7);
+
+  // Levels: past each kind's stock room, by package then key.
+  std::vector<lp::PartDef> all = parts;
+  lp::PartDef other = parts[2];
+  other.key = "AAA";
+  other.package = "b_pack";
+  all.push_back(other);
+  for (lp::PartDef& p : all) {
+    if (p.package.empty()) p.package = "a_pack";
+  }
+  lp::AssignLevels(all);
+  auto level_of = [&](const std::string& key) {
+    for (const lp::PartDef& p : all) {
+      if (p.key == key) return p.level;
+    }
+    return -1;
+  };
+  CHECK(level_of("RS_BRAKES") == 7 && level_of("STAGE_X") == 16 && level_of("LIP") == 11 && level_of("VOLTEX_FB") == 12 &&
+        level_of("AAA") == 13 && level_of("WIDE") == 3);
+
+  // The stock rows are the native code's tables; changes set, add, multiply.
+  lp::EffectRow brakes = lp::StockEffect(lp::Kind::kBrakes, 6, true);
+  CHECK(brakes[0] == launcher::parts::stock::kBrakeHeat[6] && brakes[1] == launcher::parts::stock::kBrakeStrength[6]);
+  lp::ApplyEffects(lp::Kind::kBrakes, brakes, parts[0].effects);
+  CHECK(brakes[1] == 1.8f && brakes[0] == 260.0f && std::fabs(brakes[2] - 0.9f) < 1e-6f);
+  CHECK(lp::StockEffect(lp::Kind::kEngine, 9, false)[0] == 1.4f && lp::StockEffect(lp::Kind::kEngine, 9, true)[0] == 1.25f);
+  CHECK(std::fabs(lp::StockEffect(lp::Kind::kExhaust, 3, true)[2] - 1.15f) < 1e-6f);
+
+  // A data point: +30 PS at 5,600 rpm on a flat curve, its neighbors by distance.
+  float curve[lp::kCurvePoints];
+  for (float& v : curve) v = 0.5f;
+  curve[10] = 1.0f;
+  float torque = 300.0f;
+  lp::ApplyCurvePoints(curve, torque, parts[1].points);
+  const float added = 30.0f / (lp::kPsPerKgfmRpm * 5600.0f) / lp::kKgfmPerNewtonMeter / 300.0f;
+  CHECK(std::fabs(curve[13] - (0.5f + added)) < 1e-5f && std::fabs(curve[12] - (0.5f + added * 0.5f)) < 1e-5f &&
+        curve[11] == 0.5f && torque == 300.0f && curve[10] == 1.0f);
+  // Past the peak: the curve is scaled back to a peak of exactly 1.0 and the torque grows.
+  lp::ApplyCurvePoints(curve, torque, {{4400.0f, 150.0f, 800.0f}});
+  float most = 0;
+  for (float v : curve) most = std::max(most, v);
+  CHECK(most == 1.0f && torque > 300.0f);
+
+  // The stage record's fields, big-endian.
+  std::array<uint8_t, 204> stage{};
+  lp::ApplyStage(stage, parts[1].stage);
+  CHECK(stage[20] == 0x46 && stage[21] == 0x03 && stage[175] == 1);  // 8400.0f, turbo 1
+
+  lp::AeroRecord aero;
+  aero.scales[0] = 1.0f;
+  lp::ApplyAero(aero, parts[2].aero);
+  CHECK(aero.scales[0] == 0.98f && aero.values[2] == -0.2f);
+
+  // Hashes: the gameplay content only; stock changes for the fingerprint.
+  lp::PartDef changed = parts[0];
+  std::vector<lp::PartDef> again;
+  std::vector<lp::StockEdit> again_stock;
+  errors.clear();
+  std::string file2 = file;
+  file2.replace(file2.find("1.8"), 3, "1.9");
+  CHECK(lp::ParsePartsFile(file2, "Z33", again, again_stock, errors) && again[0].hash != parts[0].hash &&
+        again[1].hash == parts[1].hash);
+  CHECK(lp::StockEditsHash({}) == 0 && lp::StockEditsHash(stock) != 0 && lp::StockEditsHash({stock[1]}) == 0);
+
+  // The shared effect tables (engine tables): the stock rows are the native code's, rows level x 2 +
+  // engine; the shipped schema has them with the kind's fields and a point.
+  std::vector<TableSchema> shipped;
+  std::string error;
+  CHECK(ReadTableSchema(SBX_TEST_SCHEMA, shipped, error));
+  for (size_t k = 0; k < lp::kKinds; ++k) {
+    const lp::Kind kind = lp::Kind(k);
+    if (!lp::HasEffects(kind)) {
+      CHECK(lp::EffectTable(kind) == nullptr);
+      continue;
+    }
+    const TableSchema* table = nullptr;
+    for (const TableSchema& t : shipped) {
+      table = t.name == lp::EffectTable(kind) ? &t : table;
+    }
+    CHECK(table && table->engine && table->gameplay && table->count == uint32_t(lp::Info(kind).menu) * 2 &&
+          table->stride == (lp::EffectFieldCount(kind) + 3) * 4);
+    std::vector<uint8_t> bytes;
+    if (table && EngineTableBytes(*table, bytes, error)) {
+      const lp::EffectRow stock = lp::StockEffect(kind, lp::Info(kind).menu - 1, true);
+      const uint32_t at = (uint32_t(lp::Info(kind).menu - 1) * 2 + 1) * table->stride;
+      for (uint32_t f = 0; f < lp::EffectFieldCount(kind); ++f) {
+        const uint32_t raw = uint32_t(bytes[at + 4 * f]) << 24 | uint32_t(bytes[at + 4 * f + 1]) << 16 |
+                             uint32_t(bytes[at + 4 * f + 2]) << 8 | bytes[at + 4 * f + 3];
+        CHECK(std::bit_cast<float>(raw) == stock[f]);
+      }
+    } else {
+      CHECK(!"no stock bytes for a part effect table");
+    }
+  }
+  const lp::CurvePoint point = lp::PowerPoint(5600.0f, 30.0f, 0.0f);
+  CHECK(point.width == 800.0f && std::fabs(point.newton_meters - parts[1].points[0].newton_meters) < 1e-3f);
+
+  // The parked list for the Mods tab.
+  std::vector<lp::ParkedPart> parked;
+  CHECK(lp::ReadParkedList(lp::WriteParkedList({{"Z33", 4, "brakes", "RS_BRAKES", "its package isn't installed", {}}}), parked));
+  CHECK(parked.size() == 1 && parked[0].slot == 4 && parked[0].part == "RS_BRAKES" && parked[0].why.find("package") != std::string::npos);
+}
+
+// Parts and wheels, round 2: addon wheel brands, the player's Forget of a
+// parked entry, the notice's list, the tuning's designer numbers as engine
+// tables (their stock rows the numbers the code held).
+void TestPartsRound2() {
+  namespace lp = launcher::parts;
+  namespace cs = launcher::car_saves;
+  std::vector<std::string> errors;
+
+  // WHEELS.xml: an addon brand, a wheel by its key; a bad Logo, a brand named twice.
+  std::vector<lp::PartDef> wheels;
+  std::vector<lp::WheelBrandDef> brands;
+  CHECK(lp::ParseWheelsFile(R"(<Wheels>
+  <Brand Key="SBX_RACING" Logo="3"/>
+  <Brand Key="PLAIN"/>
+  <Wheel Key="W1" Brand="SBX_RACING" From="40" Gameplay="false">
+    <Model Set="T" Path="t"/><Model Set="A" Path="a"/><Model Set="B" Path="b"/>
+  </Wheel>
+</Wheels>)", wheels, brands, errors));
+  CHECK(errors.empty() && brands.size() == 2 && brands[0].logo == 3 && brands[1].logo == -1 && wheels.size() == 1 &&
+        wheels[0].brand_key == "SBX_RACING" && wheels[0].brand == -1);
+  std::vector<lp::PartDef> bad_wheels;
+  std::vector<lp::WheelBrandDef> bad_brands;
+  CHECK(!lp::ParseWheelsFile(R"(<Wheels><Brand Key="X" Logo="17"/><Brand Key="Y"/><Brand Key="Y"/></Wheels>)", bad_wheels,
+                             bad_brands, errors));
+  CHECK(errors.size() == 2);
+  errors.clear();
+  // A logo of its own: a DDS in the package (anything else isn't a logo).
+  bad_brands.clear();
+  CHECK(lp::ParseWheelsFile(R"(<Wheels><Brand Key="OWN" Logo="LOGOS/own.dds"/></Wheels>)", bad_wheels, bad_brands, errors));
+  CHECK(errors.empty() && bad_brands.size() == 1 && bad_brands[0].logo == -1 && bad_brands[0].logo_path == "LOGOS/own.dds");
+  CHECK(!lp::ParseWheelsFile(R"(<Wheels><Brand Key="PNG" Logo="own.png"/></Wheels>)", bad_wheels, bad_brands, errors));
+  CHECK(errors.size() == 1);
+  errors.clear();
+
+  // Basic checks keep a broken package off, with the reason: a logo file
+  // that isn't there, a wheel naming a brand no package declares.
+  {
+    const fs::path addon = TempFolder("brand_checks") / "ADDON_DATA";
+    const std::string wheel_files =
+        R"(<Model Set="T" Path="t.bin"/><Model Set="A" Path="a.bin"/><Model Set="B" Path="b.bin"/>)";
+    for (const char* name : {"OK", "NOLOGO", "NOBRAND"}) {
+      for (const char* f : {"t.bin", "a.bin", "b.bin"}) {
+        WriteText(addon / name / f, "model");
+      }
+      MakePackage(addon, name, "Id=\"" + std::string(name) + "\"", R"(<Wheels Path="WHEELS.xml"/>)");
+    }
+    WriteText(addon / "OK" / "LOGOS" / "ok.dds", "DDS ");
+    WriteText(addon / "OK" / "WHEELS.xml", R"(<Wheels><Brand Key="OKB" Logo="LOGOS/ok.dds"/><Wheel Key="W_OK" Brand="OKB" From="40" Gameplay="false">)" +
+                                               wheel_files + "</Wheel></Wheels>");
+    WriteText(addon / "NOLOGO" / "WHEELS.xml", R"(<Wheels><Brand Key="NLB" Logo="LOGOS/gone.dds"/></Wheels>)");
+    WriteText(addon / "NOBRAND" / "WHEELS.xml", R"(<Wheels><Wheel Key="W_NB" Brand="NOBODY" From="40" Gameplay="false">)" +
+                                                    wheel_files + "</Wheel></Wheels>");
+    const mods::ModSet set = mods::Resolve(mods::FindPackages(addon), {{"OK"}, {"NOLOGO"}, {"NOBRAND"}}, {});
+    CHECK(set.order.size() == 1 && set.packages[set.order[0]].manifest.id == "OK");
+    for (const mods::Package& p : set.packages) {
+      if (p.manifest.id == "OK") {
+        CHECK(p.errors.empty() && p.wheel_brands.size() == 1 && !p.wheel_brands[0].logo_file.empty());
+      } else {
+        CHECK(p.errors.size() == 1);
+        CHECK(p.errors[0].find(p.manifest.id == "NOLOGO" ? "no logo file" : "no package declares the brand") !=
+              std::string::npos);
+      }
+    }
+    bool broken = false;
+    for (const std::string& line : mods::Report(set)) {
+      broken = broken || line.starts_with("disabled (broken): ");
+    }
+    CHECK(broken);
+  }
+
+  // The notice lists a car's parts, not the save's shared ones (the Mods tab lists both).
+  CHECK(lp::NoticeLists({"Z33", 4, "brakes", "B", "", {}}) && !lp::NoticeLists({"save", lp::kSaveWideSlot, "front_wheel", "W1", "", {}}));
+
+  // The parked list keeps the save; the forget list reads back; SameParked by car, slot, kind, key (and save).
+  const lp::ParkedPart brake{"Z33", 4, "brakes", "RS_BRAKES", "its package isn't installed", "a/TXR_DATA_1.SBX"};
+  const lp::ParkedPart car{"MYCAR", 7, "car", "MYCAR", "its package isn't installed", "a/TXR_DATA_1.SBX"};
+  std::vector<lp::ParkedPart> listed;
+  CHECK(lp::ReadParkedList(lp::WriteParkedList({brake, car}), listed) && listed.size() == 2 && listed[0].save == brake.save);
+  std::vector<lp::ParkedPart> forget;
+  CHECK(lp::ReadForgetList(lp::WriteForgetList({brake}), forget) && forget.size() == 1 && lp::SameParked(forget[0], brake));
+  lp::ParkedPart other_save = brake;
+  other_save.save = "b/TXR_DATA_1.SBX";
+  CHECK(!lp::SameParked(other_save, brake) && lp::SameParked({"Z33", 4, "brakes", "RS_BRAKES", "", {}}, brake));
+  CHECK(!lp::ReadForgetList(lp::WriteParkedList({brake}), forget));  // not a forget list
+
+  // ForgetParked drops the forgotten part and car from the parked sidecar content and the list, nothing else.
+  cs::Sidecar parked;
+  cs::SidecarPart part;
+  part.slot = 4;
+  part.kind = uint8_t(lp::Kind::kBrakes);
+  part.key = "RS_BRAKES";
+  cs::SidecarPart kept_part = part;
+  kept_part.key = "OTHER";
+  parked.parts = {part, kept_part};
+  cs::SidecarCar parked_car;
+  parked_car.key = "MYCAR";
+  parked_car.stand_in_slot = 7;
+  parked.cars = {parked_car};
+  std::vector<lp::ParkedPart> report = {brake, car, {"Z33", 4, "brakes", "OTHER", "", "a/TXR_DATA_1.SBX"}};
+  std::vector<lp::ParkedPart> applied;
+  cs::ForgetParked(parked, report, {brake, car}, applied);
+  CHECK(applied.size() == 2 && report.size() == 1 && report[0].part == "OTHER");
+  CHECK(parked.parts.size() == 1 && parked.parts[0].key == "OTHER" && parked.cars.empty());
+  // A forget entry for another save drops nothing.
+  report = {brake};
+  applied.clear();
+  parked.parts = {part};
+  cs::ForgetParked(parked, report, {other_save}, applied);
+  CHECK(applied.empty() && report.size() == 1 && parked.parts.size() == 1);
+
+  // The engine tables' stock rows: the numbers the code held.
+  auto be32 = [](const std::vector<uint8_t>& b, size_t at) {
+    return uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | uint32_t(b[at + 3]);
+  };
+  const launcher::EngineTable* constants = launcher::FindEngineTable("TuningConstants");
+  const launcher::EngineTable* inch_ups = launcher::FindEngineTable("CarInchUps");
+  const launcher::EngineTable* brand_table = launcher::FindEngineTable("WheelBrands");
+  CHECK(constants && inch_ups && brand_table);
+  if (constants && inch_ups && brand_table) {
+    const std::vector<uint8_t> c = constants->stock();
+    const float expected[8] = {3.0f, 1.0f, 0.05f, 0.002f, 0.002f, 5.0f, 10.0f, 0.975f};
+    CHECK(c.size() == 32);
+    for (size_t i = 0; i < 8; ++i) {
+      CHECK(std::bit_cast<float>(be32(c, i * 4)) == expected[i]);
+    }
+    const std::vector<uint8_t> inches = inch_ups->stock();
+    static constexpr uint8_t kInchUps[23] = {3, 2, 0, 0, 3, 4, 4, 2, 4, 0, 4, 2, 2, 3, 3, 4, 4, 3, 0, 2, 0, 3, 4};
+    CHECK(inches.size() == 23 * 4);
+    for (size_t car_id = 0; car_id < 23; ++car_id) {
+      CHECK(be32(inches, car_id * 4) == kInchUps[car_id]);
+    }
+    // The brands: each first the last's end, the counts the old last indexes plus one, 179 numbers in all.
+    const std::vector<uint8_t> b = brand_table->stock();
+    static constexpr uint32_t kLastIndex[17] = {0, 37, 7, 24, 26, 16, 6, 0, 1, 8, 8, 2, 14, 0, 1, 4, 8};
+    static constexpr int32_t kLogos[16] = {30, 7, 26, 15, 17, 16, 20, 21, 19, 18, 22, 0, 12, 29, 31, 36};
+    uint32_t next = 0;
+    for (uint32_t brand = 0; brand < 17; ++brand) {
+      const size_t at = brand * 24;
+      CHECK(be32(b, at) == next && be32(b, at + 4) == kLastIndex[brand] + 1);
+      next += be32(b, at + 4);
+      CHECK(int32_t(be32(b, at + 8)) == (brand == 0 ? -1 : kLogos[brand - 1]));
+      CHECK(be32(b, at + 16) == (brand == 0 ? 377u : 1184u + brand) && be32(b, at + 20) == (brand == 0 ? 0u : 50u));
+    }
+    CHECK(next == uint32_t(lp::kStockWheels));
+  }
+  // Addon cars get a CarInchUps row (their base car's, or their own).
+  const launcher::cars::CarTable* inch_rows = launcher::cars::FindCarTable("CarInchUps");
+  CHECK(inch_rows && inch_rows->per == 1 && !inch_rows->by_block);
+}
+
+void TestPartSidecar() {
+  namespace cs = launcher::car_saves;
+  namespace lp = launcher::parts;
+  bool installed = true;
+  bool part_installed = true;
+  uint64_t brake_hash = 99;
+  cs::Resolver resolver;
+  resolver.addon_of = [](int32_t id, std::string& key, uint64_t& hash, int32_t& base) {
+    if (id != 1500) return false;
+    key = "ECLI_GSX";
+    hash = 42;
+    base = 3;
+    return true;
+  };
+  resolver.id_of = [&](const std::string& key) { return installed && key == "ECLI_GSX" ? 1500 : -1; };
+  resolver.hash_of = [](const std::string&) { return uint64_t(42); };
+  resolver.part_at = [&](int32_t car, uint8_t kind, int32_t level, std::string& key, uint64_t& hash) {
+    if (!part_installed) return false;
+    if (car == 7 && kind == uint8_t(lp::Kind::kBrakes) && level == 7) {
+      key = "RS_BRAKES";
+      hash = brake_hash;
+      return true;
+    }
+    if (car == 1500 && kind == uint8_t(lp::Kind::kFrontBumper) && level == 11) {
+      key = "LIP";
+      hash = 0;  // cosmetic
+      return true;
+    }
+    return false;
+  };
+  resolver.level_of = [&](int32_t car, uint8_t kind, const std::string& key, uint64_t hash, std::string& why) {
+    if (!part_installed) {
+      why = "its package isn't installed";
+      return int32_t(-1);
+    }
+    if (car == 7 && key == "RS_BRAKES") {
+      if (hash != 0 && hash != brake_hash) {
+        why = "another version";
+        return int32_t(-1);
+      }
+      return int32_t(7);
+    }
+    if (car == 1500 && key == "LIP") return int32_t(11);
+    why = "unknown";
+    return int32_t(-1);
+  };
+  std::set<uint32_t> owners = {0};
+  resolver.owned_of = [&](uint32_t slot) {
+    std::vector<cs::OwnedPart> out;
+    if (owners.count(slot)) out.push_back({uint8_t(lp::Kind::kBrakes), "RS_BRAKES", 0});
+    return out;
+  };
+  auto be32 = [](const std::vector<uint8_t>& b, uint32_t at) {
+    return uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | b[at + 3];
+  };
+  const uint32_t car0 = cs::kGarageCars, car1 = cs::kGarageCars + cs::kSavedCarBytes;
+  const uint32_t brake_at = cs::kSavedCarSetup + lp::Info(lp::Kind::kBrakes).setup_offset;
+  const uint32_t fb_at = cs::kSavedCarSetup + lp::Info(lp::Kind::kFrontBumper).setup_offset;
+
+  // The live save: the Z33 in slot 0 with addon brakes (level 7), the addon car with a cosmetic bumper (11).
+  std::vector<uint8_t> live = MakeAddonSave();
+  Be32(live, car0 + brake_at, 7);
+  Be32(live, car1 + fb_at, 11);
+  std::vector<uint8_t> stock;
+  cs::Sidecar sidecar;
+  cs::SplitSave(live, resolver, {}, stock, sidecar);
+  // The rule: the stock file is a stock save (stock ids, levels and bits only).
+  const std::vector<std::string> problems = cs::CheckStockSave(stock);
+  CHECK(problems.empty());
+  CHECK(be32(stock, car0 + brake_at) == 0 && be32(stock, car1 + fb_at) == 0);
+  CHECK(sidecar.parts.size() == 3 && sidecar.cars.size() == 1);
+  // The addon car's record in the sidecar holds the stock level too; its part goes by key.
+  CHECK(be32(sidecar.cars[0].record, fb_at) == 0);
+
+  cs::Sidecar read;
+  std::string error;
+  CHECK(cs::ReadSidecar(cs::WriteSidecar(sidecar), read, error) && read.parts.size() == 3 && read.cars[0].stand_in);
+  std::vector<uint8_t> merged = stock;
+  cs::Sidecar parked;
+  cs::MergeReport report;
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(merged == live && report.parts == 3 && report.owned.size() == 1 && report.owned[0].first == 0 &&
+        report.parked_parts.empty() && parked.parts.empty());
+
+  // The part's package missing: stock part fitted, the part parked and listed, never dropped.
+  part_installed = false;
+  merged = stock;
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(be32(merged, car0 + brake_at) == 0 && parked.parts.size() == 3 && report.parked_parts.size() == 3 &&
+        report.parked_parts[0].car == "Z33" && report.parked_parts[0].slot == 0 && report.parked_parts[0].kind == "brakes");
+  std::vector<uint8_t> again;
+  cs::Sidecar next;
+  owners.clear();
+  cs::SplitSave(merged, resolver, parked, again, next);
+  CHECK(next.parts.size() == 3 && cs::CheckStockSave(again).empty());
+  part_installed = true;
+  owners = {0};
+
+  // Another version of a gameplay part: parked.
+  brake_hash = 100;
+  merged = stock;
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(be32(merged, car0 + brake_at) == 0 && report.parked_parts.size() == 1 && report.owned.size() == 1);
+  brake_hash = 99;
+
+  // The slot holds another car since (the original game changed the garage): parked.
+  merged = stock;
+  Be32(merged, car0 + cs::kSavedCarId, 8);
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(be32(merged, car0 + brake_at) == 0 && report.parked_parts.size() == 2 &&
+        report.parked_parts[0].why.find("no longer holds") != std::string::npos);
+
+  // Another brake part fitted since: the player's choice stays, the addon part parked.
+  merged = stock;
+  Be32(merged, car0 + brake_at, 3);
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(be32(merged, car0 + brake_at) == 3 && report.parked_parts.size() == 1);
+
+  // The stand-in changed in the original game: the player's car stays, the addon car takes a free slot.
+  merged = stock;
+  Be32(merged, car1 + cs::kSavedCarSetup + 32, 2);  // its transmission level changed
+  cs::MergeSave(merged, read, resolver, parked, report);
+  CHECK(report.cars == 1 && be32(merged, cs::kGarageCount) >> 16 == 4 && be32(merged, car1 + cs::kSavedCarId) == 0 &&
+        be32(merged, cs::kGarageCars + cs::kSavedCarBytes * 3 + cs::kSavedCarId) == 1500 &&
+        be32(merged, cs::kGarageCars + cs::kSavedCarBytes * 3 + fb_at) == 11);
+
+  // Replays: a racer's addon part as the stock part with its key; put back; a missing gameplay
+  // part refuses the replay, a missing cosmetic one is the stock part.
+  std::vector<uint8_t> replay(cs::kReplayBytes, 0);
+  const uint32_t head = cs::kReplayRacerHead + cs::kReplayRacerBytes * 2;
+  Be32(replay, head + cs::kSavedCarId, 7);
+  Be32(replay, head + brake_at, 7);
+  std::vector<uint8_t> stock_replay;
+  std::vector<cs::ReplayKey> keys;
+  cs::SplitReplay(replay, resolver, stock_replay, keys);
+  CHECK(keys.size() == 1 && keys[0].part && keys[0].racer == 2 && be32(stock_replay, head + brake_at) == 0);
+  std::vector<cs::ReplayKey> keys_read;
+  CHECK(cs::ReadReplayKeys(cs::WriteReplayKeys(keys), keys_read, error) && keys_read.size() == 1 && keys_read[0].part &&
+        keys_read[0].kind == uint8_t(lp::Kind::kBrakes));
+  std::string missing;
+  std::vector<uint8_t> back = stock_replay;
+  CHECK(cs::MergeReplay(back, keys_read, resolver, missing) && back == replay);
+  part_installed = false;
+  back = stock_replay;
+  CHECK(!cs::MergeReplay(back, keys_read, resolver, missing) && missing == "RS_BRAKES" && back == stock_replay);
+  keys_read[0].hash = 0;  // a cosmetic part: loads with the stock part
+  CHECK(cs::MergeReplay(back, keys_read, resolver, missing) && back == stock_replay);
+  part_installed = true;
+}
+
+// Engine tables (table_dump.h, "Engine tables"): SBX's own data in the schema,
+// its stock rows from SBX's code, dumped, read back and grown like the image's.
+void TestEngineTables() {
+  std::vector<TableSchema> schema;
+  std::string error;
+  CHECK(ParseTableSchema(R"(<Tables Schema="1">
+  <Table Name="CourseRoutes" Source="engine" Gameplay="true" Count="23" Stride="184" Grow="extend">
+    <Field Name="places" Offset="0" Type="s16" Count="10"/><Field Name="sections" Offset="20" Type="s32" Count="40"/>
+    <Field Name="unknown_180" Offset="180" Type="f32"/></Table>
+  <Table Name="StartPositions" Source="engine" Count="47" Stride="8">
+    <Field Name="section" Offset="0" Type="s16"/><Field Name="slice" Offset="2" Type="s16"/>
+    <Field Name="course_route" Offset="4" Type="s16"/></Table>
+</Tables>)",
+                         schema, error));
+  CHECK(schema.size() == 2 && schema[0].engine && schema[0].grow && schema[0].Address("sbx") == 0 &&
+        schema[1].engine && !schema[1].grow);
+  for (const char* bad : {
+           R"(<Table Name="CourseRoutes" Source="engine" Count="22" Stride="184"><Field Name="v" Offset="0" Type="s32"/></Table>)",
+           R"(<Table Name="CourseRoutes" Source="engine" Count="23" Stride="184"><Build Id="sbx" Address="82000000"/><Field Name="v" Offset="0" Type="s32"/></Table>)",
+           R"(<Table Name="NoSuchTable" Source="engine" Count="2" Stride="4"><Field Name="v" Offset="0" Type="s32"/></Table>)",
+           R"(<Table Name="CourseRoutes" Source="disc" Count="23" Stride="184"><Field Name="v" Offset="0" Type="s32"/></Table>)"}) {
+    std::vector<TableSchema> rejected;
+    CHECK(!ParseTableSchema(std::string("<Tables Schema=\"1\">") + bad + "</Tables>", rejected, error));
+  }
+  // The stock rows: course 0 starts at (248, 0) on sections 135, 258 ...;
+  // course 8 at (0, 10); route 0 is (135, 0), route 20 course 0's start.
+  std::vector<uint8_t> routes, starts;
+  CHECK(EngineTableBytes(schema[0], routes, error) && routes.size() == 23 * 184);
+  CHECK(EngineTableBytes(schema[1], starts, error) && starts.size() == 47 * 8);
+  if (routes.size() == 23 * 184 && starts.size() == 47 * 8) {
+    CHECK(routes[0] == 0 && routes[1] == 248 && routes[20 + 3] == 135 && routes[24 + 2] == 1 && routes[24 + 3] == 2);
+    CHECK(routes[8 * 184 + 3] == 10 && routes[8 * 184 + 20] == 0xFF);
+    CHECK(starts[0] == 0 && starts[1] == 135 && starts[4] == 0xFF && starts[5] == 0xFF);
+    CHECK(starts[20 * 8 + 4] == 0 && starts[20 * 8 + 5] == 0 && starts[14 * 8 + 5] == 11);
+  }
+  // Dumped (no Address) and read back byte for byte.
+  const std::string dump = WriteTable(schema[0], "sbx", 0, routes);
+  CHECK(dump.find("Address") == std::string::npos && dump.find("<Row") != std::string::npos);
+  std::vector<uint8_t> read(routes.size(), 0);
+  CHECK(ReadTable(schema[0], dump, read, error) && read == routes);
+  // Every disc's dump writes them from SBX's code.
+  SetTableSchema(schema);
+  std::vector<WrittenFile> written;
+  CHECK(DumpAvailableTables(ImageMap{}, "itc", "T", written, error) && written.size() == 2);
+  // Loaded into the arena: no file is the stock rows; a patch adds a race.
+  std::vector<std::string> texts(2);
+  ImageMap map;
+  TableExtensionArea area{0x83000000, 0x10000, {}};
+  std::vector<TableLoad> loads = LoadTables(schema, "sbx", texts, map, &area);
+  CHECK(loads[0].error.empty() && loads[1].error.empty() && area.blocks.size() == 2);
+  if (area.blocks.size() == 2) {
+    CHECK(area.blocks[0].table == "CourseRoutes" && area.blocks[0].address == 0x83000000 &&
+          area.blocks[0].stock == 23 && area.blocks[0].added == 0 && area.blocks[0].bytes == routes);
+    CHECK(area.blocks[1].table == "StartPositions" && area.blocks[1].address == 0x83000000 + 23 * 184 + 8 &&
+          area.blocks[1].bytes == starts);
+  }
+  CHECK(ApplyTablePatch(schema[0], dump,
+                        R"(<Table Name="CourseRoutes" Mode="patch"><Row Add="true" From="11" places="294 10 248 0 -1 -1 -1 -1 -1 -1" /></Table>)",
+                        texts[0], error));
+  loads = LoadTables(schema, "sbx", texts, map, &area);
+  CHECK(loads[0].error.empty() && area.blocks.size() == 2);
+  if (area.blocks.size() == 2) {
+    const TableExtension& grown = area.blocks[0];
+    CHECK(grown.added == 1 && grown.bytes.size() == 24 * 184 &&
+          std::equal(routes.begin(), routes.end(), grown.bytes.begin()));
+    CHECK(grown.bytes[23 * 184 + 1] == 294 - 256 && grown.bytes[23 * 184 + 5] == 248 &&
+          grown.bytes[23 * 184 + 23] == routes[11 * 184 + 23]);  // the path copied from row 11
+  }
+  // Without the arena (the tools' loads) they're left out, not an error.
+  loads = LoadTables(schema, "sbx", texts, map);
+  CHECK(loads[0].error.empty() && !loads[0].loaded);
+  // The shipped schema lists every engine table SBX defines.
+  std::vector<TableSchema> shipped;
+  CHECK(ReadTableSchema(SBX_TEST_SCHEMA, shipped, error));
+  for (const EngineTable& t : EngineTables()) {
+    CHECK(std::any_of(shipped.begin(), shipped.end(), [&](const TableSchema& s) {
+      return s.engine && s.name == t.name && s.count == t.count && s.stride == t.stride;
+    }));
+  }
+  // The course scenery and zone tables' stock rows: what the code they replace had.
+  const auto s16 = [](const std::vector<uint8_t>& b, size_t at) { return int16_t(uint16_t(b[at] << 8 | b[at + 1])); };
+  const auto s32 = [](const std::vector<uint8_t>& b, size_t at) {
+    return int32_t(uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | b[at + 3]);
+  };
+  const std::vector<uint8_t> scenery = FindEngineTable("CourseScenery")->stock();
+  CHECK(s32(scenery, 4 * 20 + 0) == 23 && s32(scenery, 4 * 20 + 4) == 20 && s16(scenery, 4 * 20 + 12) == 20 &&
+        s16(scenery, 4 * 20 + 14) == 23);                          // course 4: layouts 23 and 20, walls 20 and 23
+  CHECK(s32(scenery, 9 * 20 + 4) == -1 && s16(scenery, 9 * 20 + 12) == -1);  // the test course: none
+  CHECK(s16(scenery, 21 * 20 + 10) == 16 && s16(scenery, 19 * 20 + 10) == 18 && s16(scenery, 19 * 20 + 12) == 40);
+  const std::vector<uint8_t> areas = FindEngineTable("SceneryAreas")->stock();
+  CHECK(areas.size() == 5 * 12 && s32(areas, 0) == -1 && s32(areas, 4 * 12 + 4) == 4 && s32(areas, 4 * 12 + 8) == 54);
+  const std::vector<uint8_t> ranges = FindEngineTable("TrackZoneRanges")->stock();
+  CHECK(s16(ranges, 42 * 12) == 37 && s16(ranges, 42 * 12 + 10) == 239 && s16(ranges, 0 * 12 + 10) == -1);
+  const std::vector<uint8_t> forks = FindEngineTable("TvZoneForks")->stock();
+  CHECK(s16(forks, 0) == 8 && s16(forks, 2) == 247 && s16(forks, 54 * 4 + 2) == 74);
+  const std::vector<uint8_t> entries = FindEngineTable("ParkingAreaEntries")->stock();
+  CHECK(s16(entries, 0) == 293 && s16(entries, 5 * 4) == 77);
+  SetTableSchema({});
+}
+
+// Wheels (part_addons.h, "Wheels"): every car's, numbered past the stock 0-178,
+// in the sidecar save by key; the stock file the stock wheel.
+void TestWheelAddons() {
+  namespace lp = launcher::parts;
+  namespace cs = launcher::car_saves;
+  std::vector<std::string> errors;
+  CHECK(lp::WheelsLines("<Mod Id=\"w\"><Wheels Path=\"WHEELS.xml\"/></Mod>") == std::vector<std::string>{"WHEELS.xml"});
+  const std::string file = R"(<Wheels>
+  <Wheel Key="TE37_18" Brand="3" From="12" Gameplay="false" Price="flat:1200">
+    <Model Set="T" Path="t.bin"/><Model Set="A" Path="a.bin"/><Model Set="B" Path="b.bin"/>
+  </Wheel>
+  <Wheel Key="CE28" Brand="3" From="13" Gameplay="false">
+    <Model Set="T" Path="t2.bin"/><Model Set="A" Path="a2.bin"/><Model Set="B" Path="b2.bin"/>
+  </Wheel>
+</Wheels>)";
+  std::vector<lp::PartDef> wheels;
+  CHECK(lp::ParseWheelsFile(file, wheels, errors) && errors.empty() && wheels.size() == 2);
+  CHECK(wheels[0].kind == lp::Kind::kFrontWheel && wheels[0].brand == 3 && wheels[0].from == 12 && wheels[0].car.empty() &&
+        wheels[0].models.size() == 3 && wheels[0].hash == 0 && wheels[0].price.flat);
+  std::vector<lp::PartDef> bad;
+  CHECK(!lp::ParseWheelsFile(R"(<Wheels>
+  <Wheel Key="A" Brand="17" From="12" Gameplay="false"/>
+  <Wheel Key="B" Brand="1" From="0" Gameplay="false"/>
+  <Wheel Key="C" Brand="1" From="5"/>
+  <Wheel Key="D" Brand="1" From="5" Gameplay="false"><Model Set="T" Path="t"/></Wheel>
+  <Wheel Key="E" Brand="0" From="5" Gameplay="false"/>
+</Wheels>)", bad, errors));
+  CHECK(errors.size() == 5);
+  for (lp::PartDef& w : wheels) w.package = "wheel_pack";
+  lp::AssignLevels(wheels);
+  CHECK(wheels[0].key == "CE28" && wheels[0].level == lp::kStockWheels && wheels[1].level == lp::kStockWheels + 1);
+
+  // The sidecar: an addon wheel number fitted at the rear of the Z33 is the stock wheel (0) in the
+  // stock file, its key in the sidecar, and back on load.
+  cs::Resolver resolver;
+  resolver.addon_of = [](int32_t, std::string&, uint64_t&, int32_t&) { return false; };
+  resolver.id_of = [](const std::string&) { return -1; };
+  resolver.part_at = [](int32_t, uint8_t kind, int32_t level, std::string& key, uint64_t& hash) {
+    if ((kind == uint8_t(lp::Kind::kFrontWheel) || kind == uint8_t(lp::Kind::kRearWheel)) && level == lp::kStockWheels) {
+      key = "CE28";
+      hash = 0;
+      return true;
+    }
+    return false;
+  };
+  resolver.level_of = [](int32_t, uint8_t, const std::string& key, uint64_t, std::string& why) {
+    if (key == "CE28") return lp::kStockWheels;
+    why = "its package isn't installed";
+    return int32_t(-1);
+  };
+  std::vector<uint8_t> live = MakeAddonSave();
+  Be32(live, cs::kGarageCars + cs::kSavedCarId, 7);  // slot 0, the Z33
+  const uint32_t rear = cs::kGarageCars + cs::kSavedCarSetup + lp::Info(lp::Kind::kRearWheel).setup_offset;
+  Be32(live, rear, uint32_t(lp::kStockWheels));
+  std::vector<uint8_t> stock;
+  cs::Sidecar sidecar;
+  cs::SplitSave(live, resolver, {}, stock, sidecar);
+  CHECK(stock[rear + 3] == 0 && stock[rear + 2] == 0 && sidecar.parts.size() == 1 &&
+        sidecar.parts[0].kind == uint8_t(lp::Kind::kRearWheel) && sidecar.parts[0].key == "CE28");
+  // Slot 1's addon car is a stand-in; the wheel's slot is a stock car: the stock file checks clean.
+  std::vector<uint8_t> merged = stock;
+  cs::Sidecar parked;
+  cs::MergeReport report;
+  cs::MergeSave(merged, sidecar, resolver, parked, report);
+  CHECK(report.parts == 1 && merged[rear + 3] == uint8_t(lp::kStockWheels));
+  Be32(live, rear, 300);  // past the stock numbers, no wheel: the stock file still gets 0
+  cs::SplitSave(live, resolver, {}, stock, sidecar);
+  CHECK(stock[rear + 3] == 0 && sidecar.parts.empty());
+
+  // Owned addon wheels are the save's (the stock owned wheel bits are): filed
+  // under the save-wide slot, back while the package is installed, else parked.
+  resolver.owned_of = [](uint32_t slot) {
+    std::vector<cs::OwnedPart> out;
+    if (slot == lp::kSaveWideSlot) {
+      out.push_back({uint8_t(lp::Kind::kFrontWheel), "CE28", 0});
+      out.push_back({uint8_t(lp::Kind::kFrontWheel), "GONE", 0});
+    }
+    return out;
+  };
+  Be32(live, rear, 0);
+  cs::SplitSave(live, resolver, {}, stock, sidecar);
+  CHECK(sidecar.parts.size() == 2 && sidecar.parts[0].slot == lp::kSaveWideSlot && sidecar.parts[0].owned &&
+        sidecar.parts[0].car_key.empty() && sidecar.parts[0].key == "CE28");
+  cs::Sidecar read_back;
+  std::string error;
+  CHECK(cs::ReadSidecar(cs::WriteSidecar(sidecar), read_back, error) && read_back.parts.size() == 2);
+  merged = stock;
+  parked = {};
+  report = {};
+  cs::MergeSave(merged, read_back, resolver, parked, report);
+  CHECK(report.owned.size() == 1 && report.owned[0].first == lp::kSaveWideSlot && report.owned[0].second.key == "CE28");
+  CHECK(parked.parts.size() == 1 && parked.parts[0].key == "GONE" && report.parked_parts.size() == 1 &&
+        lp::ParkedWhere(report.parked_parts[0]) == "the save's shared parts");
+  CHECK(merged == stock);  // the stock file itself is unchanged by shared parts
+}
+
+// A packed archive as the disc has it: a big-endian TOC (16-byte header, then
+// start sector, stored size, unpacked size, 0 per id) and the .DAT's sectors.
+struct TestArchive {
+  std::vector<uint8_t> toc, dat;
+  explicit TestArchive(uint32_t count) : toc(16 + size_t(count) * 16, 0) {
+    for (int k = 0; k < 4; ++k) {
+      toc[size_t(k)] = uint8_t(count >> (24 - 8 * k));
+    }
+  }
+  void Put32(size_t at, uint32_t v) {
+    for (int k = 0; k < 4; ++k) {
+      toc[at + size_t(k)] = uint8_t(v >> (24 - 8 * k));
+    }
+  }
+  void Add(uint32_t index, const std::vector<uint8_t>& stored, uint32_t unpacked) {
+    const uint32_t sector = uint32_t(dat.size() / 2048) + 1;  // sector 0 means no data
+    dat.resize(size_t(sector) * 2048, 0);
+    dat.insert(dat.end(), stored.begin(), stored.end());
+    dat.resize((dat.size() + 2047) / 2048 * 2048, 0);
+    Put32(16 + size_t(index) * 16, sector);
+    Put32(20 + size_t(index) * 16, uint32_t(stored.size()));
+    Put32(24 + size_t(index) * 16, unpacked);
+  }
+};
+
+// NRV2B's control bits: 32-bit little-endian words, highest bit first, the
+// bytes between them in stream order (game/ucl.cpp reads them so).
+struct UclBits {
+  std::vector<uint8_t> out;
+  size_t word_at = 0;
+  int left = 0;
+  uint32_t word = 0;
+  void Bit(bool b) {
+    if (left == 0) {
+      word_at = out.size();
+      out.resize(out.size() + 4, 0);
+      left = 32;
+      word = 0;
+    }
+    --left;
+    word |= uint32_t(b) << left;
+    for (int k = 0; k < 4; ++k) {
+      out[word_at + size_t(k)] = uint8_t(word >> (8 * k));
+    }
+  }
+  void Byte(uint8_t v) { out.push_back(v); }
+};
+
+// A UCL stream: the 18-byte header, the blocks (unpacked and stored sizes,
+// big-endian) and the 0 end.
+std::vector<uint8_t> UclStream(const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& blocks) {
+  std::vector<uint8_t> s(18, 0);
+  auto put = [&](uint32_t v) {
+    for (int k = 0; k < 4; ++k) {
+      s.push_back(uint8_t(v >> (24 - 8 * k)));
+    }
+  };
+  for (const auto& [unpacked, data] : blocks) {
+    put(unpacked);
+    put(uint32_t(data.size()));
+    s.insert(s.end(), data.begin(), data.end());
+  }
+  put(0);
+  return s;
+}
+
+std::string ReadText(const fs::path& path) {
+  const std::vector<uint8_t> bytes = ReadBytes(path);
+  return {bytes.begin(), bytes.end()};
+}
+
+void TestLooseData() {
+  const fs::path folder = TempFolder("loose");
+  const fs::path assets = folder / "ASSETS";
+  const fs::path txr = assets / "DATA" / "BUILD" / "TXR";
+  fs::create_directories(txr);
+  // BUILD: id 72 stored as it is, id 100 an NRV2B block ("AB" 16 times: two
+  // literals, then a match at offset 2 of 30), id 200 a stored UCL block, id
+  // 300 empty. BUILD_CRS: id 23009 stored.
+  UclBits bits;
+  bits.Bit(1), bits.Byte('A'), bits.Bit(1), bits.Byte('B'), bits.Bit(0);
+  bits.Bit(1), bits.Bit(1), bits.Byte(1);  // offset code 3, byte 1: offset 2
+  bits.Bit(0), bits.Bit(0);                // a long length: 27 (11011) + 2, then + 1
+  bits.Bit(1), bits.Bit(0), bits.Bit(0), bits.Bit(0), bits.Bit(1), bits.Bit(0), bits.Bit(1), bits.Bit(1);
+  bits.Bit(0);                                            // no literal
+  for (int k = 23; k >= 0; --k) {                         // the end marker: code 0x1000002
+    bits.Bit((0x000002 >> k) & 1), bits.Bit(k == 0);
+  }
+  bits.Byte(0xFF);
+  const std::vector<uint8_t> nrv = UclStream({{32, bits.out}});
+  std::string ab;
+  for (int k = 0; k < 16; ++k) {
+    ab += "AB";
+  }
+  const std::vector<uint8_t> plain = Bytes("car specs");
+  const std::vector<uint8_t> stored_block = UclStream({{5, Bytes("hello")}});
+  TestArchive build(400), crs(4);
+  build.Add(72, plain, 0);
+  build.Add(100, nrv, 32);
+  build.Add(200, stored_block, 5);
+  crs.Add(0, Bytes("course"), 0);
+  WriteBytes(txr / "BUILD.TOC", build.toc);
+  WriteBytes(txr / "BUILD.DAT", build.dat);
+  WriteBytes(txr / "SBX_BUILD_CRS.TOC", crs.toc);
+  WriteBytes(txr / "SBX_BUILD_CRS.DAT", crs.dat);
+  WriteText(folder / "LOOSE_LAYOUT.tsv",
+            "# test\n72\ttables\tGLOBALS/TABLES/car_specs.bin\n100\tcars\tCARS/Z33/RACE/body.xpr\n"
+            "200\tcars\tCARS/Z33/GARAGE/PARTS/fb_00.part\n300\tglobals\tGLOBALS/MISC/00000300\n"
+            "1\tlanguage\tGLOBALS/FONTS/00000001.xfn\n23009\tcourses\tCOURSES/RACE_MAP/header_pool0\n");
+
+  std::vector<loose::LayoutEntry> layout;
+  std::string error;
+  CHECK(loose::ReadLayout(folder / "LOOSE_LAYOUT.tsv", layout, error));
+  CHECK(layout.size() == 6 && layout[1].path == "CARS/Z33/RACE/body.xpr" && loose::Unpacked(layout[4]));
+  // A disc's archive that isn't SBX's doesn't unpack.
+  loose::Report report;
+  CHECK(!loose::Unpack(assets, layout, {}, {}, report, error) && error.find("only its archives") != std::string::npos);
+  loose::AcceptAnyArchiveForTests(true);
+  const bool unpacked = loose::Unpack(assets, layout, {false}, {}, report, error);
+  CHECK(unpacked);
+  if (!unpacked) {
+    std::fprintf(stderr, "  unpack: %s\n", error.c_str());
+  }
+  CHECK(report.files == 3 && report.empty == 2);  // 300 and the font 1 have no data
+  const fs::path data = assets / "DATA" / "BUILD";
+  CHECK(ReadText(data / "CARS" / "Z33" / "RACE" / "body.xpr") == ab);
+  CHECK(ReadText(data / "CARS" / "Z33" / "GARAGE" / "PARTS" / "fb_00.part") == "hello");
+  CHECK(ReadText(data / "GLOBALS" / "TABLES" / "car_specs.bin") == "car specs");
+  CHECK(!fs::exists(data / "GLOBALS" / "MISC" / "00000300") && !fs::exists(assets / "DATA" / "BUILD_CRS"));
+  // The overlay reads it by its TOCs (the packed archives' TXR folder and LOOSE.tsv skipped).
+  overlay::FolderScan scan = overlay::ScanArchiveFolder(data, "BUILD", "DATA/BUILD", false);
+  CHECK(scan.files.size() == 3 && scan.by_toc == 3 && scan.warnings.empty());
+  CHECK(scan.tocs.size() == 4);  // BUILD.xml, CARS/CARS.xml, CARS/Z33/Z33.xml, GLOBALS/GLOBALS.xml
+  std::vector<loose::Listed> listed;
+  CHECK(loose::ReadList(data / "LOOSE.tsv", listed, error) && listed.size() == 3);
+  CHECK(listed[0].hash == loose::Hash(Bytes("car specs")) && listed[0].time != 0);
+  std::map<uint32_t, loose::Listed> by_id;
+  for (const loose::Listed& l : listed) {
+    by_id[l.id] = l;
+  }
+  CHECK(loose::Unchanged(by_id, 72, data / "GLOBALS" / "TABLES" / "car_specs.bin") != nullptr);
+
+  // The check and the restore.
+  std::vector<loose::Problem> problems;
+  CHECK(loose::Verify(assets, {}, problems, error) && problems.empty());
+  WriteText(data / "CARS" / "Z33" / "RACE" / "body.xpr", "ABABABAC");
+  fs::remove(data / "GLOBALS" / "TABLES" / "car_specs.bin");
+  CHECK(loose::Verify(assets, {}, problems, error) && problems.size() == 2);
+  CHECK(loose::Restore(assets, problems, {}, error));
+  CHECK(loose::Verify(assets, {}, problems, error) && problems.empty());
+  CHECK(ReadText(data / "CARS" / "Z33" / "RACE" / "body.xpr") == ab);
+  CHECK(loose::ReadList(data / "LOOSE.tsv", listed, error) && listed.size() == 3);
+
+  // The packed archive removed once its folder is whole: not with a changed
+  // file, not for a folder never unpacked; then the restore asks for the disc.
+  WriteText(data / "GLOBALS" / "TABLES" / "car_specs.bin", "edited");
+  CHECK(!loose::RemovePacked(assets, false, {}, error) && error.find("changed or missing") != std::string::npos);
+  CHECK(fs::exists(txr / "BUILD.DAT") && loose::RemovedPacked(assets, false).empty());
+  CHECK(loose::Verify(assets, {}, problems, error) && problems.size() == 1 && loose::Restore(assets, problems, {}, error));
+  CHECK(!loose::RemovePacked(assets, true, {}, error));  // DATA/BUILD_CRS: no LOOSE.tsv
+  CHECK(loose::RemovePacked(assets, false, {}, error));
+  CHECK(!fs::exists(txr / "BUILD.DAT") && fs::exists(txr / "BUILD.TOC"));
+  CHECK((loose::RemovedPacked(assets, false) == std::vector<std::string>{"DATA/BUILD/TXR/BUILD.DAT"}));
+  CHECK(loose::RemovedDat(assets, false) == txr / "BUILD.DAT" && loose::RemovedDat(assets, true).empty());
+  WriteText(data / "GLOBALS" / "TABLES" / "car_specs.bin", "edited");
+  CHECK(loose::Verify(assets, {}, problems, error) && problems.size() == 1);
+  CHECK(!loose::Restore(assets, problems, {}, error) && error.find("was removed after the unpack") != std::string::npos);
+  // Put back (as a repair from the disc does): the restore works, the archive goes again.
+  WriteBytes(txr / "BUILD.DAT", build.dat);
+  CHECK(loose::Restore(assets, problems, {}, error));
+  CHECK(loose::RemovePacked(assets, false, {}, error) && !fs::exists(txr / "BUILD.DAT"));
+  WriteBytes(txr / "BUILD.DAT", build.dat);
+  fs::remove(data / PathFromUtf8(loose::kRemovedFile));
+  // An archive id with data the folder lacks keeps the archive.
+  {
+    TestArchive more(400);
+    more.Add(72, plain, 0);
+    more.Add(100, nrv, 32);
+    more.Add(200, stored_block, 5);
+    more.Add(250, Bytes("not in the layout"), 0);
+    WriteBytes(txr / "BUILD.TOC", more.toc);
+    CHECK(!loose::RemovePacked(assets, false, {}, error) && error.find("id 250") != std::string::npos);
+    WriteBytes(txr / "BUILD.TOC", build.toc);
+  }
+
+  // The courses too, from the SBX_ course archive.
+  CHECK(loose::Unpack(assets, layout, {true}, {}, report, error) && report.files == 4);
+  CHECK(ReadText(assets / "DATA" / "BUILD_CRS" / "COURSES" / "RACE_MAP" / "header_pool0") == "course");
+  scan = overlay::ScanArchiveFolder(assets / "DATA" / "BUILD_CRS", "BUILD_CRS", "DATA/BUILD_CRS", true);
+  CHECK(scan.files.size() == 1 && scan.files[0].id == 23009 && scan.warnings.empty());
+
+  // The expected hashes: the disc's gameplay files (72, 23009), and PATCH_DATA's fix for 72.
+  const fs::path patch = folder / "PATCH_DATA";
+  WriteText(patch / "BUILD" / "00000072.bin", "fixed specs");
+  bool old = true;
+  CHECK(loose::PatchFolder(patch, false, &old) == patch / "BUILD" && !old);
+  CHECK(loose::WriteStockHashes(assets, patch, folder / "STOCK_HASHES.tsv", error));
+  std::map<uint32_t, std::vector<uint64_t>> expected;
+  CHECK(loose::ReadStockHashes(folder / "STOCK_HASHES.tsv", expected, error));
+  CHECK(expected.size() == 2 && expected[72].size() == 2 && expected[23009].size() == 1);
+  CHECK(expected[72][0] == loose::Hash(Bytes("car specs")) && expected[72][1] == loose::Hash(Bytes("fixed specs")));
+  CHECK(loose::ReadStockHashes(folder / "none.tsv", expected, error) && expected.empty());
+  // The old layout while PATCH_DATA/BUILD/TXR is there.
+  fs::create_directories(patch / "BUILD" / "TXR" / "BUILD_CRS");
+  CHECK(loose::PatchFolder(patch, true, &old) == patch / "BUILD" / "TXR" / "BUILD_CRS" && old);
+
+  // Bad layouts: a path twice, a path leaving the folder.
+  WriteText(folder / "bad.tsv", "1\tcars\tA/b\n2\tcars\tA/b\n");
+  CHECK(!loose::ReadLayout(folder / "bad.tsv", layout, error));
+  WriteText(folder / "bad.tsv", "1\tcars\t../b\n");
+  CHECK(!loose::ReadLayout(folder / "bad.tsv", layout, error));
+  loose::AcceptAnyArchiveForTests(false);
+}
+
 int main() {
   TestGames games;
   TestHashes();
@@ -3260,6 +4148,12 @@ int main() {
   TestCarIds();
   TestCarPackages();
   TestCarSidecar();
+  TestPartAddons();
+  TestPartSidecar();
+  TestWheelAddons();
+  TestPartsRound2();
+  TestEngineTables();
+  TestLooseData();
   if (failures) {
     std::fprintf(stderr, "%d checks failed\n", failures);
     return 1;

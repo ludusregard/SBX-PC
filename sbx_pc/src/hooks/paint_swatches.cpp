@@ -3,8 +3,8 @@
 // and the SUPRA70's beltline trim, docs/game_data.md "Paint") shows that color as the
 // lower half of each swatch. The screen's XMD needs each row's `color_lower` picture,
 // behind the pill, with the pill cut to its top half (the color screens in
-// PATCH_DATA/BUILD/TXR/BUILD/UI); a screen without it is left as it is. A car's
-// default can be changed in PATCH_DATA/BUILD/TXR/BUILD/CARS/PAINT.xml:
+// PATCH_DATA/BUILD/UI); a screen without it is left as it is. A car's
+// default can be changed in PATCH_DATA/BUILD/CARS/PAINT.xml:
 //
 //   <Paint>
 //     <Car Id="SUPRA70" TwoTone="0"/>
@@ -20,6 +20,7 @@
 #include "game/type12_mode.h"
 #include "game/ui_movie_nodes.h"
 #include "guest.h"
+#include "launcher/loose_data.h"
 #include "hooks/paint_swatches.h"
 #include "hooks/patch_loader.h"
 #include "hooks/toc_xml.h"
@@ -77,7 +78,9 @@ const std::map<std::string, bool>& Overrides() {
   static std::once_flag once;
   std::call_once(once, [] {
     const auto file = toc_xml::Resolve(
-        sbx::launch::LayerParent(patch_loader::GameDataRoot(), "PATCH_DATA") / "PATCH_DATA" / "BUILD" / "TXR" / "BUILD", "CARS/PAINT.xml");
+        launcher::loose::PatchFolder(
+            sbx::launch::LayerParent(patch_loader::GameDataRoot(), "PATCH_DATA") / "PATCH_DATA", false),
+        "CARS/PAINT.xml");
     if (file.empty()) {
       return;
     }

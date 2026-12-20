@@ -80,11 +80,12 @@ std::string_view StockCarLabel(int32_t id);
 inline constexpr int32_t kCutCarIds[4] = {3, 9, 18, 20};
 bool IsCutCar(int32_t id);
 
-enum class Ranked { kYes, kAddonCar, kCutCarOff, kNotACar, kGameplayMods };
+enum class Ranked { kYes, kAddonCar, kCutCarOff, kNotACar, kGameplayMods, kAddonPart };
 // Whether a time on `car_id` goes to the leaderboards (and its ghost up):
 // `gameplay_baseline` is the gameplay fingerprint equal to the stock +
-// PATCH_DATA one (no package changes how a race plays).
-Ranked RankedRun(int32_t car_id, bool cut_cars_on, bool gameplay_baseline);
+// PATCH_DATA one (no package changes how a race plays); `gameplay_part`: the
+// car has a gameplay addon part fitted (launcher/part_addons.h).
+Ranked RankedRun(int32_t car_id, bool cut_cars_on, bool gameplay_baseline, bool gameplay_part = false);
 // Why not, for the notice ("" for kYes).
 std::string RankedReason(Ranked ranked);
 

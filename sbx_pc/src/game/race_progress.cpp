@@ -8,6 +8,7 @@
 #include "game/race_states.h"
 
 #include "base/settings.h"
+#include "game/course_tables.h"
 #include "game/data_tables.h"
 #include "game/physics.h"
 #include "game/race_world.h"
@@ -821,13 +822,9 @@ void StartRoute(Guest& g, RaceStates* states) {
 
 namespace {
 
-// Routes 0 to 5 follow any of three branches; 6 and 7 one at a time, in
-// order. 255 is compared like the others.
-constexpr uint8_t kRouteBranches[6][3] = {
-    {2, 6, 255}, {1, 5, 255}, {4, 5, 14}, {3, 6, 13}, {11, 1, 255}, {12, 1, 255}};
-constexpr uint8_t kRouteBranchOrder[2][14] = {
-    {14, 4, 2, 12, 12, 2, 11, 11, 2, 4, 14, 255, 255, 255},
-    {3, 1, 11, 11, 1, 12, 12, 1, 3, 3, 13, 8, 3, 255}};
+// The walks' branches are CourseRouteRules' (game/course_tables.h): routes 0
+// to 5 follow any of three branches, 6 and 7 one at a time, in order. 255 is
+// compared like the others.
 constexpr int kLinksAhead[] = {Section::kForward, Section::kForward + 1, Section::kForward + 2};
 constexpr int kLinksBeside[] = {Section::kLeft, Section::kLeft + 1, Section::kLeft + 2,
                                 Section::kLeft + 3};
@@ -856,8 +853,7 @@ Place LastPlace(const CourseRouteEntry& route) {
 }
 
 // Routes 0 to 5: links ahead first, then beside.
-void WalkBranches(ProgressHalfwords& path, int32_t course_route, int16_t end) {
-  const uint8_t* branches = kRouteBranches[course_route];
+void WalkBranches(ProgressHalfwords& path, const uint8_t* branches, int16_t end) {
   bool reached = false;
   while (!reached) {
     const Section* at = SectionOf(path.Value(path.count));
@@ -889,8 +885,7 @@ void WalkBranches(ProgressHalfwords& path, int32_t course_route, int16_t end) {
 
 // Routes 6 and 7: a link to the next branch moves the order on, else the
 // current branch.
-void WalkBranchOrder(ProgressHalfwords& path, int32_t course_route, int16_t end) {
-  const uint8_t* order = kRouteBranchOrder[course_route - 6];
+void WalkBranchOrder(ProgressHalfwords& path, const uint8_t* order, int16_t end) {
   int place = 0;
   bool reached = false;
   while (!reached) {
@@ -990,9 +985,9 @@ void WalkList(ProgressHalfwords& path, CourseRouteEntry* route, int16_t end) {
 
 }  // namespace
 
-// RaceProgress::RouteDistance: the path, the race length and each lap's.
-// Routes 9 and 10 have the start alone. A route that never reaches the finish
-// loops forever, as the original.
+// RaceProgress::RouteDistance: the path, the race length and each lap's, by
+// the route's walk (CourseRouteRules; routes 9 and 10 have the start alone).
+// A route that never reaches the finish loops forever, as the original.
 void RouteDistance(Guest& g, RaceProgress* progress, int32_t course_route) {
   guest::StackFrame frame(g.ctx, 656);
   const uint32_t made = frame.Local(368);
@@ -1005,19 +1000,22 @@ void RouteDistance(Guest& g, RaceProgress* progress, int32_t course_route) {
   ProgressHalfwords& path = progress->path;
   path.count = 0;
   path.values[0] = start.section;
-  const bool loop_kind = course_route == 8 || course_route == 9 || course_route == 10;
+  using game::RouteWalk;
+  const RouteWalk walk = game::courses::WalkOf(course_route);
+  const game::CourseRouteRule* rule = game::courses::RuleOf(course_route);
+  const bool loop_kind = walk == RouteWalk::kLoop || walk == RouteWalk::kStartOnly;
   if (loop_kind) {
-    if (course_route == 8) {
+    if (walk == RouteWalk::kLoop) {
       WalkLoop(path, end);
       path.count = path.count + 1;
     } else {
       path.count = 1;
     }
   } else {
-    if (course_route == 6 || course_route == 7) {
-      WalkBranchOrder(path, course_route, end);
-    } else if (uint32_t(course_route) <= 5) {
-      WalkBranches(path, course_route, end);
+    if (walk == RouteWalk::kBranchOrder) {
+      WalkBranchOrder(path, rule->branches, end);
+    } else if (walk == RouteWalk::kBranches) {
+      WalkBranches(path, rule->branches, end);
     } else {
       WalkList(path, route, end);
     }

@@ -251,15 +251,32 @@ in it; the live save keeps them.
 | Holds | Stock file gets |
 |---|---|
 | Format version; a hash of the stock image it was written with | |
-| Addon garage cars: key, addon version or content hash, list place, selected, the 1,964-byte `SavedCar` (id as key) | The car left out of the list (slot freed, selected moved to a stock car), so the original game and ITC see a clean garage. Garage capacity stays 50 in all. |
+| Addon garage cars: key, content hash, list place, selected, the 1,964-byte `SavedCar` (id as key, addon parts at level 0), the stand-in's slot and hash | A stand-in in the car's slot: the game's default car (id 0, the RX-7: `Car::Clear`, `race_setup.cpp` `ClearCar`, gives a car id 0; a new game has no starting car) on the addon car's record, so the list, its count and the selection are the live ones and the original game sees a valid garage. Garage capacity stays 50 in all. |
 | Addon unlocks: keys | Bits 72-95 stay 0. |
 | Last results and course record entries with addon cars: index, key | The base stock id. |
-| Entries for missing addons, kept as they are | Nothing (they come back when the addon does). |
+| Addon parts (fitted and owned) by garage slot and car: kind, key, content hash | Level 0 (the stock part); no owned bit past the stock map. |
+| Entries for missing addons, kept as they are | The stand-in stays (they come back when the addon does). |
 
-On load: an entry whose key isn't installed stays parked; if the stock file
-no longer matches the hash, entries pointing into it (results, records) are
-dropped and addon garage cars are re-added only where there's room. Later:
-owned-part bits for addon parts past the stock 480.
+The rule: the stock file stays a save the original game reads on the
+console or Xenia at all times: stock car ids, stock part levels and the
+stock layout only (`launcher::car_saves::CheckStockSave` checks one; the
+launcher tests write a save with addon cars and parts and check the stock
+file with it). The game data file has no checksum or signature of its own
+(none in `save_data.cpp` or `save_interface.cpp`); the content package's
+signature is the storage device's job (`docs/storage.md`).
+
+On load: an addon car whose key is installed goes back into its stand-in's
+slot while that slot still holds the stand-in as written (hash); if the
+player changed or sold the stand-in in the original game, the addon car
+takes a free slot (the player's car stays), else it's parked. An entry
+whose key isn't installed stays parked and the stand-in shows in its slot
+(the game's default car, playable) until the package is back. If the stock
+file no longer matches the hash, entries pointing into it (results,
+records) are dropped. Every car and part parked is a visible fault, never a
+quiet one and never a deletion: a notice at load and at the garage, the
+log, and `parked_parts.xml` beside the mod list (the launcher's Mods tab),
+naming the car, its slot and the part ([parts.md](parts.md), "Parked
+parts").
 
 ### Replays and ghosts
 
@@ -295,8 +312,8 @@ owned-part bits for addon parts past the stock 480.
   the accessors must not do the same for addon ids.
 - Replays and online need the addon spec identical on both ends (content
   hash), or physics diverges.
-- Unchecked list appends: 128 entries (dealer, car list), 64 (online pick).
-  Many addons overflow them; cap or page the lists.
+- List appends past 128 entries (dealer, car list) and 64 (online pick):
+  built as extensions (below, "Car lists past their room").
 - Guest memory: 8,432 bytes of spec per addon, plus dealer entries of 8,448
   bytes each while the lists are open.
 - Stock-id quirks aren't inherited: an addon "variant" of the SIL15 gets
@@ -332,18 +349,20 @@ Built (milestone 6):
   else its base block's) and `ModelAssetBlock` for the per-block code (sets a, b and c, the part slots, the interior and cockpit, the
   wheels, the team emblem, the dial lights, the engine sounds' variants, the
   SIL15 gauge and block 5 interior, the cut-car part fix). Converted sites:
-  `Racers::Add`, the three list builders (capped at 128 and 64, logged),
+  `Racers::Add`, the three list builders (no cap: "Car lists past their room"),
   reward 38, the ~60 string sites, the session room card. An addon id or
   block nothing registered, or an id in the guard band, logs once per site
   (`cars: ... read for car or block ...`).
 - **Sidecar save** (`hooks/car_sidecar.*` over `launcher/car_saves.*`, at
   `SaveSlot::StartFile`): as "Sidecar save" above. The stock file is written
   from a copy (in the arena) with no addon content; `TXR_DATA_1.SBX` holds
-  the garage cars (record, place, selected), the results' and course
-  records' keys, and the unlocks by key. Cars whose addon is missing are
-  parked in the sidecar; results and records come back only into the stock
-  file they were taken from (its hash). Owned-part bits aren't touched (a
-  car's parts are its base's).
+  the garage cars (record, place, selected, the stand-in's slot), the
+  results' and course records' keys, the unlocks and the addon parts by
+  key (sidecar version 2; version 1 files still read). The stock file has
+  the stand-in (car 0, the RX-7) in an addon car's slot. Cars whose addon is
+  missing are parked in the sidecar with the stand-in showing and a notice;
+  results and records come back only into the stock file they were taken
+  from (its hash).
 - **Replays:** the file and its name carry the base car; a key file beside
   it (`rep....SBX`: racer, key, hash; the header's four cars as 1000-1003).
   Loading one whose car is missing or another version fails as a damaged
@@ -360,4 +379,19 @@ Not built yet:
   key (written in at `DataTables::Load`).
 - Hard-coded stock-id quirks stay stock-only (an addon variant of the SIL15
   gets no float gauge).
-- Paging for lists past 128 / 64 cars.
+
+### Car lists past their room
+
+John (2026-12-12): car lists scroll, no hard cap. The dealer's two lists,
+the car list's three (`PanelSet`, also the two-player pick) and the online
+pick's (`Type12CarList`) are a table of entry pointers (128; the online
+pick 64) then a count, inside the game's objects. Built
+(`game/car_entry_lists.*`): the count goes on past the table and the
+entries past it live in an SBX-owned extension per list, keyed by the
+list's address (no game memory moved). Every entry read in `car_list.cpp`,
+`car_dealer.cpp`, `type12_car_pick.cpp` and `type8_panel_screen.cpp` goes
+through `car_entry_lists::Entry`: an index inside the table (or before it,
+as the original's page turn can read) reads the table word as the original
+did, so stock lists are the original's; the builders append with
+`car_entry_lists::Append`. The lists already scroll (first row, cursor and
+count are 32-bit words); nothing else changed. Not run in game.

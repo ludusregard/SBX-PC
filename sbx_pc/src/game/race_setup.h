@@ -455,7 +455,8 @@ GUEST_SIZE(CourseRoute, 16);
 // CourseRoutes::Get (sub_821000A0): start, up to four lap places, finish
 // (the last before section -1). `sections`: routes 0 to 7 the places'
 // sections, routes 11 on the path after the start (-1 ends). unknown_180:
-// 5,400, 8,000, 4,000 or 12,000 for routes 0 to 7 in pairs, else 2,000.
+// 5,400, 8,000, 4,000 or 12,000 for routes 0 to 7 in pairs, else 2,000;
+// nothing reads it. A row of the CourseRoutes table (game/course_tables.h).
 struct CourseRouteEntry {
   static constexpr int kSections = 40;
 
@@ -466,7 +467,6 @@ struct CourseRouteEntry {
 GUEST_SIZE(CourseRouteEntry, 184);
 GUEST_OFFSET(CourseRouteEntry, sections, 20);
 GUEST_OFFSET(CourseRouteEntry, unknown_180, 180);
-constexpr int32_t kCourseRouteCount = 23;
 
 // `count` is by weight.
 struct RunningMean {
@@ -557,7 +557,7 @@ void SetDecalScaleX(Decal* decal, float scale);
 void StagesSetWord4(Stages* stages, uint32_t value, int32_t stage);
 // Stages::AddRacer (sub_820FFC08)
 void StagesAddRacer(Stages* stages, int32_t racer, uint32_t word, int32_t stage);
-// CourseRoutes::Get (sub_821000A0): `index` 0 to 22.
+// CourseRoutes::Get (sub_821000A0): `index` 0 to courses::RouteCount() - 1.
 CourseRouteEntry CourseRouteOf(int32_t index);
 // Race::SetUpRival (sub_82112F00): `course` 48 is by the rival's location.
 // Without `make_records` the existing records are found (flagged 0x800).

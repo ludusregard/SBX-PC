@@ -23,6 +23,7 @@
 #include "game/memory.h"
 #include "game/model.h"
 #include "game/network.h"
+#include "game/part_catalog.h"
 #include "game/race_camera.h"
 #include "game/race_setup.h"
 #include "game/scene_models.h"
@@ -1765,7 +1766,10 @@ void UpdateBlowOff(Guest& g, game::BlowOffSound* blow_off, Vehicle* car, uint64_
     if (setup->setup.block2.uses_car0_parts == 1) {
       level = 1.0f;
     } else {
-      const uint32_t stage = uint32_t(int32_t(setup->setup.engine_stage));
+      // An addon engine part sounds as its From stage (game/part_catalog.h).
+      const uint32_t stage = uint32_t(game::part_catalog::ShownLevel(int32_t(uint32_t(setup->car_id)),
+                                                                     launcher::parts::Kind::kEngine,
+                                                                     setup->setup.engine_stage));
       level = stage < 2 ? F(0x3F19999A) : stage < 5 ? 0.75f : 1.0f;
     }
     if (blow_off->ticks == 0) {

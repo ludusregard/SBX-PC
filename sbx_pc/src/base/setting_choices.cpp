@@ -50,6 +50,14 @@ std::vector<Choice> Choices(std::string_view name) {
   if (name == "ao_method") {
     return {{"cortao", "CORTAO"}, {"xegtao", "XeGTAO"}};
   }
+  if (name == "debug_course_map") {
+    // Course table rows (game/course_tables.h); others can be typed in the settings file.
+    return {{"off", "Off"},
+            {"0", "Race map, Night"},
+            {"1", "Race map, Midnight"},
+            {"2", "Race map, Dawn"},
+            {"3", "Test course"}};
+  }
   if (name == "sbx_image_source") {
     return {{"image", "SBX.image"}, {"tables", "Tables only"}};
   }

@@ -1,5 +1,5 @@
-// Loose archive files in a folder laid out like PATCH_DATA/BUILD/TXR/<BUILD or
-// BUILD_CRS>: files named by archive id, or listed in the folder's master TOC
+// Loose archive files in a folder laid out like PATCH_DATA/<BUILD or
+// BUILD_CRS> (or DATA's unpacked tree): files named by archive id, or listed in the folder's master TOC
 // (<BUILD or BUILD_CRS>.xml) and the TOCs it names. Shared by the engine's
 // overlay (hooks/overlay.h), which serves them, and the launcher, which checks
 // mod packages. The format: docs/game_data.md, "Patch data".
@@ -54,8 +54,10 @@ struct FolderScan {
 
 // The folder's files: the master TOC `<master>.xml` and the TOCs it names
 // first, then files named by id. The first file for an id wins. Dot names,
-// non-ASCII names, .xml and .dds files are skipped, so are a top-level MOVIE
-// folder (a language's cutscenes) and files neither named by id nor listed.
+// non-ASCII names, .xml, .dds and .tsv files are skipped, so are a top-level
+// MOVIE folder (a language's cutscenes), a top-level TXR folder (the packed
+// archives, or PATCH_DATA's old layout) and files neither named by id nor
+// listed.
 FolderScan ScanArchiveFolder(const std::filesystem::path& dir, const std::string& master, const std::string& label,
                              bool crs);
 

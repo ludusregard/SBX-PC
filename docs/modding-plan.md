@@ -81,7 +81,7 @@ over the player's stock dump; `sbx --diff-tables <edited folder> --out
   game and Import Tuner Challenge. A save that references a missing addon
   must still load (skip the car, or fall back to a stock one).
 - **Folder layout:** patches in `assets/PATCH_DATA/`, laid out like the
-  game's files (`PATCH_DATA/BUILD/TXR/BUILD/`); languages in
+  game's files (`PATCH_DATA/BUILD/`); languages in
   `assets/ADDON_DATA/LANGUAGE/` (below); addons in
   `assets/ADDON_DATA/<name>/`.
 
@@ -193,7 +193,7 @@ assets/ADDON_DATA/
   names.
   There is no font quality setting: SDF is the standard, SD the fallback.
 - Generic UI art isn't per language: it's a patch,
-  `PATCH_DATA/BUILD/TXR/BUILD/UI/` (named by `BUILD.xml`'s
+  `PATCH_DATA/BUILD/UI/` (named by `BUILD.xml`'s
   `<Toc Path="UI/UI.xml"/>`): redrawn raster bitmaps in `UI/TEXTURES/`,
   single-color elements as distance fields in `UI/SDF/`.
 - Every id found in any language or font folder is a language id. For those

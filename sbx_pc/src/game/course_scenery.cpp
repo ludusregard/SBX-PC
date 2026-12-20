@@ -10,10 +10,12 @@
 #include "game/course_scenery.h"
 #include "base/log.h"
 #include "game/command_list.h"
+#include "base/log.h"
 #include "base/settings.h"
 #include "debug/frame_state_diff.h"
 #include "game/archive.h"
 #include "game/course_options.h"
+#include "game/course_tables.h"
 #include "game/data_file.h"
 #include "game/data_tables.h"
 #include "game/matrix_math.h"
@@ -40,6 +42,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 SBX_SETTING_INT(draw_distance, 0, "Graphics", "Game",
                 "How far the course is drawn, in meters (100 to 5000). 0: as the game does, its 16 "
@@ -646,9 +649,19 @@ int32_t ModelAsset(const SceneryConfiguration* config, uint32_t area, uint32_t m
   return -1;
 }
 
-// -1 past the last area.
+// -1 past the last area. Courses keep at most kMostAreas areas (SBX's limit:
+// the stock courses have five).
 int32_t AreaLightsAsset(const SceneryConfiguration* config, uint32_t area) {
   CourseSceneryRecord* course = config->course;
+  if (area >= game::courses::kMostAreas && area < course->area_count) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      SBX_LOG_WARN("scenery: the course has {} areas; only the first {} are used", uint32_t(course->area_count),
+                   game::courses::kMostAreas);
+    }
+    return -1;
+  }
   return area < course->area_count ? int32_t(course->Area(area)->lights) : -1;
 }
 
@@ -1324,18 +1337,25 @@ void CollectModels(Guest& g, SceneryManager* manager, uint32_t view, game::Viewp
 // Scenery::LimitLargeModels: when more models are listed than are kept,
 // large ones kept past the 6th (11th with two views) swap with the next
 // listed one that isn't large. Large is a model number from a per-area
-// threshold; every course has at most five areas.
+// threshold: SceneryAreas' (the stock five for every place, as the
+// original's table; an area past the rows has no large models).
 void LimitLargeModels(SceneryManager* manager, uint32_t keep) {
-  static constexpr uint32_t kLargeFrom[5] = {24, 11, 18, 9, 54};
   SceneryList* list = &manager->models;
   const uint32_t count = list->count();
   const uint32_t allowed = manager->config.last_view == 1 ? 10 : 5;
-  auto large = [](const SceneryItem* item) {
-    return !(kLargeFrom[uint32_t(item->area)] > uint32_t(item->model));
-  };
   if (!(count > keep) || keep == 0) {
     return;
   }
+  // The thresholds of this course's place, read once a call.
+  const int32_t place = game::courses::PlaceOfRecord(uint32_t(manager->config.course.address));
+  std::vector<uint32_t> large_from;
+  auto large = [&](const SceneryItem* item) {
+    const uint32_t area = uint32_t(item->area);
+    while (large_from.size() <= area) {
+      large_from.push_back(game::courses::LargeModelsFrom(place, uint32_t(large_from.size())));
+    }
+    return !(large_from[area] > uint32_t(item->model));
+  };
   uint32_t larges = 0;
   for (uint32_t i = 0; i < keep; i++) {
     if (!large(list->ItemAt(i))) {

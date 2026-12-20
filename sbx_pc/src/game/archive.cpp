@@ -23,6 +23,7 @@
 #include "game/file_layer.h"
 #include "game/files.h"
 #include "hooks/patch_loader.h"
+#include "launcher/loose_data.h"
 #include "renderer/buffers.h"
 
 #include <SDL3/SDL.h>
@@ -49,12 +50,29 @@ SBX_SETTING_BOOL(log_archive, false, "Logging", "Debugging",
 SBX_SETTING_INT(archive_shared_buffer_kb, game::kGameSharedBufferSize / 1024, "Game", "Patches",
                 "Car and scenery load buffer in KiB, for mods with bigger files. Minimum 12800.",
                 sbx::kRestart);
+SBX_SETTING_BOOL(itc_map, false, "Game", "ITC",
+                 "Races and the parking areas load Import Tuner Challenge's map (its course archive) in place of "
+                 "Shutokou Battle X's. Applies at the next start. Course records are then kept beside the save, "
+                 "not in it, and the times aren't ranked online.",
+                 sbx::kRestart);
+SBX_SETTING_REQUIRES(itc_map, "DATA/BUILD/TXR/ITC_BUILD_CRS.DAT",
+                     "needs Import Tuner Challenge installed with the launcher (its course archive).");
+SBX_SETTING_DECLARE(bool, loose_data);  // hooks/patch_loader.cpp
 
 namespace {
 
 std::filesystem::path g_data_root;
 
 void RequireGameData();
+
+// The archive's .DAT, removed after its loose folder was unpacked whole
+// (launcher/loose_data.h, PACKED_REMOVED.txt), when `path` is that file and
+// it's gone. The loose folder then serves every id it had data for.
+bool DatRemoved(const std::filesystem::path& path, bool crs) {
+  const std::filesystem::path removed = launcher::loose::RemovedDat(g_data_root, crs);
+  std::error_code ec;
+  return !removed.empty() && removed == path && !std::filesystem::exists(path, ec);
+}
 
 // Files served from host memory (ServeFromHost), read by the loader thread.
 std::mutex g_host_files_mutex;
@@ -75,6 +93,49 @@ namespace game {
 void SetArchiveDataRoot(const std::filesystem::path& root) {
   g_data_root = root;
   RequireGameData();
+}
+
+// Worked out once, at the first course archive open: the launcher's
+// --course-source wins; else itc_map when the other disc's courses are
+// installed; else SBX's (or whichever disc's courses are there).
+const std::string& CourseSource() {
+  static const std::string source = [] {
+    const std::string& launched = sbx::launch::Get().course_source;
+    const bool wanted = SBX_GET(itc_map);
+    if (!launched.empty()) {
+      if (wanted && launched != "itc") {
+        SBX_LOG_INFO("archive: itc_map is on, but the launcher picked the {} courses", launched);
+      }
+      return launched;
+    }
+    if (!wanted) {
+      return std::string();
+    }
+    if (!SBX_SETTING(itc_map).available()) {
+      SBX_LOG_WARN("archive: itc_map is on, but Import Tuner Challenge's courses aren't installed: SBX's map loads");
+      return std::string();
+    }
+    SBX_LOG_INFO("archive: itc_map: the courses come from Import Tuner Challenge's archive");
+    return std::string("itc");
+  }();
+  return source;
+}
+
+std::filesystem::path CourseFile(const std::filesystem::path& folder, const std::string& name) {
+  const bool itc = CourseSource() == "itc";
+  std::error_code error;
+  for (const char* prefix : {itc ? "ITC" : "SBX", itc ? "SBX" : "ITC"}) {
+    const std::filesystem::path path = folder / (std::string(prefix) + "_" + name);
+    if (std::filesystem::exists(path, error)) {
+      return path;
+    }
+  }
+  return folder / name;
+}
+
+bool CoursesFromOtherDisc() {
+  return !g_data_root.empty() &&
+         CourseFile(g_data_root / "DATA" / "BUILD" / "TXR", "BUILD_CRS.DAT").filename().string().starts_with("ITC_");
 }
 
 }  // namespace game
@@ -362,11 +423,16 @@ struct DatFiles {
 
   bool Open() {
     const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
-    return OpenOne(build, build_size, folder / "BUILD.DAT") &&
-           OpenOne(crs, crs_size, sbx::launch::PerSourceFile(folder, "BUILD_CRS.DAT"));
+    return OpenOne(build, build_size, folder / "BUILD.DAT", false) &&
+           OpenOne(crs, crs_size, game::CourseFile(folder, "BUILD_CRS.DAT"), true);
   }
 
-  static bool OpenOne(std::ifstream& file, uint64_t& size, const std::filesystem::path& path) {
+  // A removed archive (DatRemoved) opens as empty: every read of it fails.
+  static bool OpenOne(std::ifstream& file, uint64_t& size, const std::filesystem::path& path, bool is_crs) {
+    if (DatRemoved(path, is_crs)) {
+      size = 0;
+      return true;
+    }
     std::error_code error;
     size = std::filesystem::file_size(path, error);
     if (error) {
@@ -385,6 +451,12 @@ struct DatFiles {
   int64_t Read(uint32_t id, uint64_t offset, uint8_t* to, uint64_t size) {
     std::ifstream& file = id < kFirstCrsId ? build : crs;
     const uint64_t file_size = id < kFirstCrsId ? build_size : crs_size;
+    if (!file.is_open()) {
+      SBX_LOG_ERROR("archive: id {}: its .DAT was removed after the unpack and DATA's loose folder doesn't serve "
+                    "it; repair from the disc",
+                    id);
+      return -1;
+    }
     if (offset > file_size) {
       return -1;
     }
@@ -851,7 +923,11 @@ bool ReadOriginal(uint32_t id, std::vector<uint8_t>& out, std::string& error) {
   const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
   const std::filesystem::path dat = id < kFirstCrsId
                                         ? folder / "BUILD.DAT"
-                                        : sbx::launch::PerSourceFile(folder, "BUILD_CRS.DAT");
+                                        : game::CourseFile(folder, "BUILD_CRS.DAT");
+  if (DatRemoved(dat, id >= kFirstCrsId)) {
+    error = dat.filename().string() + " was removed after the unpack";
+    return false;
+  }
   std::ifstream in(dat, std::ios::binary);
   std::vector<uint8_t> bytes(stored);
   in.seekg(std::streamoff(uint64_t(uint32_t(entry.start_sector)) * 2048));
@@ -1324,7 +1400,7 @@ const std::vector<uint8_t>& TocFile(const char* name) {
   read = true;
   const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
   const std::filesystem::path path =
-      is_build ? folder / name : sbx::launch::PerSourceFile(folder, name);
+      is_build ? folder / name : game::CourseFile(folder, name);
   std::ifstream file(path, std::ios::binary);
   toc.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
   if (toc.size() < sizeof(TocHeader) || toc.size() > 0x10000000) {
@@ -1373,6 +1449,20 @@ void RequireGameData() {
   if (!dats.Open()) {
     GameDataError("BUILD.DAT or BUILD_CRS.DAT can't be opened in " + ArchiveFolder().string() + ".");
   }
+  const std::filesystem::path folder = ArchiveFolder();
+  for (const bool crs : {false, true}) {
+    const std::filesystem::path dat =
+        crs ? game::CourseFile(folder, "BUILD_CRS.DAT") : folder / "BUILD.DAT";
+    if (DatRemoved(dat, crs)) {
+      if (!SBX_GET(loose_data)) {
+        GameDataError(dat.filename().string() +
+                      " was removed after the game data was unpacked, and loose_data is off. Turn loose_data on, "
+                      "or repair the install from the disc.");
+      }
+      SBX_LOG_INFO("archive: {} was removed after the unpack: DATA/{} serves its ids", dat.filename().string(),
+                   crs ? "BUILD_CRS" : "BUILD");
+    }
+  }
 }
 
 bool ReadTocFile(const char* name, uint32_t to, uint32_t size) {
@@ -1397,7 +1487,7 @@ void VirtualFree(Guest& g, uint32_t address, uint32_t size) {
 // in a guest buffer allocated once.
 uint32_t CrsDatPath(Guest& g) {
   const std::filesystem::path folder = g_data_root / "DATA" / "BUILD" / "TXR";
-  const std::string name = sbx::launch::PerSourceFile(folder, "BUILD_CRS.DAT").filename().string();
+  const std::string name = game::CourseFile(folder, "BUILD_CRS.DAT").filename().string();
   if (name == "BUILD_CRS.DAT") {
     return kCrsDatPath;
   }
@@ -1512,8 +1602,14 @@ bool Init(Guest& g, uint32_t runner, uint32_t shared_size) {
     SBX_LOG_ERROR("archive: reading the .TOC files failed");
   }
 
-  *At<u32_be>(kBuildDatHandle) = OpenDat(g, kBuildDatPath);
-  *At<u32_be>(kCrsDatHandle) = OpenDat(g, CrsDatPath(g));
+  // A removed archive (DatRemoved) isn't opened: the loose folder serves it,
+  // and the handle stays invalid (Shutdown doesn't close it).
+  const std::filesystem::path folder = ArchiveFolder();
+  *At<u32_be>(kBuildDatHandle) =
+      DatRemoved(folder / "BUILD.DAT", false) ? 0xFFFFFFFFu : OpenDat(g, kBuildDatPath);
+  *At<u32_be>(kCrsDatHandle) = DatRemoved(game::CourseFile(folder, "BUILD_CRS.DAT"), true)
+                                   ? 0xFFFFFFFFu
+                                   : OpenDat(g, CrsDatPath(g));
 
   // Start the loader thread.
   g.CallVirtual(At<uint8_t>(runner), 1, &functor, 1u);
@@ -1531,7 +1627,12 @@ void Shutdown(Guest& g) {
     state.staging_halves[0] = 0;
     state.staging_halves[1] = 0;
   }
+  const std::filesystem::path folder = ArchiveFolder();
   for (uint32_t handle : {kBuildDatHandle, kCrsDatHandle}) {
+    const bool crs = handle == kCrsDatHandle;
+    if (DatRemoved(crs ? game::CourseFile(folder, "BUILD_CRS.DAT") : folder / "BUILD.DAT", crs)) {
+      continue;  // never opened
+    }
     if (game::files::CloseAnyHandle(g, uint32_t(*At<u32_be>(handle))) == 0) {  // CloseHandle
       game::ReportReadError(g);  // the read error
     }

@@ -9,6 +9,7 @@
 #include "base/settings.h"
 
 #include "game/archive.h"
+#include "game/part_catalog.h"
 #include "guest.h"
 #include "hooks/languages.h"
 #include "hooks/new_content.h"
@@ -27,6 +28,10 @@
 SBX_SETTING_BOOL(patches, true, "Game", "Patches",
                  "PATCH_DATA, the languages and fonts, and their texture redraws.", sbx::kRestart);
 SBX_SETTING_BOOL(log_patch_loads, false, "Logging", "Mods", "Patched and language files loaded.");
+SBX_SETTING_BOOL(loose_data, true, "Game", "Patches",
+                 "The unpacked game data in DATA/BUILD and DATA/BUILD_CRS (the launcher's Unpack): served "
+                 "over the packed archives.",
+                 sbx::kRestart);
 
 namespace {
 
@@ -120,18 +125,30 @@ void patch_loader::InitArchive(guest::Guest& g, uint32_t worker_pool, uint32_t b
   }
   // The layers in load order, and the texture library's sources in priority
   // order (the first line for a texture wins): the language's, the fonts',
-  // the packages' (last loaded first), PATCH_DATA's.
+  // the packages' (last loaded first), PATCH_DATA's. DATA's unpacked tree
+  // is the stock data: under every layer, with no texture library lines.
   std::vector<overlay::Layer> layers;
   std::vector<texture_library::Source> redraws;
+  launcher::overlay::FolderScan stock_build, stock_build_crs;
+  if (SBX_GET(loose_data)) {
+    std::string guest, guest_crs;
+    stock_build = overlay::ScanStockData(g_game_data_root, false, guest);
+    stock_build_crs = overlay::ScanStockData(g_game_data_root, true, guest_crs);
+    if (!stock_build.files.empty() || !stock_build_crs.files.empty()) {
+      layers.push_back({"DATA", &stock_build, &stock_build_crs, guest, guest_crs, false});
+    }
+  }
   launcher::overlay::FolderScan patch_build, patch_build_crs;
   texture_library::Source patch_redraws[2];
   if (SBX_GET(patches)) {
-    patch_build = overlay::ScanPatchData(g_game_data_root, false, patch_redraws[0].root, patch_redraws[0].label);
-    patch_build_crs = overlay::ScanPatchData(g_game_data_root, true, patch_redraws[1].root, patch_redraws[1].label);
+    std::string guest, guest_crs;
+    patch_build =
+        overlay::ScanPatchData(g_game_data_root, false, patch_redraws[0].root, patch_redraws[0].label, guest);
+    patch_build_crs =
+        overlay::ScanPatchData(g_game_data_root, true, patch_redraws[1].root, patch_redraws[1].label, guest_crs);
     patch_redraws[0].tocs = patch_build.tocs;
     patch_redraws[1].tocs = patch_build_crs.tocs;
-    layers.push_back({"PATCH_DATA", &patch_build, &patch_build_crs, "PATCH_DATA\\BUILD\\TXR\\BUILD",
-                      "PATCH_DATA\\BUILD\\TXR\\BUILD_CRS", false});
+    layers.push_back({"PATCH_DATA", &patch_build, &patch_build_crs, guest, guest_crs, false});
   }
   const launcher::mods::ModSet& set = packages::Prepare(g_game_data_root);
   std::vector<texture_library::Source> package_redraws;
@@ -156,6 +173,7 @@ void patch_loader::InitArchive(guest::Guest& g, uint32_t worker_pool, uint32_t b
     redraws.push_back(std::move(patch_redraws[1]));
   }
   texture_library::Scan(redraws);
+  game::part_catalog::AddBrandLogos();
   PrepareTextureLibrary(files);
   new_content::Prepare(g, set, languages::Active(), files);
   packages::HashGameplayArchive(g_game_data_root, files);

@@ -7,6 +7,8 @@
 #include "game/race_screens.h"
 #include "game/scene.h"
 #include "game/scene_models.h"
+#include "game/tuning_addons.h"
+#include "game/tuning_data.h"
 #include "game/tuning_screen.h"
 #include "game/ui_movies.h"
 #include "game/vehicle.h"
@@ -49,9 +51,11 @@ uint32_t CategoryItemCount(const TuningScreen* screen) {
 
 // TuningScreen::WheelNumber: a wheel's number from its group (brand) and its index in it.
 int32_t WheelNumber(uint32_t group, int32_t index) {
-  static constexpr int32_t kFirst[] = {0,   1,   39,  47,  72,  99,  116, 123, 124,
-                                       126, 135, 144, 147, 162, 163, 165, 170};
-  return group < std::size(kFirst) ? index + kFirst[group] : 0;
+  if (const std::optional<int32_t> addon = tuning_addons::WheelNumber(group, index)) {
+    return *addon;  // an addon wheel after the brand's stock models
+  }
+  // Each brand's first number: SBX's WheelBrands table (game/tuning_data.h).
+  return group < tuning_data::StockBrandCount() ? index + tuning_data::Brand(group).first : 0;
 }
 
 // The command finished: back to the state it was queued from, or the next command.

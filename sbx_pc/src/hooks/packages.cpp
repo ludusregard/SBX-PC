@@ -9,8 +9,10 @@
 #include "base/settings.h"
 #include "base/settings_file.h"
 #include "game/car_registry.h"
+#include "game/part_catalog.h"
 #include "hooks/new_content.h"
 #include "launcher/game_data.h"
+#include "launcher/loose_data.h"
 #include "launcher/paths.h"
 #include "launcher/xml.h"
 #include "system/tables.h"
@@ -46,14 +48,14 @@ std::vector<std::string> g_base_texts;
 
 // The gameplay tables' bytes as the fingerprint hashes them: each table's
 // name, its rows and its added rows but the car registry's (those change
-// addon cars only, which never rank).
+// addon cars only, which never rank). An engine table's rows are its block's.
 uint64_t HashTables(const std::vector<launcher::TableSchema>& schema, const launcher::ImageMap& map,
                     const launcher::TableExtensionArea* extensions, size_t* count, size_t* bytes) {
   std::vector<uint8_t> all;
   size_t tables = 0;
   for (const launcher::TableSchema& t : schema) {
     std::vector<uint8_t> rows;
-    if (!t.gameplay || !launcher::ReadTableBytes(t, launcher::kImageBuild, map, rows)) {
+    if (!t.gameplay || (!t.engine && !launcher::ReadTableBytes(t, launcher::kImageBuild, map, rows))) {
       continue;
     }
     all.insert(all.end(), t.name.begin(), t.name.end());
@@ -105,6 +107,7 @@ void Load(const std::filesystem::path& assets) {
   }
   g_set = launcher::mods::Resolve(std::move(found), list, tables);
   game::car_registry::Build(g_set);
+  game::part_catalog::Build(g_set);
   if (g_set.packages.empty()) {
     return;
   }
@@ -112,7 +115,7 @@ void Load(const std::filesystem::path& assets) {
                launcher::Utf8(list_file));
   for (const std::string& line : launcher::mods::Report(g_set)) {
     if (line.starts_with("   error") || line.starts_with("conflict") || line.starts_with("not loaded") ||
-        line.starts_with(launcher::mods::kListFile)) {
+        line.starts_with("disabled (broken)") || line.starts_with(launcher::mods::kListFile)) {
       SBX_LOG_WARN("packages: {}", line);
     } else {
       SBX_LOG_INFO("packages: {}", line);
@@ -128,9 +131,11 @@ std::string Hex16(uint64_t v) {
 
 void LogFingerprint() {
   if (g_have_tables && g_have_archive) {
-    const uint64_t halves[2] = {g_tables_hash, g_archive_hash};
-    SBX_LOG_INFO("packages: gameplay fingerprint {} (tables {}, archive {})", Hex16(base::Hash64(halves, sizeof(halves))),
-                 Hex16(g_tables_hash), Hex16(g_archive_hash));
+    const uint64_t parts = game::part_catalog::StockChangesHash();
+    const uint64_t halves[3] = {g_tables_hash, g_archive_hash, parts};
+    SBX_LOG_INFO("packages: gameplay fingerprint {} (tables {}, archive {}, stock part changes {})",
+                 Hex16(base::Hash64(halves, parts ? sizeof(halves) : 2 * sizeof(uint64_t))), Hex16(g_tables_hash),
+                 Hex16(g_archive_hash), Hex16(parts));
   }
 }
 
@@ -176,7 +181,8 @@ void PatchTables(const std::filesystem::path& assets, const std::vector<launcher
     }
     std::string base = texts[i];
     if (base.empty()) {
-      // No file (the image's values): the base is the image's bytes.
+      // No file (the image's values, or an engine table's stock rows): the
+      // base is those bytes.
       std::vector<uint8_t> bytes;
       if (!launcher::ReadTableBytes(t, launcher::kImageBuild, map, bytes)) {
         if (log) {
@@ -245,35 +251,78 @@ void HashGameplayTables(const std::vector<launcher::TableSchema>& schema, const 
 }
 
 void HashGameplayArchive(const std::filesystem::path& data_root, const std::vector<overlay::File>& files) {
-  std::vector<uint64_t> words;
-  size_t count = 0;
+  // The expected hashes (STOCK_HASHES.tsv beside TABLES.xml: the disc's and
+  // SBX's fixes) and DATA's unpacked files as the launcher left them.
+  std::map<uint32_t, std::vector<uint64_t>> expected;
+  std::string error;
+  const std::filesystem::path expected_file =
+      sbx::tables::SchemaFile(data_root).parent_path() / launcher::PathFromUtf8(launcher::loose::kStockHashesFile);
+  if (!launcher::loose::ReadStockHashes(expected_file, expected, error)) {
+    SBX_LOG_ERROR("packages: {}; the gameplay baseline is PATCH_DATA's files", error);
+  }
+  std::map<uint32_t, launcher::loose::Listed> unpacked;
+  for (const bool crs : {false, true}) {
+    std::vector<launcher::loose::Listed> list;
+    const std::filesystem::path list_file =
+        launcher::loose::LooseFolder(data_root, crs) / launcher::PathFromUtf8(launcher::loose::kListFile);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(list_file, ec) && launcher::loose::ReadList(list_file, list, error)) {
+      for (launcher::loose::Listed& l : list) {
+        unpacked.emplace(l.id, std::move(l));
+      }
+    }
+  }
+  auto is_expected = [&](uint32_t id, uint64_t hash) {
+    const auto it = expected.find(id);
+    return it != expected.end() && std::find(it->second.begin(), it->second.end(), hash) != it->second.end();
+  };
+  // A file the baseline expects isn't counted (the packed archives' bytes
+  // aren't either, so a loose install and a packed one hash the same). With
+  // no expected list, PATCH_DATA's files are the baseline, counted.
+  std::vector<uint64_t> words, baseline;
+  size_t count = 0, stock = 0;
   for (const overlay::File& f : files) {
     // A new file goes by its key: its id depends on the other packages.
     const new_content::AssetIds::Entry* added = new_content::Assets().Find(f.id);
     if (added ? !added->gameplay : !launcher::mods::GameplayArchiveId(f.id)) {
       continue;
     }
-    std::ifstream in(overlay::OnDisk(data_root, f.path), std::ios::binary);
-    const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    words.push_back(added ? base::Hash64(added->key.data(), added->key.size()) : f.id);
-    words.push_back(in.is_open() ? base::Hash64(bytes.data(), bytes.size()) : base::Hash64(f.path.data(), f.path.size()));
-    ++count;
-  }
-  // The baseline: PATCH_DATA's files alone.
-  std::vector<uint64_t> baseline;
-  for (size_t i = 0; i + 1 < words.size(); i += 2) {
-    for (const overlay::File& f : files) {
-      if (f.id == words[i] && f.source == "PATCH_DATA") {
-        baseline.push_back(words[i]);
-        baseline.push_back(words[i + 1]);
+    const std::filesystem::path on_disk = overlay::OnDisk(data_root, f.path);
+    uint64_t hash = 0;
+    const launcher::loose::Listed* listed =
+        f.source == "DATA" ? launcher::loose::Unchanged(unpacked, f.id, on_disk) : nullptr;
+    if (listed) {
+      hash = listed->hash;
+    } else {
+      std::ifstream in(on_disk, std::ios::binary);
+      const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      hash = in.is_open() ? base::Hash64(bytes.data(), bytes.size()) : base::Hash64(f.path.data(), f.path.size());
+    }
+    if (!added) {
+      const auto stock_file = unpacked.find(f.id);
+      const bool unpacked_stock = f.source == "DATA" && stock_file != unpacked.end() && stock_file->second.hash == hash;
+      // An unpacked stock file the list doesn't name is stock by LOOSE.tsv.
+      if (is_expected(f.id, hash) || (unpacked_stock && !expected.count(f.id))) {
+        ++stock;
+        continue;
       }
     }
+    const uint64_t key = added ? base::Hash64(added->key.data(), added->key.size()) : f.id;
+    words.push_back(key);
+    words.push_back(hash);
+    if (!added && f.source == "PATCH_DATA" && expected.empty()) {
+      baseline.push_back(key);
+      baseline.push_back(hash);
+    }
+    ++count;
   }
   std::lock_guard lock(g_fingerprint_mutex);
   g_archive_hash = base::Hash64(words.data(), words.size() * sizeof(uint64_t));
   g_baseline_archive = base::Hash64(baseline.data(), baseline.size() * sizeof(uint64_t));
   g_have_archive = true;
-  SBX_LOG_INFO("packages: {} gameplay archive files served from PATCH_DATA or packages (new files included)", count);
+  SBX_LOG_INFO("packages: {} gameplay archive files counted, {} as the baseline expects ({}){}", count, stock,
+               expected.empty() ? "no STOCK_HASHES.tsv: PATCH_DATA's are the baseline" : "STOCK_HASHES.tsv",
+               g_archive_hash == g_baseline_archive ? "" : "; they differ from it (the leaderboards don't rank)");
   LogFingerprint();
 }
 
@@ -282,16 +331,23 @@ bool GameplayBaseline() {
     return false;  // SBX's patched specs are the baseline
   }
   std::lock_guard lock(g_fingerprint_mutex);
-  return g_have_tables && g_have_archive && g_tables_hash == g_baseline_tables && g_archive_hash == g_baseline_archive;
+  return g_have_tables && g_have_archive && g_tables_hash == g_baseline_tables && g_archive_hash == g_baseline_archive &&
+         game::part_catalog::StockChangesHash() == 0;
 }
+
+std::filesystem::path ParkedListFile() { return ModListFile().parent_path() / launcher::parts::kParkedFile; }
+
+std::filesystem::path ForgetListFile() { return ModListFile().parent_path() / launcher::parts::kForgetFile; }
 
 uint64_t GameplayFingerprint() {
   std::lock_guard lock(g_fingerprint_mutex);
   if (!g_have_tables || !g_have_archive) {
     return 0;
   }
-  const uint64_t halves[2] = {g_tables_hash, g_archive_hash};
-  return base::Hash64(halves, sizeof(halves));
+  // The per-car stock part changes (<Stock> in a package's PARTS.xml) count when there are any.
+  const uint64_t parts = game::part_catalog::StockChangesHash();
+  const uint64_t halves[3] = {g_tables_hash, g_archive_hash, parts};
+  return base::Hash64(halves, parts ? sizeof(halves) : 2 * sizeof(uint64_t));
 }
 
 }  // namespace packages

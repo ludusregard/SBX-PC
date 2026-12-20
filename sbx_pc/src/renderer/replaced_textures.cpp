@@ -50,6 +50,7 @@ std::set<std::pair<std::filesystem::path, uint64_t>> g_failed;
 std::atomic<uint64_t> g_generation{0};
 std::set<uint32_t> g_mismatch_logged;
 std::vector<uint32_t> g_new_pages;  // for TakeRegistered
+std::vector<uint32_t> g_swapped_pages;  // for TakeSwapped
 std::set<uint32_t> g_moved_logged;
 
 // Read ahead (--prefetch_redraws): DDS files waiting for the worker, the
@@ -480,6 +481,18 @@ void Register(Entry entry) {
   }
 }
 
+void Unregister(const std::vector<uint32_t>& pages) {
+  {
+    std::lock_guard lock(g_mutex);
+    for (uint32_t page : pages) {
+      if (g_entries.erase(page)) {
+        g_new_pages.push_back(page);
+      }
+    }
+  }
+  g_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
 std::shared_ptr<const Entry> Match(uint8_t* base, const uint32_t fetch[6]) {
   if (!Enabled()) {
     return nullptr;
@@ -563,6 +576,19 @@ std::shared_ptr<const Image> Load(const Entry& entry) {
 std::vector<uint32_t> TakeRegistered() {
   std::lock_guard lock(g_mutex);
   return std::exchange(g_new_pages, {});
+}
+
+void MarkSwapped(const std::vector<uint32_t>& pages) {
+  {
+    std::lock_guard lock(g_mutex);
+    g_swapped_pages.insert(g_swapped_pages.end(), pages.begin(), pages.end());
+  }
+  g_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::vector<uint32_t> TakeSwapped() {
+  std::lock_guard lock(g_mutex);
+  return std::exchange(g_swapped_pages, {});
 }
 
 uint64_t Generation() {

@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "base/settings.h"
+#include "game/course_tables.h"
 #include "game/data_tables.h"
 #include "game/garage_stage.h"
 #include "game/race_event.h"
@@ -31,9 +32,8 @@ using guest::Guest;
 
 // RaceEntryPart::RaceEntryPart
 constexpr uint32_t kRaceEntryPartConstructor = 0x82101EA8;
-// Route::Set: route 48 is the course's own, course + 20.
+// Route::Set: route 48 is the course's own (courses::OwnRoute).
 constexpr int32_t kOwnRoute = 48;
-constexpr int32_t kOwnRouteOffset = 20;
 constexpr uint32_t kNoStage = 4;
 constexpr int16_t kCountCap = 9999;
 
@@ -64,117 +64,6 @@ void ResetDecal(Decal& decal) {
   decal.unknown_28 = 0;
 }
 
-// The game's CourseRoutes::Get builds this whole table on its stack each call.
-struct CourseRouteData {
-  int16_t places[5][2];  // Section, slice
-  int16_t sections[CourseRouteEntry::kSections];
-  float unknown_180;
-};
-
-// Routes 8 to 10 are laps of section 0.
-constexpr CourseRouteData kCourseRoutes[] = {
-    // 0
-    {{{248, 0}, {258, 79}, {269, 132}, {278, 171}, {247, 0}},
-     {135, 258, 269, 278, 247, -1},
-     5400.0f},
-    // 1
-    {{{182, 0}, {216, 67}, {204, 244}, {187, 4}, {181, 88}},
-     {132, 216, 204, 187, 181, -1},
-     5400.0f},
-    // 2
-    {{{114, 0}, {216, 8}, {4, 70}, {139, 6}, {112, 296}},
-     {130, 216, 4, 139, 112, -1},
-     8000.0f},
-    // 3
-    {{{107, 0}, {92, 169}, {13, 46}, {278, 109}, {105, 152}},
-     {129, 92, 13, 278, 105, -1},
-     8000.0f},
-    // 4
-    {{{199, 0}, {30, 170}, {31, 16}, {45, 368}, {193, 22}},
-     {134, 30, 31, 45, 193, -1},
-     4000.0f},
-    // 5
-    {{{187, 0}, {55, 490}, {66, 62}, {75, 320}, {186, 32}},
-     {133, 55, 66, 75, 186, -1},
-     4000.0f},
-    // 6
-    {{{153, 0}, {251, 76}, {75, 144}, {45, 156}, {151, 16}},
-     {131, 251, 75, 45, 151, -1},
-     12000.0f},
-    // 7
-    {{{13, 0}, {45, 142}, {61, 14}, {224, 58}, {12, 194}},
-     {128, 45, 61, 224, 12, -1},
-     12000.0f},
-    // 8
-    {{{0, 10}, {0, 90}, {0, 210}, {2, 244}, {0, 10}},
-     {-1},
-     2000.0f},
-    // 9
-    {{{0, 10}, {0, 30}, {0, 50}, {0, 70}, {0, 90}},
-     {-1},
-     2000.0f},
-    // 10
-    {{{0, 10}, {0, 50}, {0, 90}, {0, 150}, {0, 210}},
-     {-1},
-     2000.0f},
-    // 11
-    {{{294, 10}, {250, 3}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {294, 286, 287, 288, 289, 290, 291, 246, 247, 248, 249, 250, -1},
-     2000.0f},
-    // 12
-    {{{294, 10}, {108, 263}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {294, 286, 287, 243, 244, 245, 94, 95, 97, 99, 101, 102, 103, 104, 105, 106, 107, 108,
-      -1},
-     2000.0f},
-    // 13
-    {{{231, 48}, {193, 43}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {231, 211, 206, 207, 208, 209, 204, 205, 199, 200, 201, 202, 203, 195, 196, 197, 198, 193,
-      -1},
-     2000.0f},
-    // 14
-    {{{231, 48}, {154, 1}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {231, 211, 206, 207, 169, 170, 1, 166, 3, 4, 5, 0, 7, 8, 151, 152, 153, 154, -1},
-     2000.0f},
-    // 15
-    {{{157, 2}, {246, 120}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {157, 144, 145, 146, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 125, 126, 127,
-      291, 246, -1},
-     2000.0f},
-    // 16
-    {{{157, 2}, {216, 29}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {157, 144, 145, 146, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 122, 123, 124,
-      228, 219, 220, 221, 223, 212, 213, 215, 216, -1},
-     2000.0f},
-    // 17
-    {{{21, 18}, {276, 71}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {21, 18, 19, 25, 26, 27, 28, 275, 276, -1},
-     2000.0f},
-    // 18
-    {{{21, 18}, {193, 43}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {21, 18, 19, 25, 26, 23, 24, 204, 205, 199, 200, 201, 202, 203, 195, 196, 197, 198, 193,
-      -1},
-     2000.0f},
-    // 19
-    {{{40, 10}, {187, 0}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {40, 38, 42, 44, 45, 46, 50, 48, 49, 198, 193, 194, 187, -1},
-     2000.0f},
-    // 20
-    {{{40, 10}, {154, 1}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {40, 38, 42, 44, 45, 46, 50, 51, 52, 264, 265, 266, 267, 268, 269, 270, 271, 232, 233,
-      234, 1, 2, 3, 4, 5, 0, 7, 8, 151, 152, 153, 154, -1},
-     2000.0f},
-    // 21
-    {{{78, 12}, {107, 10}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {78, 75, 76, 83, 80, 81, 82, 192, 186, 183, 184, 185, 181, 182, 224, 225, 179, 180, 94,
-      95, 97, 99, 101, 102, 103, 104, 105, 106, 107, -1},
-     2000.0f},
-    // 22
-    {{{78, 12}, {276, 14}, {-1, -1}, {-1, -1}, {-1, -1}},
-     {78, 75, 76, 83, 84, 85, 86, 257, 258, 259, 260, 235, 262, 263, 264, 265, 266, 267, 268,
-      269, 270, 271, 232, 273, 274, 275, 276, -1},
-     2000.0f},
-};
-static_assert(std::size(kCourseRoutes) == kCourseRouteCount);
 
 }  // namespace
 
@@ -638,33 +527,9 @@ void SetRouteEnds(Guest& g, CourseRoute* route, int32_t course) {
 
 CourseRoute* RouteOf(RaceData* data) { return reinterpret_cast<CourseRoute*>(&data->course); }
 
-// Race::StartPosition: routes 14 to 42 use their course route entry.
-track_route::Place StartPosition(Guest& g, int32_t route) {
-  // Routes 1 to 13, then 43 to 46.
-  static constexpr int16_t kFixed[][2] = {
-      {132, 0}, {292, 0}, {229, 0}, {130, 0}, {129, 0}, {131, 0}, {128, 0},
-      {137, 0}, {134, 0}, {136, 0}, {133, 0}, {42, 30}, {68, 50}};
-  static constexpr int16_t kFixedLate[][2] = {{0, 10}, {0, 0}, {40, 40}, {40, 400}};
-  static constexpr int16_t kOther[2] = {135, 0};  // Any other route.
-  const int16_t* fixed = kOther;
-  int32_t entry = -1;
-  if (route >= 1 && route <= 13) {
-    fixed = kFixed[route - 1];
-  } else if (route >= 14 && route <= 19) {
-    entry = 2 * route - 17;  // 11, 13, ... 21.
-  } else if (route >= 20 && route <= 42) {
-    entry = route - 20;
-  } else if (route >= 43 && route <= 46) {
-    fixed = kFixedLate[route - 43];
-  }
-  if (entry >= 0) {
-    return CourseRouteOf(entry).places[0];
-  }
-  track_route::Place place;
-  place.section = fixed[0];
-  place.slice = fixed[1];
-  return place;
-}
+// Race::StartPosition: StartPositions by route number (routes 14 to 42 use
+// their course route entry).
+track_route::Place StartPosition(Guest& g, int32_t route) { return courses::StartOf(route); }
 
 // Racers::SetStart: with traffic, adds the 16 traffic records. Stage types 2
 // and 3 start at 0 km/h.
@@ -713,8 +578,12 @@ void PlaceRacers(Guest& g) {
   if (data->race_mode == 0 || data->race_mode == 4) {
     const SaveData* save = game::SaveDataOf(0);
     const CourseKey key = {data->course, data->racers.unknown_444768[2] == 0 ? 1 : 0};
-    Memcpy(g, AddressOf(&stages->course), AddressOf(CourseRecordOf(save->course_records, key)),
-           sizeof(stages->course));
+    if (courses::HasSaveRecords(data->course)) {
+      Memcpy(g, AddressOf(&stages->course), AddressOf(CourseRecordOf(save->course_records, key)),
+             sizeof(stages->course));
+    } else {
+      courses::LoadRecord(g, data->course, key.traffic != 0, &stages->course);  // past the save's slots
+    }
   }
   const int32_t stage_type = stages->stages[uint32_t(stages->unknown_804)].unknown_0;
   SetStart(g, &data->racers, RouteOf(data)->route, stage_type);
@@ -723,7 +592,7 @@ void PlaceRacers(Guest& g) {
 // Route::Set
 void SetRoute(Guest& g, CourseRoute* route, int32_t course, int32_t number) {
   route->course = course;
-  route->route = number == kOwnRoute ? course + kOwnRouteOffset : number;
+  route->route = number == kOwnRoute ? courses::OwnRoute(course) : number;
   SetRouteEnds(g, route, course);
 }
 
@@ -870,6 +739,7 @@ void ResetRacers(Guest& g, Racers* racers) {
 
 // RaceData::Reset
 void ResetRaceData(Guest& g) {
+  courses::ClearCourseMap();
   RaceData* data = Data();
   ResetRoute(g, RouteOf(data));
   data->unknown_28[0] = 0;
@@ -897,21 +767,7 @@ void ResetRaceData(Guest& g) {
 }
 
 // CourseRoutes::Get
-CourseRouteEntry CourseRouteOf(int32_t index) {
-  const CourseRouteData& data = kCourseRoutes[index];
-  CourseRouteEntry entry;
-  for (int k = 0; k < 5; k++) {
-    entry.places[k].section = data.places[k][0];
-    entry.places[k].slice = data.places[k][1];
-  }
-  bool ended = false;
-  for (int k = 0; k < CourseRouteEntry::kSections; k++) {
-    ended = ended || data.sections[k] == -1;
-    entry.sections[k] = ended ? -1 : int32_t(data.sections[k]);
-  }
-  entry.unknown_180 = data.unknown_180;
-  return entry;
-}
+CourseRouteEntry CourseRouteOf(int32_t index) { return courses::RouteOf(index); }
 
 // --- The race's set-up ---
 
@@ -1549,7 +1405,7 @@ game::CourseRouteEntry* rs::CourseRoutesGet(Guest& g, uint32_t out, int32_t inde
   *At<guest::u32_be>(caller + kIndexSpill) = uint32_t(index);
   *At<guest::be<uint64_t>>(frame.Local(kOutSpill)) = uint64_t(out);
   const uint32_t entry = frame.Local(kTableAt) + uint32_t(index) * uint32_t(sizeof(game::CourseRouteEntry));
-  if (index >= 0 && index < game::kCourseRouteCount) {
+  if (index >= 0 && index < game::courses::RouteCount()) {
     *At<game::CourseRouteEntry>(entry) = rs::CourseRouteOf(index);
   }
   renderer::Memcpy(g, out, entry, uint32_t(sizeof(game::CourseRouteEntry)));  // memcpy

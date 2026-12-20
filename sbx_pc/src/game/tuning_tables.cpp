@@ -6,6 +6,8 @@
 #include "base/settings.h"
 #include "game/car_spec.h"
 #include "game/race_setup.h"
+#include "game/tuning_addons.h"
+#include "game/tuning_data.h"
 #include "game/tuning_pages.h"
 #include "game/tuning_screen.h"
 
@@ -27,6 +29,11 @@ i32_be& Entry(const i32_be* table, uint32_t index) {
 
 // TuningScreen::GetPrice: the menu's choice's price, kept as the last price.
 int32_t GetPrice(TuningScreen* screen) {
+  // An addon part's row (game/tuning_addons.h).
+  if (const std::optional<int32_t> addon = tuning_addons::Price(screen)) {
+    screen->price = *addon;
+    return screen->price;
+  }
   screen->price = 0;
   TuningPartTables& t = screen->parts;
   const uint32_t item = screen->item;
@@ -80,9 +87,9 @@ int32_t GetPrice(TuningScreen* screen) {
       break;
     case 5:
       if (item == 0) {
-        found = &Entry(screen->wheel_prices[0],
-                       uint32_t(int32_t(screen->wheel_brand)) * 38 +
-                           uint32_t(int32_t(screen->wheel_model)));
+        // A stock brand's first 38 models in wheel_prices, else SBX's (game/tuning_addons.h).
+        found = &tuning_addons::PriceEntry(screen, uint32_t(int32_t(screen->wheel_brand)),
+                                           uint32_t(int32_t(screen->wheel_model)));
       } else if (item == 1) {
         found = &Entry(t.exterior_1.prices, screen->option);
       } else if (item == 2) {
@@ -191,6 +198,9 @@ int32_t GetCurrentChoice(const TuningScreen* screen) {
 // TuningScreen::GetChoiceFlag: whether `choice` of the menu's item is owned (the tires by
 // the menu's level; the meters by the row priced).
 int32_t GetChoiceFlag(const TuningScreen* screen, uint32_t choice) {
+  if (const std::optional<int32_t> addon = tuning_addons::Owned(screen, choice)) {
+    return *addon;
+  }
   const TuningPartTables& t = screen->parts;
   const uint32_t item = screen->item;
   const uint32_t level = screen->level;
@@ -240,8 +250,7 @@ int32_t GetChoiceFlag(const TuningScreen* screen, uint32_t choice) {
       return 0;
     case 5:
       if (item == 0) {
-        return Entry(screen->wheel_owned[0],
-                     uint32_t(int32_t(screen->wheel_brand)) * 38 + choice);
+        return tuning_addons::Owned(screen, uint32_t(int32_t(screen->wheel_brand)), choice);
       } else if (item == 1) {
         return Entry(t.exterior_1.owned, choice);
       } else if (item == 2) {
@@ -272,6 +281,9 @@ int32_t GetChoiceFlag(const TuningScreen* screen, uint32_t choice) {
 // TuningScreen::IsItemAvailable: whether `choice` of the menu's item is unlocked; items
 // without unlock flags are always available. The power items only in state 5.
 int32_t IsItemAvailable(const TuningScreen* screen, uint32_t choice) {
+  if (const std::optional<int32_t> addon = tuning_addons::Available(screen, choice)) {
+    return *addon;
+  }
   const TuningPartTables& t = screen->parts;
   const uint32_t item = screen->item;
   const uint32_t price_class = uint32_t(int32_t(t.price_class));
@@ -426,7 +438,9 @@ void LoadInterior0Kind(TuningPartTables& t, uint32_t a, uint32_t b) {
 // TuningScreen::LoadCurrentChoices: the garage car's current choice of every part, its
 // paint and its light slots. Two small tables on the frame are read by the car's words
 // unchecked, as the game does.
-void LoadCurrentChoices(guest::Guest& g, TuningScreen* screen) {
+namespace {
+
+void LoadCurrentChoicesStock(guest::Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 192);
   const uint32_t table = frame.Local(80);
   auto stack_word = [&](uint32_t index) { return int32_t(*guest::Element<i32_be>(table, index)); };
@@ -625,6 +639,13 @@ void LoadCurrentChoices(guest::Guest& g, TuningScreen* screen) {
   }
 }
 
+}  // namespace
+
+void LoadCurrentChoices(guest::Guest& g, TuningScreen* screen) {
+  LoadCurrentChoicesStock(g, screen);
+  tuning_addons::AfterLoadCurrent(screen);  // addon parts fitted: their choices
+}
+
 namespace {
 
 // Price `index` of a row: the car's value times `share`, truncated (as singles).
@@ -715,13 +736,16 @@ void SetPrices(TuningScreen* screen) {
   t.aero_9_prices[1] = half;
   t.aero_9_prices[2] = half;
 
-  // The wheels: every brand but the first 50 a set (the first's stock wheel free).
-  screen->wheel_prices[0][0] = 0;
-  for (int brand = 1; brand < 17; brand++) {
-    for (i32_be& price : screen->wheel_prices[brand]) {
-      price = 50;
+  // The wheels: every brand but the first 50 a set (the first's stock wheel
+  // free): SBX's WheelBrands table's prices (game/tuning_data.h).
+  screen->wheel_prices[0][0] = tuning_data::Brand(0).price;
+  for (uint32_t brand = 1; brand < 17; brand++) {
+    const int32_t price = tuning_data::Brand(brand).price;
+    for (i32_be& entry : screen->wheel_prices[brand]) {
+      entry = price;
     }
   }
+  tuning_addons::SetWheelPrices(screen);  // addon wheels: their entries after the stock models
   t.exterior_1.prices[0] = 0;
   t.exterior_1.prices[1] = 200;
   for (i32_be& price : t.exterior_2.prices) {
@@ -858,6 +882,7 @@ void LoadOwnedParts(guest::Guest& g, TuningScreen* screen) {
       TestAndSetWheelFlag(screen, wheel);  // TuningScreen::TestAndSetWheelFlag
     }
   }
+  tuning_addons::LoadWheelsOwned(screen);  // addon wheels: owned in the sidecar save
   LoadOwnedRow(car, t.exterior_1.owned, 389, 2);
   for (i32_be& owned : t.exterior_2.owned) {
     owned = 1;
@@ -951,7 +976,9 @@ uint32_t StoredUnknown44(const TuningPartTables& t, const Car* car) {
 
 // TuningScreen::StoreToGarageCar: the screen's choices written back to the garage car (the
 // inverse of LoadCurrentChoices). Words the screen holds out of range leave the car's.
-void StoreToGarageCar(guest::Guest& g, TuningScreen* screen) {
+namespace {
+
+void StoreToGarageCarStock(guest::Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, StoreScratch::kBytes);
   StoreScratch scratch(frame.Local(0));
   Car* car = reinterpret_cast<Car*>(TuningGarageCar(screen).car);
@@ -1136,9 +1163,18 @@ void StoreToGarageCar(guest::Guest& g, TuningScreen* screen) {
   }
 }
 
+}  // namespace
+
+void StoreToGarageCar(guest::Guest& g, TuningScreen* screen) {
+  StoreToGarageCarStock(g, screen);
+  tuning_addons::AfterStore(screen);  // addon choices: their levels
+}
+
 // TuningScreen::EquipChoice: the menu's choice written to the garage car's setup (states 5
 // to 8: a level, a type, the bonnet's choice, an option). Out-of-range choices leave it.
-void EquipChoice(TuningScreen* screen) {
+namespace {
+
+void EquipChoiceStock(TuningScreen* screen) {
   CarSetup& s = reinterpret_cast<Car*>(TuningGarageCar(screen).car)->setup;
   const uint32_t item = screen->item;
   switch (int32_t(screen->state)) {
@@ -1228,6 +1264,13 @@ void EquipChoice(TuningScreen* screen) {
       }
       break;
   }
+}
+
+}  // namespace
+
+void EquipChoice(TuningScreen* screen) {
+  EquipChoiceStock(screen);
+  tuning_addons::AfterEquip(screen);  // an addon choice: its level
 }
 
 }  // namespace game

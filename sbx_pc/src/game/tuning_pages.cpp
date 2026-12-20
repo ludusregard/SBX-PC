@@ -8,6 +8,7 @@
 #include "game/car_models.h"
 #include "game/front_end_movies.h"
 #include "game/memory.h"
+#include "game/tuning_addons.h"
 #include "game/tuning_pages.h"
 #include "game/guest_types.h"
 #include "game/ui_movie_nodes.h"
@@ -575,8 +576,10 @@ uint32_t TuningPageItemCount(const TuningScreen* screen) {
   }
 }
 
+namespace {
+
 // TuningScreen::LevelCount (sub_821CAC60): the item's levels.
-uint32_t TuningLevelCount(const TuningScreen* screen) {
+uint32_t StockLevelCount(const TuningScreen* screen) {
   const uint32_t item = screen->item;
   switch (uint32_t(screen->category)) {
     case 0:
@@ -591,7 +594,7 @@ uint32_t TuningLevelCount(const TuningScreen* screen) {
 }
 
 // TuningScreen::TypeCount (sub_821CACF0): the item's types.
-uint32_t TuningTypeCount(const TuningScreen* screen) {
+uint32_t StockTypeCount(const TuningScreen* screen) {
   const uint32_t item = screen->item;
   switch (uint32_t(screen->category)) {
     case kCategoryAero:
@@ -611,6 +614,26 @@ uint32_t TuningTypeCount(const TuningScreen* screen) {
   }
 }
 
+}  // namespace
+
+// The stock levels, then the item's addon parts (game/tuning_addons.h).
+uint32_t TuningLevelCount(const TuningScreen* screen) {
+  const uint32_t stock = StockLevelCount(screen);
+  if (stock == 0 || !tuning_addons::KindOf(screen) || !launcher::parts::HasEffects(*tuning_addons::KindOf(screen))) {
+    return stock;
+  }
+  return stock + uint32_t(tuning_addons::PartsOf(screen).size());
+}
+
+// The stock types, then the item's addon parts.
+uint32_t TuningTypeCount(const TuningScreen* screen) {
+  const uint32_t stock = StockTypeCount(screen);
+  if (stock == 0 || !tuning_addons::KindOf(screen) || launcher::parts::HasEffects(*tuning_addons::KindOf(screen))) {
+    return stock;
+  }
+  return stock + uint32_t(tuning_addons::PartsOf(screen).size());
+}
+
 // TuningScreen::IsSlotAvailable (sub_821CC6C0): an interior slot, checked
 // only on the accessory's page in its slot mode.
 uint32_t TuningSlotAvailable(const TuningScreen* screen, int32_t slot) {
@@ -628,11 +651,12 @@ void SetTypeFlag(TuningScreen* screen) {
 }
 
 // TuningScreen::SetWheelListEnd (sub_821E6170): the brand's list's last index.
+// The stock models are SBX's WheelBrands table's (game/tuning_data.h), then
+// the brand's addon wheels; an addon brand's are its wheels.
 void SetWheelListEnd(TuningScreen* screen) {
-  static constexpr uint32_t kLastIndex[17] = {0, 37, 7, 24, 26, 16, 6, 0, 1, 8, 8, 2, 14, 0, 1, 4, 8};
   const uint32_t brand = screen->wheel_brand;
-  if (brand <= 16) {
-    screen->wheel_last_model = kLastIndex[brand];
+  if (brand < tuning_addons::BrandCount()) {
+    screen->wheel_last_model = tuning_addons::StockModels(brand) - 1 + tuning_addons::AddonWheelCount(brand);
   }
 }
 

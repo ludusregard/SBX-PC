@@ -12,6 +12,7 @@
 #include "game/race_scene.h"
 #include "base/settings.h"
 #include "game/course_scenery.h"
+#include "game/course_tables.h"
 #include "game/race_setup.h"
 #include "game/scene.h"
 #include "game/scene_loads.h"
@@ -241,7 +242,6 @@ void Teardown(Guest& g, RaceScene* scene) {
   }
 }
 
-constexpr uint32_t kSceneryTable = 0x825F2E40;  // Asset and record per course index.
 constexpr uint32_t kScreenObjectBytes = sizeof(game::ScreenObject);
 // Render target numbers.
 constexpr uint32_t kMainTarget = 598, kSecondTarget = 599;
@@ -250,14 +250,8 @@ constexpr uint32_t kOnlinePlay = 0x826B72E4;    // Probably 0 when not linked to
 
 game::RaceData* Race() { return At<game::RaceData>(*At<u32_be>(game::kRaceDataPointer)); }
 
-uint32_t CourseIndex(Guest& g) {
-  const game::RaceData* race = Race();
-  const int32_t course = race->course;
-  if (course == 8 || course == 9 || course == 10) {
-    return game::CourseIndex(1, 0);  // Race::CourseIndex
-  }
-  return game::CourseIndex(0, int32_t(race->course_variant));
-}
+// Race::CourseIndex: the course table row of the race's place and variant.
+uint32_t CourseIndex(Guest& g) { return game::courses::RaceCourseIndex(); }
 
 // RaceScene::LoadScenery
 void LoadScenery(Guest& g, RaceScene* scene) {
@@ -269,9 +263,9 @@ void LoadScenery(Guest& g, RaceScene* scene) {
   config->mode = 1;
   config->last_view = Race()->play_mode == game::RaceData::kPlaySplitScreen ? 1 : 0;
   std::memset(config->unknown_8, 0, sizeof(config->unknown_8));
-  const u32_be* entry = guest::Element<u32_be>(kSceneryTable, 2 * index);
-  config->pool0_asset.address = entry[0];
-  config->course.address = entry[1];
+  const game::CourseTableEntry& entry = game::courses::EntryOf(index);
+  config->pool0_asset.address = entry.header;
+  config->course.address = entry.record;
   config->mode_2_with_one_view.address = 0;  // Not set by the game; mode 1 doesn't read it.
   config->has_pool0 = 0;
   config->has_pool1 = 0;
@@ -309,13 +303,10 @@ void SetUp(Guest& g, RaceScene* scene) {
     }
     scene->screens[0] = MakeScreenObject(g, 1024, 576, 0, 0, 0, kMainTarget);
   }
-  const game::RaceData* race = Race();
-  const int32_t course = race->course;
-  if (course == 8 || course == 9 || course == 10) {
-    game::race_scene::SetEffectParams(g, 1, 0);  // RaceScene::SetEffectParams
-  } else {
-    game::race_scene::SetEffectParams(g, 0, int32_t(race->course_variant));
-  }
+  // By the race's place and variant (the test course: 1, 0).
+  const int32_t place = game::courses::RacePlace();
+  const int32_t variant = int32_t(game::courses::RaceCourseIndex()) - place * 3;
+  game::race_scene::SetEffectParams(g, place, variant);  // RaceScene::SetEffectParams
 }
 
 // The speed effect runs while nitrous is on.

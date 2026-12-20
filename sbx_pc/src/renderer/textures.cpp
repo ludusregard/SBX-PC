@@ -1133,6 +1133,22 @@ void TextureCache::BeginFrame(uint32_t frame_index) {
       generation_++;
     }
   }
+  // Redraws swapped (units changed): textures made at those pages, or drawn
+  // from their entries, are made again with the redraw that now applies.
+  std::vector<uint32_t> swapped = replaced::TakeSwapped();
+  if (!swapped.empty()) {
+    auto in = [&](uint32_t page) { return std::find(swapped.begin(), swapped.end(), page) != swapped.end(); };
+    std::vector<State::Texture*> found;
+    for (auto& [key, t] : s.textures) {
+      if (in(t.layout.base_address >> 12) || (t.replacement && in(t.replacement->page))) {
+        found.push_back(&t);
+      }
+    }
+    for (State::Texture* t : found) {
+      s.Forget(*t);
+      generation_++;
+    }
+  }
   // Host textures made or dropped: kept answers may be stale, and textures
   // made at their pages are made again.
   if (uint64_t g = host_textures::Generation(); g != s.host_generation) {

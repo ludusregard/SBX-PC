@@ -12,6 +12,8 @@
 #include "game/menu.h"
 #include "game/race_setup.h"
 #include "game/sticker_editor.h"
+#include "game/tuning_addons.h"
+#include "game/tuning_data.h"
 #include "game/tuning_pages.h"
 #include "game/tuning_screen.h"
 #include "game/type67_modes.h"
@@ -149,6 +151,10 @@ void SetPartName(Guest& g, TuningScreen* screen) {
     *guest::Element<i32_be>(names, uint32_t(number)) = 1000 + number;
   }
   const int32_t number = WheelNumber(uint32_t(int32_t(screen->wheel_brand)), screen->wheel_model);
+  if (const std::optional<uint32_t> addon = tuning_addons::WheelName(number)) {
+    SetText(g, movie, 1, 20, *addon);  // an addon wheel: past the frame's table
+    return;
+  }
   const int32_t name = *guest::Element<i32_be>(names, uint32_t(number));
   SetText(g, movie, 1, 20, uint32_t(name));
 }
@@ -781,16 +787,9 @@ void PlayGroupAnimation(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 112);
   UiMovie* movie = FindMovie(kTuningMovie);
   const uint32_t group = uint32_t(int32_t(screen->wheel_brand));
-  if (group <= 16) {
-    int32_t named = 68;
-    if (group == 0 || group == 7 || group == 13) {
-      named = 65;
-    } else if (group == 8 || group == 14) {
-      named = 66;
-    } else if (group == 11) {
-      named = 67;
-    }
-    Replay(g, movie, named, 1);
+  // The tab animations are SBX's WheelBrands table's (game/tuning_data.h).
+  if (group < tuning_addons::BrandCount()) {
+    Replay(g, movie, tuning_addons::BrandTabAnimation(group), 1);
   }
   if (screen->unknown_25208 == 11 && (screen->wheel_brand == 10 || screen->wheel_brand == 12)) {
     Replay(g, movie, 71, 1);
@@ -1539,6 +1538,31 @@ void TuningCommand40(Guest& g, TuningScreen* screen) {
   ShowOrderSlots(g, screen);
 }
 
+namespace {
+
+// The brand list's names as the original lays them on its frame at +96 (one
+// word a stock brand: 377, then 1184 plus the brand; SBX's WheelBrands
+// table's), its address returned.
+uint32_t WriteBrandNames(const guest::StackFrame& frame) {
+  const uint32_t names = frame.Local(96);
+  const uint32_t stock = std::min<uint32_t>(tuning_data::StockBrandCount(), 17);
+  for (uint32_t brand = 0; brand < stock; brand++) {
+    *guest::Element<i32_be>(names, brand) = tuning_data::Brand(brand).name;
+  }
+  return names;
+}
+
+// A row's name: a stock brand's from the frame (read unchecked, as the
+// original), an addon brand's its own.
+uint32_t BrandNameAt(uint32_t names, uint32_t index) {
+  if (index >= 17 && index < tuning_addons::BrandCount()) {
+    return tuning_addons::BrandName(index);
+  }
+  return uint32_t(int32_t(*guest::Element<i32_be>(names, index)));
+}
+
+}  // namespace
+
 // TuningScreen::SetStateTexts: the wheel pages' texts. State 15 (parts): on the first run
 // its two pictures' textures set; help line 638. State 16 (brands): once animations 1007
 // and 62 have stopped, outside the first run, the list's ten rows hidden and the first
@@ -1566,24 +1590,19 @@ void SetStateTexts(Guest& g, TuningScreen* screen) {
         for (uint32_t row = 0; row < 10; row++) {
           ChildNode(FindNode(movie, 1, 9), 5 + row)->visible = 0;
         }
-        const uint32_t names = frame.Local(96);
-        *At<i32_be>(names) = 377;
-        for (int32_t brand = 1; brand < 17; brand++) {
-          *guest::Element<i32_be>(names, uint32_t(brand)) = 1184 + brand;
-        }
+        const uint32_t names = WriteBrandNames(frame);
         for (int32_t row = 0; row < 4; row++) {
           MovieNode* node = ChildNode(FindNode(movie, 1, 9), uint32_t(5 + row));
           node->visible = 1;
-          const int32_t name = *guest::Element<i32_be>(
-              names, uint32_t(screen->wheel_brand - screen->brand_list_offset + row));
-          SetNodeText(g, movie, node, uint32_t(name));
+          const uint32_t index = uint32_t(screen->wheel_brand - screen->brand_list_offset + row);
+          SetNodeText(g, movie, node, BrandNameAt(names, index));
         }
       }
       FindNode(movie, 1, 26)->visible = 1;
       FindNode(movie, 1, 27)->visible = 1;
       if (screen->wheel_brand == 0) {
         FindNode(movie, 1, 26)->visible = 0;
-      } else if (screen->wheel_brand == 16) {
+      } else if (uint32_t(int32_t(screen->wheel_brand)) == tuning_addons::BrandCount() - 1) {
         FindNode(movie, 1, 27)->visible = 0;
       }
       SetHelpLine(g, movie, 10, 785);
@@ -2008,6 +2027,19 @@ void UpdateListDots(Guest& g, TuningScreen* screen) {
     node->visible = 0;
     const int32_t last = screen->wheel_last_model;
     picture->texture_entry = in(last, 0, 2) ? 3 : in(last, 3, 4) ? 2 : in(last, 6, 7) ? 1 : 0;
+  }
+  if (screen->wheel_last_model + 1 > 38) {
+    // More models than dots (addon wheels): all 38 shown, standing for the
+    // list in proportion, a window of 7 about the model's dot.
+    const int32_t count = screen->wheel_last_model + 1;
+    const int32_t at = int32_t(int64_t(int32_t(screen->wheel_model)) * 38 / count);
+    for (int32_t index = 0; index < 38; index++) {
+      dot(index)->node.visible = 1;
+    }
+    for (int32_t k = -3; k <= 3; k++) {
+      dot((at + k + 38) % 38)->texture_entry = uint32_t(4 - std::abs(k));
+    }
+    return;
   }
   for (int32_t index = 0; index < screen->wheel_last_model + 1; index++) {
     dot(index)->node.visible = 1;
@@ -3159,14 +3191,14 @@ void PreviewItem(Guest& g, TuningScreen* screen) {
 // node's child 2) set to the wheel's number less one, clamped to 0 to 206, its owned
 // mark (child 1) shown when the wheel is owned, and its part marks. The list shows one
 // row (node 15; the stock wheels by the car's id), two (15, 16), three (14 to 16) or
-// five (14 to 18) wheels around the model, wrapping at the brand's last; none for four.
+// five (14 to 18) wheels around the model, wrapping at the brand's last (four, only with addon
+// wheels, as five: the original drew none).
 void FillPartRows(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 176);
   UiMovie* movie = FindMovie(kTuningMovie);
   const SavedCar& saved = TuningGarageCar(screen);
   auto owned = [screen](int32_t model) {
-    return *guest::Element<i32_be>(AddressOf(screen->wheel_owned),
-                                   uint32_t(screen->wheel_brand * 38 + model)) != 0;
+    return tuning_addons::Owned(screen, uint32_t(int32_t(screen->wheel_brand)), uint32_t(model)) != 0;
   };
   auto clamp = [](MoviePicture* picture) {
     if (int32_t(picture->texture_entry) > 206) {
@@ -3181,7 +3213,7 @@ void FillPartRows(Guest& g, TuningScreen* screen) {
     MovieNode* row = FindNode(movie, 1, index);
     MovieNode* mark = ChildNode(row, 1);
     auto* picture = reinterpret_cast<MoviePicture*>(ChildNode(row, 2));
-    picture->texture_entry = uint32_t(WheelNumber(screen->wheel_brand, model()) - 1);
+    picture->texture_entry = uint32_t(tuning_addons::PictureNumber(WheelNumber(screen->wheel_brand, model())) - 1);
     mark->visible = owned(model()) ? 1 : 0;
     ShowPartMarks(screen, row, screen->wheel_brand, model());
     clamp(picture);
@@ -3199,7 +3231,8 @@ void FillPartRows(Guest& g, TuningScreen* screen) {
         picture->texture_entry = 184 + car_id;
       }
     } else {
-      picture->texture_entry = uint32_t(WheelNumber(screen->wheel_brand, screen->wheel_model) - 1);
+      picture->texture_entry =
+          uint32_t(tuning_addons::PictureNumber(WheelNumber(screen->wheel_brand, screen->wheel_model)) - 1);
     }
     mark->visible = owned(screen->wheel_model) ? 1 : 0;
     ShowPartMarks(screen, row, screen->wheel_brand, screen->wheel_model);
@@ -3217,7 +3250,7 @@ void FillPartRows(Guest& g, TuningScreen* screen) {
         return model >= 3 ? model - 3 : model < 0 ? model + 3 : model;
       });
     }
-  } else if (last >= 4) {
+  } else if (last >= 3) {  // four models: only with addon wheels (no stock brand has four)
     HidePartMarks(g, screen);
     for (int32_t r = 0; r < 5; r++) {
       fill(14 + r, [&] {
@@ -3252,11 +3285,8 @@ void ShowLevels(Guest& g, TuningScreen* screen) {
   const int32_t category = screen->category;
   if (category == 0 || category == 1 || category == 2) {
     // The scrolling list: power item 0 or power train item 4 with more than 8 levels.
-    auto scrolls = [screen] {
-      const int32_t category = screen->category;
-      return ((category == 0 && screen->item == 0) || (category == 1 && screen->item == 4)) &&
-             screen->level_count > 8;
-    };
+    // (A whole list past ten rows of addon parts scrolls too: game/tuning_addons.h.)
+    auto scrolls = [screen] { return tuning_addons::ScrollsLevels(screen) && screen->level_count > 8; };
     if (screen->unknown_9716 != 0) {
       ReplayScene(g, movie, category == 0 ? 5 : 6);
       MovieNode* current = ChildNode(FindNode(movie, 28, 0), 2);
@@ -3731,6 +3761,10 @@ uint32_t BodyKitTypeHelp(Guest& g, TuningScreen* screen, const guest::StackFrame
   return fits ? 630 : 631;
 }
 
+// A scrolled aero type list (addon parts) hid the current type's mark (its
+// row out of the window): shown again on the next aero type page.
+static bool g_type_mark_hidden = false;
+
 // TuningScreen::ShowTypes: the type page (scene 28's list, or scene 29's for power item
 // 2): on its first run the scene's animations restarted and the current type's mark
 // placed; the cursor placed at the type and its animations restarted and looped. Aero
@@ -3769,7 +3803,37 @@ void ShowTypes(Guest& g, TuningScreen* screen) {
     }
     FindNode(movie, 29, 0)->y = row_y(screen->type);
     loop(screen->type + 532, 1);
+  } else if (category == 4 && tuning_addons::ScrollsTypes(screen)) {
+    // Types past ten rows (addon parts): the window's rows (type_list_row the cursor's).
+    const int32_t window_row = int32_t(uint32_t(screen->type_list_row));
+    const int32_t first = int32_t(screen->type) - window_row;
+    if (screen->unknown_9716 != 0) {
+      play_scene(6, 1);
+      Replay(g, movie, 1011, 0);
+      first_run_done();
+    }
+    MovieNode* current = ChildNode(FindNode(movie, 28, 0), 2);
+    const int32_t current_row = GetCurrentChoice(screen) - first;
+    current->y = row_y(current_row);
+    current->visible = current_row >= 0 && current_row <= 7 ? 1 : 0;
+    g_type_mark_hidden = current->visible == 0;
+    ChildNode(FindNode(movie, 28, 1), 0)->y = row_y(window_row);
+    loop(window_row + 428, 1);
+    loop(window_row + 489, 0);
+    Replay(g, movie, 976, 1);
+    loop(1013, 1);
+    static constexpr uint32_t kHelp[10] = {627, 628, 629, 0, 632, 633, 634, 635, 636, 637};
+    UiMovieRestartTextScroll(g, movie, 10, 0);  // UiMovie::RestartScroll
+    if (screen->item <= 9) {
+      SetText(g, movie, 10, 0,
+              screen->item == 3 ? BodyKitTypeHelp(g, screen, frame, screen->type) : kHelp[screen->item]);
+    }
+    UiMovieScrollText(g, movie, 10, 0, 1u);
   } else if (category == 4) {
+    if (g_type_mark_hidden) {
+      ChildNode(FindNode(movie, 28, 0), 2)->visible = 1;  // shown again after a scrolled list hid it
+      g_type_mark_hidden = false;
+    }
     if (screen->unknown_9716 != 0) {
       play_scene(screen->item == 4 ? 8 : 6, 1);
       Replay(g, movie, 1011, 0);
@@ -4264,16 +4328,12 @@ void RefreshBrandTabs(Guest& g, TuningScreen* screen, UiMovie* movie,
   const int32_t offset = screen->brand_list_offset;
   *At<guest::be<int64_t>>(frame.Local(80)) = offset;  // The conversion's doubleword, as left.
   ResetList(movie, 1, 9, offset);
-  const uint32_t names = frame.Local(96);
-  *At<i32_be>(names) = 377;
-  for (int32_t brand = 1; brand < 17; brand++) {
-    *guest::Element<i32_be>(names, uint32_t(brand)) = 1184 + brand;
-  }
+  const uint32_t names = WriteBrandNames(frame);
   for (int32_t tab = 0; tab < 4; tab++) {
     MovieNode* row = ChildNode(FindNode(movie, 1, 9), uint32_t(5 + tab));
     row->visible = 1;
     const uint32_t index = uint32_t(screen->wheel_brand - screen->brand_list_offset + tab);
-    SetNodeText(g, movie, row, uint32_t(int32_t(*guest::Element<i32_be>(names, index))));
+    SetNodeText(g, movie, row, BrandNameAt(names, index));
   }
   ReplayNamedLooped(g, movie, screen->brand_list_offset + 20);
 }
@@ -4748,15 +4808,31 @@ void RefreshItemPage(Guest& g, TuningScreen* screen, UiMovie* movie) {
 
 // A level list (scene `scene`'s list): the stock row (377), the numbered levels (379)
 // and the last level (378, child `last_child`), each grayed when not available.
+// An addon part's row (game/tuning_addons.h): its name, else its number.
+void SetAddonRowText(Guest& g, TuningScreen* screen, UiMovie* movie, MovieNode* row, uint32_t choice) {
+  if (const std::optional<uint32_t> name = tuning_addons::NameString(screen, choice)) {
+    SetNodeText(g, movie, row, *name);
+  } else {
+    SetRowText(g, movie, row, 379, int32_t(choice));
+  }
+}
+
+// The item's addon parts follow its last stock level, each a row of its own.
 void ShowLevelList(Guest& g, TuningScreen* screen, UiMovie* movie, int32_t scene,
                    uint32_t last_child) {
+  const int32_t addons = int32_t(tuning_addons::PartsOf(screen).size());
+  const int32_t stock = int32_t(screen->level_count) - addons;
   SetNodeText(g, movie, ShowChoiceRow(g, screen, movie, scene, 5, 0), 377);
-  for (int32_t level = 1; level < int32_t(screen->level_count) - 1; level++) {
+  for (int32_t level = 1; level < stock - 1; level++) {
     MovieNode* row = ShowChoiceRow(g, screen, movie, scene, uint32_t(level + 5), uint32_t(level));
     SetRowText(g, movie, row, 379, level);
   }
-  const uint32_t last = uint32_t(int32_t(screen->level_count) - 1);
+  const uint32_t last = uint32_t(stock - 1);
   SetNodeText(g, movie, ShowChoiceRow(g, screen, movie, scene, last_child, last), 378);
+  for (int32_t level = stock; level < int32_t(screen->level_count); level++) {
+    MovieNode* row = ShowChoiceRow(g, screen, movie, scene, uint32_t(level + 5), uint32_t(level));
+    SetAddonRowText(g, screen, movie, row, uint32_t(level));
+  }
 }
 
 // The first level shown in a scrolled level list (the level less the cursor's row).
@@ -4770,6 +4846,10 @@ void ShowPowerLevels(Guest& g, TuningScreen* screen, UiMovie* movie) {
   for (int32_t line = 0; line < 8; line++) {
     const int32_t level = FirstShownLevel(screen) + line;
     MovieNode* row = ShowChoiceRow(g, screen, movie, 28, uint32_t(line + 5), uint32_t(level));
+    if (level >= 10 && tuning_addons::PartOfChoice(screen, uint32_t(level))) {
+      SetAddonRowText(g, screen, movie, row, uint32_t(level));  // an addon engine part
+      continue;
+    }
     SetRowText(g, movie, row, level == 0 ? 377 : level == 9 ? 378 : 379, level);
   }
 }
@@ -4802,12 +4882,78 @@ void ShowScrolledLevelMarks(TuningScreen* screen, UiMovie* movie) {
   }
 }
 
+// A whole level list past ten rows (addon parts; game/tuning_addons.h): eight
+// rows from the window's first level, labeled as ShowLevelList labels them
+// (stock 377, the numbered levels 379, the last stock level 378, then the
+// addon parts' names).
+void ShowScrolledLevelList(Guest& g, TuningScreen* screen, UiMovie* movie) {
+  const int32_t addons = int32_t(tuning_addons::PartsOf(screen).size());
+  const int32_t stock = int32_t(screen->level_count) - addons;
+  for (int32_t line = 0; line < 8; line++) {
+    const int32_t level = FirstShownLevel(screen) + line;
+    if (level < 0 || level >= int32_t(screen->level_count)) {
+      continue;
+    }
+    MovieNode* row = ShowChoiceRow(g, screen, movie, 28, uint32_t(line + 5), uint32_t(level));
+    if (level >= stock) {
+      SetAddonRowText(g, screen, movie, row, uint32_t(level));
+    } else if (level == 0) {
+      SetNodeText(g, movie, row, 377);
+    } else if (level == stock - 1) {
+      SetNodeText(g, movie, row, 378);
+    } else {
+      SetRowText(g, movie, row, 379, level);
+    }
+  }
+}
+
+// An aero type list past ten rows (addon parts): eight rows from the window's
+// first type (the type less type_list_row), labeled as ShowTypeRows labels
+// them, and their marks.
+void ShowScrolledTypeRows(Guest& g, TuningScreen* screen, UiMovie* movie) {
+  const int32_t first = int32_t(screen->type) - int32_t(uint32_t(screen->type_list_row));
+  const bool item_3 = screen->item == 3;
+  const bool sixth = item_3 && screen->has_sixth_type != 0;
+  for (int32_t line = 0; line < 8; line++) {
+    const int32_t type = first + line;
+    if (type < 0 || type >= int32_t(screen->type_count)) {
+      continue;
+    }
+    MovieNode* row;
+    if (item_3) {  // the original shows item 3's rows without graying them
+      row = ChildNode(FindNode(movie, 28, 1), uint32_t(line + 5));
+      row->visible = 1;
+    } else {
+      row = ShowChoiceRow(g, screen, movie, 28, uint32_t(line + 5), uint32_t(type));
+    }
+    if (tuning_addons::PartOfChoice(screen, uint32_t(type))) {
+      SetAddonRowText(g, screen, movie, row, uint32_t(type));
+    } else if (type == 0) {
+      SetNodeText(g, movie, row, screen->item == 9 ? 376 : 377);
+    } else if (sixth && type == 1) {
+      SetNodeText(g, movie, row, 376);
+    } else {
+      SetRowText(g, movie, row, 380, sixth ? type - 1 : type);
+    }
+  }
+}
+
+void ShowScrolledTypeMarks(TuningScreen* screen, UiMovie* movie) {
+  const uint32_t first = uint32_t(screen->type) - uint32_t(screen->type_list_row);
+  for (uint32_t row = 0; row < 8; row++) {
+    ShowChoiceMark(screen, movie, 28, row, first + row);
+  }
+}
+
 // The level help: 858 when the level isn't available; else by category and item (power
 // item 0's and 1's by the car's price class), the level added.
 std::optional<uint32_t> LevelHelp(const TuningScreen* screen) {
   const uint32_t level = screen->level;
   if (IsItemAvailable(screen, level) == 0) {
     return 858;
+  }
+  if (const auto addon = tuning_addons::HelpString(screen, level)) {
+    return *addon;  // an addon part's own help, else none
   }
   const uint32_t item = screen->item;
   const int32_t price_class = screen->parts.price_class;
@@ -4877,8 +5023,12 @@ void RefreshLevelPage(Guest& g, TuningScreen* screen, UiMovie* movie) {
   const bool train_4 = category == 1 && item == 4;
   const bool whole_28 = (category == 0 && item >= 1 && item <= 3) ||
                         (category == 1 && item <= 3) || category == 2;
+  // A whole list past ten rows (addon parts) scrolls (game/tuning_addons.h).
+  const bool scrolled_28 = whole_28 && tuning_addons::ScrollsLevels(screen);
   if (power_0) {
     ShowPowerLevels(g, screen, movie);
+  } else if (scrolled_28) {
+    ShowScrolledLevelList(g, screen, movie);
   } else if (whole_28) {
     ShowLevelList(g, screen, movie, 28, 11);
   } else if (train_4) {
@@ -4889,7 +5039,7 @@ void RefreshLevelPage(Guest& g, TuningScreen* screen, UiMovie* movie) {
   if (category >= 0 && category <= 3) {
     HideChoiceMarks(movie, category == 3 ? 30 : 28);
   }
-  if (power_0 || train_4) {
+  if (power_0 || train_4 || scrolled_28) {
     ShowScrolledLevelMarks(screen, movie);
   } else if (whole_28) {
     ShowChoiceMarks(screen, movie, 28, screen->level_count);
@@ -4937,12 +5087,20 @@ void ShowTypeRows(Guest& g, TuningScreen* screen, UiMovie* movie) {
       for (int32_t type = 1; type + 1 < int32_t(screen->type_count); type++) {
         MovieNode* row = ChildNode(FindNode(movie, 28, 1), uint32_t(type + 6));
         row->visible = 1;
+        if (tuning_addons::PartOfChoice(screen, uint32_t(type + 1))) {
+          SetAddonRowText(g, screen, movie, row, uint32_t(type + 1));
+          continue;
+        }
         SetRowText(g, movie, row, 380, type);
       }
     } else {
       for (int32_t type = 1; type < int32_t(screen->type_count); type++) {
         MovieNode* row = ChildNode(FindNode(movie, 28, 1), uint32_t(type + 5));
         row->visible = 1;
+        if (tuning_addons::PartOfChoice(screen, uint32_t(type))) {
+          SetAddonRowText(g, screen, movie, row, uint32_t(type));
+          continue;
+        }
         SetRowText(g, movie, row, 380, type);
       }
     }
@@ -4951,6 +5109,10 @@ void ShowTypeRows(Guest& g, TuningScreen* screen, UiMovie* movie) {
     for (int32_t type = 1; type < int32_t(screen->type_count); type++) {
       MovieNode* row =
           ShowChoiceRow(g, screen, movie, 28, uint32_t(type + 5), uint32_t(type));
+      if (tuning_addons::PartOfChoice(screen, uint32_t(type))) {
+        SetAddonRowText(g, screen, movie, row, uint32_t(type));
+        continue;
+      }
       SetRowText(g, movie, row, 380, type);
     }
   }
@@ -5005,10 +5167,17 @@ void RefreshTypePage(Guest& g, TuningScreen* screen, UiMovie* movie,
     row->visible = 0;
     SetRowColor(g, movie, row, 0);
   }
-  ShowTypeRows(g, screen, movie);
-  if (TypesInScene28(screen)) {
+  if (tuning_addons::ScrollsTypes(screen)) {
+    // Aero types past ten rows (addon parts): the window's eight.
+    ShowScrolledTypeRows(g, screen, movie);
     HideChoiceMarks(movie, 28);
-    ShowChoiceMarks(screen, movie, 28, screen->type_count);
+    ShowScrolledTypeMarks(screen, movie);
+  } else {
+    ShowTypeRows(g, screen, movie);
+    if (TypesInScene28(screen)) {
+      HideChoiceMarks(movie, 28);
+      ShowChoiceMarks(screen, movie, 28, screen->type_count);
+    }
   }
   const int32_t count = screen->type_count;
   if (count > 8) {

@@ -2,6 +2,7 @@
 
 #include "launcher/game_data.h"
 #include "launcher/hashing.h"
+#include "launcher/loose_data.h"
 #include "launcher/paths.h"
 #include "launcher/xml.h"
 
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <system_error>
 
 namespace launcher {
@@ -338,11 +340,20 @@ bool Verify(const std::filesystem::path& game_folder, const std::string& content
   for (const InstalledFile& file : manifest.files) {
     total += file.size;
   }
+  // Archives removed after their folder was unpacked whole (loose_data.h).
+  std::set<std::string> removed;
+  for (const bool crs : {false, true}) {
+    for (std::string& path : loose::RemovedPacked(game_folder / PathFromUtf8(content), crs)) {
+      removed.insert(std::move(path));
+    }
+  }
   std::vector<uint8_t> buffer(kBufferSize);
   for (const InstalledFile& file : manifest.files) {
     const auto path = ContentPath(game_folder, content, file.path);
     if (!std::filesystem::is_regular_file(path, ec)) {
-      problems.push_back({Problem::kMissing, file});
+      if (!removed.contains(file.path)) {
+        problems.push_back({Problem::kMissing, file});
+      }
       done += file.size;
       continue;
     }

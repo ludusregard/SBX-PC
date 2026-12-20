@@ -21,10 +21,12 @@
 #include "base/log.h"
 #include "base/settings.h"
 #include "game/files.h"
+#include "game/part_catalog.h"
 #include "game/threads.h"
 #include "hooks/packages.h"
 #include "hooks/unlock_cut_cars.h"
 #include "launcher/car_addons.h"
+#include "game/archive.h"
 #include "system/system_ui.h"
 #include "guest.h"
 
@@ -668,7 +670,15 @@ uint32_t sbx::online::SessionWriteStats(guest::Guest& g, uint32_t session, uint6
       }
     }
     const launcher::cars::Ranked ranked =
-        launcher::cars::RankedRun(car, hooks::CutCars_Unlocked(), packages::GameplayBaseline());
+        launcher::cars::RankedRun(car, hooks::CutCars_Unlocked(), packages::GameplayBaseline(),
+                                  game::part_catalog::SelectedCarHasGameplayPart());
+    if (game::CoursesFromOtherDisc()) {
+      // The other disc's map (itc_map or the launcher's course pick).
+      static constexpr const char* kOtherMap = "The courses are Import Tuner Challenge's map.";
+      SBX_LOG_INFO("online: stats: view {} not written: {}", view_id, kOtherMap);
+      sbx::system_ui::ShowNotice("Not ranked", kOtherMap);
+      continue;
+    }
     if (ranked != launcher::cars::Ranked::kYes) {
       SBX_LOG_INFO("online: stats: view {} not written (car {}): {}", view_id, car, launcher::cars::RankedReason(ranked));
       sbx::system_ui::ShowNotice("Not ranked", launcher::cars::RankedReason(ranked));

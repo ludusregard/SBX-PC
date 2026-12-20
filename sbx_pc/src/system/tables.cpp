@@ -7,6 +7,7 @@
 #include "base/settings.h"
 #include "game/car_registry.h"
 #include "hooks/packages.h"
+#include "launcher/engine_tables.h"
 #include "launcher/game_data.h"
 #include "launcher/paths.h"
 #include "launcher/table_dump.h"
@@ -45,14 +46,22 @@ std::string Names(const std::vector<std::string>& list) {
 }
 
 // Each table's file text ("" when there's none), and the tables without one.
+// An engine table without one reads as its stock rows (not missing).
 std::vector<std::string> ReadTexts(const std::vector<launcher::TableSchema>& schema,
                                    const std::filesystem::path& folder, std::vector<std::string>& missing) {
   std::vector<std::string> texts(schema.size());
   for (size_t i = 0; i < schema.size(); ++i) {
+    const std::filesystem::path file = folder / launcher::PathFromUtf8(schema[i].name + ".xml");
+    if (schema[i].engine) {
+      std::error_code ec;
+      if (std::filesystem::exists(file, ec) && !launcher::xml::ReadFile(file, texts[i])) {
+        texts[i].clear();
+      }
+      continue;
+    }
     if (schema[i].Address(launcher::kImageBuild) == 0) {
       continue;
     }
-    const std::filesystem::path file = folder / launcher::PathFromUtf8(schema[i].name + ".xml");
     if (!launcher::xml::ReadFile(file, texts[i]) || texts[i].empty()) {
       texts[i].clear();
       missing.push_back(schema[i].name);
@@ -96,13 +105,30 @@ bool PutWords(launcher::ImageMap& map, uint32_t address, const uint32_t* words, 
 std::mutex g_places_mutex;
 std::map<std::string, TablePlace, std::less<>> g_places;
 
-// The growable tables' places and their added rows for the content arena.
-void Publish(const std::vector<launcher::TableSchema>& schema, const launcher::TableExtensionArea& area,
-             bool log) {
+// The growable tables' and the engine tables' places, and their blocks for
+// the content arena. An engine table the schema doesn't have (or that didn't
+// load) gets its stock rows after the rest: its readers have no other rows.
+void Publish(const std::vector<launcher::TableSchema>& schema, launcher::TableExtensionArea area, bool log) {
   std::vector<content_arena::Block> blocks;
   std::lock_guard lock(g_places_mutex);
+  uint32_t used = content_arena::kBase;
+  for (const launcher::TableExtension& e : area.blocks) {
+    used = std::max(used, (e.address + uint32_t(e.bytes.size()) + 15) / 16 * 16);
+  }
+  for (const launcher::EngineTable& stock : launcher::EngineTables()) {
+    const bool loaded = std::any_of(area.blocks.begin(), area.blocks.end(),
+                                    [&](const launcher::TableExtension& e) { return e.table == stock.name; });
+    if (!loaded) {
+      launcher::TableExtension block{std::string(stock.name), used, 0, stock.count, stock.stock()};
+      used += (uint32_t(block.bytes.size()) + 15) / 16 * 16;
+      area.blocks.push_back(std::move(block));
+      if (log) {
+        SBX_LOG_WARN("tables: {}: not in TABLES.xml or not loaded; SBX's stock rows are used", stock.name);
+      }
+    }
+  }
   for (const launcher::TableSchema& t : schema) {
-    if (!t.grow || t.strings()) {
+    if (!t.grow || t.strings() || t.engine) {
       continue;
     }
     TablePlace& place = g_places[t.name];
@@ -114,11 +140,24 @@ void Publish(const std::vector<launcher::TableSchema>& schema, const launcher::T
       }
     }
   }
-  uint32_t used = content_arena::kBase;
+  // An engine table's rows are all in its block: the stock ones, then the
+  // added ones.
+  for (const launcher::EngineTable& stock : launcher::EngineTables()) {
+    const launcher::TableSchema* t = nullptr;
+    for (const launcher::TableSchema& s : schema) {
+      t = s.engine && s.name == stock.name ? &s : t;
+    }
+    for (const launcher::TableExtension& e : area.blocks) {
+      if (e.table == stock.name) {
+        g_places[e.table] = {e.address, e.stock, stock.stride, 0, t ? t->fallback : 0, false,
+                             e.added ? e.address + e.stock * stock.stride : 0, e.added};
+      }
+    }
+  }
   for (const launcher::TableExtension& e : area.blocks) {
     blocks.push_back({e.address, e.bytes});
     used = std::max(used, e.address + uint32_t(e.bytes.size()));
-    if (log) {
+    if (log && e.stock == 0) {
       SBX_LOG_INFO("tables: {}: {} added rows at {:08X} ({} bytes)", e.table, e.added, e.address, e.bytes.size());
     }
   }
@@ -206,6 +245,7 @@ void ApplyTo(launcher::ImageMap& map, const std::filesystem::path& assets) {
       SBX_LOG_WARN("tables: {}: the image's own values",
                    error.empty() ? "no " + schema_file.string() : error);
     }
+    Publish({}, ArenaArea(), log);
     return;
   }
   std::vector<std::string> missing, failed, edited;
@@ -227,7 +267,9 @@ void ApplyTo(launcher::ImageMap& map, const std::filesystem::path& assets) {
       }
     } else if (load.changed != 0) {
       edited.push_back(schema[i].name);
-      if (log) {
+      if (log && schema[i].engine) {
+        SBX_LOG_INFO("tables: {} (SBX's own): {} bytes differ from its stock rows", schema[i].name, load.changed);
+      } else if (log) {
         SBX_LOG_INFO("tables: {} at {:08X}: {} bytes differ from the image's", schema[i].name,
                      schema[i].Address(launcher::kImageBuild), load.changed);
       }

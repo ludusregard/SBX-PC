@@ -70,6 +70,7 @@ set(SBX_SOURCES
     src/game/car_makers.cpp
     src/game/car_models.cpp
     src/game/car_physics.cpp
+    src/game/car_entry_lists.cpp
     src/game/car_registry.cpp
     src/game/car_settings.cpp
     src/game/car_settings_steps.cpp
@@ -87,6 +88,7 @@ set(SBX_SOURCES
     src/game/controller_options.cpp
     src/game/course_options.cpp
     src/game/course_scenery.cpp
+    src/game/course_tables.cpp
     src/hooks/create_file.cpp
     src/hooks/custom_music.cpp
     src/hooks/cut_car_wheels.cpp
@@ -134,6 +136,7 @@ set(SBX_SOURCES
     src/game/options_page_steps.cpp
     src/game/options_pages.cpp
     src/game/options_screen.cpp
+    src/game/part_catalog.cpp
     src/game/pause_menu.cpp
     src/game/post_effect_objects.cpp
     src/game/positional_audio.cpp
@@ -206,6 +209,8 @@ set(SBX_SOURCES
     src/game/track_collision.cpp
     src/game/track_route.cpp
     src/game/track_zones.cpp
+    src/game/tuning_addons.cpp
+    src/game/tuning_data.cpp
     src/game/tuning_commands.cpp
     src/game/tuning_machine.cpp
     src/game/tuning_menu_input.cpp
@@ -225,7 +230,6 @@ set(SBX_SOURCES
     src/game/type8_lists.cpp
     src/game/type8_mode.cpp
     src/game/type8_panel_screen.cpp
-    src/game/ucl.cpp
     src/game/ui_movies.cpp
     src/game/ui_movie_draw.cpp
     src/game/ui_movie_nodes.cpp
@@ -693,10 +697,17 @@ target_link_libraries(sbx_pc PRIVATE sbx_install)
 # The table schema (data/TABLES.xml: addresses and layouts, no game data) goes
 # beside the engine, as in the game folder (src/system/tables.cpp), with its
 # corrections for the other disc (data/itc_corrections: deltas, launcher/table_dump.h)
-# and the stock ids' labels the dumps show (data/KEYS.xml).
+# and the stock ids' labels the dumps show (data/KEYS.xml); the unpacked game
+# data's layout (data/LOOSE_LAYOUT.tsv: ids and paths) and, once made, the
+# leaderboards' expected hashes (data/STOCK_HASHES.tsv: hashes only;
+# docs/loose_layout.md).
+set(SBX_GAME_DATA_FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/TABLES.xml" "${CMAKE_CURRENT_SOURCE_DIR}/data/KEYS.xml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/LOOSE_LAYOUT.tsv")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/STOCK_HASHES.tsv")
+    list(APPEND SBX_GAME_DATA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/STOCK_HASHES.tsv")
+endif()
 add_custom_command(TARGET sbx_pc POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/TABLES.xml" "${CMAKE_CURRENT_SOURCE_DIR}/data/KEYS.xml"
-        $<TARGET_FILE_DIR:sbx_pc>
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SBX_GAME_DATA_FILES} $<TARGET_FILE_DIR:sbx_pc>
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/data/itc_corrections" $<TARGET_FILE_DIR:sbx_pc>/itc_corrections)

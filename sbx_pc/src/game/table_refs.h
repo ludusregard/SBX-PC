@@ -35,10 +35,21 @@ struct CarOpenings;
 struct CarSoundIds;
 struct CarTires;
 struct CockpitPoint;
+struct CoursePlaceRow;
+struct CourseRouteEntry;
+struct CourseRouteRule;
+struct CourseSceneryRow;
+struct FreeRunCameraZoneRow;
+struct ParkingAreaEntryRow;
+struct SceneryAreaRow;
+struct TrackZoneRangeRow;
+struct TvZoneForkRow;
+struct CourseTableEntry;
 struct GarageCameraPresetList;
 struct InteriorMarks;
 struct PaintRecord;
 struct PaintVectors;
+struct StartPositionRow;
 struct TachFaces;
 struct TuningLayout;
 struct WheelDefaults;
@@ -121,6 +132,20 @@ extern const TableRef<BodyKitEntry> kBodyKits;        // block x 2 + kit - 1
 extern const TableRef<AeroSetEntry> kAeroSets;        // block x 2 + set
 extern const TableRef<CarOpenings> kCarOpenings;
 extern const TableRef<CarSoundIds> kEngineSoundRecords;  // by sound block (traffic: 47)
+
+// Courses (game/course_tables.h reads them; the others go through it).
+extern const TableRef<CourseTableEntry> kCourseTable;  // by course index (place x 3 + variant)
+// SBX's own (Source="engine"): no image rows, so no stock address here.
+extern const TableRef<CourseRouteEntry> kCourseRoutes;    // by course number
+extern const TableRef<CourseRouteRule> kCourseRouteRules;  // by course number
+extern const TableRef<StartPositionRow> kStartPositions;  // by route number
+extern const TableRef<CoursePlaceRow> kCoursePlaces;      // by place
+extern const TableRef<CourseSceneryRow> kCourseScenery;   // by course number
+extern const TableRef<SceneryAreaRow> kSceneryAreas;      // (place, area) rows
+extern const TableRef<TrackZoneRangeRow> kTrackZoneRanges;  // in each zone's order
+extern const TableRef<TvZoneForkRow> kTvZoneForks;        // in each zone's order
+extern const TableRef<FreeRunCameraZoneRow> kFreeRunCameraZones;  // by zone (8)
+extern const TableRef<ParkingAreaEntryRow> kParkingAreaEntries;   // by parking area (6)
 
 }  // namespace tables
 

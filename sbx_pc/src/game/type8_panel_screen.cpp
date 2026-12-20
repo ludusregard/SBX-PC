@@ -2,6 +2,7 @@
 // pick, built as the type 6 and 7 panel screens with a player's panels each.
 
 #include "game/archive.h"
+#include "game/car_entry_lists.h"
 #include "game/car_screens.h"
 #include "game/career.h"
 #include "game/c_runtime.h"
@@ -452,7 +453,7 @@ void PickCars(Guest& g, Type8PanelScreen* screen) {
     PanelSet& set = screen->car_lists[player];
     GarageCar* car = Element<GarageCar>(kGarageCars, player);
     const uint32_t row = uint32_t(set.first_row) + uint32_t(set.row);
-    const uint32_t entry = *Element<u32_be>(uint32_t(set.current_list), row);
+    const uint32_t entry = car_entry_lists::Entry(uint32_t(set.current_list), 128, row);  // past 128: the extension
     const uint32_t car_id = At<CarDealerEntry>(entry)->car_id;
     GarageCarReset(g, car);  // GarageCar::Reset
     const uint32_t tab = set.unknown_232;

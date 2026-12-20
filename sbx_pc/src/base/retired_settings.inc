@@ -1,10 +1,11 @@
-// Settings removed at the cut (tools/derex/cut.py): accepted and ignored with a warning for
+// Settings removed at the cut (tools/derex/cut.py) and since: accepted and ignored with a warning for
 // one release (base/settings.cpp). Each: its name, its value at the cut.
 // SBX_REPLACED_SETTING: a setting other settings took over (name, what replaces it), ignored
 // with a warning the same way.
 
 SBX_REPLACED_SETTING(enable_mods_patches, "patches and mods")
 SBX_REPLACED_SETTING(online_name, "the profile's name")
+SBX_REPLACED_SETTING(speedometer_mph, "units")
 
 SBX_RETIRED_SETTING(check_call_table, "false")
 SBX_RETIRED_SETTING(device_compare, "false")
@@ -139,3 +140,5 @@ SBX_RETIRED_SETTING(sbx_memory, "true")
 SBX_RETIRED_SETTING(sbx_start_up, "true")
 SBX_RETIRED_SETTING(sbx_system_offline, "true")
 SBX_RETIRED_SETTING(sbx_tables, "true")
+SBX_RETIRED_SETTING(user_country, "103")
+SBX_RETIRED_SETTING(user_language, "1")

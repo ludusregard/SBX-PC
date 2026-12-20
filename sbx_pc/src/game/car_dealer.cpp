@@ -8,6 +8,7 @@
 
 #include "base/float_convert.h"
 #include "game/car_dealer.h"
+#include "game/car_entry_lists.h"
 #include "game/car_registry.h"
 #include "base/settings.h"
 #include "game/c_runtime.h"
@@ -34,6 +35,7 @@
 #include "hooks/paint_swatches.h"
 #include "renderer/buffers.h"
 #include "subtick/per_frame_logic.h"
+#include "game/units.h"
 
 namespace game {
 namespace {
@@ -108,9 +110,9 @@ constexpr uint32_t kStateDestroyedEmpty = 20;
 constexpr uint32_t kCloseMessage = 4;
 constexpr uint32_t kLeaveMessage = 6;
 
-// The cars BuildLists tests against the save's unlock bits.
-constexpr int32_t kCarIds = 72;  // The stock cars; addon cars after them.
-constexpr uint32_t kListRoom = 128;  // CarEntryList's entries.
+// CarEntryList's table (its count after it); entries past it in SBX's
+// extension (car_entry_lists.h).
+constexpr uint32_t kListTable = 128;
 constexpr uint32_t kEntryBytes = 8448;  // The spec, its car id and its color.
 // A dealer's day shown at most.
 constexpr int32_t kMostDays = 999;
@@ -127,9 +129,12 @@ constexpr int32_t kSwatchesShown = 9;
 
 const CarSpec* EntrySpec(uint32_t entry) { return At<CarSpec>(entry); }
 
+// Entry `index` of the list at `list` (Dealer()->entries: one of the lists).
+uint32_t ListEntry(uint32_t list, uint32_t index) { return car_entry_lists::Entry(list, kListTable, index); }
+
 // The entry shown: the list's entry at first + offset.
 uint32_t ShownEntry(const CarDealerList* dealer) {
-  return *guest::Element<u32_be>(dealer->entries, uint32_t(dealer->first + dealer->offset));
+  return ListEntry(dealer->entries, uint32_t(dealer->first + dealer->offset));
 }
 
 // Frees both lists, the dealer found again for each.
@@ -137,12 +142,12 @@ void FreeLists(Guest& g) {
   while (Dealer()->lists[0].count != 0) {
     CarEntryList& list = Dealer()->lists[0];
     list.count = list.count - 1;
-    FreePages(g, list.entries[list.count]);
+    FreePages(g, ListEntry(AddressOf(&list), list.count));
   }
   while (Dealer()->lists[1].count != 0) {
     CarEntryList& list = Dealer()->lists[1];
     list.count = list.count - 1;
-    FreePages(g, list.entries[list.count]);
+    FreePages(g, ListEntry(AddressOf(&list), list.count));
   }
 }
 
@@ -184,23 +189,12 @@ void CarDealerBuildLists(Guest& g) {
     if (!CarUnlocked(save, id)) {
       return;
     }
-    // Addon cars past a list's room are left out (logged once).
-    if (id >= kCarIds) {
-      const int8_t list = int8_t(CarSpecOf(uint32_t(id))->block2.uses_car0_parts);
-      if ((list == 0 || list == 1) &&
-          !CarListHasRoom("the dealer's list", Dealer()->lists[list].count, kListRoom)) {
-        return;
-      }
-    }
     const uint32_t entry = AllocPages(g, kEntryBytes);
     At<CarDealerEntry>(entry)->car_id = uint32_t(id);
     renderer::Memcpy(g, entry, AddressOf(CarSpecOf(uint32_t(id))), uint32_t(sizeof(CarSpec)));  // memcpy
     const int8_t list = int8_t(EntrySpec(entry)->block2.uses_car0_parts);
     if (list == 0 || list == 1) {
-      CarEntryList& to = Dealer()->lists[list];
-      const uint32_t n = to.count;
-      to.count = n + 1;
-      *guest::Element<u32_be>(AddressOf(to.entries), n) = entry;
+      car_entry_lists::Append(AddressOf(&Dealer()->lists[list]), kListTable, entry);  // past 128: the extension
     } else {
       FreePages(g, entry);
     }
@@ -410,9 +404,9 @@ void ShowSpecTexts(Guest& g, UiMovie* movie, const DealerSpecTexts* texts) {
   set(5, uint64_t(texts->layout) + 422);
   set(6, uint64_t(texts->turbo) + 427);
   number(7, texts->displacement);
-  number(8, texts->value_8);
-  number(11, uint32_t(int32_t(texts->value_16)));
-  UiMovieSetText(g, movie, 18, 12, 437, FloatArgument(texts->value_20));
+  number(8, units::ShownWeight(texts->value_8));
+  number(11, units::ShownPower(uint32_t(int32_t(texts->value_16))));
+  UiMovieSetText(g, movie, 18, 12, 437, FloatArgument(float(units::ShownTorque(texts->value_20))));
   set(9, 439);
   set(10, 441);
   set(13, 438);
@@ -422,7 +416,7 @@ void ShowSpecTexts(Guest& g, UiMovie* movie, const DealerSpecTexts* texts) {
 // CarDealer::ShowCarInfo (sub_821804D0): the list's entry's spec, names and
 // price texts.
 void CarDealerShowCarInfo(Guest& g, uint32_t index) {
-  const uint32_t entry = *guest::Element<u32_be>(Dealer()->entries, index);
+  const uint32_t entry = ListEntry(Dealer()->entries, index);
   const CarSpec* spec = EntrySpec(entry);
   const SpecBlock2& block = spec->block2;
   DealerSpecTexts texts;
@@ -561,7 +555,7 @@ void CarDealerHideBusy(Guest& g, bool now) {
 // CarModels::BlockOf, sub_82158AD0); its answer kept.
 void CarDealerReloadStandModel(Guest& g) {
   const CarDealerList* dealer = Dealer();
-  const uint32_t entry = *guest::Element<u32_be>(dealer->entries, uint32_t(dealer->first + dealer->offset));
+  const uint32_t entry = ListEntry(dealer->entries, uint32_t(dealer->first + dealer->offset));
   const uint32_t block = CarModelBlock(uint32_t(At<CarDealerEntry>(entry)->car_id));
   const uint32_t holder = At<u32_be>(*At<u32_be>(kStandScreens))[0];
   const uint32_t loaded = GarageStageReloadModel(g, At<GarageStageHolder>(holder), block);
@@ -1125,7 +1119,7 @@ void FillCarCards(Guest& g) {
     }
     const uint32_t first = DealerMenu()->unknown_4[0];
     MovieGroup* card = reinterpret_cast<MovieGroup*>(UiMovieFindNode(movie, 7, kFirstCard + row));
-    const uint32_t entry = *guest::Element<u32_be>(Dealer()->entries, first + uint32_t(row));
+    const uint32_t entry = ListEntry(Dealer()->entries, first + uint32_t(row));
     FillCarCard(g, card, At<CarDealerEntry>(entry));
   }
 }
@@ -1187,7 +1181,7 @@ void CarDealerOpenCarList(Guest& g) {
   }
   FillCarCards(g);
   const uint32_t row = DealerMenu()->selection;
-  const uint32_t entry = *guest::Element<u32_be>(Dealer()->entries, DealerMenu()->unknown_4[0] + row);
+  const uint32_t entry = ListEntry(Dealer()->entries, DealerMenu()->unknown_4[0] + row);
   HelpLineSet(g, CarString(CarText::kHelp, int32_t(uint32_t(At<CarDealerEntry>(entry)->car_id))));
 }
 
@@ -1410,7 +1404,7 @@ bool CarDealerTransition13(Guest& g, u32_be* started) {
     CarDealerReloadStandModel(g);
     const uint32_t index = first + row;
     CarDealerShowCarInfo(g, index);
-    const uint32_t entry = *guest::Element<u32_be>(Dealer()->entries, index);
+    const uint32_t entry = ListEntry(Dealer()->entries, index);
     HelpLineSet(g, CarString(CarText::kHelp, int32_t(uint32_t(At<CarDealerEntry>(entry)->car_id))));
     *started = 1;
   }
@@ -1532,7 +1526,7 @@ void LeaveFor(int32_t next, int32_t step) {
 }
 
 uint32_t EntryCarId(uint32_t index) {
-  return At<CarDealerEntry>(*guest::Element<u32_be>(Dealer()->entries, index))->car_id;
+  return At<CarDealerEntry>(ListEntry(Dealer()->entries, index))->car_id;
 }
 
 }  // namespace
@@ -1640,11 +1634,11 @@ bool CarDealerTransition7(Guest& g, u32_be* started) {
       int32_t scroll = kCardsScrollA;
       if (scrolled < 0) {
         FillCarCard(g, reinterpret_cast<MovieGroup*>(spare),
-                    At<CarDealerEntry>(*guest::Element<u32_be>(entries, first + 4)));
+                    At<CarDealerEntry>(ListEntry(entries, first + 4)));
         scroll = kCardsScrollB;
       } else {
         FillCarCard(g, reinterpret_cast<MovieGroup*>(spare),
-                    At<CarDealerEntry>(*guest::Element<u32_be>(entries, first - 1)));
+                    At<CarDealerEntry>(ListEntry(entries, first - 1)));
       }
       UiMoviePlayNamed(g, movie, scroll, 0, 0, 0, 0);
       CarDealerSetScrollArrows(int32_t(first), int32_t(count));

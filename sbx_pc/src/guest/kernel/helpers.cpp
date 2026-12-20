@@ -21,12 +21,6 @@
 #include <initializer_list>
 #include <string>
 
-// The console settings the game asks for (ExGetXConfigSetting, XGetLanguage).
-SBX_SETTING_INT(user_language, 1, "Game", "Console",
-                "The console's language (1 English, 2 Japanese, 3 German, 4 French, 5 "
-                "Spanish, 6 Italian, 7 Korean, 8 Traditional Chinese, 9 Portuguese).");
-SBX_SETTING_INT(user_country, 103, "Game", "Console", "The console's country (103 the US).");
-
 namespace guest::kernel {
 
 namespace {
@@ -330,13 +324,13 @@ uint32_t ConfigSetting(uint16_t category, uint16_t setting, uint32_t buffer,
       case 5:
       case 6:
       case 7: word(0); break;
-      case 9: word(uint32_t(SBX_GET(user_language))); break;
+      case 9: word(1); break;              // Language: English
       case 0xA: word(0x00040000); break;  // Video flags
       case 0xB: word(0x00010001); break;  // Audio flags
       case 0xC: word(0x40); break;        // Retail flags
-      case 0xE:                           // Country
+      case 0xE:                           // Country: the US
         size = 1;
-        value[0] = uint8_t(SBX_GET(user_country));
+        value[0] = 103;
         break;
       case 0x19:  // Parental controls: online play and accounts allowed.
         size = 1;

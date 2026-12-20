@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <map>
 #include <set>
 #include <system_error>
 
@@ -67,8 +68,10 @@ struct TreeFile {
   std::string relative;  // backslashes
 };
 
-// Recursive, sorted by path without case. Skips dot names, non-ASCII names and
-// a top-level MOVIE folder (a language's cutscenes, read by name elsewhere).
+// Recursive, sorted by path without case. Skips dot names, non-ASCII names, a
+// top-level MOVIE folder (a language's cutscenes, read by name elsewhere) and
+// a top-level TXR folder (the packed archives beside DATA's loose tree, or
+// PATCH_DATA's old layout, read as its own folder).
 std::vector<TreeFile> FilesUnder(const std::filesystem::path& dir, const std::string& label,
                                  std::vector<std::string>& warnings) {
   std::vector<TreeFile> files;
@@ -81,7 +84,7 @@ std::vector<TreeFile> FilesUnder(const std::filesystem::path& dir, const std::st
     const auto name = AsciiName(it->path());
     const bool dot = name && !name->empty() && (*name)[0] == '.';
     if (it->is_directory(ec)) {
-      if (!name || dot || (it.depth() == 0 && Upper(*name) == "MOVIE")) {
+      if (!name || dot || (it.depth() == 0 && (Upper(*name) == "MOVIE" || Upper(*name) == "TXR"))) {
         if (!name) {
           warnings.push_back("skipped a folder in " + label + ": not an ASCII name");
         }
@@ -230,6 +233,7 @@ FolderScan ScanArchiveFolder(const std::filesystem::path& dir, const std::string
                              bool crs) {
   FolderScan scan;
   std::set<std::string> listed;  // the TOCs' paths, upper case
+  std::map<uint32_t, size_t> by_id;  // id -> its entry in scan.files
   auto add = [&](uint32_t id, const std::filesystem::path& file, const std::string& relative) {
     std::error_code ec;
     const uint64_t size = std::filesystem::file_size(file, ec);
@@ -237,13 +241,13 @@ FolderScan ScanArchiveFolder(const std::filesystem::path& dir, const std::string
       scan.warnings.push_back("skipped " + label + "/" + Shown(relative) + ": can't read its size");
       return false;
     }
-    const auto same = std::find_if(scan.files.begin(), scan.files.end(),
-                                   [&](const ArchiveFile& f) { return f.id == id; });
-    if (same != scan.files.end()) {
+    const auto same = by_id.find(id);
+    if (same != by_id.end()) {
       scan.warnings.push_back("skipped " + label + "/" + Shown(relative) + ": id " + std::to_string(id) +
-                              " is already given by " + Shown(same->relative));
+                              " is already given by " + Shown(scan.files[same->second].relative));
       return false;
     }
+    by_id.emplace(id, scan.files.size());
     scan.files.push_back({id, uint32_t(size), file, relative});
     return true;
   };
@@ -301,7 +305,7 @@ FolderScan ScanArchiveFolder(const std::filesystem::path& dir, const std::string
   // Then the files named by id.
   for (const TreeFile& f : FilesUnder(dir, label, scan.warnings)) {
     const std::string extension = Upper(f.file.extension().string());
-    if (listed.count(Upper(f.relative)) || extension == ".XML" || extension == ".DDS") {
+    if (listed.count(Upper(f.relative)) || extension == ".XML" || extension == ".DDS" || extension == ".TSV") {
       continue;
     }
     const auto id = ParseId(*AsciiName(f.file), crs);

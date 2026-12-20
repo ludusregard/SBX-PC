@@ -22,15 +22,15 @@
 #include <vector>
 
 // The names the SDK's cvars had (old settings files keep working).
-SBX_SETTING_BOOL(mnk_mode, false, "Game", "Input", "Enable keyboard/mouse controller emulation");
+SBX_SETTING_BOOL(mnk_mode, false, "Input", "Keyboard and Mouse", "Enable keyboard/mouse controller emulation");
 SBX_SETTING_BOOL(pc_hotkeys, true, "Graphics", "Window", "F11 or Alt+Enter: fullscreen. Ctrl+Q: quit.");
-SBX_SETTING_BOOL(mnk_mouse, false, "Game", "Input",
+SBX_SETTING_BOOL(mnk_mouse, false, "Input", "Keyboard and Mouse",
                  "Use the mouse for the right stick. Off means the right stick comes from the "
                  "keybind_rstick_* keys only");
-SBX_SETTING_DOUBLE(mnk_sensitivity, 1.0, "Game", "Input", "Mouse sensitivity for right stick");
+SBX_SETTING_DOUBLE(mnk_sensitivity, 1.0, "Input", "Keyboard and Mouse", "Mouse sensitivity for right stick");
 
 #define SBX_KEYBIND(name, keys, description) \
-  SBX_SETTING_STRING(keybind_##name, keys, "Game", "Input/Keybinds/Controller", description)
+  SBX_SETTING_STRING(keybind_##name, keys, "Input", "Keyboard and Mouse/Keybinds", description)
 SBX_KEYBIND(a, "Semicolon,Space", "A button");
 SBX_KEYBIND(b, "Quote,Backspace", "B button");
 SBX_KEYBIND(x, "L", "X button");

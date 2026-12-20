@@ -1,5 +1,6 @@
 #include "launcher/table_dump.h"
 
+#include "launcher/engine_tables.h"
 #include "launcher/game_data.h"
 #include "launcher/hashing.h"
 #include "launcher/manifests.h"
@@ -932,6 +933,23 @@ bool ParseTableSchema(const std::string& text, std::vector<TableSchema>& tables,
         s.fields.push_back(field);
       }
       s.gameplay = xml::Attribute(t.head, "Gameplay") == "true";
+      const std::string source = xml::Attribute(t.head, "Source");
+      if (!source.empty() && source != "engine") {
+        error = "table " + s.name + ": Source is engine";
+        return false;
+      }
+      s.engine = !source.empty();
+      if (s.engine) {
+        const EngineTable* stock = FindEngineTable(s.name);
+        if (!s.kind.empty() || s.fields.empty() || !s.addresses.empty()) {
+          error = "table " + s.name + ": an engine table is a rows table with no <Build>";
+          return false;
+        }
+        if (!stock || stock->count != s.count || stock->stride != s.stride) {
+          error = "table " + s.name + ": SBX defines no engine table with these rows";
+          return false;
+        }
+      }
       // The key field (rows tables); one that names no field is ignored.
       s.key = xml::Attribute(t.head, "Key");
       if (!s.kind.empty() ||
@@ -1054,7 +1072,8 @@ std::string WriteTable(const TableSchema& t, std::string_view build, uint32_t ad
       xml += "</Bytes>\n";
     }
   } else {
-    xml += xml::Attr("Address", hex_address) + xml::Attr("Count", std::to_string(t.count)) + ">\n";
+    xml += (address ? xml::Attr("Address", hex_address) : std::string()) + xml::Attr("Count", std::to_string(t.count)) +
+           ">\n";
     for (uint32_t row = 0; row < t.count; ++row) {
       xml += "  <Row";
       for (const TableField& f : t.fields) {
@@ -1301,7 +1320,25 @@ bool WriteImageBytes(ImageMap& map, uint32_t address, std::span<const uint8_t> b
   return true;
 }
 
+bool EngineTableBytes(const TableSchema& t, std::vector<uint8_t>& bytes, std::string& error) {
+  const EngineTable* stock = t.engine ? FindEngineTable(t.name) : nullptr;
+  if (!stock || stock->count != t.count || stock->stride != t.stride) {
+    error = "table " + t.name + " isn't one of SBX's engine tables";
+    return false;
+  }
+  bytes = stock->stock();
+  if (bytes.size() != t.Bytes()) {
+    error = "table " + t.name + ": SBX's stock rows aren't the schema's size";
+    return false;
+  }
+  return true;
+}
+
 bool ReadTableBytes(const TableSchema& t, std::string_view build, const ImageMap& map, std::vector<uint8_t>& bytes) {
+  if (t.engine) {
+    std::string error;
+    return EngineTableBytes(t, bytes, error);
+  }
   bytes.assign(t.Bytes(), 0);
   const std::vector<TableSpan> spans = t.Spans(build);
   if (spans.empty()) {
@@ -1330,6 +1367,9 @@ bool WriteTableBytes(const TableSchema& t, std::string_view build, ImageMap& map
 
 bool BuildTableBytes(const TableSchema& t, std::string_view build, const ImageMap& map,
                      std::vector<uint8_t>& bytes, std::string& error) {
+  if (t.engine) {
+    return EngineTableBytes(t, bytes, error);  // the same for every disc
+  }
   char hex[12];
   std::snprintf(hex, sizeof(hex), "%08X", t.Address(build));
   if (t.Address(build) == 0) {
@@ -1412,6 +1452,38 @@ bool LinksFromImage(const std::vector<TableSchema>& schema, std::string_view bui
   return true;
 }
 
+namespace {
+
+// An engine table's block at `address`: its stock rows with the file's values
+// (no file: as they are), then its added rows.
+void LoadEngineTable(const TableSchema& t, const std::string& text, uint32_t address, const TableLinks& links,
+                     TableExtensionArea& area, TableLoad& result) {
+  std::vector<uint8_t> before;
+  if (!EngineTableBytes(t, before, result.error)) {
+    return;
+  }
+  std::vector<uint8_t> bytes = before;
+  if (!text.empty() && !ReadTable(t, text, bytes, result.error, &links)) {
+    return;
+  }
+  TableExtension block{t.name, address, text.empty() ? 0 : AddedRows(t, text), t.count, bytes};
+  if (block.added != 0) {
+    std::vector<uint8_t> added;
+    std::vector<uint32_t> offsets;
+    if (!ReadTableExtension(t, text, bytes, added, offsets, result.error, &links)) {
+      return;
+    }
+    block.bytes.insert(block.bytes.end(), added.begin(), added.end());
+  }
+  area.blocks.push_back(std::move(block));
+  result.loaded = !text.empty();
+  for (size_t k = 0; k < bytes.size(); ++k) {
+    result.changed += bytes[k] != before[k];
+  }
+}
+
+}  // namespace
+
 std::vector<TableLoad> LoadTables(const std::vector<TableSchema>& schema, std::string_view build,
                                   const std::vector<std::string>& texts, ImageMap& map,
                                   TableExtensionArea* extensions) {
@@ -1436,6 +1508,22 @@ std::vector<TableLoad> LoadTables(const std::vector<TableSchema>& schema, std::s
   for (size_t i = 0; i < schema.size(); ++i) {
     const TableSchema& t = schema[i];
     const uint32_t added = texts[i].empty() || !result[i].error.empty() ? 0 : AddedRows(t, texts[i]);
+    if (t.engine) {
+      // The whole table: its stock rows, then its added ones.
+      const uint64_t size = uint64_t(t.count + added) * t.stride;
+      if (!extensions || extensions->address == 0) {
+        continue;  // not in the image: only the engine's arena holds it
+      }
+      if (used + size > extensions->size) {
+        result[i].error = "doesn't fit the " + std::to_string(extensions->size) + " bytes for added rows";
+      } else {
+        places[i] = extensions->address + used;
+        links.Add(t, places[i]);
+        links.AddExtension(t, places[i] + t.count * t.stride, added);
+        used = uint32_t((used + size + 15) / 16 * 16);
+      }
+      continue;
+    }
     if (added == 0) {
       continue;
     }
@@ -1461,6 +1549,12 @@ std::vector<TableLoad> LoadTables(const std::vector<TableSchema>& schema, std::s
   }
   for (size_t i = 0; i < schema.size(); ++i) {
     const TableSchema& t = schema[i];
+    if (t.engine) {
+      if (result[i].error.empty() && places[i] != 0) {
+        LoadEngineTable(t, texts[i], places[i], links, *extensions, result[i]);
+      }
+      continue;
+    }
     if (texts[i].empty() || !result[i].error.empty() || t.Address(build) == 0) {
       continue;
     }
@@ -1474,7 +1568,7 @@ std::vector<TableLoad> LoadTables(const std::vector<TableSchema>& schema, std::s
       continue;
     }
     if (places[i] != 0) {
-      TableExtension block{t.name, places[i], AddedRows(t, texts[i]), {}};
+      TableExtension block{t.name, places[i], AddedRows(t, texts[i]), 0, {}};
       std::vector<uint32_t> offsets;
       if (!ReadTableExtension(t, texts[i], bytes, block.bytes, offsets, result[i].error, &links)) {
         continue;
@@ -1532,6 +1626,12 @@ bool DumpAvailableTables(const ImageMap& map, std::string_view build, const std:
   TableLinks links;
   for (size_t i = 0; i < g_schema.size(); ++i) {
     const TableSchema& t = g_schema[i];
+    if (t.engine) {
+      if (!EngineTableBytes(t, bytes[i], error)) {
+        return false;
+      }
+      continue;
+    }
     if (!t.Address(kImageBuild)) {
       continue;
     }
@@ -1552,7 +1652,7 @@ bool DumpAvailableTables(const ImageMap& map, std::string_view build, const std:
   }
   for (size_t i = 0; i < g_schema.size(); ++i) {
     const TableSchema& t = g_schema[i];
-    if (!t.Address(kImageBuild) || !t.Address(build)) {
+    if (!t.engine && (!t.Address(kImageBuild) || !t.Address(build))) {
       continue;
     }
     const std::string xml = WriteTable(t, kImageBuild, t.Address(kImageBuild), bytes[i], &links, &g_keys);

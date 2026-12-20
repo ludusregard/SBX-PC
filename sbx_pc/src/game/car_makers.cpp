@@ -12,6 +12,7 @@
 #include "game/front_end_movies.h"
 #include "game/garage_stage.h"
 #include "game/load_poll.h"
+#include "game/part_catalog.h"
 #include "game/physics.h"
 #include "game/race_setup.h"
 #include "game/scene.h"
@@ -316,7 +317,18 @@ void SetChoice(u32_be& out, const game::CarInteriorChoice& choice) {
 // second light kit or when the spec sheet asks for it.
 void SetInterior(Guest& g, SceneModelRecord& record, const Car& car) {
   const CarSetupWords& words = *At<CarSetupWords>(AddressOf(&car.setup));
-  const auto& level = car.setup.aero_levels;
+  // Set c has no addon models: an addon part shows its From (game/part_catalog.h).
+  using launcher::parts::Kind;
+  const int32_t car_id = int32_t(uint32_t(car.car_id));
+  const auto& aero = car.setup.aero_levels;
+  int32_t level[11];
+  for (int i = 0; i < 11; i++) {
+    level[i] = aero[i];
+  }
+  level[4] = game::part_catalog::ShownLevel(car_id, Kind::kBonnet, level[4]);
+  level[6] = game::part_catalog::ShownLevel(car_id, Kind::kMirrors, level[6]);
+  level[7] = game::part_catalog::ShownLevel(car_id, Kind::kHeadlights, level[7]);
+  level[9] = game::part_catalog::ShownLevel(car_id, Kind::kFenders, level[9]);
   game::CockpitRecord& cockpit = record.cockpit;
   game::InteriorRecord& interior = record.interior;
   game::CockpitRecordReset(*(&cockpit));
@@ -366,13 +378,18 @@ void SetInterior(Guest& g, SceneModelRecord& record, const Car& car) {
 // The car's parts into the record. A body kit (aero level 10) overrides the aero levels
 // with its entry for the model block; its flags (AeroParts::Get82's +24) pick what stays.
 void SetParts(Guest& g, SceneModelRecord& record, const Car& car, FromCarFrame& frame) {
+  using launcher::parts::Kind;
   const CarSetupWords& words = *At<CarSetupWords>(AddressOf(&car.setup));
-  const auto& level = car.setup.aero_levels;
+  // The aero levels as the model words read them: an addon part's model place
+  // or its From (game/part_catalog.h); the stock levels themselves.
+  const int32_t car_id = int32_t(uint32_t(car.car_id));
+  int32_t level[11];
+  game::part_catalog::PartWords(car_id, uint32_t(int32_t(record.car.unknown_0)), car.setup, level);
   auto& part = record.parts.unknown_0;
-  part[11] = uint32_t(int32_t(car.setup.engine_stage));
-  const int32_t stage = car.setup.engine_stage;
+  const int32_t stage = game::part_catalog::ShownLevel(car_id, Kind::kEngine, car.setup.engine_stage);
+  part[11] = uint32_t(stage);
   record.interior.unknown_0[1] = stage >= 7 ? 2 : stage >= 3 ? 1 : 0;
-  part[1] = words.unknown_16;
+  part[1] = uint32_t(game::part_catalog::ShownLevel(car_id, Kind::kIntake, int32_t(uint32_t(words.unknown_16))));
   part[12] = words.unknown_20;
   part[7] = uint32_t(int32_t(level[6]));
   part[8] = uint32_t(int32_t(level[7]));
@@ -404,7 +421,13 @@ void SetParts(Guest& g, SceneModelRecord& record, const Car& car, FromCarFrame& 
     parts[i] = frame.parts_copy[i];
   }
   game::GetBodyKitPart(g, frame.body_kit, parts, kit);
-  const uint32_t flags = frame.body_kit.part.unknown_24;
+  uint32_t flags = frame.body_kit.part.unknown_24;
+  // An addon kit: its From kit's models with its own flags and door place.
+  const std::optional<game::part_catalog::KitWords> addon_kit =
+      game::part_catalog::AddonKit(car_id, car.setup, flags);
+  if (addon_kit) {
+    flags = addon_kit->flags;
+  }
   const uint32_t index = uint32_t(int32_t(record.car.unknown_0)) * 2 + uint32_t(kit - 1);
   renderer::Memcpy(g, AddressOf(&frame.body_kit_entry), game::tables::kBodyKits.Address(index),
                    uint32_t(sizeof(game::BodyKitEntry)));  // memcpy
@@ -430,6 +453,9 @@ void SetParts(Guest& g, SceneModelRecord& record, const Car& car, FromCarFrame& 
     part[5] = uint32_t(int32_t(entry.part_5));
   }
   part[6] = (flags & kShowsKit) ? uint32_t(kit) : 0u;
+  if (addon_kit) {
+    part[6] = uint32_t(addon_kit->doors);
+  }
   if (entry.part_10 != -1) {
     part[10] = uint32_t(int32_t(entry.part_10));
   }

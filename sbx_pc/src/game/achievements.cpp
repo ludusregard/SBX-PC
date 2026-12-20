@@ -2,6 +2,7 @@
 // and their write to the system.
 
 #include "base/settings.h"
+#include "game/course_tables.h"
 #include "game/front_end_screens.h"
 #include "game/menu.h"
 #include "game/mode_tick.h"
@@ -67,6 +68,10 @@ bool Earned(Guest& g, const Achievement& achievement, uint32_t index) {
     game::RaceProgress* progress = *At<guest::ptr<game::RaceProgress>>(game::kRaceProgress);
     game::CourseRoute& route = progress->Route();
     if (int32_t(route.course) != course) {
+      return false;
+    }
+    // A course a package edited doesn't count (John, 2026-12-12).
+    if (!game::courses::IsStockCourse(course)) {
       return false;
     }
     return BeatsCourseTime(route.course, progress->Result(0).time);

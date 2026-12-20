@@ -295,7 +295,7 @@ constexpr CarTable kCarTables[] = {
     {"CarTires", 1, true},         {"CarWheels", 1, true},         {"PaintRecords", 1, true},
     {"CockpitPoints", 1, true},    {"BodyKits", 2, true},          {"AeroSets", 2, true},
     {"PaintVectors", 1, true},     {"CarModelNameList", 1, true},  {"GarageCameraPresets", 1, true},
-    {"CarOpenings", 1, true},      {"EngineSoundRecords", 1, true},
+    {"CarOpenings", 1, true},      {"EngineSoundRecords", 1, true}, {"CarInchUps", 1, false},
 };
 
 }  // namespace
@@ -368,7 +368,7 @@ std::string_view StockCarLabel(int32_t id) { return IsStockId(id) ? kStockLabels
 
 bool IsCutCar(int32_t id) { return std::find(std::begin(kCutCarIds), std::end(kCutCarIds), id) != std::end(kCutCarIds); }
 
-Ranked RankedRun(int32_t car_id, bool cut_cars_on, bool gameplay_baseline) {
+Ranked RankedRun(int32_t car_id, bool cut_cars_on, bool gameplay_baseline, bool gameplay_part) {
   if (IsAddonRange(car_id)) {
     return Ranked::kAddonCar;
   }
@@ -378,7 +378,10 @@ Ranked RankedRun(int32_t car_id, bool cut_cars_on, bool gameplay_baseline) {
   if (IsCutCar(car_id) && !cut_cars_on) {
     return Ranked::kCutCarOff;
   }
-  return gameplay_baseline ? Ranked::kYes : Ranked::kGameplayMods;
+  if (!gameplay_baseline) {
+    return Ranked::kGameplayMods;
+  }
+  return gameplay_part ? Ranked::kAddonPart : Ranked::kYes;
 }
 
 std::string RankedReason(Ranked ranked) {
@@ -389,6 +392,8 @@ std::string RankedReason(Ranked ranked) {
     case Ranked::kNotACar: return "This car isn't one the leaderboards rank: the time is kept on this PC only.";
     case Ranked::kGameplayMods:
       return "A mod package (or patches off) changes how races play: the time is kept on this PC only.";
+    case Ranked::kAddonPart:
+      return "The car has an addon part that changes how it drives: the time is kept on this PC only.";
   }
   return {};
 }

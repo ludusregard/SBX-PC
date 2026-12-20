@@ -215,8 +215,8 @@ Optional behaviors from the sister game, each its own setting, all off:
   through unit tags (docs/game_data.md, "Unit tags"). Display only: replays
   and online play are unchanged. The car cockpit's gauges (needles and
   digital speed) stay km/h. The HUD's unit word is a picture, from the
-  language's `UNITS/IMPERIAL` TOC (read at start). `speedometer_mph`, the
-  old name, still works: on means imperial.
+  language's `UNITS/IMPERIAL` TOC (always read; swapped as soon as `units` changes). `units` is the one
+  setting (`speedometer_mph` retired).
 
 `pc_hotkeys` (on: F11 or Alt+Enter fullscreen, Ctrl+Q quit, exact modifiers,
 not passed to the key binds) and `exclusive_fullscreen` (off: fullscreen sets
@@ -280,7 +280,7 @@ fetches only from GitHub and the package managers.
 
 ## Game data in the repo
 
-- `assets/PATCH_DATA/BUILD/TXR/BUILD/` is the Restored patch's archive
+- `assets/PATCH_DATA/BUILD/` is the Restored patch's archive
   files. The patch loader reads them at boot; `--patches=false`
   runs the game without them (and without the languages) (`docs/game_data.md`, "Patch data").
 - `assets/ADDON_DATA/` is new content: custom music

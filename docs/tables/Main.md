@@ -52,6 +52,28 @@ executable", and `sbx_pc/src/launcher/table_dump.h`. Addresses are SBX's.
 | [`CoursePlace7Header`](#courseplace7header) | `0x825F2DD8` | 1 row x 8 bytes | Course place 7 (front-end scene 5): the two pool assets. |
 | [`CoursePlace7Records`](#courseplace7records) | `0x825F2DE0` | 3 rows x 32 bytes | Course place 7 (front-end scene 5): the course record by variant (Night, Midnight, Dawn). |
 | [`FrontEndScenes`](#frontendscenes) | `0x82626478` | 6 rows x 16 bytes | The front end scenes (6), by front-end state: three BUILD ids and the scene number 0-5. |
+| [`CourseRoutes`](#courseroutes) | SBX's | 23 rows x 184 bytes, growable | The course routes by course number (23): the races on the maps. Rows 0-7 the race map's courses, 8-10 the test course's (laps of section 0), 11-22 the parking areas' battle routes. An added row is a new race (CourseRouteRules gives its place and walk). CourseRoutes::Get; race_setup.cpp. |
+| [`CourseRouteRules`](#courserouterules) | SBX's | 23 rows x 24 bytes, growable | How a race on each course route runs, by course number (23): the place it loads and how the race's progress walks the route (RaceProgress::RouteDistance). An added row goes with the CourseRoutes row of the same number. |
+| [`StartPositions`](#startpositions) | SBX's | 47 rows x 8 bytes, growable | Race::StartPosition by route number (47): where the player's car starts. Row 0 is also every route past the rows. Routes 14-19 start at the parking areas' course routes, 20-42 at course route (route - 20), the course's own route (48) at that. |
+| [`CoursePlaces`](#courseplaces) | SBX's | 8 rows x 16 bytes | What each place (map) has, by place (8): 0 the race map, 1 the test course, 2-7 the front end's parking area scenes. |
+| [`CourseScenery`](#coursescenery) | SBX's | 23 rows x 20 bytes, growable | What each course switches on the map, by course number (23; added courses past the rows have none): its course layout (the C-list models that close the course, the sign arrow colors), its point list entry (start lights, minimap markers) and the switched walls it keeps. Race::CourseLayout, PointList::IsEntryOn, WallQuery::IgnoresWall. |
+| [`SceneryAreas`](#sceneryareas) | SBX's | 5 rows x 12 bytes, growable | Scenery::LimitLargeModels' threshold per area: an area's models from large_from on are large (fewer of them are kept when the view lists too many). A row for a place wins over a row for every place (-1). The stock five apply to every place. Areas past the rows have no large models. At most 1,024 areas a course. |
+| [`TrackZoneRanges`](#trackzoneranges) | SBX's | 123 rows x 12 bytes, growable | The race map's track zones' route ranges (zones 0-69: 0-31 the expressway signs, 32-69 the place names), in each zone's set-up order. At most 16 ranges a zone. Places with route zones only (CoursePlaces.zones). |
+| [`TvZoneForks`](#tvzoneforks) | SBX's | 55 rows x 4 bytes, growable | The sections each TV camera zone's range takes where the route forks, in its set-up order. At most 64 a zone. |
+| [`FreeRunCameraZones`](#freeruncamerazones) | SBX's | 8 rows x 32 bytes | The career free run's 8 camera zones: where each starts on the route, the sections that don't count, the camera's speed, side and point. |
+| [`ParkingAreaEntries`](#parkingareaentries) | SBX's | 6 rows x 4 bytes | TrackRoute::SpecialSection: the section of each parking area's entry, by parking area (the save's place 14 + row). A car on one (on a slice of kind 4) enters the parking area. |
+| [`PartEngine`](#partengine) | SBX's | 20 rows x 24 bytes | The engine parts' effects by level (10 levels, NA and turbo rows). The engine stage (power item 0): its torque factor (the NA or turbo row), idle rpm rise and engine inertia factor; Vehicle::ApplyTuning, TuneEngine. |
+| [`PartIntake`](#partintake) | SBX's | 14 rows x 20 bytes | The intake parts' effects by level (7 levels, NA and turbo rows). Power item 1: torque factor and front mass factor; TuneIntake. |
+| [`PartExhaust`](#partexhaust) | SBX's | 14 rows x 24 bytes | The exhaust parts' effects by level (7 levels, NA and turbo rows). Power item 2 (CarSetup computer_level): torque factor, rear mass factor and the torque curve rise (1 + level x 0.05); TuneComputer. |
+| [`PartNitrous`](#partnitrous) | SBX's | 14 rows x 24 bytes | The nitrous parts' effects by level (7 levels, NA and turbo rows). Power item 3: the rear mass it adds, the nitrous amount and factor; ApplyTuning, Vehicle::SetUp. |
+| [`PartTransmission`](#parttransmission) | SBX's | 14 rows x 20 bytes | The transmission parts' effects by level (7 levels, NA and turbo rows). Power train item 0: mass factor and shift time (at least 0.1 s); TuneTransmission. |
+| [`PartDrivetrain`](#partdrivetrain) | SBX's | 14 rows x 28 bytes | The drivetrain parts' effects by level (7 levels, NA and turbo rows). Power train item 1: the gear table rise, mass factor, engine braking added and inertia factor; TuneDrivetrain. |
+| [`PartSuspension`](#partsuspension) | SBX's | 14 rows x 24 bytes | The suspension parts' effects by level (7 levels, NA and turbo rows). Power train item 2: mass factor and the springs' and anti-roll bars' stiffness factors; TuneSuspension. |
+| [`PartBrakes`](#partbrakes) | SBX's | 14 rows x 24 bytes | The brakes parts' effects by level (7 levels, NA and turbo rows). Power train item 3: brake heat start added, strength factor (fade by its inverse), wheel mass factor; TuneBrakes. |
+| [`PartWeight`](#partweight) | SBX's | 14 rows x 24 bytes | The weight parts' effects by level (7 levels, NA and turbo rows). Body item 0 (weight reduction): engine braking added, mass factor and ride height change; TuneWeight. |
+| [`TuningConstants`](#tuningconstants) | SBX's | 1 row x 32 bytes | The tuning's numbers the code held (one row): wheels, inch-ups, tracks, masses, the torque curve's raise. |
+| [`CarInchUps`](#carinchups) | SBX's | 23 rows x 4 bytes, growable | The inch-ups the wheel shop offers by car id (WheelShop::MaxInchUp; 0 for a car past the rows). An addon car's row is its base car's unless it gives its own (a Row of CarInchUps in its CAR.xml). |
+| [`WheelBrands`](#wheelbrands) | SBX's | 17 rows x 24 bytes | The wheel shop's brands (17): the stock wheel numbers each lists, its logo, tab animation, name and price. Brand 0 is the car's own wheel. A package adds brands in WHEELS.xml (its Brand elements), not here. |
 | [`OptionsCategories`](#optionscategories) | `0x8200A498` | 5 rows x 28 bytes | The options screen categories by context (5 contexts, 7 slots; -1 ends a list). |
 | [`PauseItems`](#pauseitems) | `0x8200C8A8` | 9 rows x 24 bytes | The pause menu items by pause kind (9 kinds, 6 slots; -1 ends a list). |
 | [`StringFileAssets`](#stringfileassets) | `0x82007D68` | 17 rows x 4 bytes | The string files (17), by file. |
@@ -554,7 +576,7 @@ The course table: 24 entries, index = place x 3 + variant (variant: 0 Night, 1 M
 
 Rows by KEYS.xml's `course` ids (row = id); the dumps label them.
 
-Read by: `src/game/location_screen.cpp` (kCourseScenery), `src/game/race_scene.cpp` (kSceneryTable), `src/game/track_collision.cpp` (kCourseEntries).
+Read by: `src/game/table_refs.cpp`.
 
 | Field | Offset | Type | Doc |
 |---|---|---|---|
@@ -803,6 +825,383 @@ Read by: `src/game/location_screen.cpp` (kLocationAnimations).
 | `blend` | 4 | u32 |  |
 | `object` | 8 | u32 |  |
 | `scenery_row` | 12 | u32 | The scene number (course place 2 + scene). |
+
+## Courses, SBX's own data (Source="engine": the stock values are in SBX's code, launcher/engine_tables.h; the original builds them on its stack or tests them in code): the races on the maps (start, laps, finish, path), how each one runs, the start positions by route number, and what each place has. game/course_tables.h reads them; docs/courses.md.
+
+### CourseRoutes
+
+23 rows x 184 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The course routes by course number (23): the races on the maps. Rows 0-7 the race map's courses, 8-10 the test course's (laps of section 0), 11-22 the parking areas' battle routes. An added row is a new race (CourseRouteRules gives its place and walk). CourseRoutes::Get; race_setup.cpp.
+
+Rows by KEYS.xml's `course_route` ids (row = id); the dumps label them.
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: `src/game/course_tables.cpp` (tables::kCourseRoutes).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `places` | 0 | s16 x 10 | Start, up to three lap places, finish: (section, slice) pairs; -1 -1 unused. The finish is the last place before an unused one. |
+| `sections` | 20 | s32 x 40 | The path's sections from the start (-1 ends): read by the section list walk (CourseRouteRules walk 4); rows 0-7 list the places' sections. |
+| `unknown_180` | 180 | f32 | 5,400, 8,000, 4,000 or 12,000 for rows 0-7 in pairs, else 2,000. Nothing in the game reads it. |
+
+### CourseRouteRules
+
+23 rows x 24 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+How a race on each course route runs, by course number (23): the place it loads and how the race's progress walks the route (RaceProgress::RouteDistance). An added row goes with the CourseRoutes row of the same number.
+
+Rows by KEYS.xml's `course_route` ids (row = id); the dumps label them.
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: `src/game/course_tables.cpp` (tables::kCourseRouteRules).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `place` | 0 | s32 | The place (map) the race loads: 0 the race map, 1 the test course (rows 8-10). |
+| `walk` | 4 | s32 | 0: links of the branches (rows 0-5), 1: the branches in order (rows 6-7), 2: a loop ahead to the finish (row 8), 3: the start alone (rows 9-10), 4: CourseRoutes' section list (rows 11 on). |
+| `branches` | 8 | u8 x 14 | Walk 0: the first three are the branches followed; walk 1: the branches in order; 255 unused. |
+
+### StartPositions
+
+47 rows x 8 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+Race::StartPosition by route number (47): where the player's car starts. Row 0 is also every route past the rows. Routes 14-19 start at the parking areas' course routes, 20-42 at course route (route - 20), the course's own route (48) at that.
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: `src/game/course_tables.cpp` (tables::kStartPositions).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `section` | 0 | s16 |  |
+| `slice` | 2 | s16 |  |
+| `course_route` | 4 | s16 | 0 or more: start at that CourseRoutes row's start instead; -1 the section and slice. |
+
+### CoursePlaces
+
+8 rows x 16 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+What each place (map) has, by place (8): 0 the race map, 1 the test course, 2-7 the front end's parking area scenes.
+
+Rows by KEYS.xml's `place` ids (row = id); the dumps label them.
+
+Read by: `src/game/course_tables.cpp` (tables::kCoursePlaces).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `variants` | 0 | s32 | Its rows in the course table: 3, one per time of day (the race's variant picks), or 1 for every time. |
+| `zones` | 4 | s32 | 1: route zones (the expressway signs, place names, free run camera zones); 0: none (the test course). |
+| `tv_cameras` | 8 | s32 | 1: TV camera zones and the race-start view; 0: none, chase and car cameras only (the test course). |
+| `start` | 12 | s16 x 2 | Section and slice a race starts at when it loads this place for a route of another place (the debug course map setting). |
+
+### CourseScenery
+
+23 rows x 20 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+What each course switches on the map, by course number (23; added courses past the rows have none): its course layout (the C-list models that close the course, the sign arrow colors), its point list entry (start lights, minimap markers) and the switched walls it keeps. Race::CourseLayout, PointList::IsEntryOn, WallQuery::IgnoresWall.
+
+Rows by KEYS.xml's `course_route` ids (row = id); the dumps label them.
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: `src/game/course_tables.cpp` (tables::kCourseScenery).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `layout_mode8` | 0 | s32 | The course layout in race mode 8 (-1 none). |
+| `layout` | 4 | s32 | The course layout in race modes 3, 4 and 7 and stage type 1 (-1 none). The free run's layout comes from the course flags, not from here. |
+| `points_modes_4_7` | 8 | s16 | The point list entry turned on in race modes 4 and 7 (-1 none). |
+| `points_mode_3` | 10 | s16 | The point list entry turned on in race mode 3 (-1 none). |
+| `walls` | 12 | s16 x 4 | The switched wall kinds (16-23, 30-41) kept solid for this course; -1 unused. In race modes 3-5, 7, 8 and stages with wall flags only, as the original. |
+
+### SceneryAreas
+
+5 rows x 12 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+Scenery::LimitLargeModels' threshold per area: an area's models from large_from on are large (fewer of them are kept when the view lists too many). A row for a place wins over a row for every place (-1). The stock five apply to every place. Areas past the rows have no large models. At most 1,024 areas a course.
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: `src/game/course_tables.cpp` (tables::kSceneryAreas).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `place` | 0 | s32 | The place (course table row / 3), or -1 for every place. |
+| `area` | 4 | s32 |  |
+| `large_from` | 8 | s32 |  |
+
+### TrackZoneRanges
+
+123 rows x 12 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The race map's track zones' route ranges (zones 0-69: 0-31 the expressway signs, 32-69 the place names), in each zone's set-up order. At most 16 ranges a zone. Places with route zones only (CoursePlaces.zones).
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: `src/game/track_zones.cpp` (tables::kTrackZoneRanges).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `zone` | 0 | s16 |  |
+| `start` | 2 | s16 x 2 | Section and slice. |
+| `end` | 6 | s16 x 2 | Section and slice. |
+| `fork` | 10 | s16 | The section the range takes at a fork (-1 none). |
+
+### TvZoneForks
+
+55 rows x 4 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The sections each TV camera zone's range takes where the route forks, in its set-up order. At most 64 a zone.
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: `src/game/camera_modes.cpp` (tables::kTvZoneForks).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `zone` | 0 | s16 | A TvZones row. |
+| `section` | 2 | s16 |  |
+
+### FreeRunCameraZones
+
+8 rows x 32 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The career free run's 8 camera zones: where each starts on the route, the sections that don't count, the camera's speed, side and point.
+
+Read by: `src/game/race_mode_zones.cpp` (tables::kFreeRunCameraZones).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `start` | 0 | s16 x 2 | Section and slice. |
+| `excluded` | 4 | s32 x 2 | Sections that don't count (0 none). |
+| `speed` | 12 | f32 |  |
+| `side` | 16 | u32 |  |
+| `point` | 20 | f32 x 3 | x, y, z. |
+
+### ParkingAreaEntries
+
+6 rows x 4 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+TrackRoute::SpecialSection: the section of each parking area's entry, by parking area (the save's place 14 + row). A car on one (on a slice of kind 4) enters the parking area.
+
+Rows by KEYS.xml's `parking_area` ids (row = id); the dumps label them.
+
+Read by: `src/game/track_route.cpp` (tables::kParkingAreaEntries).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `section` | 0 | s16 |  |
+
+## Parts, SBX's own data (Source="engine": the stock values are the native code's tables, launcher/part_tables.h; the original builds them on ApplyTuning's and SetUp's frames from pooled constants): each performance part kind's effects by level for every car. Rows level x 2 + engine (0 NA, 1 turbo; they differ in the stock data only for the engine, intake and exhaust torque). point_rpm, point_power, point_width: a data point on the torque curve (PS at rpm, spread over width rpm each side; 0 none). game/part_catalog.h reads them; docs/parts.md.
+
+### PartEngine
+
+20 rows x 24 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The engine parts' effects by level (10 levels, NA and turbo rows). The engine stage (power item 0): its torque factor (the NA or turbo row), idle rpm rise and engine inertia factor; Vehicle::ApplyTuning, TuneEngine.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `stage_factor` | 0 | f32 |  |
+| `idle_rise` | 4 | f32 |  |
+| `inertia` | 8 | f32 |  |
+| `point_rpm` | 12 | f32 |  |
+| `point_power` | 16 | f32 |  |
+| `point_width` | 20 | f32 |  |
+
+### PartIntake
+
+14 rows x 20 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The intake parts' effects by level (7 levels, NA and turbo rows). Power item 1: torque factor and front mass factor; TuneIntake.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `torque` | 0 | f32 |  |
+| `mass` | 4 | f32 |  |
+| `point_rpm` | 8 | f32 |  |
+| `point_power` | 12 | f32 |  |
+| `point_width` | 16 | f32 |  |
+
+### PartExhaust
+
+14 rows x 24 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The exhaust parts' effects by level (7 levels, NA and turbo rows). Power item 2 (CarSetup computer_level): torque factor, rear mass factor and the torque curve rise (1 + level x 0.05); TuneComputer.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `torque` | 0 | f32 |  |
+| `mass` | 4 | f32 |  |
+| `curve_rise` | 8 | f32 |  |
+| `point_rpm` | 12 | f32 |  |
+| `point_power` | 16 | f32 |  |
+| `point_width` | 20 | f32 |  |
+
+### PartNitrous
+
+14 rows x 24 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The nitrous parts' effects by level (7 levels, NA and turbo rows). Power item 3: the rear mass it adds, the nitrous amount and factor; ApplyTuning, Vehicle::SetUp.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `mass` | 0 | f32 |  |
+| `amount` | 4 | f32 |  |
+| `factor` | 8 | f32 |  |
+| `point_rpm` | 12 | f32 |  |
+| `point_power` | 16 | f32 |  |
+| `point_width` | 20 | f32 |  |
+
+### PartTransmission
+
+14 rows x 20 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The transmission parts' effects by level (7 levels, NA and turbo rows). Power train item 0: mass factor and shift time (at least 0.1 s); TuneTransmission.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `mass` | 0 | f32 |  |
+| `shift_time` | 4 | f32 |  |
+| `point_rpm` | 8 | f32 |  |
+| `point_power` | 12 | f32 |  |
+| `point_width` | 16 | f32 |  |
+
+### PartDrivetrain
+
+14 rows x 28 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The drivetrain parts' effects by level (7 levels, NA and turbo rows). Power train item 1: the gear table rise, mass factor, engine braking added and inertia factor; TuneDrivetrain.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `gear_rise` | 0 | f32 |  |
+| `mass` | 4 | f32 |  |
+| `braking` | 8 | f32 |  |
+| `inertia` | 12 | f32 |  |
+| `point_rpm` | 16 | f32 |  |
+| `point_power` | 20 | f32 |  |
+| `point_width` | 24 | f32 |  |
+
+### PartSuspension
+
+14 rows x 24 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The suspension parts' effects by level (7 levels, NA and turbo rows). Power train item 2: mass factor and the springs' and anti-roll bars' stiffness factors; TuneSuspension.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `mass` | 0 | f32 |  |
+| `springs` | 4 | f32 |  |
+| `anti_roll` | 8 | f32 |  |
+| `point_rpm` | 12 | f32 |  |
+| `point_power` | 16 | f32 |  |
+| `point_width` | 20 | f32 |  |
+
+### PartBrakes
+
+14 rows x 24 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The brakes parts' effects by level (7 levels, NA and turbo rows). Power train item 3: brake heat start added, strength factor (fade by its inverse), wheel mass factor; TuneBrakes.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `heat` | 0 | f32 |  |
+| `strength` | 4 | f32 |  |
+| `mass` | 8 | f32 |  |
+| `point_rpm` | 12 | f32 |  |
+| `point_power` | 16 | f32 |  |
+| `point_width` | 20 | f32 |  |
+
+### PartWeight
+
+14 rows x 24 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The weight parts' effects by level (7 levels, NA and turbo rows). Body item 0 (weight reduction): engine braking added, mass factor and ride height change; TuneWeight.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `braking` | 0 | f32 |  |
+| `mass` | 4 | f32 |  |
+| `ride_height` | 8 | f32 |  |
+| `point_rpm` | 12 | f32 |  |
+| `point_power` | 16 | f32 |  |
+| `point_width` | 20 | f32 |  |
+
+## Tuning, SBX's own data (Source="engine": numbers the native code held as constants or code tables; launcher/engine_tables.cpp): the designer's numbers of the wheels and the tuning, the inch-ups the wheel shop offers per car, the wheel shop's brands. game/tuning_data.h reads them; docs/wheels.md, docs/parts.md.
+
+### TuningConstants
+
+1 row x 32 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The tuning's numbers the code held (one row): wheels, inch-ups, tracks, masses, the torque curve's raise.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `wheel_mass_off` | 0 | f32 | Mass (kg) an aftermarket wheel takes off its axle (TuneWheels): 3. |
+| `mass_per_inch` | 4 | f32 | Mass (kg) added per inch-up (TuneWheels; the rear's goes on the front axle, as the game has it): 1. |
+| `width_per_inch` | 8 | f32 | The tire's width added per inch-up, a share (Tire::InchUp): 0.05. |
+| `offset_track` | 12 | f32 | Track width per unit of the car's wheel offset with an aftermarket wheel (TuneTracks; both ends widen the front track, as the game has it): 0.002. |
+| `kit_track` | 16 | f32 | Track width per unit of the body kit record's track words (TuneAero): 0.002. |
+| `no_spoiler_mass` | 20 | f32 | Rear mass (kg) off with the rear spoiler taken off (aero level -1; TuneAero): 5. |
+| `word_152_mass` | 24 | f32 | Front mass (kg) off when the set-up's word at +152 is set (ApplyTuning; what sets it is unknown): 10. |
+| `curve_dip` | 28 | f32 | RaiseTorqueCurve: a raised point's cap, a share of the point before it: 0.975. |
+
+### CarInchUps
+
+23 rows x 4 bytes, growable. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The inch-ups the wheel shop offers by car id (WheelShop::MaxInchUp; 0 for a car past the rows). An addon car's row is its base car's unless it gives its own (a Row of CarInchUps in its CAR.xml).
+
+Rows by KEYS.xml's `car` ids (row = id); the dumps label them.
+
+Growable: patches can add rows (an extension block; `game/table_refs.h`); an index past the rows reads row 0.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `max_inch_up` | 0 | s32 | Inches the shop's inch page offers (0-4 in the stock rows). |
+
+### WheelBrands
+
+17 rows x 24 bytes. SBX's own (`Source="engine"`): not in the image; the stock values are in SBX's code (`launcher/engine_tables.cpp`), the same for every disc.
+
+The wheel shop's brands (17): the stock wheel numbers each lists, its logo, tab animation, name and price. Brand 0 is the car's own wheel. A package adds brands in WHEELS.xml (its Brand elements), not here.
+
+Read by: no native code names its address (it may be reached through a pointer).
+
+| Field | Offset | Type | Doc |
+|---|---|---|---|
+| `first` | 0 | s32 | The brand's first stock wheel number (table 73's record; owned bit 189 + number). |
+| `count` | 4 | s32 | Its stock wheels: numbers first to first + count - 1 (the shop shows up to 512 a brand with addon wheels). |
+| `logo` | 8 | s32 | The brand page's logo: the tuning movie's texture entry; -1 none (the page keeps what it showed). |
+| `tab_animation` | 12 | s32 | The tuning movie's named animation for its tab (65-68). |
+| `name` | 16 | s32 | Its name in the brand list: a string id (377, then 1184 + brand). |
+| `price` | 20 | s32 | Each stock wheel's price (0 for brand 0's own wheel, 50 the rest). |
 
 ## Menus: the options screen's categories by context (7, -1 ends) and the pause menu's items by kind (6, -1 ends).
 

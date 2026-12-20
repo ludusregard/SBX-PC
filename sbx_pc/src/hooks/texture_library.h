@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,12 +33,24 @@ struct Source {
   std::filesystem::path root;
   std::string label;
   std::vector<std::filesystem::path> tocs;
+  // The language's unit pictures: used only while units = imperial, looked
+  // up each time a pack is made (so a change applies at the next screen load).
+  bool imperial = false;
 };
 
 // At Archive::Init. The first line for a hash or texture wins, in `sources` order.
 void Scan(const std::vector<Source>& sources);
 
-// The ids the TOCs name, for Prepare.
+// After Scan: a texture added at the end of an id's pack (an addon's picture:
+// an addon wheel brand's logo), past the pack's textures and the TOCs' added
+// ones. Returns its handle, or nothing if the DDS can't be used (logged).
+std::optional<size_t> Append(uint32_t id, uint32_t pack, const std::filesystem::path& file,
+                             const std::string& label);
+// The texture number an appended texture got once its pack was prepared, or
+// nothing (the pack couldn't grow, or wasn't prepared).
+std::optional<uint32_t> AppendedIndex(size_t handle);
+
+// The ids the TOCs (and Append) name, for Prepare.
 std::vector<uint32_t> Ids();
 
 // At Archive::Init, once per id: `base` is the file the id is served from.

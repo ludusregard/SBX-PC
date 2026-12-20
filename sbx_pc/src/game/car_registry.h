@@ -63,10 +63,7 @@ void ForEachCarId(F&& f) {
 bool CarUnlocked(const SaveData* save, int32_t car_id);
 void UnlockCar(SaveData* save, int32_t car_id);
 
-// A list the game fills with one entry per car has room for `room`: true
-// while `count` is below it, else logs once (`list`: its name) and the car is
-// left out.
-bool CarListHasRoom(const char* list, uint32_t count, uint32_t room);
+// The car lists past their tables' room: game/car_entry_lists.h.
 
 // --- Strings ---
 

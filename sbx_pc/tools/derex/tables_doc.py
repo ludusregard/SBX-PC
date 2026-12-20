@@ -205,7 +205,8 @@ def main():
             lines += ['| Table | Address | Shape | Doc |', '|---|---|---|---|']
             for _, e in rows:
                 t = schema[e.get('Name')]
-                address = f'`0x{t.address:08X}`' if t.address and t.kind != 'constants' else ''
+                address = f'`0x{t.address:08X}`' if t.address and t.kind != 'constants' else \
+                    "SBX's" if t.engine else ''
                 lines.append(f'| [`{t.name}`](#{t.name.lower()}) | {address} | {shape(t)} | {md(t.doc)} |')
         lines.append('')
         last_group = None
@@ -216,13 +217,15 @@ def main():
             for a, n in spans:
                 for f, names in readers.inside(a, n).items():
                     found.setdefault(f, set()).update(names)
-            if t.grow:
+            if t.grow or t.engine:
                 # Read through its ref: the refs' file names only its stock address.
                 found.pop(REFS, None)
                 for f, names in through_refs.get(t.name, {}).items():
                     found.setdefault(f, set()).update(names)
             entry = {'name': t.name, 'kind': kind_of(t), 'address': f'{t.address:08X}' if t.address else None,
                      'bytes': t.nbytes, 'builds': builds.get(t.name, [])}
+            if t.engine:
+                entry['source'] = 'engine'
             if not unnamed:
                 entry.update(group=group, doc=t.doc, endian='little' if t.little else 'big')
             if found or not unnamed:
@@ -262,6 +265,9 @@ def main():
                 lines += [f'## {md(group)}', '']
                 last_group = group
             head = (f'`0x{t.address:08X}`, ' if t.address and t.kind != 'constants' else '') + shape(t) + '.'
+            if t.engine:
+                head = (shape(t) + ". SBX's own (`Source=\"engine\"`): not in the image; the stock values are in "
+                        "SBX's code (`launcher/engine_tables.cpp`), the same for every disc.")
             lines += [f'### {t.name}', '', head]
             if t.doc:
                 lines += ['', t.doc]

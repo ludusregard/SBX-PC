@@ -132,6 +132,15 @@
 // don't cover every stock id: BodyKits, AeroSets and CarOpenings have blocks
 // 0-17, car 2's block is 18). Ptr values can name added rows (Name[N]).
 //
+// Engine tables: Source="engine" on a rows table (no <Build>) marks data SBX
+// defines itself rather than the image (launcher/engine_tables.h): its stock
+// bytes are in SBX's code, the same for every disc. The dump writes its file
+// from them; a missing file reads as the stock rows; patches, Grow and Gameplay
+// work as above. Its rows aren't in the image: the engine lays the table out
+// whole in the content arena (its stock rows, then its added rows).
+//
+//   <Table Name="CourseRoutes" Source="engine" Count="23" Stride="184" Grow="extend">
+//
 // Key: a rows table may name one of its fields as its key (Key="field"); a
 // patch row can then name its row by that field's stock value instead of its
 // index. A Key that names no field is ignored.
@@ -255,6 +264,7 @@ struct TableSchema {
   std::vector<TableField> fields;  // a constants table's constants, in order
   std::string key;                 // rows tables: the key field (Key), or empty
   bool gameplay = false;           // hashed into the gameplay fingerprint (Gameplay)
+  bool engine = false;             // Source="engine": SBX's data, not the image's
   // Growable tables (Grow="extend", above). A strings table's `count` is its
   // stock strings (Count, needed with Grow).
   bool grow = false;
@@ -366,13 +376,17 @@ std::string WriteTable(const TableSchema& table, std::string_view build, uint32_
 bool ReadTable(const TableSchema& table, const std::string& text, std::span<uint8_t> bytes, std::string& error,
                const TableLinks* links = nullptr);
 
+// An engine table's stock bytes (Bytes()). False with `error` when SBX doesn't
+// define it or its rows aren't the schema's.
+bool EngineTableBytes(const TableSchema& table, std::vector<uint8_t>& bytes, std::string& error);
+
 // The image map's bytes at `address` (zeros past a section's stored bytes);
 // false when they aren't all in one section.
 bool ReadImageBytes(const ImageMap& map, uint32_t address, std::span<uint8_t> out);
 bool WriteImageBytes(ImageMap& map, uint32_t address, std::span<const uint8_t> bytes);
 
 // The table's bytes (Bytes()) gathered from its spans in the map, or written
-// back to them.
+// back to them. An engine table: its stock bytes (reading; writing fails).
 bool ReadTableBytes(const TableSchema& table, std::string_view build, const ImageMap& map,
                     std::vector<uint8_t>& bytes);
 bool WriteTableBytes(const TableSchema& table, std::string_view build, ImageMap& map,
@@ -406,6 +420,7 @@ struct TableExtension {
   std::string table;
   uint32_t address = 0;  // the block's guest address
   uint32_t added = 0;    // rows (strings) past the stock ones
+  uint32_t stock = 0;    // an engine table's block: its stock rows, before the added ones
   std::vector<uint8_t> bytes;
 };
 struct TableExtensionArea {
@@ -414,6 +429,8 @@ struct TableExtensionArea {
   std::vector<TableExtension> blocks;
 };
 // Without an area a file with added rows is an error (its table isn't loaded).
+// Engine tables are blocks in the area too, read from their file (or their
+// stock rows when it has none); without an area they aren't loaded.
 std::vector<TableLoad> LoadTables(const std::vector<TableSchema>& schema, std::string_view build,
                                   const std::vector<std::string>& texts, ImageMap& map,
                                   TableExtensionArea* extensions = nullptr);

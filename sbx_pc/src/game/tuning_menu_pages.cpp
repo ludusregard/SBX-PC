@@ -22,6 +22,8 @@
 #include "game/scene_loads.h"
 #include "game/scene_models.h"
 #include "game/table_refs.h"
+#include "game/tuning_addons.h"
+#include "game/tuning_data.h"
 #include "game/tuning_pages.h"
 #include "game/material_passes.h"
 #include "game/tuning_screen.h"
@@ -192,13 +194,12 @@ void SetGradient(UiMovie* movie, int32_t node, int32_t from, uint32_t hsv, uint3
 
 // WheelShop::MaxInchUp (sub_821ED5D8): how many inches the wheel shop's
 // inch page offers for the garage's car shown (by car id; 0 past the table).
+// The table is SBX's CarInchUps (game/tuning_data.h; an addon car's row its
+// base car's unless it gives its own).
 uint32_t WheelShopMaxInchUp(const TuningScreen* screen) {
-  static constexpr uint8_t kInchUps[] = {3, 2, 0, 0, 3, 4, 4, 2, 4, 0, 4, 2,
-                                         2, 3, 3, 4, 4, 3, 0, 2, 0, 3, 4};
   const SavedCar& saved = screen->save->garage.Selected();
-  // An addon car's: its base car's.
-  const uint32_t car_id = uint32_t(CarBaseId(int32_t(uint32_t(reinterpret_cast<const Car*>(saved.car)->car_id))));
-  return car_id < std::size(kInchUps) ? kInchUps[car_id] : 0;
+  const int32_t car_id = int32_t(uint32_t(reinterpret_cast<const Car*>(saved.car)->car_id));
+  return uint32_t(tuning_data::MaxInchUp(car_id));
 }
 
 // TuningScreen::ShowPricePanel (sub_821D82A8): the price panel (node 19) shown,
@@ -325,19 +326,17 @@ void SetAeroAvailability(Guest& g, TuningScreen* screen) {
 // TuningScreen::TestAndSetWheelFlag (sub_821CC4D0): the wheel's owned flag
 // (wheels are numbered through the groups) set; its value before, 0 for a
 // number past the groups.
+// The groups are SBX's WheelBrands table's (game/tuning_data.h).
 int32_t TestAndSetWheelFlag(TuningScreen* screen, int32_t wheel) {
-  // Each group's first wheel number, and the end of the last.
-  static constexpr int32_t kGroupStart[18] = {0,   1,   39,  47,  72,  99,  116, 123, 124,
-                                              126, 135, 144, 147, 162, 163, 165, 170, 179};
-  for (int group = 0; group < 17; group++) {
-    if (wheel >= kGroupStart[group] && wheel < kGroupStart[group + 1]) {
-      i32_be& owned = screen->wheel_owned[group][wheel - kGroupStart[group]];
-      const int32_t before = owned;
-      owned = 1;
-      return before;
-    }
+  uint32_t group = 0;
+  int32_t index = 0;
+  if (!tuning_data::BrandOfNumber(wheel, group, index)) {
+    return 0;
   }
-  return 0;
+  i32_be& owned = tuning_addons::OwnedEntry(screen, group, uint32_t(index));
+  const int32_t before = owned;
+  owned = 1;
+  return before;
 }
 
 // Color::HsvToRgb (sub_821E6F28): hue (0 to 360), saturation and value to red,
@@ -382,12 +381,22 @@ void HsvToRgb(f32_be* rgb, const f32_be* hsv) {
 // TuningScreen::SetBrandLogo (sub_821ED0E8): the brand page's logo (node 17's
 // first child) shows the wheel brand's texture entry; brand 0 (and past 16)
 // leaves it.
+// The logos are SBX's WheelBrands table's (game/tuning_data.h). An addon
+// brand shows its Logo brand's, or none (hidden; shown again on a brand with one).
 void SetBrandLogo(TuningScreen* screen) {
-  static constexpr uint32_t kLogos[16] = {30, 7, 26, 15, 17, 16, 20, 21, 19, 18, 22, 0, 12, 29, 31, 36};
+  static bool hidden = false;
   auto* logo = reinterpret_cast<MoviePicture*>(ChildNode(FindNode(TuningMovie(), -1, 17), 0));
-  const uint32_t brand = uint32_t(int32_t(screen->wheel_brand)) - 1;
-  if (brand <= 15) {
-    logo->texture_entry = kLogos[brand];
+  const uint32_t brand = uint32_t(int32_t(screen->wheel_brand));
+  if (brand == 0 || brand >= tuning_addons::BrandCount()) {
+    return;
+  }
+  const int32_t entry = tuning_addons::BrandLogo(brand);
+  if (entry >= 0) {
+    logo->texture_entry = uint32_t(entry);
+  }
+  if (entry < 0 || hidden) {
+    hidden = entry < 0;
+    logo->node.visible = hidden ? 0 : 1;
   }
 }
 
@@ -872,6 +881,9 @@ int32_t IsPickOwned(const TuningScreen* screen) {
 // tables IsPickOwned reads): power items 0 and 1 and the body own every level
 // up to the pick, the tires' level and option is owned for all three tire items.
 void MarkOwned(TuningScreen* screen) {
+  if (tuning_addons::MarkOwned(screen)) {
+    return;  // an addon part: owned in the parts catalog, not the stock tables
+  }
   TuningPartTables& t = screen->parts;
   const uint32_t item = screen->item;
   auto mark = [](i32_be* table, uint32_t index) { *Element<i32_be>(AddressOf(table), index) = 1; };
@@ -928,8 +940,8 @@ void MarkOwned(TuningScreen* screen) {
       break;
     case 5:
       if (item == 0) {
-        mark(screen->wheel_owned[0], uint32_t(int32_t(screen->wheel_brand)) * 38 +
-                                         uint32_t(int32_t(screen->wheel_model)));
+        tuning_addons::OwnedEntry(screen, uint32_t(int32_t(screen->wheel_brand)),
+                                  uint32_t(int32_t(screen->wheel_model))) = 1;
       } else if (item == 1) {
         mark(t.exterior_1.owned, screen->option);
       } else if (item == 2) {
@@ -1721,9 +1733,10 @@ constexpr int32_t kOptionPage = 8;
 
 // The category menu stepped: power item 0 and power train item 4 have more
 // levels than rows shown (Menu::StepList).
+// Power item 0 and power train item 4 step through a scrolled list, and a
+// list of addon parts past ten rows too (game/tuning_addons.h).
 void UpdateLevelMenu(Guest& g, TuningScreen* screen) {
-  const int32_t category = screen->category;
-  if ((category == 0 && screen->item == 0) || (category == 1 && screen->item == 4)) {
+  if (tuning_addons::ScrollsLevels(screen)) {
     MenuStepList(g, screen->category_menu);
   } else {
     MenuCursorUpdate(g, screen->category_menu);
@@ -1907,7 +1920,9 @@ void InputTypes(Guest& g, TuningScreen* screen) {
     screen->unknown_9740[1] = uint32_t(row);
     screen->type = uint8_t(row);
   };
-  if (steps()) {
+  if (tuning_addons::ScrollsTypes(screen)) {
+    MenuStepList(g, screen->category_menu);  // aero types past ten rows: the window's row in unknown_48
+  } else if (steps()) {
     MenuCursorUpdate(g, screen->category_menu);
   }
   const int32_t moved = screen->category_menu->moved;
@@ -2079,8 +2094,7 @@ void AcceptItem(Guest& g, TuningScreen* screen) {
     screen->item = uint8_t(screen->category_menu->row);
     screen->level_count = uint8_t(TuningLevelCount(screen));
     OpenItemPage(screen, kLevelPage);
-    if ((screen->category == 0 && screen->item == 0) ||
-        (screen->category == 1 && screen->item == 4)) {
+    if (tuning_addons::ScrollsLevels(screen)) {  // and a list of addon parts past ten rows
       ResetScrolledMenu(screen->category_menu, screen->level_count, screen->level);
       screen->unknown_25104 = 0;
       screen->unknown_25100 = 0;
@@ -2100,6 +2114,12 @@ void AcceptItem(Guest& g, TuningScreen* screen) {
     screen->type_count = uint8_t(TuningTypeCount(screen));
     OpenItemPage(screen, kTypePage);
     SetMenuPage(screen->category_menu, screen->type_count, screen->type);
+    if (tuning_addons::ScrollsTypes(screen)) {
+      // Aero types past ten rows (addon parts): a scrolled list, its window row type_list_row.
+      ResetScrolledMenu(screen->category_menu, screen->type_count, screen->type);
+      screen->type_list_row = 0;
+      screen->previous_type_list_row = 0;
+    }
     QueueCommands(screen->pages, kOpenTypes, -1, screen->state);
     if (screen->category == kAero && screen->item == 4) {
       screen->stand_action = kStandBonnetAction;
@@ -2247,9 +2267,9 @@ void FillPartRow(TuningScreen* screen, UiMovie* movie, int32_t node, Model model
   MovieNode* row = FindNode(movie, 1, node);
   MovieNode* owned_mark = ChildNode(row, 1);
   auto* picture = reinterpret_cast<MoviePicture*>(ChildNode(row, 2));
-  picture->texture_entry = uint32_t(WheelNumber(screen->wheel_brand, model()) - 1);
-  const uint32_t owned = uint32_t(screen->wheel_brand) * 38 + uint32_t(model());
-  owned_mark->visible = *Element<i32_be>(AddressOf(screen->wheel_owned), owned) != 0 ? 1 : 0;
+  picture->texture_entry = uint32_t(tuning_addons::PictureNumber(WheelNumber(screen->wheel_brand, model())) - 1);
+  owned_mark->visible =
+      tuning_addons::Owned(screen, uint32_t(int32_t(screen->wheel_brand)), uint32_t(model())) != 0 ? 1 : 0;
   ShowPartMarks(screen, row, uint32_t(screen->wheel_brand), model());
   if (int32_t(picture->texture_entry) > 206) {
     picture->texture_entry = 206;
@@ -2264,7 +2284,7 @@ void FillPartRow(TuningScreen* screen, UiMovie* movie, int32_t node, Model model
 // to 19) refilled after a step left: a brand of two models shows the current
 // and the next on rows 15 and 16; of three, the models from one before on rows
 // 14 to 17; of five or more, from one before on rows 14 to 19 (wrapping). Four
-// models: nothing.
+// models (only with addon wheels) as five; the original drew nothing.
 void FillPartRowsLeft(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 176);
   UiMovie* movie = TuningMovie();
@@ -2278,7 +2298,7 @@ void FillPartRowsLeft(Guest& g, TuningScreen* screen) {
     for (int32_t r = 0; r < 4; r++) {
       FillPartRow(screen, movie, 14 + r, [&] { return WrapModel(ModelAt(screen, r - 1), 3); });
     }
-  } else if (last >= 4) {
+  } else if (last >= 3) {  // four models: only with addon wheels
     HidePartMarks(g, screen);
     for (int32_t r = 0; r < 6; r++) {
       FillPartRow(screen, movie, 14 + r,
@@ -2290,7 +2310,8 @@ void FillPartRowsLeft(Guest& g, TuningScreen* screen) {
 // TuningScreen::FillPartRowsRight (sub_821F23D8): the same after a step right:
 // two models show the one before and the current on rows 14 and 15; three, the
 // models from one before on rows 14 to 16 and the next again on row 19; five or
-// more, from one before on rows 14 to 19 (wrapping). Four models: nothing.
+// more, from one before on rows 14 to 19 (wrapping). Four models (only with
+// addon wheels) as five; the original drew nothing.
 void FillPartRowsRight(Guest& g, TuningScreen* screen) {
   guest::StackFrame frame(g.ctx, 176);
   UiMovie* movie = TuningMovie();
@@ -2305,7 +2326,7 @@ void FillPartRowsRight(Guest& g, TuningScreen* screen) {
       FillPartRow(screen, movie, 14 + r, [&] { return WrapModel(ModelAt(screen, r - 1), 3); });
     }
     FillPartRow(screen, movie, 19, [&] { return WrapModel(ModelAt(screen, 1), 3); });
-  } else if (last >= 4) {
+  } else if (last >= 3) {  // four models: only with addon wheels
     HidePartMarks(g, screen);
     for (int32_t r = 0; r < 6; r++) {
       FillPartRow(screen, movie, 14 + r,
@@ -2406,7 +2427,8 @@ void AnimateWheels(Guest& g, TuningScreen* screen) {
 
 namespace {
 
-constexpr int32_t kLastBrand = 16;
+// The last brand: 16, or the last addon brand (game/tuning_addons.h).
+int32_t LastBrand() { return int32_t(tuning_addons::BrandCount()) - 1; }
 constexpr int32_t kLastBrandRow = 3;  // The brand list shows four rows.
 
 // A step to the next model (wrapping to the first; a brand of two models
@@ -2471,8 +2493,8 @@ void StepBrand(Guest& g, TuningScreen* screen, bool down) {
   screen->unknown_25208 = uint32_t(brand);  // The brand before.
   screen->brand_list_offset = Offset(row, step);
   screen->wheel_brand = Offset(brand, step);
-  if (down ? screen->wheel_brand > kLastBrand : screen->wheel_brand < 0) {
-    screen->wheel_brand = down ? 0 : kLastBrand;
+  if (down ? screen->wheel_brand > LastBrand() : screen->wheel_brand < 0) {
+    screen->wheel_brand = down ? 0 : LastBrand();
     screen->brand_list_offset = down ? 0 : kLastBrandRow;
     screen->refresh = 1;
   } else if (down ? screen->brand_list_offset > kLastBrandRow : screen->brand_list_offset < 0) {

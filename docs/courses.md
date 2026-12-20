@@ -90,11 +90,15 @@ and route (75 bytes).
 
 ### The races on a map: the course routes table (checked)
 
-`CourseRoutes::Get` (`race_setup.cpp:85-187`, `CourseRouteOf` at 910) is a
-table of 23 entries, built on the stack by the original, now a `constexpr`
-in native code. An entry is five places (start, up to three lap points,
-finish), a list of up to 40 sections, and a float (5,400, 8,000, 4,000 or
-12,000 for 0-7 in pairs, 2,000 for the rest; not known what it is).
+`CourseRoutes::Get` (`sub_821000A0`) is a table of 23 entries the original
+builds on its stack each call; it is now SBX's `CourseRoutes` table ("The
+course tables" below; stock values in `launcher/engine_tables.cpp`). An
+entry is five places (start, up to three lap points, finish), a list of up to
+40 sections, and a float (5,400, 8,000, 4,000 or 12,000 for 0-7 in pairs,
+2,000 for the rest). Nothing reads the float: the six callers of
+`CourseRoutes::Get` (`Route::Reset`, `Route::Set`, `Race::StartPosition`,
+`RaceProgress::StartRoute`, `RouteDistance`, `CheckLap`) read the places and
+the sections only.
 
 | Course | Start | What runs on it |
 |---|---|---|
@@ -102,16 +106,19 @@ finish), a list of up to 40 sections, and a float (5,400, 8,000, 4,000 or
 | 8-10 | Section 0, laps of it | The test course (place 1): the car settings' test run (`car_settings.cpp:1227-1266`). |
 | 11-22 | 294, 231, 157, 21, 40, 78 (two each) | The parking areas' own battle routes: rival kinds 4 and 5 (race mode 3), course 11 + 2 x (location - 14) + the item's offset (`Race::RivalLocation`, `race_setup.cpp:790-796`). |
 
-How the race's progress walks the route is code per course
-(`RaceProgress::RouteDistance`, `race_progress.cpp:1030-1080`): courses 0-5
-follow their branch numbers (`kRouteBranches`, `race_progress.cpp:860`),
-6-7 a branch order (`kRouteBranchOrder`), 8-10 are laps of section 0, 11
-on follow the entry's own section list. The section list form is the only
-one that's plain data.
+How the race's progress walks the route (`RaceProgress::RouteDistance`) is
+a column of SBX's `CourseRouteRules` table, with the place each race loads:
+courses 0-5 follow their branch numbers (walk 0, three branches), 6-7 a
+branch order (walk 1, 14 branches), 8 a loop ahead of section 0 (walk 2),
+9-10 the start alone (walk 3), 11 on the entry's own section list (walk 4).
+Before, these were code (`kRouteBranches`, `kRouteBranchOrder`, tests of the
+course number). A new race should use walk 4: the others follow branch
+numbers the stock map's route gives meaning to.
 
 ### Start positions (checked)
 
-`Race::StartPosition` (`race_setup.cpp:652-676`) by route number:
+`Race::StartPosition` by route number, now SBX's `StartPositions` table (47
+rows; row 0 is also any route past the rows):
 
 - 1-13: fixed (section, slice) pairs in code (132, 292, 229, 130, 129,
   131, 128, 137, 134, 136, 133, (42, 30), (68, 50));
@@ -119,6 +126,11 @@ one that's plain data.
 - 20-42: the start of course route (route - 20);
 - 43-46: fixed ((0, 10), (0, 0), (40, 40), (40, 400));
 - anything else: (135, 0).
+
+A course's own route (route 48, `Route::Set`) is course + 20. For a course
+number a package adds (23 on) that would land on the fixed starts from 43,
+so its own route is 4096 + the course number instead
+(`courses::kAddedOwnRoute`), which starts at the course route's start.
 
 The career's free run starts at the save's location (+6108, a route
 number; 14 on a new save). Entering a parking area ends the free run:
@@ -147,7 +159,9 @@ reads).
 
 ### Layouts: course-specific models, walls and signs (checked)
 
-`Race::CourseLayout` (`scenery_lists.cpp:159-188`):
+`Race::CourseLayout` (`scenery_lists.cpp`; the per-course layouts, point
+list entries and walls below are SBX's `CourseScenery` table now, with these
+stock values):
 
 - race mode 8: course 0-7 to layouts {16, 17, 18, 19, 23, 23, 22, 23};
 - race modes 3, 4, 7 or a stage of type 1: course 0-7 to 16-23, 11-22 to
@@ -166,7 +180,8 @@ What the layout and the course number switch:
   number (`scenery_lists.cpp:1063-1083`: 0-7 in modes 4 and 7, 11-18 and
   19-22 in mode 3). Drawn with the race's start light setting, and as
   markers on the minimap; probably the start lights.
-- **Walls** (`WallQuery::IgnoresWall`, `track_collision.cpp:1295-1333`):
+- **Walls** (`WallQuery::IgnoresWall`; the per-course kinds are SBX's
+  `CourseScenery.walls`):
   kind 0 always solid; 8, 9, 10 in free run by the course flags (the
   map's closed parts); 16-22 kept for courses 0-6; 23 for courses 4, 5
   and 7; 30-37 for courses 11-18; 38, 39 for 21, 22; 40, 41 for 19, 20
@@ -191,19 +206,20 @@ What the layout and the course number switch:
 
 ### Zones, signs and TV cameras (checked)
 
-- **Track zones** (`track_zones.cpp:230-470`): 70 zones, each a list of
-  route ranges (start, end, a fork section) in one code table
-  (`kZoneRanges`, 145 ranges). The HUD shows the expressway sign of the
+- **Track zones** (`track_zones.cpp`): 70 zones, each a list of route
+  ranges (start, end, a fork section): SBX's `TrackZoneRanges` table (123
+  ranges; the original builds each zone's in its own set-up function). The HUD shows the expressway sign of the
   first zone of 0-31 the car is in (`SignPanels`, 32 rows; arrow colors
   by layout) and the place name of the first of 32-69 (string 1981 +
   zone, `race_hud_object.cpp:124`, `996-1018`). Off on courses 8-10
   (`race_hud_object.cpp:1023`).
 - **TV cameras**: 31 zones (`TvZones`, `0x82608B18`: a `BUILD` camera
   path file and a first and last section each), with fork sections in
-  code (`kZoneForks`, `camera_modes.cpp:2270-2283`). The race-start view
+  SBX's `TvZoneForks` table (the original's set-up code). The race-start view
   is off on courses 8-10 (`camera_modes.cpp:173`).
 - **Free run camera zones**: 8 route ranges with a speed, a side and a
-  point, all in code (`race_mode_zones.cpp:52-61`).
+  point: SBX's `FreeRunCameraZones` table (code and constants in the
+  original).
 
 ### AI and traffic (checked; corner meanings matched)
 
@@ -253,7 +269,7 @@ small tables:
 
 | Menu | Rows | Data |
 |---|---|---|
-| Time attack (type 6) | 8 courses, kind (variant) menu | `Type6CourseStrings` (9), `Type6CourseRecords` (8); entry over 7 reads the stack (`type67_lists.cpp:3767`) |
+| Time attack (type 6) | 8 courses, then the added races (scrolling), kind (variant) menu | `Type6CourseStrings` (9), `Type6CourseRecords` (8); added races by `course.<n>.name` ("The time attack list" below); an entry past those reads the stack, as the original |
 | Free run (type 7) | 15 items to routes 0-19 | switch in `type67_lists.cpp:3795-3806` |
 | Split screen (type 8) | 8 courses; color list 9 items | `Type8CourseStrings`, `Type8CourseRecords`, `kColorRoutes` |
 | Online time attack | 8 rows, toggle, setting 0-2 | `TimeAttackCourseStrings`, board ids (below) |
@@ -268,9 +284,13 @@ The variant appears as a three-item menu (time attack's kind, type 7 and
 ### Online, time attack, records and replays (checked)
 
 - **Online time attack boards**: board (Live view) 1-16 by row and
-  toggle (`kCourseIds`, `online_time_attack.cpp:68-69`: clear 8, 9, 10,
-  11, 12, 13, 15, 14; set 1, 2, 16, 3, 4, 5, 7, 6). The toggle is probably
-  traffic. The variant isn't part of the board. Boards are EOS
+  toggle (`kCourseIds`, `online_time_attack.cpp:68-69`). The row is the
+  course (0-7) and the toggle is traffic: with it set the race's traffic word
+  (59618) is 3, 2 or 1 by the setting, else it stays 0 (no traffic;
+  `online_mode.cpp`, `SetUpTimeAttackRace`). So course c's board is, without
+  traffic, 8, 9, 10, 11, 12, 13, 15, 14 and, with traffic, 1, 2, 16, 3, 4,
+  5, 7, 6 (c = 0-7). The setting (0-2) is also the race's variant (time of
+  day), which isn't part of the board. Boards are EOS
   leaderboards `V1`-`V16` (`docs/online.md`, "Leaderboards"); a time is
   ranked only while the gameplay fingerprint is stock.
 - **Online versus**: the session's game mode context (0-5, 6 random) is
@@ -284,7 +304,12 @@ The variant appears as a three-item menu (time attack's kind, type 7 and
   and race data bytes 4-35 (course, route, places, flags, route bits;
   `replay_snapshots.cpp:420-458`).
 - **Achievements**: 8 course times (`AchievementCourseTimes`) by course
-  number (`achievements.cpp:36-72`).
+  number (`achievements.cpp:36-72`). A course a package edited
+  (`courses::IsStockCourse` false) earns none (John, 2026-12-12).
+- **The time attack records screen** (`NodeScreen::ShowRecords`) lists the
+  stock courses' save records only; added races and edited courses keep
+  their local records in `course_records.bin` and aren't on it (John,
+  2026-12-12).
 
 ## Time of day (checked)
 
@@ -581,48 +606,58 @@ An area model (23015...): entry 0 the model (node and part files, as in
 Streaming: at most 16 area models at once in races (`kMaxModelsAtOnce`,
 `course_scenery.cpp:114`); each must fit the shared load buffer
 (13,107,200 bytes; the largest stock model, 23536, is 12,749,948
-unpacked). `Scenery::LimitLargeModels` (`course_scenery.cpp:1222`) has a
-"large model" threshold per area for five areas only ({24, 11, 18, 9,
-54}): a course with more than five areas reads past it.
+unpacked). `Scenery::LimitLargeModels` has a "large model" threshold per
+area; the original's is a table of five ({24, 11, 18, 9, 54}), and a course
+with more areas read past it. It's SBX's `SceneryAreas` table now (rows by
+place and area; "The course tables"), and a course can have up to 1,024
+areas (`courses::kMostAreas`; the rest of the code sizes its area lists from
+set file 2's count). The stock courses have five.
+
+Pool 0 (the course table row's header asset, e.g. 23009): never loaded. Both
+callers of `Scenery::Setup` (the race and the parking area scenes) set its
+"has pool 0" flag to 0, so its size is read into a pool with no objects and
+no data (`course_scenery.cpp`, `PoolSizes`, `SetupPools`). A new course can
+point its header at any asset.
 
 ## Hard-coded course values
 
 Everything in native code that's specific to the stock map or its
 courses. "Table" means the values are already in an executable table
-(`docs/tables/`), changeable by a table patch; "code" means a C++
-constant or switch.
+(`docs/tables/`), changeable by a table patch; "engine table" one of SBX's
+own tables (`Source="engine"`, "The course tables" below), changeable by a
+table patch the same way; "code" means a C++ constant or switch.
 
 | What | Where | Value | Code or table |
 |---|---|---|---|
-| Course index = place x 3 + variant | `track_collision.cpp:2108` | 3 variants a place | Code |
-| Place 1 for courses 8-10 | `race_scene.cpp:256`, `314`; `track_collision.cpp:2077` | 8, 9, 10 | Code |
-| The course table | `Courses`, `CoursePlace*` | 24 rows, ids | Table (not growable) |
-| Parking area scenes' index | `location_screen.cpp:3023` | (row + 2) x 3 + mode | Code |
-| Course routes (start, laps, finish, sections) | `race_setup.cpp:85-187`, `race_setup.h:469` | 23 entries | Code |
-| Own route = course + 20 (route 48) | `race_setup.cpp:34-35`, `736` | 48, 20 | Code |
-| Fixed starts | `race_setup.cpp:654-658` | routes 1-13, 43-46, default (135, 0) | Code |
+| Course index = place x 3 + variant | `course_tables.cpp`, `RaceCourseIndex` | 3 variants a place; one for every time when `CoursePlaces.variants` is 1 | Code and engine table |
+| Place 1 for courses 8-10 | `CourseRouteRules.place`, read by `courses::PlaceOf` (scenery, collision, glow) | 8, 9, 10 | Engine table |
+| The course table | `Courses` (`tables::kCourseTable`), `CoursePlace*` | 24 rows, ids | Table (growable; the records aren't) |
+| Parking area scenes' index | `location_screen.cpp`, `SceneryIndex` | (row + 2) x 3 + mode | Code |
+| Course routes (start, laps, finish, sections) | `CourseRoutes` | 23 entries | Engine table |
+| Own route = course + 20 (route 48) | `courses::OwnRoute` | 48, 20; 4096 + course for an added course | Code |
+| Fixed starts | `StartPositions` | routes 1-13, 43-46, default (135, 0) | Engine table |
 | Location to route | `race_setup.cpp:936` | {20, 22, 24, 25, 31, 33, 35, 37, 39, 41} | Code (from a jump table) |
 | Parking area to battle course | `race_setup.cpp:790-796` | 11 + 2k + offset | Code |
 | Weekday closures | `race_setup.cpp:945`, `1166` | `DayRouteBits` | Table |
 | Route race counts | `race_setup.cpp:1176-1186`, `save_data.h:182` | routes 0-13, 14-19 | Code, save layout |
-| Parking area entries | `track_route.cpp:40`, `race_states.cpp:552`, `623` | sections 293, 230, 156, 20, 39, 77; location 14 + n | Code |
+| Parking area entries | `ParkingAreaEntries` (`TrackRoute::SpecialSection`); `race_states.cpp` | sections 293, 230, 156, 20, 39, 77; location 14 + n | Engine table (the location base: code) |
 | Main road branches | `track_route.cpp:226`, `693`; `MainRoadMasks` | 7, 8, 13, 29 | Code and table |
-| Progress walk per course | `race_progress.cpp:860-866`, `1042-1057` | branches for 0-5, order for 6-7, loops for 8-10 | Code |
-| Course layouts | `scenery_lists.cpp:170`, `174`, `178-186` | mode 8, modes 3/4/7, mode 2 | Code |
+| Progress walk per course | `CourseRouteRules.walk`, `branches` | branches for 0-5, order for 6-7, loops for 8-10 | Engine table |
+| Course layouts | `CourseScenery.layout_mode8`, `layout`; free run's by the course flags in `scenery_lists.cpp` | mode 8, modes 3/4/7; mode 2 | Engine table (mode 2: code) |
 | C-list entry per layout | `scenery_lists.cpp:1053` | 24 entries | Code |
 | B-list entry per route bit | `scenery_lists.cpp:1024` | 12 bits | Code |
-| Point list entry per course | `scenery_lists.cpp:1063-1083` | 0-7, 11-22 | Code |
-| Walls per course | `track_collision.cpp:1295-1333` | kinds 16-23, 30-41 | Code |
-| Large model thresholds | `course_scenery.cpp:1222` | 5 areas | Code |
-| Track zones | `track_zones.cpp:230-300`, `319-444`; `track_zones.h:45` | 70 zones, 145 ranges | Code |
+| Point list entry per course | `CourseScenery.points_modes_4_7`, `points_mode_3` | 0-7, 11-22 | Engine table |
+| Walls per course | `CourseScenery.walls` (`WallQuery::IgnoresWall`) | kinds 16-23, 30-41 | Engine table (kinds 2, 3, 8-10, 50-61: code) |
+| Large model thresholds | `SceneryAreas` (`Scenery::LimitLargeModels`) | 5 areas, every place; up to 1,024 areas | Engine table |
+| Track zones | `TrackZoneRanges`; the 70 zone objects in `track_zones.h` | 70 zones, 123 ranges (16 a zone at most) | Engine table (zone count: memory layout) |
 | Sign zones and place names | `race_hud_object.cpp:941`, `953`, `1003`, `124` | 0-31, 26 flags, 32-69, string 1981 | Code |
 | Sign panels | `SignPanels`, `SignColors` | 32 zones | Table |
 | Sign arrow colors by layout | `race_hud_object.cpp:62-77`; `CourseSignFlags` | 24 tables | Table (offsets in code) |
-| Signs off on 8-10 | `race_hud_object.cpp:1023` | 8, 9, 10 | Code |
+| Signs off on 8-10 | `CoursePlaces.zones` (place 1: 0), `race_hud_object.cpp` | 8, 9, 10 | Engine table |
 | TV camera zones | `TvZones`, `TvZoneList` | 31 | Table |
-| TV zone forks | `camera_modes.cpp:2270-2283` | 12 zones' sections | Code |
-| No race-start view on 8-10 | `camera_modes.cpp:173`, `1148` | 8-10 | Code |
-| Free run camera zones | `race_mode_zones.cpp:52-61` | 8 zones, positions, speeds | Code |
+| TV zone forks | `TvZoneForks` | 12 zones' sections, 55 rows (64 a zone at most) | Engine table |
+| No race-start view on 8-10 | `CoursePlaces.tv_cameras` (place 1: 0), `camera_modes.cpp` | 8-10 | Engine table |
+| Free run camera zones | `FreeRunCameraZones` (`race_mode_zones.cpp`) | 8 zones, positions, speeds | Engine table (8: memory layout) |
 | AI branch masks | `AiBranchMasks`; `ai_drivers.cpp:1366`, `2483-2520`, `4159-4187` | 9 lists; course 2-5 switch; cars 66, 67, 70 | Table and code |
 | AI preferred sections | `AiPreferredSections`; `ai_drivers.cpp:1404-1414` | 12 lists | Table |
 | Race event stretches | `ai_drivers.cpp:1537-1555` | sections 13, 14, 4, 5 | Code |
@@ -636,7 +671,7 @@ constant or switch.
 | Music by variant | `race_sounds.cpp:228-234` | 0, 1, 2 | Code |
 | Light kit at Dawn | `part_draws.cpp:218` | variant 2 | Code |
 | Glow per course index | `race_scene.cpp:52-53`, `600-606`; `GlowParams` | 24 + 1 | Table |
-| Time attack menu | `type67_lists.cpp:3767`; `Type6CourseStrings`, `Type6CourseRecords` | 8 | Code and table |
+| Time attack menu | `type67_lists.cpp`; `Type6CourseStrings`, `Type6CourseRecords` | 8, then the added races | Code and table |
 | Free run menu | `type67_lists.cpp:3795-3806` | 15 items | Code |
 | Split screen menus | `type8_lists.cpp:785`, `958`; `Type8CourseStrings`, `Type8CourseRecords` | 8, 9 | Code and table |
 | Online time attack boards | `online_time_attack.cpp:68-69` | 16 boards | Code |
@@ -674,15 +709,15 @@ visual files only.
 
 | Piece | What's needed | Data now / must move to data |
 |---|---|---|
-| Files | Header, mesh, route, set file 1 (XPR2, sky, set models, minimap models, B and C lists, point lists), set file 2, areas (light file + models) | New files by key; the shared load buffer limit per model; at most 5 areas until the large-model thresholds are per area |
+| Files | Header (never loaded: any asset), mesh, route, set file 1 (XPR2, sky, set models, minimap models, B and C lists, point lists), set file 2, areas (light file + models) | New files by key; the shared load buffer limit per model; up to 1,024 areas, with `SceneryAreas` rows for the place's large-model thresholds |
 | Course record and index | Its own place's rows | As (a) |
 | Route file | Sections, slices, corners (AI speed and line), 12 route-bit lists (may be empty) | Data; must keep the branch rules (7, 8, 13, 14, 29, 11, 12 mean something to the code) and stay under 300 sections |
 | Collision mesh | Faces with surface kinds, walls (kind 0, or the switched kinds) | Data; switched wall kinds are tied to stock course numbers, so a new map uses kind 0 or the route-bit kinds 50-61 |
-| Races on it | Start, laps, finish, path | `CourseRoutes` must become a table with rows per place; the progress walk must take the section list form (or a branch list) from the row |
-| Starts | Start positions | Fixed starts must become a table (by place) |
-| Layouts | C-list entries, sign arrow colors, walls | The layout mapping must become a table by course; a new course can have no layout (-1) |
-| Zones, signs, place names | Optional | `kZoneRanges` to a table by place; a place without zones shows no sign (as courses 8-10) |
-| TV cameras | Camera path files and zones | `TvZones` per place, or TV off on a place without them |
+| Races on it | Start, laps, finish, path | Rows in `CourseRoutes` and `CourseRouteRules` (its place, walk 4 and its section list): done ("The course tables") |
+| Starts | Start positions | The race's own route starts at its course route's start; `StartPositions` rows, and `CoursePlaces`' start for a free run on the place: done |
+| Layouts | C-list entries, sign arrow colors, walls | `CourseScenery` by course (done); a new course can have no layout (-1, the default past the rows) |
+| Zones, signs, place names | Optional | `CoursePlaces.zones` 0: no signs (as courses 8-10; done); the race map's zones are `TrackZoneRanges` (done); a place of its own needs them by place (the 70 zone objects are fixed) |
+| TV cameras | Camera path files and zones | Optional, none by default: `CoursePlaces.tv_cameras` 0, chase and car cameras only (done); `TvZones` per place for a place with them |
 | Free run camera zones, parking areas, race events, wanderers | Career free run only | Keep new places out of the career's free run (first cut) |
 | AI | Corners from the route; branch masks and preferred sections only matter for career rivals | Branch-mask choice by course number must become a column of the course's row |
 | Traffic | Spawns on any route | Nothing (the branch-7/8/13/14 table pick follows the route's branch numbers) |
@@ -693,6 +728,111 @@ visual files only.
 | Save records | 22 fixed slots | Addon course records by key in the sidecar save (`TXR_DATA_1.SBX`) |
 | Replays | Course numbers in the header | The course's key and hash in the replay's key file; a replay whose course is missing doesn't load |
 | Achievements | Stock courses | Never for addon courses |
+
+## The course tables
+
+What native code reads about courses goes through one place,
+`game/course_tables.h` (`game::courses`): the course table (`Courses`, the
+image's, now growable) and four tables SBX defines itself. The original
+builds these on its stack or tests them in code, so they were never data in
+the executable; TABLES.xml lists them with `Source="engine"` and no
+address, their stock values are in SBX's code (`launcher/engine_tables.cpp`,
+the same for every disc), and otherwise they work like the image's tables:
+the install dumps them (`ASSETS/TABLES/SBX/<Name>.xml`; a missing file reads
+as the stock rows), packages patch them and add rows, and the gameplay
+fingerprint hashes them (all four are `Gameplay="true"`). The engine lays
+each one out whole in the content arena, stock rows then added rows
+(`launcher/table_dump.h`, "Engine tables"; `game/table_refs.h`).
+
+| Table | Rows | What |
+|---|---|---|
+| `CourseRoutes` | 23, by course number, growable | The races: five places (start, laps, finish), the path's sections, the unread float. The rows of `CourseRoutes::Get`. |
+| `CourseRouteRules` | 23, by course number, growable | The place a race loads (0, or 1 for 8-10) and its progress walk (0 branches, 1 branch order, 2 loop, 3 start only, 4 section list) with its branches. |
+| `StartPositions` | 47, by route number, growable | A section and slice, or a course route whose start it is (routes 14-42). Row 0 is the default for any other route. |
+| `CoursePlaces` | 8, by place | Its course table rows (3 by time of day, or 1 for every time), whether it has route zones (signs, place names) and TV cameras (the race-start view), and the start a race uses when it loads this place for a route of another (below). |
+| `CourseScenery` | 23, by course number, growable | What the course switches on the map: its layout in race mode 8 and in race modes 3, 4, 7 (the C-list models, sign arrow colors), its point list entry (start lights, minimap markers) and up to four switched wall kinds it keeps. Courses past the rows have none. |
+| `SceneryAreas` | 5, growable | `Scenery::LimitLargeModels`' threshold by area: a row for a place (course table row / 3) wins over one for every place (-1); the stock five are for every place; an area with no row has no large models. Not gameplay. |
+| `TrackZoneRanges` | 123, growable | The race map's 70 track zones' route ranges (0-31 the expressway signs, 32-69 the place names), each zone's in its set-up order; 16 a zone at most. Not gameplay. |
+| `TvZoneForks` | 55, growable | The sections each TV camera zone's range takes at forks, in order; 64 a zone at most. Not gameplay. |
+| `FreeRunCameraZones` | 8 | The career free run's camera zones: start, excluded sections, speed, side, point. Not gameplay. |
+| `ParkingAreaEntries` | 6 | `TrackRoute::SpecialSection`: each parking area's entry section (on a slice of kind 4). |
+
+With the stock tables every reader gets what the code it replaced did (the
+same bytes for `Race::CourseIndex`, `RaceScene::LoadScenery`,
+`TrackCollision::Load`, `LocationScreen::LoadScenery`,
+`RaceScene::SetEffectParams`' place and variant, `Race::StartPosition`,
+`RaceProgress::RouteDistance`, `RaceHud::UpdateSigns`, the camera
+director's race-start view, `Race::CourseLayout`, `PointList::IsEntryOn`,
+`WallQuery::IgnoresWall`, `Scenery::LimitLargeModels`, the track zones' and
+TV cameras' set-ups, the free run camera zones and
+`TrackRoute::SpecialSection`; the zone tables keep each zone's order, so the
+ranges are built in the original's order on its frames). Tables mode stays byte-exact: the engine tables
+aren't in the image (`tools/derex/image_coverage.py`).
+
+### New races on the stock map
+
+A package adds a race with a row in `CourseRoutes` and the row of the same
+number in `CourseRouteRules` (course numbers from 23 on): place 0, walk 4
+and the path's sections, start and finish; laps as the stock rows do them.
+The course-number switches treat it as "none": no course layout (C list),
+no point list, no switched walls of kinds 16-41, signs and TV by its place.
+Its own route is 4096 + the course number (`courses::kAddedOwnRoute`), since
+course + 20 lands on the fixed starts from 43 on.
+
+It's picked from the time attack's list ("The time attack list" below) or
+with the debug time attack course. Rows past the stock ones need the race's
+other code paths to handle a course number they don't know; those that index
+by it unchecked, as the original, are the save's course records (handled:
+local records, below) and the online time attack boards (only courses 0-7
+reach them).
+
+### Editing stock races
+
+A package can patch the stock races' rows as well as add races (John: full
+game rebalances as well as new or remixed content). The course tables that
+change a race are gameplay tables, so a package that edits one is unranked
+(the gameplay fingerprint). A stock race whose `CourseRoutes` or
+`CourseRouteRules` row differs from SBX's stock row keeps its records beside
+the saves ("Local records"), not in the save's slots: the save only ever
+holds stock times (`courses::IsStockCourse`, logged once per edited course).
+Not covered yet: the achievement course times (`AchievementCourseTimes`) still
+count on an edited stock course.
+
+### The time attack list
+
+The time attack's course list (type 6, `Type6ListScreen`) has its 8 stock
+rows, then one row per added race (`CourseRoutes` rows from 23 on, in order);
+it scrolls as the stock list does (6 shown). An added row's name is the
+string `course.<number>.name` from the package's `STRINGS/` (blank, logged,
+without one); it shows no map nodes (its record set is -1). The down mark
+counts the added rows. Picking one races that course
+(`Type6ListScreen::SetUpRace`); its records are local. With no added races the
+list is the original's. The time attack records screen (`Type6NodeScreen`)
+keeps the 8 stock courses.
+
+### Debug settings (F4, Game > Debugging)
+
+- `debug_course_map` (off, or a course table row): the map the menus' free
+  run (type 7: play mode 3, race mode 6) loads, taken when that race is set
+  up and cleared by `RaceData::Reset`. Rows 0-2 are the race map by time of
+  day, 3 the test course. Loading another place than the course's own also
+  starts the race at that place's `CoursePlaces` start, turns the course
+  layout off and follows the place's zones and TV cameras (the test course
+  has neither). A replay of such a run loads the stock map: the setting
+  isn't in the replay.
+- `debug_time_attack_course` (-1, or a `CourseRoutes` row): the course the
+  menus' time attack (type 6) races in place of the picked one, any row:
+  stock 0-22 or added. Courses 8-10 share the save's test run records.
+
+### Local records
+
+The save keeps 22 course records, courses 0-10 with and without traffic
+(`CourseRecords`). A race on a course past 10 in race modes 0 and 4 (the
+time attack) would read and write past them; instead its record is kept in
+`course_records.bin` beside the saves (the profile's folder, else the saves'
+content root), keyed by a hash of the course's `CourseRoutes` and
+`CourseRouteRules` rows and the traffic, so an edited course starts a new
+record. Local only: never ranked, not in the save, not online.
 
 ## The plan: milestone 11, the course registry
 
@@ -749,21 +889,38 @@ Following the car registry (`docs/modding.md`, "Adding a car";
 Sizes: S under 300 lines, M 300-800, L 800-2,000 (native code, tools and
 tests; not counting the content tools).
 
-1. **Trace the gaps** (S): pool 0's header asset (what it is, whether
-   races need it), `Type6CourseRecords` and `Type8CourseRecords`' node
-   values, the course routes' float, which point list entry is which, the
-   courses' names (strings) for the docs.
-2. **Stock course data to tables** (M): `CourseRoutes` (23 rows: places,
-   sections, the float, the walk kind and its branch list),
-   `StartPositions` (by route number), `CourseLayouts` (by mode and
-   course), `TrackZoneRanges`, `TvZoneForks`, `FreeRunCameraZones`,
-   `ParkingAreaSections`; the native sites read them through refs; check
-   the tables against the code's values (`tools/derex`). Marked gameplay
-   where they decide how a race runs.
-3. **One course accessor** (S): `CourseEntryOf` at the three `Courses`
-   readers and the two `CourseIndex` callers; `Courses` growable;
-   `LimitLargeModels`' thresholds by area from the course (the stock five
-   as now).
+1. **Trace the gaps** (S). Done in part: the course routes' float is read
+   by nothing (its six callers are listed above); which point list entry is
+   which is `PointListIsEntryOn`'s (entries 0-7 courses 0-7 in race modes 4
+   and 7; 8-15 courses 11-18, 16-19 courses 21, 22, 19, 20 in race mode 3).
+   Resolved since: pool 0's header asset is never loaded (above, "The set
+   files and areas"); which online board is which course and traffic
+   ("Online, time attack, records and replays"); the course record sets'
+   node values: `Type6CourseRecords` and `Type8CourseRecords` (the same
+   rows) set the list's paired node table (`PairedNodeTableSetPairs`:
+   words 1, 2, 0, 3 to pairs 0-3). Pairs 0 and 1 are the map pieces (movie
+   nodes) shown for the course (courses 0-1 node 0, 2-3 node 2, 4 nodes 5
+   and 25, 5 nodes 6 and 26, 6 node 3, 7 node 4), pair 2 the course's own
+   animation (its number), pair 3 the marks drawn on pair 0's node (2 or 3:
+   the course pairs on one road differ only in it, so it's probably the
+   direction; 0 none); bit 0 of the fourth word is also the list's two info
+   flags. The courses' names are the game's strings (string ids in
+   `Type6CourseStrings` and the others): not copied into SBX's docs.
+2. **Stock course data to tables** (M). Done for the races and their starts:
+   `CourseRoutes`, `CourseRouteRules` (the place and the walk),
+   `StartPositions` and `CoursePlaces` ("The course tables" above), SBX's
+   own engine tables, read through refs; then `CourseScenery` (layouts,
+   point lists, walls), `SceneryAreas`, `TrackZoneRanges`, `TvZoneForks`,
+   `FreeRunCameraZones` and `ParkingAreaEntries`. Still code: the free run's
+   layout by the course flags, the location-to-route jump table, the race
+   event stretches and starts, wanderer jumps, branch meanings, the
+   minimap's switches, the online and split screen menus (each by place
+   once a second map has them).
+3. **One course accessor** (S). Done: `game/course_tables.h`
+   (`EntryOf`, `RaceCourseIndex`, `RacePlace`, `RouteOf`, `StartOf`, ...)
+   at every `Courses` reader and course-number test it replaced; `Courses`
+   growable. `LimitLargeModels`' thresholds by place and area
+   (`SceneryAreas`), up to 1,024 areas a course.
 4. **The registry** (L): `launcher/course_addons.*` (the package format,
    parse and checks, shared with the launcher and `--validate-mods`:
    route section count, branch numbers, corner tables in range, mesh
@@ -790,36 +947,74 @@ The content tools (writing a route with corners, a collision mesh and set
 files from Blender) are the long pole and live in sbxr_tools; the engine
 side can be built and tested with repacked stock files first.
 
-## Open questions for John
+## Decisions and open questions
 
-1. **Menus**: add rows to the stock course and time lists (UI movie and
-   string work per menu), or keep the stock menus and pick addon courses
-   and variants from the launcher or F4?
-2. **Career**: should addon variants or places ever appear in the career
-   (the save's mode is the time of day; events, parking areas and rivals
-   are all place 0's)? The plan keeps them out.
-3. **Weather**: visual only, or wet grip too (a gameplay change, so
-   unranked)?
-4. **Modes for new places first**: free run, time attack, split screen,
-   online versus? Which matter most?
-5. **Leaderboards**: addon courses unranked with local records only, or
-   EOS boards per course key (each needs stats and a leaderboard made on
-   Epic's portal; clients can't create them)?
-6. **New races on the stock map**: should M11 also let a package add a
-   race (start, finish, path) on place 0 using the stock files? That's
-   step 2 plus a small part of step 6.
-7. **Stock course tables as patches**: once `CourseRoutes` and the zones
-   are tables, packages can edit the stock races. Fine as unranked
-   gameplay tables, or locked?
-8. **More than five areas** per place: needed for the maps you have in
-   mind? It needs per-area large-model thresholds in the course file.
-9. **TV cameras on new places**: required (camera path files per zone),
-   or off?
+Decided (John):
+
+- Menus: an F4 debug "load course as map" first (done: `debug_course_map`);
+  rows in the game's own menus later.
+- Career: addon courses later, possibly as careers of their own, or in
+  forks.
+- Weather: tabled; to be redone later as a mod (no rain or wet code
+  exists).
+- Modes for new places: free run and time attack first.
+- Leaderboards: local records only for addon courses (done for courses past
+  the save's slots).
+- New races on the stock map: yes (done as table rows; picked through the
+  debug time attack course for now).
+- Routes as tables now; a course editor later (standalone in sbxr_tools, or
+  the Blender plugin).
+- TV cameras optional; the default is none (chase and car cameras only).
+- (2026-12-12 evening) Packages can edit stock races and add new ones: the
+  goal is full game rebalances as well as new or remixed content (done:
+  edits are unranked and keep their records beside the saves).
+- Areas: not a hard five; extendable with a safe limit (done: `SceneryAreas`,
+  up to 1,024 areas).
+- Added races in a scrolling time attack list (done: "The time attack
+  list").
+- Wanderers (quest mode): the same goals later (add and replace them),
+  maybe with a reorganization of the strings to link their data; tabled
+  until the native code is fully owned ("Wanderers" below).
+
+Open:
+
+1. Should an edited stock course still count for the achievement course
+   times?
+2. Should the time attack records screen list the added races too (their
+   records are local)?
+
+## Wanderers (tabled)
+
+What adding or replacing quest mode wanderers would need, from what the
+native code shows today (not changed; not traced in full):
+
+- **Their data**: the career's rival data is archive data loaded at
+  `DataTables::Load` (the rival builds, events and rewards); a wanderer's
+  car, look, skill and where it appears (by location) come from there, and
+  its name and lines are string ids in the stock ranges. Adding one means a row past the stock records, its strings
+  by key (`new_content::Strings()`) and its car by key (the car registry), so
+  the career data needs the key-to-id step the car keys need.
+- **Where they drive**: the AI's preferred sections (`AiPreferredSections`,
+  12 lists by location) and branch masks; their jumps back onto the road are
+  code (`race_world.cpp`, branches 11 and 12 and about 30 sections: "AI and
+  traffic"). A table of those, by place, is the first step.
+- **Progress and saves**: which wanderers are met and beaten is bits in the
+  save's fixed layout, so added ones go in the sidecar by key, as addon
+  cars do; the stock save keeps the stock bits only.
+- **Strings**: their names, titles and dialogue are separate string ids with
+  no link between them; John suggests reorganizing the strings so a
+  wanderer's data connects (one key per wanderer, its texts under it).
 
 ## For mods, native code and the tools
 
+- The races, their starts and walks, the places' flags, what a course
+  switches on the map, the area thresholds and the race map's zones are
+  table patches on SBX's course tables ("The course tables"): edit a stock
+  race or add one (`CourseRoutes` and `CourseRouteRules`, the same row
+  number; `CourseScenery` too for its layout and walls). The ones that change
+  a race are gameplay tables: a package that changes them is unranked.
 - Any course file can be replaced with the patch loader
-  (`PATCH_DATA/BUILD/TXR/BUILD_CRS/`; `game_data.md`, "Patch data") or a
+  (`PATCH_DATA/BUILD_CRS/`; `game_data.md`, "Patch data") or a
   package's `BuildCrs` folder. A model must still fit the shared load
   buffer (above). Every replaced `BUILD_CRS` id is a gameplay file, so a
   package that replaces one is unranked.
@@ -917,14 +1112,12 @@ opaque group's materials with alpha (`has_alpha`) and a texture.
 ## Not known yet
 
 - Corner +48 and the meaning of t (+8); slice +52.
-- The course routes' float (5,400 to 12,000 for courses 0-7, 2,000 for the
-  rest).
 - What the model differences between times are (vertex colors,
   light-group links, extra shapes in the 197 of other sizes).
 - Which bytes of the light files differ between times.
 - Surface kind 20, and the vertices' u16.
 - The 16-byte pairs in BUILD_CRS 24167-24250.
-- What the course headers' assets hold (pool 0's and pool 1's, e.g. 23009
-  and 23010; `game_data.md`, "The course table").
-- The courses' names and which board (1-16) is which; the time attack's
-  toggle is probably traffic.
+- What the course headers' assets hold (e.g. 23009 and 23010;
+  `game_data.md`, "The course table"). The game never loads pool 0's
+  (above), so it doesn't matter to a new course.
+- The courses' names (the game's strings; not copied).

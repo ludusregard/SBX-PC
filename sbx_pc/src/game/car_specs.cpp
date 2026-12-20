@@ -9,7 +9,9 @@
 #include "game/car_spec.h"
 #include "game/garage_stage.h"
 #include "game/memory.h"
+#include "game/part_catalog.h"
 #include "game/race_setup.h"
+#include "game/tuning_data.h"
 #include "renderer/buffers.h"
 
 #include <bit>
@@ -352,7 +354,8 @@ void InchUp(Tire& tire, int32_t inches) {
 
   const float new_rim = float(inches) + rim;
   tire.rim_diameter = new_rim;
-  const float new_width = Fma(float(inches), 0.05f, 1.0f) * width;
+  // TuningConstants' width_per_inch: 0.05 in the stock row.
+  const float new_width = Fma(float(inches), float(game::tuning_data::Constants().width_per_inch), 1.0f) * width;
   const float old_factor = GripFactor(old_radius, width);
   const int32_t width_mm = base::TruncateToInt32(new_width * 1000.0f);
   const float sidewalls = Fma(radius, 2.0f, -(new_rim * 0.0254f));
@@ -413,8 +416,12 @@ void CopyAeroParts(Guest& g, CarSetup& car, const uint32_t parts[CarParams::kPar
   GetAeroPart(g, level[5] == 0 ? kGet78 : kGet79, car.aero_parts[4], parts, level[4]);
 }
 
-// 0 is the spec's stock wheel.
+// 0 is the spec's stock wheel; an addon wheel reads its From wheel's record
+// (game/part_catalog.h gives it its own model after).
 uint32_t WheelOf(int32_t n, CarSpec* spec) {
+  if (const std::optional<int32_t> from = game::part_catalog::WheelFrom(n)) {
+    n = *from;
+  }
   return n == 0 ? AddressOf(&spec->stock_wheel) : AddressOf(ParamsGetWheel(n));
 }
 
@@ -559,6 +566,8 @@ void game::RefreshCar(Guest& g, Car& car) {
   CopyAeroParts(g, setup, parts);
   Memcpy(g, &setup.front_wheel_record, WheelOf(setup.front_wheel, spec), sizeof(SpecWheel));
   Memcpy(g, &setup.rear_wheel_record, WheelOf(setup.rear_wheel, spec), sizeof(SpecWheel));
+  // Addon parts' and changed stock parts' records (nothing for the stock game).
+  game::part_catalog::AfterRefresh(g, car);
 }
 
 bool game::CarParamsLoaded() { return Params() != nullptr; }

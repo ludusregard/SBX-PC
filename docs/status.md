@@ -114,6 +114,43 @@ this when a fix, feature or plan changes.
   (else their base car's); the sidecar save, replay key files, online key
   messages, leaderboards for stock cars only ([modding.md](modding.md),
   "Adding a car"; [car_ids.md](car_ids.md), "Status").
+- Addon parts (milestone 7; not yet play tested): packages add parts per car
+  by key (performance and aero kinds, gameplay or cosmetic, effect rows,
+  engine stage records, data points on the torque curve, aero records,
+  models at free places), shown in the tuning shop after the stock rows;
+  the stock parts' effects are SBX's own tables (`PartEngine` to
+  `PartWeight`); the sidecar save keeps addon parts by key, the stock save
+  only stock levels; what can't load is parked and listed, never deleted
+  ([modding.md](modding.md), "Adding parts"; [parts.md](parts.md), "Status
+  (M7)").
+- Addon wheels (not yet play tested): every car's, numbered past 178, in
+  the wheel shop's brand lists after the stock wheels (up to 512 a brand;
+  packages add brands), owned per save in the sidecar; the brands, the
+  inch-ups per car and the wheels' physics numbers are SBX's own tables
+  (`WheelBrands`, `CarInchUps`, `TuningConstants`) ([wheels.md](wheels.md)).
+- Parts lists past ten rows scroll; parked entries can be forgotten from the
+  launcher's Mods tab ([parts.md](parts.md), "Parked parts", "Shop and menus").
+- Car lists past 128 cars (64 for the online pick): the entries past the
+  game's table in an SBX extension, so addon cars are never left out
+  ([car_ids.md](car_ids.md), "Car lists past their room").
+- Loose game data (not yet play tested): the launcher unpacks the archives
+  into named folders (`DATA/BUILD`, the courses into `DATA/BUILD_CRS` when
+  asked) with its own code, checks and restores them; the engine serves them
+  under `PATCH_DATA`, which moved to `PATCH_DATA/BUILD` and `BUILD_CRS` (the
+  old layout still read); the leaderboards' baseline can be a shipped list
+  of expected hashes (`STOCK_HASHES.tsv`); set-up unpacks the main archive
+  by default and an unpacked archive's `.DAT` is removed once its folder is
+  whole, unless kept as a backup ([loose_layout.md](loose_layout.md)).
+- Course tables (milestone 11, steps 1-3; not yet play tested): the races,
+  their start positions and walks and what each place has are SBX's own
+  tables (`Source="engine"`), read through `game/course_tables.h`; packages
+  patch them and add races on the stock map; local records for courses the
+  save has no slots for and for edited stock races; added races in the time
+  attack's list; course layouts, point lists, walls, area thresholds (up to
+  1,024 areas), track zones, TV zone forks, free run camera zones and parking
+  area entries are tables too; the debug settings `debug_course_map` (load a
+  course as the free run's map) and `debug_time_attack_course`
+  ([courses.md](courses.md), "The course tables").
 - Custom music from `assets/ADDON_DATA/CUSTOM_MUSIC/`, `--custom_music`
   (on) and its settings ([custom_music.md](custom_music.md)).
 - The game keeps its 30 Hz tick; findings for a 60 Hz upgrade are in

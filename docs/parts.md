@@ -2,9 +2,10 @@
 
 How the game's tuning parts work (what a part is, how it's numbered,
 owned, priced, applied to the physics and drawn, and how it travels in
-saves, replays and online), every fixed limit for adding parts, and a
-design for milestone 7, the parts catalog (`docs/modding-plan.md`,
-"Example: car parts"). Research only: nothing here is built.
+saves, replays and online), every fixed limit for adding parts, and
+milestone 7, the parts catalog (`docs/modding-plan.md`, "Example: car
+parts"): what's built is in "Status (M7)" below; the package format is in
+`docs/modding.md`, "Adding parts".
 
 Sources: the native code in `sbx_pc/src/game` and `src/hooks` (file:line
 below is from it), `docs/game_data.md` ("74-82: aero parts", "Car models:
@@ -50,6 +51,81 @@ unless written `0x`.
   `GetCarParts`, `CopySpec` and `ApplyTuning` lookups; part keys in the
   online car messages and the replay key file; runs with a gameplay addon
   part fitted aren't ranked.
+
+## Status (M7)
+
+Built (not yet run in the game; launcher tests and the container build
+pass):
+
+- **Format and rules** (`launcher/part_addons.*`): `PARTS.xml` per car in a
+  package (`MOD.xml` `<Parts>`), read by
+  `launcher/mods.cpp` and listed by `--validate-mods` and the Mods tab.
+  Gameplay or cosmetic is declared on every part. Levels are assigned by
+  car and kind past the kind's full stock room (engine 16+: the turbo
+  stages 11-15 stay unreachable; the 7-level kinds 7+; bumpers, skirts and
+  spoilers 11+; bonnet 6+; mirrors, lights and fenders 4+; body kits 3+),
+  in package then key order; a later package's part of the same car and key
+  replaces an earlier one's.
+- **The effect rows** (SBX-defined shared tables: engine tables,
+  `Source="engine"` in TABLES.xml, `PartEngine` to `PartWeight`, rows level
+  x 2 + engine, each kind's fields then a data point `point_rpm`,
+  `point_power`, `point_width`; the same mechanism as the course tables,
+  `launcher/engine_tables.h`): every performance kind's row by level, the
+  stock values the native code's own tables (`launcher/part_tables.h`, which
+  `vehicle_setup.cpp` and `vehicle.cpp` now read and `engine_tables.cpp`
+  writes the stock rows from): engine stage_factor (turbo or NA row), idle_rise, inertia;
+  intake torque, mass; exhaust torque, mass, curve_rise; nitrous mass,
+  amount, factor; transmission mass, shift_time; drivetrain gear_rise,
+  mass, braking, inertia; suspension mass, springs, anti_roll; brakes heat,
+  strength, mass; weight braking, mass, ride_height. A table patch changes
+  them for every car, `<Stock>` for one; a part's row is its `From`
+  level's (with those changes) plus its own. The catalog reads the tables
+  only when a package changed them (checked once, after the tables are
+  placed); otherwise every read is the original's. Data points (`<Point Rpm
+  Power|Torque Width>`) add to the torque curve of whatever engine stage the
+  car has, the peak kept at exactly 1.0 (the game finds its peak by that
+  value; the stage's torque grows instead).
+- **Physics** (`game/part_catalog.*`): `Vehicle::ApplyTuning` reads a
+  fitted addon part's or changed stock level's row instead of its frame
+  table (`Pick`); with no package nothing changes (the rows are null and
+  every read is the original's). Nitrous amount and factor
+  (`Vehicle::SetUp`). `Car::Refresh`, after the original's copies: an
+  addon engine part's stage record (its `From` stage's, `<Stage>` fields
+  changed), the curve's data points, and the aero records of addon parts
+  and changed stock parts (the `From` record by `Params::GetAeroPart`,
+  then `<Aero>` fields). Engine heat, blow-off, backfire, the engine bay
+  and cooler models, the blow-off sound, the tachometer face and the
+  cockpit read an addon part as its `From`. Event conditions read the
+  levels as they are (an addon part counts as fitted, and as past every
+  stock level).
+- **Models:** an addon part with `<Model>` files takes a free place in its
+  kind's run (past the shop's stock choices, set a's stock file empty, as
+  the cut cars' check), served by `CarModelAsset` for sets a and b;
+  `SetParts` reads the places (`PartWords`). Without a model, or with no
+  free place left (logged), it shows its `From`. Set c (the cockpit) shows
+  `From`. An addon body kit uses its `From` kit's models and
+  `BodyKits` row, its own record flags, and `Doors` for the door and mirror
+  place (the stock kits' doors and mirrors).
+- **Shop** (`game/tuning_addons.*`): an item's addon parts are choices
+  after its stock ones: counts (`LevelCount`, `TypeCount`), price (flat or
+  a share; default the `From` level's share), owned (the catalog, per
+  garage slot), available (always), equip and store (the part's level over
+  the choice number), the current choice, and the rows: a performance
+  item's addon rows follow its last stock row (up to three; the engine's
+  list scrolls, up to six), an aero item's until its ten rows are full; a
+  row shows the part's name (`part.<car>.<key>.name`) or its number. Not in
+  the shop yet: the bonnet, the differential, the tires (the wheels have
+  their own lists: [wheels.md](wheels.md)).
+- **Saves, replays, ranking:** below ("Saves", "Parked parts"); the run
+  isn't ranked with a gameplay addon part fitted on the selected garage car
+  (`Ranked::kAddonPart`); stock part changes are in the gameplay
+  fingerprint (`packages::GameplayBaseline`).
+
+Not yet (later steps): online message 41 (a peer's addon part keys; until
+then a peer sees the stock part, level 0, as the stock save has it),
+`--dump-parts`, scrolling past ten type rows, set a loading on demand,
+interior parts, rival builds and rewards by key, part pictures.
+The wheels are their own milestone: `docs/wheels.md`.
 
 ## 1. How parts work today
 
@@ -357,6 +433,9 @@ The cabin is slot 189. With a body kit (level 10) the kit's
 
 ### The package format
 
+The design sketch as first written; the built format (`Gameplay`, `From`,
+no `Fallback`) is in `docs/modding.md`, "Adding parts".
+
 `MOD.xml` names a parts file per car, like `<Car>`:
 
 ```xml
@@ -406,8 +485,8 @@ Path="PARTS.xml"/>`). `PARTS.xml`:
   differential, weight, tire, front_bumper, side_skirts, rear_bumper,
   rear_spoiler, bonnet, mirrors, headlights, tail_lights, fenders,
   body_kit; later seats, steering, wheels).
-- `Fallback`: the stock level the stock save gets, and the one shown when
-  the part's package is gone (default 0, stock).
+- (Built: no `Fallback`; the stock save always gets level 0, the stock
+  part, and a part plays and shows as its `From` while cosmetic.)
 - `Price` / `Value`: shares of the car's value, as the stock prices are
   (or `Price="flat:200"`); `Value` adds to `CarValue`.
 - Physics by kind: `<Aero>` (tables 74-82's fields), `<Stage>` (an engine
@@ -492,10 +571,11 @@ keys). Accessors:
 
 ### Saves
 
-The stock file stays stock: a garage car's addon level is written as its
-part's fallback level (the live save keeps the real one), and no bit past
-the stock map is ever set. The sidecar (`launcher/car_saves.h`, a new
-format version) adds:
+The stock file stays stock, always (the rule in `docs/modding.md`, "The
+stock save stays stock"): a garage car's addon level is written as level 0,
+the stock part (the live save keeps the real one), and no bit past the
+stock map is ever set; `CheckStockSave` checks a stock file. The sidecar
+(`launcher/car_saves.h`, version 2) adds:
 
 | Holds | Key |
 |---|---|
@@ -503,11 +583,40 @@ format version) adds:
 | Owned addon parts per garage car | the same, a set of part keys |
 | Unlocked addon parts (when a part isn't unlocked from the start) | car key + part key |
 
-On load each fitted key becomes this PC's level; a key whose package is
-missing leaves the fallback level and stays parked. If the stock file's
-hash differs (the original game or ITC saved it since), a stock car's
-entries are applied only where the slot still holds the same car id, and
-otherwise parked. `TuningScreen::LoadOwnedParts`/`StoreOwnedParts` keep
+On load each fitted key becomes this PC's level while its garage slot still
+holds the same car with the stock part of that kind fitted; otherwise, or
+when the package is missing or has another version of a gameplay part, the
+car keeps the stock part (level 0) and the entry is parked.
+
+### Parked parts
+
+Parking is a fault the player sees, never a quiet one and never a
+deletion. Everything the read couldn't put back (a car whose package is
+missing, a part whose package is missing or changed, a part whose slot
+holds another car or another part of its kind) stays in the sidecar
+exactly as it was and is written back with every save. Each is listed with
+the car, its garage slot, the part and why:
+
+- a notice at load and again on entering the garage (`hooks/car_sidecar.cpp`,
+  `RemindParked`), for the cars and the cars' parts; the save's shared parts
+  (owned addon wheels whose package is gone: on no car) aren't in the
+  notice, only in the log and the Mods tab (John, 2026-12-12);
+- the log (`parts: parked (kept in the sidecar save, not deleted): ...`);
+- `parked_parts.xml` beside the mod list, written at each load, for the
+  launcher's Mods tab, which lists them under **Missing Mods Referenced By
+  Save File** (each entry with the sidecar save it's in). The notice has
+  the same title.
+
+The player fixes it (installs the package again, or frees the slot),
+changes the car, or deletes it: the Mods tab's **Delete from Save** on an entry
+(confirmed first) adds it to `forget_parked.xml` beside the mod list; at the
+game's next load of that save the entry is dropped from the sidecar
+(`car_saves::ForgetParked`: the parked car or part only, the stock save
+untouched) and, once the sidecar is written without it, off the forget list
+(**Undo** takes it off before then). Nothing else is dropped by SBX. A missing addon car shows as a
+stand-in, the game's default car (id 0, the RX-7: the id `Car::Clear`
+gives; a new game has no starting car), in its slot, playable, until the
+package is back (`docs/car_ids.md`, "Sidecar save"). `TuningScreen::LoadOwnedParts`/`StoreOwnedParts` keep
 the stock bits as they are and read and write the addon owned set
 through the catalog; `CarValue` adds the owned addon parts' `Value`.
 
@@ -522,9 +631,17 @@ through the catalog; `CarValue` adds the owned addon parts' `Value`.
   screen's arrays as now. The choice-to-level map handles the remaps the
   menu already has (the spoiler's sixth type, the bonnet's two choices,
   the differential's 3 x 3).
-- Rows: the type page draws through a window like the level pages (rows
-  from `type - type_list_row`, the 10 row nodes reused), so any count
-  scrolls; a part's row shows its name string, else "TYPE n".
+- Rows past ten (built, round 2; not play tested): an item's choices up to
+  128 (`kMostChoices`; the cursors are bytes). Ten rows or fewer: the
+  original pages. Past ten, the level pages of power items 1-3, power train
+  items 0-3 and the body go through the original's scrolled level list (power
+  item 0's: eight rows from `level - unknown_25100`, `MenuStepList`, the
+  scroll bar 976/1013), and aero's type pages through the same list with
+  their own window row (`type_list_row`, `previous_type_list_row`; aero's
+  item list keeps `unknown_25100`). The rows' named animations go by the
+  window's row (`ShownLevelRow`). A part's row shows its name string, else
+  "TYPE n"; its help line on the level page is `part.<car>.<key>.help`, else
+  none (the stock help is by level and would name another one).
 - Pictures: a part's `Picture` is a texture entry of the tuning movie
   (stock logos); its own picture file is a later step.
 - The per-car menu counts become data for stock parts too: a stock level
@@ -602,39 +719,23 @@ SBX defines itself (not dumped from the disc), or the catalog (`<Effect>`,
 
 About 5,000 lines for steps 1-8, tests included.
 
-### Open questions
+### Decisions
 
-1. Addon levels after the kind's stock **capacity** (front bumper 11+;
-   stock records 5-10 stay unused) or right after the **menu's** stock
-   choices (5+, reusing the stock records and bits the menu never
-   offers)? The first keeps the stock save unambiguous; the second keeps
-   addon parts closer to stock-format saves.
-2. A stock car's addon parts in the sidecar are keyed by garage slot,
-   car id and the stock file's hash. Is "apply only while the slot holds
-   the same car id" enough when the original game or ITC rewrote the
-   save in between, or should those entries be dropped?
-3. Cosmetic vs gameplay: declared (`Cosmetic="true"`) or worked out
-   (any physics element is gameplay)? And should a peer lacking a
-   cosmetic part see the fallback silently, or get a notice?
-4. Stock part edits: `<Stock>` in `PARTS.xml` (per field, per car), or
-   keep that to table patches once BUILD 74-82 are dumped as tables?
-5. Performance parts: a full row of the kind's effect fields (as
-   written above), or "stock level n with these changes"?
-6. The ten NA cars' turbo stages 11-15 are in the data but unreachable:
-   offer them as stock "turbo kit" parts through the catalog?
-7. How far should the shop go in M7: names and scrolling type rows only,
-   or also new item kinds (no set-up word or parts word is free; a new
-   kind needs a sidecar-only level)?
-8. Wheels (the generic parts) in M7 or their own milestone after it?
-9. Addon part prices: shares of the car's value like the stock parts, or
-   flat amounts too?
-10. Unlocks: addon parts available from the start, or gated (career
-    rewards by key need the data-table work)?
-11. Body kits past two a car: allow only kits that reuse the stock door
-    and mirror places (3 door variants a side), or wait for set a's
-    on-demand loading?
-12. The stock effect tables, prices, menu counts and bit groups are code
-    (step 1). Should stock part stats become editable through tables SBX
-    defines itself (TABLES.xml has only image data now; this would be a
-    new kind, with stock values in the code and patches by field), or only
-    through the catalog's `<Stock>` edits per car?
+The design's open questions, as decided (2026-12-12):
+
+1. Addon levels start after each kind's full stock room.
+2. A stock car's addon parts go back only while its slot holds the same car
+   (with the stock part of that kind); otherwise they're parked, kept and
+   shown ("Parked parts"), never dropped. A missing or changed part: the car
+   runs with level 0.
+3. Gameplay or cosmetic is declared on every part (`Gameplay`).
+4. and 12. Stock part stats: both SBX-defined shared tables (the `Part*`
+   engine tables) and per-car `<Stock>` edits, with effects as rows by
+   field and data points on the curve.
+5. A part's row is its `From` level's with fields changed.
+6. The turbo stages 11-15 stay unreachable (forks may enable them).
+7. M7 is names and rows in the game's own menus.
+8. The wheels are their own milestone, right after M7.
+9. Prices: a share or flat.
+10. Addon parts are on sale from the start.
+11. Body kits past two reuse the stock kits' doors and mirrors.

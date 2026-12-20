@@ -6,10 +6,12 @@
 
 #include "base/float_convert.h"
 #include "game/c_runtime.h"
+#include "game/course_tables.h"
 #include "game/input.h"
 #include "game/memory.h"
 #include "game/menu_sounds.h"
 #include "game/online_requests.h"
+#include "game/part_catalog.h"
 #include "game/physics.h"
 #include "game/race_camera.h"
 #include "game/race_states.h"
@@ -45,6 +47,7 @@
 #include <cmath>
 #include <climits>
 #include <utility>
+
 
 namespace game {
 namespace {
@@ -511,7 +514,9 @@ void CopyTachCurve(Guest& g, uint32_t frame_copies, uint32_t curves, HudCurve* t
 void RaceHudSetUpGauges(Guest& g, RaceHud* hud) {
   guest::StackFrame frame(g.ctx, 480);
   const Car& car = Race()->racers.records[hud->player].car;
-  const int32_t stage = car.setup.engine_stage;
+  // An addon engine part shows as its From stage (game/part_catalog.h).
+  const int32_t stage = part_catalog::ShownLevel(int32_t(uint32_t(car.car_id)), launcher::parts::Kind::kEngine,
+                                                 car.setup.engine_stage);
   const uint32_t kind = stage < 3 ? 0 : stage < 7 ? 1 : 2;
   const TachFaces* faces = &tables::kTachFaces[car.car_id];
   const uint32_t face = faces->faces[kind];
@@ -1011,10 +1016,10 @@ static void UpdatePlaceName(Guest& g, RaceHud* hud) {
   hud->place_zone = zone;
 }
 
-// RaceHud::UpdateSigns (sub_82212480): not on courses 8 to 10.
+// RaceHud::UpdateSigns (sub_82212480): not on a place without route zones
+// (CoursePlaces: the test course, courses 8 to 10).
 static void UpdateSigns(Guest& g, RaceHud* hud, uint32_t highlight) {
-  const int32_t course = Race()->course;
-  if (course == 8 || course == 9 || course == 10) {
+  if (!game::courses::RaceHasZones()) {
     return;
   }
   game::TrackZonesUpdate(g, guest::At<game::TrackZones>(ZoneOwner()));  // TrackZones::Update

@@ -5,12 +5,17 @@
 #include "base/log.h"
 #include "game/car_registry.h"
 #include "game/files.h"
+#include "game/part_catalog.h"
 #include "game/guest_types.h"
 #include "game/save_data.h"
+#include "hooks/packages.h"
 #include "launcher/car_saves.h"
+#include "launcher/part_addons.h"
+#include "launcher/xml.h"
 #include "launcher/paths.h"
 #include "system/system_ui.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
@@ -38,6 +43,10 @@ static_assert(game::SaveData::kBytes == saves::kSaveBytes);
 
 std::mutex g_mutex;
 saves::Sidecar g_parked;  // what the last read couldn't put back
+bool g_remind = false;    // the parked list's notice is due at the garage
+// The player's Forget entries the last read dropped: taken off the forget list
+// once the sidecar is written without them.
+std::vector<launcher::parts::ParkedPart> g_forgotten;
 
 saves::Resolver MakeResolver() {
   saves::Resolver r;
@@ -58,6 +67,37 @@ saves::Resolver MakeResolver() {
   r.hash_of = [](const std::string& key) {
     const game::car_registry::AddonCar* car = game::car_registry::FindKey(key);
     return car ? car->content_hash : uint64_t(0);
+  };
+  namespace part_catalog = game::part_catalog;
+  using launcher::parts::Kind;
+  r.part_at = [](int32_t car_id, uint8_t kind, int32_t level, std::string& key, uint64_t& hash) {
+    const launcher::parts::PartDef* part = part_catalog::PartAt(car_id, Kind(kind), level);
+    if (!part) {
+      return false;
+    }
+    key = part->key;
+    hash = part->hash;
+    return true;
+  };
+  r.level_of = [](int32_t car_id, uint8_t kind, const std::string& key, uint64_t hash, std::string& why) {
+    const int32_t level = part_catalog::LevelOf(car_id, Kind(kind), key);
+    if (level < 0) {
+      why = "its package isn't installed; the car has the stock part until it is";
+      return int32_t(-1);
+    }
+    const launcher::parts::PartDef* part = part_catalog::PartAt(car_id, Kind(kind), level);
+    if (part && hash != 0 && part->hash != hash) {  // 0: a cosmetic part or an owned one (any version)
+      why = "the installed package has another version of it; the car has the stock part until it's the same";
+      return int32_t(-1);
+    }
+    return level;
+  };
+  r.owned_of = [](uint32_t slot) {
+    std::vector<saves::OwnedPart> out;
+    for (const auto& [kind, key] : part_catalog::OwnedOf(slot)) {
+      out.push_back({uint8_t(kind), key, 0});
+    }
+    return out;
   };
   return r;
 }
@@ -81,7 +121,93 @@ std::filesystem::path SidecarFile(const char* path) {
 }
 
 bool HaveAddonState() {
-  return !game::car_registry::Cars().empty() || !g_parked.empty() || !game::car_registry::UnlockStates().empty();
+  return !game::car_registry::Cars().empty() || !g_parked.empty() || !game::car_registry::UnlockStates().empty() ||
+         !game::part_catalog::Empty();
+}
+
+// The parked list for the launcher's Mods tab, beside the mod list; logged.
+void PublishParked(const std::vector<launcher::parts::ParkedPart>& parked) {
+  game::part_catalog::Parked() = parked;
+  for (const launcher::parts::ParkedPart& p : parked) {
+    SBX_LOG_WARN("parts: parked (kept in the sidecar save, not deleted): {}: {} {}: {}",
+                 launcher::parts::ParkedWhere(p), p.kind, p.part, p.why);
+  }
+  const std::filesystem::path file = packages::ParkedListFile();
+  std::error_code ec;
+  if (file.empty() || (parked.empty() && !std::filesystem::exists(file, ec))) {
+    return;
+  }
+  std::string error;
+  if (!launcher::xml::WriteFile(file, launcher::parts::WriteParkedList(parked), error)) {
+    SBX_LOG_ERROR("parts: couldn't write {}: {}", launcher::Utf8(file), error);
+  }
+}
+
+// The player's Forget entries (the launcher's Mods tab).
+std::vector<launcher::parts::ParkedPart> ReadForgetList() {
+  std::vector<launcher::parts::ParkedPart> forget;
+  const std::filesystem::path file = packages::ForgetListFile();
+  std::error_code ec;
+  if (file.empty() || !std::filesystem::exists(file, ec)) {
+    return forget;
+  }
+  std::string text;
+  if (!launcher::xml::ReadFile(file, text) || !launcher::parts::ReadForgetList(text, forget)) {
+    SBX_LOG_ERROR("parts: couldn't read {}", launcher::Utf8(file));
+    forget.clear();
+  }
+  return forget;
+}
+
+// After the sidecar is written without them: the applied Forget entries off the list.
+void FinishForget() {
+  if (g_forgotten.empty()) {
+    return;
+  }
+  std::vector<launcher::parts::ParkedPart> forget = ReadForgetList();
+  std::erase_if(forget, [](const launcher::parts::ParkedPart& f) {
+    for (const launcher::parts::ParkedPart& done : g_forgotten) {
+      if (launcher::parts::SameParked(f, done)) {
+        return true;
+      }
+    }
+    return false;
+  });
+  for (const launcher::parts::ParkedPart& done : g_forgotten) {
+    SBX_LOG_INFO("parts: deleted from the save (the player's Delete from Save): {}: {} {}", launcher::parts::ParkedWhere(done), done.kind,
+                 done.part);
+  }
+  g_forgotten.clear();
+  const std::filesystem::path file = packages::ForgetListFile();
+  std::string error;
+  if (!launcher::xml::WriteFile(file, launcher::parts::WriteForgetList(forget), error)) {
+    SBX_LOG_ERROR("parts: couldn't write {}: {}", launcher::Utf8(file), error);
+  }
+}
+
+void ShowParkedNotice(const std::vector<launcher::parts::ParkedPart>& all) {
+  // The save's shared parts (owned addon wheels, on no car) are listed in the Mods tab only.
+  std::vector<launcher::parts::ParkedPart> parked;
+  for (const launcher::parts::ParkedPart& p : all) {
+    if (launcher::parts::NoticeLists(p)) {
+      parked.push_back(p);
+    }
+  }
+  if (parked.empty()) {
+    return;
+  }
+  std::string text = "Kept in the save, not deleted; install the packages again or change the cars:";
+  size_t shown = 0;
+  for (const launcher::parts::ParkedPart& p : parked) {
+    if (++shown > 4) {
+      text += "\n... and " + std::to_string(parked.size() - 4) +
+              " more (the launcher's Mods tab lists them all under Missing Mods Referenced By Save File)";
+      break;
+    }
+    text += "\n" + launcher::parts::ParkedWhere(p) + ": " +
+            (p.kind == "car" ? std::string("the car") : p.kind + " " + p.part) + ": " + p.why;
+  }
+  sbx::system_ui::ShowNotice("Missing Mods Referenced By Save File", text);
 }
 
 }  // namespace
@@ -112,6 +238,7 @@ uint32_t BeforeWrite(guest::Guest& g, uint32_t data, uint32_t size, const char* 
   }
   SBX_LOG_INFO("cars: sidecar save {}: {} garage cars, {} results, {} records, {} unlocks", launcher::Utf8(file),
                sidecar.cars.size(), sidecar.results.size(), sidecar.records.size(), sidecar.unlocks.size());
+  FinishForget();
   if (stock == std::vector<uint8_t>(live.begin(), live.end())) {
     return data;  // no addon content in the save itself
   }
@@ -151,9 +278,22 @@ void AfterRead(guest::Guest& g, uint32_t data, uint32_t size, uint32_t read, con
   }
   game::car_registry::SetUnlockStates(unlocks);
   g_parked.unlocks.clear();  // the registry keeps them
-  SBX_LOG_INFO("cars: sidecar save {}: {} garage cars, {} results, {} records back; {} parked (addon not installed), "
-               "{} parked (garage full){}",
-               launcher::Utf8(file), report.cars, report.results, report.records, report.parked, report.no_room,
+  game::part_catalog::ClearOwned();
+  for (const auto& [slot, owned] : report.owned) {
+    game::part_catalog::SetOwned(slot, launcher::parts::Kind(owned.kind), owned.key, true);
+  }
+  for (launcher::parts::ParkedPart& p : report.parked_parts) {
+    p.save = launcher::Utf8(file);
+  }
+  g_forgotten.clear();
+  saves::ForgetParked(g_parked, report.parked_parts, ReadForgetList(), g_forgotten);
+  PublishParked(report.parked_parts);
+  ShowParkedNotice(report.parked_parts);
+  g_remind = std::any_of(report.parked_parts.begin(), report.parked_parts.end(), launcher::parts::NoticeLists);
+  SBX_LOG_INFO("cars: sidecar save {}: {} garage cars, {} results, {} records, {} parts back; {} parked (addon not "
+               "installed), {} parked (garage full), {} parts parked{}",
+               launcher::Utf8(file), report.cars, report.results, report.records, report.parts, report.parked,
+               report.no_room, report.parked_parts.size() - report.parked - report.no_room,
                report.stock_changed ? "; the stock save changed since, so its results and records stay the base cars'"
                                     : "");
 }
@@ -218,6 +358,15 @@ bool AfterReplayRead(guest::Guest& g, uint32_t data, uint32_t size, uint32_t rea
     return false;
   }
   return true;
+}
+
+void RemindParked() {
+  std::lock_guard lock(g_mutex);
+  if (!g_remind) {
+    return;
+  }
+  g_remind = false;
+  ShowParkedNotice(game::part_catalog::Parked());
 }
 
 }  // namespace hooks::car_sidecar

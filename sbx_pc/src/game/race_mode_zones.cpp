@@ -5,8 +5,10 @@
 // which race_camera.cpp's camera step reads); it ends when the car leaves.
 
 #include "base/settings.h"
+#include "game/course_tables.h"
 #include "game/game_modes.h"
 #include "game/race_camera.h"
+#include "game/table_refs.h"
 #include "game/track_zones.h"
 #include "game/vehicle.h"
 #include "game/vehicle_accessors.h"
@@ -30,35 +32,15 @@ RaceModeMember* MemberOfZones(Block1104* zones) {
   return At<RaceModeMember>(AddressOf(zones) - kZonesOffset);
 }
 
-// A zone's set-up: its start on the route, the sections that don't count,
-// its speed, side and point.
-struct ZoneSetUp {
-  int16_t section;
-  int16_t slice;
-  int32_t excluded[2];  // 0 for none.
-  float speed;
-  uint32_t side;
-  float x, y, z;
-  uint32_t record_local;  // Where the original's frame holds the start.
-};
+// The zones' set-ups are FreeRunCameraZones' rows (game/course_tables.h): the
+// start on the route, the sections that don't count (0 none), the speed, side
+// and point (the original's floats from 0x82012170 to 0x820121C0, 0x82002940).
+// Where the original's frame holds each zone's start:
+constexpr uint32_t kStartLocals[kZones] = {84, 100, 92, 108, 80, 88, 96, 104};
 
-constexpr float kSpeed = 200.0f;      // 0x8200275C
-constexpr float kFastSpeed = 250.0f;  // 0x82002A00
 constexpr float kZoneWord = 3.0f;     // 0x820021A4
 constexpr float kOne = 1.0f;          // 0x82000A20
 constexpr float kZero = 0.0f;         // 0x82000A24
-
-// The course's zones (the floats from 0x82012170 to 0x820121C0, 0x82002940).
-constexpr ZoneSetUp kZoneSetUps[kZones] = {
-    {249, 71, {0, 0}, kSpeed, 0, -2622.860107421875f, 24.887800216674805f, 889.1799926757812f, 84},
-    {278, 47, {0, 0}, kSpeed, 0, -1291.47998046875f, kZero, -2545.72998046875f, 100},
-    {283, 41, {280, 282}, kSpeed, 1, -523.0130004882812f, kZero, -1202.489990234375f, 92},
-    {223, 0, {0, 0}, kSpeed, 1, -608.3880004882812f, 1.4375f, -1535.56005859375f, 108},
-    {204, 48, {0, 0}, kFastSpeed, 0, -2840.010009765625f, 18.125f, -4333.68994140625f, 80},
-    {222, 15, {221, 0}, kSpeed, 0, -554.6129760742188f, 0.25f, -1271.18994140625f, 88},
-    {54, 78, {0, 0}, kSpeed, 1, -4884.10986328125f, 34.249900817871094f, -836.1519775390625f, 96},
-    {56, 102, {0, 0}, kFastSpeed, 0, -9055.1796875f, 48.499900817871094f, -480.2980041503906f, 104},
-};
 constexpr uint32_t kSetUpFrame = 592;
 
 // The car's route place (Vehicle::Identity's + 4).
@@ -78,21 +60,21 @@ bool UpdateCrossing(Guest& g, Block1104* zone, const RoutePoint* place) {
 void RaceModeZonesSetUp(Guest& g, Block1104* zones, uint32_t vehicle) {
   guest::StackFrame frame(g.ctx, kSetUpFrame);
   for (int32_t i = 0; i < kZones; i++) {
-    const ZoneSetUp& setup = kZoneSetUps[i];
+    const game::FreeRunCameraZoneRow& setup = game::tables::kFreeRunCameraZones[uint32_t(i)];
     Block1104* zone = &zones[i];
-    RoutePoint* start = At<RoutePoint>(frame.Local(setup.record_local));
-    start->section = setup.section;
-    start->slice = setup.slice;
+    RoutePoint* start = At<RoutePoint>(frame.Local(kStartLocals[i]));
+    start->section = setup.start.section;
+    start->slice = setup.start.slice;
     game::RouteRangeInitAt(&zone->range, start);  // RouteRange::InitAt
     zone->range.include_beside = 0;
-    for (int32_t section : setup.excluded) {
+    for (const guest::i32_be& section : setup.excluded) {
       if (section != 0) {
-        game::RouteRangeExclude(&zone->range, section);  // RouteRange::Exclude
+        game::RouteRangeExclude(&zone->range, int32_t(section));  // RouteRange::Exclude
       }
     }
-    zone->side = setup.side;
-    zone->unknown_1064 = setup.speed;
-    zone->unknown_1072 = Vector{setup.x, setup.y, setup.z, kOne};
+    zone->side = uint32_t(setup.side);
+    zone->unknown_1064 = float(setup.speed);
+    zone->unknown_1072 = Vector{float(setup.point[0]), float(setup.point[1]), float(setup.point[2]), kOne};
     zone->unknown_1088 = kZoneWord;
   }
   RaceModeMember* member = MemberOfZones(zones);

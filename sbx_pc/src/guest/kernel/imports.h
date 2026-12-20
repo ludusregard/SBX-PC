@@ -177,8 +177,6 @@ void RaiseException(uint32_t record, uint32_t caller);
                            uint32_t parameter3, uint32_t parameter4, uint32_t caller);
 // HalReturnToFirmware: the process ends.
 [[noreturn]] void ReturnToFirmware(uint32_t routine, uint32_t caller);
-// XGetLanguage: the console language of SBX's language setting.
-uint32_t ConsoleLanguage();
 
 // Memory (memory_imports.cpp). NtAllocateVirtualMemory, NtFreeVirtualMemory
 // (base and size in and out at their words), NtQueryVirtualMemory,

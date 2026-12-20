@@ -7,6 +7,7 @@
 #include "base/settings.h"
 #include "game/command_list.h"
 #include "game/course_scenery.h"
+#include "game/course_tables.h"
 #include "game/data_file.h"
 #include "game/math.h"
 #include "game/matrix_math.h"
@@ -161,19 +162,21 @@ int32_t CourseLayout(Guest& g) {
   if (race == nullptr) {
     return -1;
   }
+  // The debug course map's place has none of the race map's layouts.
+  if (game::courses::CourseMapMovesPlace()) {
+    return -1;
+  }
   const int32_t course = race->course;
   const uint32_t flags = race->course_flags;
   const int32_t mode = race->race_mode;
   const int32_t stage_type = int32_t(race->stages.StageAt(-1).unknown_0);  // Stages::Type
 
+  // The course's layouts are CourseScenery's (game/course_tables.h).
   if (mode == 8) {
-    static constexpr int32_t kLayouts[8] = {16, 17, 18, 19, 23, 23, 22, 23};
-    return uint32_t(course) < 8 ? kLayouts[course] : -1;
+    return game::courses::LayoutOf(course, true);
   }
   if (mode == 3 || mode == 4 || mode == 7 || stage_type == 1) {
-    static constexpr int32_t kLayouts[23] = {16, 17, 18, 19, 20, 21, 22, 23, -1, -1, -1, 4,
-                                             5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15};
-    return uint32_t(course) < 23 ? kLayouts[course] : -1;
+    return game::courses::LayoutOf(course, false);
   }
   if (mode == 2) {
     if (flags & 0x20) {
@@ -1027,20 +1030,12 @@ bool PointListIsEntryOn(int32_t entry) {
   }
   const int32_t course = race->course;
   const int32_t mode = race->race_mode;
+  // The course's point list entries are CourseScenery's.
   if (mode == 4 || mode == 7) {
-    return entry >= 0 && entry <= 7 && course == entry;
+    return game::courses::PointListOn(course, entry, false);
   }
   if (mode == 3) {
-    if (entry >= 8 && entry <= 15) {
-      return course == entry + 3;
-    }
-    switch (entry) {
-      case 16: return course == 21;
-      case 17: return course == 22;
-      case 18: return course == 19;
-      case 19: return course == 20;
-      default: return false;
-    }
+    return game::courses::PointListOn(course, entry, true);
   }
   return false;
 }

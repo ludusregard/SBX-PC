@@ -17,10 +17,8 @@
 
 SBX_SETTING_STRING(units, "metric", "Game", "ITC",
                    "metric: the game's km/h, km, PS, kgm and kg. imperial: mph, miles, hp, lb-ft and lb "
-                   "in the HUD, menus, results and text (unit pictures from the language pack at the next "
-                   "start). The car's cockpit gauges stay metric.");
-// Older name, still read: on means imperial.
-SBX_SETTING_BOOL(speedometer_mph, false, "Game", "ITC", "Old name for units = imperial.");
+                   "in the HUD (its unit picture too), menus, results and text. The car's cockpit gauges stay "
+                   "metric.");
 
 namespace units {
 
@@ -241,7 +239,7 @@ std::u16string ResolveTags(const std::u16string& text, bool imperial) {
 
 }  // namespace
 
-bool Imperial() { return SBX_GET(units) == "imperial" || SBX_GET(speedometer_mph); }
+bool Imperial() { return SBX_GET(units) == "imperial"; }
 
 uint32_t ShownSpeed(uint32_t kmh) { return Imperial() ? uint32_t(double(kmh) * kMilesPerKm) : kmh; }
 double ShownSpeed(double kmh) { return Imperial() ? kmh * kMilesPerKm : kmh; }
@@ -282,7 +280,7 @@ void SetLanguage(const std::filesystem::path& addon, const std::string& code) {
 }
 
 std::filesystem::path ImperialTextures(const std::filesystem::path& addon, const std::string& code) {
-  if (!Imperial() || addon.empty()) {
+  if (addon.empty()) {
     return {};
   }
   return toc_xml::FileIn(toc_xml::Resolve(addon, "LANGUAGE/" + toc_xml::Upper(code) + "/UNITS/IMPERIAL"),

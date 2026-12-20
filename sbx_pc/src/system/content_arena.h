@@ -37,4 +37,10 @@ void SetBlocks(std::vector<Block> blocks);
 // them in. False (logged) when the range can't be had.
 bool Map(guest::Memory& memory);
 
+// Room for content made once the game runs (the overlay's served paths):
+// `size` zeroed bytes from the gap between the blocks below the arena's
+// middle and the ones above it, committed read-write in SBX's memory. 0 when
+// the arena isn't mapped or the gap is full (the caller falls back).
+uint32_t AllocateLate(uint32_t size);
+
 }  // namespace sbx::content_arena

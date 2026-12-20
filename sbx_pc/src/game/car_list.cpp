@@ -5,6 +5,7 @@
 // every call; nothing is kept between calls.
 
 #include "base/float_convert.h"
+#include "game/car_entry_lists.h"
 #include "game/car_registry.h"
 #include "game/archive.h"
 #include "game/car_screens.h"
@@ -58,6 +59,12 @@ constexpr uint32_t kEntryCarId = 8432;
 // Its color shown (the colors' row), set by the tabs and the pages.
 constexpr uint32_t kEntryColor = 8436;
 u32_be& EntryColor(uint32_t entry) { return *At<u32_be>(entry + kEntryColor); }
+// CarEntryList's table (its count after it); entries past it in SBX's extension.
+constexpr uint32_t kListTable = 128;
+// A list's entry `index` (car_entry_lists.h: the table's word inside it).
+uint32_t EntryOf(const CarEntryList* list, int32_t index) {
+  return car_entry_lists::Entry(AddressOf(list), kListTable, uint32_t(index));
+}
 // Its spec's name string byte (+769, from string 1935).
 constexpr uint32_t kEntryNameByte = 769;
 
@@ -956,7 +963,7 @@ void RowPanelFill(Guest& g, PanelE* panel, CarEntryList* list, int32_t first, in
     MovieNode* node = Child(scene, panel->words[kRowFirstChild + row]);
     if (row < count) {
       node->visible = 1;
-      RowPanelSetRow(g, panel, row, list->entries[first + row]);
+      RowPanelSetRow(g, panel, row, EntryOf(list, first + row));
     } else {
       node->visible = 0;
     }
@@ -964,7 +971,7 @@ void RowPanelFill(Guest& g, PanelE* panel, CarEntryList* list, int32_t first, in
   MovieNode* more = RowSceneNode(movie, panel, scene, Word(panel, kRowMoreChild));
   more->visible = count > RowCount(panel) ? 1u : 0u;
   if (HasCaption(panel)) {
-    const uint32_t car_id = *At<u32_be>(list->entries[first + cursor] + kEntryCarId);
+    const uint32_t car_id = *At<u32_be>(EntryOf(list, first + cursor) + kEntryCarId);
     PanelGroupSetCaption(g, At<PanelGroup>(panel->unknown_0), CarString(CarText::kHelp, int32_t(uint32_t(car_id))));
   }
   RowPanelSetArrows(g, panel, first, int32_t(list->count));
@@ -974,7 +981,7 @@ void RowPanelFill(Guest& g, PanelE* panel, CarEntryList* list, int32_t first, in
 void RowPanelRefresh(Guest& g, PanelE* panel, CarEntryList* list, int32_t first) {
   for (int32_t row = 0; row < RowCount(panel); row++) {
     if (uint32_t(row + first) < list->count) {
-      RowPanelSetRow(g, panel, row, list->entries[first + row]);
+      RowPanelSetRow(g, panel, row, EntryOf(list, first + row));
     }
   }
 }
@@ -992,22 +999,22 @@ void RowPanelMove(Guest& g, PanelE* panel, int32_t to, int32_t from, int32_t pag
   UiMovieMoveNamedAnimation(movie, Highlight(panel, to), true);
   if (page != 0) {
     for (uint32_t row = 0; row < std::min<uint32_t>(list->count, panel->unknown_4); row++) {
-      RowPanelSetRow(g, panel, int32_t(row), list->entries[first + int32_t(row)]);
+      RowPanelSetRow(g, panel, int32_t(row), EntryOf(list, first + int32_t(row)));
     }
     for (int i = 0; i < 2; i++) {
       UiMovieFinishNamed(g, movie, Word(panel, kRowPageOn));
       UiMovieFinishNamed(g, movie, Word(panel, kRowPageBack));
     }
     if (page < 0) {
-      RowPanelSetRow(g, panel, -1, list->entries[RowCount(panel) + first]);
+      RowPanelSetRow(g, panel, -1, EntryOf(list, RowCount(panel) + first));
       Play(g, movie, Word(panel, kRowPageBack));
     } else {
-      RowPanelSetRow(g, panel, -1, list->entries[first - 1]);
+      RowPanelSetRow(g, panel, -1, EntryOf(list, first - 1));
       Play(g, movie, Word(panel, kRowPageOn));
     }
   }
   if (HasCaption(panel)) {
-    const uint32_t car_id = *At<u32_be>(list->entries[to + first] + kEntryCarId);
+    const uint32_t car_id = *At<u32_be>(EntryOf(list, to + first) + kEntryCarId);
     PanelGroupSetCaption(g, At<PanelGroup>(panel->unknown_0), CarString(CarText::kHelp, int32_t(uint32_t(car_id))));
   }
   RowPanelSetArrows(g, panel, first, int32_t(list->count));
@@ -1555,7 +1562,7 @@ void PanelSetShowStandCar(Guest& g, PanelSet* set, int32_t color);
 // swatches; the stand's car in the color under the cursor.
 void PanelSetSetUpColors(Guest& g, PanelSet* set) {
   guest::StackFrame frame(g.ctx, 224);
-  const CarSpec* spec = At<CarSpec>(CurrentList(set)->entries[set->first_row + set->row]);
+  const CarSpec* spec = At<CarSpec>(EntryOf(CurrentList(set), set->first_row + set->row));
   const int32_t count = int32_t(spec->paints.unknown_268);  // The paints.
   const int32_t most = set->colors_shown;
   InitMenuList(g, &set->menu, count, count > most ? most : count, 1,
@@ -1678,9 +1685,6 @@ namespace {
 constexpr uint32_t kEntryBytes = 8448;
 // The spec's byte that picks the entry's list (0 or 1; others not listed).
 constexpr uint32_t kEntryList = 771;
-// The car ids Build tests against the save's unlock bits.
-constexpr int32_t kCarIds = 72;  // The stock cars; addon cars after them.
-constexpr uint32_t kListRoom = 128;  // CarEntryList's entries.
 
 uint32_t NewEntry(Guest& g) {
   return memory::AllocateVirtual(g, 0u, kEntryBytes, kMemCommit, kPageReadWrite);  // VirtualAlloc
@@ -1691,11 +1695,8 @@ void CopySpec(Guest& g, uint32_t entry, uint32_t car_id) {
   renderer::Memcpy(g, entry, AddressOf(CarSpecOf(car_id)), kEntryCarId);
 }
 
-void Append(CarEntryList& list, uint32_t entry) {
-  const uint32_t n = list.count;
-  list.count = n + 1;
-  *guest::Element<u32_be>(AddressOf(list.entries), n) = entry;
-}
+// Past the table's 128 entries, in SBX's extension (car_entry_lists.h).
+void Append(CarEntryList& list, uint32_t entry) { car_entry_lists::Append(AddressOf(&list), kListTable, entry); }
 
 
 }  // namespace
@@ -1716,7 +1717,7 @@ void PanelSetBuild(Guest& g, PanelSet* set) {
     for (CarEntryList& list : set->lists) {
       while (list.count != 0) {
         list.count = list.count - 1;
-        FreeEntry(g, list.entries[list.count]);
+        FreeEntry(g, EntryOf(&list, int32_t(uint32_t(list.count))));
       }
     }
   }
@@ -1728,13 +1729,6 @@ void PanelSetBuild(Guest& g, PanelSet* set) {
   ForEachCarId([&](int32_t id) {
     if (!game::CarUnlocked(save, id)) {
       return;
-    }
-    // Addon cars past a list's room are left out (logged once).
-    if (id >= kCarIds) {
-      const int8_t list = int8_t(CarSpecOf(uint32_t(id))->block2.uses_car0_parts);
-      if ((list == 0 || list == 1) && !CarListHasRoom("the car list", set->lists[list].count, kListRoom)) {
-        return;
-      }
     }
     const uint32_t entry = NewEntry(g);
     CopySpec(g, entry, uint32_t(id));
@@ -1837,9 +1831,9 @@ void PanelSetSetUpCarPage(Guest& g, PanelSet* set) {
     SaveData* save = At<SaveData>(PanelSetSaveData(g, set));
     CarPanelShowCarStats(g, CarOf(set), &save->garage.CarAt(uint32_t(place)));
   } else {
-    CarPanelShowStats(g, CarOf(set), CurrentList(set)->entries[place]);
+    CarPanelShowStats(g, CarOf(set), EntryOf(CurrentList(set), place));
   }
-  CarPanelSetName(g, CarOf(set), CurrentList(set)->entries[set->first_row + set->row]);
+  CarPanelSetName(g, CarOf(set), EntryOf(CurrentList(set), set->first_row + set->row));
 }
 
 // PanelSetBase::ShowStandCar (sub_82248020): the car under the rows' cursor
@@ -1847,7 +1841,7 @@ void PanelSetSetUpCarPage(Guest& g, PanelSet* set) {
 // (-1: the one under the colors' cursor). The car is built on the original's
 // 4,032-byte frame at +80, as the stand copies it whole.
 void PanelSetShowStandCar(Guest& g, PanelSet* set, int32_t color) {
-  const uint32_t entry = CurrentList(set)->entries[set->first_row + set->row];
+  const uint32_t entry = EntryOf(CurrentList(set), set->first_row + set->row);
   const uint32_t car_id = *At<u32_be>(entry + kEntryCarId);
   const int32_t shown = color >= 0 ? color : MenuFirst(set->menu) + int32_t(set->menu.selection);
   uint32_t stand = 0;
@@ -2094,7 +2088,7 @@ bool PanelSetNameCar(Guest& g, PanelSet* set, u32_be* first_pass) {
     set->row = row;
     set->unknown_24 = 0;
     if (CarOf(set) != nullptr) {
-      CarPanelSetName(g, CarOf(set), CurrentList(set)->entries[first + row]);
+      CarPanelSetName(g, CarOf(set), EntryOf(CurrentList(set), first + row));
     }
     *first_pass = 1;
   }
@@ -2303,7 +2297,7 @@ bool IsEnabled(const MenuList* menu, uint32_t entry) {
   return *guest::Element<u32_be>(menu->enabled, entry) != 0;
 }
 
-uint32_t EntryAt(const PanelSet* set, int32_t place) { return CurrentList(set)->entries[place]; }
+uint32_t EntryAt(const PanelSet* set, int32_t place) { return EntryOf(CurrentList(set), place); }
 
 // The garage's car at `place` (the player's save).
 SavedCar& GarageCar(Guest& g, PanelSet* set, int32_t place) {
@@ -2774,7 +2768,7 @@ void PanelSetFreeNative(Guest& g, PanelSet* set) {
   for (CarEntryList& list : set->lists) {
     while (list.count != 0) {
       list.count = list.count - 1;
-      FreeEntry(g, list.entries[list.count]);
+      FreeEntry(g, EntryOf(&list, int32_t(uint32_t(list.count))));
     }
   }
   while (set->colors.count != 0) {
@@ -2972,7 +2966,7 @@ void PanelSetUpdateStand(Guest& g, PanelSet* set) {
     if (set->unknown_20 != 0) {
       if (set->unknown_24 == 0) {
         const int32_t place = set->first_row + set->row;
-        const uint32_t car_id = *At<u32_be>(CurrentList(set)->entries[place] + kEntryCarId);
+        const uint32_t car_id = *At<u32_be>(EntryOf(CurrentList(set), place) + kEntryCarId);
         const uint32_t loaded = ReloadStandModel(g, holder, car_id);
         set->unknown_24 = loaded;
         if (loaded == 1) {
@@ -3004,7 +2998,7 @@ void PanelSetUpdateStand(Guest& g, PanelSet* set) {
         SetDrawWord(g, holder, 1);
       } else {
         const int32_t place = set->first_row + set->row;
-        const uint32_t car_id = *At<u32_be>(CurrentList(set)->entries[place] + kEntryCarId);
+        const uint32_t car_id = *At<u32_be>(EntryOf(CurrentList(set), place) + kEntryCarId);
         const uint32_t loaded = ReloadStandModel(g, holder, car_id);
         set->unknown_24 = loaded;
         if (loaded == 1) {

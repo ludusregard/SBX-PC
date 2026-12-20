@@ -13,6 +13,8 @@
 #include <simde/x86/sse4.1.h>
 
 #include "base/settings.h"
+#include "game/course_tables.h"
+#include "game/table_refs.h"
 
 
 namespace game::track_route {
@@ -37,8 +39,7 @@ constexpr float kSideRoadScore = 10.0f;     // 0x82001FB0: added for sections of
 constexpr float kFullSearchHeight = 100.0f; // 0x82002A10: Follow's full search, squared.
 // The default branch masks (one mask, then 0): every branch but 7, 8 and 29.
 constexpr uint32_t kMainRoadMasks = 0x82008948;
-// In SpecialSection's order.
-constexpr int16_t kSpecialSections[] = {293, 230, 156, 20, 39, 77};
+// SpecialSection's sections are ParkingAreaEntries' rows (game/course_tables.h).
 
 // The guest code turns flush-to-zero off before each scalar float step.
 void ScalarFloats(Guest& g) { g.ctx.fpscr.disableFlushMode(); }
@@ -642,8 +643,9 @@ bool ToMainRoad(const Route* route, Place* place, bool keep_slice) {
 
 // TrackRoute::SpecialSection: six hardcoded sections, probably of one course.
 int32_t SpecialSection(const Route* route, const Place* place) {
-  for (int32_t i = 0; i < int32_t(std::size(kSpecialSections)); i++) {
-    if (place->section != kSpecialSections[i]) {
+  const uint32_t rows = game::tables::kParkingAreaEntries.Count();
+  for (int32_t i = 0; i < int32_t(rows); i++) {
+    if (place->section != game::tables::kParkingAreaEntries[uint32_t(i)].section) {
       continue;
     }
     const Section* section = SectionOf(route, *place);

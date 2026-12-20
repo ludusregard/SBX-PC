@@ -231,6 +231,122 @@
     <Field Name="object" Offset="8" Type="u32"/><Field Name="scenery_row" Offset="12" Type="u32" Doc="The scene number (course place 2 + scene)."/>
   </Table>
 
+  <!-- Courses, SBX's own data (Source="engine": the stock values are in SBX's code, launcher/engine_tables.h;
+       the original builds them on its stack or tests them in code): the races on the maps (start, laps,
+       finish, path), how each one runs, the start positions by route number, and what each place has.
+       game/course_tables.h reads them; docs/courses.md. -->
+  <Table Name="CourseRoutes" Source="engine" Gameplay="true" Count="23" Stride="184" Grow="extend" Doc="The course routes by course number (23): the races on the maps. Rows 0-7 the race map's courses, 8-10 the test course's (laps of section 0), 11-22 the parking areas' battle routes. An added row is a new race (CourseRouteRules gives its place and walk). CourseRoutes::Get; race_setup.cpp.">
+    <Field Name="places" Offset="0" Type="s16" Count="10" Doc="Start, up to three lap places, finish: (section, slice) pairs; -1 -1 unused. The finish is the last place before an unused one."/>
+    <Field Name="sections" Offset="20" Type="s32" Count="40" Doc="The path's sections from the start (-1 ends): read by the section list walk (CourseRouteRules walk 4); rows 0-7 list the places' sections."/>
+    <Field Name="unknown_180" Offset="180" Type="f32" Doc="5,400, 8,000, 4,000 or 12,000 for rows 0-7 in pairs, else 2,000. Nothing in the game reads it."/>
+  </Table>
+  <Table Name="CourseRouteRules" Source="engine" Gameplay="true" Count="23" Stride="24" Grow="extend" Doc="How a race on each course route runs, by course number (23): the place it loads and how the race's progress walks the route (RaceProgress::RouteDistance). An added row goes with the CourseRoutes row of the same number.">
+    <Field Name="place" Offset="0" Type="s32" Doc="The place (map) the race loads: 0 the race map, 1 the test course (rows 8-10)."/>
+    <Field Name="walk" Offset="4" Type="s32" Doc="0: links of the branches (rows 0-5), 1: the branches in order (rows 6-7), 2: a loop ahead to the finish (row 8), 3: the start alone (rows 9-10), 4: CourseRoutes' section list (rows 11 on)."/>
+    <Field Name="branches" Offset="8" Type="u8" Count="14" Doc="Walk 0: the first three are the branches followed; walk 1: the branches in order; 255 unused."/>
+  </Table>
+  <Table Name="StartPositions" Source="engine" Gameplay="true" Count="47" Stride="8" Grow="extend" Doc="Race::StartPosition by route number (47): where the player's car starts. Row 0 is also every route past the rows. Routes 14-19 start at the parking areas' course routes, 20-42 at course route (route - 20), the course's own route (48) at that.">
+    <Field Name="section" Offset="0" Type="s16"/><Field Name="slice" Offset="2" Type="s16"/>
+    <Field Name="course_route" Offset="4" Type="s16" Doc="0 or more: start at that CourseRoutes row's start instead; -1 the section and slice."/>
+  </Table>
+  <Table Name="CoursePlaces" Source="engine" Gameplay="true" Count="8" Stride="16" Doc="What each place (map) has, by place (8): 0 the race map, 1 the test course, 2-7 the front end's parking area scenes.">
+    <Field Name="variants" Offset="0" Type="s32" Doc="Its rows in the course table: 3, one per time of day (the race's variant picks), or 1 for every time."/>
+    <Field Name="zones" Offset="4" Type="s32" Doc="1: route zones (the expressway signs, place names, free run camera zones); 0: none (the test course)."/>
+    <Field Name="tv_cameras" Offset="8" Type="s32" Doc="1: TV camera zones and the race-start view; 0: none, chase and car cameras only (the test course)."/>
+    <Field Name="start" Offset="12" Type="s16" Count="2" Doc="Section and slice a race starts at when it loads this place for a route of another place (the debug course map setting)."/>
+  </Table>
+  <Table Name="CourseScenery" Source="engine" Gameplay="true" Count="23" Stride="20" Grow="extend" Doc="What each course switches on the map, by course number (23; added courses past the rows have none): its course layout (the C-list models that close the course, the sign arrow colors), its point list entry (start lights, minimap markers) and the switched walls it keeps. Race::CourseLayout, PointList::IsEntryOn, WallQuery::IgnoresWall.">
+    <Field Name="layout_mode8" Offset="0" Type="s32" Doc="The course layout in race mode 8 (-1 none)."/>
+    <Field Name="layout" Offset="4" Type="s32" Doc="The course layout in race modes 3, 4 and 7 and stage type 1 (-1 none). The free run's layout comes from the course flags, not from here."/>
+    <Field Name="points_modes_4_7" Offset="8" Type="s16" Doc="The point list entry turned on in race modes 4 and 7 (-1 none)."/>
+    <Field Name="points_mode_3" Offset="10" Type="s16" Doc="The point list entry turned on in race mode 3 (-1 none)."/>
+    <Field Name="walls" Offset="12" Type="s16" Count="4" Doc="The switched wall kinds (16-23, 30-41) kept solid for this course; -1 unused. In race modes 3-5, 7, 8 and stages with wall flags only, as the original."/>
+  </Table>
+  <Table Name="SceneryAreas" Source="engine" Gameplay="false" Count="5" Stride="12" Grow="extend" Doc="Scenery::LimitLargeModels' threshold per area: an area's models from large_from on are large (fewer of them are kept when the view lists too many). A row for a place wins over a row for every place (-1). The stock five apply to every place. Areas past the rows have no large models. At most 1,024 areas a course.">
+    <Field Name="place" Offset="0" Type="s32" Doc="The place (course table row / 3), or -1 for every place."/>
+    <Field Name="area" Offset="4" Type="s32"/>
+    <Field Name="large_from" Offset="8" Type="s32"/>
+  </Table>
+  <Table Name="TrackZoneRanges" Source="engine" Gameplay="false" Count="123" Stride="12" Grow="extend" Doc="The race map's track zones' route ranges (zones 0-69: 0-31 the expressway signs, 32-69 the place names), in each zone's set-up order. At most 16 ranges a zone. Places with route zones only (CoursePlaces.zones).">
+    <Field Name="zone" Offset="0" Type="s16"/>
+    <Field Name="start" Offset="2" Type="s16" Count="2" Doc="Section and slice."/>
+    <Field Name="end" Offset="6" Type="s16" Count="2" Doc="Section and slice."/>
+    <Field Name="fork" Offset="10" Type="s16" Doc="The section the range takes at a fork (-1 none)."/>
+  </Table>
+  <Table Name="TvZoneForks" Source="engine" Gameplay="false" Count="55" Stride="4" Grow="extend" Doc="The sections each TV camera zone's range takes where the route forks, in its set-up order. At most 64 a zone.">
+    <Field Name="zone" Offset="0" Type="s16" Doc="A TvZones row."/>
+    <Field Name="section" Offset="2" Type="s16"/>
+  </Table>
+  <Table Name="FreeRunCameraZones" Source="engine" Gameplay="false" Count="8" Stride="32" Doc="The career free run's 8 camera zones: where each starts on the route, the sections that don't count, the camera's speed, side and point.">
+    <Field Name="start" Offset="0" Type="s16" Count="2" Doc="Section and slice."/>
+    <Field Name="excluded" Offset="4" Type="s32" Count="2" Doc="Sections that don't count (0 none)."/>
+    <Field Name="speed" Offset="12" Type="f32"/>
+    <Field Name="side" Offset="16" Type="u32"/>
+    <Field Name="point" Offset="20" Type="f32" Count="3" Doc="x, y, z."/>
+  </Table>
+  <Table Name="ParkingAreaEntries" Source="engine" Gameplay="true" Count="6" Stride="4" Doc="TrackRoute::SpecialSection: the section of each parking area's entry, by parking area (the save's place 14 + row). A car on one (on a slice of kind 4) enters the parking area.">
+    <Field Name="section" Offset="0" Type="s16"/>
+  </Table>
+
+  <!-- Parts, SBX's own data (Source="engine": the stock values are the native code's tables,
+       launcher/part_tables.h; the original builds them on ApplyTuning's and SetUp's frames from pooled constants):
+       each performance part kind's effects by level for every car. Rows level x 2 + engine (0 NA, 1 turbo; they
+       differ in the stock data only for the engine, intake and exhaust torque). point_rpm, point_power, point_width: a data point on
+       the torque curve (PS at rpm, spread over width rpm each side; 0 none). game/part_catalog.h reads them;
+       docs/parts.md. -->
+  <Table Name="PartEngine" Source="engine" Gameplay="true" Count="20" Stride="24" Doc="The engine parts' effects by level (10 levels, NA and turbo rows). The engine stage (power item 0): its torque factor (the NA or turbo row), idle rpm rise and engine inertia factor; Vehicle::ApplyTuning, TuneEngine.">
+    <Field Name="stage_factor" Offset="0" Type="f32"/><Field Name="idle_rise" Offset="4" Type="f32"/><Field Name="inertia" Offset="8" Type="f32"/><Field Name="point_rpm" Offset="12" Type="f32"/><Field Name="point_power" Offset="16" Type="f32"/><Field Name="point_width" Offset="20" Type="f32"/>
+  </Table>
+  <Table Name="PartIntake" Source="engine" Gameplay="true" Count="14" Stride="20" Doc="The intake parts' effects by level (7 levels, NA and turbo rows). Power item 1: torque factor and front mass factor; TuneIntake.">
+    <Field Name="torque" Offset="0" Type="f32"/><Field Name="mass" Offset="4" Type="f32"/><Field Name="point_rpm" Offset="8" Type="f32"/><Field Name="point_power" Offset="12" Type="f32"/><Field Name="point_width" Offset="16" Type="f32"/>
+  </Table>
+  <Table Name="PartExhaust" Source="engine" Gameplay="true" Count="14" Stride="24" Doc="The exhaust parts' effects by level (7 levels, NA and turbo rows). Power item 2 (CarSetup computer_level): torque factor, rear mass factor and the torque curve rise (1 + level x 0.05); TuneComputer.">
+    <Field Name="torque" Offset="0" Type="f32"/><Field Name="mass" Offset="4" Type="f32"/><Field Name="curve_rise" Offset="8" Type="f32"/><Field Name="point_rpm" Offset="12" Type="f32"/><Field Name="point_power" Offset="16" Type="f32"/><Field Name="point_width" Offset="20" Type="f32"/>
+  </Table>
+  <Table Name="PartNitrous" Source="engine" Gameplay="true" Count="14" Stride="24" Doc="The nitrous parts' effects by level (7 levels, NA and turbo rows). Power item 3: the rear mass it adds, the nitrous amount and factor; ApplyTuning, Vehicle::SetUp.">
+    <Field Name="mass" Offset="0" Type="f32"/><Field Name="amount" Offset="4" Type="f32"/><Field Name="factor" Offset="8" Type="f32"/><Field Name="point_rpm" Offset="12" Type="f32"/><Field Name="point_power" Offset="16" Type="f32"/><Field Name="point_width" Offset="20" Type="f32"/>
+  </Table>
+  <Table Name="PartTransmission" Source="engine" Gameplay="true" Count="14" Stride="20" Doc="The transmission parts' effects by level (7 levels, NA and turbo rows). Power train item 0: mass factor and shift time (at least 0.1 s); TuneTransmission.">
+    <Field Name="mass" Offset="0" Type="f32"/><Field Name="shift_time" Offset="4" Type="f32"/><Field Name="point_rpm" Offset="8" Type="f32"/><Field Name="point_power" Offset="12" Type="f32"/><Field Name="point_width" Offset="16" Type="f32"/>
+  </Table>
+  <Table Name="PartDrivetrain" Source="engine" Gameplay="true" Count="14" Stride="28" Doc="The drivetrain parts' effects by level (7 levels, NA and turbo rows). Power train item 1: the gear table rise, mass factor, engine braking added and inertia factor; TuneDrivetrain.">
+    <Field Name="gear_rise" Offset="0" Type="f32"/><Field Name="mass" Offset="4" Type="f32"/><Field Name="braking" Offset="8" Type="f32"/><Field Name="inertia" Offset="12" Type="f32"/><Field Name="point_rpm" Offset="16" Type="f32"/><Field Name="point_power" Offset="20" Type="f32"/><Field Name="point_width" Offset="24" Type="f32"/>
+  </Table>
+  <Table Name="PartSuspension" Source="engine" Gameplay="true" Count="14" Stride="24" Doc="The suspension parts' effects by level (7 levels, NA and turbo rows). Power train item 2: mass factor and the springs' and anti-roll bars' stiffness factors; TuneSuspension.">
+    <Field Name="mass" Offset="0" Type="f32"/><Field Name="springs" Offset="4" Type="f32"/><Field Name="anti_roll" Offset="8" Type="f32"/><Field Name="point_rpm" Offset="12" Type="f32"/><Field Name="point_power" Offset="16" Type="f32"/><Field Name="point_width" Offset="20" Type="f32"/>
+  </Table>
+  <Table Name="PartBrakes" Source="engine" Gameplay="true" Count="14" Stride="24" Doc="The brakes parts' effects by level (7 levels, NA and turbo rows). Power train item 3: brake heat start added, strength factor (fade by its inverse), wheel mass factor; TuneBrakes.">
+    <Field Name="heat" Offset="0" Type="f32"/><Field Name="strength" Offset="4" Type="f32"/><Field Name="mass" Offset="8" Type="f32"/><Field Name="point_rpm" Offset="12" Type="f32"/><Field Name="point_power" Offset="16" Type="f32"/><Field Name="point_width" Offset="20" Type="f32"/>
+  </Table>
+  <Table Name="PartWeight" Source="engine" Gameplay="true" Count="14" Stride="24" Doc="The weight parts' effects by level (7 levels, NA and turbo rows). Body item 0 (weight reduction): engine braking added, mass factor and ride height change; TuneWeight.">
+    <Field Name="braking" Offset="0" Type="f32"/><Field Name="mass" Offset="4" Type="f32"/><Field Name="ride_height" Offset="8" Type="f32"/><Field Name="point_rpm" Offset="12" Type="f32"/><Field Name="point_power" Offset="16" Type="f32"/><Field Name="point_width" Offset="20" Type="f32"/>
+  </Table>
+
+  <!-- Tuning, SBX's own data (Source="engine": numbers the native code held as constants or code tables;
+       launcher/engine_tables.cpp): the designer's numbers of the wheels and the tuning, the inch-ups the wheel
+       shop offers per car, the wheel shop's brands. game/tuning_data.h reads them; docs/wheels.md, docs/parts.md. -->
+  <Table Name="TuningConstants" Source="engine" Gameplay="true" Count="1" Stride="32" Doc="The tuning's numbers the code held (one row): wheels, inch-ups, tracks, masses, the torque curve's raise.">
+    <Field Name="wheel_mass_off" Offset="0" Type="f32" Doc="Mass (kg) an aftermarket wheel takes off its axle (TuneWheels): 3."/>
+    <Field Name="mass_per_inch" Offset="4" Type="f32" Doc="Mass (kg) added per inch-up (TuneWheels; the rear's goes on the front axle, as the game has it): 1."/>
+    <Field Name="width_per_inch" Offset="8" Type="f32" Doc="The tire's width added per inch-up, a share (Tire::InchUp): 0.05."/>
+    <Field Name="offset_track" Offset="12" Type="f32" Doc="Track width per unit of the car's wheel offset with an aftermarket wheel (TuneTracks; both ends widen the front track, as the game has it): 0.002."/>
+    <Field Name="kit_track" Offset="16" Type="f32" Doc="Track width per unit of the body kit record's track words (TuneAero): 0.002."/>
+    <Field Name="no_spoiler_mass" Offset="20" Type="f32" Doc="Rear mass (kg) off with the rear spoiler taken off (aero level -1; TuneAero): 5."/>
+    <Field Name="word_152_mass" Offset="24" Type="f32" Doc="Front mass (kg) off when the set-up's word at +152 is set (ApplyTuning; what sets it is unknown): 10."/>
+    <Field Name="curve_dip" Offset="28" Type="f32" Doc="RaiseTorqueCurve: a raised point's cap, a share of the point before it: 0.975."/>
+  </Table>
+  <Table Name="CarInchUps" Source="engine" Gameplay="true" Count="23" Stride="4" Grow="extend" Doc="The inch-ups the wheel shop offers by car id (WheelShop::MaxInchUp; 0 for a car past the rows). An addon car's row is its base car's unless it gives its own (a Row of CarInchUps in its CAR.xml).">
+    <Field Name="max_inch_up" Offset="0" Type="s32" Doc="Inches the shop's inch page offers (0-4 in the stock rows)."/>
+  </Table>
+  <Table Name="WheelBrands" Source="engine" Count="17" Stride="24" Doc="The wheel shop's brands (17): the stock wheel numbers each lists, its logo, tab animation, name and price. Brand 0 is the car's own wheel. A package adds brands in WHEELS.xml (its Brand elements), not here.">
+    <Field Name="first" Offset="0" Type="s32" Doc="The brand's first stock wheel number (table 73's record; owned bit 189 + number)."/>
+    <Field Name="count" Offset="4" Type="s32" Doc="Its stock wheels: numbers first to first + count - 1 (the shop shows up to 512 a brand with addon wheels)."/>
+    <Field Name="logo" Offset="8" Type="s32" Doc="The brand page's logo: the tuning movie's texture entry; -1 none (the page keeps what it showed)."/>
+    <Field Name="tab_animation" Offset="12" Type="s32" Doc="The tuning movie's named animation for its tab (65-68)."/>
+    <Field Name="name" Offset="16" Type="s32" Doc="Its name in the brand list: a string id (377, then 1184 + brand)."/>
+    <Field Name="price" Offset="20" Type="s32" Doc="Each stock wheel's price (0 for brand 0's own wheel, 50 the rest)."/>
+  </Table>
+
   <!-- Menus: the options screen's categories by context (7, -1 ends) and the pause menu's items by kind (6, -1
        ends). -->
   <Table Name="OptionsCategories" Count="5" Stride="28" Doc="The options screen categories by context (5 contexts, 7 slots; -1 ends a list)."><Build Id="sbx" Address="8200A498"/><Build Id="itc" Address="8200A578"/>

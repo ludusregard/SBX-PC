@@ -194,7 +194,7 @@ functions, the video ones (`Vd*`) in `video.h` included.
 
 | File | What |
 |---|---|
-| `helpers.cpp`, `helper_imports.cpp`, `format.cpp`, `clock.cpp`, `status_errors.inc` | Time, the `Rtl*` string and time helpers, status to error codes, the console settings (`user_language`, `user_country`), memory statistics, `DbgPrint` and the `sprintf` family, the video mode, the return to the dashboard |
+| `helpers.cpp`, `helper_imports.cpp`, `format.cpp`, `clock.cpp`, `status_errors.inc` | Time, the `Rtl*` string and time helpers, status to error codes, the console settings (fixed values), memory statistics, `DbgPrint` and the `sprintf` family, the video mode, the return to the dashboard |
 | `sync.cpp`, `objects.h` | Critical sections, events and semaphores in guest memory, spin locks, the interrupt level, waits, delays. The guest words are the state, as on the console; the host side only puts waiters to sleep |
 | `tls.cpp` | The thread local slots (a read may go one slot past the end, a write stops there) |
 | `threads.cpp`, `thread_imports.cpp`, `thread_link.cpp` | Every thread the game makes: a host thread with a guest stack (guard pages, filled with `0xBE`), a processor block (r13) and a thread object in guest memory; queued calls at alertable waits; suspension, priority, processor. The start routine runs through the call table |
@@ -210,7 +210,7 @@ functions, the video ones (`Vd*`) in `video.h` included.
 | Kernel | threads, sync, TLS, handles, memory, `Rtl*`, time, `Dbg*`, `KeBugCheck*`, `HalReturnToFirmware` | `src/guest/kernel/` | Complete |
 | Video | `Vd*` (20), `XGetVideoMode` | `video_imports.cpp`, `helper_imports.cpp` | Complete |
 | Audio | `XAudio*` render driver (5); XMA contexts | `audio/output_driver.cpp`; `hooks/xma.cpp` | Complete |
-| Locale, settings | `ExGetXConfigSetting`, `XGetLanguage` (the `language` setting's code, else `user_language`) | `helpers.cpp`, `helper_imports.cpp` | Complete |
+| Locale, settings | `ExGetXConfigSetting` (fixed values; the game reads only the time zone and video flags) | `helpers.cpp`, `helper_imports.cpp` | Complete |
 | Input | `XamInput*` | `game/input.cpp` on `input/pads.cpp` | Complete; neutral while a system dialog is open and until let go |
 | Notifications | listeners, `XNotifyGetNext` | `game/system_library.cpp`, `system_events.cpp` on `system/notifications.cpp` | Complete |
 | System screens | sign-in, message box, disc error, profile card, friends, player review | `game/system_library.cpp` on `system/system_ui.cpp` (dialogs drawn by `renderer/overlay_system.cpp`) | Message box and disc error: overlay dialogs. Sign-in: one profile always signed in (a dialog when an online profile is asked for with online play off). Profile card: F4's Online tab. Friends, player review: nothing to show |

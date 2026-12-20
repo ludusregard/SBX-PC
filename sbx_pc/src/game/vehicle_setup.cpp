@@ -14,10 +14,13 @@
 #include "game/c_runtime.h"
 #include "game/matrix_math.h"
 #include "game/memory.h"
+#include "game/part_catalog.h"
 #include "game/physics.h"
 #include "game/race_setup.h"
+#include "game/tuning_data.h"
 #include "game/vehicle.h"
 #include "game/vehicle_accessors.h"
+#include "launcher/part_tables.h"
 #include "renderer/buffers.h"
 
 #include <bit>
@@ -575,34 +578,43 @@ GUEST_OFFSET(ApplyTuningFrame, kept_words, 400);
 GUEST_OFFSET(ApplyTuningFrame, return_address, 472);
 GUEST_SIZE(ApplyTuningFrame, 480);
 
-// The parts' tables, by level (0 none), from .rdata.
-constexpr float kTurboStages[10] = {1.0f, 1.05f, 1.05f, 1.1f, 1.1f, 1.15f, 1.15f, 1.2f, 1.2f, 1.25f};
-constexpr float kNaturalStages[10] = {1.0f, 1.05f, 1.05f, 1.1f, 1.1f, 1.1f, 1.15f, 1.15f, 1.3f, 1.4f};
-constexpr float kStageIdleRise[10] = {0, 0, 0, 100, 100, 100, 150, 150, 200, 200};
-constexpr float kStageInertia[10] = {1.0f, 0.9f, 0.81f, 0.73f, 0.66f, 0.6f, 0.55f, 0.51f, 0.48f, 0.46f};
-constexpr float kExhaustMass[7] = {0, 10, 11, 12, 13, 14, 15};
-constexpr float kComputerTurboTorque[7] = {1.0f, 1.01f, 1.02f, 1.03f, 1.04f, 1.05f, 1.06f};
-constexpr float kComputerNaturalTorque[7] = {1.0f, 1.005f, 1.01f, 1.015f, 1.02f, 1.025f, 1.03f};
-constexpr float kComputerMass[7] = {1.0f, 0.8f, 0.75f, 0.7f, 0.65f, 0.6f, 0.5f};
-constexpr float kIntakeTurboTorque[7] = {1.0f, 1.01f, 1.015f, 1.02f, 1.025f, 1.03f, 1.035f};
-constexpr float kIntakeNaturalTorque[7] = {1.0f, 1.005f, 1.01f, 1.015f, 1.02f, 1.025f, 1.03f};
-constexpr float kIntakeTurboMass[7] = {1.0f, 0.8f, 0.8f, 0.9f, 0.9f, 0.9f, 0.9f};
-constexpr float kIntakeNaturalMass[7] = {1.0f, 0.8f, 0.8f, 0.85f, 0.85f, 0.9f, 0.9f};
-constexpr float kTransmissionMass[7] = {1.0f, 0.8f, 0.8f, 0.85f, 0.85f, 0.9f, 0.9f};
-constexpr float kShiftTimes[7] = {0.4f, 0.35f, 0.3f, 0.25f, 0.2f, 0.15f, 0.1f};
-constexpr float kDrivetrainGearRise[7] = {0.0f, 0.005f, 0.01f, 0.015f, 0.02f, 0.025f, 0.025f};
-constexpr float kDrivetrainMass[7] = {1.0f, 0.8f, 0.8f, 0.85f, 0.85f, 0.9f, 0.9f};
-constexpr float kDrivetrainBraking[7] = {0.0f, 0.01f, 0.015f, 0.02f, 0.025f, 0.03f, 0.04f};
-constexpr float kDrivetrainInertia[7] = {1.0f, 0.95f, 0.9f, 0.85f, 0.8f, 0.7f, 0.5f};
-constexpr float kSuspensionMass[7] = {1.0f, 0.95f, 0.9f, 0.85f, 0.85f, 0.85f, 0.8f};
-constexpr float kSuspensionStiffness[7] = {1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f};
-constexpr float kBrakeHeat[7] = {0, 30, 75, 120, 180, 240, 240};
-constexpr float kBrakeStrength[7] = {1.0f, 1.08f, 1.18f, 1.28f, 1.38f, 1.5f, 1.65f};
-constexpr float kBrakeMass[7] = {1.0f, 0.95f, 1.0f, 1.05f, 1.1f, 1.15f, 1.0f};
-constexpr float kWeightBraking[7] = {0.0f, 0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f};
-constexpr float kWeightMass[7] = {1.0f, 0.95f, 0.9f, 0.875f, 0.85f, 0.83f, 0.8f};
-constexpr float kWeightRideHeight[7] = {0.0f, -0.005f, -0.01f, -0.012f, -0.015f, -0.02f, -0.02f};
-constexpr float kDifferentialLocking[4] = {1.0f, 1.0f, 1.5f, 2.0f};
+// The parts' tables, by level (0 none), from .rdata (launcher/part_tables.h).
+using launcher::parts::stock::kTurboStages;
+using launcher::parts::stock::kNaturalStages;
+using launcher::parts::stock::kStageIdleRise;
+using launcher::parts::stock::kStageInertia;
+using launcher::parts::stock::kExhaustMass;
+using launcher::parts::stock::kComputerTurboTorque;
+using launcher::parts::stock::kComputerNaturalTorque;
+using launcher::parts::stock::kComputerMass;
+using launcher::parts::stock::kIntakeTurboTorque;
+using launcher::parts::stock::kIntakeNaturalTorque;
+using launcher::parts::stock::kIntakeTurboMass;
+using launcher::parts::stock::kIntakeNaturalMass;
+using launcher::parts::stock::kTransmissionMass;
+using launcher::parts::stock::kShiftTimes;
+using launcher::parts::stock::kDrivetrainGearRise;
+using launcher::parts::stock::kDrivetrainMass;
+using launcher::parts::stock::kDrivetrainBraking;
+using launcher::parts::stock::kDrivetrainInertia;
+using launcher::parts::stock::kSuspensionMass;
+using launcher::parts::stock::kSuspensionStiffness;
+using launcher::parts::stock::kBrakeHeat;
+using launcher::parts::stock::kBrakeStrength;
+using launcher::parts::stock::kBrakeMass;
+using launcher::parts::stock::kWeightBraking;
+using launcher::parts::stock::kWeightMass;
+using launcher::parts::stock::kWeightRideHeight;
+using launcher::parts::stock::kDifferentialLocking;
+
+using PartRow = launcher::parts::EffectRow;
+
+// A part's table entry: the original's read of its frame table, or the
+// field of the row an addon part or a changed stock level gives
+// (game/part_catalog.h; null for none).
+float Pick(const f32_be* table, int32_t level, const PartRow* row, int field) {
+  return row ? (*row)[size_t(field)] : Entry(table, level);
+}
 
 // The mass the parts add or take off at each axle.
 struct MassChange {
@@ -624,7 +636,7 @@ void SplitMass(MassChange& mass, const CarData& data, float factor, float scale)
 }
 
 void TuneEngine(ApplyTuningFrame& frame, CarData& data, const SpecBlock2& spec2, int32_t stage,
-                MassChange& mass) {
+                MassChange& mass, const PartRow* row) {
   if (stage <= 0) {
     return;
   }
@@ -639,34 +651,34 @@ void TuneEngine(ApplyTuningFrame& frame, CarData& data, const SpecBlock2& spec2,
     default: cylinders = 4.0f; break;
   }
   const bool turbo = spec2.turbo != 0;
-  const float stage_factor = Entry(turbo ? frame.table_208 : frame.table_160, stage);
+  const float stage_factor = Pick(turbo ? frame.table_208 : frame.table_160, stage, row, 0);
   const float mass_scale = turbo ? 20.0f : 17.0f;
   const float cylinder_mass = data.displacement / cylinders * data.mass;
   Fill(frame.table_208, kStageIdleRise);
-  const float idle_rise = Entry(frame.table_208, stage);
+  const float idle_rise = Pick(frame.table_208, stage, row, 1);
   Fill(frame.table_208, kStageInertia);
-  data.engine_inertia = Entry(frame.table_208, stage) * data.engine_inertia;
+  data.engine_inertia = Pick(frame.table_208, stage, row, 2) * data.engine_inertia;
   mass.front = cylinder_mass * mass_scale * 0.00002f * (stage_factor - 1.0f);
   data.idle_rpm = idle_rise + data.idle_rpm;
 }
 
 void TuneComputer(ApplyTuningFrame& frame, CarData& data, bool turbo, int32_t level, float torque,
-                  MassChange& mass, float& curve_factor) {
+                  MassChange& mass, float& curve_factor, const PartRow* row) {
   if (level <= 0) {
     return;
   }
   Fill(frame.table_128, kComputerNaturalTorque);
   Fill(frame.table_96, kComputerTurboTorque);
   Fill(frame.table_160, kComputerMass);
-  data.torque = torque * Entry(turbo ? frame.table_96 : frame.table_128, level);
+  data.torque = torque * Pick(turbo ? frame.table_96 : frame.table_128, level, row, 0);
   const float body_mass = data.mass;
   frame.conversion = uint64_t(int64_t(level));
-  mass.rear = MulAdd((Entry(frame.table_160, level) - 1.0f) * body_mass, 0.04f, mass.rear);
-  curve_factor = MulAdd(float(double(int64_t(level))), 0.05f, 1.0f);
+  mass.rear = MulAdd((Pick(frame.table_160, level, row, 1) - 1.0f) * body_mass, 0.04f, mass.rear);
+  curve_factor = row ? (*row)[2] : MulAdd(float(double(int64_t(level))), 0.05f, 1.0f);
 }
 
 void TuneIntake(ApplyTuningFrame& frame, CarData& data, bool turbo, int32_t level,
-                MassChange& mass) {
+                MassChange& mass, const PartRow* row) {
   if (level <= 0) {
     return;
   }
@@ -675,21 +687,22 @@ void TuneIntake(ApplyTuningFrame& frame, CarData& data, bool turbo, int32_t leve
   Fill(frame.table_208, kIntakeNaturalMass);
   Fill(frame.table_128, kIntakeTurboMass);
   const float scale = turbo ? 4.5f : 3.0f;
-  const float torque = Entry(turbo ? frame.table_160 : frame.table_96, level);
-  const float change = Entry(turbo ? frame.table_128 : frame.table_208, level) - 1.0f;
+  const float torque = Pick(turbo ? frame.table_160 : frame.table_96, level, row, 0);
+  const float change = Pick(turbo ? frame.table_128 : frame.table_208, level, row, 1) - 1.0f;
   data.torque = data.torque * torque;
   mass.front = MulAdd(change * data.mass * scale, 0.01f, mass.front);
 }
 
-void TuneTransmission(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass) {
+void TuneTransmission(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass,
+                      const PartRow* row) {
   if (level <= 0) {
     return;
   }
   Fill(frame.table_208, kTransmissionMass);
   Fill(frame.table_160, kShiftTimes);
-  SplitMass(mass, data, Entry(frame.table_208, level), 0.08f);
+  SplitMass(mass, data, Pick(frame.table_208, level, row, 0), 0.08f);
   for (int gear = 1; gear < 9; gear++) {
-    const float time = Entry(frame.table_160, level);
+    const float time = Pick(frame.table_160, level, row, 1);
     data.shift_times[gear] = time;
     if (time < 0.1f) {
       data.shift_times[gear] = 0.1f;
@@ -697,7 +710,8 @@ void TuneTransmission(ApplyTuningFrame& frame, CarData& data, int32_t level, Mas
   }
 }
 
-void TuneDrivetrain(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass) {
+void TuneDrivetrain(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass,
+                    const PartRow* row) {
   if (level <= 0) {
     return;
   }
@@ -706,23 +720,24 @@ void TuneDrivetrain(ApplyTuningFrame& frame, CarData& data, int32_t level, MassC
   // The original writes these two entries of the next tables first.
   frame.table_96[0] = kDrivetrainInertia[0];
   frame.table_128[4] = kDrivetrainBraking[4];
-  const float rise = Entry(frame.table_208, level);
+  const float rise = Pick(frame.table_208, level, row, 0);
   Fill(frame.table_96, kDrivetrainInertia);
   Fill(frame.table_128, kDrivetrainBraking);
   for (f32_be& value : data.gear_table_1500) {
     value = rise + value;
   }
   const float share = ShareAhead(data);
-  const float change = Entry(frame.table_160, level) - 1.0f;
-  data.torque_factor = Entry(frame.table_128, level) + data.torque_factor;
-  data.engine_inertia_2 = Entry(frame.table_96, level) * data.engine_inertia_2;
+  const float change = Pick(frame.table_160, level, row, 1) - 1.0f;
+  data.torque_factor = Pick(frame.table_128, level, row, 2) + data.torque_factor;
+  data.engine_inertia_2 = Pick(frame.table_96, level, row, 3) * data.engine_inertia_2;
   mass.rear = MulAdd(change * data.mass * share, 0.01f, mass.rear);
   mass.front = MulAdd((1.0f - share) * change * data.mass, 0.01f, mass.front);
 }
 
 // The springs take the factor from the table at +160, the anti-roll bars from the one
 // at +128 (the same numbers, but past the end they read different slots).
-void TuneSuspension(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass) {
+void TuneSuspension(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass,
+                    const PartRow* row) {
   if (level <= 0) {
     return;
   }
@@ -730,12 +745,12 @@ void TuneSuspension(ApplyTuningFrame& frame, CarData& data, int32_t level, MassC
   // The original writes both stiffness tables' last entries first.
   frame.table_160[6] = kSuspensionStiffness[6];
   frame.table_128[6] = kSuspensionStiffness[6];
-  const float change = data.mass * (Entry(frame.table_208, level) - 1.0f);
+  const float change = data.mass * (Pick(frame.table_208, level, row, 0) - 1.0f);
   Fill(frame.table_160, kSuspensionStiffness);
-  const float springs = Entry(frame.table_160, level);
+  const float springs = Pick(frame.table_160, level, row, 1);
   data.front_spring = data.front_spring * springs;
   Fill(frame.table_128, kSuspensionStiffness);
-  const float anti_roll = Entry(frame.table_128, level);
+  const float anti_roll = Pick(frame.table_128, level, row, 2);
   data.front_anti_roll = data.front_anti_roll * anti_roll;
   data.rear_spring = springs * data.rear_spring;
   data.rear_anti_roll = anti_roll * data.rear_anti_roll;
@@ -743,7 +758,7 @@ void TuneSuspension(ApplyTuningFrame& frame, CarData& data, int32_t level, MassC
   mass.rear = MulAdd(change, 0.02f, mass.rear);
 }
 
-void TuneBrakes(ApplyTuningFrame& frame, CarData& data, int32_t level) {
+void TuneBrakes(ApplyTuningFrame& frame, CarData& data, int32_t level, const PartRow* row) {
   if (level <= 0) {
     return;
   }
@@ -751,10 +766,10 @@ void TuneBrakes(ApplyTuningFrame& frame, CarData& data, int32_t level) {
   // The original writes two of the strength table's entries first.
   frame.table_160[5] = kBrakeStrength[5];
   frame.table_160[0] = kBrakeStrength[0];
-  float heat_start = Entry(frame.table_208, level) + data.brake_heat_start;
+  float heat_start = Pick(frame.table_208, level, row, 0) + data.brake_heat_start;
   data.brake_heat_start = heat_start;
   Fill(frame.table_160, kBrakeStrength);
-  const float strength = Entry(frame.table_160, level);
+  const float strength = Pick(frame.table_160, level, row, 1);
   const float inverse = 1.0f / strength;
   data.front_brake = strength * data.front_brake;
   data.rear_brake = data.rear_brake * strength;
@@ -766,24 +781,30 @@ void TuneBrakes(ApplyTuningFrame& frame, CarData& data, int32_t level) {
     heat_start = data.brake_heat_limit;
   }
   Fill(frame.table_208, kBrakeMass);
-  const float change = data.mass * (Entry(frame.table_208, level) - 1.0f);
+  const float change = data.mass * (Pick(frame.table_208, level, row, 2) - 1.0f);
   data.brake_heat_start = heat_start;
   data.axles[0].wheel_mass = MulAdd(change, 0.04f, data.axles[0].wheel_mass);
   data.axles[1].wheel_mass = MulAdd(change, 0.04f, data.axles[1].wheel_mass);
 }
 
 // Both inch-ups go to the front's wheel mass, as the game has it.
+// The masses are TuningConstants' (game/tuning_data.h): 3 kg off, 1 kg an inch
+// in the stock row (an inch's kilograms times 1 is the original's add).
 void TuneWheels(ApplyTuningFrame& frame, CarData& data, const CarSetup& tuning) {
-  constexpr float kStockWheelMass = 3.0f;
+  const game::tuning_data::TuningConstantsRow& c = game::tuning_data::Constants();
+  const float wheel_mass_off = c.wheel_mass_off;
+  const float mass_per_inch = c.mass_per_inch;
   if (tuning.front_wheel != 0) {
-    data.axles[0].wheel_mass = data.axles[0].wheel_mass - kStockWheelMass;
+    data.axles[0].wheel_mass = data.axles[0].wheel_mass - wheel_mass_off;
     frame.conversion = uint64_t(int64_t(tuning.front_inch_up));
-    data.axles[0].wheel_mass = float(double(int64_t(tuning.front_inch_up))) + data.axles[0].wheel_mass;
+    data.axles[0].wheel_mass =
+        float(double(int64_t(tuning.front_inch_up))) * mass_per_inch + data.axles[0].wheel_mass;
   }
   if (tuning.rear_wheel != 0) {
-    data.axles[1].wheel_mass = data.axles[1].wheel_mass - kStockWheelMass;
+    data.axles[1].wheel_mass = data.axles[1].wheel_mass - wheel_mass_off;
     frame.conversion = uint64_t(int64_t(tuning.rear_inch_up));
-    data.axles[0].wheel_mass = float(double(int64_t(tuning.rear_inch_up))) + data.axles[0].wheel_mass;
+    data.axles[0].wheel_mass =
+        float(double(int64_t(tuning.rear_inch_up))) * mass_per_inch + data.axles[0].wheel_mass;
   }
   for (CarAxle& axle : data.axles) {
     axle.wheel_inertia = axle.wheel_mass * axle.radius * axle.radius;
@@ -791,19 +812,19 @@ void TuneWheels(ApplyTuningFrame& frame, CarData& data, const CarSetup& tuning) 
 }
 
 void TuneWeight(ApplyTuningFrame& frame, CarData& data, int32_t level, MassChange& mass,
-                float& ride_height_change) {
+                float& ride_height_change, const PartRow* row) {
   if (level <= 0) {
     return;
   }
   Fill(frame.table_208, kWeightBraking);
-  data.torque_factor = Entry(frame.table_208, level) + data.torque_factor;
+  data.torque_factor = Pick(frame.table_208, level, row, 0) + data.torque_factor;
   if (data.torque_factor > 1.0f) {
     data.torque_factor = 1.0f;
   }
   Fill(frame.table_208, kWeightMass);
-  const float change = Entry(frame.table_208, level) - 1.0f;
+  const float change = Pick(frame.table_208, level, row, 1) - 1.0f;
   Fill(frame.table_208, kWeightRideHeight);
-  ride_height_change = Entry(frame.table_208, level);
+  ride_height_change = Pick(frame.table_208, level, row, 2);
   const float share = ShareAhead(data);
   mass.rear = MulAdd(data.mass * share * change, 1.0f, mass.rear);
   mass.front = MulAdd((1.0f - share) * data.mass * change, 1.0f, mass.front);
@@ -825,7 +846,8 @@ void AddAeroPart(CarData& data, const AeroPart& part, MassChange& mass, bool fir
 void TuneAero(Guest& g, ApplyTuningFrame& frame, CarData& data, Car& car, const SpecBlock2& spec2,
               MassChange& mass) {
   constexpr float kLiftScale = 1082.55103f;
-  constexpr float kTrackScale = 0.002f;
+  const float kit_track = game::tuning_data::Constants().kit_track;  // 0.002 in the stock row
+  const float no_spoiler_mass = game::tuning_data::Constants().no_spoiler_mass;  // 5
   constexpr uint32_t kHasPart3 = 0x2;
   constexpr uint32_t kHasPart4 = 0x1;
   CarSetup& tuning = Tuning(car);
@@ -847,7 +869,7 @@ void TuneAero(Guest& g, ApplyTuningFrame& frame, CarData& data, Car& car, const 
   }
   if (!has_kit || (kit.part.unknown_24 & kHasPart3) != 0) {
     if (tuning.aero_levels[3] == -1) {
-      mass.rear = mass.rear - 5.0f;
+      mass.rear = mass.rear - no_spoiler_mass;
     } else {
       AddAeroPart(data, parts[3], mass, false);
     }
@@ -866,9 +888,9 @@ void TuneAero(Guest& g, ApplyTuningFrame& frame, CarData& data, Car& car, const 
   const float front_lift = NegMulSub(record.values[2], kLiftScale, data.front_lift);
   const float rear_lift = NegMulSub(record.values[3], kLiftScale, data.rear_lift);
   const float front_track =
-      MulAdd(std::bit_cast<float>(uint32_t(kit.unknown_28)), kTrackScale, data.front_track);
+      MulAdd(std::bit_cast<float>(uint32_t(kit.unknown_28)), kit_track, data.front_track);
   const float rear_track =
-      MulAdd(std::bit_cast<float>(uint32_t(kit.unknown_32)), kTrackScale, data.rear_track);
+      MulAdd(std::bit_cast<float>(uint32_t(kit.unknown_32)), kit_track, data.rear_track);
   data.front_lift = front_lift;
   data.rear_lift = rear_lift;
   data.front_track = front_track;
@@ -877,7 +899,7 @@ void TuneAero(Guest& g, ApplyTuningFrame& frame, CarData& data, Car& car, const 
 
 // Both offsets widen the front track, as the game has it.
 void TuneTracks(Guest& g, CarData& data, Car& car) {
-  constexpr float kTrackScale = 0.002f;
+  const float kTrackScale = game::tuning_data::Constants().offset_track;  // 0.002 in the stock row
   const CarSetup& tuning = Tuning(car);
   if (tuning.front_wheel > 0) {
     SpecBlock2Of(g, car);
@@ -910,7 +932,7 @@ void MoveMass(CarData& data, const MassChange& mass, float ride_height_change) {
 // Raises each dip after the first exact 1.0 by the factor, up to kDip of the
 // point before it as it now is.
 void RaiseTorqueCurve(CarData& data, float curve_factor) {
-  constexpr float kDip = 0.975f;
+  const float kDip = game::tuning_data::Constants().curve_dip;  // 0.975 in the stock row
   int peak = 0;
   for (int i = 1; i < 32; i++) {
     if (data.torque_curve[i] == 1.0f) {
@@ -966,20 +988,26 @@ void ApplyTuning(Guest& g, CarData& data, Car& car, const SetupKept& kept) {
   float ride_height_change = 0.0f;
   float curve_factor = 1.0f;
 
-  TuneEngine(frame, data, spec2, stage, mass);
+  // Addon parts' and changed stock levels' rows; null for the stock game.
+  using launcher::parts::Kind;
+  const game::part_catalog::TuningRows* rows = game::part_catalog::RowsFor(car, turbo);
+  auto row = [&](Kind kind) -> const PartRow* {
+    return rows && rows->rows[size_t(kind)] ? &*rows->rows[size_t(kind)] : nullptr;
+  };
+  TuneEngine(frame, data, spec2, stage, mass, row(Kind::kEngine));
   Fill(frame.table_96, kExhaustMass);
-  mass.rear = Entry(frame.table_96, tuning.nitrous_level);
-  TuneComputer(frame, data, turbo, tuning.computer_level, torque, mass, curve_factor);
-  TuneIntake(frame, data, turbo, tuning.intake_level, mass);
-  TuneTransmission(frame, data, tuning.transmission_level, mass);
-  TuneDrivetrain(frame, data, tuning.drivetrain_level, mass);
-  TuneSuspension(frame, data, tuning.suspension_level, mass);
-  TuneBrakes(frame, data, tuning.brake_level);
+  mass.rear = Pick(frame.table_96, tuning.nitrous_level, row(Kind::kNitrous), 0);
+  TuneComputer(frame, data, turbo, tuning.computer_level, torque, mass, curve_factor, row(Kind::kExhaust));
+  TuneIntake(frame, data, turbo, tuning.intake_level, mass, row(Kind::kIntake));
+  TuneTransmission(frame, data, tuning.transmission_level, mass, row(Kind::kTransmission));
+  TuneDrivetrain(frame, data, tuning.drivetrain_level, mass, row(Kind::kDrivetrain));
+  TuneSuspension(frame, data, tuning.suspension_level, mass, row(Kind::kSuspension));
+  TuneBrakes(frame, data, tuning.brake_level, row(Kind::kBrakes));
   TuneWheels(frame, data, tuning);
   if (tuning.unknown_152 != 0) {
-    mass.front = mass.front - 10.0f;
+    mass.front = mass.front - float(game::tuning_data::Constants().word_152_mass);  // 10 in the stock row
   }
-  TuneWeight(frame, data, tuning.weight_level, mass, ride_height_change);
+  TuneWeight(frame, data, tuning.weight_level, mass, ride_height_change, row(Kind::kWeight));
   TuneAero(g, frame, data, car, spec2, mass);
   TuneTracks(g, data, car);
   MoveMass(data, mass, ride_height_change);

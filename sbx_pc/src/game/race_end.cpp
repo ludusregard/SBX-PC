@@ -8,6 +8,7 @@
 
 #include "base/integer_ops.h"
 #include "game/career.h"
+#include "game/course_tables.h"
 #include "game/front_end_screens.h"
 #include "game/race_states.h"
 
@@ -155,7 +156,10 @@ void CourseRecordsSave(Guest& g, CourseRecords* records, RaceData* race) {
   const int32_t course = race->course;
   const uint32_t no_traffic = race->racers.unknown_444768[2] == 0 ? 1 : 0;
   const int32_t type = int32_t(At<Stages>(stages)->StageAt(-1).unknown_0);  // Stages::Type
-  if (type == 1 || type == 3) {
+  if ((type == 1 || type == 3) && !game::courses::HasSaveRecords(course)) {
+    // No slot in the save (an added course): kept beside it.
+    game::courses::StoreRecord(course, no_traffic != 0, At<Stages>(stages)->course);
+  } else if (type == 1 || type == 3) {
     const uint32_t to = AddressOf(records->records) +
                         uint32_t(sizeof(CourseRecord)) * (uint32_t(course) * 2 + no_traffic);
     renderer::Memcpy(g, to, AddressOf(&At<Stages>(stages)->course), uint32_t(sizeof(CourseRecord)));  // memcpy

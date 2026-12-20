@@ -30,7 +30,8 @@ double ShownTorque(double kgm);
 void SetLanguage(const std::filesystem::path& addon, const std::string& code);
 
 // The language's imperial texture TOC (LANGUAGE/<code>/UNITS/IMPERIAL/IMPERIAL.xml),
-// or empty when metric or there is none.
+// or empty when there is none. Read at start either way; its pictures are used
+// only while Imperial().
 std::filesystem::path ImperialTextures(const std::filesystem::path& addon, const std::string& code);
 
 // Strings::Get: `text` itself when it has no tags and no rule applies, else a

@@ -27,12 +27,12 @@ are skipped.
 ```
 ADDON_DATA/Z33_Tires/
   MOD.xml
-  BUILD/                  laid out like PATCH_DATA/BUILD/TXR/BUILD
+  BUILD/                  laid out like PATCH_DATA/BUILD
     BUILD.xml             its master TOC (optional): file ids by path, texture redraws
     00000072.bin          a file named by its archive id
     cars/z33/body.xpr     a file the TOC names
     TEXTURES/...          redraws the TOC names
-  BUILD_CRS/              like PATCH_DATA/BUILD/TXR/BUILD_CRS (master TOC BUILD_CRS.xml)
+  BUILD_CRS/              like PATCH_DATA/BUILD_CRS (master TOC BUILD_CRS.xml)
   TABLES/
     CarTires.xml          a table patch, one file per table
   CARS/MYCAR/body.bin     a new file the manifest names by key
@@ -181,6 +181,47 @@ A row added by hand is reached only by an index the game already uses past
 the table (a car whose block has no `CarOpenings` row, say). Addon cars
 (below) get their rows from the car registry, after every package's.
 
+### SBX's own tables
+
+Some of what a package can patch was never data in the executable: numbers
+the original builds on its stack or tests in code. SBX defines those as
+tables of its own (`Source="engine"` in TABLES.xml, no address; their stock
+values are in SBX's code, the same for every disc). They're dumped to
+`ASSETS/TABLES/SBX` and patched exactly like the others, rows added too;
+one not dumped yet (an install from before it existed) patches over its
+stock rows. Now: the course tables, `CourseRoutes`, `CourseRouteRules`,
+`StartPositions`, `CoursePlaces`, `CourseScenery`, `SceneryAreas`,
+`TrackZoneRanges`, `TvZoneForks`, `FreeRunCameraZones` and
+`ParkingAreaEntries` ([courses.md](courses.md), "The course tables"); the
+parts' effect tables `PartEngine` to `PartWeight` ([parts.md](parts.md)); and
+the tuning's designer numbers: `TuningConstants` (one row: an aftermarket
+wheel's mass off its axle, the mass and the tire width per inch-up, the track
+per wheel offset and per body kit word, the mass off with the rear spoiler
+taken off and with set-up word +152, the torque curve raise's cap),
+`CarInchUps` (by car id) and `WheelBrands` (the wheel shop's 17 brands)
+([wheels.md](wheels.md)). A package can edit the stock races (a full
+rebalance) as well as add new ones. A new race on the stock map is a row added
+to both `CourseRoutes` and `CourseRouteRules` at the same index:
+
+```xml
+<!-- TABLES/CourseRoutes.xml: course 23, a copy of course 11 with its own finish -->
+<Table Name="CourseRoutes" Mode="patch">
+  <Row Index="23" Add="true" From="11" places="294 10 248 0 -1 -1 -1 -1 -1 -1" />
+</Table>
+<!-- TABLES/CourseRouteRules.xml: on the race map, walked by its section list -->
+<Table Name="CourseRouteRules" Mode="patch">
+  <Row Index="23" Add="true" From="11" />
+</Table>
+```
+
+The new race is a row of the time attack's course list, after the 8 stock
+ones; its name is the string `course.<number>.name` (`course.23.name` here,
+in the package's `STRINGS/`). The course tables that change races
+(`CourseRoutes`, `CourseRouteRules`, `StartPositions`, `CoursePlaces`,
+`CourseScenery`, `ParkingAreaEntries`) are gameplay tables: a package that
+changes them is unranked. An edited stock race's records are kept beside the
+saves (`course_records.bin`), never in the save.
+
 ## Adding a car
 
 A package can add cars. Each has a key (its name everywhere: saves, replays,
@@ -281,6 +322,157 @@ package (`docs/online.md`, "Addon cars"). Addon cars are never ranked.
 
 `tests/addon_cars/sample_cars` is a package with two cars to try.
 
+## The stock save stays stock
+
+A rule for everything SBX and packages add: the game data file
+(`TXR_DATA_1`) stays a save the original game reads on the console or
+Xenia at all times. Only stock car ids, stock part levels and the stock
+layout go in it; addon cars, addon parts, added rows and anything parked
+live only in the sidecar file beside it (`TXR_DATA_1.SBX`). An addon part
+is written as level 0 (the stock part), an addon car as the game's default
+car (id 0, the RX-7) in its slot. The launcher tests write a save with
+addon cars and parts and check that the stock file holds nothing out of the
+stock range (`launcher::car_saves::CheckStockSave`). See
+[car_ids.md](car_ids.md), "Sidecar save", and [parts.md](parts.md),
+"Saves".
+
+## Adding parts
+
+A package adds parts to a car (a stock car's label or an addon car's key)
+and changes that car's stock parts with a parts file per car, named in
+`MOD.xml`:
+
+```xml
+<Mod Id="z33_brakes" Name="Z33 brakes" Version="1.0">
+  <Parts Car="Z33" Path="CARS/Z33/PARTS.xml"/>
+  <Tables Path="TABLES"/>
+  <Strings Path="STRINGS"/>
+</Mod>
+```
+
+`PARTS.xml`:
+
+```xml
+<Parts>
+  <Part Key="RS_BRAKES" Kind="brakes" Gameplay="true" From="6" Price="0.5">
+    <Effect strength="1.8" heat="+20"/>
+  </Part>
+  <Part Key="STAGE_X" Kind="engine" Gameplay="true" From="9" Price="flat:90000">
+    <Effect stage_factor="1.5"/>
+    <Stage rev_limit="8400" torque="x1.08"/>
+    <Point Rpm="5600" Power="+30"/>
+  </Part>
+  <Part Key="VOLTEX_FB" Kind="front_bumper" Gameplay="true" From="2">
+    <Aero front_lift="-0.2" drag="x0.98"/>
+    <Model Set="A" Path="MODELS/fb_a.bin"/>
+    <Model Set="B" Path="MODELS/fb_b.bin"/>
+  </Part>
+  <Part Key="CARBON_LIP" Kind="front_bumper" Gameplay="false">
+    <Model Set="A" Path="MODELS/lip_a.bin"/>
+  </Part>
+  <Part Key="WIDE_KIT" Kind="body_kit" Gameplay="true" From="1" Doors="1">
+    <Aero front_weight="+3"/>
+  </Part>
+  <Stock Kind="brakes" Level="3"><Effect strength="1.3"/></Stock>
+  <Stock Kind="front_bumper" Level="4" Hidden="true"/>
+</Parts>
+```
+
+- `Key`: 1-32 letters, digits, `_`, `-`, `.`; unique within the car.
+- `Kind`: engine, intake, exhaust, nitrous, transmission, drivetrain,
+  suspension, brakes, weight, front_bumper, side_skirts, rear_bumper,
+  rear_spoiler, bonnet, mirrors, headlights, tail_lights, fenders,
+  body_kit.
+- `Gameplay="true"` or `"false"`, required. A gameplay part changes how the
+  car drives: it's in the part's content hash, a peer without it can't
+  race with it, and a run with it fitted isn't ranked. A cosmetic part has
+  no `<Effect>`, `<Aero>`, `<Stage>` or `<Point>`; it plays as its `From`.
+- `From`: the stock level its rows start from (default 0; a body kit's is
+  stock kit 1 or 2, whose models, doors and mirrors it uses, `Doors` 0-2
+  for another door place).
+- Rows, each `From`'s with fields changed (`1.8` sets, `+0.1` or `-0.1`
+  adds, `x1.05` multiplies): `<Effect>` for the performance parts (fields
+  in [parts.md](parts.md), "The effect rows"), `<Aero>` for the aero parts
+  (front_weight, rear_weight, front_lift, rear_lift, drag, side_drag, flags,
+  word_28, word_32), `<Stage>` for an engine part (max_rpm, rev_limit,
+  torque, engine_inertia, torque_factor, engine_braking, engine_inertia_2,
+  turbo, boost_gain, max_boost, boost_torque_loss, blow_off).
+- `<Point Rpm Power|Torque [Width]>`: a data point on the engine's torque
+  curve, any kind of part: `Power="+30"` adds 30 PS at that rpm (`Torque`
+  in kgf m), spread over `Width` rpm on each side (default 800).
+- `Price`: a share of the car's value (`0.5`) or a flat amount
+  (`flat:90000`); default the `From` level's. `Value`: added to the car's
+  value, a share. Addon parts are on sale from the start.
+- `<Model Set="A|B">`: its garage and race models; the part takes a free
+  place in its kind's run on the car's model block. Without one it shows
+  its `From`'s model. Mirrors, the engine and the body kits have no places
+  of their own yet.
+- Names: new text `part.<car>.<key>.name` (else the row's number).
+- `<Stock>`: this car's stock part changed (rows as above) or `Hidden`.
+
+The effects every car's stock levels use are SBX's own tables (engine
+tables, "SBX's own tables"): `PartEngine`, `PartIntake`, `PartExhaust`,
+`PartNitrous`, `PartTransmission`, `PartDrivetrain`, `PartSuspension`,
+`PartBrakes`, `PartWeight`. Their rows are level x 2 + engine (0 NA, 1
+turbo); their fields are the kind's (as `<Effect>`), then a data point
+(`point_rpm`, `point_power` in PS, `point_width`; 0 none). A package
+patches them like any table, in its `TABLES` folder:
+
+```xml
+<Table Name="PartBrakes" Mode="patch">
+  <Row Index="6" strength="1.3"/>  <!-- level 3, NA -->
+  <Row Index="7" strength="1.3"/>  <!-- level 3, turbo -->
+</Table>
+<Table Name="PartIntake" Mode="patch">
+  <Row Index="13" point_rpm="5600" point_power="30"/>  <!-- level 6, turbo: +30 PS at 5,600 rpm -->
+</Table>
+```
+
+Stock part changes (these tables and `<Stock>` rows) change stock cars, so
+they're in the gameplay fingerprint: no run is ranked with them. Addon
+parts change only the cars that fit them.
+
+In the shop an item's addon parts are rows after its stock ones, up to 128
+choices an item: past ten rows a level or aero type list scrolls eight rows
+at a time, as the engine's does. Not yet in the shop: the bonnet, the
+differential and the tires. A part's help line on its row is the text
+`part.<car>.<key>.help`, if the package has it.
+
+A package that's missing or changed doesn't lose anything: the car keeps the
+stock part (level 0) and the part waits in the sidecar save, with a notice
+naming the car, its garage slot and the part ([parts.md](parts.md), "Parked
+parts"). The launcher's Mods tab lists every parked entry under **Missing
+Mods Referenced By Save File**; **Delete from Save** on one (confirmed
+first, **Undo** until then) drops it from the save's addon file at the
+game's next load of that save (the save itself is never changed).
+
+## Adding wheels
+
+Wheels are every car's. A package names a wheels file, `<Wheels
+Path="WHEELS.xml"/>` in `MOD.xml`, with a `<Wheel Key Brand From Gameplay
+[Price]>` per wheel and its three files (`<Model Set="T|A|B" Path>`: the
+texture, the garage model, the race model). Its record (and so its
+physics) is its `From` stock wheel's; it gets a number past the stock 178
+and a model of its own. In the stock save it's the stock wheel; the sidecar
+keeps its key. The shop lists it in its `Brand`'s list (1-16; 0 is the
+car's own wheel; or an addon brand's key) after the brand's stock wheels,
+up to 512 wheels a brand; its price is `Price` (flat or a share of the
+car's value), else its `From` wheel's brand's (50 for every stock brand);
+it's on sale from the start. A package adds a brand with `<Brand
+Key="MYBRAND" Logo="3"/>` in its WHEELS.xml: the brand list shows it after
+the stock 17 once a loading wheel names it; its name is the text
+`wheel_brand.<key>.name`, else its `Logo` brand's, and its logo that
+brand's (none without `Logo`). Its name is
+the text `wheel.<key>.name` if the package has it (`STRINGS/`), else its
+`From` wheel's name; its picture is its `From` wheel's. Owned addon wheels
+are the save's, as the stock ones are: the sidecar keeps them; one whose
+package is gone is parked and listed in the Mods tab ([wheels.md](wheels.md)).
+
+The inch-ups the shop offers a car are `CarInchUps` (by car id; an addon
+car's row is its base car's unless its CAR.xml gives `<Row
+Table="CarInchUps" max_inch_up="4"/>`), and the wheels' physics numbers
+`TuningConstants` ("SBX's own tables").
+
 ## Editing stock parts
 
 What a package can change of the stock tuning parts (how parts work:
@@ -296,11 +488,15 @@ What a package can change of the stock tuning parts (how parts work:
 - A part's value in the car's value and resale: `PartValueShares`, by row
   (the shop's prices don't read it).
 
-Not yet: the other performance parts' effects (intake, power 2, nitrous,
-transmission, drivetrain, suspension, brakes, differential, weight), the
-shop's prices, the menu's counts and the owned-bit groups. The game builds
-those from its code, not from a table, so no patch reaches them; the parts
-catalog will ([parts.md](parts.md), "Step 1: what is data").
+- The other performance parts' effects (engine stages' factors, intake,
+  exhaust, nitrous, transmission, drivetrain, suspension, brakes, weight):
+  SBX's own effect tables (`PartEngine` to `PartWeight`), by field, for
+  every car, or `<Stock>` in a car's `PARTS.xml` for one car, and data
+  points on the torque curve ("Adding parts").
+
+Not yet: the differential's effects, the shop's stock prices, the menu's
+counts and the owned-bit groups (code, not tables; [parts.md](parts.md),
+"Step 1: what is data").
 
 ## New files
 
@@ -437,6 +633,14 @@ lists) or the same as a file the install has (by its hash in
 dump or a patch that sets every value of its table, and an archive file for
 a language id. It exits 1 when a package has an error.
 
+The checks stay basic (John, 2026-12-12): what's plainly broken (a manifest
+or package XML that doesn't read, a file it names that isn't in the
+package, a wheel naming a brand no package declares, an addon brand's logo
+file missing) is an error, and a package with an error is off: "disabled
+(broken): <name>" with the reasons in `--validate-mods` and the engine's
+log, "Disabled: <reason>" in the Mods tab. Nothing deeper is checked; the
+warnings above don't turn a package off.
+
 ## The gameplay fingerprint
 
 At start the engine logs a hash of what decides how a race plays ("packages:
@@ -450,11 +654,19 @@ package, and the new files marked gameplay (`Gameplay="true"`, or under
 `GAMEPLAY/` in an `<Assets>` folder), by key and content. A new file's type
 isn't known from its bytes, so the package says which ones decide how a car
 drives or a race runs: a car's spec and physics data, a course's collision
-or route; its models, textures and sounds are left out. The leaderboards
-rank a time only while it equals the stock + `PATCH_DATA` baseline
+or route; its models, textures and sounds are left out. A served gameplay
+file is left out when it's what the baseline expects: its hash is in the
+shipped `STOCK_HASHES.tsv` (beside `TABLES.xml`: the disc's hash of each
+gameplay file and SBX's fix where `PATCH_DATA` has one, hashes only), or
+it's an unchanged file of the launcher's unpacked `DATA` (its `LOOSE.tsv`),
+so an unpacked install and a packed one hash the same
+([loose_layout.md](loose_layout.md)). Without `STOCK_HASHES.tsv`,
+`PATCH_DATA`'s files are counted and are the baseline (as before). The
+leaderboards rank a time only while the fingerprint equals the baseline
 (`docs/online.md`, "Leaderboards and time records"): patches on, and no
 package changing a gameplay table (its value, not just its patch: the
 installed table files are the baseline's tables) or serving a gameplay
-file. An addon car's own rows aren't counted (they change only that car).
+file the baseline doesn't expect, and no edited gameplay file in `DATA` or
+`PATCH_DATA`. An addon car's own rows aren't counted (they change only that car).
 Mark a new table `Gameplay="true"` in TABLES.xml when it changes how a car
 drives or a race runs.

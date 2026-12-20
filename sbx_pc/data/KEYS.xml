@@ -85,6 +85,7 @@
     <Rows Table="PageLayouts" Per="2"/>
     <Rows Table="AreaLayouts" Per="8"/>
     <Rows Table="InteriorMarks"/>
+    <Rows Table="CarInchUps"/>
   </Set>
   <!-- Model blocks: the order of the car models' sets a, b and c (each node file's root node; docs/game_data.md,
        "Car models: sets a, b and c"). Rows 45 and up of CarTires and CarWheels are the traffic cars'. -->
@@ -172,5 +173,57 @@
     <Key Id="22" Label="front end 5 v1"/>
     <Key Id="23" Label="front end 5 v2"/>
     <Rows Table="Courses"/>
+  </Set>
+  <!-- Course numbers: the course routes (docs/courses.md, "The races on a map"). 0-7 the race map's
+       courses, 8-10 the test course's, 11-22 the parking areas' battle routes (two each). -->
+  <Set Name="course_route">
+    <Key Id="0" Label="map course 0"/>
+    <Key Id="1" Label="map course 1"/>
+    <Key Id="2" Label="map course 2"/>
+    <Key Id="3" Label="map course 3"/>
+    <Key Id="4" Label="map course 4"/>
+    <Key Id="5" Label="map course 5"/>
+    <Key Id="6" Label="map course 6"/>
+    <Key Id="7" Label="map course 7"/>
+    <Key Id="8" Label="test course 0"/>
+    <Key Id="9" Label="test course 1"/>
+    <Key Id="10" Label="test course 2"/>
+    <Key Id="11" Label="parking 0 route a"/>
+    <Key Id="12" Label="parking 0 route b"/>
+    <Key Id="13" Label="parking 1 route a"/>
+    <Key Id="14" Label="parking 1 route b"/>
+    <Key Id="15" Label="parking 2 route a"/>
+    <Key Id="16" Label="parking 2 route b"/>
+    <Key Id="17" Label="parking 3 route a"/>
+    <Key Id="18" Label="parking 3 route b"/>
+    <Key Id="19" Label="parking 4 route a"/>
+    <Key Id="20" Label="parking 4 route b"/>
+    <Key Id="21" Label="parking 5 route a"/>
+    <Key Id="22" Label="parking 5 route b"/>
+    <Rows Table="CourseRoutes"/>
+    <Rows Table="CourseRouteRules"/>
+    <Rows Table="CourseScenery"/>
+  </Set>
+  <!-- Parking areas: the save's place 14 + n (TrackRoute::SpecialSection's order). -->
+  <Set Name="parking_area">
+    <Key Id="0" Label="parking 0"/>
+    <Key Id="1" Label="parking 1"/>
+    <Key Id="2" Label="parking 2"/>
+    <Key Id="3" Label="parking 3"/>
+    <Key Id="4" Label="parking 4"/>
+    <Key Id="5" Label="parking 5"/>
+    <Rows Table="ParkingAreaEntries"/>
+  </Set>
+  <!-- Places: course table entry / 3. -->
+  <Set Name="place">
+    <Key Id="0" Label="race map"/>
+    <Key Id="1" Label="test course"/>
+    <Key Id="2" Label="front end 0"/>
+    <Key Id="3" Label="front end 1"/>
+    <Key Id="4" Label="front end 2"/>
+    <Key Id="5" Label="front end 3"/>
+    <Key Id="6" Label="front end 4"/>
+    <Key Id="7" Label="front end 5"/>
+    <Rows Table="CoursePlaces"/>
   </Set>
 </Keys>

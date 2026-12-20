@@ -14,12 +14,14 @@
 #include "game/matrix_math.h"
 #include "game/memory.h"
 #include "game/minimap.h"
+#include "game/part_catalog.h"
 #include "game/physics.h"
 #include "game/std_types.h"
 #include "game/track_collision.h"
 #include "game/track_route.h"
 #include "game/vector_unit.h"
 #include "game/vehicle.h"
+#include "launcher/part_tables.h"
 
 #include "base/settings.h"
 #include "game/c_runtime.h"
@@ -864,8 +866,11 @@ void CheckWrongWay(Guest& g, VehicleTrackState* status, Vehicle* vehicle) {
 
 // Power drops as the oil heats.
 void UpdateEngineHeat(Guest& g, VehicleTrackState* status, Vehicle* vehicle, Car* car) {
-  const int32_t stage = car->setup.engine_stage;
-  const int32_t heat_setting = car->setup.intake_level;
+  // An addon part heats as its From level (game/part_catalog.h).
+  using launcher::parts::Kind;
+  const int32_t id = int32_t(uint32_t(car->car_id));
+  const int32_t stage = game::part_catalog::ShownLevel(id, Kind::kEngine, car->setup.engine_stage);
+  const int32_t heat_setting = game::part_catalog::ShownLevel(id, Kind::kIntake, car->setup.intake_level);
   const float load = vehicle->dynamics.unknown_2224 / vehicle->car_data.drivetrain[1];
   const float water = status->water_temperature;
   const float oil = status->oil_temperature;
@@ -1169,9 +1174,9 @@ namespace {
 void ShapeSetGroups(Shape* shape, uint32_t groups) { shape->unknown_112 = groups; }
 
 // By the car's nitrous level.
-constexpr int kNitrousLevels = 7;
-constexpr int32_t kNitrousAmounts[kNitrousLevels] = {0, 300, 360, 420, 480, 540, 600};
-constexpr float kNitrousFactors[kNitrousLevels] = {1.0f, 1.5f, 1.55f, 1.6f, 1.65f, 1.7f, 1.75f};
+using launcher::parts::stock::kNitrousLevels;
+using launcher::parts::stock::kNitrousAmounts;
+using launcher::parts::stock::kNitrousFactors;
 
 // The original builds both tables on its frame (+96 and +128) and indexes
 // them by the level unchecked: a level past them reads the frame's other
@@ -1208,14 +1213,17 @@ void SetUpForCar(Guest& g, Vehicle* vehicle, Car* car, bool reset) {
                             uint8_t(value != 0));
   d.abs = int8_t(car->settings.levels[5]) != 0 ? 1 : 0;
 
+  // An addon part's level reads as its From level (game/part_catalog.h).
+  using launcher::parts::Kind;
+  const int32_t car_id = int32_t(uint32_t(car->car_id));
   int32_t kind = 6;
   if (sheet->uses_car0_parts != 1) {
-    kind = car->setup.computer_level;
+    kind = game::part_catalog::ShownLevel(car_id, Kind::kExhaust, car->setup.computer_level);
   }
   d.backfire_on = sheet->uses_car0_parts == 1 || kind >= 3 ? 1 : 0;
   d.unknown_2524 = kind;
   if (sheet->unknown_68[1] == 1) {  // A turbo engine (block 2's byte +69).
-    if (car->setup.engine_stage >= 8) {
+    if (game::part_catalog::ShownLevel(car_id, Kind::kEngine, car->setup.engine_stage) >= 8) {
       vehicle->car_data.blow_off = 1;
       if (!reset) {
         d.backfire_on = 1;
@@ -1238,8 +1246,16 @@ void SetUpForCar(Guest& g, Vehicle* vehicle, Car* car, bool reset) {
     tables->factors[i] = kNitrousFactors[i];
   }
   const uint32_t at = uint32_t(car->setup.nitrous_level) * 4;
-  d.nitrous_factor = *At<f32_be>(AddressOf(tables->factors) + at);
-  d.nitrous_left = ToFloat(int32_t(*At<guest::i32_be>(AddressOf(tables->amounts) + at)));
+  if (const game::part_catalog::TuningRows* rows = game::part_catalog::RowsFor(*car, sheet->turbo != 0);
+      rows && rows->rows[size_t(Kind::kNitrous)]) {
+    // An addon nitrous part or a changed stock level: its amount and factor.
+    const launcher::parts::EffectRow& row = *rows->rows[size_t(Kind::kNitrous)];
+    d.nitrous_factor = row[2];
+    d.nitrous_left = ToFloat(int32_t(row[1]));
+  } else {
+    d.nitrous_factor = *At<f32_be>(AddressOf(tables->factors) + at);
+    d.nitrous_left = ToFloat(int32_t(*At<guest::i32_be>(AddressOf(tables->amounts) + at)));
+  }
   if (uint32_t box = d.other_object) {
     const uint32_t flags = car->unknown_3888;
     const uint32_t groups = (flags & 0x4) ? 2 : (flags >> 1) & 1;

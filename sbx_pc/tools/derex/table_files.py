@@ -80,6 +80,8 @@ class Table:
         # Growable tables (table_dump.h, "Growable tables"): patches may add rows (a strings table's Count
         # is its stock strings); added rows go to the engine's extension blocks, not the image.
         self.grow = e.get('Grow') == 'extend'
+        # Engine tables (table_dump.h, "Engine tables"): SBX's own data, not the image's (no address).
+        self.engine = e.get('Source') == 'engine'
         self.split = int(e.get('Split', '0'))
         self.fallback_past = e.get('Fallback') == 'none'
         self.fallback = 0 if self.fallback_past else int(e.get('Fallback', '0'))
@@ -542,7 +544,7 @@ def load_tables(schema, texts):
         links.add(t, offsets)
     written = {}
     for t in schema:
-        if t.name not in roots or t.name in errors:
+        if t.name not in roots or t.name in errors or t.engine:
             continue
         try:
             for address, raw in read_table(t, roots[t.name], links):
@@ -890,8 +892,9 @@ def main():
     texts = read_texts(schema, args.tables)
     written, errors = load_tables(schema, texts)
     bad = 0
+    engine = sum(1 for t in schema if t.engine)
     for t in schema:
-        if only is not None and t.name not in only:
+        if (only is not None and t.name not in only) or t.engine:
             continue
         if t.name not in texts:
             print(f'{t.name}: no file')
@@ -906,7 +909,8 @@ def main():
         if differ:
             print(f'{t.name}: {differ} bytes differ from the image')
             bad += 1
-    print(f'{len(schema) - bad} of {len(schema)} tables read back byte for byte')
+    print(f'{len(schema) - engine - bad} of {len(schema) - engine} tables read back byte for byte'
+          f' ({engine} engine tables not in the image)')
     return 1 if bad else 0
 
 

@@ -73,6 +73,8 @@ is the full index.
 - `docs/parts.md`: the tuning parts (levels, owned bits, prices, physics,
   models, saves), their fixed limits and the parts catalog design (M7).
   Check before work on parts or the tuning shop.
+- `docs/wheels.md`: the wheels (numbers, records, models, the shop, owned
+  bits) and addon wheels by key. Check before work on wheels.
 - `docs/cut_car_wheels.md`: suggested stock tire sizes and wheel
   positions for the cut cars. Check before changing their wheels or specs.
 - `docs/porting-from-itc.md`: how SBX relates to ITC-Recomp (Import Tuner

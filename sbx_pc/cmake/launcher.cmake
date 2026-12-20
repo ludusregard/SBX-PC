@@ -25,11 +25,17 @@ add_library(sbx_mspack STATIC
 target_include_directories(sbx_mspack PUBLIC thirdparty/libmspack/libmspack/mspack)
 target_compile_definitions(sbx_mspack PRIVATE HAVE_STDLIB_H HAVE_STRING_H HAVE_LIMITS_H)
 
+# game/ucl.cpp (the archives' decompressor, host memory only) is here so the
+# launcher unpacks the game data with the engine's own code; the engine links
+# it from this library.
 add_library(sbx_install STATIC
+    src/game/ucl.cpp
     src/launcher/aes128.cpp
     src/launcher/car_addons.cpp
     src/launcher/car_saves.cpp
+    src/launcher/engine_tables.cpp
     src/launcher/engine_info.cpp
+    src/launcher/engine_tables.cpp
     src/launcher/game_data.cpp
     src/launcher/games.cpp
     src/launcher/hashing.cpp
@@ -40,9 +46,11 @@ add_library(sbx_install STATIC
     src/launcher/install.cpp
     src/launcher/known_builds.cpp
     src/launcher/known_files.cpp
+    src/launcher/loose_data.cpp
     src/launcher/manifests.cpp
     src/launcher/mods.cpp
     src/launcher/overlay_files.cpp
+    src/launcher/part_addons.cpp
     src/launcher/profiles.cpp
     src/launcher/settings_files.cpp
     src/launcher/source.cpp
